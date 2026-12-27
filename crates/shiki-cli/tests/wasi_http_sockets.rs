@@ -1,6 +1,8 @@
 //! ADR 0337. The compiler, the standalone component and the server run
 //! without either Rust tool. Run once with the seed and once with Stage 2.
 #![cfg(not(target_family = "wasm"))]
+#[path = "wasip2/https.rs"]
+mod https;
 #[path = "wasip2/support.rs"]
 mod support;
 

@@ -1070,6 +1070,18 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
   await specialize_codecs(pkg, checked, normalized.files, origins.none(), "\0native:", true, false, entry, json, action, tests)
 }
 
+// The shelf is also the cache namespace for bundled standard modules.
+fn provider_shelf(backend: String, wasi: Bool, gc: Bool) -> String {
+  match backend {
+    "jit" => "jit",
+    "native" => "\0native:",
+    "wasip2" => "\0wasip2:",
+    _ if wasi => "\0wasi:",
+    _ if gc => "\0wasm:",
+    _ => "",
+  }
+}
+
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
   let report = (action == "check" || action == "test" || action == "run") && raw.get(1) == Some("--cache-report")
@@ -1576,7 +1588,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   // Where the bundled modules come from: compiled providers on Native and WASI,
   // and Shiki code above a JavaScript host on wasm-gc (ADR 0371).
-  let shelf = if backend == "jit" { "jit" } else if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
+  let shelf = provider_shelf(backend, wasi, gc)
   let pkg = if check_tests {
     let root = sourcemap.parent(entry)
     let tests_dir = graph.roots.get("tests:").unwrap_or("")

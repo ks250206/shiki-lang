@@ -6042,8 +6042,20 @@ fn check_preview1_network(p: ir.Program) -> Result[Unit, Unsupported] {
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
+        // Prefer the caller's source site over a later perform inside
+        // the standard wrapper (whose source is absent from user files).
+        if let ir.Op.Call(ir.Callee.Direct(k), _, _) = inst.op {
+          let wrapper = p.functions[k].signature.item.name
+          let member = wrapper.strip_prefix("std.web::").unwrap_or("")
+          let op = match member {
+            "send" => "Http.send",
+            "request" | "fetch" | "fetch_at" | "client_request" | "client_request_at" => "Http.request",
+            _ => "",
+          }
+          if op != "" { return Err(unsupported(inst.result.span, "network operation " + op + " (requires --target wasip2)")) }
+        }
         if let ir.Op.Perform(id, _) = inst.op {
-          let op = p.operations[id].item.name
+          let op = wasi_host.public_operation(p.operations[id].item.name)
           if wasi_host.network(op) {
             return Err(unsupported(inst.result.span, "network operation " + op + " (requires --target wasip2)"))
           }
@@ -6080,6 +6092,9 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
         }
       }
       let program = placed(wasi_package(checked, false).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "handle") }))?
+      if preview1 {
+        return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP handler (requires --target wasip2)"))
+      }
       return module_bytes(core_opt.optimize(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
@@ -7815,7 +7830,7 @@ fn tcp_errors(start: Body, name: String, ty: ir.Ty, ret: Int) -> (Body, Array[In
 fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
   let run = fn(helper: String) { call(wasm_tasks.index(h, helper)) }
   let string = index_of(start.t, ir.Ty.String)
-  let streamed = ["Http.post", "Http.request", "Tcp.exchange", "Udp.send_to", "Tcp.send", "Tcp.send_text", "Tcp.send_binary", "Tcp.write"].contains(name)
+  let streamed = ["Http.post", "Http.request", "Http.send", "Tcp.exchange", "Udp.send_to", "Tcp.send", "Tcp.send_text", "Tcp.send_binary", "Tcp.write"].contains(wasi_host.public_operation(name))
   let signature = network_signature(start, name, args)
   let mut b = start
   let mut params: Array[Val] = []
@@ -7863,8 +7878,9 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
   }
   let cached = "network:result:" + signature
   if b.x.named.get(cached).is_none() {
-    let (a, denied) = wasi_error(b, ty, "permission denied: " + name)
-    let (ready, failed) = wasi_error(a, ty, "network operation failed: " + name)
+    let op = wasi_host.public_operation(name)
+    let (a, denied) = wasi_error(b, ty, "permission denied: " + op)
+    let (ready, failed) = wasi_error(a, ty, "network operation failed: " + op)
     let ret = args.len()
     let (checked, errors) = if wasi_host.TCP.contains(name) { tcp_errors(ready, name, ty, ret) } else { (ready, []) }
     let (next, lift) = network_codec(checked, payload, true, span)?

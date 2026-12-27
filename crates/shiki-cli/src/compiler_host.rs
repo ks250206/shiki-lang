@@ -342,6 +342,35 @@ fn packed(op: String, data: bytes.Bytes, limit: Option[Int]) -> Result[bytes.Byt
 }
 "#;
 
+/// ADR 0459. Specialize the transport before reachability analysis. The
+/// ordinary hop would resolve DNS and require IP-pinned Https.request.
+pub fn wasip2_source(key: &str) -> Option<&'static str> {
+    if key != "std.web" {
+        return wasm_source(key, true);
+    }
+    static WEB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    Some(WEB.get_or_init(|| {
+        let web = provider_source(key).unwrap();
+        let (before, transport) = web.split_once("async fn send_single_hop(").unwrap();
+        let (_, after) = transport.split_once("fn content_encoding_tokens(").unwrap();
+        // A change to the common client must never silently remove one of
+        // the P2 redirect or authority checks.
+        for (pattern, count) in [
+            ("let parsed = url.parse(target_url)?", 2),
+            ("let next_url = validate_http_url(resolved)?", 1),
+            ("let mut next_method = method", 1),
+        ] {
+            assert_eq!(after.matches(pattern).count(), count, "std.web: {pattern}");
+        }
+        let client = after
+            .replace("let parsed = url.parse(target_url)?", "let parsed = p2_url(url.parse(target_url)?, target_url)?")
+            .replace("let next_url = validate_http_url(resolved)?", "let next_url = p2_url(resolved, location)?")
+            .replace("let mut next_method = method", "if url.origin(next_url) != url.origin(current_url) { return Err(\"refusing cross-origin redirect\") }\n    let mut next_method = method");
+        let hop = include_str!("providers/web_wasip2.shiki");
+        format!("{before}{hop}\nfn content_encoding_tokens({client}")
+    }))
+}
+
 /// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
 /// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
 /// with the checks and errors of the interpreter; the others are as on native.
@@ -1075,6 +1104,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
             vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
+        }
+        "Fs.read_text" if arg(0)?.starts_with("\0wasip2:") => {
+            vec![wasip2_source(&arg(0)?[8..]).unwrap_or_default().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
             vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]

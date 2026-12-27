@@ -30,6 +30,7 @@ struct Grants {
     dns: Vec<String>,
     udp: Vec<Datagrams>,
     http: Vec<String>,
+    https_hosts: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +131,22 @@ fn hostname(name: &str) -> bool {
         })
 }
 
+/// ADR 0459. This is a lookup key, not the Host header. Exclude numeric
+/// final labels including alternate IPv4 spellings accepted by some resolvers.
+pub fn https_key(authority: &str) -> Option<String> {
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "443"));
+    let last = host.rsplit('.').next()?.to_ascii_lowercase();
+    let number = port.parse::<u16>().ok()?;
+    (hostname(host)
+        && last.bytes().any(|c| c.is_ascii_alphabetic())
+        && !last
+            .strip_prefix("0x")
+            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
+        && number != 0
+        && number.to_string() == port)
+        .then(|| format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
 fn destinations(g: &Grants) -> Result<Network, String> {
     let mut net = Network {
         sockets: !g.network.is_empty() || !g.udp.is_empty(),
@@ -190,6 +207,15 @@ fn destinations(g: &Grants) -> Result<Network, String> {
         }
         net.add(5, 0, authority, None, 0);
     }
+    let mut seen = std::collections::BTreeSet::new();
+    for authority in &g.https_hosts {
+        let key =
+            https_key(authority).ok_or("invalid policy: expected an HTTPS hostname[:port]")?;
+        if !seen.insert(key.clone()) {
+            return Err("invalid policy: duplicate HTTPS authority".into());
+        }
+        net.add(6, 0, &key, None, 0);
+    }
     Ok(net)
 }
 
@@ -238,6 +264,7 @@ impl Library {
             (!grants.environment.is_empty(), "environment"),
             (!grants.system.is_empty(), "system"),
             (!grants.dns.is_empty(), "dns"),
+            (!grants.https_hosts.is_empty(), "https_hosts"),
             (!grants.udp.is_empty(), "udp"),
             (temp, "files.temp"),
             (grants.timeout_ms.is_some(), "timeout_ms"),

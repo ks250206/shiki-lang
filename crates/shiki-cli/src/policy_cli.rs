@@ -131,6 +131,35 @@ impl TargetKind {
     /// Operations that are statically unsupported on this target even when a
     /// related policy grant (e.g. `files`) is present (`compiler/wasi_host.shiki`).
     fn unsupported_operation_reason(self, op: &str, cap: &str) -> Option<String> {
+        if self.is_wasip2() {
+            match op {
+                "Https.get"
+                | "Https.request"
+                | "Https.connect"
+                | "Http2.connect"
+                | "std.web.https"
+                | "std.web.https_stream"
+                | "std.web.client_https"
+                | "std.web.client_https_at" => {
+                    return Some(format!("{op}: WASI HTTP cannot pin an IP address"));
+                }
+                "Tcp.connect_tls"
+                | "Http.listen"
+                | "Http.protocol"
+                | "std.web.request_stream"
+                | "std.web.send_stream"
+                | "std.web.start_upload"
+                | "std.web.finish_upload"
+                | "std.web.upload"
+                | "std.web.abort_stream" => {
+                    return Some(format!("{op} is not supported on wasip2"));
+                }
+                _ if op.starts_with("Http.stream_") => {
+                    return Some(format!("{op} is not supported on wasip2"));
+                }
+                _ => {}
+            }
+        }
         if self.is_wasi_family() {
             match op {
                 "Fs.read_at" | "Fs.seek" | "Fs.position" | "Fs.write_at" => {
@@ -849,12 +878,32 @@ fn run_check(args: &[String]) -> ExitCode {
         .and_then(TargetKind::parse)
         .unwrap_or(TargetKind::Interpreter);
 
-    let analysis = match analyze_target(path.as_deref(), &opts) {
+    let mut analysis = match analyze_target(path.as_deref(), &opts) {
         Ok(a) => a,
         Err((p, msg)) => {
             return policy_runtime_error("policy check", &msg, p.as_deref(), json_output);
         }
     };
+
+    for req in &mut analysis.requirements {
+        if target.is_wasip2() && req.capability == "network.connect" {
+            req.policy_fields = web_fields(req, true)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+        } else if !target.is_wasip2() {
+            req.policy_fields.retain(|f| f != "https_hosts");
+            // A native URL is resolved dynamically and may need DNS and
+            // pinned TLS. It is never a literal socket address.
+            if req.operation.starts_with("std.web.fetch") {
+                req.capability = "effect.Network".into();
+                req.policy_fields = ["network", "dns", "tls"].map(String::from).into();
+                req.target = TargetValue::Unknown {
+                    reason: "host-resolved URL".into(),
+                };
+            }
+        }
+    }
 
     // 1. Reuse the authoritative target-specific validator in compiler_host.rs.
     let target_validation =
@@ -1285,6 +1334,16 @@ fn analyze_target(
         }
     }
 
+    // The target-independent explanation lists potential grants. Target
+    // checks above narrow this to the selected transport and literal.
+    for req in &mut requirements {
+        if req.capability == "network.connect" {
+            req.policy_fields = web_fields(req, false)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+        }
+    }
     Ok(AnalysisResult {
         entry,
         declared_effects: all_effects.into_iter().collect(),
@@ -1304,6 +1363,7 @@ fn fallback_effect_requirement(effect: &str) -> Option<(&'static str, &'static [
             &[
                 "network",
                 "http",
+                "https_hosts",
                 "listen",
                 "tcp_listen",
                 "tls",
@@ -1492,6 +1552,20 @@ fn classify_std_wrapper(std_mod: &str, func: &str) -> Option<StdWrapperMatch> {
         ("std.process", "checked") => Some(StdWrapperMatch::ProcessChecked),
 
         // std.web wrappers
+        ("std.web", "fetch" | "fetch_at" | "client_request" | "client_request_at") => {
+            exact_one(OpSpec {
+                capability: "network.connect",
+                effect: "Network",
+                policy_fields: &["network", "http", "https_hosts"],
+                target_mode: ArgString(1),
+            })
+        }
+        ("std.web", "client_https" | "client_https_at") => exact_one(OpSpec {
+            capability: "network.tls",
+            effect: "Network",
+            policy_fields: &["network", "tls"],
+            target_mode: ArgPair(1, 2),
+        }),
         ("std.web", "request" | "request_stream") => exact_one(OpSpec {
             capability: "network.connect",
             effect: "Network",
@@ -1501,7 +1575,7 @@ fn classify_std_wrapper(std_mod: &str, func: &str) -> Option<StdWrapperMatch> {
         ("std.web", "https" | "https_stream") => exact_one(OpSpec {
             capability: "network.tls",
             effect: "Network",
-            policy_fields: &["network", "tls", "http"],
+            policy_fields: &["network", "tls"],
             target_mode: ArgPair(0, 1),
         }),
         ("std.web", "http3") => exact_one(OpSpec {
@@ -1747,9 +1821,9 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
         },
 
         // Network: outbound connect / HTTP / TCP / WebSocket / RPC
-        "Http.get" | "Http.request" | "Http.connect" | "Tcp.exchange" | "Tcp.connect"
-        | "WebSocket.exchange" | "WebSocket.connect" | "Rpc.call" | "Rpc.call_int"
-        | "Rpc.call_json" => OpSpec {
+        "Http.get" | "Http.post" | "Http.request" | "Http.connect" | "Tcp.exchange"
+        | "Tcp.connect" | "WebSocket.exchange" | "WebSocket.connect" | "Rpc.call"
+        | "Rpc.call_int" | "Rpc.call_json" => OpSpec {
             capability: "network.connect",
             effect: "Network",
             policy_fields: &["network", "http"],
@@ -1764,7 +1838,7 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
         | "WebSocket.connect_tls" => OpSpec {
             capability: "network.tls",
             effect: "Network",
-            policy_fields: &["network", "tls", "http"],
+            policy_fields: &["network", "tls"],
             target_mode: ArgPair(0, 1),
         },
         "Http3.request" => OpSpec {
@@ -3588,6 +3662,7 @@ struct PolicyGrants {
     network: BTreeSet<String>,
     network_ports: BTreeSet<u16>,
     http: BTreeSet<String>,
+    https_hosts: BTreeSet<String>,
     tls: BTreeSet<(String, String)>,
     http3: BTreeSet<String>,
     dns: BTreeSet<String>,
@@ -3616,6 +3691,52 @@ struct PolicyGrants {
     c_functions: BTreeSet<String>,
     wit: bool,
     wit_modules: BTreeSet<String>,
+}
+
+/// URL wrappers alone accept full, case-insensitive URLs. Other HTTP
+/// operations take either a literal socket authority or lowercase https://.
+fn web_destination(raw: &str, fetch: bool) -> (bool, String) {
+    if !fetch {
+        return raw
+            .strip_prefix("https://")
+            .map_or_else(|| (false, raw.to_owned()), |a| (true, a.to_owned()));
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return (false, String::new());
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if scheme.eq_ignore_ascii_case("https") {
+        return (true, authority);
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return (false, String::new());
+    }
+    if !authority.contains(':') || authority.ends_with(']') {
+        return (false, format!("{authority}:80"));
+    }
+    (false, authority)
+}
+
+fn web_fields(req: &Requirement, narrow: bool) -> &'static [&'static str] {
+    match req.operation.as_str() {
+        "Http.get" | "Http.post" | "Http.request" | "Http.connect" | "std.web.request"
+        | "std.web.fetch" | "std.web.fetch_at" => {
+            if narrow && let TargetValue::Literal(raw) = &req.target {
+                if web_destination(raw, req.operation.starts_with("std.web.fetch")).0 {
+                    &["https_hosts"]
+                } else {
+                    &["network", "http"]
+                }
+            } else {
+                &["network", "http", "https_hosts"]
+            }
+        }
+        _ => &["network"],
+    }
 }
 
 fn canonical_addr(s: &str) -> String {
@@ -3724,6 +3845,15 @@ impl PolicyGrants {
                     g.network.insert(s.to_owned());
                 }
             }
+        }
+        if target.is_wasip2()
+            && let Some(arr) = map.get("https_hosts").and_then(Value::as_array)
+        {
+            g.https_hosts.extend(
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(compiler_host::wasi_policy::https_key),
+            );
         }
         if let Some(arr) = map.get("http").and_then(Value::as_array) {
             for s in arr.iter().filter_map(Value::as_str) {
@@ -3944,6 +4074,7 @@ impl PolicyGrants {
     fn has_any_network(&self) -> bool {
         !self.network.is_empty()
             || !self.http.is_empty()
+            || !self.https_hosts.is_empty()
             || !self.tls.is_empty()
             || !self.http3.is_empty()
             || !self.dns.is_empty()
@@ -3988,6 +4119,8 @@ struct GrantUsage {
     network_addrs: BTreeSet<String>,
     network_ports: BTreeSet<u16>,
     http_all: bool,
+    https_all: bool,
+    https_hosts: BTreeSet<String>,
     http_hosts: BTreeSet<String>,
     tls_all: bool,
     tls_endpoints: BTreeSet<(String, String)>,
@@ -4270,24 +4403,55 @@ fn evaluate_policy(
                 }
             }
             "network.connect" => {
-                let is_http_op =
-                    req.operation.starts_with("Http.") || req.operation.starts_with("std.web.");
+                let fields = web_fields(req, true);
+                let http = target.is_wasip2() && fields.contains(&"http");
+                let https = target.is_wasip2() && fields.contains(&"https_hosts");
+                let fetch = req.operation.starts_with("std.web.fetch");
                 match &req.target {
                     TargetValue::Literal(raw_addr) => {
-                        let addr = canonical_addr(raw_addr);
-                        usage.network_addrs.insert(addr.clone());
-                        if is_http_op {
-                            usage.http_hosts.insert(raw_addr.clone());
-                        }
-                        let granted = grants.network.contains(&addr)
-                            || (target.is_wasip2() && is_http_op && grants.http.contains(raw_addr));
+                        let granted = if https {
+                            let (_, authority) = web_destination(raw_addr, fetch);
+                            compiler_host::wasi_policy::https_key(&authority).is_some_and(|key| {
+                                usage.https_hosts.insert(key.clone());
+                                grants.https_hosts.contains(&key)
+                            })
+                        } else {
+                            let addr = if http {
+                                web_destination(raw_addr, fetch).1
+                            } else {
+                                canonical_addr(raw_addr)
+                            };
+                            let matched = http
+                                .then(|| {
+                                    grants.http.iter().find(|g| {
+                                        if fetch {
+                                            g.eq_ignore_ascii_case(&addr)
+                                        } else {
+                                            **g == addr
+                                        }
+                                    })
+                                })
+                                .flatten();
+                            if let Some(grant) = matched {
+                                usage.http_hosts.insert(grant.clone());
+                            }
+                            usage.network_addrs.insert(addr.clone());
+                            grants.network.contains(&addr) || matched.is_some()
+                        };
                         if !granted {
+                            let field = if https {
+                                "https_hosts"
+                            } else if http {
+                                "network or policy.http"
+                            } else {
+                                "network"
+                            };
                             push_err(
                                 errors,
                                 req,
                                 "denied_target",
                                 format!(
-                                    "{} destination '{raw_addr}' is not granted in policy.network",
+                                    "{} destination '{raw_addr}' is not granted in policy.{field}",
                                     req.operation
                                 ),
                             );
@@ -4295,17 +4459,21 @@ fn evaluate_policy(
                     }
                     TargetValue::Unknown { reason } => {
                         usage.network_all = true;
-                        if is_http_op {
-                            usage.http_all = true;
-                        }
+                        usage.http_all |= http;
+                        usage.https_all |= https;
                         let any_granted = !grants.network.is_empty()
-                            || (target.is_wasip2() && is_http_op && !grants.http.is_empty());
+                            || (http && !grants.http.is_empty())
+                            || (https && !grants.https_hosts.is_empty());
                         if !any_granted {
                             push_err(
                                 errors,
                                 req,
                                 "missing_capability",
-                                format!("{} requires policy.network", req.operation),
+                                format!(
+                                    "{} requires policy.{}",
+                                    req.operation,
+                                    req.policy_fields.join(" or policy.")
+                                ),
                             );
                         } else {
                             push_unknown(
@@ -4327,17 +4495,7 @@ fn evaluate_policy(
                     let addr = canonical_addr(raw_addr);
                     usage.network_addrs.insert(addr.clone());
                     usage.tls_endpoints.insert((name.clone(), addr.clone()));
-                    let via_http = target.is_wasip2()
-                        && (req.operation.starts_with("Https.")
-                            || req.operation == "Http2.connect"
-                            || req.operation.starts_with("std.web."))
-                        && grants
-                            .http
-                            .iter()
-                            .any(|h| h.starts_with(&format!("{name}:")));
-                    if via_http {
-                        usage.http_all = true;
-                    } else if !(grants.network.contains(&addr)
+                    if !(grants.network.contains(&addr)
                         && grants.tls.contains(&(name.clone(), addr.clone())))
                     {
                         push_err(
@@ -4354,9 +4512,7 @@ fn evaluate_policy(
                 TargetValue::Unknown { reason } => {
                     usage.network_all = true;
                     usage.tls_all = true;
-                    usage.http_all = true;
-                    let has_tls = (!grants.network.is_empty() && !grants.tls.is_empty())
-                        || (target.is_wasip2() && !grants.http.is_empty());
+                    let has_tls = !grants.network.is_empty() && !grants.tls.is_empty();
                     if !has_tls {
                         push_err(
                             errors,
@@ -5497,6 +5653,7 @@ fn evaluate_policy(
             "effect.Network" => {
                 usage.network_all = true;
                 usage.http_all = true;
+                usage.https_all = true;
                 usage.tls_all = true;
                 usage.dns_all = true;
                 usage.listen_all = true;
@@ -5965,6 +6122,14 @@ fn collect_unused_grants(
                     "program does not connect to this address",
                 );
             }
+        }
+    }
+    if !usage.https_all {
+        for host in grants.https_hosts.difference(&usage.https_hosts) {
+            push(
+                format!("https_hosts[{host}]"),
+                "program does not request this HTTPS host",
+            );
         }
     }
     if !usage.http_all {

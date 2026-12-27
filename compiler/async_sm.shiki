@@ -78,7 +78,7 @@ pub const NETWORK: Array[String] = [
 // scheduler an await of one suspends like the operations above. Closing
 // a socket is immediate and releases the tokens of its waiters first.
 pub fn wasi_wait(name: String) -> Bool {
-  name != "Udp.close" && name != "Tcp.close" && wasi_host.network(name)
+  name != "Udp.close" && name != "Tcp.close" && name != "Http.connect" && name != "Http.disconnect" && wasi_host.network(name)
 }
 
 // Whether awaiting the operation `name` can suspend the caller.

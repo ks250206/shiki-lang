@@ -314,7 +314,7 @@ pub fn compile(
             &snapshot
         } else if package {
             command.arg("--package");
-            snapshot = wasm_snapshot(sources, modules)?;
+            snapshot = wasm_snapshot(sources, modules, target == "wasip2")?;
             &snapshot
         } else {
             command.arg(&sources[0].0);
@@ -813,7 +813,7 @@ fn numeric_snapshot(
     keys: &[String],
     wasm: Option<bool>,
 ) -> Fallible<String> {
-    let mut snapshot = package_snapshot(sources, keys, wasm)?;
+    let mut snapshot = package_snapshot(sources, keys, wasm, false)?;
     snapshot.push_str("\0<prelude>\0\0<prelude>\0");
     snapshot.push_str(shiki_interpreter::ir::prelude::SOURCE);
     snapshot.push('\n');
@@ -824,8 +824,8 @@ fn numeric_snapshot(
 }
 
 /// A package for the Wasm emitter, with the prelude it may need.
-fn wasm_snapshot(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
-    let mut snapshot = package_snapshot(sources, keys, Some(true))?;
+fn wasm_snapshot(sources: &[(String, String)], keys: &[String], p2: bool) -> Fallible<String> {
+    let mut snapshot = package_snapshot(sources, keys, Some(true), p2)?;
     snapshot.push_str("\0<prelude>\0\0<prelude>\0");
     snapshot.push_str(shiki_compiler::compiler_host::PRELUDE);
     snapshot.push('\n');
@@ -840,6 +840,7 @@ fn package_snapshot(
     sources: &[(String, String)],
     keys: &[String],
     wasm: Option<bool>,
+    p2: bool,
 ) -> Fallible<String> {
     use shiki_compiler::compiler_host::{provider_source, wasm_source};
     use std::collections::HashMap;
@@ -889,7 +890,9 @@ fn package_snapshot(
                 | "std.text"
                 | "std.time"
         );
-        let facade = if let Some(wasi) = wasm {
+        let facade = if p2 {
+            shiki_compiler::compiler_host::wasip2_source(&module)
+        } else if let Some(wasi) = wasm {
             wasm_source(&module, wasi)
         } else if portable {
             provider_source(&module)
@@ -946,7 +949,7 @@ pub fn wasi_benchmark(
     warmup: usize,
     fixed: usize,
 ) -> Fallible<(usize, Vec<u64>)> {
-    let snapshot = wasm_snapshot(sources, modules)?;
+    let snapshot = wasm_snapshot(sources, modules, target == "wasip2")?;
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WASI emitter unavailable"))?;
     command

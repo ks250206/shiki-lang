@@ -21,8 +21,27 @@ pub const TCP: Array[String] = [
   "Tcp.write", "Tcp.send", "Tcp.send_binary", "Tcp.send_text", "Tcp.chunks", "Tcp.next", "Tcp.close"
 ]
 
+// ADR 0459. The last two names are private variants of Http.request.
+// Only the resolved URL and numeric std.web transports may select them.
+pub const HTTP: Array[String] = [
+  "Http.get", "Http.post", "Http.request", "Http.connect", "Http.send", "Http.disconnect",
+  "Http.fetch", "Http.numeric"
+]
+
+pub fn web_transport(member: String) -> String {
+  match member {
+    "p2_fetch" => "Http.fetch",
+    "p2_numeric" => "Http.numeric",
+    _ => "Http.request",
+  }
+}
+
+pub fn public_operation(name: String) -> String {
+  if name == "Http.fetch" || name == "Http.numeric" { "Http.request" } else { name }
+}
+
 pub fn network(name: String) -> Bool {
-  TCP.contains(name) || ["Http.request", "Http.get", "Http.post", "Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.close"].contains(name)
+  TCP.contains(name) || HTTP.contains(name) || ["Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.close"].contains(name)
 }
 
 // Operations of the public API implemented by SOURCE. Io operations also
@@ -43,6 +62,10 @@ pub const OPERATIONS: Array[String] = [
 // reports these at the call instead of failing when the program runs.
 pub fn unavailable(name: String) -> String {
   match name {
+    "Https.request" | "Https.get" | "Https.connect" | "Http2.connect" => "WASI HTTP cannot pin an IP address",
+    "Http.listen" | "Https.listen" => "use a WASI HTTP handle entry point",
+    "Http.protocol" => "the WASI HTTP host selects the protocol",
+    _ if name.starts_with("Http.stream_") || name.starts_with("Https.stream_") => "streaming HTTP is not available on WASI",
     "Tcp.connect_tls" => "the WASI 0.2 socket adapter has no TLS client",
     "Tcp.listen" | "Tcp.accept" | "Tcp.local_address" => "the WASI 0.2 socket adapter has no TCP listeners",
     "Process.run" | "Process.spawn" => "WASI cannot start a process",

@@ -42,6 +42,7 @@
   ;;   32 incoming-response
   ;;   36 tcp-socket or udp-socket
   ;;   40 bytes received, DNS port or offset of a policy record
+  ;;   44 strict HTTP request and response validation (ADR 0459)
   ;;   48 generation of the UDP binding or TCP stream key (i64)
   ;;
   ;; The rest is an exchange of one call. Bytes to send are at 56 (address)
@@ -154,9 +155,10 @@
     local.get $r i32.load offset=8 local.tee $n i32.eqz if
       local.get $s local.get $i call $in-subscribe call $pending return
     end
+    local.get $n i32.const 16777216 local.get $s i32.load offset=40 i32.sub i32.gt_u if i32.const 0 return end
     local.get $s local.get $r i64.load offset=4 i64.store offset=68
-    local.get $s local.get $s i32.load offset=40 local.get $n i32.add local.tee $n i32.store offset=40
-    i32.const 0 i32.const 3 local.get $n i32.const 16777216 i32.gt_u select)
+    local.get $s local.get $s i32.load offset=40 local.get $n i32.add i32.store offset=40
+    i32.const 3)
 
   (func (export "shiki_io_step") (param $s i32) (param i32) (result i32)
     (local $r i32) (local $kind i32)

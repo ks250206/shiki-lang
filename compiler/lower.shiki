@@ -8191,8 +8191,22 @@ fn callee(cx: Context, n: ast.Name) -> Option[Int] {
   }
 }
 
+// Check both direct calls (at the user span) and reachable function values.
+fn wasi_web_check(at: ir.Span, member: String) -> Result[Unit, Problem] {
+  if ["https", "client_https", "client_https_at", "https_stream"].contains(member) {
+    return Err(wasi_reject(at, "web." + member + ": WASI HTTP cannot pin an IP address"))
+  }
+  if ["request_stream", "send_stream", "start_upload", "finish_upload", "upload", "abort_stream"].contains(member) {
+    return Err(wasi_reject(at, "web." + member + ": streaming HTTP is not available on WASI"))
+  }
+  Ok(())
+}
+
 fn instance_call(cx: Context, s: State, at: ir.Span, n: ast.Name, source: Int, vs: Array[Int], ts: Array[types.Ty], output: types.Ty) -> Result[(State, Call), Problem] {
   let f = cx.p.functions[source]
+  if cx.p.table.wasi && cx.p.g.modules[f.home].path == "std.web" {
+    wasi_web_check(at, f.function.signature.name.text)?
+  }
   if !f.asynchronous {
     return Err(hir.reject(at, "synchronous await"))
   }
@@ -8972,7 +8986,11 @@ fn wit_take(cx: Context, initial: State, at: ir.Span, t: types.Ty) -> Out {
 // An operation of the WASI host is performed for its status until it has an
 // outcome, which the task keeps, and then for its result, which takes it.
 // In a cleanup, which cannot suspend, the second alone waits for the outcome.
-fn wasi_network(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
+fn wasi_network(cx: Context, initial: State, id: Int, operation: String, output: types.Ty, at: ir.Span) -> Out {
+  // Only the bundled URL client uses case-folded HTTP grants (ADR 0459).
+  let name = if operation == "Http.request" && cx.p.g.modules[cx.file].path == "std.web" {
+    wasi_host.web_transport(cx.p.functions[cx.source].function.signature.name.text)
+  } else { operation }
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut tys: Array[Ty] = []
@@ -10922,6 +10940,9 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   }
   let names = mono.parameters(f)
   let (open, bound) = body_instance(p, names, job.args, at)?
+  if p.table.wasi && p.g.modules[f.home].path == "std.web" {
+    wasi_web_check(at, src.signature.name.text)?
+  }
   let output = mono.instantiate(p, f, f.result, names, job.args)
   let result = mono.close(p, output, at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()

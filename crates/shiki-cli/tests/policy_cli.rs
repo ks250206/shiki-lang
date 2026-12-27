@@ -1736,3 +1736,98 @@ fn wasmgc_checks_clock_and_entropy_grants_with_the_runtime_validator() {
         assert_eq!(out.status.code(), Some(status), "{policy}: {out:?}");
     }
 }
+
+#[test]
+fn wasip2_hostname_https_is_disjoint_from_sockets_and_ip_pinning() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let check = |body: &str, policy: &str, success: bool| {
+        fs::write(
+            d.join("main.shiki"),
+            format!(
+                r#"import std.web
+import std.http
+async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
+  let c = web.client(web.client_options())?
+  let a = "https://api.test"
+  let _ = await {body}?
+  Ok(())
+}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(d.join("policy.json"), policy).unwrap();
+        let out = run(
+            d,
+            &[
+                "policy",
+                "check",
+                "main.shiki",
+                "--target",
+                "wasip2",
+                "--policy",
+                "policy.json",
+                "--json",
+            ],
+        );
+        assert_eq!(out.status.success(), success, "{body}: {out:?}");
+        parse_json(&out.stdout)
+    };
+    let grants = r#"{"https_hosts":["Api.Test","api.test:8443"],"http":["Plain.Example.org:80"]}"#;
+    for call in [
+        r#"Http.post("https://API.test:443","/",[],[])"#,
+        r#"Http.connect("https://api.test")"#,
+        r#"web.request("https://api.test", http.get("/"))"#,
+        r#"web.fetch_at(c,"HTTPS://api.test/path",http.get("/"),0)"#,
+    ] {
+        let r = check(call, grants, true);
+        assert_eq!(
+            r["requirements"][0]["policyFields"],
+            serde_json::json!(["https_hosts"]),
+            "{r}"
+        );
+        assert!(r["unusedGrants"].to_string().contains("api.test:8443"));
+        assert!(!r["unusedGrants"].to_string().contains("api.test:443"));
+    }
+    let r = check(
+        r#"web.fetch_at(c,"http://plain.example.org/",http.get("/"),0)"#,
+        grants,
+        true,
+    );
+    assert!(!r["unusedGrants"].to_string().contains("Plain.Example.org"));
+    for call in [
+        r#"Http.get("https://api.test:444","/")"#,
+        r#"Tcp.connect("api.test:443")"#,
+        r#"web.request("plain.example.org:80",http.get("/"))"#,
+    ] {
+        let r = check(call, grants, false);
+        assert_eq!(r["errors"][0]["kind"], "denied_target", "{r}");
+    }
+    let dynamic = r#"web.fetch_at(c,a,http.get("/"),0)"#;
+    let r = check(dynamic, r#"{"https_hosts":["api.test"]}"#, true);
+    assert_eq!(r["unusedGrants"], serde_json::json!([]));
+    assert_eq!(
+        r["requirements"][0]["policyFields"],
+        serde_json::json!(["network", "http", "https_hosts"])
+    );
+    assert_eq!(
+        check(dynamic, "{}", false)["errors"][0]["kind"],
+        "missing_capability"
+    );
+    for call in [
+        r#"Https.request("api.test","127.0.0.1:443","GET","/",[],[])"#,
+        r#"Https.get("api.test",a,"/")"#,
+        r#"Https.connect("api.test",a)"#,
+        r#"web.https("api.test",a,http.get("/"))"#,
+        r#"web.https_stream("api.test",a,http.get("/"),web.stream_options())"#,
+        r#"web.client_https(c,"api.test",a,http.get("/"))"#,
+        r#"web.client_https_at(c,"api.test",a,http.get("/"),0)"#,
+    ] {
+        let r = check(call, grants, false);
+        assert_eq!(
+            r["errors"][0]["kind"], "target_unsupported_operation",
+            "{r}"
+        );
+        assert!(r["unusedGrants"].to_string().contains("api.test:443"));
+    }
+}

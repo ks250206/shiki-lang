@@ -1,10 +1,10 @@
 # ADR 0459 — WASI 0.2 のホスト名限定 HTTPS 権限と std.web クライアント
 
-提案・承認待ち（2026-12-27）。[#831](https://github.com/ks250206/shiki-lang/issues/831)（14.9b）、
+承認済み（2026-12-27）。[#831](https://github.com/ks250206/shiki-lang/issues/831)（14.9b）、
 [Epic #818](https://github.com/ks250206/shiki-lang/issues/818) 判断 1。
 [ADR 0337](0337-wasi-http-and-sockets-components.md) の送信権限を拡張する。
-本稿は設計のみ。Opus 5.6 の承認と [#830](https://github.com/ks250206/shiki-lang/issues/830)
-（14.9a）のマージを両方確認してから実装する。
+Opus 5.6 の承認後、[#830](https://github.com/ks250206/shiki-lang/issues/830)
+（14.9a）の承認済みステージング版を基点に実装した。
 
 ## 決定と使い分け
 
@@ -113,7 +113,7 @@ ASCII 小文字化して比較する。ポートは完全一致。`{"http":["Pla
 | スキームとパス | キー自体が HTTPS を表す。許可は全パス・全クエリに及ぶ。パス単位の制限なし。要求ターゲットの検証は後述。 |
 | リダイレクト | ホストの自動追従は禁止。設定可能なクライアントだけが同一オリジン内で明示的に追従できる。 |
 | 時間 | 個別の `timeout_ms` は持たない。既存のトップレベル `timeout_ms` の数値は 1..600,000 ms（`bounded` で検査）。これは WASI の待機設定であり、HTTP 全体の期限にはならない。プロキシに CLI 環境設定は渡らない。WIT の request-options は従来どおり None。ホストの輸送期限に加え、全ホップに期限を設ける場合は呼び出し全体を `Task.timeout` で囲む。 |
-| バイト数 | `max_bytes` は受け付けない。HTTPS、仮想クライアント、設定付きクライアントの送信・受信は各ホップ各方向 16,777,216 バイト以下。既存平文の受信上限も 16 MiB。設定可能なクライアントの最終本文にはさらに `max_response_bytes` がかかる。 |
+| バイト数 | HTTPS 個別の `max_bytes` は受け付けない。#830 のトップレベル `max_bytes`（`receive_limit` の別名）は TCP 用で HTTP には適用しない。HTTPS、仮想クライアント、設定付きクライアントの送信・受信は各ホップ各方向 16,777,216 バイト以下。既存平文の受信上限も 16 MiB。設定可能なクライアントの最終本文にはさらに `max_response_bytes` がかかる。 |
 | 認証 | ホストの信頼ストアとサーバー名検証を必須とする。ゲストからの CA 指定、クライアント証明書、証明書・公開鍵・IP の固定、検証無効化は不可。 |
 
 ### 入力エラー
@@ -123,7 +123,7 @@ ASCII 小文字化して比較する。ポートは完全一致。`{"http":["Pla
 
 | 入力 | 診断本文 |
 | --- | --- |
-| 型違い、null 配列、文字列以外の要素、重複キー、未知キー | 既存の `invalid policy: {e}`（serde の原因と位置）。オブジェクト形式や `tls`、`ca_der`、`client_cert`、`pin`、`scheme`、`path`、`redirect`、`max_bytes` 等の追加設定も拒否する。 |
+| 型違い、null 配列、文字列以外の要素、重複キー、未知キー | 既存の `invalid policy: {e}`（serde の原因と位置）。オブジェクト形式や `tls`、`ca_der`、`client_cert`、`pin`、`scheme`、`path`、`redirect` 等の追加設定も拒否する。 |
 | 不正な authority | `invalid policy: expected an HTTPS hostname[:port]` |
 | 正規化後の重複 | `invalid policy: duplicate HTTPS authority` |
 | P1 の `snapshot(..., false)` に有効な非空リスト | `invalid policy: network requires --target wasip2` |
@@ -397,10 +397,12 @@ Location（`//host/path` を含む）での検査順は次のとおり。失敗�
    と `network_task` の本文分割対象に加える。引数スロットは先頭の handle 以外
    Http.request と同じ。再開時に二重送信しない。
 4. [wasip2.rs](../crates/shiki-cli/src/backend/wasip2.rs) の `shiki_Http.*` 検出を
-   維持し、[http.wat](../crates/shiki-cli/src/backend/wasip2/http.wat) に仮想枠と
+   維持し、[http.wat](../crates/shiki-cli/src/backend/wasip2/http.wat) と
+   [http-client.wat](../crates/shiki-cli/src/backend/wasip2/http-client.wat) に仮想枠と
    共通の宛先検査を置く。`$begin` 後にポリシーを展開し、照合キーを `$lookup` で
    完全一致させる。平文 fetch / fetch_at のみ、解決済みの標準ライブラリからの
-   呼び出しを専用の内部入口で区別し、種別 5 の比較時にホスト部分を ASCII 小文字化する。
+   呼び出しを内部入口 `Http.fetch` で区別し、種別 5 の比較時にホスト部分を ASCII 小文字化する。
+   `client_request*` は別の内部入口 `Http.numeric` で種別 1 に限定する。
    公開 API、5 スロットの引数、診断上の名前 Http.request は共通とする。
    `$http` で `$set-scheme` に Some(HTTP=0) または Some(HTTPS=1)、
    `$set-authority` に表の送信用 authority、`$set-path` にターゲットを渡す。既存の
@@ -521,13 +523,14 @@ RustSec 検査、警告・除外の検査、依存数と SHA-256 の記録を行
 
 ## 予算と凍結
 
-設計段階は文書 2 件のみで Stage 2 Core 増分 0。Phase 2 は操作登録・診断 +2、
-仮想クライアントと送信の生成 +4、標準モジュール選択・補助処理 +3 の **計 +9**
-を見込む（目標 +5〜15）。WAT の関数数や利用者プログラムのインスタンスは数えない。
-[ADR 0446](0446-v013-final-gate-and-measurements.md) の 6,584 に単独加算すると
-6,593（範囲 6,589〜6,599）。これは実測値ではない。#830 統合後の直前と直後で
-同一条件の `compiler/main.shiki` の Stage 2 Core 要求内の関数数を比較し、
-実数と差分を PR に記載する。Epic の合計は 7,000 未満を維持する。
+設計時は Phase 2 の増分を +9（目標 +5〜15）と見積もった。実装後、
+[計測スクリプト](../scripts/selfhost_determinism.py) の `capture` で
+`compiler/main.shiki` を `compiler-bootstrap` プロファイルで 1 回ビルドした。
+Stage 2 の `core.json` の `core.functions` は **6,593 件**。
+#830（`5c01bbbe`）の 6,589 件から **+4**、
+[ADR 0446](0446-v013-final-gate-and-measurements.md) の 6,584 件から **+9**。
+WAT の関数や利用者プログラムのインスタンスは含めない。
+Epic の合計は 7,000 未満を維持する。
 
 [Stage 0 凍結](0310-stage2-primary-pipeline-and-frozen-stage0-seed.md) の 33 件、
 `specification/stage0-seed.json`、ルート `Cargo.lock` の変更は 0 件を要求する。
