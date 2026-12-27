@@ -1,6 +1,8 @@
 //! ADR 0337. The compiler, the standalone component and the server run
 //! without either Rust tool. Run once with the seed and once with Stage 2.
 #![cfg(not(target_family = "wasm"))]
+#[path = "wasip2/https.rs"]
+mod https;
 #[path = "wasip2/support.rs"]
 mod support;
 
@@ -175,9 +177,12 @@ fn only_a_public_handler_without_main_selects_the_proxy() {
             assert!(!out.status.success(), "{out:?}");
             let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
             assert_eq!(d["code"], "SHK-B001", "{out:?}");
-            assert!(
-                d["message"].as_str().unwrap().contains("pub fn handle"),
-                "{out:?}"
+            assert_eq!(d["line"], 2, "{d}");
+            assert_eq!(d["column"], invalid.find("handle").unwrap() + 1, "{d}");
+            assert_eq!(
+                d["message"],
+                "expected pub fn handle(req: http.Request) -> http.Response or pub async fn handle(req: web.StreamIncoming) -> Unit (optional scheme and authority strings, optional Result with String error)",
+                "{d}"
             );
         }
     }
@@ -586,6 +591,10 @@ fn missing_network_effect_and_invalid_grants_are_rejected() {
         for policy in [
             r#"{"http":["*.invalid:80"]}"#,
             r#"{"network":["127.0.0.1:0"]}"#,
+            r#"{"receive_limit":0}"#,
+            r#"{"max_bytes":524289}"#,
+            r#"{"max_connections":33}"#,
+            r#"{"timeout_ms":600001}"#,
             r#"{"udp":[{"bind":"127.0.0.1:0","peers":[]}]}"#,
         ] {
             g.file("grants.json", policy);

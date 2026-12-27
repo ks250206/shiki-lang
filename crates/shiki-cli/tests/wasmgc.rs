@@ -7,6 +7,11 @@ use std::{
     process::{Command, Output},
 };
 
+fn uses_stage2() -> bool {
+    std::env::var("SHIKI_FRONTEND").as_deref() != Ok("stage0")
+        && (cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some())
+}
+
 fn invoke(path: &Path, cmd: &str, target: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shiki"))
         .env_remove("SHIKI_PIPELINE")
@@ -172,7 +177,11 @@ fn build_and_refuse_before_effects() {
         if pipeline != "legacy" {
             fs::write(
                 &path,
-                "fn main() effects { Console } { println(9); println(Hash.crc32([1, 2])) }",
+                // Stage 2 implements Hash.crc32. File access is unavailable on both emitters.
+                r#"async fn main() effects { Async, Console, FileSystem } {
+  println(9)
+  println(await Fs.read_text("missing"))
+}"#,
             )
             .unwrap();
         }
@@ -853,7 +862,12 @@ fn portable_host_capability_enforcement_and_missing_imports() {
             "build",
             "wasm-gc",
             &["-o", out.to_str().unwrap()],
-            &[("SHIKI_WASMGC_JS_STRING", js_string)],
+            // ADR 0290 tests the Rust emitter's two string ABIs. The self-hosted
+            // emitter uses a byte bridge and derives imports from reachable code.
+            &[
+                ("SHIKI_WASMGC_JS_STRING", js_string),
+                ("SHIKI_FRONTEND", "stage0"),
+            ],
         );
         assert!(r.status.success(), "build {name} ({js_string}): {r:?}");
         out
@@ -883,6 +897,19 @@ fn portable_host_capability_enforcement_and_missing_imports() {
     let crypto_on = build("crypto", &root.join("tests/wasmgc/std/crypto.shiki"), "on");
     let lone_on = build("lone", &lone_src, "on");
 
+    // Check the actual distributed compiler too, independently of the Rust
+    // emitter's js-string fixtures. Stage 2 implements JSON in the guest.
+    let direct_schema = dir.path().join("direct-schema.wasm");
+    if uses_stage2() {
+        let r = invoke(
+            &root.join("tests/wasmgc/std/schema.shiki"),
+            "build",
+            "wasm-gc",
+            &["--pipeline", "core", "-o", direct_schema.to_str().unwrap()],
+        );
+        assert!(r.status.success(), "{r:?}");
+        assert!(direct_schema.is_file());
+    }
     let raw_host_mjs = root.join("src/backend/wasmgc/host.mjs");
     // A previously published module keeps its host-side site stack.
     let legacy = wat::parse_str(
@@ -929,6 +956,25 @@ for (let i = 0; i < 2; i++) {
   assert.deepEqual(legacy.host.trapReport, [
     ["f", 0, 25, 30, "SHK-R002", "division by zero"], ["main", 0, 4, 9, "", ""],
   ]);
+}
+
+// The self-hosted schema needs regex but neither a JSON nor a js-string import.
+const direct = new URL("direct-schema.wasm", import.meta.url);
+if (fs.existsSync(direct)) {
+  const bytes = read(direct);
+  const caps = requiredCapabilities(await WebAssembly.compile(bytes)).capabilities;
+  assert.equal(caps.regex, true);
+  assert.equal(caps.json, false);
+  assert.equal(caps.jsStringBuiltins, false);
+  let printed = "";
+  await assert.rejects(
+    () => run(bytes, { permissions: { regex: false }, stdout: s => { printed += s; } }),
+    err => err instanceof WasmGcHostError && err.code === "SHK-B002" && err.message.includes("shiki:regex")
+  );
+  assert.equal(printed, "");
+  const result = await run(bytes, { permissions: { regex: true, json: false }, stdout: s => { printed += s; } });
+  assert.equal(result.ok, true);
+  assert.ok(printed.includes("Ok(true)"));
 }
 
 // 0. P1-1: Direct disk import of raw `crates/shiki-cli/src/backend/wasmgc/host.mjs`
@@ -1365,12 +1411,21 @@ fn f64_display_matches_rust() {
 }
 
 fn async_trace(src: &str, expected: &str) {
+    async_trace_by_emitter(src, expected, expected)
+}
+
+fn async_trace_by_emitter(src: &str, rust_core: &str, stage2: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.shiki");
     fs::write(&path, src).unwrap();
     for target in ["interpreter", "wasm-gc"] {
         let out = invoke(&path, "run", target, &["--pipeline", "core"]);
         assert!(out.status.success(), "{target}: {out:?}");
+        let expected = if target == "wasm-gc" && uses_stage2() {
+            stage2
+        } else {
+            rust_core
+        };
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{target}");
     }
 }
@@ -1427,7 +1482,9 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 
 #[test]
 fn revoked_senders_cannot_refill_a_freed_slot() {
-    async_trace(
+    // The Rust state machine starts both branches. Under ADR 0462 the
+    // embedded emitter must never start writer after done wins immediately.
+    async_trace_by_emitter(
         r#"
 async fn writer(q: Channel) -> Int effects { Async, Console } {
   defer { println(1) }
@@ -1448,6 +1505,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
   Ok(())
 }"#,
         "2\n1\nErr(\"timeout\")\n2\n1\n(0, 7)\nOk(Some(\"first\"))\nOk(None)\nErr(\"channel closed\")\n",
+        "2\n1\nErr(\"timeout\")\n(0, 7)\nOk(Some(\"first\"))\nOk(None)\nErr(\"channel closed\")\n",
     );
 }
 
@@ -1534,9 +1592,12 @@ async fn main() -> Result[Unit,String] effects { Async, Console, Clock } {
   Ok(())
 }
 "#;
-    async_trace(
+    // The Rust state machine prints in wake order. Stage 2 flushes joined
+    // branches in argument order (ADR 0166), even when the writer wakes first.
+    async_trace_by_emitter(
         src,
         "Ok(())\nOk(())\nOk(Ok(Some(\"late\")))\n[1, 2]\nOk(None)\n",
+        "Ok(Ok(Some(\"late\")))\nOk(())\nOk(())\n[1, 2]\nOk(None)\n",
     );
     async_trace(
         &src.replace("sleep(4)", "sleep(5)"),
@@ -1840,10 +1901,45 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.shiki");
     let trace = dir.path().join("trace.jsonl");
-    for src in &cases {
+    for (index, src) in cases.iter().enumerate() {
         fs::write(&path, src).unwrap();
+        // These are restrictions of the original Rust state machine. The
+        // embedded compiler lowers these programs directly. Only build the
+        // unbounded recursion case, which has no terminating execution.
+        if uses_stage2() {
+            let cmd = if index == 1 { "build" } else { "run" };
+            let out = invoke(&path, cmd, "wasm-gc", &["--pipeline", "core"]);
+            assert_eq!(out.status.success(), index != 4, "{src}: {out:?}");
+            match index {
+                0 => assert_eq!(out.stdout, b"started\n"),
+                1 => assert!(
+                    fs::read(path.with_extension("wasm"))
+                        .unwrap()
+                        .starts_with(b"\0asm")
+                ),
+                2 => assert_eq!(out.stdout, b"started\n1\n1\n"),
+                3 => assert_eq!(
+                    out.stdout,
+                    format!("started\n{}", "1\n".repeat(33)).as_bytes()
+                ),
+                4 => {
+                    assert_eq!(out.stdout, b"started\n");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("SHK-R011]: left"),
+                        "{out:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
         for target in ["interpreter", "wasm-gc"] {
-            let out = invoke(&path, "run", target, &["--pipeline", "core"]);
+            let out = invoke_with_env(
+                &path,
+                "run",
+                target,
+                &["--pipeline", "core"],
+                &[("SHIKI_FRONTEND", "stage0")],
+            );
             assert_eq!(out.status.code(), Some(1), "{target}: {src}");
             assert!(out.stdout.is_empty(), "{target}: {out:?}");
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1854,6 +1950,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
         }
         let _ = fs::remove_file(&trace);
         let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env("SHIKI_FRONTEND", "stage0")
             .env_remove("SHIKI_PIPELINE")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env("SHIKI_PIPELINE_TRACE", &trace)

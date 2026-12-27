@@ -173,6 +173,12 @@ exec /usr/bin/cc "$@"
         .unwrap()
         .unwrap()
         .path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cached).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     fs::write(cached.join("sha256"), b"corrupt").unwrap();
     #[cfg(unix)]
     fs::remove_file(dir.join("compiled")).unwrap();
@@ -180,6 +186,64 @@ exec /usr/bin/cc "$@"
     success(build(dir, "app.exe").env("PATH", &path).output().unwrap());
     success(build(dir, "app.exe").env("PATH", &path).output().unwrap());
     success(Command::new(&exe).output().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_cache_repairs_group_writable_entries_but_refuses_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), "fn main() {}").unwrap();
+    // Count compiles independently of the driver's staging directory.
+    let cc = dir.join("cc");
+    fs::write(
+        &cc,
+        r#"#!/bin/sh
+if [ "$1" = "-std=c99" ]; then printf x >> "$0.count"; fi
+export PATH="${PATH#*:}"
+exec cc "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = env::join_paths(
+        std::iter::once(dir.to_owned()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let compile = || {
+        success(build(dir, "app.exe").env("PATH", &path).output().unwrap());
+    };
+    compile();
+    let count = dir.join("cc.count");
+    assert_eq!(fs::read(&count).unwrap(), b"x");
+    let entry = fs::read_dir(dir.join("cache/dev-rt-v1"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+
+    // v0.13.0 with umask 0002 left a complete but untrusted directory.
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::remove_file(&count).unwrap();
+    compile();
+    compile();
+    assert_eq!(fs::read(&count).unwrap(), b"x");
+    assert_eq!(
+        entry.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // A link to a valid entry must neither hit nor replace the target.
+    let target = dir.join("original");
+    fs::rename(&entry, &target).unwrap();
+    symlink(&target, &entry).unwrap();
+    compile();
+    assert_eq!(fs::read(&count).unwrap(), b"xx");
+    assert_eq!(fs::read_link(&entry).unwrap(), target);
+    assert!(target.join("runtime.o").is_file());
 }
 
 #[test]

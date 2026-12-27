@@ -1,0 +1,62 @@
+import std.http
+import std.io
+import std.web
+
+async fn exercise() -> Result[Unit, String] effects { Async, Network } {
+  let c = await Http.connect("https://api.test")?
+  let options = web.StreamOptions { limit: 20971520, .. }
+  let writer = await web.start_upload(c, "POST", "/large", [], options)?
+  let chunk = Array.filled(65536, 7)
+  for i in 0..<320 { await Io.write(writer, chunk)? }
+  await Io.flush(writer)?
+  // Closing finishes the upload bytes. Only finish_upload takes the reply.
+  await Io.close(writer)?
+  await Io.close(writer)?
+  let reply = await web.finish_upload(writer)?
+  if reply.status != 201 {
+    return Err("status")
+  }
+  await Io.close(writer)?
+  if (await Io.write(writer, "stale")) != Err("stream closed") {
+    return Err("stale writer")
+  }
+  let mut count = 0
+  loop {
+    match await Io.read(reply.body, 65536)? {
+      None => break,
+      Some(data) => {
+        if data.len() > 32768 || data[0] != 7 || data[data.len() - 1] != 7 {
+          return Err("chunk")
+        }
+        count += data.len()
+      }
+    }
+  }
+  if count != 20971520 {
+    return Err("short response")
+  }
+  await Io.close(reply.body)?
+  // A streamed response can itself be the generic Reader of another POST.
+  let headers = [("content-type", "application/octet-stream")]
+  let post = http.Request { method: "POST", path: "/post?a=1", headers: headers, body: [0, 255] }
+  let first = await web.send_stream(c, post, options)?
+  let next = await web.upload(c, "POST", post.path, headers, first.body, options)?
+  if (await io.read_to_end(next.body, 10)?) != [0, 255] {
+    return Err("generic upload")
+  }
+  await Io.close(next.body)?
+  await Http.disconnect(c)?
+  for a in ["https://api.test", "plain.example.org:80"] {
+    let response = await web.request_stream(a, http.get("/events"), web.stream_options())?
+    match await web.next_event(web.event_source(response.body))? {
+      Some((event, source)) => {
+        if source.last_event_id() != "42" || event.data != "雪\nend" {
+          return Err("split event")
+        }
+      }
+      None => return Err("no event"),
+    }
+    await web.abort_stream(response.body)?
+  }
+  Ok(())
+}

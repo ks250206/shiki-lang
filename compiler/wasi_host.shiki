@@ -14,6 +14,48 @@ module wasi_host
 
 pub const PATH: String = "std.wasi_host"
 
+// ADR 0458. Only the component adapter owns these streams. Keep this list
+// shared by operation registration, suspension and the Preview 1 diagnostic.
+pub const TCP: Array[String] = [
+  "Tcp.connect", "Tcp.read", "Tcp.read_exact", "Tcp.recv", "Tcp.recv_text", "Tcp.recv_binary",
+  "Tcp.write", "Tcp.send", "Tcp.send_binary", "Tcp.send_text", "Tcp.chunks", "Tcp.next", "Tcp.close"
+]
+
+// ADR 0459. The last two names are private variants of Http.request.
+// Only the resolved URL and numeric std.web transports may select them.
+pub const HTTP: Array[String] = [
+  "Http.get", "Http.post", "Http.request", "Http.connect", "Http.send", "Http.disconnect",
+  "Http.fetch", "Http.numeric",
+  "Http.stream_send", "Http.stream_start", "Http.stream_finish", "Http.stream_abort", "Http.stream_respond",
+  "Http.body_read", "Http.body_read_until", "Http.body_read_line", "Http.body_write", "Http.body_flush", "Http.body_close"
+]
+
+// ADR 0463. The monomorphized receiver distinguishes a network body
+// from a file or a buffer, including inside generic std.io functions.
+pub fn body_io(name: String) -> Bool {
+  ["Io.read", "Io.read_until", "Io.read_line", "Io.write", "Io.flush", "Io.close"].contains(name)
+}
+
+pub fn body_operation(name: String) -> Bool {
+  name.starts_with("Http.body_") || name.starts_with("Http.stream_")
+}
+
+pub fn web_transport(member: String) -> String {
+  match member {
+    "p2_fetch" => "Http.fetch",
+    "p2_numeric" => "Http.numeric",
+    _ => "Http.request",
+  }
+}
+
+pub fn public_operation(name: String) -> String {
+  if name == "Http.fetch" || name == "Http.numeric" { "Http.request" } else { name }
+}
+
+pub fn network(name: String) -> Bool {
+  TCP.contains(name) || HTTP.contains(name) || ["Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.close"].contains(name)
+}
+
 // Operations of the public API implemented by SOURCE. Io operations also
 // depend on the type of the written value.
 pub const OPERATIONS: Array[String] = [
@@ -32,6 +74,13 @@ pub const OPERATIONS: Array[String] = [
 // reports these at the call instead of failing when the program runs.
 pub fn unavailable(name: String) -> String {
   match name {
+    "Https.request" | "Https.get" | "Https.connect" | "Http2.connect" => "WASI HTTP cannot pin an IP address",
+    "Http.listen" | "Https.listen" => "use a WASI HTTP handle entry point",
+    "Http.protocol" => "the WASI HTTP host selects the protocol",
+    _ if HTTP.contains(name) => "",
+    _ if name.starts_with("Http.stream_") || name.starts_with("Https.stream_") => "streaming HTTP is not available on WASI",
+    "Tcp.connect_tls" => "the WASI 0.2 socket adapter has no TLS client",
+    "Tcp.listen" | "Tcp.accept" | "Tcp.local_address" => "the WASI 0.2 socket adapter has no TCP listeners",
     "Process.run" | "Process.spawn" => "WASI cannot start a process",
     "Signal.listen" | "Signal.next" => "WASI delivers no signals",
     "Sys.hostname" => "WASI has no host name",
@@ -1526,6 +1575,7 @@ fn terminal(fd: Int) -> Bool effects { Async } {
 }
 
 pub fn cli_is_terminal(name: String) -> Result[Bool, String] effects { Async } {
+  if name == "shiki:cli:diagnostic-json" { return Ok(load32(28) != 0) }
   if name == "stdout" { Ok(terminal(1)) } else if name == "stderr" { Ok(terminal(2)) } else { Err("expected stdout or stderr") }
 }
 

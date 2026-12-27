@@ -20,7 +20,7 @@ import wasi_host
 //
 // `effect_instances` holds the closed instances of the effects of ADR 0398, whose
 // operations follow all others in the order of the list.
-pub struct Table { pub effect_instances: Array[Instance], pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub instances: Array[types.TraitRef], pub objects: Objects, pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+pub struct Table { pub builtin_soa: Bool, pub effect_instances: Array[Instance], pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub instances: Array[types.TraitRef], pub objects: Objects, pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 // One closed instance of an effect group, or of a generic operation if it is
 // `single`: the operations `first..first + count`.
@@ -99,6 +99,10 @@ pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 // lower.ENUM_SET_PRELUDE. Otherwise report the missing type for a retry.
 const ENUM_SET: String = "<prelude>.WgEnumSet"
 
+// A private nominal shape per row declaration, with the row's generic
+// parameters. The row itself is reserved first by reserve (ADR 0460).
+pub const SOA: String = "@Soa:"
+
 fn key(t: Ty) -> String {
   match t {
     Ty.TyCell(_) => "$Cell",
@@ -127,7 +131,11 @@ fn key(t: Ty) -> String {
 }
 
 fn heap_key(table: Table, t: Ty) -> String {
-  match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
+  match t {
+    Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap",
+    Ty.TyNamed("Soa", rows) if table.builtin_soa && rows.len() == 1 => SOA + key(rows[0]),
+    _ => key(t),
+  }
 }
 
 // Give a closed instance of a generic trait its own trait number.
@@ -257,10 +265,14 @@ pub fn host_operations() -> Array[(String, String)] {
 pub fn wasi_operations() -> Array[(String, String)] {
   let mut ops = host_operations().iter().filter(fn(op: (String, String)) { op.0 != "Unsafe" }).collect()
   for name in wasi_host.PRIMITIVES { ops = ops.push(("Wasi", "$wasi." + name)) }
+  // Generic Reader and Writer instances carry Async. The public checker
+  // still requires Network at a concrete TcpStream call site (ADR 0383).
+  for name in wasi_host.TCP.concat(wasi_host.HTTP) {
+    ops = ops.push((if name.starts_with("Http.body_") { "Stream" } else { "Network" }, name))
+  }
   ops.concat([
     ("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"),
     ("Random", "Random.bytes"), ("Process", "Process.exit"), ("FileSystem", "Fs.remove"),
-    ("Network", "Http.get"), ("Network", "Http.post"), ("Network", "Http.request"),
     ("Network", "Tcp.exchange"), ("Network", "Dns.resolve"), ("Network", "Udp.bind"),
     ("Network", "Udp.send_to"), ("Network", "Udp.recv_from"), ("Network", "Udp.close")])
 }
@@ -553,7 +565,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     // Native and Wasm use the shared Braun tree (ADR 0452). JS has
     // its own persistent queue in the full runtime.
-    Ty.TyDeque(_) if !table.wasm && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
+    Ty.TyDeque(a) if !table.wasm && !table.language.collections && !heap_key(table, a).starts_with(SOA) => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
@@ -574,7 +586,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       return Ok(ir.Ty.Adt(id, []))
     }
     let mut args: Array[ir.Ty] = []
-    for a in types.parts(t) { args = args.push(lower(table, a, generics, at)?) }
+    let parts = match t { Ty.TyNamed("Soa", rows) if table.builtin_soa && rows.len() == 1 => types.parts(rows[0]), _ => types.parts(t) }
+    for a in parts { args = args.push(lower(table, a, generics, at)?) }
     return Ok(ir.Ty.Adt(id, args))
   }
   if let Ty.TyNamed("Tensor", args) = t { if args.len() >= 2 { checked_nats(table, t, at)? } }
@@ -668,6 +681,16 @@ fn host_record(name: String) -> Array[(String, ir.Ty)] {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if let Some(row) = name.strip_prefix(SOA) {
+    let source = table.items[table.ids.get(row).unwrap()]
+    let mut columns: Array[ir.Field] = []
+    if let ir.Shape.Record(fs) = source.shape {
+      for f in fs { columns = columns.push(ir.Field { ty: ir.Ty.Array(f.ty), ..f }) }
+    }
+    // Keep a length even for a row with no fields.
+    columns = columns.push(ir.Field { item: generated("@len"), ty: ir.Ty.Int })
+    return Ok(ir.Adt { item: generated(name), shape: ir.Shape.Record(columns), ..source })
+  }
   if name == "$Cell" {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]), affine: false })
   }
@@ -743,7 +766,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
+  let mut table = Table { builtin_soa: resolve.builtin_soa(g), effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
   // Function types of fields take the numbers of this map, so it must already
   // be the final table. Native counts from the services of the compiler, not
   // from its own operations, and therefore rejects a field whose function

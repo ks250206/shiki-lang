@@ -39,6 +39,7 @@ import resolve
 import types
 import verify
 import core_opt
+import wasi_host
 
 pub const DONE: Int = 0
 pub const GONE: Int = 1
@@ -74,15 +75,28 @@ pub const NETWORK: Array[String] = [
 ]
 
 // The operations of the WASI host that can wait for it. On a target with its
-// scheduler an await of one suspends like the operations above. `Udp.close`
-// never waits.
-pub const WASI_NETWORK: Array[String] = [
-  "Http.get", "Http.post", "Http.request", "Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from"
-]
+// scheduler an await of one suspends like the operations above. Closing
+// a socket is immediate and releases the tokens of its waiters first.
+pub fn wasi_wait(name: String) -> Bool {
+  name != "Http.stream_abort" && name != "Http.body_close" && name != "Udp.close" && name != "Tcp.close" && name != "Http.connect" && name != "Http.disconnect" && wasi_host.network(name)
+}
 
 // Whether awaiting the operation `name` can suspend the caller.
 pub fn suspends(p: hir.Package, name: String) -> Bool {
-  SUSPENDING.contains(name) || p.table.host.services && NETWORK.contains(name) || p.table.wasi && p.table.language.tasks && WASI_NETWORK.contains(name)
+  SUSPENDING.contains(name) || p.table.host.services && NETWORK.contains(name) || p.table.wasi && p.table.language.tasks && wasi_wait(name)
+}
+
+// Generic Reader/Writer calls are selected after monomorphization.
+// Keep ordinary files and buffers on their existing synchronous path.
+fn may_wait_for_body(p: hir.Package, file: Int, arena: Array[ast.Expr], id: Int, name: String) -> Bool {
+  if !p.table.wasi || !p.table.language.tasks || !wasi_host.body_io(name) || name == "Io.close" {
+    return false
+  }
+  let receiver = arena[values(arena, id)[0]]
+  match hir.type_at(p, file, receiver.span) {
+    Some(types.Ty.TyNamed(q, _)) => q.ends_with("TcpStream") || !q.contains("."),
+    _ => true,
+  }
 }
 
 // The coroutines of a package, as indices of `hir.Package.functions`:
@@ -230,7 +244,7 @@ pub fn plan(p: hir.Package) -> Plan {
       if arena[n].kind != Syntax.Expr(ExprKind.Unary("await")) { continue }
       let child = arena[n].children[0]
       match arena[child].kind {
-        Syntax.Expr(ExprKind.Call(name)) if suspends(p, name.text) => { frames = frames.insert(i) },
+        Syntax.Expr(ExprKind.Call(name)) if suspends(p, name.text) || may_wait_for_body(p, file, arena, child, name.text) => { frames = frames.insert(i) },
         _ => {
           for c in callees(p, file, arena, child) {
             if !targets.contains(c) { targets = targets.push(c) }

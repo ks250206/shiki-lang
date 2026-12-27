@@ -133,7 +133,7 @@ UDP は TCP の `network` とは別に、待受アドレスごとに通信相手
 
 ## WASI 0.2 の HTTP ハンドラー
 
-[`--target wasip2` でビルドする例](../../guide/http-server/) の公開関数 `handle(req: http.Request)` は、後ろに `scheme: String, authority: String` を追加できます。値がない場合は空文字列です。戻り値は `http.Response` または `Result[http.Response, String]` で、`Err` は本文のない 500 になります。ヘッダー値は UTF-8 です。アダプターはホストのメモリ制限内で最大 16 MiB の入力を蓄え、応答のバイト配列をクライアントが受け取る速さに合わせてストリームに書き込みます。非同期のハンドラーは複数の通信を同時に進め、`Task.timeout` で時間を制限できます。リクエスト本文の受信と応答本文の送信の時間を制限できるのはホストだけです。
+[`--target wasip2` でビルドする例](../../guide/http-server/) の公開関数 `handle(req: http.Request)` は、後ろに `scheme: String, authority: String` を追加できます。値がない場合は空文字列です。戻り値は `http.Response` または `Result[http.Response, String]` で、`Err` は本文のない 500 になります。ヘッダー値は UTF-8 です。アダプターはホストのメモリ制限内で最大 16 MiB の入力を蓄え、応答のバイト配列をクライアントが受け取る速さに合わせてストリームに書き込みます。非同期のハンドラーは複数の通信を同時に進め、`Task.timeout` で時間を制限できます。この一括処理形式では、本文の送受信の制限時間をホストで設定します。
 
 次の例ではポート 9000 で動く HTTP サーバーに、メソッド、クエリを含むパス、本文を転送します。元のヘッダーは転送しません。
 
@@ -157,8 +157,34 @@ wasmtime serve -S common --addr 127.0.0.1:8080 relay.wasm
 
 外部通信には `await` と `Async`・`Network` の宣言が必要です。`build --policy` と `run --policy` は許可した送信先をゲストに埋め込みます。変更後は再ビルドしてください。指定しなければすべて拒否し、操作名に応じて `Err("permission denied: Http.request")` などを返します。
 
-- `Http.get(address, path)` は UTF-8 テキスト、`Http.request(address, method, path, headers, body)` と `Http.post(address, path, headers, body)` はステータス、ヘッダーの組、本文のバイト列を返します。平文 HTTP を使い、リダイレクトは追いません。HTTP 専用の `{"http":["api.example.org:80"]}` はホスト名とポートを完全一致で許可し、ホスト側の名前解決を信頼します。
+- `Http.get(address, path)` は UTF-8 テキスト、`Http.request(address, method, path, headers, body)` と `Http.post(address, path, headers, body)` はステータス、ヘッダーの組、本文のバイト列を返します。リダイレクトは追いません。平文 HTTP にはホストとポート、HTTPS には `https://` から始まる宛先を渡します。HTTP 専用の `{"http":["api.example.org:80"]}` はホスト名とポートを完全一致で許可し、ホスト側の名前解決を信頼します。
 - `Tcp.exchange(address, text)` は最大 64 KiB を送って送信側を閉じ、EOF まで読みます。TCP と HTTP には `network` で数値の IP とポートを指定できます。`Dns.resolve(name, port)` はさらに `dns` に `"localhost"` などの名前が必要で、`network` にある宛先だけを返します。
 - `Udp.bind(address)`、`Udp.send_to(socket, peer, bytes)`、`Udp.recv_from(socket)`、`Udp.close(socket)` には `{"udp":[{"bind":"127.0.0.1:0","peers":["127.0.0.1:9001"]}]}` のように別の権限を与えます。ポート 0 は空きポートを選びます。インスタンスごとに同時に使えるソケットは 1 個です。許可していない相手からの受信は破棄します。
 
 ソケットは HTTP プロキシの標準インターフェースに含まれません。信頼できる成果物でソケットと DNS を使う場合は `wasmtime serve -S common,inherit-network,allow-ip-name-lookup` で有効にします。コマンドの場合は [ターゲットの対応範囲](../targets/) を参照してください。
+
+### 外向きの TCP と HTTPS
+
+コマンドとソケット対応のハンドラーでは、`Tcp.connect("127.0.0.1:9000")` の接続を保ったまま読み書きできます。`network` で数値 IP とポートの組を許可してください。1 回の書き込みは最大 64 KiB で、送信側は開いたままです。読み取りとチャンクの反復は同じ位置を共有します。`Tcp.close` はすべての別名を閉じ、繰り返し呼べます。`max_connections` の既定値はインスタンスごとに 32 です。ゲストの待ち受け、TLS ソケット、WebSocket は対象外です。Preview 1 では通信の呼び出し位置で `SHK-B001` になります。
+
+次のポリシーはローカルの TCP サービスと外部の HTTP・HTTPS API を許可します。
+
+```json
+{
+  "network": ["127.0.0.1:9000"],
+  "http": ["api.example.org:80"],
+  "https_hosts": ["api.example.org", "api.example.org:8443"],
+  "stream_limit": 67108864,
+  "idle_timeout_ms": 30000
+}
+```
+
+`Http.get` や `Http.request` には `https://api.example.org` とパスを別々に渡します。`https_hosts` には ASCII のホスト名と任意のポートだけを書きます。英字の大小を区別せず完全一致で照合し、ポートの既定値は 443 です。スキーム、パス、IP アドレス、ワイルドカードは指定できません。HTTPS を許可するのはこの権限だけです。DNS 解決、外部への通信制御と TLS 証明書の検証はホストが担います。IP を固定する `web.https` や `web.https_stream` は `SHK-B001` になります。
+
+`Http.connect` は仮想クライアントを作ります。`web.send` のたびにホストに送信を依頼し、ソケットの再利用は保証しません。使用後は `Http.disconnect` で解放します。Cookie、gzip、リダイレクトには `web.fetch` を使います。転送回数の既定値は 0 です。`max_redirects` を 1〜20 にすると、スキーム、ホスト名、実効ポートがすべて同じ場合に限り、毎回権限を再確認して転送します。HTTP プロキシと HTTPS から HTTP への転送は拒否します。
+
+### 本文のストリーミングとサーバー送信イベント
+
+一括処理の上限 16 MiB を超える本文には `web.request_stream` や `web.send_stream` を使い、`Io.read` で順に読みます。アップロードは `web.start_upload` で開始し、1 回最大 64 KiB ずつ書き込み、`web.finish_upload` で応答を受け取ります。途中で終了しても解放できるように `web.abort_stream` を `defer` に登録します。`stream_limit` は送受信それぞれ既定 64 MiB、最大 1 GiB です。通信が進まないときの制限時間は `idle_timeout_ms`（既定 30 秒）、応答ヘッダーの待ち時間は `timeout_ms`（既定 10 秒）で設定します。
+
+ストリーミング用のプロキシは `pub async fn handle(req: web.StreamIncoming) -> Result[Unit, String] effects { Async, Network }` を公開します。`req.body` を読み、`web.respond_stream` で応答ヘッダーを 1 回だけ送り、`Io.close` で書き込みを完了します。SSE は `web.event_source` と `web.next_event` で EOF を待たずにイベントを読み、`web.respond_events` と `web.send_event` で配信できます。

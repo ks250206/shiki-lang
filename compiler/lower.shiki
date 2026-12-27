@@ -879,6 +879,9 @@ fn field_type(cx: Context, t: types.Ty, name: String) -> Option[types.Ty] {
   if q == types.TUPLE {
     return args.get(name.to_int().unwrap_or(-1))
   }
+  if is_soa(cx, t) {
+    return Some(types.Ty.TyArray(field_type(cx, args[0], name)?))
+  }
   let r = cx.p.g.records.get(q)?
   let f = r.fields.iter().find(fn(f: resolve.FieldInfo) { f.name == name })?
   Some(types.substitute(f.ty, r.generics, args))
@@ -891,7 +894,7 @@ fn assigned_type(cx: Context, root: Binding, path: Array[Int]) -> Option[types.T
   for id in path {
     t = match cx.arena[id].kind {
       Syntax.PlaceField(n) => field_type(cx, t, n.text)?,
-      _ => match array_shape(cx, t) { types.Ty.TyArray(item) | types.Ty.TyMap(_, item) => item, _ => return None },
+      _ => match array_shape(cx, t) { types.Ty.TyArray(item) | types.Ty.TyMap(_, item) => item, types.Ty.TyNamed("Soa", rows) if cx.p.table.builtin_soa => rows[0], _ => return None },
     }
   }
   Some(t)
@@ -1346,7 +1349,14 @@ fn hides_carrier(cx: Context, t: types.Ty) -> Bool { carried_within(cx, t, if cx
 // itself at other arguments, such as `Nest[Array[T]]`, are already being
 // checked, so only the arguments are new. Its instances have no end.
 fn carried_within(cx: Context, t: types.Ty, carried: Array[types.Ty], seen: Array[types.Ty], path: Array[String]) -> (Bool, Array[types.Ty]) {
-  if carried.contains(t) {
+  // An opaque task handle never displays the contents of its buffer.
+  if let types.Ty.TyNamed(q, _) = t {
+    if ["Channel", "Mutex", "Watch", "Broadcast", "BroadcastReceiver"].contains(q) && !cx.p.g.records.contains_key(q) && !cx.p.g.enums.contains_key(q) {
+      return (false, seen)
+    }
+  }
+  // Soa's physical record also hides its logical row display.
+  if carried.contains(t) || is_soa(cx, t) {
     return (true, seen)
   }
   match t {
@@ -1665,7 +1675,13 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
   let mut s = initial
   let mut steps: Array[IndexStep] = []
   for id in path {
-    ty = match ty { Ty.Array(t) => t, _ => return Err(hir.reject(at, "update")) }
+    ty = match ty {
+      Ty.Array(t) => t,
+      // A row may sit behind array indices without any field in the path.
+      // Replay lowering from the original state; no index runs twice.
+      _ if soa_row_type(cx, ty).is_some() => return update_fields(cx, initial, at, c, op),
+      _ => return Err(hir.reject(at, "update")),
+    }
     let constant = match cx.arena[id].kind { Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(n))) => Some(n), _ => None }
     let (next, value) = if constant.is_some() { (s, -1) } else { expr(cx, s, id)? }
     if next.current < 0 {
@@ -1712,6 +1728,9 @@ fn read_step(cx: Context, s: State, step: PlaceStep, base: Int) -> Out {
   if let Some((k, v)) = step.map {
     let (s, found) = prelude_apply(cx, s, step.span, "map_get", [types.Ty.TyMap(k, v), k], [base, step.key], types.Ty.TyOption(v))?
     return prelude_apply(cx, s, step.span, "map_entry", [types.Ty.TyOption(v), k], [found, step.key], v)
+  }
+  if soa_row_type(cx, step.container) == Some(step.item) {
+    return soa_at(cx, s, step.span, step.item, base, step.key)
   }
   match step.container {
     Ty.Array(_) => emit(cx, s, step.span, step.item, Op.Index(base, step.key)),
@@ -1787,7 +1806,13 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
   let mut parents: Array[Int] = []
   // `m[k] = v` also inserts, so its last step reads nothing.
   let mut inserts = false
-  for id in path {
+  let mut skip = false
+  for pos in 0..<path.len() {
+    if skip {
+      skip = false
+      continue
+    }
+    let id = path[pos]
     let node = cx.arena[id]
     let step = match node.kind {
       Syntax.PlaceField(n) => {
@@ -1809,7 +1834,25 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
           base = item
         }
         let span = site(cx, node.children[1])
+        // xs[i].f and xs.f[i] select the same column. Record the latter
+        // path, also for a replay after an assignment in the right side.
+        if let Some(row) = soa_row_type(cx, ty) {
+          if pos + 1 < path.len() {
+            if let Syntax.PlaceField(n) = cx.arena[path[pos + 1]].kind {
+              let field = field_index(cx, ty, n.text, at)?
+              let col = Ty.Array(soa_fields(cx, row)[field])
+              steps = steps.push(PlaceStep { span, container: ty, item: col, key: field, map: None })
+              parents = parents.push(base)
+              let (next, v) = cfg.emit(state, span, col, Op.Field(base, field))
+              base = v
+              state = next
+              ty = col
+              skip = true
+            }
+          }
+        }
         match (ty, inferred(cx, node.children[0])) {
+          (_, _) if soa_row_type(cx, ty).is_some() => PlaceStep { span, container: ty, item: soa_row_type(cx, ty).unwrap(), key, map: None },
           (Ty.Array(item), _) => PlaceStep { span, container: ty, item, key, map: None },
           (_, Ok(types.Ty.TyMap(k, v))) => {
             inserts = op == "=" && receiver.is_none() && id == c[0]
@@ -1854,6 +1897,22 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
       state = end
       value = x
       continue
+    }
+    if let Some(row) = soa_row_type(cx, step.container) {
+      if step.item == row {
+        let (next, len) = cfg.emit(state, at, Ty.Int, Op.Field(parent, soa_fields(cx, row).len()))
+        let (end, x) = soa_rebuild(cx, next, step.span, step.container, parent, step.key, value, len)?
+        state = end
+        value = x
+        continue
+      }
+      if n + 1 == steps.len() {
+        let (next, len) = cfg.emit(state, at, Ty.Int, Op.Field(parent, soa_fields(cx, row).len()))
+        let (next, actual) = cfg.emit(next, at, Ty.Int, Op.Length(value))
+        let (next, bad) = cfg.emit(next, at, Ty.Bool, Op.Compare("ne", actual, len))
+        let field = match cx.arena[c[0]].kind { Syntax.PlaceField(f) => f.text, _ => "" }
+        state = soa_check(cx, next, site(cx, root), bad, "column '" + field + "' has length ", actual, ", but the struct of arrays has ", len, " rows")?
+      }
     }
     let write = match step.container {
       Ty.Adt(k, args) => {
@@ -3633,6 +3692,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
   if !range && !chars && c.len() == 3 && fusible(cx, c[1], [c[1], c[2]]) {
     return fused_for(cx, initial, at, c, label)
   }
+  let soa = !chars && !range && is_soa(cx, inferred(cx, c[1])?)
   let (s, first, last, seq, item) = if chars {
     let (s, seq) = expr(cx, initial, bounds[0])?
     let (s, lo) = cfg.emit(s, extent, Ty.Int, Op.Literal(Literal.Int(0)))
@@ -3661,6 +3721,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       return pull_loop(cx, initial, at, c, spec, item)
     }
     let item = match input {
+      types.Ty.TyNamed("Soa", rows) if cx.p.table.builtin_soa => rows[0],
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
@@ -3684,7 +3745,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
     }
     let item = mono.close(cx.p, item, extent)?
     let (s, lo) = cfg.emit(s, extent, Ty.Int, Op.Literal(Literal.Int(0)))
-    let (s, hi) = cfg.emit(s, extent, Ty.Int, Op.Length(seq))
+    let (s, hi) = cfg.emit(s, extent, Ty.Int, if soa { Op.Field(seq, soa_fields(cx, item).len()) } else { Op.Length(seq) })
     (s, lo, hi, seq, item)
   }
   if s.current < 0 {
@@ -3718,13 +3779,13 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       state = cfg.finish(state, at, Exit.Jump(cfg.edge(state, dest, [counter], [])))
       state = State { current: dest, ..state }
       let index = state.blocks[dest].params[0].id
-      let (next, value) = if chars { (state, element) } else if range { counted(state, extent, wide, index) } else { emit(cx, state, extent, item, Op.Index(seq, index))? }
+      let (next, value) = if chars { (state, element) } else if range { counted(state, extent, wide, index) } else if soa { soa_at(cx, state, extent, item, seq, index)? } else { emit(cx, state, extent, item, Op.Index(seq, index))? }
       let key = hir.key(hir.span(cx.file, n.span))
       state = State { locals: next.locals.push(Binding { key, value, mutable: false, ty: item }), ..next }
     },
     Syntax.Pat(ast.Pattern.Wild) => (),
     _ => {
-      let (next, value) = if chars { (state, element) } else if range { counted(state, extent, wide, counter) } else { emit(cx, state, extent, item, Op.Index(seq, counter))? }
+      let (next, value) = if chars { (state, element) } else if range { counted(state, extent, wide, counter) } else if soa { soa_at(cx, state, extent, item, seq, counter)? } else { emit(cx, state, extent, item, Op.Index(seq, counter))? }
       state = destructure(cx, next, c[0], item, value)?
     },
   }
@@ -3873,6 +3934,212 @@ fn defaulted(cx: Context, start: State, at: ir.Span, t: types.Ty, given: Array[S
     }
   }
   Err(hir.reject(at, "default fields"))
+}
+
+// ADR 0460. Rows and their column records have the same declaration
+// indices and type arguments. Only the latter has a final length field.
+fn is_soa(cx: Context, t: types.Ty) -> Bool { cx.p.table.builtin_soa && match t { types.Ty.TyNamed("Soa", rows) => rows.len() == 1, _ => false } }
+
+fn soa_row_type(cx: Context, t: Ty) -> Option[Ty] {
+  if let Ty.Adt(id, args) = t {
+    if id >= cx.p.table.items.len() {
+      return None
+    }
+    let key = cx.p.table.items[id].item.name.strip_prefix(shapes.SOA)?
+    return Some(Ty.Adt(cx.p.table.ids.get(key)?, args))
+  }
+  None
+}
+
+fn soa_fields(cx: Context, row: Ty) -> Array[Ty] {
+  let mut fields: Array[Ty] = []
+  if let Ty.Adt(id, args) = row {
+    if let ir.Shape.Record(fs) = cx.p.table.items[id].shape {
+      for f in fs { fields = fields.push(verify.subst(f.ty, args)) }
+    }
+  }
+  fields
+}
+
+// As for array bounds, build the diagnostic only on the failing edge.
+fn soa_check(cx: Context, s: State, at: ir.Span, bad: Int, head: String, a: Int, mid: String, b: Int, tail: String) -> Result[State, Problem] {
+  let fail = s.blocks.len()
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(bad, cfg.plain(fail), cfg.plain(fail + 1)))
+  let f = protect(cx, State { current: fail, ..s }, at)?
+  let (f, text) = cfg.emit(f, at, Ty.String, Op.Text("SHK-R007 " + head))
+  let (f, x) = emit(cx, f, at, Ty.String, Op.Intrinsic("value.text", [a]))?
+  let (f, text) = emit(cx, f, at, Ty.String, Op.Concat(text, x))?
+  let (f, text) = if b < 0 { (f, text) } else {
+    let (f, text) = append(cx, f, at, text, mid)?
+    let (f, y) = emit(cx, f, at, Ty.String, Op.Intrinsic("value.text", [b]))?
+    let (f, text) = emit(cx, f, at, Ty.String, Op.Concat(text, y))?
+    append(cx, f, at, text, tail)?
+  }
+  let (f, _) = emit(cx, f, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
+  Ok(State { current: fail + 1, locals: s.locals, cleanups: s.cleanups, ..cfg.finish(f, at, Exit.Trap("SHK-R012", "computed")) })
+}
+
+fn soa_columns(cx: Context, initial: State, at: ir.Span, t: Ty, names: Array[String], values: Array[Int]) -> Out {
+  // The expressions were evaluated once, in written order. The interpreter
+  // checks lengths in lexical field order, independent of that order.
+  let mut s = initial
+  let mut fields: Array[(Int, Int)] = []
+  let mut len = -1
+  let mut first = ""
+  for name in names.sorted() {
+    let v = values[names.index_of(name).unwrap()]
+    fields = fields.push((field_index(cx, t, name, at)?, v))
+    let (next, n) = cfg.emit(s, at, Ty.Int, Op.Length(v))
+    if len < 0 {
+      s = next
+      len = n
+      first = name
+    } else {
+      let (next, bad) = cfg.emit(next, at, Ty.Bool, Op.Compare("ne", n, len))
+      s = soa_check(cx, next, at, bad, "column '" + name + "' has length ", n, ", but column '" + first + "' has length ", len, "")?
+    }
+  }
+  let (s, len) = if len < 0 { number(s, at, 0) } else { (s, len) }
+  emit(cx, s, at, t, Op.Record(fields.push((names.len(), len))))
+}
+
+fn soa_at(cx: Context, initial: State, at: ir.Span, row: Ty, xs: Int, index: Int) -> Out {
+  let items = soa_fields(cx, row)
+  let mut fields: Array[(Int, Int)] = []
+  let mut s = initial
+  if items.is_empty() {
+    let (next, len) = cfg.emit(s, at, Ty.Int, Op.Field(xs, 0))
+    let (next, zero) = number(next, at, 0)
+    let (next, negative) = cfg.emit(next, at, Ty.Bool, Op.Compare("lt", index, zero))
+    let next = soa_check(cx, next, at, negative, "index ", index, " out of bounds for length ", len, "")?
+    let (next, past) = cfg.emit(next, at, Ty.Bool, Op.Compare("le", len, index))
+    s = soa_check(cx, next, at, past, "index ", index, " out of bounds for length ", len, "")?
+  }
+  for i in 0..<items.len() {
+    let (next, col) = cfg.emit(s, at, Ty.Array(items[i]), Op.Field(xs, i))
+    let (next, v) = emit(cx, next, at, items[i], Op.Index(col, index))?
+    fields = fields.push((i, v))
+    s = next
+  }
+  emit(cx, s, at, row, Op.Record(fields))
+}
+
+// Transpose in a single pass. Carry individual array accumulators on the
+// back edge so that no intermediate record keeps a buffer shared.
+fn soa_transpose(cx: Context, initial: State, at: ir.Span, t: Ty, row: Ty, xs: Int, to_rows: Bool) -> Out {
+  let items = soa_fields(cx, row)
+  let (s, len) = cfg.emit(initial, at, Ty.Int, if to_rows { Op.Field(xs, items.len()) } else { Op.Length(xs) })
+  let (s, zero) = number(s, at, 0)
+  let (s, one) = number(s, at, 1)
+  let mut s = s
+  let mut start = [zero]
+  let outputs = if to_rows { [row] } else { items }
+  for ty in outputs {
+    let (next, empty) = emit(cx, s, at, Ty.Array(ty), Op.Array([]))?
+    start = start.push(empty)
+    s = next
+  }
+  let header = s.blocks.len()
+  let i = s.next
+  let mut params = [ir.Definition { id: i, ty: Ty.Int, span: at }]
+  for ty in outputs { params = params.push(ir.Definition { id: i + params.len(), ty: Ty.Array(ty), span: at }) }
+  s = cfg.finish(cfg.block(s, at, params), at, Exit.Jump(ir.Edge { target: header, args: start }))
+  let (s, more) = cfg.emit(State { current: header, ..s }, at, Ty.Bool, Op.Compare("lt", i, len))
+  let run = header + 1
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(more, cfg.plain(run), cfg.plain(run + 1)))
+  let s = State { current: run, ..s }
+  let (s, v) = if to_rows { soa_at(cx, s, at, row, xs, i)? } else { emit(cx, s, at, row, Op.Index(xs, i))? }
+  let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+  let mut s = s
+  let mut back = [next]
+  let mut fields: Array[(Int, Int)] = []
+  for j in 0..<outputs.len() {
+    let (next, x) = if to_rows { (s, v) } else { cfg.emit(s, at, outputs[j], Op.Field(v, j)) }
+    let (next, grown) = emit(cx, next, at, Ty.Array(outputs[j]), Op.Push(i + j + 1, x))?
+    back = back.push(grown)
+    fields = fields.push((j, i + j + 1))
+    s = next
+  }
+  let end = cfg.finish(s, at, Exit.Jump(ir.Edge { target: header, args: back }))
+  let done = State { current: run + 1, locals: initial.locals, ..end }
+  if to_rows { Ok((done, i + 1)) } else { emit(cx, done, at, t, Op.Record(fields.push((items.len(), len)))) }
+}
+
+// new, push, indexed replacement and pop differ only in their column op.
+fn soa_rebuild(cx: Context, initial: State, at: ir.Span, t: Ty, xs: Int, index: Int, value: Int, len: Int) -> Out {
+  let items = soa_fields(cx, soa_row_type(cx, t).unwrap())
+  let mut s = initial
+  let mut fields: Array[(Int, Int)] = []
+  for i in 0..<items.len() {
+    let col = Ty.Array(items[i])
+    let (next, updated) = if xs < 0 {
+      emit(cx, s, at, col, Op.Array([]))?
+    } else {
+      let (next, old) = cfg.emit(s, at, col, Op.Field(xs, i))
+      if value < 0 {
+        let (next, zero) = number(next, at, 0)
+        let (next, prefix) = emit(cx, next, at, Ty.Slice(items[i]), Op.View(old, zero, len))?
+        emit(cx, next, at, col, Op.Own(prefix))?
+      } else {
+        let (next, x) = cfg.emit(next, at, items[i], Op.Field(value, i))
+        emit(cx, next, at, col, if index < 0 { Op.Push(old, x) } else { Op.Update(old, index, x) })?
+      }
+    }
+    fields = fields.push((i, updated))
+    s = next
+  }
+  emit(cx, s, at, t, Op.Record(fields.push((items.len(), len))))
+}
+
+fn soa_method(cx: Context, s: State, at: ir.Span, source: types.Ty, name: String, vs: Array[Int], result: Ty) -> Out {
+  let t = mono.close(cx.p, source, at)?
+  let item = types.parts(source)[0]
+  let row = mono.close(cx.p, item, at)?
+  if name == "to_array" || name == "iter" {
+    let (s, rows) = soa_transpose(cx, s, at, t, row, vs[0], true)?
+    if name == "to_array" {
+      return Ok((s, rows))
+    }
+    return prelude_apply(cx, s, at, "array_iter", [types.Ty.TyArray(item)], [rows], types.Ty.TyIter(item))
+  }
+  let (s, len) = cfg.emit(s, at, Ty.Int, Op.Field(vs[0], soa_fields(cx, row).len()))
+  if name == "len" {
+    return Ok((s, len))
+  }
+  if name == "is_empty" {
+    return Ok(equals(s, at, len, 0))
+  }
+  if name == "push" {
+    let (s, one) = number(s, at, 1)
+    let (s, n) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(len, one))?
+    return soa_rebuild(cx, s, at, t, vs[0], -1, vs[1], n)
+  }
+  // get and pop both return None outside the sequence.
+  let (s, index) = if name == "pop" {
+    let (s, one) = number(s, at, 1)
+    emit(cx, s, at, Ty.Int, Op.CheckedSub(len, one))?
+  } else { (s, vs[1]) }
+  let (s, zero) = number(s, at, 0)
+  let none = s.blocks.len()
+  let mut s = cfg.block(s, at, [])
+  for test in [Op.Compare("le", zero, index), Op.Compare("lt", index, len)] {
+    let (next, ok) = cfg.emit(s, at, Ty.Bool, test)
+    let yes = next.blocks.len()
+    let end = cfg.finish(cfg.block(next, at, []), at, Exit.Branch(ok, cfg.plain(yes), cfg.plain(none)))
+    s = State { current: yes, ..end }
+  }
+  let (s, last) = soa_at(cx, s, at, row, vs[0], index)?
+  let (s, payload) = if name == "pop" {
+    let (s, rest) = soa_rebuild(cx, s, at, t, vs[0], -1, -1, index)?
+    let pair = mono.close(cx.p, types.tuple([item, source]), at)?
+    emit(cx, s, at, pair, Op.Record([(0, last), (1, rest)]))?
+  } else { (s, last) }
+  let (s, some) = emit(cx, s, at, result, Op.Variant(1, [payload]))?
+  let done = s.blocks.len()
+  let s = cfg.finish(cfg.join(s, at, Some(result), []), at, Exit.Jump(cfg.edge(s, done, [some], [])))
+  let (s, empty) = emit(cx, State { current: none, ..s }, at, result, Op.Variant(0, []))?
+  let end = cfg.finish(s, at, Exit.Jump(cfg.edge(s, done, [empty], [])))
+  Ok((State { current: done, locals: s.locals, ..end }, end.blocks[done].params[0].id))
 }
 
 fn field_index(cx: Context, ty: Ty, name: String, at: ir.Span) -> Result[Int, Problem] {
@@ -5298,6 +5565,7 @@ fn prelude_target(cx: Context, s: State, at: ir.Span, name: String, args: Array[
 // Extend the user prelude with sign-aware zero padding. Doubling the fill
 // keeps the number of concatenations logarithmic even on immutable targets.
 pub const FORMAT_PRELUDE: String = r"""
+  pub fn recursive_text[T](x: T) -> String { intrinsic_value_text(x) }
   pub fn exact_unwrap[T](value: Result[T, String]) -> WgOr[T] {
     match value {
       Ok(x) => WgOk(x),
@@ -5559,7 +5827,7 @@ fn variants_of(cx: Context, q: String, args: Array[types.Ty]) -> Array[(String, 
 }
 
 fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -> Out {
-  if !coded(cx, source) {
+  if is_soa(cx, source) || !coded(cx, source) {
     return value_text(cx, s, at, source, value)
   }
   match source {
@@ -5775,7 +6043,7 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     if scalar != "" {
       return prelude_apply(cx, s, at, scalar + "_hash_text", [if whole { types.Ty.TyInt } else { t }], [value], types.Ty.TyString)
     }
-  } else if coded(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm) {
+  } else if coded(cx, t) && !is_soa(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm) {
     return wasm_text(cx, s, at, value, t)
   } else if plain_text(cx, at, t)? {
     let quoted = nested && [types.Ty.TyString, types.Ty.TyChar].contains(t)
@@ -5790,6 +6058,11 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     let (s, end) = emit(cx, s, at, Ty.Int, Op.CheckedSub(size, one))?
     return emit(cx, s, at, Ty.String, Op.Intrinsic("str.bytes", [text, one, end]))
   }
+  // Cut a recursive display at a call to a single instance per closed
+  // type. Its body starts with an empty path; the next cycle reuses it.
+  if !how.canonical && how.open.contains(t) && carried_within(cx, t, [], [], []).0 {
+    return prelude_apply(cx, s, at, "recursive_text", [t], [value], types.Ty.TyString)
+  }
   if how.open.contains(t) || mono.oversized([t]) {
     return Err(hir.reject(at, if how.canonical { "hash of a recursive value" } else { "text of a recursive value which holds a function, U64 or F16" }))
   }
@@ -5803,6 +6076,14 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     types.Ty.TyFn(_, _, _) => return Ok(cfg.emit(s, at, Ty.String, Op.Text("<function>"))),
     types.Ty.TyFixed("U64") if cx.p.table.library => return unsigned_text(cx, s, at, value),
     types.Ty.TyFixed("U64") => return emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [value])),
+    types.Ty.TyNamed("Soa", rows) if cx.p.table.builtin_soa => {
+      let (s, xs) = soa_transpose(cx, s, at, mono.close(cx.p, t, at)?, mono.close(cx.p, rows[0], at)?, value, true)?
+      return items_text(cx, s, at, rows[0], xs, "Soa[", "]", how)
+    },
+    types.Ty.TyDeque(item) => {
+      let (s, items) = prelude_apply(cx, s, at, "deque_for_items", [t], [value], types.Ty.TyArray(item))?
+      return items_text(cx, s, at, item, items, "Deque[", "]", how)
+    },
     types.Ty.TyArray(item) => return items_text(cx, s, at, item, value, "[", "]", how),
     _ if tensor.is_sized(cx.p.g, t) => return match array_shape(cx, t) {
       types.Ty.TyArray(item) => items_text(cx, s, at, item, value, "[", "]", how),
@@ -6228,6 +6509,8 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
         size += if types.is_numeric(t) && parsed.width_arg < 0 { parsed.width + 512 } else { template.LIMIT }
         let (d, arg) = if spec == "" && t == types.Ty.TyString {
           (s, vs[index])
+        } else if spec == "?" && is_soa(cx, t) {
+          value_text(cx, s, at, t, vs[index])?
         } else if spec == "?" {
           prelude_apply(cx, s, at, "format_debug", [t], [vs[index]], types.Ty.TyString)?
         } else if let Some(found) = if spec == "" { displayed(cx, s, at, t, vs[index])? } else { None } {
@@ -7957,7 +8240,8 @@ fn frame_ty(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, owner: Int) -
 // copies. Each start adapter injects its own concrete frame. Adapter order
 // is append-only, so later discoveries never renumber an earlier tag.
 const SLOT_POLL: Int = -8
-const SLOT_START: Int = -9
+const MAIN_TEXT: Int = -9
+const SLOT_START: Int = -10
 
 fn slot_frame(p: hir.Package, k: Int) -> Ty { Ty.Adt(p.table.items.len() + k, []) }
 
@@ -8191,8 +8475,35 @@ fn callee(cx: Context, n: ast.Name) -> Option[Int] {
   }
 }
 
+// Check both direct calls (at the user span) and reachable function values.
+fn wasi_web_check(at: ir.Span, member: String, preview1: Bool) -> Result[Unit, Problem] {
+  // The ordinary URL client also contains a pinned HTTPS branch. On
+  // Preview 1 the missing service is HTTP itself, regardless of the URL.
+  let reason = match member {
+    "request" | "fetch" | "fetch_at" | "client_request" | "client_request_at" if preview1 =>
+    return Err(wasi_reject(at, "network operation Http.request (requires --target wasip2)")),
+    "send" if preview1 => return Err(wasi_reject(at, "network operation Http.send (requires --target wasip2)")),
+    "https" | "client_https" | "client_https_at" | "https_stream" => "WASI HTTP cannot pin an IP address",
+    "http3" => "HTTP/3 is not available on WASI",
+    "request_stream" | "send_stream" | "start_upload" | "finish_upload" | "upload" | "abort_stream" |
+      "read_request" | "respond_stream" | "respond_whole" | "respond_events" | "send_event" | "next_event" if preview1 =>
+    "streaming HTTP is not available on WASI",
+    "listen_stream" | "listen_stream_tls" | "accept_stream" | "serve_stream" | "serve_stream_until_signal" =>
+    "streaming HTTP is not available on WASI",
+    "listen_with" | "listen_tls_with" | "serve" | "serve_async" | "serve_concurrent" | "serve_until_signal" |
+      "accept" | "respond" | "configure_server" | "remote_addr" => "use a WASI HTTP handle entry point",
+    "upgrade_websocket" | "upgrade_websocket_with_headers" | "upgrade_stream_websocket" |
+      "upgrade_stream_websocket_with_headers" => "WebSocket upgrade is not available on WASI",
+    _ => return Ok(()),
+  }
+  Err(wasi_reject(at, "web." + member + ": " + reason))
+}
+
 fn instance_call(cx: Context, s: State, at: ir.Span, n: ast.Name, source: Int, vs: Array[Int], ts: Array[types.Ty], output: types.Ty) -> Result[(State, Call), Problem] {
   let f = cx.p.functions[source]
+  if cx.p.table.wasi && cx.p.g.modules[f.home].path == "std.web" {
+    wasi_web_check(at, f.function.signature.name.text, cx.p.preview1)?
+  }
   if !f.asynchronous {
     return Err(hir.reject(at, "synchronous await"))
   }
@@ -8313,8 +8624,19 @@ fn sync_kind(name: String) -> String {
 }
 
 // The built-in operation or combinator of a task expression.
+fn body_io(cx: Context, id: Int, name: String) -> Bool {
+  if !cx.p.table.wasi || cx.p.table.library || !wasi_host.body_io(name) {
+    return false
+  }
+  match inferred(cx, async_sm.values(cx.arena, id)[0]) {
+    Ok(t) => types.show(types.substitute(t, cx.names, cx.args)).ends_with("TcpStream"),
+    Err(_) => false,
+  }
+}
+
 fn task_name(cx: Context, id: Int) -> String {
   match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Call(n)) if n.text != "Io.close" && body_io(cx, id, n.text) => "Http.body_" + n.text.strip_prefix("Io.").unwrap(),
     Syntax.Expr(ExprKind.Call(n)) if (cx.p.table.language.tasks && (sync_kind(n.text) != "" || async_sm.suspends(cx.p, n.text)) || cx.p.table.host.services && async_sm.NETWORK.contains(n.text)) => n.text,
     _ => "",
   }
@@ -8367,7 +8689,7 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
   if cx.p.table.host.services && async_sm.NETWORK.contains(name) {
     return network(cx, initial, id, name, output, at)
   }
-  let hosted = cx.p.table.wasi && async_sm.WASI_NETWORK.contains(name)
+  let hosted = cx.p.table.wasi && async_sm.wasi_wait(name)
   let suspendable = match cx.co { Some(co) => co.gen.is_none(), None => false }
   if hosted && (cx.cleanup || suspendable) {
     return wasi_network(cx, initial, id, name, output, at)
@@ -8469,6 +8791,9 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
   }
+  if body_io(cx, id, n.text) {
+    return perform(cx, s, at, "Http.body_" + n.text.strip_prefix("Io.").unwrap(), vs, ty)
+  }
   if cx.p.table.wasi && (wasi_host.OPERATIONS.contains(n.text) || wasi_host.unavailable(n.text) != "") {
     return hosted(cx, s, id, n.text, vs, ty, at)
   }
@@ -8569,7 +8894,7 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
   if handle {
     let t = types.show(types.substitute(inferred(cx, sources[0])?, cx.names, cx.args))
     if t.ends_with("TcpStream") {
-      return Err(wasi_reject(here, name + " on TcpStream: WASI socket streams are not implemented"))
+      return Err(wasi_reject(here, name + " on TcpStream: use Tcp operations on WASI socket streams"))
     }
     let (next, c) = emit(cx, s, at, stream, Op.Field(vs[0], 0))?
     s = next
@@ -8972,7 +9297,11 @@ fn wit_take(cx: Context, initial: State, at: ir.Span, t: types.Ty) -> Out {
 // An operation of the WASI host is performed for its status until it has an
 // outcome, which the task keeps, and then for its result, which takes it.
 // In a cleanup, which cannot suspend, the second alone waits for the outcome.
-fn wasi_network(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
+fn wasi_network(cx: Context, initial: State, id: Int, operation: String, output: types.Ty, at: ir.Span) -> Out {
+  // Only the bundled URL client uses case-folded HTTP grants (ADR 0459).
+  let name = if operation == "Http.request" && cx.p.g.modules[cx.file].path == "std.web" {
+    wasi_host.web_transport(cx.p.functions[cx.source].function.signature.name.text)
+  } else { operation }
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut tys: Array[Ty] = []
@@ -9990,6 +10319,8 @@ fn explicit_method(cx: Context, c: Array[Int]) -> Option[(ast.Name, Array[Int])]
   }
 }
 
+pub const GC_SCIENCE: String = "Wasm-GC science operation "
+
 fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let e = cx.arena[id]
   let c = e.children
@@ -9998,6 +10329,15 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   // Only a namespace lacks a receiver value. Preserve typed locals and
   // resolved methods, and lower Parallel.map(xs, f) exactly as xs.par_map(f).
   let (k, c) = match k {
+    // Inference gives this literal the type Soa[T]. Lower its children
+    // in source order and blame any length disagreement on the call.
+    ExprKind.Call(n) if n.text == "Soa.from_columns" && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      let columns = cx.arena[c[c.len() - 1]]
+      match columns.kind {
+        Syntax.Expr(ExprKind.Record(form, ts, name, fields)) => (ExprKind.Record(form, ts, name, fields), columns.children),
+        _ => return Err(hir.reject(at, "Soa.from_columns literal")),
+      }
+    },
     ExprKind.Apply if explicit_method(cx, c).is_some() => {
       let (n, items) = explicit_method(cx, c).unwrap()
       (ExprKind.Method(n), items)
@@ -10006,6 +10346,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(n) if resolve.parallel_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Method(ast.Name { text: "par_" + n.text, ..n }), c[1..<c.len()]),
     ExprKind.Method(n) if n.text == "default" && c.len() == 1 && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) => (ExprKind.Call(ast.Name { text: "@default", ..n }), []),
     _ => (k, c),
+  }
+  // Only the GC wire facade declares exchange_formats. Check the resolved
+  // item before a function value can be lifted into an indirect call.
+  if cx.p.table.fixed && cx.p.by_name.contains_key("std.wire.exchange_formats") {
+    let target = match k { ExprKind.Call(n) | ExprKind.Var(n) => callee(cx, n), _ => None }
+    if let Some(i) = target && cx.p.g.modules[cx.file].path != "std.science" {
+      let f = cx.p.functions[i]
+      if f.name == "std.wire.call_bytes" {
+        return Err(hir.reject(at, GC_SCIENCE + f.name))
+      }
+      if f.name.starts_with("std.science.") {
+        let op = f.function.signature.name.text.replace("linear_", "Linear.")
+        if !op.starts_with("Linear.") || !compute_std.TABLE.contains("\n" + op + " ") {
+          return Err(hir.reject(at, GC_SCIENCE + op))
+        }
+      }
+    }
   }
   match k {
     ExprKind.Method(n) if terminal(cx, id, n, c) => return fused(cx, initial, id, n.text, c),
@@ -10035,7 +10392,12 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         return Ok((s, i))
       }
       let (s, xs) = expr(cx, s, c[0])?
-      let item = match mono.close(cx.p, inferred(cx, c[0])?, at)? { Ty.Array(t) => t, _ => return Err(hir.reject(at, "update")) }
+      let ty = mono.close(cx.p, inferred(cx, c[0])?, at)?
+      if let Some(row) = soa_row_type(cx, ty) {
+        let (s, _) = soa_at(cx, s, site(cx, c[1]), row, xs, i)?
+        return Ok((s, i))
+      }
+      let item = match ty { Ty.Array(t) => t, _ => return Err(hir.reject(at, "update")) }
       let (s, _) = emit(cx, s, site(cx, c[1]), item, Op.Index(xs, i))?
       return Ok((s, i))
     },
@@ -10082,15 +10444,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           return read_binding(cx, initial, i, at)
         }
       }
-      if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
-        if let Some(i) = mono.find_plain(initial.jobs, source) {
-          return lift(cx, initial, id, mono.Target.Function(i))
+      if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+        if let Some(job) = mono.find_plain(initial.jobs, i) {
+          return lift(cx, initial, id, mono.Target.Function(job))
         }
-      }
-      // Reach-order lowering (`reachable`) requests the item's instance here.
-      for i in 0..<cx.p.roots {
+        // Roots precede methods in by_decl. Request a first-class function
+        // on first use without scanning every root for every local variable.
         let f = cx.p.functions[i]
-        if target == Some(resolve.packed(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
+        if i < cx.p.roots && f.generics.is_empty() && !hir.is_ghost(f.function) {
           let job = mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] }
           let idx = initial.jobs.items.len()
           return lift(cx, State { jobs: mono.push(initial.jobs, job), ..initial }, id, mono.Target.Function(idx))
@@ -10495,6 +10856,17 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       Op.Perform(group.first + member_index(e, n.text.split_once(".").unwrap_or(("", "")).1), vs)
     },
     ExprKind.Perform(n) if user_operation(cx, n.text).is_some() => Op.Perform(user_operation(cx, n.text).unwrap().id.index, vs),
+    ExprKind.Call(n) if (n.text == "Soa.new" || n.text == "Soa.with_capacity" || n.text == "Soa.from_array") && soa_row_type(cx, t).is_some() && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      if n.text == "Soa.from_array" {
+        return soa_transpose(cx, s, at, t, soa_row_type(cx, t).unwrap(), vs[0], false)
+      }
+      let (s, zero) = number(s, at, 0)
+      let s = if n.text == "Soa.with_capacity" {
+        let (s, bad) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", vs[0], zero))
+        soa_check(cx, s, at, bad, "invalid capacity ", vs[0], "", -1, "")?
+      } else { s }
+      return soa_rebuild(cx, s, at, t, -1, -1, -1, zero)
+    },
     ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
       Ty.Function(_, _, row) => Op.Call(ir.Callee.Closure(vs[0]), vs[1..<vs.len()], row),
@@ -10583,6 +10955,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, ty, names[i], at)?, vs[i])) }
       return emit(cx, s, at, ty, Op.Record(fields))
     },
+    ExprKind.Record(ast.RecordKind.Struct, _, _, names) if soa_row_type(cx, t).is_some() => return soa_columns(cx, s, at, t, names, vs),
     ExprKind.Record(form, _, _, given) if form == ast.RecordKind.Struct && given.len() == vs.len() || form == ast.RecordKind.DefaultStruct && cx.p.table.fixed => {
       let (s, names, vs) = if form == ast.RecordKind.Struct { (s, given, vs) } else { defaulted(cx, s, at, inferred(cx, id)?, given, vs)? }
       let mut fields: Array[(Int, Int)] = []
@@ -10607,6 +10980,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     ExprKind.Index if inferred(cx, c[0])? == types.Ty.TyStrView => {
       return prelude_apply(cx, s, site(cx, c[1]), "strview_at", [types.Ty.TyStrView, types.Ty.TyInt], vs, types.Ty.TyChar)
     },
+    ExprKind.Index if is_soa(cx, inferred(cx, c[0])?) => return soa_at(cx, s, site(cx, c[1]), t, vs[0], vs[1]),
     ExprKind.Index if !tensor.is_sized(cx.p.g, inferred(cx, c[0])?) && match inferred(cx, c[0])? { types.Ty.TyNamed(_, _) => true, _ => false } => {
       let receiver = inferred(cx, c[0])?
       return dispatch_in(cx, s, receiver, "index", "Index", Pick { given: [receiver, inferred(cx, c[1])?], ..any_method() }, vs, t, at)
@@ -10621,6 +10995,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         }
       }
       return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
+    },
+    ExprKind.Method(n) if match inferred(cx, c[0]) { Ok(t) => is_soa(cx, t), _ => false } && ["len", "is_empty", "get", "push", "pop", "iter", "to_array"].contains(n.text) => {
+      return soa_method(cx, s, at, inferred(cx, c[0])?, n.text, vs, t)
     },
     ExprKind.Method(n) if ["fft", "ifft", "rfft"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
       let xs = inferred(cx, c[0])?
@@ -10884,6 +11261,25 @@ fn bigint_leaf(cx: Context) -> String {
   if ir.bigint_arity(name).is_some() { name } else { "" }
 }
 
+// Adapt only the host-facing error, after defers and postconditions.
+fn main_text(cx: Context, jobs: mono.Queue, owner: Int, sig: ir.Signature, ok: types.Ty, err: types.Ty) -> Lowered {
+  let at = sig.item.span
+  let result = mono.close(cx.p, types.Ty.TyResult(ok, types.Ty.TyString), at)?
+  let s = cfg.block(fresh_state(jobs, false), at, [])
+  let (s, status) = cfg.emit(s, at, sig.result, Op.Call(ir.Callee.Direct(owner), [], sig.row))
+  let s = cfg.join(s, at, Some(mono.close(cx.p, ok, at)?), [])
+  let s = cfg.join(s, at, Some(mono.close(cx.p, err, at)?), [])
+  let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(1) }, ir.SwitchCase { variant: 1, edge: cfg.plain(2) }]
+  let s = cfg.finish(s, at, Exit.Switch(status, cases, None))
+  let (s, good) = cfg.emit(State { current: 1, ..s }, at, result, Op.Variant(0, [s.blocks[1].params[0].id]))
+  let s = cfg.finish(s, at, Exit.Return(good))
+  let (s, text) = value_text(cx, State { current: 2, ..s }, at, err, s.blocks[2].params[0].id)?
+  let (s, bad) = cfg.emit(s, at, result, Op.Variant(1, [text]))
+  let signature = ir.Signature { result, ..sig }
+  let blocks = cfg.finish(s, at, Exit.Return(bad)).blocks
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, s.jobs, None))
+}
+
 fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -> Lowered {
   let job = jobs.items[index]
   // A slot can acquire more implementations later in the queue. Reserve
@@ -10904,6 +11300,9 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   }
   let names = mono.parameters(f)
   let (open, bound) = body_instance(p, names, job.args, at)?
+  if p.table.wasi && p.g.modules[f.home].path == "std.web" {
+    wasi_web_check(at, src.signature.name.text, p.preview1)?
+  }
   let output = mono.instantiate(p, f, f.result, names, job.args)
   let result = mono.close(p, output, at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
@@ -10921,7 +11320,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     if is_thunk(info.id) {
       return thunk_function(cx, jobs, index, info)
     }
-    if info.id > SLOT_START && info.id != POLL && info.id != NEXT {
+    if info.id > SLOT_START && info.id != POLL && info.id != NEXT && info.id != MAIN_TEXT {
       let (lowered, next) = lifted(cx, jobs, index, info)?
       return Ok((lowered, next, None))
     }
@@ -10964,6 +11363,19 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let name = if portable { name + "_named" } else { name }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job, at)? }
   let cx = Context { row: signature.row, ..cx }
+  // Host entry points print the raw Err payload. Keep the original
+  // function callable with its source signature, including by recursion.
+  let mut jobs = jobs
+  let mut signature = signature
+  if let types.Ty.TyResult(ok, err) = output {
+    if marker == MAIN_TEXT {
+      return main_text(cx, jobs, owner, signature, ok, err)
+    }
+    if marker == 0 && job.lifted.is_none() && ["main", "@::main"].contains(f.name) && params.is_empty() && carried_within(cx, err, [], [], []).0 {
+      jobs = helper_job(jobs, MAIN_TEXT, index, at)?.0
+      signature = ir.Signature { item: ir.Named { name: name + "$body", span: at }, ..signature }
+    }
+  }
   // Invariant (ADR 0394): `ir.Instance.types` erases `TyNat(n)` to `Ty.Int`
   // for provenance metadata only. Specialization deduplication happens in
   // `mono.Queue` using injective `types.key` (`"N<n>;"`), NEVER `Instance.types`.

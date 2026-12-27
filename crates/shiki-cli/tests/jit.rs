@@ -380,6 +380,41 @@ fn stage2_env() -> Option<Option<String>> {
 }
 
 #[test]
+fn plot_export_formats_use_native_core_by_default() {
+    let Some(stage) = stage2_env() else { return };
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("build-cache");
+    let mut env = vec![("SHIKI_CACHE_DIR", cache.to_str().unwrap())];
+    if let Some(stage) = stage.as_deref() {
+        env.push(("SHIKI_STAGE2_BIN", stage));
+    }
+    fs::write(
+        dir.path().join("main.shiki"),
+        include_str!("fixtures/plot_export_formats.shiki"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let r = shiki(dir.path(), args, &env);
+        assert_eq!(r.status, 0, "{args:?}: {}", r.stderr);
+        r
+    };
+    let expected = run(&["run", "main.shiki", "--target", "interpreter"]).stdout;
+    assert_eq!(expected, "pdf=5380 eps=592 png=2384\n");
+    let legacy = run(&[
+        "run",
+        "main.shiki",
+        "--target",
+        "native",
+        "--pipeline",
+        "legacy",
+    ]);
+    assert_eq!(legacy.stdout, expected);
+    let native = run(&["run", "main.shiki", "--target", "native"]);
+    assert_eq!(route(&native), ("run", "native", "core", None));
+    assert_eq!(native.stdout, expected);
+}
+
+#[test]
 fn plot_export_png_matches_the_interpreter_on_native_and_jit() {
     // As in selfhost_routes, exercise both standalone and embedded distributions.
     let Some(stage) = stage2_env() else { return };

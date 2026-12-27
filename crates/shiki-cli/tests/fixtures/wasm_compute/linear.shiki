@@ -1,0 +1,48 @@
+// ADR 0456: test residuals and spectra, independent of vector signs/phases.
+import std.linalg
+import std.numpy as np
+
+fn close(x: F64, expected: F64) -> Bool {
+  x.is_finite() && (x - expected).abs() <= 1.0e-10 * (1.0 + expected.abs())
+}
+
+fn main() effects { Console } {
+  let x = Linear.solve([2, 2], [3.0, 1.0, 1.0, 2.0], [2], [9.0, 8.0]).unwrap()
+  assert close(x[0], 2.0) && close(x[1], 3.0)
+  let fit = Linear.least_squares([3, 2], [1.0, 0.0, 1.0, 1.0, 1.0, 2.0], [3], [1.0, 2.0, 4.0]).unwrap()
+  assert close(fit[0], 5.0 / 6.0) && close(fit[1], 1.5)
+  let a = [3.0, 1.0, 0.0, 1.0, 3.0, 0.0]
+  let (u, s, vt) = Linear.svd(2, 3, a).unwrap()
+  assert u.len() == 4 && s.len() == 2 && vt.len() == 6
+  assert close(s[0], 4.0) && close(s[1], 2.0)
+  for i in 0..<2 {
+    for j in 0..<3 {
+      assert close(u[2 * i] * s[0] * vt[j] + u[2 * i + 1] * s[1] * vt[3 + j], a[3 * i + j])
+    }
+  }
+  let rotation = [0.0, -1.0, 1.0, 0.0]
+  let (re, im, vr, vi) = Linear.eig(2, rotation, true).unwrap()
+  assert close(im[0] + im[1], 0.0)
+  for j in 0..<2 {
+    assert close(re[j], 0.0) && close(im[j].abs(), 1.0)
+    let k = 2 * j
+    assert close(vr[k] * vr[k] + vi[k] * vi[k] + vr[k + 1] * vr[k + 1] + vi[k + 1] * vi[k + 1], 1.0)
+    assert close(-vr[k + 1], -im[j] * vi[k]) && close(-vi[k + 1], im[j] * vr[k])
+    assert close(vr[k], -im[j] * vi[k + 1]) && close(vi[k], im[j] * vr[k + 1])
+  }
+  assert Linear.eig(2, rotation, false).unwrap().2.is_empty()
+  assert Linear.svd(2, 2, [0.0, 0.0, 0.0, 0.0]).unwrap().1 == [0.0, 0.0]
+  let m = linalg.from_rows([[3.0, 1.0], [1.0, 3.0]]).unwrap()
+  assert close(linalg.svd(m).unwrap().s[0], 4.0)
+  let rhs = np.array([9.0, 8.0], [2]).unwrap()
+  let mat = np.array([3.0, 1.0, 1.0, 2.0], [2, 2]).unwrap()
+  assert close(np.values(np.solve(mat, rhs).unwrap())[0], 2.0)
+  assert close(np.values(np.least_squares(mat, rhs).unwrap())[1], 3.0)
+  println(Linear.solve([2, 2], [1.0, 2.0, 2.0, 4.0], [2], [1.0, 2.0]))
+  println(Linear.least_squares([2, 1], [0.0, 0.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2], [1.0], [1], [1.0]))
+  println(Linear.svd(2, 3, [1.0]))
+  println(Linear.svd(0, 2, []))
+  println(Linear.eig(2, [1.0, 2.0], true))
+  println(Linear.eig(1, [1.0 / 0.0], false))
+}

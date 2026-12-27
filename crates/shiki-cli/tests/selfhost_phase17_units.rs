@@ -222,6 +222,36 @@ fn stage0_fails_closed_even_with_interpolation_and_imports() {
 }
 
 #[test]
+fn to_method_defers_unit_parsing_without_a_local_quantity_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let Some(mut check) = stage2(dir) else { return };
+    fs::write(
+        dir.join("lengths.shiki"),
+        "module lengths\npub fn distance() -> Quantity[F64, Meter] { Quantity[F64, Meter](2000.0) }",
+    )
+    .unwrap();
+    // The consumer has no unit declarations, imported aliases or Quantity
+    // tokens. Only the method call signals that it needs unit resolution.
+    let source = r#"import lengths
+fn main() effects { Console } {
+  println(lengths.distance().to(Kilo[Meter]) == 2.0)
+}
+"#;
+    let main = dir.join("main.shiki");
+    fs::write(&main, source).unwrap();
+    assert_eq!(direct(dir, "native", "").stdout, b"true\n");
+
+    fs::write(main, source.replace("Meter", "Unknown")).unwrap();
+    let out = check.args(["check", "main.shiki"]).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown SI unit"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn aliases_and_escaping_quantities_match_all_targets() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

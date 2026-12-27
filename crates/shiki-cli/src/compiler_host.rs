@@ -342,6 +342,56 @@ fn packed(op: String, data: bytes.Bytes, limit: Option[Int]) -> Result[bytes.Byt
 }
 "#;
 
+/// ADR 0459. Specialize the transport before reachability analysis. The
+/// ordinary hop would resolve DNS and require IP-pinned Https.request.
+pub fn wasip2_source(key: &str) -> Option<&'static str> {
+    if key != "std.web" {
+        return wasm_source(key, true);
+    }
+    static WEB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    Some(WEB.get_or_init(|| {
+        let web = provider_source(key).unwrap();
+        // Virtual clients have explicit lifetimes. The returned body owns
+        // its own exchange, so release the temporary client even on cancellation.
+        let connect = "await send_stream(await Http.connect(address)?, req, options)";
+        // Cancellation can land in a generic source read while the hidden
+        // writer is idle. Successful finish_upload renews the key first.
+        let upload = "let body = await start_upload(client, method, path, headers, options)?";
+        assert_eq!(web.matches(upload).count(), 1);
+        let web = web.replace(upload, &format!("{upload}\n  defer {{ let _ = await abort_stream(body) }}"));
+        let respond = "pub async fn respond_whole(";
+        assert_eq!(web.matches(connect).count(), 1);
+        let (prefix, whole) = web.split_once(respond).unwrap();
+        let whole = whole.replacen(
+            "await Http.respond(item.exchange, reply.status, reply.headers, reply.body)",
+            "await p2_respond_whole(item, reply)", 1);
+        assert!(whole.contains("await p2_respond_whole(item, reply)"));
+        let web = format!("{prefix}{respond}{whole}").replace(connect,
+            "let client = await Http.connect(address)?\n  defer { let _ = await Http.disconnect(client) }\n  await send_stream(client, req, options)");
+        let (before, transport) = web.split_once("async fn send_single_hop(").unwrap();
+        let (_, after) = transport.split_once("fn content_encoding_tokens(").unwrap();
+        // A change to the common client must never silently remove one of
+        // the P2 redirect or authority checks.
+        for (pattern, count) in [
+            ("let parsed = url.parse(target_url)?", 2),
+            ("let next_url = validate_http_url(resolved)?", 1),
+            ("let mut next_method = method", 1),
+        ] {
+            assert_eq!(after.matches(pattern).count(), count, "std.web: {pattern}");
+        }
+        let client = after
+            .replace("let parsed = url.parse(target_url)?", "let parsed = p2_url(url.parse(target_url)?, target_url)?")
+            .replace("let next_url = validate_http_url(resolved)?", "let next_url = p2_url(resolved, location)?")
+            .replace("let mut next_method = method", "if url.origin(next_url) != url.origin(current_url) { return Err(\"refusing cross-origin redirect\") }\n    let mut next_method = method");
+        // The standalone fragment declares the same imports for the formatter.
+        // Keep the module's own imports when inserting the replacement.
+        let hop = include_str!("providers/web_wasip2.shiki")
+            .strip_prefix("import std.http\nimport std.url\n\n")
+            .expect("WASI web fragment imports");
+        format!("{before}{hop}\nfn content_encoding_tokens({client}")
+    }))
+}
+
 /// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
 /// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
 /// with the checks and errors of the interpreter; the others are as on native.
@@ -549,9 +599,9 @@ macro_rules! patched {
 }
 const SCIENCE: &str = "import std.science\n";
 
-/// Modules that only `--target native` replaces (Issue #591). The Wasm and JS
-/// back ends run the CNN operations as Core intrinsics, and a WASI program
-/// has no science provider with the ONNX and safetensors codecs.
+/// Modules that only `--target native` replaces (Issue #591). Wasm lowers
+/// supported Safetensors intrinsics through the compute table (ADR 0456).
+/// Keep native CNN and EIS wrappers out of the Wasm facades.
 pub fn native_source(key: &str) -> Option<&'static str> {
     Some(match key {
         "std.eis" => patched!(key, SCIENCE, &[("Eis.", "science.eis_")], ""),
@@ -1034,6 +1084,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true, false)?,
         "Fs.list" if arg(0)?.starts_with("\0graph-tests:") => graph(&arg(0)?[13..], false, true)?,
         "Fs.list" if arg(0)?.starts_with("\0locked-tests:") => graph(&arg(0)?[14..], true, true)?,
+        "Fs.read_text" if arg(0)? == "\0cli-parser" => {
+            vec![include_str!("../../shiki-syntax/std/cli/parse.shiki.in").into()]
+        }
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
@@ -1075,6 +1128,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
             vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
+        }
+        "Fs.read_text" if arg(0)?.starts_with("\0wasip2:") => {
+            vec![wasip2_source(&arg(0)?[8..]).unwrap_or_default().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
             vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]
@@ -1787,7 +1843,14 @@ fn verify(args: &[&str]) -> io::Result<Vec<String>> {
             .position(|k| k.split('\0').next() == Some(module))?;
         Some(((), written[id].1.as_str()))
     };
-    for (path, source) in &mut sources {
+    for (&key, (path, source)) in keys.iter().zip(&mut sources) {
+        // Stage 2 checks std.text through its octets/wire provider (also
+        // imported by std.cli). VC generation uses the interpreter's Bytes
+        // intrinsics. Only substitute the exact bundled provider snapshot,
+        // after validating the original vc1 offsets and Stage 2 requirements.
+        if key == "std.text" && provider_source(key) == Some(source.as_str()) {
+            *source = shiki_interpreter::standard_module(key).unwrap().to_owned();
+        }
         *source = host_source(std::mem::take(source));
         let mut rewrite = rewrite::Rewrite::default();
         bindings::adapt(source, &mut rewrite, |module, name| {
@@ -2388,7 +2451,8 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     route::note("provider_linked", by, serde_json::json!({}));
                 }
                 if *target == "wasip2" {
-                    let component = wasip2::encode(&linked, run, &services, &network)?;
+                    let numeric_exit = run || *map == "cli-exit-0.2.12";
+                    let component = wasip2::encode(&linked, numeric_exit, &services, &network)?;
                     route::note(
                         "adapter_attached",
                         by,
@@ -2460,6 +2524,19 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             publish(&output, &bytes)
                 .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;
             published(bytes.len());
+            if !run && *target == "wasm-gc" && by == By::Stage2 {
+                // The Stage 2 service prints this reply. The host driver prints its own.
+                let mut result = status(true);
+                result[1] = if json {
+                    use sha2::{Digest, Sha256};
+                    let record =
+                        build_record(target, target, format!("{:x}", Sha256::digest(&bytes)));
+                    format!("{record}\n")
+                } else {
+                    format!("{out}\n")
+                };
+                return Ok(result);
+            }
             if !run && json && *target == "wasip2" {
                 use sha2::{Digest, Sha256};
                 let record = build_record(target, WASIP2, format!("{:x}", Sha256::digest(&bytes)));
@@ -2665,11 +2742,13 @@ pub fn js_runtime() -> String {
         include_str!("backend/javascript/queue.mjs"),
         include_str!("backend/javascript/soa.mjs"),
         include_str!("backend/javascript/views.mjs"),
-        include_str!("backend/javascript/science.mjs"),
     )
     .to_owned();
     s.push_str(strip_esm_export(include_str!(
         "backend/javascript/normalization.mjs"
+    )));
+    s.push_str(strip_esm_export(include_str!(
+        "backend/javascript/science.mjs"
     )));
     s.push_str(strip_esm_export(include_str!(
         "backend/javascript/fmath.mjs"

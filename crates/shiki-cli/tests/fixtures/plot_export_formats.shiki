@@ -1,0 +1,11 @@
+import std.plot.export as out
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='89mm' height='60mm' viewBox='0 0 252.28 170.08'><rect width='252.28' height='170.08' fill='#ffffff'/><path d='M 20 150 L 230 20' stroke='#0072B2' stroke-width='2' fill='none'/></svg>"
+  let scene = out.parse_svg(svg)?
+  let pdf = out.encode(scene, out.Pdf, 600)?
+  let eps = out.encode(scene, out.Eps, 600)?
+  let png = out.encode(scene, out.Png, 72)?
+  println("pdf=" + pdf.len().to_string() + " eps=" + eps.len().to_string() + " png=" + png.len().to_string())
+  Ok(())
+}

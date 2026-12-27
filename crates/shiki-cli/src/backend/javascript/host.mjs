@@ -26,6 +26,7 @@ async function validFileDirectory(fs, dir, checkDeletion = false) {
 }
 
 async function runHost({ host, roots }, run, cli = false) {
+  host.command = cli;
   const opened = [];
   const refuse = () => {
     if (cli) fail("0:0:0", "SHK-B002", fileSystemRequirement);
@@ -400,9 +401,40 @@ function substituteHost(ctx, op, span, args) {
 }
 
 let hostMonotonicStart;
+// Both command launchers run in a worker sharing fd 0. Read only on demand
+// and retain the unused suffix of a chunk for the next call.
+async function cliLine(host, span) {
+  if (!host.command) throw new Error("permission denied: Cli.read_line");
+  const { readSync } = await import("node:fs");
+  const chunks = [];
+  let bytes = host.stdin ?? Buffer.alloc(0);
+  for (;;) {
+    const end = bytes.indexOf(10);
+    if (end >= 0) {
+      chunks.push(bytes.subarray(0, end));
+      host.stdin = bytes.subarray(end + 1);
+      break;
+    }
+    chunks.push(bytes);
+    const next = Buffer.alloc(8192);
+    const size = readSync(0, next, 0, next.length, null);
+    bytes = next.subarray(0, size);
+    if (!size) {
+      host.stdin = bytes;
+      if (chunks.every(c => c.length === 0)) return variant("None", [], span);
+      break;
+    }
+  }
+  const line = utf8(Buffer.concat(chunks));
+  return variant("Some", [line.endsWith("\r") ? line.slice(0, -1) : line], span);
+}
 async function hostTask(op, span, ctx, ...args) {
   check(ctx, span);
   if (ctx.operations?.has(op)) return substituteHost(ctx, op, span, args);
+  if (op === "Cli.exit") {
+    if (args[0] < 0n || args[0] > 255n) fail(span, "SHK-R011", "exit code must be 0..255");
+    throw new CliExit(Number(args[0]));
+  }
   let value;
   try {
     // A deadline or a winning sibling aborts the request (ADR 0172).
@@ -412,6 +444,13 @@ async function hostTask(op, span, ctx, ...args) {
     else if (op.startsWith("Clock.") && ctx.host?.clock === false) throw new Error("permission denied: " + op);
     else if (op === "Http.get") value = await interruptible(ctx, signal => httpGet(ctx.host, args[0], args[1], signal));
     else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
+    else if (op === "Cli.stderr") { (ctx.error ?? writeError)(args[0] + "\n"); value = undefined; }
+    else if (op === "Cli.read_line") value = await cliLine(ctx.host, span);
+    else if (op === "Cli.is_terminal") {
+      if (args[0] === "shiki:cli:diagnostic-json") value = ctx.host?.command && process.env.SHIKI_DIAGNOSTIC_FORMAT === "json";
+      else if (args[0] === "stdout" || args[0] === "stderr") value = !!(ctx.host?.command && (await import("node:tty")).isatty(args[0] === "stdout" ? 1 : 2));
+      else throw new Error("expected stdout or stderr");
+    }
     else if (op === "Clock.now_millis") value = BigInt(Date.now());
     // Nanoseconds since the first reading, as the interpreter counts them.
     else if (op === "Clock.monotonic_nanos") {

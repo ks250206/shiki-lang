@@ -1,6 +1,6 @@
 // Dense factorizations of a square or rectangular F* tensor (ADR 0180):
-// linear.rs `factor` with the same operation order, so the floats agree
-// with the interpreter bit for bit.
+// follow the operation order of linear.rs `factor`. Cross-target tests
+// use spectra and residuals with the tolerances in ADR 0456.
 const LINALG_NONFINITE = "non-finite linear system or solution";
 const LINALG_CONVERGENCE = "Jacobi iteration did not converge";
 const linalgIdentity = n => Array.from({ length: n * n }, (_, i) => i % (n + 1) === 0 ? 1 : 0);
@@ -209,7 +209,7 @@ function linalgSvd(a, rows, cols, scale) {
     const order = Array.from({ length: n }, (_, i) => i).sort((i, j) => linalgOrder(sizes[j], sizes[i]));
     const ut = [], singular = [], right = [], energy = Array(m).fill(0);
     for (const k of order) {
-      right.push(...vt.slice(k * n, (k + 1) * n));
+      for (let i = 0; i < n; i++) right.push(vt[k * n + i]);
       const u = column(k);
       let size;
       if (sizes[k] <= tol) {
@@ -233,8 +233,8 @@ function linalgSvd(a, rows, cols, scale) {
       for (let i = 0; i < m; i++) {
         u[i] /= size;
         energy[i] += u[i] * u[i];
+        ut.push(u[i]);
       }
-      ut.push(...u);
     }
     return wide ? [linalgColumns(right, n), singular, ut] : [linalgColumns(ut, n), singular, right];
   }
@@ -324,8 +324,7 @@ function linValidateCsr(rows, cols, p, j, x) {
     if (j[k] >= cols) throw new LinearError("invalid CSR dimensions, offsets or columns");
   }
 }
-function linAssembleSparse(rows, cols, idx, colsIn, valsIn, isCoo) {
-  if (colsIn.length !== valsIn.length) throw new LinearError("sparse value count mismatch");
+function linRows(rows, cols, fill) {
   const offsets = [0], columns = [], values = [];
   const pushRow = pairs => {
     pairs.sort((a, b) => a[0] - b[0]);
@@ -340,6 +339,15 @@ function linAssembleSparse(rows, cols, idx, colsIn, valsIn, isCoo) {
     if (values.length > LINEAR_NNZ) throw new LinearError("sparse entry limit exceeded");
     offsets.push(values.length);
   };
+  for (let i = 0; i < rows; i++) {
+    const row = [];
+    fill(i, row);
+    pushRow(row);
+  }
+  return { rows, cols, offsets, columns, values };
+}
+function linAssembleSparse(rows, cols, idx, colsIn, valsIn, isCoo) {
+  if (colsIn.length !== valsIn.length) throw new LinearError("sparse value count mismatch");
   if (isCoo) {
     if (idx.length !== colsIn.length) throw new LinearError("COO length mismatch");
     const buckets = Array.from({ length: rows }, () => []);
@@ -348,22 +356,17 @@ function linAssembleSparse(rows, cols, idx, colsIn, valsIn, isCoo) {
       if (r >= rows) throw new LinearError("row outside sparse matrix");
       buckets[r].push([colsIn[k], valsIn[k]]);
     }
-    for (let i = 0; i < rows; i++) pushRow(buckets[i]);
-  } else {
-    linValidateCsr(rows, cols, idx, colsIn, valsIn);
-    for (let i = 0; i < rows; i++) {
-      const row = [];
-      for (let k = idx[i]; k < idx[i + 1]; k++) row.push([colsIn[k], valsIn[k]]);
-      pushRow(row);
-    }
+    return linRows(rows, cols, (i, row) => { for (const pair of buckets[i]) row.push(pair); });
   }
-  return { rows, cols, offsets, columns, values };
+  linValidateCsr(rows, cols, idx, colsIn, valsIn);
+  return linRows(rows, cols, (i, row) => {
+    for (let k = idx[i]; k < idx[i + 1]; k++) row.push([colsIn[k], valsIn[k]]);
+  });
 }
 function linReadCsr(partsTuple) {
   const f = partsTuple.fields;
   const rows = linearDimension(f[0]), cols = linearDimension(f[1]);
-  if (f[2].length !== rows + 1) throw new LinearError("CSR offsets length must equal rows + 1");
-  const offsets = linearIndices(f[2], rows + 1);
+  const offsets = linearIndices(f[2], LINEAR_N + 1);
   const columns = linearIndices(f[3], LINEAR_NNZ);
   const values = linearValues(f[4], LINEAR_NNZ);
   linValidateCsr(rows, cols, offsets, columns, values);
@@ -520,23 +523,26 @@ function linBanded(lower, upper, aIn, bIn) {
   }
   return b;
 }
-function linIterativeSolve(a, b, tol, maxIter, mode, method) {
+function linSolver(a, tol, maxIter, mode, method) {
   if (!(0 < tol && tol < 1) || maxIter < 1 || maxIter > 1000000)
     throw new LinearError("invalid relative tolerance or iteration limit");
   const pc = linBuildPrecond(a, mode, method);
+  let remaining = Math.floor(LINEAR_WORK / (a.cols + a.values.length));
+  const step = () => { if (--remaining < 0) throw new LinearError("sparse work limit exceeded"); };
+  return (b, x = new Array(a.cols).fill(0)) => linIterate(a, b, x, tol, maxIter, method, pc, step);
+}
+function linIterate(a, b, x, tol, maxIter, method, pc, step) {
   if (b.length !== a.cols) throw new LinearError("right-hand side size mismatch");
   const n = b.length, length = linNorm(b);
   if (length === 0) return { x: new Array(n).fill(0), iterations: 0, relative: 0 };
   if (method === "mean_zero_cg" && Math.abs(linMean(b)) * Math.sqrt(n) > 1e-12 * length)
     throw new LinearError("Poisson source plus boundary load must have zero mean");
-  let remaining = Math.floor(LINEAR_WORK / (a.cols + a.values.length));
-  const step = () => { if (--remaining < 0) throw new LinearError("sparse work limit exceeded"); };
   const residual = (x, out) => {
     linSpmv(a, x, out);
     for (let i = 0; i < n; i++) out[i] = linFinite(b[i] - out[i]);
     return linNorm(out);
   };
-  const x = new Array(n).fill(0), r = new Array(n).fill(0);
+  const r = new Array(n).fill(0);
   const initRel = residual(x, r) / length;
   if (initRel <= tol) return { x, iterations: 0, relative: initRel };
   if (method !== "bicgstab") {
@@ -608,7 +614,99 @@ function linIterativeSolve(a, b, tol, maxIter, mode, method) {
   }
   throw new LinearError("BiCGSTAB iteration limit reached");
 }
+// Cell-centred -Laplacian and boundary load (standard/evolution.rs).
+// Canonicalise duplicate neighbours, including periodic two-cell axes.
+function linLaplacian(args) {
+  const dims = linearIndices(args[0], 3), h = linearValues(args[1], 3);
+  const modes = linearIndices(args[2], 6), g = linearValues(args[3], 6);
+  const rank = dims.length;
+  if (!rank || h.length !== rank || modes.length !== 2 * rank || g.length !== 2 * rank)
+    throw new LinearError("expected two boundary faces per axis");
+  let cells = 1;
+  const weights = dims.map((n, axis) => {
+    cells *= n;
+    if (!n || cells > LINEAR_N) throw new LinearError(`expected 1..${LINEAR_N} grid cells`);
+    const lo = modes[2 * axis], hi = modes[2 * axis + 1];
+    if (lo > 2 || hi > 2 || (lo === 2) !== (hi === 2))
+      throw new LinearError("periodic faces must come in pairs");
+    const w = linFinite((1 / h[axis]) ** 2);
+    if (h[axis] <= 0 || !w) throw new LinearError("invalid cell spacing");
+    return w;
+  });
+  const load = new Array(cells).fill(0);
+  const a = linRows(cells, cells, (i, row) => {
+    let stride = 1, diagonal = 0;
+    for (let axis = 0; axis < rank; axis++) {
+      const n = dims[axis], w = weights[axis];
+      if (n === 1 && modes[2 * axis] === 2) continue;
+      const k = Math.floor(i / stride) % n;
+      for (let side = 0; side < 2; side++) {
+        const face = 2 * axis + side;
+        if (side ? k + 1 < n : k > 0) {
+          row.push([side ? i + stride : i - stride, -w]);
+          diagonal += w;
+        } else if (modes[face] === 0) {
+          diagonal += 2 * w;
+          load[i] = linFinite(load[i] + 2 * w * g[face]);
+        } else if (modes[face] === 1) {
+          load[i] = linFinite(load[i] + g[face] / h[axis]);
+        } else {
+          const shift = (n - 1) * stride;
+          row.push([side ? i - shift : i + shift, -w]);
+          diagonal += w;
+        }
+      }
+      stride *= n;
+    }
+    row.push([i, diagonal]);
+  });
+  return [a.offsets.map(BigInt), a.columns.map(BigInt), a.values, load];
+}
+
+function linEvolve(args) {
+  const k = linFinite(args[3]), dt = linFinite(args[4]), steps = linearIndex(args[5]);
+  const implicit = args[6], tol = linFinite(args[7]), limit = linearIndex(args[8]), mode = Number(args[9]);
+  const a = linReadCsr(args[0]), load = linearValues(args[1], LINEAR_N);
+  let u = linearValues(args[2], LINEAR_N);
+  const n = u.length;
+  if (n !== a.rows || n !== a.cols || load.length !== n) throw new LinearError("field size mismatch");
+  if (k < 0 || dt <= 0 || steps > 1000000 || steps * (n + a.values.length) > LINEAR_WORK)
+    throw new LinearError("invalid or excessive diffusion steps");
+  const scale = linFinite(k * dt);
+  if (steps === 0 || !scale) return u;
+  const rhs = new Array(n).fill(0);
+  if (!implicit) {
+    for (let i = 0; i < n; i++) {
+      let bound = 0;
+      for (let j = a.offsets[i]; j < a.offsets[i + 1]; j++) bound += Math.abs(a.values[j]);
+      if (scale * bound > 2 + 1e-14) throw new LinearError("explicit step exceeds stability bound");
+    }
+    for (let step = 0; step < steps; step++) {
+      linSpmv(a, u, rhs);
+      for (let i = 0; i < n; i++) u[i] = linFinite(u[i] + scale * (load[i] - rhs[i]));
+    }
+    return u;
+  }
+  const left = linRows(n, n, (i, row) => {
+    for (let j = a.offsets[i]; j < a.offsets[i + 1]; j++) row.push([a.columns[j], scale * 0.5 * a.values[j]]);
+    row.push([i, 1]);
+  });
+  // Keep the same preconditioner and remaining work across all time steps.
+  const solveStep = linSolver(left, tol, limit, mode, "cg");
+  for (let step = 0; step < steps; step++) {
+    linSpmv(a, u, rhs);
+    for (let i = 0; i < n; i++) rhs[i] = linFinite(u[i] + scale * (load[i] - 0.5 * rhs[i]));
+    u = solveStep(rhs, u).x;
+  }
+  return u;
+}
+
 function linearRun(name, args, span) {
+  if (name === "Linear.laplacian") {
+    const parts = linLaplacian(args).map(xs => array(xs, span));
+    return variant("Ok", [variant("@tuple", parts, span)], span);
+  }
+  if (name === "Linear.evolve") return variant("Ok", [array(linEvolve(args), span)], span);
   if (name === "Linear.solve" || name === "Linear.least_squares") {
     const shape = linearIndices(args[0], 2);
     const rhs = linearIndices(args[2], 2);
@@ -686,12 +784,12 @@ function linearRun(name, args, span) {
   }
   if (name === "Linear.cg" || name === "Linear.mean_zero_cg" || name === "Linear.bicgstab") {
     const a = linReadCsr(args[0]);
-    const b = linearValues(args[1], LINEAR_N);
     const tol = linFinite(args[2]);
     const maxIter = linearIndex(args[3]);
     const mode = Number(args[4]);
     const method = name === "Linear.cg" ? "cg" : name === "Linear.mean_zero_cg" ? "mean_zero_cg" : "bicgstab";
-    const s = linIterativeSolve(a, b, tol, maxIter, mode, method);
+    const solve = linSolver(a, tol, maxIter, mode, method);
+    const s = solve(linearValues(args[1], LINEAR_N));
     return variant("Ok", [variant("@tuple", [array(s.x, span), BigInt(s.iterations), s.relative], span)], span);
   }
   throw new Error(`unsupported linear algebra primitive ${name}`);
@@ -1196,3 +1294,8 @@ function linalgEigVectors(h, q, n, bal, normH, valsRe, valsIm, pair, vecsRe, vec
     k += 2;
   }
 }
+
+export { linearOp };
+import { array, variant } from "../wasmgc/values.mjs";
+import { rounded, solve, tensor } from "./science.mjs";
+import { fmHypot } from "./fmath.mjs";

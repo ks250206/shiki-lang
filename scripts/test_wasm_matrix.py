@@ -33,7 +33,7 @@ DIRECT = {"command": "build", "target": "wasm-gc", "requestedPipeline": "auto", 
           "events": [OUTPUT]}
 # ADR 0363. Written out again, so that a change of the list in wasm_matrix.py has to be made twice.
 ALLOWED = {
-    ("wasm", "Ai.embed", "impossible", "0337"), ("wasm", "Http.connect", "impossible", "0337"),
+    ("wasm", "Ai.embed", "impossible", "0337"), ("wasm", "Http.send", "impossible", "0337"),
     ("wasm", "Http.get", "impossible", "0337"), ("wasm", "Http.listen", "impossible", "0337"),
     ("wasm", "Http.serve_once", "impossible", "0337"), ("wasm", "Http3.request", "impossible", "0337"),
     ("wasm", "Tcp.connect", "impossible", "0337"), ("wasm", "Tcp.exchange", "impossible", "0337"),
@@ -51,6 +51,7 @@ ALLOWED = {
     ("wasip2:cli", "Sql.transaction", "out_of_scope", "0363"),
     ("wasm-gc", 'extern "C"', "out_of_scope", "0350"), ("wasm", 'extern "C"', "out_of_scope", "0350"),
     ("wasip2:cli", 'extern "C"', "out_of_scope", "0350"),
+    ("wasm-gc", "Cli.args", "out_of_scope", "0457"),
     ("wasip2:http", "FileSystem", "impossible", "0337"),
 }
 
@@ -71,15 +72,15 @@ def built(target="wasm-gc", **changes):
             **changes}
 
 
-def refused(target, diag, **changes):
+def refused(target, diag, feature="Tcp.connect", **changes):
     """The complete evidence of Stage 2 refusing an operation."""
     span = {k: diag.get(k) for k in ("file", "startByte", "endByte")}
-    events = [{"event": "stage2_rejected", "by": "stage2", "feature": "Tcp.connect", "code": diag["code"], "span": span,
+    events = [{"event": "stage2_rejected", "by": "stage2", "feature": feature, "code": diag["code"], "span": span,
                "phase": "generate", "line": 1, "column": 1}]
     return built(target, exit=1, diagnostic=diag, published=False, publishedBytes=None, sha256=None, format=None,
                  entryPoint=None, bundled=None,
                  route=route(target=target.split(":")[0], actualRoute="unsupported", events=events,
-                             feature="Tcp.connect", line=1, column=1), **changes)
+                             feature=feature, line=1, column=1), **changes)
 
 
 def bundled(**changes):
@@ -1310,6 +1311,52 @@ class Evaluation(unittest.TestCase):
         for name, value in (("cli", "x"), ("stage2", {}), ("tools", ["v27"]), ("flags", {}), ("limits", {}), ("host", "x"),
                             ("harness", {**base["harness"], "scripts/wasm_matrix_run.py": OK})):
             self.assertNotEqual(key, runner.resume_key({**base, name: value}, "input"))
+
+    def test_component_only_policy_snapshot(self):
+        grants = {"https_hosts": ["api.example.org"], "stream_limit": 67108864, "idle_timeout_ms": 30000,
+                  "max_connections": 4, "receive_limit": 4096}
+        item = {"path": "examples/hello.shiki", "grants": grants}
+        for target in ("wasip2:cli", "wasip2:http", "wasm"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp, runner.Stage(item, tmp) as stage:
+                with mock.patch.object(runner, "execute", return_value={
+                        "exit": 1, "ms": 1, "stdout": b"", "stderr": b""}) as execute:
+                    runner.build(item, target, stage, "shiki")
+                    argv = execute.call_args.args[0]
+                    if target == "wasm":
+                        self.assertNotIn("--policy", argv)
+                        artifact = stage.dir / "out.wasm"
+                        artifact.write_bytes(b"\0asm\x01\0\0\0")
+                        for key, value in grants.items():
+                            result = runner.run_wasi({"grants": {key: value}}, stage, artifact)
+                            self.assertIn("requires --target wasip2", result["error"])
+                        execute.assert_called_once()
+                    else:
+                        self.assertEqual(matrix.load(argv[argv.index("--policy") + 1]), grants)
+
+    def test_preview1_web_client_refuses_the_send_operation(self):
+        self.source = 'let c = await Http.connect("example.org:80")?\nawait web.send(c, req)'
+        self.use("wasm", "intentional_unsupported", unsupported=dict(UNSUPPORTED, operation="Http.send"))
+        start = self.source.index("await web.send")
+        diag = {"code": "SHK-B001", "message": "unsupported WASI network operation Http.send (requires --target wasip2)",
+                "file": "a.shiki", "startByte": start, "endByte": len(self.source)}
+        for change, status in [({}, "pass"), ({"message": "unsupported Http.connect"}, "mismatch"),
+                               ({"startByte": 8, "endByte": start - 2}, "mismatch")]:
+            observed = {**diag, **change}
+            self.raw = {"build": refused("wasm", observed, feature=observed["message"])}
+            self.assertStatus(status)
+
+    def test_typed_cli_refusal_requires_the_authored_parse_call(self):
+        self.source = "import std.cli as cli\nasync fn main() { let a: Args = await cli.parse()? }"
+        rule = {"operation": "Cli.args", "expected_diagnostic": "SHK-B001"}
+        self.use("wasm-gc", "intentional_unsupported", unsupported=rule)
+        start = self.source.index("cli.parse()")
+        diag = {"file": "a.shiki", "startByte": start, "endByte": start + len("cli.parse()"),
+                "code": "SHK-B001", "message": "std.cli.parse requires Cli.args, unavailable on wasm-gc"}
+        for change, expected in [({}, "pass"), ({"startByte": 0}, "mismatch"),
+                                 ({"message": "unknown value 'std.cli.parse'"}, "mismatch")]:
+            made = refused("wasm-gc", {**diag, **change}, feature=diag["message"])
+            self.raw = {"build": made}
+            self.assertStatus(expected)
 
     def test_policy_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:

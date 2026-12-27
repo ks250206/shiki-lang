@@ -1849,6 +1849,28 @@ fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[Stri
   false
 }
 
+// Backend preflight only. The interpreter already owns the intrinsic, so
+// this must never set the package-wide no-handoff reason (ADR 0457).
+pub fn typed_cli(sources: Array[(String, String)]) -> Bool {
+  let mut bundled = false
+  for (key, _) in sources {
+    if key == "std.cli" { bundled = true
+      break
+    }
+  }
+  for (key, source) in sources {
+    if key.starts_with("std.") || !source.contains("parse") { continue }
+    if !bundled && !source.contains("Cli") { continue }
+    let lexed = lexer.lex(source)
+    for t in lexed.tokens {
+      if t.kind == lexer.Kind.Ident && lexer.text(lexed.source, t) == "parse" {
+        return true
+      }
+    }
+  }
+  false
+}
+
 // Authoritative Stage B check over the full expanded package (including
 // imports, dependencies, macro expansions and generated declarations).
 pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
@@ -1858,6 +1880,13 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
       return lex
     }
   }
+  after_lexing(sources, modules)
+}
+
+// Call only after lexical_reason returned "" for every source, either
+// directly or via an exact-source import cache hit. Other callers must
+// use package_reason so lexical requirements cannot be skipped.
+pub(pkg) fn after_lexing(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
   let env = build_type_env_modules(modules)
   // Resolve static traits in their declaring modules, including inherited
   // methods across imports. The loader has marked witnessed type arguments.

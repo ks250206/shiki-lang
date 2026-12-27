@@ -127,6 +127,12 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 ## Wasm の標準ライブラリ
 
+`Soa[T]` は具体的な構造体の各フィールドを列ごとの配列に格納します。Native Core、WASI 両コマンド、Wasm-GC と Stage 2 の同期 JavaScript は、列へのアクセス、行の更新と走査に共通の Core 変換を使います。
+
+Wasm 3 ターゲットでは密行列の `Linear.solve`、`least_squares`、`svd`、`eig` に加え、CSR、帯行列、反復解法と拡散計算に対応しています。Wasm-GC は直接呼び出しにも `std.pde` と `std.sparse` の `dense.exchange` にも `shiki:science` を使います。GC では疎行列の直接分解と平均ゼロの直接解法は対象外です。
+
+`std.safetensors` はメモリ上の F32・F64 の重みを読みます。WASI 両コマンドでは許可されたファイルも読めます。GC ではバイト列をメモリ上で渡してください。生の CNN パラメーターの符号化と復号は 3 ターゲットで使えます。型付き CNN チェックポイント、訓練と `Eis.fit` は対象外です。
+
 `wasm-gc`、`wasm`、`wasip2` は、計算だけを行う標準ライブラリを直接生成します。文字列と Unicode、`F64` の数学関数・表示・解析、固定幅整数、128 ビット整数、単位付きの数値と複素数、コレクション、`std.data` の列指向データ、`std.hash`、`std.crypto`、`std.exact`、`std.regex`、`std.time` の暦計算、`std.compress`、`std.image`、Parquet・TIFF・NetCDF・Zarr のメモリ内処理が対象です。結果はエラーの文面も含めてインタプリタと一致します。例外は、f 文字列の中で起きた実行時エラーの列番号です。
 
 文字列処理、数学関数、列指向データなど大半の計算はモジュールの中で行います。`wasm` と `wasip2` は、残りの処理に必要な provider だけをモジュールに含めます。`wasm-gc` は `shiki:compress` や `shiki:crypto` のように、使う機能だけをホストから取り込みます。圧縮、暗号、画像、ハッシュなどに渡せるデータは 1 回の呼び出しにつき 16 MiB までです。ネイティブの `std.compress` は 64 MiB まで扱えます。
@@ -172,7 +178,7 @@ WASI Preview 1 と Preview 2 でスループットを重視する場合は、`wa
 {"read_root":"data","environment":["LANG"],"clock":true}
 ```
 
-ファイル・ディレクトリの新規作成には `create_root`、名前の変更・削除には `modify_root`、`Random.bytes` には `"random": true` を指定します。ビルド時にはポリシーを検証し、ファイルのルート・環境変数の値・時計と乱数の権限は成果物に保存しません。実行・計測時にもポリシーを指定してください。単独で実行するホストでは、ディレクトリの事前オープンと権限用の環境変数を設定します。標準入出力と引数はポリシーなしで利用できます。配布用コマンドの終了状態は成功・失敗の 2 通りです。`shiki run` は Wasmtime の `cli-exit-with-code` 拡張で数値の終了コードを保ちます。[ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md) を参照してください。
+ファイル・ディレクトリの新規作成には `create_root`、名前の変更・削除には `modify_root`、`Random.bytes` には `"random": true` を指定します。ビルド時にはポリシーを検証し、ファイルのルート・環境変数の値・時計と乱数の権限は成果物に保存しません。実行・計測時にもポリシーを指定してください。単独で実行するホストでは、ディレクトリの事前オープンと権限用の環境変数を設定します。標準入出力と引数はポリシーなしで利用できます。配布用コマンドの終了状態は通常、成功・失敗の 2 通りです。静的スキーマの `cli.parse` を使う場合は数値の終了コードを返すため `wasi:cli/exit@0.2.12` が必要です。`shiki run` は Wasmtime の `cli-exit-with-code` 拡張で数値の終了コードを保ちます。[ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md) を参照してください。
 
 ## WASI のファイル・ストリーム・端末
 
@@ -192,6 +198,8 @@ HTTP には `wasi:http@0.2.0`、TCP・UDP・DNS には `wasi:sockets@0.2.0` を�
 shiki build handler.shiki --target wasip2 -o handler.wasm
 wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
 ```
+
+コマンドとソケット対応ハンドラーは外向きの持続接続 `Tcp.connect` に対応します。コマンドと HTTP ハンドラーのどちらでも `std.web` クライアント、HTTP 本文のストリーミングと SSE を使えます。HTTPS は `https_hosts` にホスト名を指定して完全一致で許可します。[HTTP と TCP の権限例](../http/) を参照してください。Preview 1 では通信操作は `SHK-B001` になります。
 
 外部への通信には `Async` と `Network` が必要です。`build` と `run` は `--policy` で許可した送信先をゲストに埋め込みます。変更後は再ビルドしてください。既定ではすべての送信先を拒否します。単独実行時はホスト側でも必要な機能を有効にします。HTTP・ソケット・名前解決をすべて使うコマンドの例は `wasmtime run -S http,inherit-network,allow-ip-name-lookup app.wasm` です。ネットワークへの包括的な権限は信頼できる成果物だけに与えてください。詳細は [ADR 0337](https://github.com/ks250206/shiki-lang/blob/main/specification/0337-wasi-http-and-sockets-components.md) を参照してください。
 
@@ -259,10 +267,10 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | ファイルの位置指定（`io.read_at`・`io.seek`・`io.position`・`fs.write_at`） | ✅ (`--policy`) | ✅ (`--policy`、Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | ストリームの圧縮とアーカイブ（`compress.gzip_reader`・`archive.tar_reader` など） | ✅ | ✅ (Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅（Node.js、`environment` 権限） | ❌ | ❌ |
-| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️（`network` 権限で `Http.get`、Node.js では `Http.request` も可） | ❌ | ❌ |
-| TCP サーバー（`Tcp.listen`、`Tcp.accept`、`Tcp.read_exact`） | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Node.js) | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ✅ | ✅ | ✅ (CLI) | ❌ | ✅ (Node.js) | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, HTTPS, TCP, UDP, DNS) | ❌ | ⚠️（`network` 権限で `Http.get`、Node.js では `Http.request` も可） | ❌ | ❌ |
+| TCP サーバー（`Tcp.listen`、`Tcp.accept`） | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Windows では `Sys.*` のみ](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `extern "C"` の関数呼び出し（[出力配列、8 引数まで](../../guide/async/#c-関数を宣言する)） | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |

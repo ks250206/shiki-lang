@@ -450,6 +450,17 @@ jobs:
         with:
           name: shiki-linux-release-bin
           path: target/release
+      - name: Build loopback HTTPS test host
+        working-directory: crates/shiki-wasip2-https-test-host
+        run: |
+          cargo fetch --locked
+          cargo build --locked --offline
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-wasip2-https-test-host
+          path: crates/shiki-wasip2-https-test-host/target/debug/shiki-wasip2-https-test-host
+          retention-days: 1
+          if-no-files-found: error
       - name: Archive embedded Stage 2 WASI test binaries
         env:
           SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
@@ -633,8 +644,14 @@ jobs:
           name: shiki-stage2-standalone
           path: target/selfhost-bootstrap/standalone
       - run: chmod +x target/selfhost-bootstrap/standalone/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasip2-https-test-host
+          path: ${{ runner.temp }}/https
+      - run: chmod +x "$RUNNER_TEMP/https/shiki-wasip2-https-test-host"
       - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
         env:
+          SHIKI_HTTPS_TEST_HOST: ${{ runner.temp }}/https/shiki-wasip2-https-test-host
           SHIKI_REQUIRE_WASI: '1'
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
         run: |

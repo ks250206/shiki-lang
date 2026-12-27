@@ -1531,10 +1531,14 @@ fn wasm_build_cache_replays_preview1_link_diagnostics() {
     let dir = tmp.path();
     fs::write(
         dir.join("main.shiki"),
-        include_str!("../../../benchmarks/wasm/http.shiki"),
+        r#"async fn main() -> Result[Unit, String] effects { Async, Network } {
+  let stream = (await Tcp.connect("127.0.0.1:1"))?
+  Ok(())
+}
+"#,
     )
     .unwrap();
-    let build = || {
+    let build = |target: &str, output: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
         command
             .current_dir(dir)
@@ -1547,21 +1551,48 @@ fn wasm_build_cache_replays_preview1_link_diagnostics() {
                 "build",
                 "main.shiki",
                 "--target",
-                "wasm",
+                target,
                 "--pipeline",
                 "core",
                 "-o",
-                "out.wasm",
+                output,
             ]);
         command
     };
-    let cold = build().env("SHIKI_CACHE_TRACE", "1").output().unwrap();
+    let preview1 = || build("wasm", "out.wasm");
+    let cold = preview1().env("SHIKI_CACHE_TRACE", "1").output().unwrap();
     assert!(!cold.status.success());
     let log = String::from_utf8(cold.stderr).unwrap();
-    assert!(cache_entry(dir, &log, "graph build").is_file(), "{log}");
-    let warm = build().env("SHIKI_CACHE_TRACE", "1").output().unwrap();
-    let bypass = build().arg("--no-cache").output().unwrap();
+    let graph = cache_entry(dir, &log, "graph build");
+    assert!(!graph.exists() && !dir.join("out.wasm").exists(), "{log}");
+
+    // Preview 1 now rejects network operations before writing a graph.
+    // Model an older cache entry with the same source's unlinked Preview 2
+    // module. The Preview 1 linker must still reject it on a cache hit.
+    let p2 = ok(build("wasip2", "component.wasm")
+        .env("SHIKI_CACHE_TRACE", "1")
+        .output()
+        .unwrap());
+    let entry = fs::read(cache_entry(dir, &p2, "graph build")).unwrap();
+    replace_payload(&graph, std::str::from_utf8(&entry[32..]).unwrap());
+    let trace = dir.join("warm.jsonl");
+    let warm = preview1()
+        .env("SHIKI_CACHE_TRACE", "1")
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .output()
+        .unwrap();
+    let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    assert!(
+        route["events"].as_array().unwrap().iter().any(|e| {
+            e["event"] == "stage2_rejected" && e["phase"] == "link" && e["code"] == "SHK-B001"
+        }),
+        "{route}"
+    );
+    assert!(!dir.join("out.wasm").exists());
+    let bypass = preview1().arg("--no-cache").output().unwrap();
     assert!(!warm.status.success());
+    assert_eq!(cold.status, bypass.status);
+    assert_eq!(cold.stdout, bypass.stdout);
     assert_eq!(warm.status, bypass.status);
     assert_eq!(warm.stdout, bypass.stdout);
     let hit = String::from_utf8(warm.stderr).unwrap();
@@ -1578,7 +1609,9 @@ fn wasm_build_cache_replays_preview1_link_diagnostics() {
     let error = String::from_utf8(bypass.stderr).unwrap();
     assert!(
         error.contains("SHK-B001")
-            && error.contains("WASI network operations require --target wasip2"),
+            && error.contains(
+                "unsupported WASI network operation Tcp.connect (requires --target wasip2)"
+            ),
         "{error}"
     );
     assert!(!dir.join("out.wasm").exists());

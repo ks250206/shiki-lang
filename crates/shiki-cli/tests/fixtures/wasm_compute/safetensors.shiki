@@ -1,0 +1,65 @@
+// The header length is a little-endian u64. Test headers fit in two bytes.
+import std.ai
+import std.safetensors as st
+import std.numpy as np
+
+fn file(header: String, data: Array[Int]) -> Array[Int] {
+  let h = Bytes.utf8(header).unwrap()
+  [h.len() % 256, h.len() / 256, 0, 0, 0, 0, 0, 0].concat(h).concat(data)
+}
+
+fn main() effects { Console } {
+  let f32 = [0, 0, 160, 63]
+  let one = r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"""
+  let valid = file(one, f32)
+  assert Safetensors.load(valid, "x").unwrap() == ("F32", [1], [1.25])
+  assert np.values(st.load_as(valid, "x", "F32", [1]).unwrap()) == [1.25]
+  assert st.load_as(valid, "x", "F64", [1]).is_err()
+  assert st.load_as(valid, "x", "F32", [1, 1]).is_err()
+  let model = file(r"""{
+    "embedding":{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]},
+    "output":{"dtype":"F32","shape":[1,1],"data_offsets":[4,8]},
+    "query":{"dtype":"F32","shape":[1,1],"data_offsets":[8,12]},
+    "key":{"dtype":"F32","shape":[1,1],"data_offsets":[12,16]},
+    "value":{"dtype":"F32","shape":[1,1],"data_offsets":[16,20]},
+    "positions":{"dtype":"F32","shape":[1,1],"data_offsets":[20,24]}
+  }""", Array.filled(24, 0))
+  let tokens = ai.tokenizer(["x"]).unwrap()
+  assert st.load_transformer(model, tokens, 1).unwrap().heads == 1
+  assert st.load_transformer(model, tokens, 2).is_err()
+  let saved = Safetensors.save_cnn("重み", [0.5, -2.0]).unwrap()
+  assert Safetensors.load_cnn(saved).unwrap() == ("重み", [0.5, -2.0])
+  assert Safetensors.load(saved, "parameters").unwrap() == ("F64", [2], [0.5, -2.0])
+  println(Safetensors.save_cnn("x", [1.0 / 0.0]))
+  println(Safetensors.load_cnn(valid))
+  println(Safetensors.load(valid, "missing"))
+  println(Safetensors.load([256], "x"))
+  println(Safetensors.load([2, 0], "x"))
+  println(Safetensors.load([255, 0, 0, 0, 0, 0, 0, 0], "x"))
+  println(Safetensors.load([2, 0, 0, 0, 0, 0, 0, 0, 255, 255], "x"))
+  println(Safetensors.load(file("{!}", []), "x"))
+  println(Safetensors.load(file(r"""{"x":{"dtype":"F32","shape":[-0],"data_offsets":[0,0]}}""", []), "x"))
+  println(Safetensors.load(file(one, [0, 0, 0]), "x"))
+  println(Safetensors.load(file(one, f32.push(1)), "x"))
+  println(Safetensors.load(file(one, [0, 0, 128, 127]), "x"))
+  for header in [
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[1,5]}}""",
+    r"""{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}""",
+    r"""{"x":{"dtype":"F64","shape":[1],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"I32","shape":[1],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"F32","shape":[-1],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"F32","shape":[1.0],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"F32","shape":[65537],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"F32","shape":[256,257],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"\u0078":{}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"y":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"__metadata__":{"bad":1}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"__metadata__":{"bad":-0}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"__metadata__":{"a":"1","\u0061":"2"}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"shape":[1],"data_offsets":[0,4]}}""",
+  ] {
+    println(Safetensors.load(file(header, f32), "x"))
+  }
+  let two = r"""{"y":{"dtype":"F32","shape":[1],"data_offsets":[4,8]},"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"""
+  println(Safetensors.load(file(two, f32.concat([0, 0, 192, 127])), "x"))
+}

@@ -26,9 +26,9 @@ function jsonUtf8Length(s, start = 0, end = s.length) {
   return bytes;
 }
 
-class JsonValueError extends Error {}
+export class JsonValueError extends Error {}
 
-class JsonTapeReader {
+export class JsonTapeReader {
   constructor(text) {
     this.text = text;
     this.remaining = JSON_MAX_VALUES;
@@ -100,13 +100,16 @@ class JsonTapeReader {
         if (this.text[cur] !== ",") this.fail("expected ',' or '}' in JSON object");
         cur++;
       }
-      const seen = new Set();
-      for (const [key] of entries) {
-        if (seen.has(key)) this.fail("duplicate JSON object key: " + key);
-        seen.add(key);
-      }
+      this.checkKeys(entries, depth);
     }
     return [{ k: 6, v: entries }, cur + 1];
+  }
+  checkKeys(entries) {
+    const seen = new Set();
+    for (const [key] of entries) {
+      if (seen.has(key)) this.fail("duplicate JSON object key: " + key);
+      seen.add(key);
+    }
   }
   number(i) {
     const t = this.text;

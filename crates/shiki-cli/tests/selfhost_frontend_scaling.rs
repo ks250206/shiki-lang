@@ -367,6 +367,29 @@ fn u#[X: T#](x: X, y: dyn T#) -> Int { x.t#() + y.t#() }",
     ]);
 }
 
+/// #842: reading each local used to retain every root signature in the
+/// package. Lower through Core so we measure the lookup after type checking.
+#[test]
+fn local_reads_do_not_scan_all_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locals.shiki");
+    let found = superlinear("local reads", true, |n| {
+        let mut src = String::new();
+        for i in 0..n {
+            writeln!(src, "fn f{i}(x: Int) -> Int {{ x }}").unwrap();
+        }
+        let values = vec!["a"; 2 * n].join(", ");
+        writeln!(src, "fn main() {{\n  let a = 1\n  let _ = [{values}]\n}}").unwrap();
+        fs::write(&path, src).unwrap();
+        counts(
+            Command::new(compiler())
+                .args(["build", "--target", "native", "--emit", "core"])
+                .arg(&path),
+        )
+    });
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
 /// The gate must reject the defect it exists for: a state that is kept while
 /// its successor is built makes every append copy the whole array.
 #[test]

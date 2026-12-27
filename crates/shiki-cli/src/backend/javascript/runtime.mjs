@@ -8,7 +8,16 @@ function fail(span, code, message) {
 // ADR 0128: a built module run as a program reports a runtime error as
 // `shiki run` does, as `path:line:column: error[CODE]: message`, and sets
 // the exit code. Other exceptions propagate unchanged.
+class CliExit {
+  constructor(code) { this.status = code; }
+}
+function cliExited(e) {
+  if (!(e instanceof CliExit)) return false;
+  process.exitCode = e.status;
+  return true;
+}
 function reportFailure(e, sources, shifted = []) {
+  if (cliExited(e)) return;
   e = overflow(e);
   if (typeof e?.code !== "string" || !e.code.startsWith("SHK-") || typeof e.span !== "string") throw e;
   let [file, start] = e.span.split(":").map(Number);
@@ -3430,13 +3439,21 @@ function toJS(type, value) {
     case "function": return expose(value, type.slice(1), false);
   }
 }
-function expose(fn, [params, result], asynchronous, host = false) {
+function expose(fn, [params, result], asynchronous, host = false, typed = false) {
   function call(args, ctx = root()) {
     if (args.length !== params.length) throw new TypeError("expected " + params.length + " arguments");
     return fn(ctx, ...params.map((t, i) => fromJS(t, args[i])));
   }
   if (asynchronous) return async (...args) => {
     const options = host && args.length === params.length + 1 ? args.pop() : undefined;
+    if (typed) {
+      if (!Array.isArray(options?.args) || ["stdout", "stderr", "exit"].some(k => typeof options[k] !== "function"))
+        fail("0:0:0", "SHK-B001", "typed CLI requires args, stdout, stderr and exit");
+      const ctx = { ...root(), emit: options.stdout, error: options.stderr,
+        host: { args: fromJS(["array", "String"], options.args), command: false } };
+      try { return toJS(result, await call(await Promise.all(args), ctx)); }
+      catch (e) { if (e instanceof CliExit) return options.exit(e.status); throw e; }
+    }
     const values = await Promise.all(args);
     if (options === undefined) return toJS(result, await call(values));
     return withHost(options, async ctx => toJS(result, await call(values, ctx)));

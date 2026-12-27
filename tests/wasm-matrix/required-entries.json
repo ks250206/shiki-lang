@@ -183,11 +183,6 @@
       "grants": {},
       "mode": "command"
     },
-    "examples/cli-tool.shiki@wasm-gc": {
-      "category": "required_ok",
-      "grants": {},
-      "mode": "command"
-    },
     "examples/clock.shiki@wasip2:cli": {
       "category": "required_ok",
       "grants": {

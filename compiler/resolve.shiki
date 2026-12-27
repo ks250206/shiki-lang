@@ -1674,6 +1674,9 @@ pub fn hidden_name(dep: Module, v: Visibility, package: String) -> Option[String
 
 pub fn check_member(dep: Module, package: String, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
   let path = dep.path
+  if path == "std.cli" && raw == "parse" && kind == "value" && !dep.values.contains_key(raw) {
+    return Ok(())
+  }
   let table = if kind == "type" { dep.types } else if kind == "effect" { dep.program.effect_visibility } else { dep.values }
   match table.get(raw) {
     Some(v) => match hidden_name(dep, v, package) {
@@ -2444,6 +2447,18 @@ pub fn type_name(g: Globals, m: Int, text: String) -> Option[String] {
 // The checker's name of a function or constructor written in `m`.
 // The raw fallback can resolve to file 0 in any module. Consequently
 // incremental.shiki includes the entry surface in every module key.
+// The bundled module exports parse intrinsically (the seed's link.rs).
+pub fn cli_parse(g: Globals, m: Int, text: String) -> Bool {
+  if text == "Cli.parse" || text == "Cli@parse" && type_name(g, m, "Cli").is_none() {
+    return true
+  }
+  if !text.ends_with("parse") {
+    return false
+  }
+  let (home, raw) = origin(g, m, text)
+  raw == "parse" && g.modules[home].path == "std.cli" && !g.modules[home].values.contains_key(raw)
+}
+
 pub fn value_name(g: Globals, m: Int, text: String) -> String {
   let (owner, raw) = origin(g, m, text)
   let prefix = g.modules[owner].prefix
@@ -4190,6 +4205,11 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
     }
   }
   Ok(g)
+}
+
+// A local nominal declaration takes precedence over the layout (ADR 0109).
+pub fn builtin_soa(g: Globals) -> Bool {
+  !g.records.contains_key("Soa") && !g.enums.contains_key("Soa")
 }
 
 pub fn soa_row(g: Globals, site: Loc, row: Ty) -> Result[Unit, Problem] {

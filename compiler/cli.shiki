@@ -16,6 +16,7 @@ import incremental
 import infer
 import ir
 import check
+import cli_schema
 import async_legacy
 import core_json
 import core_bin
@@ -372,7 +373,7 @@ fn confirm_stage2(pkg: Package) -> Package {
     return pkg
   }
   match resolve.load_with(pkg.sources, pkg.parsed) {
-    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules), ..pkg },
+    Ok(modules) => Package { stage2_reason: stage2_req.after_lexing(pkg.sources, modules), ..pkg },
     Err(_) => pkg,
   }
 }
@@ -381,7 +382,7 @@ fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
   if pkg.stage2_reason != "" {
     return pkg
   }
-  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules), ..pkg }
+  Package { stage2_reason: stage2_req.after_lexing(pkg.sources, checked.g.modules), ..pkg }
 }
 
 async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
@@ -590,6 +591,11 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   // package before compiling it or considering a runner.
   // A limit that ADR 0367 states for messages on Wasm is the final answer.
   if wasmgc.limit(d) {
+    return false
+  }
+  // The seed cannot import the GC science facade. Rechecking there would
+  // replace the unsupported operation diagnostic with a missing import.
+  if d.code == "SHK-B001" && d.message.starts_with("unsupported Core " + lower.GC_SCIENCE) {
     return false
   }
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002" || d.code == "SHK-M001"
@@ -952,10 +958,22 @@ struct Specialized {
   changed: Bool,
 }
 
+// Codec generation and argument adaptation edit modules in place or append
+// new ones. Keep only discovery trees whose exact input survived the edit.
+// Reordering itself is harmless: trees are keyed by path, not by file ID.
+fn unchanged_trees(parsed: Map[String, ast.Program], before: Array[(String, String)], after: Array[(String, String)]) -> Map[String, ast.Program] {
+  let mut trees = parsed
+  for (i, source) in before.iter().enumerate() {
+    if i >= after.len() || source != after[i] { trees = trees.remove(source.0.split("\0")[0]) }
+  }
+  trees
+}
+
 async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(String, String)], initial: origins.Origins, shelf: String, direct: Bool, wasi: Bool, entry: String, json: Bool, action: String, tests: Array[String]) -> Result[Specialized, String] effects { Async, FileSystem } {
   let mut rewritten = initial
   let mut codec_entries: Map[String, String] = Map.new()
   let mut cur_sources = bound
+  let mut parsed = if direct { unchanged_trees(pkg.parsed, pkg.sources, bound) } else { Map.new() }
   let mut cur_checked = checked
   let mut files = pkg.files
   let mut traces = pkg.trace_files
@@ -1013,9 +1031,10 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     // order of the file ids, and lead each id to its written file. Injected
     // providers follow the files of the user, with their module keys as
     // paths, including for --explain with --no-dbg.
-    let (order, trees) = resolve.order(sources)
+    let (order, trees) = resolve.order_with(sources, unchanged_trees(parsed, cur_sources, sources))
     let ordered = order.iter().map(fn(i: Int) { sources[i] }).collect()
     if ordered == cur_sources {
+      parsed = trees
       converged = true
       break
     }
@@ -1034,13 +1053,14 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let (next, adapted) = check.prepare_with(ordered, trees).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(origins.problem(placed, d), listed, entry, json) })?
     rewritten = origins.then(rewritten, origins.from_adapted(adapted.origins))
     cur_checked = origins.checked(rewritten, next)
+    parsed = unchanged_trees(trees, ordered, adapted.files)
     cur_sources = adapted.files
   }
   if !converged {
     let limit_problem = resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "codec generic specialization did not converge (polymorphic recursion or specialization limit exceeded)")
     return Err(sourcemap.diagnostic(limit_problem, files, entry, json))
   }
-  let pkg = if changed { Package { sources: cur_sources, files, trace_files: traces, parsed: Map.new(), ..pkg } } else { pkg }
+  let pkg = if changed { Package { sources: cur_sources, files, trace_files: traces, parsed, ..pkg } } else { pkg }
   Ok(Specialized { pkg, checked: cur_checked, rewritten, entries: codec_entries, changed })
 }
 
@@ -1049,6 +1069,18 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
     return Ok(Specialized { pkg, checked, rewritten: origins.none(), entries: Map.new(), changed: false })
   }
   await specialize_codecs(pkg, checked, normalized.files, origins.none(), "\0native:", true, false, entry, json, action, tests)
+}
+
+// The shelf is also the cache namespace for bundled standard modules.
+fn provider_shelf(backend: String, wasi: Bool, gc: Bool) -> String {
+  match backend {
+    "jit" => "jit",
+    "native" => "\0native:",
+    "wasip2" => "\0wasip2:",
+    _ if wasi => "\0wasi:",
+    _ if gc => "\0wasm:",
+    _ => "",
+  }
 }
 
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
@@ -1517,7 +1549,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !library && !wasi && !["native", "jit", "interpreter", "js", "wasm-gc", "gpu"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
-  if !default_interpreter && !wasi && !["native", "js"].contains(backend) && !argv.is_empty() {
+  if !default_interpreter && !wasi && !["native", "js", "wasm-gc"].contains(backend) && !argv.is_empty() {
     return Err("error: target does not accept arguments")
   }
   if has_policy {
@@ -1557,7 +1589,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   // Where the bundled modules come from: compiled providers on Native and WASI,
   // and Shiki code above a JavaScript host on wasm-gc (ADR 0371).
-  let shelf = if backend == "jit" { "jit" } else if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
+  let shelf = provider_shelf(backend, wasi, gc)
   let pkg = if check_tests {
     let root = sourcemap.parent(entry)
     let tests_dir = graph.roots.get("tests:").unwrap_or("")
@@ -1565,12 +1597,43 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true, report)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
+  // Typed CLI calls are a backend requirement only. Keep the original source
+  // for the interpreter (including host preflight for --policy).
+  let cli_target = if webgpu { "webgpu" } else if action == "check" { for_host_meta.split(":").last().unwrap_or("") } else { backend }
+  // Proofs consume authored functions. Companion benchmarks select their own
+  // roots, so main's command requirements do not apply to their preflight.
+  let cli_action = action != "prove" && !for_host_meta.starts_with("prove:") && !for_host_meta.starts_with("bench:")
+  let typed = if cli_action && !bootstrap && !default_interpreter && cli_target != "interpreter" && stage2_req.typed_cli(pkg.sources) {
+    let legacy = pipeline == "legacy" || for_host.contains("--pipeline legacy")
+    let core_only = pipeline == "core" || pkg.stage2_reason != ""
+    match cli_schema.expand(pkg.sources, pkg.files, await Fs.read_text("\0version")?, await Fs.read_text("\0cli-parser")?, entry, cli_target, legacy, core_only) {
+      Ok(x) => x,
+      Err(d) => return Err(await refused(d, pkg, entry, json)),
+    }
+  } else { None }
+  if gc && !argv.is_empty() {
+    return Err("error: target does not accept arguments")
+  }
+  let pkg = if let Some(expanded) = typed {
+    if cli_target == "js" {
+      if let Err(d) = check.check_package(expanded.files) {
+        return Err(await refused(origins.problem(origins.from_adapted(expanded.origins), d), pkg, entry, json))
+      }
+      let _ = await prepare_host(pkg.sources, expanded)?
+      if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() {
+        return Ok(())
+      }
+      return Err("SHK-B001 typed CLI requires the Node.js command driver")
+    }
+    Package { sources: expanded.files, parsed: Map.new(), stage2_reason: "typed CLI", ..pkg }
+  } else { pkg }
   // A bundled module can contain dynamic declarations (e.g. std.octets).
   // Confirm them against the entire graph once, including user shadowing.
-  let reason_key = if action == "build" && (wasi || gc) && pkg.cache && pkg.has_dynamic && pkg.stage2_reason == "" {
-    await incremental.graph(pkg.sources, pkg.files, [], ["wasm-requirement", backend])
+  let native_run = action == "run" && backend == "native"
+  let reason_key = if (native_run || action == "build" && (wasi || gc)) && pkg.cache && pkg.has_dynamic && pkg.stage2_reason == "" {
+    await incremental.graph(pkg.sources, pkg.files, [], [if native_run { "native-requirement" } else { "wasm-requirement" }, backend])
   } else { "" }
-  let confirmed = await incremental.read("wasm requirement", reason_key) == "clear"
+  let confirmed = await incremental.read(if native_run { "native requirement" } else { "wasm requirement" }, reason_key) == "clear"
   let pkg = if confirmed { pkg } else { confirm_stage2(pkg) }
   if !confirmed && pkg.stage2_reason == "" { await incremental.write(reason_key, "clear") }
   await mark_no_handoff(pkg)
@@ -1711,13 +1774,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut translated = false
   let mut bound = pkg.sources
   // The way from the text that `checked` counts in to the files as written.
-  let mut rewritten = origins.none()
+  let cli_origins = match typed { Some(adapted) => origins.from_adapted(adapted.origins), None => origins.none() }
+  let mut rewritten = cli_origins
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare_reported(pkg.sources, pkg.parsed, scope, report) {
       Ok((checked, normalized)) => {
         if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
         bound = normalized.files
-        rewritten = origins.from_adapted(normalized.origins)
+        rewritten = origins.then(cli_origins, origins.from_adapted(normalized.origins))
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {
             match async_legacy.specialize(checked, main, fault) {
@@ -1733,6 +1797,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if report && key != "" && cached == "" {
           await incremental.store_skipped("graph", "check_failed", 1)
         }
+        let d = origins.problem(cli_origins, d)
         let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
@@ -1809,7 +1874,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // The package without generated codecs, which another front end compiles.
   let original_pkg = pkg
   // The way from the text of `pkg.sources`, which later passes check again.
-  let mut before = origins.none()
+  let mut before = cli_origins
   let mut codec_entries: Map[String, String] = Map.new()
   let direct_codecs = !bootstrap && (backend == "native" || backend == "interpreter")
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
@@ -1919,6 +1984,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         },
       }
       data = wasm_code.hex(bytes)
+      if typed.is_some() && backend == "wasip2" { map = "cli-exit-0.2.12" }
     }
     if key != "" && cached == "" && !data.contains("\0") {
       let marker = if wasi && translated { "host\0" } else { "" }
@@ -1951,8 +2017,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)
+        let parsed = pkg.parsed
         let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) {
-          let (c, adapted) = check.prepare(sources).map_err(fn(e: resolve.Problem) { origins.problem(base, e) })?
+          let (c, adapted) = check.prepare_with(sources, parsed).map_err(fn(e: resolve.Problem) { origins.problem(base, e) })?
           let c = origins.checked(base, c)
           let core = if direct { lower.native_with_codecs(c, listed, codec_entries) } else { lower.from_checked(c, false, listed) }
           let whole = origins.then(base, origins.from_adapted(adapted.origins))

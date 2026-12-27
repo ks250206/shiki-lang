@@ -32,7 +32,7 @@ fn generate_mode(
     checked: &Checked<'_>,
     autodiff: bool,
 ) -> Fallible<(Module, bool)> {
-    let functions = program
+    let functions: HashMap<_, _> = program
         .functions
         .iter()
         .enumerate()
@@ -115,6 +115,20 @@ fn generate_mode(
             None => vec![(key, id)],
         })
         .collect();
+    // Only a module with the generated scanner needs the reverse call graph.
+    let scanners: Vec<_> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            let name = &f.name.text;
+            name.rsplit("::").next() == Some("shikiCliScan")
+                && functions.contains_key(
+                    format!("{}shikiCliCall0", name.trim_end_matches("shikiCliScan")).as_str(),
+                )
+        })
+        .map(|(i, _)| format!("f{i}"))
+        .collect();
     let mut lower = Lower {
         checked,
         module: Module::new(),
@@ -134,6 +148,7 @@ fn generate_mode(
         pending: Vec::new(),
         origin: HashMap::new(),
         current: None,
+        callers: CliCallers((!scanners.is_empty()).then(HashMap::new)),
         units: units(program, &defaults),
         used_methods: hooks
             .iter()
@@ -190,6 +205,8 @@ fn generate_mode(
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
     // The program's own functions start from its entry and exports.
+    let mut exports = Vec::new();
+    let mut lowered = HashSet::new();
     for (i, f) in program
         .functions
         .iter()
@@ -197,10 +214,30 @@ fn generate_mode(
         .filter(|(_, f)| (f.name.span.file == 0 || f.name.text == "main") && root(f))
     {
         let id = format!("f{i}");
-        lower.function(f, &id)?;
+        lower.lower_unit(f, id.clone())?;
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
         if name == "main" || f.name.public && !name.contains('@') {
-            bindings::export(&mut lower.module, checked, f, &id, name)?;
+            if scanners.is_empty() {
+                bindings::export(&mut lower.module, checked, f, &id, name, false)?;
+            } else {
+                exports.push((f, id, name));
+            }
+        }
+    }
+    // Follow the emitter's resolved references, including shared helpers,
+    // methods and cycles. Unrelated Console exports keep their usual ABI.
+    if !scanners.is_empty() {
+        settle(&mut lower, program, &defaults, &mut lowered)?;
+        let commands = lower.callers.reaching(scanners);
+        for (f, id, name) in exports {
+            bindings::export(
+                &mut lower.module,
+                checked,
+                f,
+                &id,
+                name,
+                commands.contains(&id),
+            )?;
         }
     }
     for (path, span) in std::mem::take(&mut lower.module.binding_ctors) {
@@ -215,7 +252,6 @@ fn generate_mode(
     // Methods in imported modules follow the same rule: an `impl` there may
     // also wrap host operations this target cannot run, so lower a method only
     // once emitted code calls it. Methods of the program itself are lowered.
-    let mut lowered = HashSet::new();
     settle(&mut lower, program, &defaults, &mut lowered)?;
     // A static hook reached only through a generic witness (`T.parse(s)`)
     // is registered when this target can run it; an imported one that wraps
@@ -353,8 +389,14 @@ fn generate_mode(
             "digestOp(",
             super::strip_esm_export(include_str!("digest.mjs")),
         ),
-        ("tensorFactor(", include_str!("linalg.mjs")),
-        ("linearOp(", include_str!("linalg.mjs")),
+        (
+            "tensorFactor(",
+            super::strip_esm_export(include_str!("linalg.mjs")),
+        ),
+        (
+            "linearOp(",
+            super::strip_esm_export(include_str!("linalg.mjs")),
+        ),
         (
             "compressOp(",
             super::strip_esm_export(include_str!("compress.mjs")),
@@ -462,6 +504,33 @@ fn settle(
     }
 }
 
+/// Record every edge, including calls to functions already queued for emission.
+/// The diagnostic origin map only records the first caller.
+struct CliCallers(Option<HashMap<String, Vec<String>>>);
+
+impl CliCallers {
+    fn record(&mut self, caller: &Option<String>, callee: &str) {
+        if let (Some(edges), Some(caller)) = (&mut self.0, caller) {
+            edges
+                .entry(callee.to_owned())
+                .or_default()
+                .push(caller.clone());
+        }
+    }
+
+    fn reaching(&mut self, mut pending: Vec<String>) -> HashSet<String> {
+        let mut callers = self.0.take().unwrap_or_default();
+        let mut commands = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if let Some(parents) = callers.remove(&id) {
+                pending.extend(parents);
+            }
+            commands.insert(id);
+        }
+        commands
+    }
+}
+
 struct Lower<'a> {
     checked: &'a Checked<'a>,
     module: Module,
@@ -476,6 +545,7 @@ struct Lower<'a> {
     origin: HashMap<String, (Option<String>, Span)>,
     /// The function or method being lowered, by its emitted id.
     current: Option<String>,
+    callers: CliCallers,
     /// Whether each function or method id comes from the standard library,
     /// and its name for messages (`std.serde.Value.to_json`).
     units: HashMap<String, (bool, String)>,
@@ -1133,12 +1203,14 @@ fn literal(value: &Literal, span: Span) -> Fallible<String> {
 impl Lower<'_> {
     fn reference(&mut self, name: &str, span: Span) -> Option<String> {
         let &i = self.functions.get(name)?;
+        let id = format!("f{i}");
+        self.callers.record(&self.current, &id);
         if !self.needed[i] {
             self.needed[i] = true;
             self.pending.push(i);
-            self.reached(format!("f{i}"), span);
+            self.reached(id.clone(), span);
         }
-        Some(format!("f{i}"))
+        Some(id)
     }
 
     /// A typed `Json.*` or `Csv.*` call: the checker's data shape of the call becomes
@@ -1230,6 +1302,7 @@ impl Lower<'_> {
 
     /// Mark a method id as called by emitted code at `span`.
     fn use_method(&mut self, id: &str, span: Span) {
+        self.callers.record(&self.current, id);
         if self.used_methods.insert(id.to_owned()) {
             self.reached(id.to_owned(), span);
         }
@@ -2652,6 +2725,10 @@ impl Lower<'_> {
             | "Env.list"
             | "Random.bytes"
             | "Cli.args"
+            | "Cli.stderr"
+            | "Cli.exit"
+            | "Cli.read_line"
+            | "Cli.is_terminal"
             | "Task.sleep"
             | "Clock.now_millis"
             | "Clock.monotonic_nanos" => {
@@ -3144,6 +3221,7 @@ impl Lower<'_> {
                     None => true,
                 };
                 if method == op && candidate {
+                    self.callers.record(&self.current, id);
                     if self.used_methods.insert(id.clone()) {
                         let caller = self.current.clone();
                         self.origin.entry(id.clone()).or_insert((caller, span));

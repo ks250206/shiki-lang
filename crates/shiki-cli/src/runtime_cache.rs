@@ -33,6 +33,20 @@ fn create_private(path: &Path) -> Option<()> {
     builder.create(path).ok()
 }
 
+/// Check the entry itself using symlink_metadata, never the target of a link.
+fn owned_directory(info: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        if info.uid() != user {
+            return false;
+        }
+    }
+    info.is_dir()
+}
+
 /// A directory, not a link, that only the user can write. On Windows the
 /// user's local application data has a per-user ACL.
 fn private(path: &Path) -> bool {
@@ -40,15 +54,10 @@ fn private(path: &Path) -> bool {
         return false;
     };
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let user = unsafe { libc::geteuid() };
-        if info.uid() != user || info.mode() & 0o022 != 0 {
-            return false;
-        }
+    if std::os::unix::fs::MetadataExt::mode(&info) & 0o022 != 0 {
+        return false;
     }
-    info.is_dir()
+    owned_directory(&info)
 }
 
 fn field(h: &mut Sha256, data: &[u8]) {
@@ -190,10 +199,30 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn publish(path: &Path, obj: &Path) -> io::Result<()> {
-    let tmp = tempfile::tempdir_in(path.parent().unwrap())?;
+    let parent = path.parent().unwrap();
+    if !private(parent) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let builder = &mut tempfile::Builder::new();
+    // The published directory must pass private() even with umask 0002.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let tmp = builder.tempdir_in(parent)?;
     let bytes = fs::read(obj)?;
     fs::write(tmp.path().join("runtime.o"), &bytes)?;
     fs::write(tmp.path().join("sha256"), Sha256::digest(&bytes))?;
+    // Older versions published group-writable directories under umask 0002.
+    // Never read their contents. Under the per-key lock we can replace our
+    // own directory in a private parent, including a corrupt private entry.
+    match fs::symlink_metadata(path) {
+        Ok(info) if owned_directory(&info) => fs::remove_dir_all(path)?,
+        Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     fs::rename(tmp.path(), path)?;
     let _ = tmp.keep();
     Ok(())
@@ -227,9 +256,6 @@ pub fn compile(command: &mut Command, dir: &Path) -> io::Result<Option<Output>> 
     }
     let output = command.output()?;
     if output.status.success() {
-        if private(&path) {
-            let _ = fs::remove_dir_all(&path);
-        }
         let _ = publish(&path, &obj);
     }
     Ok(Some(output))

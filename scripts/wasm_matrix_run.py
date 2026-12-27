@@ -492,7 +492,9 @@ def run_wasi(item, stage, artifact):
     grants = item.get("grants", {})
     with artifact.open("rb") as binary:
         component = artifact_format(binary.read(8)) == "component"
-    if not component and any(grants.get(k) for k in ("network", "dns", "udp", "http")):
+    if not component and (
+            any(grants.get(k) for k in ("network", "dns", "udp", "http", "https_hosts"))
+            or any(k in grants for k in ("stream_limit", "idle_timeout_ms", "receive_limit", "max_bytes", "max_connections"))):
         return failed("network requires --target wasip2", stage)
     try:
         args, env = wasi_grants(grants, stage.dir)

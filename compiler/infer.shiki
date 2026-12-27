@@ -1266,7 +1266,7 @@ fn host_fields(record: String) -> Array[String] {
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
   match owner {
     Ty.TyNamed(record, args) => {
-      if record == "Soa" && args.len() == 1 {
+      if record == "Soa" && args.len() == 1 && resolve.builtin_soa(st.g) {
         return Ok(Ty.TyArray(field_type(st, args[0], field)?))
       }
       if resolve.stream_handle(record) {
@@ -1320,7 +1320,7 @@ fn field_hint(st: St, record: String, field: String) -> String {
 
 fn field_reference(st: St, owner: Ty, field: Loc, name: String, t: Ty) -> St {
   match owner {
-    Ty.TyNamed("Soa", rows) if rows.len() == 1 => field_reference(st, rows[0], field, name, t),
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 && resolve.builtin_soa(st.g) => field_reference(st, rows[0], field, name, t),
     Ty.TyNamed(record, _) => match field_decl(st, record, name) {
       Some(f) => note(define(st, field, f.decl), field, t),
       None => st,
@@ -3021,7 +3021,7 @@ fn builtin_method_with(st: St, receiver: Ty, name: String, explicit: Option[Arra
 
 fn builtin_entry(st: St, receiver: Ty, name: String) -> Option[(Ty, Option[Array[(String, Ty)]])] {
   match receiver {
-    Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 && resolve.builtin_soa(st.g) => {
       let row = rows[0]
       let sig = match name {
         "len" => types.function([], Ty.TyInt),
@@ -3891,7 +3891,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
       if ["Quantity", "Complex", "Tensor"].contains(q) {
         return true
       }
-      if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 {
+      if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 && resolve.builtin_soa(st.g) {
         return transferable(st, args[0], marker, seen, template)
       }
       if ["Mutex", "Channel", "Atomic"].contains(q) {
@@ -3989,7 +3989,7 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyUnit => structural,
     Ty.TyNamed("Quantity", _) | Ty.TyNamed("Complex", _) => comparable,
     Ty.TyNamed("Tensor", _) => name == "Display",
-    Ty.TyNamed(q, args) if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], identity),
+    Ty.TyNamed(q, args) if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 && resolve.builtin_soa(st.g) => comparable && implemented(st, args[0], identity),
     Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], identity),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, identity) }),
     // An ordered key (ADR 0091).
@@ -4819,7 +4819,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     return Ok((st, Ty.TyString))
   }
   match t {
-    Ty.TyNamed(record, _) => if record != types.TUPLE && record != "Soa" {
+    Ty.TyNamed(record, _) => if record != types.TUPLE && (record != "Soa" || !resolve.builtin_soa(st.g)) {
       match st.g.methods.get(record) {
         Some(table) => match standard_method(st, t, table, n.text) {
           Some(sig) => {
@@ -5018,7 +5018,7 @@ fn index(st: St, base: Int, at: Int) -> Out {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { Ty.TyInt }))
     },
-    Ty.TyNamed("Soa", rows) if rows.len() == 1 => {
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 && resolve.builtin_soa(st.g) => {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { rows[0] }))
     },
@@ -5266,6 +5266,16 @@ fn task(st: St, v: Int) -> Out {
     },
     Some(ExprKind.Call(n)) => {
       let (written, args) = split_type_arguments(st, e.children)
+      if resolve.cli_parse(st.g, st.m, n.text) {
+        let st = require_label(st, "Console", n.span)?
+        arity(st, n, 0, args.len())?
+        if written.len() > 1 {
+          return Err(type_argument_count(st, n.span, n.text, 1, written.len()))
+        }
+        let (st, data) = if written.is_empty() { fresh(st) } else { (st, written_lowered(st, n.text, written)?[0]) }
+        let result = Ty.TyResult(data, Ty.TyString)
+        return Ok((note(st, loc(st, e.span), result), result))
+      }
       if n.text == "Task.timeout" {
         arity(st, n, 2, args.len())?
         let (st, _) = expect(st, args[0], Ty.TyInt)?
@@ -6243,7 +6253,7 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
   let element = match source {
     v if tensor.sized(v) => tensor.row(v),
     Ty.TyNamed("std.octets.Bytes", _) => Ty.TyInt,
-    Ty.TyNamed("Soa", rows) => rows[0],
+    Ty.TyNamed("Soa", rows) if resolve.builtin_soa(st.g) => rows[0],
     Ty.TyArray(t) => t,
     Ty.TyIter(t) => t,
     Ty.TyDeque(t) => t,
@@ -7108,7 +7118,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           diverges = diverges || i == Ty.TyNever
           tensor.row(v)
         },
-        Ty.TyNamed("Soa", rows) => {
+        Ty.TyNamed("Soa", rows) if resolve.builtin_soa(st.g) => {
           let (next, i) = expect(st, st.arena[p].children[1], Ty.TyInt)?
           st = next
           diverges = diverges || i == Ty.TyNever
@@ -7150,7 +7160,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           return Err(invalid(st, f.span, ".", current))
         }
         match current {
-          Ty.TyNamed("Soa", rows) => match rows[0] {
+          Ty.TyNamed("Soa", rows) if resolve.builtin_soa(st.g) => match rows[0] {
             Ty.TyNamed(q, _) if guarded(st, q) => return Err(fail(st, f.span, "SHK-T012", "a column write skips the invariant of " + q + "; assign whole rows validated by try_from")),
             _ => (),
           },
@@ -7160,7 +7170,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
           _ => (),
         }
         let ft = field_type(st, current, f)?
-        let target = match current { Ty.TyNamed("Soa", rows) => rows[0], _ => current }
+        let target = match current { Ty.TyNamed("Soa", rows) if resolve.builtin_soa(st.g) => rows[0], _ => current }
         if let Ty.TyNamed(q, _) = target {
           if let Some(r) = st.g.records.get(q) {
             if r.home != st.m {
@@ -7175,7 +7185,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
             }
           }
         }
-        let stored = match (current, ft) { (Ty.TyNamed("Soa", _), Ty.TyArray(item)) => item, _ => ft }
+        let stored = match (current, ft) { (Ty.TyNamed("Soa", _), Ty.TyArray(item)) if resolve.builtin_soa(st.g) => item, _ => ft }
         st = field_reference(st, current, loc(st, f.span), f.text, stored)
         ft
       },
@@ -7333,7 +7343,7 @@ fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
     }
   }
   if let Ty.TyNamed(q, args) = t {
-    if q == "Soa" && args.len() == 1 { resolve.soa_row(st.g, l, args[0])? }
+    if q == "Soa" && args.len() == 1 && resolve.builtin_soa(st.g) { resolve.soa_row(st.g, l, args[0])? }
   }
   if (tensor.is_sized(st.g, t) || tensor.is_tensor(t)) && !types.has_var(t) && !types.has_param(t) && types.shape_size(t) == 0 {
     return Err(resolve.problem("SHK-T009", l, "expected " + (if tensor.is_tensor(t) { "1–8 " } else { "" }) + "positive dimensions and at most 1048576 elements"))
@@ -8201,7 +8211,7 @@ fn unordered_float(t: Ty) -> Option[Ty] {
 // their obligations under the impl bounds before checking method bodies.
 fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Problem] {
   let name = resolve.head(written)
-  if !item.derived || !["Ord", "Default"].contains(name) {
+  if !item.derived || !["Ord", "Default", "Hash"].contains(name) {
     return Ok(())
   }
   let owner = resolve.canonical(st.g, st.m, resolve.head(item.target))
@@ -8215,9 +8225,12 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
   if let Some(r) = st.g.records.get(owner) {
     for (index, f) in r.fields.iter().enumerate() {
       if name == "Default" && r.source.fields[index].default_value != None { continue }
+      // ADR 0440 permits BigInt inside a structural key. BigInt itself
+      // still has no Hash instance for direct Map and Set keys.
+      if name == "Hash" && f.ty == Ty.TyNamed("std.exact.BigInt", []) { continue }
       fields = fields.push((f.name, f.ty))
     }
-  } else if name == "Ord" {
+  } else if name == "Ord" || name == "Hash" {
     if let Some(e) = st.g.enums.get(owner) {
       for tag in e.tags {
         for t in st.g.variants.get(owner + "." + tag).unwrap().fields { fields = fields.push((tag, t)) }

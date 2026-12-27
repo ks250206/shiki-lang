@@ -1,15 +1,17 @@
+#[path = "src/backend/wasip2/exit.rs"]
+mod exit;
+
 fn main() {
     emit_guide();
-    // Assemble the adapter once when building the host CLI. wit-component
-    // eliminates the unused exit import along with other unused functions.
+    // Assemble both command adapters once when building the host CLI.
     if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("wasm") {
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         println!("cargo:rerun-if-changed=src/backend/wasip2/adapter.wat");
         let source = include_str!("src/backend/wasip2/adapter.wat");
-        let export = r#"(export "proc_exit" (func $exit-status))"#;
-        assert!(source.contains(export), "missing WASI command exit export");
-        for (name, exit) in [("command", "$exit-status"), ("run", "$exit-code")] {
-            let wat = source.replace(export, &format!(r#"(export "proc_exit" (func {exit}))"#));
+        for (name, wat) in [
+            ("command", source.to_owned()),
+            ("run", exit::numeric(source)),
+        ] {
             let wasm = wat::parse_str(wat).expect("invalid WASI command adapter");
             std::fs::write(out.join(format!("{name}.wasm")), wasm).unwrap();
         }

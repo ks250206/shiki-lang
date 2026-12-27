@@ -1,0 +1,101 @@
+import std.http
+import std.url
+
+// ADR 0459. url.parse has already normalized the host and parsed the port.
+// Check the original spelling too, including network-path redirects.
+fn p2_url(parsed: url.Url, raw: String) -> Result[url.Url, String] {
+  let u = validate_http_url(parsed)?
+  if u.scheme == "https" && is_ip_host(u.host) {
+    return Err("HTTPS requires a DNS hostname")
+  }
+  match raw.split_once("//") {
+    Some((prefix, rest)) if prefix == "" || web_ascii_lower(prefix) == u.scheme + ":" => {
+      let authority = rest.split("/")[0].split("?")[0].split("#")[0]
+      for c in authority.chars() {
+        if c.to_int() > 127 {
+          return Err("invalid URL authority")
+        }
+      }
+      let original = web_ascii_lower(authority)
+      if original != u.host && original != u.host + ":" + effective_port(u).to_string() {
+        return Err("invalid URL authority")
+      }
+    }
+    _ => (),
+  }
+  if u.scheme == "https" {
+    if u.host.byte_len() > 253 {
+      return Err("invalid URL authority")
+    }
+    let mut numeric = false
+    for label in u.host.split(".") {
+      if label.is_empty() || label.byte_len() > 63 || label.starts_with("-") || label.ends_with("-") {
+        return Err("invalid URL authority")
+      }
+      let mut hex = label.starts_with("0x")
+      numeric = true
+      let mut i = 0
+      for c in label.chars() {
+        if c >= 'a' && c <= 'z' {
+          numeric = false
+          if i >= 2 && c > 'f' { hex = false }
+        } else if c == '-' {
+          hex = false
+        } else if c < '0' || c > '9' {
+          return Err("invalid URL authority")
+        }
+        i += 1
+      }
+      numeric = numeric || hex
+    }
+    if numeric {
+      return Err("invalid URL authority")
+    }
+  }
+  Ok(u)
+}
+
+async fn p2_fetch(address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = await Http.request(address, req.method, req.path, req.headers, req.body)?
+  Ok(http.Response { status: status, headers: headers, body: body })
+}
+
+async fn send_single_hop(options: ClientOptions, current_url: url.Url, pinned_addr: Option[String], method: String, headers: Array[(String, String)], body: Array[Int]) -> Result[http.Response, String] effects { Async, Network } {
+  let secure = current_url.scheme == "https"
+  if options.proxy.is_some() {
+    if secure {
+      return Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported")
+    }
+    return Err("permission denied: HTTP proxy")
+  }
+  let req = http.Request { method: method, path: url_request_target(current_url), headers: headers, body: body }
+  match pinned_addr {
+    Some(addr) => {
+      if secure {
+        return Err("WASI HTTP cannot pin an IP address")
+      }
+      return await p2_numeric(addr, req)
+    }
+    None => (),
+  }
+  let address = if secure { "https://" + url_authority(current_url) } else { current_url.host + ":" + effective_port(current_url).to_string() }
+  await p2_fetch(address, req)
+}
+
+async fn p2_numeric(address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let (status, headers, body) = await Http.request(address, req.method, req.path, req.headers, req.body)?
+  Ok(http.Response { status: status, headers: headers, body: body })
+}
+
+// Keep a streaming handler's single response-outparam and abort semantics
+// even when the handler already has the whole response.
+async fn p2_respond_whole(item: StreamIncoming, reply: http.Response) -> Result[Unit, String] effects { Async, Network } {
+  let writer = await respond_stream(item, reply.status, reply.headers, stream_options())?
+  let mut at = 0
+  while at < reply.body.len() {
+    let end = if reply.body.len() - at > 65536 { at + 65536 } else { reply.body.len() }
+    await Io.write(writer, reply.body[at..<end])?
+    at = end
+  }
+  await Io.close(writer)
+}

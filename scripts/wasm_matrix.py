@@ -45,7 +45,7 @@ UNSUPPORTED_FIELDS = ["target", "operation", "reason", "adr", "expected_diagnost
 UNSUPPORTED_KINDS = ["impossible", "out_of_scope"]
 
 LISTENERS = ["Http.listen", "Http.serve_once", "WebSocket.accept"]
-CONNECTIONS = ["Ai.embed", "Http.connect", "Http.get", "Http3.request", "Tcp.connect", "Tcp.exchange",
+CONNECTIONS = ["Ai.embed", "Http.send", "Http.get", "Http3.request", "Tcp.connect", "Tcp.exchange",
                "WebRtc.loopback", "WebSocket.connect"]
 DATABASES = ["EventStore.load", "Sql.query_int", "Sql.transaction"]
 # Every (target, operation, kind, ADR) that ADR 0363 lets be unsupported. An operation joins this list
@@ -56,10 +56,12 @@ ALLOWED_UNSUPPORTED = {
     *(("wasm-gc", op, "out_of_scope", "0363") for op in LISTENERS),
     *((target, op, "out_of_scope", "0363") for target in COMMAND_TARGETS for op in DATABASES),
     *((target, 'extern "C"', "out_of_scope", "0350") for target in COMMAND_TARGETS),
+    ("wasm-gc", "Cli.args", "out_of_scope", "0457"),
     ("wasip2:http", "FileSystem", "impossible", "0337"),
 }
 WASI_GRANTS = {"files", "read_root", "create_root", "modify_root", "write_root", "environment", "env",
-               "clock", "random", "file_limit", "timeout_ms", "system", "network", "dns", "udp", "http"}
+               "clock", "random", "file_limit", "timeout_ms", "system", "network", "dns", "udp", "http",
+               "https_hosts", "stream_limit", "idle_timeout_ms", "receive_limit", "max_bytes", "max_connections"}
 GRANTS = WASI_GRANTS | {"listen", "processes", "sqlite", "webrtc"}
 
 # Minimum required denominators pinned by ADR 0363 / ADR 0373 (#653).
@@ -580,6 +582,10 @@ def points_at_operation(operation, diag, source):
         return False
     data = source.encode()
     text = data[start:end].decode("utf-8", "replace")
+    # ADR 0457 locates the unavailable argument source at the authored typed call.
+    if operation == "Cli.args" and names_operation("std.cli.parse", diag.get("message")):
+        return any(m[1] == "std.cli" and not m[2] and re.fullmatch(
+            re.escape(m[3] or "cli") + r"\.parse\s*\(\s*\)", text) for m in IMPORT.finditer(strip_source(source)))
     if operation.startswith("extern"):
         return "extern" in text or re.search(rf'extern\s+"C"\s+fn\s+{re.escape(text)}\b', source) is not None
     if "." in operation:

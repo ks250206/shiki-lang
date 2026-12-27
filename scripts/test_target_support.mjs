@@ -58,11 +58,9 @@ test('JS runtime executes the documented sparse, compression and UUID operations
   const id = '550e8400-e29b-41d4-a716-446655440000'
   assert.deepEqual(digestOp('Uuid.parse', [id.toUpperCase()]), { tag: 'Ok', fields: [id] })
 
-  // The JS emitter concatenates linalg.mjs with the value constructors.
-  const { runInNewContext } = await import('node:vm')
+  // Use the same kernel exported to the Wasm-GC host.
   const values = await import('../crates/shiki-cli/src/backend/wasmgc/values.mjs')
-  const source = read('crates/shiki-cli/src/backend/javascript/linalg.mjs')
-  const linearOp = runInNewContext(source + '\nlinearOp', { ...values })
+  const { linearOp } = await import('../crates/shiki-cli/src/backend/javascript/linalg.mjs')
   const csr = values.variant('@tuple', [2n, 2n, [0n, 1n, 2n], [1n, 0n], [3, 4]])
   const result = linearOp('Linear.spmv', [csr, [2, 5]])
   assert.equal(result.tag, 'Ok')
@@ -92,7 +90,11 @@ test('full support requires a passing probe or the exact unrelated failure', () 
 
 test('detects status drift, unverified operations and unexplained WASI divergence', () => {
   for (const [slug, column, patch, expected] of [
-    ['safetensors', 'wasip2', { status: 'full' }, /safetensors\/wasip2: full support/],
+    ['safetensors', 'wasip2', { status: 'full' }, /safetensors\/wasip2: expected partial/],
+    ['net', 'wasip2', { operations: { tcp_connect: 'no' } }, /expected tcp_connect to be full/],
+    ['pde', 'wasm_gc', { status: 'no' }, /pde\/wasm_gc: expected partial/],
+    ['web', 'wasip2', { status: 'no' }, /web\/wasip2: expected partial/],
+    ['cli', 'wasm_gc', { status: 'full' }, /cli\/wasm_gc: expected out_of_scope/],
     ['net', 'js', { status: 'full' }, /net\/js: expected no/],
     ['uuid', 'js', { status: 'partial' }, /uuid\/js: expected full/],
     ['uuid', 'wasm', { operations: { v4: 'no' } }, /uuid\/wasm: expected v4 to be full/],

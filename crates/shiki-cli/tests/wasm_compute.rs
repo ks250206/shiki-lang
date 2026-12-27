@@ -107,7 +107,93 @@ fn fixture(name: &str) {
 macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
-fixtures! { unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns interval_elementary }
+fixtures! { linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns interval_elementary }
+
+/// Keep the model, hash check and generation from the example. Wasm-GC
+/// cannot read a file, so supply the same bytes without FileSystem.
+#[test]
+fn in_memory_inference() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inference.shiki");
+    let model = include_bytes!("../../../examples/inference/tiny.safetensors");
+    let source = include_str!("../../../examples/inference/main.shiki")
+        .replace("async fn main", "fn main")
+        .replace("Async, Console, FileSystem", "Console")
+        .replace(
+            r#"await Fs.read_bytes("tiny.safetensors")?"#,
+            &format!("{model:?}"),
+        );
+    fs::write(&path, source).unwrap();
+    assert_eq!(text(&parity(&path, 0).stdout), "式言語。\n");
+}
+
+/// ADR 0456. Confirm the published examples execute through Stage 2 only.
+/// Compare each finite scalar at atol = rtol = 1e-10.
+#[test]
+fn pde_examples() {
+    if !available() {
+        return;
+    }
+    for example in ["diffusion", "main", "poisson"] {
+        let source = root().join(format!("examples/pde/{example}.shiki"));
+        let values = |target| {
+            let out = run(&source, target);
+            assert!(out.status.success(), "{example} on {target}: {out:?}");
+            text(&out.stdout)
+                .lines()
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let expected = values("interpreter");
+        assert!(!expected.is_empty());
+        for target in TARGETS {
+            let actual = values(target);
+            assert_eq!(actual.len(), expected.len());
+            for (x, y) in actual.iter().zip(&expected) {
+                assert!(
+                    x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-10 * (1.0 + y.abs()),
+                    "{example} on {target}: {x} vs {y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_numeric_operations_are_build_errors() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("unsupported.shiki");
+    for expression in [
+        "Cnn.train(1, [1], [1], [1.0], [1.0], [0], [1.0], [0], [1], 0.1)",
+        "Eis.fit([1], [1.0], [1.0], [1.0], [1.0], [1.0])",
+    ] {
+        fs::write(
+            &source,
+            format!("fn main() effects {{ Console }} {{ println({expression}) }}\n"),
+        )
+        .unwrap();
+        for target in TARGETS {
+            let out = command(&source, target).output().unwrap();
+            assert!(
+                !out.status.success() && text(&out.stderr).contains("SHK-B001"),
+                "{expression} on {target}: {out:?}"
+            );
+        }
+    }
+    // A non-implemented packed provider must not become a runtime host failure.
+    fs::write(&source, "import std.sparse as sp\nfn main() effects { Console } { println(sp.cholesky(sp.csr(1, 1, [0, 1], [0], [1.0]).unwrap())) }\n").unwrap();
+    let out = command(&source, "wasm-gc").output().unwrap();
+    assert!(
+        !out.status.success() && text(&out.stderr).contains("SHK-B001"),
+        "{out:?}"
+    );
+}
 
 /// ADR 0452. Share the same reference and fixture with Native and JS.
 #[test]
@@ -123,6 +209,78 @@ fn deque_logical_order_and_snapshots() {
         assert_eq!(text(&actual.stdout), text(&expected.stdout), "{target}");
         assert_eq!(text(&actual.stderr), text(&expected.stderr), "{target}");
     }
+}
+
+#[test]
+fn gc_science_function_values_obey_the_same_allow_list() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("reference.shiki");
+    let artifact = dir.path().join("reference.wasm");
+    let program = |name: &str, arg: &str| {
+        format!(
+            r#"import std.science as sc
+fn main() effects {{ Console }} {{
+  let f = sc.{name}
+  println(f((1, 1, [0, 1], [0], [1.0]), {arg}))
+}}
+"#
+        )
+    };
+    fs::write(&source, program("linear_sparse_ordering", "0")).unwrap();
+    let out = gc_build_command(&source, &artifact).output().unwrap();
+    let error = text(&out.stderr);
+    assert!(
+        !out.status.success()
+            && error.contains("SHK-B001")
+            && error.contains("Linear.sparse_ordering"),
+        "{out:?}"
+    );
+    assert!(!artifact.exists());
+
+    // An allowed wrapper must still work as a first-class function.
+    fs::write(&source, program("linear_spmv", "[2.0]")).unwrap();
+    let out = run(&source, "wasm-gc");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "Ok([2])\n");
+}
+
+/// The CLI worker may have a larger stack than the public host on Node's
+/// main thread. Exercise the maximum column length without stack flags.
+#[test]
+fn gc_svd_on_default_node_stack() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tall.shiki");
+    let artifact = dir.path().join("tall.wasm");
+    fs::write(
+        &source,
+        r#"fn main() effects { Console } {
+  let (u, s, vt) = Linear.svd(262144, 1, Array.filled(262144, 1.0)).unwrap()
+  assert u.len() == 262144 && s.len() == 1 && vt.len() == 1
+  assert (s[0] - 512.0).abs() <= 1.0e-10 * 513.0
+  for i in [0, 262143] {
+    assert (u[i] * s[0] * vt[0] - 1.0).abs() <= 2.0e-10
+  }
+  println("ok")
+}
+"#,
+    )
+    .unwrap();
+    build_gc(&source, &artifact);
+    let out = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .arg(root().join("crates/shiki-cli/tests/fixtures/wasm_compute/host.mjs"))
+        .arg(root().join("crates/shiki-cli/src/backend"))
+        .arg(&artifact)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "ok\n");
 }
 
 /// Every method, operator and format of each fixed-width integer.
@@ -633,6 +791,9 @@ fn host_works_without_the_bundler() {
     for source in [
         zlib,
         fixtures.join("domains.shiki"),
+        fixtures.join("linear.shiki"),
+        fixtures.join("pde.shiki"),
+        fixtures.join("safetensors.shiki"),
         fixtures.join("codecs.shiki"),
         fixtures.join("raster.shiki"),
         fixtures.join("compress_bytes.shiki"),
@@ -698,7 +859,7 @@ fn single_operations() {
     }
 }
 
-fn build_gc(source: &Path, artifact: &Path) {
+fn gc_build_command(source: &Path, artifact: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
     command
         .env_remove("SHIKI_FRONTEND")
@@ -708,7 +869,14 @@ fn build_gc(source: &Path, artifact: &Path) {
         .args(["--no-cache", "--target", "wasm-gc", "--pipeline", "core"])
         .arg("-o")
         .arg(artifact);
-    let out = direct(&mut command, &source.display().to_string());
+    command
+}
+
+fn build_gc(source: &Path, artifact: &Path) {
+    let out = direct(
+        &mut gc_build_command(source, artifact),
+        &source.display().to_string(),
+    );
     assert!(out.status.success(), "{}: {out:?}", source.display());
 }
 

@@ -22,11 +22,17 @@ struct Grants {
     random: bool,
     file_limit: Option<u32>,
     timeout_ms: Option<u32>,
+    stream_limit: Option<u32>,
+    idle_timeout_ms: Option<u32>,
+    #[serde(alias = "max_bytes")]
+    receive_limit: Option<u32>,
+    max_connections: Option<u32>,
     system: Vec<String>,
     network: Vec<SocketAddr>,
     dns: Vec<String>,
     udp: Vec<Datagrams>,
     http: Vec<String>,
+    https_hosts: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,8 +82,12 @@ pub struct Network {
     pub records: Vec<u8>,
     pub sockets: bool,
     pub dns: bool,
-    // Proxies have no CLI environment. Only these two grants and the
-    // destination records are carried into the component.
+    pub timeout_ms: Option<u32>,
+    pub stream_limit: Option<u32>,
+    pub idle_timeout_ms: Option<u32>,
+    pub receive_limit: Option<u32>,
+    pub max_connections: Option<u32>,
+    // Proxies have no CLI environment. Embed their clock and random grants.
     pub proxy_random: bool,
     pub proxy_clock: bool,
 }
@@ -125,10 +135,31 @@ fn hostname(name: &str) -> bool {
         })
 }
 
+/// ADR 0459. This is a lookup key, not the Host header. Exclude numeric
+/// final labels including alternate IPv4 spellings accepted by some resolvers.
+pub fn https_key(authority: &str) -> Option<String> {
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "443"));
+    let last = host.rsplit('.').next()?.to_ascii_lowercase();
+    let number = port.parse::<u16>().ok()?;
+    (hostname(host)
+        && last.bytes().any(|c| c.is_ascii_alphabetic())
+        && !last
+            .strip_prefix("0x")
+            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
+        && number != 0
+        && number.to_string() == port)
+        .then(|| format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
 fn destinations(g: &Grants) -> Result<Network, String> {
     let mut net = Network {
         sockets: !g.network.is_empty() || !g.udp.is_empty(),
         dns: !g.dns.is_empty(),
+        timeout_ms: bounded(g.timeout_ms, 600_000)?,
+        stream_limit: bounded(g.stream_limit, 1 << 30)?,
+        idle_timeout_ms: bounded(g.idle_timeout_ms, 600_000)?,
+        receive_limit: bounded(g.receive_limit, 524_288)?,
+        max_connections: bounded(g.max_connections, 32)?,
         proxy_random: g.random,
         proxy_clock: g.clock,
         ..Default::default()
@@ -182,6 +213,15 @@ fn destinations(g: &Grants) -> Result<Network, String> {
         }
         net.add(5, 0, authority, None, 0);
     }
+    let mut seen = std::collections::BTreeSet::new();
+    for authority in &g.https_hosts {
+        let key =
+            https_key(authority).ok_or("invalid policy: expected an HTTPS hostname[:port]")?;
+        if !seen.insert(key.clone()) {
+            return Err("invalid policy: duplicate HTTPS authority".into());
+        }
+        net.add(6, 0, &key, None, 0);
+    }
     Ok(net)
 }
 
@@ -230,9 +270,14 @@ impl Library {
             (!grants.environment.is_empty(), "environment"),
             (!grants.system.is_empty(), "system"),
             (!grants.dns.is_empty(), "dns"),
+            (!grants.https_hosts.is_empty(), "https_hosts"),
             (!grants.udp.is_empty(), "udp"),
             (temp, "files.temp"),
             (grants.timeout_ms.is_some(), "timeout_ms"),
+            (grants.stream_limit.is_some(), "stream_limit"),
+            (grants.idle_timeout_ms.is_some(), "idle_timeout_ms"),
+            (grants.receive_limit.is_some(), "receive_limit"),
+            (grants.max_connections.is_some(), "max_connections"),
         ] {
             if present {
                 return Err(format!(
@@ -313,7 +358,13 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
     let grants: Grants =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid policy: {e}"))?;
     let network = destinations(&grants)?;
-    if !component && !network.records.is_empty() {
+    if !component
+        && (!network.records.is_empty()
+            || grants.stream_limit.is_some()
+            || grants.idle_timeout_ms.is_some()
+            || grants.receive_limit.is_some()
+            || grants.max_connections.is_some())
+    {
         return Err("invalid policy: network requires --target wasip2".into());
     }
     let base = Path::new(path).parent().unwrap_or(Path::new("."));

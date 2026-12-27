@@ -59,3 +59,23 @@ python3 scripts/wasm_matrix.py check --report target/wasm-matrix-combined.json -
 ```
 
 Omit the report path to check the committed baseline. Use `--baseline PATH` to compare against a saved earlier report. See [ADR 0447](../../specification/0447-wasm-matrix-policy-and-target-support.md).
+
+### v0.14 Wave 3
+
+The integrated compiler passes 1,277 of 1,452 required programs, up from 1,253 of 1,453.
+All 24 newly passing required entries are pinned. The only category change is
+`examples/cli-tool.shiki@wasm-gc`. [ADR 0457](../../specification/0457-cli-parse-static-schema.md)
+requires a positioned `SHK-B001` for unavailable `Cli.args` at the authored `cli.parse()`.
+Both WASI commands still have to run the conversion. Both Soa programs and the dense
+linear algebra probes pass on all three command targets. The original inference
+example still needs file access on WasmGC. The typed checkpoint fixture reaches
+unsupported `Cnn.initialize` on all three targets.
+
+Under [ADR 0459](../../specification/0459-wasip2-hostname-https-and-web-client.md),
+`Http.connect` creates a virtual client. Preview 1 rejects `Http.send` at the first
+`web.send` in `examples/web/client.shiki`. The initial run used the earlier
+`Http.connect` expectation. The only change to the harness was the validator's
+operation allowlist. The example, its reference and the `std.web` probe were measured
+again with the updated manifest. The diagnostics, route records and outputs matched
+the first run. The report records both harness digests in `environment` and identifies
+the rechecked input in `policyRecheck`. All verdicts were recomputed from the evidence.

@@ -149,7 +149,7 @@ All four capabilities produce identical outputs and errors on both the reference
 
 ## WASI 0.2 HTTP handlers
 
-[Build a handler](../../guide/build/#serve-an-http-handler-with-wasmtime) with `--target wasip2`. A public `handle(req: http.Request)` can also take `scheme: String, authority: String` after the request. Missing values become empty strings. Return `http.Response` or `Result[http.Response, String]`. An `Err` produces an empty 500. Header values must be UTF-8. The adapter buffers up to 16 MiB of input, subject to host memory limits. It writes the response byte array to the host stream as fast as the client takes it. An async handler can run several requests at once and limit them with `Task.timeout`. Only the host can limit the time to receive the request body and to send the response body.
+[Build a handler](../../guide/build/#serve-an-http-handler-with-wasmtime) with `--target wasip2`. A public `handle(req: http.Request)` can also take `scheme: String, authority: String` after the request. Missing values become empty strings. Return `http.Response` or `Result[http.Response, String]`. An `Err` produces an empty 500. Header values must be UTF-8. The adapter buffers up to 16 MiB of input, subject to host memory limits. It writes the response byte array to the host stream as fast as the client takes it. An async handler can run several requests at once and limit them with `Task.timeout`. For this buffered signature, the host sets the time limits for receiving and sending the body.
 
 For example, run an HTTP upstream on port 9000 and forward the method, path with query and body. This handler deliberately omits the original headers.
 
@@ -173,8 +173,34 @@ wasmtime serve -S common --addr 127.0.0.1:8080 relay.wasm
 
 Outbound calls require `await` and both `Async` and `Network`. The component checks the destinations embedded by `build --policy` or `run --policy`. Rebuild to change them. Omitting the policy denies all destinations. A denial returns `Err("permission denied: Http.request")` or the corresponding operation name.
 
-- `Http.get(address, path)` returns UTF-8 text. `Http.request(address, method, path, headers, body)` and `Http.post(address, path, headers, body)` return status, header pairs and bytes. These calls use plain HTTP without automatic redirects. The HTTP-only grant `{"http":["api.example.org:80"]}` trusts the host resolver for that exact authority.
+- `Http.get(address, path)` returns UTF-8 text. `Http.request(address, method, path, headers, body)` and `Http.post(address, path, headers, body)` return status, header pairs and bytes. These calls make a single request. Use a bare authority for plain HTTP or prefix it with `https://` for HTTPS. The HTTP-only grant `{"http":["api.example.org:80"]}` trusts the host resolver for that exact authority.
 - `Tcp.exchange(address, text)` sends up to 64 KiB, closes the write side and reads until EOF. TCP and HTTP accept exact numeric `network` entries including the port. `Dns.resolve(name, port)` also requires a `dns` entry such as `"localhost"` and only returns addresses in `network`.
 - `Udp.bind(address)`, `Udp.send_to(socket, peer, bytes)`, `Udp.recv_from(socket)` and `Udp.close(socket)` use a separate grant such as `{"udp":[{"bind":"127.0.0.1:0","peers":["127.0.0.1:9001"]}]}`. Port zero selects a free local port. Only one binding can be active per instance. Datagrams from unlisted peers are discarded.
 
 Socket imports extend the HTTP proxy world. For trusted output using sockets and DNS, enable them with `wasmtime serve -S common,inherit-network,allow-ip-name-lookup`. See [target support](../targets/) for command components.
+
+### Outbound TCP and HTTPS
+
+Commands and socket-enabled handlers can keep a `Tcp.connect("127.0.0.1:9000")` stream open across reads and writes. Grant the exact numeric IP and port in `network`. A write sends up to 64 KiB and keeps the send side open. Reads and chunk iterators share a cursor. `Tcp.close` closes all aliases and is safe to repeat. The default `max_connections` is 32 per instance. Guest listeners, socket TLS and WebSockets remain unavailable. Preview 1 reports `SHK-B001` for network calls.
+
+Use this policy for a local TCP service and an upstream HTTP or HTTPS API.
+
+```json
+{
+  "network": ["127.0.0.1:9000"],
+  "http": ["api.example.org:80"],
+  "https_hosts": ["api.example.org", "api.example.org:8443"],
+  "stream_limit": 67108864,
+  "idle_timeout_ms": 30000
+}
+```
+
+Pass `https://api.example.org` and a separate path to `Http.get` or `Http.request`. Each `https_hosts` entry is an exact ASCII hostname with an optional port. Names ignore ASCII case and the default port is 443. Omit the scheme and path from the grant. IP literals and wildcards are rejected. Only this grant authorizes HTTPS. The host resolves DNS, controls egress and verifies TLS certificates. IP-pinned calls such as `web.https` and `web.https_stream` report `SHK-B001`.
+
+`Http.connect` creates a virtual client. Each `web.send` issues a request through the host, with no guarantee of socket reuse. Release it with `Http.disconnect`. For cookies, gzip or redirects use `web.fetch`. Redirects default to zero. With `max_redirects` set to 1–20, each hop must be authorized and retain the scheme, hostname and effective port. HTTP proxies and HTTPS downgrades are rejected.
+
+### Streamed bodies and server-sent events
+
+For bodies larger than the 16 MiB buffered limit, use `web.request_stream` or `web.send_stream` and read chunks with `Io.read`. For an upload, call `web.start_upload`, write up to 64 KiB at a time, then call `web.finish_upload` for the response. Defer `web.abort_stream` to release an unfinished exchange. The default `stream_limit` is 64 MiB per direction (maximum 1 GiB). The idle timeout defaults to 30 seconds and the response head timeout to 10 seconds. Use `idle_timeout_ms` and `timeout_ms` to change them.
+
+A streaming proxy exports `pub async fn handle(req: web.StreamIncoming) -> Result[Unit, String] effects { Async, Network }`. Read `req.body`, send the response head once with `web.respond_stream`, and finish the writer with `Io.close`. For SSE, use `web.event_source` and `web.next_event` to read complete events before EOF, or `web.respond_events` and `web.send_event` to publish them.
