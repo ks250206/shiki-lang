@@ -1,0 +1,275 @@
+// ADR 0447. Check the cells returned to Astro, including inherited defaults.
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+import { TARGET_COLUMNS, moduleTargetSupport, statusLabel, statusSymbol } from '../docs/src/target-support.mjs'
+
+const readFile = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+const targets = { wasm: 'wasm', wasip2: 'wasip2:cli', wasm_gc: 'wasm-gc' }
+const statuses = ['full', 'partial', 'no', 'out_of_scope', 'impossible']
+
+// ADR 0447. These fixtures fail outside the profiled operation. Match the
+// exact input and diagnostic so a different failure cannot use the exemption.
+const unrelated = [
+  ['binary', 'tests/conformance/bitfields.shiki', 'unsupported Core binary layout', Object.keys(targets)],
+  ['path', 'tests/conformance/syntax-ergonomics.shiki', 'unsupported Core Never', Object.keys(targets)],
+  ['dsp', 'examples/audio/main.shiki', 'unsupported Core effect FileSystem', ['wasm_gc']],
+]
+
+// A passing call proves that operation only. Stream rejection, absent entropy
+// and unavailable host operations still constrain the module-level claim.
+const measured = [
+  ['compress', 'gzip_text', 'partial'],
+  ['archive', 'default_extract_options', 'partial'],
+  ['sync', 'channel', 'full'],
+  ['sql', 'first_row', 'partial'],
+  ['ffi', 'success', 'partial'],
+  ['net', 'tcp_exchange', 'partial', ['wasip2']],
+  ['crypto', 'aes256gcm_seal', 'full', ['wasm', 'wasip2']],
+]
+
+// Implementation dispatch and the corresponding executable regression fixture.
+const js = 'crates/shiki-cli/src/backend/javascript/'
+const tests = 'crates/shiki-cli/tests/'
+const host = 'crates/shiki-host-providers/'
+const dispatch = [
+  ['sparse', 'js', 'partial', js + 'linalg.mjs', 'Linear.spmv', tests + 'lang_js_dx_batch.rs', 'sparse.mul('],
+  ['compress', 'js', 'partial', js + 'compress.mjs', 'Compress.gzip_compress', tests + 'lang_js_dx_batch.rs', 'compress.gzip_compress('],
+  ['net', 'native', 'full', host + 'src/tcp.rs', 'Tcp.exchange', host + 'tests/executor.rs', 'shiki_host_v2_tcp_exchange('],
+  ['sql', 'native', 'full', host + 'src/sql.rs', 'Sql.query_int', tests + 'fixtures/native_net/database.shiki', 'Sql.query_int('],
+  ['sys', 'native', 'partial', 'crates/shiki-rt/c/host_ops.c', 'Sys.platform', 'crates/shiki-rt/tests/host_ops.c', 'ok("Sys.platform"'],
+]
+
+export function checkTargetSupport({ support = moduleTargetSupport, read = readFile,
+  manifest = JSON.parse(read('tests/wasm-matrix/manifest.json')),
+  report = JSON.parse(read('tests/wasm-matrix/baseline/report.json')) } = {}) {
+  const errors = []
+  const verified = new Set()
+  const css = read('docs/src/styles/theme.css').replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const status of statuses) {
+    for (const prefix of ['.t-', '.target-']) {
+      const selector = prefix + status
+      const found = css.split('}').some(rule => {
+        const [selectors, declarations] = rule.split('{')
+        return declarations?.includes(':') && selectors.split(',').some(s => s.trim() === selector)
+      })
+      if (!found) errors.push('missing CSS rule for ' + selector)
+    }
+  }
+  const rows = new Map(report.results.map(row => [row.id, row]))
+  const probes = new Map(report.probes.map(probe => [probe.module, probe]))
+  const modules = new Map(manifest.std.filter(m => m.class === 'public').map(m => [m.module.slice(4), m]))
+  for (const slug of modules.keys()) {
+    const cells = support(slug)
+    const probe = probes.get('std.' + slug)
+    if ((cells.wasm?.status === 'full') !== (cells.wasip2?.status === 'full'))
+      errors.push(slug + ': unexplained WASI full-support divergence')
+    for (const [column, target] of Object.entries(targets)) {
+      const row = rows.get(modules.get(slug).input + '@' + target)
+      const cell = cells[column]
+      if (!row || !probe?.calls || probe.operation !== modules.get(slug).operation || probe.input !== modules.get(slug).input)
+        errors.push(slug + '/' + column + ': missing row or operation probe')
+      if (cell?.status === 'full' && row?.category?.startsWith('required_') && row.status !== 'pass') {
+        const exempt = row.status === 'gap' && unrelated.some(([mod, input, reason, columns]) =>
+          mod === slug && row.input === input && row.reason === reason && columns.includes(column))
+        if (!exempt) errors.push(slug + '/' + column + ': full support contradicts ' + row.id)
+      }
+      const available = ['full', 'partial']
+      if (probe?.calls > 0 && row?.category === 'required_ok' && row.status === 'pass' &&
+          (!available.includes(cell?.status) || !available.includes(cell.operations?.[probe.operation] ?? cell.status)))
+        errors.push(slug + '/' + column + ': passing probe ' + probe.operation + ' contradicts refusal')
+    }
+    for (const { id } of TARGET_COLUMNS) {
+      const cell = cells[id]
+      if (!statuses.includes(cell?.status) || !cell.ja?.trim() || !cell.en?.trim())
+        errors.push(slug + '/' + id + ': invalid or untranslated cell')
+    }
+  }
+  for (const render of [statusSymbol, s => statusLabel(s, 'ja'), s => statusLabel(s, 'en')]) {
+    if (new Set(statuses.map(render)).size !== statuses.length) errors.push('indistinguishable support statuses')
+  }
+  function expect(slug, target, status) {
+    if (!modules.has(slug) || support(slug)[target]?.status !== status)
+      errors.push(slug + '/' + target + ': expected ' + status)
+  }
+  function operation(slug, target, name, status) {
+    verified.add([slug, target, name].join('/'))
+    if (support(slug)[target]?.operations?.[name] !== status)
+      errors.push(slug + '/' + target + ': expected ' + name + ' to be ' + status)
+  }
+  function evidence(path, operation) {
+    if (!read(path).includes(operation)) errors.push(path + ': missing ' + operation)
+  }
+  function passed(id) {
+    const row = rows.get(id)
+    if (row?.status !== 'pass' || row.category !== 'required_ok' || row.run?.exit !== 0)
+      errors.push(id + ': missing passing execution')
+  }
+  for (const [slug, op, status, columns = Object.keys(targets)] of measured) {
+    const spec = modules.get(slug)
+    const probe = probes.get('std.' + slug)
+    if (spec?.operation !== op || probe?.operation !== op || probe.input !== spec.input || !(probe.calls > 0)) {
+      errors.push(slug + ': no execution probe for ' + op)
+      continue
+    }
+    for (const column of columns) {
+      expect(slug, column, status)
+      passed(spec.input + '@' + targets[column])
+    }
+  }
+  expect('crypto', 'wasm_gc', 'partial')
+  operation('crypto', 'wasm_gc', 'aes256gcm_seal', 'full')
+  operation('crypto', 'wasm_gc', 'Random.bytes', 'no')
+  // The wrapper must call the operation the WASI scheduler actually lowers.
+  const network = read('compiler/async_sm.shiki').match(/const WASI_NETWORK:[^=]+= \[([^\]]+)\]/)?.[1]
+  if (!network) errors.push('missing WASI network allowlist')
+  for (const [wrapper, builtin] of [['dns_resolve', 'Dns.resolve'], ['tcp_exchange', 'Tcp.exchange'],
+    ['tcp_connect', 'Tcp.connect'], ['tcp_connect_tls', 'Tcp.connect_tls'], ['ws_connect', 'WebSocket.connect']]) {
+    const body = read('crates/shiki-syntax/std/net.shiki').split('fn ' + wrapper + '(')[1]?.split('}\n')[0]
+    if (!body?.includes('await ' + builtin + '(')) errors.push('net: missing wrapper for ' + builtin)
+    operation('net', 'wasip2', wrapper, network?.includes('"' + builtin + '"') ? 'full' : 'no')
+  }
+  evidence(tests + 'wasi_http_sockets.rs', 'await Dns.resolve(')
+  evidence(tests + 'javascript.rs', 'unsupported on the js target: Tcp.exchange')
+  expect('net', 'js', 'no')
+  evidence('crates/shiki-providers/src/crypto.rs', '"aes256gcm_seal"')
+  evidence(tests + 'fixtures/native_basic/compress.shiki', 'crypto.aes256gcm_seal(')
+  expect('crypto', 'native', 'full')
+  for (const column of ['wasm', 'wasip2']) {
+    expect('safetensors', column, 'no')
+    const inference = rows.get('examples/inference/main.shiki@' + targets[column])
+    if (inference?.status !== 'gap' || !inference.reason?.includes('Safetensors.load'))
+      errors.push('safetensors/' + column + ': review loader support')
+  }
+  for (const column of ['wasm_gc', 'js']) expect('sys', column, 'partial')
+  for (const helper of ['signal_number', 'exit_status'])
+    evidence('crates/shiki-syntax/std/sys.shiki', 'pub fn ' + helper + '(')
+  const lower = read(js + 'lower.rs')
+  for (const name of ['cholesky', 'lu']) {
+    const builtin = 'Linear.sparse_' + name
+    evidence('crates/shiki-syntax/std/sparse.shiki', builtin + '(')
+    if (lower.includes('"' + builtin + '"')) errors.push('review JS support for ' + builtin)
+    operation('sparse', 'js', name, 'no')
+  }
+  for (const name of ['parse', 'bytes', 'from_bytes', 'v7']) {
+    operation('uuid', 'js', name, 'full')
+    evidence(js + 'digest.mjs', 'case "Uuid.' + name + '"')
+    evidence(tests + 'lang_js_dx_batch.rs', name === 'bytes' ? 'parsed.to_bytes(' : 'uuid.' + name + '(')
+  }
+  // The std.uuid probe formats a value. The granted environment example
+  // exercises the host call made by uuid.v4 on both WASI command targets.
+  const environment = 'examples/environment.shiki'
+  evidence('crates/shiki-syntax/std/uuid.shiki', 'await Uuid.v4(')
+  evidence(environment, 'await Uuid.v4(')
+  if (manifest.inputs.find(input => input.path === environment)?.grants?.random !== true)
+    errors.push('uuid.v4: missing random grant')
+  for (const column of ['wasm', 'wasip2']) {
+    expect('uuid', column, 'full')
+    operation('uuid', column, 'v4', 'full')
+    passed(environment + '@' + targets[column])
+  }
+  for (const [slug, op] of [['uuid', 'Uuid.v4'], ['random', 'Random.bytes'],
+    ['env', 'Env.get'], ['env', 'Env.list'], ['web', 'Http.request']]) {
+    expect(slug, 'js', slug === 'web' ? 'partial' : 'full')
+    evidence(js + 'lower.rs', '"' + op + '"')
+    evidence(js + 'host.mjs', '"' + op + '"')
+    evidence(tests + 'javascript.rs', 'await ' + op + '(')
+    if (slug !== 'web') {
+      expect(slug, 'native', 'full')
+      evidence('crates/shiki-rt/c/host_ops.c', '"' + op + '"')
+      evidence(tests + 'windows_native_hosts.rs', 'await ' + op + '(')
+    }
+  }
+  operation('uuid', 'js', 'v4', 'full')
+  operation('web', 'js', 'request', 'full')
+  evidence('crates/shiki-syntax/std/web.shiki', 'await Http.request(')
+  for (const [slug, name, op] of [['web', 'https', 'Https.request'],
+    ['compress', 'zstd_compress', 'Compress.zstd_compress'],
+    ['compress', 'zstd_decompress', 'Compress.zstd_decompress']]) {
+    operation(slug, 'js', name, 'no')
+    evidence('crates/shiki-syntax/std/' + slug + '.shiki', op + '(')
+    if (lower.includes('"' + op + '"')) errors.push('review JS support for ' + op)
+  }
+  for (const slug of ['ulid', 'nanoid']) {
+    expect(slug, 'js', 'full')
+    evidence('crates/shiki-syntax/std/' + slug + '.shiki', 'await Random.bytes(')
+  }
+  expect('crypto', 'js', 'full')
+  expect('jwt', 'js', 'full')
+  evidence(tests + 'javascript.rs', 'include_str!("fixtures/jwt.shiki")')
+  for (const algorithm of ['rs256', 'es256']) {
+    for (const action of ['sign', 'verify']) {
+      const op = '"Crypto.' + algorithm + '_' + action + '"'
+      evidence(js + 'lower.rs', op)
+      evidence(js + 'crypto.mjs', 'case ' + op)
+      evidence(tests + 'fixtures/jwt.shiki', 'jwt.' + action + '_' + algorithm + '(')
+    }
+  }
+  operation('sparse', 'js', 'mul', 'full')
+  operation('compress', 'js', 'gzip_compress', 'full')
+  operation('compress', 'js', 'gzip_reader', 'no')
+  passed('tests/conformance/crypto.shiki@wasm-gc')
+  evidence('tests/conformance/crypto.shiki', 'crypto.aes256gcm_seal(')
+  const random = rows.get('examples/crypto.shiki@wasm-gc')
+  if (random?.status !== 'gap' || !random.reason?.includes('Random'))
+    errors.push('crypto/wasm_gc: review Random.bytes support')
+  for (const [slug, target, status, source, op, fixture, call] of dispatch) {
+    expect(slug, target, status)
+    evidence(source, '"' + op + '"')
+    evidence(fixture, call)
+  }
+  for (const op of ['compress.gzip_reader(', 'archive.tar_writer('])
+    evidence(tests + 'portable_standard.rs', op)
+  expect('archive', 'js', 'partial')
+  expect('net', 'wasm', 'impossible')
+  expect('net', 'wasm_gc', 'no')
+  expect('fs', 'wasm_gc', 'out_of_scope')
+  for (const column of Object.keys(targets)) {
+    operation('compress', column, 'gzip_text', 'full')
+    operation('archive', column, 'default_extract_options', 'full')
+    operation('compress', column, 'gzip_reader', 'no')
+    operation('archive', column, 'tar_writer', 'no')
+    expect('process', column, 'out_of_scope')
+    for (const [fixture, op] of [['extern-c', 'extern "C"'], ['sqlite', 'Sql.query_int']]) {
+      const input = manifest.inputs.find(i => i.path === 'tests/wasm-matrix/unsupported/' + fixture + '.shiki')
+      const exclusion = input?.unsupported?.[targets[column]]
+      if (exclusion?.operation !== op || exclusion.kind !== 'out_of_scope')
+        errors.push(column + ': missing scope evidence for ' + op)
+    }
+  }
+  // The same pure helpers are available even where host calls are excluded.
+  evidence('crates/shiki-syntax/std/ffi.shiki', 'pub fn success[')
+  evidence('crates/shiki-syntax/std/sql.shiki', 'pub fn first_row[')
+  evidence('crates/shiki-syntax/std/sql.shiki', 'pub fn exact_one[')
+  evidence('tests/wasm-matrix/std/ffi.shiki', 'ffi.success(')
+  evidence('tests/wasm-matrix/std/sql.shiki', 'sql.exact_one(')
+  for (const column of [...Object.keys(targets), 'js']) {
+    operation('ffi', column, 'success', 'full')
+    operation('sql', column, 'first_row', 'full')
+    operation('sql', column, 'exact_one', 'full')
+    operation('ffi', column, 'extern "C"', 'out_of_scope')
+    operation('sql', column, 'query_int', 'out_of_scope')
+  }
+  for (const column of ['wasm', 'wasip2']) {
+    operation('sys', column, 'platform', 'full')
+    operation('sys', column, 'cwd', 'out_of_scope')
+    operation('sys', column, 'listen_signals', 'out_of_scope')
+  }
+  evidence('compiler/wasi_host.shiki', '"Sys.platform"')
+  evidence(tests + 'wasi_host.rs', '"Sys.cwd()"')
+  evidence(tests + 'wasi_host.rs', '"Signal.listen()"')
+  for (const slug of modules.keys()) {
+    for (const [column, cell] of Object.entries(support(slug))) {
+      for (const name of Object.keys(cell?.operations ?? {})) {
+        const key = [slug, column, name].join('/')
+        if (!verified.has(key)) errors.push(key + ': no operation evidence')
+      }
+    }
+  }
+  return errors
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const errors = checkTargetSupport()
+  for (const error of errors) console.error(error)
+  process.exitCode = errors.length ? 1 : 0
+}

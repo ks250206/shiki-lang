@@ -120,8 +120,10 @@ pub(super) fn scientific(spec: &Numeric, _span: Span) -> Fallible<Value> {
 pub(super) fn has_host(f: &Function) -> bool {
     f.asynchronous
         && f.effects.labels.iter().any(|s| {
-            matches!(s.as_str(), "FileSystem" | "Network")
-                || s == "Console" && matches!(f.name.text.as_str(), "main" | "@::main")
+            matches!(
+                s.as_str(),
+                "FileSystem" | "Network" | "Random" | "Environment" | "Clock"
+            ) || s == "Console" && matches!(f.name.text.as_str(), "main" | "@::main")
         })
 }
 
@@ -437,7 +439,7 @@ pub(super) fn export(
         // the process with the value as `println` renders it (ADR 0114).
         let host = has_host(f);
         let call = if host {
-            format!("withHost(await cliHost(), async ctx => {id}(ctx))")
+            format!("runHost(await cliHost(), async ctx => {id}(ctx))")
         } else {
             format!("{id}(root())")
         };
@@ -452,6 +454,7 @@ pub(super) fn export(
             ),
             _ => String::new(),
         };
+        module.main_host = host;
         module.main_async = host || f.asynchronous;
         let wait = if module.main_async { "await " } else { "" };
         module.main = Some(format!("const status = {wait}{call};{failure}"));
@@ -487,7 +490,7 @@ pub(super) fn export(
         if !parameters.is_empty() {
             parameters.push_str(", ");
         }
-        parameters.push_str("host?: { readonly files?: { readonly root: string, readonly allow: readonly (\"read\" | \"create\" | \"modify\")[] }, readonly read_root?: string, readonly create_root?: string, readonly modify_root?: string, readonly file_limit?: number, readonly network?: ReadonlyArray<string>, readonly args?: ReadonlyArray<string>, readonly timeout_ms?: number }");
+        parameters.push_str("host?: { readonly files?: { readonly root: string, readonly allow: readonly (\"read\" | \"create\" | \"modify\")[] } | null, readonly read_root?: string | null, readonly create_root?: string | null, readonly modify_root?: string | null, readonly file_limit?: number, readonly random?: boolean, readonly clock?: boolean | null, readonly environment?: ReadonlyArray<string>, readonly network?: ReadonlyArray<string>, readonly body_limit?: number | null, readonly receive_limit?: number, readonly args?: ReadonlyArray<string>, readonly timeout_ms?: number }");
     }
     let returns = if asynchronous {
         format!("Promise<{}>", result.output)

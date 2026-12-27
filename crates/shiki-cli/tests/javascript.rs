@@ -3042,3 +3042,325 @@ fn interval_elementary_matches_interpreter() {
     ));
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn js_host_grants_are_per_invocation() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("guest.shiki"), r#"
+pub async fn draw(n: Int) -> Result[Array[Int], String] effects { Async, Random } { await Random.bytes(n) }
+pub async fn uuid() -> Result[String, String] effects { Async, Random } { await Uuid.v4() }
+pub async fn get(key: String) -> Result[Option[String], String] effects { Async, Environment } { await Env.get(key) }
+pub async fn entries() -> Result[Array[(String, String)], String] effects { Async, Environment } { await Env.list() }
+pub async fn now() -> Result[Int, String] effects { Async, Clock } { await Clock.now_millis() }
+async fn main() effects { Async, Environment, Random, Clock, Console } {
+  println(await Env.get("SHIKI_JS_A"))
+  println(await Env.list())
+  println(await Random.bytes(0))
+  println(await Clock.now_millis())
+  println(await Clock.monotonic_nanos())
+}
+"#).unwrap();
+    success(cli(
+        dir,
+        &[
+            "build",
+            "guest.shiki",
+            "--target",
+            "js",
+            "--bindings",
+            "typescript",
+            "-o",
+            "pkg",
+        ],
+    ));
+    let types = fs::read_to_string(dir.join("pkg/index.d.ts")).unwrap();
+    for field in [
+        "random?: boolean",
+        "clock?: boolean",
+        "environment?: ReadonlyArray<string>",
+    ] {
+        assert_eq!(types.matches(field).count(), 6);
+    }
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import { draw, uuid, get, entries, now } from "./pkg/index.js";
+const denied = op => ({tag:"Err", error:"permission denied: " + op});
+for (const host of [undefined, {}, {random:false}]) {
+  assert.deepEqual(await draw(2, host), denied("Random.bytes"));
+  assert.deepEqual(await uuid(host), denied("Uuid.v4"));
+}
+const random = {random:true};
+const sample = await draw(65536, random);
+assert.equal(sample.value.length, 65536);
+assert(sample.value.every(b => b >= 0n && b <= 255n));
+for (const n of [-1, 65537]) assert.match((await draw(n, random)).error, /0\.\.65536/);
+assert.match((await uuid(random)).value, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+assert.deepEqual(await draw(1), denied("Random.bytes"));
+assert.deepEqual(await now({clock:false}), denied("Clock.now_millis"));
+assert((await now()).value > 0n);
+assert((await now({clock:null,files:null,body_limit:null})).value > 0n);
+await assert.rejects(draw(1,{random:1}), TypeError);
+await assert.rejects(now({clock:"false"}), TypeError);
+process.env.SHIKI_JS_A = "alpha";
+process.env.SHIKI_JS_B = "";
+delete process.env.SHIKI_JS_C;
+const env = {environment:["SHIKI_JS_B","SHIKI_JS_A","SHIKI_JS_A","SHIKI_JS_C"]};
+assert.deepEqual(await entries(env), {tag:"Ok",value:[["SHIKI_JS_A","alpha"],["SHIKI_JS_B",""]]});
+assert.deepEqual((await get("SHIKI_JS_C",env)).value,{tag:"None"});
+assert.deepEqual((await get("SHIKI_JS_A",env)).value,{tag:"Some",value:"alpha"});
+assert.deepEqual(await get("PATH",env),denied("Env.get"));
+assert.deepEqual(await entries(),denied("Env.list"));
+await assert.rejects(entries({environment:["A=B"]}), TypeError);
+process.env.SHIKI_JS_A = "あ".repeat(22000);
+assert.match((await entries(env)).error,/64 KiB/);
+assert.match((await get("SHIKI_JS_A",env)).error,/64 KiB/);
+await assert.rejects(entries({environmnt:[]}), /unknown JS policy field/);
+await assert.rejects(entries({stream_limit:20}), /restriction/);
+await assert.rejects(entries({sqlite:false}), /denial/);
+"#,
+    );
+    fs::write(
+        dir.join("policy.json"),
+        r#"{"environment":["SHIKI_JS_A"],"random":true,"clock":false,"sqlite":true}"#,
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "guest.shiki", "--target", "js", "-o", "guest.mjs"],
+    ));
+    let mut cli_run = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cli_run.args(["run", "guest.shiki", "--target", "js"]);
+    let mut standalone = Command::new("node");
+    standalone.arg("guest.mjs");
+    for cmd in [&mut cli_run, &mut standalone] {
+        let out = cmd
+            .current_dir(dir)
+            .env("SHIKI_JS_A", "ok")
+            .args(["--policy", "policy.json"])
+            .output()
+            .unwrap();
+        // The shared entry runner must leave policy loading to the host entry.
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr)
+                .matches("warning: ignoring unsupported JS policy grant: sqlite")
+                .count(),
+            1,
+            "{out:?}"
+        );
+        assert_eq!(
+            success(out),
+            "Ok(Some(\"ok\"))\nOk([(\"SHIKI_JS_A\", \"ok\")])\nOk([])\nErr(\"permission denied: Clock.now_millis\")\nErr(\"permission denied: Clock.monotonic_nanos\")\n"
+        );
+    }
+}
+
+#[test]
+fn js_http_preserves_wire_values_and_enforces_limits() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("send.shiki"), r#"
+pub async fn send(addr: String, path: String, headers: Array[(String, String)], body: Array[Int]) -> Result[(Int, Array[(String, String)], Array[Int]), String] effects { Async, Network } {
+  await Http.request(addr, "POST", path, headers, body)
+}
+"#).unwrap();
+    success(cli(
+        dir,
+        &["build", "send.shiki", "--target", "js", "-o", "send.mjs"],
+    ));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import { send } from "./send.mjs";
+const denied = op => ({tag:"Err", error:"permission denied: " + op});
+import http from "node:http";
+let hits = 0;
+const server = http.createServer(async (req,res) => {
+  hits++;
+  if (req.url === "/wait") return;
+  assert.equal(req.url,"/a/../b?x=1");
+  assert.equal(req.method,"POST");
+  assert.equal(req.headers.host,"example.test");
+  assert.deepEqual(req.headersDistinct["x-test"],["first","second"]);
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  assert.deepEqual([...Buffer.concat(chunks)], [255,0]);
+  res.writeHead(418, {"Set-Cookie":["a=b","c=d"],"Content-Encoding":"gzip"});
+  res.end(Buffer.from([0,255,128]));
+});
+await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
+try {
+  const addr = "127.0.0.1:" + server.address().port;
+  const grant = {network:[addr]};
+  const call = host => send(addr,"/a/../b?x=1",[["Host","example.test"],["x-test","first"],["X-Test","second"]],[255,0],host);
+  assert.deepEqual(await call({}),denied("Http.request"));
+  assert.deepEqual(await send("localhost:80","/",[],[],grant),denied("Http.request"));
+  assert.match((await call({...grant,body_limit:1})).error,/HTTP body exceeds/);
+  assert.match((await send(addr,"/",[["Content-Length","1"]],[],grant)).error,/reserved/);
+  assert.match((await send(addr,"http://example.test",[],[],grant)).error,/origin-form/);
+  assert.equal(hits,0);
+  const [status, headers, body] = (await call(grant)).value;
+  assert.equal(status,418n);
+  assert.deepEqual(headers.filter(([k])=>k==="set-cookie"),[["set-cookie","a=b"],["set-cookie","c=d"]]);
+  assert.deepEqual(body,[0n,255n,128n]);
+  assert.match((await call({...grant,receive_limit:2})).error,/oversized/);
+  assert.match((await send(addr,"/wait",[],[],{...grant,timeout_ms:40})).error,/timeout/);
+} finally {
+  server.closeAllConnections();
+  server.close();
+}
+"#,
+    );
+}
+
+#[test]
+fn js_policy_classifies_fields_even_for_pure_entry_points() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("main.shiki"), "fn main() {}").unwrap();
+    success(cli(
+        dir,
+        &["build", "main.shiki", "--target", "js", "-o", "main.mjs"],
+    ));
+    for (policy, message, ok) in [
+        (r#"{"rnadom":true}"#, "rnadom", false),
+        (r#"{"sqlite":true}"#, "warning:", true),
+        (
+            r#"{"processes":[],"listen":[],"databases":{}}"#,
+            "warning:",
+            true,
+        ),
+        (r#"{"clock":"false"}"#, "SHK-I005", false),
+        (r#"{"random":null}"#, "SHK-I005", false),
+        (r#"{"environment":[1]}"#, "SHK-I005", false),
+        (r#"{"body_limit":0}"#, "SHK-I005", false),
+        (
+            r#"{"files":{"root":".","allow":["bad"]}}"#,
+            "SHK-I005",
+            false,
+        ),
+        (r#"{"sqlite":false}"#, "denial", false),
+        (r#"{"idle_timeout_ms":10}"#, "restriction", false),
+    ] {
+        fs::write(dir.join("p.json"), policy).unwrap();
+        for out in [
+            cli(
+                dir,
+                &["run", "main.shiki", "--target", "js", "--policy", "p.json"],
+            ),
+            Command::new("node")
+                .current_dir(dir)
+                .args(["main.mjs", "--policy", "p.json"])
+                .output()
+                .unwrap(),
+        ] {
+            assert_eq!(out.status.success(), ok, "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(message),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn js_missing_primitives_fail_at_the_call_site() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for op in ["zstd_compress", "zstd_decompress"] {
+        let source = format!(
+            "import std.compress\nfn main() effects {{ Console }} {{ println(compress.{op}([])) }}"
+        );
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let out = cli(
+            dir,
+            &["build", "main.shiki", "--target", "js", "--format=json"],
+        );
+        assert!(!out.status.success());
+        let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        assert!(d["message"].as_str().unwrap().contains(op), "{d}");
+        assert!(
+            d["span"]["file"].as_str().unwrap().ends_with("main.shiki"),
+            "{d}"
+        );
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import std.compress
+import std.crypto
+fn main() effects { Console } {
+  println(compress.gzip_decompress(compress.gzip_compress([1, 255]).unwrap()))
+  println(crypto.hmac_sha256([1], [2]).unwrap().len())
+}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "main.shiki", "--target", "js"])),
+        "Ok([1, 255])\n32\n"
+    );
+}
+
+#[test]
+fn js_verifies_asymmetric_jwt_and_jwks() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("jwt_test.shiki"),
+        include_str!("fixtures/jwt.shiki"),
+    )
+    .unwrap();
+    assert_eq!(
+        success(cli(
+            dir.path(),
+            &["run", "jwt_test.shiki", "--target", "js"]
+        )),
+        "jwt ok\n"
+    );
+}
+
+#[test]
+fn js_nullable_policy_fields_use_defaults() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"async fn main() effects { Async, Clock, Console } {
+      println((await Clock.now_millis()).is_ok())
+    }"#,
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "main.shiki", "--target", "js", "-o", "main.mjs"],
+    ));
+    fs::write(
+        dir.join("p.json"),
+        r#"{"clock":null,"body_limit":null,"files":null,"read_root":null}"#,
+    )
+    .unwrap();
+    let run = || {
+        Command::new("node")
+            .current_dir(dir)
+            .args(["main.mjs", "--policy", "p.json"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(run()), "true\n");
+    assert_eq!(
+        success(cli(
+            dir,
+            &["run", "main.shiki", "--target", "js", "--policy", "p.json"]
+        )),
+        "true\n"
+    );
+    fs::write(dir.join("p.json"), r#"{"clock":42}"#).unwrap();
+    let out = run();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("SHK-I005") && !err.contains("TypeError"),
+        "{err}"
+    );
+}

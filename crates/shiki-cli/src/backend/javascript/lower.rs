@@ -378,10 +378,11 @@ fn generate_mode(
     }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
-    if program
-        .structs
-        .iter()
-        .any(|s| s.name.text.starts_with("std::exact::"))
+    if lower.module.code.contains("exactOp(")
+        || program
+            .structs
+            .iter()
+            .any(|s| s.name.text.starts_with("std::exact::"))
     {
         lower
             .module
@@ -1837,6 +1838,7 @@ impl Lower<'_> {
                     | "FileSystem"
                     | "Network"
                     | "Clock"
+                    | "Environment"
                     | "Random"
                     | "Database"
                     | "State"
@@ -2645,6 +2647,8 @@ impl Lower<'_> {
             | "Http.get"
             | "Http.request"
             | "Uuid.v4"
+            | "Env.get"
+            | "Env.list"
             | "Random.bytes"
             | "Cli.args"
             | "Task.sleep"
@@ -3905,12 +3909,36 @@ impl Lower<'_> {
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
                         // The reader of std.serde.parse_json (ADR 0221).
                         "Json.parse_value" => format!("serdeParseJson({a}, {pos})"),
+                        // Only lower implemented primitives. New std operations must
+                        // reach the SHK-B001 fallback until their JS adapter exists.
                         // std.time, std.regex and std.hash primitives in
                         // their own runtime files (ADR 0178, ADR 0179).
-                        _ if name.starts_with("Calendar.") => {
+                        "Calendar.date"
+                        | "Calendar.format"
+                        | "Calendar.format_millis"
+                        | "Calendar.parse"
+                        | "Calendar.parts"
+                        | "Calendar.resolve"
+                        | "Calendar.strftime"
+                        | "Calendar.strptime" => {
                             format!("calendarOp({}, [{a}], {pos})", quote(name))
                         }
-                        _ if name.starts_with("Regex.") => {
+                        "Regex.capture"
+                        | "Regex.capture_named"
+                        | "Regex.captures"
+                        | "Regex.captures_all"
+                        | "Regex.escape"
+                        | "Regex.find"
+                        | "Regex.find_all"
+                        | "Regex.find_all_spans"
+                        | "Regex.find_span"
+                        | "Regex.is_match"
+                        | "Regex.replace"
+                        | "Regex.replace_all"
+                        | "Regex.replace_all_expand"
+                        | "Regex.replace_expand"
+                        | "Regex.segments"
+                        | "Regex.split" => {
                             format!("regexOp({}, [{a}], {pos})", quote(name))
                         }
                         "Linear.solve"
@@ -3927,28 +3955,105 @@ impl Lower<'_> {
                         | "Linear.bicgstab" => {
                             format!("linearOp({}, [{a}], {pos})", quote(name))
                         }
-                        _ if name.starts_with("Hash.")
-                            || name.starts_with("Digest.")
-                            || matches!(
-                                name,
-                                "Uuid.parse" | "Uuid.bytes" | "Uuid.from_bytes" | "Uuid.v7"
-                            ) =>
-                        {
+                        "Digest.algorithm"
+                        | "Digest.blake3_derive_key"
+                        | "Digest.blake3_keyed"
+                        | "Digest.blake3_xof"
+                        | "Digest.finish"
+                        | "Digest.hash"
+                        | "Digest.hmac"
+                        | "Digest.hmac_verify"
+                        | "Digest.init"
+                        | "Digest.length"
+                        | "Digest.siphash24"
+                        | "Digest.update"
+                        | "Hash.sha256"
+                        | "Hash.sha256_bytes"
+                        | "Hash.sha512"
+                        | "Hash.sha512_bytes"
+                        | "Hash.crc32"
+                        | "Uuid.parse"
+                        | "Uuid.bytes"
+                        | "Uuid.from_bytes"
+                        | "Uuid.v7" => {
                             self.bytes = true;
                             format!("digestOp({}, [{a}], {pos})", quote(name))
                         }
-                        _ if name.starts_with("Compress.") => {
+                        "Compress.deflate_compress"
+                        | "Compress.deflate_decompress"
+                        | "Compress.gzip_compress"
+                        | "Compress.gzip_decompress"
+                        | "Compress.zlib_compress"
+                        | "Compress.zlib_decompress" => {
                             format!("compressOp({}, [{a}], {pos})", quote(name))
                         }
                         // std.crypto (crypto.mjs).
-                        _ if name.starts_with("Crypto.") => {
+                        "Crypto.aes256gcm_open"
+                        | "Crypto.aes256gcm_seal"
+                        | "Crypto.ed25519_public"
+                        | "Crypto.ed25519_sign"
+                        | "Crypto.ed25519_verify"
+                        | "Crypto.es256_sign"
+                        | "Crypto.es256_verify"
+                        | "Crypto.rs256_sign"
+                        | "Crypto.rs256_verify"
+                        | "Crypto.hkdf_sha256"
+                        | "Crypto.hmac_sha256"
+                        | "Crypto.hmac_sha256_verify"
+                        | "Crypto.hmac_sha512"
+                        | "Crypto.hmac_sha512_verify"
+                        | "Crypto.password_hash"
+                        | "Crypto.password_verify" => {
                             format!("cryptoOp({}, [{a}], {pos})", quote(name))
                         }
                         // The std.exact primitives (ADR 0173).
-                        _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]
-                            .iter()
-                            .any(|kind| name.starts_with(kind)) =>
-                        {
+                        "BigFloat.add"
+                        | "BigFloat.compare"
+                        | "BigFloat.div"
+                        | "BigFloat.mul"
+                        | "BigFloat.parse"
+                        | "BigFloat.sub"
+                        | "BigFloat.to_decimal"
+                        | "BigInt.add"
+                        | "BigInt.compare"
+                        | "BigInt.div"
+                        | "BigInt.gcd"
+                        | "BigInt.isqrt"
+                        | "BigInt.mul"
+                        | "BigInt.parse"
+                        | "BigInt.pow"
+                        | "BigInt.rem"
+                        | "BigInt.sub"
+                        | "Decimal.add"
+                        | "Decimal.compare"
+                        | "Decimal.div"
+                        | "Decimal.mul"
+                        | "Decimal.parse"
+                        | "Decimal.round"
+                        | "Decimal.sub"
+                        | "Interval.add"
+                        | "Interval.atan"
+                        | "Interval.cos"
+                        | "Interval.cosh"
+                        | "Interval.div"
+                        | "Interval.exp"
+                        | "Interval.ln"
+                        | "Interval.mul"
+                        | "Interval.new"
+                        | "Interval.powi"
+                        | "Interval.sin"
+                        | "Interval.sinh"
+                        | "Interval.sqr"
+                        | "Interval.sqrt"
+                        | "Interval.sub"
+                        | "Rational.add"
+                        | "Rational.compare"
+                        | "Rational.div"
+                        | "Rational.mul"
+                        | "Rational.parse"
+                        | "Rational.sub"
+                        | "Rational.to_bigfloat"
+                        | "Rational.to_decimal" => {
                             format!("exactOp({}, [{a}], {pos})", quote(name))
                         }
                         // Static builtins of ADR 0115.
@@ -3965,9 +4070,28 @@ impl Lower<'_> {
                             format!("soaConstruct({}, [{a}][0], {pos})", quote(name))
                         }
                         // Pure SplitMix64 draws; `Random.bytes` stays a host effect.
-                        _ if name.starts_with("Random.")
-                            && !matches!(name, "Random.bytes" | "Random.handle") =>
-                        {
+                        "Random.bernoulli"
+                        | "Random.fill_bernoulli"
+                        | "Random.fill_exponential"
+                        | "Random.fill_integers"
+                        | "Random.fill_normal"
+                        | "Random.fill_poisson"
+                        | "Random.fill_sample_indices"
+                        | "Random.fill_uniform"
+                        | "Random.fill_weighted"
+                        | "Random.integers"
+                        | "Random.next_bernoulli"
+                        | "Random.next_exponential"
+                        | "Random.next_f64"
+                        | "Random.next_int"
+                        | "Random.next_normal"
+                        | "Random.next_poisson"
+                        | "Random.next_range"
+                        | "Random.next_u64"
+                        | "Random.next_weighted"
+                        | "Random.normal"
+                        | "Random.sample_indices"
+                        | "Random.uniform" => {
                             self.random = true;
                             format!("randomOp({}, [{a}], {pos})", quote(name))
                         }

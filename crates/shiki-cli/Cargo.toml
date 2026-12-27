@@ -417,6 +417,10 @@ name = "selfhost_net"
 path = "tests/selfhost_net.rs"
 
 [[test]]
+name = "windows_native_hosts"
+path = "tests/windows_native_hosts.rs"
+
+[[test]]
 name = "selfhost_bench"
 path = "tests/selfhost_bench.rs"
 

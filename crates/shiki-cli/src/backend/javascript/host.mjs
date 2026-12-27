@@ -1,102 +1,8 @@
-// Hosts grant rights for one invocation only. Importing a module never
-// inspects process.argv and no capability is stored on an exported function.
-async function cliHost() {
-  if (typeof process === "undefined") return {};
-  const argv = process.argv.slice(2);
-  const options = {};
-  if (argv[0] === "--policy") {
-    const file = argv[1];
-    if (!file) throw new TypeError("missing policy file");
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
-    const policy = JSON.parse(utf8(await fs.readFile(file)));
-    if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw new TypeError("invalid policy");
-    for (const [key, value] of Object.entries(policy)) {
-      if (key === "read_root" || key === "create_root" || key === "modify_root") {
-        options[key] = path.resolve(path.dirname(file), value);
-      } else if (key === "files") {
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("invalid files policy");
-        options.files = { ...value, root: path.resolve(path.dirname(file), value.root) };
-      } else if (key === "timeout_ms") {
-        // Same range as the interpreter's policy (ADR 0136).
-        if (!Number.isInteger(value) || value < 1 || value > 600000) throw new TypeError("expected a limit in 1..=600000");
-        options.timeout_ms = value;
-      } else if (key === "network" || key === "file_limit") options[key] = value;
-      else throw new TypeError("unsupported JS policy field: " + key);
-    }
-    argv.splice(0, 2);
-  }
-  if (argv.length && argv.shift() !== "--") throw new TypeError("expected -- before arguments");
-  options.args = argv;
-  return options;
-}
-
-// No DNS names, abbreviated IPv4, octal components, credentials or protocol
-// selection. Normalize equivalent IPv6 spellings and default port 80.
-function httpOrigin(address) {
-  if (typeof address !== "string") return;
-  const match = /^((?:[0-9]{1,3}\.){3}[0-9]{1,3}|\[[\da-f:]+\]):([1-9][0-9]{0,4})$/iu.exec(address);
-  if (!match || Number(match[2]) > 65535) return;
-  if (match[1][0] !== "[" && match[1].split(".").some(x => Number(x) > 255 || String(Number(x)) !== x))
-    return;
-  try { return new URL("http://" + address).origin; } catch { return; }
-}
-
 async function withHost(options, run) {
-  if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("invalid host options");
-  const host = { args: [], network: new Set(), file_limit: 4194304 };
-  const roots = [];
-  for (const [key, value] of Object.entries(options)) {
-    switch (key) {
-      case "args": host.args = fromJS(["array", "String"], value); break;
-      case "file_limit":
-        if (!Number.isInteger(value) || value < 1 || value > 67108864)
-          throw new TypeError("expected a limit in 1..=67108864");
-        host.file_limit = value;
-        break;
-      case "timeout_ms":
-        // Same range as the interpreter's policy (ADR 0136).
-        if (!Number.isInteger(value) || value < 1 || value > 600000)
-          throw new TypeError("expected a limit in 1..=600000");
-        host.timeout_ms = value;
-        break;
-      case "network":
-        for (const addr of fromJS(["array", "String"], value)) {
-          const origin = httpOrigin(addr);
-          if (!origin) throw new TypeError("expected numeric IP:port");
-          host.network.add(origin);
-        }
-        break;
-      case "read_root": case "create_root": case "modify_root":
-        roots.push([key, fromJS("String", value)]);
-        break;
-      case "files": {
-        // ADR 0068: one root shared by every allowed operation.
-        // Accept optional `temp` so policies shared with interpreter/native work (#324).
-        if (!value || typeof value !== "object" || Array.isArray(value) ||
-            Object.keys(value).some(k => k !== "root" && k !== "allow" && k !== "temp"))
-          throw new TypeError("expected files: { root, allow, temp? }");
-        if (value.temp !== undefined && value.temp !== null) {
-          const temp = fromJS("String", value.temp);
-          if (!temp || temp[0] === "/" || /[\\:\0]/u.test(temp) || temp.split("/").includes(".."))
-            throw new TypeError("expected files.temp to be a relative path inside the granted directory");
-        }
-        const allow = fromJS(["array", "String"], value.allow);
-        if (!allow.length) throw new TypeError("files.allow must name at least one permission");
-        if (new Set(allow).size !== allow.length) throw new TypeError("duplicate file permission");
-        for (const name of allow)
-          if (!["read", "create", "modify"].includes(name)) throw new TypeError("unknown file permission: " + name);
-        host.unified = { root: fromJS("String", value.root), allow };
-        break;
-      }
-      default: throw new TypeError("invalid host option: " + key);
-    }
-  }
-  if (host.unified && roots.length)
-    throw new TypeError("files cannot be combined with read_root, create_root or modify_root");
-  if (host.unified)
-    for (const [name, key] of [["read", "read_root"], ["create", "create_root"], ["modify", "modify_root"]])
-      if (host.unified.allow.includes(name)) roots.push([key, host.unified.root]);
+  return runHost(validateHost(options), run);
+}
+
+async function runHost({ host, roots }, run) {
   const opened = [];
   try {
     if (roots.length) {
@@ -116,6 +22,124 @@ async function withHost(options, run) {
   }
 }
 
+function hostRandom(host, op, count, span) {
+  if (!host?.random) throw new Error("permission denied: " + op);
+  if (op === "Uuid.v4") count = 16n;
+  if (count < 0n || count > 65536n) throw new Error("expected a random byte count of 0..65536");
+  const bytes = new Uint8Array(Number(count));
+  try { globalThis.crypto.getRandomValues(bytes); }
+  catch { throw new Error("OS entropy unavailable"); }
+  if (op === "Random.bytes") return byteArray(bytes, span);
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function hostEnvironment(host, op, key, span) {
+  const names = host?.environment;
+  if (!names?.size || (op === "Env.get" && !names.has(key))) throw new Error("permission denied: " + op);
+  const env = globalThis.process?.env;
+  if (!env) throw new Error("environment unavailable");
+  // Read only granted own properties, including for names like "constructor".
+  const read = name => Object.hasOwn(env, name) ? env[name] : undefined;
+  const encoder = new TextEncoder();
+  if (op === "Env.get") {
+    const value = read(key);
+    if (value === undefined) return variant("None", [], span);
+    if (encoder.encode(value).length > 65536) throw new Error("environment value exceeds 64 KiB");
+    return variant("Some", [value], span);
+  }
+  let remaining = 65536;
+  const entries = [];
+  for (const name of [...names].sort(compare)) {
+    const value = read(name);
+    if (value === undefined) continue;
+    remaining -= encoder.encode(name).length + encoder.encode(value).length;
+    if (remaining < 0) throw new Error("environment list exceeds 64 KiB");
+    entries.push(variant("@tuple", [name, value], span));
+  }
+  return array(entries, span);
+}
+
+// Http.request accepts a numeric socket address and an origin-form path.
+// The Host header never participates in connection or policy selection.
+async function httpRequest(host, [address, method, path, headers, body], cancel, span) {
+  const origin = httpOrigin(address);
+  if (!origin || !host?.network.has(origin)) throw new Error("permission denied: Http.request");
+  if (!path.startsWith("/") || path.length > 65536 || /[^!-~]|#/u.test(path))
+    throw new Error("expected an origin-form HTTP target");
+  if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(method))
+    throw new Error("unsupported HTTP method");
+  const limit = host.body_limit ?? 65536;
+  if (body.length > limit) throw new Error("HTTP body exceeds " + limit + " bytes");
+  const data = Uint8Array.from(body, b => {
+    if (b < 0n || b > 255n) throw new Error("expected bytes in 0..255");
+    return Number(b);
+  });
+  if (headers.length > 100) throw new Error("too many HTTP headers");
+  if (!globalThis.process?.versions?.node) throw new Error("Http.request requires Node.js");
+  const wire = [];
+  let size = 0, hasHost = false;
+  for (const { fields: [key, value] } of headers) {
+    size += Buffer.byteLength(key) + Buffer.byteLength(value) + 4;
+    if (size > 65536) throw new Error("HTTP headers exceed 64 KiB");
+    const name = key.toLowerCase();
+    if (name === "host") {
+      if (hasHost) throw new Error("duplicate Host header");
+      if (!value || Buffer.byteLength(value) > 1024 || /[\x00-\x20\x7f]/u.test(value))
+        throw new Error("invalid Host header");
+      hasHost = true;
+    }
+    if (["content-length", "transfer-encoding", "connection", "proxy-connection",
+         "upgrade", "keep-alive", "te", "trailer", "expect"].includes(name))
+      throw new Error("reserved HTTP header");
+    // Node's raw HTTP header strings represent wire bytes as Latin-1.
+    wire.push(key, Buffer.from(value).toString("latin1"));
+  }
+  if (!hasHost) wire.push("Host", address);
+  if (data.length || ["POST", "PUT", "PATCH"].includes(method)) wire.push("Content-Length", String(data.length));
+  const http = await import("node:http");
+  const signal = abortable(AbortSignal.timeout(host.timeout_ms ?? 10000), cancel);
+  try {
+    const response = await new Promise((resolve, reject) => {
+      const req = http.request(origin, {
+        method, path, headers: wire, agent: false, signal, maxHeaderSize: 65536
+      }, resolve);
+      // Inspect the complete header list rather than a truncated prefix.
+      req.maxHeadersCount = 0;
+      req.on("upgrade", (_, socket) => {
+        socket.destroy();
+        reject(new Error("invalid HTTP response status or body"));
+      });
+      req.on("error", reject);
+      req.end(data);
+    });
+    const bytes = new Uint8Array(host.receive_limit ?? 65536);
+    let used = 0;
+    for await (const chunk of response) {
+      if (used + chunk.length > bytes.length) throw new Error("invalid or oversized HTTP response");
+      bytes.set(chunk, used);
+      used += chunk.length;
+    }
+    const status = response.statusCode;
+    if (status < 200 || status > 599 || (used && [204, 205, 304].includes(status)))
+      throw new Error("invalid HTTP response status or body");
+    const raw = response.rawHeaders, pairs = [];
+    if (raw.length > 200) throw new Error("oversized HTTP headers");
+    size = 0;
+    for (let i = 0; i < raw.length; i += 2) {
+      size += raw[i].length + raw[i + 1].length + 4;
+      if (size > 65536) throw new Error("oversized HTTP headers");
+      pairs.push(variant("@tuple", [raw[i].toLowerCase(), utf8(Buffer.from(raw[i + 1], "latin1"))], span));
+    }
+    return variant("@tuple", [BigInt(status), array(pairs, span), byteArray(bytes.subarray(0, used), span)], span);
+  } catch (e) {
+    if (signal.aborted) throw new Error("timeout or cancellation");
+    throw e;
+  }
+}
+
 async function httpGet(host, address, path, cancel) {
   const origin = httpOrigin(address);
   if (!origin || !host?.network.has(origin)) throw new Error("permission denied: Http.get");
@@ -132,7 +156,7 @@ async function httpGet(host, address, path, cancel) {
     throw new Error("HTTP " + response.status);
   }
   if (!response.body) return "";
-  const bytes = new Uint8Array(65536);
+  const bytes = new Uint8Array(host.receive_limit ?? 65536);
   let used = 0;
   const reader = response.body.getReader();
   try {
@@ -327,19 +351,14 @@ let hostMonotonicStart;
 async function hostTask(op, span, ctx, ...args) {
   check(ctx, span);
   if (ctx.operations?.has(op)) return substituteHost(ctx, op, span, args);
-  // As the interpreter without a grant: a JS policy has no `random` field,
-  // and an ungranted address is denied like Http.get. Only a granted
-  // request lacks a JavaScript client.
-  if (op === "Uuid.v4" || op === "Random.bytes") return variant("Err", ["permission denied: " + op], span);
-  if (op === "Http.request") {
-    const origin = httpOrigin(args[0]);
-    if (!origin || !ctx.host?.network?.has(origin)) return variant("Err", ["permission denied: " + op], span);
-    fail(span, "SHK-B001", op + " requires a handler on the js target");
-  }
   let value;
   try {
     // A deadline or a winning sibling aborts the request (ADR 0172).
-    if (op === "Http.get") value = await interruptible(ctx, signal => httpGet(ctx.host, args[0], args[1], signal));
+    if (op === "Http.request") value = await interruptible(ctx, signal => httpRequest(ctx.host, args, signal, span));
+    else if (op === "Random.bytes" || op === "Uuid.v4") value = hostRandom(ctx.host, op, args[0], span);
+    else if (op === "Env.get" || op === "Env.list") value = hostEnvironment(ctx.host, op, args[0], span);
+    else if (op.startsWith("Clock.") && ctx.host?.clock === false) throw new Error("permission denied: " + op);
+    else if (op === "Http.get") value = await interruptible(ctx, signal => httpGet(ctx.host, args[0], args[1], signal));
     else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
     else if (op === "Clock.now_millis") value = BigInt(Date.now());
     // Nanoseconds since the first reading, as the interpreter counts them.

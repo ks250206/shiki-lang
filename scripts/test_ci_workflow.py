@@ -669,6 +669,29 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         )
         self.assertNotIn("wasm32-wasip1", "\n".join(s.get("run", "") for s in steps))
 
+    def test_windows_host_net_uses_windows_stage1_and_candidate_archives(self):
+        job = self.jobs["windows-host-net"]
+        self.assertEqual(job["runs-on"], "windows-2025")
+        self.assertEqual(set(job["needs"]), {"scope", "candidate-prepare-windows", "wasi-artifacts"})
+        self.assertEqual(job["if"], self.jobs["platform-native"]["if"])
+        self.assertIn("windows-host-net", self.jobs["ci-required"]["needs"])
+        self.assertEqual(ci_gate.REQUIRED_JOBS["windows-host-net"], "platform_native")
+        self.assertTrue(job["env"]["SHIKI_TEST_STAGE1"].endswith("/windows-stage1.exe"))
+        downloads = {
+            step["with"]["name"]: step["with"]["path"]
+            for step in job["steps"]
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        }
+        self.assertEqual(downloads["shiki-prepared-x86_64-pc-windows-msvc"], "target/release")
+        self.assertEqual(downloads["shiki-wasi-artifacts"], "target/wasm32-wasip1/release")
+        builders = [s for s in job["steps"] if "--bin stage1" in s.get("run", "")]
+        self.assertEqual(len(builders), 1)
+        self.assertEqual(builders[0]["env"]["SHIKI_PROVIDERS_DIR"], "${{ github.workspace }}/target")
+        self.assertIn('--features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"', builders[0]["run"])
+        runs = "\n".join(step.get("run", "") for step in job["steps"])
+        for suite in ("windows_native_hosts", "selfhost_net"):
+            self.assertIn(f"--test {suite}", runs)
+
     def test_wasi_artifacts_exports_full_and_domain_reactors(self):
         import candidate
 
@@ -874,6 +897,8 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         for cmd in (
             "python3 scripts/wasm_matrix.py check --report --no-fallback",
             "python3 -B scripts/test_wasm_matrix.py",
+            "node scripts/check_target_support.mjs",
+            "node --test scripts/test_target_support.mjs",
             "python3 -B scripts/test_bench_wasm.py",
             "python3 scripts/check_stage0_freeze.py",
             "python3 scripts/check_spec_links.py",
@@ -924,6 +949,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertIn("scripts/wasm_matrix_gate.py", gate_runs)
         self.assertIn("--no-fallback", gate_runs)
         self.assertIn("--no-regressions", gate_runs)
+        self.assertIn("--required-pass tests/wasm-matrix/required-pass-v0.14.json", gate_runs)
 
     def test_retry_workflow_permissions_and_triggers(self):
         retry_wf = _load_yaml(WORKFLOWS_DIR / "retry-unacquired-runner.yml")
@@ -1434,8 +1460,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("Runner.Listener", win_run)
         self.assertIn("Runner.PluginHost", win_run)
         self.assertNotIn("pwsh.exe", win_run)
-        self.assertIn("127.0.0.0/8", win_run)
-        self.assertIn("::1", win_run)
+        self.assertIn("New-NetFirewallRule", win_run)
+        self.assertIn('-DisplayName "$rulePrefix-Runner-$idx"', win_run)
+        self.assertIn("-Program $prog", win_run)
+        self.assertNotRegex(win_run, r"(?i)-RemoteAddress\b")
+        self.assertIn("-Enabled $p.Enabled", win_run)
         self.assertIn("-DefaultOutboundAction $p.DefaultOutboundAction", win_run)
         self.assertIn("Remove-NetFirewallRule", win_run)
         self.assertIn("--work-dir", win_run)

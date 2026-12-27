@@ -516,13 +516,7 @@ jobs:
           )
           $rulePrefix = "ShikiCleanroomOffline-$env:GITHUB_RUN_ID"
           try {
-            New-NetFirewallRule `
-              -DisplayName "$rulePrefix-Loopback" `
-              -Direction Outbound `
-              -Action Allow `
-              -RemoteAddress @('127.0.0.0/8', '::1') `
-              -Profile Any | Out-Null
-
+            # Windows Firewall implicitly permits loopback and rejects explicit loopback rules.
             $idx = 0
             foreach ($prog in $runnerProgs) {
               $idx += 1

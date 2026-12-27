@@ -103,23 +103,7 @@ def combine_shards(manifest, shard_reports, root=matrix.ROOT):
     return combined, env_problems + problems
 
 
-def check_regressions(report, baseline):
-    """Fail if any entry that passed in `baseline` regressed out of `pass`."""
-    problems = []
-    baseline_pass = {
-        row["id"] for row in baseline.get("results") or [] if row.get("status") == "pass"
-    }
-    current = {row["id"]: row for row in report.get("results") or []}
-    for eid in sorted(baseline_pass):
-        row = current.get(eid)
-        if row is None:
-            problems.append(f"regression: baseline passing entry missing: {eid}")
-        elif row.get("status") != "pass":
-            problems.append(
-                f"regression: {eid} was 'pass' in baseline, now {row.get('status')!r} "
-                f"({row.get('reason')})"
-            )
-    return problems
+check_regressions = matrix.check_regressions
 
 
 def evaluate_shards(manifest, shard_reports, *, baseline=None, no_fallback=True,
@@ -156,6 +140,7 @@ def main(argv=None):
                         help="fail if any entry attempted automatic wasip1 interpreter fallback (ADR 0373)")
     parser.add_argument("--no-regressions", action="store_true",
                         help="fail if any entry that passed in --baseline regressed")
+    parser.add_argument("--required-pass", type=Path, help="JSON list of entries that must pass")
     parser.add_argument("--strict", action="store_true",
                         help="also fail while any entry in the matrix is unmet")
     args = parser.parse_args(argv)
@@ -172,6 +157,8 @@ def main(argv=None):
         strict=args.strict,
         root=matrix.ROOT,
     )
+    if args.required_pass and combined is not None and not problems:
+        problems += matrix.check_required_pass(combined, matrix.load(args.required_pass))
     if args.out and combined is not None:
         runner.write_report(combined, args.out)
     for problem in problems:

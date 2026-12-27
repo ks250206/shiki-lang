@@ -20,7 +20,7 @@ const L = isEn
       all: 'All',
       moduleCol: 'Module',
       categoryCol: 'Category',
-      legend: '✅ Full support · ⚠️ Partial (pure/in-memory subset or Node.js-only) · ❌ Unsupported',
+      legend: '✅ Full support · ⚠️ Partial (some operations only) · ❌ Unsupported · — Out of scope · ∅ Impossible on this target',
     }
   : {
       filterLabel: 'モジュール名・ターゲットで絞り込む',
@@ -28,7 +28,7 @@ const L = isEn
       all: 'すべて',
       moduleCol: 'モジュール',
       categoryCol: 'カテゴリ',
-      legend: '✅ 完全対応 ・ ⚠️ 部分対応（純粋/メモリ上サブセットまたは一部機能のみ） ・ ❌ 未対応',
+      legend: '✅ 完全対応 ・ ⚠️ 部分対応（純粋/メモリ上サブセットまたは一部機能のみ） ・ ❌ 未対応 ・ — 対象外 ・ ∅ 環境上不可能',
     }
 
 const catMap = new Map(data.categories.map((c: any) => [c.id, isEn ? c.titleEn : c.title]))

@@ -729,7 +729,13 @@ fn cleanups_of_a_cancelled_wait_run_their_own_operations() {
     let silent = serve(|mut s| {
         let _ = s.read_to_end(&mut vec![]);
     });
-    let chatty = serve(|mut s| while s.write_all(b"tick").is_ok() {});
+    // Keep data arriving during the 2–4 ms timeouts without letting 16
+    // busy writers starve the client on small Windows runners.
+    let chatty = serve(|mut s| {
+        while s.write_all(b"tick").is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
     let at = address();
     let [quiet, ready, sender] = [(); 3].map(|()| {
         let free = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -808,7 +814,12 @@ fn tcp_listeners_refuse_and_release_like_the_interpreter() {
     let refused = "Some(\"permission denied: Tcp.listen\")\n".repeat(3);
     assert!(out.contains(&refused), "{out}");
     for line in [
-        "Address already in use",
+        // WSAEADDRINUSE is localized by Windows.
+        if cfg!(windows) {
+            "os error 10048"
+        } else {
+            "Address already in use"
+        },
         "Some(\"permission denied: Tcp.connect\")\ntrue\n",
         "Some(\"timeout\")\n1 Some(\"the timer won\")\nSome(\"timeout or cancellation\")\n",
         "Err(\"unexpected end of stream: 3 of 8 bytes\")\nErr(\"stream closed\")\n",
@@ -850,6 +861,54 @@ fn tcp_exact_reads_match_the_interpreter_beside_other_tasks() {
         ]
         .concat()
     );
+}
+
+/// The peer never drains its receive buffer. Closing the local stream must
+/// wake both outstanding operations, even on different Winsock aliases.
+#[cfg(windows)]
+#[test]
+fn tcp_close_wakes_a_blocked_writer_and_reader() {
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    let case = Case::new(
+        r#"async fn fill(s: TcpStream) -> Result[Unit, String] effects { Async, Network } {
+  let block = Array.filled(32768, 42)
+  loop { (await Tcp.write(s, block))? }
+}
+async fn close_later(s: TcpStream) -> Result[Unit, String] effects { Async, Clock, Network } {
+  await Task.sleep(500)?
+  await Tcp.close(s)
+}
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  let s = await Tcp.connect(args[0])?
+  let (sent, read, closed) = await Task.zip(fill(s), Tcp.read_exact(s, 1), close_later(s))
+  println(format("{} {} {}", sent, read, closed))
+  Ok(())
+}"#,
+        &json!({"clock": true, "timeout_ms": 6000, "network": [addr]}),
+    );
+    case.build("app", None);
+    for workers in [0, 1, 4] {
+        let start = Instant::now();
+        let out = if workers == 0 {
+            case.interpreter(&[&addr])
+        } else {
+            finish(spawn(case.native("app", workers, &[&addr])))
+        };
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{workers}: {out:?}"
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            text(&out.stdout),
+            "Err(\"stream closed\") Err(\"unexpected end of stream: 0 of 1 bytes\") Ok(())\n"
+        );
+        if workers != 0 {
+            balanced(&text(&out.stderr));
+        }
+    }
 }
 
 /// `Tcp.close` takes a stream or a listener, whatever else a program uses.
@@ -981,8 +1040,11 @@ struct Client(TcpStream);
 impl Client {
     fn open(address: &str) -> Self {
         let start = Instant::now();
+        let address = address.parse().unwrap();
         loop {
-            match TcpStream::connect(address) {
+            // Winsock can retry a refused connection longer than the server's
+            // entire accept deadline. Bound each attempt as well as the loop.
+            match TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
                 Ok(s) => {
                     s.set_read_timeout(Some(LIMIT)).unwrap();
                     return Self(s);
@@ -1175,7 +1237,8 @@ fn techempower_is_one_native_server() {
 
 fn symbols(exe: &Path) -> Option<String> {
     let o = Command::new("nm").arg(exe).output().ok()?;
-    o.status.success().then(|| text(&o.stdout))
+    // GNU nm can exit successfully with no symbols for an MSVC PE image.
+    (o.status.success() && !o.stdout.is_empty()).then(|| text(&o.stdout))
 }
 
 /// Entry points by their first word, and code that only one library has.
@@ -1211,6 +1274,10 @@ const LIBRARIES: [&str; 7] = [HYPER, TLS, AWS, SQLITE, QUIC, RTC, SERIAL];
 /// A program carries only what it uses: the archive is linked for host
 /// operations alone, and the linker drops its unused parts.
 #[test]
+#[cfg_attr(
+    target_env = "msvc",
+    ignore = "MSVC PE executables omit the COFF symbol table"
+)]
 fn binaries_hold_only_the_providers_they_use() {
     const HELLO: &str = "fn main() effects { Console } { println(\"Hello, World!\") }\n";
     const NUMERIC: &str = "fn main() effects { Console } {
@@ -1818,12 +1885,7 @@ fn http_server_extensions_match_the_interpreter() {
     let run_extended = |run_cmd: &mut dyn FnMut() -> Output| {
         let raw_addr = ext_addr.clone();
         let peer = std::thread::spawn(move || {
-            let mut s = loop {
-                if let Ok(s) = TcpStream::connect(&raw_addr) {
-                    break s;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
+            let mut s = Client::open(&raw_addr).0;
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
             s.write_all(b"GET /ext HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -1854,12 +1916,7 @@ fn http_server_extensions_match_the_interpreter() {
     let run_handlers40 = |run_cmd: &mut dyn FnMut() -> Output| {
         let burst_addr = hi_addr.clone();
         let burst = std::thread::spawn(move || {
-            loop {
-                if TcpStream::connect(&burst_addr).is_ok() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
+            drop(Client::open(&burst_addr));
             let mut handles = Vec::new();
             for i in 0..40 {
                 let target = burst_addr.clone();

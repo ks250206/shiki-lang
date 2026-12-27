@@ -9,6 +9,7 @@ import copy
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -107,6 +108,29 @@ class Repository(unittest.TestCase):
 
     def test_the_manifest_is_complete(self):
         self.assertEqual(matrix.check_manifest(self.manifest), [])
+
+    def test_wasi_policy_keys_track_the_cli(self):
+        source = (matrix.ROOT / "crates/shiki-cli/src/backend/wasi_policy.rs").read_text("utf-8")
+        grants = source.split("struct Grants {", 1)[1].split("}", 1)[0]
+        fields = set(re.findall(r"^\s+(\w+):", grants, re.M))
+        aliases = set(re.findall(r'alias = "(\w+)"', grants))
+        self.assertEqual(matrix.WASI_GRANTS, fields | aliases)
+
+    def test_wave_one_required_pass_commitments(self):
+        ids = matrix.load(matrix.ROOT / matrix.REQUIRED_PASS)
+        for path in ("examples/audio/main.shiki", "tests/apps/02_calc.shiki"):
+            self.assertTrue({path + "@wasm", path + "@wasip2:cli"} <= set(ids))
+        rows = [{**e, "status": "pass"} for e in matrix.entries(self.manifest)]
+        self.assertEqual(matrix.check_required_pass({"results": rows}, ids), [])
+
+    def test_check_compares_to_the_selected_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "old.json"
+            baseline.write_text(json.dumps({"results": [{"id": "removed@wasm", "status": "pass"}]}))
+            with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                code = matrix.main(["check", "--report", "--no-regressions", "--baseline", str(baseline)])
+            self.assertEqual(code, 1)
+            self.assertIn("baseline passing entry missing: removed@wasm", err.getvalue())
 
     def test_every_standard_module_has_one_class(self):
         self.assertEqual(len(self.std), 124)
@@ -1241,6 +1265,14 @@ class Evaluation(unittest.TestCase):
             missing = runner.execute(["/nonexistent"], cwd=tmp, limit=1)
             self.assertIsNone(missing["exit"])
 
+    def test_wasmtime_stack_matches_cli(self):
+        host = (matrix.ROOT / "crates/shiki-cli/src/compiler_host.rs").read_text("utf-8")
+        body = host.split("pub fn wasm_stack_args()", 1)[1].split("}", 1)[0]
+        flags = re.findall(r'"([^"]+)"', body)
+        self.assertEqual(runner.WASMTIME, ["-C", "cache=n", *flags])
+        self.assertEqual(runner.WASMTIME_SERVE, [a for a in runner.WASMTIME if not a.startswith("--env=")])
+        self.assertIn("--env=SHIKI_WASM_STACK=268435456", flags)
+
     def test_a_finished_entry_is_reused_only_under_the_same_conditions(self):
         base = runner.conditions("cli", {"standaloneExecutableSha256": "x"}, ["v26"])
         self.assertEqual(set(base["harness"]), {"scripts/wasm_matrix.py", "scripts/wasm_matrix_run.py"})
@@ -1253,10 +1285,83 @@ class Evaluation(unittest.TestCase):
             self.assertNotEqual(key, runner.resume_key({**base, name: value}, "input"))
 
     def test_policy_arguments(self):
-        args = runner.wasi_grants({"files": {"root": "data", "allow": ["read"]}, "clock": True,
-                                   "environment": ["SHIKI_MODE", "ABSENT"]}, Path("/tmp"))
-        self.assertEqual(args[1:], ["--env=SHIKI_WASI_READ=3", "--env=SHIKI_VALUE_SHIKI_MODE=1matrix",
-                                    "--env=SHIKI_VALUE_ABSENT=0", "--env=SHIKI_WASI_CLOCK=1"])
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            (base / "data").mkdir()
+            args, env = runner.wasi_grants({
+                "files": {"root": "data", "allow": ["modify", "read"], "temp": "./cache//./tmp/"},
+                "file_limit": 64 << 20, "timeout_ms": 600000, "system": ["platform"],
+                "environment": ["SHIKI_MODE", "SHIKI_ABSENT", "SHIKI_MODE"], "clock": True, "random": True,
+            }, base)
+            self.assertEqual(args, [
+                "--env=SHIKI_WASI_UNIFIED=1", "--env=SHIKI_WASI_TEMP=cache/tmp",
+                "--env=SHIKI_WASI_FILE_LIMIT=67108864", "--env=SHIKI_WASI_TIMEOUT=600000",
+                "--env=SHIKI_WASI_PLATFORM=1", f"--dir={base / 'data'}::/read", "--env=SHIKI_WASI_READ=3",
+                f"--dir={base / 'data'}::/modify", "--env=SHIKI_WASI_MODIFY=4",
+                "--env=SHIKI_VALUE_SHIKI_ABSENT=0", "--env=SHIKI_VALUE_SHIKI_MODE",
+                "--env=SHIKI_WASI_CLOCK=1", "--env=SHIKI_WASI_RANDOM=1"])
+            self.assertEqual(env, {"SHIKI_VALUE_SHIKI_MODE": "1matrix"})
+            self.assertEqual(runner.wasi_grants({"write_root": "data"}, base),
+                             ([f"--dir={base / 'data'}::/modify", "--env=SHIKI_WASI_MODIFY=3"], {}))
+
+    def test_wasi_invalid_grants(self):
+        files = {"root": ".", "allow": ["read"]}
+        for grants in ({"system": ["cwd"]}, {"system": ["platform"] * 2}, {"timeout_ms": 600001},
+                       {"file_limit": 0}, {"file_limit": (64 << 20) + 1}, {"timeout_ms": True},
+                       {"files": files, "read_root": "."}, {"files": {**files, "allow": ["read"] * 2}},
+                       {"env": ["a=b"]}, {"env": [], "environment": []}, {"modify_root": ""},
+                       *({"files": {**files, "temp": t}} for t in ("", "/abs", "../a", "a:b", "a\\b"))):
+            with self.subTest(grants=grants), self.assertRaises(ValueError):
+                runner.wasi_grants(grants, Path.cwd())
+
+    def test_wasi_environment_markers(self):
+        with mock.patch.dict(runner.VISIBLE, {"X": "é" * 32769, "Y": "\udcff", "Z": ""}):
+            self.assertEqual(runner.wasi_grants({"env": ["X", "Y", "Z"]}, Path.cwd()),
+                             (["--env=SHIKI_VALUE_X=2", "--env=SHIKI_VALUE_Y=3", "--env=SHIKI_VALUE_Z"],
+                              {"SHIKI_VALUE_Z": "1"}))
+
+    def test_wasi_component_permissions(self):
+        grants = {"network": [], "udp": [{"bind": "127.0.0.1:0", "peers": ["127.0.0.1:80"]}],
+                  "dns": ["example.org"], "http": ["example.org:80"], "system": ["platform"],
+                  "timeout_ms": 25, "file_limit": 100}
+        with tempfile.TemporaryDirectory() as tmp, runner.Stage(
+                {"path": "main.shiki", "grants": {**grants, "processes": []}}, tmp) as stage:
+            self.assertEqual(matrix.load(stage.wasi_policy), grants)
+            artifact = stage.dir / "out.wasm"
+            artifact.write_bytes(b"wasi:sockets/ip-name-lookup wasi:http/outgoing-handler")
+            self.assertEqual(runner.wasi_interfaces(artifact, grants),
+                             ["-S", "http", "-S", "inherit-network", "-S", "allow-ip-name-lookup"])
+            self.assertEqual(runner.wasi_interfaces(artifact, {}), ["-S", "http"])
+            artifact.write_bytes(b"no imports")
+            self.assertEqual(runner.wasi_interfaces(artifact, grants), [])
+
+    def test_wasi_command_forwards_snapshot_without_putting_values_on_argv(self):
+        item = {"path": "main.shiki", "grants": {"environment": ["SHIKI_MODE"], "network": ["127.0.0.1:80"]}}
+        with tempfile.TemporaryDirectory() as tmp, runner.Stage(item, tmp) as stage:
+            artifact = stage.dir / "out.wasm"
+            with mock.patch.object(runner, "execute", return_value={
+                    "exit": 0, "ms": 1, "stdout": b"", "stderr": b""}) as execute:
+                artifact.write_bytes(b"\0asm\x01\0\0\0")
+                self.assertIn("requires --target wasip2", runner.run_wasi(item, stage, artifact)["error"])
+                execute.assert_not_called()
+                artifact.write_bytes(b"\0asm\x0d\0\x01\0wasi:sockets/tcp")
+                runner.run_wasi(item, stage, artifact)
+                argv = execute.call_args.args[0]
+                self.assertIn("inherit-network", argv)
+                self.assertIn("--env=SHIKI_VALUE_SHIKI_MODE", argv)
+                self.assertNotIn("--env=SHIKI_VALUE_SHIKI_MODE=1matrix", argv)
+                self.assertEqual(execute.call_args.kwargs["env"], {"SHIKI_VALUE_SHIKI_MODE": "1matrix"})
+
+    def test_required_pass(self):
+        row = {"id": "x@wasm", "category": "required_ok", "status": "pass"}
+        report = {"results": [row]}
+        self.assertEqual(matrix.check_required_pass(report, ["x@wasm"]), [])
+        for bad in ([], {}, [None], ["missing"], ["x@wasm"] * 2):
+            self.assertTrue(matrix.check_required_pass(report, bad))
+        row["category"] = "intentional_unsupported"
+        self.assertTrue(matrix.check_required_pass(report, ["x@wasm"]))
+        row.update(category="required_runtime_error", status="gap")
+        self.assertIn("gap", matrix.check_required_pass(report, ["x@wasm"])[0])
 
     def test_report_is_json(self):
         with tempfile.TemporaryDirectory() as tmp:

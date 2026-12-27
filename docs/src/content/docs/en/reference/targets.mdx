@@ -13,12 +13,12 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | Target | CLI Flag | Artifact / Runtime | Supported OS / Host | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Interpreter (CLI)** | `shiki run` (default) | Direct evaluating VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Full language & every host effect (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) |
-| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). It never bundles the interpreter. On Linux and macOS a standalone program can also use the network, database, instrument and AI modules. |
+| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | [Stage 2 → Core IR → Cranelift + shiki-rt](../../guide/build/). It never bundles the interpreter. Standalone programs can use network and database modules on all three platforms. Linux and macOS also support instrument and AI modules. |
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
 | **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Programs bundled with `shiki.wasm` also run in Node WASI. Direct commands can use granted directories and environment names. |
 | **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | AOT only. Commands and HTTP handlers can use `wasi:http` and `wasi:sockets` subject to policy. |
 | **Wasm-GC** | `--target wasm-gc` | `.wasm` (AOT), uses `host.mjs` at run time | Node.js 24+, modern browsers, Cloudflare Workers, Deno, Bun | Experimental Core with scalars, `F64`, `Char`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup, Console, Clock and async entry points. UTF-8 strings and capability-gated `Json`, `Regex` and `Crypto` host boundaries; compute-only standard modules as described [below](#standard-library-on-wasm) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)) |
-| **JavaScript / TS** | `--target js` (`--bindings typescript`) | Standalone ES module (`.mjs`), optional `.d.ts` | Node.js 24.2+, Deno, Bun, Browser | Pure compute, `Json`/`Csv`/`Toml`/`Yaml`, `exact`, `regex`, `time`, `hash`, `crypto`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, basic Node.js `Fs`/`Http.get`/`Cli.args` |
+| **JavaScript / TS** | `--target js` (`--bindings typescript`) | Standalone ES module (`.mjs`), optional `.d.ts` | Node.js 24.2+, Deno, Bun, Browser | Pure compute, `Json`/`Csv`/`Toml`/`Yaml`, `exact`, `regex`, `time`, `hash`, `crypto`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, [host operations](../../guide/javascript/) including basic `Fs`, `Cli.args`, `Env`, `Random.bytes`, `Uuid.v4`, `Http.get` and `Http.request` |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / standalone binary | Metal, Vulkan, DX12 | GPU-enabled CLI and prebuilt provider for standalone builds |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES module / Wasm-GC + ES host | WebGPU with module workers and shared memory | Stage 2 Tensor, reverse-mode autodiff and inference |
 | **Playground** | Browser Wasm Interpreter | In-browser Shiki VM | Modern browsers | Pure compute plus `Plot`, `Image`, `Compress`, `Regex`, `Time`, `Exact` (no host I/O or `std.crypto` family) |
@@ -252,24 +252,24 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅ (clock reads require permission) | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
 | Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Unicode version of the runtime) | ✅ | ❌ |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
-| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo features) |
-| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ✅ (Node.js, including RS256 and ES256) | ❌ | ❌ (`crypto`) |
+| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ (SVG, buffered gzip, zlib and deflate) | ✅ | ❌ (Cargo features) |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅ (Web Crypto, `random: true`) | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
 | Random access to files (`io.read_at`, `io.seek`, `io.position`, `fs.write_at`) | ✅ (`--policy`) | ✅ (`--policy`; on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Streaming compression and archives (`compress.gzip_reader`, `archive.tar_reader`, …) | ✅ | ✅ (on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅ (Node.js, `environment` grant) | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
 | `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` and Node.js `Http.request` with a `network` grant) | ❌ | ❌ |
 | TCP servers (`Tcp.listen`, `Tcp.accept`, `Tcp.read_exact`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2 on Linux and macOS](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2, only `Sys.*` on Windows](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `extern "C"` calls ([output arrays, up to 8 parameters](../../guide/async/#calling-a-c-library-from-a-native-executable)) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Wit.call` ([limits for each module](../../guide/wit/#limits)) | ✅ (`--policy`) | ✅ (`--policy`, [fewer types](../../guide/wit/#call-from-a-native-program)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-On Windows, Native Core only reads files. `--pipeline core` and object files report `SHK-B001` for `Fs` operations that write, including `fs.write_at`. The interpreter and builds that bundle it (`--pipeline legacy`, or `auto` as its fallback) run them. Streaming compression and archives follow the same rule: reading a file works, writing one does not.
+Windows Native Core supports `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. With `--pipeline core` or object file output, child process operations (`Process.*`), `Signal.*` and `Fs` operations other than file reads (including `fs.write_at`) report `SHK-B001` on Windows. This file restriction also applies to streaming compression and archives. To write files on Windows, use the interpreter or a build that bundles it (`--pipeline legacy`, or `auto` when it falls back to legacy).
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 

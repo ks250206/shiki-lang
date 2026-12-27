@@ -44,7 +44,9 @@ fn main() effects { Console } {
     assert jwt.verify_with_jwks(rejected, es, opts) == Err("no matching JWK for kid: new")
   }
   let ed = jwt.sign_ed25519(scalar, c).unwrap()
-  let x = bytes.base64url(crypto.ed25519_public(scalar).unwrap()).unwrap()
+  let public_key = crypto.ed25519_public(scalar).unwrap()
+  assert jwt.verify_ed25519(public_key, ed, opts).is_ok()
+  let x = bytes.base64url(public_key).unwrap()
   let okp = jwt.parse_jwks("{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + x + "\"}]}").unwrap()
   assert jwt.verify_with_jwks(okp, ed, opts).is_ok()
   let hs = jwt.sign_hs256(scalar, c).unwrap()

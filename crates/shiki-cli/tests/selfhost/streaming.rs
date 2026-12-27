@@ -22,7 +22,7 @@ fn compare(source: &str, limits: &[Option<i64>], expected: &str) {
     };
     let mut wanted = vec![];
     runs(&mut |_| wanted.push(text(&case.interpreter(&[]).stdout)));
-    assert_eq!(wanted[0], expected);
+    assert_eq!(wanted[0], expected.replace("\r\n", "\n"));
     case.build("app", None);
     runs(&mut |i| {
         let o = finish(spawn(case.native("app", 1, &[])));
@@ -42,6 +42,7 @@ fn compare(source: &str, limits: &[Option<i64>], expected: &str) {
 /// More than 16 MiB, every format, damaged input and unsafe paths. The
 /// interpreter prints the same text (`streaming_compression.rs`).
 #[test]
+#[cfg_attr(windows, ignore = "requires native Fs.create_writer (#822)")]
 fn streams_print_what_the_interpreter_prints() {
     let expected = include_str!("../fixtures/host/streaming.out");
     compare(LOCAL, &[None], expected);
@@ -49,6 +50,10 @@ fn streams_print_what_the_interpreter_prints() {
 
 /// Every piece and line follows the limit of one file operation.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires native Fs.remove and Fs.write_bytes (#822)"
+)]
 fn a_small_file_limit_gives_the_same_results() {
     let source = include_str!("../fixtures/host/streaming_hostile.shiki");
     let expected = include_str!("../fixtures/host/streaming_hostile.out");
@@ -57,6 +62,7 @@ fn a_small_file_limit_gives_the_same_results() {
 
 /// The same limit, with lines and buffers that exceed it.
 #[test]
+#[cfg_attr(windows, ignore = "requires native Fs.create_writer (#822)")]
 fn errors_of_a_small_file_limit_agree() {
     let case = Case::new(LOCAL, &json!({}));
     let policy = json!({"file_limit": 5000,

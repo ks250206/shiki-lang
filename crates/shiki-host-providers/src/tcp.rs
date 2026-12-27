@@ -21,6 +21,10 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit},
 };
 
+#[cfg(windows)]
+#[path = "../../shiki-interpreter/src/host/network/windows_io.rs"]
+mod windows_io;
+
 pub struct Session {
     socket: Box<dyn Transport>,
     reader: Reader,
@@ -31,6 +35,8 @@ pub struct Session {
 /// slot, so a close frees the slot without waiting for that operation to end.
 pub struct Open {
     socket: Arc<TcpStream>,
+    #[cfg(windows)]
+    wake: windows_io::Wake,
     _slot: Option<OwnedSemaphorePermit>,
 }
 
@@ -238,6 +244,8 @@ impl Stream {
         Self::Plain {
             socket: Mutex::new(Some(Open {
                 socket: Arc::new(socket),
+                #[cfg(windows)]
+                wake: windows_io::Wake::default(),
                 _slot: slot,
             })),
             reader: AsyncMutex::default(),
@@ -252,10 +260,11 @@ impl Stream {
                 // Shut down and free the slot before the lock: another close
                 // that finds the stream closed may return at once.
                 let mut socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(open) = &*socket {
+                if let Some(open) = socket.take() {
+                    #[cfg(windows)]
+                    drop(open.wake);
                     let _ = socket2::SockRef::from(&*open.socket).shutdown(Shutdown::Both);
                 }
-                *socket = None;
             }
             Self::Tls(slot) => {
                 slot.try_lock().map_err(|_| "TCP stream busy")?.take();
@@ -283,6 +292,30 @@ impl Stream {
         };
         let socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Half(socket.as_ref().ok_or("stream closed")?.socket.clone()))
+    }
+
+    #[cfg(windows)]
+    fn windows_half(
+        &self,
+        direction: windows_io::Direction,
+    ) -> Result<windows_io::WindowsIo<Half>> {
+        let Self::Plain { socket, .. } = self else {
+            return Err(FOREIGN.into());
+        };
+        let mut socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = socket.as_mut().ok_or("stream closed")?;
+        Ok(windows_io::WindowsIo::new(
+            Half(open.socket.clone()),
+            &mut open.wake,
+            direction,
+        ))
+    }
+
+    fn read_half(&self) -> Result<impl AsyncRead + Unpin> {
+        #[cfg(not(windows))]
+        return self.half();
+        #[cfg(windows)]
+        self.windows_half(windows_io::Direction::Read)
     }
 }
 
@@ -333,6 +366,9 @@ fn send(args: &Args<'_>) -> Result<Work> {
             Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { writer, .. } => {
                 let _writer = writer.try_lock().map_err(|_| "TCP writer busy")?;
+                #[cfg(windows)]
+                let socket = stream.windows_half(windows_io::Direction::Write)?;
+                #[cfg(not(windows))]
                 let mut socket = stream.half()?;
                 let mut close = Close(Some(&stream));
                 socket.write_all(&data).await?;
@@ -386,7 +422,7 @@ fn read(stream: Arc<Stream>, size: usize, kind: Read) -> Result<Work> {
             Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
-                let mut socket = stream.half()?;
+                let mut socket = stream.read_half()?;
                 let mut close = Close((kind != Read::Raw).then_some(&stream));
                 let received = reader.receive(&mut socket, size, utf8).await;
                 if received.is_err() {
@@ -458,7 +494,7 @@ fn exact(args: &Args<'_>) -> Result<Work> {
             Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
-                let mut socket = stream.half()?;
+                let mut socket = stream.read_half()?;
                 let mut close = Close(Some(&stream));
                 let data = reader.exact(&mut socket, count, limit).await?;
                 close.0 = None;
@@ -510,7 +546,7 @@ fn scan(args: &Args<'_>) -> Result<Work> {
             Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
-                let mut socket = stream.half()?;
+                let mut socket = stream.read_half()?;
                 let mut close = Close(Some(&stream));
                 let found = reader.scan(&mut socket, delimiter, cap, limit).await?;
                 let data = finish(found, line, limit, cap)?;

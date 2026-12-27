@@ -79,13 +79,43 @@ function no(ja, en) {
   return { status: 'no', ja, en }
 }
 
+// Only an absent target can inherit a Core default (ADR 0447).
+const outside = (ja, en) => ({ status: 'out_of_scope', ja, en })
+const FFI = {
+  ...partial('success などの値操作に対応。C ABI 呼び出しは対象外', 'Value helpers such as success work. C ABI calls are out of scope.'),
+  operations: { success: 'full', 'extern "C"': 'out_of_scope' },
+}
+const PROCESS = outside('対象外（OS プロセスの起動）', 'Out of scope (OS processes)')
+const SQL_HELPERS = {
+  ...partial('first_row・exact_one に対応。実 DB 接続は対象外', 'first_row and exact_one are available. Live database access is out of scope.'),
+  operations: { first_row: 'full', exact_one: 'full', query_int: 'out_of_scope' },
+}
+const SYNC = full('協調実行で Channel・Mutex・Semaphore・Atomic に対応', 'Cooperative Channel, Mutex, Semaphore and Atomic operations')
+function buffered(operations) {
+  return {
+    ...partial('一括処理に対応。ストリームは未対応', 'Buffered operations only. Streaming is unsupported.'),
+    operations,
+  }
+}
+const SYS_HELPERS = partial('signal_number と exit_status のみ。OS シグナル操作は対象外', 'Only signal_number and exit_status. OS signal handling is out of scope.')
+const WASI_UUID = {
+  ...full('uuid.v4 には random: true が必要', 'uuid.v4 requires a random: true grant.'),
+  operations: { v4: 'full' },
+}
+const JS_RANDOM_ID = full('Random.bytes による生成には random: true が必要', 'Generation with Random.bytes requires a random: true grant.')
+const WASI_SYS = {
+  ...partial('Sys.platform と一時ファイルに対応。Sys.cwd とシグナルは対象外', 'Sys.platform and temp files are available. Sys.cwd and signals are out of scope.'),
+  operations: { platform: 'full', cwd: 'out_of_scope', listen_signals: 'out_of_scope' },
+}
+const FRAMES = partial('フレーム操作とモックに対応。実通信は対象外', 'Frame helpers and mocks. Live protocol traffic is out of scope.')
+const ADDRESS = partial('アドレス処理に対応。SMTP 送信は対象外', 'Address helpers are available. SMTP delivery is out of scope.')
+const EIS_POINT = partial('point に対応。Eis.fit は対象外', 'Supports point. Eis.fit is out of scope.')
+
 /** Pure Shiki module with zero Cargo runtime features and zero host effects. */
 function purePortable(extra = {}) {
   return {
     interpreter: full('完全対応（純粋モジュール）', 'Full support (pure module)'),
     native: full('完全対応（追加依存なし・直接/ランタイム経路）', 'Full support (no Cargo features needed)'),
-    wasm: full('完全対応（WASI Preview 1・追加依存なし）', 'Full support (WASI Preview 1, no Cargo features)'),
-    wasm_gc: WASM_GC_NO,
     js: full('完全対応（ESM / TypeScript 型生成対応）', 'Full support (ESM & TypeScript bindings)'),
     playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
     browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型）', 'Partial (freestanding Core and WIT boundary types)'),
@@ -98,8 +128,6 @@ function bundledPortable(extra = {}) {
   return {
     interpreter: full('完全対応（組み込み純粋 Rust 実装）', 'Full support (bundled pure-Rust runtime)'),
     native: full('完全対応', 'Full support'),
-    wasm: full('完全対応（WASI Preview 1）', 'Full support (WASI Preview 1)'),
-    wasm_gc: WASM_GC_NO,
     js: full('完全対応（JS ランタイムに同梱）', 'Full support (bundled in JS runtime)'),
     playground: full('完全対応（Playground で実行可能）', 'Full support (runs in Playground)'),
     browser: no('未対応（組み込み Rust ランタイムが必要）', 'Unsupported (requires the bundled Rust runtime)'),
@@ -112,8 +140,6 @@ function cargoFeatureModule(feat, extra = {}) {
   return {
     interpreter: full('完全対応', 'Full support'),
     native: full(`完全対応（同梱: ${feat}）`, `Full support (bundled: ${feat})`),
-    wasm: full(`完全対応（WASI P1・同梱: ${feat}）`, `Full support (WASI P1; bundled: ${feat})`),
-    wasm_gc: WASM_GC_NO,
     js: full('完全対応（JS ランタイムモジュールに実装）', 'Full support (implemented in JS runtime)'),
     playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
     browser: NO_CARGO_LIB(feat),
@@ -122,10 +148,13 @@ function cargoFeatureModule(feat, extra = {}) {
 }
 
 /** std.compress and std.archive: the streaming functions (ADR 0382) need the interpreter, bundled or not, or Native Core. */
-const STREAMS = {
-  native: full('完全対応（ストリームは --pipeline core。--pipeline legacy ではファイルを使うプログラムのみ。Windows の Native Core はファイルの読み取りのみ・同梱: binary, compress）', 'Full support (streams with --pipeline core, or with --pipeline legacy in programs that use files; Native Core on Windows only reads files; bundled: binary, compress)'),
-  wasm: partial('一部対応（一括処理のみ。gzip_reader などのストリームは未実装。WASI P1・同梱: binary, compress）', 'Partial (buffered functions only, no streams such as gzip_reader; WASI P1; bundled: binary, compress)'),
-  playground: partial('一部対応（一括処理のみ。ストリームは未実装）', 'Partial (buffered functions only, no streams)'),
+function streams(operations) {
+  const supported = buffered(operations)
+  return {
+    native: full('完全対応（ストリームは --pipeline core。--pipeline legacy ではファイルを使うプログラムのみ。Windows の Native Core はファイルの読み取りのみ・同梱: binary, compress）', 'Full support (streams with --pipeline core, or with --pipeline legacy in programs that use files; Native Core on Windows only reads files; bundled: binary, compress)'),
+    wasm: supported, wasip2: supported, wasm_gc: supported,
+    playground: partial('一部対応（一括処理のみ。ストリームは未実装）', 'Partial (buffered functions only, no streams)'),
+  }
 }
 
 /** Scientific/data module combining in-memory codecs (Cargo compress/sciformat + files) with file helpers. */
@@ -134,7 +163,6 @@ function sciFormatModule(feat = 'compress, files', extra = {}) {
     interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
     native: full(`完全対応（ファイル入出力は --policy・同梱: ${feat}）`, `Full support (file I/O needs --policy; bundled: ${feat})`),
     wasm: partial('一部対応（WASI P1 はメモリ内デコード/エンコードのみ。P1 のファイル I/O は --policy で使えるが、これらのコーデックと同じプログラムでは使えない）', 'Partial (WASI P1: in-memory codecs only. P1 file I/O works with --policy, but not in one program with these codecs)'),
-    wasm_gc: WASM_GC_NO,
     js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
     playground: partial('一部対応（メモリ内デコード/エンコードのみ・ホスト FS なし）', 'Partial (in-memory codecs only; no host filesystem)'),
     browser: NO_CARGO_LIB(feat),
@@ -148,7 +176,6 @@ function cliOnlyModule(reasonJa, reasonEn, extra = {}) {
     interpreter: full(`完全対応（${reasonJa}）`, `Full support (${reasonEn})`),
     native: no(`未対応（${reasonJa} は CLI インタプリタ専用）`, `Unsupported (${reasonEn} is CLI interpreter only)`),
     wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
-    wasm_gc: WASM_GC_NO,
     js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),
     playground: no('未対応（ブラウザ Playground にはホスト権限なし）', 'Unsupported (no host capabilities in Playground)'),
     browser: no('未対応（ブラウザ/コンポーネントライブラリでは利用不可）', 'Unsupported (unavailable in browser/component exports)'),
@@ -159,10 +186,9 @@ function cliOnlyModule(reasonJa, reasonEn, extra = {}) {
 /** Industrial protocol module: pure frame codecs + mocks work, real TCP/Serial I/O is CLI-only (uses Cargo binary + files). */
 function protocolModule(proto) {
   return {
+    wasm: FRAMES, wasip2: FRAMES, wasm_gc: FRAMES,
     interpreter: full(`完全対応（純粋コーデック＋モック、実 TCP/シリアル通信は --policy 要）`, `Full support (pure codecs + mocks; live TCP/Serial requires --policy)`),
     native: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアルは CLI 専用・同梱: binary, files）`, `Partial (pure frame codecs & mocks only; live TCP/Serial is CLI-only; bundled: binary, files)`),
-    wasm: partial(`一部対応（純粋フレーム構築・モックのみ・同梱: binary）`, `Partial (pure frame codecs & mocks only; bundled: binary)`),
-    wasm_gc: WASM_GC_NO,
     js: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアル通信は非対応）`, `Partial (pure frame codecs & mocks only; live TCP/Serial unsupported)`),
     playground: partial(`一部対応（純粋フレーム構築・モックのみ動作）`, `Partial (pure frame codecs & mocks work in Playground)`),
     browser: NO_CARGO_LIB('binary, files'),
@@ -174,6 +200,8 @@ function protocolModule(proto) {
 const MODULE_OVERRIDES = {
   // ---- Bundled pure-Rust scientific / PRNG modules (NO Cargo features) ----
   random: bundledPortable({
+    native: full('Windows を含め、Random.bytes には random: true が必要', 'Random.bytes requires a random: true grant, including on Windows.'),
+    js: full('シード付き乱数に対応。Random.bytes には Web Crypto と random: true が必要', 'Seeded draws work without a grant. Random.bytes requires Web Crypto and random: true.'),
     interpreter: full('完全対応（純粋 PRNG。暗号学的乱数 Random.bytes は別途 entropy 機能・--policy random:true 要）', 'Full support (pure PRNG; cryptographic Random.bytes separately uses entropy feature + policy random:true)'),
   }),
   retry: bundledPortable(),
@@ -193,12 +221,17 @@ const MODULE_OVERRIDES = {
   gp: bundledPortable(),
   learn: bundledPortable(),
   sparse: bundledPortable({
-    js: no('未対応（Linear.spmv / tridiagonal / banded / csr / sparse_* は JS 未実装）', 'Unsupported (Linear.spmv / tridiagonal / banded / csr / sparse_* not lowered to JS)'),
+    js: {
+      ...partial('CSR・行列ベクトル積・帯行列・反復法に対応。疎 LU・Cholesky は未対応', 'CSR, matrix-vector products, banded and iterative solvers. No sparse LU or Cholesky.'),
+      operations: { mul: 'full', cholesky: 'no', lu: 'no' },
+    },
   }),
   pde: bundledPortable({
+    wasip2: partial('laplacian1d に対応', 'Supports laplacian1d'),
     js: no('未対応（Linear.evolve / laplacian / mean_zero_* は JS 未実装）', 'Unsupported (Linear.evolve / laplacian / mean_zero_* not lowered to JS)'),
   }),
   eis: bundledPortable({
+    wasm: EIS_POINT, wasip2: EIS_POINT, wasm_gc: EIS_POINT,
     js: no('未対応（Eis.impedance / Eis.fit は JS 未実装）', 'Unsupported (Eis.impedance / Eis.fit not lowered to JS)'),
   }),
   nn: bundledPortable({
@@ -242,6 +275,7 @@ const MODULE_OVERRIDES = {
     js: partial('一部対応（フィルタ・窓・畳み込み等は動作。配列の rfft/FFT メソッドは JS 未実装）', 'Partial (filters, windows & convolution work; array rfft/FFT methods unsupported on JS)'),
   }),
   sync: purePortable({
+    wasm: SYNC, wasip2: SYNC, wasm_gc: SYNC,
     js: full('完全対応（Channel・Mutex・Semaphore・Atomic すべて単一スレッド JS ランタイムで動作）', 'Full support (Channel, Mutex, Semaphore & Atomic all work on the JS runtime)'),
   }),
   db: purePortable({
@@ -265,18 +299,29 @@ const MODULE_OVERRIDES = {
     js: partial('一部対応（WAV / PCM エンコード・デコードは動作。rfft を使うスペクトル解析は JS 未実装）', 'Partial (WAV/PCM encode & decode work; rfft-based spectral analysis unsupported on JS)'),
   }),
   // WebFormat is std.webformat, which JS runs like every target (ADR 0291).
-  http: cargoFeatureModule('binary'),
+  http: cargoFeatureModule('binary', {
+    js: full('リクエストとレスポンスの操作に対応。Node.js での Http.request は std.web を参照', 'Request and response helpers. See std.web for Http.request on Node.js.'),
+    wasm: partial('Request・Response・ヘッダーに対応。HTTP ハンドラーは WASI P2 のみ', 'Request, Response and headers. HTTP handlers require WASI P2.'),
+  }),
   otp: cargoFeatureModule('binary'),
   uuid: cargoFeatureModule('binary', {
-    js: no('未対応（Uuid.* 組み込みは JS ターゲット未実装）', 'Unsupported (Uuid.* builtins are not lowered to JS)'),
+    native: full('Windows を含め、uuid.v4 には random: true が必要', 'uuid.v4 requires a random: true grant, including on Windows.'),
+    wasm: WASI_UUID, wasip2: WASI_UUID,
+    js: {
+      ...full('parse・bytes・from_bytes・v7 に対応。v4 には Web Crypto と random: true が必要', 'Supports parse, bytes, from_bytes and v7. v4 requires Web Crypto and random: true.'),
+      operations: { parse: 'full', bytes: 'full', from_bytes: 'full', v7: 'full', v4: 'full' },
+    },
   }),
   compress: cargoFeatureModule('binary, compress', {
-    ...STREAMS,
-    js: no('未対応（Compress.* 組み込みは JS ターゲット未実装）', 'Unsupported (Compress.* builtins are not lowered to JS)'),
+    ...streams({ gzip_text: 'full', gzip_reader: 'no' }),
+    js: {
+      ...partial('gzip・zlib・deflate の一括処理に対応。ストリームは未対応。zstd は SHK-B001', 'Buffered gzip, zlib and deflate. No streams. zstd reports SHK-B001.'),
+      operations: { gzip_compress: 'full', gzip_reader: 'no', zstd_compress: 'no', zstd_decompress: 'no' },
+    },
   }),
   archive: cargoFeatureModule('binary, compress', {
-    ...STREAMS,
-    js: partial('一部対応（一括処理の非圧縮 tar は動作。tar.gz の Compress.* とストリームは JS 未実装）', 'Partial (buffered uncompressed tar works; tar.gz Compress.* builtins and streams are unsupported on JS)'),
+    ...streams({ default_extract_options: 'full', tar_writer: 'no' }),
+    js: partial('tar と gzip の一括処理に対応。ストリームは未対応', 'Buffered tar and gzip. Streaming is unsupported.'),
   }),
   regex: cargoFeatureModule('pattern'),
   exact: cargoFeatureModule('exact'),
@@ -305,25 +350,29 @@ const MODULE_OVERRIDES = {
   nanoid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（Random.bytes を使う生成は --policy random:true 要）', 'Full support (Random.bytes generation requires policy random:true)'),
     native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
-    wasm: full('完全対応（WASI P1・--policy random:true・同梱: entropy）', 'Full support (WASI P1; policy random:true; bundled: entropy)'),
-    js: partial('一部対応（Ident は Shiki 実装の std.ident で、from_random と step は動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so from_random & step work; Random.bytes generation unsupported on JS)'),
+    wasm: full('完全対応（WASI・--policy random:true・同梱: entropy）', 'Full support (WASI; policy random:true; bundled: entropy)'),
+    js: JS_RANDOM_ID,
     playground: partial('一部対応（決定論的ヘルパーのみ。OS 乱数生成は非対応）', 'Partial (deterministic helpers only; OS entropy unavailable)'),
   }),
   ulid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（生成は --policy random:true 要、parse/format は純粋）', 'Full support (generation requires policy random:true; parse/format are pure)'),
     native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
-    wasm: full('完全対応（WASI P1・--policy random:true・同梱: entropy）', 'Full support (WASI P1; policy random:true; bundled: entropy)'),
-    js: partial('一部対応（Ident は Shiki 実装の std.ident で、parse・format・単調増加ヘルパーは動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so parse, format & monotonic helpers work; Random.bytes generation unsupported on JS)'),
+    wasm: full('完全対応（WASI・--policy random:true・同梱: entropy）', 'Full support (WASI; policy random:true; bundled: entropy)'),
+    js: JS_RANDOM_ID,
     playground: partial('一部対応（parse / 単調増加生成ヘルパーは動作）', 'Partial (parse & monotonic helpers work)'),
   }),
 
   // ---- Crypto family (standard.rs:575-581 rejects Playground; JS has crypto.mjs!) ----
   crypto: {
+    wasip2: full('同梱の暗号プロバイダ。乱数生成には random 権限が必要', 'Bundled crypto provider. Random generation requires a random grant.'),
     interpreter: full('完全対応（Random.bytes を使う鍵・ノンス生成は --policy random:true 要）', 'Full support (key/nonce generation via Random.bytes requires policy random:true)'),
     native: full('完全対応（同梱: crypto）', 'Full support (bundled: crypto)'),
     wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
-    wasm_gc: WASM_GC_NO,
-    js: partial('一部対応（crypto.mjs で暗号プリミティブは動作。Random.bytes は非対応のため呼び出し側で鍵/ノンスを渡す）', 'Partial (crypto primitives work via crypto.mjs; Random.bytes unsupported so pass keys/nonces explicitly)'),
+    wasm_gc: {
+      ...partial('暗号プリミティブに対応。Random.bytes は未対応のため鍵とノンスは引数で渡す', 'Crypto primitives with caller-supplied keys and nonces. Random.bytes is unsupported.'),
+      operations: { aes256gcm_seal: 'full', 'Random.bytes': 'no' },
+    },
+    js: full('Node.js で RS256・ES256 の署名と検証を含む暗号操作に対応。Random.bytes には random: true が必要', 'Node.js supports crypto operations including RS256 and ES256 signing and verification. Random.bytes requires random: true.'),
     playground: no('未対応（ブラウザ WASM ビルドでは std.crypto は利用不可）', 'Unsupported (std.crypto is disabled in the browser WASM build)'),
     browser: NO_CARGO_LIB('crypto'),
   },
@@ -331,8 +380,7 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応', 'Full support'),
     native: full('完全対応（同梱: binary, crypto）', 'Full support (bundled: binary, crypto)'),
     wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
-    wasm_gc: WASM_GC_NO,
-    js: full('完全対応（crypto.mjs + bytes.mjs で HS256 署名・検証が動作）', 'Full support (HS256 signing & verification work via crypto.mjs + bytes.mjs)'),
+    js: full('Node.js で HS256・Ed25519・RS256・ES256 の署名と検証に対応', 'Node.js supports HS256, Ed25519, RS256 and ES256 signing and verification.'),
     playground: no('未対応（std.crypto 依存のためブラウザ WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled in Playground WASM)'),
     browser: NO_CARGO_LIB('binary, crypto'),
   },
@@ -340,7 +388,6 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応', 'Full support'),
     native: full('完全対応（同梱: binary, crypto）', 'Full support (bundled: binary, crypto)'),
     wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
-    wasm_gc: WASM_GC_NO,
     js: full('完全対応（crypto.mjs + bytes.mjs で署名付きセッションが動作）', 'Full support (signed sessions work via crypto.mjs + bytes.mjs)'),
     playground: no('未対応（std.crypto 依存のためブラウザ WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled in Playground WASM)'),
     browser: NO_CARGO_LIB('binary, crypto'),
@@ -364,19 +411,19 @@ const MODULE_OVERRIDES = {
   // ---- Filesystem & Environment ----
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
-    native: full('完全対応（--policy 必須・同梱: files。Windows の Native Core は読み取りのみで、Fs.write_at などの書き込みは SHK-B001。--pipeline legacy では可）', 'Full support (requires --policy & bundled: files; on Windows, Native Core only reads and rejects writes such as Fs.write_at with SHK-B001, while --pipeline legacy runs them)'),
+    native: full('完全対応（--policy 必須・同梱: files。Windows の Native Core では読み取り以外の Fs 操作は SHK-B001。--pipeline legacy では可）', 'Full support (requires --policy & bundled: files; on Windows, Native Core rejects non-read Fs operations with SHK-B001, while --pipeline legacy runs them)'),
     wasm: partial('一部対応（直接出力で許可したルートのみ。Fs.write_at は未実装）', 'Partial (granted roots on the direct backend; no Fs.write_at)'),
-    wasm_gc: WASM_GC_NO,
+    wasm_gc: outside('対象外（ブラウザのローカルファイル操作）', 'Out of scope (local filesystem access)'),
     js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob/write_at 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob/write_at unsupported)'),
     playground: no('未対応（ブラウザ Playground にはホスト FS なし）', 'Unsupported (no host filesystem in Playground)'),
     browser: NO_CARGO_LIB('files'),
   },
   env: {
     interpreter: full('完全対応（--policy の environment 権限必須）', 'Full support (requires environment grant in --policy)'),
-    native: full('完全対応（--policy 必須・同梱: environment）', 'Full support (requires --policy & bundled: environment)'),
+    native: full('Windows を含め、environment で許可した名前の Env.get・Env.list に対応', 'Env.get and Env.list for names granted in environment, including on Windows.'),
     wasm: partial('一部対応（直接出力で許可した名前の Env.get）', 'Partial (Env.get for granted names on the direct backend)'),
     wasm_gc: WASM_GC_NO,
-    js: no('未対応（effect Environment は JS ターゲット未実装）', 'Unsupported (effect Environment is not lowered to JS)'),
+    js: full('Node.js の Env.get・Env.list は environment で許可した名前に対応', 'Node.js supports Env.get and Env.list for names granted in environment.'),
     playground: no('未対応（ブラウザ Playground に環境変数なし）', 'Unsupported (no host env vars in Playground)'),
     browser: NO_CARGO_LIB('environment'),
   },
@@ -395,20 +442,32 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応（EventStore.* 永続化は --policy 要、project は純粋）', 'Full support (EventStore.* persistence requires --policy; project is pure)'),
     native: partial('一部対応（純粋投影関数 eventstore.project のみ。EventStore.* 永続化は CLI 専用）', 'Partial (pure eventstore.project works; EventStore.* persistence is CLI-only)'),
     wasm: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
-    wasm_gc: WASM_GC_NO,
+    wasm_gc: partial('project に対応。永続化は対象外', 'Supports project. Persistence is out of scope.'),
     js: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
     playground: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
     browser: partial('一部対応（eventstore.project のみライブラリ出力可）', 'Partial (pure eventstore.project exportable)'),
   },
   // `extern "C"` calls (ADR 0375).
   ffi: cliOnlyModule('C 関数の呼び出し (--policy c_functions)', 'C function calls (--policy c_functions)', {
+    wasm: FFI, wasip2: FFI, wasm_gc: FFI, js: FFI,
     native: full('完全対応（64 ビット版。c_functions の許可が必須）', 'Full support (64-bit targets, requires a c_functions grant)'),
   }),
-  sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)'),
-  net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
+  sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)', {
+    native: full('Native Core の SQL プロバイダ。接続先の許可が必要', 'Native Core SQL provider with granted database access'),
+    wasm: SQL_HELPERS, wasip2: SQL_HELPERS, wasm_gc: SQL_HELPERS, js: SQL_HELPERS,
+  }),
+  net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)', {
+    native: full('Native Core のネットワークプロバイダ。接続先の許可が必要', 'Native Core network provider with granted destinations'),
+    wasm: { status: 'impossible', ja: 'WASI P1 にはソケット接続 API がありません', en: 'WASI P1 has no socket connect API' },
+    wasip2: {
+      ...partial('権限付きの tcp_exchange と dns_resolve に対応。tcp_connect・tcp_connect_tls・ws_connect は SHK-B001', 'Granted tcp_exchange and dns_resolve work. tcp_connect, tcp_connect_tls and ws_connect fail with SHK-B001.'),
+      operations: { tcp_exchange: 'full', dns_resolve: 'full', tcp_connect: 'no', tcp_connect_tls: 'no', ws_connect: 'no' },
+    },
+  }),
   process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)', {
+    wasm: PROCESS, wasip2: PROCESS, wasm_gc: PROCESS,
     interpreter: full('完全対応（起動・監視・停止は --policy spawns/starts 要。start は Linux / macOS のみ）', 'Full support (requires --policy spawns/starts; start needs Linux or macOS)'),
-    native: full('完全対応（Linux / macOS・--pipeline core、--policy spawns/starts 要）', 'Full support (Linux and macOS with --pipeline core; requires --policy spawns/starts)'),
+    native: full('Linux・macOS の Native Core では spawns/starts 権限が必要。Windows の Process.* は SHK-B001', 'Native Core requires spawns/starts grants on Linux and macOS. Process.* reports SHK-B001 on Windows.'),
   }),
   io: cliOnlyModule('ストリーム I/O・標準入出力 (--policy files)', 'Streaming I/O & stdio (--policy files)', {
     native: full('完全対応（ファイルと標準入出力。read_at・seek・position を含む。--policy 必須）', 'Full support (files and stdio, including read_at, seek and position; requires --policy)'),
@@ -416,6 +475,9 @@ const MODULE_OVERRIDES = {
     browser: NO_CARGO_LIB('binary, files'),
   }),
   sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
+    native: partial('Windows でも許可した Sys.* のシステム情報に対応。Windows の Signal.* は SHK-B001', 'Granted Sys.* facts work on Windows too. Signal.* reports SHK-B001 on Windows.'),
+    wasm: WASI_SYS, wasip2: WASI_SYS,
+    wasm_gc: SYS_HELPERS, js: SYS_HELPERS,
     browser: NO_CARGO_LIB('files'),
   }),
   web: {
@@ -423,7 +485,10 @@ const MODULE_OVERRIDES = {
     native: full('完全対応（--pipeline core で単体実行ファイルに対応。HTTP/1.1・HTTP/2 の本文ストリーミング・SSE を含む。HTTP/3 は http3 機能有効時のみ。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core, including streamed HTTP/1.1 and HTTP/2 bodies & SSE; HTTP/3 behind the `http3` Cargo feature; requires --policy; gzip auto-decompress bundles compress)'),
     wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
     wasm_gc: WASM_GC_NO,
-    js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),
+    js: {
+      ...partial('Node.js で network の許可がある数値アドレスへの web.request（Http.request）に対応。Https.request は SHK-B001', 'Node.js supports web.request (Http.request) for numeric addresses granted in network. Https.request reports SHK-B001.'),
+      operations: { request: 'full', https: 'no' },
+    },
     playground: no('未対応（ブラウザ Playground にはホスト権限なし）', 'Unsupported (no host capabilities in Playground)'),
     browser: NO_CARGO_LIB('binary, compress, files'),
   },
@@ -431,12 +496,13 @@ const MODULE_OVERRIDES = {
     interpreter: full('完全対応（MIME メッセージ構築は純粋、SMTP 送信は --policy smtp 要）', 'Full support (MIME builder is pure; SMTP delivery requires --policy smtp)'),
     native: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は CLI 専用・同梱: binary）', 'Partial (pure MIME builder only; SMTP delivery is CLI-only; bundled: binary)'),
     wasm: partial('一部対応（純粋メッセージ構築のみ・同梱: binary）', 'Partial (pure MIME builder only; bundled: binary)'),
-    wasm_gc: WASM_GC_NO,
+    wasm_gc: ADDRESS, wasip2: ADDRESS,
     js: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は非対応）', 'Partial (pure MIME builder only; SMTP delivery unsupported)'),
     playground: partial('一部対応（純粋メッセージ構築のみ動作）', 'Partial (pure MIME builder works)'),
     browser: NO_CARGO_LIB('binary'),
   },
   columnar: cliOnlyModule('Parquet / Arrow / DuckDB 連携 (--policy files/spawns)', 'Parquet / Arrow / DuckDB bridge (--policy files/spawns)', {
+    wasm: partial('メモリ内 Parquet 変換に対応', 'In-memory Parquet conversion'),
     browser: NO_CARGO_LIB('compress, files'),
   }),
   // Reading is a SciFormat codec. Only the h5py Bridge starts a process.
@@ -454,10 +520,9 @@ const MODULE_OVERRIDES = {
 
 // Direct commands have no bundled interpreter fallback. A module can
 // use the operations that the Core emitter and its provider facades lower.
-// Every public function of these modules lowers to Core on wasm, wasip2 and
-// wasm-gc without the interpreter (ADR 0357).
-const CORE_FULL = new Set(`archive audio autodiff battery binary bytes cache
-  bench collections color compress constants control cron crypto crystal data db diag
+// These are defaults for missing direct-target cells only (ADR 0357, ADR 0447).
+const CORE_FULL = new Set(`audio autodiff battery binary bytes cache
+  bench collections color constants control cron crystal data db diag
   dsp exact expr fft fsm geo geometry gp graph hash html i18n ident ini
   integrate interp ip jwt learn markdown math mime msgpack order otp path polynomial
   prompt protobuf random regex schema semver serde session signal special
@@ -466,39 +531,39 @@ const CORE_FULL = new Set(`archive audio autodiff battery binary bytes cache
 const CORE_PARTIAL = new Set(`ai columnar csv http image linalg log ml nanoid
   netcdf nn numeric numpy optimize parquet plot retry sparse stats tiff time ui
   ulid uncertain uuid vector xps zarr`.split(/\s+/))
-const CORE_NONE = new Set('eis email modbus mqtt opcua pde safetensors scpi'.split(' '))
 const CORE = full('完全対応（Core として直接生成）', 'Full support (generated directly from Core)')
 const CORE_SOME = partial(
   '一部対応（計算だけの関数。型付きの直列化、ホスト操作、数値計算 provider は対象外）',
   'Partial (compute-only functions, without typed codecs, host operations and numerical providers)',
 )
-const CORE_NOT = no('未対応（直接生成できない操作に依存）', 'Unsupported (depends on operations without direct lowering)')
 const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
 const COMMAND_MODULES = {
-  net: no('std.net の代わりに Dns.resolve、Tcp.exchange、Udp の組み込み操作を直接呼び出します', 'Use the Dns.resolve, Tcp.exchange and Udp builtins directly. The std.net wrappers are unavailable.'),
+  safetensors: no('すべての読み書きに未対応の Safetensors 組み込みが必要', 'All loaders and writers require unsupported Safetensors intrinsics.'),
   web: no('std.web はコマンド・ハンドラー出力では使えません。HTTP 本文のストリーミングは #649 で扱います', 'std.web is unavailable in command and handler output. Streamed HTTP bodies are tracked in #649.'),
   http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
   fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除。write_at は未実装）', 'Partial (read, create, list, rename and remove under granted roots; no write_at)'),
   io: partial('一部対応（ファイルと標準入出力のストリーム。read_at・seek・position は未実装）', 'Partial (file and standard streams; no read_at, seek or position)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
-  text: partial('一部対応（直接出力できる Core 演算と、同梱プロバイダによる正規化。Unicode 18.0.0）', 'Partial (directly supported Core operations, and normalization with the bundled provider, Unicode 18.0.0)'),
 }
 
 export function moduleTargetSupport(slug) {
   const support = MODULE_OVERRIDES[slug] ?? purePortable()
   const core = CORE_FULL.has(slug) ? CORE : CORE_PARTIAL.has(slug) ? CORE_SOME : null
-  const wasip2 = COMMAND_MODULES[slug]
-    ?? core
-    ?? (CORE_NONE.has(slug) ? CORE_NOT : support.wasm.status === 'no' ? support.wasm : DIRECT_WASI)
-  const wasm_gc = core && support.wasm_gc.status !== 'partial' ? core : support.wasm_gc
-  return { ...support, wasm_gc, wasip2 }
+  const wasip2 = support.wasip2
+    ?? COMMAND_MODULES[slug]
+    ?? (support.wasm?.status === 'full' ? support.wasm : core)
+    ?? (support.wasm?.status === 'no' ? support.wasm : DIRECT_WASI)
+  // The two WASI targets share direct lowering unless a host service differs.
+  const wasm = support.wasm ?? wasip2
+  const wasm_gc = support.wasm_gc ?? core ?? WASM_GC_NO
+  return { ...support, wasm, wasm_gc, wasip2 }
 }
 
 export function builtinTargetSupport(typeName) {
   const support = builtinSupport(typeName)
-  const wasm_gc = support.wasm_gc.status === 'no' && typeName !== 'Cell' ? DIRECT_WASI : support.wasm_gc
-  return { ...support, wasm_gc, wasip2: DIRECT_WASI }
+  const wasm_gc = support.wasm_gc ?? (typeName === 'Cell' ? WASM_GC_NO : DIRECT_WASI)
+  return { wasm: CORE, ...support, wasm_gc, wasip2: DIRECT_WASI }
 }
 
 function builtinSupport(typeName) {
@@ -529,10 +594,14 @@ function builtinSupport(typeName) {
 export function statusSymbol(status) {
   if (status === 'full') return '✅'
   if (status === 'partial') return '⚠️'
+  if (status === 'out_of_scope') return '—'
+  if (status === 'impossible') return '∅'
   return '❌'
 }
 
 export function statusLabel(status, lang = 'ja') {
+  if (status === 'out_of_scope') return lang === 'en' ? 'Out of scope' : '対象外'
+  if (status === 'impossible') return lang === 'en' ? 'Impossible on this target' : '環境上不可能'
   if (lang === 'en') {
     if (status === 'full') return 'Supported'
     if (status === 'partial') return 'Partial'

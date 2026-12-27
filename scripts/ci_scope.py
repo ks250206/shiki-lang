@@ -197,6 +197,7 @@ def classify(event, paths, examples=frozenset()):
         ):
             # Linked by Native task programs only. The CLI embeds the headers in their C runtime.
             flags["selfhost"] = True
+            flags["platform_native"] = True
             flags["guide"] = True
         elif path.startswith(b"crates/shiki-providers/src/"):
             flags["selfhost"] = True
@@ -214,10 +215,10 @@ def classify(event, paths, examples=frozenset()):
     # Enforce DAG & main-parity invariants:
     # - gpu depends on selfhost-bootstrap.
     # - wac (interop) reuses prebuilt CLI & test archive from linux-test-build (selfhost).
-    # - platform_native depends on wasi-artifacts (which runs when rust=true).
+    # - platform_native needs wasi-artifacts (rust) and candidate-prepare-windows (selfhost).
     # - selfhost/runtime changes can affect conformance.json & docs/scripts/links.test.mjs
     #   (checkBackendOracle & compiler/signatures.shiki) enforced by pages on main.
-    if flags["gpu"] or flags["interop"]:
+    if flags["gpu"] or flags["interop"] or flags["platform_native"]:
         flags["selfhost"] = True
     if flags["selfhost"]:
         flags["guide"] = True

@@ -319,14 +319,14 @@ Relative paths start at the directory of the policy file. An unknown key or inva
 
 Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one position, and closing one closes all of them. Open handles and temporary entries are released whether the program ends with `Err`, a trap or `Cli.exit`. Handles have no equality.
 
-- Environment variables, OS randomness, child processes, `Sys.*`, `Signal.*` and `Fs` operations other than reading files require Linux or macOS. Windows builds report `SHK-B001`.
+- Windows Native Core supports `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*` with the grants above. Child process operations (`Process.*`), `Signal.*` and `Fs` operations other than file reads still report `SHK-B001` on Windows.
 - `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `std.sys.with_temp_dir` and test handlers are not available. With `--pipeline core` they report `SHK-B001`.
-- Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas.
+- Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas. On Windows it counts active logical processors across all processor groups.
 - `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. So do `inspect` and `decode` of `std.hdf5`. `std.columnar` and the `Bridge` of `std.hdf5` still run their Python scripts as child processes.
 
 ## Native servers and databases
 
-`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db`, and the modules `std.net`, `std.http`, `std.web`, `std.sql` and `std.db` built on them, also run in standalone executables on Linux. They have not been tested on macOS and Windows yet. The executable contains SQLite and the TLS implementation, so the target machine needs no other library.
+`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db`, and the modules `std.net`, `std.http`, `std.web`, `std.sql` and `std.db` built on them, run in standalone executables on Linux, macOS and Windows. The Windows tests cover loopback connections and local databases. CI does not yet run a dedicated `selfhost_net` job on macOS. The executable contains SQLite and the TLS implementation, so the target machine needs no other library.
 
 ```shiki title="server.shiki"
 module main

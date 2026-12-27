@@ -2628,9 +2628,12 @@ pub(crate) fn strip_esm_export(src: &str) -> &str {
     }
 }
 
-pub(crate) fn js_runtime() -> String {
+/// Shared prefix for Stage 0 and Stage 2. Both source maps count these
+/// lines before the first generated statement (ADR 0298).
+pub fn js_runtime() -> String {
     let mut s = concat!(
         include_str!("backend/javascript/runtime.mjs"),
+        include_str!("backend/javascript/policy.mjs"),
         include_str!("backend/javascript/basics.mjs"),
         include_str!("backend/javascript/queue.mjs"),
         include_str!("backend/javascript/soa.mjs"),
