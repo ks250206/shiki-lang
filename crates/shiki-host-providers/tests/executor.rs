@@ -450,6 +450,46 @@ fn workers_run_at_the_same_time_and_never_above_the_cap() {
     assert_eq!(s.close(&[]).workers, 4);
 }
 
+/// A select gets one 100 ms turn, even if its only worker is spinning or
+/// the branch keeps suspending to run immediately ready groups.
+#[test]
+fn select_turn_survives_nested_groups_without_a_second_relief_interval() {
+    for workers in [1, 4] {
+        let s = session(workers);
+        for nested in [false, true] {
+            let mut best = Duration::MAX;
+            // Allow an occasional scheduling delay on a busy test machine.
+            for _ in 0..3 {
+                let mut joining = false;
+                let pair = [sleeper(0, VALUE), sleeper(0, VALUE)];
+                let first = if nested {
+                    child(move |task, mode, _, _| {
+                        if mode < 0 {
+                            return STOPPED;
+                        }
+                        if joining {
+                            assert_eq!(outcome(task).0, 0);
+                        }
+                        joining = true;
+                        spawn(task, &pair);
+                        assert_eq!(shiki_host_v2_task_group(task, ALL, 2, 0, 0), 0);
+                        PENDING
+                    })
+                } else {
+                    spinner()
+                };
+                let start = Instant::now();
+                let tasks = [first, sleeper(0, VALUE)];
+                assert_eq!(group(&s, SELECT, 2, 0, 0, &tasks), (0, 1, String::new()));
+                best = best.min(start.elapsed());
+            }
+            eprintln!("workers={workers}, nested={nested}, fastest handoff={best:?}");
+            assert!((90..190).contains(&best.as_millis()), "{best:?}");
+        }
+        s.close(&[]);
+    }
+}
+
 #[test]
 fn a_loop_that_never_awaits_does_not_starve_the_others() {
     let s = session(1);
@@ -546,6 +586,31 @@ fn select_has_one_winner_and_unregisters_the_losers() {
             assert_eq!(counters().waiters, 0);
         }
         s.close(&[ch]);
+    }
+}
+
+/// A child that never started may own a resource, so it is polled once to
+/// release it, before its group settles.
+#[test]
+fn a_child_that_never_started_unwinds() {
+    for workers in [1, 4] {
+        let s = session(workers);
+        for (kind, status) in [(SELECT, 0), (TIMEOUT, 4)] {
+            for _ in 0..200 {
+                let modes = std::sync::Arc::new(Mutex::new(vec![]));
+                let seen = modes.clone();
+                let mut tasks = vec![child(move |_, mode, _, _| {
+                    seen.lock().unwrap().push(mode);
+                    STOPPED
+                })];
+                if kind == SELECT {
+                    tasks.insert(0, child(|_, _, _, _| VALUE));
+                }
+                assert_eq!(group(&s, kind, 32, 0, 0, &tasks).0, status);
+                assert_eq!(*modes.lock().unwrap(), [-1]);
+            }
+        }
+        s.close(&[]);
     }
 }
 
@@ -1216,9 +1281,15 @@ fn a_cancelled_sender_withdraws_its_message() {
         for _ in 0..20 {
             let result = group(&s, TIMEOUT, 1, MS, 0, &[put(ch, 1, Ok(true))]);
             assert_eq!(result, (4, 0, "timeout".into()));
-            let c = counters();
-            assert_eq!((c.waiters, c.items, len(ch)), (0, 0, 0));
+            assert_eq!((counters().waiters, len(ch)), (0, 0));
             assert_eq!(scan(s.root, &[ch], 0, false), Ok(None));
+            // The offer is gone, but the timer thread drops its payload
+            // outside the executor lock and may still be in that callback.
+            let start = Instant::now();
+            while LIVE.load(SeqCst) != 0 && start.elapsed() < Duration::from_secs(1) {
+                std::thread::yield_now();
+            }
+            assert_eq!(counters().items, 0);
         }
         s.close(&[ch]);
     }

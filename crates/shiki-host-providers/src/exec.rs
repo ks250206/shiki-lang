@@ -29,6 +29,9 @@ const STACK: usize = 16 << 20;
 const THREADS: usize = 512;
 /// How long every worker may compute while other tasks are ready before one
 /// more thread starts: a loop that never awaits must not starve the rest.
+///
+/// Also how long a branch of a `Task.select` may compute before the branch
+/// after it starts (ADR 0462).
 const PATIENCE: u64 = 100_000_000;
 
 #[repr(C)]
@@ -210,6 +213,17 @@ struct Group {
     gate: u64,
     permit: bool,
     error: Option<&'static CStr>,
+}
+
+impl Group {
+    /// Whether the next branch of this `Task.select` waits for child `index`.
+    fn holds_turn(&self, index: usize) -> bool {
+        self.kind == Kind::Select
+            && self.phase == Phase::Running
+            && !self.stopped
+            && self.next == index + 1
+            && self.next < self.children.len()
+    }
 }
 
 struct Task {
@@ -799,6 +813,7 @@ impl State {
                     self.resources.get_mut(gate).map(|r| &mut r.body)
                 {
                     waiting.push_back(id);
+                    self.pass_turn(id);
                     return;
                 }
             }
@@ -819,6 +834,32 @@ impl State {
             _ => {}
         }
         self.launch(id);
+    }
+
+    /// `id` begins to wait for something other than its children, so its
+    /// branch of every `Task.select` around it has had its turn (ADR 0462).
+    fn pass_turn(&mut self, mut id: u64) {
+        while let Some(task) = self.tasks.get(id)
+            && task.parent != 0
+        {
+            let (parent, index) = (task.parent, task.index);
+            let group = self.tasks.get(parent).and_then(|t| t.group.as_ref());
+            if group.is_some_and(|g| g.holds_turn(index)) {
+                self.disarm(parent);
+                self.launch(parent);
+            }
+            id = parent;
+        }
+    }
+
+    /// The select owns the timer. Its branch keeps the same deadline across
+    /// polls, including while it runs nested groups with their own timers.
+    fn limit_turn(&mut self, id: u64) {
+        let task = self.task(id);
+        let (parent, index) = (task.parent, task.index);
+        if self.group(parent).holds_turn(index) {
+            self.arm(parent, now().saturating_add(PATIENCE));
+        }
     }
 
     /// End the scopes of an event. Later waits on it end at once.
@@ -883,6 +924,7 @@ impl State {
     /// The thread of `id` waits for I/O inside a synchronous call. Another
     /// one may take its place until `resumed`.
     pub fn waiting(&mut self, id: u64, waker: std::task::Waker) {
+        self.pass_turn(id);
         self.external += 1;
         if let Some(task) = self.tasks.get_mut(id) {
             task.interrupt = Some(waker);
@@ -911,16 +953,17 @@ impl State {
     }
 
     /// Start the next `width` children. A later batch waits for the whole
-    /// previous one, as the interpreter's `Task.all` does.
+    /// previous one, as the interpreter's `Task.all` does. The branches of a
+    /// `Task.select` start one by one, in argument order: one that ends without
+    /// a wait wins over all later ones (ADR 0462).
     fn launch(&mut self, id: u64) {
         let serial = self.task(id).serial;
         let group = self.group(id);
-        let end = group
-            .children
-            .len()
-            .min(group.next.saturating_add(group.width));
+        let select = group.kind == Kind::Select;
+        let width = if select { 1 } else { group.width };
+        let end = group.children.len().min(group.next.saturating_add(width));
         let batch = group.children[group.next..end].to_vec();
-        let serial = serial || batch.len() > 1;
+        let serial = serial || batch.len() > 1 || select && group.children.len() > 1;
         group.live += batch.len();
         group.next = end;
         for child in batch {
@@ -929,8 +972,11 @@ impl State {
         }
     }
 
-    /// Stop a group: children that never started are dropped, running ones
-    /// are cancelled. The group settles once the last of them has unwound.
+    /// Stop a group: running children are cancelled, and so is a child that
+    /// never started, because it may own a resource such as a WIT session. Its
+    /// only poll ends it before its first step. The children of `Kind::All`
+    /// can be many, so those that never started are dropped. The group settles
+    /// once the last child has unwound.
     fn stop(&mut self, id: u64) {
         let group = self.group(id);
         if group.phase == Phase::Settled {
@@ -940,8 +986,11 @@ impl State {
         let (first, gate, permit) = (group.next, group.gate, group.permit);
         let children = group.children.clone();
         group.next = children.len();
-        for done in &mut group.done[first..] {
-            *done = true;
+        let unwind = group.kind != Kind::All;
+        if unwind {
+            group.live += children.len() - first;
+        } else {
+            group.done[first..].fill(true);
         }
         self.disarm(id);
         if !permit
@@ -952,10 +1001,13 @@ impl State {
             waiting.retain(|&w| w != id);
         }
         for (i, &child) in children.iter().enumerate() {
-            if i >= first {
-                self.task(child).status = Status::Done;
-            } else {
+            if i < first {
                 self.cancel(child);
+            } else if unwind {
+                self.ready(child);
+                self.cancel(child);
+            } else {
+                self.task(child).status = Status::Done;
             }
         }
         self.advance(id);
@@ -1182,6 +1234,7 @@ impl State {
 
     /// Fire due timers, then resolve a deadlock.
     fn fire(&mut self) {
+        let mut expired_turn = false;
         while let Some((&key, &id)) = self.timers.first_key_value() {
             if key.0 > now() {
                 break;
@@ -1191,8 +1244,13 @@ impl State {
             let task = self.task(id);
             match &mut task.group {
                 Some(group) if group.phase == Phase::Running => {
-                    group.error = Some(TIMEOUT);
-                    self.stop(id);
+                    if group.kind == Kind::Select {
+                        self.launch(id);
+                        expired_turn = true;
+                    } else {
+                        group.error = Some(TIMEOUT);
+                        self.stop(id);
+                    }
                 }
                 _ if task.status == Status::Parked => self.ready(id),
                 _ => {}
@@ -1205,30 +1263,35 @@ impl State {
         {
             self.deadlock();
         }
-        self.relieve();
+        self.relieve(expired_turn);
     }
 
     fn full(&self) -> bool {
         self.running >= self.cap + self.lent
     }
 
-    fn relieve(&mut self) {
+    fn relieve(&mut self, expired_turn: bool) {
         if self.queue.is_empty() || !self.full() {
             self.relief = None;
             return;
         }
         let now = now();
-        match self.relief {
-            Some((at, _)) if now < at => return,
-            Some((_, polls)) if polls == self.polls => {
-                self.lent += 1;
-                self.relief = None;
+        // A select turn already waited PATIENCE. If its next branch has
+        // no worker, lend one now instead of starting a second interval.
+        if !expired_turn {
+            if let Some((at, _)) = self.relief
+                && now < at
+            {
                 return;
             }
-            _ => {}
+            if self.relief.is_none_or(|(_, polls)| polls != self.polls) {
+                self.relief = Some((now + PATIENCE, self.polls));
+                IDLE.notify_one();
+                return;
+            }
         }
-        self.relief = Some((now + PATIENCE, self.polls));
-        IDLE.notify_one();
+        self.lent += 1;
+        self.relief = None;
     }
 
     /// Provide a thread for what can run now or when the next timer fires.
@@ -1291,6 +1354,9 @@ impl State {
         let waiting = !task.waits.is_empty();
         if cancelled {
             self.withdraw(id);
+        }
+        if !group {
+            self.pass_turn(id);
         }
         if group && cancelled {
             self.stop(id);
@@ -1480,11 +1546,15 @@ fn run(mut state: MutexGuard<'static, State>, id: u64) {
     } else {
         task.index as i64
     };
+    let first = !task.started;
     task.started = true;
     let (data, serial) = (task.data, u32::from(task.serial));
     state.running += 1;
     state.polls += 1;
     state.peak = state.peak.max(state.running);
+    if first {
+        state.limit_turn(id);
+    }
     state.settle();
     after(state);
     let mut wake = u64::MAX;
@@ -1495,6 +1565,7 @@ fn run(mut state: MutexGuard<'static, State>, id: u64) {
     state.running -= 1;
     state.lent = state.lent.saturating_sub(1);
     state.task(id).dead = false;
+    state.disarm(id);
     if end == PENDING && mode != CANCEL {
         state.suspended(id, wake);
     } else {
@@ -1560,6 +1631,7 @@ pub fn block(id: u64) -> bool {
     if task.parent != 0 {
         state.running -= 1;
     }
+    state.disarm(id);
     if cancelled {
         state.stop(id);
     } else {

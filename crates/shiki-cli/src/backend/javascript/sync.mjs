@@ -264,6 +264,7 @@ function park(ctx, until, revoke) {
 }
 const STOPPED = "timeout or cancellation";
 async function parked(ctx, until, revoke) {
+  passTurn(ctx);
   const reason = await park(ctx, until, revoke);
   if (reason === "deadlock") syncError(DEADLOCK);
   if (reason !== "ready") syncError(STOPPED);

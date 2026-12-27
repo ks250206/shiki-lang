@@ -1,0 +1,12 @@
+// Even a stream of immediately completed groups must let the next branch
+// start. Bound the loop so a missing handoff fails on a logical clock too.
+async fn done(n: Int) -> Int effects { Async } { n }
+async fn churn() -> Int effects { Async } {
+  for _ in 0..<100000 {
+    let _ = await Task.join(done(0), done(1))
+  }
+  0
+}
+async fn main() effects { Async, Console } {
+  println(await Task.select(churn(), done(1)))
+}

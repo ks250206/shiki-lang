@@ -181,6 +181,8 @@ pub(super) struct Scope {
     /// The task ended with a value. A later stop is not meant for what it
     /// returned.
     pub left: Arc<std::sync::atomic::AtomicBool>,
+    /// The place of this branch in a `Task.select`.
+    turn: Option<Arc<Turn>>,
 }
 
 impl Scope {
@@ -189,7 +191,13 @@ impl Scope {
             stop,
             width,
             left: Arc::default(),
+            turn: None,
         }
+    }
+
+    pub fn with_turn(mut self, turn: Arc<Turn>) -> Self {
+        self.turn = Some(turn);
+        self
     }
 
     pub fn leave(&self) {
@@ -199,6 +207,83 @@ impl Scope {
     fn stopped(&self) -> Option<Instant> {
         let left = self.left.load(std::sync::atomic::Ordering::Acquire);
         self.stop.get().copied().filter(|_| !left)
+    }
+}
+
+/// The branches of a `Task.select` start in argument order (ADR 0462): each one
+/// starts once the branch before it has ended, begun its first wait or run for
+/// long. A branch that ends without a wait therefore wins over all later ones,
+/// however the threads are scheduled.
+#[derive(Default)]
+pub(super) struct Turns {
+    /// The number of branches that may have started.
+    open: std::sync::Mutex<usize>,
+    opened: std::sync::Condvar,
+}
+
+impl Turns {
+    fn state(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn open(&self, count: usize) {
+        let mut open = self.state();
+        *open = open.saturating_add(count);
+        self.opened.notify_all();
+    }
+
+    /// Let every branch start, when the group cannot run.
+    pub fn open_all(&self) {
+        self.open(usize::MAX);
+    }
+
+    /// Block until `index` branches have passed their turn.
+    pub fn wait(&self, index: usize) {
+        let mut open = self.state();
+        while *open < index {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The turn of one branch, which it passes on once.
+pub(super) struct Turn {
+    turns: Arc<Turns>,
+    passed: std::sync::atomic::AtomicBool,
+    steps: std::sync::atomic::AtomicU32,
+}
+
+impl Turn {
+    /// Checks for cancellation after which a branch that has not waited lets
+    /// the next one start. An endless loop must not keep the others from
+    /// running, and a count does not depend on the load of the machine.
+    const STEPS: u32 = 1 << 16;
+
+    pub fn new(turns: Arc<Turns>) -> Arc<Self> {
+        Arc::new(Self {
+            turns,
+            passed: Default::default(),
+            steps: Default::default(),
+        })
+    }
+
+    pub fn pass(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.passed.swap(true, Relaxed) {
+            self.turns.open(1);
+        }
+    }
+
+    fn step(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.passed.load(Relaxed) && self.steps.fetch_add(1, Relaxed) >= Self::STEPS {
+            self.pass();
+        }
     }
 }
 
@@ -524,10 +609,31 @@ impl Control {
 
     /// Between two attempts of a call that polls for a lock.
     pub fn pause(&self, wait: Duration) {
+        self.waits_now();
         std::thread::sleep(wait);
     }
 
+    /// The task begins to wait, so later branches of every `Task.select`
+    /// around it may start.
+    pub(super) fn waits_now(&self) {
+        for turn in self.groups.iter().filter_map(|scope| scope.turn.as_ref()) {
+            turn.pass();
+        }
+    }
+
+    /// `waits_now` once the operation raced with this future is not ready at
+    /// its first poll. The future must be polled before the operation.
+    async fn waiting(&self) {
+        if self.groups.iter().any(|scope| scope.turn.is_some()) {
+            tokio::task::yield_now().await;
+            self.waits_now();
+        }
+    }
+
     pub fn cancelled(&self) -> bool {
+        for turn in self.groups.iter().filter_map(|scope| scope.turn.as_ref()) {
+            turn.step();
+        }
         self.cancelled_at().is_some()
     }
 
@@ -576,6 +682,10 @@ impl Control {
 
     async fn interrupt(&self) {
         let limit = tokio::time::Instant::now() + self.host_timeout.unwrap_or(self.waits.limit);
+        if self.cancelled() {
+            return;
+        }
+        self.waiting().await;
         while !self.cancelled() && tokio::time::Instant::now() < limit {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
@@ -584,6 +694,10 @@ impl Control {
     /// Resolve only on cancellation. Waits with their own bounded duration
     /// (Task.sleep, Http.drain) must not race the implicit host deadline.
     pub(super) async fn cancellation(&self) {
+        if self.cancelled() {
+            return;
+        }
+        self.waiting().await;
         while !self.cancelled() {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
@@ -1058,6 +1172,8 @@ impl Policy {
             }
             "Wit.call" | "Wit.call_unit" => {
                 let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
+                // The component runs in another process.
+                ctrl.waits_now();
                 // Wasmi looks at it only with more `fuel` than the default.
                 let deadline = Instant::now() + self.timeout();
                 return wit::call(grant, ctrl, &self.wit_sessions, deadline, name, a, schema);
@@ -1097,6 +1213,10 @@ impl Policy {
             let limit = self.wait_limit().as_millis() as u64;
             if ms > limit {
                 return Err(sleep_limit(limit).into());
+            }
+            // A zero sleep is ready on its first poll, even between Tokio ticks.
+            if ms == 0 {
+                return Ok(Value::Lit(Literal::Unit));
             }
             // The duration bounds the wait; only cancellation ends it early.
             return tokio::select! {

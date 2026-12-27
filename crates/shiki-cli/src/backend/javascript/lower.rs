@@ -4696,7 +4696,7 @@ impl Lower<'_> {
             body.span,
             if self.awaits {
                 format!(
-                    "if ($ctx.scope !== undefined && tick($ctx, {0})) await pause($ctx, {0});",
+                    "if ($ctx.scope !== undefined && loopTick($ctx, {0})) await pause($ctx, {0});",
                     site(body.span)
                 )
             } else {

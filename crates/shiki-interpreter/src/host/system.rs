@@ -162,7 +162,7 @@ pub(super) fn signal(ctrl: &Control, signals: &Signals, name: &str) -> Result<Va
                 return Ok(string(SIGNALS[slot].into()));
             }
         }
-        std::thread::sleep(Duration::from_millis(4));
+        ctrl.pause(Duration::from_millis(4));
     }
 }
 

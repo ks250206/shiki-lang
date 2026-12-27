@@ -40,6 +40,7 @@ const FIXTURES: &[(&str, &str)] = fixtures![
     "host",
     "buffered_failure",
     "select_cleanup",
+    "select_order",
     "composed",
     "output",
 ];
@@ -166,6 +167,28 @@ fn coroutines_match_the_interpreter() {
             assert_eq!(text(&run.stderr), text(&actual.stderr), "{name} sanitized");
             assert_eq!(run.status.code(), actual.status.code(), "{name} sanitized");
         }
+    }
+}
+
+#[test]
+fn select_passes_repeated_ready_joins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = dir.join("stage1.exe");
+    stage1::build(&stage);
+    fs::write(
+        dir.join("main.shiki"),
+        include_str!("fixtures/native_async/select_churn.shiki"),
+    )
+    .unwrap();
+    build(&stage, dir, "main", "main.exe", None);
+    for workers in [1, 4] {
+        let out = Command::new(dir.join("main.exe"))
+            .env("SHIKI_ASYNC_WORKERS", workers.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{workers}: {out:?}");
+        assert_eq!(text(&out.stdout), "(1, 1)\n", "{workers}");
     }
 }
 

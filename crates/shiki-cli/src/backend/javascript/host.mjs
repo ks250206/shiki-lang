@@ -220,8 +220,9 @@ function abortable(timeout, cancel) {
 
 // Resolve each guest component through a pinned directory descriptor. Never
 // perform a check followed by a second lookup through a mutable ancestor.
-async function fileOp(host, op, raw, value, span) {
-  if (op === "Fs.replace_text" || op === "Fs.replace_bytes") return replaceFile(host, op, raw, value);
+async function fileOp(ctx, op, raw, value, span) {
+  const { host } = ctx;
+  if (op === "Fs.replace_text" || op === "Fs.replace_bytes") return replaceFile(ctx, op, raw, value);
   const exists = op === "Fs.exists";
   const read = exists || op === "Fs.read_text" || op === "Fs.read_bytes" || op === "Fs.list";
   let dir = read ? host?.read_root : host?.create_root;
@@ -239,6 +240,9 @@ async function fileOp(host, op, raw, value, span) {
     throw new Error(op === "Fs.create_dir" ? "file already exists: " + raw : "expected a regular file");
   const { fs } = host, c = fs.constants;
   const opened = [];
+  // Rejections above are immediate. A write in the root may still fail
+  // byte validation before its first asynchronous operation.
+  if (parts.length || read || op === "Fs.create_dir") passTurn(ctx);
   try {
     for (const part of parts) {
       dir = await fs.open(fileBase(dir) + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
@@ -286,6 +290,7 @@ async function fileOp(host, op, raw, value, span) {
     }
     const bytes = text ? new TextEncoder().encode(value) : checkedBytes(value);
     if (bytes.length > limit) throw tooLarge();
+    if (!parts.length) passTurn(ctx);
     const file = await fs.open(path, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW);
     opened.push(file);
     await file.writeFile(bytes);
@@ -301,7 +306,8 @@ async function fileOp(host, op, raw, value, span) {
 // Fs.replace_*: write a sibling temporary file and rename it over the
 // target, keeping its permissions (host/files.rs `replace`).
 let replaceSerial = 0;
-async function replaceFile(host, op, raw, value) {
+async function replaceFile(ctx, op, raw, value) {
+  const { host } = ctx;
   const names = raw.split("/");
   if (!raw || raw[0] === "/" || /[\\:\0]/u.test(raw) || names.includes(".."))
     throw new Error("expected a relative path inside the granted directory");
@@ -318,6 +324,7 @@ async function replaceFile(host, op, raw, value) {
     throw new Error(!text ? "byte limit exceeded" : limit === 4194304 ? "text exceeds 4 MiB" : "text exceeds " + limit + " bytes");
   const { fs } = host, c = fs.constants;
   const opened = [];
+  passTurn(ctx);
   try {
     let mode, path;
     try {
@@ -424,7 +431,7 @@ async function hostTask(op, span, ctx, ...args) {
       if (await wait(ctx, clock() + Number(args[0]))) throw new Error("timeout or cancellation");
     } else {
       const pending = ctx.host?.pendingFiles;
-      const operation = fileOp(ctx.host, op, args[0], args[1], span);
+      const operation = fileOp(ctx, op, args[0], args[1], span);
       pending?.add(operation);
       try { value = await operation; }
       finally { pending?.delete(operation); }

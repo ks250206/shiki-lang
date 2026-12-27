@@ -11,7 +11,7 @@ Shiki supports `async fn`, `async fn(...)` closures, async trait/impl methods, w
 
 - `Task.join(a, b)` — run tasks concurrently and wait for all
 - `Task.zip(a, b)` — run concurrently and return tuple
-- `Task.select(a, b)` — race and cancel the losing branch
+- `Task.select(a, b)` — race and cancel the losing branch. Branches start in argument order, so of several that finish without waiting the first one wins
 - `Task.all(items, concurrency, async fn(x) effects { Async } { ... })` — bounded parallel map
 - `Task.timeout(ms, task)` — enforce a deadline with cooperative cancellation
 

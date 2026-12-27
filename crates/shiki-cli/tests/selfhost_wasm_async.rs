@@ -24,8 +24,19 @@ fn portable_async_runs_on_every_target() {
 fn native_coroutine_programs_match_the_interpreter() {
     all(fixtures!["native_async":
         "values", "temps", "traits", "recursive", "errors", "cancel", "failure", "combinators",
-        "generators", "liveness", "nested", "guards", "buffered_failure", "select_cleanup", "composed",
+        "generators", "liveness", "nested", "guards", "buffered_failure", "select_cleanup", "select_order",
+        "composed",
     ]);
+}
+
+#[test]
+fn select_passes_repeated_ready_joins() {
+    prints(
+        "select_churn",
+        include_str!("fixtures/native_async/select_churn.shiki"),
+        "(1, 1)\n",
+        None,
+    );
 }
 
 #[test]

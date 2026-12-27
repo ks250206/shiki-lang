@@ -605,6 +605,9 @@ impl Vm<'_> {
         };
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
+        // The branches of a select start in argument order (ADR 0462).
+        let turns = select.then(Arc::<crate::host::Turns>::default);
+        let turns = turns.as_ref();
         // Output streams in argument order while the tasks run (ADR 0166).
         let relay = Relay::new(width, capture_cap);
         let relay = &relay;
@@ -613,7 +616,14 @@ impl Vm<'_> {
             .map(|_| crate::host::child_task_chain(&parent_chain))
             .collect();
         let run = |i: usize, t, out: &mut dyn Write| {
-            let scope = crate::host::Scope::new(stop.clone(), width);
+            let turn = turns.map(|turns| {
+                turns.wait(i);
+                crate::host::Turn::new(turns.clone())
+            });
+            let mut scope = crate::host::Scope::new(stop.clone(), width);
+            if let Some(turn) = &turn {
+                scope = scope.with_turn(turn.clone());
+            }
             let mut control = control.clone();
             control.groups.push(scope.clone());
             let mut vm = Vm {
@@ -658,6 +668,9 @@ impl Vm<'_> {
             } else if res.is_err() {
                 stop.get_or_init(Instant::now);
             }
+            if let Some(turn) = turn {
+                turn.pass();
+            }
             // Before the change that wakes the parent.
             relay.finish(i);
             res
@@ -701,6 +714,9 @@ impl Vm<'_> {
                         drop(Finished(waits, running));
                         // The scope will still wait for already-started children.
                         stop.get_or_init(Instant::now);
+                        if let Some(turns) = turns {
+                            turns.open_all();
+                        }
                         error()
                     })?;
                 children.push(worker);

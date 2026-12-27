@@ -135,6 +135,51 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
     );
 }
 
+/// ADR 0462: a branch that ends without a wait wins over all later ones, even
+/// when more threads want to run than the machine has processors.
+#[test]
+fn select_prefers_the_first_branch_that_never_waits_under_load() {
+    let source = include_str!("../../shiki-cli/tests/fixtures/native_async/select_order.shiki");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let busy = 2 * thread::available_parallelism().map_or(4, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..busy {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let runs: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| run(source, json!({}))))
+            .collect();
+        let outputs: Vec<_> = runs.into_iter().map(|run| run.join()).collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for output in outputs {
+            assert_eq!(
+                output.unwrap(),
+                "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n(0, 0)\n"
+            );
+        }
+    });
+}
+
+/// ADR 0462: a branch that neither ends nor waits does not keep the later ones
+/// from running.
+#[test]
+fn select_passes_an_endless_loop() {
+    let source = r#"
+async fn spin() -> Int effects { Async } { while true {}; 0 }
+async fn grow() -> Int effects { Async } { let mut n = 0; while n >= 0 { n = (n + 1) % 7 }; n }
+async fn done(n: Int) -> Int effects { Async } { n }
+async fn stuck() -> Int effects { Async } { (await Task.join(done(0), spin())).len() }
+async fn main() effects { Async, Console } {
+  println(await Task.select(spin(), grow(), done(2)))
+  println(await Task.select(stuck(), done(1)))
+}"#;
+    assert_eq!(run(source, json!({})), "(2, 2)\n(1, 1)\n");
+}
+
 #[test]
 fn mutual_exclusion_and_checked_atomic_operations() {
     let source = r#"

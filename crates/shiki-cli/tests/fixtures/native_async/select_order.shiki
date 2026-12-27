@@ -1,0 +1,56 @@
+// Task.select starts its branches in argument order: one that ends without a
+// wait wins over all later ones, whatever else runs meanwhile (ADR 0462).
+async fn done(n: Int) -> Int effects { Async } { n }
+async fn count(n: Int) -> Int effects { Async } {
+  let mut s = 0
+  for i in 0..<n { s = s + i % 7 }
+  s
+}
+async fn nap(ms: Int) -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(ms);
+  ms
+}
+// Waiting for children that do not wait themselves is no wait.
+async fn joined() -> Int effects { Async } {
+  let r = await Task.join(count(20), count(30));
+  r.len()
+}
+async fn selected() -> Int effects { Async, Clock } { (await Task.select(count(20), nap(1))).0 }
+async fn limited(x: Int) -> Int effects { Async, Clock } {
+  match await Task.timeout(5000, count(x)) { Ok(n) => n, Err(_) => -1 }
+}
+async fn queued() -> Int effects { Async } {
+  let q = match await Channel.new(1) { Ok(q) => q, Err(_) => return -1 }
+  let _ = await Channel.send(q, "x")
+  let _ = await Channel.recv(q)
+  0
+}
+async fn boom() -> Int effects { Async } {
+  assert false
+  1
+}
+async fn noisy(n: Int) -> Int effects { Async, Console } { println("branch " + n.to_string());
+  n
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let mut wins = [0, 0, 0, 0, 0, 0]
+  for _ in 0..<40 {
+    let won = [
+      (await Task.select(count(100), done(1))).0,
+      (await Task.select(joined(), done(1), done(2))).0,
+      (await Task.select(selected(), done(1))).0,
+      (await Task.select(limited(20), limited(1), done(2))).0,
+      (await Task.select(queued(), done(1))).0,
+      // A branch that waits leaves the race to the first of the others.
+      (await Task.select(nap(50), count(100), done(2))).0,
+    ]
+    for i in 0..<6 { wins[i] = wins[i] + won[i] }
+  }
+  println(wins)
+  // A later branch never starts once an earlier one has won.
+  println(await Task.select(noisy(0), noisy(1)))
+  // Zero is already due. Starting the second branch would fail the select.
+  println(await Task.select(nap(0), boom()))
+  Ok(())
+}

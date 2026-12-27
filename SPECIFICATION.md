@@ -1143,6 +1143,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0454](specification/0454-wasm-enumset-command-route.md) | Wasm 3 ターゲットのコマンドと Native AOT での EnumSet |
 | [ADR 0455](specification/0455-wasm-never-bitfield-and-plot-coordinates.md) | Wasm の Never、バイナリ配置、Plot の座標 |
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
+| [ADR 0462](specification/0462-select-order.md) | `Task.select` は待たずに完了した先頭の枝を選ぶ |
 
 ## 15. 保留事項
 
