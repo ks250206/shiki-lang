@@ -181,6 +181,18 @@ fn main() effects { Console, State } {
 /// cancelled task is not chosen any more, a receiver that is cancelled after a
 /// sender chose it passes the message on, and nothing stays registered
 /// (ADR 0181).
+/// ADR 0451: a branch that ends without a wait wins over all later ones.
+#[test]
+fn select_starts_its_branches_in_argument_order() {
+    let dir = tempdir().unwrap();
+    let source = include_str!("fixtures/native_async/select_order.shiki");
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    assert_eq!(
+        success(cli(dir.path(), &["run", "main.shiki", "--target", "js"])),
+        "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n"
+    );
+}
+
 #[test]
 fn a_cancelled_rendezvous_loses_no_message() {
     let temp = tempdir().unwrap();
@@ -195,6 +207,7 @@ const check = () => {}, share = value => value;
 const cancelled = ctx => ctx.scope !== undefined && clock() >= limitOf(ctx.scope);
 const utf8Length = text => text.length;
 const variant = (tag, fields) => ({ tag, fields });
+const passTurn = () => {};
 "#,
         include_str!("../src/backend/javascript/sync.mjs"),
         r#"

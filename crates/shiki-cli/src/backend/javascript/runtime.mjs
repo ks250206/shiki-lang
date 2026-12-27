@@ -225,7 +225,19 @@ function tick(ctx, span) {
   return (ticks & 255) === 0;
 }
 const later = globalThis.setImmediate ?? (resume => setTimeout(resume, 0));
+// The branches of `Task.select` start in argument order (ADR 0451): each one
+// once the branch before it has ended, begun its first wait or run for long.
+// A branch that ends without a wait wins over all later ones.
+const TURN = 256;
+function passTurn(ctx, steps = TURN) {
+  for (let task = ctx.task; task; task = task.parent)
+    if (task.turn !== undefined && (task.turn.steps += steps) >= TURN) {
+      task.turn.pass();
+      task.turn = undefined;
+    }
+}
 async function pause(ctx, span) {
+  passTurn(ctx, 1);
   await new Promise(resume => later(resume));
   check(ctx, span);
 }
@@ -274,6 +286,7 @@ function watch(ctx, until) {
   return { promise, dispose };
 }
 function wait(ctx, until) {
+  passTurn(ctx);
   return watch(ctx, until).promise;
 }
 // Runs a host operation that `start(signal)` begins; a cancelled scope
@@ -282,6 +295,9 @@ async function interruptible(ctx, start) {
   if (ctx.scope === undefined) return await start(undefined);
   const controller = new AbortController();
   const cancel = watch(ctx, Infinity);
+  let running = true;
+  // An operation that is refused at once is no wait.
+  later(() => { if (running) passTurn(ctx); });
   try {
     return await Promise.race([
       start(controller.signal),
@@ -291,6 +307,7 @@ async function interruptible(ctx, start) {
       }),
     ]);
   } finally {
+    running = false;
     cancel.dispose();
   }
 }
@@ -395,16 +412,17 @@ async function join(ctx, jobs, span, select = false) {
   for (let i = 0; i < jobs.length; i++) {
     const emit = text => { if (i === head) pass(text); else buffers[i].push(text); };
     const childTask = newTask(parentTask);
+    const last = !select || i + 1 === jobs.length;
+    const passed = last ? undefined : new Promise(pass => { childTask.turn = { steps: 0, pass }; });
     const childCtx = captureErr
       ? { ...ctx, workers, emit, error: emit, scope, task: childTask }
       : { ...ctx, workers, emit, scope, task: childTask };
     tasks.push(runJob(childCtx, jobs[i], span).then(
       value => { settle(i, false); return value; },
       error => { settle(i, true); throw error; }));
-    if (select && i + 1 < jobs.length) {
-      // Let a branch that settles synchronously or via immediate microtasks win
-      // before starting later branches, matching interpreter/native poll order (#275).
-      for (let hop = 0; hop < 16 && first < 0; hop++) await Promise.resolve();
+    if (!last) {
+      await Promise.race([passed, tasks[i].catch(() => {})]);
+      childTask.turn = undefined;
       if (first >= 0) {
         for (let j = i + 1; j < jobs.length; j++) {
           done[j] = true;

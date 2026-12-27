@@ -601,7 +601,7 @@ mod platform {
             if wait && !stop && ctrl.cancelled() {
                 (stop, interrupted) = (true, true);
             } else {
-                std::thread::sleep(Duration::from_millis(pause));
+                ctrl.pause(Duration::from_millis(pause));
                 pause = (pause + 1).min(20);
             }
         };

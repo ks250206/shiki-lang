@@ -61,12 +61,17 @@ struct State {
     console_base: usize,
     width: usize,
     ticks: u32,
+    /// The last poll ended in a loop, not in a wait.
+    looping: bool,
     output: Option<Vec<u8>>,
     output_breaks: Vec<usize>,
     measures: Vec<(&'static str, i64)>,
     /// Current task id first, then its structured parents.
     task_chain: Vec<u64>,
 }
+/// Loop iterations after which a branch of `Task.select` that has not waited
+/// lets the next one start (ADR 0451).
+const TURN: u32 = 1 << 16;
 /// How much longer a cleanup may run than the scopes around it.
 const GRACE: Duration = Duration::from_millis(250);
 /// The cancellation of one task group, visible to tasks outside it before its
@@ -92,6 +97,7 @@ thread_local! {
             console_base: 0,
             width: 0,
             ticks: 0,
+            looping: false,
             output: None,
             output_breaks: Vec::new(),
             measures: Vec::new(),
@@ -297,6 +303,7 @@ fn check_slow(span: Span) -> Fallible<()> {
 pub async fn checkpoint(span: Span) -> Fallible<()> {
     let pause = CURRENT.with_borrow_mut(|s| {
         s.ticks = s.ticks.wrapping_add(1);
+        s.looping = s.ticks.is_multiple_of(256) && s.ticks < TURN;
         s.ticks.is_multiple_of(256)
     });
     if pause {
@@ -1282,12 +1289,25 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
         // task writes through after each poll, later ones wait their turn.
         let mut head = 0;
         let mut written: Fallible<()> = Ok(());
+        // The branches of a select start in argument order: each one once the
+        // branch before it waits or has run for long. One that ends without a
+        // wait wins over all later ones (ADR 0451).
+        let mut started = if select { 1 } else { children.len() };
         poll_fn(|cx| {
             let mut pending = false;
+            let mut looping = true;
             for (i, (job, state, value)) in children.iter_mut().enumerate() {
                 if value.is_some() {
                     continue;
                 }
+                if i >= started {
+                    if first.is_none() {
+                        break;
+                    }
+                    *value = Some(Err(Diagnostic::new("SHK-R009", span, "task cancelled")));
+                    continue;
+                }
+                state.looping = false;
                 let limit = CURRENT
                     .with_borrow(|s| s.limit)
                     .into_iter()
@@ -1314,8 +1334,13 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                     *value = Some(result);
                 } else {
                     pending = true;
+                    looping &= state.looping;
+                    if !state.looping {
+                        started = started.max(i + 2);
+                    }
                 }
             }
+            CURRENT.with_borrow_mut(|s| s.looping = pending && looping);
             while let Some((_, state, value)) = children.get_mut(head) {
                 let output = state.output.as_mut().expect("task output");
                 if written.is_ok() && !output.is_empty() {

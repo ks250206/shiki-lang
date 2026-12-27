@@ -24,7 +24,8 @@ fn portable_async_runs_on_every_target() {
 fn native_coroutine_programs_match_the_interpreter() {
     all(fixtures!["native_async":
         "values", "temps", "traits", "recursive", "errors", "cancel", "failure", "combinators",
-        "generators", "liveness", "nested", "guards", "buffered_failure", "select_cleanup", "composed",
+        "generators", "liveness", "nested", "guards", "buffered_failure", "select_cleanup", "select_order",
+        "composed",
     ]);
 }
 

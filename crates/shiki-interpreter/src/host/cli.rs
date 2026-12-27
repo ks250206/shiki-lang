@@ -226,6 +226,7 @@ impl Reader {
             self.pending = true;
         }
         loop {
+            control.waits_now();
             match self.lines.recv_timeout(Duration::from_millis(5)) {
                 Err(mpsc::RecvTimeoutError::Timeout) if !control.cancelled() => continue,
                 Err(err) => return Err(err.into()),
@@ -361,7 +362,7 @@ impl Policy {
                 if control.cancelled() {
                     return Err("task cancelled".into());
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                control.pause(Duration::from_millis(5));
             };
             if slot.is_none() {
                 *slot = Some(Reader::start()?);

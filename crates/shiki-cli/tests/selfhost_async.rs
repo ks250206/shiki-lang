@@ -40,6 +40,7 @@ const FIXTURES: &[(&str, &str)] = fixtures![
     "host",
     "buffered_failure",
     "select_cleanup",
+    "select_order",
     "composed",
     "output",
 ];

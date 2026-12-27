@@ -400,7 +400,7 @@ pub fn on(h: Host, name: String, t: Array[Int]) -> Array[Int] { run(h, name, [t,
 
 // In the order of `functions`.
 const NAMES: Array[String] = [
-  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "precedes", "arm", "start", "launch",
+  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "precedes", "arm", "start", "launch", "pass",
   "enqueue", "stop", "cancel", "finish", "complete", "advance", "sink", "write", "show", "run", "suspended", "fire",
   "idle", "wake", "turn", "outcome", "wait", "block", "sleep", "state", "error", "before", "after"
 ]
@@ -547,7 +547,7 @@ pub fn functions(h: Host) -> Array[Function] {
       let permits = gate(PERMITS)
       when(equal(field(h, a, KIND), GUARD), choose(permits,
         flat([field(h, a, GATE), plus(permits, -1), store(channel(h), PERMITS), mark(h, a, PERMIT, 1)]),
-        run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(-1), i32c(0)]).concat(RETURN)))
+        flat([on(h, "pass", a), run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(-1), i32c(0)]), RETURN])))
     } else { [] },
     when(equal(field(h, a, KIND), TIMEOUT), flat([
       when(flat([field(h, a, DEADLINE), i64c(1), I64_LT_S]), flat([
@@ -561,13 +561,29 @@ pub fn functions(h: Host) -> Array[Function] {
     on(h, "launch", a),
   ]))
 
-  // launch: the next WIDTH children. A later batch waits for this one.
+  // launch: the next WIDTH children. A later batch waits for this one. The
+  // branches of a select start one by one: see `pass`.
   out = out.push(define([one], [], [(2, i)], [
     field(h, a, LAUNCHED), lset(1),
     plus(b, 0), field(h, a, WIDTH), I32_ADD, lset(2),
     when(flat([c, size(h, a), I32_LT_U, I32_EQZ]), size(h, a).concat(lset(2))),
     set(h, a, LIVE, flat([field(h, a, LIVE), c, I32_ADD, b, I32_SUB])), set(h, a, LAUNCHED, c),
     while_(flat([b, c, I32_LT_U]), flat([on(h, "ready", child(h, a, b)), plus(b, 1), lset(1)])),
+  ]))
+
+  // pass: the task begins to wait for something other than its children. The
+  // next branch of every select around it starts now, not before: a branch that
+  // ends without a wait wins over all later ones (ADR 0451).
+  out = out.push(define([one], [], [(2, some)], [
+    a, lset(1),
+    LOOP,
+    field(h, b, PARENT), lset(2),
+    when(empty(c), RETURN),
+    when(flat([
+      equal(field(h, c, KIND), SELECT), equal(field(h, c, PHASE), STARTED_PHASE), I32_AND, zero(field(h, c, STOPPED)), I32_AND,
+      field(h, c, LAUNCHED), plus(field(h, b, INDEX), 1), I32_EQ, I32_AND, field(h, c, LAUNCHED), size(h, c), I32_LT_U, I32_AND,
+    ]), on(h, "launch", c)),
+    c, lset(1), br(0), END,
   ]))
 
   // enqueue: append to the ready tasks.
@@ -722,6 +738,7 @@ pub fn functions(h: Host) -> Array[Function] {
   out = out.push(define([one], [], [], [
     mark(h, a, STATUS, PARKED),
     when(field(h, a, WAITING), choose(field(h, a, CANCELLED), on(h, "stop", a), on(h, "start", a)).concat(RETURN)),
+    on(h, "pass", a),
     when(flat([field(h, a, CANCELLED), I32_EQZ, field(h, a, UNTIL), i64c(0), I64_LT_S, I32_EQZ, I32_AND]), flat([a, field(h, a, UNTIL), call(index(h, "arm")), RETURN])),
     if h.io.is_some() { when(zero(empty(field(h, a, OPERATION))), io("io_park", flat([a, AS_NON_NULL])).concat(RETURN)) } else { [] },
     when(flat([empty(field(h, a, WAITS)), field(h, a, CANCELLED), I32_OR]), on(h, "ready", a)),
@@ -804,7 +821,8 @@ pub fn functions(h: Host) -> Array[Function] {
   // wait(kind, x) -> status: `x` is a time limit or a number of children.
   let limit = flat([b, i64c(1), I64_LT_S, b, i64c(1000000), I64_GT_S, I32_OR, IF_I32, i32c(1000000000), ELSE, b, I32_WRAP, END])
   let configure = flat([
-    set(h, c, KIND, a.concat(I32_WRAP)), set(h, c, DEADLINE, b), set(h, c, WIDTH, limit), open(h, c),
+    set(h, c, KIND, a.concat(I32_WRAP)), set(h, c, DEADLINE, b), set(h, c, WIDTH, limit),
+    when(equal(field(h, c, KIND), SELECT), mark(h, c, WIDTH, 1)), open(h, c),
   ])
   let batch = flat([a, i64c(BATCH), [0x51]])
   out = out.push(define([int, int], [int], [(1, some)], [
