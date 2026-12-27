@@ -2573,7 +2573,9 @@ fn traversable(cx: Context, id: Int) -> Bool {
     types.Ty.TyIter(_) => (),
     types.Ty.TyMap(_, _) => return c.len() == 1 && ["iter", "entries", "keys", "values"].contains(n.text),
     types.Ty.TyString => return c.len() == 1 && textual(cx, id),
-    types.Ty.TyArray(_) | types.Ty.TySet(_) | types.Ty.TyDeque(_) => return c.len() == 1 && n.text == "iter",
+    // Fusing Deque.iter() here would materialize the entire tree before
+    // take, find or any can stop. Use the lazy block cursor (ADR 0452).
+    types.Ty.TyArray(_) | types.Ty.TySet(_) => return c.len() == 1 && n.text == "iter",
     _ => return false,
   }
   if !traversable(cx, c[0]) {
@@ -2852,7 +2854,6 @@ fn origin(cx: Context, initial: State, id: Int) -> Result[(State, Chain), Proble
       if reads.len() == 2 { elements = [k, v] }
     },
     types.Ty.TySet(_) => { reads = ["set_for_items"] },
-    types.Ty.TyDeque(_) => { reads = ["deque_for_items"] },
     _ => {},
   }
   if !reads.is_empty() {

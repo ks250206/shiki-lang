@@ -115,7 +115,7 @@ impl Body<'_> {
         )
     }
 
-    fn writable(&mut self, t: u32) {
+    pub(super) fn writable(&mut self, t: u32) {
         if self.byte_views(t).is_some() {
             self.put([cast(t)]);
         }
@@ -244,55 +244,6 @@ impl Body<'_> {
             Call(TRAP),
             Throw(0),
             End,
-        ]);
-    }
-    // The shared prelude uses push to collect items. A WasmGC push copies
-    // the entire prefix. Allocate once instead and reuse the printer's
-    // index selection. The new array cannot escape before the loop ends.
-    pub(super) fn deque_items(&mut self, x: ValueId, d: &core::Definition) {
-        let IrTy::Adt(id, args) = self.locals[&x].1 else {
-            unreachable!()
-        };
-        let (node, size, at) = self.tree_access(*id, args);
-        let array = self.table.index(&d.ty).unwrap();
-        let dst = self.locals[&d.id].0;
-        let i = self.pc + 2;
-        let n = self.pc + 3;
-        self.put([
-            self.get(x),
-            read(self.idx(x), 1),
-            Call(size),
-            LocalTee(n),
-            ArrayNewDefault(array),
-            LocalSet(dst),
-            I32Const(0),
-            LocalSet(i),
-            Block(Empty),
-            Loop(Empty),
-            LocalGet(i),
-            LocalGet(n),
-            I32GeU,
-            BrIf(1),
-            LocalGet(dst),
-        ]);
-        self.writable(array);
-        self.put([
-            LocalGet(i),
-            self.get(x),
-            read(self.idx(x), 1),
-            LocalGet(i),
-            Call(at),
-            cast(node),
-            read(node, 2),
-            ArraySet(array),
-            LocalGet(i),
-            I32Const(1),
-            I32Add,
-            LocalSet(i),
-            Br(0),
-            End,
-            End,
-            LocalGet(dst),
         ]);
     }
 

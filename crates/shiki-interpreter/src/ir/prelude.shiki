@@ -1459,17 +1459,70 @@ pub fn deque_get[T](d: WgDeque[T], i: Int) -> Option[T] {
   None
 }
 
-pub fn deque_items[T](d: WgDeque[T]) -> Array[T] {
+// The builder owns this array until every slot has been written once.
+// Wasm replaces these two operations with allocation and in-place writes.
+fn std_filled[T](n: Int, x: T) -> Array[T] {
   let mut out: Array[T] = []
-  for i in 0..<deque_len(d) {
-    if let Some(x) = deque_get(d, i) { out = out.push(x) }
-  }
+  for _ in 0..<n { out = out.push(x) }
   out
 }
 
+fn std_write[T](xs: Array[T], i: Int, x: T) -> Array[T] {
+  let mut out = xs
+  out[i] = x
+  out
+}
+
+// The subtree occupies i, i + step, ... relative to the requested window.
+// Skip disjoint subtrees, including those before a reverse cursor's window.
+fn braun_fill[T](t: WgBraun[T], out: Array[T], i: Int, step: Int) -> Array[T] {
+  if i >= out.len() { return out }
+  match t {
+    WgTip => out,
+    WgBranch(x, n, l, r) => {
+      if i + (n - 1) * step < 0 { return out }
+      let next = if i < 0 { out } else { std_write(out, i, x) }
+      let left = braun_fill(l, next, i + step, step * 2)
+      braun_fill(r, left, i + step * 2, step * 2)
+    },
+  }
+}
+
+fn deque_window[T](d: WgDeque[T], start: Int, n: Int) -> Array[T] {
+  match d.root {
+    WgTip => [],
+    WgBranch(x, _, _, _) => braun_fill(d.root, std_filled(n, x), -start, 1),
+  }
+}
+
+pub fn deque_items[T](d: WgDeque[T]) -> Array[T] { deque_window(d, 0, deque_len(d)) }
+
 pub fn deque_for_items[T](d: WgDeque[T]) -> Array[T] { deque_items(d) }
 
-pub fn deque_iter[T](d: WgDeque[T]) -> WgIter[T] { array_iter(deque_items(d)) }
+// Fetch 1, 2, 4, ... items only on demand. Each block covers a disjoint
+// part of [lo, hi). Reverse traversal reads the same blocks from the right.
+fn deque_refill[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, used: Int) -> WgIter[T] {
+  let a = if down { lo } else { lo + used }
+  let b = if down { hi - used } else { hi }
+  let n = int_min(b - a, int_max(1, used * 2))
+  let xs = deque_window(d, if down { b - n } else { a }, n)
+  deque_cursor(d, a, b, down, xs, 0)
+}
+
+fn deque_cursor[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, xs: Array[T], i: Int) -> WgIter[T] {
+  WgIter {
+    next: fn() -> Option[(T, WgIter[T])] {
+      if i >= hi - lo { return None }
+      if i == xs.len() { return iter_pull(deque_refill(d, lo, hi, down, i)) }
+      let x = xs[if down { xs.len() - 1 - i } else { i }]
+      Some((x, deque_cursor(d, lo, hi, down, xs, i + 1)))
+    },
+    bound: hi - lo - i,
+    back: if down { None } else { Some(fn() { deque_cursor(d, lo + i, hi, true, [], 0) }) },
+  }
+}
+
+pub fn deque_iter[T](d: WgDeque[T]) -> WgIter[T] { deque_cursor(d, 0, deque_len(d), false, [], 0) }
 
 // ---- Iterator: a lazy recipe, as the evaluator's `Pipeline` ----------------
 

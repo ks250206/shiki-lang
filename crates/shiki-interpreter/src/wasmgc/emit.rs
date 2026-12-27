@@ -1770,12 +1770,36 @@ impl<'a> Body<'a> {
                 self.site(&self.f.signature.item.name, span, "", "");
                 self.put([Call(self.extra.push), Drop]);
                 match *target {
+                    // The private Braun builder owns its array until the
+                    // last write. Avoid copying a prefix on every update.
                     Callee::Direct(id)
                         if self.in_prelude()
                             && self.p.functions[id.0].signature.item.name
-                                == ir::prelude::function("deque_items") =>
+                                == ir::prelude::function("std_filled") =>
                     {
-                        self.deque_items(args[0], d);
+                        let array = table.index(ty).unwrap();
+                        self.put([
+                            self.get(args[1]),
+                            self.get(args[0]),
+                            I32WrapI64,
+                            ArrayNew(array),
+                        ]);
+                    }
+                    Callee::Direct(id)
+                        if self.in_prelude()
+                            && self.p.functions[id.0].signature.item.name
+                                == ir::prelude::function("std_write") =>
+                    {
+                        let array = table.index(ty).unwrap();
+                        self.put([self.get(args[0])]);
+                        self.writable(array);
+                        self.put([
+                            self.get(args[1]),
+                            I32WrapI64,
+                            self.get(args[2]),
+                            ArraySet(array),
+                            self.get(args[0]),
+                        ]);
                     }
                     Callee::Direct(id) => {
                         for x in args {

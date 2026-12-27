@@ -1927,6 +1927,12 @@ fn deque_traversal_across_tree_levels() {
   }
   println(count)
   println(q.front())
+  let it = q.iter()
+  println(it.take(5).collect())
+  println(it.rev().take(5).collect())
+  println(it.find(fn(x: Int) { x < 99998 }))
+  println(it.take(0).collect())
+  println(it.take(17).rev().collect())
   println(Deque.new().push_front("a").push_back("b").iter().collect())
 }"#,
         "",
