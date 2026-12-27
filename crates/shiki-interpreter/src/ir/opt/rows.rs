@@ -27,8 +27,7 @@ impl Tree {
                 if adt.affine
                     || fs.is_empty()
                     || fs.len() > 8
-                    || adt.item.name.starts_with(['$', '<'])
-                    || adt.item.name == "@Complex"
+                    || adt.has_reserved_name()
                     || fs
                         .iter()
                         .any(|f| matches!(f.item.name.as_str(), "0" | "@inner"))

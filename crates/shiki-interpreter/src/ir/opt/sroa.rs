@@ -6,7 +6,7 @@ use super::{
     visit_op_values_mut,
 };
 use crate::ir::{
-    IrTy, Literal, ValueId, VariantId,
+    Adt, IrTy, Literal, ValueId, VariantId,
     core::{Behavior, Definition, Edge, Exit, Function, Op, SwitchCase},
 };
 use std::collections::BTreeMap;
@@ -52,7 +52,7 @@ struct Plan {
     params: BTreeMap<ValueId, Vec<Definition>>,
 }
 
-pub(super) fn run(f: &mut Function) -> bool {
+pub(super) fn run(f: &mut Function, adts: &[Adt]) -> bool {
     if !f
         .blocks
         .iter()
@@ -66,7 +66,7 @@ pub(super) fn run(f: &mut Function) -> bool {
     if dce::reachable_blocks(f).contains(&false) {
         return false;
     }
-    let plan = analyze(f);
+    let plan = analyze(f, adts);
     if plan.split.is_empty() {
         return false;
     }
@@ -74,7 +74,7 @@ pub(super) fn run(f: &mut Function) -> bool {
     true
 }
 
-fn analyze<'a>(f: &'a Function) -> Plan {
+fn analyze<'a>(f: &'a Function, adts: &[Adt]) -> Plan {
     let size = f
         .blocks
         .iter()
@@ -110,6 +110,12 @@ fn analyze<'a>(f: &'a Function) -> Plan {
             uses[i.result.id.0].region = region;
             let parts = match &i.op {
                 Op::Record(fs) => {
+                    if let IrTy::Adt(id, _) = i.result.ty
+                        && adts[id.0].has_reserved_name()
+                        && adts[id.0].item.name != shiki_syntax::TUPLE
+                    {
+                        continue;
+                    }
                     // Core stores operands in evaluation order, not field order.
                     let mut fields = vec![ValueId(0); fs.len()];
                     for &(k, v) in fs {

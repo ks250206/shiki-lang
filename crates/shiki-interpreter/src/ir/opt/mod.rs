@@ -572,7 +572,7 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::EscapeAnalysis => {
             let mut changed = escape::localize(program);
             for f in &mut program.functions {
-                changed |= sroa::run(f);
+                changed |= sroa::run(f, &program.adts);
             }
             changed
         }

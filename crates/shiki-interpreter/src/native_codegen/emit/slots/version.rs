@@ -57,13 +57,13 @@ impl Row {
         let Shape::Record(fields) = &adt.shape else {
             return None;
         };
-        if fields.is_empty() || fields.len() > 8 || adt.item.name == "@Complex" {
+        let tuple = adt.item.name == shiki_syntax::TUPLE;
+        if fields.is_empty() || fields.len() > 8 || (!tuple && adt.has_reserved_name()) {
             return None;
         }
         let mut kinds = [0; 8];
         let mut refs = 0;
         for (k, f) in fields.iter().enumerate() {
-            let tuple = adt.item.name == shiki_syntax::TUPLE;
             if f.item.name == "@inner" || (f.item.name == "0" && !tuple) {
                 return None;
             }
@@ -658,4 +658,52 @@ pub(super) struct Promotion {
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_handles_and_their_wrappers_keep_their_owners() {
+        let ast = shiki_syntax::parse(
+            "struct Reader { handle: Int }
+             struct Child { handle: Reader }
+             fn copy(r: Reader) -> Child {
+               let readers = [r, r]
+               let child = Child { handle: readers[0] }
+               let copies = [child, child]
+               copies[0]
+             }",
+        )
+        .unwrap();
+        let checked = crate::check(&ast).unwrap();
+        let lower = || ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+        let mut p = lower();
+        let id = |name| ir::AdtId(p.adts.iter().position(|a| a.item.name == name).unwrap());
+        let reader = id("Reader");
+        let child = id("Child");
+        let ty = IrTy::Adt(reader, vec![]);
+        let config = ir::opt::OptConfig::all();
+        // The same shapes are eligible for compact storage and flattening
+        // when the leaf really is a user-defined scalar record.
+        let mut ordinary = lower();
+        ordinary.adts[reader.0].item.name = "@::Reader".into();
+        ordinary.adts[child.0].item.name = "@::Child".into();
+        assert!(Row::of(&ordinary, &ty).is_some());
+        ir::opt::verify_aot(&mut ordinary, &config).unwrap();
+        assert!(
+            ordinary
+                .adts
+                .iter()
+                .any(|a| a.item.name.starts_with("FlatRow"))
+        );
+
+        p.adts[reader.0].item.name = "@host::FileReader".into();
+        assert!(Row::of(&p, &ty).is_none());
+        assert!(Row::of(&p, &IrTy::Adt(child, vec![])).is_none());
+        assert!(heap::pass(&p, &ty, Repr::BoxedAdt).is_none());
+        ir::opt::verify_aot(&mut p, &config).unwrap();
+        assert!(!p.adts.iter().any(|a| a.item.name.starts_with("FlatRow")));
+    }
 }

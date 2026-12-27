@@ -1,7 +1,7 @@
 //! After native inlining and parameter forwarding, a constructor and its
 //! consumer may live in different logical frames.
 use super::*;
-use crate::ir::{Adt, Shape, opt::cse};
+use crate::ir::{Shape, opt::cse};
 
 pub(in crate::ir::opt) fn run(f: &mut Function, adts: &[Adt]) {
     if !f
@@ -105,7 +105,11 @@ fn join_switch<'a>(
 
 fn scalar_field<'a>(ty: &IrTy, adts: &'a [Adt]) -> Option<&'a IrTy> {
     let IrTy::Adt(id, _) = ty else { return None };
-    let Shape::Record(fields) = &adts[id.0].shape else {
+    let adt = &adts[id.0];
+    if adt.has_reserved_name() {
+        return None;
+    }
+    let Shape::Record(fields) = &adt.shape else {
         return None;
     };
     let [field] = fields.as_slice() else {

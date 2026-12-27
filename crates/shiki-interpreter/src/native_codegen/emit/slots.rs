@@ -3029,7 +3029,7 @@ fn enum_layout(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
     if cases.len() > 16
         || abi::is_builtin_option_adt(adt)
         || abi::is_builtin_result_adt(adt)
-        || adt.item.name == "@Complex"
+        || adt.has_reserved_name()
     {
         return None;
     }
@@ -3076,7 +3076,9 @@ fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec
     let tuple = p.adts[id.0].item.name == shiki_syntax::TUPLE;
     if tuple {
         version::Row::of(p, &i.result.ty)?;
-    } else if matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0)) {
+    } else if p.adts[id.0].has_reserved_name()
+        || matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0))
+    {
         return None;
     }
     let fields = match (&p.adts[id.0].shape, &i.op) {

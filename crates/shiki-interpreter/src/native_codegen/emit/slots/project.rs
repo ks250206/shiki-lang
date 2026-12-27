@@ -443,6 +443,7 @@ pub(super) fn projections(
             && regs.contains_key(&index)
             && record(p, &i.result.ty)
             && let IrTy::Adt(id, _) = i.result.ty
+            && !p.adts[id.0].has_reserved_name()
             && let Shape::Record(fields) = &p.adts[id.0].shape
             && !fields
                 .iter()
