@@ -5,6 +5,7 @@ use crate::ir::{
     FnId, IrTy,
     core::{Behavior, Function, LiftedKind, TrapClass},
 };
+use std::collections::BTreeSet;
 
 fn leaf(f: &Function, physical: bool) -> Option<BasicBlock> {
     // Backends attach the optimization barrier to the identity function itself.
@@ -294,12 +295,30 @@ fn order(p: &Program<Function>) -> (Vec<usize>, Vec<bool>) {
 // sequence kernels, map probes, AD/FFI bridges and the optimization barrier).
 fn reserved(f: &Function) -> bool {
     let name = &f.signature.item.name;
+    // Expand only the prelude's small matches. Keep the caller's WgOr
+    // failure handling (including its diagnostic span) intact.
+    let unwrap = matches!(
+        f.prelude_item(),
+        Some((
+            _,
+            "option_unwrap"
+                | "result_unwrap"
+                | "result_unwrap_err"
+                | "option_unwrap_or"
+                | "result_unwrap_or"
+                | "option_unwrap_or_else"
+                | "result_unwrap_or_else"
+                | "option_unwrap_or_default"
+                | "result_unwrap_or_default"
+        ))
+    );
     f.blocks.is_empty()
         || f.lifted == Some(LiftedKind::FunctionItem)
         || f.signature.params.iter().any(|p| p.local)
-        || name.starts_with("<prelude>::")
-        || name.starts_with("std::")
-        || name.starts_with("std.")
+        || (!unwrap
+            && (name.starts_with("<prelude>::")
+                || name.starts_with("std::")
+                || name.starts_with("std.")))
         || f.blocks
             .iter()
             .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)))
@@ -308,13 +327,40 @@ fn reserved(f: &Function) -> bool {
 #[derive(Default)]
 struct Known {
     closures: BTreeMap<ValueId, (FnId, ValueId)>,
+    text_keys: BTreeSet<ValueId>,
+    text_probes: BTreeSet<ValueId>,
     fields: BTreeMap<ValueId, Vec<ValueId>>,
 }
 
 impl Known {
-    fn record(&mut self, blocks: &[BasicBlock]) {
+    fn record(&mut self, p: &Program<Function>, blocks: &[BasicBlock]) {
         for i in blocks.iter().flat_map(|b| &b.instructions) {
             match &i.op {
+                Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                } => {
+                    let callee = &p.functions[id.0];
+                    if matches!(callee.prelude_item(), Some((_, "string_substring")))
+                        || matches!(
+                            callee.signature.item.name.as_str(),
+                            "std.bytes::from_utf8"
+                                | "std.octets::array_text"
+                                | "std.octets::Bytes.to_utf8"
+                                | "std.octets::decode"
+                        )
+                    {
+                        self.text_keys.insert(i.result.id);
+                    } else if matches!(callee.prelude_item(), Some((_, name)) if name.starts_with("map_"))
+                        && callee
+                            .signature
+                            .params
+                            .get(1)
+                            .is_some_and(|p| p.ty == IrTy::String)
+                    {
+                        self.text_probes.insert(i.result.id);
+                    }
+                }
                 Op::Closure(id, env) => {
                     self.closures.insert(i.result.id, (*id, *env));
                 }
@@ -330,8 +376,27 @@ impl Known {
         match op {
             Op::Call {
                 target: Callee::Direct(id),
+                args,
                 ..
-            } => Some((*id, None)),
+            } => {
+                // Slot probes borrow substring and UTF-8 keys across a direct
+                // unwrap. An extra join between get and insert also ends the
+                // loan, even for a scalar default.
+                if !self.text_keys.is_empty() && !self.text_probes.is_empty() {
+                    match (p.functions[id.0].prelude_item(), args.as_slice()) {
+                        (Some((_, "option_unwrap" | "result_unwrap")), [v])
+                            if self.text_keys.contains(v) =>
+                        {
+                            return None;
+                        }
+                        (Some((_, "option_unwrap_or")), [v, _]) if self.text_probes.contains(v) => {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                Some((*id, None))
+            }
             Op::Call {
                 target: Callee::Closure(v),
                 ..
@@ -516,7 +581,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             continue;
         }
         let mut known = Known::default();
-        known.record(&original.blocks);
+        known.record(p, &original.blocks);
         let mut f = clone_function(original);
         let mut live = dce::reachable_blocks(&f);
         let mut next = f
@@ -543,7 +608,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     }
                     let base = f.blocks.len();
                     splice(&mut f, bi, at, id, body, env, &mut next);
-                    known.record(&f.blocks[base..base + body.blocks.len()]);
+                    known.record(p, &f.blocks[base..base + body.blocks.len()]);
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
                     budget -= price;

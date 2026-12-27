@@ -499,8 +499,9 @@ fn main() effects { Console } {
         .unwrap()
         .1;
     assert!(
-        // Nonempty wrappers include reused boxes (#617). None is static.
-        disabled.alloc_count + disabled.reuse_hit_count == 239,
+        // The matches consume their constructors even with option-repr off.
+        // Only the four nonempty wrappers printed after the loop escape.
+        disabled.alloc_count + disabled.reuse_hit_count == 4,
         "boxed baseline must allocate Option/Result wrappers, got {disabled:?}"
     );
     assert_eq!(
@@ -574,8 +575,9 @@ fn main() effects { Console } {
         "NicheOption must allocate 0 outer Option boxes across all 120 loop lookups + 6 prints"
     );
     assert!(
-        // 27 + 20 + 10 successful lookups in the loop, plus three outside.
-        disabled.alloc_count == enabled.alloc_count + 60,
+        // The string and array matches forward their payloads. Keep the
+        // depth check for ten Some(Pair) values and three escaping boxes.
+        disabled.alloc_count == enabled.alloc_count + 13,
         "only Some needs a box: disabled={disabled:?}, enabled={enabled:?}"
     );
 }
@@ -690,7 +692,8 @@ fn main() effects { Console } {
         .1;
     // The error and cleanup literals also use static owners.
     assert_eq!(enabled.alloc_count, 0);
-    assert!(disabled.alloc_count + disabled.reuse_hit_count >= 30);
+    // Only the two printed results escape the matches and ? operators.
+    assert_eq!(disabled.alloc_count + disabled.reuse_hit_count, 2);
 }
 
 #[test]
@@ -1557,7 +1560,12 @@ fn main() effects { Console } {
             simd: false,
             ..NativeOptConfig::default()
         };
-        jit::compile_with_config(&checked, config)
+        // Inspect the layout of a materialized Option. With SROA, neither
+        // of these two switches needs to load a discriminant.
+        let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+        let opt = ir::opt::OptConfig::all().disable(ir::opt::OptPass::EscapeAnalysis);
+        let verified = ir::opt::verify_aot(&mut core, &opt).unwrap();
+        jit::compile_verified_with_opt(&verified, config, &opt)
             .unwrap()
             .clif()
             .to_owned()

@@ -299,3 +299,75 @@ fn main() effects { Console } {
         src.find("false").unwrap()
     );
 }
+
+#[test]
+fn mixed_tags_and_carried_records_pass_only_the_selected_payload() {
+    let run = compare(
+        r#"
+struct Sample { v: Int }
+fn step(x: Int) -> Option[Int] {
+  if x % 3 == 0 { None } else { Some(x + 1) }
+}
+fn main() effects { Console } {
+  let mut s = Sample { v: 1 }
+  let mut sum = 0
+  for i in 0..<12 {
+    if let Some(x) = step(i) { s = Sample { v: s.v + x } }
+    sum += s.v
+  }
+  println(sum)
+}
+"#,
+        |p| {
+            let main = named(p, "main");
+            assert_eq!(calls(main), 0);
+            for b in &main.blocks {
+                assert!(!matches!(
+                    b.terminator.as_ref().unwrap().kind,
+                    ir::core::Exit::Switch { .. }
+                ));
+                assert!(
+                    !b.instructions
+                        .iter()
+                        .any(|i| matches!(i.op, Op::Record(_) | Op::Field(..) | Op::Variant(..)))
+                );
+            }
+        },
+    );
+    run.result.unwrap();
+    assert_eq!(run.counts.alloc_count, 0);
+}
+
+#[test]
+fn heap_payloads_survive_mixed_joins_and_error_cleanup() {
+    let run = compare(
+        r#"
+fn choose(n: Int) -> Result[String, String] {
+  if n == 2 { Err("bad" + "!") } else { Ok("hi" + "!") }
+}
+fn read(n: Int) -> Result[String, String] effects { Console } {
+  errdefer { println(9) }
+  let s = choose(n)?
+  Ok(s + s)
+}
+fn main() effects { Console } {
+  for i in 0..<3 { println(read(i)) }
+}
+"#,
+        |p| {
+            // The ? operator can take the selected payload straight from
+            // choose, including the error passed through errdefer.
+            let read = named(p, "read");
+            assert_eq!(calls(read), 0);
+            assert!(read.blocks.iter().all(|b| !matches!(
+                b.terminator.as_ref().unwrap().kind,
+                ir::core::Exit::Switch { .. }
+            )));
+        },
+    );
+    run.result.unwrap();
+    assert_eq!(
+        run.output,
+        b"Ok(\"hi!hi!\")\nOk(\"hi!hi!\")\n9\nErr(\"bad!\")\n"
+    );
+}

@@ -324,7 +324,6 @@ impl Op {
 
 impl Function {
     /// Native lowering sees both the bridge and Rust frontend spellings.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn prelude_item(&self) -> Option<(&str, &str)> {
         let (module, item) = self.signature.item.name.rsplit_once("::")?;
         matches!(module, "<prelude>" | super::prelude::PATH).then_some((module, item))

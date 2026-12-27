@@ -216,29 +216,78 @@ fn compact_map_and_set_keys_do_not_pin_the_source_array() {
     );
 }
 
+fn measure_loop(dir: &Path, name: &str, source: &str) -> (String, (u64, u64, u64)) {
+    fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+    let exe = build(dir, name);
+    let out = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
+    assert!(out.status.success(), "{out:?}");
+    let counts = text(&out.stderr);
+    let count = |key| native_count(&counts, key);
+    assert_eq!(count("alloc_count="), count("free_count="), "{counts}");
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count="),
+        "{counts}"
+    );
+    (
+        text(&out.stdout),
+        (
+            count("alloc_count="),
+            count("retain_count="),
+            count("frame_count="),
+        ),
+    )
+}
+
+#[test]
+fn scalar_wrappers_and_unwraps_have_constant_native_cost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sources = [
+        r#"newtype Pos = Int where self >= 0
+fn step(s: Pos) -> Pos {
+  let n = s.value() + 1
+  if n >= 0 { Pos.try_from(n).unwrap() } else { s }
+}
+fn main() effects { Console } {
+  let mut x = Pos.try_from(0).unwrap()
+  let mut sum = 0
+  for _ in 0..<1000 {
+    x = step(x)
+    sum += x.value()
+  }
+  println(sum)
+}"#,
+        r#"fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new().insert(0, 0)
+  let mut sum = 0
+  for _ in 0..<1000 {
+    m = m.insert(0, m.get(0).unwrap() + 1)
+    sum += m.get(0).unwrap_or(-1)
+  }
+  println(sum)
+}"#,
+    ];
+    for source in sources {
+        let measure = |n: u64| {
+            let (answer, counts) =
+                measure_loop(dir, "loop", &source.replace("1000", &n.to_string()));
+            assert_eq!(answer.trim(), (n * (n + 1) / 2).to_string());
+            counts
+        };
+        assert_eq!(measure(1000), measure(10), "{source}");
+    }
+}
+
 #[test]
 fn existing_map_updates_allocate_no_frames_or_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let program = include_str!("../../../benchmarks/collections/map_accumulate.shiki");
-    let measure = |name: &str, source: &str| {
-        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
-        let exe = build(dir, name);
-        let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
-        assert!(o.status.success(), "{o:?}");
-        let stderr = text(&o.stderr);
-        let count = |field| native_count(&stderr, field);
-        assert_eq!(count("alloc_count="), count("free_count="));
-        (
-            text(&o.stdout),
-            count("alloc_count="),
-            count("frame_count="),
-        )
-    };
-    let (_, allocs, frames) = measure("initial", &program.replace("400000", "997"));
-    let (answer, total, calls) = measure("updates", program);
+    let (_, initial) = measure_loop(dir, "initial", &program.replace("400000", "997"));
+    let (answer, updates) = measure_loop(dir, "updates", program);
     assert_eq!(answer.trim(), "575828121");
-    assert_eq!((total, calls), (allocs, frames));
+    assert_eq!(updates, initial);
     // The first pass creates eight detached keys. Every later substring
     // and every hit must cost zero additional allocated objects or frames.
     let keys = r#"fn main() effects { Console } {
@@ -250,10 +299,10 @@ fn existing_map_updates_allocate_no_frames_or_objects() {
       }
       println(m.get("ACGTGA"))
     }"#;
-    let (_, allocs, frames) = measure("keys", &keys.replace("8000", "8"));
-    let (answer, total, calls) = measure("views", keys);
+    let (_, initial) = measure_loop(dir, "keys", &keys.replace("8000", "8"));
+    let (answer, updates) = measure_loop(dir, "views", keys);
     assert_eq!(answer.trim(), "Some(1000)");
-    assert_eq!((total, calls), (allocs, frames));
+    assert_eq!(updates, initial);
 }
 
 fn compare_programs(programs: &[(&str, &str)]) {

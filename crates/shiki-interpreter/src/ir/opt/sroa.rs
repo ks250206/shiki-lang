@@ -1,12 +1,13 @@
 //! Scalar replacement for verified, shallow Core aggregates (#615).
 //! Analyze original IDs, then rewrite definitions, uses and edges together.
+pub(super) mod native;
 use super::{
     compact_function, dce, visit_exit_values, visit_exit_values_mut, visit_op_values,
     visit_op_values_mut,
 };
 use crate::ir::{
     IrTy, Literal, ValueId, VariantId,
-    core::{Behavior, Definition, Edge, Exit, Function, Op},
+    core::{Behavior, Definition, Edge, Exit, Function, Op, SwitchCase},
 };
 use std::collections::BTreeMap;
 
@@ -219,6 +220,24 @@ fn analyze<'a>(f: &'a Function) -> Plan {
     }
 }
 
+// A selected case receives its payload before its explicit arguments.
+// A default edge has no implicit arguments.
+fn selected_edge(
+    tag: VariantId,
+    fields: &[ValueId],
+    cases: &[SwitchCase],
+    default: &Option<Edge>,
+) -> Edge {
+    if let Some(case) = cases.iter().find(|c| c.variant == tag) {
+        Edge {
+            target: case.edge.target,
+            args: fields.iter().chain(&case.edge.args).copied().collect(),
+        }
+    } else {
+        super::clone_edge(default.as_ref().expect("verified exhaustive switch"))
+    }
+}
+
 fn rewrite(f: &mut Function, plan: Plan) {
     let Plan {
         split,
@@ -278,20 +297,12 @@ fn rewrite(f: &mut Function, plan: Plan) {
                 default,
             } if split.contains_key(value) => {
                 let parts = &split[value];
-                let edge = if let Some(case) = cases.iter().find(|c| Some(c.variant) == parts.tag) {
-                    Edge {
-                        target: case.edge.target,
-                        args: parts
-                            .fields
-                            .iter()
-                            .chain(&case.edge.args)
-                            .copied()
-                            .collect(),
-                    }
-                } else {
-                    default.take().unwrap()
-                };
-                *exit = Exit::Jump(edge);
+                *exit = Exit::Jump(selected_edge(
+                    parts.tag.unwrap(),
+                    &parts.fields,
+                    cases,
+                    default,
+                ));
                 pruned = true;
             }
             _ => {}

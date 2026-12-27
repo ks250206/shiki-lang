@@ -733,9 +733,9 @@ fn main() effects { Console } {
         String::from_utf8_lossy(&obj_default.stderr)
     );
 
-    // The six returned Results still need boxes. The directly matched
-    // Some needs a seventh box only when Core SROA is also disabled.
-    for (disable, n) in [("none", 7), ("escape-analysis", 8)] {
+    // Core SROA threads the six mixed Result joins and the direct Some.
+    // Without it, all seven wrappers need boxes in addition to the array.
+    for (disable, n) in [("none", 1), ("escape-analysis", 8)] {
         success(
             build(dir, "app_boxed.exe")
                 .env("SHIKI_OPT_DISABLE", disable)
