@@ -1419,6 +1419,19 @@ fn program_has_local_affine(program: &Program, affines: &HashSet<&str>) -> bool 
     false
 }
 
+// Ask Stage B whether a trait receiver forwards a static bound. It has
+// the expanded trait definitions needed to identify associated functions.
+#[cfg(any(not(target_family = "wasm"), shiki_embedded_stage2, test))]
+fn has_bound_receiver(program: &Program) -> bool {
+    program.impls.iter().any(|i| {
+        i.interface.is_some()
+            && !i.bounds.is_empty()
+            && i.methods
+                .iter()
+                .any(|m| m.params.first().is_some_and(|(n, _)| n.text == "self"))
+    })
+}
+
 fn program_requires_stage2(program: &Program) -> Option<&'static str> {
     let mut affines = HashSet::new();
     collect_affine_names(program, &mut affines);
@@ -1507,7 +1520,11 @@ pub fn standalone_need(source: &str) -> StandaloneNeed {
         {
             StandaloneNeed::Stage2
         }
-        Ok(program) if has_dynamic_decl_tokens(&tokens) || has_any_const_generic(&program) => {
+        Ok(program)
+            if has_dynamic_decl_tokens(&tokens)
+                || has_any_const_generic(&program)
+                || has_bound_receiver(&program) =>
+        {
             StandaloneNeed::Confirmation
         }
         Ok(_) => StandaloneNeed::Nothing,
@@ -2565,7 +2582,10 @@ pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
         match shiki_syntax::parse_syntax(text) {
             Err(_) => return true,
             Ok(program) => {
-                if has_any_const_generic(&program) || program_requires_stage2(&program).is_some() {
+                if has_any_const_generic(&program)
+                    || has_bound_receiver(&program)
+                    || program_requires_stage2(&program).is_some()
+                {
                     return true;
                 }
             }
@@ -2592,7 +2612,10 @@ pub fn stage_a_package_candidate_for_path(entry: &Path, include_tests: bool) -> 
                 false
             }
             Ok(program) => {
-                if has_any_const_generic(&program) || program_requires_stage2(&program).is_some() {
+                if has_any_const_generic(&program)
+                    || has_bound_receiver(&program)
+                    || program_requires_stage2(&program).is_some()
+                {
                     found = true;
                     false
                 } else {
@@ -2822,6 +2845,18 @@ fn label() -> String { "@attr(Wire)" }"#
             ),
             None
         );
+    }
+
+    #[test]
+    fn bound_trait_receivers_need_confirmation() {
+        let source = r#"trait Value { fn value(self: Self) -> Int }
+struct Adapter[T] { marker: Option[T] }
+impl[T: Default] Value for Adapter[T] {
+  fn value(self: Self) -> Int { 1 }
+}
+fn main() {}"#;
+        assert_eq!(standalone_need(source), StandaloneNeed::Confirmation);
+        assert!(stage0_only_reason(source, Guidance::Syntax).is_none());
     }
 
     #[test]

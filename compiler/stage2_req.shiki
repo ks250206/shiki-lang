@@ -1141,6 +1141,15 @@ pub fn program_reason(p: Program) -> String {
       if !resolve.arguments(b.bound).is_empty() {
         return "generic impl bound"
       }
+      // The seed passes static witnesses to associated functions but
+      // cannot forward them through a trait method's receiver.
+      if i.interface.is_some() && (["Default", "Parse"].contains(resolve.head(b.bound)) || parser.static_traits(p.traits).contains(resolve.head(b.bound))) {
+        for m in i.methods {
+          if !m.signature.params.is_empty() && m.signature.params[0].name.text == "self" {
+            return "static bound on a trait receiver"
+          }
+        }
+      }
     }
     if resolve.declared_bounds(i.generics, i.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
       return "Codec-bound method"

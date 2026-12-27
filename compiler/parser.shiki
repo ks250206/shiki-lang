@@ -6859,7 +6859,7 @@ fn expand_methods(methods: Array[Function], record: Array[TypeParam], parents: M
 }
 
 // A static method has no receiver to carry its type argument at runtime.
-fn static_traits(traits: Array[ast.Trait]) -> Set[String] {
+pub fn static_traits(traits: Array[ast.Trait]) -> Set[String] {
   let mut seen: Set[String] = Set.new()
   for t in traits {
     for m in t.methods {

@@ -8,6 +8,23 @@ const FIELD: &str = include_str!("typed_handlers/field.shiki");
 const ROUTER: &str = include_str!("typed_handlers/router.shiki");
 const SYNC: &str = include_str!("typed_handlers/sync.shiki");
 
+const IMPL_CODEC: &str = r#"trait Handler { fn call(self: Self, raw: String) -> Result[Unit, String] }
+struct Adapter[T] { marker: Option[T] }
+fn decode[T: Codec](raw: String) -> Result[T, String] { Json.decode(raw) }
+impl[T: Codec] Handler for Adapter[T] {
+  fn call(self: Self, raw: String) -> Result[Unit, String] {
+    let _ = decode[T](raw)?
+    Ok(())
+  }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: None }
+  let s: Adapter[String] = Adapter { marker: None }
+  println(h.call("42").is_ok())
+  println(s.call("42").is_err())
+}
+"#;
+
 fn command(dir: &Path, seed: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
     cmd.current_dir(dir)
@@ -40,6 +57,7 @@ fn seed_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     for (src, reason) in [
         (BODY, "Codec-bound method"),
+        (IMPL_CODEC, "Codec-bound method"),
         (FIELD, "async callback field"),
         (SYNC, "generic impl bound"),
     ] {
@@ -149,6 +167,43 @@ fn main() effects { Console } {
             "42\n",
         ),
         ("body", BODY, "Ok(42)\n"),
+        ("impl codec", IMPL_CODEC, "true\ntrue\n"),
+        (
+            "impl user static bound",
+            r#"trait Value { fn value(self: Self) -> Int }
+trait Key { fn key() -> Int }
+impl Key for Int { fn key() -> Int { 42 } }
+struct Adapter[T] { marker: Option[T] }
+fn read[T: Key]() -> Int { T.key() }
+impl[T: Key] Value for Adapter[T] {
+  fn value(self: Self) -> Int { read[T]() }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: None }
+  println(h.value())
+}
+"#,
+            "42\n",
+        ),
+        (
+            "impl static bounds",
+            r#"trait Value { fn value(self: Self) -> Int }
+trait Key { fn key(self: Self) -> Int }
+impl Key for Int { fn key(self: Self) -> Int { self } }
+struct Adapter[T] { marker: Option[T] }
+fn read[T: Parse + Default + Key](raw: String) -> Int {
+  raw.parse[T]().unwrap_or(T.default()).key()
+}
+impl[T: Parse + Default + Key] Value for Adapter[T] {
+  fn value(self: Self) -> Int { read[T]("42") }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: None }
+  println(h.value())
+}
+"#,
+            "42\n",
+        ),
         (
             "formats",
             include_str!("typed_handlers/formats.shiki"),
@@ -241,6 +296,11 @@ fn main() {}
             .into(),
             "SHK-P001",
             "expected",
+        ),
+        (
+            IMPL_CODEC.replace("impl[T: Codec]", "impl[T]"),
+            "SHK-T007",
+            "Codec",
         ),
         (
             BODY.replace("json_body[Int]", "json_body[Map[Int, Int]]"),

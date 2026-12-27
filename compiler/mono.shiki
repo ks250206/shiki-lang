@@ -297,6 +297,11 @@ fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
   if found.is_some() {
     return found
   }
+  // Built-in Parse implementations have no source impl to project from.
+  // Match infer.parse_error after a method forwards its parameter.
+  if item == "Error" && (types.is_numeric(t) || t == Ty.TyBool || t == Ty.TyChar || t == Ty.TyString) {
+    return Some(Ty.TyString)
+  }
   // The operators of the built-in types keep their type.
   if item == "Output" && (types.is_numeric(t) || t == Ty.TyString) { Some(t) } else { None }
 }
