@@ -2638,6 +2638,7 @@ impl Lower<'_> {
             }
             "Fs.read_text"
             | "Fs.read_bytes"
+            | "Fs.exists"
             | "Fs.list"
             | "Fs.write_text"
             | "Fs.write_bytes"

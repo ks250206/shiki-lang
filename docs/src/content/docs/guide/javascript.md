@@ -206,7 +206,7 @@ node read.mjs --policy host.json
 
 | ポリシーのキー | 対象 |
 | --- | --- |
-| `files` | `{"root": "input", "allow": ["read", "create", "modify"]}` のように、ファイルを扱うディレクトリと許可。`read` は `Fs.read_text`・`Fs.read_bytes`・`Fs.list`、`create` は `Fs.write_text`・`Fs.write_bytes`・`Fs.create_dir` による新規作成、`modify` は `Fs.replace_text`・`Fs.replace_bytes` による既存ファイルの置き換え。存在しないファイルを置き換えで作るには、同じ `files` で `create` と `modify` の両方が必要 |
+| `files` | `{"root": "input", "allow": ["read", "create", "modify"]}` のように、ファイルを扱うディレクトリと許可。`read` は `Fs.read_text`・`Fs.read_bytes`・`Fs.list`・`Fs.exists`、`create` は `Fs.write_text`・`Fs.write_bytes`・`Fs.create_dir` による新規作成、`modify` は `Fs.replace_text`・`Fs.replace_bytes` による既存ファイルの置き換え。存在しないファイルを置き換えで作るには、同じ `files` で `create` と `modify` の両方が必要 |
 | `read_root`、`create_root`、`modify_root` | 従来の設定。`files` と同時には指定できない |
 | `file_limit` | ファイルの上限バイト数（1〜67,108,864、既定 4,194,304） |
 | `network` | `["127.0.0.1:8080"]` のように、`Http.get` と `Http.request` に許可する数値 IP とポートの組の配列 |
@@ -219,7 +219,11 @@ node read.mjs --policy host.json
 
 CLI のルートはポリシーファイルの位置が基準です。未知のキーや未対応の制限はエラーになります。他のターゲット専用の許可は警告して無視します。
 
-ファイル操作は Linux の `/proc/self/fd` を使い、絶対パス、親ディレクトリ、シンボリックリンクの経由、`Fs.write_*` による既存ファイルの上書きを拒否します。`Fs.replace_*` は同じディレクトリの一時ファイルに書いてから名前を変えるので、失敗しても元のファイルは残り、元のファイルの許可属性を引き継ぎます。テキストは `file_limit`、バイト列は `file_limit` と 16 MiB の小さい方が上限です。
+ファイル権限を使えるのは、`/proc/self/fd` を利用できる Linux 上の Node.js です。開いたディレクトリを基準に一要素ずつ探索し、途中のシンボリックリンクを拒否します。絶対パスや `..` は使えません。macOS・Windows などの非対応環境でファイル権限を渡すと、実行前に `SHK-B002`（`FileSystem requires Node.js on Linux with /proc/self/fd`）になります。インポートした関数の Promise も同じコードとメッセージで拒否されます。
+
+`Fs.exists("item")` は末尾のリンク自体を調べるため、リンク先がなくても `Ok(true)` です。末尾が `/` や `/.` の場合はディレクトリを要求し、リンクを拒否します。有効な親の下で項目が見つからない場合は `Ok(false)`、権限不足や不正なパスでは `Err` を返します。親の実名が ` (deleted)` で終わる場合は Linux の削除表示と区別できないため、不在の判定は `Err` になります。
+
+`Fs.write_*` は既存ファイルの上書きを拒否します。`Fs.replace_*` は同じディレクトリの一時ファイルに書いてから名前を変えるので、失敗しても元のファイルは残り、元のファイルの許可属性を引き継ぎます。テキストは `file_limit`、バイト列は `file_limit` と 16 MiB の小さい方が上限です。
 
 `Http.get` はホストの `fetch` を使うため、ブラウザ側の接続制限も適用されます。`Http.request` は Node.js の `node:http` を使い、ステータス、重複を保持したヘッダーの組、圧縮を展開していない本文のバイト列を返します。どちらもリダイレクトをたどりません。接続先には数値 IP とポートを指定し、パスは別に渡します。`Https.request` は JS では未対応です。
 

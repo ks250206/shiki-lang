@@ -1,0 +1,24 @@
+import std.fs as fs
+
+pub async fn exists(path: String) -> Result[Bool, String] effects { Async, FileSystem } {
+  await fs.exists(path)
+}
+
+pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.read_text(path)
+}
+
+pub async fn save(path: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_text(path, "new")
+}
+
+pub async fn mock() -> Result[String, String] effects { Async } {
+  await Fs.handle_read(Fs.read_text("mock"), fn(path: String) { Ok(path) })
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await Fs.exists("item"))
+  println(await exists("missing"))
+  println(await read("item"))
+  println(await save("new"))
+}

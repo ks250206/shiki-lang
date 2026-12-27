@@ -43,7 +43,19 @@ The checked program supplies canonical product units. Tensor operations use bina
 
 The pure [std.random](0059-crypto.md) builtins lower to [random.mjs](../crates/shiki-cli/src/backend/javascript/random.mjs), which repeats the SplitMix64 kernel and the fdlibm `log`, `exp` and `cos` of the shared Rust runtime with BigInt state, so seeded streams match the other targets bit for bit. `Random.bytes` remains a host operation.
 
-The [host adapter](../crates/shiki-cli/src/backend/javascript/host.mjs) grants no ambient file or network access. A host-enabled async export takes optional per-call options. Direct execution and the CLI accept `--policy FILE` with `read_root`, `create_root` (relative to the policy file) and `network` (numeric IP and port pairs), followed by optional `-- ARG...`. The Node Linux adapter opens directory descriptors for the invocation, resolves guest components under `/proc/self/fd` with no symlink following and uses exclusive creation. File operations support `read_text`, `read_bytes`, `list`, `write_text`, `write_bytes` and `create_dir`. The optional [file_limit](0015-file-access.md) bounds text and byte operations, with a 4 MiB default. Byte arrays are also capped at 512 KiB. Listings allow 16384 entries. `Http.get` uses trusted host fetch, checks the exact origin, omits credentials, disables redirects and bounds the response to 64 KiB and 10 seconds. Unavailable grants produce `Err`. No policy is embedded at build time.
+The [host adapter](../crates/shiki-cli/src/backend/javascript/host.mjs) grants no ambient file or network access. A host-enabled async export takes optional per-call options. Direct execution and the CLI accept `--policy FILE` followed by optional `-- ARG...`. File roots are relative to the policy file. No policy is embedded at build time. A `network` grant lists numeric IP and port pairs. `Http.get` uses trusted host fetch, checks the exact origin, omits credentials, disables redirects and bounds the response to 64 KiB and 10 seconds.
+
+### Node.js file access
+
+[ADR 0451](0451-js-nodejs-cross-os-fs.md) requires Linux with a working `/proc/self/fd`. The adapter opens the granted root once per invocation. Each subsequent lookup uses one component relative to a pinned directory descriptor. Intermediate directories must be readable and cannot be symlinks. Descriptors stay open until pending operations finish.
+
+[Unified grants](0068-unified-file-root.md) share one root. The legacy alternatives are `read_root`, `create_root` and `modify_root`.
+
+- `read` permits `Fs.read_text`, `Fs.read_bytes`, `Fs.list` and `Fs.exists`. Existence checks inspect a final link itself, even a dangling one. A trailing `/` or `/.` requires a directory and rejects links. Only a missing entry or component under a valid parent returns `Ok(false)`. Other lookup failures return `Err`, including an ambiguous procfs ` (deleted)` suffix when checking parent validity.
+- `create` permits exclusive creation with `Fs.write_text`, `Fs.write_bytes` and `Fs.create_dir`.
+- `modify` permits `Fs.replace_text` and `Fs.replace_bytes` via a sibling temporary file. Creating a missing entry through replacement also requires `create` on the unified root.
+
+The [file_limit](0015-file-access.md) default is 4 MiB. File byte arrays are also capped at 16 MiB. Listings allow 16384 entries. With no applicable grant, a file operation returns `Err` unless a scoped handler supplies it. On macOS, Windows and other unsupported hosts, a file grant fails host setup before guest execution. The CLI and standalone module report `SHK-B002` with `FileSystem requires Node.js on Linux with /proc/self/fd`. An exported function rejects its promise with the same code and message.
 
 ## Scope and checks
 

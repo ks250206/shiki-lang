@@ -24,6 +24,16 @@ Pass a policy file with `--policy` to the CLI or the built program. For async ES
 
 Calls to `Https.request` or zstd compression and decompression fail at build time with `SHK-B001`.
 
+### File access in Node.js
+
+File grants require Linux with a working `/proc/self/fd`. The host keeps directory descriptors open and looks up one path component at a time. Absolute paths, `..` and traversal through symlinks are rejected. On macOS, Windows and other unsupported systems, a file grant stops execution before the program runs with `SHK-B002` and the message `FileSystem requires Node.js on Linux with /proc/self/fd`. Imported async functions reject their promises with the same code and message.
+
+Pass `{"files":{"root":"input","allow":["read"]}}` in a JSON file with `--policy FILE` or as the final argument to an exported async function. The CLI resolves the root relative to the policy file. The imported function resolves it relative to the working directory.
+
+- `read` permits `Fs.read_text`, `Fs.read_bytes`, `Fs.list` and `Fs.exists`. A bare final symlink counts as an entry even if its target is missing. A trailing `/` or `/.` requires a directory and rejects links. Missing entries return `Ok(false)` from `Fs.exists`. Invalid paths and missing permissions return `Err`. If the parent name ends in the literal suffix ` (deleted)`, Linux can make it indistinguishable from a removed directory. In that case the host returns `Err` instead of reporting absence.
+- `create` permits new files and directories through `Fs.write_text`, `Fs.write_bytes` and `Fs.create_dir`.
+- `modify` permits `Fs.replace_text` and `Fs.replace_bytes`. Replacing a missing file also requires `create` on the same `files` grant.
+
 ## Browser Wasm & Wasm Component Model (WIT)
 
 The distributed CLI builds these libraries offline without rustc, Cargo or a Rust Wasm target. Export pure, synchronous, non-generic `pub fn` declarations from the entry module. Shiki emits the Core Wasm and Canonical ABI conversions directly. The library has no WASI imports.

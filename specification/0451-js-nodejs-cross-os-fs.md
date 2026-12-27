@@ -1,6 +1,6 @@
 # ADR 0451 — Node.js の FileSystem で親ディレクトリを固定する条件
 
-2026-12-27 · [#823](https://github.com/ks250206/shiki-lang/issues/823) · v0.14.0 / 14.2b · 提案（設計レビュー待ち）
+2026-12-27 · [#823](https://github.com/ks250206/shiki-lang/issues/823) · v0.14.0 / 14.2b · 承認済み
 
 ## 判断
 
@@ -10,14 +10,15 @@
 
 | 実行環境 | 許可する操作 | 根拠 |
 | --- | --- | --- |
-| Linux、信頼できる procfs の `/proc/self/fd` が利用可能 | 現行の 8 操作を維持。承認後に `Fs.exists` を追加 | 開いている親の fd から一要素ずつ解決できる |
+| Linux、信頼できる procfs の `/proc/self/fd` が利用可能 | 従来の 8 操作に `Fs.exists` を追加 | 開いている親の fd から一要素ずつ解決できる |
 | macOS（APFS を含む） | ファイル権限の付与を拒否 | `/.vol` は改名後も使えたが、名前空間を再探索する |
 | Windows | ファイル権限の付与を拒否 | Node の公開 API では親ハンドルを指定して子を解決できない |
 | その他の OS、Node のない環境、必要な procfs が使えない Linux | 同じ拒否 | 代替のパス探索に切り替えない |
 
 拒否はホストのファイル権限に限る。権限なしの実行、スコープ内の代替ハンドラ、
 他のホスト操作、ESM の import は引き続き利用できる。ネイティブアドオン、外部コマンド、
-プロセス全体の作業ディレクトリの変更には依存しない。
+プロセス全体の作業ディレクトリの変更には依存しない。`process.chdir` は並行する呼び出しを
+巻き込むため採用しない。Node 26 の実験的な `node:ffi` は Node 24 LTS にないため対象外とする。
 
 ## 保証の単位と Linux の基準
 
@@ -32,7 +33,11 @@
 検証済みの一要素だけを足す。各中間ディレクトリを
 [`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`](https://man7.org/linux/man-pages/man2/open.2.html)
 で開き、操作が完了するまで fd を保持する。従って元の親の名前を再利用しても、
-次の探索は開いたディレクトリから始まる。移動したディレクトリの現在の絶対位置、
+次の探索は開いたディレクトリから始まる。`fd/N/link/item` をまとめて開くと
+`O_NOFOLLOW` が効くのは末尾だけで、途中のリンクをたどる。保留中のパス操作がすべて
+終わるまで fd を閉じない。番号が再利用されると別のディレクトリを指すためである。
+読み取り権限のない検索専用ディレクトリ（`--x`）では、通常権限の `O_RDONLY` が
+`EACCES` となる。移動したディレクトリの現在の絶対位置、
 ハードリンク先の由来、同時更新に対するスナップショットは保証の範囲外とする。
 
 | 操作 | 末尾での処理 |
@@ -42,7 +47,7 @@
 | `Fs.write_text`, `Fs.write_bytes` | `O_CREAT \| O_EXCL \| O_NOFOLLOW` で新規作成し、その fd に書く |
 | `Fs.create_dir` | 固定した親の下に一要素だけ `mkdir` する。既存のリンクも作成失敗になる |
 | `Fs.replace_text`, `Fs.replace_bytes` | 同じ親に一時ファイルを排他的に作成し、書き込み・同期後に両名を同じ親から `rename` する。失敗時の `unlink` も同じ親を使う |
-| `Fs.exists`（提案） | 固定した親で末尾を一度だけ `lstat` する。結果を後続操作の許可に使わない |
+| `Fs.exists` | 固定した親で末尾を一度だけ `lstat` する。結果を後続操作の許可に使わない |
 
 [ADR 0178](0178-javascript-formats-time-and-replace.md) の置換では末尾のリンクを事前に拒否する。
 検査後に宛先がリンクになっても、rename はリンクの指すファイルへ書き込まない。
@@ -80,10 +85,22 @@ macOS 27.2.1（26B131、Darwin 27.2.0、arm64）、APFS、Node.js **v24.22.0** �
 [`vfs_getrealpath` が ID からパスを組み立て](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_lookup.c#L2330-L2455)、
 [`namei` がその文字列に切り替え](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_lookup.c#L373-L447)、
 [再探索での ENOENT を再試行する](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_lookup.c#L706-L741)。
-公開ソースは試験機のカーネルと同一ビルドとは限らない。変換と探索の間に別の実ディレクトリが
-同じ名前で存在すれば、リンクも ENOENT も生じるとは限らない。`F_GETPATH` もパスを返すだけである。
-`O_NOFOLLOW_ANY` は実ディレクトリの同一性を検査せず、移動元と移動先の親を解決する rename や
-unlink、mkdir に渡す引数もない。従って一要素だけの場合もルートの固定を証明できない。
+別の公開版 [xnu-12377.121.6 の照合](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/vfs/vfs_lookup.c#L752-L759)
+は変換先の vnode を比較するが、[ID に子要素が続く場合](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/vfs/vfs_lookup.c#L2555-L2572)
+は比較元を解放する。従って `/.vol/<dev>/<ino>/child` にこの照合は及ばない。
+試験機で親のさらに上のディレクトリを一時的にモード 000 にすると、開いた親の fstat は成功し、
+`/.vol` 経由の子の stat は `EACCES` となった。公開版と試験機のビルドは同一とは限らない。
+変換と再探索の間に別の実ディレクトリが同名で存在すれば、リンクも ENOENT も生じない
+可能性がある。これはソースからの推論で、競合による誤参照を実測したわけではない。
+
+追加試験では、Node 24 から絶対パスに `/.nofollow` または `/.resolve/1` を付けると
+mkdir、rename、unlink でも途中のリンクを `ELOOP` で拒否できた。
+Node 26 で `/.resolve/512/.vol/<dev>/<ino>/…` は基点を越える `..` を拒否したが、
+基点内の `dir/../item` とリンクを許した。`513` はリンクも拒否し、`515` は内部の `..` も拒否した。
+[RESOLVE_* の定義](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/sys/paths.h#L36-L54)
+は Apple の非公開 API 用で、この版には 512 自体がない。これらの制限や `O_NOFOLLOW_ANY` では
+実ディレクトリの同一性を保証できず、`F_GETPATH` もパスを返すだけである。
+一要素でもルートの再探索を排除できる公開契約がない。
 
 ## Windows の判定（公開 API とソースの調査、実機未測定）
 
@@ -101,7 +118,7 @@ stat、読み書き、短縮はできる。子の open、列挙、名前の変�
 [NT のハンドル相対オープン](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
 と各要素の再解析制御を使う Native 側の検討（#822）は、標準の Node.js に適用できない。
 
-## 承認後の実装と診断
+## 実装と診断
 
 1. [lower.rs](../crates/shiki-cli/src/backend/javascript/lower.rs) の `hostTask` の列挙に
    `Fs.exists` を加える。ファイル処理は `host.mjs` にあり、独立した `fs.mjs` はない。
@@ -117,9 +134,9 @@ stat、読み書き、短縮はできる。子の open、列挙、名前の変�
    `EACCES` と `EPERM` は `Err("permission denied: <guest>")`。他は既存の `hostTask` の
    エラー変換に渡す。ディレクトリを要求するリンクも拒否する点は、ルート内のリンクを
    たどり得るインタプリタより厳しい。`existsSync` や包括的な例外の握り潰しは使わない。
-3. 現行の `runHost` は有効なルート指定がある非 Linux 環境で、コードを持たない
-   `Error` を投げる。両版の Node で現行ランタイムの `expose` 経由でも確認した。
-   次の段階ではメッセージを **`FileSystem requires Node.js on Linux with /proc/self/fd`**
+3. 変更前の `runHost` は有効なルート指定がある非 Linux 環境で、コードを持たない
+   `Error` を投げる。両版の Node で変更前のランタイムの `expose` 経由でも確認した。
+   メッセージを **`FileSystem requires Node.js on Linux with /proc/self/fd`**
    に保ち、CLI と直接実行は `fail("0:0:0", "SHK-B002", message)`、非ゼロ終了、
    ESM は同じ本文と `code: "SHK-B002"` を持つ Error で Promise を拒否する。
    [ADR 0448](0448-js-host-runtime-error-elimination.md) のポリシー検証後、ゲスト実行前に判定する。
@@ -128,7 +145,11 @@ stat、読み書き、短縮はできる。子の open、列挙、名前の変�
 4. Linux ではルートを開いた時点で fd の stat と procfs 経由の stat の `dev`・`ino` を
    BigInt で照合する。procfs が使えない場合は上記の起動エラーとする。
    `exists` の ENOENT でも親の fd 参照が有効であることを確かめ、参照が消失した場合は
-   同じ本文の Shiki の `Err` を返す。統一ルートは許可ごとに開き直さず、一つのハンドルを
+   同じ本文の Shiki の `Err` を返す。削除後もリンク数が正の共有ファイルシステムが
+   あるため、リンク数 0 に加え、procfs の fd 参照に付く ` (deleted)` も確認する。
+   文字列は再探索に使わない。実名がこの接尾辞で終わる場合も判別できないため、
+   その親での不在判定とルート自体の存在確認は安全側に倒して `Err` とする。
+   統一ルートは許可ごとに開き直さず、一つのハンドルを
    共有する。各操作の中間 fd と実行単位のルートを各々の `finally` で一度だけ閉じる。
 
 [インタプリタの Fs 一覧](../crates/shiki-interpreter/src/host.rs) の 29 操作のうち、残る 20 操作の
@@ -157,9 +178,11 @@ stat、読み書き、短縮はできる。子の open、列挙、名前の変�
   `cargo test --locked -p shiki-cli --test javascript -- --ignored` を実行する。
   `platform-native` の macOS と Windows にも
   `cargo test --locked -p shiki-cli --test javascript filesystem_rejects_unsupported_platform -- --ignored --exact`
-  を明示的に追加する。[ADR 0039](0039-javascript.md) と
+  を追加し、成功件数が 1 以上であることも検査する。[ADR 0039](0039-javascript.md) と
   [日本語](../docs/src/content/docs/guide/javascript.md)・[英語](../docs/src/content/docs/en/guide/javascript.md)
   のガイドに対応操作、拒否環境、診断、リンクの扱いを反映する。
+- Wave 2 統合時に Wave 1 の検査器と合わせて `docs/src/target-support.mjs` の JS で
+  `Fs.exists` を対応済みに更新する。このブランチでは同ファイルを変更しない。
 - Stage 2 の `compiler/*.shiki` は無変更（Core 増減 0）。Stage 0 凍結 33 ファイル、
   `specification/stage0-seed.json`、ルートの `Cargo.lock` と各 ABI を維持する。
   個人のホスト名・ユーザー名・ローカルパス・メールアドレスを記録しない。

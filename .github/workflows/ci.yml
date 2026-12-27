@@ -1529,6 +1529,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Verify Node.js refuses file grants on unsupported platforms
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p shiki-cli --test javascript filesystem_rejects_unsupported_platform -- --ignored --exact | tee fs-refusal.log
+          grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' fs-refusal.log
       - name: Verify official installers on macOS and Windows
         run: python -B scripts/test_installers.py
       - name: Validate WasmGC types and execute scalar and composite modules in Node

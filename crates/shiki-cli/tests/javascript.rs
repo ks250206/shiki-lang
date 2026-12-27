@@ -2021,6 +2021,114 @@ async fn main() effects { Async, Clock, Console } {
     );
 }
 
+fn build_filesystem_fixture(dir: &Path) {
+    fs::write(
+        dir.join("files.shiki"),
+        include_str!("fixtures/javascript/files.shiki"),
+    )
+    .unwrap();
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("data/item"), "original").unwrap();
+    fs::write(
+        dir.join("policy.json"),
+        r#"{"files":{"root":"data","allow":["read","create","modify"]}}"#,
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "files.shiki", "--target", "js", "-o", "files.mjs"],
+    ));
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+#[ignore = "requires Node.js 24"]
+fn filesystem_rejects_unsupported_platform() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    build_filesystem_fixture(dir);
+    for out in [
+        cli(
+            dir,
+            &[
+                "run",
+                "files.shiki",
+                "--target",
+                "js",
+                "--policy",
+                "policy.json",
+            ],
+        ),
+        Command::new("node")
+            .current_dir(dir)
+            .args(["files.mjs", "--policy", "policy.json"])
+            .output()
+            .unwrap(),
+    ] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            stderr.contains(
+                "error[SHK-B002]: FileSystem requires Node.js on Linux with /proc/self/fd"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("    at ")
+                && !stderr.contains("file://")
+                && !stderr.contains("data/item"),
+            "{stderr}"
+        );
+    }
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {exists, read, save, mock} from "./files.mjs";
+const message = "FileSystem requires Node.js on Linux with /proc/self/fd";
+for (const opts of [{files:{root:"data",allow:["read","create","modify"]}},
+                    {read_root:"data"}, {create_root:"data"}, {modify_root:"data"}]) {
+  for (const call of [read, save, exists])
+    await assert.rejects(call("item", opts), {code:"SHK-B002", message});
+}
+assert.deepEqual(await exists("item"), {tag:"Err", error:"permission denied: Fs.exists"});
+assert.deepEqual(await read("item", {}), {tag:"Err", error:"permission denied: Fs.read_text"});
+assert.deepEqual(await mock(), {tag:"Ok", value:"mock"});
+"#,
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("data/item")).unwrap(),
+        "original"
+    );
+    assert_eq!(fs::read_dir(dir.join("data")).unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn filesystem_exists_and_pinned_directories() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    build_filesystem_fixture(dir);
+    let run = |target| {
+        success(cli(
+            dir,
+            &[
+                "run",
+                "files.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy.json",
+            ],
+        ))
+    };
+    let expected = run("interpreter");
+    fs::remove_file(dir.join("data/new")).unwrap();
+    assert_eq!(run("js"), expected);
+    node(dir, include_str!("fixtures/javascript/files-linux.mjs"));
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires Node.js 24"]
