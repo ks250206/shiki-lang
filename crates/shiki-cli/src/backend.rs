@@ -710,9 +710,22 @@ fn emitter_failures_keep_their_position() {
 /// Const-generic shape witnesses require the Shiki monomorphizer. Pass a
 /// closed package, never paths which the emitter would have to reopen.
 pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible<Vec<u8>> {
+    wasmgc_package(sources, keys, None)
+}
+
+pub fn wasmgc_package(
+    sources: &[(String, String)],
+    keys: &[String],
+    benchmark: Option<&str>,
+) -> Fallible<Vec<u8>> {
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("WasmGC emitter unavailable"))?;
     command.args(["--package", "--gc"]);
+    if let Some(name) = benchmark {
+        command
+            .args(["--bench", name])
+            .arg(std::env::var_os("SHIKI_OPT_DISABLE").unwrap_or_default());
+    }
     let snapshot = numeric_snapshot(sources, keys, Some(false))?;
     let hex = emit_package(command, &snapshot, sources)?;
     let bytes = shiki_compiler::compiler_host::decode_guest(&hex).map_err(io)?;
@@ -1009,6 +1022,7 @@ pub fn benchmark(
     target: &str,
     warmup: usize,
     fixed: usize,
+    gc_module: Option<Vec<u8>>,
 ) -> Fallible<(usize, Vec<u64>)> {
     let dir = tempfile::tempdir().map_err(io)?;
     let root = dir.path();
@@ -1018,7 +1032,10 @@ pub fn benchmark(
         } else {
             fs::write(
                 root.join("case.wasm"),
-                crate::pipeline::wasmgc("bench", checked, false)?,
+                match gc_module {
+                    Some(bytes) => bytes,
+                    None => crate::pipeline::wasmgc("bench", checked, false)?,
+                },
             )
             .map_err(io)?;
             fs::write(root.join("host.mjs"), wasmgc::portable_host()).map_err(io)?;

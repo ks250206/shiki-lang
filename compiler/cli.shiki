@@ -1855,12 +1855,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
     let sampled = match await incremental.prepare(pkg.sources, pkg.parsed, "") { Ok((c, _)) => c, Err(d) => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)) }
-    let bytes = match testing.wasi_bench(sampled, pkg.files, sample[0], warmup, iterations, disabled, fault) {
+    let bytes = match testing.wasm_bench(sampled, pkg.files, sample[0], [warmup, iterations], disabled, fault) {
       Ok(bs) => bs,
       Err(d) if needs_wasm_prelude(d) => {
         let prelude = wasm_library(await prelude_parts()?, pkg.sources, wasi, true)
         let sampled = match await incremental.prepare(pkg.sources.push(prelude), pkg.parsed, "") { Ok((c, _)) => c, Err(e) => return Err(sourcemap.diagnostic(e, pkg.files.push(prelude), entry, json)) }
-        testing.wasi_bench(sampled, pkg.files.push(prelude), sample[0], warmup, iterations, disabled, fault).map_err(fn(e: resolve.Problem) { sourcemap.diagnostic(e, pkg.files.push(prelude), entry, json) })?
+        testing.wasm_bench(sampled, pkg.files.push(prelude), sample[0], [warmup, iterations], disabled, fault).map_err(fn(e: resolve.Problem) { sourcemap.diagnostic(e, pkg.files.push(prelude), entry, json) })?
       },
       Err(d) => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)),
     }
@@ -2095,7 +2095,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let r = refine.apply(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       sites = r.sites
       if backend == "native" && emit != "core" && emit != "core-json" {
-        core_opt.scalar_calls(r.program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
+        core_opt.scalar_calls(r.program, disabled, core_opt.barrier).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       } else { r.program }
     }
     let program = if backend == "native" && !bootstrap {

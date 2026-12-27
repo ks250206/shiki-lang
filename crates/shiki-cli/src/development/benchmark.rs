@@ -143,12 +143,13 @@ fn compiled(
 ) -> Fallible<(usize, Vec<u64>)> {
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
     let mut report = LoadReport::default();
+    let stage2_gc = target == "wasm-gc" && crate::frontend::primary() == "stage2";
     let mut program = load_entry(
         project,
         &mut sources,
         target == "wasm-gc",
         read_entry(project)?,
-        matches!(target, "wasm" | "wasip2").then_some(&mut report),
+        (stage2_gc || matches!(target, "wasm" | "wasip2")).then_some(&mut report),
     )?;
     if let Some(d) = report.bindings.into_iter().next() {
         return Err(d);
@@ -208,7 +209,19 @@ fn compiled(
                 .map(|_| ())
         });
     }
-    backend::benchmark(&program, &checked, &sources, target, warmup, fixed)
+    // Ask the same emitter as a shipped build to select and lower the
+    // benchmark from the original package. Node still times the exported main.
+    let module = if stage2_gc {
+        let name = case.map_or("", |c| c.name.as_str());
+        Some(backend::wasmgc_package(
+            &report.original,
+            &report.modules,
+            Some(name),
+        )?)
+    } else {
+        None
+    };
+    backend::benchmark(&program, &checked, &sources, target, warmup, fixed, module)
 }
 
 // Run the compiler in a fresh process for each case. Embedded Stage 2

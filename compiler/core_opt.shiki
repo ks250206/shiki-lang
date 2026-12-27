@@ -782,7 +782,10 @@ fn carrier(p: Program, t: ir.Ty) -> ir.Ty {
   t
 }
 
-pub fn scalar_calls(p: Program, spec: String) -> Result[Program, resolve.Problem] {
+// The private convention only changes pure, acyclic direct calls. All
+// physical callers must participate, including any produced by the backend.
+// Keep entry points, indirect targets and name-based replacements nominal.
+pub fn scalar_calls(p: Program, spec: String, fixed: fn(String) -> Bool) -> Result[Program, resolve.Problem] {
   if disabled(spec).unwrap_or(Set.new()).contains("escape-analysis") {
     return Ok(p)
   }
@@ -822,7 +825,7 @@ pub fn scalar_calls(p: Program, spec: String) -> Result[Program, resolve.Problem
       ready = ready.insert(id)
       let f = p.functions[id]
       let sig = f.signature
-      if !plain(f) || f.blocks.is_empty() || sig.row != ir.pure() || barrier(sig.item.name) || ["main", "@::main", "handle", "@::handle"].contains(sig.item.name) { continue }
+      if !plain(f) || f.blocks.is_empty() || sig.row != ir.pure() || fixed(sig.item.name) || ["main", "@::main", "handle", "@::handle"].contains(sig.item.name) { continue }
       if carrier(p, sig.result) != sig.result { change = change.insert(id) }
       for d in sig.params { if carrier(p, d.ty) != d.ty { change = change.insert(id) } }
     }

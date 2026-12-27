@@ -195,6 +195,73 @@ fn unsupported_numeric_operations_are_build_errors() {
     );
 }
 
+// The Wasm emitter implements some prelude calls directly. In particular,
+// std_filled and array_filled must receive a record when filling an array of
+// records, even if ordinary calls pass their one field as a scalar.
+#[test]
+fn scalar_collection_elements_preserve_their_nominal_type() {
+    if !available() {
+        return;
+    }
+    let source =
+        root().join("crates/shiki-cli/tests/fixtures/wasm_compute/scalar_collections.shiki");
+    let expected = parity(&source, 0);
+    let actual = run(&source, "native");
+    assert!(actual.status.success(), "{actual:?}");
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
+#[test]
+fn wasm_gc_bench_uses_the_stage2_emitter() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import std.bench
+struct Wrap { value: Int }
+fn step(w: Wrap) -> Wrap { Wrap { value: w.value + 1 } }
+fn main() { assert false }
+@bench fn wrapped() {
+  let w = step(Wrap { value: bench.black_box(41) })
+  assert w.value == 42
+  assert [w, w].reverse()[0].value == 42
+}
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.current_dir(dir.path())
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_STAGE2_BIN", stage2())
+        .env("SHIKI_OPT_DISABLE", "inline")
+        .args([
+            "bench",
+            "main.shiki",
+            "--target",
+            "wasm-gc",
+            "--iterations",
+            "3",
+            "--format=json",
+        ]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &report["benchmarks"][0];
+    assert_eq!(row["name"], "wrapped");
+    assert_eq!(row["samples"], 10);
+    assert_eq!(row["target"], "wasm-gc");
+    // A failed verification in the snapshot compiler must reach the driver.
+    let broken = cmd
+        .env("SHIKI_TEST_CORE_FAULT", "main-result")
+        .output()
+        .unwrap();
+    assert!(!broken.status.success(), "{broken:?}");
+    assert!(text(&broken.stderr).contains("SHK-B006"), "{broken:?}");
+}
+
 /// ADR 0452. Share the same reference and fixture with Native and JS.
 #[test]
 fn deque_logical_order_and_snapshots() {

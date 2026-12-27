@@ -1409,7 +1409,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .env("ZERO_AR_DATE", "1");
             }
             let flags = &args[2..];
-            // The companion CLI must route each WASI sample back to this compiler.
+            // The companion CLI must route each Wasm sample back to this compiler.
             if arg(1)?.is_empty()
                 && flags.first() == Some(&"bench")
                 && flags.iter().enumerate().any(|(i, flag)| {
@@ -1418,8 +1418,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     } else {
                         flag.strip_prefix("--target=")
                     };
-                    targets
-                        .is_some_and(|list| list.split(',').any(|t| matches!(t, "wasm" | "wasip2")))
+                    targets.is_some_and(|list| {
+                        list.split(',')
+                            .any(|t| matches!(t, "wasm" | "wasip2" | "wasm-gc"))
+                    })
                 })
             {
                 command.env("SHIKI_STAGE2_BIN", std::env::current_exe()?);

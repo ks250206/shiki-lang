@@ -167,8 +167,10 @@ fn unit_imports_do_not_break_test_scanners() {
   assert parser.parse_syntax(src).unwrap().functions[0].test
 }
 
-pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
-  let p = wasmgc.wasi_package(checked, true)?
+// WASI times the calls inside the module. WasmGC uses the Node harness
+// and needs a normal main export with no embedded sampling loop.
+pub fn wasm_bench(checked: infer.Checked, files: Array[(String, String)], name: String, samples: Array[Int], disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
+  let p = wasmgc.bench_package(checked, !samples.is_empty())?
   for f in p.functions {
     let id = f.function.signature.name
     if (name == "" && id.text == "main" && f.home == 0) || (name == f.name && f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })) {
@@ -177,11 +179,12 @@ pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: 
         let name = if g.name == f.name { "main" } else if g.name == "main" || g.name == "@::main" { "#original" } else { g.name }
         resolve.FnSig { name, function: ast.Function { test: false, ..g.function }, ..g }
       }).collect()
-      let program = harness(core_opt.faulty(lower.reachable(hir.Package { functions, ..p }, "main"), fault == "main-result")?, f.decl.file, id.span.start)
-      return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations, disabled).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
+      let entry = harness(lower.reachable(hir.Package { functions, ..p }, "main")?, f.decl.file, id.span.start)
+      let program = core_opt.faulty(Ok(entry), fault == "main-result")?
+      return wasmgc.benchmark(wasmgc.optimize_executable(program, disabled)?, files, samples, disabled).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
     }
   }
-  Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing WASI benchmark " + name))
+  Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing " + (if samples.is_empty() { "WasmGC" } else { "WASI" }) + " benchmark " + name))
 }
 
 // CPU and GPU run the same reachable Core harness. Only the GPU accepts

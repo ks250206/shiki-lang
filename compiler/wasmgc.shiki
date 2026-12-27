@@ -96,6 +96,8 @@ const CAPTURE_COUNT: Int = 65536
 const CAPTURE_SLOTS: Int = 1048576
 const MIN: Int = -9223372036854775808
 const PRELUDE: String = "std::wasmgc_prelude"
+const DATA_JOIN: String = "std.data::string_join_index"
+const DATA_GROUPS: String = "std.data::string_groups"
 // The module of the linked functions of compute_host.shiki.
 const COMPUTE: String = "<compute>::"
 const QUANTITY: String = "@quantity:"
@@ -3599,8 +3601,8 @@ fn data_join(d: DataIndex, ints: Int, tuple: Int, ok: Int, right: Array[Int], le
 
 fn data_kernel(start: Body) -> Body {
   let s = start.f.signature
-  let join = s.item.name == "std.data::string_join_index"
-  if !start.x.tune.data_index || !join && s.item.name != "std.data::string_groups" {
+  let join = s.item.name == DATA_JOIN
+  if !start.x.tune.data_index || !join && s.item.name != DATA_GROUPS {
     return start
   }
   if start.p.modules[s.module_id].name != "std.data" || s.row != ir.pure() || s.params.is_empty() {
@@ -5362,9 +5364,26 @@ fn import_entry(module_name: String, field_name: String, ty: Int) -> Array[Int] 
   name(module_name).concat(name(field_name)).push(0).concat(uleb(ty))
 }
 
+// Keep whole runtime namespaces fixed. The emitter replaces both calls
+// (std_filled*, array_filled, FFT) and bodies (array_join, char_offset),
+// and generates adapters for host, compute and derivative functions.
+// New name-based replacements outside these namespaces must opt out here.
+fn fixed_signature(name: String) -> Bool {
+  core_opt.barrier(name) || name == DATA_JOIN || name == DATA_GROUPS || name.starts_with("<prelude>::") || name.starts_with(PRELUDE + "::") || name.starts_with(COMPUTE) || name.starts_with(ad.MODULE + "::") || name.starts_with(wasi_host.PATH + "::")
+}
+
+// All closed Wasm routes use the same private convention before SROA.
+// Component libraries instead use object() with their public ABI intact.
+pub fn optimize_executable(p: ir.Program, disabled: String) -> Result[ir.Program, resolve.Problem] {
+  core_opt.optimize(core_opt.scalar_calls(p, disabled, fixed_signature)?, disabled)
+}
+
 // The module bytes of a verified Core program with a `main`.
 pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
-  module_bytes(p, false, [], [], "")
+  let program = optimize_executable(p, "").map_err(fn(d: resolve.Problem) {
+    unsupported(ir.Span { file: d.at.file, start: d.at.start, end: d.at.end }, d.message)
+  })?
+  module_bytes(program, false, [], [], "")
 }
 
 fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int], disabled: String) -> Result[Array[Int], Unsupported] {
@@ -6221,7 +6240,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       if preview1 {
         return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP handler (requires --target wasip2)"))
       }
-      return module_bytes(core_opt.optimize(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
+      return module_bytes(optimize_executable(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
   // Only an async `main` can await the operations of the WASI host.
@@ -6237,8 +6256,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       return Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature))
     }
   }
-  let p = core_opt.scalar_calls(p, disabled)?
-  match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, [], disabled) {
+  match module_bytes(optimize_executable(p, disabled)?, wasi, files, [], disabled) {
     // Even a non-suspending async main has an explicit host permission.
     Ok(bs) if !wasi && asynchronous => Ok(bs.concat(section(0, name("shiki.async")))),
     Ok(bs) => Ok(bs),
@@ -6258,7 +6276,7 @@ pub fn describe(sources: Array[(String, String)]) -> String {
 
 // The module of an already lowered program, in the form of `describe`.
 pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
-  match core_opt.optimize(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], [], "").map_err(reject) }) {
+  match optimize_executable(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], [], "").map_err(reject) }) {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }
@@ -6696,8 +6714,13 @@ fn wasi_decimal(runtime: Int) -> Array[Int] {
     digits, places, END])
 }
 
-pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], String] {
-  module_bytes(p, true, files, [warmup, iterations], disabled).map_err(fn(u: Unsupported) { "SHK-B001 unsupported WASI benchmark " + u.feature })
+pub fn bench_package(checked: infer.Checked, wasi: Bool) -> Result[hir.Package, resolve.Problem] {
+  portable(checked, wasi, wasi, features.wasm())
+}
+
+pub fn benchmark(p: ir.Program, files: Array[(String, String)], samples: Array[Int], disabled: String) -> Result[Array[Int], String] {
+  let wasi = !samples.is_empty()
+  module_bytes(p, wasi, if wasi { files } else { [] }, samples, disabled).map_err(fn(u: Unsupported) { "SHK-B001 unsupported " + (if wasi { "WASI" } else { "WasmGC" }) + " benchmark " + u.feature })
 }
 
 // Time complete batches inside the instance. Startup, compilation and warmup
