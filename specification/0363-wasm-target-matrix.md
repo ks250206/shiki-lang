@@ -133,6 +133,7 @@ Phase 15 では次だけを認める。単なる未実装をここに加えて�
 | 接続の待ち受け（`Http.listen`、`Http.serve_once`、`WebSocket.accept`） | `wasm` | `impossible` | ADR 0337 |
 | 同上 | `wasip2`、`wasm-gc` | `out_of_scope` | ADR 0337、本 ADR |
 | 外向きの通信（`Ai.embed`、`Http.connect`、`Http.get`、`Http3.request`、`Tcp.connect`、`Tcp.exchange`、`WebRtc.loopback`、`WebSocket.connect`） | `wasm` | `impossible` | ADR 0337 |
+| 型付き `std.cli.parse` が使う `Cli.args`（呼び出し位置は `cli.parse()`） | `wasm-gc` | `out_of_scope` | [ADR 0457](0457-cli-parse-static-schema.md) |
 | HTTP プロキシからのファイル操作（`FileSystem`） | `wasip2:http` | `impossible` | ADR 0337 |
 | SQLite（`Sql.query_int`、`Sql.transaction`、`std.eventstore` が使う `EventStore.load`） | 3 つ全て | `out_of_scope` | 本 ADR |
 | `extern "C"` の静的ライブラリ | 3 つ全て | `out_of_scope` | [ADR 0350](0350-user-extern-c-ffi.md) |

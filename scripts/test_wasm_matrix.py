@@ -51,6 +51,7 @@ ALLOWED = {
     ("wasip2:cli", "Sql.transaction", "out_of_scope", "0363"),
     ("wasm-gc", 'extern "C"', "out_of_scope", "0350"), ("wasm", 'extern "C"', "out_of_scope", "0350"),
     ("wasip2:cli", 'extern "C"', "out_of_scope", "0350"),
+    ("wasm-gc", "Cli.args", "out_of_scope", "0457"),
     ("wasip2:http", "FileSystem", "impossible", "0337"),
 }
 
@@ -1310,6 +1311,42 @@ class Evaluation(unittest.TestCase):
         for name, value in (("cli", "x"), ("stage2", {}), ("tools", ["v27"]), ("flags", {}), ("limits", {}), ("host", "x"),
                             ("harness", {**base["harness"], "scripts/wasm_matrix_run.py": OK})):
             self.assertNotEqual(key, runner.resume_key({**base, name: value}, "input"))
+
+    def test_component_only_policy_snapshot(self):
+        grants = {"https_hosts": ["api.example.org"], "stream_limit": 67108864, "idle_timeout_ms": 30000,
+                  "max_connections": 4, "receive_limit": 4096}
+        item = {"path": "examples/hello.shiki", "grants": grants}
+        for target in ("wasip2:cli", "wasip2:http", "wasm"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp, runner.Stage(item, tmp) as stage:
+                with mock.patch.object(runner, "execute", return_value={
+                        "exit": 1, "ms": 1, "stdout": b"", "stderr": b""}) as execute:
+                    runner.build(item, target, stage, "shiki")
+                    argv = execute.call_args.args[0]
+                    if target == "wasm":
+                        self.assertNotIn("--policy", argv)
+                        artifact = stage.dir / "out.wasm"
+                        artifact.write_bytes(b"\0asm\x01\0\0\0")
+                        for key, value in grants.items():
+                            result = runner.run_wasi({"grants": {key: value}}, stage, artifact)
+                            self.assertIn("requires --target wasip2", result["error"])
+                        execute.assert_called_once()
+                    else:
+                        self.assertEqual(matrix.load(argv[argv.index("--policy") + 1]), grants)
+
+    def test_typed_cli_refusal_requires_the_authored_parse_call(self):
+        self.source = "import std.cli as cli\nasync fn main() { let a: Args = await cli.parse()? }"
+        rule = {"operation": "Cli.args", "expected_diagnostic": "SHK-B001"}
+        self.use("wasm-gc", "intentional_unsupported", unsupported=rule)
+        start = self.source.index("cli.parse()")
+        diag = {"file": "a.shiki", "startByte": start, "endByte": start + len("cli.parse()"),
+                "code": "SHK-B001", "message": "std.cli.parse requires Cli.args, unavailable on wasm-gc"}
+        for change, expected in [({}, "pass"), ({"startByte": 0}, "mismatch"),
+                                 ({"message": "unknown value 'std.cli.parse'"}, "mismatch")]:
+            made = refused("wasm-gc", {**diag, **change})
+            trace = made["route"]
+            trace["feature"] = trace["events"][0]["feature"] = diag["message"]
+            self.raw = {"build": made}
+            self.assertStatus(expected)
 
     def test_policy_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:

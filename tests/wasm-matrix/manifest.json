@@ -155,7 +155,7 @@
 {"path": "examples/bounds.shiki", "category": "required_ok", "mode": "command"},
 {"path": "examples/calibration/main.shiki", "category": "required_ok", "mode": "command"},
 {"path": "examples/classification.shiki", "category": "required_ok", "mode": "command"},
-{"path": "examples/cli-tool.shiki", "category": "required_ok", "mode": "command", "args": ["convert", "--unit", "MilliV", "1.5", "2.5"]},
+{"path": "examples/cli-tool.shiki", "category": "required_ok", "mode": "command", "args": ["convert", "--unit", "MilliV", "1.5", "2.5"], "unsupported": {"wasm-gc": {"target": "wasm-gc", "operation": "Cli.args", "kind": "out_of_scope", "reason": "Typed std.cli.parse requires command arguments. The Wasm-GC host has no argv contract.", "adr": "0457", "expected_diagnostic": "SHK-B001", "owner": "#829", "review_condition": "The Wasm-GC host adopts a command argument interface."}}},
 {"path": "examples/clock.shiki", "category": "required_ok", "mode": "command", "grants": {"clock": true}, "mask": [["\\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z", "<now>"], ["\\d+ ns", "<n> ns"]]},
 {"path": "examples/cnn.shiki", "category": "required_ok", "mode": "command"},
 {"path": "examples/collections.shiki", "category": "required_ok", "mode": "command"},
