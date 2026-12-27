@@ -1,0 +1,38 @@
+import std.http
+import std.bytes
+import std.regex
+
+struct Input { name: String }
+struct Body { raw: String }
+impl Body {
+  fn decode[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.raw) }
+}
+trait Handler {
+  async fn handle(self: Self, req: http.Request) -> http.Response effects { Async }
+}
+struct Greeting { prefix: String }
+impl Handler for Greeting {
+  async fn handle(self: Self, req: http.Request) -> http.Response effects { Async } {
+    let body = Body { raw: bytes.from_utf8(req.body).unwrap() }
+    let input = body.decode[Input]().unwrap()
+    http.text(200, self.prefix + input.name).unwrap()
+  }
+}
+struct Router { handler: dyn Handler }
+impl Router {
+  async fn fetch(self: Self, req: http.Request) -> http.Response effects { Async } {
+    if regex.is_match("^/users/[0-9]+$", req.path).unwrap() {
+      return await self.handler.handle(req)
+    }
+    http.text(404, "missing").unwrap()
+  }
+}
+async fn main() effects { Async, Console } {
+  let app = Router { handler: Greeting { prefix: "Hello " } }
+  for path in ["/users/12", "/users/me"] {
+    let req = http.request("POST", path).with_json_body("{\"name\":\"Ada\"}").unwrap()
+    let res = await app.fetch(req)
+    println(res.status)
+    println(bytes.from_utf8(res.body).unwrap())
+  }
+}

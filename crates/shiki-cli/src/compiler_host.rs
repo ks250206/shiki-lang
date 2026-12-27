@@ -2214,45 +2214,9 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         }
     };
     let target = if jit { "jit" } else { "interpreter" };
-    let run_jit = |verified: &crate::ir::Verified<'_>| -> io::Result<Result<(), Vec<String>>> {
-        use shiki_interpreter::native_codegen::jit::{self, Rejection};
-        let code = match jit::compile_verified(verified) {
-            Ok(code) => code,
-            Err(Rejection::Unsupported(u)) => {
-                // The exchange itself is in std.wire. Name the facade only
-                // when its provider domain survived lowering and optimization.
-                let hint = if jit
-                    && u.feature == "provider call"
-                    && verified.program().provider_domains().contains("pattern")
-                {
-                    ". Try --target interpreter for std.regex"
-                } else {
-                    ""
-                };
-                return Ok(Err(refused(target, &u, &input.sources, json, hint)));
-            }
-            Err(e) => {
-                let message = format!("JIT: {e:?}");
-                reject(By::Stage2, "generate", &message);
-                stage2_unsupported(Some(target));
-                return Err(io::Error::other(message));
-            }
-        };
-        let main = code
-            .function("main")
-            .or_else(|| code.function("@::main"))
-            .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        Ok(match code.call(main, None) {
-            Ok(_) => Ok(()),
-            Err(d) => Err(failed(&d, &input.sources, json)),
-        })
-    };
-    let outcome = if jit {
-        match run_jit(&verified)? {
-            Ok(()) => Ok(()),
-            Err(out) => return Ok(out),
-        }
+    use shiki_interpreter::native_codegen::jit::{self, Rejection};
+    let (compiled, vm_err) = if jit {
+        (jit::compile_verified(&verified), None)
     } else {
         match crate::ir::compile_with_config(&verified, &config) {
             Ok(vm) => {
@@ -2261,24 +2225,95 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
                     .or_else(|| vm.function("@::main"))
                     .ok_or_else(|| io::Error::other("missing main function"))?;
                 stage2_route(Some(target), "core", None);
-                vm.run_entry(
-                    main,
-                    verified.program().functions[main.0].signature.item.span,
-                )
+                let span = verified.program().functions[main.0].signature.item.span;
+                return Ok(match vm.run_entry(main, span) {
+                    Ok(()) => status(true),
+                    Err(d) => failed(&d, &input.sources, json),
+                });
             }
-            // CoreVm only supports a subset of verified Core (e.g. scalar
-            // MakeDyn). Fall through to in-process Core JIT on the same
-            // verified Core IR before refusing (never back to Stage 0).
-            Err(_) => match run_jit(&verified)? {
-                Ok(()) => Ok(()),
-                Err(out) => return Ok(out),
-            },
+            // Retry only a pre-execution refusal, on the same verified Core
+            // (never back to Stage 0). A runtime failure is final.
+            Err(err) => (jit::compile_interpreter_fallback(&verified), Some(err)),
         }
     };
-    Ok(match outcome {
+    let code = match compiled {
+        Ok(code) => code,
+        Err(Rejection::Unsupported(u)) => {
+            if let Some(vm) = vm_err {
+                if let Some(mut bug) = u.internal() {
+                    bug.message.push_str(&format!(" (Core VM: {vm})"));
+                    return Ok(failed(&bug, &input.sources, json));
+                }
+                // Keep the first location and feature in both output formats
+                // and in the single rejection recorded for this route.
+                let hint = match refused_task(&verified, &vm) {
+                    Some(name) => format!(
+                        ". Core VM cannot execute {name}. JIT fallback: {}. Try --target native",
+                        u.feature
+                    ),
+                    None => format!(". JIT fallback: {}", u.feature),
+                };
+                return Ok(refused(target, &vm, &input.sources, json, &hint));
+            }
+            // The exchange itself is in std.wire. Name the facade only
+            // when its provider domain survived lowering and optimization.
+            let hint = if u.feature == "provider call"
+                && verified.program().provider_domains().contains("pattern")
+            {
+                ". Try --target interpreter for std.regex"
+            } else {
+                ""
+            };
+            return Ok(refused(target, &u, &input.sources, json, hint));
+        }
+        Err(e) => {
+            let message = match vm_err {
+                Some(vm) => format!("Core VM: {vm}. JIT: {e:?}"),
+                None => format!("JIT: {e:?}"),
+            };
+            reject(By::Stage2, "generate", &message);
+            stage2_unsupported(Some(target));
+            return Err(io::Error::other(message));
+        }
+    };
+    let main = code
+        .function("main")
+        .or_else(|| code.function("@::main"))
+        .ok_or_else(|| io::Error::other("missing main function"))?;
+    stage2_route(Some(target), "core", None);
+    Ok(match code.call(main, None) {
+        Ok(_) => status(true),
         Err(d) => failed(&d, &input.sources, json),
-        Ok(()) => status(true),
     })
+}
+
+/// The synthesized async driver can have several operations at the same
+/// source span. Follow VM compilation order to identify its first host call.
+fn refused_task<'a>(
+    verified: &'a crate::ir::Verified<'_>,
+    vm: &crate::ir::Unsupported,
+) -> Option<&'a str> {
+    if vm.feature != "host operation" {
+        return None;
+    }
+    let program = verified.program();
+    let op = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .find_map(|i| match i.op {
+            crate::ir::core::Op::Perform(op, _) if i.result.span == vm.span => {
+                let op = &program.operations[op.0];
+                let name = op.item.name.as_str();
+                (op.signature.is_none() && name != "$dbg" && !crate::ir::CONSOLE.contains(&name))
+                    .then_some(name)
+            }
+            _ => None,
+        })?;
+    shiki_interpreter::native_codegen::TASK_HOST
+        .contains(&op)
+        .then_some(op)
 }
 
 /// The program is outside the subset of `target`, and nothing ran. An

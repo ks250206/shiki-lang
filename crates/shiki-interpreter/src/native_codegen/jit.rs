@@ -157,26 +157,39 @@ fn compile_checked_internal(
     .map_err(Rejection::Unsupported)?;
     let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
     let lower = started.elapsed();
-    let mut jit = compile_verified_internal(&verified, config, loop_mode, None)?;
+    let mut jit = compile_verified_internal(&verified, config, loop_mode, None, Providers::Jit)?;
     jit.timings.lower = lower;
     Ok(jit)
 }
 
 /// Compile already verified Core IR, such as a program built in a test.
 pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
-    let config = NativeOptConfig::from_env().map_err(|_| {
-        Rejection::Unsupported(Unsupported {
-            span: Span::default(),
-            feature: "invalid SHIKI_NATIVE_OPT_DISABLE",
-        })
-    })?;
-    compile_verified_with_config(verified, config)
+    compile_verified_with_config(verified, ambient_config()?)
+}
+
+enum Providers {
+    Jit,
+    Interpreter,
+}
+
+/// Retry the interpreter's verified Core with its std.regex packet facade.
+/// Explicit JIT requests retain their own provider subset.
+pub fn compile_interpreter_fallback(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
+    compile_with_providers(verified, ambient_config()?, Providers::Interpreter)
 }
 
 /// [`compile_verified`] with an explicit [`NativeOptConfig`].
 pub fn compile_verified_with_config(
     verified: &ir::Verified<'_>,
     config: NativeOptConfig,
+) -> Result<Jit, Rejection> {
+    compile_with_providers(verified, config, Providers::Jit)
+}
+
+fn compile_with_providers(
+    verified: &ir::Verified<'_>,
+    config: NativeOptConfig,
+    providers: Providers,
 ) -> Result<Jit, Rejection> {
     compile_verified_internal(
         verified,
@@ -187,6 +200,7 @@ pub fn compile_verified_with_config(
             emit::slots::LoopMode::SlotBaseline
         },
         None,
+        providers,
     )
 }
 
@@ -207,6 +221,7 @@ pub fn compile_verified_with_opt(
             emit::slots::LoopMode::SlotBaseline
         },
         Some(super::Policy::of(opt)),
+        Providers::Jit,
     )
 }
 
@@ -215,6 +230,7 @@ fn compile_verified_internal(
     config: NativeOptConfig,
     loop_mode: emit::slots::LoopMode,
     policy: Option<super::Policy>,
+    providers: Providers,
 ) -> Result<Jit, Rejection> {
     if let Some(op) = verified
         .program()
@@ -231,9 +247,11 @@ fn compile_verified_internal(
         && {
             let domains = verified.program().provider_domains();
             domains.is_empty()
-                || domains
-                    .iter()
-                    .any(|d| !matches!(*d, "binary" | "compress" | "exact" | "raster" | "science"))
+                || domains.iter().any(|d| match *d {
+                    "binary" | "compress" | "exact" | "raster" | "science" => false,
+                    "pattern" => !matches!(providers, Providers::Interpreter),
+                    _ => true,
+                })
         }
     {
         return Err(Rejection::Unsupported(Unsupported {
