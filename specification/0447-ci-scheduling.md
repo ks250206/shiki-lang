@@ -1,6 +1,6 @@
 # ADR 0447 — CI scheduling by measured time
 
-2026-12-27 · Epic #818
+2026-12-27 · #844 (Epic #818)
 
 ## Decision
 
