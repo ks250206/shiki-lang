@@ -125,7 +125,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       # These tests build crates with Cargo, so they run where the target directory is warm.
-      # The release shards run every other test (ADR 0447).
+      # The release shards run every other test (ADR 0450).
       - run: cargo +stable nextest run --workspace --locked --release -E 'package(shiki-providers) or package(shiki-rt)'
       - run: cargo +stable test --workspace --locked --release --doc
 
@@ -308,7 +308,7 @@ jobs:
           if-no-files-found: ignore
 
   # Stage 2 == Stage 3 and the conformance cases of every stage. The jobs that use Stage 2 do not
-  # wait for this one, but ci-required does: nothing merges with an unverified compiler (ADR 0447).
+  # wait for this one, but ci-required does: nothing merges with an unverified compiler (ADR 0450).
   selfhost-fixed-point:
     needs: [scope, selfhost-bootstrap]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
@@ -953,7 +953,7 @@ jobs:
           path: target/test-shards/*.json
           if-no-files-found: ignore
 
-  # Each test of the time-based suites ran in exactly one shard (ADR 0447).
+  # Each test of the time-based suites ran in exactly one shard (ADR 0450).
   test-shards-gate:
     needs: [scope, release, selfhost, backends]
     if: ${{ !cancelled() && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}

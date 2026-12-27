@@ -574,7 +574,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         )
 
     def test_time_based_shards_are_complete(self):
-        """ADR 0447. The gate expects the shards that the matrix starts, and the build runs what the shards leave out."""
+        """ADR 0450. The gate expects the shards that the matrix starts, and the build runs what the shards leave out."""
         gate_runs = "\n".join(s.get("run", "") for s in self.jobs["test-shards-gate"]["steps"])
         self.assertEqual(set(self.jobs["test-shards-gate"]["needs"]), {"scope", "release", "selfhost", "backends"})
         for suite in ("release", "selfhost", "backends"):
@@ -597,7 +597,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertIn("cargo +stable test --workspace --locked --release --doc", build)
 
     def test_stage2_users_do_not_wait_for_the_fixed_point_but_merging_and_publishing_do(self):
-        """ADR 0447."""
+        """ADR 0450."""
         first = "\n".join(s.get("run", "") for s in self.jobs["selfhost-bootstrap"]["steps"])
         second = "\n".join(s.get("run", "") for s in self.jobs["selfhost-fixed-point"]["steps"])
         self.assertIn("--until-stage2 target/selfhost-bootstrap/state", first)

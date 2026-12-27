@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Split a nextest suite by measured time, run one shard and prove that no test was left out (ADR 0447).
+"""Split a nextest suite by measured time, run one shard and prove that no test was left out (ADR 0450).
 
     shard_tests.py run --name NAME --shard K/N --report OUT.json -- ARCHIVE_ARGS -E FILTER
     shard_tests.py gate --expect NAME=N ... REPORT.json ...

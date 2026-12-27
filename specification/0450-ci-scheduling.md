@@ -1,4 +1,4 @@
-# ADR 0447 — CI scheduling by measured time
+# ADR 0450 — CI scheduling by measured time
 
 2026-12-27 · #844 (Epic #818)
 

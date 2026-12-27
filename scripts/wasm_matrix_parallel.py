@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a Wasm matrix shard with several processes at a time (ADR 0447).
+"""Measure a Wasm matrix shard with several processes at a time (ADR 0450).
 
     wasm_matrix_parallel.py --jobs N RUN_ARGUMENTS_OF_wasm_matrix.py
 
