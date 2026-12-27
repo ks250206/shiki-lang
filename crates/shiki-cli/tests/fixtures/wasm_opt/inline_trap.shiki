@@ -1,0 +1,5 @@
+fn bump(x: Int) -> Int { x + 1 }
+fn run(x: Int) -> Int { bump(x) }
+fn main() effects { Console } {
+  println(run(9223372036854775807))
+}

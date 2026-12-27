@@ -3556,7 +3556,9 @@ fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> O
     let (s, n) = prelude_apply(cx, s, at, "window_count", [int, int], [chain.first, chain.last], int)?
     return Ok((State { locals: s.locals[0..<base], ..s }, n))
   }
-  if name == "collect" && chain.kind == "range" && chain.shift < 0 && chain.stages.is_empty() {
+  // Native has a dedicated window_items kernel. Wasm uses the same
+  // exact-size buffer for a bare range as for a mapped range.
+  if name == "collect" && !cx.p.table.wasm && chain.kind == "range" && chain.shift < 0 && chain.stages.is_empty() {
     let int = types.Ty.TyInt
     let (s, items) = prelude_apply(cx, s, at, "window_items", [int, int], [chain.first, chain.last], types.Ty.TyArray(int))?
     return Ok((State { locals: s.locals[0..<base], ..s }, items))
@@ -3583,7 +3585,11 @@ fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> O
     return Ok((State { locals: s.locals[0..<base], ..s }, -1))
   }
   if name == "count" || name == "position" || name == "collect" {
-    let (next, start) = if name == "collect" { emit(cx, s, at, ty, Op.Array([]))? } else { number(s, at, 0) }
+    // prepare has already evaluated the bounds, including take/skip and
+    // the shorter side of a zip. Never count a filtered or open traversal.
+    let (next, start) = if name != "collect" { number(s, at, 0) } else if chain.exact && chain.full < 0 && !cx.p.table.bootstrap && (cx.p.table.wasm || cx.p.table.native.slot_assertions) {
+      prelude_apply(cx, s, at, "collect_buffer", [types.Ty.TyInt, types.Ty.TyInt], [chain.first, chain.last], inferred(cx, id)?)?
+    } else { emit(cx, s, at, ty, Op.Array([]))? }
     slot = s.locals.len()
     s = stash(next, if name == "collect" { ty } else { Ty.Int }, start)
   } else if name == "sum" || name == "product" {
@@ -5561,6 +5567,10 @@ fn prelude_target(cx: Context, s: State, at: ir.Span, name: String, args: Array[
   }
   Err(hir.reject(at, "prelude " + name))
 }
+
+// A capacity hint, never a logical length. Backends without a reserve
+// kernel use this ordinary Core body and grow on push as before.
+pub const COLLECT_PRELUDE: String = "pub fn collect_buffer[T](lo: Int, hi: Int) -> Array[T] { [] }"
 
 // Extend the user prelude with sign-aware zero padding. Doubling the fill
 // keeps the number of concatenations logarithmic even on immutable targets.
@@ -11337,7 +11347,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     let ty = mono.close(cx.p, parameter(cx, i), span)?
     params = params.push(ir.Param { item, ty, is_local: a.borrowed })
     defs = defs.push(ir.Definition { id: i, ty, span })
-    locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable, value: i })
+    // The parser gives a mut pattern a synthetic input and a mutable
+    // shadow. Carrying both through joins keeps the original array live
+    // across every update, even when no expression can name it.
+    locals = locals.push(Binding { key: hir.key(span), ty, mutable: a.mutable && !a.name.text.starts_with("param$"), value: i })
   }
   let module_id = if job.source >= p.roots { p.method_module } else { p.ids.get(file).unwrap() }
   let name = if job.source >= p.roots {

@@ -78,6 +78,7 @@ fn implicit(name: &str) -> bool {
         | "closed_end"
         | "closed_full"
         | "closed_skip"
+        | "collect_buffer"
         | "window_count"
         | "window_items"
         | "window_zip" => true,

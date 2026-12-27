@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  let xs = [4, 2, 0, 1]
+  defer { println(xs) }
+  println(xs.iter().map(fn(x: Int) { 8 / x }).collect())
+}

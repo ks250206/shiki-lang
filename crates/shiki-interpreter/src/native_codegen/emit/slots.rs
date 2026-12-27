@@ -1439,6 +1439,19 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     let sig = &callee.signature;
     let (_, name) = callee.prelude_item()?;
     let args = sig.params.as_slice();
+    if name == "collect_buffer"
+        && matches!(args, [lo, hi] if lo.ty == IrTy::Int && hi.ty == IrTy::Int)
+    {
+        let IrTy::Array(item) = &sig.result else {
+            return None;
+        };
+        return Some(match **item {
+            IrTy::Int => 14,
+            IrTy::F64 => 15,
+            IrTy::F32 => 16,
+            _ => 17,
+        });
+    }
     if name == "char_offset" {
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
     }

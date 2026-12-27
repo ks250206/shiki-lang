@@ -1,0 +1,19 @@
+fn mapped(a: Array[Int]) -> Array[Int] {
+  a.iter().map(fn(x: Int) { x * 3 }).map(fn(x: Int) { x + 1 }).collect()
+}
+
+fn main() effects { Console } {
+  let xs = [5, 6, 7, 8, 9]
+  println(mapped([]))
+  println(mapped(xs))
+  println(xs.iter().take(0).collect())
+  println(xs.iter().skip(1).take(2).collect())
+  println(xs.iter().take(20).collect())
+  println(xs.iter().filter(fn(x: Int) { x % 2 == 1 }).collect())
+  println(xs.iter().enumerate().collect())
+  println(xs.iter().zip([1, 2].iter()).collect())
+  println((3..<7).collect())
+  println((3..<7).map(fn(i: Int) { i * i }).collect())
+  println((7..<3).map(fn(i: Int) { i * i }).collect())
+  println([0.5, 2.5].iter().map(fn(x: F64) { x * 3.0 }).map(fn(x: F64) { x + 1.0 }).collect())
+}

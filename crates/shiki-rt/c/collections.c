@@ -1605,6 +1605,21 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     case 5: case 7: case 8: case 9:
       ok = edit_collection(f, &r[s->ids[0]], transfer[0] == 1, b, c, kernel, probe, out);
       break;
+    case 14: case 15: case 16: case 17: {
+      // collect_buffer(lo, hi). Unsigned subtraction handles windows
+      // spanning Int.MIN..Int.MAX without introducing an earlier trap.
+      uint64_t count = y > x ? (uint64_t)y - (uint64_t)x : 0;
+      size_t cap = count <= 16777216 ? (size_t)count : 0;
+      int slots = kernel == 17 || (kernel != 14 && f->chunk->tape);
+      size_t width = kernel == 16 ? sizeof(float) : sizeof(int64_t);
+      h = slots ? allocate(f, cap, sizeof(Slot)) : allocate_lanes(f, cap, width);
+      if (!h) goto oom;
+      if (!slots) h->desc->storage = kernel == 14 ? integer_lanes(INTEGER) :
+                                    kernel == 15 ? wide_lanes : f32_lanes;
+      h->depth = 1;
+      *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
+      break;
+    }
     case 12: case 13: {
       // Map-only UTF-8 conversion. A miss here invokes the original decoder
       // (including all validation diagnostics) before any ownership transfer.

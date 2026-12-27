@@ -438,3 +438,126 @@ fn each_pass_has_an_effect() {
         );
     }
 }
+
+/// Private update calls and scalarized fields must not change snapshots.
+/// A cleanup can still inspect a borrowed argument after a later trap.
+#[test]
+fn ownership_and_collect_windows() {
+    if !available() {
+        return;
+    }
+    for (name, trap) in [
+        ("transfers", None),
+        ("collect_windows", None),
+        ("transfer_trap", Some("SHK-R007")),
+        ("collect_trap", Some("SHK-R002")),
+    ] {
+        let source = fixtures().join(format!("{name}.shiki"));
+        let out = parity(&source, &["", "array-growth", "escape-analysis", "all"]);
+        assert_eq!(out.status.success(), trap.is_none(), "{name}: {out:?}");
+        if let Some(code) = trap {
+            assert!(text(&out.stderr).contains(code), "{out:?}");
+        }
+        let native = command(&source, "run", "native", "").output().unwrap();
+        assert_eq!(native.status.code(), out.status.code(), "{native:?}");
+        assert_eq!(native.stdout, out.stdout, "{name}");
+        assert_eq!(native.stderr, out.stderr, "{name}");
+    }
+}
+
+#[test]
+fn promoted_numeric_calls_and_finite_tail_loops() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    // Multiple call sites, repeated callback calls, and an escaping callback.
+    let callbacks = fixtures().join("callbacks.shiki");
+    let out = parity(&callbacks, &["", "inline", "escape-analysis"]);
+    assert_eq!(out.stdout, b"4\n10\n62\n13\n");
+    let trap = fixtures().join("inline_trap.shiki");
+    let out = parity(&trap, &["", "inline"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains(":1:26: error[SHK-R001]"));
+    let source = fixtures().join("scalar_calls.shiki");
+    assert!(parity(&source, &["", "inline", "all"]).status.success());
+    let module = tmp.path().join("scalar.wasm");
+    for target in TARGETS {
+        let mut build = command(&source, "build", target, "");
+        let out = direct(build.arg("-o").arg(&module), target);
+        assert!(out.status.success(), "{out:?}");
+        for payload in wasmparser::Parser::new(0).parse_all(&fs::read(&module).unwrap()) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+                for op in body.get_operators_reader().unwrap() {
+                    assert!(
+                        !matches!(
+                            op.unwrap(),
+                            wasmparser::Operator::CallRef { .. }
+                                | wasmparser::Operator::StructNew { .. }
+                        ),
+                        "{target}"
+                    );
+                }
+            }
+        }
+    }
+    let source = tmp.path().join("finite.shiki");
+    fs::write(
+        &source,
+        r#"fn go(i: Int, n: Int, acc: Int) -> Int {
+  if i >= n { acc } else { go(i + 1, n, acc + i) }
+}
+fn down(n: Int, acc: Int) -> Int {
+  if n <= 0 { acc } else { down(n - 1, acc + 1) }
+}
+fn main() effects { Console } {
+  println(go(0, 15000, 0))
+  println(down(15000, 0))
+}"#,
+    )
+    .unwrap();
+    for target in TARGETS.into_iter().chain(["native"]) {
+        let out = command(&source, "run", target, "").output().unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, b"112492500\n15000\n");
+    }
+}
+
+#[test]
+fn exact_collect_reserves_native_lanes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("lanes.shiki");
+    let app = tmp.path().join("lanes.exe");
+    fs::write(
+        &source,
+        r#"fn main() effects { Console } {
+  let xs = (0..<8000).map(fn(i: Int) { i + 1 }).collect()
+  let ints = xs.iter().map(fn(i: Int) { i * 3 }).map(fn(i: Int) { i + 1 }).collect()
+  let fs = xs.iter().map(fn(i: Int) { i.to_f64() }).collect()
+  let floats = fs.iter().map(fn(x: F64) { x * 3.0 }).map(fn(x: F64) { x + 1.0 }).collect()
+  println(ints[7999])
+  println(floats[7999])
+}"#,
+    )
+    .unwrap();
+    let out = command(&source, "build", "native", "")
+        .env("SHIKI_NATIVE_INSTRUMENT", "1")
+        .arg("--release")
+        .arg("-o")
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let run = Command::new(app)
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"24001\n24001\n");
+    assert!(
+        text(&run.stderr)
+            .split_whitespace()
+            .any(|s| s == "realloc_count=0"),
+        "{run:?}"
+    );
+}

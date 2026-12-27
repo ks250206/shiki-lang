@@ -552,6 +552,8 @@ pub struct Extra {
   pub type_count: Int,
   pub next: Int,
   pub fn_base: Int,
+  pub transfer: Set[Int],
+  pub reserve: Set[Int],
   pub first: Int,
   pub helpers: Array[Helper],
   pub declared: Array[Int],
@@ -601,11 +603,13 @@ struct Notes {
   literals: Map[Int, ir.Literal],
   constants: Map[Int, Int],
   proven: Set[Int],
+  // Private Wasm functions exchange an i32 ownership flag alongside the array.
+  transfer: Bool,
   // The growing buffer of an array value: the first of its four locals.
   webs: Map[Int, Int],
 }
 
-fn no_notes() -> Notes { Notes { literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -643,9 +647,7 @@ fn get(b: Body, x: Int) -> Body {
   if let Some(w) = b.notes.webs.get(x) {
     // The value leaves its web: give it an array of its exact length. The
     // buffer is shared from now on.
-    let (next, exact) = buffer_helper(b, local_ty(b, x), false)
-    let trimmed = put(lget(next, w), [raw_get(w + 1), call(exact), lset(w), i32c(0), lset(w + 2)])
-    return lget(trimmed, w)
+    return put(exact_buffer(b, x, w), [i32c(0), lset(w + 2)])
   }
   lget(b, slot(b, x))
 }
@@ -1838,6 +1840,13 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(b, [struct_new(vtable(b.t, ty)), struct_new(index_of(b.t, ty))])
     },
     ir.Op.Call(target, args, _) => {
+      // With growth disabled (or no suitable web), the hint is an empty
+      // array. It never introduces a user call or an extra depth check.
+      if let ir.Callee.Direct(id) = target {
+        if b.x.reserve.contains(id) {
+          return Ok(sequence(b, ir.Op.Array([]), d))
+        }
+      }
       // Private FFT boundaries. Both array types have the same mutable
       // f64 element storage, but their source lengths count different units.
       if in_prelude(b) && args.len() == 1 {
@@ -1887,7 +1896,15 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           let callee = b.p.functions[id].signature.item.name
           let fill = args.len() == 2 && callee == "<prelude>::array_filled" && [ir.Ty.F32, ir.Ty.F64].contains(local_ty(b, args[1]))
           if fill { b = put(get(b, args[0]), [i64c(16777216), I64_GT_U, IF]) }
-          for a in args { b = get(b, a) }
+          let transfer = b.x.transfer.contains(id)
+          let web = b.notes.webs.get(d.id)
+          // Only coalesced, last-use arguments may transfer ownership. The
+          // other operands of a call interfere, including a duplicate array.
+          let moving = transfer && !b.handler && web.is_some() && web == b.notes.webs.get(args[0])
+          for (k, a) in args.iter().enumerate() {
+            b = if moving && k == 0 { exact_buffer(b, a, web.unwrap()) } else { get(b, a) }
+          }
+          if transfer { b = put(b, [if moving { raw_get(web.unwrap() + 2) } else { i32c(0) }]) }
           let mut entry = b.x.fn_base + id
           if b.x.hosted && callee.starts_with(wasi_host.PATH + "::") && !b.f.signature.item.name.starts_with(wasi_host.PATH + "::") {
             let sig = b.p.functions[id].signature
@@ -1898,6 +1915,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
             entry = framed
           }
           b = put(b, [call(entry)])
+          if transfer { b = put(b, [match web { Some(w) => lset(w + 2), None => DROP }]) }
           if fill {
             let dst = slot(b, d.id)
             let elem = local_ty(b, args[1])
@@ -3727,6 +3745,11 @@ fn deep_items(b: Body, ty: ir.Ty) -> Bool {
   }
 }
 
+fn exact_buffer(b: Body, x: Int, w: Int) -> Body {
+  let (next, exact) = buffer_helper(b, local_ty(b, x), false)
+  lget(put(lget(next, w), [raw_get(w + 1), call(exact), lset(w)]), w)
+}
+
 // The array on the stack starts the web `w`.
 fn adopt(start: Body, w: Int, ty: ir.Ty) -> Body {
   let b = put(capacity(put(start, [lset(w)]), w, ty), [lset(w + 1), i32c(0), lset(w + 2)])
@@ -4553,7 +4576,7 @@ struct Colored {
   shared: Int,
 }
 
-fn color(f: ir.Function, t: Table) -> Colored {
+fn color(f: ir.Function, t: Table, transfer: Bool) -> Colored {
   let n_blocks = f.blocks.len()
   let mut def_block: Map[Int, Int] = Map.new()
   let mut cross: Set[Int] = Set.new()
@@ -4591,6 +4614,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
       types = types.push(nullable(value_of(t, d.ty)))
     }
   }
+  if transfer { types = types.push(Val.I32) }
   // Index the non-parameter cross-block values for liveness and coloring.
   let mut cb: Array[(Int, ir.Ty, Int)] = []
   let mut cb_index: Map[Int, Int] = Map.new()
@@ -4804,7 +4828,26 @@ fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
     return Ok(b)
   }
   if let Some(w) = b.notes.webs.get(i.result.id) {
-    return Ok(grow_op(b, i.op, i.result, w))
+    let ty = i.result.ty
+    match i.op {
+      ir.Op.Array(_) => {
+        let next = adopt(op(b, i.op, i.result)?, w, ty)
+        return Ok(put(next, [i32c(1), lset(w + 2)]))
+      },
+      ir.Op.Call(ir.Callee.Direct(g), args, _) if b.x.reserve.contains(g) => {
+        // An overflowing, reversed or oversized window gets no hint.
+        // Only the initialized prefix is ever exposed, even after a trap.
+        let mut next = put(get(get(b, args[1]), args[0]), [I64_SUB, i64c(16777216), I64_GT_U, IF_I32, i32c(0), ELSE])
+        next = put(get(get(next, args[1]), args[0]), [I64_SUB, I32_WRAP, END])
+        next = put(lane_count(next, ty), [array_new_default(index_of(b.t, ty)), lset(w), i32c(0), lset(w + 1), i32c(1), lset(w + 2), i32c(1), lset(w + 3)])
+        return Ok(next)
+      },
+      ir.Op.Call(_, _, _) => {
+        let next = put(capacity(put(op(b, i.op, i.result)?, [lset(w)]), w, ty), [lset(w + 1), i32c(-1), lset(w + 3)])
+        return Ok(next)
+      },
+      _ => return Ok(grow_op(b, i.op, i.result, w)),
+    }
   }
   let done = op(b, i.op, i.result)?
   Ok(put(done, [lset(slot(done, i.result.id))]))
@@ -4818,7 +4861,12 @@ fn leave(start: Body, term: ir.Terminator, table: Int, frame: Int, looping: Bool
       if looping {
         b = put(b, [restore_depth(b.x, b.pc + 1)])
       }
-      b = get(b, v)
+      if b.notes.transfer {
+        b = match b.notes.webs.get(v) {
+          Some(w) => put(exact_buffer(b, v, w), [raw_get(w + 2)]),
+          None => put(get(b, v), [i32c(0)]),
+        }
+      } else { b = get(b, v) }
       if table >= 0 { b = put(b, [gset(table), gget(table), AS_NON_NULL]) }
       if !internal {
         let left = budget(b.x)
@@ -4889,6 +4937,7 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
       work = work.push(Step { item: s.item + 1, depth: s.depth + 1, next: after, ..s })
     } else if s.kind == WITHIN {
       let block = f.blocks[s.node]
+      b = Body { handler: block.unwind.is_some(), ..b }
       let term = block.terminator.unwrap()
       let last = verify.successors(ir.Block { unwind: None, ..block }).is_empty()
       let exits = Step { kind: EXITS, item: 0, ..s }
@@ -5000,7 +5049,9 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     return Ok((x, char_offset(t, x)))
   }
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
-  let c = color(f, t)
+  let transfer = x.transfer.contains(me)
+  let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
+  let c = color(f, t, transfer)
   let pc = c.types.len()
   let mut refs: Array[Bool] = []
   for v in c.types {
@@ -5015,6 +5066,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if unwinds { all = all.push(Val.I32) }
   let mut b = Body { p, f, t, x, locals: c.locals, pc, refs, handler: false, out: [], notes: no_notes() }
   let tune = x.tune
+  let mut frame_locals = pc
   // A declaration has no blocks.
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
@@ -5022,7 +5074,8 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth(f, g) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
     for (id, web) in grown.webs.entries() { webs = webs.insert(id, first + 4 * web) }
@@ -5031,7 +5084,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       all = all.concat([nullable(value_of(t, ty)), Val.I32, Val.I32, Val.I32])
       refs = refs.concat([true, false, false, false])
     }
-    b = Body { refs, notes: Notes {
+    b = Body { refs, notes: Notes { transfer,
       literals: if tune.scalars { wasm_opt.literals(f) } else { Map.new() },
       constants: if tune.scalars { facts.constants } else { Map.new() },
       proven: if tune.facts { facts.proven } else { Set.new() },
@@ -5039,7 +5092,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     }, ..b
     }
   }
-  let locals = runs(all.slice(f.signature.params.len(), all.len()).unwrap_or([]))
+  let locals = runs(all.slice(arity, all.len()).unwrap_or([]))
   if f.declaration.is_some() {
     b = put(b, [UNREACHABLE, END])
     return Ok((b.x, body_bytes(locals, b.out)))
@@ -5051,7 +5104,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // must also fit the rest of the engine stack, which would otherwise end
   // the guest without a diagnostic or a cleanup.
   let left = budget(b.x)
-  let frame = frame_bytes(b.x, f, c.shared, pc)
+  let frame = frame_bytes(b.x, f, c.shared, frame_locals)
   let entered = b.out
   b = Body { out: [], ..b }
   if lifted(f) {
@@ -5067,6 +5120,12 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if !internal {
     b = put(b, [frame_depth_get(b.x), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END])
     b = put(data_kernel(b), [gget(left), i32c(frame), I32_SUB, if unwinds { ltee(pc + 8) } else { [] }, gset(left)])
+  }
+  for (k, param) in f.blocks[0].params.iter().enumerate() {
+    if let Some(w) = b.notes.webs.get(param.id) {
+      b = adopt(lget(b, k), w, param.ty)
+      if transfer && k == 0 { b = put(b, [raw_get(arity - 1), lset(w + 2)]) }
+    }
   }
   // A self tail call keeps the engine frame and counts a logical one (ADR 0281).
   let mut tails: Array[Option[Array[Int]]] = []
@@ -5087,7 +5146,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     if frame > LARGE_FRAME && !internal {
       let (x, body) = add_helper(done.x, sig, locals, final_code)
       let mut guard = flat([exhausted(x, frame), IF, stop, END])
-      for i in 0..<f.signature.params.len() { guard = guard.concat(raw_get(i)) }
+      for i in 0..<arity { guard = guard.concat(raw_get(i)) }
       return Ok((x, body_bytes([], guard.concat(call(body)).concat(END))))
     }
     return Ok((done.x, body_bytes(locals, final_code)))
@@ -5180,7 +5239,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if frame > LARGE_FRAME && !internal {
     let (x, body) = add_helper(b.x, sig, locals, code)
     let mut guard = flat([exhausted(x, frame), IF, stop, END])
-    for i in 0..<f.signature.params.len() { guard = guard.concat(raw_get(i)) }
+    for i in 0..<arity { guard = guard.concat(raw_get(i)) }
     return Ok((x, body_bytes([], guard.concat(call(body)).concat(END))))
   }
   Ok((b.x, body_bytes(locals, code)))
@@ -5545,7 +5604,12 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // Component lifting and lowering use the physical array length as the
   // UTF-8 byte count, even if library tuning changes (ADR 0427).
   let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
-  let mut x = Extra { tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Set.new() }
+  let mut reserve: Set[Int] = Set.new()
+  for (i, f) in p.functions.iter().enumerate() {
+    if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
+  }
+  let mut x = Extra { transfer, reserve, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -5676,7 +5740,12 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     for a in sig.params {
       params = params.push(value_of(t, a.ty))
     }
-    let (x5, ty) = add_type(x, func_type(params, [value_of(t, sig.result)]))
+    let mut results = [value_of(t, sig.result)]
+    if transfer.contains(me) {
+      params = params.push(Val.I32)
+      results = results.push(Val.I32)
+    }
+    let (x5, ty) = add_type(x, func_type(params, results))
     funcs = funcs.concat(uleb(ty))
     nfuncs += 1
     // Keep the last black_box argument live in a private typed global.
