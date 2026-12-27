@@ -34,7 +34,9 @@ pub(in crate::native_codegen) enum Pass {
     /// pointer, length and inner kind do not follow from the owner, so any
     /// other use of such an option needs the Slot itself.
     Presence,
-    /// Variants need only the owner. Records also carry the row pointer and arity.
+    /// Row variants also need a tag independent of the array owner.
+    RowVariant,
+    /// Ordinary variants need only the owner. Records carry the row pointer and arity.
     Boxed(i64),
     /// Owner, interior pointer and logical length. 16 denotes an Int
     /// sequence which may be backed by an Octets allocation.
@@ -72,6 +74,7 @@ impl Pass {
             Self::Scalar(ty) => (ty, 1),
             Self::Option { payload, .. } => (I64, 1 + usize::from(payload)),
             Self::Boxed(5) => (I64, 3),
+            Self::RowVariant => (I64, 4),
             Self::Presence | Self::Boxed(_) => (I64, 1),
             Self::Result(_) | Self::Closure => (I64, 2),
             Self::View(_) => (I64, 3),
@@ -81,7 +84,10 @@ impl Pass {
     }
 
     pub(super) fn owner(self) -> bool {
-        matches!(self, Self::Boxed(_) | Self::View(_) | Self::Closure)
+        matches!(
+            self,
+            Self::Boxed(_) | Self::RowVariant | Self::View(_) | Self::Closure
+        )
     }
     pub(super) fn is_composite(self) -> bool {
         !matches!(self, Self::Scalar(_))
@@ -292,7 +298,7 @@ fn convention(
 
 /// Compute the closed subset of functions that can run without a Slot frame.
 /// Exclusions propagate to callers, so a recursive group stays or falls as a
-/// whole. Dynamic methods and closures always keep the uniform indirect ABI.
+/// whole. Mixed-use methods get a separate uniform entry for the vtable.
 pub(in crate::native_codegen) fn direct_calls(
     p: &Program<Function>,
     heap_calls: bool,
@@ -320,12 +326,13 @@ pub(in crate::native_codegen) fn direct_calls(
             })
         })
         .collect();
+    let mut dynamic = BTreeSet::new();
     for (n, f) in funcs.iter().enumerate() {
         for i in f.blocks.iter().flat_map(|b| &b.instructions) {
             match &i.op {
                 Op::MakeDyn { methods, .. } => {
                     for id in methods {
-                        out[id.0] = Err(Exclusion::Root("dynamic-method", None));
+                        dynamic.insert(id.0);
                     }
                 }
                 Op::Call {
@@ -334,6 +341,11 @@ pub(in crate::native_codegen) fn direct_calls(
                 } => callers[id.0].push(n),
                 _ => {}
             }
+        }
+    }
+    for id in dynamic {
+        if callers[id].is_empty() {
+            out[id] = Err(Exclusion::Root("dynamic-method", None));
         }
     }
     heap::select_results(p, plans, &mut out);
@@ -605,7 +617,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Pass::Option { kind, .. } if !self.pairs.contains_key(&dst) => {
                 self.store_option(dst, kind, (values[0], values.get(1).copied()))?;
             }
-            Pass::Result(_) | Pass::Boxed(_) | Pass::View(_) | Pass::Closure
+            Pass::Result(_) | Pass::Boxed(_) | Pass::RowVariant | Pass::View(_) | Pass::Closure
                 if self.heap.is_none() =>
             {
                 let at = self.address(dst);

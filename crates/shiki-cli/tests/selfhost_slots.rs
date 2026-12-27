@@ -5,6 +5,8 @@
 //! same, balance their references and stay clean under ASan and UBSan, and
 //! only the default build may reserve the smaller frames.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/compact.rs"]
+mod compact;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{

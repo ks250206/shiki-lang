@@ -15,7 +15,7 @@ const FLOAT32: i64 = 122;
 #[derive(Clone, Copy)]
 pub(super) struct Register {
     var: Variable,
-    ty: Type,
+    pub(super) ty: Type,
     pub(super) kind: i64,
 }
 
@@ -608,7 +608,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 .collect();
             promotion.rows.insert(id, vars);
         }
-        if let Some((id, _)) = l.arrays.carried {
+        for &id in l.arrays.carried.keys() {
             let data = self.load(id, PTR, I64);
             let owner = self.load(id, OWNER, I64);
             let borrowed = self.load(id, BORROWED, I32);
@@ -616,7 +616,7 @@ impl<M: Module> Slots<'_, '_, M> {
             self.require(unique, fallback);
             self.guard_row(owner, l.arrays.rows[&id], false, fallback);
             self.load_row(&promotion.rows[&id], data);
-            promotion.writeback = Some((id, data));
+            promotion.writeback.push((id, data));
         }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
             let (owner, data, len) = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
@@ -642,7 +642,15 @@ impl<M: Module> Slots<'_, '_, M> {
             for (_, offset) in l.arrays.offsets.iter().filter(|(a, _)| *a == source) {
                 self.guard_offset(offset, first, bound, len, fallback);
             }
-            let writable = if Some(source) == l.arrays.write {
+            // Borrowed views may share an owner without incrementing RC.
+            // Compare owners too, before entering any mutating clone.
+            for (&other, buffer) in &promotion.buffers {
+                if l.arrays.write.contains(&source) || l.arrays.write.contains(&other) {
+                    let distinct = self.body.b.ins().icmp(IntCC::NotEqual, owner, buffer.owner);
+                    self.require(distinct, fallback);
+                }
+            }
+            let writable = if l.arrays.write.contains(&source) {
                 let borrowed = self.load(source, BORROWED, I32);
                 let unique = self.unique_buffer(owner, data, borrowed);
                 // Header.len counts initialized children. Packed numeric
@@ -677,9 +685,15 @@ impl<M: Module> Slots<'_, '_, M> {
             } else {
                 self.require(hit, fallback);
             }
-            promotion
-                .buffers
-                .insert(source, version::Buffer { lane, data, len });
+            promotion.buffers.insert(
+                source,
+                version::Buffer {
+                    lane,
+                    owner,
+                    data,
+                    len,
+                },
+            );
         }
         if !l.arrays.invariants.is_empty() {
             for (&id, &(source, arg)) in &l.arrays.invariants {

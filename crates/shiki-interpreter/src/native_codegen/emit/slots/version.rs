@@ -52,7 +52,7 @@ impl Row {
     }
 
     pub(super) fn of(p: &Program<Function>, ty: &IrTy) -> Option<Self> {
-        let IrTy::Adt(id, _) = ty else { return None };
+        let IrTy::Adt(id, args) = ty else { return None };
         let adt = &p.adts[id.0];
         let Shape::Record(fields) = &adt.shape else {
             return None;
@@ -63,15 +63,21 @@ impl Row {
         let mut kinds = [0; 8];
         let mut refs = 0;
         for (k, f) in fields.iter().enumerate() {
-            // Tuple and wrapper layouts can use a different representation.
-            if matches!(f.item.name.as_str(), "0" | "@inner") {
+            let tuple = adt.item.name == shiki_syntax::TUPLE;
+            if f.item.name == "@inner" || (f.item.name == "0" && !tuple) {
                 return None;
             }
-            kinds[k] = match f.ty {
-                IrTy::Array(_) => {
+            let ty = if tuple {
+                ir::subst(&f.ty, args)
+            } else {
+                f.ty.clone()
+            };
+            kinds[k] = match ty {
+                IrTy::Array(_) if !tuple => {
                     refs |= 1 << k;
                     4
                 }
+                IrTy::Unit if tuple => 0,
                 IrTy::Int => 1,
                 IrTy::Bool => 2,
                 IrTy::Char => 35,
@@ -106,14 +112,14 @@ pub(super) struct Arrays {
     /// An inclusive loop needs both positivity and final-addition guards.
     pub inclusive_stride: Option<Argument>,
     pub lanes: BTreeMap<ValueId, Lane>,
-    /// The header parameter whose physical Slot stays live through the clone.
-    pub write: Option<ValueId>,
+    /// Header parameters whose physical Slots stay live through the clone.
+    pub write: BTreeSet<ValueId>,
     /// Index and Update sites covered by the entry length guards.
     pub guarded: BTreeSet<ValueId>,
     pub offsets: Vec<(ValueId, Offset)>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Row>,
-    pub carried: Option<(ValueId, ValueId)>,
+    pub carried: BTreeMap<ValueId, ValueId>,
     pub invariants: BTreeMap<ValueId, (ValueId, Argument)>,
     /// Borrowed array fields of an invariant record pinned outside the clone.
     pub projections: BTreeMap<ValueId, (ValueId, usize)>,
@@ -187,7 +193,7 @@ pub(super) fn analyze(
                 exact: l.array,
                 first: l.body,
                 latch: *chain.last().unwrap(),
-                generic: arrays.write.is_none().then(|| b.create_block()),
+                generic: arrays.write.is_empty().then(|| b.create_block()),
                 blocks: chain.iter().map(|&i| (i, b.create_block())).collect(),
                 arrays,
             },
@@ -217,8 +223,8 @@ fn candidate(
     else {
         return None;
     };
-    // The upper bound must be invariant once dispatch succeeds. The only
-    // mutable array we allow is updated in place, preserving its length.
+    // The upper bound must be invariant once dispatch succeeds. Each
+    // mutable array is updated in place, preserving its length.
     let (cmp, rest) = h.instructions.split_last()?;
     let invariant = match rest {
         [] => true,
@@ -249,7 +255,10 @@ fn candidate(
         }
         chain.push(next);
         let Exit::Jump(edge) = &f.blocks[next].terminator.as_ref()?.kind else {
-            return None;
+            // Enum switches use the exclusive, unit-stride length proof.
+            // Inclusive loops need the Bool-specific guards below.
+            return (proofs.enabled && matches!(cmp.op, Op::Compare(ir::core::Compare::Lt, ..)))
+                .then(|| switch_loop(p, f, l, regs, plan, chain))?;
         };
         next = edge.target.0;
     }
@@ -265,21 +274,26 @@ fn candidate(
     let &(_, stride) = l.increments.iter().find(|(id, _)| *id == increment)?;
     let mut arrays = Arrays::default();
     arrays.safe.insert(increment);
-    let mut target = None;
+    let mut targets = BTreeSet::new();
     for d in h.params.iter().filter(|p| !regs.contains_key(&p.id)) {
         if !plan.rc_elision {
             return None;
         }
         if let Some(row) = Row::of(p, &d.ty) {
-            if row.refs != 0 || arrays.carried.replace((d.id, incoming(d.id)?)).is_some() {
+            if row.refs != 0 || arrays.carried.len() == MAX_BUFFERS {
                 return None;
             }
+            arrays.carried.insert(d.id, incoming(d.id)?);
             arrays.rows.insert(d.id, row);
-        } else if target.replace(d.id).is_some() {
+        } else if matches!(d.ty, IrTy::Array(_)) && targets.len() < MAX_BUFFERS {
+            targets.insert(d.id);
+        } else {
             return None;
         }
     }
-    let mut current = target;
+    // Track each Move chain separately. A back-edge permutation would
+    // require swapping physical Slots, so require the same root at the latch.
+    let mut current: BTreeMap<_, _> = targets.iter().map(|&v| (v, v)).collect();
     let locals: BTreeSet<_> = chain
         .iter()
         .skip(1)
@@ -309,7 +323,7 @@ fn candidate(
             || bp.exits.iter().any(|e| !e.acquire.is_empty())
             || block.params.iter().any(|p| {
                 !regs.contains_key(&p.id)
-                    && Some(p.id) != current
+                    && !current.contains_key(&p.id)
                     && !arrays.rows.contains_key(&p.id)
             })
         {
@@ -334,9 +348,8 @@ fn candidate(
                     index,
                     value,
                 } => {
-                    if Some(source) != target
-                        || current != target
-                        || arrays.write.is_some()
+                    if current.remove(&source) != Some(source)
+                        || !arrays.write.insert(source)
                         || step.args.first() != Some(&Action::Move(source))
                         || !(regs.contains_key(&value) || arrays.rows.contains_key(&value))
                         || !ranges.guard(source, index, d, &mut arrays)
@@ -351,13 +364,12 @@ fn candidate(
                         return None;
                     }
                     arrays.lanes.insert(source, lane);
-                    arrays.write = Some(source);
-                    current = Some(d);
+                    current.insert(d, source);
                 }
                 &Op::Index(a, k) => {
                     if (!arrays.projections.contains_key(&a)
                         && (locals.contains(&a) || step.last_borrows.contains(&a)))
-                        || Some(a) == target && arrays.write.is_some()
+                        || arrays.write.contains(&a)
                     {
                         return None;
                     }
@@ -365,16 +377,16 @@ fn candidate(
                     let guarded = ranges.guard(a, k, d, &mut arrays);
                     if let Lane::Row(row) = lane {
                         if !guarded {
-                            if target.is_some() || arrays.carried.is_some() {
+                            if !targets.is_empty() || !arrays.carried.is_empty() {
                                 return None;
                             }
                             arrays.indirect.insert(d);
                         }
-                        if row.refs != 0 && Some(a) == target {
+                        if row.refs != 0 && targets.contains(&a) {
                             return None;
                         }
                         arrays.rows.insert(d, row);
-                        if Some(a) != target
+                        if !targets.contains(&a)
                             && let Some(arg) = ranges.argument(k)
                         {
                             arrays.invariants.insert(d, (a, arg));
@@ -396,8 +408,8 @@ fn candidate(
                         && !h.params.iter().any(|param| param.id == *x)
                         && !step.take
                         && !step.last_projection
-                        && target.is_none()
-                        && arrays.carried.is_none() =>
+                        && targets.is_empty()
+                        && arrays.carried.is_empty() =>
                 {
                     arrays.projections.insert(d, (*x, k.0));
                 }
@@ -431,7 +443,7 @@ fn candidate(
         let Exit::Jump(e) = &block.terminator.as_ref()?.kind else {
             return None;
         };
-        let mut forwarded = None;
+        let mut forwarded = Vec::new();
         for (&arg, param) in e.args.iter().zip(&f.blocks[e.target.0].params) {
             if regs.contains_key(&param.id) {
                 ranges.forward(arg, param.id);
@@ -440,24 +452,19 @@ fn candidate(
             if !bp.exits[0].args.contains(&Action::Move(arg)) {
                 return None;
             }
-            if arrays.carried == Some((param.id, arg)) && arrays.rows.contains_key(&arg) {
+            if arrays.carried.get(&param.id) == Some(&arg) && arrays.rows.contains_key(&arg) {
                 continue;
             }
-            if Some(arg) != current || forwarded.is_some() {
-                return None;
-            }
-            forwarded = Some(param.id);
+            forwarded.push((param.id, current.remove(&arg)?));
         }
-        if forwarded.is_some() {
-            current = forwarded;
-        }
+        current.extend(forwarded);
     }
     // The header edge releases dead Slots *before* dispatch. A record
     // overwritten unconditionally may be live only on the zero-trip exit.
     // Check every owner dispatch will load, including the parent Slot of a
     // projected view (the view itself is defined inside the loop).
     let inputs = &plan.blocks[l.body].inputs;
-    if arrays.carried.is_some_and(|(id, _)| !inputs.contains(&id))
+    if arrays.carried.keys().any(|id| !inputs.contains(id))
         || arrays.lanes.keys().any(|source| {
             let owner = arrays
                 .projections
@@ -474,21 +481,24 @@ fn candidate(
         .any(|v| !arrays.lanes.contains_key(v))
         || arrays.lanes.is_empty()
         || arrays.lanes.len() > MAX_BUFFERS
-        || target != arrays.write
-        || current != target
+        || targets != arrays.write
+        || targets.iter().any(|v| current.get(v) != Some(v))
         || arrays.guarded.is_empty()
         || arrays
             .carried
-            .is_some_and(|(_, arg)| !arrays.rows.contains_key(&arg))
+            .values()
+            .any(|arg| !arrays.rows.contains_key(arg))
     {
         return None;
     }
     if arrays.inclusive_stride.is_some()
-        && (arrays.lanes.len() != 1 || !matches!(arrays.lanes.get(&target?), Some(Lane::Bool)))
+        && (targets.len() != 1
+            || arrays.lanes.len() != 1
+            || !matches!(arrays.lanes.get(targets.first()?), Some(Lane::Bool)))
     {
         return None;
     }
-    let original = target.is_none()
+    let original = targets.is_empty()
         && arrays.lanes.len() == 1
         && l.array.is_some_and(|a| arrays.lanes.contains_key(&a));
     if !proofs.enabled {
@@ -497,6 +507,125 @@ fn candidate(
         }
         arrays.guarded.clear();
         arrays.safe.clear();
+    }
+    Some((chain, arrays))
+}
+
+// A single read-only match can fan out to scalar arms and rejoin at
+// the latch. Require a closed acyclic region, with no other owners,
+// cleanups or calls. No range facts flow from one arm into another.
+fn switch_loop(
+    p: &Program<Function>,
+    f: &Function,
+    l: &bounds::CountedLoop,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    plan: &abi::Frame,
+    mut chain: Vec<usize>,
+) -> Option<(Vec<usize>, Arrays)> {
+    let switch = *chain.last()?;
+    let Exit::Switch { value, .. } = f.blocks[switch].terminator.as_ref()?.kind else {
+        return None;
+    };
+    let mut arrays = Arrays::default();
+    let mut counters = BTreeSet::from([l.counter]);
+    let mut work = BTreeSet::new();
+    let mut latch = None;
+    let mut ops = 0;
+    let mut pos = 0;
+    loop {
+        let bi = chain[pos];
+        let b = &f.blocks[bi];
+        let bp = &plan.blocks[bi];
+        ops += b.instructions.len();
+        if ops > MAX_OPS
+            || b.unwind.is_some()
+            || !bp.tokens.is_empty()
+            || bp.exits.iter().any(|e| !e.acquire.is_empty())
+            || b.params.len() > 12
+            || b.params.iter().any(|d| !regs.contains_key(&d.id))
+        {
+            return None;
+        }
+        if bi != l.header {
+            for (i, step) in b.instructions.iter().zip(&bp.steps) {
+                if step.consume.is_some() || step.acquire.is_some() {
+                    return None;
+                }
+                if let Op::Index(a, k) = i.op {
+                    if bi != switch
+                        || i.result.id != value
+                        || !counters.contains(&k)
+                        || !plan.blocks[l.body].inputs.contains(&a)
+                    {
+                        return None;
+                    }
+                    let layout = enum_layout(p, &i.result.ty)?;
+                    let mut kinds = [0; 8];
+                    kinds[0] = ENUM_ROW;
+                    let row = Row {
+                        kinds,
+                        count: 1 + usize::from(layout[2]),
+                        refs: 0,
+                    };
+                    arrays.lanes.insert(a, Lane::Row(row));
+                    arrays.rows.insert(value, row);
+                    arrays.guarded.insert(value);
+                } else if !scalar::inlined(i, plan, regs)
+                    || !ir::seq::operands(&i.op)
+                        .iter()
+                        .all(|v| regs.contains_key(v))
+                {
+                    return None;
+                }
+            }
+            match &b.terminator.as_ref()?.kind {
+                Exit::Jump(e) if e.target.0 == l.header => {
+                    let k = f.blocks[l.header]
+                        .params
+                        .iter()
+                        .position(|d| d.id == l.counter)?;
+                    let inc = *e.args.get(k)?;
+                    if !l.increments.iter().any(|&(id, _)| id == inc) || latch.replace(bi).is_some()
+                    {
+                        return None;
+                    }
+                    arrays.safe.insert(inc);
+                }
+                Exit::Jump(e) if bi != switch => {
+                    if bi < switch {
+                        for (v, d) in e.args.iter().zip(&f.blocks[e.target.0].params) {
+                            if counters.contains(v) {
+                                counters.insert(d.id);
+                            }
+                        }
+                    } else if e.target.0 > bi {
+                        work.insert(e.target.0);
+                    } else {
+                        return None;
+                    }
+                }
+                Exit::Switch { cases, default, .. } if bi == switch => {
+                    for e in cases.iter().map(|c| &c.edge).chain(default) {
+                        if e.target.0 <= bi {
+                            return None;
+                        }
+                        work.insert(e.target.0);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        pos += 1;
+        if pos == chain.len() {
+            let Some(next) = work.pop_first() else { break };
+            if chain.len() >= 20 {
+                return None;
+            }
+            chain.push(next);
+        }
+    }
+    if !arrays.rows.contains_key(&value) || latch? != *chain.last()? {
+        return None;
     }
     Some((chain, arrays))
 }
@@ -514,6 +643,7 @@ fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
 #[derive(Clone, Copy)]
 pub(super) struct Buffer {
     pub lane: Lane,
+    pub owner: Value,
     pub data: Value,
     pub len: Value,
 }
@@ -524,7 +654,7 @@ pub(super) struct Promotion {
     pub guarded: BTreeSet<ValueId>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Vec<(Variable, Type)>>,
-    pub writeback: Option<(ValueId, Value)>,
+    pub writeback: Vec<(ValueId, Value)>,
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,

@@ -41,6 +41,11 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
             {
                 return None;
             }
+            if (name == shiki_syntax::TUPLE && version::Row::of(p, ty).is_some())
+                || enum_layout(p, ty).is_some()
+            {
+                return Some(Pass::RowVariant);
+            }
             let kind = match &adt.shape {
                 Shape::Record(fields)
                     if !fields
@@ -97,7 +102,8 @@ pub(super) fn convention(
             .any(|d| {
                 matches!(&d.ty, IrTy::Array(item) | IrTy::Slice(item)
                     if matches!(**item,IrTy::Int | IrTy::Bool | IrTy::F32 | IrTy::F64)
-                    || version::Row::of(p, item).is_some_and(|row| row.refs == 0))
+                    || version::Row::of(p, item).is_some_and(|row| row.refs == 0)
+                    || enum_layout(p, item).is_some())
             })
     });
     if specialized_buffer
@@ -335,7 +341,7 @@ pub(super) fn select_results(
     let mut candidates = BTreeMap::new();
     for (n, f) in p.functions.iter().enumerate() {
         let Ok(call) = &calls[n] else { continue };
-        if !matches!(call.result, Pass::Boxed(_)) {
+        if !matches!(call.result, Pass::Boxed(_) | Pass::RowVariant) {
             continue;
         }
         let [b] = &f.blocks[..] else { continue };
@@ -485,6 +491,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut load = |off| b.ins().load(I64, MemFlagsData::new(), at, off);
         match pass {
             Pass::Scalar(ty) => vec![b.ins().load(ty, MemFlagsData::new(), at, 0)],
+            Pass::RowVariant => vec![load(OWNER), load(PTR), load(LEN), load(0)],
             Pass::Boxed(5) => vec![load(OWNER), load(PTR), load(LEN)],
             Pass::Boxed(_) => vec![load(OWNER)],
             Pass::View(_) => vec![load(OWNER), load(PTR), load(LEN)],
@@ -501,8 +508,11 @@ impl<M: Module> Slots<'_, '_, M> {
         let owner = b.use_var(vars[0]);
         Some(match (pass, off) {
             (_, OWNER) => owner,
-            (Pass::Boxed(5) | Pass::View(_), PTR) | (Pass::Closure, 0) => b.use_var(vars[1]),
-            (Pass::Boxed(5) | Pass::View(_), LEN) => b.use_var(vars[2]),
+            (Pass::Boxed(5) | Pass::RowVariant | Pass::View(_), PTR) | (Pass::Closure, 0) => {
+                b.use_var(vars[1])
+            }
+            (Pass::Boxed(5) | Pass::RowVariant | Pass::View(_), LEN) => b.use_var(vars[2]),
+            (Pass::RowVariant, 0) => b.use_var(vars[3]),
             (Pass::Boxed(_), 0) => {
                 b.ins()
                     .uload32(MemFlagsData::new(), owner, shiki_rt::layout::H_TAG)
@@ -533,6 +543,14 @@ impl<M: Module> Slots<'_, '_, M> {
         let none = b.ins().iconst(I32, 0);
         let x = lanes[0];
         let (word, kind, inner, owner, ptr, len) = match pass {
+            Pass::RowVariant => (
+                lanes[3],
+                b.ins().iconst(I32, 6),
+                none,
+                x,
+                lanes[1],
+                lanes[2],
+            ),
             Pass::Boxed(5) => (z, b.ins().iconst(I32, 5), none, x, lanes[1], lanes[2]),
             Pass::Boxed(_) | Pass::Closure => {
                 let tag = if pass == Pass::Closure {
@@ -663,7 +681,12 @@ impl<M: Module> Slots<'_, '_, M> {
         use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, H_DESC, ROWS, STORAGE, TYPED};
         let ptr = self.load(source, PTR, I64);
         let flags = MemFlagsData::new();
-        if k >= 8 || !matches!(pass, Pass::Boxed(_) | Pass::View(_) | Pass::Scalar(_)) {
+        if k >= 8
+            || !matches!(
+                pass,
+                Pass::Boxed(_) | Pass::RowVariant | Pass::View(_) | Pass::Scalar(_)
+            )
+        {
             let addr = self.body.b.ins().iadd_imm_s(ptr, scalar::STRIDE * k as i64);
             return self.unpack(addr, pass);
         }
@@ -679,6 +702,32 @@ impl<M: Module> Slots<'_, '_, M> {
         );
         let first = (k * 8) as i32;
         let slot = k as i32 * STRIDE;
+        if pass == Pass::RowVariant {
+            // A TYPED field can only hold an entire variant owner. In a
+            // full Slot all four lanes may be independent (e.g. a row view).
+            let (narrow, wide, join) = (b.create_block(), b.create_block(), b.create_block());
+            for ty in pass.lanes() {
+                b.append_block_param(join, ty);
+            }
+            b.ins().brif(typed, narrow, &[], wide, &[]);
+            b.switch_to_block(narrow);
+            let h = b.ins().load(I64, flags, ptr, first);
+            let tag = b.ins().uload32(flags, h, shiki_rt::layout::H_TAG);
+            let len = b.ins().load(I64, flags, h, shiki_rt::layout::H_LEN);
+            let data = b.ins().load(I64, flags, h, shiki_rt::layout::FIELDS);
+            let literal = b
+                .ins()
+                .iadd_imm_s(h, i64::from(shiki_rt::layout::BUFFER_SIZE));
+            let data = b.ins().select(data, data, literal);
+            b.ins()
+                .jump(join, &[h.into(), data.into(), len.into(), tag.into()]);
+            b.switch_to_block(wide);
+            let args =
+                [OWNER, PTR, LEN, 0].map(|off| b.ins().load(I64, flags, ptr, slot + off).into());
+            b.ins().jump(join, &args);
+            b.switch_to_block(join);
+            return b.block_params(join).to_vec();
+        }
         if !matches!(pass, Pass::Boxed(5) | Pass::View(_)) {
             let (ty, off) = if let Pass::Scalar(ty) = pass {
                 (ty, 0)

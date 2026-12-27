@@ -388,7 +388,9 @@ static int show(Sink *file, Slot root) {
         break;
       case VARIANT:
       case RECORD:
-        c->name = display_name(v.owner);
+        c->name = enum_rows(v.owner->desc)
+            ? enum_case(v.owner->desc->name, (size_t)v.word) + 8
+            : display_name(v.owner);
         if (v.kind == RECORD && v.u.len == 1 &&
             (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10) ||
              !strncmp(c->name, "quantity_f32:", 13) || !strncmp(c->name, "@quantity_f32:", 14))) {

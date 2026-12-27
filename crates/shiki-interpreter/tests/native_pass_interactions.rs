@@ -314,3 +314,56 @@ fn main() {{
         assert_eq!(case.counts.reuse_abandoned_count, 2);
     }
 }
+
+#[test]
+fn every_mutated_array_gets_a_stride_guard() {
+    let src = r#"
+fn step(mut a: Array[Int], mut b: Array[Int], mut c: Array[Int], mut d: Array[Int], n: Int) -> Int {
+    for i in 0..<n {
+        let x = a[i]
+        let y = b[i]
+        let u = c[i]
+        let v = d[i]
+        a[i] = x + u
+        b[i] = y + v
+        c[i] = u + 1
+        d[i] = v - 1
+    }
+    a[0] + b[0] + c[0] + d[0]
+}
+fn main() {
+    let shared = [3,4]
+    assert step(shared, shared, [1,2], [5,6], 2) == 18
+    assert shared[0] == 3
+    assert step([3,4], [3,4], [1,2], [5,6], 2) == 18
+}
+"#;
+    for case in compile(src, None) {
+        let step = case.clif.split("\n}").next().unwrap();
+        // Four dispatch guards, eight generic reads and two width
+        // checks per generic write (source and destination).
+        assert_eq!(stride_loads(step), 20);
+    }
+}
+
+#[test]
+fn scalar_enum_match_uses_a_guarded_tag_and_payload() {
+    let src = r#"
+enum Op { Add(Int), Mul(Int), Boost(Int, Int) }
+fn apply(xs: Array[Op]) -> Int {
+    let mut x = 1
+    for i in 0..<xs.len() {
+        let next = match xs[i] { Op.Add(a) => x+a, Op.Mul(a) => x*a, Op.Boost(a,b) => x+a*b }
+        x = next % 1000
+    }
+    x
+}
+fn main() {
+    assert apply([Op.Add(2), Op.Mul(4), Op.Boost(3, 5)]) == 27
+}
+"#;
+    for case in compile(src, None) {
+        let apply = case.clif.split("\n}").next().unwrap();
+        assert_eq!(stride_loads(apply), 1);
+    }
+}

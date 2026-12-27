@@ -326,6 +326,7 @@ fn reserved(f: &Function) -> bool {
 
 #[derive(Default)]
 struct Known {
+    objects: BTreeMap<ValueId, (ValueId, Vec<FnId>)>,
     closures: BTreeMap<ValueId, (FnId, ValueId)>,
     text_keys: BTreeSet<ValueId>,
     has_text_probe: bool,
@@ -370,6 +371,9 @@ impl Known {
                 Op::Literal(crate::ir::Literal::Int(n)) => {
                     self.integers.insert(i.result.id, *n);
                 }
+                Op::MakeDyn { value, methods } => {
+                    self.objects.insert(i.result.id, (*value, methods.clone()));
+                }
                 Op::Closure(id, env) => {
                     self.closures.insert(i.result.id, (*id, *env));
                 }
@@ -381,8 +385,57 @@ impl Known {
         }
     }
 
+    // Only the defining SSA value proves a method table. In particular a
+    // join, a parameter or an array element may have several implementations.
+    fn devirtualize(&self, p: &Program<Function>, op: &mut Op) -> bool {
+        let Op::Call { target, args, .. } = op else {
+            return false;
+        };
+        let Callee::Dyn { receiver, method } = target else {
+            return false;
+        };
+        let Some((value, methods)) = self.objects.get(receiver) else {
+            return false;
+        };
+        let (_, slot) = p.functions[method.0].declaration.unwrap();
+        *target = Callee::Direct(methods[slot]);
+        args.insert(0, *value);
+        true
+    }
+
+    // Expand only a closed scope. The bottom-up pass has already exposed
+    // performs from small helpers. A remaining call, nested binding or other
+    // operation may observe the dynamic evidence (including masking), so
+    // leave the entire Handle installed in that case. No continuation is
+    // exposed by a Core clause: its ordinary return resumes the caller.
+    fn handled(&self, p: &Program<Function>, op: &Op) -> Option<(FnId, ValueId)> {
+        let Op::Handle(effect, body, handler) = op else {
+            return None;
+        };
+        let &(id, env) = self.closures.get(body)?;
+        let &(clause, _) = self.closures.get(handler)?;
+        let f = &p.functions[id.0];
+        let handler = &p.functions[clause.0];
+        if f.lifted != Some(LiftedKind::Lambda)
+            || handler.lifted != Some(LiftedKind::Lambda)
+            || handler.signature.effects != crate::ir::Effects::default()
+            || f.blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .any(|i| match i.op {
+                    Op::Call { .. } | Op::Handle(..) | Op::HandleGroup(..) => true,
+                    Op::Perform(e, _) => e != *effect,
+                    _ => false,
+                })
+        {
+            return None;
+        }
+        Some((id, env))
+    }
+
     fn resolve(&self, p: &Program<Function>, op: &Op) -> Option<(FnId, Option<ValueId>)> {
         match op {
+            Op::Handle(..) => self.handled(p, op).map(|(id, env)| (id, Some(env))),
             Op::Call {
                 target: Callee::Direct(id),
                 args,
@@ -538,8 +591,10 @@ fn splice(
     let b = &mut f.blocks[bi];
     let rest = b.instructions.split_off(at + 1);
     let call = b.instructions.pop().unwrap();
-    let Op::Call { args, .. } = call.op else {
-        unreachable!()
+    let (args, binding) = match call.op {
+        Op::Call { args, .. } => (args, None),
+        Op::Handle(effect, _, handler) => (vec![], Some((effect, handler))),
+        _ => unreachable!(),
     };
     let span = call.result.span;
     let unwind = b.unwind;
@@ -584,6 +639,17 @@ fn splice(
     for (i, mut block) in copies.into_iter().enumerate() {
         for inst in &mut block.instructions {
             visit_op_values_mut(&mut inst.op, rename);
+            // Substitute after renaming: the handler lives in the caller.
+            if let Some((effect, handler)) = binding
+                && let Op::Perform(e, args) = &mut inst.op
+                && *e == effect
+            {
+                inst.op = Op::Call {
+                    target: Callee::Closure(handler),
+                    args: std::mem::take(args),
+                    effects: crate::ir::Effects::default(),
+                };
+            }
         }
         let exit = &mut block.terminator.as_mut().unwrap().kind;
         visit_exit_values_mut(exit, rename);
@@ -659,6 +725,7 @@ fn simplify_closures(f: &mut Function, known: &Known, p: &Program<Function>) {
 pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
     let (post, recursive) = order(p);
     let mut remaining = MODULE;
+    let mut changed = false;
     let mut costs: Vec<_> = p
         .functions
         .iter()
@@ -678,7 +745,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             || !original.blocks.iter().any(|b| {
                 b.instructions
                     .iter()
-                    .any(|i| matches!(i.op, Op::Call { .. }))
+                    .any(|i| matches!(i.op, Op::Call { .. } | Op::Handle(..)))
             })
         {
             continue;
@@ -703,9 +770,13 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             0
         };
         let mut bi = 0;
+        let mut devirtualized = false;
         while bi < f.blocks.len() && budget > 0 {
             if live[bi] {
-                for (at, i) in f.blocks[bi].instructions.iter().enumerate() {
+                let depth = f.inline_path(bi).len() + 1;
+                for at in 0..f.blocks[bi].instructions.len() {
+                    let i = &mut f.blocks[bi].instructions[at];
+                    devirtualized |= known.devirtualize(p, &mut i.op);
                     let Some((id, env)) = known.resolve(p, &i.op) else {
                         continue;
                     };
@@ -714,7 +785,6 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                         continue;
                     }
                     let body = &p.functions[id.0];
-                    let depth = f.inline_path(bi).len() + 1;
                     if depth > DEPTH || body.inline_paths.iter().any(|v| depth + v.len() > DEPTH) {
                         continue;
                     }
@@ -739,7 +809,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             }
             bi += 1;
         }
-        if f.blocks.len() == original.blocks.len() {
+        if !devirtualized && f.blocks.len() == original.blocks.len() {
             continue;
         }
         if config.escape_analysis {
@@ -753,7 +823,8 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         if !recursive[caller] {
             costs[caller] = cost(&f, config);
         }
+        changed = true;
         p.functions[caller] = f;
     }
-    remaining != MODULE
+    changed
 }

@@ -1284,3 +1284,30 @@ fn only_reading_lengths_still_requires_a_snapshot_across_mutation() {
         assert_eq!(run.output, "7\n21\n");
     }
 }
+
+#[test]
+fn compact_variants_keep_their_own_tag_through_direct_calls() {
+    let src = r#"enum Item { Empty, One(Int), Pair(Int, Int) }
+struct Row { item: Item, pair: (Int,Int) }
+fn pass(v: Item) -> Item { v }
+fn read(r: Row) -> Item { r.item }
+fn pair(r: Row) -> (Int,Int) { r.pair }
+fn main() effects { Console } {
+  let items = [Item.Empty, Item.One(5), Item.Pair(9, 2)]
+  let pairs = [(1,2), (3,4), (5,6)]
+  for i in 0..<3 {
+    let r = Row { item: items[i], pair: pairs[i] }
+    println((pass(items[i]), read(r), pair(r)))
+  }
+}
+"#;
+    let run = heap_run(src, "inline");
+    run.result.as_ref().unwrap();
+    assert_eq!(
+        run.output,
+        "(Empty, Empty, (1, 2))\n(One(5), One(5), (3, 4))\n(Pair(9, 2), Pair(9, 2), (5, 6))\n"
+    );
+    for name in ["pass", "read", "pair"] {
+        assert!(run.of(name).frameless, "{name}");
+    }
+}

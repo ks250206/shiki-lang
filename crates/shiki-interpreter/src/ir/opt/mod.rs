@@ -13,6 +13,7 @@ mod escape;
 pub mod fusion;
 mod inline;
 pub mod metrics;
+mod rows;
 mod sroa;
 mod tco;
 
@@ -535,6 +536,9 @@ pub(crate) fn verify_with_inline_frames<'p>(
     }
     if !config.escape_analysis {
         return verify_native_counted(program, &remaining);
+    }
+    if rows::flatten(program) {
+        verify(program)?;
     }
     // CSE has forwarded the inlined return parameters. A mixed join
     // can now feed the caller's switch without another aggregate copy.

@@ -931,8 +931,25 @@ static U user_c_call(Context *, Frame *, const Site *);
 #define STAGE_ROW SHIKI_LAYOUT_STAGE_ROW
 
 static int element_desc(Slot item, Desc *d) {
-  if (item.kind == RECORD && item.owner &&
-      (storage(item.owner) == TYPED || storage(item.owner) == ROWS)) {
+  if (item.kind == VARIANT && item.owner && enum_rows(item.owner->desc)) {
+    *d = *item.owner->desc;
+    return 1;
+  }
+  const Desc *src = description(item.owner);
+  if (item.kind == VARIANT && (enum_shape(src) ||
+      (item.owner && immortal(item.owner) && src->kinds[7] == ENUM_ROW))) {
+    const char *name = display_name(item.owner);
+    const char *schema = src->name ? src->name : name + strlen(name) + 1;
+    uint8_t count = 1 + (uint8_t)schema[2];
+    *d = (Desc){.storage = ROWS, .static_depth = 1, .alignment = 8,
+                .arity = count, .stride = (uint16_t)(8 * count),
+                .kinds = {ENUM_ROW}, .name = schema};
+    if (d->stride == sizeof(Slot)) d->stride += 8;
+    return 1;
+  }
+  // Tuple Slots keep the VARIANT kind and the empty display name.
+  if (item.owner && (storage(item.owner) == TYPED || storage(item.owner) == ROWS) &&
+      (item.kind == RECORD || (item.kind == VARIANT && display_name(item.owner) && !*display_name(item.owner)))) {
     *d = *item.owner->desc;
     d->name = display_name(item.owner);
     // Dynamic rows cache their exact depth after the payload.
@@ -969,7 +986,14 @@ static int element_matches(const Desc *d, Slot item) {
     return a == b && d->arity == item.owner->desc->arity;
   }
   Desc other;
-  return element_desc(item, &other) && d->storage == other.storage &&
+  if (!element_desc(item, &other)) return 0;
+  if (enum_rows(d) || enum_rows(&other)) {
+    if (!enum_rows(d) || !enum_rows(&other)) return 0;
+    uint16_t size;
+    memcpy(&size, d->name, sizeof size);
+    return !memcmp(d->name, other.name, 2) && !memcmp(d->name, other.name, size);
+  }
+  return d->storage == other.storage &&
          d->stride == other.stride && (d->storage != ROWS ||
          (d->arity == other.arity && !memcmp(d->kinds, other.kinds, d->arity) &&
           (d->name == other.name || !strcmp(d->name, other.name))));
@@ -998,6 +1022,23 @@ static void pin_row(Frame *f, const Desc *d, const void *p) {
 // Copy the payload only, excluding stride padding and cached dynamic depth.
 static int detach_row(Frame *f, Slot *out, Slot row) {
   Desc d = *row.owner->desc;
+  if (enum_rows(&d)) {
+    const char *entry = enum_case(d.name, (size_t)row.word);
+    d.storage = TYPED;
+    d.arity = (uint8_t)*entry;
+    memcpy(d.kinds, entry + 1, 7);
+    d.kinds[7] = ENUM_ROW;
+    d.stride = (uint16_t)(d.arity ? 8 * d.arity : 8);
+    Header *h = allocate_typed(f, d, NULL);
+    if (!h) return 0;
+    h->depth = 1;
+    h->tag = (U)row.word;
+    h->len = d.arity;
+    if (d.arity) rt_copy(f->counts, h->fields, row.ptr, d.arity * 8);
+    *out = (Slot){.kind = VARIANT, .word = row.word, .owner = h,
+                  .ptr = h->fields, .u.len = d.arity};
+    return 1;
+  }
   d.storage = TYPED;
   d.stride = 0;
   for (size_t j = 0; j < d.arity; ++j) d.stride += (uint16_t)field_size(d.kinds[j]);
@@ -1007,7 +1048,7 @@ static int detach_row(Frame *f, Slot *out, Slot row) {
   h->len = d.arity;
   rt_copy(f->counts, h->fields, row.ptr, d.stride);
   pin_row(f, row.owner->desc, row.ptr);
-  *out = (Slot){.kind = RECORD, .ptr = h->fields, .owner = h, .u.len = h->len};
+  *out = (Slot){.kind = row.kind, .ptr = h->fields, .owner = h, .u.len = h->len};
   return 1;
 }
 static void drop_row(Frame *f, Header *h, size_t i) {
@@ -1027,7 +1068,12 @@ static void drop_row(Frame *f, Header *h, size_t i) {
 static void write_element(Frame *f, Header *h, size_t i, Slot v) {
   const Desc *d = h->desc;
   void *p = element_at(h, i);
-  if (d->storage == ROWS) {
+  if (enum_rows(d)) {
+    memcpy(p, &v.word, 8);
+    if (v.u.len) memmove((char *)p + 8, v.ptr, 8 * v.u.len);
+    size_t used = 8 + 8 * v.u.len;
+    memset((char *)p + used, 0, d->stride - used);
+  } else if (d->storage == ROWS) {
     size_t bytes = v.owner->desc->stride;
     if (p != v.ptr) rt_copy(f->counts, p, v.ptr, bytes);
     if (bytes != d->stride) {
@@ -1888,7 +1934,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (typed && !f->chunk->tape && (op == RECORD || op == VARIANT) &&
         (shape || typed_desc(&desc, data, r, s->ids, n))) {
       const Desc *layout = shape ? shape : &desc;
-      Header *tmp = staged && op == RECORD ? (Header *)out->ptr : NULL;
+      Header *tmp = staged && (op == RECORD || (shape && (!*data || enum_shape(shape)))) ? (Header *)out->ptr : NULL;
       Slot *spent = token ? &r[*token] : NULL;
       if (spent && spent->kind == SPENT && spent->owner &&
           storage(spent->owner) == TYPED && spent->owner->desc->stride == layout->stride &&
@@ -2002,6 +2048,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (item.owner && item.owner->layout == PAYLOAD_TEMP) {
       Header *box = allocate_shape(f, item.owner->desc, NULL);
       if (!box) goto oom;
+      box->tag = item.owner->tag;
       box->len = item.u.len;
       box->depth = item.owner->depth;
       rt_copy(f->counts, box->fields, item.ptr, box->desc->stride);

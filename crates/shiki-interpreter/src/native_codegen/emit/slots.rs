@@ -159,6 +159,13 @@ struct Slots<'a, 'b, M> {
     elided: (usize, usize),
 }
 impl Runtime {
+    fn indirect(&self, n: usize, ordinary: FuncId) -> Option<FuncId> {
+        if self.direct[n].is_some() {
+            self.vtable.get(&n).copied()
+        } else {
+            self.target(n, ordinary)
+        }
+    }
     /// A missing tracked target is never a license to call the primal.
     fn target(&self, n: usize, ordinary: FuncId) -> Option<FuncId> {
         if self.tracked.is_empty() {
@@ -299,7 +306,7 @@ impl<M: Module> Body<'_, '_, M> {
                 data.define(vec![0; size].into_boxed_slice());
                 data.set_align(8);
                 for (j, &ordinary) in functions.iter().enumerate() {
-                    let Some(function) = self.rt.target(j, ordinary) else {
+                    let Some(function) = self.rt.indirect(j, ordinary) else {
                         continue;
                     };
                     let r = self.m.declare_func_in_data(function, &mut data);
@@ -1115,6 +1122,15 @@ impl<M: Module> Slots<'_, '_, M> {
         let op = if op == 3 || (op == 6 && args.is_empty() && matches!(i.op, Op::Variant(..))) {
             let text = op == 3;
             data = literal_header(text, imm, &data, step.consume.is_some());
+            if !text && let Some(schema) = enum_layout(p, &i.result.ty) {
+                // Preserve the immortal Header even in an enum with payloads.
+                // Its embedded Buffer descriptor identifies the trailing table.
+                use shiki_rt::layout::{DESC_KINDS, LANE_WIDTH};
+                let start = if step.consume.is_some() { 0 } else { 4 };
+                data[start + (LANE_WIDTH + DESC_KINDS) as usize + 7] = ENUM_ROW;
+                data.push(0);
+                data.extend(schema);
+            }
             if text { 261 } else { 262 }
         } else {
             op
@@ -1214,7 +1230,7 @@ impl<M: Module> Slots<'_, '_, M> {
         if matches!(op & !(128 | REUSE | TAKE), 4..=6 | 17 | 18) {
             code |= shiki_rt::layout::TYPED_VALUE as usize;
         }
-        if self.stage_row && matches!(i.op, Op::Record(_)) {
+        if self.stage_row {
             // A row can be consumed directly from this stack block.
             // C boxes it on a layout mismatch before publishing the new array.
             let dst = self.address(i.result.id);
@@ -1491,6 +1507,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     config: NativeOptConfig,
     proofs: Proofs,
     compress: bool,
+    indirect_entry: bool,
 ) -> Result<(), Error> {
     let option_repr = config.option_repr;
     let f = &p.functions[n];
@@ -1503,7 +1520,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
     // The caller and this body read the same plan (#610).
-    let direct = rt.direct[n].clone();
+    let direct = if indirect_entry {
+        None
+    } else {
+        rt.direct[n].clone()
+    };
     let frameless = direct.is_some();
     let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
     let mut returns = vec![];
@@ -1805,7 +1826,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         &facts,
         &f.signature.item.name,
         direct.as_ref(),
-        body.rt.exclusions[n].clone(),
+        if indirect_entry {
+            Some(Exclusion::Root("dynamic-method", None))
+        } else {
+            body.rt.exclusions[n].clone()
+        },
         identity,
     ));
     let size = map.size;
@@ -2132,7 +2157,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 && block.instructions.get(at + 1).is_some_and(|next|
                     matches!(next.op, Op::Update { value, .. } | Op::Push(_, value) if value == d.id)
                     && bp.steps[at + 1].args.contains(&Action::Move(d.id)));
+            if layout.is_none()
+                && s.rc
+                && !tracking
+                && matches!(&inst.op, Op::Variant(_, args) if !args.is_empty())
+                && enum_layout(p, &d.ty).is_some()
+                && staged_variant(f, plan, bi, at, d.id)
+            {
+                s.stage_row = true;
+            }
             s.row_target = if s.stage_row
+                && matches!(inst.op, Op::Record(_))
                 && !tracking
                 && let Op::Update { source, index, .. } = block.instructions[at + 1].op
                 && bp.steps[at + 1].args.first() == Some(&Action::Move(source))
@@ -2147,7 +2182,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 index,
                 value,
             } = inst.op
-                && active.is_some_and(|v| v.arrays.write == Some(source))
+                && active.is_some_and(|v| v.arrays.write.contains(&source))
             {
                 s.promoted_update(source, index, value);
                 continue;
@@ -2464,12 +2499,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         let sig = b.func.import_signature(signature);
                         let mut callee = b.ins().iconst(ptr, 0);
                         for (j, &ordinary) in out.functions.iter().enumerate() {
-                            let Some(id) = s.body.rt.target(j, ordinary) else {
+                            let Some(id) = s.body.rt.indirect(j, ordinary) else {
                                 continue;
                             };
                             let candidate = &p.functions[j];
-                            if s.body.rt.direct[j].is_some()
-                                || candidate.declaration.is_some()
+                            if candidate.declaration.is_some()
                                 || candidate.lifted.is_some()
                                     != matches!(target, Callee::Closure(_))
                                 || candidate.signature.params.len() != args.len()
@@ -2688,7 +2722,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     let status = s.operation(site, 125);
                     s.check(status, failure);
                 }
-                let tag = s.tag(*value, plan.values[value]);
+                let tag = if let Some(vars) = s.promoted.rows.get(value) {
+                    s.body.b.use_var(vars[0].0)
+                } else {
+                    s.tag(*value, plan.values[value])
+                };
                 for case in cases {
                     let yes = s.body.b.create_block();
                     let no = s.body.b.create_block();
@@ -2780,14 +2818,28 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // have no runtime owners, tokens or cleanup until the normal exit.
             if let Some(v) = active {
                 if let Some(&dest) = v.blocks.get(&e.target.0) {
-                    if bi == v.latch
-                        && let Some((dst, src)) = v.arrays.carried
-                    {
-                        for ((to, _), (from, _)) in
-                            s.promoted.rows[&dst].iter().zip(&s.promoted.rows[&src])
-                        {
-                            let value = s.body.b.use_var(*from);
-                            s.body.b.def_var(*to, value);
+                    if let Some(src) = selector {
+                        for (k, &dst) in edge.dst[..edge.payload].iter().enumerate() {
+                            let bits = s.body.b.use_var(s.promoted.rows[&src][1 + k].0);
+                            let value = if s.regs[&dst].ty == F64 {
+                                s.body.b.ins().bitcast(F64, MemFlagsData::new(), bits)
+                            } else {
+                                bits
+                            };
+                            s.define(dst, value);
+                        }
+                    }
+                    if bi == v.latch {
+                        let mut lanes = Vec::new();
+                        for (&dst, &src) in &v.arrays.carried {
+                            for ((to, _), (from, _)) in
+                                s.promoted.rows[&dst].iter().zip(&s.promoted.rows[&src])
+                            {
+                                lanes.push((*to, s.body.b.use_var(*from)));
+                            }
+                        }
+                        for (to, value) in lanes {
+                            s.body.b.def_var(to, value);
                         }
                     }
                     for (id, value) in copies {
@@ -2796,7 +2848,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.body.b.ins().jump(dest, &[]);
                     continue;
                 }
-                if let Some((id, ptr)) = s.promoted.writeback {
+                for (id, ptr) in s.promoted.writeback.clone() {
                     s.store_row(id, ptr);
                 }
             }
@@ -2927,6 +2979,89 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     Ok(())
 }
 
+// An if-expression often forwards the constructor through one or
+// more joins before Push. The temporary cannot be observed, retained,
+// overwritten by another constructor, or reach a second consumer.
+fn staged_variant(
+    f: &Function,
+    plan: &abi::Frame,
+    mut bi: usize,
+    at: usize,
+    mut id: ValueId,
+) -> bool {
+    let mut pos = at + 1;
+    for _ in 0..8 {
+        let b = &f.blocks[bi];
+        let bp = &plan.blocks[bi];
+        if let Some(i) = b.instructions.get(pos) {
+            return matches!(i.op, Op::Push(_, v) | Op::Update {value:v,..} if v == id)
+                && bp.steps[pos].args.contains(&Action::Move(id));
+        }
+        let Exit::Jump(e) = &b.terminator.as_ref().unwrap().kind else {
+            return false;
+        };
+        let Some(k) = e.args.iter().position(|&v| v == id) else {
+            return false;
+        };
+        if e.args.iter().filter(|&&v| v == id).count() != 1
+            || !bp.exits[0].args.contains(&Action::Move(id))
+        {
+            return false;
+        }
+        bi = e.target.0;
+        id = f.blocks[bi].params[k].id;
+        pos = 0;
+    }
+    false
+}
+
+// The eighth unused kind byte of a scalar variant marks a trailing
+// relocation-free table. Each entry has one arity byte, seven scalar
+// kinds, then the NUL-terminated variant name. See memory.c.
+const ENUM_ROW: u8 = 255;
+
+fn enum_layout(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
+    let IrTy::Adt(id, args) = ty else { return None };
+    let adt = &p.adts[id.0];
+    let Shape::Enum(cases) = &adt.shape else {
+        return None;
+    };
+    if cases.len() > 16
+        || abi::is_builtin_option_adt(adt)
+        || abi::is_builtin_result_adt(adt)
+        || adt.item.name == "@Complex"
+    {
+        return None;
+    }
+    let mut table = vec![0u8; 3];
+    for (tag, (_, fields)) in cases.iter().enumerate() {
+        let name = variant_name(p, *id, tag);
+        if fields.len() > 7 || matches!(name.first(), None | Some(b'@' | b'$' | b'<')) {
+            return None;
+        }
+        table[2] = table[2].max(fields.len() as u8);
+        let mut entry = [0u8; 8];
+        entry[0] = fields.len() as u8;
+        for (k, field) in fields.iter().enumerate() {
+            entry[k + 1] = match ir::subst(&field.ty, args) {
+                IrTy::Int => 1,
+                IrTy::Bool => 2,
+                IrTy::Char => 35,
+                IrTy::F64 => 79,
+                IrTy::F32 => 122,
+                IrTy::Unit => 0,
+                _ => return None,
+            };
+        }
+        table.extend(entry);
+        table.extend(name);
+        table.push(0);
+    }
+    let size = u16::try_from(table.len()).ok()?;
+    table[..2].copy_from_slice(&size.to_ne_bytes());
+    (table[2] > 0).then_some(table)
+}
+
 /// A static Desc has no relocation. Its name follows its null name word.
 /// The runtime verifies fields with more than one physical representation
 /// (including tracked floats, byte views and unboxed variants).
@@ -2935,17 +3070,21 @@ fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec
         DESC_ALIGN, DESC_ARITY, DESC_DEPTH, DESC_KINDS, DESC_REFS, DESC_SIZE, STORAGE, TYPED,
         VIEW_SIZE,
     };
-    if matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0)) {
-        return None;
-    }
-    let IrTy::Adt(id, _) = i.result.ty else {
+    let IrTy::Adt(id, ref args) = i.result.ty else {
         return None;
     };
+    let tuple = p.adts[id.0].item.name == shiki_syntax::TUPLE;
+    if tuple {
+        version::Row::of(p, &i.result.ty)?;
+    } else if matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0)) {
+        return None;
+    }
     let fields = match (&p.adts[id.0].shape, &i.op) {
         (Shape::Record(fields), Op::Record(_)) => fields,
         (Shape::Enum(cases), Op::Variant(tag, _)) => &cases[tag.0].1,
         _ => return None,
     };
+    let layout = enum_layout(p, &i.result.ty);
     if fields.is_empty() || fields.len() > 8 {
         return None;
     }
@@ -2956,7 +3095,12 @@ fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec
     bytes[DESC_ALIGN as usize] = 8;
     let mut stride = 0u16;
     for (j, f) in fields.iter().enumerate() {
-        let kind = match f.ty {
+        let ty = if tuple || layout.is_some() {
+            ir::subst(&f.ty, args)
+        } else {
+            f.ty.clone()
+        };
+        let kind = match ty {
             IrTy::Unit => 0,
             IrTy::Int => 1,
             IrTy::Bool => 2,
@@ -2988,5 +3132,9 @@ fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec
     bytes[..2].copy_from_slice(&stride.to_ne_bytes());
     bytes.extend_from_slice(name);
     bytes.push(0);
+    if let Some(layout) = layout {
+        bytes[DESC_KINDS as usize + 7] = ENUM_ROW;
+        bytes.extend(layout);
+    }
     Some(bytes)
 }
