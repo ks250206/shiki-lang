@@ -45,7 +45,7 @@ UNSUPPORTED_FIELDS = ["target", "operation", "reason", "adr", "expected_diagnost
 UNSUPPORTED_KINDS = ["impossible", "out_of_scope"]
 
 LISTENERS = ["Http.listen", "Http.serve_once", "WebSocket.accept"]
-CONNECTIONS = ["Ai.embed", "Http.connect", "Http.get", "Http3.request", "Tcp.connect", "Tcp.exchange",
+CONNECTIONS = ["Ai.embed", "Http.send", "Http.get", "Http3.request", "Tcp.connect", "Tcp.exchange",
                "WebRtc.loopback", "WebSocket.connect"]
 DATABASES = ["EventStore.load", "Sql.query_int", "Sql.transaction"]
 # Every (target, operation, kind, ADR) that ADR 0363 lets be unsupported. An operation joins this list

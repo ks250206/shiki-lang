@@ -33,7 +33,7 @@ DIRECT = {"command": "build", "target": "wasm-gc", "requestedPipeline": "auto", 
           "events": [OUTPUT]}
 # ADR 0363. Written out again, so that a change of the list in wasm_matrix.py has to be made twice.
 ALLOWED = {
-    ("wasm", "Ai.embed", "impossible", "0337"), ("wasm", "Http.connect", "impossible", "0337"),
+    ("wasm", "Ai.embed", "impossible", "0337"), ("wasm", "Http.send", "impossible", "0337"),
     ("wasm", "Http.get", "impossible", "0337"), ("wasm", "Http.listen", "impossible", "0337"),
     ("wasm", "Http.serve_once", "impossible", "0337"), ("wasm", "Http3.request", "impossible", "0337"),
     ("wasm", "Tcp.connect", "impossible", "0337"), ("wasm", "Tcp.exchange", "impossible", "0337"),
@@ -72,15 +72,15 @@ def built(target="wasm-gc", **changes):
             **changes}
 
 
-def refused(target, diag, **changes):
+def refused(target, diag, feature="Tcp.connect", **changes):
     """The complete evidence of Stage 2 refusing an operation."""
     span = {k: diag.get(k) for k in ("file", "startByte", "endByte")}
-    events = [{"event": "stage2_rejected", "by": "stage2", "feature": "Tcp.connect", "code": diag["code"], "span": span,
+    events = [{"event": "stage2_rejected", "by": "stage2", "feature": feature, "code": diag["code"], "span": span,
                "phase": "generate", "line": 1, "column": 1}]
     return built(target, exit=1, diagnostic=diag, published=False, publishedBytes=None, sha256=None, format=None,
                  entryPoint=None, bundled=None,
                  route=route(target=target.split(":")[0], actualRoute="unsupported", events=events,
-                             feature="Tcp.connect", line=1, column=1), **changes)
+                             feature=feature, line=1, column=1), **changes)
 
 
 def bundled(**changes):
@@ -1333,6 +1333,18 @@ class Evaluation(unittest.TestCase):
                     else:
                         self.assertEqual(matrix.load(argv[argv.index("--policy") + 1]), grants)
 
+    def test_preview1_web_client_refuses_the_send_operation(self):
+        self.source = 'let c = await Http.connect("example.org:80")?\nawait web.send(c, req)'
+        self.use("wasm", "intentional_unsupported", unsupported=dict(UNSUPPORTED, operation="Http.send"))
+        start = self.source.index("await web.send")
+        diag = {"code": "SHK-B001", "message": "unsupported WASI network operation Http.send (requires --target wasip2)",
+                "file": "a.shiki", "startByte": start, "endByte": len(self.source)}
+        for change, status in [({}, "pass"), ({"message": "unsupported Http.connect"}, "mismatch"),
+                               ({"startByte": 8, "endByte": start - 2}, "mismatch")]:
+            observed = {**diag, **change}
+            self.raw = {"build": refused("wasm", observed, feature=observed["message"])}
+            self.assertStatus(status)
+
     def test_typed_cli_refusal_requires_the_authored_parse_call(self):
         self.source = "import std.cli as cli\nasync fn main() { let a: Args = await cli.parse()? }"
         rule = {"operation": "Cli.args", "expected_diagnostic": "SHK-B001"}
@@ -1342,9 +1354,7 @@ class Evaluation(unittest.TestCase):
                 "code": "SHK-B001", "message": "std.cli.parse requires Cli.args, unavailable on wasm-gc"}
         for change, expected in [({}, "pass"), ({"startByte": 0}, "mismatch"),
                                  ({"message": "unknown value 'std.cli.parse'"}, "mismatch")]:
-            made = refused("wasm-gc", {**diag, **change})
-            trace = made["route"]
-            trace["feature"] = trace["events"][0]["feature"] = diag["message"]
+            made = refused("wasm-gc", {**diag, **change}, feature=diag["message"])
             self.raw = {"build": made}
             self.assertStatus(expected)
 

@@ -95,7 +95,7 @@ Wasm 系ビルド（`--target` 省略、`wasm`、`wasip2`、`wasm-gc`）がホ�
 | 操作 | ターゲット | 区分 | 理由 | 根拠 ADR | 期待診断 | 担当 / 見直し条件（`tests/wasm-matrix/manifest.json` と 1:1 対応） |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasm` | `impossible` | WASI Preview 1 にリスナーソケット API が存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / Preview 1 廃止時 |
-| `Ai.embed`、`Http.connect`、`Http.get`、`Http3.request`、`Tcp.connect`、`Tcp.exchange`、`WebRtc.loopback`、`WebSocket.connect` | `wasm` | `impossible` | WASI Preview 1 に外向きソケット／HTTP 接続 API が存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / Preview 1 廃止時 |
+| `Ai.embed`、`Http.get`、`Http.send`、`Http3.request`、`Tcp.connect`、`Tcp.exchange`、`WebRtc.loopback`、`WebSocket.connect` | `wasm` | `impossible` | WASI Preview 1 に外向きソケット／HTTP 接続 API が存在しない | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / Preview 1 廃止時 |
 | `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasip2:cli` | `out_of_scope` | サーバー待ち受けはホスト（`wasip2:http` の `wasi:http/incoming-handler`）が担う | [ADR 0337](0337-wasi-http-and-sockets-components.md) | `SHK-B001` | `#649` / `wasi:http/proxy` または受信ソケット要件改定時 |
 | `Http.listen`、`Http.serve_once`、`WebSocket.accept` | `wasm-gc` | `out_of_scope` | `wasm-gc` ホストはリスナーソケットを提供しない | [ADR 0363](0363-wasm-target-matrix.md) | `SHK-B001` | `#634` / `wasm-gc` ホスト要件改定時 |
 | 型付き `std.cli.parse` の `Cli.args` | `wasm-gc` | `out_of_scope` | ホストにコマンド引数の規約がない。WASI 両コマンドは引き続き必須 | [ADR 0457](0457-cli-parse-static-schema.md) | `SHK-B001` | `#829` / Wasm-GC ホストに引数を追加するとき |

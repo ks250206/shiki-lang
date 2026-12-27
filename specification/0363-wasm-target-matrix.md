@@ -132,11 +132,15 @@ Phase 15 では次だけを認める。単なる未実装をここに加えて�
 | --- | --- | --- | --- |
 | 接続の待ち受け（`Http.listen`、`Http.serve_once`、`WebSocket.accept`） | `wasm` | `impossible` | ADR 0337 |
 | 同上 | `wasip2`、`wasm-gc` | `out_of_scope` | ADR 0337、本 ADR |
-| 外向きの通信（`Ai.embed`、`Http.connect`、`Http.get`、`Http3.request`、`Tcp.connect`、`Tcp.exchange`、`WebRtc.loopback`、`WebSocket.connect`） | `wasm` | `impossible` | ADR 0337 |
+| 外向きの通信（`Ai.embed`、`Http.get`、`Http.send`、`Http3.request`、`Tcp.connect`、`Tcp.exchange`、`WebRtc.loopback`、`WebSocket.connect`） | `wasm` | `impossible` | ADR 0337 |
 | 型付き `std.cli.parse` が使う `Cli.args`（呼び出し位置は `cli.parse()`） | `wasm-gc` | `out_of_scope` | [ADR 0457](0457-cli-parse-static-schema.md) |
 | HTTP プロキシからのファイル操作（`FileSystem`） | `wasip2:http` | `impossible` | ADR 0337 |
 | SQLite（`Sql.query_int`、`Sql.transaction`、`std.eventstore` が使う `EventStore.load`） | 3 つ全て | `out_of_scope` | 本 ADR |
 | `extern "C"` の静的ライブラリ | 3 つ全て | `out_of_scope` | [ADR 0350](0350-user-extern-c-ffi.md) |
+
+[ADR 0459](0459-wasip2-hostname-https-and-web-client.md) により、`examples/web/client.shiki` の
+`Http.connect` は仮想クライアントを作る。Preview 1 では最初の `web.send` で通信を拒否するため、
+その呼び出し位置と診断中の `Http.send` を検査する。対象、分類、必須件数は変わらない。
 
 `wasm` の通信は、権限の有無にかかわらず静的に拒否する。WASI Preview 1 には、ソケットを作る、または
 接続する呼び出しがなく、生成とリンクの時点で利用できる機能が存在しない。権限の方針（policy）は、
