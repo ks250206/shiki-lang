@@ -8225,6 +8225,9 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
   if let Some(r) = st.g.records.get(owner) {
     for (index, f) in r.fields.iter().enumerate() {
       if name == "Default" && r.source.fields[index].default_value != None { continue }
+      // ADR 0440 permits BigInt inside a structural key. BigInt itself
+      // still has no Hash instance for direct Map and Set keys.
+      if name == "Hash" && f.ty == Ty.TyNamed("std.exact.BigInt", []) { continue }
       fields = fields.push((f.name, f.ty))
     }
   } else if name == "Ord" || name == "Hash" {

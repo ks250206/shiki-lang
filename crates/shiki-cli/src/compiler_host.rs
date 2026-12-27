@@ -2524,6 +2524,19 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             publish(&output, &bytes)
                 .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;
             published(bytes.len());
+            if !run && *target == "wasm-gc" && by == By::Stage2 {
+                // The Stage 2 service prints this reply. The host driver prints its own.
+                let mut result = status(true);
+                result[1] = if json {
+                    use sha2::{Digest, Sha256};
+                    let record =
+                        build_record(target, target, format!("{:x}", Sha256::digest(&bytes)));
+                    format!("{record}\n")
+                } else {
+                    format!("{out}\n")
+                };
+                return Ok(result);
+            }
             if !run && json && *target == "wasip2" {
                 use sha2::{Digest, Sha256};
                 let record = build_record(target, WASIP2, format!("{:x}", Sha256::digest(&bytes)));

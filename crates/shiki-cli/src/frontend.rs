@@ -130,7 +130,7 @@ fn find_manifest_root(entry: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
-fn stale_wasm_build_target(
+fn wasm_build_paths(
     flags: &[String],
     stage2_direct: bool,
 ) -> Option<(std::path::PathBuf, Option<&Path>)> {
@@ -177,6 +177,14 @@ fn stale_wasm_build_target(
         entry_path.and_then(find_manifest_root)
     };
     let dest = wasm_build_destination(entry_path, package_root.as_deref(), output);
+    Some((dest, entry_path))
+}
+
+fn stale_wasm_build_target(
+    flags: &[String],
+    stage2_direct: bool,
+) -> Option<(std::path::PathBuf, Option<&Path>)> {
+    let (dest, entry_path) = wasm_build_paths(flags, stage2_direct)?;
     if dest
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("shiki"))
@@ -972,11 +980,30 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 .map(|a| a[1].as_str()),
             None | Some("wasm" | "wasip2" | "wasm-gc")
         );
-    let host = !wasm_build && env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
     let pipeline = *selected.as_ref().unwrap_or(&Requested::Auto);
+    let gc_build = wasm_build && flags.windows(2).any(|a| a == ["--target", "wasm-gc"]);
+    let host = (!wasm_build || (gc_build && pipeline == Requested::Core))
+        && env::var(crate::pipeline::FORCE_LEGACY_ENV).as_deref() == Ok("1");
     let (request, preflight) = request(args, host, pipeline)?;
     if let Err((opt, value)) = selected {
         return Some(crate::invalid_value(opt, Some(&value), Requested::VALUES));
+    }
+    if gc_build
+        && !preflight
+        && let Some((dest, entry)) = wasm_build_paths(flags, true)
+        && let Err(d) = crate::backend::wasmgc::check_destination(
+            entry.unwrap_or(Path::new("main.shiki")),
+            &dest,
+        )
+    {
+        crate::pipeline::unsupported("build", "wasm-gc", &d);
+        return Some(crate::report(
+            "wasm-gc",
+            "",
+            d,
+            flags.windows(2).any(|a| a == ["--format", "json"])
+                || flags.iter().any(|a| a == "--format=json"),
+        ));
     }
     if native && !preflight {
         if !flags
@@ -1287,10 +1314,11 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             let source = std::fs::read_to_string(path).unwrap_or_default();
             if ordinary_standalone(&source) {
                 let imports = crate::imports::parse_imports(&source).unwrap_or_default();
-                // Keep parallel programs on the embedded compiler's Core route.
+                // Parallel programs and JS Soa lowering need the embedded Core route.
                 // This is only a routing hint. Both checkers resolve the receiver.
                 if !source.contains("par_")
                     && !source.contains("Parallel")
+                    && !(target == Some("js") && source.contains("Soa"))
                     && (target == Some("js")
                         || !imports.iter().any(|i| {
                             shiki_compiler::compiler_host::provider_source(&i.path).is_some()

@@ -8,7 +8,7 @@ use shiki_compiler::compiler_host::compute;
 use shiki_compiler::compiler_host::sites::{Site, nearest, position};
 use std::io::Write;
 
-pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fallible<()> {
+pub fn check_destination(entry: &Path, dest: &Path) -> Fallible<()> {
     if dest == entry
         || dest.extension().is_some_and(|e| e == "shiki")
         || dest.is_symlink()
@@ -24,6 +24,11 @@ pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fall
             "refusing to overwrite source or symlink",
         ));
     }
+    Ok(())
+}
+
+pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fallible<()> {
+    check_destination(entry, dest)?;
     let parent = output_parent(dest)?;
     let mut tmp = crate::output_file(parent, 0o666).map_err(|e| output_error(dest, e))?;
     tmp.write_all(bytes).map_err(|e| output_error(dest, e))?;
