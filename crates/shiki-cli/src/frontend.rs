@@ -1631,12 +1631,12 @@ mod tests {
 
     #[test]
     fn bindings_preflight_the_entry_then_use_the_host() {
-        for flags in [
-            "--target js --bindings typescript",
-            "--bindings=python",
-            "--bindings rust",
-            "--bindings csharp",
-        ] {
+        let (args, preflight) =
+            route("build --target js --bindings typescript -o out lib.shiki").unwrap();
+        assert!(preflight);
+        assert_eq!(args, ["check", "--for-host-meta", "build:js", "lib.shiki"]);
+
+        for flags in ["--bindings=python", "--bindings rust", "--bindings csharp"] {
             let (args, preflight) = route(&format!("build {flags} -o out lib.shiki")).unwrap();
             assert!(preflight);
             assert_eq!(args, ["check", "lib.shiki"]);

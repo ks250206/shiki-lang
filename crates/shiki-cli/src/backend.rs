@@ -1133,7 +1133,7 @@ mod snapshot_tests {
             },
         )
         .unwrap();
-        let snapshot = package_snapshot(&report.original, &report.modules, None).unwrap();
+        let snapshot = package_snapshot(&report.original, &report.modules, None, false).unwrap();
         let fields: Vec<_> = snapshot.split('\0').collect();
         let (records, remainder) = fields.as_chunks::<4>();
         assert!(remainder.is_empty());
