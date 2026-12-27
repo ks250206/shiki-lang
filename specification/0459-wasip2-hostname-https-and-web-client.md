@@ -464,9 +464,10 @@ future・応答の順に所有しているものだけを 1 回解放する。�
 [component-helper](../crates/shiki-component-helper/Cargo.toml) と同様に
 独立した `[workspace]` と Cargo.lock を持ち、[ルート](../Cargo.toml) の
 `workspace.exclude` に加える。配布物、通常ビルド、ルート Cargo.lock に含めない。
-`wasmtime`、`wasmtime-wasi`、`wasmtime-wasi-http` はいずれも `=51.0.0` に固定し、
-CI の CLI と HTTP の処理・フック API を揃える。別用途の component-helper の
-エンジン版には追随しない。CLI 更新時はこの固定と Host の挙動を同時に再検証する。
+試験専用ホストは `cargo audit --deny warnings` を通すため、セキュリティ修正を含む
+`=51.0.2` に `wasmtime`、`wasmtime-wasi`、`wasmtime-wasi-http` の 3 件を固定する。
+CI の Wasmtime CLI は 51.0.0 を維持する。別用途の component-helper のエンジン版には
+追随しない。CLI 更新時はこの固定と Host の挙動を同時に再検証する。
 
 [ci.yml](../.github/workflows/ci.yml) の `linux-wasi-test-build` で依存を
 事前取得し、独立 manifest から `--locked --offline` で一度ビルドする。
@@ -480,8 +481,8 @@ RustSec 検査、警告・除外の検査、依存数と SHA-256 の記録を行
 の既定送信処理は組み込みの Web PKI ルートを使う。環境変数で自己署名 CA を
 追加できると仮定しない。次の二経路を必須とする。
 
-- テスト専用の Wasmtime 51 ホストで実際のコンポーネントをロードする。
-  [WasiHttpHooks::send_request](https://github.com/bytecodealliance/wasmtime/blob/v51.0.0/crates/wasi-http/src/ctx.rs)
+- 試験専用の Wasmtime 51.0.2 ホストで実際のコンポーネントをロードする。
+  [WasiHttpHooks::send_request](https://github.com/bytecodealliance/wasmtime/blob/v51.0.2/crates/wasi-http/src/ctx.rs)
   で送信回数と authority を記録し、テスト名 `api.test`、`other.test`、
   `xn--bcher-kva.test`、平文用の `plain.example.org` だけを
   ループバックに割り当てる。別プロセスのローカル TLS サーバーを
