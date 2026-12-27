@@ -3,7 +3,11 @@
 Uses only the Python standard library so it runs in clean environments without PyYAML.
 """
 import importlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -457,6 +461,71 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertTrue(
             any("bench_stage2_native.py" in step.get("run", "") for step in self.jobs["native-baseline"]["steps"])
         )
+
+    def test_core_growth_review_is_wired_into_every_bootstrap_workflow(self):
+        # ADR 0446. CI, release and scheduled timing accept the same reviewed commit.
+        found = {}
+        for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+            for name, job in _load_yaml(path)["jobs"].items():
+                for step in job.get("steps", []):
+                    if "selfhost_bootstrap.py --release" not in step.get("run", ""):
+                        continue
+                    found.setdefault(path.name, []).append(name)
+                    if path.name == "native-perf.yml":
+                        # It builds two commits. The next test checks each waiver.
+                        self.assertNotIn("SHIKI_CORE_GROWTH_REVIEWED", step["env"])
+                        self.assertEqual(step["env"]["REVIEWED_SHA"], "${{ vars.SHIKI_CORE_REVIEWED_SHA }}")
+                        continue
+                    self.assertEqual(
+                        step.get("env", {}).get("SHIKI_CORE_GROWTH_REVIEWED"),
+                        "${{ vars.SHIKI_CORE_REVIEWED_SHA == github.sha && '1' || '0' }}",
+                        f"{path.name}: {name}",
+                    )
+        self.assertEqual(
+            found,
+            {
+                "ci.yml": ["selfhost-bootstrap"],
+                "native-perf.yml": ["measure"],
+                "release.yml": ["selfhost-bootstrap"],
+            },
+        )
+
+    @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "the step runs in bash on Linux")
+    def test_native_perf_waives_core_growth_per_worktree(self):
+        # ADR 0446. Run the real step with stub tools and record the waiver each bootstrap receives.
+        steps = _load_yaml(WORKFLOWS_DIR / "native-perf.yml")["jobs"]["measure"]["steps"]
+        script = next(s["run"] for s in steps if "selfhost_bootstrap.py" in s.get("run", ""))
+        stubs = """
+git() {
+  case "$*" in
+    "worktree add"*) mkdir ../baseline ;;
+    "-C . rev-parse HEAD") echo candidate-sha ;;
+    "-C ../baseline rev-parse HEAD" | "rev-parse --verify"*) echo baseline-sha ;;
+    *) echo "unexpected git $*" >&2; return 1 ;;
+  esac
+}
+cargo() { :; }
+python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
+"""
+        for reviewed, candidate, baseline in (
+            ("candidate-sha", 1, 0),
+            ("baseline-sha", 0, 1),
+            ("other-sha", 0, 0),
+            ("", 0, 0),
+        ):
+            with self.subTest(reviewed=reviewed), tempfile.TemporaryDirectory() as folder:
+                tree = Path(folder) / "candidate"
+                tree.mkdir()
+                result = subprocess.run(
+                    ["bash", "-e", "-c", stubs + script],
+                    cwd=tree,
+                    env={"PATH": os.environ["PATH"], "BASELINE": "HEAD~20", "REVIEWED_SHA": reviewed},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), [f"candidate={candidate}", f"baseline={baseline}"])
 
     def test_nextest_archive_build_once_and_zero_compile_shards(self):
         build_runs = "\n".join(s.get("run", "") for s in self.jobs["linux-test-build"]["steps"])

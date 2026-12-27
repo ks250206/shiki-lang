@@ -184,7 +184,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - run: |
+      - name: Bootstrap and check Stage 2 Core instance limits
+        env:
+          # ADR 0446. A waiver applies only to the reviewed commit.
+          SHIKI_CORE_GROWTH_REVIEWED: ${{ vars.SHIKI_CORE_REVIEWED_SHA == github.sha && '1' || '0' }}
+        run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage1 target/selfhost-bootstrap/stage1 --keep-stage2 target/selfhost-bootstrap/stage2 --keep-stage2-standalone target/selfhost-bootstrap/standalone --keep-stage2-artifacts dist/stage2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

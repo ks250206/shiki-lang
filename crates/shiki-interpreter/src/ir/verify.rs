@@ -1146,6 +1146,23 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                 let source_ty = self.use_value(b, position, *source);
                 self.array_with(b, position, *source, source_ty, *value, ty, result);
             }
+            Op::NativeCallCheck(id) => {
+                self.function_known(*id);
+                self.same(r, &IrTy::Unit, ty);
+            }
+            Op::NativeText(parts) => {
+                if parts.len() < 2 {
+                    self.arity(r, 2, parts.len());
+                }
+                for &v in parts {
+                    if let Some(found) = self.use_value(b, position, v)
+                        && !matches!(found, IrTy::String | IrTy::Int | IrTy::F32 | IrTy::F64)
+                    {
+                        self.shape(Some(v), "string or number", found);
+                    }
+                }
+                self.same(r, &IrTy::String, ty);
+            }
             Op::Concat(x, y) => {
                 self.expect(b, position, *x, &IrTy::String);
                 self.expect(b, position, *y, &IrTy::String);

@@ -402,7 +402,10 @@ static void accounting(void) {
   assert(!run(&ctx, f, site(1, 2, ids, NULL, "R", 0), RECORD));
   assert(!run(&ctx, f, site(2, 2, ids, NULL, "", 0), ARRAY));
   assert(c.alloc_count == 3 && c.inline_count == 1);
-  assert(DELTA(c, malloc_count) == c.alloc_count && c.calloc_count == c.alloc_count - c.inline_count);
+  assert(DELTA(c, malloc_count) + c.calloc_count == 2 * c.alloc_count - c.inline_count);
+  // Three owners and the fully written text payload use malloc. Only
+  // the array's Slot payload needs calloc.
+  assert(DELTA(c, malloc_count) == 4 && c.calloc_count == 1);
   finish(f);
   assert(c.free_count == 3);
 }
@@ -683,9 +686,9 @@ static void map_failures(void) {
   uint64_t hash;
   assert(hash_key(&c, view, &hash));
   fail_at = requests;
-  assert(!upsert_text(&f, tree, 1, hash, view, v, NULL, &out) && unique(h));
+  assert(!upsert_view(&f, tree, 1, hash, view, v, NULL, &out) && unique(h));
   fail_at = SIZE_MAX;
-  assert(upsert_text(&f, tree, 1, hash, view, v, NULL, &tree) == 1 && unique(h));
+  assert(upsert_view(&f, tree, 1, hash, view, v, NULL, &tree) == 1 && unique(h));
   assert(prepare_order(&c, tree) && project(tree, 2).owner != h);
   release(&f, &view);
   char bytes[] = "a\0b";
@@ -693,18 +696,83 @@ static void map_failures(void) {
   Slot found, *entry = NULL;
   size_t before = requests;
   assert(find_hashed(&c, &tree, hash, &raw, 0, &found, &entry, NULL) == 1 && found.word == -127);
-  assert(upsert_text(&f, tree, 1, hash, raw, k, NULL, &out) == 1 && requests == before);
+  assert(upsert_view(&f, tree, 1, hash, raw, k, NULL, &out) == 1 && requests == before);
   assert(tree_size(out) == 1 && project(out, 3).word == 127);
   release(&f, &out);
   release(&f, &tree);
-  assert(upsert_text(&f, tree, 1, hash, raw, v, NULL, &out) == 1);
+  assert(upsert_view(&f, tree, 1, hash, raw, v, NULL, &out) == 1);
   bytes[0] = 'z';
   assert(prepare_order(&c, out) && !memcmp(project(out, 2).ptr, "a\0b", 3));
   release(&f, &out);
   assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
 }
 
+// A miss detaches one row, even when a shared flat table promotes to a
+// trie. Fail every allocation in turn, including after retaining the label.
+static void row_key_failures(void) {
+  Counts c = {0};
+  Context ctx = {0};
+  Frame *f = root(&ctx, &c, 5);
+  Slot *r = f->slots;
+  text(&ctx, f, 1, "label");
+  for (U i = 0; i < 2; ++i) {
+    r[0] = (Slot){.kind = INTEGER, .word = i};
+    Site *row = site(i + 2, 2, (U[]){0, 1}, NULL, "Row", 0);
+    assert(!run(&ctx, f, row, RECORD | TYPED_VALUE));
+  }
+  Site *array = site(4, 2, (U[]){2, 3}, NULL, NULL, 0);
+  assert(!run(&ctx, f, array, ARRAY | TYPED_VALUE));
+  assert(storage(r[4].owner) == ROWS);
+  // Nested comparisons spill the first cursor. Exercise the failed
+  // allocation before checking the successful traversal.
+  int64_t cmp;
+  fail_at = requests;
+  assert(!value_compare(&c, r[4], r[4], 1, &cmp));
+  fail_at = SIZE_MAX;
+  assert(value_compare(&c, r[4], r[4], 1, &cmp) && !cmp);
+  Slot tree = {0}, out = {0}, value = {.kind = INTEGER, .word = 7};
+  for (size_t i = 0; i < 2; ++i) {
+    Slot key = borrow_slot(logical_field(r[4], i)), probe = {0}, got;
+    assert(get_probed(f, &tree, 0, key, 35, &probe, &got) == 1 && !got.word);
+    size_t live = c.alloc_count - c.free_count, refs = r[1].owner->strong;
+    for (size_t n = 0;; ++n) {
+      fail_at = requests + n;
+      if (edit_probed(f, tree, 0, key, value, 0, &probe, &out) == 1) break;
+      assert(!out.owner && tree_size(tree) == i && unique(r[4].owner));
+      assert(c.alloc_count - c.free_count == live && r[1].owner->strong == refs);
+    }
+    fail_at = SIZE_MAX;
+    release(f, &tree);
+    tree = take(&out);
+    assert(unique(r[4].owner) && tree_size(tree) == i + 1);
+    // A hit, including an unpaired overwrite, must not allocate a row.
+    size_t before = requests;
+    assert(get_tree(f, &tree, 0, key, 35, &got) == 1 && got.word);
+    assert(edit_tree(f, tree, 1, key, value, 0, &out) == 1);
+    assert(requests == before && unique(r[4].owner));
+    release(f, &tree);
+    tree = take(&out);
+  }
+  assert(prepare_order(&c, tree));
+  for (size_t i = 0; i < 2; ++i) {
+    Slot key = ordered_field(tree, tree_order(tree)[i], 0);
+    assert(storage(key.owner) == TYPED && project(key, 0).word == (int64_t)i);
+    assert(project(key, 1).owner == r[1].owner);
+  }
+  Slot key = borrow_slot(logical_field(r[4], 1));
+  size_t before = requests;
+  assert(edit_tree(f, tree, 1, key, value, 1, &out) == 1);
+  assert(requests == before && unique(r[4].owner) && tree_size(out) == 1);
+  release(f, &r[4]);
+  release(f, &tree);
+  assert(prepare_order(&c, out) && project(project(out, 2), 0).word == 0);
+  release(f, &out);
+  finish(f);
+  assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
+}
+
 int main(void) {
+  row_key_failures();
   map_failures();
   bulk_sequences();
   repeated_extend();

@@ -58,13 +58,20 @@ pub(in crate::native_abi) fn summaries(
                     let from = (n, v);
                     match &i.op {
                         Op::Length(_) | Op::ByteLength(_) | Op::IsVariant(..) => (),
+                        Op::Intrinsic(op, _)
+                            if matches!(
+                                op.name(),
+                                "str.byte"
+                                    | "value.eq"
+                                    | "value.cmp"
+                                    | "dense.len"
+                                    | "dense.at"
+                                    | "dense.valid_utf8"
+                            ) => {}
                         Op::Field(..) | Op::Index(..) | Op::View { .. } => {
                             if heap(&i.result.id) {
                                 users.entry((n, i.result.id)).or_default().push(from);
-                                // Index and view helpers produce an owned reference.
-                                if matches!(i.op, Op::Field(..)) {
-                                    sources.insert((n, i.result.id), vec![v]);
-                                }
+                                sources.insert((n, i.result.id), vec![v]);
                             }
                         }
                         Op::Call {

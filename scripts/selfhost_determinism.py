@@ -121,6 +121,7 @@ def capture(args, run_build=subprocess.run):
     request = json.loads((files / "core.json").read_bytes())
     manifest = {
         "output": output.name,
+        "coreInstances": len(request["core"]["functions"]),
         "seconds": seconds,
         "producer": {"compiler_sha256": digest(compiler.read_bytes())},
         "toolchain": {

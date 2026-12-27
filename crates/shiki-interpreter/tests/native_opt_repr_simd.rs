@@ -1592,8 +1592,10 @@ fn work(d: Data, n: Int) -> F64 {
     x = y
     y = tmp
     // i += 1 is proven safe by i < n. Exercise checked addition separately.
-    let k = ((x * 3 - y + 1) / 2) % 7
-    value = (value + k.to_f64() * d.scale) / 2.0
+    let k = ((x * 3 - y + 1) / 3) % 7
+    // A power of two divides by a biased shift instead (#812).
+    let half = (y - x * 3) / 2
+    value = (value + k.to_f64() * d.scale + half.to_f64()) / 2.0
     flip = !flip
     i += 1
   }
@@ -1617,6 +1619,7 @@ fn main() effects { Console } {
         "smul_overflow",
         "sdiv",
         "srem",
+        "sshr",
         "fcvt_from_sint",
         "fadd",
         "fmul",

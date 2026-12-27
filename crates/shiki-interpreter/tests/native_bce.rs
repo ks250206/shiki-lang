@@ -232,7 +232,7 @@ fn counterexamples_keep_r007_and_spans() {
         // Dynamic guards can remove the check in the dense clone even
         // for a shorter input. The generic failing site must survive.
         let checks = |s: &Shape| s.ops.get("icmp uge").copied().unwrap_or_default();
-        if src.contains("b[i]") {
+        if src.contains("b[i]") || src.contains("-1..<") {
             assert!(*index > 0 && checks(on) > 0, "{src}");
         } else {
             assert_eq!(*index, 0, "{src}");

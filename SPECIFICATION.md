@@ -1127,6 +1127,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0438](specification/0438-vscode-guide-budget-and-wasmgc-deploy-e2e.md) | VS Code のガイドと予算検査、WasmGC の配布とブラウザ実機テスト |
 | [ADR 0439](specification/0439-wasmgc-inmodule-depth-and-site-stack.md) | WasmGC モジュール内での呼び出し深さと呼び出し位置の管理 |
 | [ADR 0440](specification/0440-wasmgc-exact-bigint.md) | WasmGC の BigInt を JavaScript の externref で保持 |
+| [ADR 0441](specification/0441-native-abiv4-baseline-and-perf-attribution.md) | Native ABI v4 の性能基準と実行時間の帰属 |
+| [ADR 0442](specification/0442-string-concat-fusion-and-once-determinism.md) | Native の文字列連結と数値表示の融合、Once 待機時のデッドロック判定 |
+| [ADR 0443](specification/0443-scimark-take-and-cow-elimination.md) | SciMark の行の移動と入れ子の配列の CoW 削減 |
+| [ADR 0444](specification/0444-static-borrow-rc-elimination-and-map-views.md) | 配列・ビュー・Map 読取の静的借用とキーの直接参照 |
+| [ADR 0445](specification/0445-array-struct-direct-and-clif-loop-specialization.md) | 構造体配列の直接アクセスと CLIF の数値ループ特殊化 |
+| [ADR 0446](specification/0446-v013-final-gate-and-measurements.md) | v0.13.0 の最終検査、Stage 2 の Core インスタンス数と性能測定 |
 
 ## 15. 保留事項
 

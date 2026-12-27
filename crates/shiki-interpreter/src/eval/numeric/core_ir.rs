@@ -1125,6 +1125,9 @@ fn compile_fn(
                     Compare::Ge => Op::GeI64(d, x.0, y.0),
                 }),
                 c::Op::Not(x) => out.code.push(Op::NotBool(d, x.0)),
+                c::Op::NativeText(_) | c::Op::NativeCallCheck(_) => {
+                    return Err(unsupported(at, "native text"));
+                }
                 c::Op::Concat(x, y) => out.code.push(Op::StrAdd(d as u32, r(*x), r(*y))),
                 c::Op::Array(items) => seq(
                     SeqInst::Array(

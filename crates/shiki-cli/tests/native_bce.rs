@@ -168,3 +168,68 @@ fn disabling_bce_restores_the_checks_in_the_object() {
     let (on, off) = (size("none"), size("bce"));
     assert!(on < off, "{on} {off}");
 }
+
+#[test]
+fn loop_guards_preserve_snapshot_nan_and_first_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = r#"
+struct Row { x: F64, hits: Int }
+fn update(mut a: Array[Row], start: Int, stop: Int) -> Array[Row] {
+    for j in start..<stop {
+        let r = a[j]
+        a[j] = Row { x: r.x.sqrt(), hits: r.hits + 1 }
+    }
+    a
+}
+fn main() effects { Console } {
+    let a = [Row { x: 4.0, hits: 0 }, Row { x: -1.0, hits: 1 }, Row { x: 9.0, hits: 2 }]
+    let b = update(a, 0, 3)
+    println(a[1].hits)
+    println(b[1].hits)
+    println(b[1].x.is_nan())
+    println(b[2].hits)
+}
+"#;
+    let (code, out, _) = agree(tmp.path(), src);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, "1\n2\ntrue\n3\n");
+    for (call, expected) in [
+        ("update(a, -1, 2)", "SHK-R007"),
+        ("update(a, 0, 4)", "SHK-R007"),
+        ("update([Row { x: 4.0, hits: Int.MAX }], 0, 2)", "SHK-R001"),
+    ] {
+        let (_, _, err) = agree(tmp.path(), &src.replace("update(a, 0, 3)", call));
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn checked_integer_edges_and_non_monotone_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (expr, expected) in [
+        ("Int.MAX + 1", "SHK-R001"),
+        ("Int.MIN - 1", "SHK-R001"),
+        ("Int.MIN / -1", "SHK-R001"),
+        ("Int.MIN % -1", "SHK-R001"),
+        ("1 / 0", "SHK-R002"),
+        ("1 % 0", "SHK-R002"),
+    ] {
+        let src = format!("fn main() effects {{ Console }} {{ println({expr}) }}");
+        let (code, _, err) = agree(tmp.path(), &src);
+        assert_ne!(code, Some(0));
+        assert!(err.contains(expected), "{src} {err}");
+    }
+    let (_, out, err) = agree(
+        tmp.path(),
+        r#"
+fn main() effects { Console } {
+    let mut a = [3,4,5]
+    let old = a
+    let order = [2,0,3]
+    for i in 0..<order.len() { a[order[i]] = i; println(old[2]) }
+}
+"#,
+    );
+    assert_eq!(out, "5\n5\n");
+    assert!(err.contains("SHK-R007"), "{err}");
+}

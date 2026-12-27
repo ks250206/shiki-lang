@@ -88,18 +88,19 @@ pub(super) fn convention(
     }
     // Keep the existing versioned/SIMD array loop ABI. Its clones share
     // owner slots, including the CoW redispatch and cold polling edges.
-    // Only scalar buffers have lane-specialized loops. An array of
-    // boxed expressions or strings can use the normal owner copy rules.
-    let scalar_buffer = f.blocks.iter().any(|b| {
+    // This includes read-only loops over scalar records. Otherwise the
+    // frameless convention would preempt invariant field promotion.
+    let specialized_buffer = f.blocks.iter().any(|b| {
         b.params
             .iter()
             .chain(b.instructions.iter().map(|i| &i.result))
             .any(|d| {
                 matches!(&d.ty, IrTy::Array(item) | IrTy::Slice(item)
-            if matches!(**item,IrTy::Int | IrTy::Bool | IrTy::F32 | IrTy::F64))
+                    if matches!(**item,IrTy::Int | IrTy::Bool | IrTy::F32 | IrTy::F64)
+                    || version::Row::of(p, item).is_some_and(|row| row.refs == 0))
             })
     });
-    if scalar_buffer
+    if specialized_buffer
         && loop_edges(f).iter().any(|(b, _)| {
             !matches!(
                 f.blocks[*b].terminator.as_ref().unwrap().kind,

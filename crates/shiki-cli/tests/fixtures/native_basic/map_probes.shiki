@@ -48,6 +48,23 @@ fn main() effects { State, Console } {
   let k = text.substring(2, 4).unwrap()
   escaped = escaped.insert(k, k)
   println(escaped)
+  let mut names: Map[String, String] = Map.new()
+  names = names.insert("雪🙂", "old" + " value")
+  assert names.contains_key(text.substring(2, 4).unwrap())
+  assert !names.contains_key(text.substring(1, 3).unwrap())
+  assert names.get_or(text.substring(2, 4).unwrap(), "fallback") == "old value"
+  assert names.get_or(text.substring(0, 2).unwrap(), "fallback") == "fallback"
+  let prior = names.get(text.substring(2, 4).unwrap())
+  names = names.insert("雪🙂", "updated")
+  assert prior == Some("old value") && names.get("雪🙂") == Some("updated")
+  let bytes = Bytes.from_utf8("X雪🙂Y")
+  let part = bytes.slice(1, 8).unwrap()
+  assert names.get(part.to_utf8().unwrap()) == Some("updated")
+  assert names.get(bytes.slice(0, 4).unwrap().to_utf8().unwrap()) == None
+  match bytes.slice(1, 2).unwrap().to_utf8() {
+    Ok(key) => println(names.get(key)),
+    Err(message) => { assert message == "invalid UTF-8" },
+  }
   println(3.0.grad(objective))
   println(3.0.hvp(objective, 2.0))
 }

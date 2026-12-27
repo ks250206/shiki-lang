@@ -23,6 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bench_v012 as bv  # noqa: E402
+import bench_v013 as v13  # noqa: E402
 
 
 class TestProvenanceAndPrivacy(unittest.TestCase):
@@ -145,10 +146,10 @@ class TestMathAndParsers(unittest.TestCase):
             "frame_count=5 frameless_count=5 worker_count=0 frame_init_bytes=128 zero_init_bytes=0 "
             "cow_count=5000 copy_bytes=10485760 cow_bytes=8388608 opcode_count=100 sync_count=0 reload_count=0\n"
         )
-        attr = bv.classify_bottlenecks(cow_counts, elapsed_ms=100.0)
+        attr = bv.classify_bottlenecks(cow_counts, elapsed_ms=1.0)
         self.assertEqual(attr["primary"][0], "cow_copy")
-        self.assertAlmostEqual(attr["ratesPerMs"]["copyKiBPerMs"], 102.4, places=1)
-        self.assertAlmostEqual(attr["ratesPerMs"]["cowKiBPerMs"], 81.92, places=2)
+        self.assertAlmostEqual(attr["ratesPerMs"]["copyKiBPerMs"], 10240.0, places=1)
+        self.assertAlmostEqual(attr["ratesPerMs"]["cowKiBPerMs"], 8192.0, places=2)
         self.assertIn("frame_init", attr["shares"])
         self.assertNotIn("frame_zero_init", attr["shares"])
 
@@ -159,7 +160,7 @@ class TestMathAndParsers(unittest.TestCase):
             "calloc_bytes=50000000 zero_init_bytes=50000000 copy_bytes=0 cow_count=0 cow_bytes=0 "
             "opcode_count=10 sync_count=0 reload_count=0\n"
         )
-        attr_c = bv.classify_bottlenecks(calloc_counts, elapsed_ms=50.0)
+        attr_c = bv.classify_bottlenecks(calloc_counts, elapsed_ms=1.0)
         self.assertEqual(attr_c["primary"][0], "heap_alloc")
         self.assertLess(attr_c["shares"]["frame_init"], 0.01)
 
@@ -167,6 +168,154 @@ class TestMathAndParsers(unittest.TestCase):
         leak_counts = bv.parse_native_counts("alloc_count=10 free_count=7\nretain_count=0 release_count=0\n")
         attr_leak = bv.classify_bottlenecks(leak_counts, elapsed_ms=10.0)
         self.assertIn("memory_leak", attr_leak["primary"])
+
+    def test_compute_residual_and_invalid_wall(self):
+        # ABI v4 wasm_micro grows buffers even with only 18 object allocations.
+        counts = bv.parse_native_counts(
+            "native_counts alloc_count=18 free_count=18 opcode_count=92 "
+            "realloc_bytes=7136966 frame_count=14 retain_count=6 release_count=24"
+        )
+        attr = bv.classify_bottlenecks(counts, 130.968)
+        self.assertEqual(attr["primary"], ["unexplained_compute"])
+        self.assertEqual(attr["source"], "counter_estimate")
+        self.assertEqual(attr["status"], "estimated")
+        self.assertGreater(attr["shares"]["unexplained_compute"], .999)
+        self.assertLess(attr["shares"]["heap_alloc"], .001)
+        self.assertFalse(attr["capped"])
+        zero = bv.parse_native_counts("native_counts alloc_count=0")
+        self.assertEqual(bv.classify_bottlenecks(zero, 10)["shares"]["unexplained_compute"], 1)
+        for invalid in (None, 0, -1, float("nan"), float("inf"), 1e305):
+            with self.subTest(elapsed_ms=invalid):
+                result = bv.classify_bottlenecks(counts, invalid)
+                self.assertEqual(result["status"], "unmeasured")
+                self.assertIsNone(result["wallNs"])
+                self.assertEqual(result["shares"], {})
+                self.assertEqual(result["ratesPerMs"], {})
+        self.assertEqual(bv.classify_bottlenecks(None, 1)["primary"], ["unmeasured"])
+
+    def test_counter_only_ranking_preserves_estimated_cost_order(self):
+        counts = bv.parse_native_counts(
+            "native_counts alloc_count=100 free_count=100 release_count=1000 opcode_count=5"
+        )
+        attr = bv.classify_bottlenecks(counts)
+        self.assertEqual(attr["status"], "unmeasured")
+        self.assertEqual(attr["estimatedOverheadNs"], 10010)
+        self.assertEqual(attr["primary"], ["rc_traffic", "heap_alloc"])
+        self.assertEqual(attr["shares"], {})
+
+    def test_runtime_overshoot_preserves_relative_cost(self):
+        counts = bv.parse_native_counts(
+            "native_counts alloc_count=30000 free_count=30000 release_count=100000"
+        )
+        attr = bv.classify_bottlenecks(counts, 1)
+        self.assertTrue(attr["capped"])
+        self.assertAlmostEqual(sum(attr["shares"].values()), 1)
+        self.assertEqual(attr["shares"]["unexplained_compute"], 0)
+        self.assertAlmostEqual(attr["shares"]["heap_alloc"], 2 / 3)
+        self.assertAlmostEqual(attr["shares"]["rc_traffic"], 1 / 3)
+
+    def test_scimark_requires_all_five(self):
+        scores = "".join(f"{k}:   {i}.5 MFLOPS\n" for i, k in enumerate(bv.SCIMARK_KERNELS))
+        self.assertEqual(bv.parse_scimark_kernels(scores)["SparseMatMult"], 3.5)
+        with self.assertRaises(ValueError):
+            bv.parse_scimark_kernels(scores.split("LU")[0])
+
+    @patch.object(v13.shutil, "which", return_value="/usr/bin/perf")
+    def test_perf_record_and_report(self, _which):
+        sample = b"# Overhead|Symbol\n  1.23%|[.] second\nnoise\n42.5|[.] hot loop\n"
+        record = subprocess.CompletedProcess([], 0, b"", b"")
+        report = subprocess.CompletedProcess([], 0, sample, b"")
+        with patch.object(bv, "observed", side_effect=[(r, 0, 1, None) for r in (record, report)]) as run:
+            profile = v13.perf_record(["app", "--flag"], None)
+        self.assertEqual(profile["status"], "measured")
+        self.assertEqual(profile["symbols"][0], {"selfPercent": 42.5, "symbol": "[.] hot loop"})
+        self.assertIn("--no-children", run.call_args.args[0])
+        self.assertIn("--stdio", run.call_args.args[0])
+        self.assertEqual(run.call_args.args[0][-2:], ["-t", "|"])
+        self.assertEqual(v13.parse_perf_report("# no samples\n100.01|invalid\nNaN|bad"), [])
+        self.assertEqual(run.call_args_list[0].args[0][-3:], ["--", "app", "--flag"])
+        denied = subprocess.CompletedProcess([], 255, b"", b"Access to performance monitoring and observability operations is limited.")
+        denied.timed_out = False
+        with patch.object(bv, "observed", return_value=(denied, 0, 1, None)) as run:
+            profile = v13.perf_record(["app"], None)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(profile["status"], "unavailable")
+        self.assertEqual(profile["reason"], "cycles:u access denied")
+        self.assertNotIn("symbols", profile)
+
+    def test_timeout_floor_uses_matching_process_times(self):
+        summary = v13.arena_summary({
+            "finished": dict(timedOut=False, shikiWallMedianNs=8e9, goWallMedianNs=2e9, ratioVsGo=3),
+            "censored": dict(timedOut=True, timeoutSeconds=300, goWallMedianNs=3e9, ratioVsGo=None),
+        })
+        self.assertEqual(summary["completedTaskCount"], 1)
+        self.assertEqual(summary["timedOutTasks"], ["censored"])
+        self.assertAlmostEqual(summary["geomeanRatioVsGo"], 3)
+        self.assertAlmostEqual(summary["allTaskWallGeomeanFloorVsGo"], 20)
+
+    def test_profile_timeout_uses_matched_small_input(self):
+        counts = bv.parse_native_counts("native_counts alloc_count=10 free_count=10")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(v13, "perf_record", return_value={"status": "unavailable"}) as perf, \
+             patch.object(v13, "arena_run", side_effect=[
+                 {"timedOut": True},
+                 {"wallNs": 1_200_000},
+                 {"wallNs": 9_000_000, "counts": counts, "timedOut": False},
+             ]) as run:
+            data = v13.profile_arena(Path(tmp), "Etc::NeuralNet", {"shikiWallMedianNs": 100e9},
+                                     Path("instrumented"), "0")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(data["input"], "test.js")
+        self.assertEqual(perf.call_args.args[1].parent.name, "test.js")
+        self.assertEqual(data["perfRecord"]["input"], "test.js")
+        self.assertEqual(data["counterEstimate"]["wallNs"], 1_200_000)
+        self.assertNotIn("shares", data["perfRecord"])
+
+    def test_perf_skips_known_run_timeout(self):
+        counts = bv.parse_native_counts("native_counts alloc_count=1 free_count=1")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(v13, "perf_record", return_value={"status": "measured"}) as perf, \
+             patch.object(v13, "arena_run", side_effect=[
+                 {"wallNs": 1_200_000},
+                 {"wallNs": 9_000_000, "counts": counts, "timedOut": False},
+             ]):
+            data = v13.profile_arena(Path(tmp), "Maze::Generator", {"shikiWallMedianNs": None},
+                                     Path("instrumented"), "0")
+        self.assertEqual(perf.call_count, 1)
+        self.assertEqual(perf.call_args.args[1].parent.name, "test.js")
+        self.assertEqual(data["perfRecord"]["input"], "test.js")
+
+    def test_perf_only_timeout_labels_smaller_input(self):
+        counts = bv.parse_native_counts("native_counts alloc_count=1 free_count=1")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(v13, "perf_record", side_effect=[
+                 {"status": "unavailable", "reason": "timeout"}, {"status": "measured"},
+             ]) as perf, \
+             patch.object(v13, "arena_run", return_value={
+                 "wallNs": 90_000_000, "counts": counts, "timedOut": False,
+             }):
+            data = v13.profile_arena(Path(tmp), "CSV::Parse", {"shikiWallMedianNs": 70_000_000},
+                                     Path("instrumented"), "0")
+        self.assertEqual([c.args[1].parent.name for c in perf.call_args_list], ["run.js", "test.js"])
+        self.assertEqual(data["input"], "run.js")
+        self.assertEqual(data["perfRecord"]["input"], "test.js")
+        self.assertEqual(data["counterEstimate"]["wallNs"], 70_000_000)
+
+    def test_baseline_renderers_and_common_task_comparison(self):
+        old = v13.read(bv.ROOT / "benchmarks/v012/baseline-a.json")
+        self.assertIn("baseline-a", bv.render_markdown(old))
+        path = bv.ROOT / "benchmarks/v013/baseline-abiv4.json"
+        report = v13.read(path)
+        self.assertEqual(report["schemaKind"], v13.SCHEMA_KIND)
+        with self.assertRaisesRegex(ValueError, "bench_v013.render"):
+            bv.render_markdown(report)
+        arena = report["suites"]["langarena"]
+        comparison = v13.compare_v012(arena["inputs"]["run.js"]["tasks"])
+        for key in ("previousCommonRatio", "currentCommonRatio", "previousWallFloor"):
+            self.assertAlmostEqual(comparison[key], arena["comparisonV012"][key])
+        self.assertEqual(comparison["commonCount"], 47)
+        self.assertEqual(set(comparison["newTimeouts"]), {"Etc::NeuralNet", "Etc::CacheSimulation"})
+        self.assertEqual(v13.render(report), path.with_suffix(".md").read_text())
 
     def test_parse_perf_stat(self):
         supported = (
@@ -199,6 +348,21 @@ class TestMathAndParsers(unittest.TestCase):
 
 
 class TestCheckpointAndAttributionMatching(unittest.TestCase):
+    def test_serial_arena_measures_every_pair_once(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(bv, "verify_pinned_checkout"),
+              patch.object(bv, "_build_go", return_value="go"),
+              patch.object(bv, "_build_shiki_core", return_value=({}, "app")),
+              patch.object(bv, "file_digest", return_value="sha"),
+              patch.object(v13, "measure_task") as measure,
+              patch.object(v13.concurrent.futures, "ThreadPoolExecutor", side_effect=AssertionError)):
+            work = Path(tmp)
+            v13.measure_arena(work, "cli", bv.ARENA_DIR, serial=True)
+            expected = [(work, name, "0-15" if name.startswith("Matmul::") else "0,1", "app", "go")
+                        for name in v13.configs("run.js")]
+            self.assertEqual([call.args for call in measure.call_args_list], expected)
+
+
     def test_checkpoint_key_and_row_validation(self):
         prov = {
             "gitSha": "abc123",
@@ -589,6 +753,8 @@ class TestRankingComparabilityComparisonAndMarkdown(unittest.TestCase):
         self.assertIn(">=49.32x", md)
         self.assertIn("--timeout 300 --continue-on-timeout", md)
         self.assertIn("Copy (CoW subset)", md)
+        self.assertIn("Unexplained", md)
+        self.assertIn("counter estimates", md)
         self.assertIn("Running Baseline B", md)
         self.assertIn("100,000 rows", md)
         self.assertIn("VmHWM", md)

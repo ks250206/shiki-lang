@@ -419,6 +419,12 @@ static Slot take(Slot *src) {
   memset(src, 0, sizeof(*src));
   return v;
 }
+// ADR 0444. Only a proven live parent may back this Slot. All ordinary
+// publication paths call retain, which also clears the borrow marker.
+static Slot borrow_slot(Slot v) {
+  v.borrowed = 1;
+  return v;
+}
 static Slot retain(Frame *f, Slot v) {
   v.borrowed = 0;
   if (v.owner && !immortal(v.owner)) {
@@ -878,7 +884,8 @@ static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
 // slot-relative pointer this stays valid across moves and niche wrapping.
 // Growth copies the bytes out and switches to PAYLOAD_SEPARATE.
 static Header *allocate_text(Frame *f, size_t n) {
-  if (n > 24) return allocate(f, n, 1);
+  // As for inline text, callers fill the complete byte range.
+  if (n > 24) return allocate_lanes(f, n, 1);
   Header *h = allocate_inline(f, sizeof(Buffer), 24, 1, 0);
   if (!h) return NULL;
   h->desc->storage = short_text;
@@ -1154,6 +1161,7 @@ static Slot project(Slot v, size_t i) {
 // the only reference to its owner, or another value could see the hole. Every
 // other case, and every layout without child Slots, retains the child.
 #define TAKE_VALUE 1024u
+#define BORROW_VALUE 32768u
 static int sole(const Slot *v) {
   return v->owner && !v->borrowed && unique(v->owner);
 }

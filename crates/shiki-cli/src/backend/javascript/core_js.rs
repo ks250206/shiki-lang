@@ -472,7 +472,7 @@ impl Emitter<'_> {
                     list(&clauses)
                 )
             }
-            Op::Intrinsic(..) => {
+            Op::Intrinsic(..) | Op::NativeText(_) | Op::NativeCallCheck(_) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core JS operation",

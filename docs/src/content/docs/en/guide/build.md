@@ -416,6 +416,8 @@ shiki build hello.shiki --target wasm -o hello.wasm
 wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 ~~~
 
+For sustained WASI workloads, add `-C collector=copying` to `wasmtime run`. Compare with the default `drc` on your workload, especially when startup time matters.
+
 For deep recursion, raise the engine stack and state it to the module: add `max-wasm-stack=268435456` to `-W` and pass `--env SHIKI_WASM_STACK=268435456`. See [Wasm engines and stacks](../../reference/targets/#wasm-engines-and-stacks).
 
 Direct Wasm builds generate typed JSON, CSV, TOML and YAML codecs. To build a `wasi:http` handler, select `wasip2`.

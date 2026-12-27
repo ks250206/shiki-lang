@@ -344,6 +344,18 @@ def stage0_cargo_command(release):
     ]
 
 
+def check_core_instances(count, reviewed=False):
+    """ADR 0446 operational thresholds. ADR 0265/0296 remains unconditional."""
+    require(type(count) is int and count > 0, "invalid Stage 2 Core instance count")
+    if count <= 7000:
+        return
+    detail = f"Stage 2 Core has {count:,} instances (healthy limit 7,000, hard limit 8,192)"
+    print(f"::warning::{detail}", file=sys.stderr)
+    require(count <= 8192, f"{detail}: hard limit exceeded")
+    require(count <= 7500 or reviewed,
+            f"{detail}: over 7,500. Set SHIKI_CORE_GROWTH_REVIEWED=1 only after review.")
+
+
 def bootstrap(
     work,
     release,
@@ -352,6 +364,7 @@ def bootstrap(
     keep_stage2=None,
     keep_standalone=None,
     keep_artifacts=None,
+    keep_stage3=None,
 ):
     bootstrap_start = time.monotonic_ns()
     report["sources"] = compiler_sources()
@@ -446,6 +459,10 @@ def bootstrap(
             timings["stage1"] = {"totalMs": build_ms, "phases": stage1_phases}
         if i >= 2:
             stage = stages[f"stage{i}"]
+            if i == 2:
+                stage["coreInstances"] = meta["coreInstances"]
+                stage["coreGrowthReviewed"] = os.getenv("SHIKI_CORE_GROWTH_REVIEWED") == "1"
+                check_core_instances(stage["coreInstances"], stage["coreGrowthReviewed"])
             timings[f"stage{i}"] = {
                 "totalMs": build_ms,
                 "compileMs": round(meta["seconds"] * 1000),
@@ -504,6 +521,9 @@ def bootstrap(
         keep_stage2_inputs(roots[0] / "artifacts", keep_stage2)
     if keep_artifacts:
         keep_stage2_artifacts(roots[0] / "artifacts", keep_artifacts)
+    if keep_stage3:
+        keep_stage3.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(binaries[3], keep_stage3)
     if keep_standalone:
         keep_stage2_standalone(binaries[2], lib, keep_standalone)
     timings["exportMs"] = _elapsed_ms(export_start)
@@ -530,6 +550,7 @@ def main():
         type=Path,
         help="export the complete verified Stage 2 bundle for packaging",
     )
+    parser.add_argument("--keep-stage3", type=Path, help="copy verified Stage 3 executable for comparison")
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
         "--report", type=Path, default=Path("target/selfhost-bootstrap/report.json")
@@ -544,6 +565,8 @@ def main():
     args.failure_artifacts = args.failure_artifacts.absolute()
     if args.keep_stage1:
         args.keep_stage1 = args.keep_stage1.resolve()
+    if args.keep_stage3:
+        args.keep_stage3 = args.keep_stage3.resolve()
     if args.keep_stage2:
         args.keep_stage2 = args.keep_stage2.resolve()
     if args.keep_stage2_standalone:
@@ -572,6 +595,7 @@ def main():
                 args.keep_stage2,
                 args.keep_stage2_standalone,
                 args.keep_stage2_artifacts,
+                args.keep_stage3,
             )
         except (
             OSError,

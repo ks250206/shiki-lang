@@ -156,6 +156,11 @@ fn scalar() { assert 6 * 7 == 42 }
 fn literal() { let _ = bench.black_box("a") }
 @budget(copy_bytes = 1, allocs = 1)
 @bench fn exact() { let _ = bench.black_box(bench.black_box("") + "a") }
+@bench @budget(allocs = 1, copy_bytes = 8)
+fn fused() {
+  let n = bench.black_box(42)
+  let _ = bench.black_box("id" + n.to_string() + "|雪")
+}
 @bench @budget(allocs = 0, copy_bytes = 0)
 fn excess() { let _ = bench.black_box(bench.black_box("") + "a") }
 @bench fn ordinary() {}
@@ -176,6 +181,9 @@ fn excess() { let _ = bench.black_box(bench.black_box("") + "a") }
         row.clone()
     };
     let scalar = sample(cli, "scalar", &["--json"], true);
+    let fused = sample(cli, "fused", &["--iterations", "1", "--json"], true);
+    assert_eq!(fused["budget"]["allocs"]["observed"], 1);
+    assert_eq!(fused["budget"]["copy_bytes"]["observed"], 8);
     let literal = sample(&seed, "literal", &["--iterations", "1", "--json"], true);
     let exact = sample(
         &seed,

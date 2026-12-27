@@ -313,7 +313,7 @@ fn main() {
 "#,
         Some("SHK-R001"),
     );
-    assert_eq!(stride_loads(clif.split("\n}").next().unwrap()), 1);
+    assert_eq!(stride_loads(clif.split("\n}").next().unwrap()), 2);
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn main() {
 }
 "#,
     );
-    for (f, expected) in clif.split("\n}").zip([3, 2, 1]) {
+    for (f, expected) in clif.split("\n}").zip([3, 2, 2]) {
         assert_eq!(
             f.matches("sadd_overflow").count() + f.matches("fadd").count(),
             expected,
@@ -479,9 +479,8 @@ fn main() {
 }
 "#,
     );
-    // Three loops share two clones. The next two functions are on
-    // opposite sides of the eight-instruction cutoff.
-    for (body, copies) in clif.split("\n}").zip([5, 2, 1]) {
+    // All three loops and both sides of the former eight-op cutoff qualify.
+    for (body, copies) in clif.split("\n}").zip([6, 2, 2]) {
         assert_eq!(body.matches("smul_overflow").count(), copies, "{body}");
     }
 }
@@ -833,5 +832,385 @@ fn main() { assert chain(0.0).is_nan() }
     assert!(
         body.find("fdiv").unwrap() < body.find("fcmp uno").unwrap(),
         "{body}"
+    );
+}
+
+#[test]
+fn compact_rows_carry_scalars_and_preserve_snapshots() {
+    let clif = parity(
+        r#"
+struct Body { x: F64, v: F64 }
+fn step(mut a: Array[Body], first: Int) -> Array[Body] {
+    let mut p = a[0]
+    for i in first..<a.len() {
+        let mut b = a[i]
+        let dx = p.x - b.x
+        p = Body { x: p.x, v: p.v + dx }
+        a[i] = Body { x: b.x, v: b.v - dx }
+    }
+    a[0] = p
+    a
+}
+fn main() {
+    let a = [Body { x: 1.0, v: 0.0 }, Body { x: 3.0, v: 0.0 }, Body { x: 5.0, v: 2.0 }]
+    let b = step(a,1)
+    assert a[0].v == 0.0 && a[1].v == 0.0 && a[2].v == 2.0
+    assert b[0].v == -6.0 && b[1].v == 2.0 && b[2].v == 6.0
+    assert step(b,3)[0].v == -6.0
+}
+"#,
+    );
+    let step = clif.split("\n}").next().unwrap();
+    assert_eq!(step.matches("fadd").count(), 2, "{step}");
+    let graph = blocks(step);
+    assert!(
+        graph.iter().any(|(id, body)| {
+            if !body.contains("fadd") {
+                return false;
+            }
+            let cycle = reachable(&graph, id)
+                .into_iter()
+                .filter(|v| reachable(&graph, v).contains(*id))
+                .map(|v| graph[v].as_str())
+                .collect::<String>();
+            cycle.matches("call ").count() == 1 && cycle.matches("store").count() == 2
+        }),
+        "{step}"
+    );
+}
+
+#[test]
+fn affine_and_triangular_endpoints_preserve_trap_order() {
+    let kernel = r#"
+fn row(a: Array[Int], first: Int, n: Int, stride: Int, k: Int) -> Int {
+    let mut total = 0
+    for j in first..<n { total += a[j * stride + k] }
+    total
+}
+"#;
+    let clif = parity(&format!(
+        "{kernel}{}",
+        r#"
+fn main() {
+    let a = [1,2,3,4,5,6]
+    assert row(a,1,3,2,1) == 10
+    assert row(a,0,3,-2,5) == 12
+    assert row(a,3,3,Int.MAX,1) == 0
+}"#
+    ));
+    let row = clif.split("\n}").next().unwrap();
+    let graph = blocks(row);
+    assert!(
+        graph.iter().any(|(id, body)| {
+            let successors = reachable(&graph, id);
+            body.contains("imul")
+                && successors.contains(*id)
+                && successors
+                    .into_iter()
+                    .filter(|v| reachable(&graph, v).contains(*id))
+                    .all(|v| !graph[v].contains("smul_overflow") && !graph[v].contains("icmp uge"))
+        }),
+        "{row}"
+    );
+    for (args, code) in [
+        ("-1,2,1,0", "SHK-R007"),
+        ("0,3,1,0", "SHK-R007"),
+        ("1,3,Int.MAX,1", "SHK-R001"),
+        ("1,3,Int.MAX,0", "SHK-R007"),
+        ("2,3,Int.MAX,0", "SHK-R001"),
+    ] {
+        compare(
+            &format!("{kernel}fn main() {{ let x = row([1,2],{args}) }}"),
+            Some(code),
+        );
+    }
+}
+
+#[test]
+fn signed_constant_division_rounds_toward_zero() {
+    let clif = parity(
+        r#"
+fn reduce(x: Int) -> Int { (x / 8) + (x % 8) + (x / -4) + (x % -4) }
+fn check(x: Int) {
+    assert x / Int.MIN == (if x == Int.MIN { 1 } else { 0 })
+    assert x % Int.MIN == (if x == Int.MIN { 0 } else { x })
+    assert x / 3 * 3 + x % 3 == x
+    assert x / -7 * -7 + x % -7 == x
+}
+fn main() {
+    assert reduce(-15) == -8
+    assert reduce(15) == 8
+    assert reduce(Int.MIN) == 1152921504606846976
+    for x in [Int.MIN, Int.MIN + 1, -15, -1, 0, 1, 15, Int.MAX] { check(x) }
+}
+"#,
+    );
+    let f = clif.split("\n}").next().unwrap();
+    assert!(!f.contains("sdiv") && !f.contains("srem"), "{f}");
+}
+
+#[test]
+fn projected_array_indirection_falls_back_at_the_failing_iteration() {
+    let kernel = r#"
+struct Neuron { inputs: Array[Int], x: F64 }
+struct Net { neurons: Array[Neuron] }
+fn sum(net: Net, ids: Array[Int]) -> F64 {
+    let mut s = 0.0
+    for j in 0..<ids.len() { s += net.neurons[ids[j]].x }
+    s
+}
+fn main() {
+    let n = Net { neurons: [Neuron { inputs: [2], x: 1.0 }, Neuron { inputs: [1], x: 3.0 }] }
+    assert sum(n,[1,0]) == 4.0
+}
+"#;
+    let clif = parity(kernel);
+    let sum = clif.split("\n}").next().unwrap();
+    assert_eq!(sum.matches("fadd").count(), 2, "{sum}");
+    compare(
+        &kernel.replace("sum(n,[1,0])", "sum(n,[1,2])"),
+        Some("SHK-R007"),
+    );
+}
+
+#[test]
+fn invariant_numeric_field_is_a_guarded_buffer() {
+    let kernel = r#"
+struct Neuron { weights: Array[F64] }
+fn dot(n: Neuron, x: Array[F64]) -> F64 {
+    let mut total = 0.0
+    for j in 0..<x.len() { total += n.weights[j] * x[j] }
+    total
+}
+fn main() {
+    let n = Neuron { weights: [1.0,2.0] }
+    assert dot(n,[3.0,4.0]) == 11.0
+}
+"#;
+    let clif = parity(kernel);
+    let dot = clif.split("\n}").next().unwrap();
+    assert_eq!(dot.matches("fmul").count(), 2, "{dot}");
+    compare(&kernel.replace("[1.0,2.0]", "[1.0]"), Some("SHK-R007"));
+}
+
+#[test]
+fn nested_record_and_enum_owners_use_generic_copy_on_write() {
+    parity(
+        r#"
+enum Color { Dark, Light(Int) }
+struct Vec2 { x: Int, y: Int }
+struct Shape { center: Vec2, color: Color }
+fn x(s: Shape) -> Int { s.center.x }
+fn move_all(mut a: Array[Shape]) -> Array[Shape] {
+    for i in 0..<a.len() {
+        let s = a[i]
+        a[i] = Shape { center: Vec2 { x: x(s) + 1, y: s.center.y }, color: s.color }
+    }
+    a
+}
+fn main() {
+    let v = Vec2 { x: 3, y: 7 }
+    let a = [Shape { center: v, color: Dark }, Shape { center: v, color: Light(9) }]
+    let b = move_all(a)
+    assert x(a[0]) == 3 && x(b[0]) == 4
+    assert match b[1].color { Light(n) => n == 9, Dark => false }
+}
+"#,
+    );
+}
+
+#[test]
+fn four_buffers_and_six_clones_share_a_bounded_budget() {
+    let repeats = "for i in 0..<a.len() { s += a[i] + b[i] + c[i] + d[i] }\n".repeat(7);
+    let src = format!(
+        r#"
+fn sum(a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int]) -> Int {{
+    let mut s = 0
+    {repeats}
+    s
+}}
+fn main() {{ assert sum([1],[2],[3],[4]) == 70 }}
+"#
+    );
+    let clif = parity(&src);
+    let sum = clif.split("\n}").next().unwrap();
+    assert_eq!(stride_loads(sum), (7 + 6) * 4, "{sum}");
+}
+
+#[test]
+fn invariant_padded_row_and_slot_backed_wide_record() {
+    // Six scalar words need stride padding. Nine exceed the ABI descriptor.
+    for n in [6, 9] {
+        let list = |ty: &str| {
+            (0..n)
+                .map(|k| format!("p{k}: {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let src = format!(
+            r#"
+struct Row {{ {} }}
+fn sum(a: Array[Row], k: Int) -> F64 {{
+    let mut s = 0.0
+    for j in 0..<a.len() {{ s += a[k].p5 + a[j].p0 }}
+    s
+}}
+fn main() {{
+    let a = [Row {{ {} }}, Row {{ {} }}]
+    assert sum(a, 1) == 7.0
+}}
+"#,
+            list("F64"),
+            list("1.0"),
+            list("2.0")
+        );
+        let clif = parity(&src);
+        let sum = clif.split("\n}").next().unwrap();
+        assert_eq!(
+            sum.matches("fadd").count(),
+            if n == 6 { 4 } else { 2 },
+            "{sum}"
+        );
+        compare(&src.replace("sum(a, 1)", "sum(a, 2)"), Some("SHK-R007"));
+    }
+}
+
+// The incoming record can be live only on the header's exit edge. Exercise
+// the actual native entry points, including the frame cleanup in each.
+fn check_overwritten_record(program: &str, expected: &str) {
+    use std::{fs, process::Command};
+
+    let src = format!("struct B {{ x: Int, v: Int }}\n{program}");
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut reference = Vec::new();
+    checked.run(&mut reference).unwrap();
+    assert_eq!(reference, expected.as_bytes());
+
+    let config = NativeOptConfig::default();
+    let jit = jit::compile_with_config(&checked, config).unwrap();
+    let mut counts = jit::Counts::default();
+    let mut output = Vec::new();
+    jit.call_with_output(
+        jit.function("main").unwrap(),
+        None,
+        &mut counts,
+        Some(&mut output),
+    )
+    .unwrap();
+    assert_eq!(output, reference);
+    assert_eq!(counts.alloc_count, counts.free_count);
+    assert_eq!(
+        counts.alloc_count + counts.retain_count,
+        counts.release_count
+    );
+
+    // Successful runs only require the ABI header of the source table.
+    let object = native_codegen::object_with_config(&checked, config, |_, _| {
+        Ok([
+            shiki_interpreter::ABI_VERSION,
+            native_codegen::SLOT_VERSION,
+            0,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect())
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("program.o"), object).unwrap();
+    fs::write(dir.path().join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    let cc = std::env::var_os("CC")
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
+    let link = Command::new(cc)
+        .current_dir(dir.path())
+        .args(["-std=c99", "runtime.c", "program.o", "-o", "program.exe"])
+        .args(cfg!(unix).then_some("-lm"))
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    let aot = Command::new(dir.path().join("program.exe"))
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    assert!(aot.status.success(), "{aot:?}");
+    assert_eq!(aot.stdout, reference);
+    assert_eq!(
+        String::from_utf8(aot.stderr).unwrap().replace("\r\n", "\n"),
+        format!(
+            "alloc_count={} free_count={}\nretain_count={} release_count={}\n",
+            counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count
+        )
+    );
+}
+
+#[test]
+fn carried_record_overwritten_before_first_read() {
+    check_overwritten_record(
+        r#"
+fn last(a: Array[B]) -> Int {
+    let mut p = a[0]
+    for i in 0..<a.len() { p = a[i] }
+    p.x
+}
+fn main() effects { Console } { println(last([B { x: 1, v: 2 }, B { x: 3, v: 4 }])) }
+"#,
+        "3\n",
+    );
+}
+
+#[test]
+fn carried_record_read_after_overwrite() {
+    check_overwritten_record(
+        r#"
+fn sum(a: Array[B]) -> Int {
+    let mut p = a[0]
+    let mut t = 0
+    for i in 0..<a.len() { p = a[i]; t += p.x }
+    t + p.v
+}
+fn main() effects { Console } { println(sum([B { x: 1, v: 2 }, B { x: 3, v: 4 }])) }
+"#,
+        "8\n",
+    );
+}
+
+#[test]
+fn carried_record_zero_trip_keeps_initial_value() {
+    check_overwritten_record(
+        r#"
+fn last(a: Array[B]) -> Int {
+    let mut p = B { x: 7, v: 8 }
+    for i in 0..<a.len() { p = a[i] }
+    p.x
+}
+fn main() effects { Console } { println(last([])) }
+"#,
+        "7\n",
+    );
+}
+
+#[test]
+fn carried_record_overwrite_preserves_shared_initial_value() {
+    check_overwritten_record(
+        r#"
+fn last(a: Array[B], p0: B) -> B {
+    let mut p = p0
+    for i in 0..<a.len() { p = a[i] }
+    p
+}
+fn main() effects { Console } {
+    let p0 = B { x: 7, v: 8 }
+    let a = [B { x: 1, v: 2 }, B { x: 3, v: 4 }]
+    let mut p = last(a, p0)
+    p = B { x: p.x + 1, v: p.v }
+    println(p.x)
+    println(p0.x)
+    println(a[1].x)
+}
+"#,
+        "4\n7\n3\n",
     );
 }

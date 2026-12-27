@@ -83,6 +83,65 @@ static Slot record(Frame *f, Slot x, Slot y) {
 static const U zero_one[] = {0, 1}, only[] = {0};
 static const unsigned char both[] = {1, 1}, last[] = {1};
 
+// The shared Slot parent and the numeric row both detach. Neither buffer
+// needs zeroing. Dropping the old parent must leave the new children alive.
+static void shared_buffers(void) {
+  Counts c = {0};
+  Frame *f = root(&c);
+  Slot *r = f->slots;
+  r[0] = array(f, 3, row);
+  r[1] = number(1);
+  r[2] = number(7);
+  r[3] = retain(f, r[0]);
+  CHECK(!run(f, 4, INDEX | TAKEN, 0, 2, zero_one, NULL));
+  size_t zeroed = c.zero_init_bytes;
+  r[5] = number(0);
+  CHECK(!run(f, 6, SET, 1, 3, (const U[]){4, 5, 2}, NULL));
+  CHECK(!run(f, 7, SET, 1, 3, (const U[]){0, 1, 6}, NULL));
+  CHECK(c.cow_count == 2 && c.cow_bytes == 8 + 2 * sizeof(Slot));
+  CHECK(c.zero_init_bytes == zeroed);
+  CHECK(logical_field(logical_field(r[3], 1), 0).word == 1);
+  release(f, &r[0]);
+  release(f, &r[3]);
+  release(f, &r[4]);
+  release(f, &r[6]);
+  for (size_t i = 0; i < 3; ++i)
+    CHECK(logical_field(logical_field(r[7], i), 0).word == (i == 1 ? 7 : 1));
+  finish(f, &c);
+}
+
+// Prepending a non-ASCII literal invalidates even a cached ASCII prefix.
+// Moving a shared or borrowed suffix must still leave its bytes intact.
+static void prepend(void) {
+  static const struct { Buffer b; char bytes[4]; } prefix = {
+    {.h = {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL},
+     .desc = {.stride = 1}, .capacity = 3, .text_len = 3}, "式"
+  };
+  Counts c = {0};
+  Frame *f = root(&c);
+  Slot *r = f->slots;
+  r[0] = (Slot){.kind = TEXT, .owner = (Header *)&prefix.b, .ptr = prefix.bytes, .u.len = 3};
+  Header *h = allocate_text(f, 5);
+  memcpy(h->fields, "12345", 5);
+  buffer(h)->ascii_prefix = 5;
+  r[1] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = 5};
+  for (int mode = 2; mode >= 0; --mode) {
+    if (mode == 2) r[3] = retain(f, r[1]);
+    r[1].borrowed = mode == 1;
+    CHECK(!run(f, 2, 20 | MOVE, 1, 2, zero_one, both));
+    CHECK(r[2].u.len == 8 && !memcmp(r[2].ptr, "式12345", 8));
+    if (mode) {
+      CHECK(r[2].owner != h && r[1].owner == h && !memcmp(r[1].ptr, "12345", 5));
+      release(f, &r[3]);
+    } else {
+      CHECK(r[2].owner == h && !r[1].owner && !buffer(h)->ascii_prefix);
+    }
+    release(f, &r[2]);
+  }
+  CHECK(c.cow_count == 2);
+  finish(f, &c);
+}
+
 static void fields(void) {
   Counts c = {0};
   Frame *f = root(&c);
@@ -294,6 +353,8 @@ static void ranges(void) {
 }
 
 int main(void) {
+  shared_buffers();
+  prepend();
   fields();
   items();
   for (int persistent = 0; persistent <= 1; ++persistent) {

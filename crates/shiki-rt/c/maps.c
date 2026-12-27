@@ -109,12 +109,23 @@ static Hamt *hamt_leaf(Table *t, uint64_t hash) {
   }
   return node->hash == hash ? node : NULL;
 }
+// TEXT and OCTETS use their current byte ranges, including interior
+// offsets. Keep structural, numeric and mixed representations on the
+// canonical comparator (including INLINE/VARIANT and NaN parity).
+static int equal_key(Counts *counts, Slot a, Slot b, int64_t *cmp) {
+  if (a.kind == b.kind && (a.kind == TEXT || a.kind == OCTETS)) {
+    *cmp = a.u.len != b.u.len || (a.u.len && memcmp(a.ptr, b.ptr, a.u.len));
+    return 1;
+  }
+  return value_compare(counts, a, b, 1, cmp);
+}
+
 static int leaf_index(Counts *counts, Hamt *leaf, Slot key, size_t *at) {
   for (*at = 0; *at < leaf->h.len; *at += 2) {
     // Integer counters need only the same word comparison as value_compare.
     if (key.kind == INTEGER && leaf->slots[*at].word == key.word) break;
     int64_t cmp;
-    if (!value_compare(counts, leaf->slots[*at], key, 1, &cmp)) return 0;
+    if (!equal_key(counts, leaf->slots[*at], key, &cmp)) return 0;
     if (!cmp) break;
   }
   return 1;
@@ -234,7 +245,7 @@ static int flat_find(Counts *counts, Flat *a, uint64_t hash, const Slot *key, si
       if (((int64_t *)a->keys.data)[i] != key->word) continue;
     } else {
       int64_t cmp;
-      if (!value_compare(counts, flat_read(a->keys, i), *key, 1, &cmp)) return -1;
+      if (!equal_key(counts, flat_read(a->keys, i), *key, &cmp)) return -1;
       if (cmp) continue;
     }
     *at = i;
@@ -952,9 +963,12 @@ static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Sl
   return 0;
 }
 
-// A byte view into source text may pin a large buffer. Only a fresh key
-// needs text_part's retention policy. A hit keeps the original stored key.
-static int upsert_text(Frame *f, Slot root, int consume, uint64_t hash,
+static int detach_row(Frame *f, Slot *out, Slot row); // collections.c
+
+// A hit keeps the original stored key. On a miss, detach before editing
+// either table representation so allocation failure leaves the source intact.
+// Retaining a ROWS view directly would pin the entire array on every update.
+static int upsert_view(Frame *f, Slot root, int consume, uint64_t hash,
                        Slot view, Slot value, const Slot *probe, Slot *out) {
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   Slot ignored, *entry = NULL;
@@ -967,7 +981,9 @@ static int upsert_text(Frame *f, Slot root, int consume, uint64_t hash,
   }
   if (probe->inner) return edit_hashed(f, root, consume, hash, view, value, 0, probe, out);
   Slot owned;
-  if (view.owner) {
+  if (view.kind == RECORD) {
+    if (!detach_row(f, &owned, view)) return 0;
+  } else if (view.owner) {
     if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
   } else if (!copy_text_part(f, view, &owned)) return 0;
   int ok = edit_hashed(f, root, consume, hash, owned, value, 0, probe, out);
@@ -980,8 +996,9 @@ static int edit_probed(Frame *f, Slot root, int consume, Slot key, Slot value,
   uint64_t hash;
   if (probe) hash = (uint64_t)probe->word;
   else if (!hash_key(f->counts, key, &hash)) return 0;
-  if (!remove && key.kind == TEXT && (key.owner || key.borrowed))
-    return upsert_text(f, root, consume, hash, key, value, probe, out);
+  if (!remove && ((key.kind == TEXT && (key.owner || key.borrowed)) ||
+                  (key.kind == RECORD && storage(key.owner) == ROWS)))
+    return upsert_view(f, root, consume, hash, key, value, probe, out);
   return edit_hashed(f, root, consume, hash, key, value, remove, probe, out);
 }
 
@@ -1011,9 +1028,18 @@ static int get_probed(Frame *f, Slot *source, int taken, Slot key, int repr, Slo
   }
   if (found < 0) return 0;
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
+  if (repr == 36) {
+    // The caller supplies the default only on a miss.
+    *out = found ? retain(f, value) : (Slot){0};
+    return found ? 1 : 2;
+  }
+  if (repr == 35) {
+    *out = (Slot){.kind = BOOLEAN, .word = found};
+    return 1;
+  }
   const char *name = found ? "Some" : "None";
-  if (repr == 33) {
-    *out = entry ? vacate(entry) : retain(f, value);
+  if (repr == 33 || repr == 34) {
+    *out = repr == 34 ? borrow_slot(value) : entry ? vacate(entry) : retain(f, value);
     out->inner = value.kind;
     out->kind = NICHE_OPT;
   } else if (repr == 32) {
@@ -1049,8 +1075,9 @@ static int edit_collection(Frame *f, Slot *source, int consume, Slot key, Slot v
   Header *h = map.owner;
   // On the single-owner flat path the table and its wrapper never
   // change hands. Avoid a retain/release round trip for each of them.
-  // Text keys still go through the substring retention policy.
-  if (reuse && key.kind == INTEGER && !previous->ptr && hashed(*previous) && sole(previous)) {
+  // A proven hit keeps the stored key. New text and row keys must
+  // go through upsert_view before publication.
+  if (reuse && (key.kind == INTEGER || (probe && probe->inner)) && !previous->ptr && hashed(*previous) && sole(previous)) {
     Table *t = (Table *)previous->owner;
     if (flat_of(t) && !flat_base(t)) {
       if (op != 8 && depth(value) >= SHIKI_VALUE_DEPTH) return -1;

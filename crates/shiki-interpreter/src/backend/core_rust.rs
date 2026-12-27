@@ -497,7 +497,12 @@ impl Emitter<'_> {
             Intrinsic(op, args) if op.xid_bit().is_some() => {
                 format!("xid({}, {})", get(&args[0]), op.xid_bit().unwrap())
             }
-            Handle(..) | HandleGroup(..) | Intrinsic(..) | Literal(ir::Literal::F64(_)) => {
+            Handle(..)
+            | HandleGroup(..)
+            | Intrinsic(..)
+            | NativeText(_)
+            | NativeCallCheck(_)
+            | Literal(ir::Literal::F64(_)) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core Rust operation",

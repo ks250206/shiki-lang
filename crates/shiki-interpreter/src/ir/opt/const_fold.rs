@@ -362,6 +362,8 @@ fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {
         | Op::Update { .. }
         | Op::Push(..)
         | Op::Concat(..)
+        | Op::NativeText(_)
+        | Op::NativeCallCheck(_)
         | Op::Own(_)
         | Op::Environment(..)
         | Op::Closure(..)

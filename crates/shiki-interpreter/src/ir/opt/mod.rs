@@ -655,7 +655,7 @@ pub fn compact_function(function: &mut core::Function) {
 /// Visit every operand `ValueId` read by `op` in deterministic operand order.
 pub(crate) fn visit_op_values(op: &Op, mut f: impl FnMut(ValueId)) {
     match op {
-        Op::Literal(_) | Op::Text(_) => {}
+        Op::Literal(_) | Op::Text(_) | Op::NativeCallCheck(_) => {}
         Op::CheckedAdd(a, b)
         | Op::CheckedDiv(a, b)
         | Op::CheckedSub(a, b)
@@ -695,6 +695,7 @@ pub(crate) fn visit_op_values(op: &Op, mut f: impl FnMut(ValueId)) {
         Op::Intrinsic(_, args)
         | Op::Perform(_, args)
         | Op::Variant(_, args)
+        | Op::NativeText(args)
         | Op::Array(args)
         | Op::Environment(_, args) => {
             for &arg in args {
@@ -739,7 +740,7 @@ pub(crate) fn visit_op_values(op: &Op, mut f: impl FnMut(ValueId)) {
 /// Mutably visit every operand `ValueId` read by `op`.
 pub(crate) fn visit_op_values_mut(op: &mut Op, mut f: impl FnMut(&mut ValueId)) {
     match op {
-        Op::Literal(_) | Op::Text(_) => {}
+        Op::Literal(_) | Op::Text(_) | Op::NativeCallCheck(_) => {}
         Op::CheckedAdd(a, b)
         | Op::CheckedDiv(a, b)
         | Op::CheckedSub(a, b)
@@ -779,6 +780,7 @@ pub(crate) fn visit_op_values_mut(op: &mut Op, mut f: impl FnMut(&mut ValueId)) 
         Op::Intrinsic(_, args)
         | Op::Perform(_, args)
         | Op::Variant(_, args)
+        | Op::NativeText(args)
         | Op::Array(args)
         | Op::Environment(_, args) => {
             for arg in args {
@@ -1114,6 +1116,8 @@ fn clone_op(op: &Op) -> Op {
         Op::Field(v, f) => Op::Field(*v, *f),
         Op::Variant(var, args) => Op::Variant(*var, args.clone()),
         Op::IsVariant(v, var) => Op::IsVariant(*v, *var),
+        Op::NativeCallCheck(f) => Op::NativeCallCheck(*f),
+        Op::NativeText(args) => Op::NativeText(args.clone()),
         Op::Array(elems) => Op::Array(elems.clone()),
         Op::Length(v) => Op::Length(*v),
         Op::Index(a, b) => Op::Index(*a, *b),

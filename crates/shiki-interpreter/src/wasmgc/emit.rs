@@ -901,7 +901,7 @@ struct Body<'a> {
 }
 fn op_uses(op: &Op, out: &mut Vec<ValueId>) {
     match op {
-        Op::Literal(_) | Op::Text(_) => {}
+        Op::Literal(_) | Op::Text(_) | Op::NativeCallCheck(_) => {}
         Op::Not(x)
         | Op::CheckedNeg(x)
         | Op::Field(x, _)
@@ -947,6 +947,7 @@ fn op_uses(op: &Op, out: &mut Vec<ValueId>) {
         | Op::Array(xs)
         | Op::Environment(_, xs)
         | Op::Perform(_, xs)
+        | Op::NativeText(xs)
         | Op::Intrinsic(_, xs) => out.extend(xs.iter().copied()),
         Op::MakeDyn { value, .. } => out.push(*value),
         Op::Call { target, args, .. } => {

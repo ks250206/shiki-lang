@@ -1,4 +1,6 @@
 mod escape;
+#[cfg(not(target_family = "wasm"))]
+mod loans;
 use super::{PassMode, Repr, Token};
 use crate::ir::{
     core::{Callee, Exit, Op},
@@ -302,7 +304,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                 (Kind::Project { checked: true }, vec![*v])
             }
             Op::Not(..) | Op::Compare(..) => (Kind::Total, vec![]),
-            Op::CheckedNeg(..) => (Kind::Checked, vec![]),
+            Op::CheckedNeg(..) | Op::NativeCallCheck(_) => (Kind::Checked, vec![]),
             Op::IsVariant(..) | Op::Length(..) | Op::ByteLength(..) | Op::Perform(..) => {
                 (Kind::Read, seq::operands(&i.op))
             }
@@ -314,6 +316,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
             | Op::Closure(..)
             | Op::Own(..)
             | Op::Concat(..)
+            | Op::NativeText(_)
             | Op::Push(..)
             | Op::Update { .. } => (Kind::Allocate, seq::operands(&i.op)),
         };
@@ -514,7 +517,7 @@ fn block(
 
 /// A positive list over verified Core, before e.g. Perform and intrinsics
 /// collapse into Kind::Read. Only free uses of the original SSA slot may
-/// cross a block boundary. No phi, projection of an owner, call or capture.
+/// cross a block boundary. Checked projections manage their results separately. No phi, call or capture.
 pub(super) fn read_only_params(f: &core::Function) -> Set {
     #[cfg(not(target_family = "wasm"))]
     if f.parallel_leaf() {
@@ -529,13 +532,10 @@ pub(super) fn read_only_params(f: &core::Function) -> Set {
         .zip(&f.signature.params)
         .filter(|(d, p)| {
             !p.local
-                && match &d.ty {
-                    IrTy::String | IrTy::StrView => true,
-                    IrTy::Array(t) | IrTy::Slice(t) => {
-                        matches!(**t, IrTy::Int | IrTy::Bool | IrTy::F64 | IrTy::Char)
-                    }
-                    _ => false,
-                }
+                && matches!(
+                    &d.ty,
+                    IrTy::String | IrTy::StrView | IrTy::Array(_) | IrTy::Slice(_) | IrTy::Octets
+                )
         })
         .map(|(d, _)| d.id)
         .collect();
@@ -553,7 +553,10 @@ pub(super) fn read_only_params(f: &core::Function) -> Set {
         }
         for i in &b.instructions {
             match &i.op {
-                Op::Length(v) | Op::ByteLength(v) | Op::Index(v, _) => {
+                Op::Length(v)
+                | Op::ByteLength(v)
+                | Op::Index(v, _)
+                | Op::View { source: v, .. } => {
                     read.insert(*v);
                 }
                 Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => return Set::new(),

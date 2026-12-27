@@ -23,7 +23,7 @@
 //! classes with it.
 use super::*;
 use crate::ir::{
-    FnId, IrTy, Program, ValueId, VariantId,
+    FnId, IrTy, Literal, Program, ValueId, VariantId,
     core::{BasicBlock, Callee, Edge, Exit, Function, Instruction, Op},
     opt::cse::{Pure, edges, pure},
 };
@@ -41,6 +41,9 @@ type Class = usize;
 struct Classes {
     of: HashMap<ValueId, Class>,
     roots: Vec<BTreeSet<ValueId>>,
+    /// Checked Int offsets, keyed by the actual SSA result. Only the base
+    /// may have a hole when reading through this index.
+    neighbors: HashMap<ValueId, Class>,
 }
 
 impl Classes {
@@ -48,7 +51,9 @@ impl Classes {
         let mut out = Self {
             of: HashMap::new(),
             roots: vec![],
+            neighbors: HashMap::new(),
         };
+        let mut nonzero = BTreeSet::new();
         let mut known: HashMap<(Pure, Vec<Class>), Class> = HashMap::new();
         for b in &f.blocks {
             for d in &b.params {
@@ -56,6 +61,21 @@ impl Classes {
             }
             for i in &b.instructions {
                 let id = i.result.id;
+                // No range inference or offset arithmetic. A successful checked
+                // add/sub of a nonzero Int literal cannot return the base,
+                // even for MIN. Overflow traps before the index is used.
+                match i.op {
+                    Op::Literal(Literal::Int(n)) if n != 0 => {
+                        nonzero.insert(id);
+                    }
+                    Op::CheckedAdd(base, k) | Op::CheckedSub(base, k)
+                        if i.result.ty == IrTy::Int && nonzero.contains(&k) =>
+                    {
+                        let class = out.class(base);
+                        out.neighbors.insert(id, class);
+                    }
+                    _ => {}
+                }
                 let Some(name) = pure(&i.op) else {
                     out.opaque(id);
                     continue;
@@ -98,8 +118,10 @@ enum Use {
     /// Only these fields of a record. Zero needs the container itself, such
     /// as its length, but none of its children.
     Fields(u128),
-    /// Only a write of the element or key of this class, which consumes it.
-    Write(Class),
+    /// Safe with a hole at this class only: a consuming write there, or
+    /// a read at a checked nonzero offset from it. Joining different
+    /// classes fails closed, as does redefining any root of this class.
+    Except(Class),
     All,
 }
 
@@ -196,7 +218,7 @@ fn uses(p: &Program<Function>, classes: &Classes, op: &Op) -> Vec<(ValueId, Use)
         && c != k
     {
         return vec![
-            (c, Use::Write(classes.of[&k])),
+            (c, Use::Except(classes.of[&k])),
             (k, Use::All),
             (v, Use::All),
         ];
@@ -204,6 +226,9 @@ fn uses(p: &Program<Function>, classes: &Classes, op: &Op) -> Vec<(ValueId, Use)
     match op {
         Op::Field(v, k) if k.0 < FIELDS => vec![(*v, Use::Fields(1 << k.0))],
         Op::Length(v) => vec![(*v, Use::Fields(0))],
+        Op::Index(v, k) if classes.neighbors.contains_key(k) => {
+            vec![(*v, Use::Except(classes.neighbors[k])), (*k, Use::All)]
+        }
         _ => crate::ir::seq::operands(op)
             .into_iter()
             .map(|v| (v, Use::All))
@@ -261,7 +286,7 @@ fn absent(
 fn define(uses: &mut Uses, classes: &Classes, v: ValueId) {
     uses.remove(&v);
     for u in uses.values_mut() {
-        if let Use::Write(c) = *u
+        if let Use::Except(c) = *u
             && classes.roots[c].contains(&v)
         {
             *u = Use::All;
@@ -317,7 +342,7 @@ impl<'a> Flow<'a> {
                 && let Some(u) = next.get_mut(m)
                 && !matches!(u, Use::Fields(0))
             {
-                *u = Use::Write(*k);
+                *u = Use::Except(*k);
             }
             merge(&mut live, &next);
         }
@@ -397,7 +422,7 @@ pub fn plan_moves(program: &Verified<'_>, plan: &mut Plan) {
                     },
                     Access::Entry(v, k) => match live.get(&v) {
                         None | Some(Use::Fields(0)) => true,
-                        Some(Use::Write(c)) => *c == flow.classes.of[&k],
+                        Some(Use::Except(c)) => *c == flow.classes.of[&k],
                         _ => false,
                     },
                     Access::Source(v) => !live.contains_key(&v),
@@ -418,7 +443,10 @@ pub fn plan_moves(program: &Verified<'_>, plan: &mut Plan) {
 enum Hole {
     Fields(u128),
     Entry(Class),
-    /// Unusable: the whole value, or entries of more than one class.
+    /// Multiple or unknown keys. The length is still available, but no
+    /// element can be read and no single update can fill all the holes.
+    Entries,
+    /// A view took the entire owner, including its length.
     Whole,
 }
 
@@ -431,6 +459,7 @@ fn dig(holes: &mut Holes, v: ValueId, h: Hole) {
             *x = match (*x, h) {
                 (Hole::Fields(a), Hole::Fields(b)) => Hole::Fields(a | b),
                 (a, b) if a == b => a,
+                (Hole::Entry(_) | Hole::Entries, Hole::Entry(_) | Hole::Entries) => Hole::Entries,
                 _ => Hole::Whole,
             }
         })
@@ -443,7 +472,7 @@ fn redefine(holes: &mut Holes, classes: &Classes, v: ValueId) {
         if let Hole::Entry(c) = *h
             && classes.roots[c].contains(&v)
         {
-            *h = Hole::Whole;
+            *h = Hole::Entries;
         }
     }
 }
@@ -495,8 +524,8 @@ pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'
                     let complete = match (holes.get(&v), u) {
                         (None, _) => true,
                         (Some(Hole::Fields(a)), Use::Fields(b)) => a & b == 0,
-                        (Some(Hole::Entry(a)), Use::Write(b)) => *a == b,
-                        (Some(Hole::Entry(_)), Use::Fields(0)) => true,
+                        (Some(Hole::Entry(a)), Use::Except(b)) => *a == b,
+                        (Some(Hole::Entry(_) | Hole::Entries), Use::Fields(0)) => true,
                         _ => false,
                     };
                     if !complete {
@@ -597,6 +626,46 @@ mod tests {
         }
         assert_eq!(dead.len(), 1);
         dead[0]
+    }
+
+    #[test]
+    fn only_checked_nonzero_literal_offsets_hide_the_taken_index() {
+        for (index, allowed) in [
+            ("i + 1", true),
+            ("i - 2", true),
+            ("i + 0", false),
+            ("i - 0", false),
+            ("j", false),
+            ("i + j", false),
+            ("j + 1", false),
+            ("1 - i", false),
+        ] {
+            let core = core(&format!(
+                "fn rows(g: Array[Array[Int]], i: Int, j: Int) -> (Array[Int], Array[Int], Int) {{
+                    let a = g[i]
+                    let b = g[{index}]
+                    (a, b, g.len())
+                }}
+                fn main() {{ assert rows([[1], [2], [3]], 1, 1).2 == 3 }}"
+            ));
+            let verified = ir::verify(&core).unwrap();
+            let mut plan = planned(&verified);
+            let first = plan.functions[0]
+                .blocks
+                .iter_mut()
+                .flat_map(|b| &mut b.steps)
+                .find(|s| matches!(s.kind, Kind::Project { checked: true }))
+                .unwrap();
+            assert_eq!(first.take, allowed, "{index}");
+            if !allowed {
+                first.take = true;
+                assert_eq!(
+                    verify_moves(&verified, &plan),
+                    Err("read of a taken value"),
+                    "{index}"
+                );
+            }
+        }
     }
 
     #[test]

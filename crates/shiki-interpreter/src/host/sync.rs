@@ -217,17 +217,34 @@ impl Control {
             loop {
                 let changed = self.waits.changed();
                 let seen = self.waits.generation();
-                let _blocked = (!timed).then(|| self.waits.blocked(seen));
-                tokio::select! {
+                let blocked = if timed {
+                    None
+                } else if let Some(guard) = self.waits.blocked(seen) {
+                    Some(guard)
+                } else {
+                    continue;
+                };
+                let result = tokio::select! {
                     biased;
                     _ = &mut interrupt => return Err("timeout or cancellation".into()),
-                    result = &mut acquired => {
-                        let held = result.map_err(|e| e.to_string())?;
-                        owner_gate.acquire_holder(owner);
-                        return Ok(permit(held, owner_gate.clone()));
-                    }
+                    result = &mut acquired => Some(result),
                     _ = self.waits.deadlock(), if !timed => return Err(super::DEADLOCK.into()),
-                    _ = changed => {}
+                    _ = changed => None,
+                };
+                // Both the permit and the notification may be ready after
+                // the owner unwinds. Neither supersedes a committed deadlock.
+                if blocked.as_ref().is_some_and(super::Blocked::deadlocked) {
+                    // A just-acquired permit has no Permit guard to signal its release.
+                    if matches!(result, Some(Ok(_))) {
+                        drop(result);
+                        self.waits.progress();
+                    }
+                    return Err(super::DEADLOCK.into());
+                }
+                if let Some(result) = result {
+                    let held = result.map_err(|e| e.to_string())?;
+                    owner_gate.acquire_holder(owner);
+                    return Ok(permit(held, owner_gate.clone()));
                 }
             }
         })
@@ -264,14 +281,16 @@ impl Control {
         }
         let changed = self.waits.changed();
         // The guard also uncounts the waiter when a timeout drops this future.
-        let _blocked = self.waits.blocked(seen);
+        let Some(blocked) = self.waits.blocked(seen) else {
+            return Ok(());
+        };
         let woke = tokio::select! {
             biased;
             _ = ready => true,
             _ = changed => true,
             _ = self.waits.deadlock() => false,
         };
-        if woke {
+        if woke && !blocked.deadlocked() {
             Ok(())
         } else {
             Err(super::DEADLOCK.into())

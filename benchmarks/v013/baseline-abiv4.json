@@ -1,0 +1,3676 @@
+{
+  "schemaKind": "v013-abiv4-baseline",
+  "schemaVersion": 2,
+  "label": "baseline-abiv4",
+  "provenance": {
+    "gitSha": "fa6a13df6251954636cb64ee6a043391a466f421",
+    "gitShortSha": "fa6a13df",
+    "gitDirty": true,
+    "harnessSha256": "4bf6a30bfd2580c71b64319855c03e58b9b1c98400948b3af1257f045f8c044c",
+    "rustcVersion": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "goVersion": "go version go1.27.5 linux/amd64",
+    "ccVersion": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+    "glibcVersion": "2.43",
+    "glibcBanner": "ldd (Ubuntu GLIBC 2.43-2ubuntu2.9) 2.43",
+    "os": "Linux",
+    "kernelRelease": "7.0.0-56-generic",
+    "arch": "x86_64",
+    "osSummary": "Linux 7.0.0-56-generic (x86_64) glibc 2.43",
+    "cpu": "AMD Ryzen 9 9955HX 16-Core Processor",
+    "cores": 32,
+    "cliSha256": "953e9fb635241b5c8e6e37969065012d2003a9266c81780e539f095945018aaf",
+    "stage2Sha256": "de6c1a364a409ae81131bf542b2d1ab27df625fcc2fd9e207d565ae899ccecec",
+    "bridgeSha256": "dfa8e8b15d442794492fc69aa9545841aed1ba42340ca25163dea4e6c8cfbd17",
+    "langarenaSha": "d16f6f6902c7e3064a16eedd2acac7f4ca04a2fd",
+    "externalSha": "5c9e6c6da4d38a910867c077eb3c122bca4dc471",
+    "env": {
+      "SHIKI_DATA_THREADS": "4",
+      "SHIKI_CRANELIFT_OPT_LEVEL": null,
+      "SHIKI_OPT_DISABLE": null,
+      "SHIKI_NATIVE_OPT_ENABLE": null,
+      "SHIKI_NATIVE_OPT_DISABLE": null,
+      "RAYON_NUM_THREADS": "4",
+      "CARGO_BUILD_JOBS": "8"
+    },
+    "companionSha256": "3319ff7f830016afc33365f7d6a39b7d57c6e2254d680eaa1eb00f40f1ce22f3",
+    "buildProfile": "release",
+    "perfVersion": "perf version 7.0.14",
+    "perfEventParanoid": "4",
+    "measurementNotes": {
+      "matmul": "Matmul::Single, T4, T8 and T16 ran sequentially on CPUs 0\u201315 (approximately 02:42:41\u201302:43:07 JST, reconstructed from file timestamps and elapsed times). CSV::Parse counter collection occupied CPU 12 throughout. Compress::HuffDecode occupied CPU 13 until about 02:42:53, partway through Single. This left 1\u20132 of 16 CPUs busy, especially relevant to Matmul::T16.",
+      "diagnostic": "The ABI v3/v4 diagnostic runs shared CPUs 0\u20135 with active LangArena `run.js` tasks. Treat small-input differences as provisional."
+    }
+  },
+  "settings": {
+    "timeoutSeconds": 300,
+    "langarenaIterations": 1,
+    "langarenaWorkers": 6,
+    "externalCpus": "12-15",
+    "perfEvent": "cycles:u",
+    "perfChildren": false
+  },
+  "suites": {
+    "langarena": {
+      "build": {
+        "frontend": "stage2",
+        "actualRoute": "core",
+        "buildMedianNs": 21761960748,
+        "binaryBytes": 12460152,
+        "binarySha256": "25315d9dd3f414e6680c61557e3e798d625a734e933db4a60d589f227cf36edb",
+        "inputSha256": "b3af92045f295d30ba2f502ccd8bf5e591ea96a7d4e754b120e77bb463a5cd7c",
+        "instrumented": false,
+        "goSha256": "cc79cc3ae32bf52b874c3fb33d15f965c1713f459bd672f1fa3e6cb8b576bd6f"
+      },
+      "inputs": {
+        "run.js": {
+          "allTaskWallGeomeanFloorVsGo": 17.44816957664766,
+          "taskCount": 50,
+          "completedTaskCount": 47,
+          "timedOutTasks": [
+            "Etc::NeuralNet",
+            "Etc::CacheSimulation",
+            "Maze::Generator"
+          ],
+          "geomeanRatioVsGo": 14.229754922480035,
+          "tasks": {
+            "Binarytrees::Obj": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 23.963,
+              "shikiWallMedianNs": 28765714151,
+              "shikiPeakRssBytes": 474882048,
+              "goSeconds": 1.051,
+              "goWallMedianNs": 1305944746,
+              "ratioVsGo": 22.8002
+            },
+            "Binarytrees::Arena": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 12.976,
+              "shikiWallMedianNs": 15537810688,
+              "shikiPeakRssBytes": 55738368,
+              "goSeconds": 0.362,
+              "goWallMedianNs": 451151778,
+              "ratioVsGo": 35.8453
+            },
+            "Brainfuck::Array": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 7.442,
+              "shikiWallMedianNs": 7731915050,
+              "shikiPeakRssBytes": 6090752,
+              "goSeconds": 0.947,
+              "goWallMedianNs": 952865367,
+              "ratioVsGo": 7.8585
+            },
+            "Brainfuck::Recursion": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 64.472,
+              "shikiWallMedianNs": 64798429488,
+              "shikiPeakRssBytes": 6115328,
+              "goSeconds": 1.191,
+              "goWallMedianNs": 1198271888,
+              "ratioVsGo": 54.1327
+            },
+            "Matmul::Single": {
+              "cpus": "0-15",
+              "timedOut": false,
+              "shikiSeconds": 10.637,
+              "shikiWallMedianNs": 12791477558,
+              "shikiPeakRssBytes": 36167680,
+              "goSeconds": 2.944,
+              "goWallMedianNs": 3570032906,
+              "ratioVsGo": 3.6131
+            },
+            "Matmul::T4": {
+              "cpus": "0-15",
+              "timedOut": false,
+              "shikiSeconds": 2.947,
+              "shikiWallMedianNs": 3575113661,
+              "shikiPeakRssBytes": 56819712,
+              "goSeconds": 0.777,
+              "goWallMedianNs": 943303764,
+              "ratioVsGo": 3.7928
+            },
+            "Matmul::T8": {
+              "cpus": "0-15",
+              "timedOut": false,
+              "shikiSeconds": 1.795,
+              "shikiWallMedianNs": 2180788519,
+              "shikiPeakRssBytes": 57909248,
+              "goSeconds": 0.424,
+              "goWallMedianNs": 525028101,
+              "ratioVsGo": 4.2335
+            },
+            "Matmul::T16": {
+              "cpus": "0-15",
+              "timedOut": false,
+              "shikiSeconds": 1.388,
+              "shikiWallMedianNs": 1695863560,
+              "shikiPeakRssBytes": 85151744,
+              "goSeconds": 0.284,
+              "goWallMedianNs": 354155544,
+              "ratioVsGo": 4.8873
+            },
+            "Base64::Encode": {
+              "cpus": "0,1",
+              "timedOut": false,
+              "shikiSeconds": 12.96,
+              "shikiWallMedianNs": 15552432234,
+              "shikiPeakRssBytes": 8323072,
+              "goSeconds": 1.447,
+              "goWallMedianNs": 1740672751,
+              "ratioVsGo": 8.9565
+            },
+            "Base64::Decode": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 1.092,
+              "shikiWallMedianNs": 1328435434,
+              "shikiPeakRssBytes": 8495104,
+              "goSeconds": 1.064,
+              "goWallMedianNs": 1280222451,
+              "ratioVsGo": 1.0263
+            },
+            "Json::Generate": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 15.613,
+              "shikiWallMedianNs": 18815123628,
+              "shikiPeakRssBytes": 60448768,
+              "goSeconds": 1.196,
+              "goWallMedianNs": 1452436461,
+              "ratioVsGo": 13.0543
+            },
+            "Json::ParseDom": {
+              "cpus": "0,1",
+              "timedOut": false,
+              "shikiSeconds": 42.739,
+              "shikiWallMedianNs": 51288097996,
+              "shikiPeakRssBytes": 88666112,
+              "goSeconds": 0.817,
+              "goWallMedianNs": 992392565,
+              "ratioVsGo": 52.3121
+            },
+            "Json::ParseMapping": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 16.97,
+              "shikiWallMedianNs": 20651218368,
+              "shikiPeakRssBytes": 63184896,
+              "goSeconds": 1.01,
+              "goWallMedianNs": 1241181337,
+              "ratioVsGo": 16.802
+            },
+            "CSV::Parse": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 183.404,
+              "shikiWallMedianNs": 223131026228,
+              "shikiPeakRssBytes": 125415424,
+              "goSeconds": 1.804,
+              "goWallMedianNs": 2230662295,
+              "ratioVsGo": 101.6652
+            },
+            "Etc::Sieve": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 35.365,
+              "shikiWallMedianNs": 42308310013,
+              "shikiPeakRssBytes": 29941760,
+              "goSeconds": 1.001,
+              "goWallMedianNs": 1204437253,
+              "ratioVsGo": 35.3297
+            },
+            "Etc::TextRaytracer": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 90.253,
+              "shikiWallMedianNs": 108553262243,
+              "shikiPeakRssBytes": 5992448,
+              "goSeconds": 0.998,
+              "goWallMedianNs": 1202170610,
+              "ratioVsGo": 90.4339
+            },
+            "Etc::NeuralNet": {
+              "cpus": "4,5",
+              "timedOut": true,
+              "shikiSeconds": null,
+              "shikiWallMedianNs": null,
+              "shikiPeakRssBytes": null,
+              "timeoutSeconds": 300,
+              "goSeconds": 1.125,
+              "goWallMedianNs": 1355291011,
+              "ratioVsGo": null
+            },
+            "Etc::CacheSimulation": {
+              "cpus": "2,3",
+              "timedOut": true,
+              "shikiSeconds": null,
+              "shikiWallMedianNs": null,
+              "shikiPeakRssBytes": null,
+              "timeoutSeconds": 300,
+              "goSeconds": 0.93,
+              "goWallMedianNs": 1119922899,
+              "ratioVsGo": null
+            },
+            "Etc::GameOfLife": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 44.938,
+              "shikiWallMedianNs": 53536302223,
+              "shikiPeakRssBytes": 87101440,
+              "goSeconds": 0.623,
+              "goWallMedianNs": 786012660,
+              "ratioVsGo": 72.1316
+            },
+            "Etc::Words": {
+              "cpus": "2,3",
+              "timedOut": false,
+              "shikiSeconds": 31.758,
+              "shikiWallMedianNs": 38328271458,
+              "shikiPeakRssBytes": 36671488,
+              "goSeconds": 0.852,
+              "goWallMedianNs": 1027309532,
+              "ratioVsGo": 37.2746
+            },
+            "Etc::LogParser": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 2.759,
+              "shikiWallMedianNs": 3540068883,
+              "shikiPeakRssBytes": 35676160,
+              "goSeconds": 0.377,
+              "goWallMedianNs": 479030003,
+              "ratioVsGo": 7.3183
+            },
+            "Template::Regex": {
+              "cpus": "2,3",
+              "timedOut": false,
+              "shikiSeconds": 48.345,
+              "shikiWallMedianNs": 58131501289,
+              "shikiPeakRssBytes": 117452800,
+              "goSeconds": 6.541,
+              "goWallMedianNs": 7913324003,
+              "ratioVsGo": 7.3911
+            },
+            "Template::Parse": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 49.882,
+              "shikiWallMedianNs": 59860226300,
+              "shikiPeakRssBytes": 406499328,
+              "goSeconds": 0.549,
+              "goWallMedianNs": 706295087,
+              "ratioVsGo": 90.8597
+            },
+            "Sort::Quick": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 3.227,
+              "shikiWallMedianNs": 3964974215,
+              "shikiPeakRssBytes": 12148736,
+              "goSeconds": 1.191,
+              "goWallMedianNs": 1437754369,
+              "ratioVsGo": 2.7095
+            },
+            "Sort::Merge": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 15.618,
+              "shikiWallMedianNs": 18874889218,
+              "shikiPeakRssBytes": 15400960,
+              "goSeconds": 1.373,
+              "goWallMedianNs": 1650154225,
+              "ratioVsGo": 11.3751
+            },
+            "Sort::Self": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 0.147,
+              "shikiWallMedianNs": 291341951,
+              "shikiPeakRssBytes": 24952832,
+              "goSeconds": 1.163,
+              "goWallMedianNs": 1408433064,
+              "ratioVsGo": 0.1264
+            },
+            "Graph::BFS": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 7.871,
+              "shikiWallMedianNs": 11898248708,
+              "shikiPeakRssBytes": 221040640,
+              "goSeconds": 1.974,
+              "goWallMedianNs": 2557307210,
+              "ratioVsGo": 3.9873
+            },
+            "Graph::DFS": {
+              "cpus": "0,1",
+              "timedOut": false,
+              "shikiSeconds": 35.659,
+              "shikiWallMedianNs": 45449057149,
+              "shikiPeakRssBytes": 213544960,
+              "goSeconds": 1.413,
+              "goWallMedianNs": 1865698455,
+              "ratioVsGo": 25.2364
+            },
+            "Graph::AStar": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 106.914,
+              "shikiWallMedianNs": 130592707663,
+              "shikiPeakRssBytes": 221192192,
+              "goSeconds": 2.051,
+              "goWallMedianNs": 2686089840,
+              "ratioVsGo": 52.1277
+            },
+            "Hash::SHA256": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 24.371,
+              "shikiWallMedianNs": 29947758480,
+              "shikiPeakRssBytes": 14618624,
+              "goSeconds": 0.92,
+              "goWallMedianNs": 1111380423,
+              "ratioVsGo": 26.4902
+            },
+            "Hash::CRC32": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 3.598,
+              "shikiWallMedianNs": 4632123099,
+              "shikiPeakRssBytes": 15233024,
+              "goSeconds": 2.596,
+              "goWallMedianNs": 3099097546,
+              "ratioVsGo": 1.386
+            },
+            "Calculator::Ast": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 55.21,
+              "shikiWallMedianNs": 66132015280,
+              "shikiPeakRssBytes": 85860352,
+              "goSeconds": 0.326,
+              "goWallMedianNs": 401183358,
+              "ratioVsGo": 169.3558
+            },
+            "Calculator::Interpreter": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 13.926,
+              "shikiWallMedianNs": 18705573760,
+              "shikiPeakRssBytes": 176762880,
+              "goSeconds": 0.48,
+              "goWallMedianNs": 609995547,
+              "ratioVsGo": 29.0125
+            },
+            "Maze::Generator": {
+              "cpus": "0,1",
+              "timedOut": true,
+              "shikiSeconds": null,
+              "shikiWallMedianNs": null,
+              "shikiPeakRssBytes": null,
+              "timeoutSeconds": 300,
+              "goSeconds": 1.093,
+              "goWallMedianNs": 1530776093,
+              "ratioVsGo": null
+            },
+            "Maze::BFS": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 11.066,
+              "shikiWallMedianNs": 20507271740,
+              "shikiPeakRssBytes": 483766272,
+              "goSeconds": 1.613,
+              "goWallMedianNs": 2419124794,
+              "ratioVsGo": 6.8605
+            },
+            "Maze::AStar": {
+              "cpus": "10,11",
+              "timedOut": false,
+              "shikiSeconds": 39.888,
+              "shikiWallMedianNs": 55152860855,
+              "shikiPeakRssBytes": 547405824,
+              "goSeconds": 3.95,
+              "goWallMedianNs": 5179444316,
+              "ratioVsGo": 10.0982
+            },
+            "CLBG::Fannkuchredux": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 3.884,
+              "shikiWallMedianNs": 4665196850,
+              "shikiPeakRssBytes": 5931008,
+              "goSeconds": 1.107,
+              "goWallMedianNs": 1331418484,
+              "ratioVsGo": 3.5086
+            },
+            "CLBG::Mandelbrot": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 1.404,
+              "shikiWallMedianNs": 1689344609,
+              "shikiPeakRssBytes": 24911872,
+              "goSeconds": 0.703,
+              "goWallMedianNs": 853475686,
+              "ratioVsGo": 1.9972
+            },
+            "CLBG::Nbody": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 43.816,
+              "shikiWallMedianNs": 52549178415,
+              "shikiPeakRssBytes": 5902336,
+              "goSeconds": 1.024,
+              "goWallMedianNs": 1230673841,
+              "ratioVsGo": 42.7891
+            },
+            "CLBG::Spectralnorm": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 3.34,
+              "shikiWallMedianNs": 3994670724,
+              "shikiPeakRssBytes": 6119424,
+              "goSeconds": 0.648,
+              "goWallMedianNs": 778075312,
+              "ratioVsGo": 5.1543
+            },
+            "Compress::BWTEncode": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 79.943,
+              "shikiWallMedianNs": 97609957007,
+              "shikiPeakRssBytes": 43114496,
+              "goSeconds": 1.245,
+              "goWallMedianNs": 1479298489,
+              "ratioVsGo": 64.2112
+            },
+            "Compress::BWTDecode": {
+              "cpus": "0,1",
+              "timedOut": false,
+              "shikiSeconds": 8.129,
+              "shikiWallMedianNs": 68146188218,
+              "shikiPeakRssBytes": 358711296,
+              "goSeconds": 0.345,
+              "goWallMedianNs": 837853576,
+              "ratioVsGo": 23.5623
+            },
+            "Compress::HuffEncode": {
+              "cpus": "2,3",
+              "timedOut": false,
+              "shikiSeconds": 18.195,
+              "shikiWallMedianNs": 21927516678,
+              "shikiPeakRssBytes": 18087936,
+              "goSeconds": 0.538,
+              "goWallMedianNs": 649135427,
+              "ratioVsGo": 33.8197
+            },
+            "Compress::HuffDecode": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 152.142,
+              "shikiWallMedianNs": 184663820401,
+              "shikiPeakRssBytes": 31719424,
+              "goSeconds": 0.58,
+              "goWallMedianNs": 703559621,
+              "ratioVsGo": 262.3138
+            },
+            "Compress::ArithEncode": {
+              "cpus": "2,3",
+              "timedOut": false,
+              "shikiSeconds": 15.268,
+              "shikiWallMedianNs": 18463876714,
+              "shikiPeakRssBytes": 6545408,
+              "goSeconds": 0.858,
+              "goWallMedianNs": 1033344663,
+              "ratioVsGo": 17.7949
+            },
+            "Compress::ArithDecode": {
+              "cpus": "6,7",
+              "timedOut": false,
+              "shikiSeconds": 34.352,
+              "shikiWallMedianNs": 41246582011,
+              "shikiPeakRssBytes": 8368128,
+              "goSeconds": 0.721,
+              "goWallMedianNs": 870671486,
+              "ratioVsGo": 47.6449
+            },
+            "Compress::LZWEncode": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 3.559,
+              "shikiWallMedianNs": 4290246868,
+              "shikiPeakRssBytes": 8056832,
+              "goSeconds": 0.726,
+              "goWallMedianNs": 875993996,
+              "ratioVsGo": 4.9022
+            },
+            "Compress::LZWDecode": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 22.793,
+              "shikiWallMedianNs": 27601277958,
+              "shikiPeakRssBytes": 32026624,
+              "goSeconds": 0.809,
+              "goWallMedianNs": 1027906184,
+              "ratioVsGo": 28.1743
+            },
+            "Distance::Jaro": {
+              "cpus": "8,9",
+              "timedOut": false,
+              "shikiSeconds": 3.876,
+              "shikiWallMedianNs": 4655144816,
+              "shikiPeakRssBytes": 6410240,
+              "goSeconds": 0.862,
+              "goWallMedianNs": 1038125404,
+              "ratioVsGo": 4.4965
+            },
+            "Distance::NGram": {
+              "cpus": "4,5",
+              "timedOut": false,
+              "shikiSeconds": 5.746,
+              "shikiWallMedianNs": 6916609231,
+              "shikiPeakRssBytes": 6598656,
+              "goSeconds": 0.451,
+              "goWallMedianNs": 540099755,
+              "ratioVsGo": 12.7406
+            }
+          }
+        }
+      },
+      "beforeAbiV4": {
+        "build": {
+          "frontend": "stage2",
+          "actualRoute": "core",
+          "buildMedianNs": 19179533473,
+          "binaryBytes": 12218616,
+          "binarySha256": "69e33b1f3c3ba18c4dc42e148d5cc02d741c4d93157b35a66251f5b10c8fe303",
+          "inputSha256": "b3af92045f295d30ba2f502ccd8bf5e591ea96a7d4e754b120e77bb463a5cd7c",
+          "instrumented": false,
+          "cliSha256": "60493fc2ac3240ef3f1c907faebf4306fbcf564689560c7e5498f6063d3931b8",
+          "stage2Sha256": "0a1118311402fecc0fc7d586fcc6eb79beccab4c1faeef749cc44a09cf3af27d",
+          "bridgeSha256": "956c3fdf0959a62d4188364e48c88de5ac622937e45ed36e244ea8785689de59",
+          "gitSha": null
+        },
+        "tasks": {
+          "Maze::Generator": {
+            "cpus": "0,1",
+            "timedOut": true,
+            "shikiSeconds": null,
+            "shikiWallMedianNs": null,
+            "shikiPeakRssBytes": null,
+            "timeoutSeconds": 300
+          },
+          "Etc::CacheSimulation": {
+            "cpus": "2,3",
+            "timedOut": true,
+            "shikiSeconds": null,
+            "shikiWallMedianNs": null,
+            "shikiPeakRssBytes": null,
+            "timeoutSeconds": 300
+          },
+          "Etc::NeuralNet": {
+            "cpus": "4,5",
+            "timedOut": true,
+            "shikiSeconds": null,
+            "shikiWallMedianNs": null,
+            "shikiPeakRssBytes": null,
+            "timeoutSeconds": 300
+          },
+          "Etc::TextRaytracer": {
+            "cpus": "6,7",
+            "timedOut": false,
+            "shikiSeconds": 115.889,
+            "shikiWallMedianNs": 139218532370,
+            "shikiPeakRssBytes": 5943296
+          },
+          "CLBG::Nbody": {
+            "cpus": "8,9",
+            "timedOut": false,
+            "shikiSeconds": 137.861,
+            "shikiWallMedianNs": 172458554244,
+            "shikiPeakRssBytes": 6045696
+          },
+          "Binarytrees::Arena": {
+            "cpus": "10,11",
+            "timedOut": false,
+            "shikiSeconds": 34.935,
+            "shikiWallMedianNs": 43848302850,
+            "shikiPeakRssBytes": 608645120
+          }
+        }
+      },
+      "countsBuild": {
+        "frontend": "stage2",
+        "actualRoute": "core",
+        "buildMedianNs": 20845116057,
+        "binaryBytes": 12652664,
+        "binarySha256": "593458b5632ca2061a8d92d6aed9630aca89de7d99326ad9715b3cb22b2e8f1b",
+        "inputSha256": "b3af92045f295d30ba2f502ccd8bf5e591ea96a7d4e754b120e77bb463a5cd7c",
+        "instrumented": true
+      },
+      "timeoutTestJsSeconds": {
+        "Maze::Generator": {
+          "v3": [
+            0.454,
+            0.443,
+            0.439
+          ],
+          "v4": [
+            0.437,
+            0.439,
+            0.437
+          ]
+        },
+        "Etc::CacheSimulation": {
+          "v3": [
+            0.036,
+            0.036,
+            0.036
+          ],
+          "v4": [
+            0.041,
+            0.041,
+            0.041
+          ]
+        },
+        "Etc::NeuralNet": {
+          "v3": [
+            0.316,
+            0.323,
+            0.32
+          ],
+          "v4": [
+            0.402,
+            0.4,
+            0.401
+          ]
+        }
+      },
+      "comparisonV012": {
+        "commonCount": 47,
+        "previousCommonRatio": 14.868078328957298,
+        "currentCommonRatio": 14.229754922480035,
+        "previousWallFloor": 17.52347162574539,
+        "newTimeouts": {
+          "Etc::NeuralNet": 290.402267628,
+          "Etc::CacheSimulation": 268.062928559
+        }
+      }
+    },
+    "external": {
+      "warmup": 1,
+      "iterations": 3,
+      "programs": {
+        "wasm/wasm_micro": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 5320640797,
+            "binaryBytes": 617376,
+            "binarySha256": "cf06b5a5a2a56f8733413f3312a50e0c41f930d88b8142358530db54dec1b493",
+            "inputSha256": "018dccb050a098d4cee300125bb2bfcb84f853e470594215526d327b3c9b3f53",
+            "instrumented": false
+          },
+          "shikiWallMs": 130.968,
+          "shikiWall": {
+            "samplesNs": [
+              132379554,
+              130858874,
+              130967699
+            ],
+            "iterations": 3,
+            "medianNs": 130967699,
+            "minNs": 130858874,
+            "maxNs": 132379554
+          },
+          "shikiPeakRssBytes": 4141056,
+          "goWallMs": 34.89,
+          "goWall": {
+            "samplesNs": [
+              34890240,
+              34308997,
+              36267600
+            ],
+            "iterations": 3,
+            "medianNs": 34890240,
+            "minNs": 34308997,
+            "maxNs": 36267600
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 3.7537,
+          "counts": {
+            "raw": {
+              "alloc_count": 18,
+              "free_count": 18,
+              "retain_count": 6,
+              "release_count": 24,
+              "malloc_count": 19,
+              "malloc_bytes": 264120,
+              "calloc_count": 15,
+              "calloc_bytes": 1223,
+              "realloc_count": 64,
+              "realloc_bytes": 7136966,
+              "payload_bytes": 2379599,
+              "zero_init_bytes": 1223,
+              "frame_count": 14,
+              "chunk_count": 1,
+              "chunk_reuse_count": 13,
+              "frame_init_bytes": 2784,
+              "copy_bytes": 129,
+              "cow_count": 4,
+              "cow_bytes": 66,
+              "opcode_count": 92,
+              "worker_count": 0,
+              "frameless_count": 2493349,
+              "sync_count": 16,
+              "reload_count": 23,
+              "vector_checks_elided": 0,
+              "inline_count": 10,
+              "reuse_candidate_count": 0,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 0,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 30,
+              "total_calls": 2493363,
+              "frameless_rate": 0.9999943850935463,
+              "total_allocator_bytes": 7402309,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 1936,
+              "heap_alloc_bytes": 7140125,
+              "frame_init_bytes": 2784,
+              "heap_zero_init_bytes": 1223,
+              "copy_bytes": 129,
+              "cow_bytes": 66,
+              "non_cow_copy_bytes": 63
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 135104358,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 130967699,
+            "estimatedOverheadNs": 57552.3984375,
+            "capped": false,
+            "primary": [
+              "unexplained_compute"
+            ],
+            "shares": {
+              "frame_init": 2.611330905340255e-06,
+              "cow_copy": 1.5886550774630315e-06,
+              "rc_traffic": 1.3743846870211868e-06,
+              "heap_alloc": 0.0004315669922360016,
+              "opcode_sync": 2.2982766155187624e-06,
+              "unexplained_compute": 0.9995605603604787
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 0.14,
+              "rcOpsPerMs": 0.23,
+              "framesPerMs": 0.11,
+              "frameInitKiBPerMs": 0.021,
+              "heapZeroInitKiBPerMs": 0.009,
+              "copyKiBPerMs": 0.001,
+              "cowKiBPerMs": 0.0,
+              "opcodesPerMs": 0.7
+            },
+            "reuseHitRate": null
+          }
+        },
+        "scimark/scimark": {
+          "metric": "scimark_mflops",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6192023388,
+            "binaryBytes": 853168,
+            "binarySha256": "ce3c05f478386c2013081bea1772b35623d397a91b9c984bc70ce7d1a45896a6",
+            "inputSha256": "a4d295894d88b2b4e0cc3482cbc5a309d96cb6e42d526dfdca02920ca037e64e",
+            "instrumented": false
+          },
+          "shikiWallMs": 14079.521,
+          "shikiWall": {
+            "samplesNs": [
+              14187032669,
+              14079520596,
+              13652742312
+            ],
+            "iterations": 3,
+            "medianNs": 14079520596,
+            "minNs": 13652742312,
+            "maxNs": 14187032669
+          },
+          "shikiPeakRssBytes": 3534848,
+          "goWallMs": 13352.902,
+          "goWall": {
+            "samplesNs": [
+              13492125966,
+              13352902471,
+              12596865303
+            ],
+            "iterations": 3,
+            "medianNs": 13352902471,
+            "minNs": 12596865303,
+            "maxNs": 13492125966
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": 563.72,
+          "goMflops": 2672.98,
+          "ratioVsGo": 4.7417,
+          "kernels": {
+            "FFT": {
+              "shikiMflops": 427.69,
+              "goMflops": 2636.86,
+              "ratioVsGo": 6.1654
+            },
+            "SOR": {
+              "shikiMflops": 980.6,
+              "goMflops": 1637.61,
+              "ratioVsGo": 1.67
+            },
+            "MonteCarlo": {
+              "shikiMflops": 731.39,
+              "goMflops": 1757.95,
+              "ratioVsGo": 2.4036
+            },
+            "SparseMatMult": {
+              "shikiMflops": 560.1,
+              "goMflops": 3833.39,
+              "ratioVsGo": 6.8441
+            },
+            "LU": {
+              "shikiMflops": 122.49,
+              "goMflops": 3499.1,
+              "ratioVsGo": 28.5664
+            }
+          },
+          "counts": {
+            "raw": {
+              "alloc_count": 9061973,
+              "free_count": 9061973,
+              "retain_count": 24707275,
+              "release_count": 33769248,
+              "malloc_count": 9033919,
+              "malloc_bytes": 869370872,
+              "calloc_count": 9004430,
+              "calloc_bytes": 7202057543,
+              "realloc_count": 11629,
+              "realloc_bytes": 12176838,
+              "payload_bytes": 7209326582,
+              "zero_init_bytes": 7202057543,
+              "frame_count": 166343,
+              "chunk_count": 1,
+              "chunk_reuse_count": 166342,
+              "frame_init_bytes": 38431968,
+              "copy_bytes": 7201991838,
+              "cow_count": 9002476,
+              "cow_bytes": 7201991722,
+              "opcode_count": 33538166,
+              "worker_count": 0,
+              "frameless_count": 511,
+              "sync_count": 31048937,
+              "reload_count": 1543154,
+              "vector_checks_elided": 0,
+              "inline_count": 57550,
+              "reuse_candidate_count": 0,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 0,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 58476523,
+              "total_calls": 166854,
+              "frameless_rate": 0.0030625576851618782,
+              "total_allocator_bytes": 8083605253,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 869108688,
+              "heap_alloc_bytes": 8083343069,
+              "frame_init_bytes": 38431968,
+              "heap_zero_init_bytes": 7202057543,
+              "copy_bytes": 7201991838,
+              "cow_bytes": 7201991722,
+              "non_cow_copy_bytes": 116
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 15346957192,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 14079520596,
+            "estimatedOverheadNs": 1958520333.7109375,
+            "capped": false,
+            "primary": [
+              "unexplained_compute"
+            ],
+            "shares": {
+              "frame_init": 0.00031237668711884317,
+              "cow_copy": 0.06394026584475902,
+              "rc_traffic": 0.024919821353837808,
+              "heap_alloc": 0.038223047664622166,
+              "opcode_sync": 0.01170868026904515,
+              "unexplained_compute": 0.8608958081806171
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 643.63,
+              "rcOpsPerMs": 4153.3,
+              "framesPerMs": 11.81,
+              "frameInitKiBPerMs": 2.666,
+              "heapZeroInitKiBPerMs": 499.538,
+              "copyKiBPerMs": 499.534,
+              "cowKiBPerMs": 499.534,
+              "opcodesPerMs": 2382.05
+            },
+            "reuseHitRate": null
+          }
+        },
+        "scimark/julia_micro": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 5731227685,
+            "binaryBytes": 799952,
+            "binarySha256": "f885f1b64cc2be47ccf0de79789348fa3d4f9382223c3e19401fe96eb4e7b522",
+            "inputSha256": "1990bbdc594c09075f3e1b7241595269bdebd8f90e5b798cb790f1e38c6ee693",
+            "instrumented": false
+          },
+          "shikiWallMs": 221.574,
+          "shikiWall": {
+            "samplesNs": [
+              221036921,
+              221574131,
+              224046911
+            ],
+            "iterations": 3,
+            "medianNs": 221574131,
+            "minNs": 221036921,
+            "maxNs": 224046911
+          },
+          "shikiPeakRssBytes": 4288512,
+          "goWallMs": 50.085,
+          "goWall": {
+            "samplesNs": [
+              50457544,
+              49832319,
+              50085014
+            ],
+            "iterations": 3,
+            "medianNs": 50085014,
+            "minNs": 49832319,
+            "maxNs": 50457544
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 4.424,
+          "counts": {
+            "raw": {
+              "alloc_count": 159309,
+              "free_count": 159309,
+              "retain_count": 372280,
+              "release_count": 531589,
+              "malloc_count": 159312,
+              "malloc_bytes": 17507280,
+              "calloc_count": 119869,
+              "calloc_bytes": 9738196,
+              "realloc_count": 277437,
+              "realloc_bytes": 58991028,
+              "payload_bytes": 24579120,
+              "zero_init_bytes": 9738196,
+              "frame_count": 127752,
+              "chunk_count": 1,
+              "chunk_reuse_count": 127751,
+              "frame_init_bytes": 29465184,
+              "copy_bytes": 299436,
+              "cow_count": 7,
+              "cow_bytes": 165,
+              "opcode_count": 533492,
+              "worker_count": 0,
+              "frameless_count": 215250,
+              "sync_count": 206803,
+              "reload_count": 273468,
+              "vector_checks_elided": 64000000,
+              "inline_count": 94454,
+              "reuse_candidate_count": 0,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 0,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 903869,
+              "total_calls": 343002,
+              "frameless_rate": 0.6275473612398762,
+              "total_allocator_bytes": 86236504,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 17245096,
+              "heap_alloc_bytes": 85974320,
+              "frame_init_bytes": 29465184,
+              "heap_zero_init_bytes": 9738196,
+              "copy_bytes": 299436,
+              "cow_bytes": 165,
+              "non_cow_copy_bytes": 299271
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 221631959,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 221574131,
+            "estimatedOverheadNs": 18520867.4375,
+            "capped": false,
+            "primary": [
+              "unexplained_compute"
+            ],
+            "shares": {
+              "frame_init": 0.015230108247609465,
+              "cow_copy": 8.604230969544003e-05,
+              "rc_traffic": 0.024475844610217606,
+              "heap_alloc": 0.032477589577007075,
+              "opcode_sync": 0.011318094710252977,
+              "unexplained_compute": 0.9164123205452175
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 718.99,
+              "rcOpsPerMs": 4079.31,
+              "framesPerMs": 576.57,
+              "frameInitKiBPerMs": 129.864,
+              "heapZeroInitKiBPerMs": 42.92,
+              "copyKiBPerMs": 1.32,
+              "cowKiBPerMs": 0.001,
+              "opcodesPerMs": 2407.74
+            },
+            "reuseHitRate": null
+          }
+        },
+        "adbench/adbench": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 5923222827,
+            "binaryBytes": 935368,
+            "binarySha256": "6e939496be95145d1a98ae7639b05c9ff286210bea40cc65edb1d2aaa3c31512",
+            "inputSha256": "98d6c9f69783e91e4ceba41ab60fe18d3cf4ef76b92687328719df585a2a0cfe",
+            "instrumented": false
+          },
+          "shikiWallMs": 15.684,
+          "shikiWall": {
+            "samplesNs": [
+              15695338,
+              15594558,
+              15684457
+            ],
+            "iterations": 3,
+            "medianNs": 15684457,
+            "minNs": 15594558,
+            "maxNs": 15695338
+          },
+          "shikiPeakRssBytes": 4141056,
+          "goWallMs": 4.704,
+          "goWall": {
+            "samplesNs": [
+              5109039,
+              4704147,
+              4605792
+            ],
+            "iterations": 3,
+            "medianNs": 4704147,
+            "minNs": 4605792,
+            "maxNs": 5109039
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 3.3342,
+          "counts": {
+            "raw": {
+              "alloc_count": 34782,
+              "free_count": 34782,
+              "retain_count": 11962,
+              "release_count": 46744,
+              "malloc_count": 34781,
+              "malloc_bytes": 3788984,
+              "calloc_count": 23176,
+              "calloc_bytes": 1130310,
+              "realloc_count": 29709,
+              "realloc_bytes": 18520776,
+              "payload_bytes": 2501935,
+              "zero_init_bytes": 1130310,
+              "frame_count": 24985,
+              "chunk_count": 1,
+              "chunk_reuse_count": 24984,
+              "frame_init_bytes": 4965360,
+              "copy_bytes": 63530,
+              "cow_count": 51,
+              "cow_bytes": 62917,
+              "opcode_count": 360036,
+              "worker_count": 0,
+              "frameless_count": 675,
+              "sync_count": 127884,
+              "reload_count": 116002,
+              "vector_checks_elided": 26880,
+              "inline_count": 11656,
+              "reuse_candidate_count": 0,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 0,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 58706,
+              "total_calls": 25660,
+              "frameless_rate": 0.026305533904910368,
+              "total_allocator_bytes": 23440070,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 3526800,
+              "heap_alloc_bytes": 23177886,
+              "frame_init_bytes": 4965360,
+              "heap_zero_init_bytes": 1130310,
+              "copy_bytes": 63530,
+              "cow_bytes": 62917,
+              "non_cow_copy_bytes": 613
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 16767655,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 15684457,
+            "estimatedOverheadNs": 4010659.953125,
+            "capped": false,
+            "primary": [
+              "unexplained_compute"
+            ],
+            "shares": {
+              "frame_init": 0.03890188866595764,
+              "cow_copy": 0.0004157380137546362,
+              "rc_traffic": 0.02245764708335137,
+              "heap_alloc": 0.1013754144070783,
+              "opcode_sync": 0.09255851190768033,
+              "unexplained_compute": 0.7442907999221777
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 2217.61,
+              "rcOpsPerMs": 3742.94,
+              "framesPerMs": 1592.98,
+              "frameInitKiBPerMs": 309.159,
+              "heapZeroInitKiBPerMs": 70.377,
+              "copyKiBPerMs": 3.956,
+              "cowKiBPerMs": 3.917,
+              "opcodesPerMs": 22954.95
+            },
+            "reuseHitRate": null
+          }
+        },
+        "clbg/pidigits": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6395781329,
+            "binaryBytes": 5906312,
+            "binarySha256": "1c05f454d3e8266438a562d3391669c772c4f5f8fabfcc111b8ddb99d7b64d47",
+            "inputSha256": "b6ef89061be8d27d08e0758eedbd58c794e18053691ba7ddad2fec15e1518061",
+            "instrumented": false
+          },
+          "shikiWallMs": 1454.504,
+          "shikiWall": {
+            "samplesNs": [
+              1454503819,
+              1476715362,
+              1445676197
+            ],
+            "iterations": 3,
+            "medianNs": 1454503819,
+            "minNs": 1445676197,
+            "maxNs": 1476715362
+          },
+          "shikiPeakRssBytes": 5853184,
+          "goWallMs": 1355.237,
+          "goWall": {
+            "samplesNs": [
+              1331248234,
+              1368283686,
+              1355237441
+            ],
+            "iterations": 3,
+            "medianNs": 1355237441,
+            "minNs": 1331248234,
+            "maxNs": 1368283686
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 1.0732,
+          "counts": {
+            "raw": {
+              "alloc_count": 2183969,
+              "free_count": 2183969,
+              "retain_count": 7921784,
+              "release_count": 10105753,
+              "malloc_count": 656463,
+              "malloc_bytes": 75278024,
+              "calloc_count": 884367,
+              "calloc_bytes": 17594821175,
+              "realloc_count": 186612,
+              "realloc_bytes": 2047258,
+              "payload_bytes": 17548203215,
+              "zero_init_bytes": 17594821175,
+              "frame_count": 4022340,
+              "chunk_count": 1,
+              "chunk_reuse_count": 4022339,
+              "frame_init_bytes": 816620064,
+              "copy_bytes": 1235315,
+              "cow_count": 2,
+              "cow_bytes": 18,
+              "opcode_count": 6298508,
+              "worker_count": 0,
+              "frameless_count": 95727,
+              "sync_count": 1186445,
+              "reload_count": 3102714,
+              "vector_checks_elided": 0,
+              "inline_count": 2183963,
+              "reuse_candidate_count": 609860,
+              "reuse_hit_count": 446562,
+              "reuse_shared_count": 163298,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 18027537,
+              "total_calls": 4118067,
+              "frameless_rate": 0.023245614993636577,
+              "total_allocator_bytes": 17672146457,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 75015840,
+              "heap_alloc_bytes": 17671884273,
+              "frame_init_bytes": 816620064,
+              "heap_zero_init_bytes": 17594821175,
+              "copy_bytes": 1235315,
+              "cow_bytes": 18,
+              "non_cow_copy_bytes": 1235297
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 1450155491,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 1454503819,
+            "estimatedOverheadNs": 733353292.9296875,
+            "capped": false,
+            "primary": [
+              "unexplained_compute",
+              "heap_alloc"
+            ],
+            "shares": {
+              "frame_init": 0.06827540271999795,
+              "cow_copy": 5.315021280119444e-05,
+              "rc_traffic": 0.07436571880186998,
+              "heap_alloc": 0.343993209372376,
+              "opcode_sync": 0.017507340075261776,
+              "unexplained_compute": 0.49580517881769304
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 1501.52,
+              "rcOpsPerMs": 12394.29,
+              "framesPerMs": 2765.44,
+              "frameInitKiBPerMs": 548.284,
+              "heapZeroInitKiBPerMs": 11813.267,
+              "copyKiBPerMs": 0.829,
+              "cowKiBPerMs": 0.0,
+              "opcodesPerMs": 4330.35
+            },
+            "reuseHitRate": 0.7322
+          }
+        },
+        "clbg/fasta": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6218677693,
+            "binaryBytes": 721840,
+            "binarySha256": "16cf9d3ec269462df093ce31162e4e6ce02c4c1bc2c471c1dbdad28034d38fe7",
+            "inputSha256": "33a3bf1894a17b60ca5fdb89686950260e707180e28d65ce8de49276af8fb5b3",
+            "instrumented": false
+          },
+          "shikiWallMs": 44.534,
+          "shikiWall": {
+            "samplesNs": [
+              44534275,
+              44528213,
+              45308411
+            ],
+            "iterations": 3,
+            "medianNs": 44534275,
+            "minNs": 44528213,
+            "maxNs": 45308411
+          },
+          "shikiPeakRssBytes": 4386816,
+          "goWallMs": 5.424,
+          "goWall": {
+            "samplesNs": [
+              5650998,
+              5423991,
+              5419362
+            ],
+            "iterations": 3,
+            "medianNs": 5423991,
+            "minNs": 5419362,
+            "maxNs": 5650998
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 8.2106,
+          "counts": {
+            "raw": {
+              "alloc_count": 33455,
+              "free_count": 33455,
+              "retain_count": 1689245,
+              "release_count": 1722700,
+              "malloc_count": 33462,
+              "malloc_bytes": 3612576,
+              "calloc_count": 25028,
+              "calloc_bytes": 1478005,
+              "realloc_count": 58438,
+              "realloc_bytes": 13662120,
+              "payload_bytes": 6814330,
+              "zero_init_bytes": 1478005,
+              "frame_count": 33383,
+              "chunk_count": 1,
+              "chunk_reuse_count": 33382,
+              "frame_init_bytes": 5211648,
+              "copy_bytes": 1415646,
+              "cow_count": 1,
+              "cow_bytes": 8,
+              "opcode_count": 1772827,
+              "worker_count": 0,
+              "frameless_count": 0,
+              "sync_count": 1664388,
+              "reload_count": 33370,
+              "vector_checks_elided": 0,
+              "inline_count": 8424,
+              "reuse_candidate_count": 38,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 38,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 3411945,
+              "total_calls": 33383,
+              "frameless_rate": 0.0,
+              "total_allocator_bytes": 18752701,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 3350392,
+              "heap_alloc_bytes": 18490517,
+              "frame_init_bytes": 5211648,
+              "heap_zero_init_bytes": 1478005,
+              "copy_bytes": 1415646,
+              "cow_bytes": 8,
+              "non_cow_copy_bytes": 1415638
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 45087204,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 44534275,
+            "estimatedOverheadNs": 31431200.8671875,
+            "capped": false,
+            "primary": [
+              "rc_traffic",
+              "unexplained_compute",
+              "opcode_sync"
+            ],
+            "shares": {
+              "frame_init": 0.016309325794570586,
+              "cow_copy": 0.0019878593510279444,
+              "rc_traffic": 0.4596834685194718,
+              "heap_alloc": 0.033811058834740206,
+              "opcode_sync": 0.1939838023634605,
+              "unexplained_compute": 0.29422448513672894
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 751.22,
+              "rcOpsPerMs": 76613.91,
+              "framesPerMs": 749.6,
+              "frameInitKiBPerMs": 114.283,
+              "heapZeroInitKiBPerMs": 32.41,
+              "copyKiBPerMs": 31.043,
+              "cowKiBPerMs": 0.0,
+              "opcodesPerMs": 39808.15
+            },
+            "reuseHitRate": 0.0
+          }
+        },
+        "clbg/reverse_complement": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6273867618,
+            "binaryBytes": 792088,
+            "binarySha256": "7a10374e6c9471a7de730ff66ec37349bfc87b0df984b456df8ea6fb230ea963",
+            "inputSha256": "244e09f182d0c113d66791d5d174dad3bfa7b7939f02efb69a68a7aff0e65088",
+            "instrumented": false
+          },
+          "shikiWallMs": 66.431,
+          "shikiWall": {
+            "samplesNs": [
+              66430905,
+              65591647,
+              67158464
+            ],
+            "iterations": 3,
+            "medianNs": 66430905,
+            "minNs": 65591647,
+            "maxNs": 67158464
+          },
+          "shikiPeakRssBytes": 9310208,
+          "goWallMs": 6.94,
+          "goWall": {
+            "samplesNs": [
+              7498362,
+              6257098,
+              6939832
+            ],
+            "iterations": 3,
+            "medianNs": 6939832,
+            "minNs": 6257098,
+            "maxNs": 7498362
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 9.5724,
+          "counts": {
+            "raw": {
+              "alloc_count": 83513,
+              "free_count": 83513,
+              "retain_count": 1822850,
+              "release_count": 1906363,
+              "malloc_count": 75194,
+              "malloc_bytes": 7754568,
+              "calloc_count": 58379,
+              "calloc_bytes": 3963988,
+              "realloc_count": 116917,
+              "realloc_bytes": 43597486,
+              "payload_bytes": 20071868,
+              "zero_init_bytes": 3963988,
+              "frame_count": 158942,
+              "chunk_count": 1,
+              "chunk_reuse_count": 158941,
+              "frame_init_bytes": 23673024,
+              "copy_bytes": 7432131,
+              "cow_count": 1,
+              "cow_bytes": 21,
+              "opcode_count": 1964349,
+              "worker_count": 0,
+              "frameless_count": 0,
+              "sync_count": 1748081,
+              "reload_count": 134505,
+              "vector_checks_elided": 0,
+              "inline_count": 25122,
+              "reuse_candidate_count": 19,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 19,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 3729213,
+              "total_calls": 158942,
+              "frameless_rate": 0.0,
+              "total_allocator_bytes": 55316042,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 7492384,
+              "heap_alloc_bytes": 55053858,
+              "frame_init_bytes": 23673024,
+              "heap_zero_init_bytes": 3963988,
+              "copy_bytes": 7432131,
+              "cow_bytes": 21,
+              "non_cow_copy_bytes": 7432110
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 67744275,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 66430905,
+            "estimatedOverheadNs": 39635725.765625,
+            "capped": false,
+            "primary": [
+              "unexplained_compute",
+              "rc_traffic"
+            ],
+            "shares": {
+              "frame_init": 0.05098331868277273,
+              "cow_copy": 0.0069931033981849265,
+              "rc_traffic": 0.336820309763957,
+              "heap_alloc": 0.05769250890267113,
+              "opcode_sync": 0.14415663914257978,
+              "unexplained_compute": 0.4033541201098344
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 1257.14,
+              "rcOpsPerMs": 56136.72,
+              "framesPerMs": 2392.59,
+              "frameInitKiBPerMs": 348.004,
+              "heapZeroInitKiBPerMs": 58.272,
+              "copyKiBPerMs": 109.255,
+              "cowKiBPerMs": 0.0,
+              "opcodesPerMs": 29569.81
+            },
+            "reuseHitRate": 0.0
+          }
+        },
+        "clbg/k_nucleotide": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6296282313,
+            "binaryBytes": 829456,
+            "binarySha256": "c973e3afb4db7a1d62d6c80e7a79ad63865ee4c8f8e8824f57a2a11cf7fe6bb6",
+            "inputSha256": "c0a6189f2c96b0331c3ece76642728e62c3690edefa71ecaf4c93f116df9b1e3",
+            "instrumented": false
+          },
+          "shikiWallMs": 270.811,
+          "shikiWall": {
+            "samplesNs": [
+              283258659,
+              269881541,
+              270811009
+            ],
+            "iterations": 3,
+            "medianNs": 270811009,
+            "minNs": 269881541,
+            "maxNs": 283258659
+          },
+          "shikiPeakRssBytes": 37568512,
+          "goWallMs": 24.942,
+          "goWall": {
+            "samplesNs": [
+              25053828,
+              23874801,
+              24942199
+            ],
+            "iterations": 3,
+            "medianNs": 24942199,
+            "minNs": 23874801,
+            "maxNs": 25053828
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 10.8575,
+          "counts": {
+            "raw": {
+              "alloc_count": 275955,
+              "free_count": 275955,
+              "retain_count": 5507324,
+              "release_count": 5783279,
+              "malloc_count": 276023,
+              "malloc_bytes": 76616840,
+              "calloc_count": 18813,
+              "calloc_bytes": 1246419,
+              "realloc_count": 39765,
+              "realloc_bytes": 7754082,
+              "payload_bytes": 53918807,
+              "zero_init_bytes": 1246419,
+              "frame_count": 43870,
+              "chunk_count": 1,
+              "chunk_reuse_count": 43869,
+              "frame_init_bytes": 7823136,
+              "copy_bytes": 20017503,
+              "cow_count": 21,
+              "cow_bytes": 51,
+              "opcode_count": 4415185,
+              "worker_count": 0,
+              "frameless_count": 874966,
+              "sync_count": 3500426,
+              "reload_count": 60563,
+              "vector_checks_elided": 0,
+              "inline_count": 257175,
+              "reuse_candidate_count": 19,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 19,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 11290603,
+              "total_calls": 918836,
+              "frameless_rate": 0.9522548093457375,
+              "total_allocator_bytes": 85617341,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 76354656,
+              "heap_alloc_bytes": 85355157,
+              "frame_init_bytes": 7823136,
+              "heap_zero_init_bytes": 1246419,
+              "copy_bytes": 20017503,
+              "cow_bytes": 51,
+              "non_cow_copy_bytes": 20017452
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 309982328,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 270811009,
+            "estimatedOverheadNs": 101248997.3984375,
+            "capped": false,
+            "primary": [
+              "unexplained_compute",
+              "rc_traffic"
+            ],
+            "shares": {
+              "frame_init": 0.0037494265973507745,
+              "cow_copy": 0.004623681814574975,
+              "rc_traffic": 0.25015090136162077,
+              "heap_alloc": 0.04329407620551164,
+              "opcode_sync": 0.07205518369454471,
+              "unexplained_compute": 0.6261267303263971
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 1018.99,
+              "rcOpsPerMs": 41691.82,
+              "framesPerMs": 161.99,
+              "frameInitKiBPerMs": 28.211,
+              "heapZeroInitKiBPerMs": 4.495,
+              "copyKiBPerMs": 72.184,
+              "cowKiBPerMs": 0.0,
+              "opcodesPerMs": 16303.57
+            },
+            "reuseHitRate": 0.0
+          }
+        },
+        "clbg/regex_redux": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6653069686,
+            "binaryBytes": 7875656,
+            "binarySha256": "c6c0aaa056ecb261dc4c451da5acde829542df1828542f03e0164beda9cfae23",
+            "inputSha256": "bc195b13c727106e2bf898fba2154819dfb0f4d12c9dd31d02953fedabc7ca16",
+            "instrumented": false
+          },
+          "shikiWallMs": 28.748,
+          "shikiWall": {
+            "samplesNs": [
+              28748236,
+              28959304,
+              28471646
+            ],
+            "iterations": 3,
+            "medianNs": 28748236,
+            "minNs": 28471646,
+            "maxNs": 28959304
+          },
+          "shikiPeakRssBytes": 6320128,
+          "goWallMs": 93.768,
+          "goWall": {
+            "samplesNs": [
+              102637899,
+              93768449,
+              93234475
+            ],
+            "iterations": 3,
+            "medianNs": 93768449,
+            "minNs": 93234475,
+            "maxNs": 102637899
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 0.3066,
+          "counts": {
+            "raw": {
+              "alloc_count": 17333,
+              "free_count": 17333,
+              "retain_count": 845987,
+              "release_count": 863320,
+              "malloc_count": 17294,
+              "malloc_bytes": 2016832,
+              "calloc_count": 12583,
+              "calloc_bytes": 5885450,
+              "realloc_count": 29294,
+              "realloc_bytes": 6790708,
+              "payload_bytes": 8579550,
+              "zero_init_bytes": 5885450,
+              "frame_count": 17597,
+              "chunk_count": 1,
+              "chunk_reuse_count": 17596,
+              "frame_init_bytes": 2812128,
+              "copy_bytes": 5852853,
+              "cow_count": 10,
+              "cow_bytes": 231,
+              "opcode_count": 889376,
+              "worker_count": 0,
+              "frameless_count": 0,
+              "sync_count": 835166,
+              "reload_count": 19442,
+              "vector_checks_elided": 0,
+              "inline_count": 4731,
+              "reuse_candidate_count": 115,
+              "reuse_hit_count": 96,
+              "reuse_shared_count": 19,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 1709307,
+              "total_calls": 17597,
+              "frameless_rate": 0.0,
+              "total_allocator_bytes": 14692990,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 1754648,
+              "heap_alloc_bytes": 14430806,
+              "frame_init_bytes": 2812128,
+              "heap_zero_init_bytes": 5885450,
+              "copy_bytes": 5852853,
+              "cow_bytes": 231,
+              "non_cow_copy_bytes": 5852622
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 29138200,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 28748236,
+            "estimatedOverheadNs": 16249664.140625,
+            "capped": false,
+            "primary": [
+              "unexplained_compute",
+              "rc_traffic",
+              "opcode_sync"
+            ],
+            "shares": {
+              "frame_init": 0.013458982318080317,
+              "cow_copy": 0.012741766573086432,
+              "rc_traffic": 0.35674682787493467,
+              "heap_alloc": 0.031237423684882786,
+              "opcode_sync": 0.1510553899724491,
+              "unexplained_compute": 0.4347596095765667
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 602.92,
+              "rcOpsPerMs": 59457.8,
+              "framesPerMs": 612.11,
+              "frameInitKiBPerMs": 95.527,
+              "heapZeroInitKiBPerMs": 199.926,
+              "copyKiBPerMs": 198.818,
+              "cowKiBPerMs": 0.008,
+              "opcodesPerMs": 30936.72
+            },
+            "reuseHitRate": 0.8348
+          }
+        },
+        "db-benchmark/db_benchmark": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 12980383520,
+            "binaryBytes": 1339128,
+            "binarySha256": "09d0958a19924e9b69e15ff954adffac298c838d8bc3f257fd1fd1e8766d4770",
+            "inputSha256": "3d849fbe4648f9ca4de91654f9511dd8183590199c8d99570e29090eda0c7f69",
+            "instrumented": false
+          },
+          "shikiWallMs": 1071.075,
+          "shikiWall": {
+            "samplesNs": [
+              1071075051,
+              1066675557,
+              1074483792
+            ],
+            "iterations": 3,
+            "medianNs": 1071075051,
+            "minNs": 1066675557,
+            "maxNs": 1074483792
+          },
+          "shikiPeakRssBytes": 511479808,
+          "goWallMs": 269.698,
+          "goWall": {
+            "samplesNs": [
+              262889592,
+              272651271,
+              269698346
+            ],
+            "iterations": 3,
+            "medianNs": 269698346,
+            "minNs": 262889592,
+            "maxNs": 272651271
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 3.9714,
+          "counts": {
+            "raw": {
+              "alloc_count": 6000583,
+              "free_count": 6000583,
+              "retain_count": 3011668,
+              "release_count": 9012251,
+              "malloc_count": 6000546,
+              "malloc_bytes": 720330872,
+              "calloc_count": 3000354,
+              "calloc_bytes": 593593262,
+              "realloc_count": 3000422,
+              "realloc_bytes": 320908059,
+              "payload_bytes": 357637700,
+              "zero_init_bytes": 593593262,
+              "frame_count": 3000684,
+              "chunk_count": 1,
+              "chunk_reuse_count": 3000683,
+              "frame_init_bytes": 288128400,
+              "copy_bytes": 29070268,
+              "cow_count": 3000161,
+              "cow_bytes": 6000688,
+              "opcode_count": 15011530,
+              "worker_count": 0,
+              "frameless_count": 1010054,
+              "sync_count": 3950876,
+              "reload_count": 3000863,
+              "vector_checks_elided": 0,
+              "inline_count": 6000460,
+              "reuse_candidate_count": 55,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 55,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 12023919,
+              "total_calls": 4010738,
+              "frameless_rate": 0.251837442385915,
+              "total_allocator_bytes": 1634832193,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 720068688,
+              "heap_alloc_bytes": 1634570009,
+              "frame_init_bytes": 288128400,
+              "heap_zero_init_bytes": 593593262,
+              "copy_bytes": 29070268,
+              "cow_bytes": 6000688,
+              "non_cow_copy_bytes": 23069580
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 1098301846,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 1071075051,
+            "estimatedOverheadNs": 590931258.6640625,
+            "capped": false,
+            "primary": [
+              "unexplained_compute",
+              "heap_alloc"
+            ],
+            "shares": {
+              "frame_init": 0.0504317908904406,
+              "cow_copy": 0.1417500497357771,
+              "rc_traffic": 0.06735617073018724,
+              "heap_alloc": 0.24467780541558193,
+              "opcode_sync": 0.04750206528711311,
+              "unexplained_compute": 0.4482821179409
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 5602.39,
+              "rcOpsPerMs": 11226.03,
+              "framesPerMs": 2801.56,
+              "frameInitKiBPerMs": 262.704,
+              "heapZeroInitKiBPerMs": 541.214,
+              "copyKiBPerMs": 26.505,
+              "cowKiBPerMs": 5.471,
+              "opcodesPerMs": 14015.39
+            },
+            "reuseHitRate": 0.0
+          }
+        },
+        "1brc/onebrc": {
+          "metric": "time",
+          "build": {
+            "frontend": "stage2",
+            "actualRoute": "core",
+            "buildMedianNs": 6600513655,
+            "binaryBytes": 779872,
+            "binarySha256": "b37b6df68343c94393c1a8d72d4cbe86a9ab75a1647bd28c6f38b15c568a53cc",
+            "inputSha256": "2b140a9cc1283ef4e9f46714e6e2714d07ca6cee09b8c266c8cab9111a6c78c6",
+            "instrumented": false
+          },
+          "shikiWallMs": 76.24,
+          "shikiWall": {
+            "samplesNs": [
+              76093237,
+              77364898,
+              76239642
+            ],
+            "iterations": 3,
+            "medianNs": 76239642,
+            "minNs": 76093237,
+            "maxNs": 77364898
+          },
+          "shikiPeakRssBytes": 4153344,
+          "goWallMs": 3.828,
+          "goWall": {
+            "samplesNs": [
+              3875058,
+              3340953,
+              3828390
+            ],
+            "iterations": 3,
+            "medianNs": 3828390,
+            "minNs": 3340953,
+            "maxNs": 3875058
+          },
+          "goPeakRssBytes": null,
+          "shikiMflops": null,
+          "goMflops": null,
+          "ratioVsGo": 19.9143,
+          "rows": 100000,
+          "dataSha256": "95d46190b73bae30115fee0cbe74af57a16ef8568b06bf6ac4f854cd8e3f1097",
+          "counts": {
+            "raw": {
+              "alloc_count": 391676,
+              "free_count": 391676,
+              "retain_count": 1111415,
+              "release_count": 1503091,
+              "malloc_count": 291891,
+              "malloc_bytes": 31264408,
+              "calloc_count": 180866,
+              "calloc_bytes": 7458942,
+              "realloc_count": 685,
+              "realloc_bytes": 12729876,
+              "payload_bytes": 29434972,
+              "zero_init_bytes": 7458942,
+              "frame_count": 401100,
+              "chunk_count": 1,
+              "chunk_reuse_count": 401099,
+              "frame_init_bytes": 62545248,
+              "copy_bytes": 15626072,
+              "cow_count": 327,
+              "cow_bytes": 1383,
+              "opcode_count": 1104953,
+              "worker_count": 0,
+              "frameless_count": 0,
+              "sync_count": 601117,
+              "reload_count": 201404,
+              "vector_checks_elided": 0,
+              "inline_count": 211469,
+              "reuse_candidate_count": 0,
+              "reuse_hit_count": 0,
+              "reuse_shared_count": 0,
+              "reuse_incompatible_count": 0,
+              "reuse_abandoned_count": 0,
+              "folded_checks": 0
+            },
+            "derived": {
+              "leaked_allocs": 0,
+              "rc_ops": 2614506,
+              "total_calls": 401100,
+              "frameless_rate": 0.0,
+              "total_allocator_bytes": 51453226,
+              "frame_chunk_bytes_est": 262184,
+              "non_frame_malloc_bytes_est": 31002224,
+              "heap_alloc_bytes": 51191042,
+              "frame_init_bytes": 62545248,
+              "heap_zero_init_bytes": 7458942,
+              "copy_bytes": 15626072,
+              "cow_bytes": 1383,
+              "non_cow_copy_bytes": 15624689
+            }
+          },
+          "countsVerified": true,
+          "instrumentedWallNs": 76090893,
+          "attribution": {
+            "source": "counter_estimate",
+            "status": "estimated",
+            "wallNs": 76239642,
+            "estimatedOverheadNs": 46203278.484375,
+            "capped": false,
+            "primary": [
+              "unexplained_compute",
+              "heap_alloc",
+              "rc_traffic"
+            ],
+            "shares": {
+              "frame_init": 0.11440607236849303,
+              "cow_copy": 0.013024451242832436,
+              "rc_traffic": 0.2057595705918976,
+              "heap_alloc": 0.21227166812214307,
+              "opcode_sync": 0.06056519782713565,
+              "unexplained_compute": 0.3939730398474982
+            },
+            "ratesPerMs": {
+              "allocsPerMs": 5137.43,
+              "rcOpsPerMs": 34293.26,
+              "framesPerMs": 5261.04,
+              "frameInitKiBPerMs": 801.149,
+              "heapZeroInitKiBPerMs": 95.542,
+              "copyKiBPerMs": 200.156,
+              "cowKiBPerMs": 0.018,
+              "opcodesPerMs": 14493.16
+            },
+            "reuseHitRate": null
+          }
+        }
+      },
+      "programCount": 11,
+      "geomeanRatioVsGo": 4.121568256448461,
+      "onebrcMillion": {
+        "metric": "time",
+        "build": {
+          "frontend": "stage2",
+          "actualRoute": "core",
+          "buildMedianNs": 6660098034,
+          "binaryBytes": 779872,
+          "binarySha256": "b37b6df68343c94393c1a8d72d4cbe86a9ab75a1647bd28c6f38b15c568a53cc",
+          "inputSha256": "2b140a9cc1283ef4e9f46714e6e2714d07ca6cee09b8c266c8cab9111a6c78c6",
+          "instrumented": false
+        },
+        "shikiWallMs": 737.266,
+        "shikiWall": {
+          "samplesNs": [
+            741063164,
+            737266113,
+            735659090
+          ],
+          "iterations": 3,
+          "medianNs": 737266113,
+          "minNs": 735659090,
+          "maxNs": 741063164
+        },
+        "shikiPeakRssBytes": 4141056,
+        "goWallMs": 25.984,
+        "goWall": {
+          "samplesNs": [
+            25683913,
+            25983667,
+            26141835
+          ],
+          "iterations": 3,
+          "medianNs": 25983667,
+          "minNs": 25683913,
+          "maxNs": 26141835
+        },
+        "goPeakRssBytes": null,
+        "shikiMflops": null,
+        "goMflops": null,
+        "ratioVsGo": 28.3742,
+        "rows": 1000000,
+        "dataSha256": "b9d0dd561cf730b1afb40fb2b9ddc96d61cb010f830951c4d583671afd41d8ad",
+        "counts": {
+          "raw": {
+            "alloc_count": 3937976,
+            "free_count": 3937976,
+            "retain_count": 11067434,
+            "release_count": 15005410,
+            "malloc_count": 2938206,
+            "malloc_bytes": 306289088,
+            "calloc_count": 1872030,
+            "calloc_bytes": 75737305,
+            "realloc_count": 845,
+            "realloc_bytes": 138952906,
+            "payload_bytes": 302524235,
+            "zero_init_bytes": 75737305,
+            "frame_count": 4001972,
+            "chunk_count": 1,
+            "chunk_reuse_count": 4001971,
+            "frame_init_bytes": 624356112,
+            "copy_bytes": 161798251,
+            "cow_count": 330,
+            "cow_bytes": 1386,
+            "opcode_count": 11006357,
+            "worker_count": 0,
+            "frameless_count": 0,
+            "sync_count": 6002181,
+            "reload_count": 2002106,
+            "vector_checks_elided": 0,
+            "inline_count": 2066595,
+            "reuse_candidate_count": 0,
+            "reuse_hit_count": 0,
+            "reuse_shared_count": 0,
+            "reuse_incompatible_count": 0,
+            "reuse_abandoned_count": 0,
+            "folded_checks": 0
+          },
+          "derived": {
+            "leaked_allocs": 0,
+            "rc_ops": 26072844,
+            "total_calls": 4001972,
+            "frameless_rate": 0.0,
+            "total_allocator_bytes": 520979299,
+            "frame_chunk_bytes_est": 262184,
+            "non_frame_malloc_bytes_est": 306026904,
+            "heap_alloc_bytes": 520717115,
+            "frame_init_bytes": 624356112,
+            "heap_zero_init_bytes": 75737305,
+            "copy_bytes": 161798251,
+            "cow_bytes": 1386,
+            "non_cow_copy_bytes": 161796865
+          }
+        },
+        "countsVerified": true,
+        "instrumentedWallNs": 746390674,
+        "attribution": {
+          "source": "counter_estimate",
+          "status": "estimated",
+          "wallNs": 737266113,
+          "estimatedOverheadNs": 462407988.5390625,
+          "capped": false,
+          "primary": [
+            "unexplained_compute",
+            "heap_alloc",
+            "rc_traffic"
+          ],
+          "shares": {
+            "frame_init": 0.11806581024835465,
+            "cow_copy": 0.013738446008707307,
+            "rc_traffic": 0.21218534426252683,
+            "heap_alloc": 0.2207758297600781,
+            "opcode_sync": 0.062427357216674355,
+            "unexplained_compute": 0.3728072125036588
+          },
+          "ratesPerMs": {
+            "allocsPerMs": 5341.32,
+            "rcOpsPerMs": 35364.22,
+            "framesPerMs": 5428.12,
+            "frameInitKiBPerMs": 827.005,
+            "heapZeroInitKiBPerMs": 100.32,
+            "copyKiBPerMs": 214.314,
+            "cowKiBPerMs": 0.002,
+            "opcodesPerMs": 14928.61
+          },
+          "reuseHitRate": null
+        }
+      }
+    }
+  },
+  "topSlowestVsGo": [
+    {
+      "rank": 1,
+      "ratioVsGo": null,
+      "timedOut": true,
+      "workload": "Etc::NeuralNet",
+      "input": "test.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 132270,
+          "free_count": 132270,
+          "retain_count": 6097222,
+          "release_count": 6229492,
+          "malloc_count": 171,
+          "malloc_bytes": 542152,
+          "calloc_count": 136,
+          "calloc_bytes": 70377,
+          "realloc_count": 24,
+          "realloc_bytes": 6722,
+          "payload_bytes": 10639737,
+          "zero_init_bytes": 70377,
+          "frame_count": 420195,
+          "chunk_count": 2,
+          "chunk_reuse_count": 420193,
+          "frame_init_bytes": 246013968,
+          "copy_bytes": 54737205,
+          "cow_count": 40,
+          "cow_bytes": 1190,
+          "opcode_count": 12098088,
+          "worker_count": 0,
+          "frameless_count": 132040,
+          "sync_count": 6889067,
+          "reload_count": 804324,
+          "vector_checks_elided": 0,
+          "inline_count": 132139,
+          "reuse_candidate_count": 1824283,
+          "reuse_hit_count": 1404231,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 420052,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 12326714,
+          "total_calls": 552235,
+          "frameless_rate": 0.23910110731844234,
+          "total_allocator_bytes": 619251,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 17784,
+          "heap_alloc_bytes": 94883,
+          "frame_init_bytes": 246013968,
+          "heap_zero_init_bytes": 70377,
+          "copy_bytes": 54737205,
+          "cow_bytes": 1190,
+          "non_cow_copy_bytes": 54736015
+        }
+      },
+      "instrumentedWallNs": 560568301,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 553097080,
+        "estimatedOverheadNs": 150370562.2265625,
+        "capped": false,
+        "primary": [
+          "unexplained_compute"
+        ],
+        "shares": {
+          "frame_init": 0.03691614680012413,
+          "cow_copy": 0.006188923131722192,
+          "rc_traffic": 0.13372025757214268,
+          "heap_alloc": 0.00956909935966847,
+          "opcode_sync": 0.08547567996562194,
+          "unexplained_compute": 0.7281298931707205
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 239.14,
+          "rcOpsPerMs": 22286.71,
+          "framesPerMs": 759.71,
+          "frameInitKiBPerMs": 434.369,
+          "heapZeroInitKiBPerMs": 0.124,
+          "copyKiBPerMs": 96.645,
+          "cowKiBPerMs": 0.002,
+          "opcodesPerMs": 21873.35
+        },
+        "reuseHitRate": 0.7697
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 2,
+      "ratioVsGo": null,
+      "timedOut": true,
+      "workload": "Etc::CacheSimulation",
+      "input": "test.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 21649,
+          "free_count": 21649,
+          "retain_count": 3446953,
+          "release_count": 3468602,
+          "malloc_count": 22353,
+          "malloc_bytes": 110640824,
+          "calloc_count": 6014,
+          "calloc_bytes": 930849,
+          "realloc_count": 6267,
+          "realloc_bytes": 16761490,
+          "payload_bytes": 114107305,
+          "zero_init_bytes": 930849,
+          "frame_count": 23045,
+          "chunk_count": 2,
+          "chunk_reuse_count": 23043,
+          "frame_init_bytes": 7919040,
+          "copy_bytes": 108330580,
+          "cow_count": 8000,
+          "cow_bytes": 107351956,
+          "opcode_count": 213447,
+          "worker_count": 0,
+          "frameless_count": 6214,
+          "sync_count": 174565,
+          "reload_count": 31122,
+          "vector_checks_elided": 0,
+          "inline_count": 19645,
+          "reuse_candidate_count": 40670,
+          "reuse_hit_count": 29903,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 10767,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 6915555,
+          "total_calls": 29259,
+          "frameless_rate": 0.21237909702997368,
+          "total_allocator_bytes": 128333163,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 110116456,
+          "heap_alloc_bytes": 127808795,
+          "frame_init_bytes": 7919040,
+          "heap_zero_init_bytes": 930849,
+          "copy_bytes": 108330580,
+          "cow_bytes": 107351956,
+          "non_cow_copy_bytes": 978624
+        }
+      },
+      "instrumentedWallNs": 46413449,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 45720586,
+        "estimatedOverheadNs": 52358436.9765625,
+        "capped": true,
+        "primary": [
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 0.01473458805398148,
+          "cow_copy": 0.13695330999299776,
+          "rc_traffic": 0.7924860327395543,
+          "heap_alloc": 0.035887448806075174,
+          "opcode_sync": 0.019938620407391295,
+          "unexplained_compute": 0.0
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 473.51,
+          "rcOpsPerMs": 151256.92,
+          "framesPerMs": 504.04,
+          "frameInitKiBPerMs": 169.146,
+          "heapZeroInitKiBPerMs": 19.882,
+          "copyKiBPerMs": 2313.872,
+          "cowKiBPerMs": 2292.969,
+          "opcodesPerMs": 4668.51
+        },
+        "reuseHitRate": 0.7353
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 3,
+      "ratioVsGo": null,
+      "timedOut": true,
+      "workload": "Maze::Generator",
+      "input": "test.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 102090,
+          "free_count": 102090,
+          "retain_count": 365665,
+          "release_count": 467755,
+          "malloc_count": 102094,
+          "malloc_bytes": 13323256,
+          "calloc_count": 6697,
+          "calloc_bytes": 1910778361,
+          "realloc_count": 120,
+          "realloc_bytes": 2684484,
+          "payload_bytes": 1917546993,
+          "zero_init_bytes": 1910778361,
+          "frame_count": 106578,
+          "chunk_count": 2,
+          "chunk_reuse_count": 106576,
+          "frame_init_bytes": 22602624,
+          "copy_bytes": 1910393272,
+          "cow_count": 6637,
+          "cow_bytes": 1910273599,
+          "opcode_count": 433275,
+          "worker_count": 0,
+          "frameless_count": 51125,
+          "sync_count": 372500,
+          "reload_count": 199827,
+          "vector_checks_elided": 0,
+          "inline_count": 95400,
+          "reuse_candidate_count": 22597,
+          "reuse_hit_count": 22597,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 833420,
+          "total_calls": 157703,
+          "frameless_rate": 0.3241853357260166,
+          "total_allocator_bytes": 1926786101,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 12798888,
+          "heap_alloc_bytes": 1926261733,
+          "frame_init_bytes": 22602624,
+          "heap_zero_init_bytes": 1910778361,
+          "copy_bytes": 1910393272,
+          "cow_bytes": 1910273599,
+          "non_cow_copy_bytes": 119673
+        }
+      },
+      "instrumentedWallNs": 441765941,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 428199247,
+        "estimatedOverheadNs": 178995512.1796875,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "cow_copy"
+        ],
+        "shares": {
+          "frame_init": 0.00628585878853729,
+          "cow_copy": 0.2796161607916139,
+          "rc_traffic": 0.011678021470224585,
+          "heap_alloc": 0.11440569319751162,
+          "opcode_sync": 0.006033478615622133,
+          "unexplained_compute": 0.5819807871364904
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 238.42,
+          "rcOpsPerMs": 1946.34,
+          "framesPerMs": 248.9,
+          "frameInitKiBPerMs": 51.548,
+          "heapZeroInitKiBPerMs": 4357.772,
+          "copyKiBPerMs": 4356.893,
+          "cowKiBPerMs": 4356.62,
+          "opcodesPerMs": 1011.85
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 4,
+      "ratioVsGo": 262.3138,
+      "timedOut": false,
+      "workload": "Compress::HuffDecode",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 14796,
+          "free_count": 14796,
+          "retain_count": 3094766802,
+          "release_count": 3094781598,
+          "malloc_count": 11433,
+          "malloc_bytes": 1636744,
+          "calloc_count": 5497,
+          "calloc_bytes": 397177,
+          "realloc_count": 17331,
+          "realloc_bytes": 10615583350,
+          "payload_bytes": 3539294777,
+          "zero_init_bytes": 397177,
+          "frame_count": 17742,
+          "chunk_count": 2,
+          "chunk_reuse_count": 17740,
+          "frame_init_bytes": 4059504,
+          "copy_bytes": 262986,
+          "cow_count": 3,
+          "cow_bytes": 36,
+          "opcode_count": 41072,
+          "worker_count": 0,
+          "frameless_count": 6022,
+          "sync_count": 36697,
+          "reload_count": 2176397732,
+          "vector_checks_elided": 0,
+          "inline_count": 9306,
+          "reuse_candidate_count": 430,
+          "reuse_hit_count": 425,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 5,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 6189548400,
+          "total_calls": 23764,
+          "frameless_rate": 0.2534085170846659,
+          "total_allocator_bytes": 10617617271,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 1112376,
+          "heap_alloc_bytes": 10617092903,
+          "frame_init_bytes": 4059504,
+          "heap_zero_init_bytes": 397177,
+          "copy_bytes": 262986,
+          "cow_bytes": 36,
+          "non_cow_copy_bytes": 262950
+        }
+      },
+      "instrumentedWallNs": 196076977739,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 184663820401,
+        "estimatedOverheadNs": 43750703124.82031,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 2.5268782969328903e-06,
+          "cow_copy": 8.982065335798814e-08,
+          "rc_traffic": 0.20110756031883165,
+          "heap_alloc": 0.0004524117610796494,
+          "opcode_sync": 0.03535822781539638,
+          "unexplained_compute": 0.763079183405742
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 0.08,
+          "rcOpsPerMs": 33517.93,
+          "framesPerMs": 0.1,
+          "frameInitKiBPerMs": 0.021,
+          "heapZeroInitKiBPerMs": 0.002,
+          "copyKiBPerMs": 0.001,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 0.22
+        },
+        "reuseHitRate": 0.9884
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 5,
+      "ratioVsGo": 169.3558,
+      "timedOut": false,
+      "workload": "Calculator::Ast",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 290852492,
+          "free_count": 290852492,
+          "retain_count": 782840105,
+          "release_count": 1073692597,
+          "malloc_count": 288650301,
+          "malloc_bytes": 41533211312,
+          "calloc_count": 50691191,
+          "calloc_bytes": 6664037977,
+          "realloc_count": 53414318,
+          "realloc_bytes": 15352498730,
+          "payload_bytes": 28700409993,
+          "zero_init_bytes": 6664037977,
+          "frame_count": 334974459,
+          "chunk_count": 2,
+          "chunk_reuse_count": 334974457,
+          "frame_init_bytes": 61793758080,
+          "copy_bytes": 1653425572,
+          "cow_count": 20922,
+          "cow_bytes": 100898,
+          "opcode_count": 963647807,
+          "worker_count": 0,
+          "frameless_count": 297986489,
+          "sync_count": 496061694,
+          "reload_count": 304542217,
+          "vector_checks_elided": 0,
+          "inline_count": 272599526,
+          "reuse_candidate_count": 123,
+          "reuse_hit_count": 123,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 1856532702,
+          "total_calls": 632960948,
+          "frameless_rate": 0.4707817914226203,
+          "total_allocator_bytes": 63549748019,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 41532686944,
+          "heap_alloc_bytes": 63549223651,
+          "frame_init_bytes": 61793758080,
+          "heap_zero_init_bytes": 6664037977,
+          "copy_bytes": 1653425572,
+          "cow_bytes": 100898,
+          "non_cow_copy_bytes": 1653324674
+        }
+      },
+      "instrumentedWallNs": 62580071574,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 66132015280,
+        "estimatedOverheadNs": 35689195728.41406,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "heap_alloc",
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 0.1191828701216619,
+          "cow_copy": 0.001578436674098585,
+          "rc_traffic": 0.16843878361845077,
+          "heap_alloc": 0.18500424539253604,
+          "opcode_sync": 0.06546159721083279,
+          "unexplained_compute": 0.46033406698241996
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 4398.06,
+          "rcOpsPerMs": 28073.13,
+          "framesPerMs": 5065.24,
+          "frameInitKiBPerMs": 912.5,
+          "heapZeroInitKiBPerMs": 98.407,
+          "copyKiBPerMs": 24.416,
+          "cowKiBPerMs": 0.001,
+          "opcodesPerMs": 14571.58
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 6,
+      "ratioVsGo": 101.6652,
+      "timedOut": false,
+      "workload": "CSV::Parse",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 270201803,
+          "free_count": 270201803,
+          "retain_count": 4401623976,
+          "release_count": 4671825779,
+          "malloc_count": 211301391,
+          "malloc_bytes": 22126271192,
+          "calloc_count": 17000182,
+          "calloc_bytes": 581564809,
+          "realloc_count": 17004490,
+          "realloc_bytes": 5583188954,
+          "payload_bytes": 11592954953,
+          "zero_init_bytes": 581564809,
+          "frame_count": 2289764009,
+          "chunk_count": 2,
+          "chunk_reuse_count": 2289764007,
+          "frame_init_bytes": 401182792992,
+          "copy_bytes": 1051542600,
+          "cow_count": 200003,
+          "cow_bytes": 900026,
+          "opcode_count": 2629364136,
+          "worker_count": 0,
+          "frameless_count": 633,
+          "sync_count": 2139362986,
+          "reload_count": 4883002824,
+          "vector_checks_elided": 0,
+          "inline_count": 245001543,
+          "reuse_candidate_count": 67200171,
+          "reuse_hit_count": 16800171,
+          "reuse_shared_count": 50400000,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 9073449755,
+          "total_calls": 2289764642,
+          "frameless_rate": 2.7644762627092744e-07,
+          "total_allocator_bytes": 28291024955,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 22125746824,
+          "heap_alloc_bytes": 28290500587,
+          "frame_init_bytes": 401182792992,
+          "heap_zero_init_bytes": 581564809,
+          "copy_bytes": 1051542600,
+          "cow_bytes": 900026,
+          "non_cow_copy_bytes": 1050642574
+        }
+      },
+      "instrumentedWallNs": 227702226214,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 223131026228,
+        "estimatedOverheadNs": 144431517070.47656,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "rc_traffic",
+          "frame_init"
+        ],
+        "shares": {
+          "frame_init": 0.2355167434953765,
+          "cow_copy": 0.00033935918182272914,
+          "rc_traffic": 0.24398533655454685,
+          "heap_alloc": 0.04946949239904234,
+          "opcode_sync": 0.11798370736259561,
+          "unexplained_compute": 0.352705361006616
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 1210.96,
+          "rcOpsPerMs": 40664.22,
+          "framesPerMs": 10261.97,
+          "frameInitKiBPerMs": 1755.83,
+          "heapZeroInitKiBPerMs": 2.545,
+          "copyKiBPerMs": 4.602,
+          "cowKiBPerMs": 0.004,
+          "opcodesPerMs": 11783.95
+        },
+        "reuseHitRate": 0.25
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 7,
+      "ratioVsGo": 90.8597,
+      "timedOut": false,
+      "workload": "Template::Parse",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 408423442,
+          "free_count": 408423442,
+          "retain_count": 108800942,
+          "release_count": 517224384,
+          "malloc_count": 408872420,
+          "malloc_bytes": 45919168528,
+          "calloc_count": 350075,
+          "calloc_bytes": 56481601,
+          "realloc_count": 353277,
+          "realloc_bytes": 69673198904,
+          "payload_bytes": 30349795017,
+          "zero_init_bytes": 56481601,
+          "frame_count": 533773939,
+          "chunk_count": 2,
+          "chunk_reuse_count": 533773937,
+          "frame_init_bytes": 95106991680,
+          "copy_bytes": 612237351,
+          "cow_count": 350003,
+          "cow_bytes": 4050031,
+          "opcode_count": 1057531430,
+          "worker_count": 0,
+          "frameless_count": 63000342,
+          "sync_count": 894486246,
+          "reload_count": 686774528,
+          "vector_checks_elided": 0,
+          "inline_count": 408123374,
+          "reuse_candidate_count": 63,
+          "reuse_hit_count": 63,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 626025326,
+          "total_calls": 596774281,
+          "frameless_rate": 0.10556812517863852,
+          "total_allocator_bytes": 115648849033,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 45918644160,
+          "heap_alloc_bytes": 115648324665,
+          "frame_init_bytes": 95106991680,
+          "heap_zero_init_bytes": 56481601,
+          "copy_bytes": 612237351,
+          "cow_bytes": 4050031,
+          "non_cow_copy_bytes": 608187320
+        }
+      },
+      "instrumentedWallNs": 56875695077,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 59860226300,
+        "estimatedOverheadNs": 40261559111.89844,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "heap_alloc",
+          "frame_init"
+        ],
+        "shares": {
+          "frame_init": 0.20630517141897273,
+          "cow_copy": 0.000931586595714223,
+          "rc_traffic": 0.06274870958849015,
+          "heap_alloc": 0.28802635417803185,
+          "opcode_sync": 0.11458100989504612,
+          "unexplained_compute": 0.32740716832374495
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 6822.95,
+          "rcOpsPerMs": 10458.12,
+          "framesPerMs": 8917.01,
+          "frameInitKiBPerMs": 1551.58,
+          "heapZeroInitKiBPerMs": 0.921,
+          "copyKiBPerMs": 9.988,
+          "cowKiBPerMs": 0.066,
+          "opcodesPerMs": 17666.68
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 8,
+      "ratioVsGo": 90.4339,
+      "timedOut": false,
+      "workload": "Etc::TextRaytracer",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 790932155,
+          "free_count": 790932155,
+          "retain_count": 1563430069,
+          "release_count": 2354362224,
+          "malloc_count": 48740933,
+          "malloc_bytes": 6239367192,
+          "calloc_count": 12,
+          "calloc_bytes": 66697,
+          "realloc_count": 8,
+          "realloc_bytes": 238,
+          "payload_bytes": 28624386953,
+          "zero_init_bytes": 66697,
+          "frame_count": 933463979,
+          "chunk_count": 2,
+          "chunk_reuse_count": 933463977,
+          "frame_init_bytes": 242163260112,
+          "copy_bytes": 11600662350,
+          "cow_count": 3,
+          "cow_bytes": 34,
+          "opcode_count": 1955920540,
+          "worker_count": 0,
+          "frameless_count": 815301016,
+          "sync_count": 2802958488,
+          "reload_count": 527657698,
+          "vector_checks_elided": 0,
+          "inline_count": 790932030,
+          "reuse_candidate_count": 503287323,
+          "reuse_hit_count": 198651723,
+          "reuse_shared_count": 304635600,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 3917792293,
+          "total_calls": 1748764995,
+          "frameless_rate": 0.4662153109943741,
+          "total_allocator_bytes": 6239434127,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 6238842824,
+          "heap_alloc_bytes": 6238909759,
+          "frame_init_bytes": 242163260112,
+          "heap_zero_init_bytes": 66697,
+          "copy_bytes": 11600662350,
+          "cow_bytes": 34,
+          "non_cow_copy_bytes": 11600662316
+        }
+      },
+      "instrumentedWallNs": 112816284439,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 108553262243,
+        "estimatedOverheadNs": 96158285172.50781,
+        "capped": false,
+        "primary": [
+          "heap_alloc",
+          "frame_init",
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 0.24261612190008885,
+          "cow_copy": 0.006679131809525641,
+          "rc_traffic": 0.21654580684437993,
+          "heap_alloc": 0.29189384151074715,
+          "opcode_sync": 0.12808173011766463,
+          "unexplained_compute": 0.11418336781759386
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 7286.12,
+          "rcOpsPerMs": 36090.97,
+          "framesPerMs": 8599.13,
+          "frameInitKiBPerMs": 2178.539,
+          "heapZeroInitKiBPerMs": 0.001,
+          "copyKiBPerMs": 104.361,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 18018.07
+        },
+        "reuseHitRate": 0.3947
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 9,
+      "ratioVsGo": 72.1316,
+      "timedOut": false,
+      "workload": "Etc::GameOfLife",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 1000640,
+          "free_count": 1000640,
+          "retain_count": 1201076767,
+          "release_count": 1202077407,
+          "malloc_count": 750045,
+          "malloc_bytes": 72529920,
+          "calloc_count": 750013,
+          "calloc_bytes": 26066745,
+          "realloc_count": 750036,
+          "realloc_bytes": 90255904,
+          "payload_bytes": 47511921,
+          "zero_init_bytes": 26066745,
+          "frame_count": 501342,
+          "chunk_count": 2,
+          "chunk_reuse_count": 501340,
+          "frame_init_bytes": 96377280,
+          "copy_bytes": 12020998341,
+          "cow_count": 3,
+          "cow_bytes": 31,
+          "opcode_count": 903901619,
+          "worker_count": 0,
+          "frameless_count": 250139,
+          "sync_count": 903876609,
+          "reload_count": 1000741,
+          "vector_checks_elided": 0,
+          "inline_count": 250633,
+          "reuse_candidate_count": 300300507,
+          "reuse_hit_count": 275555,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 300024952,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 2403154174,
+          "total_calls": 751481,
+          "frameless_rate": 0.3328613764020647,
+          "total_allocator_bytes": 188852569,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 72005552,
+          "heap_alloc_bytes": 188328201,
+          "frame_init_bytes": 96377280,
+          "heap_zero_init_bytes": 26066745,
+          "copy_bytes": 12020998341,
+          "cow_bytes": 31,
+          "non_cow_copy_bytes": 12020998310
+        }
+      },
+      "instrumentedWallNs": 59983347432,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 53536302223,
+        "estimatedOverheadNs": 19746616769.273438,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 0.00022488822537368992,
+          "cow_copy": 0.014033702648774364,
+          "rc_traffic": 0.2693298648819532,
+          "heap_alloc": 0.0007827250897230407,
+          "opcode_sync": 0.08447418107366209,
+          "unexplained_compute": 0.6311546380805136
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 18.69,
+          "rcOpsPerMs": 44888.31,
+          "framesPerMs": 9.36,
+          "frameInitKiBPerMs": 1.758,
+          "heapZeroInitKiBPerMs": 0.475,
+          "copyKiBPerMs": 219.277,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 16883.9
+        },
+        "reuseHitRate": 0.0009
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 10,
+      "ratioVsGo": 64.2112,
+      "timedOut": false,
+      "workload": "Compress::BWTEncode",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 61206125,
+          "free_count": 61206125,
+          "retain_count": 367200932,
+          "release_count": 428407057,
+          "malloc_count": 61207317,
+          "malloc_bytes": 12241182016,
+          "calloc_count": 2823,
+          "calloc_bytes": 169905,
+          "realloc_count": 614100814,
+          "realloc_bytes": 576943457456,
+          "payload_bytes": 15285224049,
+          "zero_init_bytes": 169905,
+          "frame_count": 61204112,
+          "chunk_count": 2,
+          "chunk_reuse_count": 61204110,
+          "frame_init_bytes": 8813724480,
+          "copy_bytes": 274,
+          "cow_count": 3,
+          "cow_bytes": 35,
+          "opcode_count": 550824822,
+          "worker_count": 0,
+          "frameless_count": 128,
+          "sync_count": 367202314,
+          "reload_count": 122403819,
+          "vector_checks_elided": 0,
+          "inline_count": 61202697,
+          "reuse_candidate_count": 39,
+          "reuse_hit_count": 39,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 795607989,
+          "total_calls": 61204240,
+          "frameless_rate": 2.0913583764784925e-06,
+          "total_allocator_bytes": 589184809377,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 12240657648,
+          "heap_alloc_bytes": 589184285009,
+          "frame_init_bytes": 8813724480,
+          "heap_zero_init_bytes": 169905,
+          "copy_bytes": 274,
+          "cow_bytes": 35,
+          "non_cow_copy_bytes": 239
+        }
+      },
+      "instrumentedWallNs": 83717157403,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 97609957007,
+        "estimatedOverheadNs": 15680673149.523438,
+        "capped": false,
+        "primary": [
+          "unexplained_compute"
+        ],
+        "shares": {
+          "frame_init": 0.013167787010784417,
+          "cow_copy": 1.7121716382685713e-09,
+          "rc_traffic": 0.048905337942702534,
+          "heap_alloc": 0.07223904299940184,
+          "opcode_sync": 0.026334076172328007,
+          "unexplained_compute": 0.8393537541626116
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 627.05,
+          "rcOpsPerMs": 8150.89,
+          "framesPerMs": 627.03,
+          "frameInitKiBPerMs": 88.179,
+          "heapZeroInitKiBPerMs": 0.002,
+          "copyKiBPerMs": 0.0,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 5643.12
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 11,
+      "ratioVsGo": 54.1327,
+      "timedOut": false,
+      "workload": "Brainfuck::Recursion",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 577814709,
+          "free_count": 577814709,
+          "retain_count": 346685952,
+          "release_count": 924500661,
+          "malloc_count": 8085,
+          "malloc_bytes": 1446616,
+          "calloc_count": 5031,
+          "calloc_bytes": 267769,
+          "realloc_count": 49104,
+          "realloc_bytes": 1019154586,
+          "payload_bytes": 23453466777,
+          "zero_init_bytes": 267769,
+          "frame_count": 288906856,
+          "chunk_count": 2,
+          "chunk_reuse_count": 288906854,
+          "frame_init_bytes": 97072221408,
+          "copy_bytes": 571,
+          "cow_count": 3,
+          "cow_bytes": 36,
+          "opcode_count": 1155974948,
+          "worker_count": 0,
+          "frameless_count": 15258,
+          "sync_count": 1155726489,
+          "reload_count": 6039,
+          "vector_checks_elided": 0,
+          "inline_count": 577809685,
+          "reuse_candidate_count": 4,
+          "reuse_hit_count": 4,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 1271186613,
+          "total_calls": 288922114,
+          "frameless_rate": 5.281008015883478e-05,
+          "total_allocator_bytes": 1020868971,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 922248,
+          "heap_alloc_bytes": 1020344603,
+          "frame_init_bytes": 97072221408,
+          "heap_zero_init_bytes": 267769,
+          "copy_bytes": 571,
+          "cow_bytes": 36,
+          "non_cow_copy_bytes": 535
+        }
+      },
+      "instrumentedWallNs": 65389569254,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 64798429488,
+        "estimatedOverheadNs": 46060727439.78906,
+        "capped": false,
+        "primary": [
+          "heap_alloc",
+          "unexplained_compute"
+        ],
+        "shares": {
+          "frame_init": 0.14713159231375475,
+          "cow_copy": 2.86561729145592e-09,
+          "rc_traffic": 0.11770531690760289,
+          "heap_alloc": 0.3568074746376878,
+          "opcode_sync": 0.08918653624267604,
+          "unexplained_compute": 0.28916907703266126
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 8917.11,
+          "rcOpsPerMs": 19617.55,
+          "framesPerMs": 4458.55,
+          "frameInitKiBPerMs": 1462.954,
+          "heapZeroInitKiBPerMs": 0.004,
+          "copyKiBPerMs": 0.0,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 17839.55
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 12,
+      "ratioVsGo": 52.3121,
+      "timedOut": false,
+      "workload": "Json::ParseDom",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 347244145,
+          "free_count": 347244145,
+          "retain_count": 146879035,
+          "release_count": 494123180,
+          "malloc_count": 243706274,
+          "malloc_bytes": 28417224078,
+          "calloc_count": 45721821,
+          "calloc_bytes": 8046573511,
+          "realloc_count": 42067511,
+          "realloc_bytes": 50406205244,
+          "payload_bytes": 21782343069,
+          "zero_init_bytes": 8046573511,
+          "frame_count": 370277028,
+          "chunk_count": 2,
+          "chunk_reuse_count": 370277026,
+          "frame_init_bytes": 77724037920,
+          "copy_bytes": 191172211,
+          "cow_count": 100011,
+          "cow_bytes": 100038,
+          "opcode_count": 846364348,
+          "worker_count": 0,
+          "frameless_count": 90933693,
+          "sync_count": 985425393,
+          "reload_count": 717315948,
+          "vector_checks_elided": 0,
+          "inline_count": 303962451,
+          "reuse_candidate_count": 18000723,
+          "reuse_hit_count": 12000603,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 6000120,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 641002215,
+          "total_calls": 461210721,
+          "frameless_rate": 0.19716300783910007,
+          "total_allocator_bytes": 86870002833,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 28416699710,
+          "heap_alloc_bytes": 86869478465,
+          "frame_init_bytes": 77724037920,
+          "heap_zero_init_bytes": 8046573511,
+          "copy_bytes": 191172211,
+          "cow_bytes": 100038,
+          "non_cow_copy_bytes": 191072173
+        }
+      },
+      "instrumentedWallNs": 52785061538,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 51288097996,
+        "estimatedOverheadNs": 34659152839.80469,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "heap_alloc",
+          "frame_init"
+        ],
+        "shares": {
+          "frame_init": 0.1813496126669661,
+          "cow_copy": 0.0003304628919719708,
+          "rc_traffic": 0.07498841720158844,
+          "heap_alloc": 0.2865023638186621,
+          "opcode_sync": 0.13260294268526807,
+          "unexplained_compute": 0.3242262007355433
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 6770.46,
+          "rcOpsPerMs": 12498.07,
+          "framesPerMs": 7219.55,
+          "frameInitKiBPerMs": 1479.922,
+          "heapZeroInitKiBPerMs": 153.213,
+          "copyKiBPerMs": 3.64,
+          "cowKiBPerMs": 0.002,
+          "opcodesPerMs": 16502.16
+        },
+        "reuseHitRate": 0.6667
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 13,
+      "ratioVsGo": 52.1277,
+      "timedOut": false,
+      "workload": "Graph::AStar",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 630619736,
+          "free_count": 630619736,
+          "retain_count": 2035821010,
+          "release_count": 2666440746,
+          "malloc_count": 67249741,
+          "malloc_bytes": 10473615928,
+          "calloc_count": 506014,
+          "calloc_bytes": 4258793,
+          "realloc_count": 2576657,
+          "realloc_bytes": 42239679350,
+          "payload_bytes": 29267962089,
+          "zero_init_bytes": 4258793,
+          "frame_count": 1209468835,
+          "chunk_count": 2,
+          "chunk_reuse_count": 1209468833,
+          "frame_init_bytes": 220822565328,
+          "copy_bytes": 11981222656,
+          "cow_count": 3,
+          "cow_bytes": 28,
+          "opcode_count": 982726453,
+          "worker_count": 0,
+          "frameless_count": 67795980,
+          "sync_count": 1968876035,
+          "reload_count": 1195328322,
+          "vector_checks_elided": 0,
+          "inline_count": 630112529,
+          "reuse_candidate_count": 1203,
+          "reuse_hit_count": 1203,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 4702261756,
+          "total_calls": 1277264815,
+          "frameless_rate": 0.05307903200950541,
+          "total_allocator_bytes": 52717554071,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 10473091560,
+          "heap_alloc_bytes": 52717029703,
+          "frame_init_bytes": 220822565328,
+          "heap_zero_init_bytes": 4258793,
+          "copy_bytes": 11981222656,
+          "cow_bytes": 28,
+          "non_cow_copy_bytes": 11981222628
+        }
+      },
+      "instrumentedWallNs": 149588576234,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 130592707663,
+        "estimatedOverheadNs": 94372207210.19531,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "frame_init",
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 0.21681942935181456,
+          "cow_copy": 0.005734061108009021,
+          "rc_traffic": 0.21604246547063188,
+          "heap_alloc": 0.19631040842151706,
+          "opcode_sync": 0.08773894179886386,
+          "unexplained_compute": 0.27735469384916356
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 4828.9,
+          "rcOpsPerMs": 36007.08,
+          "framesPerMs": 9261.38,
+          "frameInitKiBPerMs": 1651.295,
+          "heapZeroInitKiBPerMs": 0.032,
+          "copyKiBPerMs": 89.595,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 7525.13
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 14,
+      "ratioVsGo": 47.6449,
+      "timedOut": false,
+      "workload": "Compress::ArithDecode",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 127718698,
+          "free_count": 127718698,
+          "retain_count": 474648080,
+          "release_count": 602366778,
+          "malloc_count": 127718278,
+          "malloc_bytes": 16403023192,
+          "calloc_count": 2545,
+          "calloc_bytes": 137681,
+          "realloc_count": 20250,
+          "realloc_bytes": 1403455524,
+          "payload_bytes": 8696495801,
+          "zero_init_bytes": 137681,
+          "frame_count": 505826715,
+          "chunk_count": 2,
+          "chunk_reuse_count": 505826713,
+          "frame_init_bytes": 79146645792,
+          "copy_bytes": 279,
+          "cow_count": 3,
+          "cow_bytes": 37,
+          "opcode_count": 449850346,
+          "worker_count": 0,
+          "frameless_count": 129,
+          "sync_count": 785947701,
+          "reload_count": 798148815,
+          "vector_checks_elided": 0,
+          "inline_count": 127716160,
+          "reuse_candidate_count": 107369876,
+          "reuse_hit_count": 107369876,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 1077014858,
+          "total_calls": 505826844,
+          "frameless_rate": 2.550279834496091e-07,
+          "total_allocator_bytes": 17806616397,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 16402498824,
+          "heap_alloc_bytes": 17806092029,
+          "frame_init_bytes": 79146645792,
+          "heap_zero_init_bytes": 137681,
+          "copy_bytes": 279,
+          "cow_bytes": 37,
+          "non_cow_copy_bytes": 242
+        }
+      },
+      "instrumentedWallNs": 43246113674,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 41246582011,
+        "estimatedOverheadNs": 28378525662.679688,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "frame_init",
+          "rc_traffic"
+        ],
+        "shares": {
+          "frame_init": 0.2670908813501686,
+          "cow_copy": 4.059427274612628e-09,
+          "rc_traffic": 0.1566696883217289,
+          "heap_alloc": 0.12723139492728494,
+          "opcode_sync": 0.13702929950638523,
+          "unexplained_compute": 0.311978731835005
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 3096.47,
+          "rcOpsPerMs": 26111.61,
+          "framesPerMs": 12263.48,
+          "frameInitKiBPerMs": 1873.892,
+          "heapZeroInitKiBPerMs": 0.003,
+          "copyKiBPerMs": 0.0,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 10906.37
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    },
+    {
+      "rank": 15,
+      "ratioVsGo": 42.7891,
+      "timedOut": false,
+      "workload": "CLBG::Nbody",
+      "input": "run.js",
+      "counts": {
+        "raw": {
+          "alloc_count": 120000048,
+          "free_count": 120000048,
+          "retain_count": 86,
+          "release_count": 120000134,
+          "malloc_count": 50,
+          "malloc_bytes": 530808,
+          "calloc_count": 12,
+          "calloc_bytes": 66697,
+          "realloc_count": 8,
+          "realloc_bytes": 224,
+          "payload_bytes": 6720068729,
+          "zero_init_bytes": 66697,
+          "frame_count": 120000053,
+          "chunk_count": 2,
+          "chunk_reuse_count": 120000051,
+          "frame_init_bytes": 80640013920,
+          "copy_bytes": 13440000601,
+          "cow_count": 3,
+          "cow_bytes": 27,
+          "opcode_count": 1440072148,
+          "worker_count": 0,
+          "frameless_count": 42,
+          "sync_count": 4920024091,
+          "reload_count": 360000040,
+          "vector_checks_elided": 0,
+          "inline_count": 120000042,
+          "reuse_candidate_count": 360024003,
+          "reuse_hit_count": 360024003,
+          "reuse_shared_count": 0,
+          "reuse_incompatible_count": 0,
+          "reuse_abandoned_count": 0,
+          "folded_checks": 0
+        },
+        "derived": {
+          "leaked_allocs": 0,
+          "rc_ops": 120000220,
+          "total_calls": 120000095,
+          "frameless_rate": 3.4999972291688604e-07,
+          "total_allocator_bytes": 597729,
+          "frame_chunk_bytes_est": 524368,
+          "non_frame_malloc_bytes_est": 6440,
+          "heap_alloc_bytes": 73361,
+          "frame_init_bytes": 80640013920,
+          "heap_zero_init_bytes": 66697,
+          "copy_bytes": 13440000601,
+          "cow_bytes": 27,
+          "non_cow_copy_bytes": 13440000574
+        }
+      },
+      "instrumentedWallNs": 49506896483,
+      "counterEstimate": {
+        "source": "counter_estimate",
+        "status": "estimated",
+        "wallNs": 52549178415,
+        "estimatedOverheadNs": 31560223237.835938,
+        "capped": false,
+        "primary": [
+          "unexplained_compute",
+          "opcode_sync"
+        ],
+        "shares": {
+          "frame_init": 0.12331308883318913,
+          "cow_copy": 0.015985029888168995,
+          "rc_traffic": 0.01370147624980713,
+          "heap_alloc": 0.09134307481205627,
+          "opcode_sync": 0.3562418529393482,
+          "unexplained_compute": 0.3994154772774303
+        },
+        "ratesPerMs": {
+          "allocsPerMs": 2283.58,
+          "rcOpsPerMs": 2283.58,
+          "framesPerMs": 2283.58,
+          "frameInitKiBPerMs": 1498.596,
+          "heapZeroInitKiBPerMs": 0.001,
+          "copyKiBPerMs": 249.766,
+          "cowKiBPerMs": 0.0,
+          "opcodesPerMs": 27404.28
+        },
+        "reuseHitRate": 1.0
+      },
+      "perfRecord": {
+        "status": "unavailable",
+        "phase": "record",
+        "reason": "cycles:u access denied",
+        "exitCode": 255,
+        "input": "run.js"
+      }
+    }
+  ]
+}

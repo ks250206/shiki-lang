@@ -515,12 +515,53 @@ static void utf8_validation(Context *ctx, Frame *f) {
   release(f, &r[0]);
 }
 
+// ADR 0442. Count physical requests too: an owner count alone would miss
+// a temporary printer buffer, traversal stack or separate payload.
+static void fused_text(Context *ctx, Frame *f) {
+  Counts counts = {0}, *saved = f->counts;
+  f->counts = &counts;
+  Call c = call3();
+  Slot *r = f->slots;
+  r[0] = number(INT64_MIN);
+  r[1] = (Slot){.kind = TEXT, .ptr = ":", .u.len = 1};
+  r[2] = number(INT64_MAX);
+  const char expected[] = "-9223372036854775808:9223372036854775807";
+  assert(!shiki_rt_value(ctx, f, &c.s, 264));
+  assert(counts.alloc_count == 1 && counts.malloc_count == 1);
+  assert(!counts.calloc_count && !counts.realloc_count);
+  assert(counts.copy_bytes == sizeof expected - 1);
+  assert(r[3].u.len == sizeof expected - 1 && !memcmp(r[3].ptr, expected, r[3].u.len));
+
+  // A failed growth leaves the original slot and its contents untouched.
+  r[0] = take(&r[3]);
+  c.s.imm = 1;
+  fail_malloc = 1;
+  assert(shiki_rt_value(ctx, f, &c.s, 264));
+  fail_malloc = 0;
+  assert(r[0].owner && !memcmp(r[0].ptr, expected, r[0].u.len));
+  assert(!shiki_rt_value(ctx, f, &c.s, 264));
+  assert(!r[0].owner && counts.alloc_count == 1);
+  assert(r[3].u.len == sizeof expected - 1 + 20);
+  // A duplicate operand must remain readable through the final copy.
+  r[0] = take(&r[3]);
+  c.s.ids[2] = 0;
+  assert(!shiki_rt_value(ctx, f, &c.s, 264));
+  assert(r[3].u.len == 2 * r[0].u.len + 1);
+  assert(!memcmp(r[3].ptr, r[0].ptr, r[0].u.len));
+  assert(!memcmp((const char *)r[3].ptr + r[0].u.len + 1, r[0].ptr, r[0].u.len));
+  release(f, &r[3]);
+  release(f, &r[0]);
+  assert(counts.free_count == counts.alloc_count);
+  f->counts = saved;
+}
+
 int main(void) {
   assert(sizeof(Header) == 40);
   Context ctx = {0};
   Site params = {.imm = 4};
   Frame *f = shiki_rt_frame(&ctx, NULL, NULL, NULL, &params);
   assert(f);
+  fused_text(&ctx, f);
   correctness(&ctx, f);
   utf8_validation(&ctx, f);
   linear(&ctx, f);

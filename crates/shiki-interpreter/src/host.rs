@@ -223,6 +223,9 @@ struct WaitState {
     workers: usize,
     blocked: usize,
     generation: u64,
+    // A decision belongs to all waits in this generation. The first task
+    // to unwind may unlock a semaphore before its peers run (ADR 0442).
+    decision: Option<Arc<OnceLock<()>>>,
 }
 
 impl Default for Waits {
@@ -235,16 +238,21 @@ impl Default for Waits {
 /// waiter unless a later change already did.
 pub(super) struct Blocked<'a> {
     waits: &'a Waits,
-    generation: Option<u64>,
+    generation: u64,
+    decision: Arc<OnceLock<()>>,
+}
+
+impl Blocked<'_> {
+    fn deadlocked(&self) -> bool {
+        self.decision.get().is_some()
+    }
 }
 
 impl Drop for Blocked<'_> {
     fn drop(&mut self) {
-        if let Some(generation) = self.generation {
-            let mut state = self.waits.state();
-            if state.generation == generation {
-                state.blocked -= 1;
-            }
+        let mut state = self.waits.state();
+        if state.generation == self.generation {
+            state.blocked -= 1;
         }
     }
 }
@@ -281,25 +289,28 @@ impl Waits {
         self.changed.notified()
     }
     /// Count the caller as blocked unless something changed since `seen`.
-    pub fn blocked(&self, seen: u64) -> Blocked<'_> {
+    pub fn blocked(&self, seen: u64) -> Option<Blocked<'_>> {
         let mut state = self.state();
-        let generation = (state.generation == seen).then(|| {
-            state.blocked += 1;
-            seen
-        });
-        Blocked {
-            waits: self,
-            generation,
+        if state.generation != seen {
+            return None;
         }
+        state.blocked += 1;
+        Some(Blocked {
+            waits: self,
+            generation: seen,
+            decision: state.decision.get_or_insert_default().clone(),
+        })
     }
     /// A channel or lock operation completed or a worker finished: every
     /// waiter must check again before it counts as blocked.
     pub fn progress(&self) {
-        {
-            let mut state = self.state();
-            state.generation += 1;
-            state.blocked = 0;
-        }
+        self.advance(self.state());
+    }
+    fn advance(&self, mut state: std::sync::MutexGuard<'_, WaitState>) {
+        state.generation += 1;
+        state.blocked = 0;
+        state.decision = None;
+        drop(state);
         self.finished.notify_all();
         self.changed.notify_waiters();
     }
@@ -322,9 +333,18 @@ impl Waits {
             state.blocked -= 1;
         }
     }
-    fn stalled(&self) -> Option<u64> {
+    fn decide_deadlock(&self, generation: u64) -> bool {
         let state = self.state();
-        (state.blocked > state.workers).then_some(state.generation)
+        if state.generation != generation || state.blocked <= state.workers {
+            return false;
+        }
+        // Publish before anyone can release a permit or advance generation.
+        if let Some(decision) = &state.decision {
+            let _ = decision.set(());
+        }
+        // A retry, even on the same thread, gets a fresh decision.
+        self.advance(state);
+        true
     }
     /// Resolve once every thread has been blocked, with no change, for
     /// 200 ms. The accounting is exact; the window only debounces it.
@@ -332,9 +352,13 @@ impl Waits {
         let mut since: Option<(u64, tokio::time::Instant)> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            since = match (self.stalled(), since) {
+            let stalled = {
+                let state = self.state();
+                (state.blocked > state.workers).then_some(state.generation)
+            };
+            since = match (stalled, since) {
                 (Some(generation), Some((seen, at))) if generation == seen => {
-                    if at.elapsed() >= Duration::from_millis(200) {
+                    if at.elapsed() >= Duration::from_millis(200) && self.decide_deadlock(seen) {
                         return;
                     }
                     Some((seen, at))
@@ -344,6 +368,25 @@ impl Waits {
             };
         }
     }
+}
+
+#[test]
+fn deadlock_decision_survives_the_first_waiters_cleanup() {
+    let waits = Waits::default();
+    waits.spawned();
+    let generation = waits.generation();
+    let owner = waits.blocked(generation).unwrap();
+    assert!(!waits.decide_deadlock(generation));
+    let waiter = waits.blocked(generation).unwrap();
+    assert!(waits.decide_deadlock(generation));
+    assert!(owner.deadlocked());
+    assert!(waits.blocked(generation).is_none());
+    drop(owner);
+    waits.progress(); // The owner releases its permit before the waiter polls.
+    assert!(waiter.deadlocked());
+    let retry = waits.blocked(waits.generation()).unwrap();
+    assert!(!retry.deadlocked());
+    assert!(!waits.decide_deadlock(generation));
 }
 
 // Cancellation belongs to the timeout or task group, not to any particular

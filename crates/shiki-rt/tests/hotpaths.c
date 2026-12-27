@@ -1260,6 +1260,69 @@ static void substring_probes(Frame *f) {
   release(f, &root);
 }
 
+// ADR 0444: the key and the niche result have different parents. Releasing
+// either loan must leave its parent alone, including on the bounds trap.
+static void static_borrows(Context *ctx, Frame *f) {
+  Site *s = calloc(1, sizeof(Site) + 4 * sizeof(U));
+  Slot *r = f->slots;
+  assert(s);
+  s->n = 3;
+  s->ids[1] = 1;
+  s->ids[2] = 2;
+  s->dst = 3;
+  // The v4 niche discriminant is inner, even for an ownerless empty key.
+  r[0] = substring_key(NULL, (Slot){.kind = TEXT, .ptr = ""}, 0, 0);
+  s->imm = 11;
+  s->n = 1;
+  assert(!shiki_rt_value(ctx, f, s, 124 | BORROW_VALUE));
+  assert(r[3].kind == NICHE_OK && r[3].inner == TEXT && !r[3].u.len);
+  release(f, &r[3]);
+  s->n = 3;
+  for (int bytes_key = 0; bytes_key < 2; ++bytes_key) {
+    r[0] = bytes(f, "xA\0By", 5);
+    r[1] = number(1);
+    r[2] = number(4);
+    Counts start = *f->counts;
+    if (bytes_key) {
+      r[0].kind = OCTETS;
+      assert(!shiki_rt_value(ctx, f, s, 113 | BORROW_VALUE));
+    } else {
+      Slot part = substring_key(NULL, r[0], 1, 4);
+      r[3] = project(part, 0);
+    }
+    Slot root = {0}, got, probe = {0};
+    assert(r[3].borrowed && r[3].owner == r[0].owner && r[3].u.len == 3);
+    assert(get_probed(f, &root, 0, r[3], 34, &probe, &got) == 1 && !got.inner);
+    release(f, &got);
+    assert(start.alloc_count == f->counts->alloc_count && start.retain_count == f->counts->retain_count);
+    Slot val = text(f, "value");
+    change(f, &root, r[3], val, 0);
+    release(f, &val);
+    Slot same = bytes(f, "A\0B", 3);
+    same.kind = r[3].kind;
+    start = *f->counts;
+    assert(get_tree(f, &root, 0, same, 35, &got) == 1 && got.word);
+    assert(get_probed(f, &root, 0, r[3], 34, &probe, &got) == 1 && got.inner);
+    assert(got.borrowed && got.owner && !memcmp(got.ptr, "value", 5));
+    assert(start.alloc_count == f->counts->alloc_count && start.retain_count == f->counts->retain_count);
+    Slot published = retain(f, project(got, 0));
+    release(f, &got);
+    release(f, &same);
+    release(f, &r[3]);
+    release(f, &root);
+    assert(!published.borrowed && unique(published.owner) && !memcmp(published.ptr, "value", 5));
+    release(f, &published);
+    assert(unique(r[0].owner));
+    if (bytes_key) {
+      r[2] = number(6);
+      expected_trap = 3;
+      assert(shiki_rt_value(ctx, f, s, 113 | BORROW_VALUE) && !expected_trap && !r[3].owner);
+    }
+    release(f, &r[0]);
+  }
+  free(s);
+}
+
 static void hash_views(void) {
   unsigned char data[33];
   for (size_t i = 0; i < sizeof data; ++i) data[i] = (unsigned char)i;
@@ -1358,6 +1421,7 @@ int main(void) {
   maps(root);
   bounded_probes(root);
   substring_probes(root);
+  static_borrows(&ctx, root);
   flat_cycles(root);
   flat_owners(root);
   flat_depths(root);
