@@ -8202,8 +8202,9 @@ fn wasi_web_check(at: ir.Span, member: String, preview1: Bool) -> Result[Unit, P
     "https" | "client_https" | "client_https_at" | "https_stream" => "WASI HTTP cannot pin an IP address",
     "http3" => "HTTP/3 is not available on WASI",
     "request_stream" | "send_stream" | "start_upload" | "finish_upload" | "upload" | "abort_stream" |
-    "listen_stream" | "listen_stream_tls" | "accept_stream" | "read_request" | "respond_stream" |
-    "respond_whole" | "respond_events" | "send_event" | "serve_stream" | "serve_stream_until_signal" =>
+    "read_request" | "respond_stream" | "respond_whole" | "respond_events" | "send_event" | "next_event" if preview1 =>
+      "streaming HTTP is not available on WASI",
+    "listen_stream" | "listen_stream_tls" | "accept_stream" | "serve_stream" | "serve_stream_until_signal" =>
       "streaming HTTP is not available on WASI",
     "listen_with" | "listen_tls_with" | "serve" | "serve_async" | "serve_concurrent" | "serve_until_signal" |
     "accept" | "respond" | "configure_server" | "remote_addr" => "use a WASI HTTP handle entry point",
@@ -8339,8 +8340,17 @@ fn sync_kind(name: String) -> String {
 }
 
 // The built-in operation or combinator of a task expression.
+fn body_io(cx: Context, id: Int, name: String) -> Bool {
+  if !cx.p.table.wasi || cx.p.table.library || !wasi_host.body_io(name) { return false }
+  match inferred(cx, async_sm.values(cx.arena, id)[0]) {
+    Ok(t) => types.show(types.substitute(t, cx.names, cx.args)).ends_with("TcpStream"),
+    Err(_) => false,
+  }
+}
+
 fn task_name(cx: Context, id: Int) -> String {
   match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Call(n)) if n.text != "Io.close" && body_io(cx, id, n.text) => "Http.body_" + n.text.strip_prefix("Io.").unwrap(),
     Syntax.Expr(ExprKind.Call(n)) if (cx.p.table.language.tasks && (sync_kind(n.text) != "" || async_sm.suspends(cx.p, n.text)) || cx.p.table.host.services && async_sm.NETWORK.contains(n.text)) => n.text,
     _ => "",
   }
@@ -8494,6 +8504,9 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     if let Ty.Function(_, _, row) = s.locals[i].ty {
       return emit(cx, s, at, ty, Op.Call(ir.Callee.Closure(s.locals[i].value), vs, row))
     }
+  }
+  if body_io(cx, id, n.text) {
+    return perform(cx, s, at, "Http.body_" + n.text.strip_prefix("Io.").unwrap(), vs, ty)
   }
   if cx.p.table.wasi && (wasi_host.OPERATIONS.contains(n.text) || wasi_host.unavailable(n.text) != "") {
     return hosted(cx, s, id, n.text, vs, ty, at)

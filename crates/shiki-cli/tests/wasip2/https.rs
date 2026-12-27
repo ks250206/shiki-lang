@@ -319,13 +319,28 @@ fn unsupported_web_servers_and_http3_report_the_call_site() {
 fn unsupported_web_streams_report_the_call_site() {
     let reason = "streaming HTTP is not available";
     positioned_errors(
-        "wasip2",
+        "wasm",
         &[
             (
                 r#"web.request_stream("api.test:80",http.get("/"),web.stream_options())"#,
                 11,
                 reason,
             ),
+            (
+                r#"web.listen_stream("127.0.0.1:80",web.stream_options())"#,
+                11,
+                reason,
+            ),
+            (
+                r#"web.listen_stream_tls("127.0.0.1:80",web.stream_options())"#,
+                11,
+                reason,
+            ),
+        ],
+    );
+    positioned_errors(
+        "wasip2",
+        &[
             (
                 r#"web.listen_stream("127.0.0.1:80",web.stream_options())"#,
                 11,
@@ -541,5 +556,55 @@ pub async fn handle(req: http.Request) -> Result[http.Response, String] effects 
             server,
             "wire api.test GET /first\nwire api.test GET /next\nwire api.test GET /next\n"
         );
+    }
+}
+
+const STREAM_GRANTS: &str = r#"{"https_hosts":["api.test"],"http":["plain.example.org:80"],"clock":true,"timeout_ms":1500,"idle_timeout_ms":2500,"stream_limit":20971520}"#;
+
+#[test]
+fn chunked_upload_download_and_split_events_in_both_worlds() {
+    for g in guests() {
+        g.file("grants.json", STREAM_GRANTS);
+        for proxy in [false, true] {
+            program(&g, proxy, include_str!("body.shiki"));
+            let (calls, server) = run(&g, proxy, "stream");
+            assert_eq!(
+                calls,
+                concat!(
+                    "hook https api.test /large\n",
+                    "hook https api.test /post?a=1\nhook https api.test /post?a=1\n",
+                    "hook https api.test /events\nhook http plain.example.org:80 /events\n"
+                )
+            );
+            assert!(
+                server.contains("verified chunked upload 20971520"),
+                "{server}"
+            );
+        }
+    }
+}
+
+#[test]
+fn proxy_streams_incoming_and_outgoing_bodies_and_reuses_its_store() {
+    for g in guests() {
+        g.file("grants.json", STREAM_GRANTS);
+        g.source(include_str!("body_proxy.shiki"));
+        let (calls, _) = run(&g, true, "relay");
+        assert!(calls.is_empty());
+    }
+}
+
+#[test]
+fn body_limits_deadlines_and_cancellation_release_bounded_handles() {
+    for g in guests() {
+        g.file("grants.json", STREAM_GRANTS);
+        for proxy in [false, true] {
+            program(&g, proxy, include_str!("body_limits.shiki"));
+            let (calls, server) = run(&g, proxy, "stream");
+            assert!(server.matches("stalled upload").count() >= 2, "{server}");
+            assert_eq!(calls.matches("hook https api.test /idle\n").count(), 52);
+            assert_eq!(calls.matches("hook https api.test /events\n").count(), 50);
+            assert!(calls.ends_with("hook https api.test /lines\n"));
+        }
     }
 }

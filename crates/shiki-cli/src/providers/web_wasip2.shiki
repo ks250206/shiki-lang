@@ -73,3 +73,16 @@ async fn p2_numeric(address: String, req: http.Request) -> Result[http.Response,
   let (status, headers, body) = await Http.request(address, req.method, req.path, req.headers, req.body)?
   Ok(http.Response { status: status, headers: headers, body: body })
 }
+
+// Keep a streaming handler's single response-outparam and abort semantics
+// even when the handler already has the whole response.
+async fn p2_respond_whole(item: StreamIncoming, reply: http.Response) -> Result[Unit, String] effects { Async, Network } {
+  let writer = await respond_stream(item, reply.status, reply.headers, stream_options())?
+  let mut at = 0
+  while at < reply.body.len() {
+    let end = if reply.body.len() - at > 65536 { at + 65536 } else { reply.body.len() }
+    await Io.write(writer, reply.body[at..<end])?
+    at = end
+  }
+  await Io.close(writer)
+}

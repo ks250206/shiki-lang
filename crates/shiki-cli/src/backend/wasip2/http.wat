@@ -110,9 +110,13 @@
     if (result i32) local.get $dst else i32.const 0 end)
 
   (func $respond (export "shiki_respond") (param $src i32) (param i32) (result i32)
-    (local $r i32) (local $response i32)
-    global.get $sent if i32.const 0 return end
+    (local $r i32) (local $body i32)
     call $begin local.set $r
+    local.get $src local.get $r call $publish local.tee $body i32.eqz if i32.const 0 return end
+    local.get $body local.get $src i32.const 16 i32.add local.get $r call $write-body)
+  (func $publish (param $src i32) (param $r i32) (result i32)
+    (local $response i32)
+    global.get $sent if i32.const 0 return end
     local.get $src i64.load i64.const 100 i64.sub i64.const 899 i64.gt_u if i32.const 0 return end
     local.get $src i32.load offset=8 local.get $src i32.load offset=12 local.get $r call $fields
     local.get $r i32.load8_u if i32.const 0 return end
@@ -127,7 +131,7 @@
     global.get $outparam i32.const 0 local.get $response i32.const 0 i64.const 0
     i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $set-response
     i32.const 1 global.set $sent
-    local.get $r i32.load offset=4 local.get $src i32.const 16 i32.add local.get $r call $write-body)
+    local.get $r i32.load offset=4)
 
   (func $proxy-exit (param i32) unreachable)
   (func $empty-env (param i32 i32) (result i32)
@@ -240,7 +244,9 @@
       local.get $r i32.load8_u offset=8 if local.get $s call $failed return end
       local.get $r i32.load8_u offset=16 if local.get $s call $failed return end
       local.get $s local.get $r i32.load offset=24 local.tee $h i32.store offset=32
-      local.get $s i32.const 28 i32.add call $take call $drop-future
+      local.get $s i32.load offset=8 i32.const 15 i32.lt_u if
+        local.get $s i32.const 28 i32.add call $take call $drop-future
+      end
       local.get $h local.get $r call $consume-response
       local.get $r i32.load8_u if local.get $s call $failed return end
       local.get $s local.get $r i32.load offset=4 local.tee $h i32.store offset=24
@@ -248,6 +254,8 @@
       local.get $r i32.load8_u if local.get $s call $failed return end
       local.get $s local.get $r i32.load offset=4 i32.store offset=16
       local.get $s i32.const 4 i32.store offset=4
+      ;; ADR 0463. Return the head before consuming even one byte.
+      local.get $s i32.load offset=8 i32.const 15 i32.ge_u if i32.const 4 return end
     end
     local.get $s local.get $r call $pump-in local.tee $status i32.eqz if local.get $s call $failed return end
     local.get $status i32.const 4 i32.eq if
@@ -260,7 +268,8 @@
     i32.const 24 call $space local.tee $dst
     local.get $s i32.const 32 i32.add call $take local.tee $resp call $status i64.extend_i32_u i64.store
     local.get $resp call $response-headers local.get $dst i32.const 8 i32.add call $read-headers
-    local.get $resp call $drop-in-response
+    ;; A streamed body keeps its response and future until EOF or abort.
+    local.get $s i32.load offset=8 i32.const 15 i32.lt_u if local.get $resp call $drop-in-response end
     local.get $s i32.load offset=44 if
       local.get $dst i32.load offset=8 local.get $dst i32.load offset=12 i32.const 0 call $valid-fields i32.eqz if i32.const 0 return end
     end

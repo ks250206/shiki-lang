@@ -22,6 +22,8 @@ struct Grants {
     random: bool,
     file_limit: Option<u32>,
     timeout_ms: Option<u32>,
+    stream_limit: Option<u32>,
+    idle_timeout_ms: Option<u32>,
     #[serde(alias = "max_bytes")]
     receive_limit: Option<u32>,
     max_connections: Option<u32>,
@@ -81,6 +83,8 @@ pub struct Network {
     pub sockets: bool,
     pub dns: bool,
     pub timeout_ms: Option<u32>,
+    pub stream_limit: Option<u32>,
+    pub idle_timeout_ms: Option<u32>,
     pub receive_limit: Option<u32>,
     pub max_connections: Option<u32>,
     // Proxies have no CLI environment. Embed their clock and random grants.
@@ -152,6 +156,8 @@ fn destinations(g: &Grants) -> Result<Network, String> {
         sockets: !g.network.is_empty() || !g.udp.is_empty(),
         dns: !g.dns.is_empty(),
         timeout_ms: bounded(g.timeout_ms, 600_000)?,
+        stream_limit: bounded(g.stream_limit, 1 << 30)?,
+        idle_timeout_ms: bounded(g.idle_timeout_ms, 600_000)?,
         receive_limit: bounded(g.receive_limit, 524_288)?,
         max_connections: bounded(g.max_connections, 32)?,
         proxy_random: g.random,
@@ -268,6 +274,8 @@ impl Library {
             (!grants.udp.is_empty(), "udp"),
             (temp, "files.temp"),
             (grants.timeout_ms.is_some(), "timeout_ms"),
+            (grants.stream_limit.is_some(), "stream_limit"),
+            (grants.idle_timeout_ms.is_some(), "idle_timeout_ms"),
             (grants.receive_limit.is_some(), "receive_limit"),
             (grants.max_connections.is_some(), "max_connections"),
         ] {
@@ -352,6 +360,8 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
     let network = destinations(&grants)?;
     if !component
         && (!network.records.is_empty()
+            || grants.stream_limit.is_some()
+            || grants.idle_timeout_ms.is_some()
             || grants.receive_limit.is_some()
             || grants.max_connections.is_some())
     {

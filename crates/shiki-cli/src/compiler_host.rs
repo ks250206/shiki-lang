@@ -351,6 +351,18 @@ pub fn wasip2_source(key: &str) -> Option<&'static str> {
     static WEB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     Some(WEB.get_or_init(|| {
         let web = provider_source(key).unwrap();
+        // Virtual clients have explicit lifetimes. The returned body owns
+        // its own exchange, so release the temporary client even on cancellation.
+        let connect = "await send_stream(await Http.connect(address)?, req, options)";
+        let respond = "pub async fn respond_whole(";
+        assert_eq!(web.matches(connect).count(), 1);
+        let (prefix, whole) = web.split_once(respond).unwrap();
+        let whole = whole.replacen(
+            "await Http.respond(item.exchange, reply.status, reply.headers, reply.body)",
+            "await p2_respond_whole(item, reply)", 1);
+        assert!(whole.contains("await p2_respond_whole(item, reply)"));
+        let web = format!("{prefix}{respond}{whole}").replace(connect,
+            "let client = await Http.connect(address)?\n  defer { let _ = await Http.disconnect(client) }\n  await send_stream(client, req, options)");
         let (before, transport) = web.split_once("async fn send_single_hop(").unwrap();
         let (_, after) = transport.split_once("fn content_encoding_tokens(").unwrap();
         // A change to the common client must never silently remove one of

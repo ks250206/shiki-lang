@@ -3,13 +3,16 @@
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use http::{Request, Response, header::HOST};
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use std::{
     io::{Read, Write},
     net::SocketAddr,
+    pin::Pin,
     process::{Child, Command, Stdio},
     sync::Arc,
+    task::{Context as TaskContext, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -110,6 +113,7 @@ struct State {
     wasi: WasiCtx,
     http: WasiHttpCtx,
     hooks: Hooks,
+    limits: wasmtime::StoreLimits,
 }
 impl WasiView for State {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -129,10 +133,79 @@ impl WasiHttpView for State {
     }
 }
 
+// No size hint and no whole-body allocation. Delayed frames put the CRLF
+// and a UTF-8 scalar across separate network reads. The last event arrives
+// before EOF, which is deliberately withheld.
+const LARGE: usize = 20 * 1024 * 1024;
+enum Frames {
+    Bytes(Full<Bytes>),
+    Large(usize),
+    Events(usize, Pin<Box<tokio::time::Sleep>>),
+    Stall,
+}
+impl Body for Frames {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let data = match &mut *self {
+            Self::Bytes(body) => return Pin::new(body).poll_frame(cx),
+            Self::Large(0) => return Poll::Ready(None),
+            Self::Large(left) => {
+                *left -= 16384;
+                Bytes::from_static(&[7; 16384])
+            }
+            Self::Events(index, delay) => {
+                let parts: &[&[u8]] = &[
+                    b"id: 42\r",
+                    b"\nda",
+                    b"ta: \xe9",
+                    b"\x9b\xaa\r\n",
+                    b"data: end\n\n",
+                ];
+                if *index == parts.len() || delay.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                let bytes = Bytes::from_static(parts[*index]);
+                *index += 1;
+                *delay = Box::pin(tokio::time::sleep(std::time::Duration::from_millis(12)));
+                bytes
+            }
+            Self::Stall => return Poll::Pending,
+        };
+        Poll::Ready(Some(Ok(Frame::data(data))))
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Bytes(body) => body.size_hint(),
+            _ => Default::default(),
+        }
+    }
+}
+
+async fn verify_large<B: Body<Data = Bytes> + Unpin>(mut body: B) -> Result<()>
+where
+    B::Error: std::fmt::Debug,
+{
+    let mut n = 0;
+    while let Some(frame) = body.frame().await {
+        let data = frame
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .into_data()
+            .unwrap();
+        ensure!(data.iter().all(|&b| b == 7));
+        n += data.len();
+    }
+    ensure!(n == LARGE, "received {n}");
+    Ok(())
+}
+
 async fn respond(
     req: Request<hyper::body::Incoming>,
     sni: Option<String>,
-) -> Result<Response<Full<Bytes>>> {
+) -> Result<Response<Frames>> {
     ensure!(req.headers().get_all(HOST).iter().count() == 1);
     let host = req.headers()[HOST].to_str()?;
     if let Some(name) = &sni {
@@ -140,6 +213,31 @@ async fn respond(
     }
     let path = req.uri().path();
     let mut res = Response::builder();
+    match path {
+        "/large" => {
+            ensure!(req.method() == "POST" && req.headers()["transfer-encoding"] == "chunked");
+            verify_large(req.into_body()).await?;
+            eprintln!("verified chunked upload {LARGE}");
+            return Ok(res.status(201).body(Frames::Large(LARGE))?);
+        }
+        "/events" => {
+            return Ok(res
+                .header("content-type", "text/event-stream")
+                .body(Frames::Events(
+                    0,
+                    Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
+                ))?);
+        }
+        "/idle" => return Ok(res.body(Frames::Stall)?),
+        "/no-read" => {
+            eprintln!("stalled upload");
+            std::future::pending::<()>().await;
+        }
+        "/lines" => {
+            return Ok(res.body(Frames::Bytes(Full::new(Bytes::from_static(b"\r\nx\ny!z"))))?);
+        }
+        _ => (),
+    }
     const LIMIT: usize = 16 * 1024 * 1024;
     let mut expected = vec![];
     let data = match path {
@@ -233,7 +331,7 @@ async fn respond(
     );
     let body = req.into_body().collect().await?.to_bytes();
     ensure!(body == expected);
-    Ok(res.body(Full::new(Bytes::from(data)))?)
+    Ok(res.body(Frames::Bytes(Full::new(Bytes::from(data))))?)
 }
 
 async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, sni: Option<String>) -> Result<()> {
@@ -296,7 +394,10 @@ async fn server() -> Result<()> {
                     match accept.accept(sock).await {
                         Ok(stream)=>{
                             let name=stream.get_ref().1.server_name().unwrap().to_owned();
-                            serve(stream,Some(name)).await.unwrap();
+                            if let Err(e) = serve(stream,Some(name)).await {
+                                // An aborted body intentionally closes HTTP/1 before EOF.
+                                eprintln!("connection ended: {e}");
+                            }
                         }
                         Err(e)=>eprintln!("TLS rejected: {e}"),
                     }
@@ -357,6 +458,9 @@ async fn main() -> Result<()> {
         wasi: WasiCtx::builder().inherit_stdio().build(),
         http: WasiHttpCtx::new(),
         hooks: Hooks { tls, plain, trust },
+        limits: wasmtime::StoreLimitsBuilder::new()
+            .memory_size(8 << 20)
+            .build(),
     };
     let mut config = wasmtime::Config::new();
     config.cranelift_opt_level(wasmtime::OptLevel::None);
@@ -366,6 +470,9 @@ async fn main() -> Result<()> {
     wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
     let component = Component::from_file(&engine, file)?;
     let mut store = Store::new(&engine, state);
+    if mode == "stream" || mode == "relay" {
+        store.limiter(|s| &mut s.limits);
+    }
     store.data_mut().table.set_max_capacity(40);
     store.set_max_component_handles(40);
     if world == "cli" {
@@ -373,11 +480,21 @@ async fn main() -> Result<()> {
             &mut store, &component, &linker,
         )
         .await?;
-        ensure!(cmd.wasi_cli_run().call_run(&mut store).await?.is_ok());
+        let run = cmd.wasi_cli_run().call_run(&mut store);
+        let result = if mode == "stream" {
+            tokio::time::timeout(std::time::Duration::from_secs(30), run).await?
+        } else {
+            run.await
+        };
+        ensure!(result?.is_ok());
     } else {
         ensure!(world == "http");
         let proxy = Proxy::instantiate_async(&mut store, &component, &linker).await?;
-        let paths: &[&str] = if mode == "reuse" {
+        let paths: &[&str] = if mode == "relay" {
+            &[
+                "/large", "/events", "/abort", "/stalled", "/whole", "/large", "/events",
+            ]
+        } else if mode == "reuse" {
             &["/first", "/next", "/next"]
         } else {
             &["/"]
@@ -390,7 +507,11 @@ async fn main() -> Result<()> {
                     .header("authorization", "Bearer first")
                     .header("cookie", "user=first");
             }
-            let req = req.body(Empty::<Bytes>::new())?;
+            let req = if path == "/large" {
+                req.method("POST").body(Frames::Large(LARGE))?
+            } else {
+                req.body(Frames::Bytes(Full::new(Bytes::new())))?
+            };
             let req = store
                 .data_mut()
                 .http()
@@ -402,12 +523,31 @@ async fn main() -> Result<()> {
             let receive = async {
                 let res = rx.await??;
                 ensure!(res.status() == 200, "response {}", res.status());
-                res.into_body().collect().await?;
+                match path {
+                    "/large" => verify_large(res.into_body()).await?,
+                    "/events" => {
+                        ensure!(res.headers()["content-type"] == "text/event-stream");
+                        let text = res.into_body().collect().await?.to_bytes();
+                        ensure!(text == "data: hello\n\n", "event {text:?}");
+                    }
+                    "/abort" | "/stalled" => ensure!(res.into_body().collect().await.is_err()),
+                    "/whole" => ensure!(res.into_body().collect().await?.to_bytes() == "whole"),
+                    _ => {
+                        res.into_body().collect().await?;
+                    }
+                }
                 Ok::<_, anyhow::Error>(())
             };
-            let (called, read) = tokio::join!(handle, receive);
-            called?;
-            read?;
+            if path == "/stalled" {
+                // Deliberately withhold all response credit until the handler
+                // returns. Blocking drop would deadlock here.
+                tokio::time::timeout(std::time::Duration::from_secs(3), handle).await??;
+                receive.await?;
+            } else {
+                let (called, read) = tokio::join!(handle, receive);
+                called?;
+                read?;
+            }
             ensure!(
                 store.data().table.is_empty(),
                 "live resources after {path}: {}",

@@ -50,6 +50,9 @@
   (func (export "shiki_tcp_cleanup") (param i32 i32) (result i32)
     call $tcp-cleanup i32.const 0)
   (func (export "shiki_Tcp.close") (param $src i32) (param i32) (result i32)
+    ;; Begin bodies
+    local.get $src i32.load8_u i32.const 128 i32.ge_u if local.get $src i32.const 0 call $body-close return end
+    ;; End bodies
     local.get $src i64.load call $current if call $dispose end
     local.get $src)
 
@@ -94,6 +97,9 @@
   (func (export "shiki_Tcp.send") (export "shiki_Tcp.send_text")
         (export "shiki_Tcp.send_binary") (export "shiki_Tcp.write")
         (param $src i32) (param $s i32) (result i32)
+    ;; Begin bodies
+    local.get $src i32.load8_u i32.const 128 i32.ge_u if local.get $src local.get $s call $body-write return end
+    ;; End bodies
     local.get $src i32.load offset=12 i32.const 65536 i32.gt_u if i32.const 12 return end
     local.get $src i64.load call $current i32.eqz if i32.const 5 return end
     local.get $s i32.const 9 call $claim)
@@ -113,6 +119,7 @@
     local.get $src local.get $s i32.const 11 call $reading)
   (func $reading (param $src i32) (param $s i32) (param $kind i32) (result i32)
     (local $size i64)
+    local.get $src i32.load8_u i32.const 128 i32.ge_u if i32.const 29 return end
     local.get $src i64.load offset=8 local.set $size
     local.get $kind i32.const 13 i32.eq if
       local.get $size i64.const 16777216 i64.gt_u if i32.const 13 return end
@@ -196,32 +203,6 @@
       local.get $r local.get $s i64.load offset=68 i64.store
     end local.get $r)
 
-  ;; Keep at most three bytes of an incomplete UTF-8 scalar. A subsequent
-  ;; binary read sees them too. A complete prefix is returned immediately.
-  (func $text-end (param $p i32) (param $n i32) (result i32)
-    (local $i i32) (local $start i32) (local $lead i32) (local $left i32) (local $b i32)
-    loop $next
-      local.get $i local.get $n i32.eq if local.get $n return end
-      local.get $p local.get $i local.tee $start i32.add i32.load8_u local.set $lead
-      local.get $i i32.const 1 i32.add local.set $i
-      local.get $lead i32.const 128 i32.lt_u br_if $next
-      local.get $lead i32.const 194 i32.sub i32.const 50 i32.gt_u if i32.const -1 return end
-      i32.const 1 local.get $lead i32.const 224 i32.ge_u i32.add
-      local.get $lead i32.const 240 i32.ge_u i32.add local.set $left
-      loop $continuation
-        local.get $i local.get $n i32.eq if local.get $start return end
-        local.get $p local.get $i i32.add i32.load8_u local.tee $b
-        i32.const 128 i32.sub i32.const 63 i32.gt_u if i32.const -1 return end
-        local.get $lead i32.const 224 i32.eq local.get $b i32.const 160 i32.lt_u i32.and
-        local.get $lead i32.const 237 i32.eq local.get $b i32.const 159 i32.gt_u i32.and i32.or
-        local.get $lead i32.const 240 i32.eq local.get $b i32.const 144 i32.lt_u i32.and i32.or
-        local.get $lead i32.const 244 i32.eq local.get $b i32.const 143 i32.gt_u i32.and i32.or
-        if i32.const -1 return end
-        i32.const 0 local.set $lead
-        local.get $i i32.const 1 i32.add local.set $i
-        local.get $left i32.const 1 i32.sub local.tee $left br_if $continuation
-      end br $next
-    end unreachable)
   (func $stream-read (param $s i32) (param $r i32) (param $kind i32) (result i32)
     (local $p i32) (local $n i32) (local $cap i32) (local $end i32) (local $text i32)
     local.get $kind i32.const 12 i32.eq local.set $text

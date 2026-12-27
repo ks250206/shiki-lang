@@ -1,0 +1,88 @@
+import std.http
+import std.web
+
+async fn relay(from: Channel[Int], to: Channel[Int]) -> Result[Int, String] effects { Async } {
+  while true { await Channel.send(to, (await Channel.recv(from)?).unwrap_or(0))? }
+  Ok(0)
+}
+
+async fn busy() -> Result[Option[Array[Int]], String] effects { Async } {
+  let a = await Channel.new[Int](1)?
+  let b = await Channel.new[Int](1)?
+  await Channel.send(a, 1)?
+  let _ = await Task.zip(relay(a, b), relay(b, a))
+  Ok(None)
+}
+
+async fn flood(w: TcpStream) -> Result[Unit, String] effects { Async, Network } {
+  defer { let _ = await Io.close(w) }
+  let chunk = "x".repeat(65536)
+  while true { await Io.write(w, chunk)? }
+  Ok(())
+}
+
+async fn abort_later(s: TcpStream) -> Result[Unit, String] effects { Async, Network, Clock } {
+  await Task.sleep(10)
+  await web.abort_stream(s)
+}
+
+async fn exercise() -> Result[Unit, String] effects { Async, Network, Clock } {
+  let a = "https://api.test"
+  let c = await Http.connect(a)?
+  let opts = web.stream_options()
+  let tiny = web.StreamOptions { limit: 3, .. }
+  let quick = web.StreamOptions { idle_ms: 120, .. }
+  for method in ["GET", "HEAD"] {
+    match await web.start_upload(c, method, "/", [], opts) {
+      Err(e) if e == "HTTP " + method + " cannot stream a request body" => (),
+      _ => return Err("method"),
+    }
+  }
+  match await web.send_stream(c, http.get("/"), web.StreamOptions { limit: 20971521, .. }) {
+    Err(e) if e == "expected an HTTP stream limit of 0..20971520" => (),
+    _ => return Err("options"),
+  }
+  match await web.send_stream(c, http.get("/"), web.StreamOptions { idle_ms: 2501, .. }) {
+    Err(e) if e == "expected an HTTP idle timeout of 0..2500" => (),
+    _ => return Err("idle options"),
+  }
+  let parked = await web.send_stream(c, http.get("/idle"), opts)?
+  let (read, aborted) = await Task.zip(Io.read(parked.body, 1), abort_later(parked.body))
+  if read != Err("stream closed") || aborted != Ok(()) { return Err("abort while busy") }
+  let r = await web.send_stream(c, http.get("/"), tiny)?
+  if (await Io.write(r.body, "x")) != Err("HTTP stream is read-only") { return Err("read only") }
+  if (await Io.read(r.body, 20)?) != Some([97,112,105]) { return Err("prefix") }
+  if (await Io.read(r.body, 20)) != Err("HTTP stream exceeds 3 bytes") { return Err("limit") }
+  if (await Io.read(r.body, 1)) != Err("stream closed") { return Err("overflow kept reader") }
+  let w = await web.start_upload(c, "POST", "/no-read", [], tiny)?
+  if (await Io.read(w, 1)) != Err("HTTP stream is write-only") { return Err("write only") }
+  if (await Io.write(w, "four")) != Err("HTTP stream exceeds 3 bytes") { return Err("write limit") }
+  let waiting = await web.send_stream(c, http.get("/idle"), quick)?
+  let (winner, result) = await Task.select(busy(), Io.read(waiting.body, 1))
+  if winner != 1 || result != Err("HTTP stream idle timeout") { return Err("overdue") }
+  let blocked = await web.start_upload(c, "POST", "/no-read", [], quick)?
+  if (await flood(blocked)) != Err("HTTP stream idle timeout") { return Err("backpressure") }
+  let slow = await web.start_upload(c, "POST", "/no-read", [], opts)?
+  if (await Task.timeout(150, flood(slow))) != Err("timeout") { return Err("stalled write") }
+  if (await Io.write(slow, "x")) != Err("stream closed") { return Err("not cancelled") }
+  match await web.send_stream(c, http.get("/stall"), opts) {
+    Err(e) if e == "timeout or cancellation" => (),
+    _ => return Err("head timeout"),
+  }
+  for i in 0..<50 {
+    let first = await web.request_stream(a, http.get("/idle"), opts)?
+    let _ = await Task.timeout(5, Io.read(first.body, 1))
+    if (await Io.read(first.body, 1)) != Err("stream closed") { return Err("cancelled reader") }
+    let second = await web.request_stream(a, http.get("/events"), opts)?
+    await web.abort_stream(first.body)?
+    await web.abort_stream(second.body)?
+    await Io.close(second.body)?
+  }
+  let lines = await web.request_stream(a, http.get("/lines"), opts)?
+  if (await Io.read_line(lines.body)?) != Some("") { return Err("empty line") }
+  if (await Io.read_line(lines.body)?) != Some("x") { return Err("line") }
+  if (await Io.read_until(lines.body, 33, 10)?) != Some([121,33]) { return Err("until") }
+  if (await Io.read(lines.body, 5)?) != Some([122]) { return Err("tail") }
+  await Io.close(lines.body)?
+  await Http.disconnect(c)
+}

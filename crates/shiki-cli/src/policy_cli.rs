@@ -143,28 +143,25 @@ impl TargetKind {
                 | "std.web.client_https_at" => {
                     return Some(format!("{op}: WASI HTTP cannot pin an IP address"));
                 }
-                "Tcp.connect_tls"
-                | "Http.listen"
-                | "Http.protocol"
-                | "std.web.request_stream"
-                | "std.web.send_stream"
-                | "std.web.start_upload"
-                | "std.web.finish_upload"
-                | "std.web.upload"
-                | "std.web.abort_stream" => {
+                "Tcp.connect_tls" | "Http.listen" | "Http.protocol" | "Http.stream_accept"
+                | "Http.stream_listen" | "Http.stream_end" => {
                     return Some(format!("{op} is not supported on wasip2"));
                 }
-                _ if op.starts_with("Http.stream_")
-                    || op.strip_prefix("std.web.").is_some_and(|member| {
-                        matches!(
-                            member,
-                            "http3"
-                                | "listen_with"
-                                | "listen_tls_with"
-                                | "listen_stream"
-                                | "listen_stream_tls"
-                        ) || web_server_handle(member)
-                    }) =>
+                "std.web.respond_stream"
+                | "std.web.respond_events"
+                | "std.web.send_event"
+                | "std.web.read_request"
+                | "std.web.respond_whole" => return None,
+                _ if op.strip_prefix("std.web.").is_some_and(|member| {
+                    matches!(
+                        member,
+                        "http3"
+                            | "listen_with"
+                            | "listen_tls_with"
+                            | "listen_stream"
+                            | "listen_stream_tls"
+                    ) || web_server_handle(member)
+                }) =>
                 {
                     return Some(format!("{op} is not supported on wasip2"));
                 }
@@ -1661,6 +1658,7 @@ fn classify_std_wrapper(std_mod: &str, func: &str) -> Option<StdWrapperMatch> {
                         | "finish_upload"
                         | "upload"
                         | "abort_stream"
+                        | "next_event"
                 ) =>
         {
             exact_one(OpSpec {
@@ -3771,8 +3769,14 @@ fn web_destination(raw: &str, fetch: bool) -> (bool, String) {
 
 fn web_fields(req: &Requirement, narrow: bool) -> &'static [&'static str] {
     match req.operation.as_str() {
-        "Http.get" | "Http.post" | "Http.request" | "Http.connect" | "std.web.request"
-        | "std.web.fetch" | "std.web.fetch_at" => {
+        "Http.get"
+        | "Http.post"
+        | "Http.request"
+        | "Http.connect"
+        | "std.web.request"
+        | "std.web.request_stream"
+        | "std.web.fetch"
+        | "std.web.fetch_at" => {
             if narrow && let TargetValue::Literal(raw) = &req.target {
                 if web_destination(raw, req.operation.starts_with("std.web.fetch")).0 {
                     &["https_hosts"]

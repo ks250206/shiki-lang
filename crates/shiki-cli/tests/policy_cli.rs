@@ -1778,6 +1778,7 @@ async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
         r#"Http.post("https://API.test:443","/",[],[])"#,
         r#"Http.connect("https://api.test")"#,
         r#"web.request("https://api.test", http.get("/"))"#,
+        r#"web.request_stream("https://api.test", http.get("/"), web.stream_options())"#,
         r#"web.fetch_at(c,"HTTPS://api.test/path",http.get("/"),0)"#,
     ] {
         let r = check(call, grants, true);
@@ -1884,15 +1885,9 @@ async fn main() -> Result[Unit,String] effects { Async, Network, Clock, Process 
     );
     assert!(!out.status.success(), "{out:?}");
     let result = parse_json(&out.stdout);
-    for member in [
-        "listen_with",
-        "accept",
-        "accept_stream",
-        "respond",
-        "respond_whole",
-    ]
-    .into_iter()
-    .chain(calls.iter().map(|c| c.split_once('(').unwrap().0))
+    for member in ["listen_with", "accept", "accept_stream", "respond"]
+        .into_iter()
+        .chain(calls.iter().map(|c| c.split_once('(').unwrap().0))
     {
         assert!(
             result["errors"]

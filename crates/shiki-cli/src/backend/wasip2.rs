@@ -15,6 +15,7 @@ pub(super) struct Services {
     http: bool,
     tcp: bool,
     streams: bool,
+    bodies: bool,
     udp: bool,
     dns: bool,
     operation: Option<String>,
@@ -32,8 +33,14 @@ impl Services {
                     }
                     match item.name {
                         "shiki_incoming" => services.proxy = true,
+                        "shiki_incoming_stream" => {
+                            services.proxy = true;
+                            services.bodies = true;
+                        }
                         s if s.starts_with("shiki_Http.") => {
                             services.http = true;
+                            services.bodies |= s.starts_with("shiki_Http.stream_")
+                                || s.starts_with("shiki_Http.body_");
                             services
                                 .operation
                                 .get_or_insert_with(|| s.trim_start_matches("shiki_").to_owned());
@@ -140,6 +147,10 @@ impl Services {
         http_client(&mut source);
         source.push_str(include_str!("wasip2/http.wat"));
         source.push_str(include_str!("wasip2/sockets.wat"));
+        if self.bodies {
+            body_table(&mut source, network);
+            source.push_str(include_str!("wasip2/http-streams.wat"));
+        }
         if self.streams {
             tcp_table(&mut source, network);
             source.push_str(include_str!("wasip2/tcp-streams.wat"));
@@ -149,6 +160,7 @@ impl Services {
         // its own services need.
         for (kind, used) in [
             ("http", self.http),
+            ("bodies", self.bodies),
             ("body", self.http || self.proxy),
             ("tcp", self.tcp),
             ("streams", self.streams),
@@ -162,6 +174,9 @@ impl Services {
             }
         }
         let mut cleanup = String::new();
+        if self.bodies {
+            cleanup.push_str("call $body-cleanup ");
+        }
         if self.http {
             cleanup.push_str("call $http-cleanup ");
         }
@@ -274,17 +289,62 @@ fn tcp_table(source: &mut String, network: &Network) {
         (global $receive-limit i32 (i32.const {limit}))"
     )
     .unwrap();
-    let mut load = String::from("(func $load-slot (param $index i32)\n");
-    let mut save = String::from("(func $save-slot (param $index i32)\n");
+    scalar_table(
+        source,
+        "",
+        slots,
+        &[
+            "key", "socket", "input", "output", "busy", "prefix", "length", "reader", "writer",
+            "read-by", "write-by",
+        ],
+    );
+}
+
+fn body_table(source: &mut String, network: &Network) {
+    writeln!(
+        source,
+        "
+        (global $body-max i32 (i32.const {}))
+        (global $body-idle-max i32 (i32.const {}))
+        (global $body-head-ns i64 (i64.const {}))
+        (global $body-receive i32 (i32.const {}))",
+        network.stream_limit.unwrap_or(64 << 20),
+        network.idle_timeout_ms.unwrap_or(30_000),
+        u64::from(network.timeout_ms.unwrap_or(10_000)) * 1_000_000,
+        network.receive_limit.unwrap_or(65_536)
+    )
+    .unwrap();
+    scalar_table(
+        source,
+        "b-",
+        32,
+        &[
+            "b-key",
+            "b-mode",
+            "b-limit",
+            "b-count",
+            "b-idle",
+            "b-by",
+            "b-token",
+            "b-output",
+            "b-input",
+            "b-outgoing",
+            "b-incoming",
+            "b-future",
+            "b-response",
+        ],
+    );
+}
+
+fn scalar_table(source: &mut String, prefix: &str, slots: u32, fields: &[&str]) {
+    let mut load = format!("(func ${prefix}load-slot (param $index i32)\n");
+    let mut save = format!("(func ${prefix}save-slot (param $index i32)\n");
     for index in 0..slots {
         for code in [&mut load, &mut save] {
             writeln!(code, "local.get $index i32.const {index} i32.eq if").unwrap();
         }
-        for field in [
-            "key", "socket", "input", "output", "busy", "prefix", "length", "reader", "writer",
-            "read-by", "write-by",
-        ] {
-            let ty = if matches!(field, "key" | "read-by" | "write-by") {
+        for &field in fields {
+            let ty = if matches!(field, "key" | "read-by" | "write-by" | "b-key" | "b-by") {
                 "i64"
             } else {
                 "i32"

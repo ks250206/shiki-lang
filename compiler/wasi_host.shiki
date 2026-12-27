@@ -25,8 +25,20 @@ pub const TCP: Array[String] = [
 // Only the resolved URL and numeric std.web transports may select them.
 pub const HTTP: Array[String] = [
   "Http.get", "Http.post", "Http.request", "Http.connect", "Http.send", "Http.disconnect",
-  "Http.fetch", "Http.numeric"
+  "Http.fetch", "Http.numeric",
+  "Http.stream_send", "Http.stream_start", "Http.stream_finish", "Http.stream_abort", "Http.stream_respond",
+  "Http.body_read", "Http.body_read_until", "Http.body_read_line", "Http.body_write", "Http.body_flush", "Http.body_close"
 ]
+
+// ADR 0463. The monomorphized receiver distinguishes a network body
+// from a file or a buffer, including inside generic std.io functions.
+pub fn body_io(name: String) -> Bool {
+  ["Io.read", "Io.read_until", "Io.read_line", "Io.write", "Io.flush", "Io.close"].contains(name)
+}
+
+pub fn body_operation(name: String) -> Bool {
+  name.starts_with("Http.body_") || name.starts_with("Http.stream_")
+}
 
 pub fn web_transport(member: String) -> String {
   match member {
@@ -65,6 +77,7 @@ pub fn unavailable(name: String) -> String {
     "Https.request" | "Https.get" | "Https.connect" | "Http2.connect" => "WASI HTTP cannot pin an IP address",
     "Http.listen" | "Https.listen" => "use a WASI HTTP handle entry point",
     "Http.protocol" => "the WASI HTTP host selects the protocol",
+    _ if HTTP.contains(name) => "",
     _ if name.starts_with("Http.stream_") || name.starts_with("Https.stream_") => "streaming HTTP is not available on WASI",
     "Tcp.connect_tls" => "the WASI 0.2 socket adapter has no TLS client",
     "Tcp.listen" | "Tcp.accept" | "Tcp.local_address" => "the WASI 0.2 socket adapter has no TCP listeners",
