@@ -29,6 +29,7 @@ fn typed_prefix_including_recursive_variants() {
     let node = Adt(AdtId(p.adts.len() + 1), vec![]);
     let param = Param(TypeParamId(0));
     p.adts.push(shiki_interpreter::ir::Adt {
+        named_variants: Vec::new(),
         module,
         item: name("Tree"),
         params: vec![name("T")],
@@ -42,6 +43,7 @@ fn typed_prefix_including_recursive_variants() {
         affine: false,
     });
     p.adts.push(shiki_interpreter::ir::Adt {
+        named_variants: Vec::new(),
         module,
         item: name("Node"),
         params: vec![],

@@ -145,8 +145,19 @@ pub struct Field {
 }
 
 pub struct Variant {
+  pub named_fields: Bool,
   pub item: Named,
   pub fields: Array[Field],
+}
+
+// The Rust wire shape keeps its original (name, fields) pairs. A separate
+// list of tags distinguishes even an empty named variant from a unit tag.
+pub fn named_variants(a: Adt) -> Array[Int] {
+  let mut tags: Array[Int] = []
+  if let Shape.Enum(vs) = a.shape {
+    for i in 0..<vs.len() { if vs[i].named_fields { tags = tags.push(i) } }
+  }
+  tags
 }
 
 pub enum Shape {
@@ -1479,8 +1490,9 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
       let i = sym(ts, i, "#")?
       let i = number_at(ts, i, "#", vs.len())?
       let (item, i) = named(ts, i)?
-      done(ts, i)?
-      adt.shape = Shape.Enum(vs.push(Variant { item, fields: [] }))
+      let named_fields = is_word(ts, i, "named")
+      done(ts, if named_fields { i + 1 } else { i })?
+      adt.shape = Shape.Enum(vs.push(Variant { item, fields: [], named_fields }))
     } else {
       let count = match adt.shape {
         Shape.Record(fs) => fs.len(),

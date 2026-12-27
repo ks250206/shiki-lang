@@ -190,9 +190,28 @@ pub struct Table {
   pub lift_types: Map[String, Int],
 }
 
-fn index(t: Table, ty: ir.Ty) -> Option[Int] {
-  t.indices.get(key(ty))
+// A unit enum has a type and a printer, but no GC heap type. Keep a
+// distinct entry for it so recursive fields and arrays also use i32.
+const ENUM_TAG: Int = -2
+
+fn unit_enum(p: ir.Program, ty: ir.Ty) -> Bool {
+  if let ir.Ty.Adt(id, _) = ty {
+    if let ir.Shape.Enum(vs) = p.adts[id].shape {
+      if vs.is_empty() {
+        return false
+      }
+      for v in vs {
+        if !v.fields.is_empty() {
+          return false
+        }
+      }
+      return true
+    }
+  }
+  false
 }
+
+fn read_tag(index: Int) -> Array[Int] { if index == ENUM_TAG { [] } else { read(index, 0) } }
 
 pub fn index_of(t: Table, ty: ir.Ty) -> Int {
   t.indices.get(key(ty)).unwrap_or(-1)
@@ -207,7 +226,7 @@ fn storage_ref(t: Table, ty: ir.Ty, i: Int) -> Val {
 fn value(t: Table, ty: ir.Ty) -> Option[Val] {
   match scalar(ty) {
     Some(v) => Some(v),
-    None => index(t, ty).map(fn(i: Int) { storage_ref(t, ty, i) }),
+    None => t.indices.get(key(ty)).map(fn(i: Int) { if i == ENUM_TAG { Val.I32 } else { storage_ref(t, ty, i) } }),
   }
 }
 
@@ -294,6 +313,9 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   }
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
+  }
+  if unit_enum(p, ty) {
+    return Ok((Table { indices: start.indices.insert(key(ty), ENUM_TAG), ..start }, Val.I32))
   }
   // A polymorphically recursive type has no end. Rust's limits stop it early.
   if start.indices.len() >= mono.MAX_INSTANCES || oversized(ty, 1, 0) > 256 {
@@ -940,7 +962,7 @@ fn moves(start: Body, e: ir.Edge) -> Body {
 // A tracked number counts as the number it stands for (ADR 0370).
 fn has_depth(p: ir.Program, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(id, _) => !p.adts[id].item.name.starts_with(ad.MODULE),
+    ir.Ty.Adt(id, _) => !unit_enum(p, t) && !p.adts[id].item.name.starts_with(ad.MODULE),
     ir.Ty.Array(_) => true,
     ir.Ty.Slice(_) => true,
     _ => false,
@@ -1792,6 +1814,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
       b = aggregate(b, xs, span, index_of(b.t, ty), nest(b, ty))
     },
+    ir.Op.Variant(v, _) if index_of(b.t, ty) == ENUM_TAG => { b = put(b, [i32c(v)]) },
     ir.Op.Variant(v, xs) => {
       // WgTree skips metadata and keys. WgBraun has only items,
       // an integer size and children. Neither adds a level.
@@ -1814,7 +1837,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
     },
     ir.Op.IsVariant(x, k) => {
-      b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
+      b = put(get(b, x), [read_tag(idx(b, x)), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
       // The copy of a captured function value is not one of the program's.
@@ -2157,10 +2180,14 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return Ok(put(get(b, xs[0]), [I64_REINTERPRET]))
       }
       if name == "enum.ordinal" {
+        if unit_enum(b.p, local_ty(b, xs[0])) { return Ok(put(get(b, xs[0]), [I64_EXTEND_U])) }
         return Ok(put(get(b, xs[0]), [read(idx(b, xs[0]), 0), I64_EXTEND_U]))
       }
       if name == "value.eq" || name == "value.cmp" {
         let eq = name == "value.eq"
+        if eq && unit_enum(b.p, local_ty(b, xs[0])) {
+          return Ok(put(get(get(b, xs[0]), xs[1]), [I32_EQ]))
+        }
         let (next, f) = structural(b, local_ty(b, xs[0]), eq, span)?
         let ready = recursive_site(next, local_ty(b, xs[0]), span)
         let result = put(get(get(ready, xs[0]), xs[1]), [call(f)])
@@ -3348,7 +3375,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       }
       b = put(get(b, i), [I32_WRAP, I32_ADD, read_element(b, t)])
       if d.ty == ir.Ty.F32 { b = put(b, [[0xbb]]) }
-      if index(b.t, d.ty).is_some() {
+      if is_ref(value_of(b.t, d.ty)) {
         b = put(b, [AS_NON_NULL])
       }
     },
@@ -4085,7 +4112,7 @@ const SAME_LENGTH: Array[Int] = [0x20, 3, 0x20, 4, 0x47, 0x04, 0x40, 0x41, 0, 0x
 // a non-null reference, but an array holds nullable ones.
 fn loaded(b: Body, array: Int, part: ir.Ty) -> Array[Int] {
   let load = read_element(b, array)
-  if part == ir.Ty.F32 { load.push(0xbb) } else if index(b.t, part).is_some() { load.concat(AS_NON_NULL) } else { load }
+  if part == ir.Ty.F32 { load.push(0xbb) } else if is_ref(value_of(b.t, part)) { load.concat(AS_NON_NULL) } else { load }
 }
 
 fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, Int), Unsupported] {
@@ -4196,7 +4223,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       },
       ir.Shape.Enum(vs) => {
         let diff = if eq { i32c(0) } else { flat([i32c(-1), i32c(1), raw_get(3), raw_get(4), I32_LT_U, [0x1b]]) }
-        o = flat([raw_get(0), read(base, 0), lset(3), raw_get(1), read(base, 0), lset(4), raw_get(3), raw_get(4), I32_NE, IF, diff, RETURN, END])
+        o = flat([raw_get(0), read_tag(base), lset(3), raw_get(1), read_tag(base), lset(4), raw_get(3), raw_get(4), I32_NE, IF, diff, RETURN, END])
         for (k, v) in vs.iter().enumerate() {
           if v.fields.is_empty() { continue }
           let variant = variant_index(b.t, t, k)
@@ -4229,7 +4256,7 @@ fn print_element(start: Body, e: ir.Ty, span: ir.Span) -> Result[(Body, Array[In
   } else {
     o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
     if e == ir.Ty.F32 { o = o.push(0xbb) }
-    if index(b.t, e).is_some() { o = o.concat(AS_NON_NULL) }
+    if is_ref(value_of(b.t, e)) { o = o.concat(AS_NON_NULL) }
   }
   let (b2, show) = printer(b, e, span)?
   b = b2
@@ -4401,29 +4428,23 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         ir.Shape.Enum(vs) => {
           for (k, v) in vs.iter().enumerate() {
             let variant = variant_index(b.t, t, k)
-            o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF]))
-            let hidden = v.fields.len() == 1 && match v.fields[0].ty {
-              ir.Ty.Adt(id, _) => last_segment(b.p.adts[id].item.name, "::").contains("@") && !is_quantity_adt(b.p.adts[id].item.name),
-              _ => false,
-            }
-            if !hidden {
-              o = o.concat(text(b.x, variant_name(v.item.name)))
-              if !v.fields.is_empty() {
-                o = o.concat(text(b.x, "("))
-              }
-            }
-            for (j, f) in v.fields.iter().enumerate() {
-              if j > 0 {
-                o = o.concat(text(b.x, ", "))
-              }
+            o = o.concat(flat([raw_get(0), read_tag(base), i32c(k), I32_EQ, IF]))
+            o = o.concat(text(b.x, variant_name(v.item.name)))
+            let mut order: Array[(Int, ir.Field)] = []
+            for (j, f) in v.fields.iter().enumerate() { order = order.push((j, f)) }
+            if v.named_fields {
+              order = order.sort_by_key(fn(e: (Int, ir.Field)) { e.1.item.name })
+              o = o.concat(text(b.x, if order.is_empty() { " {}" } else { " { " }))
+            } else if !order.is_empty() { o = o.concat(text(b.x, "(")) }
+            for (n, (j, f)) in order.iter().enumerate() {
+              if n > 0 { o = o.concat(text(b.x, ", ")) }
+              if v.named_fields { o = o.concat(text(b.x, f.item.name + ": ")) }
               let part = verify.subst(f.ty, args)
               let (b2, show) = printer(b, part, span)?
               b = b2
               o = o.concat(flat([raw_get(0), cast(variant), read(variant, j + 2), i32c(1), nested_call(b, part, show)]))
             }
-            if !hidden && !v.fields.is_empty() {
-              o = o.concat(text(b.x, ")"))
-            }
+            if !order.is_empty() { o = o.concat(text(b.x, if v.named_fields { " }" } else { ")" })) }
             o = o.concat(END)
           }
         },
@@ -5082,7 +5103,7 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
 fn payload(start: Body, v: Int, case: ir.SwitchCase) -> Body {
   let ty = local_ty(start, v)
   let variant = variant_index(start.t, ty, case.variant)
-  let mut b = put(get(start, v), [read(idx(start, v), 0), i32c(case.variant), I32_EQ, IF])
+  let mut b = put(get(start, v), [read_tag(idx(start, v)), i32c(case.variant), I32_EQ, IF])
   let fields = b.f.blocks[case.edge.target].params.len() - case.edge.args.len()
   for j in 0..<fields { b = put(get(b, v), [cast(variant), read(variant, j + 2)]) }
   b
@@ -7337,7 +7358,7 @@ fn scalar_bytes(p: ir.Program, t: ir.Ty) -> Int {
     ir.Ty.Unit | ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Char => 8,
     ir.Ty.Adt(id, _) => {
       let name = p.adts[id].item.name
-      if is_quantity_adt(name) { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
+      if unit_enum(p, t) || is_quantity_adt(name) { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
     },
     _ => 0,
   }

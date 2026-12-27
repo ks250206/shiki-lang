@@ -289,6 +289,7 @@ fn projected() -> Case {
     f.finish(CUT, S, Exit::Return(byte));
     let mut c = case("field_intrinsic", f, &[0, 1], 16);
     c.p.adts.push(crate::ir::Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: named("R"),
         params: vec![],

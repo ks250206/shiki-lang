@@ -1613,7 +1613,12 @@ impl Layouts {
                 let name = variants[v].0.name.clone();
                 let i = t.tags.len() as u32;
                 t.tags.push(name.clone());
-                (Tag::from(name), i)
+                let tag = if p.adts[id.0].named_variants.contains(&v) {
+                    Tag::named(name, variants[v].1.iter().map(|f| f.item.name.clone()))
+                } else {
+                    Tag::from(name)
+                };
+                (tag, i)
             })
             .clone()
     }

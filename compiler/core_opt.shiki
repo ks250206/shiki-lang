@@ -479,6 +479,155 @@ fn parts(op: Op) -> Option[(Int, Array[Int])] {
   }
 }
 
+// ADR 0120 exposes a private record to inference, derives and codec helpers.
+// Erase it at the Core boundary. By now operands have been evaluated in
+// source order and all field indices and type arguments are known.
+pub fn flatten_variants(p: Program) -> Program {
+  let mut records: Set[Int] = Set.new()
+  let mut adts: Array[ir.Adt] = []
+  for a in p.adts {
+    if let ir.Shape.Enum(vs) = a.shape {
+      let mut flat: Array[ir.Variant] = []
+      for v in vs {
+        if v.named_fields {
+          if let ir.Ty.Adt(id, _) = v.fields[0].ty {
+            if let ir.Shape.Record(fields) = p.adts[id].shape {
+              records = records.insert(id)
+              flat = flat.push(ir.Variant { fields, ..v })
+              continue
+            }
+          }
+        }
+        flat = flat.push(v)
+      }
+      adts = adts.push(ir.Adt { shape: ir.Shape.Enum(flat), ..a })
+    } else { adts = adts.push(a) }
+  }
+  if records.is_empty() {
+    return p
+  }
+  let mut functions: Array[Function] = []
+  for f in p.functions { functions = functions.push(flatten_payloads(f, adts, records)) }
+  Program { adts, functions, ..p }
+}
+
+fn flatten_payloads(f: Function, adts: Array[ir.Adt], records: Set[Int]) -> Function {
+  let mut split: Parts = Map.new()
+  let mut inputs: Set[Int] = Set.new()
+  let mut whole: Set[Int] = Set.new()
+  // A generated codec can also use the private record inside Result.
+  // Split only the implicit payload of the owning enum's switch.
+  let mut owners: Ids = Map.new()
+  for b in f.blocks {
+    for d in b.params { if let ir.Ty.Adt(id, _) = d.ty { owners = owners.insert(d.id, id) } }
+    for i in b.instructions { if let ir.Ty.Adt(id, _) = i.result.ty { owners = owners.insert(i.result.id, id) } }
+  }
+  // Fresh temporary ids are negative until compact renumbers them.
+  let mut next = -1
+  for b in f.blocks {
+    for i in b.instructions {
+      if let ir.Ty.Adt(id, _) = i.result.ty {
+        if records.contains(id) {
+          if let Some(pair) = parts(i.op) { split = split.insert(i.result.id, pair) }
+        }
+      }
+      match i.op {
+        Op.Field(_, _) => (),
+        Op.Variant(k, xs) => {
+          if let ir.Ty.Adt(id, _) = i.result.ty {
+            if let ir.Shape.Enum(vs) = adts[id].shape {
+              if vs[k].named_fields {
+                inputs = inputs.insert(xs[0])
+                continue
+              }
+            }
+          }
+          for x in xs { whole = whole.insert(x) }
+        },
+        _ => for x in verify.operands(i.op) { whole = whole.insert(x) },
+      }
+    }
+    let t = b.terminator.unwrap().kind
+    for x in exit_operands(t) { whole = whole.insert(x) }
+    if let Exit.Switch(value, cases, _) = t {
+      let variants = match adts[owners.get(value).unwrap()].shape { ir.Shape.Enum(vs) => vs, _ => [] }
+      for c in cases {
+        if !variants[c.variant].named_fields { continue }
+        let ps = f.blocks[c.edge.target].params
+        if ps.len() != c.edge.args.len() + 1 { continue }
+        if let ir.Ty.Adt(id, _) = ps[0].ty {
+          if !records.contains(id) { continue }
+          if let ir.Shape.Record(fs) = adts[id].shape {
+            let mut xs: Array[Int] = []
+            for _ in fs {
+              xs = xs.push(next)
+              next -= 1
+            }
+            split = split.insert(ps[0].id, (id, xs))
+          }
+        }
+      }
+    }
+  }
+  if split.is_empty() && inputs.is_empty() {
+    return f
+  }
+  let mut aliases: Ids = Map.new()
+  let mut blocks: Array[Block] = []
+  for b in f.blocks {
+    let mut params: Array[Definition] = []
+    let mut instructions: Array[Instruction] = []
+    for d in b.params {
+      if let Some((id, xs)) = split.get(d.id) {
+        let args = match d.ty { ir.Ty.Adt(_, ts) => ts, _ => [] }
+        let mut fields: Array[(Int, Int)] = []
+        if let ir.Shape.Record(fs) = adts[id].shape {
+          for (k, field) in fs.iter().enumerate() {
+            params = params.push(Definition { id: xs[k], ty: verify.subst(field.ty, args), span: d.span })
+            fields = fields.push((k, xs[k]))
+          }
+        }
+        // Only a generated helper taking the entire record needs it.
+        if whole.contains(d.id) { instructions = instructions.push(Instruction { result: d, op: Op.Record(fields) }) }
+      } else { params = params.push(d) }
+    }
+    for i in b.instructions {
+      if split.contains_key(i.result.id) && inputs.contains(i.result.id) && !whole.contains(i.result.id) { continue }
+      if let Op.Field(v, k) = i.op {
+        if let Some((_, xs)) = split.get(v) {
+          aliases = aliases.insert(i.result.id, xs[k])
+          continue
+        }
+      }
+      if let Op.Variant(tag, [v]) = i.op {
+        if inputs.contains(v) && match i.result.ty {
+          ir.Ty.Adt(id, _) => match adts[id].shape { ir.Shape.Enum(vs) => vs[tag].named_fields, _ => false },
+          _ => false,
+        } {
+          let mut xs: Array[Int] = []
+          if let Some(pair) = split.get(v) { xs = pair.1 }
+          else if let ir.Ty.Adt(id, args) = i.result.ty {
+            // A codec can produce a record across a call boundary.
+            if let ir.Shape.Enum(vs) = adts[id].shape {
+              for field in vs[tag].fields {
+                let result = Definition { id: next, ty: verify.subst(field.ty, args), span: i.result.span }
+                instructions = instructions.push(Instruction { result, op: Op.Field(v, xs.len()) })
+                xs = xs.push(next)
+                next -= 1
+              }
+            }
+          }
+          instructions = instructions.push(Instruction { op: Op.Variant(tag, xs), ..i })
+          continue
+        }
+      }
+      instructions = instructions.push(i)
+    }
+    blocks = blocks.push(Block { params, instructions, ..b })
+  }
+  compact(Function { blocks, ..f }, aliases, Map.new())
+}
+
 fn expanded(e: Edge, split: Parts) -> Edge {
   let mut args: Array[Int] = []
   for v in e.args {

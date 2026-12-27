@@ -126,6 +126,7 @@ struct Slots<'a, 'b, M> {
     rc: bool,
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
+    tag_names: BTreeMap<ValueId, i64>,
     deferred: BTreeSet<ValueId>,
     integers: BTreeMap<ValueId, i64>,
     rotations: BTreeMap<ValueId, (ValueId, i64)>,
@@ -979,7 +980,18 @@ impl<M: Module> Slots<'_, '_, M> {
                     unreachable!()
                 };
                 imm = tag.0 as i64;
-                data.extend(variant_name(p, id, tag.0));
+                let adt = &p.adts[id.0];
+                if adt.named_variants.contains(&tag.0) {
+                    let Shape::Enum(vs) = &adt.shape else {
+                        unreachable!()
+                    };
+                    // A leading colon cannot occur in a source identifier.
+                    data.push(b':');
+                    data.extend(variant_name(p, id, tag.0));
+                    field_names(&mut data, &vs[tag.0].1);
+                } else {
+                    data.extend(variant_name(p, id, tag.0));
+                }
                 if repr == Repr::EnumTag {
                     10
                 } else if repr == Repr::NicheOption {
@@ -1384,6 +1396,11 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     } else if full != shiki_syntax::TUPLE {
         data.extend(name.as_bytes());
     }
+    field_names(&mut data, fields);
+    data
+}
+
+fn field_names(data: &mut Vec<u8>, fields: &[ir::Field]) {
     data.push(0);
     let names = fields.iter().enumerate();
     let mut names: Vec<_> = names.map(|(j, f)| (f.item.name.as_str(), j)).collect();
@@ -1391,7 +1408,6 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     for (name, j) in names {
         data.extend(format!("{j}\0{name}\0").as_bytes());
     }
-    data
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native_codegen) enum LoopMode {
@@ -1945,8 +1961,47 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .share_results
         .then(|| direct::result_lanes(f, &body.rt.direct));
     let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
+    // Relative offsets keep the table position independent and linear in
+    // the total length of the names. Pure direct functions never spill.
+    let mut tag_names = BTreeMap::new();
+    if !frameless || layout.is_some() {
+        let mut tables = BTreeMap::new();
+        for d in f.blocks.iter().flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        }) {
+            if plan.values[&d.id] != Repr::EnumTag {
+                continue;
+            }
+            let IrTy::Adt(id, _) = d.ty else {
+                unreachable!()
+            };
+            let offset = match tables.entry(id) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let Shape::Enum(vs) = &p.adts[id.0].shape else {
+                        unreachable!()
+                    };
+                    let mut bytes = vec![0; vs.len() * 8];
+                    for k in 0..vs.len() {
+                        let delta = bytes.len() as i64;
+                        bytes[k * 8..][..8].copy_from_slice(&delta.to_ne_bytes());
+                        bytes.extend(variant_name(p, id, k));
+                        if p.adts[id.0].named_variants.contains(&k) {
+                            bytes.extend(b" {}");
+                        }
+                        bytes.push(0);
+                    }
+                    *e.insert(body.intern(&bytes)?)
+                }
+            };
+            tag_names.insert(d.id, offset);
+        }
+    }
     let mut s = Slots {
         rotations: scalar::rotations(f),
+        tag_names,
         field_slot: None,
         row_slot: None,
         stage_row: false,
@@ -3108,7 +3163,10 @@ fn enum_layout(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
     let Shape::Enum(cases) = &adt.shape else {
         return None;
     };
+    // The compact row table stores only variant names. Named variants
+    // need the full field descriptor for display, including after indexing.
     if cases.len() > 16
+        || !adt.named_variants.is_empty()
         || abi::is_builtin_option_adt(adt)
         || abi::is_builtin_result_adt(adt)
         || adt.has_reserved_name()

@@ -53,6 +53,7 @@ impl Pass {
         Some(match (ty, repr) {
             (IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::Char, _) => Self::Scalar(I64),
             (IrTy::F64, _) => Self::Scalar(F64),
+            (_, Some(Repr::EnumTag)) => Self::Scalar(I64),
             (_, Some(Repr::InlineOption(lane))) if composite => {
                 let kind = match lane {
                     None => 0,
@@ -264,9 +265,15 @@ fn convention(
                     _,
                 ) => true,
                 Op::Variant(..) => {
-                    composite && matches!(repr(&i.result.id), Some(Repr::InlineOption(_)))
+                    repr(&i.result.id) == Some(Repr::EnumTag)
+                        || composite && matches!(repr(&i.result.id), Some(Repr::InlineOption(_)))
                 }
-                Op::IsVariant(v, _) => composite && is_option(repr(v)),
+                Op::IsVariant(v, _) => {
+                    repr(v) == Some(Repr::EnumTag) || composite && is_option(repr(v))
+                }
+                Op::Intrinsic(ValueEq | ValueCmp, args) => {
+                    args.iter().all(|v| repr(v) == Some(Repr::EnumTag))
+                }
                 _ => false,
             };
             if !inline {
@@ -280,7 +287,8 @@ fn convention(
             | Exit::Resume
             | Exit::Unreachable => {}
             Exit::Trap { code, .. } if code == "SHK-R001" => {}
-            Exit::Switch { value, .. } if composite && is_option(repr(value)) => {}
+            Exit::Switch { value, .. }
+                if repr(value) == Some(Repr::EnumTag) || composite && is_option(repr(value)) => {}
             Exit::Trap { .. } => return Err(("trap", None)),
             Exit::TailJump(_) => return Err(("tail-jump", None)),
             Exit::Switch { value, .. } => return Err(("switch", repr(value))),
@@ -728,6 +736,28 @@ mod tests {
         let ast = shiki_syntax::parse(src).unwrap();
         let checked = crate::check(&ast).unwrap();
         ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap()
+    }
+
+    #[test]
+    fn enum_tags_take_one_register_lane() {
+        let p = core(
+            r#"
+enum Dir { Up, Down }
+fn flip(d: Dir) -> Dir { match d { Dir.Up => Dir.Down, Dir.Down => Dir.Up } }
+fn main() effects { Console } { println(flip(Dir.Up)) }
+"#,
+        );
+        let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
+        let calls = direct_calls(&p, true, 1, &plan.functions, true, |_| false);
+        let flip = p
+            .functions
+            .iter()
+            .position(|f| f.signature.item.name == "flip")
+            .unwrap();
+        let call = calls[flip].as_ref().unwrap();
+        assert!(call.registers);
+        assert!(matches!(call.result, Pass::Scalar(I64)));
+        assert!(matches!(&call.params[..], [Pass::Scalar(I64)]));
     }
 
     #[test]

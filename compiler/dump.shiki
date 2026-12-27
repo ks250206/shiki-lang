@@ -68,7 +68,7 @@ fn adt(index: Int, a: ir.Adt) -> String {
     },
     ir.Shape.Enum(vs) => {
       for (i, v) in vs.iter().enumerate() {
-        out += "  variant #" + ir.index_text(i) + " " + named(v.item) + "\n"
+        out += "  variant #" + ir.index_text(i) + " " + named(v.item) + (if v.named_fields { " named" } else { "" }) + "\n"
         out += fields("    ", v.fields)
       }
     },

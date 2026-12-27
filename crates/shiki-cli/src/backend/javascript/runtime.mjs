@@ -863,7 +863,7 @@ function assignPlaceOwned(value, path, item, span) {
       }
       const fields = value.fields.slice();
       fields[idx] = inner;
-      const fresh = variant(value.tag, fields, span);
+      const fresh = variant(value.tag, fields, span, value.names, value.ordinal);
       fresh[OWNED] = true;
       return fresh;
     }
@@ -896,7 +896,7 @@ function ownedPlaceMethod(ctx, value, path, op, args, span) {
     }
     const fields = value.fields.slice();
     fields[idx] = updated;
-    const fresh = variant(value.tag, fields, span);
+    const fresh = variant(value.tag, fields, span, value.names, value.ordinal);
     fresh[OWNED] = true;
     return fresh;
   }
@@ -915,14 +915,14 @@ function record(name, fields, span) {
   const parts = Object.values(fields);
   return claim(aggregate({ name, fields }, parts, span), parts);
 }
-function variant(tag, fields, span, ordinal) {
+function variant(tag, fields, span, names, ordinal) {
   // Braun branches cache payload depth. Only the deque adds a level.
   if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
       tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
     const d = Math.max(fields[0]?.[depth] ?? 0, fields[2]?.[depth] ?? 0, fields[3]?.[depth] ?? 0);
     return claim({ tag, fields, [depth]: d }, fields);
   }
-  return claim(aggregate({ tag, fields, ordinal }, fields, span), fields);
+  return claim(aggregate(names ? { tag, fields, names } : { tag, fields, ordinal }, fields, span), fields);
 }
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
@@ -1074,7 +1074,7 @@ function assignPlace(value, path, item, span) {
       // `t.0 = v` on a tuple (#216).
       const fields = value.fields.slice();
       fields[Number(step)] = assignPlace(fields[Number(step)], rest, item, span);
-      return variant(value.tag, fields, span);
+      return variant(value.tag, fields, span, value.names, value.ordinal);
     }
     return record(value.name, { ...value.fields, [step]: assignPlace(value.fields[step], rest, item, span) }, span);
   }
@@ -1796,9 +1796,19 @@ function showValue(out, value, shape) {
   }
   if (value.dtype) return out.push(displayTensor(value));
   if (value.tag) {
-    // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
+    // Flat variants carry names. Legacy programs use a private E@V record (ADR 0120).
     const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
     const fields = shape?.v?.[key || "@tuple"];
+    if (value.names) {
+      if (!value.names.length) return out.push(name + " {}");
+      out.push(name + " { ");
+      const order = value.names.map((_, i) => i).sort((a, b) => compare(value.names[a], value.names[b]));
+      showItems(out, order, i => {
+        out.push(value.names[i] + ": ");
+        showNested(out, value.fields[i], fields?.[i]);
+      });
+      return out.push(" }");
+    }
     if (value.fields.length === 1 && !value.fields[0]?.name?.startsWith("@quantity:") && !value.fields[0]?.name?.startsWith("@quantity_f32:") && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
     out.push(name);
     if (!value.fields.length) return;

@@ -1488,6 +1488,10 @@ pub fn derive_problem(modules: Array[Module], d: Problem) -> Problem {
   d
 }
 
+// The parser marks named variants with one private field named E@V.
+// Only the source-level derive and type-checking views need this record.
+pub fn named_payload(v: ast.Variant) -> Bool { v.fields.len() == 1 && v.fields[0].name.text.contains("@") }
+
 fn derive_shape(p: Program, item: ast.Impl, builtin: Bool) -> derive.Shape {
   let raw = head(item.target)
   for r in p.structs {
@@ -1505,7 +1509,7 @@ fn derive_shape(p: Program, item: ast.Impl, builtin: Bool) -> derive.Shape {
     if !builtin {
       for j in 0..<variants.len() {
         let v = variants[j]
-        if v.fields.len() != 1 || !v.fields[0].name.text.contains("@") { continue }
+        if !named_payload(v) { continue }
         for r in p.structs {
           if r.name.text == v.fields[0].name.text { named_fields = named_fields.insert(v.name.text, r.fields) }
         }

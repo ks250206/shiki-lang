@@ -52,6 +52,15 @@ pub struct Tag(TagText);
 enum TagText {
     Static(&'static str),
     Shared(Arc<str>),
+    Named(Arc<NamedTag>),
+}
+
+// Shared by every construction of a flat Core variant. Keep payloads in
+// declaration order for switches, and visit them in name order for display.
+#[derive(Clone)]
+struct NamedTag {
+    name: String,
+    fields: Vec<(usize, String)>,
 }
 
 /// The payload of a variant without one, shared by all of them.
@@ -73,6 +82,12 @@ const STATIC_TAGS: &[&str] = &[
 ];
 
 impl Tag {
+    pub(crate) fn named(name: String, fields: impl Iterator<Item = String>) -> Self {
+        let mut fields: Vec<_> = fields.enumerate().collect();
+        fields.sort_by(|a, b| a.1.cmp(&b.1));
+        Self(TagText::Named(Arc::new(NamedTag { name, fields })))
+    }
+
     pub const fn from_static(text: &'static str) -> Self {
         Self(TagText::Static(text))
     }
@@ -82,6 +97,7 @@ impl Tag {
         match &self.0 {
             TagText::Static(s) => s,
             TagText::Shared(s) => s,
+            TagText::Named(tag) => &tag.name,
         }
     }
 }
@@ -1546,6 +1562,20 @@ impl Value {
                     }
                 }
                 f.write_str("]")
+            }
+            Self::Variant(Tag(TagText::Named(tag)), args, _) => {
+                f.write_str(shiki_syntax::variant_name(&tag.name))?;
+                if tag.fields.is_empty() {
+                    return f.write_str(" {}");
+                }
+                f.write_str(" { ")?;
+                for (i, (slot, name)) in tag.fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{name}: {}", Nested(&args[*slot]))?;
+                }
+                f.write_str(" }")
             }
             // A struct-like variant shows its hidden payload struct
             // `E@V` as `V { .. }` (ADR 0120).

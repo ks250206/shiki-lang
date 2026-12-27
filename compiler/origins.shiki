@@ -198,7 +198,7 @@ fn declarations(o: Origins, adts: Array[ir.Adt]) -> Array[ir.Adt] {
   for a in adts {
     let shape = match a.shape {
       ir.Shape.Record(xs) => ir.Shape.Record(fields(o, xs)),
-      ir.Shape.Enum(vs) => ir.Shape.Enum(vs.iter().map(fn(v: ir.Variant) { ir.Variant { item: named(o, v.item), fields: fields(o, v.fields) } }).collect()),
+      ir.Shape.Enum(vs) => ir.Shape.Enum(vs.iter().map(fn(v: ir.Variant) { ir.Variant { item: named(o, v.item), fields: fields(o, v.fields), ..v } }).collect()),
     }
     out = out.push(ir.Adt { item: named(o, a.item), params: a.params.iter().map(fn(n: ir.Named) { named(o, n) }).collect(), shape, ..a })
   }

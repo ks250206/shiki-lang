@@ -367,6 +367,7 @@ pub fn read(text: &str) -> Program<Function> {
                     .strip_suffix(" affine")
                     .map_or((item, false), |rest| (rest, true));
                 p.adts.push(Adt {
+                    named_variants: Vec::new(),
                     module: ModuleId(idx(module)),
                     item: named(item),
                     params,
@@ -379,10 +380,18 @@ pub fn read(text: &str) -> Program<Function> {
                 });
             }
             "variant" => {
-                let Shape::Enum(vs) = &mut p.adts.last_mut().unwrap().shape else {
+                let adt = p.adts.last_mut().unwrap();
+                let Shape::Enum(vs) = &mut adt.shape else {
                     panic!()
                 };
-                vs.push((named(x.split_once(' ').unwrap().1), vec![]));
+                let item = x.split_once(' ').unwrap().1;
+                let item = if let Some(item) = item.strip_suffix(" named") {
+                    adt.named_variants.push(vs.len());
+                    item
+                } else {
+                    item
+                };
+                vs.push((named(item), vec![]));
             }
             "field" => {
                 let (name, t) = x.split_once(' ').unwrap().1.split_once(": ").unwrap();

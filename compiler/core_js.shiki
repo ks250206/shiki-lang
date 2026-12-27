@@ -593,8 +593,18 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     },
     ir.Op.Field(x, id) if adt(e, type_of(e, x)).item.name == "@Complex" => v(e, x) + (if id == 0 { ".re" } else { ".im" }),
     ir.Op.Field(x, id) => v(e, x) + ".fields[" + field(e, type_of(e, x), id) + "]",
-    ir.Op.Variant(id, xs) if xs.is_empty() => "variant(" + tag(e, t, id) + ",[]," + s + "," + ir.index_text(id) + "n)",
-    ir.Op.Variant(id, xs) => "variant(" + tag(e, t, id) + ",[" + list(e, xs) + "]," + s + ")",
+    ir.Op.Variant(id, xs) => {
+      let mut names: Array[String] = []
+      let named = match adt(e, t).shape {
+        ir.Shape.Enum(vs) if vs[id].named_fields => {
+          for f in vs[id].fields { names = names.push(quote(f.item.name)) }
+          ",[" + names.join(",") + "]"
+        },
+        _ if xs.is_empty() => ",undefined," + ir.index_text(id) + "n",
+        _ => "",
+      }
+      "variant(" + tag(e, t, id) + ",[" + list(e, xs) + "]," + s + named + ")"
+    },
     ir.Op.IsVariant(x, id) => v(e, x) + ".tag===" + tag(e, type_of(e, x), id),
     ir.Op.Array(xs) if !e.webgpu && t == ir.Ty.Array(ir.Ty.F32) => "f32Array([" + list(e, xs) + "])",
     ir.Op.Array(xs) => "array([" + list(e, xs) + "]," + s + ")",

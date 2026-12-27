@@ -254,7 +254,10 @@ static int show(Sink *file, Slot root) {
     }
     Cursor *c = &stack[top];
     Slot v = c->v;
-    // A named variant displays as its synthetic record (ADR 0120).
+    // A flat named variant has the same sorted field descriptor as a
+    // record. Keep its variant kind for projections and ownership.
+    int named = v.kind == VARIANT && display_name(v.owner) && *display_name(v.owner) == ':';
+    // Legacy Core wraps the named payload in a synthetic record (ADR 0120).
     if (v.kind == VARIANT && v.u.len == 1 && display_name(v.owner) &&
         !strcmp(display_name(v.owner), "@record")) {
       c->v = logical_field(v, 0);
@@ -406,7 +409,7 @@ static int show(Sink *file, Slot root) {
       case RECORD:
         c->name = enum_rows(v.owner->desc)
             ? enum_case(v.owner->desc->name, (size_t)v.word) + 8
-            : display_name(v.owner);
+            : display_name(v.owner) + named;
         if (v.kind == RECORD && v.u.len == 1 &&
             (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10) ||
              !strncmp(c->name, "quantity_f32:", 13) || !strncmp(c->name, "@quantity_f32:", 14))) {
@@ -459,7 +462,7 @@ static int show(Sink *file, Slot root) {
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
         if (v.kind == RECORD && *display_name(v.owner) == '<') break; // a handle
-        if (v.kind == RECORD)
+        if (v.kind == RECORD || named)
           put_string(v.u.len ? " { " : " {}", file);
         else if (v.u.len)
           put_byte('(', file);
@@ -482,7 +485,7 @@ static int show(Sink *file, Slot root) {
       size_t k = c->i++;
       if (k)
         put_string(", ", file);
-      if (v.kind == RECORD) {
+      if (v.kind == RECORD || named) {
         k = strtoul(c->name, NULL, 10);
         c->name += strlen(c->name) + 1;
         put_string(c->name, file);
@@ -495,10 +498,10 @@ static int show(Sink *file, Slot root) {
     }
     if (v.kind == ARRAY)
       put_byte(']', file);
-    if ((v.kind == VARIANT && v.u.len) || v.kind == INLINE || is_niche(v.kind) ||
+    if ((v.kind == VARIANT && !named && v.u.len) || v.kind == INLINE || is_niche(v.kind) ||
         niche_some(v))
       put_byte(')', file);
-    if (v.kind == RECORD && v.u.len)
+    if ((v.kind == RECORD || named) && v.u.len)
       put_string(" }", file);
     if (!top)
       break;

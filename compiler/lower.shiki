@@ -5281,9 +5281,14 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
       let (start, _) = declarations(cx, s, tr, at)?
-      // A built-in Display has no source impl. Specialize its slot for the
-      // original record so MakeDyn retains the same concrete receiver.
-      if cx.p.table.traits.get(shapes.QUANTITY_DISPLAY) == Some(tr) && units.dim(receiver) != "" {
+      // The prelude supplies the built-in Display slot. Keep a user impl
+      // when present, otherwise specialize the structural renderer for the
+      // original receiver (including derived enum Display).
+      if cx.p.table.traits.get(shapes.QUANTITY_DISPLAY) == Some(tr) {
+        if !candidates(cx, receiver, "to_string", "Display").is_empty() {
+          let (next, i) = method(cx, start, receiver, "to_string", "Display", any_method(), at)?
+          return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
+        }
         let source = cx.p.by_name.get("<prelude>.quantity_display").ok_or(hir.reject(at, "prelude quantity display"))?
         let (next, i) = instance(start, source, [receiver], at)?
         return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
@@ -5852,7 +5857,11 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
       }
     }
   }
-  if !cx.p.table.language.collections {
+  // Hashing a derived enum uses the same canonical text on every target.
+  if !cx.p.table.language.collections && !(member == "hash" && match t {
+    types.Ty.TyNamed(q, _) => cx.p.g.enums.contains_key(q),
+    _ => false,
+  }) {
     return Ok(None)
   }
   if member == "to_u64" && t != types.Ty.TyFixed("U64") {
@@ -7281,6 +7290,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return fixed_text(cx, s, at, vs)
         }
         if raw == "intrinsic_enumset_cmp" {
+          // JS tags are names. Compare declaration ranks for EnumSet even
+          // when ordinary Set keys sort in a different order.
+          if unordered_values(cx.p) {
+            return expand_order(cx, s, at, false, inferred(cx, cx.arena[id].children[0])?, vs)
+          }
           return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
         }
         if raw == "intrinsic_value_cmp" {
@@ -8752,8 +8766,8 @@ fn slot_machine(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, functions
   let params = poll_params(at, None, frame)
   let signature = ir.Signature { module_id: p.method_module, item, params, result: frame, row }
   let mut variants = [
-    ir.Variant { item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item, ty: result }] },
-    ir.Variant { item: ir.Named { name: "Gone", span: at }, fields: [] },
+    ir.Variant { named_fields: false, item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item, ty: result }] },
+    ir.Variant { named_fields: false, item: ir.Named { name: "Gone", span: at }, fields: [] },
   ]
   let mut s = cfg.block(fresh_state(jobs, false), at, param_defs(params))
   // An immediate implementation already returned Done from its adapter.
@@ -8762,7 +8776,7 @@ fn slot_machine(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, functions
   for owner in slot_owners(plan, jobs, k) {
     let child = frame_ty(p, plan, jobs, owner)
     let tag = variants.len()
-    variants = variants.push(ir.Variant { item: ir.Named { name: "Child" + tag.to_string(), span: at }, fields: [ir.Field { item, ty: child }] })
+    variants = variants.push(ir.Variant { named_fields: false, item: ir.Named { name: "Child" + tag.to_string(), span: at }, fields: [ir.Field { item, ty: child }] })
     let block = s.blocks.len()
     cases = cases.push(ir.SwitchCase { variant: tag, edge: cfg.plain(block) })
     let arg = s.next
@@ -10507,9 +10521,9 @@ fn coroutine(cx0: Context, jobs: mono.Queue, index: Int, owner: Int, signature: 
     start_fields = start_fields.push(ir.Field { item: ir.Named { name: co.names.get(params[j].key).unwrap_or("$arg" + j.to_string()), span: defs[j].span }, ty: defs[j].ty })
   }
   let mut variants = [
-    ir.Variant { item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item: ir.Named { name: "value", span: at }, ty: result }] },
-    ir.Variant { item: ir.Named { name: "Gone", span: at }, fields: [] },
-    ir.Variant { item: ir.Named { name: "Start", span: extent }, fields: start_fields },
+    ir.Variant { named_fields: false, item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item: ir.Named { name: "value", span: at }, ty: result }] },
+    ir.Variant { named_fields: false, item: ir.Named { name: "Gone", span: at }, fields: [] },
+    ir.Variant { named_fields: false, item: ir.Named { name: "Start", span: extent }, fields: start_fields },
   ]
   for k in 0..<resumes.len() {
     let point = end.points[k]
@@ -10520,7 +10534,7 @@ fn coroutine(cx0: Context, jobs: mono.Queue, index: Int, owner: Int, signature: 
       let text = if position < point.names.len() { point.names[position] } else { "$temporary" }
       fields = fields.push(ir.Field { item: ir.Named { name: text, span: point.span }, ty: b.params[j].ty })
     }
-    variants = variants.push(ir.Variant { item: ir.Named { name: "S" + k.to_string(), span: point.span }, fields })
+    variants = variants.push(ir.Variant { named_fields: false, item: ir.Named { name: "S" + k.to_string(), span: point.span }, fields })
   }
   let adt = ir.Adt { module_id: signature.module_id, item: ir.Named { name: name + "$frame", span: at }, params: [], shape: ir.Shape.Enum(variants), affine: false }
   Ok((async_sm.renumber(pruned), end.jobs, Some((owner, adt))))
@@ -12339,12 +12353,17 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
       adts = adts.push(frames[found])
     }
   }
-  let program = ir.Program { wasm: p.table.wasm, source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts }
+  let program = core_opt.flatten_variants(ir.Program { wasm: p.table.wasm, source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts })
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
   // remain valid, without renumbering any retained type.
   let mut count = program.adts.len()
-  while count > 0 && program.adts[count - 1].item.name.starts_with("std.") { count -= 1 }
+  while count > 0 {
+    let name = program.adts[count - 1].item.name
+    let local = name.split("::").last().unwrap()
+    if !name.starts_with("std.") && (!local.contains("@") || local.starts_with("@")) { break }
+    count -= 1
+  }
   if count < program.adts.len() && frames.is_empty() {
     let trimmed = ir.Program { adts: program.adts[0..<count], ..program }
     if verify.verify(trimmed).is_empty() {

@@ -628,10 +628,10 @@ pub fn builtin(name: String) -> ir.Adt {
   let mut params = [generated("T")]
   let mut variants: Array[ir.Variant] = []
   if name == "Option" {
-    variants = [ir.Variant { item: generated("None"), fields: [] }, ir.Variant { item: generated("Some"), fields: [field("0", 0)] }]
+    variants = [ir.Variant { named_fields: false, item: generated("None"), fields: [] }, ir.Variant { named_fields: false, item: generated("Some"), fields: [field("0", 0)] }]
   } else {
     params = params.push(generated("E"))
-    variants = [ir.Variant { item: generated("Ok"), fields: [field("0", 0)] }, ir.Variant { item: generated("Err"), fields: [field("0", 1)] }]
+    variants = [ir.Variant { named_fields: false, item: generated("Ok"), fields: [field("0", 0)] }, ir.Variant { named_fields: false, item: generated("Err"), fields: [field("0", 1)] }]
   }
   ir.Adt { module_id: 0, item: generated(name), params, shape: ir.Shape.Enum(variants), affine: false }
 }
@@ -742,7 +742,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
       let mut vs: Array[ir.Variant] = []
       for v in e.variants {
         let fs = fields(table, g, i, resolve.generic_names(e.generics), v.fields)?
-        vs = vs.push(ir.Variant { item: ir.Named { name: qualified(g, i, v.name.text), ..named(m.file, v.name) }, fields: fs })
+        vs = vs.push(ir.Variant { named_fields: resolve.named_payload(v), item: ir.Named { name: qualified(g, i, v.name.text), ..named(m.file, v.name) }, fields: fs })
       }
       return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, e.name.text), ..named(m.file, e.name) }, params, shape: ir.Shape.Enum(vs), affine: e.affine })
     }
@@ -840,7 +840,13 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   }
   let mut names: Array[(String, Int)] = []
   for pair in table.ids.iter() { names = names.push(pair) }
-  for (name, _) in names.sort_by_key(fn(x: (String, Int)) { x.1 }) {
+  // Group private payload records at the end so lowering can discard the
+  // unused declarations without renumbering the rest of Core.
+  let sorted = names.sort_by_key(fn(x: (String, Int)) { if x.0.contains("@") && g.records.contains_key(x.0) { names.len() + x.1 } else { x.1 } })
+  let mut ids: Map[String, Int] = Map.new()
+  for (name, _) in sorted { ids = ids.insert(name, ids.len()) }
+  table = Table { ids, ..table }
+  for (name, _) in sorted {
     let shape = match declaration(table, g, modules, name) {
       Ok(shape) => shape,
       // A type without a declaration has no position of its own.

@@ -25,9 +25,8 @@ pub(super) enum Route {
     Project,
     /// Copy an element of an array which stores Slots.
     Index,
-    /// Equality of two strings, and of two enums without payloads.
+    /// Equality of two strings.
     TextEq,
-    TagEq,
     /// Three-way order of two scalars.
     Order,
     /// `char.from`.
@@ -82,7 +81,6 @@ impl Route {
                 Self::Index
             }
             Op::Intrinsic(ValueEq, args) if all(args, Repr::String) => Self::TextEq,
-            Op::Intrinsic(ValueEq, args) if all(args, Repr::EnumTag) => Self::TagEq,
             Op::Intrinsic(ValueCmp, args) if args.iter().all(|v| regs.contains_key(v)) => {
                 Self::Order
             }
@@ -91,7 +89,7 @@ impl Route {
                 let repr = plan.values[&d];
                 let built = match args.as_slice() {
                     // Boxed empty variants use static Headers in the Site pool.
-                    [] => repr == Repr::EnumTag || repr.is_unboxed_option_or_result(),
+                    [] => repr.is_unboxed_option_or_result(),
                     [x] => {
                         repr.is_unboxed_option_or_result()
                             && repr != Repr::NicheOption
@@ -225,13 +223,6 @@ impl<M: Module> Slots<'_, '_, M> {
             (Route::TextEq, Op::Intrinsic(_, args)) => {
                 let (x, y) = (self.address(args[0]), self.address(args[1]));
                 let equal = self.body.helper("shiki_rt_text_eq", &[x, y]).unwrap();
-                self.define(d, equal);
-            }
-            (Route::TagEq, Op::Intrinsic(_, args)) => {
-                let [x, y] = [args[0], args[1]].map(|v| self.load(v, 0, I64));
-                let b = &mut self.body.b;
-                let equal = b.ins().icmp(IntCC::Equal, x, y);
-                let equal = b.ins().uextend(I64, equal);
                 self.define(d, equal);
             }
             (Route::Order, Op::Intrinsic(_, args)) => {

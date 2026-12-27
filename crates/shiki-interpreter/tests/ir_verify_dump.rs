@@ -63,6 +63,7 @@ fn id() -> core::Function {
 
 fn program(rest: Vec<core::Function>) -> Program<core::Function> {
     let enum_ = |name: &str, params: Vec<Named>, variants: Vec<(&str, Vec<Field>)>| Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: named(name, at(0, 1)),
         params,
@@ -99,6 +100,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
                 ],
             ),
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: named("Point", at(0, 1)),
                 params: vec![],

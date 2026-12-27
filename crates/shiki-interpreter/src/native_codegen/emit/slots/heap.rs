@@ -642,6 +642,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 }
                 b.ins().store(flags, kind, at, KIND);
                 b.ins().store(flags, word, at, 0);
+                self.store_tag_name(id, word, at);
             } else {
                 let pass = self.heap.as_ref().unwrap().values[&id];
                 let lanes = self.lanes(id, pass);
