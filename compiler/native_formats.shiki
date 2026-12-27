@@ -1773,7 +1773,8 @@ fn build_hint_rec(st: HintState, t: Ty, depth: Int) -> (HintState, String) {
       let (st, inner) = build_hint_rec(st, x, depth + 1)
       (st, "[\"a\"," + inner + "]")
     },
-    Ty.TyMap(Ty.TyString, x) | Ty.TyEnumMap(_, x) => {
+    // EnumMap decodes the original YAML scalar, without a string hint.
+    Ty.TyMap(Ty.TyString, x) => {
       let (st, inner) = build_hint_rec(st, x, depth + 1)
       (st, "[\"m\"," + inner + "]")
     },

@@ -4712,6 +4712,10 @@ fn field_keys(p: Input, a: Int, b: Int) -> Array[String] {
     if p.w[i] != ".." {
       let mut key = if p.w[open] == "(" { keys.len().to_string() } else { p.w[i] }
       if p.w[a] == "EnumMap" {
+        if i + 2 < b && p.w[i + 1] == "." && p.aliases.contains(key) {
+          key = path_text(p, i, i + 3)
+          i += 2
+        }
         while i + 2 < b && p.w[i + 1] == "." { i += 2
           key += "." + p.w[i]
         }

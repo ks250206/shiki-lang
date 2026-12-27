@@ -1,9 +1,9 @@
-//! Build each artifact with Stage 2 directly. Any handoff fails the test.
+//! Build with Stage 2 directly except in the explicit JS handoff tests.
 #![cfg(not(target_family = "wasm"))]
 #[path = "selfhost/wasm.rs"]
 mod wasm;
 
-use std::{path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 fn check_counts(stderr: &str) {
     let count = |key: &str| -> u64 {
@@ -87,6 +87,7 @@ fn main() effects { Console } {
   let mut keys: Array[K] = []
   for k in n { keys = keys.push(k) }
   assert keys == n.keys().collect()
+  assert n.values().sum() == 3
   assert n.entries().collect() == n.iter().collect()
   println((c.counts, n.values().collect(), keys))
   println(f"map={n}")
@@ -214,6 +215,8 @@ fn main() effects { Console } {
   println(yaml)
   let y: Result[EnumMap[K, Int], String] = Yaml.decode(yaml)
   println(y)
+  let strings: Result[EnumMap[K, String], String] = Yaml.decode("Z: quoted\nA: 1")
+  println(strings)
 }"#,
     );
 }
@@ -238,4 +241,117 @@ fn main() effects { Console } {
     // The native run command and the AOT builder both need the prelude.
     let run = wasm::stage2(dir.path(), &["run", "main.shiki", "--target", "native"]);
     assert_eq!(wasm::outcome(&run), expected);
+}
+
+#[test]
+fn qualified_literal_keys() {
+    for (import, prefix) in [("pal as p", "p"), ("pal", "pal")] {
+        let dir = wasm::project(&format!(
+            r#"import {import}
+fn main() effects {{ Console }} {{
+  let m = EnumMap {{ {prefix}.Color.Red: 1, {prefix}.Color.Blue: 2 }}
+  let n: EnumMap[{prefix}.Color, Int] = EnumMap {{ {prefix}.Color.Blue: 2, {prefix}.Color.Red: 1 }}
+  println((m, n, m == n, m[{prefix}.Color.Red]))
+}}"#
+        ));
+        fs::write(
+            dir.path().join("pal.shiki"),
+            "module pal\npub enum Color { Red, Blue }\npub enum Shade { Red, Blue }\n",
+        )
+        .unwrap();
+        let expected = wasm::interpret(dir.path());
+        assert!(expected.success, "{expected:?}");
+        compiled(dir.path(), &expected);
+    }
+}
+
+#[test]
+fn literal_diagnostics() {
+    for fields in ["Z: 1, K.Z: 2, A: 3", "Z: 1", "Z: 1, M: 2"] {
+        let dir = wasm::project(&format!(
+            "enum K {{ Z, A, M }}\nfn main() {{\n  let m: EnumMap[K, Int] = EnumMap {{ {fields} }}\n}}\n"
+        ));
+        let args = ["check", "main.shiki", "--format", "json"];
+        let expected = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(args)
+            .args(["--frontend", "stage0"])
+            .output()
+            .unwrap();
+        // Check the standalone diagnostic. With a handoff service installed,
+        // the CLI asks the host to recheck type errors such as SHK-T002.
+        let actual = Command::new(wasm::compiler())
+            .current_dir(dir.path())
+            .env_remove("SHIKI_STAGE2_HANDOFF")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env("SHIKI_NO_CACHE", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!expected.status.success() && !actual.status.success());
+        let diagnostic = |output: &std::process::Output| {
+            serde_json::from_slice::<serde_json::Value>(&output.stderr).unwrap()
+        };
+        assert_eq!(diagnostic(&actual), diagnostic(&expected), "{fields}");
+    }
+}
+
+// Exercise the CLI boundary so unsupported JS features can use the host backend.
+fn js_with_handoff(source: &str, success: bool) {
+    let dir = wasm::project(source);
+    let expected = wasm::interpret(dir.path());
+    assert_eq!(expected.success, success, "{expected:?}");
+    let trace = dir.path().join("trace.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir.path())
+        .env("SHIKI_STAGE2_BIN", wasm::compiler())
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_PIPELINE")
+        .args(["run", "main.shiki", "--target", "js", "--no-cache"])
+        .output()
+        .unwrap();
+    assert_eq!(wasm::outcome(&output), expected);
+    let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    assert_eq!(route["frontend"], "stage2");
+}
+
+#[test]
+fn js_enum_set_alone_and_inside_enum_map() {
+    js_with_handoff(
+        r#"enum K { Z, A, M }
+struct R { s: EnumSet[K] }
+fn main() -> Result[Unit, R] effects { Console } {
+  let s = EnumSet.from_array([K.M, K.Z])
+  let t = EnumSet.from_array([K.Z, K.M])
+  println(s)
+  println((s == t, s.iter().collect()))
+  Err(R { s })
+}"#,
+        false,
+    );
+    js_with_handoff(
+        r#"enum K { Z, A, M }
+fn main() effects { Console } {
+  let m: EnumMap[K, EnumSet[K]] = EnumMap.filled(EnumSet.from_array([K.M, K.Z]))
+  let t = EnumSet.from_array([K.Z, K.M])
+  println((m, m == m.set(K.A, t), m[K.Z].iter().collect()))
+}"#,
+        true,
+    );
+}
+
+#[test]
+fn js_struct_variant_codec() {
+    js_with_handoff(
+        r#"enum K { Z, M }
+enum J { Q { m: EnumMap[K, Int] }, N }
+fn main() effects { Console } {
+  let s = Json.encode(J.Q { m: EnumMap.filled(2) }).unwrap()
+  println(s)
+  let decoded: Result[J, String] = Json.decode(s)
+  println(decoded)
+}"#,
+        true,
+    );
 }

@@ -2777,6 +2777,7 @@ fn traversable(cx: Context, id: Int) -> Bool {
   match receiver {
     types.Ty.TyIter(_) => (),
     types.Ty.TyMap(_, _) => return c.len() == 1 && ["iter", "entries", "keys", "values"].contains(n.text),
+    types.Ty.TyEnumMap(_, _) => return c.len() == 1 && (n.text == "keys" || n.text == "values"),
     types.Ty.TyString => return c.len() == 1 && textual(cx, id),
     // Fusing Deque.iter() here would materialize the entire tree before
     // take, find or any can stop. Use the lazy block cursor (ADR 0452).
@@ -3156,6 +3157,12 @@ fn origin(cx: Context, initial: State, id: Int) -> Result[(State, Chain), Proble
     types.Ty.TyMap(k, v) => {
       reads = if name == "keys" { ["map_for_items"] } else if name == "values" { ["map_value_items"] } else { ["map_for_items", "map_value_items"] }
       if reads.len() == 2 { elements = [k, v] }
+    },
+    // WgEnumMap stores both arrays in declaration order.
+    types.Ty.TyEnumMap(_, _) => {
+      let (next, items) = cfg.emit(s, at, Ty.Array(item), Op.Field(seq, if name == "keys" { 0 } else { 1 }))
+      s = next
+      seqs = [items]
     },
     types.Ty.TySet(_) => { reads = ["set_for_items"] },
     _ => {},

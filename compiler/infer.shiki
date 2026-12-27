@@ -6537,14 +6537,30 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
         return Err(fail(st, n.span, "SHK-T002", "unknown variant '" + name + "' in EnumMap for " + types.show(key)))
       }
       if seen.contains(tag) {
-        return Err(fail(st, n.span, "SHK-T002", "duplicate variant '" + tag + "' in EnumMap"))
+        // The full key, including any module and enum qualifiers, lies
+        // between the preceding value and this one.
+        let mut span = st.arena[c[i]].span
+        let previous = st.arena[c[i - 1]].span.end
+        for token in st.g.modules[st.m].program.cst.input.tokens {
+          if token.start >= st.arena[c[i]].span.start { break }
+          if token.start >= previous && token.kind == lexer.Kind.Ident {
+            span = Span { start: span.start.min(token.start), end: token.end }
+          }
+        }
+        return Err(fail(st, span, "SHK-N002", "duplicate variant '" + tag + "' in EnumMap"))
       }
       seen = seen.insert(tag)
       let (next, _) = expect(st, c[i], value)?
       st = next
     }
     if seen.len() != tags.len() {
-      return Err(fail(st, n.span, "SHK-T002", "missing variants in EnumMap for " + types.show(key)))
+      let mut missing: Array[String] = []
+      for label in st.g.enums.get(owner).unwrap().tags {
+        let tag = label.split("@").last().unwrap()
+        if !seen.contains(tag) { missing = missing.push("'" + tag + "'") }
+      }
+      let noun = if missing.len() == 1 { "variant" } else { "variants" }
+      return Err(fail(st, e.span, "SHK-T002", "missing " + noun + " " + missing.join(", ") + " in EnumMap for " + types.show(key)))
     }
     return Ok((st, Ty.TyEnumMap(key, value)))
   }

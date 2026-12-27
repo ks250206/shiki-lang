@@ -451,9 +451,9 @@ class Inventory(unittest.TestCase):
         parts = [[k for u in nc.select(every, part, None, lambda u: u.ids) for k in u.ids] for part in shards]
         self.assertEqual(sorted(k for p in parts for k in p), sorted(whole))
         self.assertEqual(len(set(whole)), 1034)
-        # Every known gap is one of these inputs: 49 programs and 2 diagnostics.
+        # Every known gap is one of these inputs: 48 programs and 2 diagnostics.
         gaps = [*nc.load_manifest(nc.MANIFEST)["examples"], *nc.load_manifest(aot.MANIFEST, "gaps")["examples"]]
-        self.assertEqual((len(gaps), len(set(gaps)), set(gaps) - set(whole)), (51, 51, set()))
+        self.assertEqual((len(gaps), len(set(gaps)), set(gaps) - set(whole)), (50, 50, set()))
 
     def test_a_section_with_two_equal_keys_is_an_error(self):
         text = aot.MANIFEST.read_text(encoding="utf-8")
