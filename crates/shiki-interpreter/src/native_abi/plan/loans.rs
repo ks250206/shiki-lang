@@ -77,6 +77,10 @@ impl Frame {
             // explicit arguments. Ordinary switch projections are promoted.
             for edge in &plan.exits {
                 staged.extend(&edge.operands[..edge.explicit]);
+                // A dying owner that donates its storage must own it. The edge
+                // releases the other dead owners, among them possibly the
+                // parent, before it moves the payload out of this one.
+                escapes.extend(edge.acquire.iter().map(|t| t.slot));
             }
             if let Exit::Trap { .. } = b.terminator.as_ref().unwrap().kind {
                 escapes.extend(seq::exit_uses(&b.terminator.as_ref().unwrap().kind));

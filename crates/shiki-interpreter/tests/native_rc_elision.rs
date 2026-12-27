@@ -1,5 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
-use shiki_interpreter::{check, ir, native_abi as abi, native_codegen::jit};
+use shiki_interpreter::{
+    check, ir, native_abi as abi,
+    native_codegen::{self, jit},
+};
 use shiki_syntax::parse;
 use std::{process::Command, time::Instant};
 
@@ -680,4 +683,169 @@ fn main() {
         assert!(f.escape.non_escaping.is_empty());
     }
     assert_eq!(ok_counts(src).cow_count, 1);
+}
+
+/// Links the AOT object of `src` with ASan and UBSan and runs it. A host
+/// without working sanitizer runtimes keeps only the JIT checks.
+fn sanitized(src: &str) {
+    const FLAGS: [&str; 6] = [
+        "-std=c99",
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all",
+        "-fno-omit-frame-pointer",
+    ];
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cc = |args: &[&str]| {
+        let mut cmd = Command::new("cc");
+        cmd.current_dir(dir).args(FLAGS).args(args).output()
+    };
+    let exec = |name: &str| {
+        Command::new(dir.join(name))
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env("ASAN_OPTIONS", "detect_leaks=1")
+            .output()
+    };
+    std::fs::write(dir.join("probe.c"), "int main(void) { return 0; }\n").unwrap();
+    let works = cc(&["probe.c", "-o", "probe"]).is_ok_and(|o| o.status.success())
+        && exec("probe").is_ok_and(|o| o.status.success());
+    if !works {
+        eprintln!("no working sanitizer runtime; JIT only");
+        return;
+    }
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    // An empty source table: both ABI versions, then no frames and no sites.
+    let table = [
+        shiki_rt::SHIKI_RT_ABI_VERSION,
+        native_codegen::SLOT_VERSION,
+        0,
+        0,
+    ];
+    let table = table.iter().flat_map(|n| n.to_ne_bytes());
+    let object = native_codegen::bridge_object(
+        &ir::verify(&core).unwrap(),
+        |_, _| Ok(table.chain([0; 48]).collect()),
+        None,
+        false,
+        false,
+    )
+    .unwrap();
+    std::fs::write(dir.join("program.o"), object).unwrap();
+    std::fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    let out = cc(&[
+        "-DSHIKI_EXPECTED_ABI=4",
+        "program.o",
+        "runtime.c",
+        "-lm",
+        "-o",
+        "app",
+    ])
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = exec("app").unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The matched child is read through its parent, and both die on the edge
+/// that rebuilds them. The edge drops the parent before it moves the payload
+/// out of the child, so the child needs a reference of its own (#811, #617).
+/// The other arm of `step` keeps the parent, so the read cannot take the child.
+fn rebuilds_a_matched_child(body: &str) {
+    let src = format!(
+        r#"
+        enum Node {{ Empty, Full(Array[Int], String) }}
+        fn full(k: Int) -> Node {{ Full([k, k + 1], "node " + k.to_string()) }}
+        fn total(n: Node) -> Int {{
+            match n {{ Empty => 0, Full(xs, s) => xs[0] + xs[1] + s.len() }}
+        }}
+        {body}
+        "#
+    );
+    let ast = parse(&src).unwrap();
+    check(&ast).unwrap().run(&mut vec![]).unwrap();
+    // The storage of the child is reused, not just released.
+    let counts = ok_counts(&src);
+    assert!(counts.reuse_hit_count >= 100, "{counts:?}");
+    sanitized(&src);
+}
+
+/// The parent is a token as well. The edge releases its children first.
+#[test]
+fn a_reused_child_is_not_a_loan_from_a_reused_record() {
+    rebuilds_a_matched_child(
+        r#"
+        struct Holder { node: Node, n: Int }
+        fn step(h: Holder) -> Holder {
+            match h.node {
+                Full(xs, s) => Holder { node: Full(xs.push(1), s + "!"), n: 1 },
+                Empty => h,
+            }
+        }
+        fn main() {
+            for k in 0..<100 {
+                let h = step(step(Holder { node: full(k), n: 0 }))
+                assert total(h.node) == 2 * k + 8 + k.to_string().len()
+                assert step(Holder { node: Empty, n: k }).n == k
+            }
+        }
+        "#,
+    );
+}
+
+/// The parent has no storage to reuse. The edge releases it before any token.
+#[test]
+fn a_reused_child_is_not_a_loan_from_a_dying_array() {
+    rebuilds_a_matched_child(
+        r#"
+        fn step(xs: Array[Node]) -> Node {
+            match xs[0] {
+                Full(a, s) => Full(a.push(1), s + "!"),
+                Empty => Full([xs.len(), 0], ""),
+            }
+        }
+        fn main() {
+            for k in 0..<100 {
+                assert total(step([full(k)])) == 2 * k + 7 + k.to_string().len()
+                assert total(step([Empty])) == 1
+            }
+        }
+        "#,
+    );
+}
+
+/// The parent is itself read through the outer record. All three die here.
+#[test]
+fn a_reused_child_is_not_a_loan_from_a_borrowed_record() {
+    rebuilds_a_matched_child(
+        r#"
+        struct Inner { node: Node, n: Int }
+        struct Outer { inner: Inner, m: Int }
+        fn step(o: Outer) -> Outer {
+            let inner = o.inner
+            match inner.node {
+                Full(xs, s) => Outer { inner: Inner { node: Full(xs, s + "!"), n: 1 }, m: 2 },
+                Empty => { assert total(inner.node) == 0; o },
+            }
+        }
+        fn main() {
+            for k in 0..<100 {
+                let o = step(step(Outer { inner: Inner { node: full(k), n: 0 }, m: 0 }))
+                assert total(o.inner.node) == 2 * k + 8 + k.to_string().len()
+                let e = step(Outer { inner: Inner { node: Empty, n: k }, m: 4 })
+                assert e.inner.n + e.m == k + 4
+            }
+        }
+        "#,
+    );
 }
