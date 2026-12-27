@@ -1905,12 +1905,15 @@ async fn first() -> Result[Int, String] effects { Async, Clock, Unsafe } { Ok(0)
   println(await next())
   let s = (await api.session_open())?
   println(await Task.select(first(), hold(s, 5000)))
+  println(await next())
+  let s = (await api.session_open())?
+  println(await Task.timeout(0, hold(s, 5000)))
   println(await next())"#,
     );
     assert_eq!(
         out,
         "Err(\"timeout\")\nOk(2)\nErr(\"failed\")\nOk(2)\nErr(\"timeout\")\nOk(2)\n\
-         (0, Ok(100))\nOk(2)\n(0, Ok(0))\nOk(2)\ndone\n"
+         (0, Ok(100))\nOk(2)\n(0, Ok(0))\nOk(2)\nErr(\"timeout\")\nOk(2)\ndone\n"
     );
 }
 

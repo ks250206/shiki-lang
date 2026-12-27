@@ -549,6 +549,31 @@ fn select_has_one_winner_and_unregisters_the_losers() {
     }
 }
 
+/// A child that never started may own a resource, so it is polled once to
+/// release it, before its group settles.
+#[test]
+fn a_child_that_never_started_unwinds() {
+    for workers in [1, 4] {
+        let s = session(workers);
+        for (kind, status) in [(SELECT, 0), (TIMEOUT, 4)] {
+            for _ in 0..200 {
+                let modes = std::sync::Arc::new(Mutex::new(vec![]));
+                let seen = modes.clone();
+                let mut tasks = vec![child(move |_, mode, _, _| {
+                    seen.lock().unwrap().push(mode);
+                    STOPPED
+                })];
+                if kind == SELECT {
+                    tasks.insert(0, child(|_, _, _, _| VALUE));
+                }
+                assert_eq!(group(&s, kind, 32, 0, 0, &tasks).0, status);
+                assert_eq!(*modes.lock().unwrap(), [-1]);
+            }
+        }
+        s.close(&[]);
+    }
+}
+
 #[test]
 fn timeouts_stop_loops_waits_and_sleeps() {
     let s = session(1);

@@ -984,8 +984,11 @@ impl State {
         }
     }
 
-    /// Stop a group: children that never started are dropped, running ones
-    /// are cancelled. The group settles once the last of them has unwound.
+    /// Stop a group: running children are cancelled, and so is a child that
+    /// never started, because it may own a resource such as a WIT session. Its
+    /// only poll ends it before its first step. The children of `Kind::All`
+    /// can be many, so those that never started are dropped. The group settles
+    /// once the last child has unwound.
     fn stop(&mut self, id: u64) {
         let group = self.group(id);
         if group.phase == Phase::Settled {
@@ -995,8 +998,11 @@ impl State {
         let (first, gate, permit) = (group.next, group.gate, group.permit);
         let children = group.children.clone();
         group.next = children.len();
-        for done in &mut group.done[first..] {
-            *done = true;
+        let unwind = group.kind != Kind::All;
+        if unwind {
+            group.live += children.len() - first;
+        } else {
+            group.done[first..].fill(true);
         }
         self.disarm(id);
         if !permit
@@ -1007,10 +1013,13 @@ impl State {
             waiting.retain(|&w| w != id);
         }
         for (i, &child) in children.iter().enumerate() {
-            if i >= first {
-                self.task(child).status = Status::Done;
-            } else {
+            if i < first {
                 self.cancel(child);
+            } else if unwind {
+                self.ready(child);
+                self.cancel(child);
+            } else {
+                self.task(child).status = Status::Done;
             }
         }
         self.advance(id);

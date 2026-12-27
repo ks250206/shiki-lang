@@ -73,7 +73,8 @@ Native の生成コードはループで旗を読むだけで、回数を数え�
 
 - インタープリター: `host.rs` の `Turns` と `Turn`。待ちは `Control::interrupt` と `cancellation` の 2 回目の poll で見つける。
   最初の poll で操作が終われば待ちではない。
-- Native: `exec.rs` の `pass_turn`。
+- Native: `exec.rs` の `pass_turn`。始まらずに負けた枝も、WIT のセッションなどを持つことがある。そこで、取り消しとして
+  1 回だけ poll し、本体を動かさずに後始末をさせる。`Task.timeout(0, …)` の子も同じである。
 - Wasm: `compiler/wasm_tasks.shiki` の `pass`。
 - JavaScript: `runtime.mjs` の `passTurn`。
 - 生成した Rust と Playground: `portable.rs` の `group`。
