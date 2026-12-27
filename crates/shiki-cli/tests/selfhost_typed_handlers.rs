@@ -434,6 +434,55 @@ fn encode(s: String) -> Result[String, String] { Json.encode(s) }
 }
 
 #[test]
+fn codec_suite_imports() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("shiki.toml"),
+        "[package]\nname = \"codec-suite\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.shiki"),
+        r#"module lib
+import std.bytes
+import helper
+@test fn quoted() { assert helper.encode("ok") == Ok("\"ok\"") }
+@bench fn measure() { assert helper.encode("ok") == Ok("\"ok\"") }
+"#,
+    )
+    .unwrap();
+    // Exercise both the injected provider and an explicit import in a dependency.
+    for import in ["", "import std.serde as data\n"] {
+        fs::write(
+            dir.join("src/helper.shiki"),
+            format!("module helper\n{import}pub fn encode(s: String) -> Result[String, String] {{ Json.encode(s) }}\n"),
+        )
+        .unwrap();
+        let test = command(dir, false)
+            .args(["test", ".", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(test.status.success(), "{test:?}");
+        let summary: serde_json::Value = serde_json::from_slice(&test.stderr).unwrap();
+        assert_eq!(summary["passed"], 1);
+        let bench = command(dir, false)
+            .args(["bench", ".", "--iterations", "1", "--warmup", "0"])
+            .output()
+            .unwrap();
+        assert!(bench.status.success(), "{bench:?}");
+        assert!(
+            String::from_utf8_lossy(&bench.stdout).contains("measure"),
+            "{bench:?}"
+        );
+    }
+}
+
+#[test]
 fn stored_suspension_and_backend_limits() {
     if !cfg!(shiki_embedded_stage2) && stage().is_none() {
         return;
