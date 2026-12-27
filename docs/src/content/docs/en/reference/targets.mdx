@@ -1,12 +1,12 @@
 ---
 title: Target & Environment Support Matrix
-description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1 and WASI 0.2), GPU, WebGPU, Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 111 stdlib modules and 29 built-in types.
+description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1 and WASI 0.2), GPU, WebGPU, Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 116 stdlib modules and 30 built-in types.
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../../TargetMatrix.astro'
 
-Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **111-module compatibility matrix**.
+Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **116-module compatibility matrix**.
 
 ## Targets Overview
 
@@ -32,7 +32,7 @@ Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC
   - **WASM (`--target wasm`)**: call depth limit **10,000**, value nesting limit **10,000**. `wasm-gc` nests values up to **100,000**. A function can stop earlier on a small engine stack, see [Wasm engines and stacks](#wasm-engines-and-stacks).
   - **Playground**: call depth limit **512**, value nesting limit **512** (per the target-specific constants in `crates/shiki-interpreter/src/lib.rs`).
 
-  Stage 2 can turn finite self-tail recursion into a loop on Native, Core JS, WasmGC and direct WASI targets. For example, a pure function that increments an integer toward a fixed bound can run 15,000 steps in O(1) stack space. Its backtrace shows one frame for the entire loop. The tree-walking interpreter still counts each recursive call toward 10,000. Non-tail recursion can still reach `SHK-R005` on every target. Set `SHIKI_OPT_DISABLE=tail-rec` to disable this optimization.
+  Stage 2 can turn finite self-tail recursion into a loop on Native, Core JS, WasmGC and direct WASI targets. For example, a pure function that increments an integer toward a fixed bound can run 15,000 steps in O(1) stack space. Its backtrace shows one frame for the entire loop. The tree-walking interpreter still counts each recursive call toward 10,000. Non-tail recursion can still reach `SHK-R005` on every target. Set `SHIKI_OPT_DISABLE=tail-rec` (alias `tco`) to disable this optimization.
 </Aside>
 
 ## Wasm engines and stacks
@@ -129,7 +129,9 @@ Unsupported operations such as matrix factorizations (`inverse`, `determinant`, 
 
 ## Standard library on Wasm
 
-`Soa[T]` stores each field of a concrete struct in its own array. Native Core, both WASI commands, Wasm-GC and synchronous Stage 2 JavaScript share the same lowering for column access, row updates and iteration.
+Native AOT, JavaScript and all three Wasm commands support `EnumMap[K, V]`. Each variant of a fieldless enum `K` has one value. Use `EnumMap.filled` for a common initial value or `EnumMap.from_fn` to compute one per key. Iteration follows declaration order, even when a literal lists keys in a different order.
+
+`Soa[T]` stores each field of a concrete struct in its own array. Native Core, both WASI commands, Wasm-GC and synchronous Stage 2 JavaScript share the same lowering for column access, row updates and iteration. Async JS and programs using `EnumSet` need the host JS backend. Keep `--pipeline auto` for these programs.
 
 All three Wasm targets support dense `Linear.solve`, `least_squares`, `svd` and `eig`, as well as CSR, banded systems, iterative solvers and diffusion. Wasm-GC uses `shiki:science` for direct calls and for `dense.exchange` in `std.pde` and `std.sparse`. Sparse direct factorization and the direct mean-zero solver are unavailable on GC.
 
@@ -183,6 +185,8 @@ An example `policy.json` grants read access to an existing directory relative to
 Use `create_root` for new files and directories, `modify_root` for rename and removal, and `"random": true` for `Random.bytes`. Build checks a supplied policy. File roots, environment values and clock and random permissions stay outside the artifact. Pass the policy again to run or bench. A standalone runtime must supply its own preopens and grant variables. Standard streams and arguments are available without a policy. Published commands normally report success or failure. Commands using a static `cli.parse` schema require `wasi:cli/exit@0.2.12` for numeric exit codes. `shiki run` preserves numeric exit codes through Wasmtime's `cli-exit-with-code` extension. See [ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md).
 
 ## Files, streams and terminals on WASI
+
+Stage 2 derives a static schema for `await cli.parse[Args]()` from the checked type on Native, both WASI commands and Node.js. On Node.js, use the default `--pipeline auto` for the async JS emitter. WASI 0.2 needs `wasi:cli/exit@0.2.12`. HTTP handlers have no command arguments and Wasm-GC reports `SHK-B001` because it lacks `Cli.args`. Use `cli.parse_flags` with an explicit argument array for pure parsing.
 
 `--target wasm` and `--target wasip2` share one runtime, so results and error messages match the interpreter. Programs can use `Fs` for reading, writing, listing, temporary entries and CSV, `Io` streams, `Env`, `Clock`, `Task.sleep`, `Uuid.v4`, `Cli` and `Sys.platform`. If `main` ends with `Err`, a trap or `Cli.exit`, the runtime still runs `defer`, flushes the writers and removes temporary entries.
 
@@ -252,7 +256,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 
 | Capability / Effect | Interpreter | Native AOT | WASM (WASI P1) | WASI P2 | Wasm-GC | JavaScript | Playground | Browser / Component |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
+| Pure computation, built-in types and autodiff | ✅ | ✅ | ✅ | ⚠️ (Core) | ⚠️ (Core) | ✅ | ✅ | ⚠️ (Core) |
 | `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (pure exports) |
 | `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ (sync exports) |
 | `Channel` / `Mutex` / `Semaphore` / `Watch` / `Broadcast` (`std.sync`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
@@ -283,6 +287,8 @@ Node.js file grants require Linux with a trusted `/proc/self/fd`. macOS and Wind
 
 Windows Native Core supports `Fs` operations, including `fs.write_at`, temporary entries and file-backed compression and archive streams, as well as `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. Grant access with `--policy`. Read-only roots must be on local NTFS or ReFS volumes. Creating or modifying files and using temporary entries require local NTFS. `Process.*` and `Signal.*` still report `SHK-B001` for Core builds and object output.
 
+`Task.select` starts branches in argument order. The first to finish without waiting wins, including a branch that calls `Task.sleep(0)`. Among branches that actually wait, the first to finish wins. A long computation may let a later branch start before it finishes.
+
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 
 On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combinators in turn. `Channel` and every function of `std.sync` work, and no operation is refused for lack of threads.
@@ -290,6 +296,8 @@ On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combin
 All three Wasm targets, the interpreter, Native and JavaScript accept channel capacities from 0 through 1024. With `Channel.new(0)`, a sender hands a value directly to a waiting receiver. A negative capacity or one above 1024 returns `Err("expected a capacity of 0..1024")`.
 
 Commands on all three Wasm targets support `Never`, `@bitfield` and `@packet`. `EnumSet` iterates in declaration order. Use `set.contains(x)` for membership. Native AOT also accepts `x in set`, which reports `SHK-B001` on Wasm. Plotting supports `coordinates()` and `plot.show`. The provider call `Plot.paper` still reports `SHK-B001`.
+
+Use `std.plot.export` to encode scenes in memory as SVG, PDF, EPS or PNG on Native Core and the three Wasm targets. Both WASI commands can save files with a write grant. On Wasm-GC, keep the bytes in memory. Compressed output with embedded fonts can differ across hosts.
 
 The following differences apply on Wasm.
 
@@ -337,9 +345,9 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 }
 ```
 
-## Built-in Types (All 29 Types)
+## Built-in Types (All 30 Types)
 
-All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are available on the interpreter and full-runtime targets (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumSet` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with a UTF-8 bridge in direct Stage 2 builds ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
+The reference lists 30 built-in types and 1,034 methods. Check each type for target-specific limits. On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with a UTF-8 bridge in direct Stage 2 builds ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
 
 ## Explicit SIMD (`Simd[T, N]`)
 

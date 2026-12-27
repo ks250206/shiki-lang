@@ -271,6 +271,8 @@ shiki policy check . --policy policy.json --target interpreter --locked --offlin
 
 ### Stage 2 Unified CLI (ADR 0309)
 
+コマンド引数は `--` の後に指定します。たとえば `shiki run examples/cli-tool.shiki --target js -- --help` は Node.js を使います。Node.js、Native と WASI 両コマンドでは、Stage 2 が `std.cli.parse` の静的スキーマを生成します。ホスト要件や `SHIKI_OPT_DISABLE=tail-rec` などの Core 最適化の設定は[ターゲット対応表](../targets/)を参照してください。
+
 Stage 2 にはファイル、パッケージディレクトリ、または `shiki.toml` を渡します。ローカル path 依存のロックを必須にするには `--locked` を指定します。既定は native です。JIT は実行専用で、JS はソースマップも出力します。JS と WasmGC には Node.js、直接出力した WASI には Wasmtime 51 以降、証明には Z3 が必要です。信頼できる入力だけを実行してください。
 
 Stage 2 は rustc を使わず Preview 1 を直接生成します。`--target wasm` の

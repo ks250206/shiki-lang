@@ -1150,6 +1150,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 | [ADR 0462](specification/0462-select-order.md) | `Task.select` は待たずに完了した先頭の枝を選ぶ |
 | [ADR 0463](specification/0463-wasip2-http-body-streaming.md) | WASI 0.2 の HTTP 本文ストリーミング、SSE とプロキシの中断処理 |
+| [ADR 0464](specification/0464-v015-js-core-unification-and-core-budget.md) | v0.14.0 の最終検証と v0.15.0 の JS バックエンドの Core IR 統合・インスタンス削減案 |
 
 ## 15. 保留事項
 
