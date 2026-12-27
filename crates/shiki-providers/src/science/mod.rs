@@ -140,6 +140,21 @@ pub(super) fn raster(op: &str, args: &[&[u8]]) -> Output {
     answer(op, codec::raster_types(op)?, args, standard::raster::call)
 }
 
+// The full reactor consults the native codec before the Wasm manifest.
+// Keep the two argument layouts in sync for every exposed numerical call.
+#[cfg(feature = "science")]
+#[test]
+fn wasm_numeric_packets() {
+    for line in include_str!("builtins.txt").lines() {
+        let mut fields = line.split(' ');
+        let op = fields.next().unwrap();
+        if op.starts_with("Linear.") || op.starts_with("Safetensors.") {
+            assert_eq!(codec::arguments(op), fields.next(), "{op}");
+            assert_eq!(run(op, &[b""]), None, "empty packet for {op}");
+        }
+    }
+}
+
 #[cfg(feature = "science")]
 #[test]
 fn packets_and_errors() {

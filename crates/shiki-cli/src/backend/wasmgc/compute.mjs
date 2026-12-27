@@ -25,6 +25,10 @@ import { COMP_BYTE_LIMIT, CompressError, compCheckLimit, compReadBytes, compress
 import { joseCall } from "./jose.mjs";
 import { zstdCompress, zstdDecompress } from "./zstd.mjs";
 import { rasterOp } from "./raster.mjs";
+import { linearOp } from "../javascript/linalg.mjs";
+import { safetensorsOp } from "./safetensors.mjs";
+import { fmHypot } from "../javascript/fmath.mjs";
+import { JsonValueError, JsonTapeReader } from "./json.mjs";
 import { scienceOp } from "./science.mjs";
 
 export const COMPUTE_CAPABILITIES = [
@@ -34,7 +38,7 @@ export const COMPUTE_CAPABILITIES = [
 const COMPUTE_OWNERS = {
   BigFloat: "exact", BigInt: "exact", Decimal: "exact", Interval: "exact", Rational: "exact",
   Bytes: "encoding", Calendar: "calendar", Compress: "compress", Crypto: "crypto", Digest: "digest",
-  Hash: "crypto", Random: "random", Raster: "raster", Regex: "regex", SciFormat: "science", Uuid: "digest",
+  Hash: "crypto", Random: "random", Raster: "raster", Regex: "regex", Linear: "science", Safetensors: "science", SciFormat: "science", Uuid: "digest",
 };
 
 function computeDomains() {
@@ -109,7 +113,10 @@ function computeDomains() {
       case "encoding": return byteMethod(op, args[0]);
       case "random": return randomOp(op, args);
       case "raster": return rasterOp(op, args);
-      case "science": return scienceOp(op, args);
+      case "science":
+        if (owner === "Linear") return linearOp(op, args);
+        if (owner === "Safetensors") return safetensorsOp(op, args);
+        return scienceOp(op, args);
       default: return owner === "Hash" ? digestOp(op, args) : cryptoCall(name, args);
     }
   }
@@ -238,6 +245,7 @@ function computePacket(capability, packet) {
     fields.push([at, end]);
   }
   if (end !== packet.length) computeMalformed(capability);
+  if (COMPUTE_TEXT.decode(packet.subarray(...fields[0])) !== "science") computeMalformed(capability);
   const op = COMPUTE_TEXT.decode(packet.subarray(...fields[1]));
   computeTable ??= new Map(COMPUTE_TABLE.trim().split("\n").map(line => {
     const [name, args, result] = line.split(" ");
@@ -439,6 +447,20 @@ Interval.sinh ff (ff)
 Interval.sqr ff (ff)
 Interval.sqrt ff (ff)
 Interval.sub ffff (ff)
+Linear.banded ii[f][f] [f]
+Linear.bicgstab (ii[i][i][f])[f]fii ([f]if)
+Linear.cg (ii[i][i][f])[f]fii ([f]if)
+Linear.coo ii[i][i][f] ([i][i][f])
+Linear.csr ii[i][i][f] ([i][i][f])
+Linear.eig i[f]b ([f][f][f][f])
+Linear.evolve (ii[i][i][f])[f][f]ffibfii [f]
+Linear.laplacian [i][f][i][f] ([i][i][f][f])
+Linear.least_squares [i][f][i][f] [f]
+Linear.mean_zero_cg (ii[i][i][f])[f]fii ([f]if)
+Linear.solve [i][f][i][f] [f]
+Linear.spmv (ii[i][i][f])[f] [f]
+Linear.svd ii[f] ([f][f][f])
+Linear.tridiagonal [f][f][f][f] [f]
 Random.bernoulli iif [b]
 Random.fill_bernoulli iif ([b]i)
 Random.fill_exponential iif ([f]i)
@@ -488,6 +510,9 @@ Regex.replace_all_expand sss s
 Regex.replace_expand sss s
 Regex.segments ss ([(s[?s])]s)
 Regex.split ss [s]
+Safetensors.load ys (s[i][f])
+Safetensors.load_cnn y (s[f])
+Safetensors.save_cnn s[f] y
 SciFormat.netcdf_decode y (i[(sib)][(ss[f]s)][(s[i][i][(ss[f]s)]s[f]s)])
 SciFormat.netcdf_encode i[(sib)][(ss[f]s)][(s[i][(ss[f]s)]s[f]s)] y
 SciFormat.pack [f]s y

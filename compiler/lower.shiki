@@ -6494,6 +6494,20 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   } else { None }
   if let Some(i) = direct {
     let f = cx.p.functions[i]
+    // Only the GC wire facade declares exchange_formats. Its packed exchange
+    // may carry the supported Linear operations, never arbitrary providers.
+    if cx.p.table.fixed && cx.p.by_name.contains_key("std.wire.exchange_formats") {
+      let caller = cx.p.g.modules[cx.file].path
+      if f.name == "std.wire.call_bytes" && caller != "std.science" {
+        return Err(hir.reject(at, "intrinsic dense.exchange outside science"))
+      }
+      if f.name.starts_with("std.science.") && caller != "std.science" {
+        let op = f.function.signature.name.text.replace("linear_", "Linear.")
+        if !op.starts_with("Linear.") || !compute_std.TABLE.contains("\n" + op + " ") {
+          return Err(hir.reject(at, "science operation " + op))
+        }
+      }
+    }
     if f.asynchronous || f.function.extern_c {
       return Err(hir.reject(at, "call requires immediate await"))
     }

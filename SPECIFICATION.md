@@ -1142,6 +1142,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0453](specification/0453-wasmgc-entropy-and-unicode-normalization.md) | Wasm-GC の OS 乱数権限と Unicode 正規化 |
 | [ADR 0454](specification/0454-wasm-enumset-command-route.md) | Wasm 3 ターゲットのコマンドと Native AOT での EnumSet |
 | [ADR 0455](specification/0455-wasm-never-bitfield-and-plot-coordinates.md) | Wasm の Never、バイナリ配置、Plot の座標 |
+| [ADR 0456](specification/0456-wasm-numeric-providers-linear-safetensors.md) | Wasm 3 ターゲットの密行列・PDE・Safetensors と数値許容誤差 |
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 | [ADR 0462](specification/0462-select-order.md) | `Task.select` は待たずに完了した先頭の枝を選ぶ |
 

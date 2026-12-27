@@ -353,8 +353,14 @@ fn generate_mode(
             "digestOp(",
             super::strip_esm_export(include_str!("digest.mjs")),
         ),
-        ("tensorFactor(", include_str!("linalg.mjs")),
-        ("linearOp(", include_str!("linalg.mjs")),
+        (
+            "tensorFactor(",
+            super::strip_esm_export(include_str!("linalg.mjs")),
+        ),
+        (
+            "linearOp(",
+            super::strip_esm_export(include_str!("linalg.mjs")),
+        ),
         (
             "compressOp(",
             super::strip_esm_export(include_str!("compress.mjs")),

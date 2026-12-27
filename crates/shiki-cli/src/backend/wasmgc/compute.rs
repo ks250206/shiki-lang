@@ -24,17 +24,23 @@ fn bundle(template: &str) -> String {
         include_str!("jose.mjs"),
         include_str!("zstd.mjs"),
         include_str!("raster.mjs"),
+        include_str!("../javascript/science.mjs"),
+        include_str!("../javascript/linalg.mjs"),
+        include_str!("safetensors.mjs"),
         include_str!("science.mjs"),
     ] {
         modules += strip_esm_export(script);
     }
     // Match the marker on both LF and CRLF checkouts. Only the regular
-    // expression and cryptography hosts stay imports.
+    // expression and cryptography hosts, math kernel and JSON reader stay imports.
     let mut source = String::new();
     for line in template.lines() {
         if line == "  //@modules" {
             source.push_str(&modules);
-        } else if !line.starts_with("import ") || line.contains("Host }") {
+        } else if !line.starts_with("import ") || line.contains("Host }")
+            || line.contains("fmHypot }")
+            || line.contains("JsonTapeReader }")
+        {
             source.push_str(line);
             source.push('\n');
         }

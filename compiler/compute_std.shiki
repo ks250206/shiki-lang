@@ -101,6 +101,20 @@ Interval.sinh ff (ff)
 Interval.sqr ff (ff)
 Interval.sqrt ff (ff)
 Interval.sub ffff (ff)
+Linear.banded ii[f][f] [f]
+Linear.bicgstab (ii[i][i][f])[f]fii ([f]if)
+Linear.cg (ii[i][i][f])[f]fii ([f]if)
+Linear.coo ii[i][i][f] ([i][i][f])
+Linear.csr ii[i][i][f] ([i][i][f])
+Linear.eig i[f]b ([f][f][f][f])
+Linear.evolve (ii[i][i][f])[f][f]ffibfii [f]
+Linear.laplacian [i][f][i][f] ([i][i][f][f])
+Linear.least_squares [i][f][i][f] [f]
+Linear.mean_zero_cg (ii[i][i][f])[f]fii ([f]if)
+Linear.solve [i][f][i][f] [f]
+Linear.spmv (ii[i][i][f])[f] [f]
+Linear.svd ii[f] ([f][f][f])
+Linear.tridiagonal [f][f][f][f] [f]
 Random.bernoulli iif [b]
 Random.fill_bernoulli iif ([b]i)
 Random.fill_exponential iif ([f]i)
@@ -150,6 +164,9 @@ Regex.replace_all_expand sss s
 Regex.replace_expand sss s
 Regex.segments ss ([(s[?s])]s)
 Regex.split ss [s]
+Safetensors.load ys (s[i][f])
+Safetensors.load_cnn y (s[f])
+Safetensors.save_cnn s[f] y
 SciFormat.netcdf_decode y (i[(sib)][(ss[f]s)][(s[i][i][(ss[f]s)]s[f]s)])
 SciFormat.netcdf_encode i[(sib)][(ss[f]s)][(s[i][(ss[f]s)]s[f]s)] y
 SciFormat.pack [f]s y
@@ -212,7 +229,7 @@ pub fn capability(owner: String) -> String {
     "BigFloat" | "BigInt" | "Decimal" | "Interval" | "Rational" => "exact",
     "Bytes" => "encoding",
     "Hash" | "Crypto" => "crypto",
-    "SciFormat" => "science",
+    "SciFormat" | "Linear" | "Safetensors" => "science",
     "Uuid" => "digest",
     _ => owner.to_lower(),
   }

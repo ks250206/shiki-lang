@@ -566,3 +566,6 @@ function windowOp(xs, kind, dtype, span) {
   }
   return variant("Ok", [array(out, span)], span);
 }
+
+export { rounded, solve, tensor };
+import { floatBits, variant } from "../wasmgc/values.mjs";

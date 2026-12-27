@@ -26,9 +26,9 @@ function jsonUtf8Length(s, start = 0, end = s.length) {
   return bytes;
 }
 
-class JsonValueError extends Error {}
+export class JsonValueError extends Error {}
 
-class JsonTapeReader {
+export class JsonTapeReader {
   constructor(text) {
     this.text = text;
     this.remaining = JSON_MAX_VALUES;

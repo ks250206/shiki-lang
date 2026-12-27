@@ -1,0 +1,31 @@
+// Exercise both packed std.science and direct Linear calls in one module.
+import std.pde
+import std.sparse as sp
+
+fn main() effects { Console } {
+  let d = pde.Dirichlet(0.0)
+  let op = pde.laplacian1d(2, 1.0, [d, d]).unwrap()
+  assert op.matrix.values == [3.0, -1.0, -1.0, 3.0]
+  assert pde.explicit_steps(op, [1.0, 0.0], 1.0, 0.25, 1).unwrap() == [0.25, 0.25]
+  let implicit = pde.crank_nicolson_steps(op, [1.0, 1.0], 1.0, 0.5, 2, 1.0e-12, 10, sp.IC0).unwrap()
+  assert (implicit[0] - 1.0 / 9.0).abs() < 1.0e-10
+  let periodic = pde.laplacian1d(2, 1.0, [pde.Periodic, pde.Periodic]).unwrap()
+  assert periodic.matrix.values == [2.0, -2.0, -2.0, 2.0]
+  let z = pde.poisson(periodic, [1.0, -1.0], 1.0e-10, 10, sp.Jacobi).unwrap()
+  assert (z.x[0] - 0.25).abs() < 1.0e-10
+  let b = [2.0, 4.0]
+  let (p, j, v) = Linear.coo(2, 2, [1, 0], [1, 0], [2.0, 2.0]).unwrap()
+  let parts = (2, 2, p, j, v)
+  assert Linear.csr(2, 2, p, j, v).unwrap() == (p, j, v)
+  assert Linear.spmv(parts, [1.0, 2.0]).unwrap() == b
+  assert Linear.cg(parts, b, 1.0e-10, 10, 1).unwrap().0 == [1.0, 2.0]
+  assert Linear.bicgstab(parts, b, 1.0e-10, 10, 1).unwrap().0 == [1.0, 2.0]
+  assert Linear.banded(0, 0, v, b).unwrap() == [1.0, 2.0]
+  assert Linear.tridiagonal([0.0], v, [0.0], b).unwrap() == [1.0, 2.0]
+  println(pde.laplacian1d(0, 1.0, [d, d]).is_err())
+  println(pde.laplacian1d(2, 1.0, [d, pde.Periodic]).is_err())
+  println(pde.explicit_steps(op, [1.0], 1.0, 0.25, 1))
+  println(pde.explicit_steps(op, b, 1.0, 1.0, 1))
+  println(pde.crank_nicolson_steps(op, b, 1.0, 1.0, 1, 0.0, 1, sp.IC0))
+  println(Linear.csr(1, 1, [0, 2], [0], [1.0]))
+}

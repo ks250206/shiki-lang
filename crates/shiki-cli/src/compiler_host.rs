@@ -549,9 +549,9 @@ macro_rules! patched {
 }
 const SCIENCE: &str = "import std.science\n";
 
-/// Modules that only `--target native` replaces (Issue #591). The Wasm and JS
-/// back ends run the CNN operations as Core intrinsics, and a WASI program
-/// has no science provider with the ONNX and safetensors codecs.
+/// Modules that only `--target native` replaces (Issue #591). Wasm lowers
+/// supported Safetensors intrinsics through the compute table (ADR 0456).
+/// Keep native CNN and EIS wrappers out of the Wasm facades.
 pub fn native_source(key: &str) -> Option<&'static str> {
     Some(match key {
         "std.eis" => patched!(key, SCIENCE, &[("Eis.", "science.eis_")], ""),
@@ -2665,11 +2665,13 @@ pub fn js_runtime() -> String {
         include_str!("backend/javascript/queue.mjs"),
         include_str!("backend/javascript/soa.mjs"),
         include_str!("backend/javascript/views.mjs"),
-        include_str!("backend/javascript/science.mjs"),
     )
     .to_owned();
     s.push_str(strip_esm_export(include_str!(
         "backend/javascript/normalization.mjs"
+    )));
+    s.push_str(strip_esm_export(include_str!(
+        "backend/javascript/science.mjs"
     )));
     s.push_str(strip_esm_export(include_str!(
         "backend/javascript/fmath.mjs"

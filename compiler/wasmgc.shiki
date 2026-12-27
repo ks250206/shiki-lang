@@ -2156,7 +2156,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let start = put(b, [i32c(op)])
         return Ok(put(get(start, xs[0]), [[0xb8], zero, imported(b.x, "math"), zero, [0x62]]))
       }
-      if (name == "dense.formats" || name == "dense.unicode") && !b.x.wasi {
+      if (name == "dense.formats" || name == "dense.unicode" || name == "dense.exchange") && !b.x.wasi {
         let (ready, helper) = packet_helper(b, name)
         return Ok(put(get(ready, xs[0]), [call(helper)]))
       }
@@ -5488,6 +5488,9 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
           if name.starts_with("host.") && !capabilities.contains(name) { capabilities = capabilities.push(name) }
         }
         if let ir.Op.Intrinsic(n, _) = inst.op && (n == "provider.call" || n == "dense.exchange") {
+          if !wasi && n == "dense.exchange" && !capabilities.contains("host.science") {
+            capabilities = capabilities.push("host.science")
+          }
           if wasi && !syscalls.contains("shiki_provider_v1_alloc") {
             syscalls = syscalls.concat(["shiki_provider_v1_alloc", "shiki_provider_v1_exchange", "shiki_provider_v1_release"])
           }
@@ -7380,7 +7383,7 @@ fn capability_helper(b: Body, name: String) -> (Body, Int) {
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
-// Send a packet to the document or Unicode host four bytes at a time and read the reply
+// Send a packet to the document, Unicode or science host four bytes at a time and read the reply
 // the same way (ADR 0371). Locals: the byte count, the position, the current
 // word and the reply.
 fn packet_helper(b: Body, name: String) -> (Body, Int) {
@@ -7389,7 +7392,7 @@ fn packet_helper(b: Body, name: String) -> (Body, Int) {
   }
   let t = index_of(b.t, ir.Ty.Octets)
   let ref_ty = value_of(b.t, ir.Ty.Octets)
-  let host = imported(b.x, name)
+  let host = imported(b.x, if name == "dense.exchange" { "host.science" } else { name })
   let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
   let at = raw_get(2)
   let next_word = flat([at, i32c(3), I32_AND, i32c(3), I32_EQ])

@@ -45,6 +45,13 @@ function packets({ createComputeHost }) {
   }
   assert.deepEqual(send("exact", packet("BigInt.parse", join(int(1), utf8("7")))), [0, 0, ...int(1), 55]);
 
+  // A valid science operation still needs both the wire domain and capability.
+  const weights = packet("Safetensors.load", join(int(0), int(1), utf8("x")));
+  assert.deepEqual(send("science", weights).slice(0, 2), [0, 1]); // truncated prefix
+  assert.throws(() => send("encoding", weights), /has no operation Safetensors\.load/);
+  malformed("wrong domain", "science", join(field(utf8("other")), weights.subarray(11)));
+  malformed("missing matrix", "science", packet("Linear.svd", join(int(2), int(2))));
+
   // Lists: more items than bytes, before an array of that length exists.
   const list = (n, items) => packet("SciFormat.pack_int", join(int(n), items, int(2), utf8("i8")));
   assert.deepEqual(send("science", list(2, join(int(3), int(4)))).slice(0, 2), [0, 0]);
@@ -104,5 +111,10 @@ if (programs[0] === "packets") {
   for (const program of programs) {
     const result = await run(readFileSync(program), { stdout: text => process.stdout.write(text) });
     assert.ok(result.ok, JSON.stringify(result.trap));
+    if (/[/\\](linear|safetensors|pde)\.wasm$/.test(program)) {
+      assert.equal(result.capabilities.science, true);
+      await assert.rejects(run(readFileSync(program), { permissions: { science: false } }),
+        e => e.code === "SHK-B002" && e.message.includes("shiki:science"));
+    }
   }
 }
