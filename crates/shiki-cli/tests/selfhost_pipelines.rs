@@ -197,6 +197,34 @@ async fn main() effects { Async, Clock, Console, State } {
 "#;
 
 #[test]
+fn default_flat_map_keeps_builtin_iteration_and_user_type_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (src, expected) in [
+        (
+            r#"struct V { x: Int }
+fn main() effects { Console } {
+  println([V { x: 1 }, V { x: 2 }].iter().flat_map(fn(v: V) { [v.x, v.x] }).collect())
+}
+"#,
+            "[1, 1, 2, 2]\n",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  println((0..<40000).collect().iter().flat_map(fn(x: Int) { [x, x + 1].iter() }).count())
+}
+"#,
+            "80000\n",
+        ),
+    ] {
+        fs::write(dir.join("p.shiki"), src).unwrap();
+        let out = shiki(dir).args(["run", "p.shiki"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
 fn flat_map_array_and_iterator_callbacks() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

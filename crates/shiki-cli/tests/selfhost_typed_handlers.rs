@@ -411,6 +411,136 @@ impl Context {
 }
 
 #[test]
+fn imported_static_bounds_and_unused_legacy_bounds() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("key.shiki"),
+        r#"module key
+pub trait Key { fn key() -> Int }
+impl Key for Int { fn key() -> Int { 42 } }
+"#,
+    )
+    .unwrap();
+    let template = r#"trait Value { fn value(self: Self) -> Int }
+struct Adapter[T] { marker: T }
+impl[T: BOUND] Value for Adapter[T] {
+  fn value(self: Self) -> Int { read[T]() }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: 7 }
+  println(h.value())
+}
+"#;
+    for (import, bound) in [
+        ("key.{Key}", "Key"),
+        ("key", "key.Key"),
+        ("key as k", "k.Key"),
+    ] {
+        let source = format!(
+            "import {import}\nfn read[T: {bound}]() -> Int {{ T.key() }}\n{}",
+            template.replace("BOUND", bound)
+        );
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let run = command(dir, false)
+            .args(["run", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{import}: {run:?}");
+        assert_eq!(run.stdout, b"42\n");
+        let build = command(dir, false)
+            .args(["build", "main.shiki", "--target", "native", "-o", "app"])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{import}: {build:?}");
+        let native = Command::new(dir.join("app")).output().unwrap();
+        assert!(native.status.success(), "{import}: {native:?}");
+        assert_eq!(native.stdout, b"42\n");
+    }
+    // The bound inherits its associated function from another module.
+    // Here the call's type argument comes entirely from the receiver field.
+    let inferred = format!(
+        "import key.{{Key}}\ntrait Child: Key {{}}\nimpl Child for Int {{}}\nfn read[T: Child](_item: T) -> Int {{ T.key() }}\n{}",
+        template
+            .replace("BOUND", "Child")
+            .replace("read[T]()", "read(self.marker)")
+    );
+    fs::write(dir.join("main.shiki"), inferred).unwrap();
+    let run = command(dir, false)
+        .args(["run", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
+
+    // Neither a constant body nor an unconstrained generic needs a witness.
+    let plain = template.replace("BOUND", "Default");
+    for source in [
+        plain.replace("read[T]()", "42"),
+        format!("fn read[T]() -> Int {{ 42 }}\n{plain}"),
+    ] {
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let run = command(dir, false)
+            .args(["run", "main.shiki", "--pipeline", "legacy"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(run.stdout, b"42\n");
+    }
+}
+
+#[test]
+fn serde_provider_helpers_are_private() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for call in [r#"native_quote("x")"#, "v_check_depth(1, 1)"] {
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!("import std.serde\nfn main() {{ let _ = serde.{call} }}\n"),
+        )
+        .unwrap();
+        let check = command(dir.path(), false)
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(!check.status.success(), "{call}: {check:?}");
+        let err = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            err.contains("SHK-N001") && err.contains(call.split_once('(').unwrap().0),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn codec_suite_explicit_csv() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("table.shiki"),
+        r#"import std.csv
+struct Row { x: Int }
+@test fn decoded() { assert Csv.decode[Row]("x\n42\n").unwrap()[0].x == 42 }
+"#,
+    )
+    .unwrap();
+    let out = command(dir.path(), false)
+        .args(["test", "table.shiki", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let summary: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(summary["passed"], 1);
+}
+
+#[test]
 fn codec_suite_explicit_serde() {
     if !cfg!(shiki_embedded_stage2) && stage().is_none() {
         return;

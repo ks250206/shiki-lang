@@ -169,9 +169,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
     let jit_exact = providers == "jit" && key == "std.exact"
-    // Explicit serde imports must supply the same helpers as the provider
-    // injected by specialize_codecs, including for tests and the Core VM.
-    let facade = if providers != "" && providers != "jit" { providers } else if jit_exact || ["std.octets", "std.bytes", "std.serde", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    let facade = if providers != "" && providers != "jit" { providers } else if jit_exact || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
     if bundled && source == "" { continue }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
@@ -352,7 +350,7 @@ pub async fn requires_stage2_request() -> Result[Unit, String] effects { Async, 
   }
   if reason == "" {
     match resolve.load(sources) {
-      Ok(modules) => { reason = stage2_req.package_reason(sources, modules) },
+      Ok(modules) => { reason = stage2_req.package_reason(sources, modules, []) },
       Err(_) => {
         for (_, text) in sources {
           if let Ok(tree) = parser.parse_with(text, []) {
@@ -374,7 +372,7 @@ fn confirm_stage2(pkg: Package) -> Package {
     return pkg
   }
   match resolve.load_with(pkg.sources, pkg.parsed) {
-    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules), ..pkg },
+    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules, []), ..pkg },
     Err(_) => pkg,
   }
 }
@@ -383,7 +381,7 @@ fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
   if pkg.stage2_reason != "" {
     return pkg
   }
-  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules), ..pkg }
+  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules, checked.types), ..pkg }
 }
 
 async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
@@ -978,6 +976,17 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let need_serde = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.serde" && (x.1.contains("import std.serde") || x.1.contains("Json.parse_value")) })
     let need_csv = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.csv" && (x.1.contains("import std.csv") || x.1.contains("Csv.columns") || x.1.contains("Csv.records") || x.1.contains("Csv.record_at")) })
     let mut sources = next_sources
+    // Check user code against the public modules first. Once a codec is
+    // generated, give explicit imports the same providers as injected imports.
+    if direct && !changed && next_sources != cur_sources {
+      for i in 0..<sources.len() {
+        let key = sources[i].0
+        if key == "std.serde" || key == "std.csv" {
+          let provider = await Fs.read_text(shelf + key)?
+          sources[i] = (key, if key == "std.serde" { native_formats.open_readers(provider) } else { provider })
+        }
+      }
+    }
     if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
       let lib = ("std.serde", native_formats.open_readers(await Fs.read_text(shelf + "std.serde")?))
       sources = sources.push(lib)
