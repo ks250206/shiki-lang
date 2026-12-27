@@ -669,6 +669,29 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         )
         self.assertNotIn("wasm32-wasip1", "\n".join(s.get("run", "") for s in steps))
 
+    def test_windows_host_net_uses_windows_stage1_and_candidate_archives(self):
+        job = self.jobs["windows-host-net"]
+        self.assertEqual(job["runs-on"], "windows-2025")
+        self.assertEqual(set(job["needs"]), {"scope", "candidate-prepare-windows", "wasi-artifacts"})
+        self.assertEqual(job["if"], self.jobs["platform-native"]["if"])
+        self.assertIn("windows-host-net", self.jobs["ci-required"]["needs"])
+        self.assertEqual(ci_gate.REQUIRED_JOBS["windows-host-net"], "platform_native")
+        self.assertTrue(job["env"]["SHIKI_TEST_STAGE1"].endswith("/windows-stage1.exe"))
+        downloads = {
+            step["with"]["name"]: step["with"]["path"]
+            for step in job["steps"]
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        }
+        self.assertEqual(downloads["shiki-prepared-x86_64-pc-windows-msvc"], "target/release")
+        self.assertEqual(downloads["shiki-wasi-artifacts"], "target/wasm32-wasip1/release")
+        builders = [s for s in job["steps"] if "--bin stage1" in s.get("run", "")]
+        self.assertEqual(len(builders), 1)
+        self.assertEqual(builders[0]["env"]["SHIKI_PROVIDERS_DIR"], "${{ github.workspace }}/target")
+        self.assertIn('--features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"', builders[0]["run"])
+        runs = "\n".join(step.get("run", "") for step in job["steps"])
+        for suite in ("windows_native_hosts", "selfhost_net"):
+            self.assertIn(f"--test {suite}", runs)
+
     def test_wasi_artifacts_exports_full_and_domain_reactors(self):
         import candidate
 

@@ -1390,6 +1390,39 @@ jobs:
           path: target/wasm32-wasip1/release
       - run: cargo test --locked -p shiki-cli --test portable_simd --test parallel_array
 
+  # The bootstrap job's shiki-stage1 runs on Linux. Build one Windows compiler
+  # for both test binaries and link the same archives as candidate-windows.
+  windows-host-net:
+    needs: [scope, candidate-prepare-windows, wasi-artifacts]
+    if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
+      SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/windows-stage1.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-dev
+          cache-bin: false
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-prepared-x86_64-pc-windows-msvc
+          path: target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
+      - run: cargo run --locked -p shiki-cli --features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"
+        env:
+          SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
+      - run: cargo test --locked -p shiki-cli --test windows_native_hosts --test selfhost_net -- --test-threads=4
+
   transports:
     needs: scope
     if: needs.scope.outputs.transports == 'true' && needs.scope.outputs.draft != 'true'
@@ -1670,6 +1703,7 @@ jobs:
       - candidate-windows
       - candidate-macos
       - platform-native
+      - windows-host-net
       - interop
       - wac
       - transports

@@ -40,6 +40,7 @@ REQUIRED_JOBS = {
     "candidate-windows": "selfhost",
     "candidate-macos": "selfhost",
     "platform-native": "platform_native",
+    "windows-host-net": "platform_native",
     "interop": "interop",
     "wac": "interop",
     "transports": "transports",

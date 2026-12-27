@@ -37,7 +37,12 @@ impl Listener {
 
     async fn accept(&self) -> Result<TcpStream> {
         let _turn = self.turn.lock().await;
-        let listener = TcpListener::from_std(self.socket()?)?;
+        let socket = self.socket()?;
+        // A cloned Winsock handle must stay nonblocking even after a
+        // rejected peer, so the next accept can still be cancelled.
+        #[cfg(windows)]
+        socket.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(socket)?;
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) if self.peers.allows(peer.ip()) => return Ok(stream),

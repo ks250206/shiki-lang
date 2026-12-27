@@ -157,12 +157,13 @@ class Scope(unittest.TestCase):
         )
 
     def test_host_providers_run_native_consumers(self):
+        expected = {"rust", "selfhost", "platform_native", "guide"}
         flags = classify("pull_request", [b"crates/shiki-host-providers/src/exec.rs"])
         self.assertFalse(flags["docs_only"])
-        self.assertEqual(_enabled(flags), {"rust", "selfhost", "guide"})
+        self.assertEqual(_enabled(flags), expected)
         for header in [b"shiki_host_net.h", b"shiki_host_tasks.h"]:
             flags = classify("pull_request", [b"crates/shiki-host-providers/include/" + header])
-            self.assertEqual(_enabled(flags), {"rust", "selfhost", "guide"}, header)
+            self.assertEqual(_enabled(flags), expected, header)
         flags = classify("pull_request", [b"crates/shiki-host-providers/tests/executor.rs"])
         self.assertEqual(_enabled(flags), {"rust"})
 

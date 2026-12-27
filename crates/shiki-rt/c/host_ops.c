@@ -66,17 +66,42 @@ static int load_grants(FILE *file, const char *path) {
 
 #ifdef _WIN32
 #include <corecrt_startup.h>
+// Keep the SDK types distinct from the runtime slot tags (see startup.c).
+#define BOOLEAN WinBoolean
+#define VARIANT WinVariant
+#include <bcrypt.h>
+#include <userenv.h>
+#undef VARIANT
+#undef BOOLEAN
+#ifdef _MSC_VER
+// Programs without provider archives also link the user host table.
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "userenv.lib")
+#pragma comment(lib, "advapi32.lib")
+#endif
+
+static const char *host_to_utf8(const wchar_t *wide, char **out, const char *invalid) {
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
+    if (!n) return invalid;
+    char *text = malloc((size_t)n);
+    if (!text) return "allocation failed";
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, text, n, NULL, NULL)) {
+        free(text);
+        return invalid;
+    }
+    *out = text;
+    return NULL;
+}
+
 // `argv` has the code page of the system, which cannot express every path.
 // The wide arguments are split by the same rules, so the index is the same.
 static int policy_argument(char **argv, int i) {
     (void)argv;
     if (_configure_wide_argv(_crt_argv_unexpanded_arguments) || !__wargv) return 0;
     const wchar_t *wide = __wargv[i];
-    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
-    char *path = n > 0 ? malloc((size_t)n) : NULL;
-    if (!path) return 0;
-    FILE *file = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, path, n, NULL, NULL)
-        ? _wfopen(wide, L"rb") : NULL;
+    char *path;
+    if (host_to_utf8(wide, &path, "path is not UTF-8")) return 0;
+    FILE *file = _wfopen(wide, L"rb");
     int ok = file && load_grants(file, path);
     free(path);
     return ok;
@@ -379,23 +404,47 @@ static const char *op_temporary(HostCall *c) {
     host_unlock();
     return error;
 }
+#endif
 
-// Values never appear in a message.
-static const char *environment_value(const char *key, const char **value, size_t *n) {
-    *value = getenv(key);
-    *n = *value ? strlen(*value) : 0;
-    return *value && !host_utf8((const unsigned char *)*value, *n) ? "environment value is not UTF-8" : NULL;
+// Values never appear in a message. Only Windows needs a converted copy.
+typedef struct { const char *text; char *owned; } EnvValue;
+
+static const char *environment_value(const char *key, EnvValue *value) {
+#ifdef _WIN32
+    wchar_t name[32768], wide[32768];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, key, -1, name, 32768))
+        return "invalid environment variable name";
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(name, wide, 32768);
+    if (!n) {
+        DWORD code = GetLastError();
+        if (code == ERROR_ENVVAR_NOT_FOUND) return NULL;
+        if (code != ERROR_SUCCESS) return "environment value unavailable";
+        wide[0] = 0; // present but empty
+    }
+    if (n >= 32768) return "environment value too long";
+    const char *error = host_to_utf8(wide, &value->owned, "environment value is not UTF-8");
+    value->text = value->owned;
+    return error;
+#else
+    value->text = getenv(key);
+    return value->text && !host_utf8((const unsigned char *)value->text, strlen(value->text))
+        ? "environment value is not UTF-8" : NULL;
+#endif
 }
 static const char *op_env_get(HostCall *c) {
     const HostName *grant = grants.environment;
     while (grant && !same_name(c->a[0], grant->text)) grant = grant->next;
     if (!grant) return host_error("permission denied: %s", c->name);
-    const char *value;
-    size_t n;
-    const char *error = environment_value(grant->text, &value, &n);
+    EnvValue value = {0};
+    const char *error = environment_value(grant->text, &value);
     if (error) return error;
-    if (n > HOST_LIMIT) return "environment value exceeds 64 KiB";
-    return value ? host_some(c->f, &c->out, TEXT, value, n) : host_none(&c->out);
+    if (!value.text) return host_none(&c->out);
+    size_t n = strlen(value.text);
+    error = n > HOST_LIMIT ? "environment value exceeds 64 KiB"
+        : host_some(c->f, &c->out, TEXT, value.text, n);
+    free(value.owned);
+    return error;
 }
 // Only the granted names, sorted and once each. The process environment is
 // never enumerated.
@@ -408,19 +457,20 @@ static const char *op_env_list(HostCall *c) {
     h->depth = 1;
     c->out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
     for (const char *last = NULL;;) {
-        const char *key = NULL, *value;
+        const char *key = NULL;
         for (const HostName *n = grants.environment; n; n = n->next)
             if ((!last || strcmp(n->text, last) > 0) && (!key || strcmp(n->text, key) < 0)) key = n->text;
         if (!key) return NULL;
         last = key;
-        size_t k = strlen(key), n;
-        const char *error = environment_value(key, &value, &n);
+        EnvValue value = {0};
+        const char *error = environment_value(key, &value);
         if (error) return error;
-        if (!value) continue;
-        if (k + n > left) return "environment list exceeds 64 KiB";
+        if (!value.text) continue;
+        size_t k = strlen(key), n = strlen(value.text);
+        if (k + n > left) { free(value.owned); return "environment list exceeds 64 KiB"; }
         left -= k + n;
         Header *pair = allocate_fixed_zeroed(c->f, 2);
-        if (!pair) return "allocation failed";
+        if (!pair) { free(value.owned); return "allocation failed"; }
         pair->len = 2;
         pair->depth = 1;
         pair->desc->name = ""; // a tuple displays no name
@@ -428,13 +478,20 @@ static const char *op_env_list(HostCall *c) {
         h->fields[h->len] = (Slot){.kind = VARIANT, .owner = pair, .ptr = pair->fields, .u.len = 2};
         c->out.u.len = ++h->len;
         if (!host_bytes(c->f, &pair->fields[0], TEXT, key, k) ||
-            !host_bytes(c->f, &pair->fields[1], TEXT, value, n)) return "allocation failed";
+            !host_bytes(c->f, &pair->fields[1], TEXT, value.text, n)) error = "allocation failed";
+        free(value.owned);
+        if (error) return error;
     }
 }
 
 static const char *entropy(unsigned char *p, size_t n) {
+#ifdef _WIN32
+    if (n && BCryptGenRandom(NULL, p, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        return "OS entropy unavailable";
+#else
     for (size_t i = 0; i < n; i += 256)
         if (getentropy(p+i, n-i < 256 ? n-i : 256)) return "OS entropy unavailable";
+#endif
     return NULL;
 }
 static const char *op_random(HostCall *c) {
@@ -461,6 +518,67 @@ static const char *op_uuid(HostCall *c) {
 
 // Host facts are informational. Fs rejects absolute paths, so none of these
 // widens file access.
+#ifdef _WIN32
+static int win_separator(wchar_t ch) { return ch == L'\\' || ch == L'/'; }
+
+static int win_absolute(const wchar_t *path) {
+    if ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))
+        return path[1] == L':' && win_separator(path[2]);
+    if (!win_separator(path[0]) || !win_separator(path[1])) return 0;
+    // UNC server and share, or an extended-length path prefix.
+    const wchar_t *end = wcspbrk(path + 2, L"\\/");
+    return end && end > path + 2 && end[1] && !win_separator(end[1]);
+}
+
+static const char *win_system_text(HostCall *c, const wchar_t *wide, const char *directory) {
+    if (directory && !win_absolute(wide)) return host_error("%s is not an absolute path", directory);
+    char *text;
+    const char *error = host_to_utf8(wide, &text, directory ? "path is not UTF-8" : "hostname is not UTF-8");
+    if (error) return error;
+    size_t n = strlen(text);
+    if (!directory && (!n || n > 255)) error = "hostname unavailable";
+    else if (n > HOST_LIMIT) error = "path exceeds 64 KiB";
+    else if (!host_bytes(c->f, &c->out, TEXT, text, n)) error = "allocation failed";
+    free(text);
+    return error;
+}
+
+static const char *win_system(HostCall *c, const char *fact) {
+    wchar_t wide[32768];
+    DWORD n = 32768;
+    if (!strcmp(fact, "pid")) {
+        c->out = (Slot){.kind = INTEGER, .word = GetCurrentProcessId()};
+        return NULL;
+    }
+    if (!strcmp(fact, "hostname")) {
+        if (!GetComputerNameExW(ComputerNameDnsHostname, wide, &n)) return "hostname unavailable";
+        return win_system_text(c, wide, NULL);
+    }
+    if (!strcmp(fact, "cwd")) {
+        n = GetCurrentDirectoryW(n, wide);
+        if (!n || n >= 32768) return "working directory unavailable";
+        return win_system_text(c, wide, "working directory");
+    }
+    if (!strcmp(fact, "temp_dir")) {
+        n = GetTempPathW(n, wide);
+        if (!n || n >= 32768) return "temporary directory unavailable";
+        return win_system_text(c, wide, "temporary directory");
+    }
+    n = GetEnvironmentVariableW(L"USERPROFILE", wide, n);
+    if (n >= 32768) return "home directory unavailable";
+    if (!n) {
+        HANDLE token;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return host_none(&c->out);
+        n = 32768;
+        int found = GetUserProfileDirectoryW(token, wide, &n);
+        CloseHandle(token);
+        if (!found || !*wide) return host_none(&c->out);
+    }
+    const char *error = win_system_text(c, wide, "home directory");
+    if (!error) { c->out.inner = TEXT; c->out.kind = NICHE_OPT; }
+    return error;
+}
+#else
 static const char *system_path(HostCall *c, const char *what, const char *path) {
     size_t n = strlen(path);
     if (*path != '/') return host_error("%s is not an absolute path", what);
@@ -468,8 +586,11 @@ static const char *system_path(HostCall *c, const char *what, const char *path) 
     if (n > HOST_LIMIT) return "path exceeds 64 KiB";
     return host_bytes(c->f, &c->out, TEXT, path, n) ? NULL : "allocation failed";
 }
+#endif
 static const char *system_platform(HostCall *c) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    const char *os = "windows";
+#elif defined(__APPLE__)
     const char *os = "macos";
 #elif defined(__linux__)
     const char *os = "linux";
@@ -478,9 +599,9 @@ static const char *system_platform(HostCall *c) {
 #else
     const char *os = "unix";
 #endif
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     const char *arch = "x86_64";
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(_M_ARM64)
     const char *arch = "aarch64";
 #elif defined(__riscv)
     const char *arch = "riscv64";
@@ -488,10 +609,16 @@ static const char *system_platform(HostCall *c) {
     const char *arch = "unknown";
 #endif
     static const char type[] = "Platform\0001\0arch\0003\0cpu_count\0002\0family\0000\0os\0";
+#ifdef _WIN32
+    const char *family = "windows";
+    DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    const char *family = "unix";
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (cpus < 1) return "CPU count unavailable";
     Slot fields[4] = {{0}, {0}, {0}, {.kind = INTEGER, .word = cpus}};
-    const char *text[] = {os, arch, "unix"};
+    const char *text[] = {os, arch, family};
     for (int i = 0; i < 3; ++i) if (!host_bytes(c->f, &fields[i], TEXT, text[i], strlen(text[i]))) {
         while (i) release(c->f, &fields[--i]);
         return "allocation failed";
@@ -504,6 +631,9 @@ static const char *op_system(HostCall *c) {
     while (host_facts[bit] && strcmp(fact, host_facts[bit])) ++bit;
     if (!(grants.facts & (1u << bit))) return host_error("permission denied: %s", c->name);
     if (!strcmp(fact, "platform")) return system_platform(c);
+#ifdef _WIN32
+    return win_system(c, fact);
+#else
     if (!strcmp(fact, "pid")) {
         c->out = (Slot){.kind = INTEGER, .word = getpid()};
         return NULL;
@@ -545,6 +675,7 @@ static const char *op_system(HostCall *c) {
     host_unlock();
     if (known && !error) { c->out.inner = TEXT; c->out.kind = NICHE_OPT; }
     return error;
+#endif
 }
 #if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
 static const char *op_process(HostCall *c) {
@@ -553,7 +684,6 @@ static const char *op_process(HostCall *c) {
     return host_process(c->ctx, c->f, c->name, c->a, &c->out);
 }
 static const char *op_signal(HostCall *c) { return host_signal(c->ctx, c->f, c->name, &c->out); }
-#endif
 #endif
 
 // The operations of a standalone program. `grant` is checked before the
@@ -615,6 +745,7 @@ static const struct {
     {"Fs.create_temp_dir", "s", SELF, op_temporary},
     {"Fs.create_temp_file", "ss", SELF, op_temporary},
     {"Fs.remove_temp", "s", SELF, op_temporary},
+#endif
     {"Env.get", "s", SELF, op_env_get},
     {"Env.list", "", SELF, op_env_list},
     {"Random.bytes", "i", RANDOM, op_random},
@@ -630,7 +761,6 @@ static const struct {
     {"Process.spawn", "sasas", SELF, op_process},
     {"Signal.listen", "", SELF, op_signal},
     {"Signal.next", "", SELF, op_signal},
-#endif
 #endif
 };
 

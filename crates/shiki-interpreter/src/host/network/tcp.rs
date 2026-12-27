@@ -22,6 +22,10 @@ use tokio::{
 };
 use tokio_rustls::client::TlsStream;
 
+#[cfg(windows)]
+#[path = "windows_read.rs"]
+mod windows_read;
+
 struct TlsSession {
     socket: TlsStream<TcpStream>,
     runtime: Runtime,
@@ -44,7 +48,18 @@ enum Inner {
 /// closes (ADR 0377).
 struct Open {
     socket: std::net::TcpStream,
+    #[cfg(windows)]
+    wake: Option<tokio::sync::oneshot::Sender<()>>,
     _slot: Option<OwnedSemaphorePermit>,
+}
+
+impl Open {
+    fn clone_socket(&self) -> Result<TcpStream> {
+        let socket = self.socket.try_clone()?;
+        #[cfg(windows)]
+        socket.set_nonblocking(true)?;
+        Ok(TcpStream::from_std(socket)?)
+    }
 }
 
 struct Stream {
@@ -185,6 +200,8 @@ fn plain(socket: std::net::TcpStream, slot: Option<OwnedSemaphorePermit>) -> Val
             inner: Inner::Plain {
                 socket: Mutex::new(Some(Open {
                     socket,
+                    #[cfg(windows)]
+                    wake: None,
                     _slot: slot,
                 })),
                 reader: AsyncMutex::default(),
@@ -285,9 +302,22 @@ impl Stream {
     fn socket(&self) -> Result<TcpStream> {
         let (socket, _, _) = self.plain_parts();
         let socket = socket.lock().unwrap();
-        Ok(TcpStream::from_std(
-            socket.as_ref().ok_or("stream closed")?.socket.try_clone()?,
-        )?)
+        socket.as_ref().ok_or("stream closed")?.clone_socket()
+    }
+
+    fn read_socket(&self) -> Result<impl AsyncRead + Unpin> {
+        #[cfg(not(windows))]
+        return self.socket();
+        #[cfg(windows)]
+        {
+            let (socket, _, _) = self.plain_parts();
+            let mut socket = socket.lock().unwrap();
+            let open = socket.as_mut().ok_or("stream closed")?;
+            Ok(windows_read::WindowsRead::new(
+                open.clone_socket()?,
+                &mut open.wake,
+            ))
+        }
     }
 
     fn close(&self) {
@@ -326,7 +356,7 @@ impl Stream {
     async fn read(&self, ctrl: &Control, op: &str, size: usize) -> Result<Value> {
         let (_, reader, _) = self.plain_parts();
         let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
-        let mut socket = self.socket()?;
+        let mut socket = self.read_socket()?;
         let utf8 = op == "Tcp.recv_text";
         let data = tokio::select! {
             biased;
@@ -358,7 +388,7 @@ impl Stream {
         }
         let (_, reader, _) = self.plain_parts();
         let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
-        let mut socket = self.socket()?;
+        let mut socket = self.read_socket()?;
         let data = tokio::select! {
             biased;
             _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
@@ -380,7 +410,7 @@ impl Stream {
         };
         let (_, reader, _) = self.plain_parts();
         let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
-        let mut socket = self.socket()?;
+        let mut socket = self.read_socket()?;
         let scanned = tokio::select! {
             biased;
             _ = ctrl.interrupt() => Err("timeout or cancellation".into()),

@@ -454,7 +454,7 @@ pub fn is_user_host(name: &str) -> bool {
 fn posix_host(name: &str) -> bool {
     let (owner, member) = name.split_once('.').unwrap_or_default();
     match owner {
-        "Env" | "Random" | "Uuid" | "Sys" | "Process" | "Signal" => true,
+        "Process" | "Signal" => true,
         "Fs" => !matches!(
             member,
             "read_text"
