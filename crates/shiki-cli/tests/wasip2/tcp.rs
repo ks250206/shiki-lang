@@ -2,7 +2,7 @@
 //! A single leaked pollable, stream or socket per iteration exhausts LIMITS.
 use super::{Guest, LIMITS, Peer, Server, build, guests, single, stdout};
 use std::{
-    io::Read,
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     process::Stdio,
     thread,
@@ -461,6 +461,61 @@ async fn flood(s: TcpStream) -> Result[Unit, String] effects {{ Async, Network }
         }
     });
     rx
+}
+
+#[test]
+fn rejected_tcp_lines_wake_a_parked_writer() {
+    for g in guests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        g.file(
+            "grants.json",
+            &serde_json::json!({"network":[addr], "max_bytes":8, "max_connections":1}).to_string(),
+        );
+        build(
+            &g,
+            &Peer::new(),
+            &r#"
+async fn flood(s: TcpStream) -> Result[Unit, String] effects { Async, Network } {
+  let chunk = Array.filled(65536, 120)
+  while true { await Tcp.write(s, chunk)? }
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  for i in 0..<2 {
+    let s = await Tcp.connect("STALL")?
+    let (written, line) = await Task.zip(flood(s), Io.read_line(s))
+    println(line)
+    println(written)
+  }
+  Ok(())
+}
+"#
+            .replace("STALL", &addr.to_string()),
+        );
+        let peer = thread::spawn(move || {
+            let mut held = Vec::new();
+            for line in [b"bad\xff\n".as_slice(), b"123456789\n"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                // Wait for the flood, then let the send buffer fill. Keep
+                // both sockets open and unread until the guest returns.
+                socket.peek(&mut [0]).unwrap();
+                thread::sleep(Duration::from_millis(300));
+                socket.write_all(line).unwrap();
+                held.push(socket);
+            }
+            held
+        });
+        let text = timed_command(&g);
+        drop(peer.join().unwrap());
+        assert_eq!(
+            text,
+            concat!(
+                "Err(\"invalid UTF-8 line\")\nErr(\"stream closed\")\n",
+                "Err(\"line exceeds 8 bytes\")\nErr(\"stream closed\")\n"
+            )
+        );
+    }
 }
 
 #[test]

@@ -195,6 +195,10 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
     // A failure can carry details in the saved words. Restore them after
     // refreshing waiters, which may have overwritten the shared scratch.
     when(zero(equal(code, READY)), flat([refresh(a), run(h, "io_load", [a, AS_NON_NULL]), code, RETURN])),
+    // TCP read_line (phase 22) validates the assembled line in finish.
+    // Even a READY read can then close the socket and invalidate a parked
+    // writer. Release its token before restoring the read's scratch data.
+    when(flat([part(h, a, WORDS), i32c(1), array_get(wasm_tasks.words(h)), i32c(22), I32_EQ]), run(h, "io_refresh", [])),
     run(h, "io_load", [a, AS_NON_NULL]), run(h, "io_fill", [part(h, a, IN), i32c(0), part(h, a, LENGTH)]),
     assign_word(IN_AT, i32c(DATA)), assign_word(IN_LENGTH, part(h, a, LENGTH)), ask(io.finish),
   ]))
