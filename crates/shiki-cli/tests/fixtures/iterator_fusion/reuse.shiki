@@ -1,0 +1,17 @@
+struct Holder { it: Iterator[Int] }
+generator fn rec(n: Int) -> Iterator[Int] {
+  if n > 0 {
+    yield n
+    for v in rec(n - 1) {
+      yield v
+    }
+  }
+}
+fn main() effects { Console } {
+  let it = rec(3)
+  let holder = Holder { it }
+  let xs = [it]
+  let read = fn() { it.next().0 }
+  println((it.next().0, it.next().0, holder.it.next().0, xs[0].next().0, read(), read()))
+  println(rec(3).collect())
+}

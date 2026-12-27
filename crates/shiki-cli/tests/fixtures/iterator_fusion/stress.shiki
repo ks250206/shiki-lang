@@ -1,0 +1,13 @@
+generator fn values(xs: Array[Int]) -> Iterator[Int] {
+  for x in xs {
+    yield x * 3 + 1
+  }
+}
+fn main() effects { Console } {
+  let data = (0..<100001).collect()
+  let mut total = 0
+  for v in values(data) { total += v }
+  println(total)
+  println(values(data).filter(fn(x: Int) { x > 0 }).map(fn(x: Int) { x - 1 }).sum())
+  println(data.iter().flat_map(fn(x: Int) { [x, x + 1] }).sum())
+}

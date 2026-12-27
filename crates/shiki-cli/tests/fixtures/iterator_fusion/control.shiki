@@ -1,0 +1,69 @@
+generator fn rows(xs: Array[Int]) -> Iterator[Int] {
+  let mut offset = 0
+  for x in xs {
+    if x == 0 { continue }
+    for j in 0..<3 {
+      if j == 2 { break }
+      match j {
+        0 => {
+          yield x + offset
+        },
+        _ => {
+          yield x + 10;
+          yield x + 20
+        },
+      }
+    }
+    if x == 3 {
+      return
+    }
+    offset += 1
+  }
+}
+generator fn repeat[T](x: T) -> Iterator[T] {
+  loop {
+    yield x
+  }
+}
+generator fn shifted(xs: Iterator[Int], offset: Int) -> Iterator[Int] {
+  for x in xs {
+    yield x + offset
+  }
+}
+fn early() -> Int {
+  let mut n = 0
+  for x in rows([1, 2, 3]) {
+    if x == 11 { continue }
+    if x == 12 {
+      return n
+    }
+    n += x
+  }
+  -1
+}
+fn opaque(xs: Iterator[Int]) -> Int { xs.take(3).sum() }
+fn main() effects { Console } {
+  let xs = [0, 1, 2, 3, 4]
+  let it = rows(xs)
+  println((it.next().0, it.next().0, opaque(it), opaque(it)))
+  println(rows(xs).collect())
+  println(rows(xs).map(fn(x: Int) { x + 1 }).filter(fn(x: Int) { x > 4 }).take(4).fold(0, fn(a: Int, b: Int) { a + b }))
+  println(repeat(7).take(3).sum())
+  println(shifted(0..<6, 2).sum())
+  println(early())
+  let mut n = 0
+  for x in rows(xs) {
+    if x == 11 { continue }
+    n += x
+    if x == 12 { break }
+  }
+  println(n)
+  println(xs.iter().flat_map(fn(x: Int) -> Array[Int] { [] }).count())
+  println(xs.iter().flat_map(fn(x: Int) { [x] }).collect())
+  println(xs.iter().flat_map(fn(x: Int) { [x, x + 1, x + 2] }).filter(fn(y: Int) { y % 2 == 1 }).take(4).collect())
+  println(xs.iter().flat_map(fn(x: Int) {
+    let a = [x, x * 2];
+    a
+  }).sum())
+  println(xs.iter().flat_map(fn(x: Int) { [x, x + 1] }).flat_map(fn(y: Int) { [y, y + 10] }).take(7).collect())
+}

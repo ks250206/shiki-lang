@@ -613,3 +613,22 @@ fn wasmgc_preserves_clock_effect_checks() {
         assert!(!dir.path().join("bad.wasm").exists());
     }
 }
+
+#[test]
+fn direct_generators_and_array_flat_maps() {
+    for (name, source) in fixtures!("iterator_fusion": "control", "demand", "reuse", "defers", "cleanup", "inner", "fault", "trap")
+    {
+        let out = same(name, source);
+        assert_eq!(
+            out.success,
+            !matches!(*name, "trap" | "cleanup" | "inner" | "fault"),
+            "{name}: {out:?}"
+        );
+    }
+    prints(
+        "past the closure environment limit",
+        include_str!("fixtures/iterator_fusion/stress.shiki"),
+        "15000250001\n15000150000\n10000200001\n",
+        None,
+    );
+}

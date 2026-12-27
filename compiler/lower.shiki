@@ -47,6 +47,11 @@ struct Context {
   args: Array[types.Ty],
   own: Array[types.Ty],
   co: Option[Coro],
+  // In a directly consumed generator, yield invokes the caller's pipeline.
+  producer: Option[Producer],
+  // Cleanups below this depth belong to the enclosing lexical context.
+  outside: Option[Context],
+  depth: Int,
   plan: async_sm.Plan,
   row: ir.Effects,
   // The operands of a thunk are locals under their expression.
@@ -291,17 +296,28 @@ fn library_number(cx: Context, s: State, at: ir.Span, width: String, text: Strin
 // The closing brace of a block, where the values of its scope end.
 fn closing(at: ir.Span) -> ir.Span { ir.Span { start: at.end - 1, ..at } }
 
+// Inlined producers and consumers can have different arenas and type
+// arguments. Select the context that registered this cleanup, even on a trap.
+fn cleanup_context(cx: Context, index: Int) -> Context {
+  if index < cx.depth {
+    if let Some(parent) = cx.outside {
+      return cleanup_context(parent, index)
+    }
+  }
+  Context { cleanup: true, ..cx }
+}
+
 // Pop before lowering a cleanup so faults in it see only outer handlers.
 fn unwind(cx: Context, initial: State, depth: Int, fault: Bool, at: ir.Span) -> Result[State, Problem] {
   let cx = Context { cleanup: true, ..cx }
   let mut s = initial
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
-    let (id, err, _) = s.cleanups[i]
+    let (id, err, scope_size) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if id < 0 && s.locals[-1 - id].key != TRAVERSAL {
       s = owners.release(cx.p, s, -1 - id, at)?
-    } else if fault || !err { s = cleanup(cx, s, id)? }
+    } else if fault || !err { s = cleanup(cx, s, id, scope_size)? }
   }
   Ok(s)
 }
@@ -318,9 +334,17 @@ fn traversal_step(cx: Context, s: State, at: ir.Span, name: String, traversal: I
   Ok(iter_op(cx, s, at, name, [s.locals[traversal].value], Ty.Unit)?.0)
 }
 
-fn cleanup(cx: Context, s: State, id: Int) -> Result[State, Problem] {
+fn cleanup(cx: Context, s: State, id: Int, scope_size: Int) -> Result[State, Problem] {
   if id >= 0 {
-    return Ok(expr(Context { cleanup: true, ..cx }, s, id)?.0)
+    let owner = cleanup_context(cx, s.cleanups.len())
+    // Two invocations of one generator can be open at the same time.
+    // Their bindings have identical source keys. Resolve this cleanup in
+    // its registration scope, retaining updates to the visible locals.
+    if cx.outside.is_some() && scope_size < s.locals.len() {
+      let (end, _) = expr(owner, State { locals: s.locals[0..<scope_size], ..s }, id)?
+      return Ok(State { locals: end.locals.concat(s.locals[scope_size..<s.locals.len()]), ..end })
+    }
+    return Ok(expr(owner, s, id)?.0)
   }
   let at = s.blocks[s.current].span
   Ok(prelude_apply(cx, s, at, "closing_end", [types.Ty.TyInt], [s.locals[-1 - id].value], types.Ty.TyUnit)?.0)
@@ -344,7 +368,7 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
     if want.is_none() {
       let h = s.blocks.len()
       let last = cleanups[cleanups.len() - 1].0
-      let extent = if last < 0 { at } else { site(cx, last) }
+      let extent = if last < 0 { at } else { site(cleanup_context(cx, cleanups.len() - 1), last) }
       let start = cfg.block(State { current: h, cleanups, ..s }, extent, [])
       let done = cfg.finish(unwind(cx, start, 0, true, extent)?, extent, Exit.Resume)
       s = State { current: s.current, locals: s.locals, cleanups: s.cleanups, handlers: done.handlers.push((cleanups, snapshot, h)), ..done }
@@ -1235,19 +1259,20 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, scope: ir.S
   let mut s = start
   while s.cleanups.len() > depth && s.current >= 0 {
     let i = s.cleanups.len() - 1
-    let (id, err, _) = s.cleanups[i]
+    let (id, err, scope_size) = s.cleanups[i]
     s = State { cleanups: s.cleanups[0..<i], ..s }
     if id < 0 && s.locals[-1 - id].key != TRAVERSAL { s = owners.release(cx.p, s, -1 - id, scope)? } else if err {
-      let extent = site(cx, id)
+      let owner = cleanup_context(cx, i)
+      let extent = site(owner, id)
       let yes = s.blocks.len()
       let ids = cfg.carried(s)
       s = cfg.finish(cfg.block(cfg.block(s, extent, []), at, []), at, Exit.Branch(flag, cfg.plain(yes), cfg.plain(yes + 1)))
-      let (done, _) = expr(cx, State { current: yes, ..s }, id)?
+      let done = cleanup(cx, State { current: yes, ..s }, id, scope_size)?
       let dest = done.blocks.len()
       let next = cfg.finish(cfg.join(done, at, None, ids), extent, Exit.Jump(cfg.edge(done, dest, [], ids)))
       let skip = State { current: yes + 1, locals: s.locals, ..next }
       s = cfg.enter(cfg.finish(skip, at, Exit.Jump(cfg.edge(skip, dest, [], ids))), dest, ids, 0)
-    } else { s = cleanup(cx, s, id)? }
+    } else { s = cleanup(cx, s, id, scope_size)? }
   }
   Ok(s)
 }
@@ -1255,6 +1280,10 @@ fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, scope: ir.S
 fn leave(cx: Context, initial: State, at: ir.Span, value: Int) -> Result[State, Problem] {
   if initial.current < 0 {
     return Ok(initial)
+  }
+  if let Some(p) = cx.producer {
+    let s = unwind(cx, initial, initial.loops[p.loop_index].depth, false, at)?
+    return Ok(cfg.finish(s, at, Exit.Jump(stop_edge(s, p.loop_index))))
   }
   let s = normal_exit(cx, initial, 0, at, at, value, cx.result)?
   // A cleanup that always traps never returns.
@@ -2010,6 +2039,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
     },
     Statement.Defer(_) if suspends_in(cx, s, id) => Err(coro_reject(at, "await in a cleanup")),
     Statement.Defer(err) => Ok(State { cleanups: s.cleanups.push((c[0], err, s.locals.len())), ..s }),
+    Statement.Yield if cx.producer.is_some() => deliver(cx, s, c[0]),
     Statement.Yield => match cx.co {
       Some(co) => yield_point(cx, co, s, id, c[0]),
       None => Err(hir.reject(at, "statement")),
@@ -2329,6 +2359,7 @@ struct Stage { name: String, at: ir.Span, ty: Ty, call: Callback, slot: Int, par
 // A source reads `seqs` at a cursor in `first..<last`; a range adds `shift`.
 struct Chain {
   kind: String,
+  generator: Int,
   at: ir.Span,
   item: Ty,
   first: Int,
@@ -2350,6 +2381,8 @@ struct Chain {
   pinned: Bool,
   stages: Array[Stage],
 }
+
+struct Producer { caller: Context, loop_index: Int, work: Array[Stage], item: Ty, sink: Sink }
 
 struct Sink { name: String, at: ir.Span, call: Callback, slot: Int, flag: Int, stop: Int, dest: Int, ids: Array[Int], pattern: Int, body: Int, label: String, ty: Ty, item: types.Ty }
 
@@ -2650,6 +2683,41 @@ fn stage_name(cx: Context, id: Int) -> String {
 
 fn textual(cx: Context, id: Int) -> Bool { ["chars", "char_indices", "char_byte_indices"].contains(stage_name(cx, id)) }
 
+// Only a syntactic call at the root of one consuming traversal is linear.
+// Stored iterators, callbacks, recursive producers and zip's random-access
+// right side still need the persistent representation.
+fn producer_source(cx: Context, id: Int) -> Int {
+  if cx.plan.generators.is_empty() || cx.co.is_some() {
+    return -1
+  }
+  let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Call(n)) => n, _ => return -1 }
+  let source = callee(cx, n).unwrap_or(-1)
+  if !cx.plan.generators.contains(source) {
+    return -1
+  }
+  let f = cx.p.functions[source]
+  if !f.function.postconditions.is_empty() || f.row.tail.is_some() {
+    return -1
+  }
+  // A consumer may independently call the same generator again. Only
+  // follow active producers when checking for indirect recursion.
+  let mut parent = cx
+  while let Some(active) = parent.producer {
+    if parent.source == source {
+      return -1
+    }
+    parent = active.caller
+  }
+  let arena = cx.p.arenas.get(f.decl.file).unwrap()
+  for node in async_sm.nodes(arena, f.function.body) {
+    match arena[node].kind {
+      Syntax.Expr(ExprKind.Call(name)) if cx.p.defs.get(hir.key(hir.span(f.decl.file, name.span))) == Some(resolve.packed(f.decl)) => return -1,
+      _ => (),
+    }
+  }
+  source
+}
+
 // Whether a node is a source or a stage this lowering covers.
 fn traversable(cx: Context, id: Int) -> Bool {
   let c = cx.arena[id].children
@@ -2657,6 +2725,7 @@ fn traversable(cx: Context, id: Int) -> Bool {
     return false
   }
   let n = match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Call(_)) => return producer_source(cx, id) >= 0,
     // Ranges are values only where the range prelude is (see `raw_expr`).
     Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => return (cx.p.table.language.collections || cx.p.table.wasm || cx.p.g.modules[cx.file].path == "std.octets") && typed(cx, c[0], types.Ty.TyInt) && typed(cx, c[1], types.Ty.TyInt),
     Syntax.Expr(ExprKind.Method(n)) => n,
@@ -2698,6 +2767,9 @@ fn traversable(cx: Context, id: Int) -> Bool {
 // The right side of a zip advances with the left: each element is one read
 // and its maps. Elements a `skip` drops must not need a callback.
 fn aligned(cx: Context, id: Int) -> Bool {
+  if producer_source(cx, id) >= 0 {
+    return false
+  }
   let c = cx.arena[id].children
   match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Method(_)) => (),
@@ -2727,7 +2799,7 @@ fn aligned(cx: Context, id: Int) -> Bool {
     Syntax.Expr(ExprKind.Method(_)) => match inferred(cx, cx.arena[root].children[0]) { Ok(types.Ty.TyIter(_)) => false, _ => true },
     _ => true,
   }
-  source && !(windowed && textual(cx, root))
+  source && producer_source(cx, root) < 0 && !(windowed && textual(cx, root))
 }
 
 // A `flat_map` closure whose value is itself a traversal becomes the inner
@@ -2747,7 +2819,13 @@ fn nests(cx: Context, id: Int) -> Bool {
       }
     }
   }
-  tail >= 0 && traversable(cx, tail)
+  if tail < 0 || coerced(cx, tail) {
+    return false
+  }
+  if let Ok(types.Ty.TyArray(_)) = inferred(cx, tail) {
+    return true
+  }
+  traversable(cx, tail)
 }
 
 fn inner(cx: Context, id: Int) -> (Array[Int], Int) {
@@ -2890,7 +2968,7 @@ fn terminal(cx: Context, id: Int, name: ast.Name, c: Array[Int]) -> Bool {
 
 fn iter_item(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   match inferred(cx, id)? {
-    types.Ty.TyIter(item) => Ok(item),
+    types.Ty.TyIter(item) | types.Ty.TyArray(item) => Ok(item),
     _ => Ok(types.Ty.TyInt),
   }
 }
@@ -2900,7 +2978,40 @@ fn origin(cx: Context, initial: State, id: Int) -> Result[(State, Chain), Proble
   let c = cx.arena[id].children
   let source = iter_item(cx, id)?
   let item = mono.close(cx.p, source, at)?
-  let base = Chain { kind: "range", at, item, first: -1, last: -1, shift: -1, full: -1, seqs: [], tys: [], parts: false, zero: true, exact: true, pure: true, pinned: false, stages: [] }
+  let base = Chain { kind: "range", generator: -1, at, item, first: -1, last: -1, shift: -1, full: -1, seqs: [], tys: [], parts: false, zero: true, exact: true, pure: true, pinned: false, stages: [] }
+  if let types.Ty.TyArray(_) = inferred(cx, id)? {
+    let (s, seq) = expr(cx, initial, id)?
+    if s.current < 0 {
+      return Ok((s, base))
+    }
+    let (s, first) = number(s, at, 0)
+    let (s, last) = cfg.emit(s, at, Ty.Int, Op.Length(seq))
+    return Ok((s, Chain { kind: "items", first, last, seqs: [seq], tys: [item], ..base }))
+  }
+  if let Syntax.Expr(ExprKind.Call(n)) = cx.arena[id].kind {
+    let mut s = initial
+    let mut vs: Array[Int] = []
+    for child in c {
+      if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
+      let (next, value) = expr(cx, s, child)?
+      if next.current < 0 {
+        return Ok((next, base))
+      }
+      s = next
+      vs = vs.push(value)
+    }
+    let chain = Chain { kind: "generator", generator: id, seqs: vs, exact: false, pure: false, zero: false, ..base }
+    let f = cx.p.functions[callee(cx, n).unwrap()]
+    if !f.function.preconditions.is_empty() {
+      let (child, entry) = producer_entry(cx, s, chain)?
+      s = entry
+      for req in f.function.preconditions {
+        if !hir.erased(cx.p, child.file, req) { s = contract(child, s, req, "precondition failed")? }
+      }
+      s = State { locals: s.locals[0..<initial.locals.len()], ..s }
+    }
+    return Ok((s, chain))
+  }
   if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
     let (s, first) = expr(cx, initial, c[0])?
     if s.current < 0 {
@@ -3171,6 +3282,122 @@ fn zipped(cx: Context, initial: State, st: Stage, left: Item, cursor: Int) -> Re
   pair(cx, s, st.at, [left, out], st.ty, st.parts)
 }
 
+// Resolve type parameters without enqueuing a persistent iterator constructor.
+fn producer_entry(cx: Context, s: State, chain: Chain) -> Result[(Context, State), Problem] {
+  let id = chain.generator
+  let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Call(n)) => n, _ => return Err(hir.reject(chain.at, "generator call")) }
+  let source = callee(cx, n).unwrap()
+  let f = cx.p.functions[source]
+  let file = f.decl.file
+  let mut ts: Array[types.Ty] = []
+  for child in cx.arena[id].children {
+    if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
+    ts = ts.push(inferred(cx, child)?)
+  }
+  let (jobs, index) = mono.request(mono.empty(), source, f, ts, inferred(cx, id)?, exact(cx, n), chain.at)?
+  let job = jobs.items[index]
+  let child = Context { source, file, arena: cx.p.arenas.get(file).unwrap(), names: mono.parameters(f), args: job.args, own: job.args, rows: job.rows, posts: [], result: Ty.Unit, output: types.Ty.TyUnit, co: None, given: [], held: false, producer: None, outside: Some(cx), depth: s.cleanups.len(), ..cx }
+  let mut locals = s.locals
+  for i in 0..<chain.seqs.len() {
+    let param = f.function.signature.params[i]
+    let span = hir.span(file, param.name.span)
+    let ty = mono.close(cx.p, parameter(child, i), span)?
+    locals = locals.push(Binding { key: hir.key(span), ty, mutable: param.mutable, value: chain.seqs[i] })
+  }
+  Ok((child, State { locals, ..s }))
+}
+
+// Enter only after checking the demand for the first item. The hidden
+// accumulators become mutable here so the producer's branches and loops
+// carry the consumer's updates, even when no source assignment names them.
+fn produce(cx: Context, initial: State, chain: Chain, work: Array[Stage], sink: Sink, carried: Array[Int]) -> Result[State, Problem] {
+  let at = chain.at
+  let loop_index = initial.loops.len()
+  let done = initial.blocks.len()
+  let frame = cfg.LoopFrame { at, result: None, depth: initial.cleanups.len(), label: sink.label, header: -1, done, carried }
+  let mut locals = initial.locals
+  for i in carried { locals[i] = Binding { mutable: true, ..locals[i] } }
+  let s = cfg.join(State { locals, loops: initial.loops.push(frame), handlers: [], ..initial }, at, None, carried)
+  let (child, s) = producer_entry(cx, gates(s, work, loop_index), chain)?
+  let producer = Producer { caller: cx, loop_index, work, item: chain.item, sink }
+  let (s, _) = expr(Context { producer: Some(producer), ..child }, s, cx.p.functions[child.source].function.body)?
+  let s = cfg.finish(s, at, Exit.Jump(stop_edge(s, loop_index)))
+  Ok(cfg.enter(State { locals: initial.locals, loops: s.loops[0..<loop_index], cleanups: initial.cleanups, handlers: initial.handlers, ..s }, done, carried, 0))
+}
+
+// One logical iteration, with a fresh latch for continue and rejected
+// elements. Hide producer loops from labelled exits in the consumer.
+fn offer(cx: Context, initial: State, k: Int, frame: cfg.LoopFrame, work: Array[Stage], item: Item, sink: Sink) -> Result[State, Problem] {
+  let mut loops = initial.loops[0..<k].push(cfg.LoopFrame { header: -1, depth: initial.cleanups.len(), ..frame })
+  let mut s = initial
+  // A generator supplied by flat_map can be abandoned by a break or
+  // take_while targeting an enclosing traversal. Close this producer
+  // before forwarding that exit, just as for a terminal's result.
+  if frame.depth < initial.cleanups.len() {
+    for i in sink.stop..<k {
+      let target = loops[i]
+      let done = s.blocks.len()
+      let exit = cfg.enter(cfg.join(s, frame.at, None, target.carried), done, target.carried, 0)
+      let exit = unwind(cx, exit, frame.depth, false, frame.at)?
+      let end = cfg.finish(exit, frame.at, Exit.Jump(stop_edge(exit, i)))
+      s = State { current: initial.current, locals: initial.locals, cleanups: initial.cleanups, ..end }
+      loops[i] = cfg.LoopFrame { done, ..target }
+    }
+  }
+  s = flow(cx, State { loops, ..s }, work, 0, item, -1, sink)?
+  let again = s.loops[k].header
+  if again >= 0 {
+    s = cfg.finish(s, frame.at, Exit.Jump(cfg.edge(s, again, [], frame.carried)))
+    s = cfg.enter(State { locals: initial.locals, ..s }, again, frame.carried, 0)
+  }
+  Ok(State { loops: s.loops[0..<sink.stop].concat(initial.loops[sink.stop..<initial.loops.len()]), locals: s.locals[0..<initial.locals.len()], cleanups: initial.cleanups, ..s })
+}
+
+fn deliver(cx: Context, initial: State, value: Int) -> Result[State, Problem] {
+  let (s, v) = expr(cx, initial, value)?
+  if s.current < 0 {
+    return Ok(s)
+  }
+  let p = cx.producer.unwrap()
+  let k = p.loop_index
+  let outer = s.loops[k]
+  let mut frame = outer
+  let mut sink = p.sink
+  let mut s = s
+  // Early exits of this particular yield must close exactly the scopes
+  // active here. A short-circuiting terminal carries its result past them.
+  if s.cleanups.len() > outer.depth {
+    frame = cfg.LoopFrame { done: s.blocks.len(), ..outer }
+    s = cfg.join(s, frame.at, None, frame.carried)
+    if sink.dest >= 0 {
+      sink = Sink { dest: s.blocks.len(), ..sink }
+      s = cfg.join(s, sink.at, Some(sink.ty), sink.ids)
+    }
+  }
+  let caller = Context { outside: Some(cx), depth: s.cleanups.len(), ..p.caller }
+  s = offer(caller, s, k, frame, p.work, Item.Solid(v, p.item), sink)?
+  // Do not run even the next statement of the generator after take(n).
+  if s.current >= 0 {
+    let loops = s.loops
+    let mut active = loops
+    active[k] = frame
+    s = State { loops, ..gates(State { loops: active, ..s }, p.work, k) }
+  }
+  if frame.done != outer.done {
+    let live = s
+    s = cfg.enter(State { locals: initial.locals, ..s }, frame.done, frame.carried, 0)
+    s = unwind(cx, s, outer.depth, false, frame.at)?
+    s = cfg.finish(s, frame.at, Exit.Jump(stop_edge(s, k)))
+    if sink.dest >= 0 {
+      s = cfg.enter(State { locals: initial.locals, cleanups: initial.cleanups, ..s }, sink.dest, sink.ids, 1)
+      s = unwind(cx, s, outer.depth, false, sink.at)?
+      s = finish_with(s, p.sink, s.blocks[sink.dest].params[0].id)
+    }
+    s = State { current: live.current, locals: live.locals, cleanups: live.cleanups, ..s }
+  }
+  Ok(s)
+}
+
 // `ids` are the bindings the enclosing loop carries. The hidden bindings
 // that `prepare` added from `base` on belong to this loop.
 fn traverse(cx: Context, initial: State, chain: Chain, rest: Array[Stage], sink: Sink, ids: Array[Int], base: Int) -> Result[State, Problem] {
@@ -3181,6 +3408,9 @@ fn traverse(cx: Context, initial: State, chain: Chain, rest: Array[Stage], sink:
   let mut work: Array[Stage] = []
   for st in chain.stages { work = work.push(Stage { stop: k, ..st }) }
   work = work.concat(rest)
+  if chain.generator >= 0 {
+    return produce(cx, initial, chain, work, sink, carried)
+  }
   let header = initial.blocks.len()
   let s = cfg.join(initial, at, Some(Ty.Int), carried)
   let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, header, [chain.first], carried)))
@@ -3194,6 +3424,26 @@ fn traverse(cx: Context, initial: State, chain: Chain, rest: Array[Stage], sink:
   let label = if sink.name == "for" && sink.stop == k { sink.label } else { "" }
   let frame = cfg.LoopFrame { at: sink.at, result: None, depth: s.cleanups.len(), label, header: -1, done, carried }
   let mut s = State { current: run, loops: s.loops.push(frame), ..s }
+  s = gates(s, work, k)
+  let (ready, item, following) = read_item(cx, s, chain, cursor)?
+  s = flow(cx, ready, work, 0, item, cursor, sink)?
+  if s.current >= 0 {
+    let (next, edge) = skip_edge(s, k)
+    s = cfg.finish(next, at, Exit.Jump(edge))
+  }
+  let again = s.loops[k].header
+  s = State { loops: s.loops[0..<k], locals: initial.locals, ..s }
+  if again >= 0 {
+    s = cfg.enter(s, again, carried, 0)
+    // The back edge checks for cancellation inside the outer cleanups.
+    let (next, v) = if following >= 0 { (protect(cx, s, at)?, following) } else { step(cx, s, at, cursor)? }
+    s = cfg.finish(next, at, Exit.Jump(cfg.edge(next, header, [v], carried)))
+  }
+  Ok(cfg.enter(State { locals: initial.locals, ..s }, done, carried, 0))
+}
+
+fn gates(initial: State, work: Array[Stage], k: Int) -> State {
+  let mut s = initial
   // A stage that has had its last element stops before the next is pulled.
   for st in work {
     if !st.gate { continue }
@@ -3202,21 +3452,7 @@ fn traverse(cx: Context, initial: State, chain: Chain, rest: Array[Stage], sink:
     let (next, open) = cfg.emit(next, st.at, Ty.Bool, Op.Compare("lt", low, if st.name == "take" { left } else { st.right[0].last }))
     s = check_item(next, st.at, open, true, stop_edge(next, k))
   }
-  let (ready, item, following) = read_item(cx, s, chain, cursor)?
-  s = flow(cx, ready, work, 0, item, cursor, sink)?
-  if s.current >= 0 {
-    let (next, edge) = skip_edge(s, k)
-    s = cfg.finish(next, at, Exit.Jump(edge))
-  }
-  let again = s.loops[k].header
-  s = State { loops: initial.loops, locals: initial.locals, ..s }
-  if again >= 0 {
-    s = cfg.enter(s, again, carried, 0)
-    // The back edge checks for cancellation inside the outer cleanups.
-    let (next, v) = if following >= 0 { (protect(cx, s, at)?, following) } else { step(cx, s, at, cursor)? }
-    s = cfg.finish(next, at, Exit.Jump(cfg.edge(next, header, [v], carried)))
-  }
-  Ok(cfg.enter(State { locals: initial.locals, ..s }, done, carried, 0))
+  s
 }
 
 // Pass one element through the stages from `start` on, then to the sink.
@@ -3319,7 +3555,34 @@ fn nest(cx: Context, initial: State, st: Stage, rest: Array[Stage], item: Item, 
   }
   if s.current >= 0 {
     let base = s.locals.len()
-    let (next, chain) = prepare(cx, s, tail, false)?
+    let array = match inferred(cx, tail)? { types.Ty.TyArray(_) => true, _ => false }
+    let elements = cx.arena[tail].children
+    // Evaluate the *whole* literal before a consumer can stop at its first
+    // element. Keep spreads, unbounded value depths and repeated nesting on
+    // the indexed path (avoid multiplying the generated body at every level).
+    let mut unroll = array && !owners.any(cx.p) && cx.arena[tail].kind == Syntax.Expr(ExprKind.Array) && elements.len() <= 8 && bounded(cx, st.ty, [], []).is_some()
+    for stage in rest { if stage.name == "flat_map" { unroll = false } }
+    for child in elements { if is_spread(cx, child) { unroll = false } }
+    if unroll {
+      let mut values: Array[Int] = []
+      for child in elements {
+        let (next, v) = expr(cx, s, child)?
+        if next.current < 0 {
+          return Ok(State { locals: next.locals[0..<initial.locals.len()], ..next })
+        }
+        let (next, value) = if coerced(cx, child) { (next, v) } else { coerce(cx, next, child, v, st.ty)? }
+        values = values.push(value)
+        s = next
+      }
+      s = State { locals: s.locals[0..<from], ..s }
+      let k = s.loops.len() - 1
+      for v in values {
+        if s.current < 0 { break }
+        s = offer(cx, gates(s, rest, k), k + 1, s.loops[k], rest, Item.Solid(v, st.ty), sink)?
+      }
+      return Ok(s)
+    }
+    let (next, chain) = if array { origin(cx, s, tail)? } else { prepare(cx, s, tail, false)? }
     // The later stages and the body of `for` see the variables again.
     let mut locals = next.locals
     for i in from..<(from + st.call.held.len()) { locals[i] = Binding { key: HIDDEN, ..locals[i] } }
@@ -3826,7 +4089,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
 // The mutable bindings a loop assigns in `roots`, carried around it
 // (closures cannot assign outer bindings).
 fn assigned(cx: Context, s: State, roots: Array[Int]) -> Array[Int] {
-  if s.coroutine {
+  if s.coroutine || cx.producer.is_some() {
     return cfg.carried(s)
   }
   let mut keys: Map[Int, Bool] = Map.new()
@@ -10387,6 +10650,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   match k {
     ExprKind.Unary("await") if (cx.p.table.bootstrap || cx.p.table.language.coroutines) => return awaited(cx, initial, id, c[0]),
     ExprKind.Unary("await") if shapes.hosted(cx.p.table) => return library_await(cx, initial, id, c[0]),
+    ExprKind.Unary("yield") if cx.producer.is_some() => {
+      let s = deliver(cx, initial, c[0])?
+      return if s.current < 0 { Ok((s, -1)) } else { unit_value(s, at) }
+    },
     ExprKind.Unary("yield") | ExprKind.Closure(_, _, _, _, true, _) if shapes.hosted(cx.p.table) => {
       return Err(confined(at, match k { ExprKind.Unary(_) => "a generator", _ => "an async closure" }))
     },
@@ -11319,7 +11586,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let output = mono.instantiate(p, f, f.result, names, job.args)
   let result = mono.close(p, output, at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, output, p, arena: p.arenas.get(file).unwrap(), file, names: names.concat(open), args: job.args.concat(bound), own: job.args, co: None, plan, row: ir.pure(), held: false, given: [], cleanup: false }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, output, p, arena: p.arenas.get(file).unwrap(), file, names: names.concat(open), args: job.args.concat(bound), own: job.args, co: None, producer: None, outside: None, depth: 0, plan, row: ir.pure(), held: false, given: [], cleanup: false }
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {

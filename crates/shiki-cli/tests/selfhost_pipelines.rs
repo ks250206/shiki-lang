@@ -1651,3 +1651,51 @@ fn main() effects { Console } {
     // Proves alloc_count == free_count (zero leaks on both Ok and Err exits).
     allocations(dir, &[]);
 }
+
+#[test]
+fn generator_and_array_flat_map_fusion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in [
+        "control", "demand", "reuse", "defers", "cleanup", "inner", "fault", "trap", "stress",
+    ] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/iterator_fusion")
+            .join(format!("{name}.shiki"));
+        let src = fs::read_to_string(fixture).unwrap();
+        build(dir, &src);
+        let expected = reference(dir, &[]);
+        assert_eq!(
+            expected.status.success(),
+            !matches!(name, "trap" | "cleanup" | "inner" | "fault"),
+            "{name}: {expected:?}"
+        );
+        assert_eq!(native(dir, &[]), expected, "{name}");
+        let count = allocations(dir, &[]);
+        if name == "stress" {
+            // Only the data array, no per-yield frames or per-input pairs.
+            assert!(count <= 2, "{count} allocations");
+        }
+        let js = shiki(dir)
+            .args(["run", "p.shiki", "--target", "js", "--format=json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            js.status.success(),
+            expected.status.success(),
+            "{name}: {js:?}"
+        );
+        assert_eq!(js.stdout, expected.stdout, "{name}");
+        if !js.status.success() {
+            let code = if matches!(name, "cleanup" | "inner") {
+                "SHK-R003"
+            } else {
+                "SHK-R002"
+            };
+            assert!(
+                String::from_utf8_lossy(&js.stderr).contains(code),
+                "{name}: {js:?}"
+            );
+        }
+    }
+}
