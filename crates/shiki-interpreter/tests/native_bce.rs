@@ -405,6 +405,53 @@ fn facts(p: &Program<core::Function>) -> (usize, usize) {
 }
 
 #[test]
+fn inclusive_stride_is_guarded_only_in_the_private_bool_loop() {
+    let src = r#"
+fn mark(start: Int, limit: Int, step: Int) -> Bool {
+  let mut bits = [false, false, false, false, false]
+  let mut i = start
+  while i <= limit {
+    bits[i] = true
+    i += step
+  }
+  bits[4]
+}
+fn main() { assert mark(0, 4, 2) }
+"#;
+    let (error, [(on, checks), (off, disabled)]) = parity(src);
+    assert!(error.is_none());
+    assert_eq!(disabled, (0, 0));
+    // The assignment lowers to an Index and an Update at the same index.
+    assert_eq!(checks, (2, 1));
+    assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
+    // An increment depending on the current counter cannot be hoisted.
+    let varying = src.replace("i += step", "i += i + step");
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (0, 0));
+
+    // A zero stride at a valid index never exits. The ordinary loop must
+    // remain interruptible, even though it keeps writing the same byte.
+    let stalled = src.replace("mark(0, 4, 2)", "mark(0, 4, 0)");
+    let jit = jit_of(&stalled, "none");
+    let err = jit
+        .call(
+            jit.function("main").unwrap(),
+            Some(jit::Deadline::after(20)),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SHK-R009");
+
+    // Use a valid invariant index so an OOB diagnostic cannot mask the
+    // final addition when the counter itself is close to Int.MAX.
+    let near_max = src
+        .replace("bits[i]", "bits[4]")
+        .replace("mark(0, 4, 2)", "mark(Int.MAX - 1, Int.MAX, 2)");
+    let (error, _) = parity(&near_max);
+    let error = error.unwrap();
+    assert_eq!(error.code, "SHK-R001");
+    assert_eq!(error.span.start, near_max.find("i += step").unwrap());
+}
+
+#[test]
 fn increment_proof_is_independent_and_local() {
     use Shape2::*;
     // i < len <= Int.MAX: proven even from Int.MAX, where the guard fails.

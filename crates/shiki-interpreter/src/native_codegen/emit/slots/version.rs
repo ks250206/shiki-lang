@@ -103,6 +103,8 @@ pub(super) struct Loop {
 
 #[derive(Default)]
 pub(super) struct Arrays {
+    /// An inclusive loop needs both positivity and final-addition guards.
+    pub inclusive_stride: Option<Argument>,
     pub lanes: BTreeMap<ValueId, Lane>,
     /// The header parameter whose physical Slot stays live through the clone.
     pub write: Option<ValueId>,
@@ -260,9 +262,7 @@ fn candidate(
             .copied()
     };
     let increment = incoming(l.counter)?;
-    if !l.increments.contains(&increment) {
-        return None;
-    }
+    let &(_, stride) = l.increments.iter().find(|(id, _)| *id == increment)?;
     let mut arrays = Arrays::default();
     arrays.safe.insert(increment);
     let mut target = None;
@@ -292,6 +292,11 @@ fn candidate(
         })
         .collect();
     let mut ranges = ranges::Ranges::new(l, h, &locals, literals);
+    if matches!(cmp.op, Op::Compare(ir::core::Compare::Le, ..)) {
+        // Never read a body definition before it is available, or treat
+        // another loop-carried parameter as an invariant step.
+        arrays.inclusive_stride = Some(ranges.argument(stride)?);
+    }
     let mut ops = 0;
     for &bi in &chain {
         let block = &f.blocks[bi];
@@ -475,6 +480,11 @@ fn candidate(
         || arrays
             .carried
             .is_some_and(|(_, arg)| !arrays.rows.contains_key(&arg))
+    {
+        return None;
+    }
+    if arrays.inclusive_stride.is_some()
+        && (arrays.lanes.len() != 1 || !matches!(arrays.lanes.get(&target?), Some(Lane::Bool)))
     {
         return None;
     }

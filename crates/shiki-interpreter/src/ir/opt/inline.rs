@@ -331,6 +331,7 @@ struct Known {
     has_text_probe: bool,
     map_gets: BTreeSet<ValueId>,
     fields: BTreeMap<ValueId, Vec<ValueId>>,
+    integers: BTreeMap<ValueId, i64>,
 }
 
 impl Known {
@@ -365,6 +366,9 @@ impl Known {
                     {
                         self.has_text_probe = true;
                     }
+                }
+                Op::Literal(crate::ir::Literal::Int(n)) => {
+                    self.integers.insert(i.result.id, *n);
                 }
                 Op::Closure(id, env) => {
                     self.closures.insert(i.result.id, (*id, *env));
@@ -421,6 +425,98 @@ impl Known {
     }
 }
 
+// Charge a guarded scalar leaf by the work left after constant arguments
+// remove its branches. Keep the full, pre-fold cost for SITE and MODULE.
+// In particular, never discount nested calls, probes or recursive callers.
+fn specialize(
+    body: &Function,
+    call: &Instruction,
+    known: &Known,
+    attempts: &mut usize,
+) -> Option<(Function, usize)> {
+    let Op::Call {
+        target: Callee::Direct(id),
+        args,
+        ..
+    } = &call.op
+    else {
+        return None;
+    };
+    if *attempts == 0
+        || !(2..=8).contains(&body.blocks.len())
+        || !body.inline_paths.is_empty()
+        || body.signature.result != IrTy::Int
+        || body.signature.params.iter().any(|p| p.ty != IrTy::Int)
+        || !args.iter().any(|v| known.integers.contains_key(v))
+        || body.blocks.iter().any(|b| {
+            b.unwind.is_some()
+                || b.instructions.iter().any(|i| {
+                    !matches!(
+                        i.op,
+                        Op::Literal(_)
+                            | Op::Compare(..)
+                            | Op::CheckedAdd(..)
+                            | Op::CheckedSub(..)
+                            | Op::CheckedMul(..)
+                            | Op::Intrinsic(..)
+                    ) || !matches!(i.result.ty, IrTy::Bool | IrTy::Int)
+                })
+        })
+    {
+        return None;
+    }
+    *attempts -= 1;
+    let actuals: Vec<_> = args
+        .iter()
+        .map(|v| known.integers.get(v).copied())
+        .collect();
+    let mut copy = clone_function(body);
+    if !const_fold::fold_with_args(&mut copy, true, &actuals)
+        || !dce::eliminate_function_unreachable_blocks(&mut copy)
+    {
+        return None;
+    }
+    dce::eliminate(&mut copy, true);
+    let mut work = 1; // checked entry
+    for (bi, b) in copy.blocks.iter().enumerate() {
+        match &b.terminator.as_ref()?.kind {
+            Exit::Return(_) => {}
+            Exit::Jump(e) if e.target.0 > bi && e.args.is_empty() => {}
+            _ => return None,
+        }
+        for i in &b.instructions {
+            if i.op.behavior() != Behavior::Total {
+                return None;
+            }
+            work += usize::from(!matches!(i.op, Op::Literal(_)));
+        }
+    }
+    if work > 8 {
+        return None;
+    }
+    // Only the call itself can now fail or poll. Keep its exact span and
+    // logical depth check, then execute the total straight-line code in
+    // the caller. No branch, allocation, or nested call can observe a frame.
+    let mut blocks = copy.blocks.drain(1..).collect::<Vec<_>>();
+    let entry = &mut copy.blocks[0];
+    for b in &mut blocks {
+        entry.instructions.append(&mut b.instructions);
+        entry.terminator = b.terminator.take();
+    }
+    entry.instructions.insert(
+        0,
+        Instruction {
+            result: Definition {
+                id: ValueId(entry.params.len() + entry.instructions.len()),
+                ty: IrTy::Unit,
+                span: call.result.span,
+            },
+            op: Op::NativeCallCheck(*id),
+        },
+    );
+    Some((copy, work.max(6)))
+}
+
 // Keep the original SSA definition as the continuation parameter. Entry has
 // no predecessors in verified Core, so substituting actuals is simultaneous,
 // including repeated operands and closures passed through higher-order calls.
@@ -428,7 +524,7 @@ fn splice(
     f: &mut Function,
     bi: usize,
     at: usize,
-    id: FnId,
+    frame: Option<FnId>,
     body: &Function,
     env: Option<ValueId>,
     next: &mut usize,
@@ -502,7 +598,7 @@ fn splice(
         // to exactly the same handler as a failed, unexpanded call.
         block.unwind = block.unwind.and_then(|h| targets[h.0]).or(unwind);
         let mut inner = path.clone();
-        inner.push(id);
+        inner.extend(frame);
         inner.extend(body.inline_path(i));
         f.inline_paths.push(inner);
         f.blocks.push(block);
@@ -596,6 +692,15 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             .map(|b| b.params.len() + b.instructions.len())
             .sum();
         let mut budget = if recursive[caller] { 64 } else { CALLER };
+        let mut attempts = if !recursive[caller]
+            && config.const_fold
+            && config.unreachable_blocks
+            && config.dead_value_elim
+        {
+            64
+        } else {
+            0
+        };
         let mut bi = 0;
         while bi < f.blocks.len() && budget > 0 {
             if live[bi] {
@@ -604,7 +709,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                         continue;
                     };
                     let price = costs[id.0];
-                    if id.0 == caller || price > SITE || price > remaining.min(budget) {
+                    if id.0 == caller || price > SITE || price > remaining {
                         continue;
                     }
                     let body = &p.functions[id.0];
@@ -612,12 +717,19 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     if depth > DEPTH || body.inline_paths.iter().any(|v| depth + v.len() > DEPTH) {
                         continue;
                     }
+                    let specialized = specialize(body, i, &known, &mut attempts);
+                    let frame = specialized.is_none().then_some(id);
+                    let (body, debit) =
+                        specialized.as_ref().map_or((body, price), |(f, n)| (f, *n));
+                    if debit > budget {
+                        continue;
+                    }
                     let base = f.blocks.len();
-                    splice(&mut f, bi, at, id, body, env, &mut next);
+                    splice(&mut f, bi, at, frame, body, env, &mut next);
                     known.record(p, &f.blocks[base..base + body.blocks.len()]);
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
-                    budget -= price;
+                    budget -= debit;
                     remaining -= price;
                     break;
                 }

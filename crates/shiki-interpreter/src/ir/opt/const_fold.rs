@@ -69,6 +69,15 @@ pub fn fold_function_constants(function: &mut core::Function) -> bool {
 }
 
 pub(super) fn fold(function: &mut core::Function, preserve_assertions: bool) -> bool {
+    fold_with_args(function, preserve_assertions, &[])
+}
+
+/// Specialize a private copy for a Native call with known integer arguments.
+pub(super) fn fold_with_args(
+    function: &mut core::Function,
+    preserve_assertions: bool,
+    args: &[Option<i64>],
+) -> bool {
     if function.declaration.is_some() || function.blocks.is_empty() {
         return false;
     }
@@ -96,8 +105,11 @@ pub(super) fn fold(function: &mut core::Function, preserve_assertions: bool) -> 
 
     let mut reachable = vec![false; function.blocks.len()];
     reachable[0] = true;
-    for param in &function.blocks[0].params {
-        state[param.id.0] = Lattice::Bottom;
+    for (k, param) in function.blocks[0].params.iter().enumerate() {
+        state[param.id.0] = match args.get(k) {
+            Some(Some(n)) => Lattice::Const(Literal::Int(*n)),
+            _ => Lattice::Bottom,
+        };
     }
 
     // Phase 1: Monotone fixed-point analysis over reachable blocks and SSA defs.
@@ -116,7 +128,16 @@ pub(super) fn fold(function: &mut core::Function, preserve_assertions: bool) -> 
                 progress = true;
             }
             for inst in &block.instructions {
-                let next = eval_op(&inst.op, &state, &shapes);
+                // Source shift guards test (count & -64) == 0. Only the
+                // call-site specializer needs this extra transfer function.
+                let next = match &inst.op {
+                    Op::Intrinsic(crate::ir::intrinsic::Intrinsic::IntBitAnd, xs)
+                        if !args.is_empty() =>
+                    {
+                        eval_int_binop(&state, xs[0], xs[1], |x, y| Some(x & y))
+                    }
+                    op => eval_op(op, &state, &shapes),
+                };
                 let slot = inst.result.id.0;
                 let merged = meet(state[slot], next);
                 if merged != state[slot] {

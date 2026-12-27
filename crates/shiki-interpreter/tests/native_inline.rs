@@ -227,6 +227,52 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn specialized_leaves_still_check_each_logical_entry() {
+    // The caller is deliberately too large to inline into the recursion.
+    // Its 48 calls have a constant guard and a runtime-varying operand.
+    let body = "  x = select_word(x, 1)\n".repeat(48);
+    for (frames, ok) in [(4, true), (3, false)] {
+        let src = format!(
+            r#"
+fn select_word(x: Int, k: Int) -> Int {{
+  if k == 1 {{ return x ^ 17 }} else {{ return x + k }}
+}}
+fn mix(seed: Int) -> Int {{
+  let mut x = seed
+{body}
+  x
+}}
+fn down(n: Int) -> Int {{
+  if n == 0 {{ mix(n) }} else {{ down(n - 1) }}
+}}
+fn main() effects {{ Console }} {{ println(down({})) }}
+"#,
+            CALL_DEPTH_LIMIT - frames
+        );
+        let run = compare(&src, |p| {
+            let mix = named(p, "mix");
+            assert_eq!(calls(mix), 0);
+            assert_eq!(
+                mix.blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+                    .count(),
+                48
+            );
+        });
+        if ok {
+            run.result.unwrap();
+            assert_eq!(run.output, b"0\n");
+        } else {
+            let d = run.result.unwrap_err();
+            assert_eq!(d.code, "SHK-R005");
+            assert_eq!(d.backtrace.unwrap().frames[0].function, "select_word");
+        }
+    }
+}
+
+#[test]
 fn diamonds_have_bounded_growth() {
     let mut src = "fn f0(x: Int) -> Int { x + 1 }\n".to_owned();
     for i in 1..=120 {

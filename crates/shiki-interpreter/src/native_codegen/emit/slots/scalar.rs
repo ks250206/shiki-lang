@@ -57,6 +57,53 @@ pub(super) fn registers(
         .collect()
 }
 
+// Match the final mask only. The intermediate SSA values may have other
+// uses, and all source shift guards (including their spans) remain intact.
+pub(super) fn rotations(f: &Function) -> BTreeMap<ValueId, (ValueId, i64)> {
+    use Intrinsic::{IntBitAnd, IntBitOr, IntShl, IntShr};
+    let instructions = || f.blocks.iter().flat_map(|b| &b.instructions);
+    if !instructions().any(|i| matches!(i.op, Op::Intrinsic(IntShr, _))) {
+        return BTreeMap::new();
+    }
+    let ops: BTreeMap<_, _> = instructions().map(|i| (i.result.id, &i.op)).collect();
+    let literal = |id| match ops.get(&id) {
+        Some(Op::Literal(Literal::Int(n))) => Some(*n),
+        _ => None,
+    };
+    let binary = |id, op| match ops.get(&id) {
+        Some(Op::Intrinsic(kind, xs)) if *kind == op => Some((xs[0], xs[1])),
+        _ => None,
+    };
+    let masked = |id| {
+        let (x, y) = binary(id, IntBitAnd)?;
+        let mask = Some(i64::from(u32::MAX));
+        if literal(x) == mask {
+            Some(y)
+        } else {
+            (literal(y) == mask).then_some(x)
+        }
+    };
+    let rotate = |left, right| {
+        let (x, k) = binary(left, IntShl)?;
+        let (y, j) = binary(right, IntShr)?;
+        let k = literal(k)?;
+        // Arithmetic right shift is logical only on the zero-extended
+        // input. High bits on the left cannot survive the result mask.
+        let input = masked(y)?;
+        ((1..=31).contains(&k)
+            && literal(j) == Some(32 - k)
+            && (x == y || x == input || masked(x) == Some(input)))
+        .then_some((input, k))
+    };
+    instructions()
+        .filter_map(|i| {
+            let id = i.result.id;
+            let (a, b) = binary(masked(id)?, IntBitOr)?;
+            Some((id, rotate(a, b).or_else(|| rotate(b, a))?))
+        })
+        .collect()
+}
+
 fn inline_intrinsic(op: Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(
@@ -535,6 +582,22 @@ impl<M: Module> Slots<'_, '_, M> {
                 .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
             self.require(valid, fallback);
         }
+        // On the first taken inclusive edge 0 <= first <= bound. Prove
+        // even the *last* checked increment safe before writing anything.
+        // A positive step also proves bound + 1 fits, so existing exclusive
+        // length and affine endpoint guards apply without changing the loop.
+        let bound = if let Some(arg) = l.arrays.inclusive_stride {
+            let step = self.argument(arg);
+            let b = &mut self.body.b;
+            let positive = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
+            let (_, overflow) = b.ins().sadd_overflow(bound, step);
+            let fits = b.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
+            let valid = b.ins().band(positive, fits);
+            self.require(valid, fallback);
+            self.body.b.ins().iadd_imm_s(bound, 1)
+        } else {
+            bound
+        };
         for (&id, row) in &l.arrays.rows {
             let vars = row.kinds[..row.count]
                 .iter()
@@ -1027,6 +1090,15 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Index(x, index) => self.indexed(i, x, index, reg.ty, failure)?,
             Op::Intrinsic(Intrinsic::StrByte, ref args) => {
                 self.indexed(i, args[0], args[1], reg.ty, failure)?
+            }
+            Op::Intrinsic(Intrinsic::IntBitAnd, _) if self.rotations.contains_key(&d.id) => {
+                let (input, k) = self.rotations[&d.id];
+                let x = self.read(input);
+                let b = &mut self.body.b;
+                let word = b.ins().ireduce(I32, x);
+                let count = b.ins().iconst(I32, k);
+                let rotated = b.ins().rotl(word, count);
+                b.ins().uextend(I64, rotated)
             }
             Op::Intrinsic(op, ref args) => return Ok(self.intrinsic(op, args)),
             Op::IsVariant(x, k) => {

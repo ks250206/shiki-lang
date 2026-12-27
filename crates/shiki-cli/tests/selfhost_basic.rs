@@ -121,6 +121,87 @@ fn same(label: &str, native: &Output, expected: &Output) {
 }
 
 #[test]
+fn guarded_word_rotations_and_inclusive_bool_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = r#"import std.cli
+fn twist(x: Int, k: Int) -> Int {
+  let u = 4294967295 & x
+  4294967295 & ((u >> (32 - k)) | (u << k))
+}
+fn words(x: Int) effects { Console } {
+  println(twist(x, 0))
+  println(twist(x, 1))
+  println(twist(x, 31))
+  println(twist(x, 32))
+  println(((x >> 5) | (x << 27)) & 4294967295)
+  let u = x & 4294967295
+  println(((u >> 5) | (u << 27)) & 4294967295)
+  println(((u >> 5) | (u << 26)) & 4294967295)
+  println((u >> 5) | (u << 27))
+}
+fn mark(mut bits: Array[Bool], start: Int, n: Int, p: Int) -> Array[Bool] {
+  let mut m = start
+  while m <= n {
+    bits[m] = true
+    m += p
+  }
+  bits
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
+  let case = args[0].to_int().unwrap()
+  let bits = Array.filled(15, false)
+  match case {
+    0 => {
+      for x in [Int.MIN, Int.MAX, -1, -17, 0, 1, 4294967296, 4294967299] { words(x) }
+      for p in [2, 3, 7] { println(mark(Array.filled(15, false), 0, 14, p)) }
+      let alias = bits
+      println(mark(bits, 4, 14, 2))
+      println(alias)
+      println(mark(bits, 16, 14, 0))
+      println(mark(bits, 0, -1, -1))
+    },
+    1 => println(mark(bits, 0, 15, 3)),
+    2 => println(mark(bits, -1, 14, 2)),
+    3 => println(mark(bits, 1, 14, -2)),
+    4 => println(mark(bits, 15, 15, 0)),
+    5 => println(mark(bits, 1, 14, Int.MAX)),
+    6 => println(mark(bits, 1, Int.MAX, Int.MAX)),
+    7 => println(twist(-1, -1)),
+    8 => println(twist(1, 64)),
+    9 => println(twist(1, 33)),
+    _ => println(twist(1, case)),
+  }
+  Ok(())
+}
+"#;
+    fs::write(dir.join("guards.shiki"), src).unwrap();
+    let exe = build(dir, "guards");
+    for case in (0..=9).chain([65]) {
+        let arg = case.to_string();
+        let expected = interpreter(dir, "guards", &[&arg]);
+        assert_eq!(expected.status.success(), case == 0, "{expected:?}");
+        if case != 0 {
+            let code = if case <= 4 { "SHK-R007" } else { "SHK-R001" };
+            assert!(text(&expected.stderr).contains(code), "{expected:?}");
+        }
+        let native = run(Command::new(&exe).current_dir(dir).arg(&arg));
+        same(&arg, &native, &expected);
+    }
+    let clif = run(Command::new(compiler()).current_dir(dir).args([
+        "build",
+        "guards.shiki",
+        "--emit",
+        "clif",
+    ]));
+    assert!(clif.status.success(), "{clif:?}");
+    // Only the two interior counts and the complementary masked right
+    // rotation qualify. The other shifts must retain their full Int result.
+    assert_eq!(text(&clif.stdout).matches(" = rotl ").count(), 3);
+}
+
+#[test]
 fn programs_match_the_interpreter() {
     compare_programs(PROGRAMS);
 }

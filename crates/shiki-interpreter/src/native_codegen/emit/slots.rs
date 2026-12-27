@@ -128,6 +128,7 @@ struct Slots<'a, 'b, M> {
     regs: BTreeMap<ValueId, scalar::Register>,
     deferred: BTreeSet<ValueId>,
     integers: BTreeMap<ValueId, i64>,
+    rotations: BTreeMap<ValueId, (ValueId, i64)>,
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
@@ -170,7 +171,7 @@ impl Runtime {
 impl<M: Module> Body<'_, '_, M> {
     // Only an AOT root without polling obligations publishes a nonzero
     // limit. The slow path also owns JIT callers and interrupted tasks.
-    fn enter_frame(&mut self, id: Value) -> Value {
+    fn fast_entry(&mut self) -> (Value, Value) {
         use shiki_rt::layout::*;
         let b = &mut self.b;
         let flags = MemFlagsData::new();
@@ -178,7 +179,13 @@ impl<M: Module> Body<'_, '_, M> {
         let limit = b.ins().load(I32, flags, self.ctx, LIMIT_OFFSET);
         let valid = b.ins().icmp(IntCC::UnsignedLessThan, depth, limit);
         let nested = b.ins().icmp_imm_s(IntCC::NotEqual, depth, 0);
-        let valid = b.ins().band(valid, nested);
+        (depth, b.ins().band(valid, nested))
+    }
+    fn enter_frame(&mut self, id: Value) -> Value {
+        use shiki_rt::layout::*;
+        let (depth, valid) = self.fast_entry();
+        let b = &mut self.b;
+        let flags = MemFlagsData::new();
         let fast = b.create_block();
         let slow = b.create_block();
         let done = b.create_block();
@@ -1899,6 +1906,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .then(|| direct::result_lanes(f, &body.rt.direct));
     let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
     let mut s = Slots {
+        rotations: scalar::rotations(f),
         field_slot: None,
         row_slot: None,
         stage_row: false,
@@ -2229,6 +2237,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 _ => None,
             };
             if effect.is_some() || matches!(inst.op, Op::Call { .. } | Op::NativeCallCheck(_)) {
+                // For an entry-only check there is no work between push and
+                // pop. The fast path proves depth and absence of polling;
+                // only the slow path needs a caller row and runtime entry.
+                let checked = if matches!(inst.op, Op::NativeCallCheck(_)) {
+                    let (_, valid) = s.body.fast_entry();
+                    let slow = s.body.b.ins().icmp_imm_s(IntCC::Equal, valid, 0);
+                    Some(s.cold(slow))
+                } else {
+                    None
+                };
                 if !wrapper {
                     let caller = s.body.number(out.frames.len());
                     out.frames.push(Frame {
@@ -2245,9 +2263,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     // ADR 0422. Even when the text is produced later, a
                     // failed entry still belongs to this exact call span.
                     let callee = s.body.number(id.0);
-                    let code = s.body.enter_frame(callee);
+                    let code = s.body.status(s.body.rt.enter, &[ctx, callee]);
                     s.check(code, failure);
-                    s.body.leave_frame(s.body.frame);
+                    let leave = s
+                        .body
+                        .m
+                        .declare_func_in_func(s.body.rt.leave, s.body.b.func);
+                    s.body.b.ins().call(leave, &[ctx, s.body.frame]);
+                    let done = checked.unwrap();
+                    s.body.b.ins().jump(done, &[]);
+                    s.body.b.switch_to_block(done);
                     let unit = s.body.b.ins().iconst(I64, 0);
                     s.define(d.id, unit);
                     s.transfer(&[], &[], 0, unread, &[], &[])?;
