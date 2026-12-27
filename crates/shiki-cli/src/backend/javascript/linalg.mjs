@@ -209,7 +209,7 @@ function linalgSvd(a, rows, cols, scale) {
     const order = Array.from({ length: n }, (_, i) => i).sort((i, j) => linalgOrder(sizes[j], sizes[i]));
     const ut = [], singular = [], right = [], energy = Array(m).fill(0);
     for (const k of order) {
-      right.push(...vt.slice(k * n, (k + 1) * n));
+      for (let i = 0; i < n; i++) right.push(vt[k * n + i]);
       const u = column(k);
       let size;
       if (sizes[k] <= tol) {
@@ -233,8 +233,8 @@ function linalgSvd(a, rows, cols, scale) {
       for (let i = 0; i < m; i++) {
         u[i] /= size;
         energy[i] += u[i] * u[i];
+        ut.push(u[i]);
       }
-      ut.push(...u);
     }
     return wide ? [linalgColumns(right, n), singular, ut] : [linalgColumns(ut, n), singular, right];
   }
@@ -366,8 +366,7 @@ function linAssembleSparse(rows, cols, idx, colsIn, valsIn, isCoo) {
 function linReadCsr(partsTuple) {
   const f = partsTuple.fields;
   const rows = linearDimension(f[0]), cols = linearDimension(f[1]);
-  if (f[2].length !== rows + 1) throw new LinearError("CSR offsets length must equal rows + 1");
-  const offsets = linearIndices(f[2], rows + 1);
+  const offsets = linearIndices(f[2], LINEAR_N + 1);
   const columns = linearIndices(f[3], LINEAR_NNZ);
   const values = linearValues(f[4], LINEAR_NNZ);
   linValidateCsr(rows, cols, offsets, columns, values);
@@ -785,12 +784,12 @@ function linearRun(name, args, span) {
   }
   if (name === "Linear.cg" || name === "Linear.mean_zero_cg" || name === "Linear.bicgstab") {
     const a = linReadCsr(args[0]);
-    const b = linearValues(args[1], LINEAR_N);
     const tol = linFinite(args[2]);
     const maxIter = linearIndex(args[3]);
     const mode = Number(args[4]);
     const method = name === "Linear.cg" ? "cg" : name === "Linear.mean_zero_cg" ? "mean_zero_cg" : "bicgstab";
-    const s = linSolver(a, tol, maxIter, mode, method)(b);
+    const solve = linSolver(a, tol, maxIter, mode, method);
+    const s = solve(linearValues(args[1], LINEAR_N));
     return variant("Ok", [variant("@tuple", [array(s.x, span), BigInt(s.iterations), s.relative], span)], span);
   }
   throw new Error(`unsupported linear algebra primitive ${name}`);

@@ -20,8 +20,10 @@ WASI links the existing Rust science reactor. Wasm-GC sends both direct
 calls and the packed `std.science` requests from `std.pde` and `std.sparse`
 through `shiki:science`. The `dense.exchange` helper reuses the octet
 transport of `dense.formats` with a separate import. Lowering restricts the
-GC wire path to listed Linear wrappers. The host checks the domain,
-operation, granted capability and argument encoding. No new ABI is needed.
+GC wire path to listed Linear wrappers. The same check applies to direct
+calls and function values before closure conversion. An unlisted operation
+fails at build time with `SHK-B001`. The host checks the domain, operation,
+granted capability and argument encoding. No new ABI is needed.
 Provider v1, Host v2 and Runtime/Slot v4 are unchanged.
 
 The GC host shares the JavaScript linear algebra kernels. Its cell-centred
@@ -44,6 +46,9 @@ forward errors. Solver convergence parameters remain independent.
   least squares return errors. A zero matrix has zero singular values.
 - For compact SVD with `k = min(m, n)`, check row-major `U[m,k]`,
   `s[k]`, `Vt[k,n]`, the spectrum and every entry of `U diag(s) Vt`.
+  At the 262,144 × 1 input limit, check the singular value and both
+  endpoints of the reconstructed column on the default Node main-thread
+  stack. The host copies elements in loops to avoid argument-count limits.
 - For general eigendecomposition check real and imaginary parts of the
   spectrum, unit norm and `A v = λ v` componentwise on a conjugate pair.
   Real and imaginary eigenvector arrays each store one vector at a time.
@@ -76,6 +81,29 @@ on all three targets. The separate [model checkpoint test](../tests/native-std/s
 still encounters `Json.encode` in `std.safetensors.save_cnn` on all three.
 Typed model serialization and CNN execution are separate from the raw
 checkpoint codec.
+
+## Error contract
+
+All three targets must agree on acceptance or rejection. A well-formed
+call with invalid data returns `Err` in the following cases.
+
+- Linear algebra rejects invalid dimensions, malformed CSR or non-finite
+  input, singular or rank-deficient solves, invalid iterative solver options,
+  non-convergence and work-limit violations. Iterative solvers check the
+  matrix and solver options before the right-hand side.
+- PDE rejects invalid grids, boundary combinations, field sizes and
+  unstable or excessive steps.
+- Safetensors rejects invalid headers, duplicate decoded keys, non-string
+  metadata, invalid descriptors, unsupported dtypes, invalid shapes or
+  payload ranges, non-finite weights and missing tensors. Typed loads also
+  reject a mismatch with the requested dtype or shape.
+
+Exact diagnostic text is non-normative. For example, a size beyond the
+32-bit WASI descriptor range can fail during decoding there and during a
+dimension or offset check on a wider host. Selected diagnostics are still
+compared verbatim in the regression fixtures. Unsupported operations are
+compile-time failures. Malformed transport packets and denied capabilities
+are host errors outside this `Result` contract.
 
 ## Verification and integration
 

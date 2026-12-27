@@ -9,8 +9,12 @@ function weightFail(message) { throw new WeightError(message); }
 class WeightReader extends JsonTapeReader {
   number(i) {
     const [node, end] = super.number(i);
-    if (this.text[i] === "-" && node.v === 0n) weightFail("invalid tensor descriptor");
+    if (this.text[i] === "-" && node.v === 0n) return [{ k: 3, v: -0 }, end];
     return [node, end];
+  }
+  // Nested duplicates are diagnosed by the descriptor or metadata decoder.
+  checkKeys(entries, depth) {
+    if (depth === 0) super.checkKeys(entries);
   }
 }
 
@@ -31,7 +35,7 @@ function weightDescriptor(node) {
   const fields = new Map(node.v);
   const dtype = fields.get("dtype"), shape = fields.get("shape"), offsets = fields.get("data_offsets");
   const invalid = () => weightFail("invalid tensor descriptor");
-  if (fields.size !== 3 || dtype?.k !== 4 || shape?.k !== 5 || offsets?.k !== 5 || offsets.v.length !== 2)
+  if (node.v.length !== 3 || dtype?.k !== 4 || shape?.k !== 5 || offsets?.k !== 5 || offsets.v.length !== 2)
     invalid();
   const size = x => x.k === 2 && x.v >= 0n && x.v <= 0xffffffffn ? Number(x.v) : invalid();
   const [start, end] = offsets.v.map(size);
@@ -56,7 +60,9 @@ function weightLoad(bytes, wanted, cnn) {
   for (const [name, node] of weightHeader(text.slice(0, endText))) {
     if (name === "__metadata__") {
       if (node.k !== 6 || node.v.some(([, v]) => v.k !== 4)) weightFail("invalid Safetensors metadata");
-      architecture = new Map(node.v).get("shiki.cnn")?.v;
+      const metadata = new Map(node.v);
+      if (metadata.size !== node.v.length) weightFail("invalid Safetensors metadata");
+      architecture = metadata.get("shiki.cnn")?.v;
     } else {
       tensors.push({ name, ...weightDescriptor(node) });
     }

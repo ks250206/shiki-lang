@@ -54,6 +54,9 @@ fn main() effects { Console } {
     r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"\u0078":{}}""",
     r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"y":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}""",
     r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"__metadata__":{"bad":1}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"__metadata__":{"bad":-0}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"__metadata__":{"a":"1","\u0061":"2"}}""",
+    r"""{"x":{"dtype":"F32","shape":[1],"shape":[1],"data_offsets":[0,4]}}""",
   ] {
     println(Safetensors.load(file(header, f32), "x"))
   }

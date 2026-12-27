@@ -592,6 +592,11 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   if wasmgc.limit(d) {
     return false
   }
+  // The seed cannot import the GC science facade. Rechecking there would
+  // replace the unsupported operation diagnostic with a missing import.
+  if d.code == "SHK-B001" && d.message.starts_with("unsupported Core " + lower.GC_SCIENCE) {
+    return false
+  }
   let mut host = d.code == "SHK-B001" || d.code == "SHK-T001" || d.code == "SHK-T002" || d.code == "SHK-N001" || d.code == "SHK-E002" || d.code == "SHK-M001"
   if d.code == "SHK-I002" && d.message.contains("imported constants") { host = true }
   if !host {

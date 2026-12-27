@@ -211,6 +211,78 @@ fn deque_logical_order_and_snapshots() {
     }
 }
 
+#[test]
+fn gc_science_function_values_obey_the_same_allow_list() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("reference.shiki");
+    let artifact = dir.path().join("reference.wasm");
+    let program = |name: &str, arg: &str| {
+        format!(
+            r#"import std.science as sc
+fn main() effects {{ Console }} {{
+  let f = sc.{name}
+  println(f((1, 1, [0, 1], [0], [1.0]), {arg}))
+}}
+"#
+        )
+    };
+    fs::write(&source, program("linear_sparse_ordering", "0")).unwrap();
+    let out = gc_build_command(&source, &artifact).output().unwrap();
+    let error = text(&out.stderr);
+    assert!(
+        !out.status.success()
+            && error.contains("SHK-B001")
+            && error.contains("Linear.sparse_ordering"),
+        "{out:?}"
+    );
+    assert!(!artifact.exists());
+
+    // An allowed wrapper must still work as a first-class function.
+    fs::write(&source, program("linear_spmv", "[2.0]")).unwrap();
+    let out = run(&source, "wasm-gc");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "Ok([2])\n");
+}
+
+/// The CLI worker may have a larger stack than the public host on Node's
+/// main thread. Exercise the maximum column length without stack flags.
+#[test]
+fn gc_svd_on_default_node_stack() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tall.shiki");
+    let artifact = dir.path().join("tall.wasm");
+    fs::write(
+        &source,
+        r#"fn main() effects { Console } {
+  let (u, s, vt) = Linear.svd(262144, 1, Array.filled(262144, 1.0)).unwrap()
+  assert u.len() == 262144 && s.len() == 1 && vt.len() == 1
+  assert (s[0] - 512.0).abs() <= 1.0e-10 * 513.0
+  for i in [0, 262143] {
+    assert (u[i] * s[0] * vt[0] - 1.0).abs() <= 2.0e-10
+  }
+  println("ok")
+}
+"#,
+    )
+    .unwrap();
+    build_gc(&source, &artifact);
+    let out = Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .arg(root().join("crates/shiki-cli/tests/fixtures/wasm_compute/host.mjs"))
+        .arg(root().join("crates/shiki-cli/src/backend"))
+        .arg(&artifact)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "ok\n");
+}
+
 /// Every method, operator and format of each fixed-width integer.
 #[test]
 fn fixed_width_integers() {
@@ -787,7 +859,7 @@ fn single_operations() {
     }
 }
 
-fn build_gc(source: &Path, artifact: &Path) {
+fn gc_build_command(source: &Path, artifact: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
     command
         .env_remove("SHIKI_FRONTEND")
@@ -797,7 +869,14 @@ fn build_gc(source: &Path, artifact: &Path) {
         .args(["--no-cache", "--target", "wasm-gc", "--pipeline", "core"])
         .arg("-o")
         .arg(artifact);
-    let out = direct(&mut command, &source.display().to_string());
+    command
+}
+
+fn build_gc(source: &Path, artifact: &Path) {
+    let out = direct(
+        &mut gc_build_command(source, artifact),
+        &source.display().to_string(),
+    );
     assert!(out.status.success(), "{}: {out:?}", source.display());
 }
 

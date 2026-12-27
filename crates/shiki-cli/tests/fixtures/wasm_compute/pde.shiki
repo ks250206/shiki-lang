@@ -28,4 +28,11 @@ fn main() effects { Console } {
   println(pde.explicit_steps(op, b, 1.0, 1.0, 1))
   println(pde.crank_nicolson_steps(op, b, 1.0, 1.0, 1, 0.0, 1, sp.IC0))
   println(Linear.csr(1, 1, [0, 2], [0], [1.0]))
+  println(Linear.spmv((1, 1, [0], [0], [1.0]), [1.0]))
+  println(Linear.spmv((1, 1, [0, 1, 1], [0], [1.0]), [1.0]))
+  // Validate solver options before reading a non-finite right-hand side.
+  let invalid = [1.0 / 0.0, 0.0]
+  println(Linear.cg(parts, invalid, 0.0, 10, 1))
+  println(Linear.mean_zero_cg(parts, invalid, 1.0e-10, -1, 1))
+  println(Linear.bicgstab(parts, invalid, 1.0e-10, 10, 3))
 }

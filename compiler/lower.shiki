@@ -6494,20 +6494,6 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   } else { None }
   if let Some(i) = direct {
     let f = cx.p.functions[i]
-    // Only the GC wire facade declares exchange_formats. Its packed exchange
-    // may carry the supported Linear operations, never arbitrary providers.
-    if cx.p.table.fixed && cx.p.by_name.contains_key("std.wire.exchange_formats") {
-      let caller = cx.p.g.modules[cx.file].path
-      if f.name == "std.wire.call_bytes" && caller != "std.science" {
-        return Err(hir.reject(at, "intrinsic dense.exchange outside science"))
-      }
-      if f.name.starts_with("std.science.") && caller != "std.science" {
-        let op = f.function.signature.name.text.replace("linear_", "Linear.")
-        if !op.starts_with("Linear.") || !compute_std.TABLE.contains("\n" + op + " ") {
-          return Err(hir.reject(at, "science operation " + op))
-        }
-      }
-    }
     if f.asynchronous || f.function.extern_c {
       return Err(hir.reject(at, "call requires immediate await"))
     }
@@ -10004,6 +9990,8 @@ fn explicit_method(cx: Context, c: Array[Int]) -> Option[(ast.Name, Array[Int])]
   }
 }
 
+pub const GC_SCIENCE: String = "Wasm-GC science operation "
+
 fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
   let e = cx.arena[id]
   let c = e.children
@@ -10020,6 +10008,23 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(n) if resolve.parallel_path(cx.arena, e) && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (ExprKind.Method(ast.Name { text: "par_" + n.text, ..n }), c[1..<c.len()]),
     ExprKind.Method(n) if n.text == "default" && c.len() == 1 && !cx.p.types.contains_key(hir.key(site(cx, c[0]))) => (ExprKind.Call(ast.Name { text: "@default", ..n }), []),
     _ => (k, c),
+  }
+  // Only the GC wire facade declares exchange_formats. Check the resolved
+  // item before a function value can be lifted into an indirect call.
+  if cx.p.table.fixed && cx.p.by_name.contains_key("std.wire.exchange_formats") {
+    let target = match k { ExprKind.Call(n) | ExprKind.Var(n) => callee(cx, n), _ => None }
+    if let Some(i) = target && cx.p.g.modules[cx.file].path != "std.science" {
+      let f = cx.p.functions[i]
+      if f.name == "std.wire.call_bytes" {
+        return Err(hir.reject(at, GC_SCIENCE + f.name))
+      }
+      if f.name.starts_with("std.science.") {
+        let op = f.function.signature.name.text.replace("linear_", "Linear.")
+        if !op.starts_with("Linear.") || !compute_std.TABLE.contains("\n" + op + " ") {
+          return Err(hir.reject(at, GC_SCIENCE + op))
+        }
+      }
+    }
   }
   match k {
     ExprKind.Method(n) if terminal(cx, id, n, c) => return fused(cx, initial, id, n.text, c),
