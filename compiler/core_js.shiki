@@ -88,15 +88,17 @@ fn reg(e: Emitter, id: Int) -> String {
   "r[" + ir.index_text(id) + "]"
 }
 
+fn owned(web: Int) -> String { "$owned[" + ir.index_text(web) + "]" }
+
 // Int locals may be exact Numbers. Every observable use (including an
 // aggregate, closure, call or return) still receives the BigInt ABI.
 fn v(e: Emitter, id: Int) -> String {
   let r = reg(e, id)
   // Growth proves disjoint SSA lifetimes, not absence of references
-  // inside other values. Snapshot every potentially retaining read; only
-  // non-escaping operations and same-web moves use the register directly.
-  if e.webs.contains_key(id) {
-    return "coreBuffer(" + r + ")"
+  // inside other values. A retaining read shares the buffer until the
+  // next write. Non-escaping reads and same-web moves use reg directly.
+  if let Some(w) = e.webs.get(id) {
+    return "(" + owned(w) + "=false," + r + ")"
   }
   if e.scalars && type_of(e, id) == ir.Ty.Int { "big(" + r + ")" } else { r }
 }
@@ -200,6 +202,7 @@ struct Emitter {
   types: Map[Int, ir.Ty],
   structured: Option[wasm_opt.Flow],
   webs: Map[Int, Int],
+  wide: Set[Int],
   scalars: Bool,
   raw: Bool,
 }
@@ -210,16 +213,20 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning)
     for d in b.params { ts = ts.insert(d.id, d.ty) }
     for i in b.instructions { ts = ts.insert(i.result.id, i.result.ty) }
   }
-  let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
+  // A promoted local consumes stack space in every active JS frame.
+  // Bound non-leaf frames even for indirect or mutually recursive calls.
+  let mut limit = 1024
   for b in f.blocks {
     if b.unwind.is_some() {
       return plain
     }
     for i in b.instructions {
       match i.op {
+        ir.Op.Call(_, _, _) => { limit = 64 },
         ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return plain,
         ir.Op.Perform(id, _) if p.operations[id].signature.is_some() => return plain,
         _ => {},
@@ -238,7 +245,26 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning)
       if let ir.Ty.Array(_) = growth.types[w] { webs = webs.insert(x, w) }
     }
   }
-  Emitter { structured, webs, scalars: tuning.scalars && loops && ts.len() <= 1024, ..plain }
+  let scalars = tuning.scalars && loops && ts.len() <= limit
+  // Keep checked BigInt products and sums feeding a remainder wide until
+  // reduction. Normalizing these intermediates can alternate Number and
+  // BigInt on every iteration. This hint never skips an overflow check.
+  let mut wide: Set[Int] = Set.new()
+  if scalars {
+    for b in f.blocks {
+      let mut k = b.instructions.len()
+      while k > 0 {
+        k -= 1
+        let i = b.instructions[k]
+        match i.op {
+          ir.Op.CheckedRem(x, _) => { wide = wide.insert(x) },
+          ir.Op.CheckedAdd(x, y) if wide.contains(i.result.id) => { wide = wide.insert(x).insert(y) },
+          _ => {},
+        }
+      }
+    }
+  }
+  Emitter { structured, webs, wide, scalars, ..plain }
 }
 
 fn adt(e: Emitter, t: ir.Ty) -> ir.Adt {
@@ -279,9 +305,8 @@ fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, args: String) -> Module {
   line(m, s, "[" + lhs.join(",") + "]=[" + args + "];")
 }
 
-// A foreign incoming array (even a switch payload or an argument shared
-// with another parameter) gets its own buffer. Snapshot outgoing copies
-// too: the receiving parameter may stay live across the next mutation.
+// Crossing a web boundary shares the buffer on both sides. Invalidate
+// after the parallel move, including duplicate arguments and switch payloads.
 fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: String) -> Result[Module, Unsupported] {
   let params = e.f.blocks[to.target].params
   let skip = params.len() - to.args.len()
@@ -290,9 +315,10 @@ fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: Strin
   let mut copied = copy(e, m, s, to.target, prefix + args.join(","))
   for (k, d) in params.iter().enumerate() {
     let src = if k < skip { None } else { e.webs.get(to.args[k - skip]) }
-    if src != e.webs.get(d.id) {
-      let r = reg(e, d.id)
-      copied = line(copied, s, r + "=coreBuffer(" + r + ");")
+    let dst = e.webs.get(d.id)
+    if src != dst {
+      if let Some(w) = src { copied = line(copied, s, owned(w) + "=false;") }
+      if let Some(w) = dst { copied = line(copied, s, owned(w) + "=false;") }
     }
   }
   let n = ir.index_text(to.target)
@@ -308,16 +334,18 @@ fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: Strin
   Ok(line(copied, s, "pc=" + n + "; continue;"))
 }
 
-fn binary(e: Emitter, a: Int, op: String, b: Int, s: String) -> String {
+fn binary(e: Emitter, a: Int, op: String, b: Int, s: String, result: Int) -> String {
   if e.scalars && type_of(e, a) == ir.Ty.Int {
     let x = reg(e, a)
     let y = reg(e, b)
-    match op {
-      "+" => return "coreAdd(" + x + "," + y + "," + s + ")",
-      "*" => return "coreInt(" + v(e, a) + "*" + v(e, b) + "," + s + ")",
-      "%" => return "coreRem(" + x + "," + y + "," + s + ")",
-      "-" | "/" => {},
-      _ => return x + op + y,
+    let tail = if e.wide.contains(result) { ",true)" } else { ")" }
+    return match op {
+      "+" => "coreAdd(" + x + "," + y + "," + s + tail,
+      "*" => "coreInt(" + v(e, a) + "*" + v(e, b) + "," + s + tail,
+      "%" => "coreRem(" + x + "," + y + "," + s + ")",
+      "-" => "isub(" + x + "," + y + "," + s + ")",
+      "/" => "idiv(" + x + "," + y + "," + s + ")",
+      _ => x + op + y,
     }
   }
   "binary(" + v(e, a) + ",'" + op + "'," + v(e, b) + ",-64," + s + ")"
@@ -483,13 +511,14 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Literal(ir.Literal.Int(n)) if e.scalars && n >= -9007199254740991 && n <= 9007199254740991 => n.to_string(),
     ir.Op.Literal(ir.Literal.Int(n)) => n.to_string() + "n",
     ir.Op.Literal(ir.Literal.Bool(b)) => b.to_string(),
-    ir.Op.CheckedAdd(a, b) => binary(e, a, "+", b, s),
-    ir.Op.CheckedSub(a, b) => binary(e, a, "-", b, s),
-    ir.Op.CheckedMul(a, b) => binary(e, a, "*", b, s),
-    ir.Op.CheckedDiv(a, b) => binary(e, a, "/", b, s),
-    ir.Op.CheckedRem(a, b) => binary(e, a, "%", b, s),
+    ir.Op.CheckedAdd(a, b) => binary(e, a, "+", b, s, i.result.id),
+    ir.Op.CheckedSub(a, b) => binary(e, a, "-", b, s, i.result.id),
+    ir.Op.CheckedMul(a, b) => binary(e, a, "*", b, s, i.result.id),
+    ir.Op.CheckedDiv(a, b) => binary(e, a, "/", b, s, i.result.id),
+    ir.Op.CheckedRem(a, b) => binary(e, a, "%", b, s, i.result.id),
+    ir.Op.CheckedNeg(a) if e.scalars => "ineg(" + reg(e, a) + "," + s + ")",
     ir.Op.CheckedNeg(a) => "negate(" + v(e, a) + ",-64," + s + ")",
-    ir.Op.Compare(c, a, b) => binary(e, a, compare(c), b, s),
+    ir.Op.Compare(c, a, b) => binary(e, a, compare(c), b, s, i.result.id),
     ir.Op.Not(a) => "!" + v(e, a),
     ir.Op.Call(target, args, _) => {
       if !e.webgpu {
@@ -565,6 +594,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Length(x) => match type_of(e, x) {
       ir.Ty.String => "BigInt((scalars(" + v(e, x) + ") ?? " + v(e, x) + ").length)",
       ir.Ty.StrView => "BigInt((scalars(" + v(e, x) + ") ?? " + v(e, x) + ").length)",
+      _ if e.scalars => reg(e, x) + ".length",
       _ => "BigInt(" + reg(e, x) + ".length)",
     },
     ir.Op.Index(x, k) => {
@@ -584,10 +614,13 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Text(text) => quote(text),
     ir.Op.ByteLength(x) => "BigInt(textSize(" + v(e, x) + "))",
     ir.Op.Update(source, index, value) => {
-      let put = if e.webs.contains_key(source) && e.webs.get(source) == e.webs.get(i.result.id) { "coreUpdate" } else { "replace" }
-      put + "(" + reg(e, source) + "," + reg(e, index) + "," + v(e, value) + "," + s + ")"
+      let args = reg(e, source) + "," + reg(e, index) + "," + v(e, value) + "," + s
+      match e.webs.get(source) {
+        Some(w) if e.webs.get(i.result.id) == Some(w) => "coreUpdate(" + args + "," + owned(w) + ")",
+        _ => "replace(" + args + ")",
+      }
     },
-    ir.Op.Push(x, y) if e.webs.contains_key(x) && e.webs.get(x) == e.webs.get(i.result.id) => "corePush(" + reg(e, x) + "," + v(e, y) + "," + s + ")",
+    ir.Op.Push(x, y) if e.webs.contains_key(x) && e.webs.get(x) == e.webs.get(i.result.id) => "corePush(" + reg(e, x) + "," + v(e, y) + "," + s + "," + owned(e.webs.get(x).unwrap()) + ")",
     // ADR 0298 raw-output comparisons use the Stage 0 library special cases.
     ir.Op.Push(x, y) if e.raw && (t == ir.Ty.Array(ir.Ty.F64) || t == ir.Ty.Array(ir.Ty.F32)) && ["<prelude>.array_filled", "std.linalg.Matrix.add", "std.linalg.Matrix.sub", "std.linalg.Matrix.scale", "std.linalg.Matrix.transpose", "std.linalg.Matrix.mul_vec"].contains(display_name(e.f.signature.item.name)) => "ownedMethod(ctx," + v(e, x) + ",'push',[" + v(e, y) + "]," + s + ")",
     ir.Op.Push(x, y) => "array([..." + reg(e, x) + "," + v(e, y) + "]," + s + ")",
@@ -658,7 +691,18 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
     if e.scalars {
       if let ir.Op.Literal(ir.Literal.F64(_)) = i.op { continue }
     }
-    m = line(m, span, reg(e, i.result.id) + "=" + expr(e, i)? + ";")
+    let mut rhs = expr(e, i)?
+    if e.scalars && i.result.ty == ir.Ty.Int {
+      match i.op {
+        ir.Op.Call(_, _, _) | ir.Op.Index(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Intrinsic(_, _) | ir.Op.ByteLength(_) | ir.Op.Length(_) => { rhs = "norm(" + rhs + ")" },
+        _ => {},
+      }
+    }
+    m = line(m, span, reg(e, i.result.id) + "=" + rhs + ";")
+    // A successful growth instruction always produces a private buffer.
+    if let Some(w) = e.webs.get(i.result.id) {
+      m = line(m, span, owned(w) + "=true;")
+    }
   }
   let t = b.terminator.unwrap()
   let ts = t.span
@@ -729,6 +773,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   } else {
     m = line(m, s, state + "; const r=[];")
   }
+  if e.webs.len() > 0 { m = line(m, s, "const $owned=[];") }
   if core_opt.barrier(item.name) {
     m = line(m, s, "benchSink.set(benchSink, args[0]);")
   }

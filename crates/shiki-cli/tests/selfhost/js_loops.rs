@@ -42,21 +42,56 @@ fn linear_array_work_and_exact_numeric_results() {
     assert!(functions.contains("=coreAdd("));
     assert!(functions.contains("=coreInt(big("));
     assert!(functions.contains("=canonF64("));
+    assert!(functions.contains("=isub("));
+    assert!(functions.contains("=norm($f"));
+    assert!(functions.contains("=false,$r"));
     // Count elements copied, not wall time. The same check runs on slow CI
     // hosts and catches a quadratic copy inside a nominally owned loop.
     let instrumented = format!(
         "{code}\n{}",
         r#"
-let copied = 0, pushes = 0, writes = 0;
+let copied = 0, pushes = 0, writes = 0, scanned = 0;
+const histogram = countDepths, originalAggregate = aggregate;
+countDepths = a => { scanned += a.length; return histogram(a); };
+aggregate = (v,parts,s) => { scanned += parts.length; return originalAggregate(v,parts,s); };
 const buffer = coreBuffer, append = corePush, put = coreUpdate, make = array;
 coreBuffer = a => { copied += a.length; return buffer(a); };
 array = (a,s) => { copied += a.length; return make(a,s); };
 corePush = (...args) => { pushes++; return append(...args); };
 coreUpdate = (...args) => { writes++; return put(...args); };
 export function counts() {
-  const result = [copied, pushes, writes];
-  copied = pushes = writes = 0;
+  const result = [copied, pushes, writes, scanned];
+  copied = pushes = writes = scanned = 0;
   return result;
+}
+export function checks(assert) {
+  const s = "0:1:2";
+  const none = variant("None", [], s);
+  let deep = none;
+  for (let i = 1; i < VALUE_LIMIT - 1; i++) deep = variant("Some", [deep], s);
+  const a = array([deep, deep], s);
+  const tooDeep = () => variant("Some", [a], s);
+  coreUpdate(a, 0, none, s, true);
+  assert.throws(tooDeep, { code: "SHK-R005", span: s });
+  coreUpdate(a, 1, none, s, true);
+  assert.equal(tooDeep()[depth], 3);
+  corePush(a, deep, s, true);
+  assert.throws(tooDeep, { code: "SHK-R005", span: s });
+  coreUpdate(a, 2, none, s, true);
+  assert.equal(tooDeep()[depth], 3);
+  const xs = array([1.0], s);
+  const ys = coreUpdate(xs, 0, 1.01, s, false);
+  assert.equal(xs[0], 1);
+  assert.equal(ys[0], 1.01);
+  assert.equal(at(ys, 0n, s), 1.01);
+  for (const i of [-1, 0.5, 1n, 9007199254740993n]) {
+    assert.throws(() => coreUpdate(ys, i, 0, s, true), { code: "SHK-R007" });
+    assert.throws(() => at(ys, i, s), { code: "SHK-R007" });
+  }
+  assert.equal(coreInt(7n, s), 7);
+  assert.equal(coreInt(9007199254740993n, s), 9007199254740993n);
+  assert.equal(idiv(-1, 2, s), 0);
+  assert.equal(ineg(0, s), 0);
 }
 "#
     );
@@ -78,7 +113,26 @@ for (const n of [8000, 32000]) {
     assert.equal(writes, run === m.updates ? n : 0);
   }
 }
+for (const n of [8000, 32000]) {
+  assert.equal(await m.lookups(BigInt(n)), BigInt(n+2));
+  const [reads, , writes] = m.counts();
+  assert.equal(writes, 1);
+  assert.ok(reads <= 2*n, String(reads));
+  assert.equal(await m.conditional(BigInt(n)), BigInt(4*n+n/1000));
+  const [copies, pushes] = m.counts();
+  assert.equal(pushes, n+n/1000);
+  assert.ok(copies <= (1+n/1000)*(n+n/1000), String(copies));
+  assert.equal(await m.shrinks(BigInt(n)), BigInt(n));
+  const [buffers, , replacements, scanned] = m.counts();
+  assert.equal(replacements, n);
+  assert.ok(buffers <= 2*n && scanned <= 3*n, String([buffers, scanned]));
+}
+assert.equal(await m.soa(4000n), 57.25);
+const [soa, , updates] = m.counts();
+assert.equal(updates, 2*4000*150);
+assert.ok(soa <= 3*4000, String(soa));
 assert.equal(await m.lcg(2000000n), 998878813n);
+m.checks(assert);
 "#,
         ])
         .output()
@@ -144,8 +198,14 @@ fn loop_integer_boundaries_and_diagnostics() {
         ("Int.MAX", "x + 1", Some("SHK-R001")),
         ("Int.MIN", "x + -1", Some("SHK-R001")),
         ("Int.MIN", "x / -1", Some("SHK-R001")),
+        ("Int.MIN", "-x", Some("SHK-R001")),
+        ("Int.MIN", "x - 1", Some("SHK-R001")),
+        ("9007199254740993", "x - 2", None),
+        ("-9007199254740991", "x / 7", None),
         ("Int.MIN", "x % -1", Some("SHK-R001")),
         ("Int.MAX", "x * 2", Some("SHK-R001")),
+        ("Int.MAX", "(x * 2 + 1) % 7", Some("SHK-R001")),
+        ("Int.MAX", "(x * 1 + 1) % 7", Some("SHK-R001")),
         ("-11", "x / 3", None),
         ("-11", "x % 3", None),
         ("7", "x / 0", Some("SHK-R002")),
@@ -164,7 +224,13 @@ fn main() effects {{ Console }} {{
   println(calc({initial}, 2))
 }}"
         );
-        compare(tmp.path(), &src, trap);
+        let code = compare(tmp.path(), &src, trap);
+        if expr == "-x" {
+            assert!(code.contains("=ineg("));
+        }
+        if expr.contains(" / ") {
+            assert!(code.contains("=idiv("));
+        }
     }
 }
 
@@ -212,4 +278,50 @@ fn main() effects { Console } {
         let code = compare(tmp.path(), &src, Some("SHK-R007"));
         assert!(code.contains("switch (pc)"));
     }
+}
+
+#[test]
+fn large_recursive_loop_uses_a_register_array_on_the_default_node_stack() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let src = format!(
+        "pub fn recurse(n: Int) -> Int {{
+  let mut x = 0
+  for i in 0..<1 {{
+    {}
+  }}
+  if n == 0 {{ return x }}
+  recurse(n - 1) + x
+}}
+fn main() effects {{ Console }} {{ println(recurse(3)) }}",
+        "x += n + i\n    ".repeat(60)
+    );
+    let code = compare(tmp.path(), &src, None);
+    let body = code.split_once("function $f0(").unwrap().1;
+    assert!(
+        body.split_once("ctx.name=")
+            .unwrap()
+            .0
+            .contains("const r=[]")
+    );
+    let out = Command::new("node")
+        .current_dir(tmp.path())
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+import { recurse } from './loops.mjs';
+assert.equal(await recurse(1500n), 60n * 1500n * 1501n / 2n);
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

@@ -559,41 +559,55 @@ function numericOp(ctx, name, args, span) {
   }
 }
 const numericLanes = Symbol("numeric lanes");
+// Keep the Array protocol for general consumers. Indexed Core operations
+// share this storage with the proxy, including after growth or widening.
+const laneStorage = new WeakMap();
+function laneRead({ lanes, width }, i) {
+  return width === 1 ? lanes[i] : makeComplex(lanes[2 * i], lanes[2 * i + 1], undefined);
+}
+function laneWrite(data, i, v) {
+  const { width, target } = data;
+  let lanes = data.lanes;
+  const at = i * width;
+  // Keep the exact payload if a previously narrow array acquires its
+  // first wider scalar.
+  if (width === 1 && lanes instanceof Float32Array && !fitsBinary32(v))
+    lanes = data.lanes = new Float64Array(lanes);
+  if (at + width > lanes.length) {
+    const grown = new lanes.constructor(Math.max(8, lanes.length * 2, at + width));
+    grown.set(lanes);
+    lanes = data.lanes = grown;
+  }
+  if (width === 1) lanes[at] = v;
+  else { lanes[at] = v.re; lanes[at + 1] = v.im; }
+  if (i >= target.length) target.length = i + 1;
+}
 function laneArray(lanes, width, size) {
   const target = new Array(size);
   target[depth] = 1;
+  const data = { target, lanes, width };
   const index = k => typeof k === "string" && String(k >>> 0) === k && k !== "4294967295";
-  return new Proxy(target, {
+  const proxy = new Proxy(target, {
     has(a, k) { return index(k) ? +k < a.length : k in a; },
     get(a, k) {
-      if (k === numericLanes) return { lanes, width };
+      if (k === numericLanes) return data;
       if (k === "slice") return (start = 0, end = a.length) => {
         const bound = x => x < 0 ? Math.max(0, a.length + x) : Math.min(x, a.length);
         const lo = bound(start), hi = Math.max(lo, bound(end));
-        return laneArray(lanes.slice(width * lo, width * hi), width, hi - lo);
+        return laneArray(data.lanes.slice(width * lo, width * hi), width, hi - lo);
       };
       if (!index(k)) return a[k];
       if (+k >= a.length) return undefined;
-      return width === 1 ? lanes[k] : makeComplex(lanes[2 * k], lanes[2 * k + 1], undefined);
+      return laneRead(data, +k);
     },
     set(a, k, v) {
-      if (!index(k)) { a[k] = v; return true; }
-      const at = +k * width;
-      // Core also uses Number for F64. Keep its exact payload if a
-      // previously narrow array acquires its first wider scalar.
-      if (width === 1 && lanes instanceof Float32Array && !fitsBinary32(v))
-        lanes = new Float64Array(lanes);
-      if (at + width > lanes.length) {
-        const grown = new lanes.constructor(Math.max(8, lanes.length * 2, at + width));
-        grown.set(lanes);
-        lanes = grown;
-      }
-      if (width === 1) lanes[at] = v;
-      else { lanes[at] = v.re; lanes[at + 1] = v.im; }
-      if (+k >= a.length) a.length = +k + 1;
+      if (!index(k)) a[k] = v;
+      else laneWrite(data, +k, v);
       return true;
     }
   });
+  laneStorage.set(proxy, data);
+  return proxy;
 }
 function fitsBinary32(x) { return typeof x === "number" && Object.is(x, Math.fround(x)); }
 function f32Array(xs) { return laneArray(Float32Array.from(xs), 1, xs.length); }
@@ -955,14 +969,19 @@ function enumMapFromFn(ctx, name, variants, fn, span) {
 // arithmetic, ADR 0126), or -1 when it is out of bounds.
 function slot(values, index) {
   const i = typeof index === "number" ? index : index >= 0n && index < 4294967296n ? Number(index) : -1;
-  return i >= 0 && i < values.length ? i : -1;
+  return Number.isInteger(i) && i >= 0 && i < values.length ? i : -1;
 }
-function at(values, index, span) {
-  if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
-  if (values.soa) return soaRow(values, soaBounds(values, index, span), span);
+function checkedSlot(values, index, span) {
   const i = slot(values, index);
   if (i < 0) fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
-  return values[i];
+  return i;
+}
+function at(values, index, span) {
+  const data = laneStorage.get(values);
+  if (data) return laneRead(data, checkedSlot(data.target, index, span));
+  if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
+  if (values.soa) return soaRow(values, soaBounds(values, index, span), span);
+  return values[checkedSlot(values, index, span)];
 }
 function replace(values, index, value, span) {
   if (values.enumMap !== undefined) {
@@ -977,32 +996,62 @@ function replace(values, index, value, span) {
   copy[slot(values, index)] = value;
   return array(copy, span);
 }
-// Core copies an array once on entry to a non-escaping loop web. The
-// private buffer never carries the legacy emitter's OWNED flag across calls.
+// The emitter tracks ownership per growth web, independently of the
+// legacy OWNED flag. A shared read costs nothing until the next write.
 function coreBuffer(a) {
-  if (!plainArray(a)) return a;
   const copy = a.slice();
   copy[depth] = a[depth];
   return copy;
 }
-function corePush(a, value, span) {
+// Count child depths only when replacing a deepest child by a shallower
+// one. Each private buffer is scanned at most once, and its exact maximum
+// remains available to aggregate() and value.nests after every write.
+const depthCounts = new WeakMap();
+function countDepths(a) {
+  const counts = new Map();
+  for (const item of a) {
+    const d = item?.[depth] ?? 0;
+    counts.set(d, (counts.get(d) ?? 0) + 1);
+  }
+  depthCounts.set(a, counts);
+  return counts;
+}
+function corePush(a, value, span, owned) {
   // The first element selects ordinary storage or typed numeric lanes.
   if (!a.length || !plainArray(a)) return array([...a, value], span);
+  if (!owned) a = coreBuffer(a);
   deepen(a, value, span);
+  const counts = depthCounts.get(a);
+  if (counts) {
+    const d = value?.[depth] ?? 0;
+    counts.set(d, (counts.get(d) ?? 0) + 1);
+  }
   a.push(value);
   return a;
 }
-function coreUpdate(a, index, value, span) {
-  if (!plainArray(a)) return replace(a, index, value, span);
-  if (typeof index === "number" && !Number.isSafeInteger(index))
-    fail(span, "SHK-R007", "index " + index + " out of bounds for length " + a.length);
-  const old = at(a, index, span);
-  const previous = old?.[depth] ?? 0;
-  const shrinks = previous + 1 === a[depth] && previous > (value?.[depth] ?? 0);
-  deepen(a, value, span);
-  a[slot(a, index)] = value;
-  // Unlike append, replacement can remove the last deepest element.
-  return shrinks ? aggregate(a, a, span) : a;
+function coreUpdate(a, index, value, span, owned) {
+  const data = laneStorage.get(a);
+  if (!data && !plainArray(a)) return replace(a, index, value, span);
+  const i = checkedSlot(data ? data.target : a, index, span);
+  if (!owned) a = coreBuffer(a);
+  if (data) {
+    laneWrite(owned ? data : laneStorage.get(a), i, value);
+    return a;
+  }
+  const previous = a[i]?.[depth] ?? 0;
+  const next = value?.[depth] ?? 0;
+  if (previous !== next) {
+    deepen(a, value, span);
+    let counts = depthCounts.get(a);
+    if (!counts && previous + 1 === a[depth] && next < previous) counts = countDepths(a);
+    if (counts) {
+      counts.set(next, (counts.get(next) ?? 0) + 1);
+      counts.set(previous, counts.get(previous) - 1);
+      while (!counts.get(a[depth] - 1)) a[depth]--;
+    }
+  }
+  a[i] = value;
+  return a;
 }
 // Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
 // fields and std.order.Reverse into a Descending wrapper.
@@ -1905,14 +1954,14 @@ function norm(x) {
 function big(x) { return typeof x === "number" ? BigInt(x) : x; }
 // Core uses BigInt for every product. Guard sums *before* performing a
 // Number addition, and check the full signed result before any later use.
-function coreInt(x, span) {
+function coreInt(x, span, wide = false) {
   if (BigInt.asIntN(64, x) !== x) fail(span, "SHK-R001", "integer overflow");
-  return x;
+  return wide ? x : norm(x);
 }
-function coreAdd(a, b, span) {
+function coreAdd(a, b, span, wide = false) {
   if (typeof a === "number" && typeof b === "number" &&
       (b >= 0 ? a <= SAFE_INT - b : a >= -SAFE_INT - b)) return a + b;
-  return coreInt(big(a) + big(b), span);
+  return coreInt(big(a) + big(b), span, wide);
 }
 function coreRem(a, b, span) {
   // A positive safe divisor bounds the exact BigInt remainder. Leave zero

@@ -51,6 +51,30 @@ pub fn counter(n: Int) -> Int {
   for _ in 0..<n { x += 1 }
   x
 }
+fn read(a: Array[Int], i: Int) -> Int { a[i] }
+pub fn lookups(n: Int) -> Int {
+  let mut a = Array.filled(n, 1)
+  let mut sum = 0
+  for i in 0..<n {
+    sum += read(a, i)
+    if i == 0 { a[0] = 2 }
+  }
+  sum + a[0]
+}
+pub fn conditional(n: Int) -> Int {
+  let mut a = Array.filled(n, 1)
+  let mut sum = 0
+  for i in 0..<n {
+    sum += read(a, i) + read(a, i) + read(a, i)
+    if i % 1000 == 0 { a = a.push(i) }
+  }
+  sum + a.len()
+}
+pub fn shrinks(n: Int) -> Int {
+  let mut a: Array[Option[(Int, Int)]] = Array.filled(n, Some((1, 2)))
+  for i in 0..<n { a[i] = None }
+  match a[n - 1] { Some(_) => 0, None => a.len() }
+}
 fn main() effects { Console } {
   println(pushes(8000))
   println(pushes(32000))
@@ -61,4 +85,7 @@ fn main() effects { Console } {
   println(lcg(2000000))
   println(logistic(2000000))
   println(counter(2000000))
+  println(lookups(80000))
+  println(conditional(80000))
+  println(shrinks(32000))
 }

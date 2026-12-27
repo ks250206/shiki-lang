@@ -31,8 +31,27 @@ fn nested(n: Int, stop: Option[Int]) -> Int {
   }
   acc
 }
+fn swaps(n: Int) effects { Console } {
+  let mut a = [1]
+  let mut b = [2]
+  let mut old = a
+  for i in 0..<n {
+    a = a.push(i)
+    b[0] = i
+    if i == 1 { old = a }
+    if i % 2 == 0 {
+      let temp = a
+      a = b
+      b = temp
+    }
+    a[0] = i + 10
+    b = b.push(i + 20)
+    println((a, b, old))
+  }
+}
 fn main() effects { Console } {
   snapshots([8], 4)
+  swaps(6)
   println(nested(8, Some(12)))
   println(nested(8, None))
 }
