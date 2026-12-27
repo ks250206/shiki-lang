@@ -1861,9 +1861,10 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
   after_lexing(sources, modules)
 }
 
-// The package driver already checked lexical_reason for every source
-// during import discovery, including on an exact-source cache hit.
-pub fn after_lexing(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
+// Call only after lexical_reason returned "" for every source, either
+// directly or via an exact-source import cache hit. Other callers must
+// use package_reason so lexical requirements cannot be skipped.
+pub(pkg) fn after_lexing(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
   let env = build_type_env_modules(modules)
   // Resolve static traits in their declaring modules, including inherited
   // methods across imports. The loader has marked witnessed type arguments.
