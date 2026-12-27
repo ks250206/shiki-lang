@@ -10,7 +10,6 @@ import ast.{Expr, ExprKind, Function, Pattern, Program, Statement, Syntax, TypeE
 import lexer
 import parser
 import resolve
-import types as source_types
 
 fn effect_name(words: Array[String], kinds: Array[lexer.Kind], k: Int) -> Bool {
   kinds[k] == lexer.Kind.Ident && words[k].chars().first().is_some_and(fn(c: Char) { c.is_uppercase() })
@@ -1762,7 +1761,7 @@ fn path_makes(x: Scan, start: Int, end: Int, handles: Set[String]) -> Bool {
 
 // A trait receiver has no hidden witness. Only a static call through a
 // bound parameter or passing it to a witnessed generic needs specialization.
-fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[String], witnessed: Set[String], typed: Array[(resolve.Loc, source_types.Ty)]) -> Bool {
+fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[String], witnessed: Set[String]) -> Bool {
   let p = md.program
   for i in p.impls {
     if i.interface.is_none() { continue }
@@ -1782,57 +1781,66 @@ fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[Stri
       while let Some(id) = pending.last() {
         let e = p.arena[id]
         pending = pending[0..<pending.len() - 1].concat(e.children)
-        let name = match e.kind {
+        let candidates = match e.kind {
           Syntax.Expr(ExprKind.Call(n)) => {
-            if let Some((owner, _)) = n.text.split_once(".") {
+            // The parser qualifies associated functions as T@default,
+            // T@parse, etc. Other namespaces can retain a dot.
+            if let Some((owner, _)) = n.text.replace("@", ".").split_once(".") {
               if params.contains(owner) {
                 return true
               }
             }
-            n.text
+            if n.text == "@parse" || n.text == "@default" { [n.text] } else { resolve_candidates(env, idx, n.text) }
           },
-          Syntax.Expr(ExprKind.Method(n)) => {
-            if let Syntax.Expr(ExprKind.Var(owner)) = p.arena[e.children[0]].kind {
-              if params.contains(owner.text) {
-                return true
-              }
+          _ => {
+            let (receiver, member) = match e.kind {
+              Syntax.Expr(ExprKind.Method(n)) => (e.children[0], n.text),
+              // As in infer.explicit_method, self.d[U](x) is an application
+              // of an indexed field until the checker resolves the method.
+              Syntax.Expr(ExprKind.Apply) => {
+                let index = p.arena[e.children[0]]
+                if index.kind != Syntax.Expr(ExprKind.Index) { continue }
+                let field = p.arena[index.children[0]]
+                match field.kind {
+                  Syntax.Expr(ExprKind.Field(n)) => (field.children[0], n.text),
+                  _ => continue,
+                }
+              },
+              _ => continue,
             }
-            n.text
+            let owner = match p.arena[receiver].kind { Syntax.Expr(ExprKind.Var(v)) => v.text, _ => "" }
+            if params.contains(owner) {
+              return true
+            }
+            let method = "@" + member
+            let q = if owner == "self" { md.prefix + resolve.head(i.target) + method } else { method }
+            if witnessed.contains(q) {
+              return true
+            }
+            if member != "parse" { continue }
+            ["@parse"]
           },
-          _ => continue,
         }
         let mut pos = 0
-        let mut arg = 0
         for child in e.children {
-          let node = p.arena[child]
-          if let Syntax.Annotation(t) = node.kind {
+          if let Syntax.Annotation(t) = p.arena[child].kind {
             if type_mentions_param(t, params) {
-              if name == "parse" {
-                return true
-              }
-              for q in resolve_candidates(env, idx, name) {
-                if witnessed.contains(q + "#" + pos.to_string()) {
+              for q in candidates {
+                if q == "@parse" || q == "@default" || witnessed.contains(q + "#" + pos.to_string()) {
                   return true
                 }
               }
             }
             pos += 1
-          } else if pos == 0 {
-            // With no written type arguments, use the checked type of an
-            // argument that supplies a witness, e.g. read(self.marker).
-            for q in resolve_candidates(env, idx, name) {
-              if !witnessed.contains(q + ":" + arg.to_string()) { continue }
-              for (at, actual) in typed {
-                if at.file == md.file && at.start == node.span.start && at.end == node.span.end {
-                  for key in params {
-                    if source_types.names_param(actual, key) {
-                      return true
-                    }
-                  }
-                }
-              }
+          }
+        }
+        // The preflight query runs before inference. A hidden argument can
+        // come from a nested input, the receiver or the expected result.
+        if pos == 0 {
+          for q in candidates {
+            if witnessed.contains(q) {
+              return true
             }
-            arg += 1
           }
         }
       }
@@ -1843,7 +1851,7 @@ fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[Stri
 
 // Authoritative Stage B check over the full expanded package (including
 // imports, dependencies, macro expansions and generated declarations).
-pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.Module], typed: Array[(resolve.Loc, source_types.Ty)]) -> String {
+pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
   for (_, source) in sources {
     let lex = lexical_reason(source)
     if lex != "" {
@@ -1866,13 +1874,22 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
         for param in sig.params {
           if param.name.text == "@" + key {
             let q = md.prefix + sig.name.text
-            // # indexes type arguments, : indexes value arguments.
-            witnessed = witnessed.insert(q + "#" + j.to_string())
-            for k in 0..<sig.params.len() {
-              if let Some(t) = sig.params[k].annotation {
-                if resolve.head(t) == key { witnessed = witnessed.insert(q + ":" + k.to_string()) }
-              }
-            }
+            // Retain both the callee and each witnessed type position.
+            witnessed = witnessed.insert(q).insert(q + "#" + j.to_string())
+          }
+        }
+      }
+    }
+    for i in md.program.impls {
+      if i.interface.is_some() { continue }
+      for m in i.methods {
+        for param in m.signature.params {
+          if param.name.text.starts_with("@") {
+            // Resolve self calls against their owner. For other receivers
+            // the type is not yet known, so retain the method name as well.
+            let method = "@" + m.signature.name.text
+            witnessed = witnessed.insert(md.prefix + resolve.head(i.target) + method).insert(method)
+            break
           }
         }
       }
@@ -1897,7 +1914,7 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
     if ast_reason != "" {
       return ast_reason
     }
-    if forwards_static(env, idx, md, statics, witnessed, typed) {
+    if forwards_static(env, idx, md, statics, witnessed) {
       return "static bound on a trait receiver"
     }
     if program_has_local_affine(env, idx, md.program) {

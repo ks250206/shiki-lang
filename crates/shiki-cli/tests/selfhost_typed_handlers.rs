@@ -411,6 +411,113 @@ impl Context {
 }
 
 #[test]
+fn static_receiver_calls_before_type_inference() {
+    use shiki_compiler::stage2_query;
+
+    let stage = stage();
+    if !cfg!(shiki_embedded_stage2) && stage.is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (bound, helper, body, expected) in [
+        ("Default", "", "T.default()", "0\n"),
+        ("Parse", "", "raw.parse[T]().unwrap()", "42\n"),
+        ("Parse", "", "T.parse(raw).unwrap()", "42\n"),
+        (
+            "Default",
+            "fn first[T: Default](xs: Array[T]) -> T { xs.first().unwrap_or(T.default()) }",
+            "first(self.items)",
+            "42\n",
+        ),
+        (
+            "Default",
+            "fn or_default[T: Default](v: Option[T]) -> T { v.unwrap_or(T.default()) }",
+            "or_default(self.v)",
+            "42\n",
+        ),
+        (
+            "Default",
+            "fn make[T: Default]() -> T { T.default() }",
+            "let x: T = make()\n    x",
+            "0\n",
+        ),
+        (
+            "Default",
+            "impl[T: Default] Adapter[T] { fn d(self: Self) -> T { T.default() } }",
+            "self.d()",
+            "0\n",
+        ),
+        (
+            "Default",
+            "impl[T: Default] Adapter[T] { fn d[U](self: Self, _other: U) -> T { T.default() } }",
+            "self.d[Int](1)",
+            "0\n",
+        ),
+        (
+            "Default",
+            "impl[T] Adapter[T] { fn d[U: Default](self: Self) -> U { U.default() } }",
+            "self.d[T]()",
+            "0\n",
+        ),
+        (
+            "Default",
+            "fn orr[T: Default](v: T, flag: Bool) -> T { if flag { T.default() } else { v } }",
+            "let v = self.item\n    orr(v, false)",
+            "42\n",
+        ),
+    ] {
+        let source = format!(
+            r#"trait Value {{ fn value(self: Self, raw: String) -> Int }}
+trait Key {{ fn key(self: Self) -> Int }}
+impl Key for Int {{ fn key(self: Self) -> Int {{ self }} }}
+struct Adapter[T] {{ item: T, items: Array[T], v: Option[T] }}
+{helper}
+impl[T: {bound} + Key] Value for Adapter[T] {{
+  fn value(self: Self, raw: String) -> Int {{
+    {body}.key()
+  }}
+}}
+fn main() effects {{ Console }} {{
+  let h: Adapter[Int] = Adapter {{ item: 42, items: [42], v: Some(42) }}
+  println(h.value("42"))
+}}
+"#
+        );
+        fs::write(dir.join("main.shiki"), &source).unwrap();
+        // The embedded CLI asks this question before it has a checked program.
+        let files = [("@".to_owned(), source)];
+        let reason = match &stage {
+            Some(bin) => stage2_query::query_requires_stage2_with_binary(bin, &files),
+            None => stage2_query::query_requires_stage2(&files),
+        }
+        .unwrap();
+        assert_eq!(
+            reason.as_deref(),
+            Some("static bound on a trait receiver"),
+            "{body}"
+        );
+        let run = |mut cmd: Command| {
+            let out = cmd
+                .current_dir(dir)
+                .args(["run", "main.shiki"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{body}: {out:?}");
+            assert_eq!(out.stdout, expected.as_bytes(), "{body}");
+        };
+        run(command(dir, false));
+        if let Some(bin) = &stage {
+            let mut standalone = Command::new(bin);
+            standalone
+                .env_remove("SHIKI_STAGE2_HANDOFF")
+                .env_remove("SHIKI_STAGE2_BIN");
+            run(standalone);
+        }
+    }
+}
+
+#[test]
 fn imported_static_bounds_and_unused_legacy_bounds() {
     if !cfg!(shiki_embedded_stage2) && stage().is_none() {
         return;
@@ -481,6 +588,10 @@ fn main() effects { Console } {
     for source in [
         plain.replace("read[T]()", "42"),
         format!("fn read[T]() -> Int {{ 42 }}\n{plain}"),
+        format!(
+            "fn read[T](_v: T) -> Int {{ 42 }}\n{}",
+            plain.replace("read[T]()", "read(self.marker)")
+        ),
     ] {
         fs::write(dir.join("main.shiki"), source).unwrap();
         let run = command(dir, false)

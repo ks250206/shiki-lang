@@ -350,7 +350,7 @@ pub async fn requires_stage2_request() -> Result[Unit, String] effects { Async, 
   }
   if reason == "" {
     match resolve.load(sources) {
-      Ok(modules) => { reason = stage2_req.package_reason(sources, modules, []) },
+      Ok(modules) => { reason = stage2_req.package_reason(sources, modules) },
       Err(_) => {
         for (_, text) in sources {
           if let Ok(tree) = parser.parse_with(text, []) {
@@ -372,7 +372,7 @@ fn confirm_stage2(pkg: Package) -> Package {
     return pkg
   }
   match resolve.load_with(pkg.sources, pkg.parsed) {
-    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules, []), ..pkg },
+    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules), ..pkg },
     Err(_) => pkg,
   }
 }
@@ -381,7 +381,7 @@ fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
   if pkg.stage2_reason != "" {
     return pkg
   }
-  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules, checked.types), ..pkg }
+  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules), ..pkg }
 }
 
 async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
