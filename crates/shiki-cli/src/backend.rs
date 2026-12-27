@@ -419,6 +419,21 @@ pub fn compile(
         output
     };
     if modules.iter().any(|m| m == "std.plot.export") {
+        // In a source checkout the fallback emitter would interpret the
+        // compiler itself on the entire renderer and its embedded fonts.
+        // Let auto run the already checked program instead. Builds and
+        // explicit Core requests still require the real emitter.
+        #[cfg(not(shiki_embedded_stage2))]
+        if run
+            && crate::pipeline::requested() == crate::pipeline::Requested::Auto
+            && compiled_emitter().is_none()
+        {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "native plot export requires a compiled Core emitter",
+            ));
+        }
         let request = package_core(sources, modules)?;
         object::publish(
             object::Program::Package {
@@ -551,16 +566,20 @@ fn is_compiled_stage2_binary(path: &Path) -> bool {
         )
 }
 
+#[cfg(not(shiki_embedded_stage2))]
+fn compiled_emitter() -> Option<Command> {
+    let binary = std::env::var_os("SHIKI_STAGE2_BIN")?;
+    (!crate::frontend::stage0_selected() && is_compiled_stage2_binary(Path::new(&binary)))
+        .then(|| Command::new(binary))
+}
+
 // The source-tree CLI can interpret the same WASI emitter as Stage 2.
 // Pass resolved source snapshots on stdin, without granting filesystem access.
 pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     let mut command = {
         #[cfg(not(shiki_embedded_stage2))]
-        if !crate::frontend::stage0_selected()
-            && let Some(binary) = std::env::var_os("SHIKI_STAGE2_BIN")
-            && is_compiled_stage2_binary(Path::new(&binary))
-        {
-            Command::new(binary)
+        if let Some(command) = compiled_emitter() {
+            command
         } else {
             let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
             if !driver.is_file() {
@@ -842,12 +861,25 @@ fn package_snapshot(
     wasm: Option<bool>,
 ) -> Fallible<String> {
     use shiki_compiler::compiler_host::{provider_source, wasm_source};
+    use std::collections::HashMap;
+    // The entry carries the alias table passed to resolve.load_with. Walk
+    // imports in that same package namespace, including bare library imports.
+    let edges: HashMap<_, _> = keys
+        .first()
+        .and_then(|key| key.split_once('\0'))
+        .map_or("", |(_, edges)| edges)
+        .split(',')
+        .filter_map(|edge| {
+            let (from, to) = edge.split_once('=')?;
+            Some((from.split_once(':')?, to))
+        })
+        .collect();
     // Match cli.gather's preorder. The portable facades import std.science
     // and std.wire. Core file IDs must follow the reachable imports of these
     // sources, including the implicit std.octets import.
     // std.plot.export and std.signal also pull in hash and time. Use their
     // portable facades before checking the whole numeric package.
-    let inputs: std::collections::HashMap<_, _> = keys
+    let inputs: HashMap<_, _> = keys
         .iter()
         .zip(sources)
         .map(|(key, (path, text))| {
@@ -890,11 +922,11 @@ fn package_snapshot(
         } else {
             let &(local, path, text) = inputs
                 .get(module.as_str())
-                .ok_or_else(|| err("missing WASI source"))?;
+                .ok_or_else(|| err(format!("missing source for module `{module}`")))?;
             (local, path.to_owned(), text)
         };
         if text.contains('\0') {
-            return Err(err("invalid WASI source"));
+            return Err(err(format!("invalid source for module `{module}`")));
         }
         if module != "std.octets"
             && (text.contains("Bytes") || text.contains("ByteBuf"))
@@ -904,12 +936,21 @@ fn package_snapshot(
         {
             pending.push("std.octets".to_owned());
         }
-        pending.extend(
-            shiki_syntax::parse_imports(text)?
-                .into_iter()
-                .rev()
-                .map(|i| i.path),
-        );
+        let owner = local.rsplit_once('#').map_or("", |(_, id)| id);
+        for import in crate::imports::parse_imports(text)?.into_iter().rev() {
+            let name = import.path;
+            let (prefix, rest) = name.split_once('.').unwrap_or((&name, "lib"));
+            let (id, path) = match edges.get(&(owner, prefix)) {
+                Some(&id) => (id, rest),
+                None if name.starts_with("std.") || name.starts_with("wit.") => ("", name.as_str()),
+                None => (owner, name.as_str()),
+            };
+            pending.push(if id.is_empty() {
+                path.to_owned()
+            } else {
+                format!("#{id}.{path}")
+            });
+        }
         fields.extend([module, local.to_owned(), path, text.to_owned()]);
     }
     Ok(fields.join("\0"))
@@ -1080,6 +1121,47 @@ pub(crate) use bundle::{publish as publish_bundle, run_wasi};
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn package_snapshot_preserves_owners_and_deduplicates_qualified_imports() {
+        // Exercise the snapshot even when a source-only native run takes
+        // the evaluator fallback. Both packages have a module named data.
+        let mut project = crate::Project::file("app/main.shiki");
+        let mut dep = project.packages[0].clone();
+        dep.src = "dep".into();
+        project.packages.push(dep);
+        project.packages[0].deps.insert("sensor".into(), 1);
+        let mut report = crate::LoadReport::default();
+        let mut sources = vec![("app/main.shiki".into(), String::new())];
+        crate::load_snapshot(
+            &project,
+            &mut sources,
+            "import sensor\nimport sensor.data as other\nimport data\nfn main() {}".into(),
+            false,
+            Some(&mut report),
+            |path| {
+                Ok(if path.ends_with("lib.shiki") {
+                    "import data\n"
+                } else {
+                    "module data\n"
+                }
+                .into())
+            },
+        )
+        .unwrap();
+        let snapshot = package_snapshot(&report.original, &report.modules, None).unwrap();
+        let fields: Vec<_> = snapshot.split('\0').collect();
+        let keys: Vec<_> = fields.chunks_exact(4).map(|f| (f[0], f[1])).collect();
+        assert_eq!(
+            keys,
+            [
+                ("@", ":sensor=1"),
+                ("#1.lib", "lib#1"),
+                ("#1.data", "data#1"),
+                ("data", "")
+            ]
+        );
+    }
 
     #[test]
     fn emitter_errors_keep_their_code_and_place() {

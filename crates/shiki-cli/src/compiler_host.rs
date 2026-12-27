@@ -1058,7 +1058,19 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         // a program that does not normalize reaches neither (ADR 0385).
         // The TIFF arm of plot export similarly needs the portable
         // SciFormat facade even when the requested format is PNG.
-        "Fs.read_text" if matches!(arg(0)?, "\0std:std.text" | "\0std:std.tiff") => {
+        // Core VM programs also need the explicit webformat import and the
+        // packet-based regex facade instead of the evaluator-only builtins.
+        "Fs.read_text"
+            if matches!(
+                arg(0)?,
+                "\0std:std.text"
+                    | "\0std:std.tiff"
+                    | "\0std:std.url"
+                    | "\0std:std.http"
+                    | "\0std:std.webformat"
+                    | "\0std:std.regex"
+            ) =>
+        {
             vec![provider_source(&arg(0)?[5..]).unwrap().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {

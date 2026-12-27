@@ -443,7 +443,11 @@ impl CoreVm {
         // are available. Reject unknown or mixed unsupported calls up front.
         if let Some(span) = p.provider_call() {
             let domains = p.provider_domains();
-            if domains.is_empty() || domains.iter().any(|d| !matches!(*d, "unicode" | "formats")) {
+            if domains.is_empty()
+                || domains
+                    .iter()
+                    .any(|d| !matches!(*d, "unicode" | "formats" | "pattern" | "binary"))
+            {
                 return Err(unsupported(span, "provider call"));
             }
         }

@@ -795,3 +795,64 @@ async fn main() effects { Async, Clock, Console } {
     );
     assert_eq!(out.stdout, b"42\n43\n");
 }
+
+#[test]
+fn codec_method_with_url_and_regex() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        eprintln!("skipping (no Stage 2 binary)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, imports, calls, expected) in [
+        (
+            "url",
+            "import std.url",
+            r#"println(url.decode("a%20b"))"#,
+            "Ok(42)\nOk(\"a b\")\n",
+        ),
+        (
+            "regex",
+            "import std.regex",
+            r#"println(regex.is_match("a", "a"))"#,
+            "Ok(42)\nOk(true)\n",
+        ),
+        // Both packet domains must work together. A failed replacement also
+        // passes the failed operation and all three operands to the provider.
+        (
+            "mixed",
+            "import std.webformat\nimport std.regex",
+            r#"println(webformat.form("application/x-www-form-urlencoded", [97, 61, 49], 64))
+  println(regex.replace_all("[", "baa", "t"))"#,
+            "Ok(42)\nOk([(\"a\", \"\", \"text/plain\", [49])])\nErr(\"invalid or oversized regex: unclosed character class\")\n",
+        ),
+    ] {
+        let src = format!(
+            r#"{imports}
+struct Body {{ raw: String }}
+impl Body {{
+  fn decode[T: Codec](self: Self) -> Result[T, String] {{ Json.decode(self.raw) }}
+}}
+fn main() effects {{ Console }} {{
+  let body = Body {{ raw: "42" }}
+  println(body.decode[Int]())
+  {calls}
+}}
+"#
+        );
+        fs::write(dir.path().join("main.shiki"), src).unwrap();
+        let trace = dir.path().join(format!("{name}.jsonl"));
+        let out = command(dir.path(), false)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["run", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(route["actualRoute"], "core", "{route}");
+    }
+}

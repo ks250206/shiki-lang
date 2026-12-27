@@ -3270,7 +3270,26 @@ fn load_snapshot(
         package = id;
     }
     if let Some(r) = report.as_deref_mut() {
-        r.modules.push("@".into());
+        // resolve.load_with reads dependency edges from the entry key.
+        // The root package has the empty id, including for back edges.
+        let owner = |id: usize| {
+            if id == 0 {
+                String::new()
+            } else {
+                id.to_string()
+            }
+        };
+        let mut edges = Vec::new();
+        for (from, package) in project.packages.iter().enumerate() {
+            for (alias, &to) in &package.deps {
+                edges.push(format!("{}:{alias}={}", owner(from), owner(to)));
+            }
+        }
+        r.modules.push(if edges.is_empty() {
+            "@".into()
+        } else {
+            format!("@\0{}", edges.join(","))
+        });
         r.original.push((sources[0].0.clone(), source.clone()));
     }
     #[cfg(not(target_family = "wasm"))]
@@ -3433,11 +3452,14 @@ fn load_snapshot(
                 content.push_str(extension);
             }
             if let Some(r) = report.as_deref_mut() {
-                r.modules.push(
-                    modules
-                        .get(&(package, module.to_owned()))
-                        .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
-                );
+                // Use the linker's identity even when the first import was
+                // unqualified (e.g. journal inside the plot dependency).
+                r.modules
+                    .push(if package == 0 || module.starts_with("std.") {
+                        module.to_owned()
+                    } else {
+                        format!("#{package}.{module}\0{module}#{package}")
+                    });
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);

@@ -9,6 +9,101 @@ fn cli(args: &[&str]) -> Output {
     shiki_command().args(args).output().unwrap()
 }
 
+// The development CLI has no compiled emitter. A timeout must stop the
+// whole process group, including any accidentally spawned interpreter.
+#[cfg(all(target_os = "linux", not(shiki_embedded_stage2)))]
+#[test]
+fn native_auto_plot_export_finishes_without_interpreting_the_compiler() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), r##"import std.plot.export as out
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='89mm' height='60mm' viewBox='0 0 252.28 170.08'><rect width='252.28' height='170.08' fill='#ffffff'/><path d='M 20 150 L 230 20' stroke='#0072B2' stroke-width='2' fill='none'/></svg>"
+  let scene = out.parse_svg(svg)?
+  let pdf = out.export_bytes(scene, out.Pdf, 600)?
+  let eps = out.export_bytes(scene, out.Eps, 600)?
+  let png = out.export_bytes(scene, out.Png, 72)?
+  println("pdf=" + pdf.len().to_string() + " eps=" + eps.len().to_string() + " png=" + png.len().to_string())
+  Ok(())
+}
+"##).unwrap();
+    let run = |pipeline: &[&str]| {
+        let out = Command::new("timeout")
+            .current_dir(dir.path())
+            .arg(if cfg!(debug_assertions) { "30s" } else { "5s" })
+            .arg(env!("CARGO_BIN_EXE_shiki"))
+            .args(["run", "--target", "native"])
+            .args(pipeline)
+            .arg("main.shiki")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_PIPELINE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pipeline:?}: {out:?}");
+        out.stdout
+    };
+    let legacy = run(&["--pipeline", "legacy"]);
+    assert_eq!(legacy, b"pdf=5380 eps=592 png=2384\n");
+    assert_eq!(run(&[]), legacy);
+}
+
+#[test]
+fn native_package_resolves_siblings_in_each_dependency() {
+    let dir = tempdir().unwrap();
+    let write = |name: &str, source: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    };
+    write(
+        "app/shiki.toml",
+        "[package]\nname = \"manual\"\nversion = \"0.1.0\"\n[dependencies]\nsensors = { path = \"../dep\" }\n",
+    );
+    write(
+        "dep/shiki.toml",
+        "[package]\nname = \"sensors\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        "app/src/main.shiki",
+        r#"import battery
+import data
+import sensors
+import sensors.nested.reading as reading
+fn main() effects { Console } {
+  println(battery.value() + data.value() + sensors.value() + reading.value())
+}
+"#,
+    );
+    write("app/src/battery.shiki", "pub fn value() -> Int { 40 }");
+    write("app/src/data.shiki", "pub fn value() -> Int { 2 }");
+    write(
+        "dep/src/lib.shiki",
+        "import nested.reading\npub fn value() -> Int { reading.value() }",
+    );
+    write("dep/src/data.shiki", "pub fn value() -> Int { 4 }");
+    // The plot import selects the package emitter even for a scalar main.
+    write(
+        "dep/src/nested/reading.shiki",
+        "import std.plot.export as out\nimport data\npub fn value() -> Int { data.value() }",
+    );
+    let run = |args: &[&str]| {
+        let out = shiki_command()
+            .current_dir(dir.path())
+            .arg("run")
+            .args(args)
+            .arg("app")
+            .env_remove("SHIKI_PIPELINE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+    let expected = run(&[]);
+    assert_eq!(expected, b"50\n");
+    assert_eq!(run(&["--target", "native"]), expected);
+}
+
 #[test]
 fn rejects_unavailable_target_before_invoking_a_toolchain() {
     let out = cli(&[
