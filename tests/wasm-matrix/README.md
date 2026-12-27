@@ -45,3 +45,17 @@ CLI, a tool, a flag, a limit or the harness changed. `check --report` computes e
 recorded evidence, and also fails when the harness differs from the one that measured.
 `--only REGEX` measures some entries without writing a report. `--budget SECONDS` stops early.
 `check --strict` fails while any entry is unmet.
+
+## Release commitments
+
+The combined CI report must preserve all baseline passes (`--no-regressions`) and pass each
+entry in [required-pass-v0.14.json](required-pass-v0.14.json). Append exact manifest IDs,
+including any variant and target, when a Wave fixes a required program. Keep existing entries.
+The list can require an improvement while the committed baseline still records a gap.
+Check a candidate with:
+
+```console
+python3 scripts/wasm_matrix.py check --report target/wasm-matrix-combined.json --no-fallback --required-pass
+```
+
+Omit the report path to check the committed baseline. See [ADR 0447](../../specification/0447-wasm-matrix-policy-and-target-support.md).

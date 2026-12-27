@@ -156,6 +156,7 @@ def main(argv=None):
                         help="fail if any entry attempted automatic wasip1 interpreter fallback (ADR 0373)")
     parser.add_argument("--no-regressions", action="store_true",
                         help="fail if any entry that passed in --baseline regressed")
+    parser.add_argument("--required-pass", type=Path, help="JSON list of entries that must pass")
     parser.add_argument("--strict", action="store_true",
                         help="also fail while any entry in the matrix is unmet")
     args = parser.parse_args(argv)
@@ -172,6 +173,8 @@ def main(argv=None):
         strict=args.strict,
         root=matrix.ROOT,
     )
+    if args.required_pass and combined is not None and not problems:
+        problems += matrix.check_required_pass(combined, matrix.load(args.required_pass))
     if args.out and combined is not None:
         runner.write_report(combined, args.out)
     for problem in problems:

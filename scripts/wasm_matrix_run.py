@@ -27,14 +27,12 @@ import wasm_matrix as matrix
 ROOT = matrix.ROOT
 BUILD_LIMIT, RUN_LIMIT, NODE_STACK = 180, 60, 256
 BUILD_FLAGS = ["--pipeline", "auto", "--no-cache", "--format", "json"]
-WASI_GRANTS = {"files", "read_root", "create_root", "modify_root", "environment", "clock", "random",
-               "network", "dns", "udp", "http"}
 WASMTIME = ["-C", "cache=n", "-W",
             "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"]
 WASMGC_HOST = ROOT / "crates/shiki-cli/src/backend/wasmgc/host.mjs"
 # The bundled runner exports the address of the program it interprets (backend/bundle.rs).
 RUNNER_MARKERS = [b"SHIKI_BUNDLE"]
-VISIBLE = {"SHIKI_MATRIX_VISIBLE": "matrix value", "SHIKI_MODE": "matrix"}
+VISIBLE = {"HOME": "/matrix", "SHIKI_MATRIX_VISIBLE": "matrix value", "SHIKI_MODE": "matrix"}
 # The way `shiki run --target wasm-gc` starts its host (backend/wasmgc.js).
 NODE_RUNNER = """import { Worker, isMainThread, workerData } from "node:worker_threads";
 if (isMainThread) {
@@ -55,10 +53,15 @@ if (isMainThread) {
 """
 
 
+def execution_environment():
+    """Use the same snapshot for interpreter grants and Wasmtime value markers."""
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("SHIKI_")}, **VISIBLE}
+
+
 def execute(args, *, cwd, limit, stdin=b"", env=None):
     """Run a command in its own process group, so a timeout leaves nothing behind."""
-    full = {k: v for k, v in os.environ.items() if not k.startswith("SHIKI_")}
-    full.update(VISIBLE, **(env or {}))
+    full = execution_environment()
+    full.update(env or {})
     start = time.monotonic()
     try:
         p = subprocess.Popen([str(a) for a in args], cwd=cwd, env=full, stdin=subprocess.PIPE,
@@ -188,7 +191,7 @@ class Stage:
             self.policy = self.dir / "policy.json"
             self.policy.write_text(json.dumps(item["grants"]), encoding="utf-8")
         # The WASI policy (ADR 0335) refuses keys it does not know before it looks at the program.
-        known = {k: v for k, v in item.get("grants", {}).items() if k in WASI_GRANTS}
+        known = {k: v for k, v in item.get("grants", {}).items() if k in matrix.WASI_GRANTS}
         self.wasi_policy = None
         if known:
             self.wasi_policy = self.dir / "wasi-policy.json"
@@ -213,19 +216,71 @@ class Stage:
 
 
 def wasi_grants(grants, base):
-    """The Wasmtime arguments for a policy (ADR 0312 and 0335)."""
-    roots = {k: grants.get(f"{k}_root") for k in ("read", "create", "modify")}
-    if "files" in grants:
-        roots.update({k: grants["files"]["root"] for k in grants["files"]["allow"]})
-    args, fd = [], 3
+    """Mirror wasi_policy::snapshot for commands. P2 builds validate and embed destinations."""
+    def field(name, alias, default=None):
+        if name in grants and alias in grants:
+            raise ValueError(f"duplicate policy field {name}")
+        return grants.get(name, grants.get(alias, default))
+
+    roots = dict(read=grants.get("read_root"), create=grants.get("create_root"),
+                 modify=field("modify_root", "write_root"))
+    args, env = [], {}
+    if any(type(grants.get(k, False)) is not bool for k in ("clock", "random")):
+        raise ValueError("clock and random must be booleans")
+    if (files := grants.get("files")) is not None:
+        if (not isinstance(files, dict) or not isinstance(files.get("allow"), list) or not files["allow"]
+                or not isinstance(files.get("root"), str) or any(path is not None for path in roots.values())
+                or files.keys() - {"allow", "root", "temp"}):
+            raise ValueError("invalid files policy")
+        for name in files["allow"]:
+            if not isinstance(name, str) or name not in roots or roots[name] is not None:
+                raise ValueError(f"invalid or repeated permission {name}")
+            roots[name] = files["root"]
+        args.append("--env=SHIKI_WASI_UNIFIED=1")
+        if (area := files.get("temp")) is not None:
+            if not isinstance(area, str):
+                raise ValueError("invalid files.temp")
+            parts = area.split("/")
+            if not area or area.startswith("/") or ".." in parts or any(c in area for c in "\\:\0"):
+                raise ValueError("invalid files.temp")
+            args.append("--env=SHIKI_WASI_TEMP=" + "/".join(p for p in parts if p not in ("", ".")))
+    for key, setting, maximum in (("file_limit", "FILE_LIMIT", 64 << 20), ("timeout_ms", "TIMEOUT", 600_000)):
+        if (value := grants.get(key)) is not None:
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"invalid {key}")
+            args.append(f"--env=SHIKI_WASI_{setting}={value}")
+    if grants.get("system", []) != []:
+        if grants["system"] != ["platform"]:
+            raise ValueError("WASI supports only the platform system fact")
+        args.append("--env=SHIKI_WASI_PLATFORM=1")
+    fd = 3
     for name, path in roots.items():
         if path is not None:
-            args += [f"--dir={(base / path).resolve()}::/{name}", f"--env=SHIKI_WASI_{name.upper()}={fd}"]
+            if not isinstance(path, str) or "\0" in path:
+                raise ValueError(f"invalid {name} root")
+            host = (base / path).resolve()
+            if not path or not host.is_dir() or "::" in str(host) or str(host).endswith(":"):
+                raise ValueError(f"invalid {name} directory")
+            args += [f"--dir={host}::/{name}", f"--env=SHIKI_WASI_{name.upper()}={fd}"]
             fd += 1
-    for key in grants.get("environment", []):
-        args.append(f"--env=SHIKI_VALUE_{key}=" + ("1" + VISIBLE[key] if key in VISIBLE else "0"))
+    snapshot = execution_environment()
+    names = field("environment", "env", [])
+    if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
+        raise ValueError("invalid environment list")
+    for key in sorted(set(names)):
+        if not key or "=" in key or "\0" in key:
+            raise ValueError("invalid environment name")
+        name = f"SHIKI_VALUE_{key}"
+        value = snapshot.get(key)
+        try:
+            suffix = "=0" if value is None else "=2" if len(value.encode()) > 65536 else ""
+        except UnicodeEncodeError:
+            suffix = "=3"
+        if not suffix:
+            env[name] = "1" + value
+        args.append(f"--env={name}{suffix}")
     args += [f"--env=SHIKI_WASI_{k.upper()}=1" for k in ("clock", "random") if grants.get(k)]
-    return args
+    return args, env
 
 
 def wasi_interfaces(artifact, grants):
@@ -233,7 +288,7 @@ def wasi_interfaces(artifact, grants):
     a program without a grant must be refused by its own code (ADR 0337)."""
     data = artifact.read_bytes()
     args = ["-S", "http"] if b"wasi:http/" in data else []
-    if b"wasi:sockets/" in data and grants.get("network", grants.get("udp")):
+    if b"wasi:sockets/" in data and (grants.get("network") or grants.get("udp")):
         args += ["-S", "inherit-network"]
     if b"wasi:sockets/ip-name-lookup" in data and grants.get("dns"):
         args += ["-S", "allow-ip-name-lookup"]
@@ -429,15 +484,26 @@ def run_wasmgc(item, stage, artifact):
 
 
 def run_wasi(item, stage, artifact):
+    grants = item.get("grants", {})
+    with artifact.open("rb") as binary:
+        component = artifact_format(binary.read(8)) == "component"
+    if not component and any(grants.get(k) for k in ("network", "dns", "udp", "http")):
+        return failed("network requires --target wasip2", stage)
+    try:
+        args, env = wasi_grants(grants, stage.dir)
+    except ValueError as e:
+        return failed(str(e), stage)
+    services = ["-S", "cli-exit-with-code=y", *wasi_interfaces(artifact, grants)] if component else []
     return kept(execute(
         ["wasmtime", "run", *WASMTIME, "--env=SHIKI_DIAGNOSTIC_FORMAT=json",
-         *wasi_grants(item.get("grants", {}), stage.dir), *wasi_interfaces(artifact, item.get("grants", {})), artifact, *stage.args],
-        cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin), stage)
+         *services, *args, artifact, *stage.args],
+        cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin, env=env), stage)
 
 
 def run_http(item, stage, artifact):
     grants = item.get("grants", {})
-    extra = ["-S", "cli,inherit-network"] if grants.get("network") else ["-S", "cli=n"]
+    interfaces = wasi_interfaces(artifact, grants)
+    extra = ["-S", "cli" if "inherit-network" in interfaces else "cli=n", *interfaces]
     log = stage.dir / "serve.log"
     lines, start = [], time.monotonic()
     with log.open("wb") as sink:

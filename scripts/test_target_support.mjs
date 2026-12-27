@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { moduleTargetSupport } from '../docs/src/target-support.mjs'
+import { checkTargetSupport } from './check_target_support.mjs'
+
+const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+const report = JSON.parse(read('tests/wasm-matrix/baseline/report.json'))
+
+test('published cells agree with operation evidence', () => {
+  assert.deepEqual(checkTargetSupport({ report }), [])
+})
+
+test('broad defaults cannot hide a partial implementation or an explicit exclusion', () => {
+  for (const [slug, column, status] of [
+    ['crypto', 'wasm_gc', 'full'], ['compress', 'wasip2', 'full'], ['archive', 'wasm_gc', 'full'],
+    ['sync', 'wasm_gc', 'no'], ['net', 'wasip2', 'no'], ['net', 'wasm', 'no'],
+    ['fs', 'wasm_gc', 'no'], ['sql', 'native', 'no'], ['uuid', 'js', 'no'],
+  ]) {
+    const support = name => {
+      const cells = moduleTargetSupport(name)
+      if (name === slug) cells[column] = { ...cells[column], status }
+      return cells
+    }
+    assert.ok(checkTargetSupport({ support, report }).some(e => e.startsWith(slug + '/' + column)))
+  }
+})
+
+test('the same partial label cannot hide a changed operation', () => {
+  const support = slug => {
+    const cells = moduleTargetSupport(slug)
+    if (slug === 'net') cells.wasip2 = { ...cells.wasip2, operations: { ...cells.wasip2.operations, tcp_exchange: 'no' } }
+    return cells
+  }
+  assert.match(checkTargetSupport({ support, report }).join(' '), /net.*tcp_exchange/)
+})
+
+test('a missing operation, failed run or empty probe invalidates a claim', () => {
+  const bad = structuredClone(report)
+  bad.results.find(row => row.id === 'tests/wasm-matrix/std/net.shiki@wasip2:cli').status = 'gap'
+  bad.probes.find(p => p.module === 'std.sync').calls = 0
+  const errors = checkTargetSupport({
+    report: bad,
+    read: path => read(path).replaceAll('Linear.spmv', 'removed').replaceAll('Sql.query_int', 'removed'),
+  }).join('\n')
+  for (const name of ['net.shiki@wasip2:cli', 'sync: no execution', 'Linear.spmv', 'Sql.query_int'])
+    assert.ok(errors.includes(name), errors)
+})
+
+test('JS runtime executes the documented sparse, compression and UUID operations', async () => {
+  const { compressBytes } = await import('../crates/shiki-cli/src/backend/javascript/compress.mjs')
+  const { digestOp } = await import('../crates/shiki-cli/src/backend/javascript/digest.mjs')
+  const bytes = Uint8Array.of(0, 42, 255)
+  const packed = compressBytes('Compress.gzip_compress', [bytes])
+  assert.deepEqual(compressBytes('Compress.gzip_decompress', [packed, 3n]), bytes)
+  const id = '550e8400-e29b-41d4-a716-446655440000'
+  assert.deepEqual(digestOp('Uuid.parse', [id.toUpperCase()]), { tag: 'Ok', fields: [id] })
+
+  // The JS emitter concatenates linalg.mjs with the value constructors.
+  const { runInNewContext } = await import('node:vm')
+  const values = await import('../crates/shiki-cli/src/backend/wasmgc/values.mjs')
+  const source = read('crates/shiki-cli/src/backend/javascript/linalg.mjs')
+  const linearOp = runInNewContext(source + '\nlinearOp', { ...values })
+  const csr = values.variant('@tuple', [2n, 2n, [0n, 1n, 2n], [1n, 0n], [3, 4]])
+  const result = linearOp('Linear.spmv', [csr, [2, 5]])
+  assert.equal(result.tag, 'Ok')
+  assert.deepEqual(Array.from(result.fields[0]), [15, 8])
+})

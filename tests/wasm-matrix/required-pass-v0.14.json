@@ -1,0 +1,4 @@
+[
+  "examples/audio/main.shiki@wasm",
+  "examples/audio/main.shiki@wasip2:cli"
+]

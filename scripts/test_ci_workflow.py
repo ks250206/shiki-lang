@@ -874,6 +874,8 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         for cmd in (
             "python3 scripts/wasm_matrix.py check --report --no-fallback",
             "python3 -B scripts/test_wasm_matrix.py",
+            "node scripts/check_target_support.mjs",
+            "node --test scripts/test_target_support.mjs",
             "python3 -B scripts/test_bench_wasm.py",
             "python3 scripts/check_stage0_freeze.py",
             "python3 scripts/check_spec_links.py",
@@ -924,6 +926,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertIn("scripts/wasm_matrix_gate.py", gate_runs)
         self.assertIn("--no-fallback", gate_runs)
         self.assertIn("--no-regressions", gate_runs)
+        self.assertIn("--required-pass tests/wasm-matrix/required-pass-v0.14.json", gate_runs)
 
     def test_retry_workflow_permissions_and_triggers(self):
         retry_wf = _load_yaml(WORKFLOWS_DIR / "retry-unacquired-runner.yml")
