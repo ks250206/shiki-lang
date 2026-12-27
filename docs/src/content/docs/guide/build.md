@@ -145,7 +145,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 - `Map.from`・`Set.from`・`Deque`・`BinaryHeap`・`SortedMap`・`SortedSet`。
 - `{:>8.2f}` のような書式指定、`panic`・`todo`・`unreachable`。
 
-`I128`・`U128`、`EnumMap`・`Soa`・`Simd`、`Tensor` の線形代数、自動微分、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
+`I128`・`U128`、`EnumMap`・`Simd`、`Tensor` の線形代数、自動微分、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
 
 ネイティブ AOT では、配列・構造体・列挙型・`Map` の比較を含む `assert` が失敗すると、比較式の位置に左右の値を表示します。各値は先頭 80 文字までで、続きがあるときは `...` が付きます。左右の式は左から順に 1 回ずつ評価し、失敗時だけ表示用の文字列を作ります。
 

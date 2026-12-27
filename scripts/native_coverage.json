@@ -70,20 +70,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core call Console.capture"
   },
-  "conformance/soa-direct.shiki#ea11d06a81": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "Soa has no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core type Soa"
-  },
-  "conformance/soa.shiki#7e8bfa4050": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "Soa has no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core type Soa"
-  },
   "conformance/std-api-additions.shiki#b877e4d363": {
    "status": "assigned_issue",
    "issue": "#591",
@@ -363,13 +349,6 @@
    "reason": "Native Core cannot lower this combined EnumSet and EnumMap example",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core EnumSet[Perm]"
-  },
-  "next/collections.md#fe69c038b0": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "Soa has no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core type Soa"
   },
   "reference/http.md#d831b17305": {
    "status": "assigned_issue",

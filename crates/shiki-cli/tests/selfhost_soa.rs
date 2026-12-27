@@ -124,27 +124,45 @@ fn direct(dir: &Path, target: &str) -> Output {
 }
 
 fn compare(source: &str, expected: Option<&str>, error: Option<&str>) {
+    compare_routes(source, expected, error.map(|msg| ("SHK-R007", msg)), true);
+}
+
+fn compare_routes(
+    source: &str,
+    expected: Option<&str>,
+    error: Option<(&str, &str)>,
+    stage2_js: bool,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("main.shiki"), source).unwrap();
     let mut reference = expected.map(|s| s.as_bytes().to_vec());
     let mut location = None;
-    for target in ["interpreter", "js", "native", "wasm", "wasip2", "wasm-gc"] {
+    for target in ["interpreter", "js", "native", "wasm", "wasip2", "wasm-gc"]
+        .into_iter()
+        .chain(stage2_js.then_some("stage2-js"))
+    {
         let out = if matches!(target, "interpreter" | "js") {
             cli(dir, true)
                 .args(["run", "main.shiki", "--target", target])
                 .output()
                 .unwrap()
         } else {
-            direct(dir, target)
+            direct(dir, if target == "stage2-js" { "js" } else { target })
         };
         assert_eq!(out.status.success(), error.is_none(), "{target}: {out:?}");
-        if let Some(message) = error {
+        if let Some((code, message)) = error {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(err.contains(message), "{target}: {err}");
+            if code == "SHK-R011" {
+                assert!(
+                    !err.contains("@len") && !err.contains("Soa:"),
+                    "{target}: {err}"
+                );
+            }
             let site = err
                 .lines()
-                .find(|line| line.contains("error[SHK-R007]"))
+                .find(|line| line.contains(&format!("error[{code}]")))
                 .and_then(|line| line.split_once("main.shiki:"))
                 .map(|(_, diagnostic)| diagnostic.to_owned())
                 .unwrap_or_else(|| panic!("{target}: {err}"));
@@ -322,5 +340,118 @@ fn row_set_and_slice_are_not_methods() {
                 "{out:?}"
             );
         }
+    }
+}
+
+#[test]
+fn main_errors_show_logical_rows_and_preserve_the_variant() {
+    for (ty, body, expected) in [
+        ("Soa[P]", "return Err(xs)", r#"Soa[P { s: "a", x: 1 }]"#),
+        ("Problem", "Err(Bad(xs))", r#"Bad(Soa[P { s: "a", x: 1 }])"#),
+    ] {
+        let src = format!(
+            r#"struct P {{ x: Int, s: String }}
+enum Problem {{ Bad(Soa[P]), Other }}
+fn main() -> Result[Unit, {ty}] effects {{ Console }} {{
+  let xs = Soa.from_array([P {{ x: 1, s: "a" }}])
+  defer {{ println("cleanup") }}
+  {body}
+}}
+"#
+        );
+        compare_routes(&src, Some("cleanup\n"), Some(("SHK-R011", expected)), true);
+    }
+    compare_routes(
+        "struct P { x: Int } fn main() -> Result[Unit, Soa[P]] { Ok(()) }",
+        Some(""),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn recursive_rows_and_deques() {
+    compare_routes(
+        r#"struct Tree { v: Int, kids: Soa[Tree] }
+enum J { Num(Int), Rows(Soa[Row]) }
+struct Row { val: J }
+fn main() effects { Console } {
+  let leaf = Tree { v: 0, kids: Soa.new() }
+  let parent = Tree { v: 1, kids: Soa.from_array([leaf]) }
+  println(parent)
+  println(Soa.from_array([parent]))
+  let x = Rows(Soa.from_array([Row { val: Num(1) }]))
+  println(Rows(Soa.from_array([Row { val: x }])))
+}
+"#,
+        None,
+        None,
+        true,
+    );
+    compare_routes(
+        r#"struct P { x: Int }
+fn main() effects { Console } {
+  println(Deque.new().push_back(Soa.from_array([P { x: 3 }])))
+}
+"#,
+        Some("Deque[Soa[P { x: 3 }]]\n"),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn nominal_soa_shadows_the_layout() {
+    for src in [
+        "enum Soa[T] { One(T), Two } struct P { x: Int } fn main() effects { Console } { println(One(P { x: 3 })) }",
+        "struct Soa[T] { x: T } fn main() effects { Console } { let mut a = Soa { x: 3 }; a.x += 1; println(a.x) }",
+        "struct Soa { x: Int } fn main() effects { Console } { let mut a = Soa { x: 3 }; a.x += 1; println(a) }",
+    ] {
+        compare_routes(src, None, None, true);
+    }
+}
+
+#[test]
+fn opaque_handles_do_not_format_their_contents_on_unwrap() {
+    // The Stage 2 JS backend accepts synchronous functions only.
+    compare_routes(
+        r#"struct P { x: Int }
+async fn main() effects { Async, Console } {
+  let xs = Soa.from_array([P { x: 1 }])
+  let c = (await Channel.new[Soa[P]](2)).unwrap()
+  let m = (await Mutex.new(xs)).unwrap()
+  let prev = (await Mutex.with(m, fn(p: Soa[P]) { (p.push(P { x: 2 }), p) })).unwrap()
+  (await Channel.send(c, prev)).unwrap()
+  println((await Channel.recv(c)).unwrap())
+  println((await Mutex.with(m, fn(p: Soa[P]) { (p, p) })).unwrap())
+}
+"#,
+        None,
+        None,
+        false,
+    );
+}
+
+#[test]
+fn a_columnar_field_does_not_derive_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("main.shiki"),
+        "@derive(Eq) struct P { x: Int }\n@derive(Eq, Hash) struct B { a: Soa[P] }\nfn main() {}",
+    )
+    .unwrap();
+    for seed in [true, false] {
+        let out = cli(tmp.path(), seed)
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && err.contains("SHK-T007")
+                && err.contains("cannot derive Hash for B")
+                && err.contains("Soa[P]"),
+            "{err}"
+        );
     }
 }

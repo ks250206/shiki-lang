@@ -20,7 +20,7 @@ import wasi_host
 //
 // `effect_instances` holds the closed instances of the effects of ADR 0398, whose
 // operations follow all others in the order of the list.
-pub struct Table { pub effect_instances: Array[Instance], pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub instances: Array[types.TraitRef], pub objects: Objects, pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+pub struct Table { pub builtin_soa: Bool, pub effect_instances: Array[Instance], pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub instances: Array[types.TraitRef], pub objects: Objects, pub ids: Map[String, Int], pub items: Array[ir.Adt] }
 
 // One closed instance of an effect group, or of a generic operation if it is
 // `single`: the operations `first..first + count`.
@@ -117,7 +117,6 @@ fn key(t: Ty) -> String {
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
     Ty.TyNamed("Complex", args) if args.len() == 1 && units.dim(args[0]) != "" => "@ComplexQuantity",
     Ty.TyNamed("Mutex", args) if !args.is_empty() => "@Mutex",
-    Ty.TyNamed("Soa", rows) if rows.len() == 1 => SOA + key(rows[0]),
     // Celsius and Fahrenheit values are stored, and shown, in Kelvin.
     // F32 quantities use `@quantity_f32:` so their record holds `ir.Ty.F32`
     // while preserving `@quantity:` unchanged for Edition 2026 F64 quantities.
@@ -132,7 +131,11 @@ fn key(t: Ty) -> String {
 }
 
 fn heap_key(table: Table, t: Ty) -> String {
-  match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
+  match t {
+    Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap",
+    Ty.TyNamed("Soa", rows) if table.builtin_soa && rows.len() == 1 => SOA + key(rows[0]),
+    _ => key(t),
+  }
 }
 
 // Give a closed instance of a generic trait its own trait number.
@@ -562,7 +565,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     // Native and Wasm use the shared Braun tree (ADR 0452). JS has
     // its own persistent queue in the full runtime.
-    Ty.TyDeque(_) if !table.wasm && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
+    Ty.TyDeque(a) if !table.wasm && !table.language.collections && !heap_key(table, a).starts_with(SOA) => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
@@ -583,7 +586,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       return Ok(ir.Ty.Adt(id, []))
     }
     let mut args: Array[ir.Ty] = []
-    let parts = match t { Ty.TyNamed("Soa", rows) if rows.len() == 1 => types.parts(rows[0]), _ => types.parts(t) }
+    let parts = match t { Ty.TyNamed("Soa", rows) if table.builtin_soa && rows.len() == 1 => types.parts(rows[0]), _ => types.parts(t) }
     for a in parts { args = args.push(lower(table, a, generics, at)?) }
     return Ok(ir.Ty.Adt(id, args))
   }
@@ -763,7 +766,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
+  let mut table = Table { builtin_soa: resolve.builtin_soa(g), effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
   // Function types of fields take the numbers of this map, so it must already
   // be the final table. Native counts from the services of the compiler, not
   // from its own operations, and therefore rejects a field whose function

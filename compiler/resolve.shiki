@@ -4192,6 +4192,11 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
   Ok(g)
 }
 
+// A local nominal declaration takes precedence over the layout (ADR 0109).
+pub fn builtin_soa(g: Globals) -> Bool {
+  !g.records.contains_key("Soa") && !g.enums.contains_key("Soa")
+}
+
 pub fn soa_row(g: Globals, site: Loc, row: Ty) -> Result[Unit, Problem] {
   match row {
     Ty.TyNever | Ty.TyVar(_) => return Ok(()),
