@@ -13,7 +13,7 @@ agree on this boundary.
 | --- | --- | --- |
 | `Env.get`, `Env.list` | Exact names in `environment` | `GetEnvironmentVariableW` for each authorized name |
 | `Random.bytes`, `Uuid.v4` | `random` | `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` |
-| `Sys.platform` | `system` contains `platform` | OS and family are `windows`, architecture follows the target, CPU count comes from `GetActiveProcessorCount` |
+| `Sys.platform` | `system` contains `platform` | OS and family are `windows`, architecture follows the target, CPU count comes from `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)` |
 | `Sys.hostname`, `Sys.pid` | Each fact separately | `GetComputerNameExW` with the DNS hostname and `GetCurrentProcessId` |
 | `Sys.cwd`, `Sys.temp_dir` | Each fact separately | `GetCurrentDirectoryW` and `GetTempPathW` |
 | `Sys.home_dir` | `home_dir` | `USERPROFILE`, then `GetUserProfileDirectoryW` using a query token, or `None` |
@@ -25,6 +25,11 @@ an environment block containing ungranted values with `GetEnvironmentStringsW`.
 The UTF-8 and UTF-16 conversions use `MultiByteToWideChar` and
 `WideCharToMultiByte` with invalid-character checks. The 64 KiB limits
 count UTF-8 bytes. Paths must be absolute and grant no file access.
+
+Both the interpreter and Native Core report the DNS hostname from
+`GetComputerNameExW(ComputerNameDnsHostname)` even if the caller overrides
+`COMPUTERNAME`. Both count active logical processors across all groups.
+The Windows tests compare these values exactly between the two runtimes.
 
 Entropy requests keep the inclusive 0..65536 byte bound. UUID generation
 sets the version and variant bits after a successful draw. MSVC-compatible
@@ -44,10 +49,17 @@ There are no changes to the self-hosted compiler or the frozen seed.
 provider. Rust and Tokio own Winsock initialization and socket lifetimes.
 The interpreter explicitly sets cloned listener and stream sockets to
 nonblocking mode. This lets cancellation run after a rejected peer or a
-partial exact read. Closing a local alias can leave a Winsock read waiting
-until the host deadline. A [shared read adapter](../crates/shiki-interpreter/src/host/network/windows_read.rs)
-wakes the sole reader on close in both the interpreter and the provider.
-The reader sees EOF and retains the partial byte count.
+partial exact read. Closing a local alias can leave a Winsock read or write
+waiting until the host deadline. The interpreter and provider use a
+[shared adapter](../crates/shiki-interpreter/src/host/network/windows_io.rs)
+with independent wake slots for the reader and writer. Close drops both
+senders before shutting down the socket. The reader retains the partial
+byte count and remembers EOF. The writer returns `stream closed`.
+Neither direction polls a completed receiver again. A regression test
+fills a socket while the peer never reads and closes it after 500 ms.
+Both directions must finish within four seconds of startup under a
+six-second host timeout, with the interpreter and with one or four native
+workers.
 
 The HTTP test peers bound each connection attempt during server startup
 so that a refused connection cannot consume the entire accept deadline.
@@ -69,9 +81,9 @@ the native provider archives from `candidate-prepare-windows` and reuses the
 WASI bundle required by the compiler's `SHIKI_PROVIDERS_DIR` build.
 
 On x86_64 Windows MSVC we ran both suites with development archives and
-again with embedded archives. Each run passed all four basic-host tests.
-Each network run registered **35 tests, 31 passed, 0 failed, 4 ignored**. These
-counts include 21 passing top-level tests, all 9 registered protocol
+again with embedded archives. Each run passed all five basic-host tests.
+Each network run registered **36 tests, 32 passed, 0 failed, 4 ignored**. These
+counts include 22 passing top-level tests, all 9 registered protocol
 tests and the compressed socket test. They cover Winsock TCP and UDP,
 HTTP/1.1 through HTTP/3, TLS, WebSockets, WebRTC, SQLite, Db, PostgreSQL
 and the TechEmpower server. The native HTTP/3 and WebRTC fixture checks
@@ -86,6 +98,6 @@ its expected transcript even when those interpreter features are off.
 | `protocols::a_serial_device_matches_the_interpreter` | Compiled only on Linux for its pseudo-terminal |
 | `streaming::memory_does_not_follow_the_size_of_the_stream` | Compiled only on macOS for its resident-memory measurement |
 
-The two platform-specific tests are outside the 35 registered tests.
+The two platform-specific tests are outside the 36 registered tests.
 The optional ASan and UBSan runs are Linux-only. All other Windows
 cases run without a test filter.

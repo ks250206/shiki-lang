@@ -109,6 +109,9 @@ fn path(what: &str, p: PathBuf) -> Result<String> {
 }
 
 fn platform() -> Result<Value> {
+    #[cfg(windows)]
+    let cpus = os::cpu_count()?;
+    #[cfg(not(windows))]
     let cpus = std::thread::available_parallelism().map_err(|_| "CPU count unavailable")?;
     Value::record(
         crate::types::PLATFORM,
@@ -290,16 +293,44 @@ mod os {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod os {
+    use super::Result;
+    use std::num::NonZeroUsize;
+
+    const COMPUTER_NAME_DNS_HOSTNAME: i32 = 1;
+    const ALL_PROCESSOR_GROUPS: u16 = 0xffff;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetComputerNameExW(kind: i32, name: *mut u16, size: *mut u32) -> i32;
+        fn GetActiveProcessorCount(group: u16) -> u32;
+    }
+
+    pub(super) fn cpu_count() -> Result<NonZeroUsize> {
+        // SAFETY: the documented sentinel includes all processor groups.
+        let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+        NonZeroUsize::new(count as usize).ok_or_else(|| "CPU count unavailable".into())
+    }
+
+    pub(super) fn hostname() -> Result<String> {
+        let mut name = [0u16; 256];
+        let mut size = name.len() as u32;
+        // SAFETY: size counts writable UTF-16 units including space for NUL.
+        // On success the returned length excludes the terminator.
+        if unsafe { GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, name.as_mut_ptr(), &mut size) }
+            == 0
+        {
+            return Err("hostname unavailable".into());
+        }
+        String::from_utf16(&name[..size as usize]).map_err(|_| "hostname is not UTF-8".into())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod os {
     use super::Result;
 
-    #[cfg(windows)]
-    pub(super) fn hostname() -> Result<String> {
-        std::env::var("COMPUTERNAME").map_err(|_| "hostname unavailable".into())
-    }
-
-    #[cfg(not(windows))]
     pub(super) fn hostname() -> Result<String> {
         Err("hostname is not supported on this platform".into())
     }

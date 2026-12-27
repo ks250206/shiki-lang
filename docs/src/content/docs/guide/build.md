@@ -251,14 +251,14 @@ Ok(())
 
 ハンドル（`FileReader`・`FileWriter`・`FileLines` など）の複製は 1 つの読み書き位置を共有し、どれか 1 つを閉じるとすべて閉じます。閉じ忘れたハンドルと一時ファイルは、`Err`、トラップ、`Cli.exit` のどれで終わっても解放されます。ハンドル同士は比較できません。
 
-- 環境変数、OS の乱数、子プロセス、`Sys.*`、`Signal.*`、ファイルの読み取り以外の `Fs` は Linux と macOS だけで使えます。Windows のビルドは `SHK-B001` で止まります。
+- Windows の Native Core でも、上のポリシーで許可した `Env.get`、`Env.list`、`Random.bytes`、`Uuid.v4`、`Sys.*` を使えます。子プロセスの操作（`Process.*`）、`Signal.*`、ファイルの読み取り以外の `Fs` は、Windows では引き続きビルド時に `SHK-B001` になります。
 - `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。`--pipeline core` では `SHK-B001` になります。
-- ネイティブのファイル操作はシンボリックリンクをたどりません。`cpu_count` は cgroup の割り当てではなく、使用できる CPU の数を返します。
+- ネイティブのファイル操作はシンボリックリンクをたどりません。`cpu_count` は cgroup の割り当てではなく、使用できる CPU の数を返します。Windows では全プロセッサグループのアクティブな論理プロセッサを数えます。
 - `std.parquet`・`std.netcdf`・`std.tiff`・`std.zarr`・`std.random` の計算は計算系プロバイダーを使います。`std.hdf5` の `inspect` と `decode` も同じです。`std.columnar` と `std.hdf5` の `Bridge` は従来どおり Python スクリプトを子プロセスで呼び出します。
 
 ## ネイティブのサーバーとデータベース
 
-`Tcp`・`Udp`・`Dns`・`Http`・`Https`・`WebSocket`・`Sql`・`Db` と、それらを使う `std.net`・`std.http`・`std.web`・`std.sql`・`std.db` は、Linux の単体の実行ファイルでも動きます。macOS と Windows ではまだ動作を確かめていません。SQLite と TLS の実装は実行ファイルに入るため、配布先に別のライブラリは要りません。
+`Tcp`・`Udp`・`Dns`・`Http`・`Https`・`WebSocket`・`Sql`・`Db` と、それらを使う `std.net`・`std.http`・`std.web`・`std.sql`・`std.db` は、Linux、macOS、Windows の単体の実行ファイルでも動きます。Windows ではループバック接続とローカルのデータベースで動作を確認しています。SQLite と TLS の実装は実行ファイルに入るため、配布先に別のライブラリは要りません。
 
 ```shiki title="server.shiki"
 module main

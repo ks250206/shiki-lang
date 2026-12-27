@@ -189,6 +189,37 @@ fn system_facts_require_individual_grants() {
 }
 
 #[test]
+fn dns_hostname_and_cpu_count_match_the_interpreter() {
+    let dir = program(
+        r#"async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let platform = await Sys.platform()?
+  println(platform.cpu_count)
+  println(await Sys.hostname()?)
+  Ok(())
+}"#,
+    );
+    // COMPUTERNAME can be overridden and need not equal the DNS hostname.
+    let fake = "invalid hostname";
+    let native = stdout(
+        run(dir.path(), json!({"system": ["platform", "hostname"]})).env("COMPUTERNAME", fake),
+    );
+    let interpreted = stdout(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--policy", "許可.json"])
+            .env("COMPUTERNAME", fake),
+    );
+    let mut facts = native.lines();
+    assert!(facts.next().unwrap().parse::<u32>().unwrap() > 0);
+    assert!(
+        facts
+            .next()
+            .is_some_and(|name| !name.is_empty() && name != fake)
+    );
+    assert!(native == interpreted, "Windows system facts differ");
+}
+
+#[test]
 fn process_and_signal_are_rejected_before_linking() {
     for call in [
         r#"Process.run("tool", [])"#,

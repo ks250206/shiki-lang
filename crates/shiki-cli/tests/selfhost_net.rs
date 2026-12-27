@@ -857,6 +857,54 @@ fn tcp_exact_reads_match_the_interpreter_beside_other_tasks() {
     );
 }
 
+/// The peer never drains its receive buffer. Closing the local stream must
+/// wake both outstanding operations, even on different Winsock aliases.
+#[cfg(windows)]
+#[test]
+fn tcp_close_wakes_a_blocked_writer_and_reader() {
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    let case = Case::new(
+        r#"async fn fill(s: TcpStream) -> Result[Unit, String] effects { Async, Network } {
+  let block = Array.filled(32768, 42)
+  loop { (await Tcp.write(s, block))? }
+}
+async fn close_later(s: TcpStream) -> Result[Unit, String] effects { Async, Clock, Network } {
+  await Task.sleep(500)?
+  await Tcp.close(s)
+}
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  let s = await Tcp.connect(args[0])?
+  let (sent, read, closed) = await Task.zip(fill(s), Tcp.read_exact(s, 1), close_later(s))
+  println(format("{} {} {}", sent, read, closed))
+  Ok(())
+}"#,
+        &json!({"clock": true, "timeout_ms": 6000, "network": [addr]}),
+    );
+    case.build("app", None);
+    for workers in [0, 1, 4] {
+        let start = Instant::now();
+        let out = if workers == 0 {
+            case.interpreter(&[&addr])
+        } else {
+            finish(spawn(case.native("app", workers, &[&addr])))
+        };
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{workers}: {out:?}"
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            text(&out.stdout),
+            "Err(\"stream closed\") Err(\"unexpected end of stream: 0 of 1 bytes\") Ok(())\n"
+        );
+        if workers != 0 {
+            balanced(&text(&out.stderr));
+        }
+    }
+}
+
 /// `Tcp.close` takes a stream or a listener, whatever else a program uses.
 #[test]
 fn tcp_close_of_another_type_is_rejected() {
