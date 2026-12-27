@@ -214,9 +214,10 @@ projection and constructor operations from that layout. No user type names
 need to be looked up at runtime. Embed literal operands once per schema
 and materialize them only for reachable calls. Never include process data,
 grants or environment contents. Invalidate cached plans, graph entries and
-host translations on format, compiler version, target/profile, source
+host translations on schema version, compiler version, target/profile, source
 (including doc trivia and transitive type definitions) or bundled helper
-changes. Cache hits must restore the same capability checks and output mode.
+changes. Cache hits must restore capability checks. Diagnostic mode is a
+runtime choice and never participates in the schema or artifact cache key.
 
 ### Runtime protocol
 
@@ -275,15 +276,27 @@ host failure path, outside the syntax-error contract.
    `-0.5` work, `--jobs -3.5` fails Int conversion. Attached values and
    data after `--` bypass option recognition, so `--gain=-1e-2` reaches
    the wider scalar grammar. Use `--output=-raw` for dash-leading text.
-5. When no value or variadic positional is being consumed, an exact child
-   name enters that child ahead of a fresh positional. A pending value
-   takes a name as data. Keep required parent fields, never inherit parent
-   flags into a child. Unknown or missing mandatory commands fail. No
-   automatic `help` subcommand. Help/version are clap display actions at
-   the current level, short-circuiting final required checks and fallback.
-   An earlier scan error still wins. Validate enum choices as clap consumes
-   them, before deferred scalar conversion.
-6. After matching and required/conflict checks, apply **explicit argv →
+5. Track two distinct states per command as in `clap_builder` 4.6.10.
+   While **awaiting a token**, an option consumes a child name as data.
+   Once a space-separated value has been collected, its occurrence is
+   **pending resolution**. The next token can now dispatch a child.
+   Resolve the pending occurrence before the next option action in the
+   same command (including help/version), when starting a new positional,
+   or when finishing that command's scan. Resolution checks arity, enum
+   and shell choices and duplicate Set actions. Attached values such as
+   `--unit=bad` resolve immediately. Int, F64 and positional Bool conversion
+   still belongs to record construction after matching.
+6. When no token or variadic positional is being consumed, an exact child
+   name takes precedence over starting a positional. Suspend the parent
+   **without resolving its pending occurrence**. Scan the child with its
+   own state. A child display or error exits immediately. If the child
+   returns normally, finish the parent's scan, resolve its pending occurrence
+   and enforce its requirements. Thus `--unit bad convert --help` can display
+   child help while `--unit bad --help` fails in the parent. Parent flags
+   are local. Unknown or missing mandatory commands fail. There is no
+   automatic `help` subcommand. Display skips final required checks and
+   fallback, but cannot undo a previously resolved error.
+7. After matching and required/conflict checks, apply **explicit argv →
    granted present environment → literal default → absence rule**. Never
    query env for explicit values, unselected children or display actions.
    Require `Environment` statically even when every key is overridden.
@@ -315,10 +328,18 @@ trap banner or `main` error. Never terminate an embedding host. For plain
 usage pass the message without its final LF to `Cli.stderr`, which adds
 one. Do not double-print via a launcher. The interpreter marks usage with
 `SHK-R011` and distinguishes it from explicit exit by span and control state.
-For `shiki run --format json` emit one structured stderr diagnostic
-with `code = "SHK-R011"`, the original call location and the full `message`,
-still status 2. Pass the run's diagnostic mode and source location as
-separate driver constants for temporary artifacts (key the cache accordingly).
+
+For `shiki run --format json` and directly launched artifacts in JSON
+mode emit one structured stderr diagnostic with `code = "SHK-R011"`,
+the original call location and the full `message`, still status 2. Embed
+only the call location as diagnostic metadata. At the `Usage` boundary
+select plain or JSON rendering from the existing runtime diagnostic switch.
+[Native startup](../crates/shiki-rt/c/startup.c) accepts a leading
+`--format=json` or `SHIKI_DIAGNOSTIC_FORMAT=json`.
+[WASI](../compiler/wasmgc.shiki) and [Node](../crates/shiki-cli/src/backend/javascript/runtime.mjs)
+use `SHIKI_DIAGNOSTIC_FORMAT=json` in the guest environment. This runtime
+setting requires no user `Env.get` or Environment grant. Preserve status 2
+through the launcher without invoking a status-1 trap handler.
 `build --format json` controls the build report only. Never reinterpret
 arbitrary user stderr or an explicit `exit(2)` as parser usage.
 
@@ -409,8 +430,15 @@ per package for backend selection.
 
 ### Native and WASI
 
-Before async planning, substitute the checked task with a private concrete
-adapter for its layout. Select the correct driver, pass the two static
+For WASI, first determine the world from the checked entry points.
+In a `wasi:http` proxy world reject
+typed parsing with `SHK-B001` at the original user call **before adapter
+substitution**, including calls reached through helpers. The proxy has
+no command argv or process exit. Never report the generated `Cli.args`
+inside `std.cli` as the failing site or emit a proxy artifact.
+
+For supported commands, replace the checked task before async planning
+with a private adapter for its layout. Select the driver, pass the two static
 arrays, await it and project `Ready` to `Ok(T)`. Register the adapter as
 an ordinary reachable function so [lower](../compiler/lower.shiki)
 can use `await_task`, direct or framed calls, normal cleanup and existing
@@ -423,27 +451,42 @@ opcode can reach emission.
   process parser or legacy Rust AOT implementation. Explicit Native
   `--pipeline legacy` rejects typed calls with `SHK-B001` and suggests
   `--pipeline core`. Test actual `run` and the built executable, including
-  `[--policy FILE] -- ARG...` and the Windows environment path from #821.
+  `[--format=json] [--policy FILE] [--] ARG...` and the Windows environment
+  path from #821. Only the launcher prefix can set diagnostics via argv.
+  After `--` a literal `--format=json` belongs to the program.
 * `--target wasm` and `--target wasip2` share
   [wasmgc.generate_checked](../compiler/wasmgc.shiki) in WASI mode and
   the same Core adapter. Use guest `args_get` with argv[0] removed once,
   `fd_write` to 1/2, policy-mediated `Env.get` and cleanup before
   `proc_exit`. P1 preserves the numeric code. P2 wraps this module via
   [the component adapter](../crates/shiki-cli/src/backend/wasip2/adapter.wat).
-* **P2 compatibility decision for review.** [ADR 0335](0335-wasip2-direct-component-target.md)
+* **Amendment to [ADR 0335](0335-wasip2-direct-component-target.md).** That ADR
   and [the existing P2 tests](../crates/shiki-cli/tests/wasip2.rs) distinguish
   temporary `run` (37 → 37) from published `wasi:cli/exit.exit` (37 → 1).
   A boolean exit cannot represent 2. Require the existing `exit-with-code`
   adapter for **both** temporary and published typed CLI commands. Carry
   a `requiresNumericExit` bit from reachable plans through artifact/cache
   metadata to [component encoding](../crates/shiki-cli/src/backend/wasip2.rs).
-  Select that adapter independently of whether the CLI launches the file.
-  Report the extension in build metadata and require a capable host
-  (Wasmtime `-S cli-exit-with-code=y`). Reject a requested stable-only
-  profile with `SHK-B001` before publication. This narrows host portability
-  for newly supported typed commands. Ordinary published components keep
-  the stable adapter and the 37 → 1 regression test. A 2 → 1 result never
-  passes typed parity.
+  Select numeric exit when `run || requiresNumericExit` in both prebuilt
+  and network-enabled command adapters. Published typed commands return
+  2 for usage and 37 for an explicit `Cli.exit(37)`. Ordinary published
+  commands retain the boolean adapter and their 37 → 1 regression test.
+* **P2 import contract.** `exit-with-code` is available since WASI 0.2.12.
+  Require a host providing that function for typed commands and report
+  this minimum in build metadata. Plain `wasmtime run` works on Shiki's
+  pinned Wasmtime 51 and later without a `-S` flag. Hosts implementing
+  only WASI 0.2.11 or earlier cannot run these commands.
+  [command.wit](../crates/shiki-cli/src/backend/wasip2/command.wit)
+  currently declares the newer function under `wasi:cli@0.2.0`. For the
+  numeric adapter import **`wasi:cli/exit@0.2.12`** explicitly in both
+  WIT world metadata and WAT. Use a separate versioned exit interface
+  for this adapter. Emit just the selected exit import and its matching
+  wrapper before WIT validation, including in network builds. Keep
+  `wasi:cli/run@0.2.0` as the export and all other
+  imports at `@0.2.0`. The ordinary published adapter keeps
+  `wasi:cli/exit@0.2.0` with `exit` only. Update the decoded-world test
+  to allow exactly this one exception for numeric commands and assert
+  the imported function name. Do not relax version checks globally.
 * `--target wasm-gc` (non-WASI), including empty argv, must reject a typed
   call before code generation with `SHK-B001`, e.g. `std.cli.parse requires
   Cli.args, unavailable on wasm-gc. Use wasm, wasip2, native or Node.js.`
@@ -478,6 +521,16 @@ Do not depend on the deferred JS Core migration.
   before enabling env schemas. The full `TOOL` also reaches `read_line`
   through `stats`, so Node must support that branch for the unmodified
   fixture. No successful build may leave an unimplemented operation.
+* Phase 2 includes the [JS launcher](../crates/shiki-cli/src/backend/javascript.rs)
+  and [subprocess boundary](../crates/shiki-cli/src/backend.rs).
+  Today `run_child` calls `run_program` with `own_status = false`, drops
+  the returned code and sets `Stdio::null()` for stdin. Route JS commands
+  through a status-returning path with `own_status = true` and inherited
+  stdin. Propagate the worker's code through Node and the Rust caller to
+  the shell, including 2 and 37. Preserve the separate trap/frame channel.
+  Both the temporary runner and built module must make inherited fd 0
+  available to the worker's `Cli.read_line` until EOF. Keep non-command
+  subprocess input policies unchanged.
 * Node command mode consumes `process.argv.slice(2)`, optional policy and
   the launcher separator via `cliHost`. An imported module never reads
   ambient argv. With a supplied command host use its explicit arguments.
@@ -528,16 +581,21 @@ The following is a planning estimate for #829 alone.
 Reuse existing type tables, `Array[Int]` and `Array[String]`, integer
 offsets and indexed loops. Use linear per-command duplicate checks within
 the expansion bound. Avoid fresh generic maps, polymorphic visitors and
-per-field closures. Specializing user constructors and compiling private
-`std.cli` functions costs application code, outside the compiler's own
-reachable graph. Do not embed a second parser in `compiler/`.
+per-field closures. Generate one shared projector per resolved record type
+in the application, passing the active command index and slots so repeated
+payloads reuse code while retaining separate occurrences and budget charges.
+Check projector counts on siblings sharing a payload. User constructors
+and private `std.cli` functions cost application code outside the compiler's
+own reachable graph. Do not embed a second parser in `compiler/`.
 
 Estimate 6,644 on that base, 6,664 at +80. The epic allows at most 415
 net new instances across all issues. Use the actual integration parent
 for each delta. Report before/after counts, delta and largest new
-specializations in the implementation PR. Target +30–80 and require total
-**< 7,000** even though the generic gate permits 7,000. Investigate
-growth above +80 before integration. Use matching captured requests and
+specializations in the implementation PR. Plan for **+60 to +80**.
+**+80 is a hard ceiling.** Above it, stop integration and require a new
+design review before proceeding, even if the total fits. Independently
+require **< 7,000** even though the generic gate permits 7,000.
+Use matching captured requests and the
 [same counting logic](../scripts/selfhost_determinism.py). No count is
 inferred from lines of source. Individual issue work uses focused tests
 and static checks. Wave integration verifies the count and Stage 0→3
@@ -563,7 +621,7 @@ default `shiki run FILE -- ...` and explicit interpreter. Run `N` via
 Native auto/core and its executable on Linux, macOS and Windows, `P1`
 via `wasm`, `P2` via `wasip2` with numeric exit, and `J` via `js` on
 Node. For compiled targets check both `run` and a fresh `build` artifact
-with the proper launcher. Check JSON as a runner option. Verify routing
+with the proper launcher. Exercise JSON on both paths. Verify routing
 and cold/warm cache results. In `G` build `wasm-gc` and assert a positioned
 `SHK-B001` mentioning `Cli.args` with no artifact for each valid typed
 source. `=` means the same assertions as I, including stream emptiness.
@@ -577,6 +635,7 @@ outside typed parsing, with no new portability promise.
 | `nested_subcommands_and_exit_status`, both conversions, nested `manage create demo`, `manage --help` | 0, stdout | = | = | = | = | B |
 | Same test, `convert --jobs=0`, empty argv, `conver`, `manage create` | 2, stderr contains `jobs must be`, `convert`, `convert`, `NAME` respectively | = | = | = | = | B |
 | Same test, independent explicit exit and defer, invalid code | 17 with `closed\n` only, 256 → 1 | = | = | = | = | — |
+| Typed command after successful parse, explicit `Cli.exit(37)` | 37, both streams empty | = | = | = | = | B |
 | `environment_fallback_requires_both_grants_and_never_echoes_secrets`, missing effect | 1, `SHK-E001` | = | = | = | = | same frontend failure |
 | Same test, denied/granted/invalid, override, help | rules below | = | = | = | = | B |
 | `help_version_and_shell_completion_snapshots`, root and child help, version, three shells, unknown shell | exact snapshots and markers, invalid → 2 | contract | contract | contract | contract | B |
@@ -587,6 +646,47 @@ outside typed parsing, with no new portability promise.
 | `usage_status_is_preserved_with_structured_diagnostics`, `--outpt test` | 2, stderr JSON message includes `--output` | = | = | = | = | B |
 | `value_enums_with_variants_shared_by_two_enums_use_their_written_names` | `V`, `MilliV`, `A` → 2 with `[possible values: V, MilliV]` | = | = | = | = | B |
 | Additional valid-schema boundary corpus below | oracle | = | = | = | = | B |
+
+**Pending-value regression fixture.** Use a root `measure` with a named
+`--unit` choice (`V`, `MilliV`), a single-valued `--jobs` Int and a
+`convert` child whose payload explicitly sets version `1.2.0`. Give the
+two options valid defaults. Run every row on I, N, P1, P2 and J with the
+other stream empty. G rejects this fixture at compile time. These cases
+pin the clap 4.6.10 ordering independently of `TOOL`, whose options
+belong to the child.
+
+| Inner argv | Exit | Required output |
+| --- | ---: | --- |
+| `--unit bad convert --help` | 0 | stdout, child help |
+| `--unit=bad convert --help` | 2 | stderr, invalid unit with choices |
+| `--jobs 1 --jobs 2 convert --help` | 0 | stdout, child help |
+| `--jobs=1 --jobs=2 convert --help` | 2 | stderr, duplicate jobs |
+| `--completions bad convert --help` | 0 | stdout, child help |
+| `--unit bad convert --version` | 0 | stdout, `measure-convert 1.2.0\n` |
+| `--unit bad --help` | 2 | stderr, invalid unit with choices |
+
+Also verify `--unit bad convert` fails on normal return from the child.
+
+**Launcher and artifact checks**
+
+* For N, P1, P2 and J launch the same built `FLAGS` artifact with `--outpt test`
+  in plain, JSON and plain mode again, without rebuilding. Set
+  `SHIKI_DIAGNOSTIC_FORMAT=json` for Native and Node and pass
+  `--env=SHIKI_DIAGNOSTIC_FORMAT=json` to Wasmtime. Also test the Native
+  `--format=json` prefix, with and without policy, and its literal use
+  after `--`. Verify the JSON schema, user span, message, exit 2 and empty
+  stdout, and repeat with `shiki run --format json` on a warm cache.
+  An explicit `Cli.exit(2)` after user stderr must leave that text untouched.
+* Run a published typed P2 component with plain `wasmtime run` and **no
+  `-S` flag**. Assert 0 for help, 2 for invalid input and 37 for explicit
+  exit after successful parsing. Compare its decoded imports against an
+  ordinary published command and retain the latter's exit 1 for 37.
+* On both `shiki run --target js` and direct Node, pipe `1.5\r\n2.5` to
+  `TOOL stats` through EOF and assert `2\n`. Require status 2 for both a
+  parser error and `convert --jobs=0`, and 37 for the explicit exit case.
+  Check for no extra launcher or trap message.
+
+**Values and boundary cases**
 
 * `FLAGS -avv --output=out --unit MilliV --tag=a --tag b --jobs -3 -- -raw`
   prints `-raw\nSome("out")\nMilliV\n2\ntrue\n["a", "b"]\n-3\n`.
@@ -619,9 +719,38 @@ outside typed parsing, with no new portability promise.
   Test a typed source with `defer` on display, usage and explicit exit.
   Run each shell's syntax check and exercise candidates for a nested option.
 
-**C. Integration.** Verify forced legacy rejection, P2 stable versus
+**C. Integration.** Verify forced legacy rejection, P2 boolean versus
 numeric adapter imports, Node invocation vs inert ESM import, missing JS
 host, browser refusal, unchanged dynamic `parse_flags` fixtures and no
-host/interpreter escape on failure. Keep independent interpreter regression
-tests intact. Run freeze, link, whitespace and privacy checks. Record
-the Core delta and verify the integrated fixed point as described above.
+host/interpreter escape on failure. Build a `wasi:http` proxy that reaches
+typed parsing through a helper. Require `SHK-B001` at the authored parse
+call before substitution, no generated helper span and no artifact.
+Keep independent interpreter regression tests intact.
+
+**D. Wave 3 coverage and documentation handoff.** The implementation
+must update these records alongside the verified behavior.
+
+* Run Native coverage on `guide/cli-tools.md#8c2c06a68b` and remove its
+  promoted rejection from [native_coverage.json](../scripts/native_coverage.json)
+  once it passes. Update the `cli.parse` exclusion in the
+  [English build guide](../docs/src/content/docs/en/guide/build.md)
+  (base line 323) and [Japanese build guide](../docs/src/content/docs/guide/build.md)
+  (base line 255), and the [target support table](../docs/src/target-support.mjs).
+  Document the command targets, Node stdin and exit behavior, GC refusal
+  and P2 minimum host version in both languages.
+* Hand off [the CLI example](../examples/cli-tool.shiki) in the
+  [Wasm matrix](../tests/wasm-matrix/manifest.json). Keep its `@wasm`
+  and `@wasip2:cli` entries `required_ok` and verify the manifest's
+  `convert --unit MilliV 1.5 2.5` case. Replace the `@wasm-gc` lookup gap
+  with an explicit `SHK-B001` check for unavailable `Cli.args`.
+  Coordinate the [failure classes](../tests/wasm-matrix/classes.json)
+  (`std-lookup`, #657), [pinned entries](../tests/wasm-matrix/required-entries.json),
+  [allowlist and denominator checks](../scripts/wasm_matrix.py) and
+  [measured report](../tests/wasm-matrix/README.md) with the matrix owner.
+  Record the GC exception under #829 and this ADR through the
+  [ADR 0363](0363-wasm-target-matrix.md) and
+  [ADR 0373](0373-phase15-no-wasip1-fallback.md) review process. Never
+  silently shrink the required set or count a failed lookup as a refusal.
+
+Run freeze, link, whitespace and privacy checks. Record the Core delta
+and verify the integrated fixed point as described above.
