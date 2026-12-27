@@ -256,3 +256,31 @@ fn frozen_seed_explains_budgets_and_keeps_plain_native_rows() {
     let message = diagnostic["message"].as_str().unwrap();
     assert!(message.contains("@budget") && message.contains("Stage 2"));
 }
+
+#[test]
+fn js_async_host_entry_points_load_policy_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    for entry in ["async fn main", "@bench async fn add"] {
+        let source = format!(
+            "{entry}() effects {{ Async, Clock, Console }} {{ println((await Clock.now_millis()).unwrap()) }}"
+        );
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args([
+                "bench",
+                "main.shiki",
+                "--target",
+                "js",
+                "--iterations",
+                "1",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{entry}: {out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["benchmarks"][0]["samples"], 10);
+    }
+}

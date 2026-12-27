@@ -6,10 +6,15 @@
 
 The JS lowerer enumerates the primitives implemented by each runtime adapter.
 A reachable call without an adapter produces `SHK-B001` at the caller during
-the build. This includes zstd compression and decompression and ES256 and
-RS256 signing and verification. Importing a module that also defines these
+the build. This includes zstd compression and decompression. Importing a module that also defines these
 functions remains valid. DEFLATE, zlib, gzip and the Node crypto operations
 in ADR 0187 keep their existing implementations.
+
+Node also signs and verifies RS256 and ES256 through `node:crypto`. This
+keeps the shared asymmetric JWT verifier reachable for Ed25519 and JWKS.
+ES256 uses the 64-byte IEEE P1363 signature format. Node chooses a fresh
+nonce, so compare verification results across targets instead of signature
+bytes.
 
 An implemented effect may still fail. Resolve scoped handlers first, then
 check the current invocation's grants. Return a Shiki `Err` for denial or
@@ -23,7 +28,9 @@ Importing an ESM module reads no arguments and retains no grants.
   `Ok(None)`. With an empty grant, both reads and listing are denied.
   Listing reads only granted keys, in sorted order, once each. Apply the
   interpreter's 64 KiB UTF-8 budget to a value or the combined keys and
-  values of a list.
+  values of a list. Node supplies decoded strings through `process.env`.
+  Invalid UTF-8 bytes may already have become replacement characters.
+  The interpreter can detect the original bytes and report an error.
 * `clock: false` denies both wall and monotonic readings. Omission preserves
   clock access. Sleep and internal cancellation timers remain available.
 * `Http.request` takes a numeric socket address in `network` and a separate
@@ -39,9 +46,15 @@ Importing an ESM module reads no arguments and retains no grants.
 
 Unknown fields are errors. A known grant for an unavailable capability
 (such as `sqlite: true`) emits a warning naming the field and grants nothing.
+Empty collections for unavailable grants, including `processes: []`,
+`listen: []` and `databases: {}`, follow the same warning rule.
+For optional JS fields (`clock`, `body_limit`, `files` and the three legacy
+file roots), JSON `null` has the same effect as omission.
 Unsupported limits and explicit denials are errors because silently dropping
 them could change the intended restrictions. Check supplied CLI policies
-even when the entry point performs no host operations.
+even when the entry point performs no host operations. Invalid CLI policy
+values produce `SHK-I005`. ESM callers receive a rejected promise. Async JS
+benchmarks include the same policy helpers as host-enabled programs.
 
 ## Verification
 

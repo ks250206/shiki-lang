@@ -1,7 +1,7 @@
 // std.crypto on node:crypto (ADR 0187). The algorithms are Node's OpenSSL
 // implementations; the input checks, limits and messages follow the
-// interpreter's crypto.rs, so every target returns the same bytes and the
-// same errors. The calls are synchronous like the interpreter's, so hosts
+// interpreter's crypto.rs. Node generates a fresh nonce for ES256 signing.
+// The calls are synchronous like the interpreter's, so hosts
 // without node:crypto (browsers) stop with SHK-B001 at the first call.
 const cryptoLimit = 65536;
 const cryptoTagLength = 16;
@@ -187,8 +187,67 @@ function ed25519Verify(node, publicKey, message, signature) {
   return r.every((b, i) => b === signature[i]);
 }
 
+// JOSE uses unsigned big-endian RSA components and fixed-width P-256
+// coordinates and signatures. Keep key import failures distinct from a
+// well-formed signature that does not verify.
+function cryptoJose(node, name, args) {
+  const input = args.map(a => cryptoInput(a, 0, cryptoLimit));
+  const invalid = () => { throw new CryptoFailure("invalid JOSE key or signature"); };
+  const encoded = bytes => Buffer.from(bytes).toString("base64url");
+  const signing = name.endsWith("_sign");
+  try {
+    if (name === "Crypto.rs256_sign") {
+      const [der, msg] = input;
+      if (der.length > 4096) invalid();
+      const key = node.createPrivateKey({key: der, format: "der", type: "pkcs8"});
+      if (key.asymmetricKeyType !== "rsa") invalid();
+      const bits = key.asymmetricKeyDetails.modulusLength;
+      if (bits < 2048 || bits > 4096) invalid();
+      return node.sign("sha256", msg, key);
+    }
+    if (name === "Crypto.rs256_verify") {
+      const [n, e, msg, sig] = input;
+      if (n.length < 256 || n.length > 512 || !n[0] || !(n.at(-1) & 1) ||
+          !e[0] || e.length > 8 || sig.length !== n.length || Buffer.compare(sig, n) >= 0) invalid();
+      const exponent = e.reduce((v, b) => v * 256n + BigInt(b), 0n);
+      if (exponent < 3n || !(exponent & 1n) || exponent >= 1n << 33n) invalid();
+      const key = node.createPublicKey({format: "jwk", key: {kty: "RSA", n: encoded(n), e: encoded(e)}});
+      if (key.asymmetricKeyDetails.modulusLength < 2048) invalid();
+      return node.verify("sha256", msg, key, sig);
+    }
+    const [raw, msg, sig] = input;
+    let point = raw;
+    if (signing) {
+      if (raw.length !== 32) invalid();
+      const ec = node.createECDH("prime256v1");
+      ec.setPrivateKey(raw);
+      point = ec.getPublicKey();
+    }
+    if (point.length !== 65 || point[0] !== 4) invalid();
+    const jwk = {kty: "EC", crv: "P-256", x: encoded(point.subarray(1, 33)), y: encoded(point.subarray(33))};
+    const dsaEncoding = "ieee-p1363";
+    if (signing) {
+      const key = node.createPrivateKey({format: "jwk", key: {...jwk, d: encoded(raw)}});
+      return node.sign("sha256", msg, {key, dsaEncoding});
+    }
+    if (sig.length !== 64) invalid();
+    const order = Buffer.from("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "hex");
+    for (const part of [sig.subarray(0, 32), sig.subarray(32)])
+      if (!part.some(Boolean) || Buffer.compare(part, order) >= 0) invalid();
+    const key = node.createPublicKey({format: "jwk", key: jwk});
+    return node.verify("sha256", msg, {key, dsaEncoding}, sig);
+  } catch {
+    invalid();
+  } finally {
+    if (signing) input[0].fill(0);
+  }
+}
+
 function cryptoCompute(node, name, args) {
   switch (name) {
+    case "Crypto.rs256_sign": case "Crypto.rs256_verify":
+    case "Crypto.es256_sign": case "Crypto.es256_verify":
+      return cryptoJose(node, name, args);
     case "Crypto.hmac_sha256":
     case "Crypto.hmac_sha256_verify":
     case "Crypto.hmac_sha512":

@@ -3101,6 +3101,7 @@ assert.match((await uuid(random)).value, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-
 assert.deepEqual(await draw(1), denied("Random.bytes"));
 assert.deepEqual(await now({clock:false}), denied("Clock.now_millis"));
 assert((await now()).value > 0n);
+assert((await now({clock:null,files:null,body_limit:null})).value > 0n);
 await assert.rejects(draw(1,{random:1}), TypeError);
 await assert.rejects(now({clock:"false"}), TypeError);
 process.env.SHIKI_JS_A = "alpha";
@@ -3221,6 +3222,20 @@ fn js_policy_classifies_fields_even_for_pure_entry_points() {
     for (policy, message, ok) in [
         (r#"{"rnadom":true}"#, "rnadom", false),
         (r#"{"sqlite":true}"#, "warning:", true),
+        (
+            r#"{"processes":[],"listen":[],"databases":{}}"#,
+            "warning:",
+            true,
+        ),
+        (r#"{"clock":"false"}"#, "SHK-I005", false),
+        (r#"{"random":null}"#, "SHK-I005", false),
+        (r#"{"environment":[1]}"#, "SHK-I005", false),
+        (r#"{"body_limit":0}"#, "SHK-I005", false),
+        (
+            r#"{"files":{"root":".","allow":["bad"]}}"#,
+            "SHK-I005",
+            false,
+        ),
         (r#"{"sqlite":false}"#, "denial", false),
         (r#"{"idle_timeout_ms":10}"#, "restriction", false),
     ] {
@@ -3249,16 +3264,9 @@ fn js_policy_classifies_fields_even_for_pure_entry_points() {
 fn js_missing_primitives_fail_at_the_call_site() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    for (module, op, args) in [
-        ("compress", "zstd_compress", "[]"),
-        ("compress", "zstd_decompress", "[]"),
-        ("crypto", "rs256_sign", "[], []"),
-        ("crypto", "rs256_verify", "[], [], [], []"),
-        ("crypto", "es256_sign", "[], []"),
-        ("crypto", "es256_verify", "[], [], []"),
-    ] {
+    for op in ["zstd_compress", "zstd_decompress"] {
         let source = format!(
-            "import std.{module}\nfn main() effects {{ Console }} {{ println({module}.{op}({args})) }}"
+            "import std.compress\nfn main() effects {{ Console }} {{ println(compress.{op}([])) }}"
         );
         fs::write(dir.join("main.shiki"), source).unwrap();
         let out = cli(
@@ -3287,5 +3295,66 @@ fn main() effects { Console } {
     assert_eq!(
         success(cli(dir, &["run", "main.shiki", "--target", "js"])),
         "Ok([1, 255])\n32\n"
+    );
+}
+
+#[test]
+fn js_verifies_asymmetric_jwt_and_jwks() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("jwt_test.shiki"),
+        include_str!("fixtures/jwt.shiki"),
+    )
+    .unwrap();
+    assert_eq!(
+        success(cli(
+            dir.path(),
+            &["run", "jwt_test.shiki", "--target", "js"]
+        )),
+        "jwt ok\n"
+    );
+}
+
+#[test]
+fn js_nullable_policy_fields_use_defaults() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"async fn main() effects { Async, Clock, Console } {
+      println((await Clock.now_millis()).is_ok())
+    }"#,
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "main.shiki", "--target", "js", "-o", "main.mjs"],
+    ));
+    fs::write(
+        dir.join("p.json"),
+        r#"{"clock":null,"body_limit":null,"files":null,"read_root":null}"#,
+    )
+    .unwrap();
+    let run = || {
+        Command::new("node")
+            .current_dir(dir)
+            .args(["main.mjs", "--policy", "p.json"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(run()), "true\n");
+    assert_eq!(
+        success(cli(
+            dir,
+            &["run", "main.shiki", "--target", "js", "--policy", "p.json"]
+        )),
+        "true\n"
+    );
+    fs::write(dir.join("p.json"), r#"{"clock":42}"#).unwrap();
+    let out = run();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("SHK-I005") && !err.contains("TypeError"),
+        "{err}"
     );
 }

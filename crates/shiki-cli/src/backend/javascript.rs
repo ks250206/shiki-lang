@@ -377,8 +377,9 @@ pub fn compile(
     }
     // Even a pure entry point must classify a supplied policy. Keep the
     // benchmark entry synchronous and imports free of argv inspection.
-    if module.main.is_some() {
-        module.code.push_str(include_str!("javascript/policy.mjs"));
+    let policy_runtime = include_str!("javascript/policy.mjs");
+    if module.main.is_some() && !module.code.contains(policy_runtime) {
+        module.code.push_str(policy_runtime);
     }
     if let Some(main) = &mut module.main
         && !module.main_host

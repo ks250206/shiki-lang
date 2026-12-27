@@ -180,7 +180,7 @@ console.log(product({ dtype: "F32", shape: [2, 3], data: [1, 2, 3, 4, 5, 6] }).d
 
 ## ホストへのアクセスを許可する
 
-`FileSystem` と `Network` は、エフェクトの宣言に加え、実行時の許可が必要です。次の例は Linux 上の Node.js で、許可されたディレクトリからテキストを読みます。
+`FileSystem`、`Network`、`Random`、`Environment` は、エフェクトの宣言に加え、実行時の許可が必要です。次の例は Linux 上の Node.js で、許可されたディレクトリからテキストを読みます。
 
 ```shiki title="read.shiki"
 pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } {
@@ -209,9 +209,19 @@ node read.mjs --policy host.json
 | `files` | `{"root": "input", "allow": ["read", "create", "modify"]}` のように、ファイルを扱うディレクトリと許可。`read` は `Fs.read_text`・`Fs.read_bytes`・`Fs.list`、`create` は `Fs.write_text`・`Fs.write_bytes`・`Fs.create_dir` による新規作成、`modify` は `Fs.replace_text`・`Fs.replace_bytes` による既存ファイルの置き換え。存在しないファイルを置き換えで作るには、同じ `files` で `create` と `modify` の両方が必要 |
 | `read_root`、`create_root`、`modify_root` | 従来の設定。`files` と同時には指定できない |
 | `file_limit` | ファイルの上限バイト数（1〜67,108,864、既定 4,194,304） |
-| `network` | `["127.0.0.1:8080"]` のように、`Http.get` に許可する数値 IP とポートの組の配列 |
+| `network` | `["127.0.0.1:8080"]` のように、`Http.get` と `Http.request` に許可する数値 IP とポートの組の配列 |
+| `random` | `true` で暗号学的乱数 `Random.bytes` と `Uuid.v4` を許可。既定は拒否 |
+| `environment` | `Env.get` と `Env.list` で読める環境変数名の配列。未指定または空なら両方とも拒否 |
+| `clock` | `false` で `Clock.now_millis` と `Clock.monotonic_nanos` を拒否。既定は許可 |
+| `body_limit` | `Http.request` の送信本文の上限バイト数（1〜1,048,576、既定 65,536） |
+| `receive_limit` | HTTP 応答本文の上限バイト数（1〜524,288、既定 65,536） |
+| `timeout_ms` | HTTP の待ち時間（1〜600,000 ミリ秒、既定 10,000）。10 秒を超える値で `Task.sleep` などの待ち時間の上限も延長 |
 
-CLI のルートはポリシーファイルの位置が基準です。JS では上表のキーだけを受け付けます。ファイル操作は Linux の `/proc/self/fd` を使い、絶対パス、親ディレクトリ、シンボリックリンクの経由、`Fs.write_*` による既存ファイルの上書きを拒否します。`Fs.replace_*` は同じディレクトリの一時ファイルに書いてから名前を変えるので、失敗しても元のファイルは残り、元のファイルの許可属性を引き継ぎます。テキストは `file_limit`、バイト列は `file_limit` と 16 MiB の小さい方が上限です。`Http.get` はホストの `fetch` を使い、リダイレクトをたどりません。応答本文は 64 KiB、待ち時間は 10 秒までです。ブラウザ側の接続制限も適用されます。
+CLI のルートはポリシーファイルの位置が基準です。未知のキーや未対応の制限はエラーになります。他のターゲット専用の許可は警告して無視します。
+
+ファイル操作は Linux の `/proc/self/fd` を使い、絶対パス、親ディレクトリ、シンボリックリンクの経由、`Fs.write_*` による既存ファイルの上書きを拒否します。`Fs.replace_*` は同じディレクトリの一時ファイルに書いてから名前を変えるので、失敗しても元のファイルは残り、元のファイルの許可属性を引き継ぎます。テキストは `file_limit`、バイト列は `file_limit` と 16 MiB の小さい方が上限です。
+
+`Http.get` はホストの `fetch` を使うため、ブラウザ側の接続制限も適用されます。`Http.request` は Node.js の `node:http` を使い、ステータス、重複を保持したヘッダーの組、圧縮を展開していない本文のバイト列を返します。どちらもリダイレクトをたどりません。接続先には数値 IP とポートを指定し、パスは別に渡します。`Https.request` は JS では未対応です。
 
 インポートして使うときは、公開非同期関数の最後にその呼び出しに限った許可を渡します。ルートの基準は Node.js の作業ディレクトリです。インポート時にポリシーを読み込むことはありません。
 
@@ -229,7 +239,7 @@ console.log(await read("sample.txt")); // こちらは Err
 
 - 時間帯を使う `std.time` の関数を呼ぶプログラムには、インタプリタと同じ版の IANA 時間帯データ（約 280 KB）が出力に含まれます。日付だけを扱うプログラムには含まれません。
 - `std.regex` はインタプリタの正規表現エンジンと同じ意味で動きます。空一致の進め方、繰り返しの中の捕獲、大文字と小文字の同一視、`(?x)`・`(?R)`・`(?-u)` などのフラグ、Unicode のプロパティ、入れ子の深さ 64 と大きさの上限、置換の `$1`・`${name}` の扱いを再現します。JavaScript の正規表現で同じ結果になるパターンはそのまま実行し、意味が異なるパターン（空文字列に一致しうる部分の繰り返しなど）は同梱の NFA で実行します。JavaScript の正規表現の `v` フラグを使うので、Node.js 20 以降か同等のブラウザが必要です。`Age`・`Grapheme_Cluster_Break`・`Sentence_Break`・`Word_Break` と、JavaScript が扱えない一部の真偽値プロパティ（`Other_Alphabetic` など）を使うパターンは、実行時に内部エラーになります。Unicode の版がインタプリタと異なる文字では、プロパティの判定が異なることがあります。
-- `std.crypto`（ハッシュ、HMAC、HKDF、PBKDF2、AES-GCM、Ed25519）は Node.js の `node:crypto` で実行し、結果・エラーの文言・上限がインタプリタとバイト単位で一致します（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。ブラウザでは実行時に `SHK-B001` になります。
+- `std.crypto`（ハッシュ、HMAC、HKDF、PBKDF2、AES-GCM、Ed25519、RS256、ES256）は Node.js の `node:crypto` で実行します。ES256 は署名ごとに新しい乱数を使うため、署名のバイト列は毎回変わります（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。ブラウザでは実行時に `SHK-B001` になります。
 - `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。
 
 複素数（`Complex` を返す `std.linalg.eig` を含む）、疎行列の `Linear.*`（`std.sparse` など）、`std.uuid`・`std.ulid`・`std.nanoid` などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。

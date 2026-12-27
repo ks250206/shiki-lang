@@ -298,8 +298,6 @@ fn generate_mode(
     }
     if lower.host {
         lower.module.code.push_str(include_str!("host.mjs"));
-    }
-    if lower.host && lower.module.main.is_none() {
         lower.module.code.push_str(include_str!("policy.mjs"));
     }
     if lower.sync {
@@ -3996,6 +3994,10 @@ impl Lower<'_> {
                         | "Crypto.ed25519_public"
                         | "Crypto.ed25519_sign"
                         | "Crypto.ed25519_verify"
+                        | "Crypto.es256_sign"
+                        | "Crypto.es256_verify"
+                        | "Crypto.rs256_sign"
+                        | "Crypto.rs256_verify"
                         | "Crypto.hkdf_sha256"
                         | "Crypto.hmac_sha256"
                         | "Crypto.hmac_sha256_verify"
