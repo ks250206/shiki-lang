@@ -981,7 +981,7 @@ static int upsert_view(Frame *f, Slot root, int consume, uint64_t hash,
   }
   if (probe->inner) return edit_hashed(f, root, consume, hash, view, value, 0, probe, out);
   Slot owned;
-  if (view.kind == RECORD) {
+  if (view.kind == RECORD || view.kind == VARIANT) {
     if (!detach_row(f, &owned, view)) return 0;
   } else if (view.owner) {
     if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
@@ -997,7 +997,7 @@ static int edit_probed(Frame *f, Slot root, int consume, Slot key, Slot value,
   if (probe) hash = (uint64_t)probe->word;
   else if (!hash_key(f->counts, key, &hash)) return 0;
   if (!remove && ((key.kind == TEXT && (key.owner || key.borrowed)) ||
-                  (key.kind == RECORD && storage(key.owner) == ROWS)))
+                  ((key.kind == RECORD || key.kind == VARIANT) && key.owner && storage(key.owner) == ROWS)))
     return upsert_view(f, root, consume, hash, key, value, probe, out);
   return edit_hashed(f, root, consume, hash, key, value, remove, probe, out);
 }

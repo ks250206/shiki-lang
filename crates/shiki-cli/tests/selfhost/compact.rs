@@ -167,6 +167,76 @@ fn main() effects { Console } {
     ),
 ];
 
+// A key retained by a map or set must survive the next source write
+// without keeping the entire source array shared.
+const ROW_KEYS: &[(&str, &str)] = &[
+    (
+        "tuple_map",
+        r#"fn main() effects { Console } {
+  let mut ts: Array[(Int, Int)] = []
+  let mut m: Map[(Int, Int), Int] = Map.new()
+  for i in 0..<64 { ts = ts.push((i, i+1)) }
+  for i in 0..<64 {
+    m = m.insert(ts[i], i)
+    ts[i] = (-1, i)
+  }
+  for i in 0..<64 { assert m.get((i, i+1)) == Some(i) }
+  println((m.len(), ts[0], ts[63]))
+}
+"#,
+    ),
+    (
+        "tuple_set",
+        r#"fn main() effects { Console } {
+  let mut ts = [(0, 1)]
+  let mut seen: Set[(Int, Int)] = Set.new()
+  for i in 0..<64 {
+    seen = seen.insert(ts[i])
+    ts[i] = (-1, i)
+    ts = ts.push((i+1, i+2))
+  }
+  for i in 0..<64 { assert seen.contains((i, i+1)) }
+  println((seen.len(), ts[0], ts[64]))
+}
+"#,
+    ),
+    (
+        "queue",
+        r#"fn main() effects { Console } {
+  let n = 16
+  let mut q = [(0, 0)]
+  let mut seen: Set[(Int, Int)] = Set.new()
+  let mut at = 0
+  while at < q.len() {
+    let (x, y) = q[at]
+    at += 1
+    seen = seen.insert(q[at - 1])
+    if x+1 < n { q = q.push((x+1, y)) }
+    else if y+1 < n { q = q.push((0, y+1)) }
+  }
+  assert seen.contains((0, 0))
+  assert seen.contains((n-1, n-1))
+  println((seen.len(), q.len()))
+}
+"#,
+    ),
+    (
+        "enum_keys",
+        r#"@derive(Eq, Hash, Ord)
+enum Key { Empty, One(Int), Pair(Int, Int) }
+fn main() effects { Console } {
+  let mut xs = [Key.Empty, Key.One(4), Key.Pair(4, 8), Key.One(4)]
+  let mut m: Map[Key, Int] = Map.new()
+  for i in 0..<xs.len() {
+    m = m.insert(xs[i], i)
+    xs[i] = Key.One(0)
+  }
+  println((m.len(), m.get(Key.Empty), m.get(Key.One(4)), m.get(Key.Pair(4, 8))))
+}
+"#,
+    ),
+];
+
 const BOUNDARIES: &[(&str, &str)] = &[
     (
         "escape",
@@ -346,7 +416,7 @@ fn compact_rows_and_known_dispatch() {
     let stage = dir.join("stage1.exe");
     stage1::build(&stage);
     let san = sanitizer(dir);
-    for &(name, source) in KERNELS.iter().chain(BOUNDARIES) {
+    for &(name, source) in KERNELS.iter().chain(BOUNDARIES).chain(ROW_KEYS) {
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
         let reference = command(Path::new(env!("CARGO_BIN_EXE_shiki")), dir)
             .args(["run", &format!("{name}.shiki"), "--format=json"])
@@ -394,6 +464,9 @@ fn compact_rows_and_known_dispatch() {
                 counts["release_count"],
                 "{name}"
             );
+            if ROW_KEYS.iter().any(|&(k, _)| k == name) {
+                assert_eq!(counts["cow_count"], 0, "{name}: {counts:?}");
+            }
             if KERNELS.iter().any(|&(k, _)| k == name) {
                 assert!(
                     counts["alloc_count"] <= 8
