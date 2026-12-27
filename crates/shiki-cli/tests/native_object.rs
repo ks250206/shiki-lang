@@ -173,6 +173,12 @@ exec /usr/bin/cc "$@"
         .unwrap()
         .unwrap()
         .path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cached).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     fs::write(cached.join("sha256"), b"corrupt").unwrap();
     #[cfg(unix)]
     fs::remove_file(dir.join("compiled")).unwrap();

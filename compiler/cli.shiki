@@ -372,7 +372,7 @@ fn confirm_stage2(pkg: Package) -> Package {
     return pkg
   }
   match resolve.load_with(pkg.sources, pkg.parsed) {
-    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules), ..pkg },
+    Ok(modules) => Package { stage2_reason: stage2_req.after_lexing(pkg.sources, modules), ..pkg },
     Err(_) => pkg,
   }
 }
@@ -381,7 +381,7 @@ fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
   if pkg.stage2_reason != "" {
     return pkg
   }
-  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules), ..pkg }
+  Package { stage2_reason: stage2_req.after_lexing(pkg.sources, checked.g.modules), ..pkg }
 }
 
 async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
@@ -952,10 +952,22 @@ struct Specialized {
   changed: Bool,
 }
 
+// Codec generation and argument adaptation edit modules in place or append
+// new ones. Keep only discovery trees whose exact input survived the edit.
+// Reordering itself is harmless: trees are keyed by path, not by file ID.
+fn unchanged_trees(parsed: Map[String, ast.Program], before: Array[(String, String)], after: Array[(String, String)]) -> Map[String, ast.Program] {
+  let mut trees = parsed
+  for (i, source) in before.iter().enumerate() {
+    if i >= after.len() || source != after[i] { trees = trees.remove(source.0.split("\0")[0]) }
+  }
+  trees
+}
+
 async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(String, String)], initial: origins.Origins, shelf: String, direct: Bool, wasi: Bool, entry: String, json: Bool, action: String, tests: Array[String]) -> Result[Specialized, String] effects { Async, FileSystem } {
   let mut rewritten = initial
   let mut codec_entries: Map[String, String] = Map.new()
   let mut cur_sources = bound
+  let mut parsed = if direct { unchanged_trees(pkg.parsed, pkg.sources, bound) } else { Map.new() }
   let mut cur_checked = checked
   let mut files = pkg.files
   let mut traces = pkg.trace_files
@@ -1013,9 +1025,10 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     // order of the file ids, and lead each id to its written file. Injected
     // providers follow the files of the user, with their module keys as
     // paths, including for --explain with --no-dbg.
-    let (order, trees) = resolve.order(sources)
+    let (order, trees) = resolve.order_with(sources, unchanged_trees(parsed, cur_sources, sources))
     let ordered = order.iter().map(fn(i: Int) { sources[i] }).collect()
     if ordered == cur_sources {
+      parsed = trees
       converged = true
       break
     }
@@ -1034,13 +1047,14 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let (next, adapted) = check.prepare_with(ordered, trees).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(origins.problem(placed, d), listed, entry, json) })?
     rewritten = origins.then(rewritten, origins.from_adapted(adapted.origins))
     cur_checked = origins.checked(rewritten, next)
+    parsed = unchanged_trees(trees, ordered, adapted.files)
     cur_sources = adapted.files
   }
   if !converged {
     let limit_problem = resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "codec generic specialization did not converge (polymorphic recursion or specialization limit exceeded)")
     return Err(sourcemap.diagnostic(limit_problem, files, entry, json))
   }
-  let pkg = if changed { Package { sources: cur_sources, files, trace_files: traces, parsed: Map.new(), ..pkg } } else { pkg }
+  let pkg = if changed { Package { sources: cur_sources, files, trace_files: traces, parsed, ..pkg } } else { pkg }
   Ok(Specialized { pkg, checked: cur_checked, rewritten, entries: codec_entries, changed })
 }
 
@@ -1567,10 +1581,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
   // A bundled module can contain dynamic declarations (e.g. std.octets).
   // Confirm them against the entire graph once, including user shadowing.
-  let reason_key = if action == "build" && (wasi || gc) && pkg.cache && pkg.has_dynamic && pkg.stage2_reason == "" {
-    await incremental.graph(pkg.sources, pkg.files, [], ["wasm-requirement", backend])
+  let native_run = action == "run" && backend == "native"
+  let reason_key = if (native_run || action == "build" && (wasi || gc)) && pkg.cache && pkg.has_dynamic && pkg.stage2_reason == "" {
+    await incremental.graph(pkg.sources, pkg.files, [], [if native_run { "native-requirement" } else { "wasm-requirement" }, backend])
   } else { "" }
-  let confirmed = await incremental.read("wasm requirement", reason_key) == "clear"
+  let confirmed = await incremental.read(if native_run { "native requirement" } else { "wasm requirement" }, reason_key) == "clear"
   let pkg = if confirmed { pkg } else { confirm_stage2(pkg) }
   if !confirmed && pkg.stage2_reason == "" { await incremental.write(reason_key, "clear") }
   await mark_no_handoff(pkg)
@@ -1951,8 +1966,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)
+        let parsed = pkg.parsed
         let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) {
-          let (c, adapted) = check.prepare(sources).map_err(fn(e: resolve.Problem) { origins.problem(base, e) })?
+          let (c, adapted) = check.prepare_with(sources, parsed).map_err(fn(e: resolve.Problem) { origins.problem(base, e) })?
           let c = origins.checked(base, c)
           let core = if direct { lower.native_with_codecs(c, listed, codec_entries) } else { lower.from_checked(c, false, listed) }
           let whole = origins.then(base, origins.from_adapted(adapted.origins))

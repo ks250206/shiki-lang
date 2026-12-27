@@ -1645,7 +1645,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   } else if p.ts[a].kind == Kind.Symbol && !opening(w) && !["-", "!", "~", ".", "?"].contains(w) {
     return Parsed { nodes: [failure(p, a, "expected expression")], pos: i }
   }
-  if lexer.is_reserved(w) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
+  if p.ts[a].kind == Kind.Ident && !ident(p, a) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
     return Parsed { nodes: nodes.push(failure(p, a, "expected identifier")), pos: a }
   }
   if w == "loop" && !["{", "invariant", "decreases"].contains(p.w[nl(p, i)]) {
@@ -1932,7 +1932,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     i += 1
     special = if i < b && p.w[i] == "(" { "Call " + p.w[a + 1] } else { "Implicit" }
   }
-  if (i == a + 1 && p.ts[a].kind == Kind.Ident && !lexer.is_reserved(w) || special == "Implicit") && i < b {
+  if (i == a + 1 && ident(p, a) || special == "Implicit") && i < b {
     if i + 3 < b && p.w[i] == "." && p.w[i + 2] == "!" && p.w[i + 3] == "(" && !p.aliases.contains(w) {
       let member = p.w[i + 1]
       let msg = "'" + w + "' is not an imported module; add `import " + w + "` to call " + w + "." + member + "!(...), or `import " + w + ".{" + member + "}` to call " + member + "!(...)"
@@ -2284,7 +2284,7 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
       stmt = true
       i += 1
       if p.w[i] == "mut" { i += 1 }
-      if i >= b || p.w[i] == "=" || lexer.is_reserved(p.w[i]) { issue = Some(error(p.ts[i], "expected identifier")) }
+      if i >= b || p.w[i] == "=" || p.ts[i].kind == Kind.Ident && !ident(p, i) { issue = Some(error(p.ts[i], "expected identifier")) }
       if p.w[i] == "local" && i + 1 < b && !["=", ":"].contains(p.w[i + 1]) { i += 1 }
       if i < b && ident(p, i) && (i + 1 == b || ["=", ":", ";", "\n"].contains(p.w[i + 1])) {
         scope = Input { locals: p.locals.insert(p.w[i]), ..p }
@@ -6685,10 +6685,15 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
   functions = functions.concat(layouts.functions)
   impls = layouts.impls.concat(impls)
   let mut suffixed: Array[Span] = []
+  let mut deferred = !resolve_units && (!dimensions.is_empty() || !unit_aliases.is_empty())
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
+    // Only method calls can introduce a unit via `to` or `format_unit`.
+    // A local named `to` must not force a second parse of the entire file.
+    if !resolve_units && (p.w[i] == "Quantity" || (p.w[i] == "to" || p.w[i] == "format_unit") && i > 0 && p.w[i - 1] == "." && i + 1 < p.w.len() && p.w[i + 1] == "(") {
+      deferred = true
+    }
   }
-  let deferred = !resolve_units && (!dimensions.is_empty() || !unit_aliases.is_empty() || p.w.iter().any(fn(w: String) { w == "Quantity" || w == "to" || w == "format_unit" }))
   Ok(Program { dimensions, unit_aliases, deferred_units: deferred, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
@@ -7077,7 +7082,7 @@ fn plain_path(p: Input, a: Int, b: Int) -> Bool {
       return false
     }
   }
-  ident(p, a) && !lexer.is_reserved(p.w[a])
+  ident(p, a)
 }
 
 fn host_assign(start: Host, a: Int, b: Int) -> Host {

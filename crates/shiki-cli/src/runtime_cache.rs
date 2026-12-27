@@ -190,7 +190,14 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn publish(path: &Path, obj: &Path) -> io::Result<()> {
-    let tmp = tempfile::tempdir_in(path.parent().unwrap())?;
+    let builder = &mut tempfile::Builder::new();
+    // The published directory must pass private() even with umask 0002.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let tmp = builder.tempdir_in(path.parent().unwrap())?;
     let bytes = fs::read(obj)?;
     fs::write(tmp.path().join("runtime.o"), &bytes)?;
     fs::write(tmp.path().join("sha256"), Sha256::digest(&bytes))?;

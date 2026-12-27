@@ -10082,15 +10082,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           return read_binding(cx, initial, i, at)
         }
       }
-      if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
-        if let Some(i) = mono.find_plain(initial.jobs, source) {
-          return lift(cx, initial, id, mono.Target.Function(i))
+      if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+        if let Some(job) = mono.find_plain(initial.jobs, i) {
+          return lift(cx, initial, id, mono.Target.Function(job))
         }
-      }
-      // Reach-order lowering (`reachable`) requests the item's instance here.
-      for i in 0..<cx.p.roots {
+        // Roots precede methods in by_decl. Request a first-class function
+        // on first use without scanning every root for every local variable.
         let f = cx.p.functions[i]
-        if target == Some(resolve.packed(f.decl)) && f.generics.is_empty() && !hir.is_ghost(f.function) {
+        if i < cx.p.roots && f.generics.is_empty() && !hir.is_ghost(f.function) {
           let job = mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] }
           let idx = initial.jobs.items.len()
           return lift(cx, State { jobs: mono.push(initial.jobs, job), ..initial }, id, mono.Target.Function(idx))
