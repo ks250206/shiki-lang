@@ -298,7 +298,6 @@ fn generate_mode(
     }
     if lower.host {
         lower.module.code.push_str(include_str!("host.mjs"));
-        lower.module.code.push_str(include_str!("policy.mjs"));
     }
     if lower.sync {
         lower.module.code.push_str(include_str!("sync.mjs"));

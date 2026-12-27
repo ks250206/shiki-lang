@@ -39,7 +39,7 @@ const PROGRAM_STACK_MB = 256;
 // opens `process.stdout` or `process.stderr` (see RUNNER in
 // javascript.rs). Its exit code becomes the process's. Other hosts, and
 // threads the program did not start, run `main` on the current thread.
-async function asProgram(url, main) {
+async function asProgram(url, main, mainReadsPolicy = false) {
   const node = globalThis.process?.release?.name === "node" && !globalThis.process.versions?.bun && !globalThis.Deno;
   const threads = node ? await import("node:worker_threads") : undefined;
   if (threads === undefined || !threads.isMainThread) {
@@ -47,6 +47,12 @@ async function asProgram(url, main) {
       const { writeFileSync } = await import("node:fs");
       writeOutput = text => writeFileSync(1, text);
       writeError = text => writeFileSync(2, text);
+    }
+    // Validate even a pure entry's supplied policy, once in the executing
+    // worker. Host entries call cliHost themselves to obtain their grants.
+    if (!mainReadsPolicy && globalThis.process?.argv?.[2] === "--policy") {
+      try { await cliHost(); }
+      catch (e) { return reportFailure(e, $sources, $shifted); }
     }
     return main();
   }

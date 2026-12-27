@@ -3127,28 +3127,34 @@ await assert.rejects(entries({sqlite:false}), /denial/);
         r#"{"environment":["SHIKI_JS_A"],"random":true,"clock":false,"sqlite":true}"#,
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .current_dir(dir)
-        .env("SHIKI_JS_A", "ok")
-        .args([
-            "run",
-            "guest.shiki",
-            "--target",
-            "js",
-            "--policy",
-            "policy.json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("warning: ignoring unsupported JS policy grant: sqlite"),
-        "{out:?}"
-    );
-    assert_eq!(
-        success(out),
-        "Ok(Some(\"ok\"))\nOk([(\"SHIKI_JS_A\", \"ok\")])\nOk([])\nErr(\"permission denied: Clock.now_millis\")\nErr(\"permission denied: Clock.monotonic_nanos\")\n"
-    );
+    success(cli(
+        dir,
+        &["build", "guest.shiki", "--target", "js", "-o", "guest.mjs"],
+    ));
+    let mut cli_run = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cli_run.args(["run", "guest.shiki", "--target", "js"]);
+    let mut standalone = Command::new("node");
+    standalone.arg("guest.mjs");
+    for cmd in [&mut cli_run, &mut standalone] {
+        let out = cmd
+            .current_dir(dir)
+            .env("SHIKI_JS_A", "ok")
+            .args(["--policy", "policy.json"])
+            .output()
+            .unwrap();
+        // The shared entry runner must leave policy loading to the host entry.
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr)
+                .matches("warning: ignoring unsupported JS policy grant: sqlite")
+                .count(),
+            1,
+            "{out:?}"
+        );
+        assert_eq!(
+            success(out),
+            "Ok(Some(\"ok\"))\nOk([(\"SHIKI_JS_A\", \"ok\")])\nOk([])\nErr(\"permission denied: Clock.now_millis\")\nErr(\"permission denied: Clock.monotonic_nanos\")\n"
+        );
+    }
 }
 
 #[test]

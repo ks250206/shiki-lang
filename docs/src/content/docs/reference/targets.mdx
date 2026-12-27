@@ -18,7 +18,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |
 | **Wasm-GC** | `--target wasm-gc` | `.wasm`（AOT 専用）、実行時に `host.mjs` を使用 | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console・Clock・非同期エントリ・UTF-8 文字列、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。計算だけの標準モジュールは[下記](#wasm-の標準ライブラリ)のとおり対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
-| **JavaScript / TS** | `--target js` (`--bindings typescript`) | 単体の ES モジュール（`.mjs`）、任意で `.d.ts` | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・Node.js 基本 `Fs`/`Http.get`/`Cli.args` に対応 |
+| **JavaScript / TS** | `--target js` (`--bindings typescript`) | 単体の ES モジュール（`.mjs`）、任意で `.d.ts` | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・[ホスト操作](../../guide/javascript/)（基本的な `Fs`・`Cli.args`・`Env`・`Random.bytes`・`Uuid.v4`・`Http.get`・`Http.request`）に対応 |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / 単体実行ファイル | Metal、Vulkan、DX12 | GPU 対応 CLI。単体ビルドには事前ビルド済みプロバイダが必要 |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES モジュール / Wasm-GC + ES ホスト | WebGPU・モジュール Worker・共有メモリ | Stage 2 の Tensor・逆伝播・推論 |
 | **Playground** | ブラウザ Wasm 処理系 | ブラウザ内インタプリタ | モダンブラウザ | 純粋計算・`Plot`/`Image`/`Compress`/`Regex`/`Time`/`Exact` 等に対応（ホスト I/O と `std.crypto` 系は非対応） |
@@ -252,16 +252,16 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅（時計の読み取りには許可が必要） | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo 機能) |
 | Unicode 正規化 (`text.nfc` など) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (実行環境の Unicode の版) | ✅ | ❌ |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️（`Random.bytes` 以外） | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
-| `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo 機能) |
-| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️（`Random.bytes` 以外） | ✅（Node.js、RS256・ES256 を含む） | ❌ | ❌ (`crypto`) |
+| `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️（SVG、gzip・zlib・deflate の一括処理） | ✅ | ❌ (Cargo 機能) |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅（Web Crypto、`random: true`） | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
 | ファイルの位置指定（`io.read_at`・`io.seek`・`io.position`・`fs.write_at`） | ✅ (`--policy`) | ✅ (`--policy`、Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | ストリームの圧縮とアーカイブ（`compress.gzip_reader`・`archive.tar_reader` など） | ✅ | ✅ (Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅（Node.js、`environment` 権限） | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
 | `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️（`network` 権限で `Http.get`、Node.js では `Http.request` も可） | ❌ | ❌ |
 | TCP サーバー（`Tcp.listen`、`Tcp.accept`、`Tcp.read_exact`） | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Windows では `Sys.*` のみ](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |

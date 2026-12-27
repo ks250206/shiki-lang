@@ -22,19 +22,7 @@ pub(crate) fn strip_esm_export(src: &str) -> &str {
     }
 }
 
-static RUNTIME: LazyLock<String> = LazyLock::new(|| {
-    let mut s = concat!(
-        include_str!("javascript/runtime.mjs"),
-        include_str!("javascript/basics.mjs"),
-        include_str!("javascript/queue.mjs"),
-        include_str!("javascript/soa.mjs"),
-        include_str!("javascript/views.mjs"),
-        include_str!("javascript/science.mjs"),
-    )
-    .to_owned();
-    s.push_str(strip_esm_export(include_str!("javascript/fmath.mjs")));
-    s
-});
+static RUNTIME: LazyLock<String> = LazyLock::new(shiki_compiler::compiler_host::js_runtime);
 
 #[derive(PartialEq)]
 pub enum Mode<'a> {
@@ -243,12 +231,18 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
     let path = dir.path().join("program.mjs");
     // Use a synchronous writer in the temporary CLI runner. A stream's
     // asynchronous error event would otherwise lose the originating span.
+    // This runner bypasses asProgram. Host entries already read their own policy.
+    let validate = if policy.is_some() && !module.main_host {
+        "await cliHost(); "
+    } else {
+        ""
+    };
     let program = format!(
         r#"{}
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }}
+try {{ {validate}{main} }} catch (e) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }}
 "#,
         module.code
     );
@@ -375,20 +369,6 @@ pub fn compile(
                 .declarations
                 .replacen(&head, &format!("/**\n{body} */\n{head}"), 1);
     }
-    // Even a pure entry point must classify a supplied policy. Keep the
-    // benchmark entry synchronous and imports free of argv inspection.
-    let policy_runtime = include_str!("javascript/policy.mjs");
-    if module.main.is_some() && !module.code.contains(policy_runtime) {
-        module.code.push_str(policy_runtime);
-    }
-    if let Some(main) = &mut module.main
-        && !module.main_host
-    {
-        main.insert_str(
-            0,
-            "if (globalThis.process?.argv?.[2] === '--policy') await cliHost(); ",
-        );
-    }
     if let Mode::Run(policy, args) = mode {
         return run(&module, policy, args);
     }
@@ -413,8 +393,10 @@ pub fn compile(
                 .map(|(r, source)| [r.file, r.start, r.end, *source])
                 .collect();
             let shifted = json!(shifted);
+            // Keep the default Core entry identical to compiler/core_js.shiki.
+            let reads_policy = if module.main_host { ", true" } else { "" };
             module.code.push_str(&format!(
-                "const $sources = {table};\nconst $shifted = {shifted};\nif (import.meta.main) await asProgram(import.meta.url, async () => {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources, $shifted); }} }});\n"
+                "const $sources = {table};\nconst $shifted = {shifted};\nif (import.meta.main) await asProgram(import.meta.url, async () => {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources, $shifted); }} }}{reads_policy});\n"
             ));
         }
         output.map_or_else(|| input.with_extension("js"), Into::into)

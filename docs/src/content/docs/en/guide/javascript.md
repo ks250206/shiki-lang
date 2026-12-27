@@ -14,7 +14,15 @@ shiki run src/app.shiki --target js
 ```
 
 - Requires Node.js 24.2+ for CLI execution; pure ES Modules run in Node.js, Deno, Bun, and modern browsers.
-- Supports `Json`, `Csv`, `Toml`, `Yaml`, `std.exact`, `std.regex`, `std.time`, `std.hash`, `std.crypto`, `std.linalg`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, and basic Node.js `Fs`/`Http.get`/`Cli.args`.
+- Supports `Json`, `Csv`, `Toml`, `Yaml`, `std.exact`, `std.regex`, `std.time`, `std.hash`, `std.crypto`, `std.linalg`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, and `Cli.args`. Node.js also supports basic `Fs` operations on Linux and RS256 and ES256 signing and verification via `node:crypto`.
+
+Pass a policy file with `--policy` to the CLI or the built program. For async ES module exports, pass host options as the last argument on each call.
+
+- `random: true` enables `Random.bytes` and `Uuid.v4` through Web Crypto.
+- `environment` lists the names that `Env.get` and `Env.list` can read in Node.js.
+- `network` lists numeric IP addresses with ports for `Http.get` and Node.js `Http.request`. The latter preserves duplicate headers and returns the encoded body without following redirects.
+
+Calls to `Https.request` or zstd compression and decompression fail at build time with `SHK-B001`.
 
 ## Browser Wasm & Wasm Component Model (WIT)
 
