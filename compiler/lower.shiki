@@ -1901,7 +1901,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
     if let Some(row) = soa_row_type(cx, step.container) {
       if step.item == row {
         let (next, len) = cfg.emit(state, at, Ty.Int, Op.Field(parent, soa_fields(cx, row).len()))
-        let (end, x) = soa_rebuild(cx, next, at, step.container, parent, step.key, value, len)?
+        let (end, x) = soa_rebuild(cx, next, step.span, step.container, parent, step.key, value, len)?
         state = end
         value = x
         continue
@@ -1911,7 +1911,7 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
         let (next, actual) = cfg.emit(next, at, Ty.Int, Op.Length(value))
         let (next, bad) = cfg.emit(next, at, Ty.Bool, Op.Compare("ne", actual, len))
         let field = match cx.arena[c[0]].kind { Syntax.PlaceField(f) => f.text, _ => "" }
-        state = soa_check(cx, next, at, bad, "column '" + field + "' has length ", actual, ", but the struct of arrays has ", len, " rows")?
+        state = soa_check(cx, next, site(cx, root), bad, "column '" + field + "' has length ", actual, ", but the struct of arrays has ", len, " rows")?
       }
     }
     let write = match step.container {

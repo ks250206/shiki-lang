@@ -168,7 +168,8 @@ fn standard_library_limits_point_at_the_callers_code() {
     let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(d["code"], "SHK-B001", "{d}");
     assert_eq!(
-        d["message"], "unsupported Core async operation Tcp.connect (used by std.net.tcp_connect)",
+        d["message"],
+        "unsupported WASI network operation Tcp.connect (requires --target wasip2) (used by std.net.tcp_connect)",
         "{d}"
     );
     assert_eq!(
