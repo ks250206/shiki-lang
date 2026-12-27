@@ -52,11 +52,13 @@ pub(in crate::native_codegen) fn imports(
     Ok(())
 }
 
-/// Edges that close a cycle in a depth-first walk from the entry, which are
+/// Return reverse postorder and the edges that close a cycle in a depth-first
+/// walk from the entry. The cycle-closing edges are
 /// the ones to poll. The order of the blocks says less: the resume states of a
 /// coroutine enter their loops from later blocks, before the cleanups of the
 /// loop are active again (ADR 0352). Its `Start` state is walked first.
-fn loop_edges(f: &Function) -> BTreeSet<(usize, usize)> {
+fn control_flow(f: &Function) -> (BTreeSet<(usize, usize)>, Vec<usize>) {
+    let mut order = Vec::with_capacity(f.blocks.len());
     let mut edges = BTreeSet::new();
     // Not reached, on the path to the current block, or done.
     let mut state = vec![0u8; f.blocks.len()];
@@ -66,6 +68,7 @@ fn loop_edges(f: &Function) -> BTreeSet<(usize, usize)> {
     while let Some((b, targets)) = path.last_mut() {
         match targets.next().map(|t| t.0) {
             None => {
+                order.push(*b);
                 state[*b] = 2;
                 path.pop();
             }
@@ -79,7 +82,8 @@ fn loop_edges(f: &Function) -> BTreeSet<(usize, usize)> {
             Some(_) => {}
         }
     }
-    edges
+    order.reverse();
+    (edges, order)
 }
 
 /// #617, as in memory.c. An edge whose dying owners become reuse tokens, and
@@ -1710,7 +1714,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         early::plan(f, plan)
     };
-    let probes = probes::Probes::analyze(p, f, plan, evidence.is_none());
     // Use exactly the kernels selected for this call site. A user method
     // with the same name, or a call using the direct ABI, cannot opt in.
     let mut kernels = BTreeMap::new();
@@ -1723,14 +1726,24 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 && body.rt.direct[id.0].is_none()
             {
                 let dst = i.result.id;
-                if let Some(kernel) = probes
-                    .slices
-                    .get(&dst)
-                    .copied()
-                    .or_else(|| prelude_kernel(p, &p.functions[id.0], plan.values[&dst]))
-                {
+                if let Some(kernel) = prelude_kernel(p, &p.functions[id.0], plan.values[&dst]) {
                     kernels.insert(dst, kernel);
                 }
+            }
+        }
+    }
+    let (polled, order) = control_flow(f);
+    let probes = probes::Probes::analyze(p, f, plan, &kernels, evidence.is_none(), &order);
+    if !frameless && !probes.slices.is_empty() {
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Some(&kernel) = probes.slices.get(&i.result.id)
+                && let Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                } = i.op
+                && body.rt.direct[id.0].is_none()
+            {
+                kernels.insert(i.result.id, kernel);
             }
         }
     }
@@ -1970,6 +1983,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &mut s.body.b,
             &s.regs,
             &dots,
+            matches!(loop_mode, LoopMode::DotF64x2),
             plan,
             &s.proofs,
         )
@@ -1988,7 +2002,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         project::Reads::default()
     };
-    let polled = loop_edges(f);
     let mut clones = Vec::new();
     let mut originals = blocks
         .iter()
@@ -2067,6 +2080,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             );
             s.body.b.switch_to_block(next);
             s.check(status, failure);
+        }
+        if let Some(l) = active
+            && let Some(a) = &l.axpy
+            && a.header == bi
+        {
+            s.axpy(a, budget);
+            out.simd_loops += 1;
         }
         if let Some(dot) = dots.remove(&bi) {
             s.dot(dot, failure)?;

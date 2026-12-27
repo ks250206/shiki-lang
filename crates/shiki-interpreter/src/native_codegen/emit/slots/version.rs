@@ -89,6 +89,7 @@ impl Row {
 }
 
 pub(super) struct Loop {
+    pub axpy: Option<simd::Axpy>,
     pub counter: ValueId,
     pub dynamic_start: bool,
     pub arrays: Arrays,
@@ -132,6 +133,7 @@ pub(super) fn analyze(
     b: &mut FunctionBuilder<'_>,
     regs: &BTreeMap<ValueId, scalar::Register>,
     dots: &BTreeMap<usize, simd::Dot>,
+    vectorize: bool,
     plan: &abi::Frame,
     proofs: &Proofs,
 ) -> BTreeMap<usize, Loop> {
@@ -165,9 +167,18 @@ pub(super) fn analyze(
             continue;
         }
         budget -= cost;
+        let axpy = if vectorize
+            && arrays.guarded.len() == 4
+            && arrays.lanes.values().all(|lane| matches!(lane, Lane::F64))
+        {
+            simd::axpy(f, &chain)
+        } else {
+            None
+        };
         found.insert(
             l.header,
             Loop {
+                axpy,
                 counter: l.counter,
                 dynamic_start: l.dynamic_start,
                 bound: l.bound,
@@ -226,7 +237,7 @@ fn candidate(
     }
     // The unique-predecessor chain includes exceptional edges. No edge inside
     // it can close a cycle, so nothing polls before the first Index, and the
-    // edge back to the header always does (`loop_edges`).
+    // edge back to the header always does (`control_flow`).
     let mut chain = vec![l.header];
     let mut next = l.body;
     while next != l.header {

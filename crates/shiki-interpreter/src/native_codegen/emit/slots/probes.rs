@@ -67,7 +67,9 @@ impl Probes {
         p: &Program<Function>,
         f: &Function,
         plan: &abi::Frame,
+        kernels: &BTreeMap<ValueId, i64>,
         scratch_free: bool,
+        order: &[usize],
     ) -> Self {
         let mut out = Self::default();
         if !f.blocks.iter().flat_map(|b| &b.instructions).any(|inst| {
@@ -94,26 +96,54 @@ impl Probes {
             f.prelude_item().map(|(_, name)| name),
             Some("map_update" | "map_upsert" | "map_update_or")
         );
-        // Carry the last probe over single-predecessor forward edges only.
-        // This covers the arms of update/upsert and the success edge of
-        // get(k).unwrap(). A join, loop header or cleanup forgets the probe.
-        let mut pred = vec![None; f.blocks.len()];
-        let mut blocked = BTreeSet::from([0]);
+        // Reverse postorder handles inlined continuations that branch to
+        // lower-numbered blocks. Cut cycles and exceptional entries. The
+        // same read must reach a join from every remaining predecessor.
+        // Keep the stricter single-predecessor rule for substring loans.
+        let mut rank = vec![usize::MAX; f.blocks.len()];
+        for (i, &bi) in order.iter().enumerate() {
+            rank[bi] = i;
+        }
+        let mut pred = vec![Vec::new(); f.blocks.len()];
+        let mut barriers = BTreeSet::from([0]);
         for (bi, b) in f.blocks.iter().enumerate() {
             if let Some(handler) = b.unwind {
-                blocked.insert(handler.0);
+                barriers.insert(handler.0);
             }
-            for e in ir::opt::cse::edges(&b.terminator.as_ref().unwrap().kind) {
-                if e.target.0 <= bi || pred[e.target.0].replace(bi).is_some() {
-                    blocked.insert(e.target.0);
+            let exit = &b.terminator.as_ref().unwrap().kind;
+            for e in ir::opt::cse::edges(exit) {
+                if rank[e.target.0] <= rank[bi] || matches!(exit, Exit::TailJump(_)) {
+                    barriers.insert(e.target.0);
                 }
+                pred[e.target.0].push((bi, e));
             }
         }
         let mut outgoing = vec![None; f.blocks.len()];
-        for (bi, block) in f.blocks.iter().enumerate() {
-            let mut read = pred[bi]
-                .filter(|_| !blocked.contains(&bi))
-                .and_then(|i| outgoing[i]);
+        let mut aliases = HashMap::new();
+        for &bi in order {
+            let block = &f.blocks[bi];
+            let incoming = &pred[bi];
+            let mut read = None;
+            if !barriers.contains(&bi)
+                && let Some(&(first, _)) = incoming.first()
+            {
+                read = outgoing[first]
+                    .filter(|r| incoming.iter().all(|&(i, _)| outgoing[i] == Some(*r)));
+                // Switch payloads precede explicit arguments. A parameter
+                // identifies an existing SSA value only on unanimous edges.
+                for (n, param) in block.params.iter().rev().enumerate() {
+                    let arg = |e: &ir::core::Edge| {
+                        let v = e.args.get(e.args.len().checked_sub(n + 1)?)?;
+                        Some(*aliases.get(v).unwrap_or(v))
+                    };
+                    if let Some(v) = arg(incoming[0].1)
+                        && incoming.iter().all(|(_, e)| arg(e) == Some(v))
+                    {
+                        aliases.insert(param.id, v);
+                    }
+                }
+            }
+            let resolve = |v| aliases.get(&v).copied().unwrap_or(v);
             let mut writes = Vec::new();
             for inst in &block.instructions {
                 let id = inst.result.id;
@@ -121,18 +151,22 @@ impl Probes {
                     Some(("string_substring", [_, _, _]))
                         if plan.values[&id] == Repr::NicheOption =>
                     {
+                        read = None;
                         substrings.push((id, 10));
                     }
                     None if let Some(kernel) = byte_key(p, &inst.op, plan.values[&id]) => {
+                        read = None;
                         substrings.push((id, kernel));
                     }
-                    Some(("map_get", &[m, k])) if scratch_free => {
-                        read = Some((m, k, id));
+                    Some(("map_get", &[m, k])) if scratch_free && kernels.contains_key(&id) => {
+                        read = Some((resolve(m), resolve(k), id));
                     }
                     Some(("map_insert" | "map_put", &[m, k, _])) if scratch_free => {
                         if let Some((map, key, get)) = read
-                            && map == m
+                            && map == resolve(m)
+                            && kernels.contains_key(&id)
                         {
+                            let k = resolve(k);
                             if key == k {
                                 out.paired.extend([get, id]);
                             } else {
@@ -141,10 +175,23 @@ impl Probes {
                         }
                         read = None;
                     }
-                    // Leave arbitrary effectful expressions unfused. The
-                    // update prelude explicitly calls its callback here,
-                    // in order, with the original map still live.
-                    _ if !update && inst.op.behavior() == ir::core::Behavior::Effectful => {
+                    // The prelude callback has its own frame. Option
+                    // projection cannot edit the map or touch our scratch.
+                    Some((
+                        "option_unwrap" | "option_unwrap_or" | "option_unwrap_or_default",
+                        _,
+                    )) => {}
+                    _ if update
+                        && matches!(
+                            inst.op,
+                            Op::Call {
+                                target: Callee::Closure(_),
+                                ..
+                            }
+                        ) => {}
+                    _ if matches!(inst.op, Op::Call { .. })
+                        || inst.op.behavior() == ir::core::Behavior::Effectful =>
+                    {
                         read = None;
                     }
                     _ => {}
@@ -175,6 +222,8 @@ impl Probes {
             }
         }
         if !substrings.is_empty() {
+            let mut blocked = barriers;
+            blocked.extend((0..pred.len()).filter(|&i| pred[i].len() != 1 || pred[i][0].0 >= i));
             out.slice_keys(p, f, plan, substrings, &blocked);
         }
         out
@@ -289,6 +338,7 @@ impl Probes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{check, ir::Extensions, native_abi::NativeOptConfig};
     use ir::prelude;
 
     #[test]
@@ -332,9 +382,128 @@ pub fn option_unwrap_or_default(o: Option[Int]) -> Int {
             .position(|f| f.signature.item.name == "@::main")
             .unwrap();
         let f = &p.functions[n];
-        let probes = Probes::analyze(&p, f, &plan.functions[n], true);
+        let paired = paired_sites(&p, f, &plan.functions[n]);
         // Both call sites of each pair must be present in main, including
         // the pair copied from bump when that helper is inlined.
-        assert_eq!(probes.paired.len(), 6);
+        assert_eq!(paired, 6);
+    }
+
+    fn pairs(body: &str) -> usize {
+        let source = format!(
+            r#"
+fn opaque(x: Int) -> Int {{ x }}
+fn edit(mut m: Map[Int, Int], other: Map[Int, Int], k: Int, t: Int) -> Map[Int, Int] {{
+  {body}
+}}
+fn main() effects {{ Console }} {{
+  let a: Map[Int, Int] = Map.new()
+  println(edit(a, a.insert(3, 4), 2, 6))
+}}"#
+        );
+        let ast = shiki_syntax::load_package_with(
+            &source,
+            &[ir::prelude::MODULE.into()],
+            |_, path| (0, path.into()),
+            |_, _, _| Ok(ir::prelude::stage0().into()),
+        )
+        .unwrap();
+        let checked = check(&ast).unwrap();
+        let core = ir::lower_checked_to_core_with(&checked, Extensions::NATIVE).unwrap();
+        let verified = ir::verify(&core).unwrap();
+        let plan = crate::native_codegen::check_with(
+            &verified,
+            NativeOptConfig::all(),
+            crate::native_codegen::Policy::of(&ir::opt::OptConfig::all()),
+            false,
+            false,
+        )
+        .unwrap();
+        let p = verified.program();
+        let n = p
+            .functions
+            .iter()
+            .position(|f| f.signature.item.name == "edit")
+            .unwrap();
+        let f = &p.functions[n];
+        paired_sites(p, f, &plan.functions[n])
+    }
+
+    fn paired_sites(p: &Program<Function>, f: &Function, frame: &abi::Frame) -> usize {
+        let kernels = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| {
+                let Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                } = i.op
+                else {
+                    return None;
+                };
+                let dst = i.result.id;
+                Some((
+                    dst,
+                    prelude_kernel(p, &p.functions[id.0], frame.values[&dst])?,
+                ))
+            })
+            .collect();
+        let (_, order) = control_flow(f);
+        assert!(
+            Probes::analyze(p, f, frame, &kernels, false, &order)
+                .paired
+                .is_empty()
+        );
+        assert!(
+            Probes::analyze(p, f, frame, &BTreeMap::new(), true, &order)
+                .paired
+                .is_empty()
+        );
+        Probes::analyze(p, f, frame, &kernels, true, &order)
+            .paired
+            .len()
+    }
+
+    #[test]
+    fn both_arms_share_the_read_across_two_diamonds() {
+        assert_eq!(
+            pairs(
+                r#"
+          match m.get(k) {
+            Some(x) => {
+              let lo = if t < x { t } else { x }
+              let hi = if t > x { t } else { x }
+              m = m.insert(k, lo + hi)
+            },
+            None => { m = m.insert(k, t) },
+          }
+          m"#
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn requires_identical_inputs_and_unclobbered_probe_on_every_path() {
+        assert_eq!(pairs("let x = m.get(k).unwrap_or(t)\nm.insert(k, x)"), 2);
+        for body in [
+            "m.insert(t, x)",
+            "other.insert(k, x)",
+            "let old = m\nm = m.insert(t, x)\nold.insert(k, x)",
+            "let y = other.get(k).unwrap_or(t)\nm.insert(k, x + y)",
+            "if t < x { m = m.remove(k) }\nm.insert(k, x)",
+            "if t < x { m = m.insert(t, x) }\nm.insert(k, x)",
+            "if t < x { m = other }\nm.insert(k, x)",
+            "let key = if t < x { k } else { t }\nm.insert(key, x)",
+            "let y = if t < x { m.get(k).unwrap_or(t) } else { x }\nm.insert(k, y)",
+            "errdefer { let ignored = m.insert(k, x) }\nlet z = t / x\nm",
+            "let y = if t < x { opaque(t) } else { x }\nm.insert(k, y)",
+        ] {
+            assert_eq!(
+                pairs(&format!("let x = m.get(k).unwrap_or(t)\n{body}")),
+                0,
+                "{body}"
+            );
+        }
     }
 }

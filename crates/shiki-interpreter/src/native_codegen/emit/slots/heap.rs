@@ -101,7 +101,7 @@ pub(super) fn convention(
             })
     });
     if specialized_buffer
-        && loop_edges(f).iter().any(|(b, _)| {
+        && control_flow(f).0.iter().any(|(b, _)| {
             !matches!(
                 f.blocks[*b].terminator.as_ref().unwrap().kind,
                 Exit::TailJump(_)

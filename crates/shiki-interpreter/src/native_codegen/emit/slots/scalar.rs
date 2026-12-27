@@ -608,7 +608,9 @@ impl<M: Module> Slots<'_, '_, M> {
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
             let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
             if last {
-                b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
+                // AXPY consumes a prefix before the cloned header test.
+                let entry = l.blocks[&l.axpy.as_ref().map_or(l.first, |a| a.header)];
+                b.ins().brif(hit, entry, &[], fallback, &[]);
             } else {
                 self.require(hit, fallback);
             }
@@ -1073,6 +1075,84 @@ impl<M: Module> Slots<'_, '_, M> {
 }
 
 impl<M: Module> Slots<'_, '_, M> {
+    // Run inside the versioned header, after the ownership, layout and
+    // checked affine endpoint guards. Leave the iteration that exhausts
+    // the shared poll budget to the scalar latch, including its cleanup.
+    pub(super) fn axpy(&mut self, a: &simd::Axpy, budget: Variable) {
+        let first = self.read(a.index);
+        let bound = self.read(a.limit);
+        let alpha = self.read(a.alpha);
+        let resume = self.body.b.create_block();
+        let [dst, src] = a.slices.map(|(array, base)| {
+            let ptr = self.promoted.buffers[&array].data;
+            let offset = self.read(base);
+            let valid = self
+                .body
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, offset, 0);
+            self.require(valid, resume);
+            let b = &mut self.body.b;
+            let bytes = b.ins().imul_imm_s(offset, 8);
+            b.ins().iadd(ptr, bytes)
+        });
+        let b = &mut self.body.b;
+        let pairs = b.create_block();
+        let pos = b.append_block_param(pairs, I64);
+        // Compare actual address ranges, including the offset of a view.
+        // A partial overlap in either direction stays sequential.
+        let size = b.ins().imul_imm_s(bound, 8);
+        let dend = b.ins().iadd(dst, size);
+        let send = b.ins().iadd(src, size);
+        let left = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, dend, src);
+        let right = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, send, dst);
+        let disjoint = b.ins().bor(left, right);
+        let remaining = b.use_var(budget);
+        let room = b.ins().iadd_imm_s(remaining, -1);
+        let room = b.ins().uextend(I64, room);
+        let len = b.ins().isub(bound, first);
+        let count = b.ins().umin(room, len);
+        let count = b.ins().band_imm_s(count, -2);
+        let enough = b.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
+        let ok = b.ins().band(disjoint, enough);
+        let stop = b.ins().iadd(first, count);
+        let scale = b.ins().splat(F64X2, alpha);
+        b.ins().brif(ok, pairs, &[first.into()], resume, &[]);
+        b.switch_to_block(pairs);
+        self.count(std::mem::offset_of!(Counts, vector_checks_elided), 8);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let off = b.ins().imul_imm_s(pos, 8);
+        let to = b.ins().iadd(dst, off);
+        let from = b.ins().iadd(src, off);
+        let y = b.ins().load(F64X2, flags, to, 0);
+        let x = b.ins().load(F64X2, flags, from, 0);
+        // Separate roundings. Only the stored result exposes NaN bits.
+        let product = b.ins().fmul(scale, x);
+        let result = if a.subtract {
+            b.ins().fsub(y, product)
+        } else {
+            b.ins().fadd(y, product)
+        };
+        let nan = b.ins().fcmp(FloatCC::Unordered, result, result);
+        let mask = b.ins().bitcast(F64X2, flags, nan);
+        let canon = b.ins().f64const(Ieee64::NAN);
+        let canon = b.ins().splat(F64X2, canon);
+        let clean = b.ins().bitselect(mask, canon, result);
+        b.ins().store(flags, clean, to, 0);
+        let next = b.ins().iadd_imm_s(pos, 2);
+        let more = b.ins().icmp(IntCC::UnsignedLessThan, next, stop);
+        let done = b.create_block();
+        b.ins().brif(more, pairs, &[next.into()], done, &[]);
+        b.switch_to_block(done);
+        let used = b.ins().ireduce(I32, count);
+        let left = b.ins().isub(remaining, used);
+        b.def_var(budget, left);
+        self.define(a.index, stop);
+        self.body.b.ins().jump(resume, &[]);
+        self.body.b.switch_to_block(resume);
+    }
+
     // Vectorize only the products. Reassociation or FMA here would change
     // results. Re-enter the ordinary header for tails and all failed guards.
     pub(super) fn dot(&mut self, d: simd::Dot, failure: Block) -> Result<(), Error> {

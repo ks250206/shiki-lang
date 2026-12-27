@@ -1471,6 +1471,54 @@ static void ad_tapes(Context *ctx, Frame *f) {
   free(s);
 }
 
+static void byte_concat(Context *ctx, Frame *f) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 4 * sizeof(U));
+  assert(s);
+  s->dst = 3;
+  s->ids[1] = 1;
+  s->ids[2] = 2;
+  s->n = 3;
+  Slot raw = bytes(f, "x\0\xff\xe9\x9b\xaa\r\ny", 9);
+  raw.kind = BYTE_ARRAY;
+  Slot left = retain(f, raw), right = borrow_slot(raw);
+  left.ptr = (const char *)raw.ptr + 1;
+  left.u.len = 3;
+  right.ptr = (const char *)raw.ptr + 4;
+  right.u.len = 4;
+  Slot empty = {.kind = BYTE_ARRAY};
+  assert(seq_concat(f, s, left, empty) == 1);
+  assert(r[3].ptr == left.ptr && r[3].u.len == 3);
+  release(f, &r[3]);
+  assert(seq_concat(f, s, empty, right) == 1);
+  assert(r[3].kind == BYTE_ARRAY && r[3].u.len == 4 && !memcmp(r[3].ptr, right.ptr, 4));
+  release(f, &r[3]);
+  U copied = f->counts->copy_bytes;
+  assert(seq_concat(f, s, left, right) == 1);
+  assert(f->counts->copy_bytes == copied + 7);
+  r[0] = take(&r[3]);
+  assert(r[0].kind == BYTE_ARRAY && lane_width(r[0]) == 1 && r[0].u.len == 7);
+  assert(!r[0].borrowed && unique(r[0].owner) && r[0].owner != raw.owner);
+  assert(buffer(r[0].owner)->capacity >= 7 && !r[0].owner->len);
+  assert(!memcmp(r[0].ptr, left.ptr, 7) && valid_utf8((const char *)r[0].ptr + 2, 5));
+  Slot snapshot = retain(f, r[0]);
+  s->imm = 1;
+  for (int i = 0; i < 2; ++i) {
+    r[1] = number(i);
+    r[2] = number(i ? 256 : -1);
+    assert(!shiki_rt_value(ctx, f, s, 17));
+    assert(r[3].kind == ARRAY && array_item(r[3], i).word == r[2].word);
+    assert(array_item(r[3], 1-i).word == (i ? 0 : 255));
+    release(f, &r[3]);
+    assert(!memcmp(snapshot.ptr, left.ptr, 7));
+  }
+  release(f, &snapshot);
+  release(f, &r[0]);
+  release(f, &left);
+  release(f, &raw);
+  free(s);
+}
+
 int main(void) {
   hash_views();
   // Direct Core formatting can exceed the public to_fixed limit of 18.
@@ -1486,6 +1534,7 @@ int main(void) {
   Counts counts = {0};
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  byte_concat(&ctx, root);
   deques(&ctx);
   ad_tapes(&ctx, root);
   maps(root);

@@ -541,8 +541,13 @@ static void repeated_extend(void) {
   r[1] = (Slot){.kind = BYTE_ARRAY, .owner = chunk, .ptr = chunk->fields, .u.len = sizeof bytes};
   r[0] = retain(f, r[1]);
   assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].kind == BYTE_ARRAY && lane_width(r[2]) == 1 && r[2].u.len == 6);
+  release(f, &r[0]);
+  r[0] = take(&r[2]);
+  // Once the prefix is larger, widen once and grow in place thereafter.
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
   acc = r[2].owner;
-  assert(storage(acc) == int_lanes && description(acc)->stride == 8 && r[2].u.len == 6);
+  assert(storage(acc) == int_lanes && description(acc)->stride == 8 && r[2].u.len == 9);
   release(f, &r[0]);
   r[0] = take(&r[2]);
   SNAP(c);
@@ -552,7 +557,7 @@ static void repeated_extend(void) {
     r[0] = take(&r[2]);
   }
   assert(DELTA(c, copy_bytes) == 1024 * sizeof bytes * sizeof(int64_t));
-  assert(DELTA(c, realloc_count) < 20 && r[0].u.len == 3078);
+  assert(DELTA(c, realloc_count) < 20 && r[0].u.len == 3081);
   for (size_t i = 0; i < r[0].u.len; ++i)
     assert(array_item(r[0], i).word == bytes[i % sizeof bytes]);
   finish(f);

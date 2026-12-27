@@ -801,6 +801,116 @@ pub(super) fn dot(f: &Function, header: usize) -> Option<Dot> {
     })
 }
 
+/// A counted, versioned loop with one loop-carried array and no reduction.
+/// The versioner has already checked the private chain, unit increment,
+/// ownership transfers, invariant bound and absence of cleanup edges.
+pub(super) struct Axpy {
+    pub header: usize,
+    pub index: ValueId,
+    pub limit: ValueId,
+    pub slices: [(ValueId, ValueId); 2],
+    pub alpha: ValueId,
+    pub subtract: bool,
+}
+
+pub(super) fn axpy(f: &Function, chain: &[usize]) -> Option<Axpy> {
+    use crate::ir::intrinsic::Intrinsic::{F64Add, F64Mul, F64Sub};
+    let &[header, enter, body, latch] = chain else {
+        return None;
+    };
+    if chain
+        .iter()
+        .any(|&i| f.inline_path(i) != f.inline_path(header))
+    {
+        return None;
+    }
+    let [h, enter, body, latch] = [header, enter, body, latch].map(|i| &f.blocks[i]);
+    let [index, dst] = h.params.as_slice() else {
+        return None;
+    };
+    let [cmp] = h.instructions.as_slice() else {
+        return None;
+    };
+    let Op::Compare(Compare::Lt, counter, limit) = cmp.op else {
+        return None;
+    };
+    let Exit::Jump(start) = &enter.terminator.as_ref()?.kind else {
+        return None;
+    };
+    let [j] = body.params.as_slice() else {
+        return None;
+    };
+    let [di, check, yi, y, xi, x, mul, add, store] = body.instructions.as_slice() else {
+        return None;
+    };
+    let Exit::Jump(back) = &latch.terminator.as_ref()?.kind else {
+        return None;
+    };
+    let [one, inc] = latch.instructions.as_slice() else {
+        return None;
+    };
+    if counter != index.id
+        || !enter.instructions.is_empty()
+        || start.args != [counter]
+        || !latch.params.is_empty()
+        || !matches!(one.op, Op::Literal(Literal::Int(1)))
+        || !matches!(inc.op, Op::CheckedAdd(i, v) if i == counter && v == one.result.id)
+        || back.args != [inc.result.id, store.result.id]
+        || !matches!(&dst.ty, IrTy::Array(t) if **t == IrTy::F64)
+        || x.result.ty != IrTy::F64
+    {
+        return None;
+    }
+    // The first Index is the assignment's bounds check. Require the RHS
+    // read and final write to use precisely the same base and counter.
+    let offset = |i: &Instruction| match i.op {
+        Op::CheckedAdd(base, k) if k == j.id => Some(base),
+        _ => None,
+    };
+    let d = offset(di)?;
+    let s = offset(xi)?;
+    let Op::Index(src, k) = x.op else { return None };
+    let Op::Intrinsic(F64Mul, factors) = &mul.op else {
+        return None;
+    };
+    let Op::Intrinsic(op @ (F64Add | F64Sub), terms) = &add.op else {
+        return None;
+    };
+    if offset(yi)? != d
+        || k != xi.result.id
+        || !matches!(check.op, Op::Index(a, k) if a == dst.id && k == di.result.id)
+        || !matches!(y.op, Op::Index(a, k) if a == dst.id && k == yi.result.id)
+        || terms != &[y.result.id, mul.result.id]
+        || !matches!(store.op, Op::Update {source, index, value}
+            if source == dst.id && index == di.result.id && value == add.result.id)
+    {
+        return None;
+    }
+    let alpha = match factors.as_slice() {
+        &[a, v] | &[v, a] if v == x.result.id => a,
+        _ => return None,
+    };
+    // In particular, reject x*x or a multiply by a value just loaded
+    // from the destination. Only the array itself may be loop-carried.
+    if chain.iter().any(|&i| {
+        let b = &f.blocks[i];
+        b.params
+            .iter()
+            .chain(b.instructions.iter().map(|i| &i.result))
+            .any(|v| [alpha, d, s].contains(&v.id))
+    }) {
+        return None;
+    }
+    Some(Axpy {
+        header,
+        index: counter,
+        limit,
+        slices: [(dst.id, d), (src, s)],
+        alpha,
+        subtract: *op == F64Sub,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
