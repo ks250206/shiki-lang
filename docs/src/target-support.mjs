@@ -597,7 +597,10 @@ export function moduleTargetSupport(slug) {
 export function builtinTargetSupport(typeName) {
   if (typeName === 'EnumMap') {
     const total = full('データを持たない列挙型の全バリアントをキーにし、宣言順に走査', 'Maps every variant of a fieldless enum and iterates in declaration order.')
-    return purePortable({ native: total, wasm: total, wasip2: total, wasm_gc: total, js: total })
+    return purePortable({
+      native: total, wasm: total, wasip2: total, wasm_gc: total, js: total,
+      browser: no('ブラウザ・コンポーネントライブラリでは EnumMap は未対応（SHK-B001）', 'Browser and component libraries reject EnumMap with SHK-B001.'),
+    })
   }
   if (typeName === 'Soa') {
     const columns = full('共有 Core で列アクセス、行の更新と走査に対応', 'Shared Core supports column access, row updates and iteration.')

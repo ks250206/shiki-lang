@@ -34,13 +34,16 @@ candidate jobs, both `platform-native` jobs, `windows-host-net` and
 `ci-required` passed. Windows ran `windows_native_hosts` and `selfhost_net`
 with a Windows Stage 1. The fixed-point measurement above is Linux only.
 
-The [committed Wasm report](../tests/wasm-matrix/baseline/summary.md) has
-**1,549 passes in 1,819 rows**. All **57/57** entries in the
-[v0.14 required list](../tests/wasm-matrix/required-pass-v0.14.json) pass.
-This list is narrower than the matrix category `required_ok`. Replaying the
-report as one shard checked completeness and policy against the same baseline.
-The independent [12-shard CI gate](https://github.com/ks250206/shiki-lang/actions/runs/52182437035/job/161374253880)
-also passed with zero problems, zero automatic fallbacks and zero regressions.
+The [committed Wasm report](../tests/wasm-matrix/baseline/report.json)
+was captured at `496b3eb9` during Wave B and records **1,549 passes in
+1,819 rows**. The local one-shard replay checked completeness and policy
+against that baseline. The [12-shard CI gate](https://github.com/ks250206/shiki-lang/actions/runs/52182437035/job/161374253880)
+in run `52182437035` supplied the full remeasurement of the final
+`0a7c478a` tree for #834. It reproduced the baseline's `required_ok` counts
+of 409/485 (`wasm-gc`), 430/476 (`wasm`), 436/486 (`wasip2:cli`) and
+5/5 (`wasip2:http`). All **57/57** entries in the narrower
+[v0.14 required list](../tests/wasm-matrix/required-pass-v0.14.json) passed,
+with zero problems, zero automatic fallbacks and zero regressions.
 Keep `tests/plot-scene/fonts.shiki@wasm-gc` classified as a
 `wasmgc-host-bytes` mismatch. Host compression can change the exact bytes.
 

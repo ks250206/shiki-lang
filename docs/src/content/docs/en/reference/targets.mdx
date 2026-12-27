@@ -129,7 +129,7 @@ Unsupported operations such as matrix factorizations (`inverse`, `determinant`, 
 
 ## Standard library on Wasm
 
-Native AOT, JavaScript and all three Wasm commands support `EnumMap[K, V]`. Each variant of a fieldless enum `K` has one value. Use `EnumMap.filled` for a common initial value or `EnumMap.from_fn` to compute one per key. Iteration follows declaration order, even when a literal lists keys in a different order.
+Native AOT, JavaScript and all three Wasm commands support `EnumMap[K, V]`. Each variant of a fieldless enum `K` has one value. Use `EnumMap.filled` for a common initial value or `EnumMap.from_fn` to compute one per key. Iteration follows declaration order, even when a literal lists keys in a different order. Browser and component libraries reject `EnumMap` with `SHK-B001`.
 
 `Soa[T]` stores each field of a concrete struct in its own array. Native Core, both WASI commands, Wasm-GC and synchronous Stage 2 JavaScript share the same lowering for column access, row updates and iteration. Async JS and programs using `EnumSet` need the host JS backend. Keep `--pipeline auto` for these programs.
 

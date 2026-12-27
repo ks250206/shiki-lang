@@ -185,6 +185,12 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
     }
     expect('cli', column, column === 'wasm_gc' ? 'out_of_scope' : 'partial')
   }
+  const browserMap = builtin('EnumMap').browser
+  if (browserMap?.status !== 'no') errors.push('EnumMap/browser: expected no')
+  for (const lang of ['ja', 'en']) {
+    if (!browserMap?.[lang]?.includes('SHK-B001'))
+      errors.push('EnumMap/browser: missing SHK-B001 in ' + lang)
+  }
   const cli = rows.get('examples/cli-tool.shiki@wasm-gc')
   if (cli?.category !== 'intentional_unsupported' || cli.status !== 'pass' ||
       cli.build?.diagnostic?.code !== 'SHK-B001' || !cli.build.diagnostic.message.includes('Cli.args'))

@@ -129,7 +129,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 ## Wasm の標準ライブラリ
 
-Native AOT、JavaScript と Wasm の 3 コマンドで `EnumMap[K, V]` を使えます。データを持たない列挙型 `K` の各バリアントに値を 1 つずつ割り当てます。同じ初期値には `EnumMap.filled`、キーごとに計算する場合は `EnumMap.from_fn` を使います。リテラルでの記述順にかかわらず宣言順に走査します。
+Native AOT、JavaScript と Wasm の 3 コマンドで `EnumMap[K, V]` を使えます。データを持たない列挙型 `K` の各バリアントに値を 1 つずつ割り当てます。同じ初期値には `EnumMap.filled`、キーごとに計算する場合は `EnumMap.from_fn` を使います。リテラルでの記述順にかかわらず宣言順に走査します。ブラウザ・コンポーネントライブラリでは `EnumMap` は未対応で、`SHK-B001` になります。
 
 `Soa[T]` は具体的な構造体の各フィールドを列ごとの配列に格納します。Native Core、WASI 両コマンド、Wasm-GC と Stage 2 の同期 JavaScript は、列へのアクセス、行の更新と走査に共通の Core 変換を使います。非同期 JS と `EnumSet` を使う JS では、ホスト側の変換が必要なため `--pipeline auto` を使います。
 

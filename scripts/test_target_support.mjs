@@ -24,6 +24,24 @@ test('EnumMap and Soa need full coverage on all five compiled targets', () => {
   }
 })
 
+test('browser and component libraries reject EnumMap with SHK-B001 in both languages', () => {
+  const { browser } = builtinTargetSupport('EnumMap')
+  assert.equal(browser.status, 'no')
+  for (const lang of ['ja', 'en']) assert.match(browser[lang], /SHK-B001/)
+  for (const [patch, message] of [
+    [{ status: 'partial' }, 'expected no'],
+    [{ ja: '未対応' }, 'missing SHK-B001 in ja'],
+    [{ en: 'Unsupported' }, 'missing SHK-B001 in en'],
+  ]) {
+    const builtin = name => {
+      const cells = builtinTargetSupport(name)
+      if (name === 'EnumMap') cells.browser = { ...cells.browser, ...patch }
+      return cells
+    }
+    assert.ok(checkTargetSupport({ builtin, report }).includes('EnumMap/browser: ' + message))
+  }
+})
+
 test('broad defaults cannot hide a partial implementation or an explicit exclusion', () => {
   for (const [slug, column, status] of [
     ['crypto', 'wasm_gc', 'partial'], ['text', 'wasm_gc', 'partial'], ['plot', 'wasm_gc', 'full'],
