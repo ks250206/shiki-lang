@@ -888,3 +888,6 @@ fn stage0_and_stage2_emit_byte_identical_js_core_and_sourcemap() {
         "Stage 0 and Stage 2 JS Core Source Map v3 output must be byte-identical"
     );
 }
+
+#[path = "selfhost/js_loops.rs"]
+mod js_loops;

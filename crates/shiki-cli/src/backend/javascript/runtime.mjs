@@ -977,6 +977,33 @@ function replace(values, index, value, span) {
   copy[slot(values, index)] = value;
   return array(copy, span);
 }
+// Core copies an array once on entry to a non-escaping loop web. The
+// private buffer never carries the legacy emitter's OWNED flag across calls.
+function coreBuffer(a) {
+  if (!plainArray(a)) return a;
+  const copy = a.slice();
+  copy[depth] = a[depth];
+  return copy;
+}
+function corePush(a, value, span) {
+  // The first element selects ordinary storage or typed numeric lanes.
+  if (!a.length || !plainArray(a)) return array([...a, value], span);
+  deepen(a, value, span);
+  a.push(value);
+  return a;
+}
+function coreUpdate(a, index, value, span) {
+  if (!plainArray(a)) return replace(a, index, value, span);
+  if (typeof index === "number" && !Number.isSafeInteger(index))
+    fail(span, "SHK-R007", "index " + index + " out of bounds for length " + a.length);
+  const old = at(a, index, span);
+  const previous = old?.[depth] ?? 0;
+  const shrinks = previous + 1 === a[depth] && previous > (value?.[depth] ?? 0);
+  deepen(a, value, span);
+  a[slot(a, index)] = value;
+  // Unlike append, replacement can remove the last deepest element.
+  return shrinks ? aggregate(a, a, span) : a;
+}
 // Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
 // fields and std.order.Reverse into a Descending wrapper.
 class Descending { constructor(key) { this.key = key; } }
@@ -1876,6 +1903,24 @@ function norm(x) {
   return n >= -SAFE_INT && n <= SAFE_INT ? n : x;
 }
 function big(x) { return typeof x === "number" ? BigInt(x) : x; }
+// Core uses BigInt for every product. Guard sums *before* performing a
+// Number addition, and check the full signed result before any later use.
+function coreInt(x, span) {
+  if (BigInt.asIntN(64, x) !== x) fail(span, "SHK-R001", "integer overflow");
+  return x;
+}
+function coreAdd(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" &&
+      (b >= 0 ? a <= SAFE_INT - b : a >= -SAFE_INT - b)) return a + b;
+  return coreInt(big(a) + big(b), span);
+}
+function coreRem(a, b, span) {
+  // A positive safe divisor bounds the exact BigInt remainder. Leave zero
+  // and MIN % -1 to the same checked fallback as the other JS paths.
+  if (typeof a === "bigint" && typeof b === "number" && b > 0)
+    return Number(a % BigInt(b));
+  return irem(a, b, span);
+}
 function islow(a, op, b, span) { return norm(binary(big(a), op, big(b), -64, span)); }
 function iadd(a, b, span) {
   if (typeof a === "number" && typeof b === "number") {
