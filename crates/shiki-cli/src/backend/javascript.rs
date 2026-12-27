@@ -73,6 +73,7 @@ struct Module {
     export_spans: Vec<Span>,
     main: Option<String>,
     main_async: bool,
+    main_host: bool,
     /// The JavaScript blocks open after the lines so far, innermost last,
     /// each with a number of its own: a `const` or `let` declared in one is
     /// visible only while it stays open (see `Lower::statement_temps`).
@@ -92,6 +93,7 @@ impl Module {
             export_spans: vec![],
             main: None,
             main_async: false,
+            main_host: false,
             blocks: vec![],
             opened: 0,
         }
@@ -372,6 +374,19 @@ pub fn compile(
             module
                 .declarations
                 .replacen(&head, &format!("/**\n{body} */\n{head}"), 1);
+    }
+    // Even a pure entry point must classify a supplied policy. Keep the
+    // benchmark entry synchronous and imports free of argv inspection.
+    if module.main.is_some() {
+        module.code.push_str(include_str!("javascript/policy.mjs"));
+    }
+    if let Some(main) = &mut module.main
+        && !module.main_host
+    {
+        main.insert_str(
+            0,
+            "if (globalThis.process?.argv?.[2] === '--policy') await cliHost(); ",
+        );
     }
     if let Mode::Run(policy, args) = mode {
         return run(&module, policy, args);
