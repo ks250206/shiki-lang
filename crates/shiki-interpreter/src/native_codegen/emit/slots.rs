@@ -126,6 +126,7 @@ struct Slots<'a, 'b, M> {
     rc: bool,
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
+    tag_names: BTreeMap<ValueId, i64>,
     deferred: BTreeSet<ValueId>,
     integers: BTreeMap<ValueId, i64>,
     rotations: BTreeMap<ValueId, (ValueId, i64)>,
@@ -979,7 +980,18 @@ impl<M: Module> Slots<'_, '_, M> {
                     unreachable!()
                 };
                 imm = tag.0 as i64;
-                data.extend(variant_name(p, id, tag.0));
+                let adt = &p.adts[id.0];
+                if adt.named_variants.contains(&tag.0) {
+                    let Shape::Enum(vs) = &adt.shape else {
+                        unreachable!()
+                    };
+                    // A leading colon cannot occur in a source identifier.
+                    data.push(b':');
+                    data.extend(variant_name(p, id, tag.0));
+                    field_names(&mut data, &vs[tag.0].1);
+                } else {
+                    data.extend(variant_name(p, id, tag.0));
+                }
                 if repr == Repr::EnumTag {
                     10
                 } else if repr == Repr::NicheOption {
@@ -1365,6 +1377,7 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     };
     // `show` prints these by kind, not by their private fields.
     if (matches!(name, "WgMap" | "WgSet" | "WgEnumSet" | "WgU64") && fields.len() == 1
+        || name == "WgEnumMap" && fields.len() == 2
         || name == "WgDeque" && matches!(fields.as_slice(), [root] if root.item.name == "root")
         || name == "WgKeyHeap" && fields.len() == 3
         || name == "WgIter")
@@ -1383,6 +1396,11 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     } else if full != shiki_syntax::TUPLE {
         data.extend(name.as_bytes());
     }
+    field_names(&mut data, fields);
+    data
+}
+
+fn field_names(data: &mut Vec<u8>, fields: &[ir::Field]) {
     data.push(0);
     let names = fields.iter().enumerate();
     let mut names: Vec<_> = names.map(|(j, f)| (f.item.name.as_str(), j)).collect();
@@ -1390,7 +1408,6 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     for (name, j) in names {
         data.extend(format!("{j}\0{name}\0").as_bytes());
     }
-    data
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native_codegen) enum LoopMode {
@@ -1439,6 +1456,20 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     let sig = &callee.signature;
     let (_, name) = callee.prelude_item()?;
     let args = sig.params.as_slice();
+    if name == "collect_buffer"
+        && matches!(args, [lo, hi] if lo.ty == IrTy::Int && hi.ty == IrTy::Int)
+    {
+        let IrTy::Array(item) = &sig.result else {
+            return None;
+        };
+        return Some(match **item {
+            IrTy::Int => 14,
+            IrTy::F64 => 15,
+            IrTy::F32 => 16,
+            IrTy::Bool => 17,
+            _ => return None,
+        });
+    }
     if name == "char_offset" {
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
     }
@@ -1930,8 +1961,47 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .share_results
         .then(|| direct::result_lanes(f, &body.rt.direct));
     let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
+    // Relative offsets keep the table position independent and linear in
+    // the total length of the names. Pure direct functions never spill.
+    let mut tag_names = BTreeMap::new();
+    if !frameless || layout.is_some() {
+        let mut tables = BTreeMap::new();
+        for d in f.blocks.iter().flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        }) {
+            if plan.values[&d.id] != Repr::EnumTag {
+                continue;
+            }
+            let IrTy::Adt(id, _) = d.ty else {
+                unreachable!()
+            };
+            let offset = match tables.entry(id) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let Shape::Enum(vs) = &p.adts[id.0].shape else {
+                        unreachable!()
+                    };
+                    let mut bytes = vec![0; vs.len() * 8];
+                    for k in 0..vs.len() {
+                        let delta = bytes.len() as i64;
+                        bytes[k * 8..][..8].copy_from_slice(&delta.to_ne_bytes());
+                        bytes.extend(variant_name(p, id, k));
+                        if p.adts[id.0].named_variants.contains(&k) {
+                            bytes.extend(b" {}");
+                        }
+                        bytes.push(0);
+                    }
+                    *e.insert(body.intern(&bytes)?)
+                }
+            };
+            tag_names.insert(d.id, offset);
+        }
+    }
     let mut s = Slots {
         rotations: scalar::rotations(f),
+        tag_names,
         field_slot: None,
         row_slot: None,
         stage_row: false,
@@ -2343,6 +2413,37 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 continue;
             }
             let mut args = ir::seq::operands(&inst.op);
+            // Fused collect already has scalar bounds. Encode the bounded
+            // capacity directly in the value operation so neither bound
+            // needs a Slot store. Non-scalar plans use the normal kernel.
+            if layout.is_none()
+                && let Some(&kernel @ 14..=17) = kernels.get(&d.id)
+                && let [lo, hi] = args.as_slice()
+                && s.regs.contains_key(lo)
+                && s.regs.contains_key(hi)
+            {
+                let lo = s.read(*lo);
+                let hi = s.read(*hi);
+                let site = s.site(d.span, s.map.slot(d.id), kernel, &[], &[])?;
+                let b = &mut s.body.b;
+                let count = b.ins().isub(hi, lo);
+                let valid = b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, count, 1 << 24);
+                let forward = b.ins().icmp(IntCC::SignedGreaterThan, hi, lo);
+                let valid = b.ins().band(valid, forward);
+                let size = b.ins().ireduce(I32, count);
+                let zero = b.ins().iconst(I32, 0);
+                let cap = b.ins().select(valid, size, zero);
+                let code = b.ins().iadd_imm_s(cap, i64::from(i32::MIN));
+                let status = s
+                    .body
+                    .helper("shiki_rt_value", &[ctx, local, site, code])
+                    .unwrap();
+                s.check(status, failure);
+                s.transfer(&[], &[], 0, unread, &[], &[])?;
+                continue;
+            }
             let update = s.dense_update(inst, step);
             if layout.is_some() {
                 s.stage(&args)?;
@@ -2865,6 +2966,38 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             {
                 edge.moves[0] = if s.loans.contains(&edge.dst[0]) { 3 } else { 2 };
             }
+            // A collect loop usually carries just one moved owner besides
+            // its scalar registers. Keep those registers live across the
+            // backedge. An occupied destination still needs the runtime's
+            // drop ordering, as do parallel moves and reuse tokens.
+            let mut joined = None;
+            if polled.contains(&(bi, e.target.0))
+                && edge.payload == 0
+                && edge.moves == [1]
+                && transfer.acquire.is_empty()
+                && dead.iter().all(|&v| v == edge.src[0])
+                && s.map.slot(edge.src[0]) != s.map.slot(edge.dst[0])
+            {
+                let src = s.address(edge.src[0]);
+                let dst = s.address(edge.dst[0]);
+                let b = &mut s.body.b;
+                let flags = MemFlagsData::trusted();
+                let owner = b.ins().load(I64, flags, dst, scalar::OWNER);
+                let fast = b.create_block();
+                let slow = b.create_block();
+                let done = b.create_block();
+                b.ins().brif(owner, slow, &[], fast, &[]);
+                b.switch_to_block(fast);
+                let zero = b.ins().iconst(I64, 0);
+                for offset in (0..scalar::STRIDE as i32).step_by(8) {
+                    let word = b.ins().load(I64, flags, src, offset);
+                    b.ins().store(flags, word, dst, offset);
+                    b.ins().store(flags, zero, src, offset);
+                }
+                b.ins().jump(done, &[]);
+                b.switch_to_block(slow);
+                joined = Some(done);
+            }
             s.transfer(
                 &edge.src,
                 &edge.dst,
@@ -2873,6 +3006,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 &edge.moves,
                 &transfer.acquire,
             )?;
+            if let Some(done) = joined {
+                s.body.b.ins().jump(done, &[]);
+                s.body.b.switch_to_block(done);
+            }
             s.region = map::edge_region(f, e.target.0);
             for &id in &edge.dst[..edge.payload] {
                 s.reload(id);
@@ -3026,7 +3163,10 @@ fn enum_layout(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
     let Shape::Enum(cases) = &adt.shape else {
         return None;
     };
+    // The compact row table stores only variant names. Named variants
+    // need the full field descriptor for display, including after indexing.
     if cases.len() > 16
+        || !adt.named_variants.is_empty()
         || abi::is_builtin_option_adt(adt)
         || abi::is_builtin_result_adt(adt)
         || adt.has_reserved_name()

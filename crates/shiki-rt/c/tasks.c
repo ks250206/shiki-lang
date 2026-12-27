@@ -495,7 +495,8 @@ static int message_measure(Counts *counts, Slot value, Message *m) {
             n = logical_len(v);
         } else if (v.kind != TAG && v.kind != NICHE_OPT) bytes += 8;
         int width = tree_width(v);
-        bytes += width ? n / width : n;
+        int payload = named_case(v);
+        bytes += payload + (width ? n / width : n);
         if (n > 65536 || bytes > 65536) { bytes = 65537; break; }
         if (n > cap - top) {
             while (n > cap - top) cap *= 2;
@@ -506,7 +507,7 @@ static int message_measure(Counts *counts, Slot value, Message *m) {
         for (size_t i = 0; i < n; ++i) {
             // The balanced tree of a collection is no part of its value.
             Slot child = wrapped ? project(v, 0) : logical_field(v, i);
-            stack[top++] = (Entry){child, e.depth + 1, width && i % width == 0};
+            stack[top++] = (Entry){child, e.depth + 1 + payload, width && i % width == 0};
         }
     }
     free(stack);

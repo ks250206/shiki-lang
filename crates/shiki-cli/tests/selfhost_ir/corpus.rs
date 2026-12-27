@@ -70,6 +70,7 @@ fn id() -> core::Function {
 
 fn program(rest: Vec<core::Function>) -> Program<core::Function> {
     let enum_ = |name: &str, params: Vec<Named>, variants: Vec<(&str, Vec<Field>)>| Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: named(name, at(0, 1)),
         params,
@@ -106,6 +107,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
                 ],
             ),
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: named("Point", at(0, 1)),
                 params: vec![],
@@ -490,6 +492,7 @@ fn escaping() -> Program<core::Function> {
 
 fn record(name: &str, fields: Vec<Field>) -> Adt {
     Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: named(name, at(0, 1)),
         params: vec![],
@@ -537,6 +540,7 @@ fn escaping_aggregates() -> Program<core::Function> {
         .push(record("Holder", vec![field("v", slice.clone())]));
     let maybe = AdtId(p.adts.len());
     p.adts.push(Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: named("Maybe", at(0, 1)),
         params: vec![],
@@ -1651,6 +1655,7 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     add("empty_environment", program(vec![choose(), zero]));
     let mut p = program(vec![empty_aggregates()]);
     p.adts.push(Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: named("Unit", at(0, 1)),
         params: vec![],

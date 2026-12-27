@@ -150,6 +150,8 @@ intrinsics! {
     StrBytes = "str.bytes"(String, Int, Int) -> String, alloc;
     StrUpper = "str.upper"(String) -> String, alloc;
     StrLower = "str.lower"(String) -> String, alloc;
+    // Declaration-order index of a unit enum key.
+    EnumOrdinal = "enum.ordinal"(Any) -> Int;
     // Structural equality, the total order by declaration, that of `Map` and
     // `Set` keys by the names of variants and fields (ADR 0104), and the
     // top-level text of `print` for any value without functions. They recurse

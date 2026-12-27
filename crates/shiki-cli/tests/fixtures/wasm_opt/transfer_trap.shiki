@@ -1,0 +1,11 @@
+fn fail(mut a: Array[Int]) -> Array[Int] {
+  a[0] = 42
+  a[9] = 13
+  a
+}
+
+fn main() effects { Console } {
+  let original = [7, 11]
+  defer { println(original) }
+  println(fail(original))
+}

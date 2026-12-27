@@ -584,7 +584,9 @@ fn main() effects { Console } {
         run(&jit).counts.opcode_count
     };
     let (off, on) = (calls(OFF), calls(OPS));
-    assert!(off > on + 40, "{off} -> {on}");
+    // Color now uses the direct scalar path even with value-ops disabled.
+    // Keep a ceiling on the total and check the remaining option savings.
+    assert!(off <= 96 && off > on + 20, "{off} -> {on}");
 }
 
 /// The standard library checks the range first. Put the bare operation into

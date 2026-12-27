@@ -1,0 +1,57 @@
+struct Box { data: Array[Int] }
+fn keep(a: Array[Int]) -> Array[Int] { a }
+fn snapshots(seed: Array[Int], n: Int) effects { Console } {
+  let mut a = seed
+  let mut log: Array[Array[Int]] = []
+  for i in 0..<n {
+    let old = a
+    let f = fn() { a[0] }
+    let pair = (a, i)
+    let box = Box { data: a }
+    let saved = keep(a)
+    let local view = a.view(0, 1)
+    log = log.push(a)
+    a = a.push(i)
+    a[0] = i
+    println((old.len(), f(), pair.0[0], box.data[0], saved[0], view[0]))
+  }
+  println((seed, a, log))
+}
+fn nested(n: Int, stop: Option[Int]) -> Int {
+  let mut acc = 0
+  for i in 0..<n {
+    if i == 1 { continue }
+    for j in 0..<n {
+      if j == 4 { break }
+      match stop {
+        Some(limit) if acc >= limit => return acc,
+        _ => { acc += i + j },
+      }
+    }
+  }
+  acc
+}
+fn swaps(n: Int) effects { Console } {
+  let mut a = [1]
+  let mut b = [2]
+  let mut old = a
+  for i in 0..<n {
+    a = a.push(i)
+    b[0] = i
+    if i == 1 { old = a }
+    if i % 2 == 0 {
+      let temp = a
+      a = b
+      b = temp
+    }
+    a[0] = i + 10
+    b = b.push(i + 20)
+    println((a, b, old))
+  }
+}
+fn main() effects { Console } {
+  snapshots([8], 4)
+  swaps(6)
+  println(nested(8, Some(12)))
+  println(nested(8, None))
+}

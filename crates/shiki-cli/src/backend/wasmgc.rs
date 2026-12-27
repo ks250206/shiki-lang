@@ -50,48 +50,7 @@ pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fall
     Ok(())
 }
 
-/// Strip relative ES `import ... from "./...";` / `from "../...";` statements
-/// when bundling `wasmgc/host.mjs` and its siblings into a single-file ES module.
-fn strip_relative_imports(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut skipping = false;
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if !skipping && trimmed.starts_with("import ") {
-            skipping = true;
-        }
-        if skipping {
-            if trimmed.ends_with(".mjs\";") || trimmed.ends_with(".mjs';") {
-                skipping = false;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// Strip relative ES imports and leading `export ` keywords from an internal
-/// sibling module being inlined into the single-file bundle.
-fn inline_esm_helper(src: &str) -> String {
-    let stripped = strip_relative_imports(src);
-    let stripped = stripped.strip_prefix("export ").unwrap_or(&stripped);
-    stripped.replace("\nexport ", "\n")
-}
-
-/// The `shiki:formats` host. The modules behind it go inside its function,
-/// where a program without TOML and YAML never evaluates them.
-fn formats_module() -> String {
-    let modules = [
-        include_str!("wasmgc/formatvalues.mjs"),
-        include_str!("javascript/documents.mjs"),
-        include_str!("javascript/yamlread.mjs"),
-    ]
-    .map(super::javascript::strip_esm_export)
-    .concat();
-    inline_esm_helper(include_str!("wasmgc/formats.mjs")).replace("  //@modules\n", &modules)
-}
+use shiki_compiler::compiler_host::{formats_module, inline_esm_helper, strip_relative_imports};
 
 /// The portable, zero-Node-API ES module host glue for browsers, Cloudflare
 /// Workers, Deno, Bun, and Node.js 24+ (ADR 0290).

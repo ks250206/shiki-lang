@@ -402,7 +402,9 @@ impl Repr {
                     }
                 }
                 match &adt.shape {
-                    Shape::Enum(v) if v.iter().all(|(_, fields)| fields.is_empty()) => {
+                    Shape::Enum(v)
+                        if !v.is_empty() && v.iter().all(|(_, fields)| fields.is_empty()) =>
+                    {
                         Self::EnumTag
                     }
                     _ => Self::BoxedAdt,

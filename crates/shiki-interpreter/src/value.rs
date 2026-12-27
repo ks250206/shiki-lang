@@ -52,6 +52,15 @@ pub struct Tag(TagText);
 enum TagText {
     Static(&'static str),
     Shared(Arc<str>),
+    Named(Arc<NamedTag>),
+}
+
+// Shared by every construction of a flat Core variant. Keep payloads in
+// declaration order for switches, and visit them in name order for display.
+#[derive(Clone)]
+struct NamedTag {
+    name: String,
+    fields: Vec<(usize, String)>,
 }
 
 /// The payload of a variant without one, shared by all of them.
@@ -73,6 +82,12 @@ const STATIC_TAGS: &[&str] = &[
 ];
 
 impl Tag {
+    pub(crate) fn named(name: String, fields: impl Iterator<Item = String>) -> Self {
+        let mut fields: Vec<_> = fields.enumerate().collect();
+        fields.sort_by(|a, b| a.1.cmp(&b.1));
+        Self(TagText::Named(Arc::new(NamedTag { name, fields })))
+    }
+
     pub const fn from_static(text: &'static str) -> Self {
         Self(TagText::Static(text))
     }
@@ -82,6 +97,7 @@ impl Tag {
         match &self.0 {
             TagText::Static(s) => s,
             TagText::Shared(s) => s,
+            TagText::Named(tag) => &tag.name,
         }
     }
 }
@@ -1547,6 +1563,20 @@ impl Value {
                 }
                 f.write_str("]")
             }
+            Self::Variant(Tag(TagText::Named(tag)), args, _) => {
+                f.write_str(shiki_syntax::variant_name(&tag.name))?;
+                if tag.fields.is_empty() {
+                    return f.write_str(" {}");
+                }
+                f.write_str(" { ")?;
+                for (i, (slot, name)) in tag.fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{name}: {}", Nested(&args[*slot]))?;
+                }
+                f.write_str(" }")
+            }
             // A struct-like variant shows its hidden payload struct
             // `E@V` as `V { .. }` (ADR 0120).
             Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if !name.starts_with(QUANTITY) && !name.starts_with(QUANTITY_F32) && name.rsplit("::").next().unwrap().contains('@')) => {
@@ -1754,7 +1784,15 @@ impl Value {
     // equality, formatting and drop independently of the function call stack.
     #[inline]
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
-        let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
+        Self::aggregate_depth(children, span, 1)
+    }
+
+    fn aggregate_depth<'a>(
+        children: impl Iterator<Item = &'a Value>,
+        span: Span,
+        levels: usize,
+    ) -> Fallible<usize> {
+        let depth = levels + children.map(Self::shallow_depth).max().unwrap_or(0);
         if depth > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
@@ -2508,19 +2546,21 @@ impl Value {
     /// A variant with a resolved tag and its values in one allocation,
     /// as the generated code builds variants and tuples (ADR 0229).
     pub fn tagged_array<const N: usize>(tag: Tag, args: [Value; N], span: Span) -> Fallible<Self> {
+        let levels = 1 + usize::from(matches!(tag.0, TagText::Named(_)));
         if N == 0 {
-            return Ok(Self::Variant(tag, no_fields(), 1));
+            return Ok(Self::Variant(tag, no_fields(), levels));
         }
-        let depth = Self::depth(args.iter(), span)?;
+        let depth = Self::aggregate_depth(args.iter(), span, levels)?;
         Ok(Self::Variant(tag, Arc::new(args), depth))
     }
 
     /// A variant with a resolved tag (ADR 0229).
     pub fn tagged(tag: Tag, args: Vec<Value>, span: Span) -> Fallible<Self> {
+        let levels = 1 + usize::from(matches!(tag.0, TagText::Named(_)));
         if args.is_empty() {
-            return Ok(Self::Variant(tag, no_fields(), 1));
+            return Ok(Self::Variant(tag, no_fields(), levels));
         }
-        let depth = Self::depth(args.iter(), span)?;
+        let depth = Self::aggregate_depth(args.iter(), span, levels)?;
         Ok(Self::Variant(tag, args.into(), depth))
     }
 

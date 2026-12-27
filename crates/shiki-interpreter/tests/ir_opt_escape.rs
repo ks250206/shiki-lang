@@ -570,7 +570,6 @@ fn whole_values_and_unproven_depth_stay_materialized() {
         "struct P { a: Int } fn f(x: Int, q: P) -> Int { let p = if x > 0 { P { a: x } } else { q }; p.a }",
         "struct P { a: Int } fn f(x: Int) -> P { let mut p = P { a: 0 }; for _ in 0..<x { p = P { a: p.a + 1 } }; p }",
         "enum L { Nil, Cons(L) } fn f(l: L) -> Int { let p = (42, l); p.0 }",
-        "fn f(x: Int) -> Int effects { Console } { let p = (x, x); println(x); p.0 }",
     ] {
         let before = aggregate_counts(src, OptConfig::none());
         assert!(before.0 > 0, "{src}");
@@ -628,5 +627,29 @@ fn known_tag_preserves_explicit_arguments_on_case_and_default() {
             ir::compile(&verified).unwrap().call(FnId(0), &[]).unwrap(),
             Literal::Bool(tag.0 == 0)
         );
+    }
+}
+
+#[test]
+fn immutable_components_cross_calls_loops_and_swaps() {
+    let only = OptConfig::none().enable(OptPass::EscapeAnalysis);
+    for src in [
+        "fn f(x: Int) -> Int effects { Console } { let p = (x, x); println(x); p.0 }",
+        "fn g(x: Int) -> Int { x + 1 } fn f(x: Int) -> Int { let p = (x, x); let y = g(x); p.0 + y }",
+        "enum E { A(Int), B } fn f(x: Int) -> Int { let e = E.A(x); if x > 0 { match e { E.A(y) => y, E.B => 1 } } else { 0 } }",
+        "struct W { v: Int } fn f(n: Int) -> Int { let mut w = W { v: 1 }; let mut i = 0; while i < n { if i % 2 == 0 { w = W { v: w.v + i } }; i += 1 }; w.v }",
+        "fn f(n: Int) -> Int { let mut a = (1, n); let mut b = (2, n); let mut i = 0; while i < n { let t = a; a = b; b = t; i += 1 }; a.0 - b.0 }",
+    ] {
+        assert!(aggregate_counts(src, OptConfig::none()).0 > 0, "{src}");
+        assert_eq!(aggregate_counts(src, only), (0, 0, 0), "{src}");
+    }
+    for src in [
+        "fn f(n: Int) -> (Int, Int) { let mut w = (n, 1); let mut i = 0; while i < n { w = (w.0 + i, i); i += 1 }; w }",
+        "fn f(n: Int) -> Bool { let p = (n, n); let q = if n > 0 { p } else { (0, n) }; p == q }",
+        "fn f(n: Int) -> Int effects { Console } { let p = (n, 1); if n > 0 { println(p) }; p.0 }",
+    ] {
+        let before = aggregate_counts(src, OptConfig::none());
+        assert!(before.0 > 0);
+        assert_eq!(aggregate_counts(src, only), before, "{src}");
     }
 }

@@ -1290,6 +1290,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
   if (f->counts) ++f->counts->opcode_count;
   Slot *r = f->slots, *out = &r[s->dst];
+  // A zero-operand collect site carries the capacity in the low bits of
+  // the operation word. Decode it before interpreting ordinary Slot flags.
+  U hint = 0;
+  if (op & 0x80000000u) {
+    assert(!s->n && s->imm >= 14 && s->imm <= 17);
+    hint = op & 0x7fffffffu;
+    op = 124;
+  }
   // Value operations (op < 30) write to an unowned SSA destination slot;
   // explicit trap operations (op >= 30) pass dst = 0 without touching *out.
   assert(op >= 30 || !out->owner);
@@ -1605,6 +1613,27 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     case 5: case 7: case 8: case 9:
       ok = edit_collection(f, &r[s->ids[0]], transfer[0] == 1, b, c, kernel, probe, out);
       break;
+    case 14: case 15: case 16: case 17: {
+      // collect_buffer(lo, hi). Unsigned subtraction handles windows
+      // spanning Int.MIN..Int.MAX without introducing an earlier trap.
+      uint64_t count = !s->n ? hint : y > x ? (uint64_t)y - (uint64_t)x : 0;
+      size_t cap = count <= 16777216 ? (size_t)count : 0;
+      if (f->chunk->tape && (kernel == 15 || kernel == 16)) cap = 0;
+      size_t width = kernel == 17 ? 1 : kernel == 16 ? sizeof(float) : sizeof(int64_t);
+      h = cap ? allocate_lanes(f, cap, width) : NULL;
+      if (h) {
+        h->desc->storage = kernel == 14 ? int_lanes : kernel == 15 ? wide_lanes :
+                           kernel == 16 ? f32_lanes : bool_lanes;
+      } else {
+        // A hint is optional. A tight memory limit may still allow
+        // incremental growth or a trap in the first callback.
+        h = allocate(f, 0, sizeof(Slot));
+        if (!h) goto oom;
+      }
+      h->depth = 1;
+      *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
+      break;
+    }
     case 12: case 13: {
       // Map-only UTF-8 conversion. A miss here invokes the original decoder
       // (including all validation diagnostics) before any ownership transfer.
@@ -1906,12 +1935,16 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // ADR 0148. A cell is an opaque shared handle: count it as one level,
     // never its payload, which can change after construction.
     int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
-    if (shape) ++d;
+    if (!shape && op == RECORD && !strcmp(data, "@WgEnumMap"))
+      d = depth(r[s->ids[1]]);
+    else if (shape) ++d;
     else if (cell || (op == RECORD && (!strcmp(data, "@WgSet") || !strcmp(data, "@WgEnumSet"))))
       d = 1;
     else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))) &&
              !(op == RECORD && !strcmp(data, "@WgKeyHeap")))
       ++d;
+    // Named cases count their logical payload record even when flattened.
+    if (op == VARIANT && *data == ':') ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;
     Desc desc;

@@ -487,11 +487,11 @@ async function taskAll(ctx, items, limit, worker, span) {
 }
 
 const depth = Symbol("depth");
-function aggregate(value, parts, span) {
+function aggregate(value, parts, span, levels = 1) {
   let max = 0;
   for (const part of parts) max = Math.max(max, part?.[depth] ?? 0);
-  if (max >= VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
-  value[depth] = max + 1;
+  if (max + levels > VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
+  value[depth] = max + levels;
   return value;
 }
 // Keep the normal JS Array protocol (including slice, map and iteration)
@@ -559,41 +559,55 @@ function numericOp(ctx, name, args, span) {
   }
 }
 const numericLanes = Symbol("numeric lanes");
+// Keep the Array protocol for general consumers. Indexed Core operations
+// share this storage with the proxy, including after growth or widening.
+const laneStorage = new WeakMap();
+function laneRead({ lanes, width }, i) {
+  return width === 1 ? lanes[i] : makeComplex(lanes[2 * i], lanes[2 * i + 1], undefined);
+}
+function laneWrite(data, i, v) {
+  const { width, target } = data;
+  let lanes = data.lanes;
+  const at = i * width;
+  // Keep the exact payload if a previously narrow array acquires its
+  // first wider scalar.
+  if (width === 1 && lanes instanceof Float32Array && !fitsBinary32(v))
+    lanes = data.lanes = new Float64Array(lanes);
+  if (at + width > lanes.length) {
+    const grown = new lanes.constructor(Math.max(8, lanes.length * 2, at + width));
+    grown.set(lanes);
+    lanes = data.lanes = grown;
+  }
+  if (width === 1) lanes[at] = v;
+  else { lanes[at] = v.re; lanes[at + 1] = v.im; }
+  if (i >= target.length) target.length = i + 1;
+}
 function laneArray(lanes, width, size) {
   const target = new Array(size);
   target[depth] = 1;
+  const data = { target, lanes, width };
   const index = k => typeof k === "string" && String(k >>> 0) === k && k !== "4294967295";
-  return new Proxy(target, {
+  const proxy = new Proxy(target, {
     has(a, k) { return index(k) ? +k < a.length : k in a; },
     get(a, k) {
-      if (k === numericLanes) return { lanes, width };
+      if (k === numericLanes) return data;
       if (k === "slice") return (start = 0, end = a.length) => {
         const bound = x => x < 0 ? Math.max(0, a.length + x) : Math.min(x, a.length);
         const lo = bound(start), hi = Math.max(lo, bound(end));
-        return laneArray(lanes.slice(width * lo, width * hi), width, hi - lo);
+        return laneArray(data.lanes.slice(width * lo, width * hi), width, hi - lo);
       };
       if (!index(k)) return a[k];
       if (+k >= a.length) return undefined;
-      return width === 1 ? lanes[k] : makeComplex(lanes[2 * k], lanes[2 * k + 1], undefined);
+      return laneRead(data, +k);
     },
     set(a, k, v) {
-      if (!index(k)) { a[k] = v; return true; }
-      const at = +k * width;
-      // Core also uses Number for F64. Keep its exact payload if a
-      // previously narrow array acquires its first wider scalar.
-      if (width === 1 && lanes instanceof Float32Array && !fitsBinary32(v))
-        lanes = new Float64Array(lanes);
-      if (at + width > lanes.length) {
-        const grown = new lanes.constructor(Math.max(8, lanes.length * 2, at + width));
-        grown.set(lanes);
-        lanes = grown;
-      }
-      if (width === 1) lanes[at] = v;
-      else { lanes[at] = v.re; lanes[at + 1] = v.im; }
-      if (+k >= a.length) a.length = +k + 1;
+      if (!index(k)) a[k] = v;
+      else laneWrite(data, +k, v);
       return true;
     }
   });
+  laneStorage.set(proxy, data);
+  return proxy;
 }
 function fitsBinary32(x) { return typeof x === "number" && Object.is(x, Math.fround(x)); }
 function f32Array(xs) { return laneArray(Float32Array.from(xs), 1, xs.length); }
@@ -849,7 +863,7 @@ function assignPlaceOwned(value, path, item, span) {
       }
       const fields = value.fields.slice();
       fields[idx] = inner;
-      const fresh = variant(value.tag, fields, span);
+      const fresh = variant(value.tag, fields, span, value.names, value.ordinal);
       fresh[OWNED] = true;
       return fresh;
     }
@@ -882,7 +896,7 @@ function ownedPlaceMethod(ctx, value, path, op, args, span) {
     }
     const fields = value.fields.slice();
     fields[idx] = updated;
-    const fresh = variant(value.tag, fields, span);
+    const fresh = variant(value.tag, fields, span, value.names, value.ordinal);
     fresh[OWNED] = true;
     return fresh;
   }
@@ -896,17 +910,22 @@ function ownedPlaceMethod(ctx, value, path, op, args, span) {
   return fresh;
 }
 function record(name, fields, span) {
+  if (name === "<prelude>::WgEnumMap")
+    return claim({ name, fields, [depth]: fields.items[depth] }, [fields.keys, fields.items]);
   const parts = Object.values(fields);
   return claim(aggregate({ name, fields }, parts, span), parts);
 }
-function variant(tag, fields, span) {
+function fieldOrder(value) {
+  return value.names.map((_, i) => i).sort((a, b) => compare(value.names[a], value.names[b]));
+}
+function variant(tag, fields, span, names, ordinal) {
   // Braun branches cache payload depth. Only the deque adds a level.
   if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
       tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
     const d = Math.max(fields[0]?.[depth] ?? 0, fields[2]?.[depth] ?? 0, fields[3]?.[depth] ?? 0);
     return claim({ tag, fields, [depth]: d }, fields);
   }
-  return claim(aggregate({ tag, fields }, fields, span), fields);
+  return claim(aggregate(names ? { tag, fields, names } : { tag, fields, ordinal }, fields, span, names ? 2 : 1), fields);
 }
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
@@ -955,14 +974,19 @@ function enumMapFromFn(ctx, name, variants, fn, span) {
 // arithmetic, ADR 0126), or -1 when it is out of bounds.
 function slot(values, index) {
   const i = typeof index === "number" ? index : index >= 0n && index < 4294967296n ? Number(index) : -1;
-  return i >= 0 && i < values.length ? i : -1;
+  return Number.isInteger(i) && i >= 0 && i < values.length ? i : -1;
 }
-function at(values, index, span) {
-  if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
-  if (values.soa) return soaRow(values, soaBounds(values, index, span), span);
+function checkedSlot(values, index, span) {
   const i = slot(values, index);
   if (i < 0) fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
-  return values[i];
+  return i;
+}
+function at(values, index, span) {
+  const data = laneStorage.get(values);
+  if (data) return laneRead(data, checkedSlot(data.target, index, span));
+  if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
+  if (values.soa) return soaRow(values, soaBounds(values, index, span), span);
+  return values[checkedSlot(values, index, span)];
 }
 function replace(values, index, value, span) {
   if (values.enumMap !== undefined) {
@@ -976,6 +1000,63 @@ function replace(values, index, value, span) {
   const copy = values.slice();
   copy[slot(values, index)] = value;
   return array(copy, span);
+}
+// The emitter tracks ownership per growth web, independently of the
+// legacy OWNED flag. A shared read costs nothing until the next write.
+function coreBuffer(a) {
+  const copy = a.slice();
+  copy[depth] = a[depth];
+  return copy;
+}
+// Count child depths only when replacing a deepest child by a shallower
+// one. Each private buffer is scanned at most once, and its exact maximum
+// remains available to aggregate() and value.nests after every write.
+const depthCounts = new WeakMap();
+function countDepths(a) {
+  const counts = new Map();
+  for (const item of a) {
+    const d = item?.[depth] ?? 0;
+    counts.set(d, (counts.get(d) ?? 0) + 1);
+  }
+  depthCounts.set(a, counts);
+  return counts;
+}
+function corePush(a, value, span, owned) {
+  // The first element selects ordinary storage or typed numeric lanes.
+  if (!a.length || !plainArray(a)) return array([...a, value], span);
+  if (!owned) a = coreBuffer(a);
+  deepen(a, value, span);
+  const counts = depthCounts.get(a);
+  if (counts) {
+    const d = value?.[depth] ?? 0;
+    counts.set(d, (counts.get(d) ?? 0) + 1);
+  }
+  a.push(value);
+  return a;
+}
+function coreUpdate(a, index, value, span, owned) {
+  const data = laneStorage.get(a);
+  if (!data && !plainArray(a)) return replace(a, index, value, span);
+  const i = checkedSlot(data ? data.target : a, index, span);
+  if (!owned) a = coreBuffer(a);
+  if (data) {
+    laneWrite(owned ? data : laneStorage.get(a), i, value);
+    return a;
+  }
+  const previous = a[i]?.[depth] ?? 0;
+  const next = value?.[depth] ?? 0;
+  if (previous !== next) {
+    deepen(a, value, span);
+    let counts = depthCounts.get(a);
+    if (!counts && previous + 1 === a[depth] && next < previous) counts = countDepths(a);
+    if (counts) {
+      counts.set(next, (counts.get(next) ?? 0) + 1);
+      counts.set(previous, counts.get(previous) - 1);
+      while (!counts.get(a[depth] - 1)) a[depth]--;
+    }
+  }
+  a[i] = value;
+  return a;
 }
 // Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
 // fields and std.order.Reverse into a Descending wrapper.
@@ -996,7 +1077,7 @@ function assignPlace(value, path, item, span) {
       // `t.0 = v` on a tuple (#216).
       const fields = value.fields.slice();
       fields[Number(step)] = assignPlace(fields[Number(step)], rest, item, span);
-      return variant(value.tag, fields, span);
+      return variant(value.tag, fields, span, value.names, value.ordinal);
     }
     return record(value.name, { ...value.fields, [step]: assignPlace(value.fields[step], rest, item, span) }, span);
   }
@@ -1091,6 +1172,7 @@ function denseBytes(op, [a, b, c], span) {
     case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);
     case "dense.exchange": return exchangePacket(a);
+    case "dense.formats": return ($formats.run ??= $formats())(a);
     default: throw new Error("unsupported byte operation " + op);
   }
 }
@@ -1288,8 +1370,15 @@ function structural(a, b) {
     }
     return a.length - b.length;
   }
-  if (a !== null && typeof a === "object" && a.tag !== undefined)
-    return compare(variantName(a.tag), variantName(b.tag)) || structural(a.fields, b.fields);
+  if (a !== null && typeof a === "object" && a.tag !== undefined) {
+    const tag = compare(variantName(a.tag), variantName(b.tag));
+    if (tag || !a.names) return tag || structural(a.fields, b.fields);
+    for (const i of fieldOrder(a)) {
+      const d = structural(a.fields[i], b.fields[i]);
+      if (d) return d;
+    }
+    return 0;
+  }
   if (a !== null && typeof a === "object" && a.fields !== undefined) {
     const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
     const c = compare(shortName(a.name), shortName(b.name));
@@ -1658,6 +1747,14 @@ function showValue(out, value, shape) {
     showItems(out, enumSetItems(value, ""), x => showValue(out, x));
     return out.push("}");
   }
+  if (value.name === "<prelude>::WgEnumMap") {
+    out.push("EnumMap{");
+    showItems(out, value.fields.keys, (k, i) => {
+      out.push(variantName(k.tag) + ": ");
+      showNested(out, value.fields.items[i], shape?.f?.items?.i);
+    });
+    return out.push("}");
+  }
   if (value.enumMap !== undefined) {
     out.push("EnumMap{");
     showItems(out, value.variants, (t, i) => {
@@ -1709,9 +1806,19 @@ function showValue(out, value, shape) {
   }
   if (value.dtype) return out.push(displayTensor(value));
   if (value.tag) {
-    // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
+    // Flat variants carry names. Legacy programs use a private E@V record (ADR 0120).
     const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
     const fields = shape?.v?.[key || "@tuple"];
+    if (value.names) {
+      if (!value.names.length) return out.push(name + " {}");
+      out.push(name + " { ");
+      const order = fieldOrder(value);
+      showItems(out, order, i => {
+        out.push(value.names[i] + ": ");
+        showNested(out, value.fields[i], fields?.[i]);
+      });
+      return out.push(" }");
+    }
     if (value.fields.length === 1 && !value.fields[0]?.name?.startsWith("@quantity:") && !value.fields[0]?.name?.startsWith("@quantity_f32:") && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
     out.push(name);
     if (!value.fields.length) return;
@@ -1876,6 +1983,24 @@ function norm(x) {
   return n >= -SAFE_INT && n <= SAFE_INT ? n : x;
 }
 function big(x) { return typeof x === "number" ? BigInt(x) : x; }
+// Core uses BigInt for every product. Guard sums *before* performing a
+// Number addition, and check the full signed result before any later use.
+function coreInt(x, span, wide = false) {
+  if (BigInt.asIntN(64, x) !== x) fail(span, "SHK-R001", "integer overflow");
+  return wide ? x : norm(x);
+}
+function coreAdd(a, b, span, wide = false) {
+  if (typeof a === "number" && typeof b === "number" &&
+      (b >= 0 ? a <= SAFE_INT - b : a >= -SAFE_INT - b)) return a + b;
+  return coreInt(big(a) + big(b), span, wide);
+}
+function coreRem(a, b, span) {
+  // A positive safe divisor bounds the exact BigInt remainder. Leave zero
+  // and MIN % -1 to the same checked fallback as the other JS paths.
+  if (typeof a === "bigint" && typeof b === "number" && b > 0)
+    return Number(a % BigInt(b));
+  return irem(a, b, span);
+}
 function islow(a, op, b, span) { return norm(binary(big(a), op, big(b), -64, span)); }
 function iadd(a, b, span) {
   if (typeof a === "number" && typeof b === "number") {

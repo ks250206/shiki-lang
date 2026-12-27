@@ -153,7 +153,7 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn outcome(output: &Output) -> Outcome {
+pub fn outcome(output: &Output) -> Outcome {
     let stderr = text(&output.stderr);
     let failure = stderr
         .split_once("main.shiki:")
@@ -185,26 +185,11 @@ pub fn execute(dir: &Path, target: &str, module: &Path) -> Outcome {
 /// Likewise with a limit in MB for the heap: the old space of V8, or the memory
 /// in which Wasmtime keeps it.
 pub fn execute_within(dir: &Path, target: &str, module: &Path, limit: Option<u32>) -> Outcome {
+    let output = run_module(dir, target, module, limit);
     if target != "wasm-gc" {
-        let output = Command::new("wasmtime")
-            .current_dir(dir)
-            .args(["run", "-W"])
-            .arg("gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608")
-            .args(limit.map(|mb| format!("-Wmax-memory-size={}", mb << 20)))
-            .arg(module)
-            .output()
-            .unwrap();
         return outcome(&output);
     }
     let report = dir.join("trap.json");
-    let output = Command::new("node")
-        .current_dir(dir)
-        .args(limit.map(|mb| format!("--max-old-space-size={mb}")))
-        .arg(runner())
-        .arg(module)
-        .arg(&report)
-        .output()
-        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let failure = fs::read(&report).ok().map(|bytes| {
         fs::remove_file(&report).unwrap();
@@ -284,4 +269,27 @@ pub fn all(fixtures: &[(&str, &str)]) {
             });
         }
     });
+}
+
+// Keep stderr intact for tests that compare cleanup traces across modules.
+pub fn run_module(dir: &Path, target: &str, module: &Path, limit: Option<u32>) -> Output {
+    if target != "wasm-gc" {
+        return Command::new("wasmtime")
+            .current_dir(dir)
+            .args(["run", "-W"])
+            .arg("gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608")
+            .args(limit.map(|mb| format!("-Wmax-memory-size={}", mb << 20)))
+            .arg(module)
+            .output()
+            .unwrap();
+    }
+    let report = dir.join("trap.json");
+    Command::new("node")
+        .current_dir(dir)
+        .args(limit.map(|mb| format!("--max-old-space-size={mb}")))
+        .arg(runner())
+        .arg(module)
+        .arg(&report)
+        .output()
+        .unwrap()
 }

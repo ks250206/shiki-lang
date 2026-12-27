@@ -670,6 +670,7 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
         operations: vec![],
         adts: vec![
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: named("Point", at(0, 1)),
                 params: vec![],
@@ -677,6 +678,7 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
                 affine: false,
             },
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: named("Opt", at(0, 1)),
                 params: vec![],
@@ -1086,6 +1088,7 @@ fn switch_implicit_payload_params_survive_while_unused_explicit_args_are_pruned(
         traits: vec![],
         operations: vec![],
         adts: vec![Adt {
+            named_variants: Vec::new(),
             module: ModuleId(0),
             item: named("E", span),
             params: vec![],

@@ -10,7 +10,11 @@ fn invalid() -> Error {
 
 pub(super) fn decode(bytes: &[u8]) -> Result<super::Input> {
     let mut r = Reader {
-        bytes: bytes.strip_prefix(b"SHKC\x01").ok_or_else(invalid)?,
+        extended: bytes.starts_with(b"SHKC\x02"),
+        bytes: bytes
+            .strip_prefix(b"SHKC\x01")
+            .or_else(|| bytes.strip_prefix(b"SHKC\x02"))
+            .ok_or_else(invalid)?,
         depth: 0,
     };
     let mut input = super::Input::deserialize(&mut r)?;
@@ -23,6 +27,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<super::Input> {
 }
 
 struct Reader<'de> {
+    extended: bool,
     bytes: &'de [u8],
     depth: usize,
 }
@@ -199,6 +204,10 @@ impl<'de> Deserializer<'de> for &mut Reader<'de> {
         fields: &'static [&'static str],
         v: V,
     ) -> Result<V::Value> {
+        if name == "Adt" && !self.extended {
+            // SHKC-1 ends at affine. Serde supplies the default empty tag list.
+            return self.deserialize_tuple(fields.len() - 1, v);
+        }
         if name != "Program" {
             return self.deserialize_tuple(fields.len(), v);
         }
@@ -249,6 +258,7 @@ mod tests {
     fn type_tags_are_append_only_and_intrinsics_are_named() {
         use shiki_interpreter::ir::{IrTy, intrinsic::Intrinsic};
         let mut r = Reader {
+            extended: false,
             bytes: b"\x0f\x03F32\x02\x02\x03\x10\x11\x0dtensor.matmul",
             depth: 0,
         };
@@ -263,6 +273,29 @@ mod tests {
             Intrinsic::TensorMatmul
         );
         assert!(r.bytes.is_empty());
+    }
+
+    #[test]
+    fn named_variant_metadata_is_optional_in_legacy_core() {
+        use shiki_interpreter::ir::Adt;
+        // enum E { V {} } with synthetic spans, followed by one named tag.
+        let bytes = b"\0\x01E\0\0\0\0\x01\x01\x01V\0\0\0\0\0\x01\0";
+        for extended in [false, true] {
+            let mut r = Reader {
+                bytes,
+                depth: 0,
+                extended,
+            };
+            let adt = Adt::deserialize(&mut r).unwrap();
+            assert_eq!(adt.named_variants, if extended { vec![0] } else { vec![] });
+            assert_eq!(r.bytes.len(), if extended { 0 } else { 2 });
+            let json = serde_json::to_string(&adt).unwrap();
+            assert_eq!(json.contains("named_variants"), extended);
+            assert_eq!(
+                serde_json::from_str::<Adt>(&json).unwrap().named_variants,
+                adt.named_variants
+            );
+        }
     }
 
     #[test]
@@ -288,14 +321,22 @@ mod tests {
         }
         input.truncate(plain);
         input.push(0);
-        input[4] = 2;
+        input[4] = 3;
         assert!(decode(&input[..input.len() - 1]).is_err());
         for bytes in [
             &[64, 0][..],
             &[128],
             &[64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 16],
         ] {
-            assert!(Reader { bytes, depth: 0 }.num().is_err());
+            assert!(
+                Reader {
+                    bytes,
+                    depth: 0,
+                    extended: false
+                }
+                .num()
+                .is_err()
+            );
         }
     }
 

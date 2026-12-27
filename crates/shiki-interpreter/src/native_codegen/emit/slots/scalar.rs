@@ -10,6 +10,7 @@ use shiki_rt::layout::{CAPACITY, FIELDS};
 const SLOTS: i64 = shiki_rt::layout::SLOTS as i64;
 pub(super) const STRIDE: i64 = shiki_rt::layout::STRIDE as i64;
 const UNIT: i64 = 0;
+const TAG: i64 = 10;
 const FLOAT32: i64 = 122;
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,7 @@ pub(super) fn registers(
         .filter_map(|(&id, repr)| {
             let (ty, kind) = match repr {
                 Repr::Unit => (I64, UNIT),
+                Repr::EnumTag => (I64, TAG),
                 Repr::Number(Scalar::I64) => (I64, 1),
                 Repr::Number(Scalar::U8) => (I64, 2),
                 Repr::Number(Scalar::U32) => (I64, 35),
@@ -115,6 +117,7 @@ fn inline_intrinsic(op: Intrinsic) -> bool {
             | F64Abs
             | F64Sqrt
             | IntToF64
+            | F64ToF32
             | F64ToInt
             | F64IsNan
             | IntShl
@@ -138,6 +141,10 @@ pub(super) fn inlined(
 ) -> bool {
     regs.contains_key(&i.result.id)
         && match &i.op {
+            Op::Variant(..) => plan.values[&i.result.id] == Repr::EnumTag,
+            Op::Intrinsic(Intrinsic::ValueEq | Intrinsic::ValueCmp, args) => {
+                args.iter().all(|x| plan.values[x] == Repr::EnumTag)
+            }
             Op::Literal(_)
             | Op::CheckedAdd(..)
             | Op::CheckedSub(..)
@@ -149,6 +156,7 @@ pub(super) fn inlined(
             | Op::Compare(..)
             | Op::Index(..)
             | Op::IsVariant(..)
+            | Op::Intrinsic(Intrinsic::EnumOrdinal, _)
             | Op::ByteLength(_)
             | Op::Field(..)
             | Op::Capture(..)
@@ -192,7 +200,7 @@ fn constant_division(b: &mut FunctionBuilder<'_>, x: Value, n: i64, rem: bool) -
 
 fn arithmetic(op: Intrinsic) -> bool {
     use Intrinsic::*;
-    matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt)
+    matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt | F64ToF32)
 }
 
 /// NaNs in these registers can only be arithmetic NaNs. Carry them through
@@ -379,12 +387,27 @@ impl<M: Module> Slots<'_, '_, M> {
         self.occupy(id);
         let value = self.read(id);
         let addr = self.address(id);
+        self.store_tag_name(id, value, addr);
         let kind = self.body.b.ins().iconst(I32, reg.kind);
         self.body.b.ins().store(MemFlagsData::new(), value, addr, 0);
         self.body
             .b
             .ins()
             .store(MemFlagsData::new(), kind, addr, KIND);
+    }
+
+    // The private register lane is only the discriminant. A runtime TAG
+    // Slot also needs the pointer used by show(), even inside aggregates.
+    pub(super) fn store_tag_name(&mut self, id: ValueId, tag: Value, addr: Value) {
+        if let Some(&offset) = self.tag_names.get(&id) {
+            let base = self.body.constant(offset);
+            let b = &mut self.body.b;
+            let index = b.ins().ishl_imm_s(tag, 3);
+            let entry = b.ins().iadd(base, index);
+            let delta = b.ins().load(I64, MemFlagsData::trusted(), entry, 0);
+            let name = b.ins().iadd(base, delta);
+            b.ins().store(MemFlagsData::new(), name, addr, PTR);
+        }
     }
 
     pub(super) fn tag(&mut self, id: ValueId, repr: Repr) -> Value {
@@ -487,6 +510,12 @@ impl<M: Module> Slots<'_, '_, M> {
             F64Abs => b.ins().fabs(x),
             F64Sqrt => b.ins().sqrt(x),
             IntToF64 => b.ins().fcvt_from_sint(F64, x),
+            // Like runtime opcode 62, round once to binary32 and observe
+            // canonical NaNs through the deferred arithmetic path.
+            F64ToF32 => {
+                let narrow = b.ins().fdemote(cranelift_codegen::ir::types::F32, x);
+                b.ins().fpromote(F64, narrow)
+            }
             F64ToInt => b.ins().fcvt_to_sint_sat(I64, x),
             F64IsNan => {
                 let nan = b.ins().fcmp(FloatCC::Unordered, x, x);
@@ -1029,6 +1058,23 @@ impl<M: Module> Slots<'_, '_, M> {
             return Ok(None);
         };
         let value = match i.op {
+            Op::Variant(tag, _) if reg.kind == TAG => self.body.b.ins().iconst(I64, tag.0 as i64),
+            Op::Intrinsic(op @ (Intrinsic::ValueEq | Intrinsic::ValueCmp), ref args)
+                if args.iter().all(|v| plan.values[v] == Repr::EnumTag) =>
+            {
+                let (x, y) = (self.read(args[0]), self.read(args[1]));
+                let b = &mut self.body.b;
+                if op == Intrinsic::ValueEq {
+                    let eq = b.ins().icmp(IntCC::Equal, x, y);
+                    b.ins().uextend(I64, eq)
+                } else {
+                    let lt = b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+                    let gt = b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+                    let lt = b.ins().uextend(I64, lt);
+                    let gt = b.ins().uextend(I64, gt);
+                    b.ins().isub(gt, lt)
+                }
+            }
             Op::Literal(ref literal) => match *literal {
                 Literal::Unit => self.body.b.ins().iconst(I64, 0),
                 Literal::Int(n) => self.body.b.ins().iconst(I64, n),
@@ -1113,6 +1159,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 let count = b.ins().iconst(I32, k);
                 let rotated = b.ins().rotl(word, count);
                 b.ins().uextend(I64, rotated)
+            }
+            Op::Intrinsic(Intrinsic::EnumOrdinal, ref args) => {
+                self.tag(args[0], plan.values[&args[0]])
             }
             Op::Intrinsic(op, ref args) => return Ok(self.intrinsic(op, args)),
             Op::IsVariant(x, k) => {

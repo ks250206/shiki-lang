@@ -1,0 +1,120 @@
+fn qsort_rec(mut a: Array[Int], lo: Int, hi: Int) -> Array[Int] {
+  let pivot = a[(lo + hi) / 2]
+  let mut i = lo
+  let mut j = hi
+  while i <= j {
+    while a[i] < pivot { i += 1 }
+    while a[j] > pivot { j -= 1 }
+    if i <= j {
+      let tmp = a[i]
+      a[i] = a[j]
+      a[j] = tmp
+      i += 1
+      j -= 1
+    }
+  }
+  if lo < j { a = qsort_rec(a, lo, j) }
+  if i < hi { a = qsort_rec(a, i, hi) }
+  a
+}
+
+fn set_first(mut a: Array[Int], x: Int) -> Array[Int] {
+  a[0] = x
+  a
+}
+
+fn both(a: Array[Int]) -> (Array[Int], Array[Int]) {
+  let b = set_first(a, 77)
+  (a, b)
+}
+
+fn duplicate(mut a: Array[Int], b: Array[Int]) -> Array[Int] {
+  a[0] = 9
+  a[1] = b[0]
+  a
+}
+
+struct Acc { out: Array[Int], count: Int }
+
+fn build(n: Int) -> Array[Int] {
+  let mut acc = Acc { out: [], count: 0 }
+  for i in 0..<n {
+    acc = Acc { out: acc.out.push((i * 7 + 3) % 1000), count: acc.count + 1 }
+  }
+  acc.out
+}
+
+fn snapshots() -> Array[Array[Int]] {
+  let mut acc = Acc { out: [3, 4, 5], count: 0 }
+  let mut seen: Array[Array[Int]] = []
+  for i in 0..<3 {
+    seen = seen.push(acc.out)
+    let mut next = acc.out
+    next[i] = acc.count
+    acc = Acc { out: next, count: acc.count + 1 }
+  }
+  seen.push(acc.out)
+}
+
+fn bump(mut a: Array[Int]) -> Array[Int] {
+  a[0] += 1
+  a
+}
+
+fn apply(f: fn(Array[Int], Int) -> Array[Int]) -> Array[Int] {
+  f([4, 5], 6)
+}
+
+fn last(value: Int, mut a: Array[Int]) -> Array[Int] {
+  a[1] = value
+  a
+}
+
+impl Acc {
+  fn write(self: Self, mut a: Array[Int]) -> Array[Int] {
+    a[0] = self.count
+    a
+  }
+}
+
+fn whole(n: Int) -> Acc {
+  let mut acc = Acc { out: [], count: 0 }
+  for i in 0..<n {
+    acc = Acc { out: acc.out.push(i), count: acc.count + 1 }
+  }
+  acc
+}
+
+fn main() effects { Console } {
+  let g = set_first
+  println(g([1, 2], 1))
+  println(apply(set_first))
+  println([[7], [9]].iter().map(bump).collect())
+  let record = whole(5)
+  println((whole(0), record))
+  println(record.write(last(9, [1, 2])))
+  let shared = [2, 3]
+  let updated = last(8, shared)
+  println((shared, updated))
+  let a = [5, 3, 8, 5, 2, 1]
+  let b = qsort_rec(a, 0, 5)
+  println((a, b))
+  println(both([1, 2]))
+  let x = [4, 8]
+  println(duplicate(x, x))
+  let y = set_first([1, 2], 3)
+  let read = fn() -> Int { y[0] }
+  let z = set_first(y, 5)
+  println((z, read()))
+  let xs = build(31)
+  let sorted = qsort_rec(xs, 0, 30)
+  println(sorted)
+  println(snapshots())
+  let mut acc = Acc { out: [], count: 0 }
+  let mut old: Array[Acc] = []
+  for i in 0..<4 {
+    old = old.push(acc)
+    acc = Acc { out: acc.out.push(i), count: i }
+  }
+  println(old)
+}

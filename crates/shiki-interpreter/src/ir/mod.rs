@@ -215,6 +215,10 @@ pub struct Adt {
     pub shape: Shape,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub affine: bool,
+    /// Tags with named fields, including empty record variants. Absent in
+    /// legacy Core, which represents these as a single record payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_variants: Vec<usize>,
 }
 
 impl Adt {

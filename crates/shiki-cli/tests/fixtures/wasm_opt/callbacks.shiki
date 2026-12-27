@@ -1,0 +1,12 @@
+fn apply(n: Int, f: fn(Int) -> Int) -> Int { f(n) }
+fn compose(x: Int, f: fn(Int) -> Int) -> Int { f(f(x)) }
+fn save(f: fn(Int) -> Int) -> fn(Int) -> Int { f }
+fn main() effects { Console } {
+  let y = 2
+  let z = 5
+  println(apply(2, fn(x: Int) { x + y }))
+  println(apply(2, fn(x: Int) { x * z }))
+  println(compose(2, fn(x: Int) { x * z + y }))
+  let late = save(fn(x: Int) { x * y + z })
+  println(late(4))
+}

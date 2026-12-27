@@ -195,6 +195,73 @@ fn unsupported_numeric_operations_are_build_errors() {
     );
 }
 
+// The Wasm emitter implements some prelude calls directly. In particular,
+// std_filled and array_filled must receive a record when filling an array of
+// records, even if ordinary calls pass their one field as a scalar.
+#[test]
+fn scalar_collection_elements_preserve_their_nominal_type() {
+    if !available() {
+        return;
+    }
+    let source =
+        root().join("crates/shiki-cli/tests/fixtures/wasm_compute/scalar_collections.shiki");
+    let expected = parity(&source, 0);
+    let actual = run(&source, "native");
+    assert!(actual.status.success(), "{actual:?}");
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
+#[test]
+fn wasm_gc_bench_uses_the_stage2_emitter() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import std.bench
+struct Wrap { value: Int }
+fn step(w: Wrap) -> Wrap { Wrap { value: w.value + 1 } }
+fn main() { assert false }
+@bench fn wrapped() {
+  let w = step(Wrap { value: bench.black_box(41) })
+  assert w.value == 42
+  assert [w, w].reverse()[0].value == 42
+}
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.current_dir(dir.path())
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_STAGE2_BIN", stage2())
+        .env("SHIKI_OPT_DISABLE", "inline")
+        .args([
+            "bench",
+            "main.shiki",
+            "--target",
+            "wasm-gc",
+            "--iterations",
+            "3",
+            "--format=json",
+        ]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &report["benchmarks"][0];
+    assert_eq!(row["name"], "wrapped");
+    assert_eq!(row["samples"], 10);
+    assert_eq!(row["target"], "wasm-gc");
+    // A failed verification in the snapshot compiler must reach the driver.
+    let broken = cmd
+        .env("SHIKI_TEST_CORE_FAULT", "main-result")
+        .output()
+        .unwrap();
+    assert!(!broken.status.success(), "{broken:?}");
+    assert!(text(&broken.stderr).contains("SHK-B006"), "{broken:?}");
+}
+
 /// ADR 0452. Share the same reference and fixture with Native and JS.
 #[test]
 fn deque_logical_order_and_snapshots() {
@@ -891,6 +958,95 @@ fn imports(bytes: &[u8]) -> Vec<String> {
         .flat_map(|section| section.into_imports().map(Result::unwrap))
         .map(|i| format!("{}/{}", i.module, i.name))
         .collect()
+}
+
+#[test]
+fn integer_text_boundaries() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("integers.shiki");
+    fs::write(
+        &path,
+        r#"fn main() effects { Console } {
+  for i in [0, 1, -1, 9, 10, -9, -10, 999999999, Int.MAX, Int.MIN] {
+    println(i)
+    let s = i.to_string()
+    println((s, s.len(), s.get(0), format("k={},v={}", i, i), f"k={i},v={i}"))
+  }
+}"#,
+    )
+    .unwrap();
+    parity(&path, 0);
+}
+
+#[test]
+fn integer_text_without_host_capture() {
+    use wasmparser::{Operator, Parser, Payload, TypeRef};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("format.shiki");
+    let artifact = tmp.path().join("format.wasm");
+    // No console output. An observable checksum keeps all conversions live.
+    for expression in [
+        r#"format("k={},v={}", i, v)"#,
+        r#"f"k={i},v={v}""#,
+        r#""k=" + i.to_string() + ",v=" + v.to_string()"#,
+    ] {
+        fs::write(
+            &path,
+            r#"fn main() -> Option[Unit] {
+  let mut sum = 0
+  for i in 0..<80000 {
+    let v = i * 3
+    sum += (EXPRESSION).byte_len()
+  }
+  if sum == 1231850 { Some(()) } else { None }
+}"#
+            .replace("EXPRESSION", expression),
+        )
+        .unwrap();
+        build_gc(&path, &artifact);
+        let bytes = fs::read(&artifact).unwrap();
+        let mut functions = Vec::new();
+        let (mut div, mut rem) = (false, false);
+        for payload in Parser::new(0).parse_all(&bytes) {
+            match payload.unwrap() {
+                Payload::ImportSection(section) => {
+                    for i in section.into_imports().map(Result::unwrap) {
+                        if matches!(i.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
+                            assert_ne!((i.module, i.name), ("shiki:host", "take"), "{expression}");
+                            functions.push((i.module, i.name));
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    for op in body
+                        .get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                    {
+                        match op {
+                            Operator::Call { function_index }
+                            | Operator::ReturnCall { function_index } => {
+                                assert_ne!(
+                                    functions.get(function_index as usize),
+                                    Some(&("shiki:host", "print")),
+                                    "{expression}"
+                                );
+                            }
+                            Operator::I64DivU => div = true,
+                            Operator::I64RemU => rem = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(div && rem, "{expression}");
+    }
 }
 
 /// ADR 0440. The recurrence imports only direct BigInt operations.

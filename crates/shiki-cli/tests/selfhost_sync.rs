@@ -910,7 +910,7 @@ fn unsupported_forms_are_named() {
             "Simd",
         ),
         (
-            "generator fn bad() -> Iterator[Int] {\n  defer { assert false }\n  yield 1\n}\nfn main() effects { Console } { println(bad().first()) }\n",
+            "generator fn bad() -> Iterator[Int] {\n  defer { assert false }\n  yield 1\n}\nfn main() effects { Console } { let it = bad(); println(it.first()) }\n",
             "defer across yield in a Native generator",
         ),
         (

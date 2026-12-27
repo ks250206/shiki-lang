@@ -76,11 +76,14 @@ fn traced(args: Array[String], files: Array[(String, String)]) -> Array[(String,
 fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)], preview1: Bool, fault: String) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
     if args.get(2) == Some("--gc") {
+      if args.get(3) == Some("--bench") && args.len() >= 6 {
+        return testing.wasm_bench(check.check_package(wasmgc.limited(sources))?, files, args[4], [], args[5], fault)
+      }
       return wasmgc.generate_mode(sources, false, wasmgc.Written { files: [], trace_files: traced(args, files), origins: origins.none() }, "", false, fault)
     }
     return wasmgc.generate_mode(sources, true, wasmgc.Written { files, trace_files: traced(args, files), origins: origins.none() }, "", preview1, fault)
   }
-  testing.wasi_bench(check.check_package(wasmgc.limited(sources))?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
+  testing.wasm_bench(check.check_package(wasmgc.limited(sources))?, files, args[2], [args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0)], "", fault)
 }
 
 // The process that sent a snapshot reads this back (`emitter_error` in

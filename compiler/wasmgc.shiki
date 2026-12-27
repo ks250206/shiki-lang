@@ -96,6 +96,8 @@ const CAPTURE_COUNT: Int = 65536
 const CAPTURE_SLOTS: Int = 1048576
 const MIN: Int = -9223372036854775808
 const PRELUDE: String = "std::wasmgc_prelude"
+const DATA_JOIN: String = "std.data::string_join_index"
+const DATA_GROUPS: String = "std.data::string_groups"
 // The module of the linked functions of compute_host.shiki.
 const COMPUTE: String = "<compute>::"
 const QUANTITY: String = "@quantity:"
@@ -188,9 +190,28 @@ pub struct Table {
   pub lift_types: Map[String, Int],
 }
 
-fn index(t: Table, ty: ir.Ty) -> Option[Int] {
-  t.indices.get(key(ty))
+// A unit enum has a type and a printer, but no GC heap type. Keep a
+// distinct entry for it so recursive fields and arrays also use i32.
+const ENUM_TAG: Int = -2
+
+fn unit_enum(p: ir.Program, ty: ir.Ty) -> Bool {
+  if let ir.Ty.Adt(id, _) = ty {
+    if let ir.Shape.Enum(vs) = p.adts[id].shape {
+      if vs.is_empty() {
+        return false
+      }
+      for v in vs {
+        if !v.fields.is_empty() {
+          return false
+        }
+      }
+      return true
+    }
+  }
+  false
 }
+
+fn read_tag(index: Int) -> Array[Int] { if index == ENUM_TAG { [] } else { read(index, 0) } }
 
 pub fn index_of(t: Table, ty: ir.Ty) -> Int {
   t.indices.get(key(ty)).unwrap_or(-1)
@@ -205,7 +226,7 @@ fn storage_ref(t: Table, ty: ir.Ty, i: Int) -> Val {
 fn value(t: Table, ty: ir.Ty) -> Option[Val] {
   match scalar(ty) {
     Some(v) => Some(v),
-    None => index(t, ty).map(fn(i: Int) { storage_ref(t, ty, i) }),
+    None => t.indices.get(key(ty)).map(fn(i: Int) { if i == ENUM_TAG { Val.I32 } else { storage_ref(t, ty, i) } }),
   }
 }
 
@@ -292,6 +313,9 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   }
   if let Some(x) = value(start, ty) {
     return Ok((start, x))
+  }
+  if unit_enum(p, ty) {
+    return Ok((Table { indices: start.indices.insert(key(ty), ENUM_TAG), ..start }, Val.I32))
   }
   // A polymorphically recursive type has no end. Rust's limits stop it early.
   if start.indices.len() >= mono.MAX_INSTANCES || oversized(ty, 1, 0) > 256 {
@@ -552,6 +576,8 @@ pub struct Extra {
   pub type_count: Int,
   pub next: Int,
   pub fn_base: Int,
+  pub transfer: Map[Int, Int],
+  pub reserve: Set[Int],
   pub first: Int,
   pub helpers: Array[Helper],
   pub declared: Array[Int],
@@ -601,11 +627,13 @@ struct Notes {
   literals: Map[Int, ir.Literal],
   constants: Map[Int, Int],
   proven: Set[Int],
+  // Private Wasm functions exchange an i32 ownership flag alongside the array.
+  transfer: Bool,
   // The growing buffer of an array value: the first of its four locals.
   webs: Map[Int, Int],
 }
 
-fn no_notes() -> Notes { Notes { literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -643,9 +671,7 @@ fn get(b: Body, x: Int) -> Body {
   if let Some(w) = b.notes.webs.get(x) {
     // The value leaves its web: give it an array of its exact length. The
     // buffer is shared from now on.
-    let (next, exact) = buffer_helper(b, local_ty(b, x), false)
-    let trimmed = put(lget(next, w), [raw_get(w + 1), call(exact), lset(w), i32c(0), lset(w + 2)])
-    return lget(trimmed, w)
+    return put(exact_buffer(b, x, w), [i32c(0), lset(w + 2)])
   }
   lget(b, slot(b, x))
 }
@@ -979,6 +1005,12 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     _ if is_cell(b.p, t) => {
       ops = i32c(1)
     },
+    ir.Ty.Adt(id, _) if i == ENUM_TAG => {
+      ops = i32c(1)
+      for k in ir.named_variants(b.p.adts[id]) {
+        ops = ops.concat(flat([raw_get(0), i32c(k), I32_EQ, I32_ADD]))
+      }
+    },
     ir.Ty.Adt(id, _) => {
       let k = match b.p.adts[id].shape {
         ir.Shape.Enum(_) => 1,
@@ -995,7 +1027,8 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     ir.Ty.Array(e) => {
       ops = ops.concat(flat([DROP, i32c(1), lset(1)]))
       if has_depth(b.p, e) && !pair(b.p, e) {
-        ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i), AS_NON_NULL]))
+        ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i)]))
+        if is_ref(value_of(b.t, e)) { ops = ops.concat(AS_NON_NULL) }
         let (b2, inner) = depth_fn(b, e)
         b = b2
         ops = ops.concat(flat([call(inner), i32c(1), I32_ADD, ltee(3), raw_get(1), I32_GT_U, IF, raw_get(3), lset(1), END, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END]))
@@ -1009,7 +1042,8 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
 }
 
 // How a record counts its depth: one above its deepest field (-1), the
-// depth of field k (k), or 1 (-2).
+// depth of field k (k), or 1 (-2). A named variant adds two levels
+// (-5), including the logical payload record.
 fn nest(b: Body, ty: ir.Ty) -> Int {
   let id = match ty {
     ir.Ty.Adt(id, _) => id,
@@ -1034,7 +1068,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     return -1
   }
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
-  if rest == "Heap" {
+  if rest == "Heap" || rest == "EnumMap" {
     find("items")
   } else if rest == "Set" || rest == "EnumSet" {
     -2
@@ -1048,7 +1082,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(b.p, ty) && (mode == -1 || mode == -4 || mode == -3 && i >= 3) || mode == i {
+    if has_depth(b.p, ty) && (mode == -1 || mode == -5 || mode == -4 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -1057,9 +1091,9 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
       b = put(b, [lset(max), END])
     }
   }
-  if mode == -1 {
+  if mode == -1 || mode == -5 {
     b = lget(b, max)
-    b = put(b, [i32c(1), I32_ADD, lset(max)])
+    b = put(b, [i32c(if mode == -5 { 2 } else { 1 }), I32_ADD, lset(max)])
   } else if mode == -2 {
     b = put(b, [i32c(1), lset(max)])
   }
@@ -1159,7 +1193,25 @@ fn string_helper(b: Body, name: String) -> (Body, Int) {
   }
   let t = index_of(b.t, ir.Ty.String)
   let st = value_of(b.t, ir.Ty.String)
-  let (sig, locals, code) = if name == "take" {
+  let (sig, locals, code) = if name == "int_to_string" {
+    // Keep the magnitude unsigned, including the bit pattern of Int.MIN.
+    // Locals: magnitude, counting copy, sign, write position, output.
+    let n = raw_get(0)
+    let q = raw_get(1)
+    let sign = raw_get(2)
+    let pos = raw_get(3)
+    let out = raw_get(4)
+    let div10 = flat([i64c(10), [0x80]])
+    let ops = flat([
+      n, i64c(0), I64_LT_S, ltee(2), IF, i64c(0), n, I64_SUB, lset(0), END,
+      sign, lset(3), n, lset(1),
+      LOOP, pos, i32c(1), I32_ADD, lset(3), q, div10, ltee(1), i64c(0), I64_NE, br_if(0), END,
+      pos, new_text(b.x, t), lset(4),
+      LOOP, out, pos, i32c(1), I32_SUB, ltee(3), n, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, array_set(t),
+      n, div10, ltee(0), i64c(0), I64_NE, br_if(0), END,
+      sign, IF, out, i32c(0), i32c(45), array_set(t), END, out, AS_NON_NULL, END])
+    (func_type([Val.I64], [st]), [(1, Val.I64), (2, Val.I32), (1, nullable(st))], ops)
+  } else if name == "take" {
     let ops = flat([i32c(-1), imported(b.x, "take"), ltee(1), new_text(b.x, t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), imported(b.x, "take"), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
     (func_type([], [st]), [(1, nullable(st)), (2, Val.I32)], ops)
   } else if name == "str.bytes" {
@@ -1770,10 +1822,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
       b = aggregate(b, xs, span, index_of(b.t, ty), nest(b, ty))
     },
+    ir.Op.Variant(v, _) if index_of(b.t, ty) == ENUM_TAG => { b = put(b, [i32c(v)]) },
     ir.Op.Variant(v, xs) => {
       // WgTree skips metadata and keys. WgBraun has only items,
       // an integer size and children. Neither adds a level.
       let mode = match ty {
+        ir.Ty.Adt(id, _) if match b.p.adts[id].shape { ir.Shape.Enum(vs) => vs[v].named_fields, _ => false } => -5,
         ir.Ty.Adt(id, _) if [PRELUDE + "::WgBraun", "<prelude>::WgBraun"].contains(b.p.adts[id].item.name) => -4,
         ir.Ty.Adt(id, _) => if [PRELUDE + "::WgTree", "<prelude>::WgTree"].contains(b.p.adts[id].item.name) { -3 } else { -1 },
         _ => -1,
@@ -1792,7 +1846,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
     },
     ir.Op.IsVariant(x, k) => {
-      b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
+      b = put(get(b, x), [read_tag(idx(b, x)), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
       // The copy of a captured function value is not one of the program's.
@@ -1838,6 +1892,13 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(b, [struct_new(vtable(b.t, ty)), struct_new(index_of(b.t, ty))])
     },
     ir.Op.Call(target, args, _) => {
+      // With growth disabled (or no suitable web), the hint is an empty
+      // array. It never introduces a user call or an extra depth check.
+      if let ir.Callee.Direct(id) = target {
+        if b.x.reserve.contains(id) {
+          return Ok(sequence(b, ir.Op.Array([]), d))
+        }
+      }
       // Private FFT boundaries. Both array types have the same mutable
       // f64 element storage, but their source lengths count different units.
       if in_prelude(b) && args.len() == 1 {
@@ -1887,7 +1948,16 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           let callee = b.p.functions[id].signature.item.name
           let fill = args.len() == 2 && callee == "<prelude>::array_filled" && [ir.Ty.F32, ir.Ty.F64].contains(local_ty(b, args[1]))
           if fill { b = put(get(b, args[0]), [i64c(16777216), I64_GT_U, IF]) }
-          for a in args { b = get(b, a) }
+          let moved = b.x.transfer.get(id).unwrap_or(-1)
+          let transfer = moved >= 0
+          let web = b.notes.webs.get(d.id)
+          // Only coalesced, last-use arguments may transfer ownership. The
+          // other operands of a call interfere, including a duplicate array.
+          let moving = transfer && !b.handler && web.is_some() && web == b.notes.webs.get(args[moved])
+          for (k, a) in args.iter().enumerate() {
+            b = if moving && k == moved { exact_buffer(b, a, web.unwrap()) } else { get(b, a) }
+          }
+          if transfer { b = put(b, [if moving { raw_get(web.unwrap() + 2) } else { i32c(0) }]) }
           let mut entry = b.x.fn_base + id
           if b.x.hosted && callee.starts_with(wasi_host.PATH + "::") && !b.f.signature.item.name.starts_with(wasi_host.PATH + "::") {
             let sig = b.p.functions[id].signature
@@ -1898,6 +1968,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
             entry = framed
           }
           b = put(b, [call(entry)])
+          if transfer { b = put(b, [match web { Some(w) => lset(w + 2), None => DROP }]) }
           if fill {
             let dst = slot(b, d.id)
             let elem = local_ty(b, args[1])
@@ -2117,8 +2188,14 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       if name == "f64.bits" {
         return Ok(put(get(b, xs[0]), [I64_REINTERPRET]))
       }
+      if name == "enum.ordinal" {
+        return Ok(put(get(b, xs[0]), [read_tag(idx(b, xs[0])), I64_EXTEND_U]))
+      }
       if name == "value.eq" || name == "value.cmp" {
         let eq = name == "value.eq"
+        if eq && unit_enum(b.p, local_ty(b, xs[0])) {
+          return Ok(put(get(get(b, xs[0]), xs[1]), [I32_EQ]))
+        }
         let (next, f) = structural(b, local_ty(b, xs[0]), eq, span)?
         let ready = recursive_site(next, local_ty(b, xs[0]), span)
         let result = put(get(get(ready, xs[0]), xs[1]), [call(f)])
@@ -2139,6 +2216,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let op = if name == "f64.parse" { 32 } else { 33 }
         let parsed = put(get(next, xs[0]), [i32c(0), call(show), i32c(op), double(0), double(0), imported(b.x, "math")])
         return Ok(if op == 33 { put(parsed, [double(0), compare_op("ne", true)]) } else { parsed })
+      }
+      if name == "value.text" && local_ty(b, xs[0]) == ir.Ty.Int {
+        let (ready, convert) = string_helper(b, "int_to_string")
+        return Ok(put(get(ready, xs[0]), [call(convert)]))
       }
       if name == "trap.text" || name == "value.text" || name == "f64.text" {
         let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
@@ -3302,7 +3383,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       }
       b = put(get(b, i), [I32_WRAP, I32_ADD, read_element(b, t)])
       if d.ty == ir.Ty.F32 { b = put(b, [[0xbb]]) }
-      if index(b.t, d.ty).is_some() {
+      if is_ref(value_of(b.t, d.ty)) {
         b = put(b, [AS_NON_NULL])
       }
     },
@@ -3345,10 +3426,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   }
   let checked = match o {
     ir.Op.Index(_, _) | ir.Op.Concat(_, _) => false,
-    _ => match d.ty {
-      ir.Ty.Array(e) => has_depth(b.p, e) && !in_prelude(b),
-      _ => false,
-    },
+    _ => deep_items(b, d.ty),
   }
   if checked {
     let (b2, depth) = depth_fn(b, d.ty)
@@ -3555,8 +3633,8 @@ fn data_join(d: DataIndex, ints: Int, tuple: Int, ok: Int, right: Array[Int], le
 
 fn data_kernel(start: Body) -> Body {
   let s = start.f.signature
-  let join = s.item.name == "std.data::string_join_index"
-  if !start.x.tune.data_index || !join && s.item.name != "std.data::string_groups" {
+  let join = s.item.name == DATA_JOIN
+  if !start.x.tune.data_index || !join && s.item.name != DATA_GROUPS {
     return start
   }
   if start.p.modules[s.module_id].name != "std.data" || s.row != ir.pure() || s.params.is_empty() {
@@ -3720,11 +3798,18 @@ fn capacity(b: Body, w: Int, ty: ir.Ty) -> Body {
   if pairs(b.p, ty) { put(len, [i32c(1), I32_SHR_U]) } else { len }
 }
 
+// An array of unit enums cannot overflow by itself. Its depth still
+// includes the enum leaf when nested in another aggregate.
 fn deep_items(b: Body, ty: ir.Ty) -> Bool {
   match ty {
-    ir.Ty.Array(e) => has_depth(b.p, e) && !in_prelude(b),
+    ir.Ty.Array(e) => has_depth(b.p, e) && index_of(b.t, e) != ENUM_TAG && !in_prelude(b),
     _ => false,
   }
+}
+
+fn exact_buffer(b: Body, x: Int, w: Int) -> Body {
+  let (next, exact) = buffer_helper(b, local_ty(b, x), false)
+  lget(put(lget(next, w), [raw_get(w + 1), call(exact), lset(w)]), w)
 }
 
 // The array on the stack starts the web `w`.
@@ -4034,7 +4119,7 @@ const SAME_LENGTH: Array[Int] = [0x20, 3, 0x20, 4, 0x47, 0x04, 0x40, 0x41, 0, 0x
 // a non-null reference, but an array holds nullable ones.
 fn loaded(b: Body, array: Int, part: ir.Ty) -> Array[Int] {
   let load = read_element(b, array)
-  if part == ir.Ty.F32 { load.push(0xbb) } else if index(b.t, part).is_some() { load.concat(AS_NON_NULL) } else { load }
+  if part == ir.Ty.F32 { load.push(0xbb) } else if is_ref(value_of(b.t, part)) { load.concat(AS_NON_NULL) } else { load }
 }
 
 fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, Int), Unsupported] {
@@ -4145,7 +4230,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       },
       ir.Shape.Enum(vs) => {
         let diff = if eq { i32c(0) } else { flat([i32c(-1), i32c(1), raw_get(3), raw_get(4), I32_LT_U, [0x1b]]) }
-        o = flat([raw_get(0), read(base, 0), lset(3), raw_get(1), read(base, 0), lset(4), raw_get(3), raw_get(4), I32_NE, IF, diff, RETURN, END])
+        o = flat([raw_get(0), read_tag(base), lset(3), raw_get(1), read_tag(base), lset(4), raw_get(3), raw_get(4), I32_NE, IF, diff, RETURN, END])
         for (k, v) in vs.iter().enumerate() {
           if v.fields.is_empty() { continue }
           let variant = variant_index(b.t, t, k)
@@ -4165,6 +4250,25 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   }
   let h = Helper { code: enter.concat(o).concat(END), ..b.x.helpers[slot] }
   Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot, h), ..b.x }, ..b }, id))
+}
+
+// The stack holds an array and an index, including for EnumMap slots.
+fn print_element(start: Body, e: ir.Ty, span: ir.Span) -> Result[(Body, Array[Int]), Unsupported] {
+  let mut b = start
+  let mut o: Array[Int] = []
+  if pair(b.p, e) {
+    let (next, load) = pair_access(b, e, false)
+    b = next
+    o = o.concat(call(load))
+  } else {
+    o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
+    if e == ir.Ty.F32 { o = o.push(0xbb) }
+    if is_ref(value_of(b.t, e)) { o = o.concat(AS_NON_NULL) }
+  }
+  let (b2, show) = printer(b, e, span)?
+  b = b2
+  o = o.concat(flat([i32c(1), nested_call(b, e, show)]))
+  Ok((b, o))
 }
 
 // One printer per reachable type. Reserve its index before descending
@@ -4251,6 +4355,18 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       // The other collections of the prelude hold their items in order.
       if let Some(name) = adt.item.name.strip_prefix("<prelude>::Wg").or(adt.item.name.strip_prefix(PRELUDE + "::Wg")) {
         if name == "Iter" { o = text(b.x, "<iterator>") }
+        if name == "EnumMap" {
+          o = flat([text(b.x, "EnumMap{"), BLOCK, LOOP, raw_get(2), raw_get(0), read(base, 1), ARRAY_LEN, I32_GE_U, br_if(1),
+            raw_get(2), IF, text(b.x, ", "), END])
+          for (j, part) in args.iter().enumerate() {
+            if j == 1 { o = o.concat(text(b.x, ": ")) }
+            o = o.concat(flat([raw_get(0), read(base, j + 1), raw_get(2)]))
+            let (next, code) = print_element(b, part, span)?
+            b = next
+            o = o.concat(code)
+          }
+          o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
+        }
         if name == "OrderHeap" {
           if let ir.Shape.Record(fs) = adt.shape {
             let k = fs.iter().position(fn(f: ir.Field) { f.item.name == "items" }).unwrap()
@@ -4319,29 +4435,23 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         ir.Shape.Enum(vs) => {
           for (k, v) in vs.iter().enumerate() {
             let variant = variant_index(b.t, t, k)
-            o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF]))
-            let hidden = v.fields.len() == 1 && match v.fields[0].ty {
-              ir.Ty.Adt(id, _) => last_segment(b.p.adts[id].item.name, "::").contains("@") && !is_quantity_adt(b.p.adts[id].item.name),
-              _ => false,
-            }
-            if !hidden {
-              o = o.concat(text(b.x, variant_name(v.item.name)))
-              if !v.fields.is_empty() {
-                o = o.concat(text(b.x, "("))
-              }
-            }
-            for (j, f) in v.fields.iter().enumerate() {
-              if j > 0 {
-                o = o.concat(text(b.x, ", "))
-              }
+            o = o.concat(flat([raw_get(0), read_tag(base), i32c(k), I32_EQ, IF]))
+            o = o.concat(text(b.x, variant_name(v.item.name)))
+            let mut order: Array[(Int, ir.Field)] = []
+            for (j, f) in v.fields.iter().enumerate() { order = order.push((j, f)) }
+            if v.named_fields {
+              order = order.sort_by_key(fn(e: (Int, ir.Field)) { e.1.item.name })
+              o = o.concat(text(b.x, if order.is_empty() { " {}" } else { " { " }))
+            } else if !order.is_empty() { o = o.concat(text(b.x, "(")) }
+            for (n, (j, f)) in order.iter().enumerate() {
+              if n > 0 { o = o.concat(text(b.x, ", ")) }
+              if v.named_fields { o = o.concat(text(b.x, f.item.name + ": ")) }
               let part = verify.subst(f.ty, args)
               let (b2, show) = printer(b, part, span)?
               b = b2
               o = o.concat(flat([raw_get(0), cast(variant), read(variant, j + 2), i32c(1), nested_call(b, part, show)]))
             }
-            if !hidden && !v.fields.is_empty() {
-              o = o.concat(text(b.x, ")"))
-            }
+            if !order.is_empty() { o = o.concat(text(b.x, if v.named_fields { " }" } else { ")" })) }
             o = o.concat(END)
           }
         },
@@ -4383,18 +4493,9 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       }
       match element {
         Some(e) => {
-          if pair(b.p, e) {
-            let (next, load) = pair_access(b, e, false)
-            b = next
-            o = o.concat(call(load))
-          } else {
-            o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
-            if e == ir.Ty.F32 { o = o.push(0xbb) }
-            if index(b.t, e).is_some() { o = o.concat(AS_NON_NULL) }
-          }
-          let (b2, show) = printer(b, e, span)?
-          b = b2
-          o = o.concat(flat([i32c(1), nested_call(b, e, show)]))
+          let (next, code) = print_element(b, e, span)?
+          b = next
+          o = o.concat(code)
         },
         None => {
           o = o.concat(flat([array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U, call(runtime_index(b.x, PRINT))]))
@@ -4553,7 +4654,7 @@ struct Colored {
   shared: Int,
 }
 
-fn color(f: ir.Function, t: Table) -> Colored {
+fn color(f: ir.Function, t: Table, transfer: Bool) -> Colored {
   let n_blocks = f.blocks.len()
   let mut def_block: Map[Int, Int] = Map.new()
   let mut cross: Set[Int] = Set.new()
@@ -4591,6 +4692,7 @@ fn color(f: ir.Function, t: Table) -> Colored {
       types = types.push(nullable(value_of(t, d.ty)))
     }
   }
+  if transfer { types = types.push(Val.I32) }
   // Index the non-parameter cross-block values for liveness and coloring.
   let mut cb: Array[(Int, ir.Ty, Int)] = []
   let mut cb_index: Map[Int, Int] = Map.new()
@@ -4804,7 +4906,26 @@ fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
     return Ok(b)
   }
   if let Some(w) = b.notes.webs.get(i.result.id) {
-    return Ok(grow_op(b, i.op, i.result, w))
+    let ty = i.result.ty
+    match i.op {
+      ir.Op.Array(_) => {
+        let next = adopt(op(b, i.op, i.result)?, w, ty)
+        return Ok(put(next, [i32c(1), lset(w + 2)]))
+      },
+      ir.Op.Call(ir.Callee.Direct(g), args, _) if b.x.reserve.contains(g) => {
+        // An overflowing, reversed or oversized window gets no hint.
+        // Only the initialized prefix is ever exposed, even after a trap.
+        let mut next = put(get(get(b, args[1]), args[0]), [I64_SUB, i64c(16777216), I64_GT_U, IF_I32, i32c(0), ELSE])
+        next = put(get(get(next, args[1]), args[0]), [I64_SUB, I32_WRAP, END])
+        next = put(lane_count(next, ty), [array_new_default(index_of(b.t, ty)), lset(w), i32c(0), lset(w + 1), i32c(1), lset(w + 2), i32c(1), lset(w + 3)])
+        return Ok(next)
+      },
+      ir.Op.Call(_, _, _) => {
+        let next = put(capacity(put(op(b, i.op, i.result)?, [lset(w)]), w, ty), [lset(w + 1), i32c(-1), lset(w + 3)])
+        return Ok(next)
+      },
+      _ => return Ok(grow_op(b, i.op, i.result, w)),
+    }
   }
   let done = op(b, i.op, i.result)?
   Ok(put(done, [lset(slot(done, i.result.id))]))
@@ -4818,7 +4939,12 @@ fn leave(start: Body, term: ir.Terminator, table: Int, frame: Int, looping: Bool
       if looping {
         b = put(b, [restore_depth(b.x, b.pc + 1)])
       }
-      b = get(b, v)
+      if b.notes.transfer {
+        b = match b.notes.webs.get(v) {
+          Some(w) => put(exact_buffer(b, v, w), [raw_get(w + 2)]),
+          None => put(get(b, v), [i32c(0)]),
+        }
+      } else { b = get(b, v) }
       if table >= 0 { b = put(b, [gset(table), gget(table), AS_NON_NULL]) }
       if !internal {
         let left = budget(b.x)
@@ -4889,6 +5015,7 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
       work = work.push(Step { item: s.item + 1, depth: s.depth + 1, next: after, ..s })
     } else if s.kind == WITHIN {
       let block = f.blocks[s.node]
+      b = Body { handler: block.unwind.is_some(), ..b }
       let term = block.terminator.unwrap()
       let last = verify.successors(ir.Block { unwind: None, ..block }).is_empty()
       let exits = Step { kind: EXITS, item: 0, ..s }
@@ -4983,7 +5110,7 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
 fn payload(start: Body, v: Int, case: ir.SwitchCase) -> Body {
   let ty = local_ty(start, v)
   let variant = variant_index(start.t, ty, case.variant)
-  let mut b = put(get(start, v), [read(idx(start, v), 0), i32c(case.variant), I32_EQ, IF])
+  let mut b = put(get(start, v), [read_tag(idx(start, v)), i32c(case.variant), I32_EQ, IF])
   let fields = b.f.blocks[case.edge.target].params.len() - case.edge.args.len()
   for j in 0..<fields { b = put(get(b, v), [cast(variant), read(variant, j + 2)]) }
   b
@@ -5000,7 +5127,9 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     return Ok((x, char_offset(t, x)))
   }
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
-  let c = color(f, t)
+  let transfer = x.transfer.contains_key(me)
+  let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
+  let c = color(f, t, transfer)
   let pc = c.types.len()
   let mut refs: Array[Bool] = []
   for v in c.types {
@@ -5015,6 +5144,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if unwinds { all = all.push(Val.I32) }
   let mut b = Body { p, f, t, x, locals: c.locals, pc, refs, handler: false, out: [], notes: no_notes() }
   let tune = x.tune
+  let mut frame_locals = pc
   // A declaration has no blocks.
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
@@ -5022,7 +5152,8 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth(f, g) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
     for (id, web) in grown.webs.entries() { webs = webs.insert(id, first + 4 * web) }
@@ -5031,7 +5162,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       all = all.concat([nullable(value_of(t, ty)), Val.I32, Val.I32, Val.I32])
       refs = refs.concat([true, false, false, false])
     }
-    b = Body { refs, notes: Notes {
+    b = Body { refs, notes: Notes { transfer,
       literals: if tune.scalars { wasm_opt.literals(f) } else { Map.new() },
       constants: if tune.scalars { facts.constants } else { Map.new() },
       proven: if tune.facts { facts.proven } else { Set.new() },
@@ -5039,7 +5170,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     }, ..b
     }
   }
-  let locals = runs(all.slice(f.signature.params.len(), all.len()).unwrap_or([]))
+  let locals = runs(all.slice(arity, all.len()).unwrap_or([]))
   if f.declaration.is_some() {
     b = put(b, [UNREACHABLE, END])
     return Ok((b.x, body_bytes(locals, b.out)))
@@ -5051,7 +5182,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // must also fit the rest of the engine stack, which would otherwise end
   // the guest without a diagnostic or a cleanup.
   let left = budget(b.x)
-  let frame = frame_bytes(b.x, f, c.shared, pc)
+  let frame = frame_bytes(b.x, f, c.shared, frame_locals)
   let entered = b.out
   b = Body { out: [], ..b }
   if lifted(f) {
@@ -5067,6 +5198,12 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if !internal {
     b = put(b, [frame_depth_get(b.x), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END])
     b = put(data_kernel(b), [gget(left), i32c(frame), I32_SUB, if unwinds { ltee(pc + 8) } else { [] }, gset(left)])
+  }
+  for (k, param) in f.blocks[0].params.iter().enumerate() {
+    if let Some(w) = b.notes.webs.get(param.id) {
+      b = adopt(lget(b, k), w, param.ty)
+      if x.transfer.get(me) == Some(k) { b = put(b, [raw_get(arity - 1), lset(w + 2)]) }
+    }
   }
   // A self tail call keeps the engine frame and counts a logical one (ADR 0281).
   let mut tails: Array[Option[Array[Int]]] = []
@@ -5087,7 +5224,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     if frame > LARGE_FRAME && !internal {
       let (x, body) = add_helper(done.x, sig, locals, final_code)
       let mut guard = flat([exhausted(x, frame), IF, stop, END])
-      for i in 0..<f.signature.params.len() { guard = guard.concat(raw_get(i)) }
+      for i in 0..<arity { guard = guard.concat(raw_get(i)) }
       return Ok((x, body_bytes([], guard.concat(call(body)).concat(END))))
     }
     return Ok((done.x, body_bytes(locals, final_code)))
@@ -5180,7 +5317,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if frame > LARGE_FRAME && !internal {
     let (x, body) = add_helper(b.x, sig, locals, code)
     let mut guard = flat([exhausted(x, frame), IF, stop, END])
-    for i in 0..<f.signature.params.len() { guard = guard.concat(raw_get(i)) }
+    for i in 0..<arity { guard = guard.concat(raw_get(i)) }
     return Ok((x, body_bytes([], guard.concat(call(body)).concat(END))))
   }
   Ok((b.x, body_bytes(locals, code)))
@@ -5255,9 +5392,26 @@ fn import_entry(module_name: String, field_name: String, ty: Int) -> Array[Int] 
   name(module_name).concat(name(field_name)).push(0).concat(uleb(ty))
 }
 
+// Keep whole runtime namespaces fixed. The emitter replaces both calls
+// (std_filled*, array_filled, FFT) and bodies (array_join, char_offset),
+// and generates adapters for host, compute and derivative functions.
+// New name-based replacements outside these namespaces must opt out here.
+fn fixed_signature(name: String) -> Bool {
+  core_opt.barrier(name) || name == DATA_JOIN || name == DATA_GROUPS || name.starts_with("<prelude>::") || name.starts_with(PRELUDE + "::") || name.starts_with(COMPUTE) || name.starts_with(ad.MODULE + "::") || name.starts_with(wasi_host.PATH + "::")
+}
+
+// All closed Wasm routes use the same private convention before SROA.
+// Component libraries instead use object() with their public ABI intact.
+pub fn optimize_executable(p: ir.Program, disabled: String) -> Result[ir.Program, resolve.Problem] {
+  core_opt.optimize(core_opt.scalar_calls(p, disabled, fixed_signature)?, disabled)
+}
+
 // The module bytes of a verified Core program with a `main`.
 pub fn emit(p: ir.Program) -> Result[Array[Int], Unsupported] {
-  module_bytes(p, false, [], [], "")
+  let program = optimize_executable(p, "").map_err(fn(d: resolve.Problem) {
+    unsupported(ir.Span { file: d.at.file, start: d.at.start, end: d.at.end }, d.message)
+  })?
+  module_bytes(program, false, [], [], "")
 }
 
 fn module_bytes(p: ir.Program, wasi: Bool, files: Array[(String, String)], bench: Array[Int], disabled: String) -> Result[Array[Int], Unsupported] {
@@ -5442,6 +5596,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let mut take = consoles || t.bigint >= 0
   let mut packets: Array[String] = []
   for f in p.functions {
+    let mut operands_by_id: Map[Int, ir.Ty] = Map.new()
     for block in f.blocks {
       for inst in block.instructions {
         if let ir.Op.Perform(id, _) = inst.op {
@@ -5489,10 +5644,15 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             if op == "bigint.to_int" { integers = integers.push("bigint.fits") }
           }
         }
-        if let ir.Op.Intrinsic(name, _) = inst.op {
+        if let ir.Op.Intrinsic(name, operands) = inst.op {
           if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
           if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue", "f64.parse", "f64.parses"].contains(name) { math = true }
-          if ["value.text", "f64.fixed", "f64.text"].contains(name) { take = true }
+          if name == "f64.fixed" || name == "f64.text" { take = true }
+          if !take && name == "value.text" {
+            // Integer conversion does not capture the console.
+            if operands_by_id.is_empty() { operands_by_id = core_js.value_types(f) }
+            take = operands_by_id.get(operands[0]) != Some(ir.Ty.Int)
+          }
           if name.starts_with("host.") && !capabilities.contains(name) { capabilities = capabilities.push(name) }
         }
         if let ir.Op.Intrinsic(n, _) = inst.op && (n == "provider.call" || n == "dense.exchange") {
@@ -5545,7 +5705,14 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // Component lifting and lowering use the physical array length as the
   // UTF-8 byte count, even if library tuning changes (ADR 0427).
   let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
-  let mut x = Extra { tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Map.new() }
+  let mut reserve: Set[Int] = Set.new()
+  for (i, f) in p.functions.iter().enumerate() {
+    // An indirect adapter can tail-call the item without its wrapper.
+    if let Some(target) = core_js.item_target(f) { transfer = transfer.remove(target) }
+    if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
+  }
+  let mut x = Extra { transfer, reserve, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -5676,7 +5843,12 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     for a in sig.params {
       params = params.push(value_of(t, a.ty))
     }
-    let (x5, ty) = add_type(x, func_type(params, [value_of(t, sig.result)]))
+    let mut results = [value_of(t, sig.result)]
+    if transfer.contains_key(me) {
+      params = params.push(Val.I32)
+      results = results.push(Val.I32)
+    }
+    let (x5, ty) = add_type(x, func_type(params, results))
     funcs = funcs.concat(uleb(ty))
     nfuncs += 1
     // Keep the last black_box argument live in a private typed global.
@@ -6096,7 +6268,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       if preview1 {
         return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP handler (requires --target wasip2)"))
       }
-      return module_bytes(core_opt.optimize(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
+      return module_bytes(optimize_executable(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
   // Only an async `main` can await the operations of the WASI host.
@@ -6112,7 +6284,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       return Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature))
     }
   }
-  match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, [], disabled) {
+  match module_bytes(optimize_executable(p, disabled)?, wasi, files, [], disabled) {
     // Even a non-suspending async main has an explicit host permission.
     Ok(bs) if !wasi && asynchronous => Ok(bs.concat(section(0, name("shiki.async")))),
     Ok(bs) => Ok(bs),
@@ -6132,7 +6304,7 @@ pub fn describe(sources: Array[(String, String)]) -> String {
 
 // The module of an already lowered program, in the form of `describe`.
 pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
-  match core_opt.optimize(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], [], "").map_err(reject) }) {
+  match optimize_executable(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], [], "").map_err(reject) }) {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
   }
@@ -6570,8 +6742,13 @@ fn wasi_decimal(runtime: Int) -> Array[Int] {
     digits, places, END])
 }
 
-pub fn benchmark(p: ir.Program, files: Array[(String, String)], warmup: Int, iterations: Int, disabled: String) -> Result[Array[Int], String] {
-  module_bytes(p, true, files, [warmup, iterations], disabled).map_err(fn(u: Unsupported) { "SHK-B001 unsupported WASI benchmark " + u.feature })
+pub fn bench_package(checked: infer.Checked, wasi: Bool) -> Result[hir.Package, resolve.Problem] {
+  portable(checked, wasi, wasi, features.wasm())
+}
+
+pub fn benchmark(p: ir.Program, files: Array[(String, String)], samples: Array[Int], disabled: String) -> Result[Array[Int], String] {
+  let wasi = !samples.is_empty()
+  module_bytes(p, wasi, if wasi { files } else { [] }, samples, disabled).map_err(fn(u: Unsupported) { "SHK-B001 unsupported " + (if wasi { "WASI" } else { "WasmGC" }) + " benchmark " + u.feature })
 }
 
 // Time complete batches inside the instance. Startup, compilation and warmup
@@ -7204,6 +7381,17 @@ fn measured(b: Body, h: wasm_tasks.Host, t: ir.Ty, value: Array[Int], depth: Arr
   if t == ir.Ty.String || t == ir.Ty.Octets {
     return Ok((b, flat([value, if t == ir.Ty.String { text_len(b.x) } else { ARRAY_LEN }, charge])))
   }
+  // A unit tag costs only its enclosing slot. Empty named cases
+  // still have a logical payload slot.
+  if index_of(b.t, t) == ENUM_TAG {
+    let mut code: Array[Int] = []
+    if let ir.Ty.Adt(id, _) = t {
+      for k in ir.named_variants(b.p.adts[id]) {
+        code = code.concat(flat([value, i32c(k), I32_EQ, charge]))
+      }
+    }
+    return Ok((b, code))
+  }
   let (b, id) = message_size(b, h, t, span)?
   // The end of a long list needs no stack.
   Ok((b, flat([value, depth, if last { return_call(id) } else { call(id) }])))
@@ -7256,9 +7444,10 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       o = o.concat(flat([count, ltee(3), i32c(bytes + 1), [0x6c], run("charge")]))
       if bytes == 0 {
         let value = if slice { flat([raw_get(0), read(base, 0), raw_get(0), read(base, 1), raw_get(2), I32_ADD, array_get(array)]) } else { flat([raw_get(0), raw_get(2), array_get(array)]) }
-        let (next, code) = measured(b, h, item, value.concat(AS_NON_NULL), deeper, false, span)?
+        let item_value = if is_ref(value_of(b.t, item)) { value.concat(AS_NON_NULL) } else { value }
+        let (next, code) = measured(b, h, item, item_value, deeper, false, span)?
         b = next
-        o = o.concat(each(code))
+        if !code.is_empty() { o = o.concat(each(code)) }
       }
     },
     ir.Ty.Adt(a, args) if !tree_label(b.p, t).is_empty() => {
@@ -7290,11 +7479,13 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       },
       ir.Shape.Enum(vs) => {
         for (k, v) in vs.iter().enumerate() {
-          if v.fields.is_empty() { continue }
+          if v.fields.is_empty() && !v.named_fields { continue }
           let variant = variant_index(b.t, t, k)
-          let (next, code) = measured_fields(b, h, v.fields, args, fn(j: Int) { flat([raw_get(0), cast(variant), read(variant, j + 2)]) }, deeper, span)?
+          let depth = if v.named_fields { deeper.concat(i32c(1)).concat(I32_ADD) } else { deeper }
+          let payload = if v.named_fields { i32c(1).concat(run("charge")) } else { [] }
+          let (next, code) = measured_fields(b, h, v.fields, args, fn(j: Int) { flat([raw_get(0), cast(variant), read(variant, j + 2)]) }, depth, span)?
           b = next
-          o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF, code, RETURN, END]))
+          o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF, payload, code, RETURN, END]))
         }
       },
     },

@@ -1597,3 +1597,129 @@ fn main() effects { Console } {
         );
     }
 }
+
+// Keep the source file and path identical so trap codes, spans and messages
+// are checked as well as the normal result. Always require the Core route.
+fn scalar_parity(dir: &Path, src: &str, error: Option<&str>) {
+    let file = "scalar.shiki";
+    fs::write(dir.join(file), src).unwrap();
+    let expected = interpret(dir, file);
+    if let Some(code) = error {
+        assert!(text(&expected.stderr).contains(code), "{src}: {expected:?}");
+    } else {
+        assert!(expected.status.success(), "{src}: {expected:?}");
+    }
+    for target in ["native", "wasm-gc"] {
+        if target == "wasm-gc" && Command::new("node").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = run(
+            compiler(),
+            dir,
+            &["run", file, "--target", target, "--pipeline", "core"],
+        );
+        assert_eq!(text(&out.stderr), text(&expected.stderr), "{target}: {src}");
+        assert_eq!(out.stdout, expected.stdout, "{target}: {src}");
+        assert_eq!(out.status.code(), expected.status.code(), "{target}: {src}");
+    }
+}
+
+#[test]
+fn narrow_arithmetic_and_rounding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut body = String::new();
+    for w in ["U8", "U16", "U32", "I8", "I16", "I32"] {
+        let bits = w[1..].parse::<usize>().unwrap();
+        body.push_str(&format!(
+            r#"
+  let lo = {w}.MIN
+  let hi = {w}.MAX
+  println([lo * 0, lo * 1, hi * 0, hi * 1, lo + 1, hi - 1, hi / 1, hi % 1])
+  println([lo & hi, lo | hi, lo ^ hi, lo << 1, hi << 1, lo >> {}, hi >> {}])
+"#,
+            bits - 1,
+            bits - 1
+        ));
+        if w.starts_with('I') {
+            body.push_str("  println([lo & -1, hi | -1, lo ^ -1, hi * -1, lo / 2, lo % 3])\n");
+        } else {
+            body.push_str("  println([lo * lo, hi >> 1])\n");
+        }
+    }
+    body.push_str(r#"
+  for x in [0.0, -0.0, 1.0 / 0.0, 0.0 / 0.0, 1.401298464324817e-45, 7.006492321624085e-46, 1.0000000596046448, 1.0000001788139343, 3.5e38, -3.5e38] {
+    let y = x.to_f32()
+    println(y.to_f64().to_bits())
+    println((y * 1.0.to_f32()).to_f64().to_bits())
+  }
+"#);
+    scalar_parity(tmp.path(), &main_of(&body), None);
+}
+
+#[test]
+fn narrow_traps_include_the_operation_span() {
+    let tmp = tempfile::tempdir().unwrap();
+    for w in ["U8", "U16", "U32", "I8", "I16", "I32"] {
+        let mut cases = vec![
+            "hi + 1",
+            "lo - 1",
+            "hi * hi",
+            "hi << bits",
+            "hi >> bits",
+            "hi / 0",
+            "hi % 0",
+        ];
+        if w.starts_with('I') {
+            cases.extend([
+                "lo * lo", "lo * -1", "lo / -1", "lo % -1", "lo << -1", "lo >> -1",
+            ]);
+        }
+        for expr in cases {
+            let src = format!(
+                "fn bad(lo: {w}, hi: {w}, bits: {w}) -> {w} {{ {expr} }}\nfn main() effects {{ Console }} {{ println(bad({w}.MIN, {w}.MAX, {})) }}\n",
+                &w[1..]
+            );
+            scalar_parity(
+                tmp.path(),
+                &src,
+                Some(if expr.ends_with(" 0") {
+                    "SHK-R002"
+                } else {
+                    "SHK-R001"
+                }),
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_calls_preserve_observable_records_and_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scalar_parity(
+        dir,
+        include_str!("fixtures/core_verify/bitfield_scalar.shiki"),
+        None,
+    );
+    scalar_parity(
+        dir,
+        include_str!("fixtures/core_verify/scalar_calls.shiki"),
+        None,
+    );
+    for (src, code) in [
+        (
+            "newtype Code = Int\nfn main() -> Result[Unit, Code] { Err(Code(7)) }",
+            "SHK-R011",
+        ),
+        (
+            "struct Pos { v: Int, invariant v > 0 }\nfn get(x: Int) -> Int { Pos { v: x }.v }\nfn main() effects { Console } { println(get(0)) }",
+            "SHK-R004",
+        ),
+        (
+            "newtype Pos = Int where 1 / self > 0\nfn main() effects { Console } { println(Pos.try_from(0).is_ok()) }",
+            "SHK-R002",
+        ),
+    ] {
+        scalar_parity(dir, src, Some(code));
+    }
+}

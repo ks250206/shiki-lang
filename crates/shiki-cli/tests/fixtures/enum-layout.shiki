@@ -1,0 +1,90 @@
+@derive(Eq, Ord, Hash, Display)
+enum Dir { Up, Down }
+
+@derive(Eq, Ord, Hash, Display)
+enum Wrap { W { v: Int } }
+
+enum Cmd { Add { dx: Int, dy: Int }, Pair(Int, Int), Skip }
+
+enum Message { Msg { text: String, items: Array[Int] }, Quit }
+
+enum Boxed[T] { Item { val: T } }
+
+enum Unit1 { Only }
+enum Empty { Named {}, Plain }
+
+enum Outer { Wrapped(Dir), Other }
+
+enum State { A, B, C, D, E, F, G, H, I, J, K, L }
+
+struct S { d: Dir, n: Int }
+
+trait Score { fn score(self: Self) -> Int }
+
+impl Score for Dir {
+  fn score(self: Dir) -> Int { match self { Dir.Up => 1, Dir.Down => 2 } }
+}
+
+impl Score for Wrap {
+  fn score(self: Wrap) -> Int { match self { Wrap.W { v } => v } }
+}
+
+fn score(x: dyn Score) -> Int { x.score() }
+fn flip(x: Dir) -> Dir { match x { Dir.Up => Dir.Down, Dir.Down => Dir.Up } }
+fn first(x: Cmd) -> Int { match x { Cmd.Add { dx, .. } => dx, _ => -1 } }
+fn show(x: dyn Display) effects { Console } { println(x) }
+fn pick(x: Option[Dir]) -> Int {
+  match x { None => -1, Some(Dir.Up) => 0, Some(Dir.Down) => 1 }
+}
+fn next(s: State) -> State {
+  match s {
+    A => B, B => C, C => D, D => E, E => F, F => G,
+    G => H, H => I, I => J, J => K, K => L, L => A,
+  }
+}
+fn main() effects { Console } {
+  let up = Dir.Up
+  let down = flip(up)
+  let w = Wrap.W { v: 11 }
+  let c = Cmd.Add { dy: 2, dx: 1 }
+  println(w)
+  let empty = Empty.Named {}
+  println((empty, match empty { Empty.Named {} => true, Empty.Plain => false }))
+  println(up)
+  println(format("{}", down))
+  println(format("{:?}", w))
+  println((c, Cmd.Pair(1, 2), Cmd.Skip, Unit1.Only, next(State.K), next(State.L)))
+  let mut commands = [Cmd.Skip, c, Cmd.Pair(3, 4)]
+  let saved = commands[1]
+  commands[1] = Cmd.Skip
+  println((saved, commands.push(saved)))
+  println((first(c), match c { Cmd.Add { dy, dx } => 10 * dx + dy, _ => 0 }))
+  println(match w { W { v: x } => x })
+  let b: Boxed[Dir] = Boxed.Item { val: up }
+  println((b, match b { Boxed.Item { val } => val }))
+  println((score(w), score(up), score(down)))
+  show(w)
+  show(up)
+  show(Wrap.W { v: 12 })
+  let shown: Array[dyn Display] = [Wrap.W { v: 13 }]
+  println(shown[0])
+  let result: Result[Dir, String] = Ok(up)
+  let a: Array[Option[Dir]] = [None, Some(up), Some(down)]
+  println((a, pick(a[0]), pick(a[1]), pick(a[2]), result))
+  println(([up, down], S { d: up, n: 7 }, Outer.Wrapped(down)))
+  println((up == up, up != down, up < down, up <= down, down > up, down >= up))
+  println((w == W { v: 11 }, w < W { v: 12 }))
+  println((up.hash(), down.hash(), w.hash()))
+  let m: Map[Dir, Int] = Map.new()
+  let s: Set[Dir] = Set.new()
+  println((m.insert(up, 9).get(up), s.insert(down).contains(up)))
+  let mut msg = Message.Quit
+  for i in 0..<100 {
+    msg = Message.Msg { items: [i, i + 1], text: "hello" + i.to_string() }
+  }
+  println(msg)
+  match msg {
+    Message.Msg { items, text } => println((text, items[1])),
+    Message.Quit => (),
+  }
+}

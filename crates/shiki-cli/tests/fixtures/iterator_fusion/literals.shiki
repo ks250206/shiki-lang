@@ -1,0 +1,15 @@
+fn main() effects { Console } {
+  let mut total = 0
+  for a in [1].iter().flat_map(fn(x: Int) { [x, 2, 3, 4, 5, 6, 7, 8] }) {
+    for b in [a].iter().flat_map(fn(x: Int) { [x, 2, 3, 4, 5, 6, 7, 8] }) {
+      for c in [b].iter().flat_map(fn(x: Int) { [x, 2, 3, 4, 5, 6, 7, 8] }) {
+        for d in [c].iter().flat_map(fn(x: Int) { [x, 2, 3, 4, 5, 6, 7, 8] }) {
+          for e in [d].iter().flat_map(fn(x: Int) { [x, 2, 3, 4, 5, 6, 7, 8] }) {
+            total += e
+          }
+        }
+      }
+    }
+  }
+  println(total)
+}

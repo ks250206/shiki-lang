@@ -4,6 +4,21 @@ Proposed, 2026-12-19. Tracks [#477](https://github.com/ks250206/shiki-lang/issue
 in [#455](https://github.com/ks250206/shiki-lang/issues/455), Phase 2b.
 Extends [ADR 0276](0276-core-ir-pass-manager-const-fold-and-dce.md).
 
+## Amendment for [#856](https://github.com/ks250206/shiki-lang/issues/856)
+
+Stage 2 may replace a finite self-tail recurrence with an ordinary Core loop
+before the logical tail-jump pass. This supersedes the depth and backtrace
+rules below for these loops. A pure function can qualify when it advances an
+integer by one toward an invariant bound and has no intervening calls, effects
+or cleanup. The comparison and checked arithmetic keep their source locations.
+For example, an ascending sum can take 15,000 steps in O(1) stack space.
+The backtrace shows one activation and the iterations consume no logical calls.
+
+The tree-walking interpreter still counts every call toward 10,000. Non-tail
+recursion still traps with `SHK-R005` at the applicable depth or stack limit
+on all targets. Self calls left as logical tail jumps also retain their depth
+checks. Set `SHIKI_OPT_DISABLE=tail-rec` to disable loop conversion.
+
 ## Decision
 
 Run `inline`, `tail-rec`, `const-fold`, `unreachable-blocks`, then

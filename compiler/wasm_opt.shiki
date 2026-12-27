@@ -8,6 +8,7 @@ import ir.{Op, Literal, Exit, Callee, Function, Instruction}
 import async_sm
 import core_opt
 import verify
+import wasi_host
 
 pub struct Tuning {
   pub growth: Bool,
@@ -299,10 +300,47 @@ fn clash(values: Array[Value], live: Live, operands: Array[Array[Int]], a: Int, 
 }
 
 pub fn growth(f: Function, flow: Flow) -> Growth {
-  let none = Growth { webs: Map.new(), types: [] }
-  if !flow.header.contains(true) {
-    return none
+  growth_with_calls(f, flow, Map.new(), Set.new())
+}
+
+// Only private direct functions can change their Wasm signature. A function
+// in a vtable or closure must still implement the ordinary indirect ABI.
+pub fn transfers(p: ir.Program) -> Map[Int, Int] {
+  let mut indirect: Set[Int] = Set.new()
+  let mut candidates: Map[Int, Int] = Map.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    let mut update = false
+    let name = f.signature.item.name
+    let mut safe = f.kind == ir.FunctionKind.Plain && f.signature.row == ir.pure() && !name.starts_with("<prelude>::") && !name.starts_with(wasi_host.PATH + "::")
+    for b in f.blocks {
+      if b.unwind.is_some() { safe = false }
+      for i in b.instructions {
+        match i.op {
+          Op.Environment(g, _) | Op.Closure(g, _) => { indirect = indirect.insert(g) },
+          Op.MakeDyn(_, ms) => for g in ms { indirect = indirect.insert(g) },
+          Op.Update(_, _, _) => { if i.result.ty == f.signature.result { update = true } },
+          _ => {},
+        }
+      }
+    }
+    if safe && update {
+      // Transfer one matching argument. Additional arrays remain borrowed.
+      for (k, param) in f.signature.params.iter().enumerate() {
+        if param.ty == f.signature.result {
+          candidates = candidates.insert(id, k)
+          break
+        }
+      }
+    }
   }
+  for g in indirect {
+    candidates = candidates.remove(g)
+  }
+  candidates
+}
+
+pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int]) -> Growth {
+  let none = Growth { webs: Map.new(), types: [] }
   let mut tys: Map[Int, ir.Ty] = Map.new()
   let mut grows = false
   for b in f.blocks {
@@ -310,6 +348,7 @@ pub fn growth(f: Function, flow: Flow) -> Growth {
     for i in b.instructions {
       tys = tys.insert(i.result.id, i.result.ty)
       if growing(i.op).is_some() { grows = true }
+      if let Op.Call(Callee.Direct(g), _, _) = i.op { if transfer.contains_key(g) { grows = true } }
     }
   }
   if !grows {
@@ -320,7 +359,7 @@ pub fn growth(f: Function, flow: Flow) -> Growth {
   let mut sources: Array[Int] = []
   let mut others: Array[Array[Int]] = []
   for (n, b) in f.blocks.iter().enumerate() {
-    if n == 0 || flow.number[n] < 0 { continue }
+    if flow.number[n] < 0 { continue }
     for p in b.params {
       if owns(p.ty) {
         index = index.insert(p.id, values.len())
@@ -330,12 +369,22 @@ pub fn growth(f: Function, flow: Flow) -> Growth {
       }
     }
     for (at, i) in b.instructions.iter().enumerate() {
-      if let Some(x) = growing(i.op) {
-        if owns(i.result.ty) && tys.get(x) == Some(i.result.ty) {
+      let source = match i.op {
+        Op.Array(_) => Some(-1),
+        Op.Call(Callee.Direct(g), xs, _) if transfer.contains_key(g) => Some(xs[transfer.get(g).unwrap()]),
+        Op.Call(Callee.Direct(g), _, _) if reserve.contains(g) => Some(-1),
+        _ => growing(i.op),
+      }
+      if let Some(x) = source {
+        if owns(i.result.ty) && (x < 0 || tys.get(x) == Some(i.result.ty)) {
           index = index.insert(i.result.id, values.len())
           values = values.push(Value { id: i.result.id, ty: i.result.ty, block: n, at })
           sources = sources.push(x)
-          others = others.push(verify.operands(i.op).iter().skip(1).collect())
+          let vs = verify.operands(i.op)
+          // Only the moved operand is exempt. A duplicate at any other
+          // position must still interfere, even when its SSA id is equal.
+          let k = match i.op { Op.Call(Callee.Direct(g), _, _) => transfer.get(g).unwrap_or(0), _ => 0 }
+          others = others.push(if x < 0 { vs } else if k == 0 { vs[1..<vs.len()] } else { vs[0..<k].concat(vs[k + 1..<vs.len()]) })
         }
       }
     }
@@ -387,13 +436,21 @@ pub fn growth(f: Function, flow: Flow) -> Growth {
       members[b] = []
     }
   }
-  // Only a loop repays the bookkeeping.
+  // Updates and consuming calls also repay the bookkeeping outside a
+  // loop. A live source (including an unwind use) clashes with the result,
+  // so it cannot authorize a transfer even if both are arrays.
   let mut webs: Map[Int, Int] = Map.new()
   let mut types: Array[ir.Ty] = []
   for ks in members {
     let mut looped = false
     for k in ks {
       let v = values[k]
+      if v.at >= 0 {
+        match f.blocks[v.block].instructions[v.at].op {
+          Op.Update(_, _, _) | Op.Call(_, _, _) => { looped = true },
+          _ => {},
+        }
+      }
       if v.at < 0 && flow.header[v.block] {
         for j in ks { if values[j].at >= 0 && async_sm.dominates(flow.idom, v.block, values[j].block) { looped = true } }
       }

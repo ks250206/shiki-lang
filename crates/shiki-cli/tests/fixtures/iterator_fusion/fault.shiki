@@ -1,0 +1,10 @@
+generator fn bad() -> Iterator[Int] {
+  defer {
+    assert false
+  }
+  yield 0
+}
+fn main() effects { Console } {
+  defer { println("done") }
+  for v in bad() { println(1 / v) }
+}

@@ -688,3 +688,90 @@ fn main() effects { Console } {
     assert_eq!(c["alloc_count"], c["free_count"]);
     assert_eq!(c["alloc_count"] + c["retain_count"], c["release_count"]);
 }
+
+#[test]
+fn scalar_calls_and_cross_block_owners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = std::env::var_os("SHIKI_TEST_STAGE2")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe = dir.join("stage1.exe");
+            stage1::build(&exe);
+            exe
+        });
+    let san = sanitizer(dir);
+    for (name, src, disable, stdout) in [
+        (
+            "word",
+            include_str!("fixtures/core_verify/bitfield_scalar.shiki"),
+            "",
+            "86500\n",
+        ),
+        (
+            "direct",
+            r#"struct Wrap { v: Int }
+fn step(w: Wrap) -> Wrap { Wrap { v: w.v + 1 } }
+fn main() effects { Console } {
+  let mut w = Wrap { v: 0 }
+  for _ in 0..<100 { w = step(w) }
+  println(w.v)
+}
+"#,
+            "inline",
+            "100\n",
+        ),
+        (
+            "heap",
+            r#"struct Batch { name: String, data: Array[Int] }
+fn fail(n: Int) -> Int effects { Console } {
+  let mut a = Batch { name: "left" + n.to_string(), data: [1, 2, 3] }
+  let mut b = Batch { name: "right" + n.to_string(), data: [4, 5, 6] }
+  for i in 0..<n {
+    let tmp = a
+    a = b
+    b = tmp
+    if i == 0 { println(a.name) }
+  }
+  defer { println(a.name); println(b.data) }
+  a.data[0] / (n - 5)
+}
+fn main() effects { Console } { println(fail(5)) }
+"#,
+            "",
+            "right5\nright5\n[1, 2, 3]\n",
+        ),
+    ] {
+        fs::write(dir.join(format!("{name}.shiki")), src).unwrap();
+        let audit = build_with(&stage, dir, name, "app.exe", disable, None, true);
+        let out = run(dir, "app.exe", true);
+        assert_eq!(text(&out.stdout), stdout, "{name}: {out:?}");
+        let c = fields(&text(&out.stderr), "native_counts");
+        assert_eq!(c["alloc_count"], c["free_count"], "{name}");
+        assert_eq!(
+            c["alloc_count"] + c["retain_count"],
+            c["release_count"],
+            "{name}"
+        );
+        if name == "heap" {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(text(&out.stderr).contains("SHK-R002"));
+        } else {
+            assert!(out.status.success());
+            assert_eq!(
+                (c["alloc_count"], c["retain_count"], c["frame_count"]),
+                (0, 0, 1),
+                "{name}"
+            );
+            if name == "direct" {
+                assert_eq!(fields(&audit, "native_calls_total")["scalar"], 1);
+                assert_eq!(c["frameless_count"], 100);
+            }
+        }
+        if let Some(cc) = &san {
+            let plain = run(dir, "app.exe", false);
+            build_with(&stage, dir, name, "app.exe", disable, Some(cc), true);
+            same(name, &plain, &run(dir, "app.exe", false));
+        }
+    }
+}

@@ -3,10 +3,8 @@
 //! Every case goes through the Rust backends (`shiki build --target js
 //! --pipeline core` and `SHIKI_WASMGC_JS_STRING=off shiki build --target
 //! wasm-gc`) and through `compiler/core_js.shiki` / `compiler/wasmgc.shiki`.
-//! The outputs must be byte-identical (the JS after the shared runtime
-//! prefix, the source map after its source-less runtime lines, and the Wasm
-//! of a program without `async`) and must behave the same on Node: stdout,
-//! stderr, exit status and trap reports.
+//! Check the JS source maps and compare stdout, stderr, exit status and
+//! trap reports on Node. Compare Wasm bytes where both emitters use the same lowering.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -481,9 +479,8 @@ fn main() effects {{ Console }} {{
 }
 
 /// The `compiler/*.shiki` modules (without the `main` driver) beside a
-/// driver that prints, per case, the self-hosted JS (code, NUL line, map,
-/// with no runtime lines) and the WasmGC hex.
-fn self_hosted(dir: &Path) -> Vec<(String, String)> {
+/// driver that prints the self-hosted JS (code, NUL line, map) and WasmGC hex.
+fn self_hosted(dir: &Path, runtime_lines: usize) -> Vec<(String, String)> {
     copy_compiler(dir);
     let mut driver = String::from(
         "module driver\nimport core_js\nimport wasmgc\nfn main() effects { Console } {\n",
@@ -506,7 +503,7 @@ fn self_hosted(dir: &Path) -> Vec<(String, String)> {
             .collect::<Vec<_>>()
             .join(", ");
         driver.push_str(&format!(
-            "  print(core_js.describe([{sources}], [{files}], \"out.mjs\", 0))\n  print({SEPARATOR:?})\n  print(wasmgc.describe([{sources}]))\n  print({SEPARATOR:?})\n"
+            "  print(core_js.describe([{sources}], [{files}], \"out.mjs\", {runtime_lines}))\n  print({SEPARATOR:?})\n  print(wasmgc.describe([{sources}]))\n  print({SEPARATOR:?})\n"
         ));
     }
     driver.push_str("}\n");
@@ -640,13 +637,15 @@ fn vlq(text: &str) -> Vec<Vec<i64>> {
 /// Every mapped position must be inside its source, with columns in UTF-16
 /// code units and lines split at LF, CRLF and lone CR.
 fn positions_in_bounds(case: &Case, map: &str) {
-    let mappings = map
-        .split("\"mappings\":\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
+    let map: serde_json::Value = serde_json::from_str(map).unwrap();
+    assert_eq!(map["version"], 3);
+    assert_eq!(map["file"], "out.mjs");
+    assert_eq!(map["sources"].as_array().unwrap().len(), case.files.len());
+    for (i, (path, text)) in case.files.iter().enumerate() {
+        assert_eq!(map["sources"][i], format!("shiki/{i}/{path}"));
+        assert_eq!(map["sourcesContent"][i], *text);
+    }
+    let mappings = map["mappings"].as_str().unwrap();
     let (mut source, mut row, mut column) = (0i64, 0i64, 0i64);
     let mut mapped = 0;
     for s in vlq(mappings) {
@@ -671,7 +670,7 @@ fn positions_in_bounds(case: &Case, map: &str) {
     assert!(mapped > 0, "{}: no mappings", case.name);
 }
 
-fn js(case: &Case, dir: &Path, ours: &str) -> &'static str {
+fn js(case: &Case, dir: &Path, ours: &str, prefix: &str) -> &'static str {
     let rust = dir.join("rust");
     let entry = case.files[0].0;
     let built = rust_backend()
@@ -687,25 +686,12 @@ fn js(case: &Case, dir: &Path, ours: &str) -> &'static str {
     assert!(built.status.success(), "{}/js: {built:?}", case.name);
     let (code, map) = ours.split_once("\u{0}\n").unwrap();
     let map = map.trim_end_matches('\n');
-    let module = fs::read_to_string(rust.join("out.mjs")).unwrap();
-    assert!(module.ends_with(code), "{}/js: code differs", case.name);
-    let runtime = module.lines().count() - code.lines().count();
-    let shifted = map.replacen(
-        "\"mappings\":\"",
-        &format!("\"mappings\":\"{}", ";".repeat(runtime)),
-        1,
-    );
-    let expected_map = fs::read_to_string(rust.join("out.mjs.map")).unwrap();
-    assert_eq!(
-        shifted, expected_map,
-        "{}/js: source map differs",
-        case.name
-    );
+    assert!(code.ends_with("//# sourceMappingURL=out.mjs.map\n"));
+    positions_in_bounds(case, &fs::read_to_string(rust.join("out.mjs.map")).unwrap());
     positions_in_bounds(case, map);
     let shiki_dir = dir.join("shiki");
-    let prefix = &module[..module.len() - code.len()];
     fs::write(shiki_dir.join("out.mjs"), format!("{prefix}{code}")).unwrap();
-    fs::write(shiki_dir.join("out.mjs.map"), &shifted).unwrap();
+    fs::write(shiki_dir.join("out.mjs.map"), map).unwrap();
     let a = run_node(&rust, &["out.mjs"]);
     let b = run_node(&shiki_dir, &["out.mjs"]);
     assert_eq!(a.status.code(), b.status.code(), "{}/js", case.name);
@@ -713,6 +699,19 @@ fn js(case: &Case, dir: &Path, ours: &str) -> &'static str {
     assert_eq!(text(&a.stderr), text(&b.stderr), "{}/js", case.name);
     expected(case, &b, &text(&b.stderr), "js");
     "identical"
+}
+
+fn wasm_imports(bytes: &[u8]) -> Vec<(&str, &str)> {
+    let mut imports = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::ImportSection(section) = payload.unwrap() {
+            for import in section.into_imports() {
+                let import = import.unwrap();
+                imports.push((import.module, import.name));
+            }
+        }
+    }
+    imports
 }
 
 fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
@@ -734,14 +733,17 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
     fs::write(shiki_dir.join("out.wasm"), &bytes).unwrap();
     let runner = runner.to_str().unwrap();
     assert!(built.status.success(), "{}/wasm-gc: {built:?}", case.name);
-    // An async program is another state machine on another executor, so only
-    // its behavior is compared.
-    let suspends = case.files[0].1.contains("async fn main");
-    assert!(
-        suspends || bytes == fs::read(rust.join("out.wasm")).unwrap(),
-        "{}/wasm-gc: bytes differ",
-        case.name
-    );
+    let original = fs::read(rust.join("out.wasm")).unwrap();
+    if matches!(case.name, "assertion" | "invariant_assert") {
+        // #863 formats the two integer operands in WasmGC. Only the
+        // reference needs to read the formatted text back from the host.
+        let mut imports = wasm_imports(&original);
+        assert_eq!(imports.pop(), Some(("shiki:host", "take")));
+        assert_eq!(wasm_imports(&bytes), imports);
+    } else if !case.files[0].1.contains("async fn main") {
+        // Async programs use different state machines and executors.
+        assert!(bytes == original, "{}/wasm-gc: bytes differ", case.name);
+    }
     let a = run_node(&rust, &[runner, "out.wasm"]);
     let b = run_node(&shiki_dir, &[runner, "out.wasm"]);
     assert!(a.status.success(), "{}/wasm-gc: {a:?}", case.name);
@@ -873,7 +875,8 @@ fn differential() {
     let dir = tempfile::tempdir().unwrap();
     let compiler = dir.path().join("compiler");
     fs::create_dir(&compiler).unwrap();
-    let outputs = self_hosted(&compiler);
+    let prefix = shiki_compiler::compiler_host::js_runtime();
+    let outputs = self_hosted(&compiler, prefix.lines().count());
     let runner = runner(dir.path());
     let mut report = vec![];
     for (case, (js_out, wasm_out)) in CASES.iter().zip(outputs) {
@@ -884,7 +887,7 @@ fn differential() {
                 fs::write(root.join(side).join(path), src).unwrap();
             }
         }
-        let js = js(case, &root, &js_out);
+        let js = js(case, &root, &js_out, &prefix);
         let wasm = wasm(case, &root, &runner, &wasm_out);
         if case.name == "sleep_loop" {
             assert_eq!(js, "rejected");

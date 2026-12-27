@@ -1,0 +1,36 @@
+struct Wrap { v: Int }
+struct Pair(Int)
+newtype Id = Int
+newtype Positive = Int where self > 0
+struct Valid { v: Int, invariant v > 0 }
+struct Defaulted { v: Int, k: Int = 2 }
+impl Wrap {
+  fn step(self: Self) -> Wrap { Wrap { v: self.v + 1 } }
+}
+fn volts(x: Quantity[F64, Volt]) -> Quantity[F64, Volt] { x + Quantity[F64, Volt](2.0) }
+fn show(x: dyn Display) -> String { x.to_string() }
+fn main() effects { Console } {
+  let mut x = Wrap { v: 1 }
+  let mut y = Wrap { v: 2 }
+  let mut p = Pair(3)
+  let mut q = Id(4)
+  for i in 0..<5 {
+    let t = x
+    x = y
+    y = t
+    p = Pair(p.0 + i)
+    q = Id(q.value() + Defaulted { v: i, .. }.k)
+  }
+  let w = x.step().step()
+  let get = fn() { w.v }
+  println((x.v, y.v, p.0, q.value(), get()))
+  println(w)
+  println(w == Wrap { v: 4 })
+  let u = volts(Quantity[F64, Volt](10.0))
+  println(u)
+  println(show(u))
+  for n in [1, -1] {
+    println(Positive.try_from(n).is_ok())
+    println(Valid.try_from(n).is_ok())
+  }
+}

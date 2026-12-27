@@ -185,6 +185,9 @@ fn module_qual(g: resolve.Globals, md: resolve.Module, home: Int, name: String) 
 
 fn record_head(g: resolve.Globals, md: resolve.Module, q: String) -> Option[String] {
   let r = g.records.get(q)?
+  if let Some((owner, variant)) = r.source.name.text.split_once("@") {
+    return Some(module_qual(g, md, r.home, owner)? + "." + variant)
+  }
   module_qual(g, md, r.home, r.source.name.text)
 }
 
@@ -210,7 +213,9 @@ pub fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String]
       Some("(" + parts.join(", ") + ")")
     },
     Ty.TyNamed(q, args) if g.records.contains_key(q) || g.enums.contains_key(q) => {
-      let head = if g.records.contains_key(q) { record_head(g, md, q)? } else { enum_head(g, md, q)? }
+      let head = if let Some(r) = g.records.get(q) {
+        module_qual(g, md, r.home, r.source.name.text.split("@")[0])?
+      } else { enum_head(g, md, q)? }
       if args.is_empty() {
         return Some(head)
       }
@@ -503,6 +508,21 @@ fn enc_field_expr(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: T
   Some((gen, helper + "(" + val_expr + ", " + depth_expr + ")?"))
 }
 
+// The wire format still has one object in the payload array. Its helper
+// accepts the enclosing enum so generated source never names a private type.
+fn payload_body(g: resolve.Globals, md: resolve.Module, q: String, r: resolve.Record, body: String) -> Option[String] {
+  if !r.source.name.text.contains("@") {
+    return Some(body)
+  }
+  let mut fields: Array[String] = []
+  for f in r.fields { fields = fields.push(f.name + ": __field_" + f.name) }
+  Some("match __v { " + record_head(g, md, q)? + " { " + fields.join(", ") + " } => {\n" + body + "\n}, _ => Err(\"unexpected enum payload\") }")
+}
+
+fn decoded_variant(v: ast.Variant, head: String, arg: String) -> String {
+  if resolve.named_payload(v) { arg } else { head + "." + v.name.text + "(" + arg + ")" }
+}
+
 fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> Option[(Gen, String)] {
   let t = Ty.TyNamed(q, args)
   let key = mode + "_ent:" + types.show(t)
@@ -524,6 +544,7 @@ fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> 
   ]
   for i in 0..<r.fields.len() {
     let f = r.fields[i]
+    let access = if r.source.name.text.contains("@") { "__field_" + f.name } else { "__v." + f.name }
     let attrs = r.source.fields[i].attributes
     if derive.serde_flag(attrs, "skip") { continue }
     let concrete = types.substitute(f.ty, r.generics, args)
@@ -532,13 +553,13 @@ fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> 
         Ty.TyNamed(inner_q, inner_args) if gen.g.records.contains_key(inner_q) => {
           let (g2, sub) = ensure_encode_entries(gen, mode, inner_q, inner_args)?
           gen = g2
-          lines = lines.push("let (__s2, __o2) = " + sub + "(__v." + f.name + ", __d, __seen, __out)?")
+          lines = lines.push("let (__s2, __o2) = " + sub + "(" + access + ", __d, __seen, __out)?")
           lines = lines.push("__seen = __s2; __out = __o2")
         },
         Ty.TyMap(Ty.TyString, val_ty) => {
           let (g2, vh) = ensure_encode(gen, mode, val_ty)?
           gen = g2
-          lines = lines.push("for (__mk, __mv) in __v." + f.name + ".iter() {")
+          lines = lines.push("for (__mk, __mv) in " + access + ".iter() {")
           lines = lines.push("  if __seen.contains(__mk) { return Err(\"flattened map key \" + " + dom + ".native_quote(__mk) + \" collides with struct field\") }")
           lines = lines.push("  __seen = __seen.insert(__mk)")
           lines = lines.push("  __out = __out.push((__mk, " + vh + "(__mv, __d)?))")
@@ -555,21 +576,21 @@ fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> 
       let inner = match concrete { Ty.TyOption(x) => x, _ => concrete }
       let (g2, expr) = enc_field_expr(gen, mode, r, i, inner, "__ox", "__d")?
       gen = g2
-      lines = lines.push("if let Some(__ox) = __v." + f.name + " {")
+      lines = lines.push("if let Some(__ox) = " + access + " {")
       lines = lines.push("  if __seen.contains(" + ext_lit + ") { return Err(\"flattened key \" + " + dom + ".native_quote(" + ext_lit + ") + \" collides with struct field\") }")
       lines = lines.push("  __seen = __seen.insert(" + ext_lit + ")")
       lines = lines.push("  __out = __out.push((" + ext_lit + ", " + expr + "))")
       lines = lines.push("}")
     } else if skip_none {
-      let (g2, expr) = enc_field_expr(gen, mode, r, i, concrete, "__v." + f.name, "__d")?
+      let (g2, expr) = enc_field_expr(gen, mode, r, i, concrete, access, "__d")?
       gen = g2
-      lines = lines.push("if __v." + f.name + ".is_some() {")
+      lines = lines.push("if " + access + ".is_some() {")
       lines = lines.push("  if __seen.contains(" + ext_lit + ") { return Err(\"flattened key \" + " + dom + ".native_quote(" + ext_lit + ") + \" collides with struct field\") }")
       lines = lines.push("  __seen = __seen.insert(" + ext_lit + ")")
       lines = lines.push("  __out = __out.push((" + ext_lit + ", " + expr + "))")
       lines = lines.push("}")
     } else {
-      let (g2, expr) = enc_field_expr(gen, mode, r, i, concrete, "__v." + f.name, "__d")?
+      let (g2, expr) = enc_field_expr(gen, mode, r, i, concrete, access, "__d")?
       gen = g2
       lines = lines.push("if __seen.contains(" + ext_lit + ") { return Err(\"flattened key \" + " + dom + ".native_quote(" + ext_lit + ") + \" collides with struct field\") }")
       lines = lines.push("__seen = __seen.insert(" + ext_lit + ")")
@@ -577,7 +598,7 @@ fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> 
     }
   }
   lines = lines.push("Ok((__seen, __out))")
-  let def = "\nfn " + name + "(__v: " + ty + ", __d: Int, __seen_in: Set[String], __out_in: Array[(String, String)]) -> Result[(Set[String], Array[(String, String)]), String] {\n" + lines.join("\n") + "\n}\n"
+  let def = "\nfn " + name + "(__v: " + ty + ", __d: Int, __seen_in: Set[String], __out_in: Array[(String, String)]) -> Result[(Set[String], Array[(String, String)]), String] {\n" + payload_body(gen.g, gen.md, q, r, lines.join("\n"))? + "\n}\n"
   Some((push_def(gen, def), name))
 }
 
@@ -624,6 +645,17 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
         gen = g2
         body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor __x in __v {\n  let __s = " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 " + full + "\n  __out = __out.push(__s)\n}\nOk(\"[\" + __out.join(\",\") + \"]\")"
       },
+      Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
+        let (g2, child) = ensure_encode(gen, mode, x)?
+        gen = g2
+        let head = enum_head(gen.g, gen.md, q)?
+        let mut parts: Array[String] = []
+        for raw in gen.g.enums.get(q)?.tags {
+          let tag = raw.split("@").last().unwrap()
+          parts = parts.push(quote_lit(json_text(tag) + ":") + " + " + child + "(__v[" + head + "." + tag + "], __d)?")
+        }
+        body = "let __parts: Array[String] = [" + parts.join(", ") + "]\nOk(\"{\" + __parts.join(\",\") + \"}\")"
+      },
       Ty.TyMap(Ty.TyString, x) => {
         let (g2, child) = ensure_encode(gen, mode, x)?
         gen = g2
@@ -666,11 +698,13 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
           for (ext, idx) in order {
             let f = r.fields[idx]
             let concrete = types.substitute(f.ty, r.generics, args)
-            let (g2, expr) = enc_field_expr(gen, mode, r, idx, concrete, "__v." + f.name, "__d + 1")?
+            let access = if r.source.name.text.contains("@") { "__field_" + f.name } else { "__v." + f.name }
+            let (g2, expr) = enc_field_expr(gen, mode, r, idx, concrete, access, "__d + 1")?
             gen = g2
             parts = parts.push(dom + ".native_quote(" + quote_lit(ext) + ") + \":\" + " + expr)
           }
           body = dom + ".j_check_enc_depth(__d + 1)?\nlet __fields: Array[String] = [" + parts.join(", ") + "]\nlet __res = \"{\" + __fields.join(\",\") + \"}\"\nif __res.byte_len() > 16777216 " + full + "\nOk(__res)"
+          body = payload_body(gen.g, gen.md, q, r, body)?
         }
       },
       Ty.TyNamed(q, args) if gen.g.enums.contains_key(q) => {
@@ -691,7 +725,7 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
           let fields = subst_fields(v.fields, info.generics, args)
           let mut binders: Array[String] = []
           for fi in 0..<fields.len() { binders = binders.push("__a" + fi.to_string()) }
-          let pat = if binders.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + binders.join(", ") + ")" }
+          let pat = if resolve.named_payload(variant) { ehead + "." + vname + " { .. }" } else if binders.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + binders.join(", ") + ")" }
           let mut arm_body = ""
           if untagged {
             if fields.is_empty() {
@@ -763,6 +797,7 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
               arm_body = "Ok(\"{\" + " + dom + ".native_quote(" + ext_lit + ") + \":\" + " + arr + " + \"}\")"
             }
           }
+          if resolve.named_payload(variant) { arm_body = "let __a0 = __v\n" + arm_body }
           arms = arms.push("  " + pat + " => {\n    " + arm_body + "\n  }")
         }
         body = dom + ".j_check_enc_depth(__d + 1)?\nmatch __v {\n" + arms.join(",\n") + "\n}"
@@ -1332,7 +1367,7 @@ fn jdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     } else if fields.len() == 1 {
       let (g2, h) = cursor_decode(gen, mode, fields[0])?
       gen = g2
-      lines = lines.push("match " + h + "(__saved, __d + 1) { Ok((__c2, __v0)) => return Ok((__c2, " + ehead + "." + vname + "(__v0))), Err((_, __rem_left, _)) => { __saved = " + dom + ".JsonCursor { remaining: __rem_left, ..__saved } } }")
+      lines = lines.push("match " + h + "(__saved, __d + 1) { Ok((__c2, __v0)) => return Ok((__c2, " + decoded_variant(variant, ehead, "__v0") + ")), Err((_, __rem_left, _)) => { __saved = " + dom + ".JsonCursor { remaining: __rem_left, ..__saved } } }")
     } else {
       let (g2, th) = cursor_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
       gen = g2
@@ -1384,7 +1419,7 @@ fn jdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
       if fields.len() == 1 {
         let (g2, h) = cursor_decode(gen, mode, fields[0])?
         gen = g2
-        lines = lines.push("  match " + h + "(__sub, __d + 1) { Ok((__sub2, __v0)) => { " + dom + ".j_finish_slice(__sub2, __cur.pos)?; return Ok((" + dom + ".JsonCursor { remaining: __sub2.remaining, ..__cur }, " + ehead + "." + vname + "(__v0))) }, Err(__er) => return Err((__cur.pos, __er.1, " + quote_lit(content_key) + " + \": \" + __er.2)) }")
+        lines = lines.push("  match " + h + "(__sub, __d + 1) { Ok((__sub2, __v0)) => { " + dom + ".j_finish_slice(__sub2, __cur.pos)?; return Ok((" + dom + ".JsonCursor { remaining: __sub2.remaining, ..__cur }, " + decoded_variant(variant, ehead, "__v0") + ")) }, Err(__er) => return Err((__cur.pos, __er.1, " + quote_lit(content_key) + " + \": \" + __er.2)) }")
       } else {
         let (g2, th) = cursor_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
         gen = g2
@@ -1434,7 +1469,7 @@ fn jdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
           let (g2, ent) = ensure_json_decode_entries(gen, mode, iq, iargs)?
           gen = g2
           lines = lines.push("  let (__c2, __pv) = " + ent + "(__cur, __rest, " + (if eallow { "true" } else { "false" }) + ", __d + 1)?")
-          lines = lines.push("  return Ok((__c2, " + ehead + "." + vname + "(__pv)))")
+          lines = lines.push("  return Ok((__c2, " + decoded_variant(variant, ehead, "__pv") + "))")
         },
         Ty.TyMap(Ty.TyString, vty) => {
           let (g2, vh) = cursor_decode(gen, mode, vty)?
@@ -1489,7 +1524,7 @@ fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     }
     lines = lines.push(expect("93", "]"))
     lines = lines.push(expect("125", "}"))
-    let ctor = if vars.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + vars.join(", ") + ")" }
+    let ctor = if vars.is_empty() { ehead + "." + vname } else { decoded_variant(variant, ehead, vars.join(", ")) }
     lines = lines.push("return Ok((__st, " + ctor + "))")
     arms = arms.push(lines.push("}").join("\n"))
   }
@@ -1554,6 +1589,74 @@ fn jdec_enum_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], caller_
   Some((gen, header + lines.join("\n"), true))
 }
 
+// An absent key differs from a present null even when V is Option[T].
+// Both readers validate wire keys before decoding the payload, then build
+// a total literal in declaration order.
+fn enum_map_decode(gen: Gen, mode: String, q: String, item: Ty, ty: String, json: Bool) -> Option[(Gen, String)] {
+  let dom = gen.dom
+  let mut tags: Array[String] = []
+  for raw in gen.g.enums.get(q)?.tags { tags = tags.push(raw.split("@").last().unwrap()) }
+  let count = tags.len().to_string()
+  let find = dom + ".j_find(" + key_table(tags) + ", " + count + ", __key)"
+  let mut lines = ["let mut __slots: Array[Option[" + spelling(gen.g, gen.md, item)? + "]] = Array.filled(" + count + ", None)"]
+  let mut gen = gen
+  if json {
+    let (next, read) = json_read(gen, mode, item, "__item", "__d", dom + ".j_prefix(__e, __key)")?
+    gen = next
+    if mode == "jd_l" { lines = lines.push("let mut __ignored: Set[String] = Set.new()") }
+    lines = lines.concat([
+      "let mut __st = " + fast_or(dom + ".js_open(__t, __st0, 123, 125)", dom + ".jx_open_map(__c, __st0)?"),
+      "while __st < " + JSON_CLOSED + " {",
+      "let (__s2, __key) = " + dom + ".jx_quoted(__c, __st)?",
+      "let __k = " + find,
+      "if __k < 0 {",
+    ])
+    if mode == "jd_l" {
+      lines = lines.concat([
+        "if __ignored.contains(__key) { return Err(" + dom + ".j_fault(__s2, \"duplicate key \" + __key)) }",
+        "__ignored = __ignored.insert(__key)",
+        "__st = " + dom + ".jx_expect(__c, __s2, 58, \":\")?",
+        "__st = match " + dom + ".j_skip(" + dom + ".j_at(__c, __st)) { Ok(__c2) => " + dom + ".j_state(__c2), Err(__e) => return Err(" + dom + ".j_prefix(__e, __key)) }",
+      ])
+    } else {
+      lines = lines.push("return Err(" + dom + ".j_fault(__s2, " + dom + ".j_unknown(\"variant\", __key)))")
+    }
+    lines = lines.concat([
+      "} else {",
+      "if __slots[__k].is_some() { return Err(" + dom + ".j_fault(__s2, \"duplicate variant \" + __key)) }",
+      "__st = " + dom + ".jx_expect(__c, __s2, 58, \":\")?",
+      read,
+      "__slots[__k] = Some(__item)",
+      "}",
+      "__st = " + fast_or(dom + ".js_next(__t, __st, 125)", dom + ".jx_next(__c, __st)?"),
+      "}",
+      "__st -= " + JSON_CLOSED,
+    ])
+  } else {
+    let (next, child) = ensure_val_decode(gen, mode, item)?
+    gen = next
+    lines = lines.concat([
+      "let mut __st = " + dom + ".v_count(__rem)?",
+      "let __pairs = match __v.as_object() { Some(__p) => __p, None => return Err((__st, " + quote_lit(if mode == "td" { "expected TOML table" } else { "expected '{'" }) + ")) }",
+      "for (__key, __pv) in __pairs {",
+      "let __k = " + find,
+      "if __k < 0 { return Err((__st, " + dom + ".j_unknown(\"variant\", __key))) }",
+      "let (__s2, __item) = match " + child + "(__pv, __st, __d) { Ok(__p) => __p, Err(__e) => return Err(" + dom + ".v_prefix(__e, __key)) }",
+      "__st = __s2",
+      "__slots[__k] = Some(__item)",
+      "}",
+    ])
+  }
+  let mut fields: Array[String] = []
+  for (i, tag) in tags.iter().enumerate() {
+    let message = quote_lit("missing variant " + tag)
+    let error = if json { dom + ".j_fault(__st, " + message + ")" } else { "(__st, " + message + ")" }
+    fields = fields.push(tag + ": match __slots[" + i.to_string() + "] { Some(__x) => __x, None => return Err(" + error + ") }")
+  }
+  lines = lines.push("Ok((__st, " + ty + " { " + fields.join(", ") + " }))")
+  Some((gen, lines.join("\n")))
+}
+
 fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let key = mode + ":" + types.show(t)
   let (mut gen, name, fresh) = reserve_id(gen, key)
@@ -1591,6 +1694,11 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
         let (g2, read) = json_read(gen, mode, x, "__v", "__d", "__e")?
         gen = g2
         body = json_array_body(dom, ty, read, "__out = __out.push(__v)")
+      },
+      Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
+        let (g2, code) = enum_map_decode(gen, mode, q, x, ty, true)?
+        gen = g2
+        body = code
       },
       Ty.TyMap(Ty.TyString, x) => {
         // The keys of __out are exactly the keys read so far.
@@ -1689,6 +1797,7 @@ fn build_hint_rec(st: HintState, t: Ty, depth: Int) -> (HintState, String) {
       let (st, inner) = build_hint_rec(st, x, depth + 1)
       (st, "[\"a\"," + inner + "]")
     },
+    // EnumMap decodes the original YAML scalar, without a string hint.
     Ty.TyMap(Ty.TyString, x) => {
       let (st, inner) = build_hint_rec(st, x, depth + 1)
       (st, "[\"m\"," + inner + "]")
@@ -2020,7 +2129,7 @@ fn vdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     } else if fields.len() == 1 {
       let (g2, h) = ensure_val_decode(gen, mode, fields[0])?
       gen = g2
-      lines = lines.push("match " + h + "(__v, __r1, __d + 1) { Ok((__r2, __v0)) => return Ok((__r2, " + ehead + "." + vname + "(__v0))), Err((__rem_left, _)) => { __r1 = __rem_left } }")
+      lines = lines.push("match " + h + "(__v, __r1, __d + 1) { Ok((__r2, __v0)) => return Ok((__r2, " + decoded_variant(variant, ehead, "__v0") + ")), Err((__rem_left, _)) => { __r1 = __rem_left } }")
     } else {
       let (g2, th) = ensure_val_decode(gen, mode, Ty.TyNamed(types.TUPLE, fields))?
       gen = g2
@@ -2070,7 +2179,7 @@ fn vdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
         let (g2, h) = ensure_val_decode(gen, mode, fields[0])?
         gen = g2
         lines = lines.push("  let (__r2, __v0) = match " + h + "(__cv, __r1, __d + 1) { Ok(__p) => __p, Err(__e) => return Err(" + dom + ".v_prefix(__e, " + quote_lit(content_key) + ")) }")
-        lines = lines.push("  return Ok((__r2, " + ehead + "." + vname + "(__v0)))")
+        lines = lines.push("  return Ok((__r2, " + decoded_variant(variant, ehead, "__v0") + "))")
       } else {
         lines = lines.push("  let __xs = match __cv.as_array() { Some(__a) => __a, None => return Err((__r1, \"" + content_key + ": expected '['\")) }")
         lines = lines.push("  if __xs.len() != " + fields.len().to_string() + " { return Err((__r1, \"" + content_key + ": expected ']'\")) }")
@@ -2122,7 +2231,7 @@ fn vdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
           let (g2, rec_fn) = ensure_val_decode_record(gen, mode, iq, iargs)?
           gen = g2
           lines = lines.push("  let (__r2, __pv) = " + rec_fn + "(__rest, " + (if eallow { "true" } else { "false" }) + ", __r1, __d + 1)?")
-          lines = lines.push("  return Ok((__r2, " + ehead + "." + vname + "(__pv)))")
+          lines = lines.push("  return Ok((__r2, " + decoded_variant(variant, ehead, "__pv") + "))")
         },
         Ty.TyMap(Ty.TyString, vty) => {
           let (g2, vh) = ensure_val_decode(gen, mode, vty)?
@@ -2181,7 +2290,7 @@ fn vdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
       lines = lines.push("  __r1 = __rf" + fi.to_string())
       vars = vars.push("__vf" + fi.to_string())
     }
-    let ctor = if vars.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + vars.join(", ") + ")" }
+    let ctor = if vars.is_empty() { ehead + "." + vname } else { decoded_variant(variant, ehead, vars.join(", ")) }
     lines = lines.push("  return Ok((__r1, " + ctor + "))")
     lines = lines.push("}")
   }
@@ -2279,6 +2388,11 @@ fn ensure_val_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
         gen = g2
         let obj_err = if is_toml { "if __v.as_object().is_some() { return Err((__r1, \"expected TOML table\")) }\n" } else { "" }
         body = "let mut __r1 = " + dom + ".v_count(__rem)?\n" + obj_err + "let __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + ty + " = []\nfor __item in __xs {\n  let (__r2, __val) = " + child + "(__item, __r1, __d)?\n  __r1 = __r2\n  __out = __out.push(__val)\n}\nOk((__r1, __out))"
+      },
+      Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
+        let (g2, code) = enum_map_decode(gen, mode, q, x, ty, false)?
+        gen = g2
+        body = code
       },
       Ty.TyMap(Ty.TyString, x) => {
         let (g2, child) = ensure_val_decode(gen, mode, x)?
@@ -3055,6 +3169,12 @@ fn schema(st: Schema, t: Ty) -> Option[(Schema, String)] {
     Ty.TyArray(x) => {
       let (st, inner) = schema(st, x)?
       Some((st, "{\"type\":\"array\",\"items\":" + inner + "}"))
+    },
+    Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
+      let (st, inner) = schema(st, x)?
+      let mut fields: Array[(String, String)] = []
+      for tag in st.gen.g.enums.get(q)?.tags { fields = fields.push((tag.split("@").last().unwrap(), inner)) }
+      Some((st, schema_object(fields, "false")))
     },
     Ty.TyMap(_, x) => {
       let (st, inner) = schema(st, x)?

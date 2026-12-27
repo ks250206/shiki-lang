@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let a = (0..<16000000).map(fn(x: Int) { x % 2 == 0 }).collect()
+  println((a.len(), a[0], a[15999999]))
+}

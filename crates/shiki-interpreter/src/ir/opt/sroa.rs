@@ -7,7 +7,7 @@ use super::{
 };
 use crate::ir::{
     IrTy, Literal, ValueId, VariantId,
-    core::{Behavior, Definition, Edge, Exit, Function, Op, SwitchCase},
+    core::{Definition, Edge, Exit, Function, Op, SwitchCase},
 };
 use std::collections::BTreeMap;
 
@@ -36,23 +36,16 @@ pub(super) fn shallow(ty: &IrTy) -> bool {
     leaf(ty) || matches!(ty, IrTy::Array(t) | IrTy::Slice(t) if leaf(t))
 }
 
-#[derive(Default)]
-struct Uses {
-    total: usize,
-    local: usize,
-    region: usize,
-}
-
-#[derive(Default)]
 struct Plan {
-    // Projected constructors or block params, and constructors whose only
-    // use is as an explicit argument of one of those block params.
+    // A directly constructed selector can have other uses, including
+    // diagnostic formatting on a failure arm. Only simplify its switch.
+    known: BTreeMap<ValueId, Parts>,
+    nested: bool,
     split: BTreeMap<ValueId, Parts>,
-    forwarded: BTreeMap<ValueId, Parts>,
     params: BTreeMap<ValueId, Vec<Definition>>,
 }
 
-pub(super) fn run(f: &mut Function) -> bool {
+pub(super) fn run(f: &mut Function, unwraps: &[bool]) -> bool {
     if !f
         .blocks
         .iter()
@@ -66,15 +59,145 @@ pub(super) fn run(f: &mut Function) -> bool {
     if dce::reachable_blocks(f).contains(&false) {
         return false;
     }
-    let plan = analyze(f);
-    if plan.split.is_empty() {
+    // A known switch can expose the inner record of e.g. Ok(record).
+    let mut changed = !f.inline_paths.is_empty() && specialize_switches(f, unwraps);
+    for _ in 0..3 {
+        let plan = analyze(f);
+        if plan.split.is_empty() && plan.known.is_empty() {
+            break;
+        }
+        changed = true;
+        if !rewrite(f, plan) {
+            break;
+        }
+        // A payload that was implicit is now an ordinary edge argument.
+        // Forward it before considering the next layer (e.g. WgOk).
+        super::cse::forward(f);
+    }
+    changed
+}
+
+// A constructor returning through a join into an inlined match can share
+// that join with a different tag. Specialize just the empty jumps, keeping
+// each logical frame entry/return, span and unwind edge. No dummy payloads
+// are needed for the inactive arm. Keep the original constructor until
+// normal escape and depth analysis proves it removable.
+fn specialize_switches(f: &mut Function, unwraps: &[bool]) -> bool {
+    use crate::ir::BlockId;
+    let mut variants = BTreeMap::new();
+    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+        if let Op::Variant(tag, fields) = &i.op {
+            variants.insert(i.result.id, (*tag, fields));
+        }
+    }
+    let mut edits = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let Exit::Jump(edge) = &b.terminator.as_ref().unwrap().kind else {
+            continue;
+        };
+        let [v] = edge.args.as_slice() else { continue };
+        let Some(&(tag, fields)) = variants.get(v) else {
+            continue;
+        };
+        let join = edge.target;
+        let selector = f.blocks[join.0].params[0].id;
+        let mut chain = vec![join];
+        // Bound growth even in a long cascade of matches.
+        for _ in 0..4 {
+            let block = &f.blocks[chain.last().unwrap().0];
+            if !block.instructions.is_empty() || block.unwind.is_some() {
+                break;
+            }
+            match &block.terminator.as_ref().unwrap().kind {
+                Exit::Jump(e) if e.args.is_empty() => chain.push(e.target),
+                Exit::Switch { value, cases, .. } if *value == selector => {
+                    // Limit code duplication to entering or returning from
+                    // the prelude unwrap. Ordinary mixed-tag joins stay boxed.
+                    if !f
+                        .inline_path(bi)
+                        .iter()
+                        .chain(f.inline_path(chain.last().unwrap().0))
+                        .any(|id| unwraps[id.0])
+                    {
+                        break;
+                    }
+                    let Some(case) = cases.iter().find(|c| c.variant == tag) else {
+                        break;
+                    };
+                    if !case.edge.args.is_empty() {
+                        break;
+                    }
+                    let target = case.edge.target;
+                    // E.g. result_unwrap formats its input on Err only. A use
+                    // on the selected path must still be dominated by the join.
+                    if !reads_before_join(f, selector, target, join) {
+                        edits.push((
+                            bi,
+                            chain,
+                            Edge {
+                                target,
+                                args: fields.clone(),
+                            },
+                        ));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    if edits.is_empty() {
         return false;
     }
-    rewrite(f, plan);
+    for (bi, chain, mut edge) in edits {
+        for id in chain.into_iter().rev() {
+            let mut block = super::clone_block(&f.blocks[id.0]);
+            block.params.clear();
+            block.terminator.as_mut().unwrap().kind = Exit::Jump(edge);
+            edge = Edge {
+                target: BlockId(f.blocks.len()),
+                args: Vec::new(),
+            };
+            f.inline_paths.push(f.inline_path(id.0).to_vec());
+            f.blocks.push(block);
+        }
+        f.blocks[bi].terminator.as_mut().unwrap().kind = Exit::Jump(edge);
+    }
+    dce::eliminate_function_unreachable_blocks(f);
+    super::cse::forward(f);
     true
 }
 
-fn analyze<'a>(f: &'a Function) -> Plan {
+fn reads_before_join(
+    f: &Function,
+    selector: ValueId,
+    start: crate::ir::BlockId,
+    join: crate::ir::BlockId,
+) -> bool {
+    let mut work = vec![start];
+    let mut seen = vec![false; f.blocks.len()];
+    seen[join.0] = true;
+    while let Some(id) = work.pop() {
+        if std::mem::replace(&mut seen[id.0], true) {
+            continue;
+        }
+        let b = &f.blocks[id.0];
+        let mut used = false;
+        for i in &b.instructions {
+            visit_op_values(&i.op, |v| used |= v == selector);
+        }
+        visit_exit_values(&b.terminator.as_ref().unwrap().kind, |v| {
+            used |= v == selector
+        });
+        if used {
+            return true;
+        }
+        work.extend(dce::block_successors(b));
+    }
+    false
+}
+
+fn analyze(f: &Function) -> Plan {
     let size = f
         .blocks
         .iter()
@@ -90,24 +213,27 @@ fn analyze<'a>(f: &'a Function) -> Plan {
             types[d.id.0] = &d.ty;
         }
     }
-    let mut uses: Vec<Uses> = (0..types.len()).map(|_| Uses::default()).collect();
+    // A constructor and every parameter it may flow through must agree on
+    // one layout. Walk *undirected* components: an escape or unknown input
+    // poisons the whole component, even across backedges and swaps.
+    let mut links = vec![Vec::new(); size];
+    let mut blocked = vec![false; size];
     let mut candidates = BTreeMap::new();
-    let mut incoming = vec![Vec::new(); f.blocks.len()];
-    let mut blocked = vec![false; f.blocks.len()];
-    let mut region = 0;
-    for b in &f.blocks {
-        region += 1;
+    let mut selectors = Vec::new();
+    let mut params = BTreeMap::new();
+    let mut leaves = vec![false; size];
+    for (bi, b) in f.blocks.iter().enumerate() {
         for p in &b.params {
-            uses[p.id.0].region = region;
+            if bi == 0 {
+                blocked[p.id.0] = true;
+            } else {
+                params.insert(p.id, p.span);
+            }
         }
         for i in &b.instructions {
-            // Every operand counts, including captures, stores, dyn, handlers,
-            // calls and intrinsic arguments. Only local projections get credit.
-            visit_op_values(&i.op, |v| uses[v.0].total += 1);
-            if i.op.behavior() == Behavior::Effectful || matches!(i.op, Op::Call { .. }) {
-                region += 1;
+            if !matches!(i.op, Op::Field(..) | Op::IsVariant(..)) {
+                visit_op_values(&i.op, |v| blocked[v.0] = true);
             }
-            uses[i.result.id.0].region = region;
             let parts = match &i.op {
                 Op::Record(fs) => {
                     // Core stores operands in evaluation order, not field order.
@@ -121,103 +247,128 @@ fn analyze<'a>(f: &'a Function) -> Plan {
                     tag: Some(*tag),
                     fields: fields.clone(),
                 },
-                Op::Field(v, _) | Op::IsVariant(v, _) => {
-                    if uses[v.0].region == region {
-                        uses[v.0].local += 1;
-                    }
+                _ => {
+                    blocked[i.result.id.0] = true;
                     continue;
                 }
-                _ => continue,
             };
-            if parts.fields.iter().all(|v| shallow(types[v.0])) {
-                candidates.insert(i.result.id, parts);
-            }
+            leaves[i.result.id.0] = parts.fields.iter().all(|v| shallow(types[v.0]));
+            candidates.insert(i.result.id, parts);
         }
         let exit = &b.terminator.as_ref().unwrap().kind;
-        visit_exit_values(exit, |v| uses[v.0].total += 1);
-        let mut add = |edge: &'a Edge| incoming[edge.target.0].push((region, &edge.args));
+        let mut link = |edge: &Edge| {
+            for (&v, d) in edge.args.iter().zip(&f.blocks[edge.target.0].params) {
+                if matches!(d.ty, IrTy::Adt(..)) {
+                    links[v.0].push(d.id);
+                    links[d.id.0].push(v);
+                }
+            }
+        };
         match exit {
-            Exit::Jump(e) => add(e),
+            Exit::Jump(e) => link(e),
             Exit::Branch { then_, else_, .. } => {
-                add(then_);
-                add(else_);
+                link(then_);
+                link(else_);
             }
             Exit::Switch {
                 value,
                 cases,
                 default,
             } => {
-                if uses[value.0].region == region {
-                    uses[value.0].local += 1;
-                }
-                // A case prepends implicit payload parameters. Don't split
-                // any join with that calling convention or a tail entry.
+                selectors.push(*value);
+                // Cases prepend implicit payloads. Keep their convention,
+                // including joins also reached by ordinary jumps.
                 for e in cases.iter().map(|c| &c.edge).chain(default) {
-                    blocked[e.target.0] = true;
+                    for v in &e.args {
+                        blocked[v.0] = true;
+                    }
+                    for d in &f.blocks[e.target.0].params {
+                        blocked[d.id.0] = true;
+                    }
                 }
             }
-            Exit::TailJump(e) => blocked[e.target.0] = true,
-            _ => {}
+            _ => visit_exit_values(exit, |v| blocked[v.0] = true),
         }
     }
-    let mut next = types.len();
-    let mut params = BTreeMap::new();
-    let mut split = BTreeMap::new();
-    let mut forwarded = BTreeMap::new();
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if blocked[bi] || incoming[bi].is_empty() {
+    // Only look through one proven shallow constructor, never an arbitrary
+    // ADT. The inner allocation remains until the outer switch is gone.
+    for (v, parts) in &candidates {
+        if !parts
+            .fields
+            .iter()
+            .all(|x| shallow(types[x.0]) || leaves[x.0])
+        {
+            blocked[v.0] = true;
+        }
+    }
+    let mut next = size;
+    let mut plan = Plan {
+        known: BTreeMap::new(),
+        nested: false,
+        split: BTreeMap::new(),
+        params: BTreeMap::new(),
+    };
+    let mut seen = vec![false; size];
+    for (&root, first) in &candidates {
+        if seen[root.0] {
             continue;
         }
-        for (k, p) in b.params.iter().enumerate() {
-            let u = &uses[p.id.0];
-            if u.total != u.local {
-                continue;
+        seen[root.0] = true;
+        let mut group = vec![root];
+        let mut k = 0;
+        while k < group.len() {
+            for &v in &links[group[k].0] {
+                if !std::mem::replace(&mut seen[v.0], true) {
+                    group.push(v);
+                }
             }
-            let Some(first) = candidates.get(&incoming[bi][0].1[k]) else {
-                continue;
-            };
-            // Every edge must supply a private constructor with the same
-            // layout. Verification already established identical concrete types.
-            if !incoming[bi].iter().all(|(r, args)| {
-                let v = args[k];
-                uses[v.0].total == 1
-                    && uses[v.0].region == *r
-                    && candidates.get(&v).is_some_and(|c| c.tag == first.tag)
-            }) {
-                continue;
-            }
-            let mut defs = Vec::new();
-            for v in &first.fields {
-                defs.push(Definition {
-                    id: ValueId(next),
-                    ty: types[v.0].clone(),
-                    span: p.span,
-                });
-                next += 1;
-            }
-            split.insert(
-                p.id,
-                Parts {
-                    tag: first.tag,
-                    fields: defs.iter().map(|d| d.id).collect(),
-                },
-            );
-            params.insert(p.id, defs);
-            for (_, args) in &incoming[bi] {
-                forwarded.insert(args[k], candidates.remove(&args[k]).unwrap());
+            k += 1;
+        }
+        if group
+            .iter()
+            .any(|v| blocked[v.0] || candidates.get(v).is_some_and(|p| p.tag != first.tag))
+        {
+            continue;
+        }
+        for v in group {
+            if let Some(&span) = params.get(&v) {
+                let mut defs = Vec::new();
+                for x in &first.fields {
+                    defs.push(Definition {
+                        id: ValueId(next),
+                        ty: types[x.0].clone(),
+                        span,
+                    });
+                    next += 1;
+                }
+                plan.split.insert(
+                    v,
+                    Parts {
+                        tag: first.tag,
+                        fields: defs.iter().map(|d| d.id).collect(),
+                    },
+                );
+                plan.params.insert(v, defs);
+            } else {
+                plan.nested |= candidates[&v].fields.iter().any(|x| leaves[x.0]);
+                plan.split.insert(
+                    v,
+                    Parts {
+                        tag: first.tag,
+                        fields: candidates[&v].fields.clone(),
+                    },
+                );
             }
         }
     }
-    split.extend(
-        candidates
-            .into_iter()
-            .filter(|(v, _)| uses[v.0].total == uses[v.0].local),
-    );
-    Plan {
-        split,
-        forwarded,
-        params,
+    for v in selectors {
+        if !plan.split.contains_key(&v)
+            && let Some(parts) = candidates.remove(&v)
+        {
+            plan.known.insert(v, parts);
+        }
     }
+    plan
 }
 
 // A selected case receives its payload before its explicit arguments.
@@ -238,26 +389,24 @@ fn selected_edge(
     }
 }
 
-fn rewrite(f: &mut Function, plan: Plan) {
+fn rewrite(f: &mut Function, plan: Plan) -> bool {
     let Plan {
         split,
-        forwarded,
+        known,
         mut params,
+        nested,
     } = plan;
-
     let expand = |e: &mut Edge| {
-        if !forwarded.is_empty() {
-            e.args = e
-                .args
-                .iter()
-                .flat_map(|v| {
-                    forwarded
-                        .get(v)
-                        .map_or(std::slice::from_ref(v), |p| p.fields.as_slice())
-                })
-                .copied()
-                .collect();
-        }
+        e.args = e
+            .args
+            .iter()
+            .flat_map(|v| {
+                split
+                    .get(v)
+                    .map_or(std::slice::from_ref(v), |p| p.fields.as_slice())
+            })
+            .copied()
+            .collect();
     };
     let mut aliases = BTreeMap::new();
     let mut pruned = false;
@@ -269,7 +418,7 @@ fn rewrite(f: &mut Function, plan: Plan) {
                 .collect();
         }
         b.instructions.retain_mut(|i| {
-            if split.contains_key(&i.result.id) || forwarded.contains_key(&i.result.id) {
+            if split.contains_key(&i.result.id) {
                 return false;
             }
             match i.op {
@@ -295,8 +444,8 @@ fn rewrite(f: &mut Function, plan: Plan) {
                 value,
                 cases,
                 default,
-            } if split.contains_key(value) => {
-                let parts = &split[value];
+            } if split.contains_key(value) || known.contains_key(value) => {
+                let parts = split.get(value).unwrap_or_else(|| &known[value]);
                 *exit = Exit::Jump(selected_edge(
                     parts.tag.unwrap(),
                     &parts.fields,
@@ -322,4 +471,5 @@ fn rewrite(f: &mut Function, plan: Plan) {
     if !pruned || !dce::eliminate_function_unreachable_blocks(f) {
         compact_function(f);
     }
+    pruned || nested
 }

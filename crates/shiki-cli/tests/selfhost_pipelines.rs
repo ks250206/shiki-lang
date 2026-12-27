@@ -3,6 +3,8 @@
 //! and a number of allocations that does not depend on the element count.
 //! The default CI seed is Stage 1. SHIKI_TEST_STAGE2 selects the self-build.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/fusion.rs"]
+mod fusion;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 
@@ -1650,4 +1652,109 @@ fn main() effects { Console } {
     assert_eq!(native(dir, &[]), expected);
     // Proves alloc_count == free_count (zero leaks on both Ok and Err exits).
     allocations(dir, &[]);
+}
+
+#[test]
+fn generator_and_array_flat_map_fusion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in [
+        "control", "demand", "reuse", "defers", "cleanup", "inner", "fault", "trap", "stress",
+    ] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/iterator_fusion")
+            .join(format!("{name}.shiki"));
+        let src = fs::read_to_string(fixture).unwrap();
+        build(dir, &src);
+        let expected = reference(dir, &[]);
+        assert_eq!(
+            expected.status.success(),
+            !matches!(name, "trap" | "cleanup" | "inner" | "fault"),
+            "{name}: {expected:?}"
+        );
+        assert_eq!(native(dir, &[]), expected, "{name}");
+        let count = allocations(dir, &[]);
+        if name == "stress" {
+            // Only the data array, no per-yield frames or per-input pairs.
+            assert!(count <= 2, "{count} allocations");
+        }
+        let js = shiki(dir)
+            .args(["run", "p.shiki", "--target", "js", "--format=json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            js.status.success(),
+            expected.status.success(),
+            "{name}: {js:?}"
+        );
+        assert_eq!(js.stdout, expected.stdout, "{name}");
+        if !js.status.success() {
+            let code = if matches!(name, "cleanup" | "inner") {
+                "SHK-R003"
+            } else {
+                "SHK-R002"
+            };
+            assert!(
+                String::from_utf8_lossy(&js.stderr).contains(code),
+                "{name}: {js:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fused_cleanup_ownership_and_nested_size() {
+    for &(name, source) in fusion::FAILURES
+        .iter()
+        .chain(fusion::NESTED)
+        .chain(&[("collision", fusion::MAIN)])
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        if name == "collision" {
+            fs::write(dir.join("gen.shiki"), fusion::GEN).unwrap();
+        }
+        build(dir, source);
+        let expected = reference(dir, &[]);
+        assert_eq!(
+            expected.status.success(),
+            matches!(name, "abandon" | "nested" | "literals"),
+            "{name}: {expected:?}"
+        );
+        assert_eq!(native(dir, &[]), expected, "{name}");
+        let count = allocations(dir, &[]);
+        if name == "nested" {
+            assert_eq!(count, 0, "shared yields must not allocate frames");
+        }
+    }
+}
+
+#[test]
+fn nested_fusion_has_bounded_core() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    for &(name, src) in fusion::NESTED {
+        let mut child = Command::new(stage())
+            .args(["lower", "--features", "native"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(src.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success() && out.stdout.starts_with(b"shiki-core "),
+            "{name}: {out:?}"
+        );
+        assert!(
+            out.stdout.len() < 100_000,
+            "{name}: {} bytes of Core",
+            out.stdout.len()
+        );
+    }
 }

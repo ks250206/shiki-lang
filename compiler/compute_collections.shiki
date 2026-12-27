@@ -1259,3 +1259,49 @@ pub fn result_transpose[T, E](r: Result[Option[T], E]) -> Option[Result[T, E]] {
 // lower.shiki builds the order of a type that holds a source `cmp` from these.
 pub fn order_then(first: Int, second: Int) -> Int { if first != 0 { first } else { second } }
 """
+
+pub const ENUM_MAP_TEXT: String = r"""
+pub fn text_enummap[K, V](m: WgEnumMap[K, V]) -> String {
+  let mut out = "EnumMap{"
+  for i in 0..<m.keys.len() {
+    if i > 0 { out += ", " }
+    out += intrinsic_fixed_nested(m.keys[i]) + ": " + intrinsic_fixed_nested(m.items[i])
+  }
+  out + "}"
+}
+"""
+
+// Shared by commands that use a total map. Keys and slots stay aligned in
+// declaration order. Updates use the ordinary persistent array operation.
+pub const ENUM_MAP: String = r"""
+pub struct WgEnumMap[K, V] { keys: Array[K], items: Array[V] }
+fn intrinsic_enum_ordinal[K](key: K) -> Int { 0 }
+pub fn enummap_filled[K, V](keys: Array[K], value: V) -> WgEnumMap[K, V] {
+  let mut items: Array[V] = []
+  for key in keys { items = items.push(value) }
+  WgEnumMap { keys, items }
+}
+pub fn enummap_from_fn[K, V](keys: Array[K], f: fn(K) -> V) -> WgEnumMap[K, V] {
+  let mut items: Array[V] = []
+  for key in keys { items = items.push(f(key)) }
+  WgEnumMap { keys, items }
+}
+pub fn enummap_get[K, V](m: WgEnumMap[K, V], k: K) -> V { m.items[intrinsic_enum_ordinal(k)] }
+pub fn enummap_set[K, V](m: WgEnumMap[K, V], k: K, v: V) -> WgEnumMap[K, V] {
+  let mut items = m.items
+  items[intrinsic_enum_ordinal(k)] = v
+  WgEnumMap { keys: m.keys, items }
+}
+pub fn enummap_with[K, V](m: WgEnumMap[K, V], k: K, v: V) -> WgEnumMap[K, V] { enummap_set(m, k, v) }
+pub fn enummap_len[K, V](m: WgEnumMap[K, V]) -> Int { m.keys.len() }
+pub fn enummap_is_empty[K, V](m: WgEnumMap[K, V]) -> Bool { m.keys.len() == 0 }
+pub fn enummap_keys[K, V](m: WgEnumMap[K, V]) -> WgIter[K] { keyed(m.keys) }
+pub fn enummap_values[K, V](m: WgEnumMap[K, V]) -> WgIter[V] { keyed(m.items) }
+pub fn enummap_items[K, V](m: WgEnumMap[K, V]) -> Array[(K, V)] {
+  let mut items: Array[(K, V)] = []
+  for i in 0..<m.keys.len() { items = items.push((m.keys[i], m.items[i])) }
+  items
+}
+pub fn enummap_entries[K, V](m: WgEnumMap[K, V]) -> WgIter[(K, V)] { keyed(enummap_items(m)) }
+pub fn enummap_iter[K, V](m: WgEnumMap[K, V]) -> WgIter[(K, V)] { enummap_entries(m) }
+"""

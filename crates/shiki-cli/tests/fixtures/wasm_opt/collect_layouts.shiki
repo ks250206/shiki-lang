@@ -1,0 +1,8 @@
+struct Pair { x: Int, y: Int }
+fn main() effects { Console } {
+  let a = (0..<200000).map(fn(x: Int) { x % 2 == 0 }).collect()
+  let b = (0..<200000).map(fn(x: Int) { Some(x) }).collect()
+  let c = (0..<200000).map(fn(x: Int) { Pair { x, y: x + 1 } }).collect()
+  let d = (0..<200000).map(fn(x: Int) { if x % 2 == 0 { "a" } else { "b" } }).collect()
+  println((a[199999], b[199999], c[199999].y, d[199999]))
+}

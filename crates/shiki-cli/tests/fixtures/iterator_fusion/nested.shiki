@@ -1,0 +1,19 @@
+generator fn eight(n: Int) -> Iterator[Int] {
+  yield n
+  yield n + 1
+  yield n + 2
+  yield n + 3
+  yield n + 4
+  yield n + 5
+  yield n + 6
+  yield n + 7
+}
+fn main() effects { Console } {
+  let mut total = 0
+  for a in eight(0) {
+    for b in eight(a) {
+      for c in eight(b) { total += c }
+    }
+  }
+  println(total)
+}

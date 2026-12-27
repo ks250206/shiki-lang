@@ -135,7 +135,7 @@ def capture(args, run_build=subprocess.run):
                 None,
             ),
             # The binary host leaves this marker only on explicit capture.
-            "bridge": "SHKC-1" if (files / "capture").is_file() else "shiki_emit_v1",
+            "bridge": "SHKC-2" if (files / "capture").is_file() else "shiki_emit_v1",
             "abi": request["abi"],
             "runtime_sha256": digest((files / "runtime.c").read_bytes()),
             "target": (files / "target").read_text(),

@@ -1,0 +1,44 @@
+generator fn checked(n: Int) -> Iterator[Int] {
+  assert n > 0
+  let mut last = 0
+  defer {
+    assert last == n
+  }
+  for i in 1..=4 {
+    defer { last += 1 }
+    yield i
+  }
+}
+fn first_two() -> Int {
+  for v in checked(2) {
+    if v == 2 {
+      return v
+    }
+  }
+  -1
+}
+// Re-enter the same generator. Both live defers resolve the same source
+// locations, but they must update different instances of last.
+fn nested_exit() -> Int {
+  'outer: for a in checked(2) {
+    for b in checked(1) {
+      if a == 1 { continue 'outer }
+      return a + b
+    }
+  }
+  -1
+}
+fn main() effects { Console } {
+  defer { println("done") }
+  println(checked(0).take(0).count())
+  println(checked(4).sum())
+  for v in checked(3) {
+    if v == 2 { continue }
+    println(v)
+    if v == 3 { break }
+  }
+  println(first_two())
+  println(nested_exit())
+  println(checked(1).first())
+  println(checked(2).take(2).collect())
+}

@@ -1,0 +1,91 @@
+struct Particle { x: F64, y: F64, vx: F64, vy: F64 }
+pub fn pushes(n: Int) -> Int {
+  let mut out: Array[Int] = []
+  for i in 0..<n { out = out.push(i) }
+  out[n - 1] + out.len()
+}
+pub fn updates(n: Int) -> Int {
+  let mut out = Array.filled(n, 0)
+  for i in 0..<n { out[i] = i }
+  out[n - 1] + out.len()
+}
+pub fn soa(n: Int) -> F64 {
+  let mut x = Array.filled(n, 0.0)
+  let mut y = Array.filled(n, 1.0)
+  let vx = Array.filled(n, 0.125)
+  let vy = Array.filled(n, 0.25)
+  for _ in 0..<150 {
+    for i in 0..<n {
+      x[i] = x[i] + vx[i]
+      y[i] = y[i] + vy[i]
+    }
+  }
+  x[n - 1] + y[n - 1]
+}
+pub fn aos(n: Int) -> F64 {
+  let mut ps = Array.filled(n, Particle { x: 0.0, y: 1.0, vx: 0.125, vy: 0.25 })
+  for _ in 0..<150 {
+    for i in 0..<n {
+      let p = ps[i]
+      ps[i] = Particle { x: p.x + p.vx, y: p.y + p.vy, vx: p.vx, vy: p.vy }
+    }
+  }
+  ps[n - 1].x + ps[n - 1].y
+}
+pub fn lcg(n: Int) -> Int {
+  let mut x = 12345
+  let mut acc = 0
+  for _ in 0..<n {
+    x = (x * 1103515245 + 12345) % 2147483647
+    acc += x % 1000
+  }
+  acc
+}
+pub fn logistic(n: Int) -> F64 {
+  let mut x = 0.25
+  for _ in 0..<n { x = 3.99 * x * (1.0 - x) }
+  x
+}
+pub fn counter(n: Int) -> Int {
+  let mut x = 0
+  for _ in 0..<n { x += 1 }
+  x
+}
+fn read(a: Array[Int], i: Int) -> Int { a[i] }
+pub fn lookups(n: Int) -> Int {
+  let mut a = Array.filled(n, 1)
+  let mut sum = 0
+  for i in 0..<n {
+    sum += read(a, i)
+    if i == 0 { a[0] = 2 }
+  }
+  sum + a[0]
+}
+pub fn conditional(n: Int) -> Int {
+  let mut a = Array.filled(n, 1)
+  let mut sum = 0
+  for i in 0..<n {
+    sum += read(a, i) + read(a, i) + read(a, i)
+    if i % 1000 == 0 { a = a.push(i) }
+  }
+  sum + a.len()
+}
+pub fn shrinks(n: Int) -> Int {
+  let mut a: Array[Option[(Int, Int)]] = Array.filled(n, Some((1, 2)))
+  for i in 0..<n { a[i] = None }
+  match a[n - 1] { Some(_) => 0, None => a.len() }
+}
+fn main() effects { Console } {
+  println(pushes(8000))
+  println(pushes(32000))
+  println(updates(8000))
+  println(updates(32000))
+  println(soa(4000))
+  println(aos(4000))
+  println(lcg(2000000))
+  println(logistic(2000000))
+  println(counter(2000000))
+  println(lookups(80000))
+  println(conditional(80000))
+  println(shrinks(32000))
+}

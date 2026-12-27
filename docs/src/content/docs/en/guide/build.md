@@ -212,10 +212,10 @@ In native builds, Stage 2 also compiles these basic operations. Results, the ord
 - Range-checked arithmetic on `U8` to `U64` and `I8` to `I32`, arithmetic on quantities and complex numbers, and the operators of `std.exact`.
 - `cmp`, `min`, `max` and sorting, which also follow your own `Ord` implementations.
 - `Array` and `Iterator` operations such as `sum`, `scan`, `windows`, `chunks`, `partition` and `group_by_key`.
-- `Map.from`, `Set.from`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
+- `Map.from`, `Set.from`, `EnumMap`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
 - Format specifiers such as `{:>8.2f}`, and `panic`, `todo` and `unreachable`.
 
-`I128`, `U128`, `EnumMap`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+`I128`, `U128`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 

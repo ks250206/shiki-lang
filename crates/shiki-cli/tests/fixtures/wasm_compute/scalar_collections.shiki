@@ -1,0 +1,38 @@
+import std.time
+
+// Wasm replaces array fills with array.new. Its element must still have
+// the nominal type even when a private call can pass its scalar field.
+@derive(Eq, Hash)
+newtype Id = Int
+newtype Reading = F64
+struct Count { n: Int }
+struct Flag { b: Bool }
+struct Letter { c: Char }
+struct Sample { f: F32 }
+struct Score { value: F64 }
+
+fn exercise[T](xs: Array[T], key: fn(T) -> Int) effects { Console } {
+  println(xs.reverse())
+  println(xs.concat([xs[0]]))
+  println(xs.sort_by_key(key))
+  println(xs.sort_by(fn(a: T, b: T) { key(b) - key(a) }))
+  println(xs.iter().rev().collect())
+  println(xs.iter().chain(xs.iter()).collect())
+  println(xs.partition(fn(x: T) { key(x) > 1 }))
+  println(Array.filled(3, xs[0]))
+}
+
+fn main() effects { Console } {
+  exercise([Id(3), Id(1)], fn(x: Id) { x.value() })
+  exercise([Score { value: 2.5 }, Score { value: 1.5 }], fn(x: Score) { x.value.to_int().unwrap() })
+  exercise([Quantity[F64, Volt](1.5), Quantity[F64, Volt](2.5)], fn(x: Quantity[F64, Volt]) { x.value().to_int().unwrap() })
+  exercise([Count { n: 3 }, Count { n: 1 }], fn(x: Count) { x.n })
+  exercise([Reading(3.5), Reading(1.5)], fn(x: Reading) { x.value().to_int().unwrap() })
+  println(Array.filled(2, Sample { f: 0.5.to_f32() }))
+  println([Flag { b: true }, Flag { b: false }].reverse())
+  println([Letter { c: 'a' }, Letter { c: 'b' }].reverse())
+  println([time.Duration { millis: 10 }, time.Duration { millis: 20 }].reverse())
+  let m = Map.new().insert(Id(3), "c").insert(Id(1), "a")
+  let s = Set.new().insert(Id(3)).insert(Id(1))
+  println((m.get(Id(1)), m.keys().collect(), s.contains(Id(3)), s.iter().collect()))
+}

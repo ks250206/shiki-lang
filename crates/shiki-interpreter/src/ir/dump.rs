@@ -103,7 +103,12 @@ fn dump_adt(out: &mut String, index: usize, adt: &Adt) {
         Shape::Record(fs) => fields(out, "  ", fs),
         Shape::Enum(variants) => {
             for (i, (v, fs)) in variants.iter().enumerate() {
-                line(out, format_args!("  variant #{i} {}", named(v)));
+                let marker = if adt.named_variants.contains(&i) {
+                    " named"
+                } else {
+                    ""
+                };
+                line(out, format_args!("  variant #{i} {}{marker}", named(v)));
                 fields(out, "    ", fs);
             }
         }

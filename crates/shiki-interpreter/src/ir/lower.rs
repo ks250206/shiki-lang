@@ -194,6 +194,7 @@ impl Adts<'_> {
                     self.push(
                         key.into(),
                         Adt {
+                            named_variants: Vec::new(),
                             module: ModuleId(0),
                             item: synthetic(key),
                             params: vec![],
@@ -304,6 +305,7 @@ impl Adts<'_> {
         self.push(
             name.clone(),
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: synthetic(&name),
                 params: vec![],
@@ -343,6 +345,7 @@ impl Adts<'_> {
         self.push(
             name.into(),
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: synthetic(name),
                 params,
@@ -366,6 +369,7 @@ impl Adts<'_> {
         self.push(
             key,
             Adt {
+                named_variants: Vec::new(),
                 module: ModuleId(0),
                 item: synthetic(ast::TUPLE),
                 params: (0..arity).map(|i| synthetic(&format!("T{i}"))).collect(),
@@ -403,6 +407,7 @@ impl Adts<'_> {
             let id = self.push(
                 name.into(),
                 Adt {
+                    named_variants: Vec::new(),
                     module: (self.module_of)(name),
                     item: named(&s.name),
                     params: s.generics.iter().map(|t| named(&t.name)).collect(),
@@ -430,6 +435,7 @@ impl Adts<'_> {
             let id = self.push(
                 name.into(),
                 Adt {
+                    named_variants: Vec::new(),
                     module: (self.module_of)(name),
                     item: named(&e.name),
                     params: e.generics.iter().map(|t| named(&t.name)).collect(),

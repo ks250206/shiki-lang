@@ -1,0 +1,44 @@
+generator fn g(n: Int) -> Iterator[Int] requires n > 0 {
+  let mut x = 0
+  while x < n {
+    yield x
+    if x >= 4 {
+      assert false
+    }
+    x += 1
+  }
+}
+generator fn nested() -> Iterator[Int] {
+  for v in g(3) {
+    yield v + 1
+    yield v + 10
+  }
+}
+generator fn lazy(n: Int) -> Iterator[Int] {
+  yield n
+  yield n + 1
+  yield 1 / n
+}
+fn main() effects { Console } {
+  println(lazy(0).take(2).sum())
+  for n in lazy(0) {
+    if n == 0 { continue }
+    println(n)
+    break
+  }
+  println(g(5).take(5).filter(fn(x: Int) { false }).count())
+  println(g(8).flat_map(fn(x: Int) { [x, x + 10] }).take(9).collect())
+  println(nested().collect())
+  println(g(5).skip(2).enumerate().take(3).collect())
+  println(g(6).take_while(fn(x: Int) { x < 3 }).sum())
+  println(g(5).zip([3, 2].iter()).collect())
+  println(g(3).first())
+  let mut a = 0
+  'outer: for x in g(5).take(4) {
+    for y in g(3) {
+      if y == 2 { continue 'outer }
+      a += y + x
+    }
+  }
+  println(a)
+}

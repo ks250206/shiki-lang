@@ -666,6 +666,7 @@ fn hand_program(adts: Vec<Adt>, functions: Vec<core::Function>) -> Program<core:
 
 fn record(name: &str, fields: Vec<(&str, IrTy)>) -> Adt {
     Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: hand_named(name),
         params: vec![],
@@ -719,6 +720,7 @@ fn borrow_summaries_are_linear_on_a_dag_of_records() {
 fn verifier_rejects_local_affine_return_and_nonlocal_forward_across_json_roundtrip() {
     let span = hand_span();
     let session_adt = Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: hand_named("Session"),
         params: vec![],
@@ -818,6 +820,7 @@ fn the_verifier_rejects_a_local_view_escaping_inside_aggregates_and_closures() {
     // `Holder { v: xs }` and `Maybe.Some(xs)`.
     let holder = record("Holder", vec![("v", slice.clone())]);
     let maybe = Adt {
+        named_variants: Vec::new(),
         module: ModuleId(0),
         item: hand_named("Maybe"),
         params: vec![],

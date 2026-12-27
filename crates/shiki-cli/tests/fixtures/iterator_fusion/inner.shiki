@@ -1,0 +1,10 @@
+generator fn inner(n: Int) -> Iterator[Int] {
+  defer {
+    assert n < 0
+  }
+  yield n
+}
+fn main() effects { Console } {
+  for v in [1, 2].iter().flat_map(fn(x: Int) { inner(x) }) { break }
+  println(44)
+}

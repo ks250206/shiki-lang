@@ -828,6 +828,11 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             Some(t) if i.generic() => t.clone(),
             _ => IrTy::Unit,
         };
+        if i == super::intrinsic::Intrinsic::EnumOrdinal
+            && !matches!(&any, IrTy::Adt(id, _) if matches!(self.program.adts.get(id.0).map(|a| &a.shape), Some(Shape::Enum(vs)) if vs.iter().all(|(_, fields)| fields.is_empty())))
+        {
+            self.shape(args.first().copied(), "unit enum", &any);
+        }
         if i.structural() && super::intrinsic::opaque(&self.program.adts, &any) {
             self.shape(args.first().copied(), "value without functions", &any);
         }

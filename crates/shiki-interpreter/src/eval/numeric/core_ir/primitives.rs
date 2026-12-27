@@ -266,6 +266,18 @@ pub(super) fn run(
             }
             text(quoted)
         }
+        EnumOrdinal => {
+            let (IrTy::Adt(id, _), V::Variant(tag, _, _)) = (ty, a) else {
+                return Err(bad());
+            };
+            let Shape::Enum(variants) = &shapes[id.0] else {
+                return Err(bad());
+            };
+            int(variants
+                .iter()
+                .position(|(name, _)| name.name == tag.as_str())
+                .ok_or_else(bad)? as i64)
+        }
         ValueEq => boolean(a == &args[1]),
         ValueCmp => int(declared_order(shapes, ty, &[], a, &args[1]) as i64),
         ValueKey => int(crate::hooks::structural(a, &args[1]) as i64),

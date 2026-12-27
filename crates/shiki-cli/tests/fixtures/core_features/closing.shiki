@@ -9,7 +9,9 @@ generator fn count(n: Int) -> Iterator[Int] {
 }
 
 fn main() effects { Console } {
-  println(count(5).take(2).collect())
+  // Exercise the persistent frame as well as the directly consumed loop.
+  let it = count(5)
+  println(it.take(2).collect())
   for x in count(9) {
     if x == 3 { break }
     println(x)
