@@ -3381,6 +3381,10 @@ fn load_snapshot(
     let prelude = prelude
         || dense
         || (report.as_ref().is_some_and(|r| r.native) && mentions("assert") && mentions("Map"));
+    // A flat_map callback may return an array. Link its iterator adapter
+    // even when no byte or numeric operation otherwise needs the prelude.
+    #[cfg(not(target_family = "wasm"))]
+    let prelude = prelude || matches!(current_command(), "run" | "build") && mentions("flat_map");
     let mut extra = project.extra.clone();
     if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
         extra.push(octets::MODULE.into());

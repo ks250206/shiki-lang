@@ -133,13 +133,9 @@ pub fn lower_checked_to_core_with(
     }
     let (hir, traits) = lower_to_hir_with_traits_and(checked, extensions)?;
     let mut roots = super::roots(&hir, &traits);
-    // The numerical helpers share the collection prelude namespace. Only
-    // specialize helpers actually called by a source function. In particular
-    // an FFT does not need the prelude's string/codec/bitwise kernels.
-    if hir.adts.iter().any(|a| a.item.name == "@Complex") {
-        roots
-            .retain(|id| hir.modules[hir.functions[id.0].signature.module.0].name != prelude::PATH);
-    }
+    // The hidden prelude supplies implementations, not library entry points.
+    // An iterator or FFT needs only its own callees, not e.g. the regex host.
+    roots.retain(|id| hir.modules[hir.functions[id.0].signature.module.0].name != prelude::PATH);
     super::monomorphize(&hir, &traits, &roots)
 }
 
@@ -3459,6 +3455,18 @@ impl<'a> Builder<'a, '_> {
     ) -> Result<std::result::Result<H, Expr>> {
         let Some(kind) = self.builtin_kind(&recv.ty) else {
             return Ok(Err(recv));
+        };
+        // Match the self-hosted overload. The array adapter calls array_iter
+        // lazily for each result, preserving the callback's checked type.
+        let name = if kind == "iter"
+            && name == "flat_map"
+            && let [callback] = args
+            && let Some(Ty::Function(_, result, _)) = self.checked.type_at(callback.span)
+            && matches!(result.as_ref(), Ty::Array(_))
+        {
+            "flat_map_array"
+        } else {
+            name
         };
         let Some(&id) = self.prelude.get(&format!("{kind}_{name}")) else {
             return Ok(Err(recv));
