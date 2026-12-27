@@ -361,6 +361,12 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
 
 fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
   let ready = if ir.behavior(op) == ir.Behavior.Total { s } else { protect(cx, s, at)? }
+  // A call returning Never can unwind, but has no normal successor to
+  // supply a value to an enclosing expression (for example a match arm).
+  if cx.p.table.wasm && t == Ty.Never && let Op.Call(_, _, _) = op {
+    let (end, _) = cfg.emit(ready, at, t, op)
+    return Ok((cfg.finish(end, at, Exit.Unreachable), -1))
+  }
   Ok(cfg.emit(ready, at, t, op))
 }
 
@@ -447,6 +453,39 @@ fn array_binary(cx: Context, initial: State, at: ir.Span, t: Ty, op: String, a: 
   // A trapping element operation joins and renames the locals. No name of
   // the body reaches the end of the loop.
   Ok((State { current: done, locals: initial.locals, ..end }, acc))
+}
+
+// coordinates() returns the unit of the first sample and the SI values.
+// Empty arrays carry no label, even when the element type has a dimension.
+fn coordinates(cx: Context, initial: State, at: ir.Span, t: Ty, item: types.Ty, xs: Int) -> Out {
+  let (s, blank) = cfg.emit(initial, at, Ty.String, Op.Text(""))
+  if item == types.Ty.TyF64 {
+    return emit(cx, s, at, t, Op.Record([(0, blank), (1, xs)]))
+  }
+  let source = mono.close(cx.p, item, at)?
+  let values = Ty.Array(Ty.F64)
+  let (s, label) = cfg.emit(s, at, Ty.String, Op.Text(units.display_dim(units.dim_of(item).unwrap())))
+  let (s, len) = cfg.emit(s, at, Ty.Int, Op.Length(xs))
+  let (s, zero) = int_value(s, at, 0)
+  let (s, one) = int_value(s, at, 1)
+  let (s, empty) = emit(cx, s, at, values, Op.Array([]))?
+  let (s, any) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", zero, len))
+  let run = s.blocks.len()
+  let done = run + 1
+  let i = s.next
+  let acc = i + 1
+  let s = cfg.block(s, at, [ir.Definition { id: i, ty: Ty.Int, span: at }, ir.Definition { id: acc, ty: values, span: at }])
+  let unit = s.next
+  let out = unit + 1
+  let s = cfg.block(s, at, [ir.Definition { id: unit, ty: Ty.String, span: at }, ir.Definition { id: out, ty: values, span: at }])
+  let s = cfg.finish(s, at, Exit.Branch(any, ir.Edge { target: run, args: [zero, empty] }, ir.Edge { target: done, args: [blank, empty] }))
+  let (s, q) = emit(cx, State { current: run, ..s }, at, source, Op.Index(xs, i))?
+  let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(q, 0))
+  let (s, updated) = emit(cx, s, at, values, Op.Push(acc, x))?
+  let (s, next) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(i, one))?
+  let (s, more) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", next, len))
+  let end = cfg.finish(s, at, Exit.Branch(more, ir.Edge { target: run, args: [next, updated] }, ir.Edge { target: done, args: [label, updated] }))
+  emit(cx, State { current: done, locals: initial.locals, ..end }, at, t, Op.Record([(0, unit), (1, out)]))
 }
 
 // How a value with a unit is stored: a quantity is a record of its SI
@@ -10389,6 +10428,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       if n.text == "into" && c.len() == 1 && !(types.is_numeric(inferred(cx, c[0])?) && types.is_numeric(inferred(cx, id)?)) {
         return convert_error(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])
       }
+      if cx.p.table.wasm && n.text == "coordinates" && let types.Ty.TyArray(item) = inferred(cx, c[0])? {
+        return coordinates(cx, s, at, t, item, vs[0])
+      }
       if units.dim(inferred(cx, c[0])?) != "" {
         if n.text == "to_string" && cx.p.table.fixed {
           return wasm_text(cx, s, at, vs[0], inferred(cx, c[0])?)
@@ -11004,7 +11046,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
 
 fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem] {
   for m in p.g.modules {
-    if !p.table.native.numbers && !m.program.bitfields.is_empty() {
+    if !p.table.native.numbers && !p.table.wasm && !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
     }
   }

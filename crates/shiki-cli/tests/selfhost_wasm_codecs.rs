@@ -84,6 +84,7 @@ fn shiki(program: &Path, dir: &Path, args: &[&str]) -> Output {
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_STAGE2_HANDOFF")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
         .args(args)
         .output()
@@ -615,4 +616,74 @@ fn positions_name_the_written_module() {
         let actual = execute(dir.path(), "main.shiki", target);
         assert_eq!(actual, expected, "{name} on {target}");
     });
+}
+
+/// The standalone compiler has no host backend to take over a rejection.
+fn direct_wasm_matches_interpreter(file: &str) {
+    let root = crate_dir().join("../..");
+    let expected = shiki(
+        Path::new(env!("CARGO_BIN_EXE_shiki")),
+        &root,
+        &[
+            "run",
+            file,
+            "--frontend",
+            "stage0",
+            "--target",
+            "interpreter",
+        ],
+    );
+    assert!(expected.status.success(), "{file}: {expected:?}");
+    each(&TARGETS, |target| {
+        if runs(target) {
+            let actual = shiki(
+                compiler(),
+                &root,
+                &[
+                    "run",
+                    file,
+                    "--target",
+                    target,
+                    "--pipeline",
+                    "core",
+                    "--no-cache",
+                ],
+            );
+            assert!(actual.status.success(), "{file} on {target}: {actual:?}");
+            assert_eq!(actual.stdout, expected.stdout, "{file} on {target}");
+            assert_eq!(actual.stderr, expected.stderr, "{file} on {target}");
+        }
+    });
+}
+
+#[test]
+fn never_call_in_value_arm() {
+    direct_wasm_matches_interpreter("crates/shiki-cli/tests/fixtures/wasm-never.shiki");
+}
+
+/// ADR 0455. Exercise the real packages, including chart.shiki.
+#[test]
+fn direct_wasm_never_binary_layout_and_plot() {
+    for file in [
+        "tests/conformance/syntax-ergonomics.shiki",
+        "tests/conformance/bitfields.shiki",
+        "examples/bitfields.shiki",
+        "examples/plot/main.shiki",
+        "crates/shiki-cli/tests/fixtures/wasm-coordinates.shiki",
+    ] {
+        direct_wasm_matches_interpreter(file);
+    }
+    for target in TARGETS {
+        let file = "tests/fixtures/wasm-plot-paper.shiki";
+        let out = shiki(
+            compiler(),
+            crate_dir(),
+            &["run", file, "--target", target, "--pipeline", "core"],
+        );
+        assert!(!out.status.success(), "{target}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("SHK-B001"),
+            "{target}: {out:?}"
+        );
+    }
 }

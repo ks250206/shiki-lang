@@ -1,0 +1,9 @@
+fn fail() -> Never { panic("missing") }
+
+fn value(x: Option[Int]) -> Int {
+  match x { Some(v) => v, None => fail() }
+}
+
+fn main() effects { Console } {
+  println(value(Some(7)))
+}

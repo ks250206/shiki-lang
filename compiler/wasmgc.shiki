@@ -155,7 +155,9 @@ fn mutable_record(fields: Array[Val]) -> Composite {
 
 pub fn scalar(t: ir.Ty) -> Option[Val] {
   match t {
-    ir.Ty.Unit => Some(Val.I32),
+    // Never has no producer. Give unreachable signatures and variant fields
+    // a scalar slot without allocating a GC type.
+    ir.Ty.Unit | ir.Ty.Never => Some(Val.I32),
     ir.Ty.Bool => Some(Val.I32),
     ir.Ty.Char => Some(Val.I32),
     ir.Ty.Int => Some(Val.I64),
@@ -299,7 +301,6 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   let mut t = Table { indices: reserved.indices.insert(key(ty), i), ..reserved }
   let env = Val.AnyStruct
   let inner = match ty {
-    ir.Ty.Never => return Err(unsupported(span, "uninhabited or unresolved type")),
     ir.Ty.Param(_) => return Err(unsupported(span, "uninhabited or unresolved type")),
     // Array storage is physically mutable so `Concat`, `Update`, `Push`
     // and `Own` can fill a fresh array; Core never mutates one after
@@ -4000,7 +4001,7 @@ fn tree_part(base: Int, node: Int, at: Int, i: Int, field: Int) -> Array[Int] {
 fn scalar_eq(t: ir.Ty) -> Array[Int] {
   match t {
     ir.Ty.Int => I64_EQ,
-    ir.Ty.Unit => I32_EQ,
+    ir.Ty.Unit | ir.Ty.Never => I32_EQ,
     ir.Ty.Bool => I32_EQ,
     ir.Ty.Char => I32_EQ,
     ir.Ty.F32 | ir.Ty.F64 => [0x61],
@@ -4180,6 +4181,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
   let base = index_of(b.t, t)
   let mut o: Array[Int] = []
   match t {
+    ir.Ty.Never => { o = UNREACHABLE },
     ir.Ty.Octets => {
       o = flat([text(b.x, "["), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END, i32c(0), i32c(0), raw_get(0), raw_get(2), array_get_u(base), I64_EXTEND_U, call(runtime_index(b.x, PRINT)), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "]")])
     },

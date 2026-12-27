@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let empty: Array[Quantity[F64, Meter]] = []
+  println(empty.coordinates())
+  println([1.0, 2.0].coordinates())
+  println([Quantity[F64, Kilo[Meter]](2.0)].coordinates())
+}
