@@ -80,6 +80,44 @@ fn seed_fails_closed() {
 }
 
 #[test]
+fn associated_output_uses_the_declared_operator_bound() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"struct Vec2 { x: F64, y: F64 }
+impl Mul[Vec2] for F64 {
+  type Output = Vec2
+  fn mul(self: F64, v: Vec2) -> Vec2 { Vec2 { x: self * v.x, y: self * v.y } }
+}
+fn sum2[T: Add](a: T, b: T) -> T.Output { a + b }
+fn main() effects { Console } { println(sum2(1.5, 2.25)) }
+"#,
+    )
+    .unwrap();
+    let build = command(dir, false)
+        .args([
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "-o",
+            "sum.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(dir.join("sum.exe")).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"3.75\n");
+}
+
+#[test]
 fn typed_handlers() {
     if !cfg!(shiki_embedded_stage2) && stage().is_none() {
         eprintln!("skipping (no Stage 2 binary)");

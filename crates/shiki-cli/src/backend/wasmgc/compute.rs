@@ -9,11 +9,10 @@ use super::strip_esm_export;
 /// share one scope inside its function, so a program without these builtins
 /// evaluates none of them.
 pub fn module() -> String {
-    // The hosts of regular expressions and cryptography stay imports.
-    let source: String = include_str!("compute.mjs")
-        .split_inclusive('\n')
-        .filter(|line| !line.starts_with("import ") || line.contains("Host }"))
-        .collect();
+    bundle(include_str!("compute.mjs"))
+}
+
+fn bundle(template: &str) -> String {
     let mut modules = strip_esm_export(include_str!("values.mjs")).to_owned() + &tzdata::module();
     for script in [
         include_str!("../javascript/exact.mjs"),
@@ -29,7 +28,27 @@ pub fn module() -> String {
     ] {
         modules += strip_esm_export(script);
     }
-    source.replacen("  //@modules\n", &modules, 1)
+    // Match the marker on both LF and CRLF checkouts. Only the regular
+    // expression and cryptography hosts stay imports.
+    let mut source = String::new();
+    for line in template.lines() {
+        if line == "  //@modules" {
+            source.push_str(&modules);
+        } else if !line.starts_with("import ") || line.contains("Host }") {
+            source.push_str(line);
+            source.push('\n');
+        }
+    }
+    source
+}
+
+#[test]
+fn compute_helpers_are_inlined_once_with_either_line_ending() {
+    let lf = include_str!("compute.mjs").replace("\r\n", "\n");
+    let expected = bundle(&lf);
+    assert_eq!(expected.matches("function exactInteger(").count(), 1);
+    assert!(!expected.contains("//@modules"));
+    assert!(bundle(&lf.replace('\n', "\r\n")) == expected);
 }
 
 /// `tzdata.mjs`, which only a direct import of `host.mjs` reads: a checked-in

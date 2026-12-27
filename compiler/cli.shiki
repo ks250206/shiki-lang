@@ -694,6 +694,12 @@ fn enum_set_prelude(sources: Array[(String, String)]) -> String {
   if sources.iter().any(fn(s: (String, String)) { s.1.contains("EnumSet") }) { "\n" + lower.ENUM_SET_PRELUDE } else { "" }
 }
 
+// WebGPU uses native lowering but keeps the destination's text limit,
+// both for numeric programs and when a missing helper triggers a retry.
+fn command_prelude(shared: String, sources: Array[(String, String)], native: Bool, backend: String) -> String {
+  if native { shared + enum_set_prelude(sources) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+}
+
 pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
   d.code == "SHK-B001" && (d.message.starts_with("unsupported Core EnumSet[") || d.message.starts_with("unsupported Core method <prelude>.enumset_"))
 }
@@ -1831,7 +1837,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
-      let shared = if native { shared + enum_set_prelude(pkg.sources) } else { shared }
+      let shared = command_prelude(shared, pkg.sources, native, backend)
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -1941,7 +1947,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let (shared, basic) = await prelude_parts()?
-        let prelude = (if native { shared + enum_set_prelude(pkg.sources) } else { shared }, basic)
+        let prelude = (command_prelude(shared, pkg.sources, native, backend), basic)
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)

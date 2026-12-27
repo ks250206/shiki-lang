@@ -41,7 +41,7 @@ static void convert(DWORD tag) {
     struct {
         DWORD tag;
         WORD length, reserved, sub, bytes, print, printable;
-        WCHAR data[1024];
+        WCHAR data[2 + 4 + 2*1000]; // Flags, NT prefix and two full paths.
     } r = {0};
     WCHAR *path = r.data + (tag == IO_REPARSE_TAG_SYMLINK ? 2 : 0);
     wcscpy(path, L"\\??\\");
@@ -49,10 +49,20 @@ static void convert(DWORD tag) {
     assert(n && n < 1000);
     r.tag = tag;
     r.bytes = (WORD)(2*(n+4));
-    r.print = r.bytes+2;
-    r.length = (WORD)(8 + (path-r.data)*2 + r.print + 2);
+    if (tag == IO_REPARSE_TAG_SYMLINK) {
+        // Zero Flags select an absolute target. Both names are counted without NULs.
+        r.print = r.bytes;
+        r.printable = (WORD)(2*n);
+        memcpy(path + n + 4, path + 4, r.printable);
+        r.length = (WORD)(12 + r.bytes + r.printable);
+    } else {
+        r.print = r.bytes+2;
+        r.length = (WORD)(8 + (path-r.data)*2 + r.print + 2);
+    }
     DWORD done;
-    assert(DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &r, r.length+8, NULL, 0, &done, NULL));
+    BOOL ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &r, r.length+8, NULL, 0, &done, NULL);
+    if (!ok) fprintf(stderr, "FSCTL_SET_REPARSE_POINT(tag=0x%lx) failed: %lu\n", tag, GetLastError());
+    assert(ok);
     CloseHandle(h);
     WinInfo a;
     assert(win_info(p.parent, &a) && win_link(&a));

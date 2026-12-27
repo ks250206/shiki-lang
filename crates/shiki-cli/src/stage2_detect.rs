@@ -3348,18 +3348,21 @@ fn convert[T, X: Conv[T]](x: X) -> T {
     fn trait_forms_of_adr_0393_need_stage_2() {
         let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\nstruct Pair[A, B] { a: A, b: B }\n";
         let body = " { fn tag(self: Self) -> String { \"\" } }\n";
-        for ordinary in [
-            "impl[T] Tag for Box[T]",
-            "impl[A, B] Tag for Pair[A, B]",
-            "impl[T: Eq] Tag for Box[T]",
-            "impl[T: Eq] Tag for T",
-            "impl Tag for Int",
-            "impl[A, B] Tag for (A, B)",
-            "impl Box[Int]",
+        // Bounded receivers need Stage B confirmation, even when the body
+        // does not use the bound. None of these forms requires Stage 2 outright.
+        use StandaloneNeed::{Confirmation, Nothing};
+        for (ordinary, need) in [
+            ("impl[T] Tag for Box[T]", Nothing),
+            ("impl[A, B] Tag for Pair[A, B]", Nothing),
+            ("impl[T: Eq] Tag for Box[T]", Confirmation),
+            ("impl[T: Eq] Tag for T", Confirmation),
+            ("impl Tag for Int", Nothing),
+            ("impl[A, B] Tag for (A, B)", Nothing),
+            ("impl Box[Int]", Nothing),
         ] {
             let src = format!("{head}{ordinary}{body}");
             assert!(shiki_syntax::parse_syntax(&src).is_ok(), "{ordinary}");
-            assert!(!needs_stage2_frontend(&src), "{ordinary}");
+            assert_eq!(standalone_need(&src), need, "{ordinary}");
             assert_eq!(stage_a_requires_stage2_source(&src), None, "{ordinary}");
             assert_eq!(
                 stage0_only_reason(&src, Guidance::Syntax),

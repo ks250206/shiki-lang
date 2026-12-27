@@ -8472,6 +8472,19 @@ fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
   St { dispatched: [], warnings: [], all_warnings: [], nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
 }
 
+// A closed Core instance projects through the same bounds as the checked
+// call, including trait arguments and the implicit Self of a default method.
+// An ambiguous or open projection stays unresolved for lowering to reject.
+pub fn specialized_item(g: Globals, sig: FnSig, names: Array[String], values: Array[Ty], index: Int, item: String) -> Option[Ty] {
+  let st = blank(g, false, moves.none())
+  let proto = sig.function.signature
+  let bounds = named_bounds(st, sig.home, bounds_of(proto), names, values)
+  match known_item(st, proto.name.span, declaring(st, bounds, names[index], item), values[index], item) {
+    Ok(t) => t,
+    Err(_) => None,
+  }
+}
+
 // Whether the type of a closed choice meets the bounds of its impl. Code that
 // gives any type a text asks this before it calls a `Display` impl (ADR 0393).
 pub fn holds(g: Globals, c: resolve.Choice) -> Bool {
