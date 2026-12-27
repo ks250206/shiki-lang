@@ -761,7 +761,7 @@
       "copy_bytes": 8897408,
       "cow_bytes": 2723904,
       "frame_init_bytes": 384,
-      "binary_bytes": 662232
+      "binary_bytes": 670608
      }
     },
     "native/value_text": {

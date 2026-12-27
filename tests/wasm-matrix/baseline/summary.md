@@ -20,7 +20,7 @@ The denominator is every `required_ok` entry. Gaps, timeouts and environment fai
 
 | Target | Pass | Total | Rate | gap | legacy_fallback | host_generated | mismatch | invalid_artifact | not_stage2 | timeout | env_error |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `wasm-gc` | 410 | 485 | 84.5% | 72 | 0 | 0 | 1 | 0 | 0 | 2 | 0 |
+| `wasm-gc` | 409 | 485 | 84.3% | 72 | 0 | 0 | 2 | 0 | 0 | 2 | 0 |
 | `wasm` | 430 | 476 | 90.3% | 41 | 0 | 0 | 2 | 0 | 0 | 2 | 1 |
 | `wasip2:cli` | 436 | 486 | 89.7% | 45 | 0 | 0 | 2 | 0 | 0 | 2 | 1 |
 | `wasip2:http` | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -29,7 +29,7 @@ The denominator is every `required_ok` entry. Gaps, timeouts and environment fai
 
 | Target | Pass | Total | Rate |
 | :--- | ---: | ---: | ---: |
-| `wasm-gc` | 380 | 453 | 83.9% |
+| `wasm-gc` | 379 | 453 | 83.7% |
 | `wasm` | 399 | 445 | 89.7% |
 | `wasip2:cli` | 404 | 454 | 89.0% |
 | `wasip2:http` | 5 | 5 | 100.0% |
@@ -64,6 +64,7 @@ An entry is counted once, under the first reason that stopped it. Fixing one can
 | #638 | Async functions beyond the old state machine subset | 3 | 3 | 3 | 0 | [lock-scheduling.shiki](../../../tests/conformance/lock-scheduling.shiki) |
 | #639 | User effects, handlers and Console.capture | 1 | 1 | 1 | 0 | [dyn-trait.shiki](../../../tests/conformance/dyn-trait.shiki) |
 | #642 | Computational providers and native kernels | 7 | 7 | 7 | 0 | [nonlinear.shiki](../../../examples/eis/nonlinear.shiki) |
+| #642 | Host-backed compression bytes differ from the Rust provider on wasm-gc | 1 | 0 | 0 | 0 | [fonts.shiki](../../../tests/plot-scene/fonts.shiki) |
 | #643 | A float is printed or computed with other digits | 1 | 2 | 2 | 0 | [checkpoint.shiki](../../../examples/neural/checkpoint.shiki) |
 | #644 | Typed codecs for Json, Toml, Yaml and Csv | 2 | 2 | 2 | 0 | [generic-codecs.shiki](../../../tests/conformance/generic-codecs.shiki) |
 | #645 | Tensor operations and element types | 1 | 1 | 1 | 0 | [tensor-factorizations.shiki](../../../tests/conformance/tensor-factorizations.shiki) |
@@ -90,7 +91,7 @@ An entry is counted once, under the first reason that stopped it. Fixing one can
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | #638 | 3 | 3 | 3 | 0 | 9 |
 | #639 | 1 | 1 | 1 | 0 | 3 |
-| #642 | 7 | 7 | 7 | 0 | 21 |
+| #642 | 8 | 7 | 7 | 0 | 22 |
 | #643 | 1 | 2 | 2 | 0 | 5 |
 | #644 | 2 | 2 | 2 | 0 | 6 |
 | #645 | 1 | 1 | 1 | 0 | 3 |
