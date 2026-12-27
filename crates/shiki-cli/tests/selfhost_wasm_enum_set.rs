@@ -5,7 +5,7 @@ mod wasm;
 
 use std::process::Command;
 
-fn compare(source: &str) -> String {
+fn compare_native(source: &str) -> (tempfile::TempDir, wasm::Outcome) {
     let dir = wasm::project(source);
     let expected = wasm::interpret(dir.path());
     assert!(expected.success, "{expected:?}");
@@ -31,6 +31,11 @@ fn compare(source: &str) -> String {
     let native = Command::new(exe).current_dir(dir.path()).output().unwrap();
     assert!(native.status.success(), "{native:?}");
     assert_eq!(native.stdout, expected.stdout.as_bytes());
+    (dir, expected)
+}
+
+fn compare(source: &str) -> String {
+    let (dir, expected) = compare_native(source);
     wasm::compare("EnumSet", dir.path(), &expected);
     expected.stdout
 }
@@ -38,8 +43,8 @@ fn compare(source: &str) -> String {
 #[test]
 fn enum_set_commands() {
     assert_eq!(
-        compare(include_str!("../../../tests/conformance/enum-set.shiki")),
-        include_str!("../../../tests/conformance/enum-set.stdout")
+        compare(include_str!("fixtures/enum-set.shiki")),
+        include_str!("fixtures/enum-set.stdout")
     );
 }
 
@@ -71,4 +76,16 @@ fn enum_set_in_ledger_records() {
     let result = wasm::same("ledger", source);
     assert!(result.success, "{result:?}");
     assert!(result.stdout.contains("closed: old\n"));
+}
+
+#[test]
+fn native_enum_set_membership() {
+    let (_, result) = compare_native(
+        r#"enum Phase { Start, Read, Done }
+fn main() effects { Console } {
+  let phases = EnumSet.single(Phase.Start).insert(Phase.Done)
+  println((Phase.Start in phases, Phase.Read in phases, Phase.Done in phases))
+}"#,
+    );
+    assert_eq!(result.stdout, "(true, false, true)\n");
 }

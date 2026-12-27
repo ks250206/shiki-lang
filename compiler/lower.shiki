@@ -2082,6 +2082,7 @@ fn membership(cx: Context, initial: State, id: Int, left: Int, right: Int) -> Ou
   let t = inferred(cx, right)?
   let (name, item) = match t {
     types.Ty.TyArray(a) => ("array_contains", a), types.Ty.TySet(a) => ("set_contains", a), types.Ty.TyMap(a, _) => ("map_contains_key", a),
+    types.Ty.TyEnumSet(a) => ("enumset_contains", a),
     types.Ty.TyString => ("string_contains", t),
     _ => return Err(hir.reject(at, "in")),
   }

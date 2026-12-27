@@ -420,7 +420,6 @@
 {"path": "tests/conformance/direct-results.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/conformance/direct-structs-quantities.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/conformance/dyn-trait.shiki", "category": "required_ok", "mode": "command"},
-{"path": "tests/conformance/enum-set.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/conformance/error-conversion.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/conformance/exact-numbers.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/conformance/explicit-type-argument-lists.shiki", "category": "required_ok", "mode": "command"},

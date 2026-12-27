@@ -215,7 +215,7 @@ In native builds, Stage 2 also compiles these basic operations. Results, the ord
 - `Map.from`, `Set.from`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
 - Format specifiers such as `{:>8.2f}`, and `panic`, `todo` and `unreachable`.
 
-`I128`, `U128`, `EnumSet`, `EnumMap`, `Soa`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+`I128`, `U128`, `EnumMap`, `Soa`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 
