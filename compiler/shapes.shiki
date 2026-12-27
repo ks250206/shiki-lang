@@ -95,8 +95,8 @@ fn named_effects(t: Ty) -> Array[String] {
 // that is still open, and one whose type arguments have no end.
 pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 
-// Declared by lower.ENUM_SET_PRELUDE, which only a library build links. Any
-// other program reports the type as unsupported.
+// Reserve this shape only when a command or component library links
+// lower.ENUM_SET_PRELUDE. Otherwise report the missing type for a retry.
 const ENUM_SET: String = "<prelude>.WgEnumSet"
 
 fn key(t: Ty) -> String {

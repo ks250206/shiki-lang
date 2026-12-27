@@ -689,7 +689,11 @@ pub async fn full_prelude() -> Result[String, String] effects { Async, FileSyste
   Ok(shared + basic)
 }
 
-// No bundled prelude declares EnumSet, and only a library can use it.
+// Command and component builds share the optional EnumSet prelude.
+fn enum_set_prelude(sources: Array[(String, String)]) -> String {
+  if sources.iter().any(fn(s: (String, String)) { s.1.contains("EnumSet") }) { "\n" + lower.ENUM_SET_PRELUDE } else { "" }
+}
+
 pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
   d.code == "SHK-B001" && (d.message.starts_with("unsupported Core EnumSet[") || d.message.starts_with("unsupported Core method <prelude>.enumset_"))
 }
@@ -700,7 +704,7 @@ async fn prelude_parts() -> Result[(String, String), String] effects { Async, Fi
 
 // Wasm lowers more builtin methods through its own prelude (#643).
 pub fn needs_wasm_prelude(d: resolve.Problem) -> Bool {
-  needs_prelude(d) || d.code == "SHK-B001" && (d.message.contains(" intrinsic ") || ["call ", "prelude ", "text ", "Deque[", "..<", "..=", "quantity method "].iter().any(fn(what: String) { d.message.starts_with("unsupported Core " + what) }))
+  needs_prelude(d) || needs_enum_sets(d) || d.code == "SHK-B001" && (d.message.contains(" intrinsic ") || ["call ", "prelude ", "text ", "Deque[", "..<", "..=", "quantity method "].iter().any(fn(what: String) { d.message.starts_with("unsupported Core " + what) }))
 }
 
 // The name that a top-level line of basic.shiki defines, or "".
@@ -840,7 +844,7 @@ fn without(text: String, own: String) -> String {
 // The `<prelude>` of a Wasm program (#643): the shared and the basic text,
 // then the functions of these targets, which replace those of the same name.
 pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)], wasi: Bool, whole: Bool) -> (String, String) {
-  let own = compute_prelude.source(sources, wasi)
+  let own = compute_prelude.source(sources, wasi) + enum_set_prelude(sources)
   let basic = without(prelude.1, own)
   ("<prelude>", wasmgc.limited_prelude(without(prelude.0, own)) + (if whole { basic } else { reachable(basic, sources, own) }) + "\n" + own)
 }
@@ -1826,7 +1830,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
-      let shared = if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+      let shared = if native { shared + enum_set_prelude(pkg.sources) } else { shared }
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -1936,7 +1940,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let (shared, basic) = await prelude_parts()?
-        let prelude = (if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }, basic)
+        let prelude = (if native { shared + enum_set_prelude(pkg.sources) } else { shared }, basic)
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)

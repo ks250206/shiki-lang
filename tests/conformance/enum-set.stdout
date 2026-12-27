@@ -1,0 +1,14 @@
+EnumSet{} | EnumSet{Start, Check, Done} | EnumSet{Start, Read, Check, Emit, Done}
+(true, false, 3, 5)
+(true, false, true, false)
+EnumSet{Start, Read, Check, Done}
+EnumSet{Check}
+EnumSet{Start, Done}
+EnumSet{Start, Read, Done}
+([Start, Check, Done], [Check, Emit, Done])
+Start
+Check
+Done
+(true, false, false, true)
+(true, false, true)
+(true, true)

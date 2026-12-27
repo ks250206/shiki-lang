@@ -136,7 +136,8 @@ static void print_text(Sink *file, Slot v, int nested) {
 static int tree_width(Slot v) {
   if (v.kind != RECORD || v.u.len != 1) return 0;
   const char *name = display_name(v.owner);
-  return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
+  if (!strcmp(name, "@WgMap")) return 2;
+  return !strcmp(name, "@WgSet") || !strcmp(name, "@WgEnumSet");
 }
 // ADR 0452. WgBranch(item, size, left, right) is private storage.
 // Comparison, hashing, message measurement and display see only the items.
@@ -302,7 +303,8 @@ static int show(Sink *file, Slot root) {
     int width = deque ? 1 : tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
-      if (!c->i) put_string(deque ? "Deque[" : width == 2 ? "Map{" : "Set{", file);
+      if (!c->i) put_string(deque ? "Deque[" : width == 2 ? "Map{" :
+          !strcmp(display_name(v.owner), "@WgEnumSet") ? "EnumSet{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);
         Cursor child = {logical_field(v, c->i++), 0, NULL, 0};

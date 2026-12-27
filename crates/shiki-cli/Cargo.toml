@@ -397,6 +397,10 @@ name = "selfhost_wasm_async"
 path = "tests/selfhost_wasm_async.rs"
 
 [[test]]
+name = "selfhost_wasm_enum_set"
+path = "tests/selfhost_wasm_enum_set.rs"
+
+[[test]]
 name = "selfhost_wasm_sync"
 path = "tests/selfhost_wasm_sync.rs"
 

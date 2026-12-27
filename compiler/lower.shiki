@@ -5370,13 +5370,30 @@ pub const QUANTITY_PRELUDE: String = r"""
   """
 
 // ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
-// declaration order. Linked only after a library needs it, so the output of
-// every other program stays the same.
+// declaration order. Shared by commands and component libraries.
 pub const ENUM_SET_PRELUDE: String = r"""
   pub struct WgEnumSet[T] { root: WgTree[T, Bool] }
 
-  fn enumset_set[T](s: WgEnumSet[T]) -> WgSet[T] { WgSet { root: s.root } }
-  fn enumset_of[T](s: WgSet[T]) -> WgEnumSet[T] { WgEnumSet { root: s.root } }
+  // Ordinary Set keys compare variant names. EnumSet uses the declaration
+  // index, even when the enum has a handwritten Ord implementation.
+  fn intrinsic_enumset_cmp[T](a: T, b: T) -> Int { 0 }
+
+  fn enumset_edit[T](t: WgTree[T, Bool], k: T, add: Bool) -> WgTree[T, Bool] {
+    match t {
+      WgEmpty => if add { node(k, true, t, t) } else { t },
+      WgNode(_, _, x, _, l, r) => {
+        let d = intrinsic_enumset_cmp(k, x)
+        if d < 0 { return balance(x, true, enumset_edit(l, k, add), r) }
+        if d > 0 { return balance(x, true, l, enumset_edit(r, k, add)) }
+        if add { return t }
+        if size(l) == 0 { return r }
+        match extreme(r, true) {
+          WgEmpty => l,
+          WgNode(_, _, p, _, _, _) => balance(p, true, l, enumset_edit(r, p, false)),
+        }
+      },
+    }
+  }
 
   pub fn enumset_empty[T]() -> WgEnumSet[T] { WgEnumSet { root: WgEmpty } }
   pub fn enumset_single[T](x: T) -> WgEnumSet[T] { enumset_insert(enumset_empty(), x) }
@@ -5385,20 +5402,45 @@ pub const ENUM_SET_PRELUDE: String = r"""
     for x in xs { out = enumset_insert(out, x) }
     out
   }
-  pub fn enumset_insert[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: tree_put(s.root, x, true) } }
-  pub fn enumset_remove[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: tree_remove(s.root, x) } }
+  pub fn enumset_insert[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: enumset_edit(s.root, x, true) } }
+  pub fn enumset_remove[T](s: WgEnumSet[T], x: T) -> WgEnumSet[T] { WgEnumSet { root: enumset_edit(s.root, x, false) } }
   pub fn enumset_items[T](s: WgEnumSet[T]) -> Array[T] { tree_keys(s.root, []) }
   pub fn enumset_to_array[T](s: WgEnumSet[T]) -> Array[T] { enumset_items(s) }
-  pub fn enumset_iter[T](s: WgEnumSet[T]) -> WgIter[T] { set_iter(enumset_set(s)) }
-  pub fn enumset_len[T](s: WgEnumSet[T]) -> Int { set_len(enumset_set(s)) }
+  pub fn enumset_iter[T](s: WgEnumSet[T]) -> WgIter[T] { keyed(enumset_items(s)) }
+  pub fn enumset_len[T](s: WgEnumSet[T]) -> Int { size(s.root) }
   pub fn enumset_is_empty[T](s: WgEnumSet[T]) -> Bool { enumset_len(s) == 0 }
-  pub fn enumset_contains[T](s: WgEnumSet[T], x: T) -> Bool { set_contains(enumset_set(s), x) }
-  pub fn enumset_is_subset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool { set_is_subset(enumset_set(s), enumset_set(t)) }
+  pub fn enumset_contains[T](s: WgEnumSet[T], x: T) -> Bool {
+    let mut t = s.root
+    while let WgNode(_, _, k, _, l, r) = t {
+      let d = intrinsic_enumset_cmp(x, k)
+      if d == 0 { return true }
+      t = if d < 0 { l } else { r }
+    }
+    false
+  }
+  pub fn enumset_is_subset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool {
+    for x in enumset_items(s) { if !enumset_contains(t, x) { return false } }
+    true
+  }
   pub fn enumset_is_superset[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> Bool { enumset_is_subset(t, s) }
-  pub fn enumset_union[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_union(enumset_set(s), enumset_set(t))) }
-  pub fn enumset_intersection[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_intersection(enumset_set(s), enumset_set(t))) }
-  pub fn enumset_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_difference(enumset_set(s), enumset_set(t))) }
-  pub fn enumset_symmetric_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] { enumset_of(set_symmetric_difference(enumset_set(s), enumset_set(t))) }
+  pub fn enumset_union[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] {
+    let mut out = s
+    for x in enumset_items(t) { out = enumset_insert(out, x) }
+    out
+  }
+  pub fn enumset_intersection[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] {
+    let mut out: WgEnumSet[T] = enumset_empty()
+    for x in enumset_items(s) { if enumset_contains(t, x) { out = enumset_insert(out, x) } }
+    out
+  }
+  pub fn enumset_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] {
+    let mut out = s
+    for x in enumset_items(t) { out = enumset_remove(out, x) }
+    out
+  }
+  pub fn enumset_symmetric_difference[T](s: WgEnumSet[T], t: WgEnumSet[T]) -> WgEnumSet[T] {
+    enumset_union(enumset_difference(s, t), enumset_difference(t, s))
+  }
   """
 
 // Every case of the enum, in declaration order.
@@ -6433,6 +6475,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       if let Some((group, member)) = raw.substring(10, raw.len()).unwrap().split_once("_") {
         if raw == "intrinsic_f64_fixed" {
           return fixed_text(cx, s, at, vs)
+        }
+        if raw == "intrinsic_enumset_cmp" {
+          return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
         }
         if raw == "intrinsic_value_cmp" {
           let t = inferred(cx, cx.arena[id].children[0])?

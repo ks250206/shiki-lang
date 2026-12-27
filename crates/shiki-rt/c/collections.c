@@ -1861,7 +1861,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // never its payload, which can change after construction.
     int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
     if (shape) ++d;
-    else if (cell || (op == RECORD && !strcmp(data, "@WgSet")))
+    else if (cell || (op == RECORD && (!strcmp(data, "@WgSet") || !strcmp(data, "@WgEnumSet"))))
       d = 1;
     else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))) &&
              !(op == RECORD && !strcmp(data, "@WgKeyHeap")))

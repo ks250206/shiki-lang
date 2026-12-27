@@ -1,0 +1,23 @@
+enum Phase { Start, Read, Check, Emit, Done }
+
+fn main() effects { Console } {
+  let empty: EnumSet[Phase] = EnumSet.empty()
+  let all: EnumSet[Phase] = EnumSet.all()
+  let a = EnumSet.from_array([Phase.Done, Phase.Start, Phase.Check, Phase.Start])
+  let b = EnumSet.single(Phase.Read).insert(Phase.Check)
+  println(format("{} | {:?} | {}", empty, a, all))
+  println((empty.is_empty(), a.is_empty(), a.len(), all.len()))
+  println((a.contains(Phase.Done), a.contains(Phase.Read), a.is_subset(all), b.is_superset(a)))
+  println(a.union(b))
+  println(a.intersection(b))
+  println(a.difference(b))
+  println(a.symmetric_difference(b))
+  let changed = a.remove(Phase.Start).insert(Phase.Emit)
+  println((a.to_array(), changed.iter().collect()))
+  for phase in a { println(phase) }
+  let same = EnumSet.single(Phase.Check).insert(Phase.Start).insert(Phase.Done)
+  println((same == a, same != a, a == changed, a != changed))
+  let reversed = EnumSet.from_array([Phase.Done, Phase.Emit, Phase.Check, Phase.Read, Phase.Start])
+  println((reversed == all, reversed != all, all.remove(Phase.Read).insert(Phase.Read) == all))
+  println((a.remove(Phase.Emit) == a, a.insert(Phase.Check) == a))
+}

@@ -1140,6 +1140,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0451](specification/0451-js-nodejs-cross-os-fs.md) | Node.js のファイル操作で親ディレクトリを固定できる OS の判定と Linux の `Fs.exists` |
 | [ADR 0452](specification/0452-deque-amortized-o1-native-wasm.md) | Native と Wasm の Deque を永続 Braun 木に統一 |
 | [ADR 0453](specification/0453-wasmgc-entropy-and-unicode-normalization.md) | Wasm-GC の OS 乱数権限と Unicode 正規化 |
+| [ADR 0454](specification/0454-wasm-enumset-command-route.md) | Wasm 3 ターゲットのコマンドと Native AOT での EnumSet |
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 
 ## 15. 保留事項

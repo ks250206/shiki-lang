@@ -1337,7 +1337,7 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
         unreachable!("checked record")
     };
     // `show` prints these by kind, not by their private fields.
-    if (matches!(name, "WgMap" | "WgSet" | "WgU64") && fields.len() == 1
+    if (matches!(name, "WgMap" | "WgSet" | "WgEnumSet" | "WgU64") && fields.len() == 1
         || name == "WgDeque" && matches!(fields.as_slice(), [root] if root.item.name == "root")
         || name == "WgKeyHeap" && fields.len() == 3
         || name == "WgIter")
