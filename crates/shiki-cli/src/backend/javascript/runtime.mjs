@@ -869,7 +869,15 @@ function record(name, fields, span) {
   const parts = Object.values(fields);
   return claim(aggregate({ name, fields }, parts, span), parts);
 }
-function variant(tag, fields, span) { return claim(aggregate({ tag, fields }, fields, span), fields); }
+function variant(tag, fields, span) {
+  // Braun branches cache payload depth. Only the deque adds a level.
+  if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
+      tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
+    const d = Math.max(fields[0]?.[depth] ?? 0, fields[2]?.[depth] ?? 0, fields[3]?.[depth] ?? 0);
+    return claim({ tag, fields, [depth]: d }, fields);
+  }
+  return claim(aggregate({ tag, fields }, fields, span), fields);
+}
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
   const key = (x) => (typeof x === "string" ? x.codePointAt(0) : x);
@@ -1139,7 +1147,8 @@ function equal(a, b) {
   }
   if (Array.isArray(a)) return a.length === b.length && a.every((x, i) => equal(x, b[i]));
   if (a instanceof ShikiSlice) return sliceEqual(a, b);
-  // Equal trees can have different shapes after different insertions.
+  // WgBraun has one shape per length, so ordinary recursive equality
+  // below compares exactly the deque items. Map and Set can differ in shape.
   if (a.fields?.root && a.name === b.name && ["Map", "Set"].includes(CORE_COLLECTIONS.get(a.name))) {
     const x = Array.from(treeNodes(a.fields.root)), y = Array.from(treeNodes(b.fields.root));
     return x.length === y.length && x.every((n, i) => equal(n[2], y[i][2]) && equal(n[3], y[i][3]));
@@ -1558,9 +1567,23 @@ function* treeNodes(tree) {
     tree = tree.fields[5];
   }
 }
-function showCoreCollection(out, kind, { root, items }, shape) {
+function showCoreCollection(out, kind, { root }, shape) {
   out.push(kind);
-  if (kind === "Deque") return showValue(out, items, shape?.f?.items);
+  if (kind === "Deque") {
+    const items = [];
+    function fill(node, i, step) {
+      if (!node.fields.length) return;
+      const [value, , left, right] = node.fields;
+      items[i] = value;
+      fill(left, i + step, 2 * step);
+      fill(right, i + 2 * step, 2 * step);
+    }
+    fill(root, 0, 1);
+    const item = shape?.f?.root?.v?.WgBranch?.[0];
+    out.push("[");
+    showItems(out, items, x => showNested(out, x, item));
+    return out.push("]");
+  }
   const parts = shape?.f?.root?.v?.WgNode;
   out.push("{");
   showItems(out, treeNodes(root), ([, , key, value]) => {

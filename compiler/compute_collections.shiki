@@ -617,6 +617,20 @@ pub fn iter_collect[T](it: WgIter[T]) -> Array[T] {
   out
 }
 
+// Write each logical index once into a fresh, unshared Wasm array.
+fn braun_fill[T](t: WgBraun[T], out: Array[T], i: Int, step: Int) -> Array[T] {
+  match t {
+    WgTip => out,
+    WgBranch(x, _, l, r) => {
+      let left = braun_fill(l, std_write(out, i, x), i + step, step * 2)
+      braun_fill(r, left, i + step * 2, step * 2)
+    },
+  }
+}
+pub fn deque_items[T](d: WgDeque[T]) -> Array[T] {
+  match d.root { WgTip => [], WgBranch(x, n, _, _) => braun_fill(d.root, std_filled(n, x), 0, 1) }
+}
+
 // The items before `at` are filled. Returns the array and the next place.
 fn tree_fill_keys[K, V](t: WgTree[K, V], out: Array[K], at: Int) -> Array[K] {
   match t {

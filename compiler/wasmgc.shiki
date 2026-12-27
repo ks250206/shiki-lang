@@ -1033,7 +1033,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     return -1
   }
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
-  if rest == "Deque" || rest == "Heap" {
+  if rest == "Heap" {
     find("items")
   } else if rest == "Set" || rest == "EnumSet" {
     -2
@@ -1047,7 +1047,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(b.p, ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
+    if has_depth(b.p, ty) && (mode == -1 || mode == -4 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -1770,8 +1770,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = aggregate(b, xs, span, index_of(b.t, ty), nest(b, ty))
     },
     ir.Op.Variant(v, xs) => {
-      // WgTree caches the maximum depth of values and child trees.
+      // WgTree skips metadata and keys. WgBraun has only items,
+      // an integer size and children. Neither adds a level.
       let mode = match ty {
+        ir.Ty.Adt(id, _) if [PRELUDE + "::WgBraun", "<prelude>::WgBraun"].contains(b.p.adts[id].item.name) => -4,
         ir.Ty.Adt(id, _) => if [PRELUDE + "::WgTree", "<prelude>::WgTree"].contains(b.p.adts[id].item.name) { -3 } else { -1 },
         _ => -1,
       }
@@ -3955,7 +3957,7 @@ fn tree_label(p: ir.Program, t: ir.Ty) -> String {
   match t {
     ir.Ty.Adt(a, _) => {
       let name = p.adts[a].item.name
-      if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
+      if [PRELUDE + "::WgDeque", "<prelude>::WgDeque"].contains(name) { "Deque" } else if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
     },
     _ => "",
   }
@@ -3976,14 +3978,23 @@ fn tree_access(b: Body, a: Int, args: Array[ir.Ty]) -> (Body, Int, Int, Int) {
   let (x1, sig) = add_type(b.x, func_type([vt], [Val.I32]))
   let (x2, size) = add_helper(x1, sig, [], flat([raw_get(0), read(base, 0), IF_I32, raw_get(0), cast(node), read(node, 3), I32_WRAP, ELSE, i32c(0), END, END]))
   let (x3, select) = add_type(x2, func_type([vt, Val.I32], [vt]))
-  let left = flat([raw_get(0), cast(node), read(node, 6)])
-  let ops = flat([LOOP, left, call(size), ltee(2), raw_get(1), I32_EQ, IF, raw_get(0), RETURN, END, raw_get(1), raw_get(2), I32_LT_U, IF, left, lset(0), ELSE, raw_get(1), raw_get(2), I32_SUB, i32c(1), I32_SUB, lset(1), raw_get(0), cast(node), read(node, 7), lset(0), END, br(0), END, UNREACHABLE, END])
+  // After tag and depth, both variants store size at field 3.
+  // WgBranch(item, size, left, right) selects by parity, then halves.
+  let ops = if tree_label(b.p, ir.Ty.Adt(a, args)) == "Deque" {
+    flat([LOOP, raw_get(1), I32_EQZ, IF, raw_get(0), RETURN, END,
+      raw_get(1), i32c(1), I32_AND, IF, raw_get(0), cast(node), read(node, 4), lset(0),
+      ELSE, raw_get(0), cast(node), read(node, 5), lset(0), END,
+      raw_get(1), i32c(1), I32_SUB, i32c(1), I32_SHR_U, lset(1), br(0), END, UNREACHABLE, END])
+  } else {
+    let left = flat([raw_get(0), cast(node), read(node, 6)])
+    flat([LOOP, left, call(size), ltee(2), raw_get(1), I32_EQ, IF, raw_get(0), RETURN, END, raw_get(1), raw_get(2), I32_LT_U, IF, left, lset(0), ELSE, raw_get(1), raw_get(2), I32_SUB, i32c(1), I32_SUB, lset(1), raw_get(0), cast(node), read(node, 7), lset(0), END, br(0), END, UNREACHABLE, END])
+  }
   let (x4, at) = add_helper(x3, select, [(1, Val.I32)], ops)
   (Body { x: Extra { trees: x4.trees.insert(base, (size, at)), ..x4 }, ..b }, node, size, at)
 }
 
-fn tree_part(base: Int, node: Int, at: Int, i: Int, j: Int) -> Array[Int] {
-  flat([raw_get(i), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)])
+fn tree_part(base: Int, node: Int, at: Int, i: Int, field: Int) -> Array[Int] {
+  flat([raw_get(i), read(base, 1), raw_get(2), call(at), cast(node), read(node, field)])
 }
 
 fn scalar_eq(t: ir.Ty) -> Array[Int] {
@@ -4104,7 +4115,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       if eq { o = o.concat(flat([raw_get(3), raw_get(4), I32_NE, IF, i32c(0), RETURN, END])) }
       o = o.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), raw_get(4), I32_GE_U, br_if(1)]))
       for (j, part) in args.iter().enumerate() {
-        for i in 0..<2 { o = o.concat(tree_part(base, node, at, i, j)) }
+        for i in 0..<2 { o = o.concat(tree_part(base, node, at, i, if tree_label(b.p, t) == "Deque" { 2 } else { 4 + j })) }
         let (next, compare) = compare_part(b, part, eq, span)?
         b = next
         o = o.concat(compare)
@@ -4222,14 +4233,15 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       if !label.is_empty() {
         let (ready, node, size, at) = tree_access(b, a, args)
         b = ready
-        o = flat([text(b.x, label), text(b.x, "{"), raw_get(0), read(base, 1), call(size), lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END])
+        let deque = label == "Deque"
+        o = flat([text(b.x, label), text(b.x, if deque { "[" } else { "{" }), raw_get(0), read(base, 1), call(size), lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END])
         for (j, part) in args.iter().enumerate() {
           if j == 1 { o = o.concat(text(b.x, ": ")) }
           let (next, show) = printer(b, part, span)?
           b = next
-          o = o.concat(flat([tree_part(base, node, at, 0, j), i32c(1), nested_call(b, part, show)]))
+          o = o.concat(flat([tree_part(base, node, at, 0, if deque { 2 } else { 4 + j }), i32c(1), nested_call(b, part, show)]))
         }
-        o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
+        o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, if deque { "]" } else { "}" })]))
         let h = Helper { code: enter.concat(o).concat(END), ..b.x.helpers[slot_at] }
         return Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, h), ..b.x }, ..b }, id))
       }
@@ -4237,12 +4249,12 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       // The other collections of the prelude hold their items in order.
       if let Some(name) = adt.item.name.strip_prefix("<prelude>::Wg").or(adt.item.name.strip_prefix(PRELUDE + "::Wg")) {
         if name == "Iter" { o = text(b.x, "<iterator>") }
-        if name == "Deque" || name == "OrderHeap" {
+        if name == "OrderHeap" {
           if let ir.Shape.Record(fs) = adt.shape {
             let k = fs.iter().position(fn(f: ir.Field) { f.item.name == "items" }).unwrap()
             let (ready, show) = printer(b, verify.subst(fs[k].ty, args), span)?
             b = ready
-            o = flat([text(b.x, if name == "Deque" { "Deque" } else { "BinaryHeap" }), raw_get(0), read(base, k + 1), i32c(1), call(show)])
+            o = flat([text(b.x, "BinaryHeap"), raw_get(0), read(base, k + 1), i32c(1), call(show)])
           }
         }
         if !o.is_empty() {
@@ -5915,16 +5927,16 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // trap sites refer to the same virtual source as the Rust compiler.
 fn assertion_prelude() -> String {
   let mut source = ""
-  source += " ".repeat(1487 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
-  source += " ".repeat(1596 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
-  source += " ".repeat(1654 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
-  source += " ".repeat(3048 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
-  source += " ".repeat(7950 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
-  source += " ".repeat(8457 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
-  source += " ".repeat(8974 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
-  source += " ".repeat(9803 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
-  source += " ".repeat(16555 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(57702 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(1566 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
+  source += " ".repeat(1675 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
+  source += " ".repeat(1733 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
+  source += " ".repeat(3127 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
+  source += " ".repeat(8029 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
+  source += " ".repeat(8536 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
+  source += " ".repeat(9053 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9882 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(16634 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(59338 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -7060,7 +7072,7 @@ fn check_messages(p: ir.Program, wasi: Bool, moved: Array[ir.Span]) -> Result[Un
       ir.Ty.Dyn(_, _) => "a trait object",
       ir.Ty.Adt(a, _) if (!wasi && p.adts[a].affine) || moved.contains(p.adts[a].item.span) => "an affine record",
       // The order of the keys needs `value.cmp` for strings.
-      ir.Ty.Adt(_, args) if !wasi && tree_label(p, t) != "" && !args.is_empty() && inside(p, args[0], text) != "" => "a collection with String keys",
+      ir.Ty.Adt(_, args) if !wasi && tree_label(p, t) != "" && tree_label(p, t) != "Deque" && !args.is_empty() && inside(p, args[0], text) != "" => "a collection with String keys",
       _ => "",
     }
   }
@@ -7232,15 +7244,21 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       let (ready, node, size, at) = tree_access(b, a, args)
       b = ready
       o = o.concat(flat([raw_get(0), read(base, 1), call(size), ltee(3), run("charge")]))
-      let part = fn(j: Int) { flat([raw_get(0), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)]) }
-      let mut body = if args[0] == ir.Ty.String { part(0).concat(text_len(b.x)) } else { i32c(8) }
-      body = body.concat(run("charge"))
-      if args.len() > 1 {
-        let (next, code) = measured(b, h, args[1], part(1), deeper, false, span)?
+      if tree_label(b.p, t) == "Deque" {
+        let (next, code) = measured(b, h, args[0], tree_part(base, node, at, 0, 2), deeper, false, span)?
         b = next
-        body = body.concat(code)
+        o = o.concat(each(code))
+      } else {
+        let part = fn(j: Int) { flat([raw_get(0), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)]) }
+        let mut body = if args[0] == ir.Ty.String { part(0).concat(text_len(b.x)) } else { i32c(8) }
+        body = body.concat(run("charge"))
+        if args.len() > 1 {
+          let (next, code) = measured(b, h, args[1], part(1), deeper, false, span)?
+          b = next
+          body = body.concat(code)
+        }
+        o = o.concat(each(body))
       }
-      o = o.concat(each(body))
     },
     ir.Ty.Adt(a, args) => match b.p.adts[a].shape {
       ir.Shape.Record(fs) => {

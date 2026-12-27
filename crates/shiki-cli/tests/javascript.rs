@@ -1297,6 +1297,37 @@ fn trait_object_dispatch_matches_the_interpreter() {
     assert_eq!(success(run("js")), "3\n5\n0\n");
 }
 
+/// The public JS backend uses queue.mjs. Exercise the Core representation
+/// separately with both spellings of the prelude module (ADR 0452).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn core_deque_logical_order_and_depth() {
+    let temp = tempdir().unwrap();
+    let source = concat!(
+        include_str!("../src/backend/javascript/runtime.mjs"),
+        include_str!("../src/backend/javascript/basics.mjs"),
+        include_str!("../src/backend/javascript/queue.mjs"),
+        include_str!("../src/backend/javascript/views.mjs"),
+        r#"
+for (const m of ["<prelude>", "std::wasmgc_prelude"]) {
+  const tip = variant(m + "::WgTip", [], "");
+  const branch = (x, n, l = tip, r = tip) => variant(m + "::WgBranch", [x, n, l, r], "");
+  const deque = root => record(m + "::WgDeque", { root }, "");
+  const make = x => deque(branch("a", 4n, branch("b", 2n, branch(x, 1n)), branch("c", 1n)));
+  const a = make("d"), nested = deque(branch(a, 1n));
+  if (a[depth] !== 1 || nested[depth] !== 2 || !equal(a, make("d")) || equal(a, make("x")))
+    throw Error(m);
+  console.log(display(a, {f:{root:{v:{WgBranch:["c"]}}}}), display(nested), display(deque(tip)));
+}
+"#
+    );
+    fs::write(temp.path().join("deque.mjs"), source).unwrap();
+    assert_eq!(
+        node(temp.path(), "import './deque.mjs'"),
+        "Deque['a', 'b', 'c', 'd'] Deque[Deque[\"a\", \"b\", \"c\", \"d\"]] Deque[]\n".repeat(2)
+    );
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
 fn nested_collection_branches_share_the_interpreter_cursor_limit() {

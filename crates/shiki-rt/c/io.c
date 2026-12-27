@@ -138,9 +138,17 @@ static int tree_width(Slot v) {
   const char *name = display_name(v.owner);
   return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
 }
-// The prelude records of Deque and BinaryHeap keep their items in the last field.
-static const char *queue_name(const char *name) {
-  return !strcmp(name, "@WgDeque") ? "Deque" : !strcmp(name, "@WgKeyHeap") ? "BinaryHeap" : NULL;
+// ADR 0452. WgBranch(item, size, left, right) is private storage.
+// Comparison, hashing, message measurement and display see only the items.
+static int is_deque(Slot v) {
+  return v.kind == RECORD && v.u.len == 1 && !strcmp(display_name(v.owner), "@WgDeque");
+}
+static Slot deque_at(Slot t, size_t i) {
+  while (i) {
+    t = project(t, i % 2 ? 2 : 3);
+    i = (i - 1) / 2;
+  }
+  return project(t, 0);
 }
 static int prepare_order(Counts *counts, Slot t);
 static int prepare_collection(Counts *counts, Slot v) {
@@ -151,6 +159,10 @@ static size_t tree_size(Slot t) {
   return t.word ? (size_t)t.owner->fields[1].word : 0;
 }
 static size_t logical_len(Slot v) {
+  if (is_deque(v)) {
+    Slot t = project(v, 0);
+    return t.word ? (size_t)project(t, 1).word : 0;
+  }
   int width = tree_width(v);
   return width ? width * tree_size(v.owner->fields[0]) : v.u.len;
 }
@@ -159,6 +171,7 @@ static Slot logical_field(Slot v, size_t i) {
   if (pair_storage(v) && v.kind == ARRAY) return pair_at(v, i);
   if (pair_storage(v) && v.kind == VARIANT) return pair_part(v, i);
   int width = tree_width(v);
+  if (is_deque(v)) return deque_at(project(v, 0), i);
   if (!width && (v.kind == RECORD || v.kind == VARIANT)) return project(v, i);
   if (!width) return array_item(v, i);
   Slot t = v.owner->fields[0];
@@ -267,11 +280,10 @@ static int show(Sink *file, Slot root) {
       continue;
     }
     if (v.kind == RECORD && display_name(v.owner)) {
-      const char *queue = queue_name(display_name(v.owner));
-      if (queue) {
-        put_string(queue, file);
+      if (!strcmp(display_name(v.owner), "@WgKeyHeap")) {
+        put_string("BinaryHeap", file);
         // A heap keeps its best item last, and displays it first.
-        c->back = !strcmp(queue, "BinaryHeap");
+        c->back = 1;
         c->v = logical_field(v, v.u.len - 1);
         continue;
       }
@@ -286,17 +298,18 @@ static int show(Sink *file, Slot root) {
         continue;
       }
     }
-    int width = tree_width(v);
+    int deque = is_deque(v);
+    int width = deque ? 1 : tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
-      if (!c->i) put_string(width == 2 ? "Map{" : "Set{", file);
+      if (!c->i) put_string(deque ? "Deque[" : width == 2 ? "Map{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);
         Cursor child = {logical_field(v, c->i++), 0, NULL, 0};
         stack[++top] = child;
         continue;
       }
-      put_byte('}', file);
+      put_byte(deque ? ']' : '}', file);
       if (!top) break;
       --top;
       continue;

@@ -1,0 +1,39 @@
+// ADR 0452. Change n to 25000 or 50000 for the smaller samples.
+// Both growing queues are shared across the updates. Then rotate each
+// full queue through both ends before draining it in the opposite order.
+fn main() effects { Console } {
+  let n = 100000
+  let mut a: Deque[Int] = Deque.new()
+  let mut b: Deque[Int] = Deque.new()
+  for i in 0..<n {
+    let old_a = a
+    let old_b = b
+    a = a.push_front(i)
+    b = b.push_back(i)
+    assert old_a.len() == i && old_b.len() == i
+  }
+  let saved_a = a
+  let saved_b = b
+  let mut sum = 0
+  for i in 0..<n {
+    let (x, left) = a.push_front(i + n).pop_back().unwrap()
+    let (y, right) = b.pop_front().unwrap()
+    a = left
+    b = right.push_back(i + n)
+    assert x == i && y == i
+    sum += x + y
+  }
+  for i in 0..<n {
+    let (x, left) = a.pop_front().unwrap()
+    let (y, right) = b.pop_back().unwrap()
+    a = left
+    b = right
+    assert x == 2 * n - 1 - i && y == x
+    sum += x + y
+  }
+  assert a.is_empty() && b.is_empty()
+  assert saved_a.front() == Some(n - 1) && saved_b.back() == Some(n - 1)
+  assert saved_a.back() == Some(0) && saved_b.front() == Some(0)
+  assert sum == 2 * n * (2 * n - 1)
+  println(sum)
+}

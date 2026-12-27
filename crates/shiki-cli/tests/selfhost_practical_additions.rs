@@ -75,11 +75,9 @@ impl Cli {
             assert_eq!(text(out), expected, "{target}");
         }
         // The Stage 2 compiler itself accepts the program for Core, without
-        // the driver's fallback to the older native backend. A program with
-        // a queue always takes that fallback, whose queue does not copy the
-        // rest when it removes the first item.
+        // the driver's fallback to the older native backend.
         #[cfg(not(shiki_embedded_stage2))]
-        if !body.contains("Deque") {
+        {
             let exe = self.dir.path().join("core.exe");
             let out = Command::new(self.dir.path().join("stage.exe"))
                 .current_dir(self.dir.path())

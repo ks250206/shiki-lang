@@ -551,8 +551,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       }
       return Ok(ir.Ty.Tensor(types.show(args[0]), axes))
     },
-    // Removing the first item of the prelude's queue copies the rest. Only
-    // the Wasm targets (ADR 0359) and native programs (ADR 0362) use it.
+    // Native and Wasm use the shared Braun tree (ADR 0452). JS has
+    // its own persistent queue in the full runtime.
     Ty.TyDeque(_) if !table.wasm && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),

@@ -1,0 +1,65 @@
+@derive(Eq)
+struct Batch { queue: Deque[Int] }
+
+@derive(Eq)
+enum Event { Pending(Batch), Done }
+
+fn main() effects { Console } {
+  let mut a: Deque[Int] = Deque.new()
+  let mut b: Deque[Int] = Deque.new()
+  assert a.pop_front() == None && b.pop_back() == None
+  for i in 0..<17 {
+    a = a.push_back(i)
+    b = b.push_front(16 - i)
+  }
+  let snapshot = a
+  let before = b.iter()
+  let c = b.push_front(-1).push_back(17).pop_front().unwrap().1.pop_back().unwrap().1
+  assert a == b && b == c && !(a != c)
+  assert a.len() == 17 && c.front() == Some(0) && c.back() == Some(16)
+  assert a.get(-1) == None && b.get(17) == None
+  assert c.iter().collect() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  let rebuilt = c.iter().to_deque()
+  assert rebuilt == a && Deque.from(c.iter().collect()) == a
+  let mut index = 0
+  for x in rebuilt {
+    assert x == index && a.get(index) == Some(x)
+    index += 1
+  }
+  assert index == 17
+  let left = Pending(Batch { queue: a })
+  let right = Pending(Batch { queue: c })
+  assert left == right && left != Done
+  let nested = Deque.new().push_front(a).push_back(b)
+  assert nested == Deque.new().push_back(c).push_front(rebuilt)
+  let first = Map.new().insert(3, "c").insert(1, "a").insert(2, "b")
+  let second = Map.new().insert(1, "a").insert(2, "b").insert(3, "c")
+  assert Deque.new().push_front(first) == Deque.new().push_back(second)
+  println((a, b, c))
+  println(format("{} {:?}", a, c))
+  println(left)
+  println(nested)
+  println(Deque.new().push_front("b").push_front("a"))
+  println(Deque.new().push_back('x').push_front('y'))
+  for i in 0..<64 {
+    let old = a
+    let (x, rest) = a.push_front(i).pop_back().unwrap()
+    assert old.back() == Some(x)
+    a = rest
+    let (y, tail) = b.push_back(i).pop_front().unwrap()
+    assert y == (if i < 17 { i } else { i - 17 })
+    b = tail
+  }
+  assert before.collect() == snapshot.iter().collect()
+  assert snapshot == c && nested.front() == Some(snapshot)
+  assert a != b && a != snapshot
+  assert a.front() == Some(63) && b.back() == Some(63)
+  println((a, b, snapshot))
+  while let Some((x, rest)) = a.pop_back() {
+    assert Some(x) == b.front()
+    a = rest
+    b = b.pop_front().unwrap().1
+  }
+  assert a.is_empty() && a == b
+  println(a)
+}

@@ -1915,6 +1915,25 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn deque_traversal_across_tree_levels() {
+    compare_default(
+        r#"fn main() effects { Console } {
+  let mut q: Deque[Int] = Deque.new()
+  for i in 0..<100000 { q = q.push_front(i) }
+  let mut count = 0
+  for x in q {
+    assert x == 99999 - count
+    count += 1
+  }
+  println(count)
+  println(q.front())
+  println(Deque.new().push_front("a").push_back("b").iter().collect())
+}"#,
+        "",
+    );
+}
+
+#[test]
 fn persistent_ordered_collections() {
     for name in ["ordered", "persistent"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));

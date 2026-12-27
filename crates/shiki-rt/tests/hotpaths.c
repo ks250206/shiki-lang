@@ -93,6 +93,75 @@ static void dense_arrays(Context *ctx, Frame *f, U kind) {
 
 static Slot number(int64_t n) { return (Slot){.kind = INTEGER, .word = n}; }
 
+// ADR 0452. Two independent owners and a shared snapshot. A nontrivial
+// parity path distinguishes logical order from tree traversal order.
+static Slot braun(Context *ctx, Frame *f, Site *s, Slot tip, int i, int step, int n) {
+  if (!n) return retain(f, tip);
+  Slot left = braun(ctx, f, s, tip, i + step, 2 * step, n / 2);
+  Slot right = braun(ctx, f, s, tip, i + 2 * step, 2 * step, (n - 1) / 2);
+  f->slots[0] = number(i);
+  f->slots[1] = number(n);
+  f->slots[2] = left;
+  f->slots[3] = right;
+  assert(!shiki_rt_value(ctx, f, s, VARIANT));
+  release(f, &f->slots[2]);
+  release(f, &f->slots[3]);
+  Slot result = take(&f->slots[4]);
+  assert(!depth(result));
+  return result;
+}
+
+static void deques(Context *ctx) {
+  Counts counts = {0};
+  Site params = {.imm = 5};
+  Frame *f = shiki_rt_frame(ctx, NULL, NULL, &counts, &params);
+  Site *s = calloc(1, sizeof(Site) + sizeof(U) + 16);
+  assert(f && s);
+  s->dst = s->n = 1;
+  memcpy(s->ids + 1, "@WgDeque", 9);
+  Site *branch = calloc(1, sizeof(Site) + 4 * sizeof(U) + 8);
+  assert(branch);
+  branch->imm = 1;
+  branch->n = branch->dst = 4;
+  for (U k = 0; k < 4; ++k) branch->ids[k] = k;
+  memcpy(branch->ids + 4, "@braun", 7);
+  Site *empty = calloc(1, sizeof(Site) + 8);
+  assert(empty);
+  memcpy(empty->ids, "@braun", 7);
+  assert(!shiki_rt_value(ctx, f, empty, VARIANT));
+  Slot tip = take(&f->slots[0]);
+  assert(!depth(tip));
+  Slot q[2];
+  for (int j = 0; j < 2; ++j) {
+    f->slots[0] = braun(ctx, f, branch, tip, 0, 1, 9);
+    assert(!shiki_rt_value(ctx, f, s, RECORD));
+    release(f, &f->slots[0]);
+    q[j] = take(&f->slots[1]);
+    assert(depth(q[j]) == 1 && logical_len(q[j]) == 9);
+    for (int i = 0; i < 9; ++i) assert(logical_field(q[j], i).word == i);
+  }
+  release(f, &tip);
+  Slot snapshot = retain(f, q[0]);
+  release(f, &q[0]);
+  int64_t cmp;
+  uint64_t x, y;
+  assert(value_compare(&counts, snapshot, q[1], 0, &cmp) && !cmp);
+  assert(hash_key(&counts, snapshot, &x) && hash_key(&counts, q[1], &y) && x == y);
+  Sink sink = {.counts = &counts};
+  const char expected[] = "Deque[0, 1, 2, 3, 4, 5, 6, 7, 8]";
+  assert(show(&sink, snapshot) && sink.used == sizeof(expected) - 1);
+  assert(!memcmp(sink.buffer, expected, sink.used));
+  free(sink.buffer);
+  release(f, &snapshot);
+  release(f, &q[1]);
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  free(s);
+  free(branch);
+  free(empty);
+  assert(counts.alloc_count == counts.free_count);
+  assert(counts.alloc_count + counts.retain_count == counts.release_count);
+}
+
 static void change(Frame *f, Slot *tree, Slot k, Slot v, int remove) {
   Slot result;
   assert(edit_tree(f, *tree, 1, k, v, remove, &result) == 1);
@@ -1417,6 +1486,7 @@ int main(void) {
   Counts counts = {0};
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  deques(&ctx);
   ad_tapes(&ctx, root);
   maps(root);
   bounded_probes(root);

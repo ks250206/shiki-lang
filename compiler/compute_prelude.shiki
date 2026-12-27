@@ -146,7 +146,7 @@ pub fn text_set[T](s: WgSet[T]) -> String {
   for i in 0..<xs.len() { out += (if i > 0 { ", " } else { "" }) + intrinsic_fixed_nested(xs[i]) }
   out + "}"
 }
-pub fn text_deque[T](d: WgDeque[T]) -> String { "Deque" + text_array(d.items) }
+pub fn text_deque[T](d: WgDeque[T]) -> String { "Deque" + text_array(deque_items(d)) }
 pub fn text_heap[T](h: WgOrderHeap[T]) -> String { "BinaryHeap" + text_array(h.items) }
 pub fn intrinsic_fixed_named[T](x: T) -> String { "" }
 pub fn text_named[T](x: T) -> String { intrinsic_fixed_named(x) }
