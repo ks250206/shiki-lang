@@ -326,7 +326,7 @@ Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one p
 
 ## Native servers and databases
 
-`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db`, and the modules `std.net`, `std.http`, `std.web`, `std.sql` and `std.db` built on them, run in standalone executables on Linux, macOS and Windows. The Windows tests cover loopback connections and local databases. The executable contains SQLite and the TLS implementation, so the target machine needs no other library.
+`Tcp`, `Udp`, `Dns`, `Http`, `Https`, `WebSocket`, `Sql` and `Db`, and the modules `std.net`, `std.http`, `std.web`, `std.sql` and `std.db` built on them, run in standalone executables on Linux, macOS and Windows. The Windows tests cover loopback connections and local databases. CI does not yet run a dedicated `selfhost_net` job on macOS. The executable contains SQLite and the TLS implementation, so the target machine needs no other library.
 
 ```shiki title="server.shiki"
 module main

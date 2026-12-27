@@ -1135,6 +1135,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0446](specification/0446-v013-final-gate-and-measurements.md) | v0.13.0 の最終検査、Stage 2 の Core インスタンス数と性能測定 |
 | [ADR 0447](specification/0447-wasm-matrix-policy-and-target-support.md) | Wasm マトリクスの権限とスタック、合格必須リスト、対応表の整合検証 |
 | [ADR 0448](specification/0448-js-host-runtime-error-elimination.md) | JavaScript のホスト操作、ポリシー検証と未対応操作のビルド時診断 |
+| [ADR 0449](specification/0449-windows-native-basic-hosts-and-net-ci.md) | Windows の Native Core の基本ホスト操作とネットワーク CI |
 
 ## 15. 保留事項
 

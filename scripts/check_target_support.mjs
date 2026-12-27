@@ -34,7 +34,6 @@ const host = 'crates/shiki-host-providers/'
 const dispatch = [
   ['sparse', 'js', 'partial', js + 'linalg.mjs', 'Linear.spmv', tests + 'lang_js_dx_batch.rs', 'sparse.mul('],
   ['compress', 'js', 'partial', js + 'compress.mjs', 'Compress.gzip_compress', tests + 'lang_js_dx_batch.rs', 'compress.gzip_compress('],
-  ['uuid', 'js', 'partial', js + 'digest.mjs', 'Uuid.parse', tests + 'lang_js_dx_batch.rs', 'uuid.parse('],
   ['net', 'native', 'full', host + 'src/tcp.rs', 'Tcp.exchange', host + 'tests/executor.rs', 'shiki_host_v2_tcp_exchange('],
   ['sql', 'native', 'full', host + 'src/sql.rs', 'Sql.query_int', tests + 'fixtures/native_net/database.shiki', 'Sql.query_int('],
   ['sys', 'native', 'partial', 'crates/shiki-rt/c/host_ops.c', 'Sys.platform', 'crates/shiki-rt/tests/host_ops.c', 'ok("Sys.platform"'],
@@ -144,17 +143,68 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
   for (const column of ['wasm_gc', 'js']) expect('sys', column, 'partial')
   for (const helper of ['signal_number', 'exit_status'])
     evidence('crates/shiki-syntax/std/sys.shiki', 'pub fn ' + helper + '(')
+  const lower = read(js + 'lower.rs')
   for (const name of ['cholesky', 'lu']) {
     const builtin = 'Linear.sparse_' + name
     evidence('crates/shiki-syntax/std/sparse.shiki', builtin + '(')
-    if (read(js + 'lower.rs').includes('"' + builtin + '"')) errors.push('review JS support for ' + builtin)
+    if (lower.includes('"' + builtin + '"')) errors.push('review JS support for ' + builtin)
     operation('sparse', 'js', name, 'no')
   }
-  operation('uuid', 'js', 'v7', 'full')
-  evidence(js + 'digest.mjs', 'case "Uuid.v7"')
-  evidence(tests + 'lang_js_dx_batch.rs', 'uuid.v7(')
+  for (const name of ['parse', 'bytes', 'from_bytes', 'v7']) {
+    operation('uuid', 'js', name, 'full')
+    evidence(js + 'digest.mjs', 'case "Uuid.' + name + '"')
+    evidence(tests + 'lang_js_dx_batch.rs', name === 'bytes' ? 'parsed.to_bytes(' : 'uuid.' + name + '(')
+  }
+  // The std.uuid probe formats a value. The granted environment example
+  // exercises the host call made by uuid.v4 on both WASI command targets.
+  const environment = 'examples/environment.shiki'
+  evidence('crates/shiki-syntax/std/uuid.shiki', 'await Uuid.v4(')
+  evidence(environment, 'await Uuid.v4(')
+  if (manifest.inputs.find(input => input.path === environment)?.grants?.random !== true)
+    errors.push('uuid.v4: missing random grant')
+  for (const column of ['wasm', 'wasip2']) {
+    expect('uuid', column, 'full')
+    operation('uuid', column, 'v4', 'full')
+    passed(environment + '@' + targets[column])
+  }
+  for (const [slug, op] of [['uuid', 'Uuid.v4'], ['random', 'Random.bytes'],
+    ['env', 'Env.get'], ['env', 'Env.list'], ['web', 'Http.request']]) {
+    expect(slug, 'js', slug === 'web' ? 'partial' : 'full')
+    evidence(js + 'lower.rs', '"' + op + '"')
+    evidence(js + 'host.mjs', '"' + op + '"')
+    evidence(tests + 'javascript.rs', 'await ' + op + '(')
+    if (slug !== 'web') {
+      expect(slug, 'native', 'full')
+      evidence('crates/shiki-rt/c/host_ops.c', '"' + op + '"')
+      evidence(tests + 'windows_native_hosts.rs', 'await ' + op + '(')
+    }
+  }
+  operation('uuid', 'js', 'v4', 'full')
+  operation('web', 'js', 'request', 'full')
+  evidence('crates/shiki-syntax/std/web.shiki', 'await Http.request(')
+  for (const [slug, name, op] of [['web', 'https', 'Https.request'],
+    ['compress', 'zstd_compress', 'Compress.zstd_compress'],
+    ['compress', 'zstd_decompress', 'Compress.zstd_decompress']]) {
+    operation(slug, 'js', name, 'no')
+    evidence('crates/shiki-syntax/std/' + slug + '.shiki', op + '(')
+    if (lower.includes('"' + op + '"')) errors.push('review JS support for ' + op)
+  }
+  for (const slug of ['ulid', 'nanoid']) {
+    expect(slug, 'js', 'full')
+    evidence('crates/shiki-syntax/std/' + slug + '.shiki', 'await Random.bytes(')
+  }
+  expect('crypto', 'js', 'full')
+  expect('jwt', 'js', 'full')
+  evidence(tests + 'javascript.rs', 'include_str!("fixtures/jwt.shiki")')
+  for (const algorithm of ['rs256', 'es256']) {
+    for (const action of ['sign', 'verify']) {
+      const op = '"Crypto.' + algorithm + '_' + action + '"'
+      evidence(js + 'lower.rs', op)
+      evidence(js + 'crypto.mjs', 'case ' + op)
+      evidence(tests + 'fixtures/jwt.shiki', 'jwt.' + action + '_' + algorithm + '(')
+    }
+  }
   operation('sparse', 'js', 'mul', 'full')
-  operation('uuid', 'js', 'parse', 'full')
   operation('compress', 'js', 'gzip_compress', 'full')
   operation('compress', 'js', 'gzip_reader', 'no')
   passed('tests/conformance/crypto.shiki@wasm-gc')

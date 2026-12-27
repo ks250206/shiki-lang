@@ -241,8 +241,9 @@ console.log(await read("sample.txt")); // こちらは Err
 - `std.regex` はインタプリタの正規表現エンジンと同じ意味で動きます。空一致の進め方、繰り返しの中の捕獲、大文字と小文字の同一視、`(?x)`・`(?R)`・`(?-u)` などのフラグ、Unicode のプロパティ、入れ子の深さ 64 と大きさの上限、置換の `$1`・`${name}` の扱いを再現します。JavaScript の正規表現で同じ結果になるパターンはそのまま実行し、意味が異なるパターン（空文字列に一致しうる部分の繰り返しなど）は同梱の NFA で実行します。JavaScript の正規表現の `v` フラグを使うので、Node.js 20 以降か同等のブラウザが必要です。`Age`・`Grapheme_Cluster_Break`・`Sentence_Break`・`Word_Break` と、JavaScript が扱えない一部の真偽値プロパティ（`Other_Alphabetic` など）を使うパターンは、実行時に内部エラーになります。Unicode の版がインタプリタと異なる文字では、プロパティの判定が異なることがあります。
 - `std.crypto`（ハッシュ、HMAC、HKDF、PBKDF2、AES-GCM、Ed25519、RS256、ES256）は Node.js の `node:crypto` で実行します。ES256 は署名ごとに新しい乱数を使うため、署名のバイト列は毎回変わります（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。ブラウザでは実行時に `SHK-B001` になります。
 - `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。
+- `std.uuid`・`std.ulid`・`std.nanoid` で `Uuid.v4` や `Random.bytes` を使って ID を生成するには、ポリシーで `random: true` を指定します。
 
-複素数（`Complex` を返す `std.linalg.eig` を含む）、疎行列の `Linear.*`（`std.sparse` など）、`std.uuid`・`std.ulid`・`std.nanoid` などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+複素数（`Complex` を返す `std.linalg.eig` を含む）や疎行列の LU 分解・Cholesky 分解は未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
 
 [自動微分](../autodiff/)（`grad`・`value_and_grad`・`hvp`・`second_derivative`）も使えます。`F64`、`Array[F64]`、テンソル、それらを入れた構造体とタプルを微分でき、F32・F16・BF16 のテンソルの丸め、勾配・ヘッセ行列とベクトルの積の値、`Err` の文言とテープの上限までインタプリタと同じです（[ADR 0184](https://github.com/ks250206/shiki-lang/blob/main/specification/0184-javascript-autodiff.md)）。微分する関数を含むプログラムでは `F64` の演算が実行時ライブラリを通るため、微分しないプログラムより少し遅くなります。複素数と FFT は微分の有無によらず未対応です。
 

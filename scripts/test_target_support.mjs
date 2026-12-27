@@ -90,6 +90,11 @@ test('detects status drift, unverified operations and unexplained WASI divergenc
   for (const [slug, column, patch, expected] of [
     ['safetensors', 'wasip2', { status: 'full' }, /safetensors\/wasip2: full support/],
     ['net', 'js', { status: 'full' }, /net\/js: expected no/],
+    ['uuid', 'js', { status: 'partial' }, /uuid\/js: expected full/],
+    ['uuid', 'wasm', { operations: { v4: 'no' } }, /uuid\/wasm: expected v4 to be full/],
+    ['env', 'native', { status: 'no' }, /env\/native: expected full/],
+    ['web', 'js', { operations: { https: 'full' } }, /expected https to be no/],
+    ['compress', 'js', { operations: { zstd_compress: 'full' } }, /expected zstd_compress to be no/],
     ['crypto', 'native', { status: 'no' }, /crypto\/native: expected full/],
     ['net', 'wasip2', { operations: { dns_resolve: 'no' } }, /expected dns_resolve to be full/],
     ['sys', 'js', { operations: { unknown: 'full' } }, /unknown: no operation evidence/],
@@ -105,4 +110,32 @@ test('detects status drift, unverified operations and unexplained WASI divergenc
     }
     assert.match(checkTargetSupport({ support, report }).join(' '), expected)
   }
+})
+
+test('UUID generation requires the grant and a passing run on each WASI target', () => {
+  const manifest = JSON.parse(read('tests/wasm-matrix/manifest.json'))
+  const input = 'examples/environment.shiki'
+  manifest.inputs.find(row => row.path === input).grants.random = false
+  const bad = structuredClone(report)
+  for (const target of ['wasm', 'wasip2:cli'])
+    bad.results.find(row => row.id === input + '@' + target).run.exit = 1
+  const errors = checkTargetSupport({ manifest, report: bad })
+  assert.ok(errors.includes('uuid.v4: missing random grant'))
+  for (const target of ['wasm', 'wasip2:cli'])
+    assert.ok(errors.includes(input + '@' + target + ': missing passing execution'))
+})
+
+test('host and crypto claims require matching dispatch and executable fixtures', () => {
+  const errors = checkTargetSupport({
+    report,
+    read: path => {
+      const source = read(path)
+      if (path.endsWith('/lower.rs')) return source.replace('"Http.request"', '"Https.request"')
+      if (path.endsWith('/crypto.mjs')) return source.replace('case "Crypto.rs256_sign"', '')
+      if (path.endsWith('/windows_native_hosts.rs')) return source.replaceAll('await Env.list(', '')
+      return source
+    },
+  }).join('\n')
+  for (const op of ['Http.request', 'Https.request', 'Crypto.rs256_sign', 'Env.list'])
+    assert.ok(errors.includes(op), errors)
 })

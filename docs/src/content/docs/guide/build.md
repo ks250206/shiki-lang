@@ -258,7 +258,7 @@ Ok(())
 
 ## ネイティブのサーバーとデータベース
 
-`Tcp`・`Udp`・`Dns`・`Http`・`Https`・`WebSocket`・`Sql`・`Db` と、それらを使う `std.net`・`std.http`・`std.web`・`std.sql`・`std.db` は、Linux、macOS、Windows の単体の実行ファイルでも動きます。Windows ではループバック接続とローカルのデータベースで動作を確認しています。SQLite と TLS の実装は実行ファイルに入るため、配布先に別のライブラリは要りません。
+`Tcp`・`Udp`・`Dns`・`Http`・`Https`・`WebSocket`・`Sql`・`Db` と、それらを使う `std.net`・`std.http`・`std.web`・`std.sql`・`std.db` は、Linux、macOS、Windows の単体の実行ファイルでも動きます。Windows ではループバック接続とローカルのデータベースで動作を確認しています。macOS では、まだ `selfhost_net` を専用の CI ジョブで実行していません。SQLite と TLS の実装は実行ファイルに入るため、配布先に別のライブラリは要りません。
 
 ```shiki title="server.shiki"
 module main
