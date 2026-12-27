@@ -1943,6 +1943,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))) &&
              !(op == RECORD && !strcmp(data, "@WgKeyHeap")))
       ++d;
+    // Named cases count their logical payload record even when flattened.
+    if (op == VARIANT && *data == ':') ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;
     Desc desc;

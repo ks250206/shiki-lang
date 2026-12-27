@@ -962,7 +962,7 @@ fn moves(start: Body, e: ir.Edge) -> Body {
 // A tracked number counts as the number it stands for (ADR 0370).
 fn has_depth(p: ir.Program, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(id, _) => !unit_enum(p, t) && !p.adts[id].item.name.starts_with(ad.MODULE),
+    ir.Ty.Adt(id, _) => !p.adts[id].item.name.starts_with(ad.MODULE),
     ir.Ty.Array(_) => true,
     ir.Ty.Slice(_) => true,
     _ => false,
@@ -1005,6 +1005,12 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     _ if is_cell(b.p, t) => {
       ops = i32c(1)
     },
+    ir.Ty.Adt(id, _) if i == ENUM_TAG => {
+      ops = i32c(1)
+      for k in ir.named_variants(b.p.adts[id]) {
+        ops = ops.concat(flat([raw_get(0), i32c(k), I32_EQ, I32_ADD]))
+      }
+    },
     ir.Ty.Adt(id, _) => {
       let k = match b.p.adts[id].shape {
         ir.Shape.Enum(_) => 1,
@@ -1021,7 +1027,8 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     ir.Ty.Array(e) => {
       ops = ops.concat(flat([DROP, i32c(1), lset(1)]))
       if has_depth(b.p, e) && !pair(b.p, e) {
-        ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i), AS_NON_NULL]))
+        ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i)]))
+        if is_ref(value_of(b.t, e)) { ops = ops.concat(AS_NON_NULL) }
         let (b2, inner) = depth_fn(b, e)
         b = b2
         ops = ops.concat(flat([call(inner), i32c(1), I32_ADD, ltee(3), raw_get(1), I32_GT_U, IF, raw_get(3), lset(1), END, raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END]))
@@ -1035,7 +1042,8 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
 }
 
 // How a record counts its depth: one above its deepest field (-1), the
-// depth of field k (k), or 1 (-2).
+// depth of field k (k), or 1 (-2). A named variant adds two levels
+// (-5), including the logical payload record.
 fn nest(b: Body, ty: ir.Ty) -> Int {
   let id = match ty {
     ir.Ty.Adt(id, _) => id,
@@ -1074,7 +1082,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(b.p, ty) && (mode == -1 || mode == -4 || mode == -3 && i >= 3) || mode == i {
+    if has_depth(b.p, ty) && (mode == -1 || mode == -5 || mode == -4 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -1083,9 +1091,9 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
       b = put(b, [lset(max), END])
     }
   }
-  if mode == -1 {
+  if mode == -1 || mode == -5 {
     b = lget(b, max)
-    b = put(b, [i32c(1), I32_ADD, lset(max)])
+    b = put(b, [i32c(if mode == -5 { 2 } else { 1 }), I32_ADD, lset(max)])
   } else if mode == -2 {
     b = put(b, [i32c(1), lset(max)])
   }
@@ -1819,6 +1827,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       // WgTree skips metadata and keys. WgBraun has only items,
       // an integer size and children. Neither adds a level.
       let mode = match ty {
+        ir.Ty.Adt(id, _) if match b.p.adts[id].shape { ir.Shape.Enum(vs) => vs[v].named_fields, _ => false } => -5,
         ir.Ty.Adt(id, _) if [PRELUDE + "::WgBraun", "<prelude>::WgBraun"].contains(b.p.adts[id].item.name) => -4,
         ir.Ty.Adt(id, _) => if [PRELUDE + "::WgTree", "<prelude>::WgTree"].contains(b.p.adts[id].item.name) { -3 } else { -1 },
         _ => -1,
@@ -2180,8 +2189,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return Ok(put(get(b, xs[0]), [I64_REINTERPRET]))
       }
       if name == "enum.ordinal" {
-        if unit_enum(b.p, local_ty(b, xs[0])) { return Ok(put(get(b, xs[0]), [I64_EXTEND_U])) }
-        return Ok(put(get(b, xs[0]), [read(idx(b, xs[0]), 0), I64_EXTEND_U]))
+        return Ok(put(get(b, xs[0]), [read_tag(idx(b, xs[0])), I64_EXTEND_U]))
       }
       if name == "value.eq" || name == "value.cmp" {
         let eq = name == "value.eq"
@@ -3418,10 +3426,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   }
   let checked = match o {
     ir.Op.Index(_, _) | ir.Op.Concat(_, _) => false,
-    _ => match d.ty {
-      ir.Ty.Array(e) => has_depth(b.p, e) && !in_prelude(b),
-      _ => false,
-    },
+    _ => deep_items(b, d.ty),
   }
   if checked {
     let (b2, depth) = depth_fn(b, d.ty)
@@ -3793,9 +3798,11 @@ fn capacity(b: Body, w: Int, ty: ir.Ty) -> Body {
   if pairs(b.p, ty) { put(len, [i32c(1), I32_SHR_U]) } else { len }
 }
 
+// An array of unit enums cannot overflow by itself. Its depth still
+// includes the enum leaf when nested in another aggregate.
 fn deep_items(b: Body, ty: ir.Ty) -> Bool {
   match ty {
-    ir.Ty.Array(e) => has_depth(b.p, e) && !in_prelude(b),
+    ir.Ty.Array(e) => has_depth(b.p, e) && index_of(b.t, e) != ENUM_TAG && !in_prelude(b),
     _ => false,
   }
 }
@@ -7358,7 +7365,7 @@ fn scalar_bytes(p: ir.Program, t: ir.Ty) -> Int {
     ir.Ty.Unit | ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Char => 8,
     ir.Ty.Adt(id, _) => {
       let name = p.adts[id].item.name
-      if unit_enum(p, t) || is_quantity_adt(name) { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
+      if is_quantity_adt(name) { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
     },
     _ => 0,
   }
@@ -7373,6 +7380,17 @@ fn measured(b: Body, h: wasm_tasks.Host, t: ir.Ty, value: Array[Int], depth: Arr
   }
   if t == ir.Ty.String || t == ir.Ty.Octets {
     return Ok((b, flat([value, if t == ir.Ty.String { text_len(b.x) } else { ARRAY_LEN }, charge])))
+  }
+  // A unit tag costs only its enclosing slot. Empty named cases
+  // still have a logical payload slot.
+  if index_of(b.t, t) == ENUM_TAG {
+    let mut code: Array[Int] = []
+    if let ir.Ty.Adt(id, _) = t {
+      for k in ir.named_variants(b.p.adts[id]) {
+        code = code.concat(flat([value, i32c(k), I32_EQ, charge]))
+      }
+    }
+    return Ok((b, code))
   }
   let (b, id) = message_size(b, h, t, span)?
   // The end of a long list needs no stack.
@@ -7426,9 +7444,10 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       o = o.concat(flat([count, ltee(3), i32c(bytes + 1), [0x6c], run("charge")]))
       if bytes == 0 {
         let value = if slice { flat([raw_get(0), read(base, 0), raw_get(0), read(base, 1), raw_get(2), I32_ADD, array_get(array)]) } else { flat([raw_get(0), raw_get(2), array_get(array)]) }
-        let (next, code) = measured(b, h, item, value.concat(AS_NON_NULL), deeper, false, span)?
+        let item_value = if is_ref(value_of(b.t, item)) { value.concat(AS_NON_NULL) } else { value }
+        let (next, code) = measured(b, h, item, item_value, deeper, false, span)?
         b = next
-        o = o.concat(each(code))
+        if !code.is_empty() { o = o.concat(each(code)) }
       }
     },
     ir.Ty.Adt(a, args) if !tree_label(b.p, t).is_empty() => {
@@ -7460,11 +7479,13 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       },
       ir.Shape.Enum(vs) => {
         for (k, v) in vs.iter().enumerate() {
-          if v.fields.is_empty() { continue }
+          if v.fields.is_empty() && !v.named_fields { continue }
           let variant = variant_index(b.t, t, k)
-          let (next, code) = measured_fields(b, h, v.fields, args, fn(j: Int) { flat([raw_get(0), cast(variant), read(variant, j + 2)]) }, deeper, span)?
+          let depth = if v.named_fields { deeper.concat(i32c(1)).concat(I32_ADD) } else { deeper }
+          let payload = if v.named_fields { i32c(1).concat(run("charge")) } else { [] }
+          let (next, code) = measured_fields(b, h, v.fields, args, fn(j: Int) { flat([raw_get(0), cast(variant), read(variant, j + 2)]) }, depth, span)?
           b = next
-          o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF, code, RETURN, END]))
+          o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF, payload, code, RETURN, END]))
         }
       },
     },

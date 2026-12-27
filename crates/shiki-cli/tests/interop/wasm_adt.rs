@@ -15,6 +15,7 @@ pub enum Reply {
   Missing
   Found(SampleData)
   Pair(Int, String)
+  Named { b: Int, a: String }
   Offline
 }
 
@@ -83,6 +84,8 @@ fn wit_describes_nested_records_and_variant_payloads() {
         "variant reply {",
         "found(sample-data)",
         "pair(tuple<s64, string>)",
+        "record reply-named {",
+        "named(reply-named)",
         "export rows: func(xs: list<sample-data>) -> list<sample-data>",
         "export reflect: func(x: reply) -> reply",
     ] {
@@ -91,6 +94,27 @@ fn wit_describes_nested_records_and_variant_payloads() {
     wit_parser::Resolve::default()
         .push_str("pack.wit", &wit)
         .unwrap();
+}
+
+#[test]
+fn enum_layouts_build_for_both_component_adapters() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("app.shiki"),
+        r#"
+pub enum Dir { Up, Down }
+pub enum Flag { Read, Write }
+pub enum W { V { b: Int, a: String }, Single { d: Dir }, N }
+pub fn echo(x: W) -> W { x }
+pub fn directions(xs: Array[Dir]) -> Array[Dir] { xs }
+pub fn flags(x: EnumSet[Flag]) -> EnumSet[Flag] { x }
+"#,
+    )
+    .unwrap();
+    for target in ["component", "browser"] {
+        success(cli(dir, &["app.shiki", "--target", target]));
+    }
 }
 
 #[test]
@@ -145,6 +169,10 @@ assert got[0].label == row.label and got[0].reading.value == 42 and got[0].marks
 assert got[1].reading is None and got[1].marks == []
 assert call("reflect", Variant("found", row)).payload.label == row.label
 assert call("reflect", Variant("pair", (3, "ok"))) == Variant("pair", (3, "ok"))
+named = Record()
+named.b, named.a = 42, "named"
+got = call("reflect", Variant("named", named))
+assert got.tag == "named" and (got.payload.b, got.payload.a) == (42, "named")
 assert call("reflect", Variant("missing")) == Variant("missing")
 assert call("choose", None) == Variant("err", "missing")
 assert call("choose", "tea") == Variant("ok", "tea")
@@ -202,6 +230,7 @@ const actions = [
   { tag: "Found", value: row },
   { tag: "Missing" },
   { tag: "Pair", value: [2n, "xyz"] },
+  { tag: "Named", value: { b: 42n, a: "named" } },
 ];
 assert.deepEqual(api.rows(rows), rows);
 for (const v of actions) assert.deepEqual(api.reflect(v), v);

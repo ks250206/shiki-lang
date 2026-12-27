@@ -6,14 +6,27 @@ mod wasm;
 use std::{fs, process::Command};
 use wasmparser::{Operator, Parser, Payload};
 
-fn compare(source: &str, codecs: bool) -> wasm::Outcome {
+enum Js {
+    Direct,
+    Host,
+    Skip,
+}
+
+fn compare(source: &str, js: Js) -> wasm::Outcome {
+    compare_targets(source, js, wasm::targets())
+}
+
+fn compare_targets(source: &str, js: Js, targets: &[&str]) -> wasm::Outcome {
     let dir = wasm::project(source);
     let path = dir.path();
     let expected = wasm::interpret(path);
     for (target, name) in [("native", "app.exe"), ("js", "app.mjs")] {
+        if target == "js" && matches!(js, Js::Skip) {
+            continue;
+        }
         let args = ["build", "main.shiki", "--target", target, "-o", name];
-        // JS document codecs live in the distribution's JS backend.
-        let build = if codecs && target == "js" {
+        // JS document codecs and EnumSet live in the distribution's JS backend.
+        let build = if matches!(js, Js::Host) && target == "js" {
             Command::new(env!("CARGO_BIN_EXE_shiki"))
                 .env("SHIKI_STAGE2_BIN", wasm::compiler())
                 .current_dir(path)
@@ -45,15 +58,20 @@ fn compare(source: &str, codecs: bool) -> wasm::Outcome {
             );
         }
     }
-    wasm::compare("enum layout", path, &expected);
+    for target in targets {
+        let module = wasm::build(path, target);
+        assert_eq!(wasm::execute(path, target, &module), expected, "{target}");
+    }
     expected
 }
 
 #[test]
 fn named_fields_and_tags_at_dynamic_and_collection_boundaries() {
-    let out = compare(include_str!("fixtures/enum-layout.shiki"), false);
+    let out = compare(include_str!("fixtures/enum-layout.shiki"), Js::Direct);
     assert!(out.success, "{out:?}");
+    assert!(out.stdout.contains("Add { dx: 1, dy: 2 }"));
     assert!(out.stdout.contains("W { v: 11 }\n"));
+    assert!(out.stdout.contains("W { v: 12 }\nW { v: 13 }\n"));
     assert!(
         out.stdout
             .contains("[None, Some(Up), Some(Down)], -1, 0, 1, Ok(Up)")
@@ -72,7 +90,7 @@ fn errors_from_main_keep_the_variant_name() {
         ),
     ] {
         let source = format!("{decl}\nfn main() -> Result[Unit, {err}] {{ Err({value}) }}\n");
-        let out = compare(&source, false);
+        let out = compare(&source, Js::Direct);
         assert!(
             out.failure
                 .unwrap()
@@ -101,7 +119,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 "#,
-        true,
+        Js::Host,
     );
     assert!(out.success, "{out:?}");
     assert!(out.stdout.contains(r#"{\"W\":[{\"v\":11}]}"#));
@@ -167,5 +185,124 @@ fn main() effects { Console } {
                 ));
             }
         }
+    }
+}
+
+#[test]
+fn enum_set_uses_the_js_host_for_display_and_extensional_equality() {
+    for source in [
+        include_str!("fixtures/enum-set.shiki"),
+        r#"
+enum K { Z, A }
+fn main() effects { Console } {
+  let x = EnumSet.single(K.Z).insert(K.A)
+  let y = EnumSet.single(K.A).insert(K.Z)
+  println((x, y, x == y))
+}
+"#,
+    ] {
+        let out = compare(source, Js::Host);
+        assert!(out.success && out.stdout.contains("EnumSet{"), "{out:?}");
+    }
+}
+
+#[test]
+fn named_keys_compare_in_field_name_order() {
+    let out = compare(
+        r#"
+@derive(Eq, Ord, Hash)
+enum V { P { b: Int, a: Int } }
+fn main() effects { Console } {
+  let x = V.P { b: 1, a: 9 }
+  let y = V.P { b: 2, a: 0 }
+  let s: Set[V] = Set.new()
+  let m: Map[V, Int] = Map.new()
+  println(s.insert(x).insert(y))
+  println(m.insert(x, 1).insert(y, 2))
+}
+"#,
+        Js::Direct,
+    );
+    assert!(out.success, "{out:?}");
+    assert!(
+        out.stdout
+            .starts_with("Set{P { a: 0, b: 2 }, P { a: 9, b: 1 }}")
+    );
+}
+
+#[test]
+fn channel_limits_include_the_logical_payload_record() {
+    let mut src = String::from(
+        r#"
+enum Dir { Up, Down }
+struct S { d: Dir, n: Int }
+enum Wrap { W { v: Int } }
+enum Cmd { Add { dx: Int, dy: Int }, Skip }
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+"#,
+    );
+    for (i, (ty, value, limit)) in [
+        ("Dir", "Dir.Up", 65536),
+        ("Option[Dir]", "Some(Dir.Up)", 32768),
+        ("S", "S { d: Dir.Down, n: 1 }", 5957),
+        ("Wrap", "Wrap.W { v: 1 }", 5957),
+        ("Cmd", "Cmd.Add { dx: 1, dy: 2 }", 3276),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        src += &format!(
+            r#"
+  let c{i} = (await Channel.new[Array[{ty}]](1))?
+  let a{i} = Array.filled({limit}, {value})
+  println((await Channel.send(c{i}, a{i})).is_ok())
+  let _ = (await Channel.recv(c{i}))?
+  println((await Channel.send(c{i}, a{i}.push({value}))).is_ok())
+"#
+        );
+    }
+    src += "  Ok(())\n}\n";
+    let out = compare_targets(&src, Js::Skip, wasm::targets());
+    assert!(out.success, "{out:?}");
+    assert_eq!(out.stdout, "true\nfalse\n".repeat(5));
+}
+
+#[test]
+fn value_depth_counts_named_payloads_and_unit_leaves() {
+    // Print immediately before the first overflowing constructor.
+    for (source, before) in [
+        (
+            r#"
+enum L { Cons { h: Int, t: L }, Nil }
+fn main() effects { Console } {
+  let mut l = L.Nil
+  for i in 0..<50001 {
+    if i == 49999 { println(i) }
+    l = L.Cons { h: i, t: l }
+  }
+  println(match l { L.Cons { h, .. } => h, _ => 0 })
+}
+"#,
+            "49999\n",
+        ),
+        (
+            r#"
+enum Dir { Up, Down }
+enum L { More(L), End(Dir) }
+fn main() effects { Console } {
+  let mut l = L.End(Dir.Up)
+  for i in 0..<99999 {
+    if i == 99998 { println(i) }
+    l = L.More(l)
+  }
+  println(match l { L.More(_) => true, _ => false })
+}
+"#,
+            "99998\n",
+        ),
+    ] {
+        let out = compare_targets(source, Js::Direct, &["wasm-gc"]);
+        assert_eq!(out.stdout, before);
+        assert!(out.failure.unwrap().contains("SHK-R005"));
     }
 }

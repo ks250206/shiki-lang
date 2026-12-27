@@ -159,7 +159,13 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   }
   match cx.p.types.get(hir.key(at)) {
     Some(t) => {
-      let ty = instance_type(cx, t)
+      let ty = match t {
+        types.Ty.TyDyn(_) => match cx.p.coercions.get(hir.key(at)) {
+          Some((_, source, _)) => instance_type(cx, source),
+          None => instance_type(cx, t),
+        },
+        _ => instance_type(cx, t),
+      }
       // Named variants use the same source span for their constructor and
       // hidden payload record, whose fields have a distinct layout.
       if let Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, _, n, _)) = cx.arena[id].kind {
@@ -7290,11 +7296,6 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return fixed_text(cx, s, at, vs)
         }
         if raw == "intrinsic_enumset_cmp" {
-          // JS tags are names. Compare declaration ranks for EnumSet even
-          // when ordinary Set keys sort in a different order.
-          if unordered_values(cx.p) {
-            return expand_order(cx, s, at, false, inferred(cx, cx.arena[id].children[0])?, vs)
-          }
           return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
         }
         if raw == "intrinsic_value_cmp" {
@@ -10702,6 +10703,13 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   if s.current >= 0 && !cx.p.coercions.is_empty() {
     let at = site(cx, id)
     if let Some((_, _, target)) = cx.p.coercions.get(hir.key(at)) {
+      // The payload shares the constructor's span. Only the completed
+      // variant enters the trait object.
+      if let Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, _, n, _)) = cx.arena[id].kind {
+        if n.text.contains("@") {
+          return Ok((s, v))
+        }
+      }
       return coerce(cx, s, id, v, mono.close(cx.p, target, at)?)
     }
   }

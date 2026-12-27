@@ -1784,7 +1784,15 @@ impl Value {
     // equality, formatting and drop independently of the function call stack.
     #[inline]
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
-        let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
+        Self::aggregate_depth(children, span, 1)
+    }
+
+    fn aggregate_depth<'a>(
+        children: impl Iterator<Item = &'a Value>,
+        span: Span,
+        levels: usize,
+    ) -> Fallible<usize> {
+        let depth = levels + children.map(Self::shallow_depth).max().unwrap_or(0);
         if depth > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
@@ -2538,19 +2546,21 @@ impl Value {
     /// A variant with a resolved tag and its values in one allocation,
     /// as the generated code builds variants and tuples (ADR 0229).
     pub fn tagged_array<const N: usize>(tag: Tag, args: [Value; N], span: Span) -> Fallible<Self> {
+        let levels = 1 + usize::from(matches!(tag.0, TagText::Named(_)));
         if N == 0 {
-            return Ok(Self::Variant(tag, no_fields(), 1));
+            return Ok(Self::Variant(tag, no_fields(), levels));
         }
-        let depth = Self::depth(args.iter(), span)?;
+        let depth = Self::aggregate_depth(args.iter(), span, levels)?;
         Ok(Self::Variant(tag, Arc::new(args), depth))
     }
 
     /// A variant with a resolved tag (ADR 0229).
     pub fn tagged(tag: Tag, args: Vec<Value>, span: Span) -> Fallible<Self> {
+        let levels = 1 + usize::from(matches!(tag.0, TagText::Named(_)));
         if args.is_empty() {
-            return Ok(Self::Variant(tag, no_fields(), 1));
+            return Ok(Self::Variant(tag, no_fields(), levels));
         }
-        let depth = Self::depth(args.iter(), span)?;
+        let depth = Self::aggregate_depth(args.iter(), span, levels)?;
         Ok(Self::Variant(tag, args.into(), depth))
     }
 

@@ -611,15 +611,29 @@ fn register(p: hir.Package, rows: Array[Layout], initial: Plan, ty: Ty, key: Str
     let mut parts: Array[(Int, Int)] = []
     let mut base = 0
     let mut offsets = area.fields
+    let mut members = group
     if area.tag != 0 {
       let (offset, payload) = area.fields[k]
       offsets = [(offset, payload)]
-      if group.len() > 1 {
+      // A named case is still a record in WIT. Its fields live directly
+      // on the Core variant, at offsets relative to the WIT payload.
+      if group.len() == 1 {
+        if let Ty.TyNamed(name, args) = group[0] {
+          if name.contains("@") {
+            if let Some(r) = p.g.records.get(name) {
+              members = []
+              for f in r.fields { members = members.push(types.substitute(f.ty, r.generics, args)) }
+              base = offset
+              offsets = layout(rows, payload).fields
+            }
+          }
+        }
+      } else if group.len() > 1 {
         base = offset
         offsets = layout(rows, payload).fields
       }
     }
-    for (i, member) in group.iter().enumerate() {
+    for (i, member) in members.iter().enumerate() {
       let (offset, child) = offsets[i]
       let (next, id) = register(p, rows, plan, member, child)?
       plan = next
@@ -1120,6 +1134,13 @@ fn aggregate(c: Context, n: Node, lift: Bool) -> Array[Int] {
   let value = raw_get(1)
   let base = wasmgc.index_of(c.table, n.ty)
   let variant = n.area.tag != 0
+  if variant && wasmgc.value_of(c.table, n.ty) == Val.I32 {
+    if !lift {
+      return flat([addr, value, store_int(n.area.tag), END])
+    }
+    let tag = addr.concat(load_int(n.area.tag, false))
+    return flat([tag, i32c(n.cases.len()), [0x4f], FAIL, tag, END])
+  }
   let tag = if lift { addr.concat(load_int(n.area.tag, false)) } else { value.concat(read(base, 0)) }
   let mut out: Array[Int] = []
   if variant && !lift { out = flat([addr, tag, store_int(n.area.tag)]) }
@@ -1219,7 +1240,7 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
     code = code.concat(flat([ptr, array, i]))
     if text { code = code.concat(array_get_u(index)).concat([0x3a, 0, 0]) } else {
       code = code.concat(if items == ir.Ty.Array(ir.Ty.Int) && c.read_int.is_some() { call(c.read_int.unwrap()) } else { array_get(index) })
-      if wasmgc.scalar(c.nodes[item].ty).is_none() { code = code.concat(NON_NULL) }
+      if wasm_code.is_ref(wasmgc.value_of(c.table, c.nodes[item].ty)) { code = code.concat(NON_NULL) }
       code = code.concat(call(c.lower[item]))
     }
   }
@@ -1241,7 +1262,7 @@ fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
     let mut code = flat([raw_get(0), scalar_load(n), lset(1), call(c.base + n.methods[0]), lset(2)])
     for k in 0..<count {
       code = code.concat(flat([raw_get(1), i32c(k), [0x76], i32c(1), [0x71], IF, raw_get(2), NON_NULL,
-        i32c(k), i32c(1), struct_new(wasmgc.variant_index(c.table, key, k)), call(c.base + n.methods[1]), lset(2), END]))
+        i32c(k), call(c.base + n.methods[1]), lset(2), END]))
     }
     return ([(1, Val.I32), (1, set)], flat([code, raw_get(2), NON_NULL, END]))
   }
@@ -1249,7 +1270,7 @@ fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
   let index = wasmgc.index_of(c.table, items)
   let code = flat([raw_get(1), call(c.base + n.methods[2]), lset(4), [2, 0x40, 3, 0x40],
     raw_get(3), raw_get(4), LENGTH, [0x4f, 0x0d, 1],
-    raw_get(2), i32c(1), raw_get(4), raw_get(3), array_get(index), read(wasmgc.index_of(c.table, key), 0), [0x74, 0x72], lset(2),
+    raw_get(2), i32c(1), raw_get(4), raw_get(3), array_get(index), [0x74, 0x72], lset(2),
     address(raw_get(3), 1), lset(3), [0x0c, 0, 11, 11], raw_get(0), raw_get(2), scalar_store(n), END])
   ([(2, Val.I32), (1, wasm_code.nullable(wasmgc.value_of(c.table, items)))], code)
 }
@@ -1467,7 +1488,7 @@ fn wrapper(c: Context, f: Crossing, id: Int, fresh: Array[Int], finish_host: Arr
   }
   let area = c.nodes[f.result].area
   code = code.concat(flat([lset(local + 1), lent, reserve(c, area.alignment, i32c(area.size)), ltee(local), raw_get(local + 1)]))
-  if wasmgc.scalar(c.nodes[f.result].ty).is_none() { code = code.concat(NON_NULL) }
+  if wasm_code.is_ref(wasmgc.value_of(c.table, c.nodes[f.result].ty)) { code = code.concat(NON_NULL) }
   code = code.concat(call(c.lower[f.result])).concat(ptr)
   if !f.retptr {
     code = code.concat(direct(c, f.result)).concat(release(c))

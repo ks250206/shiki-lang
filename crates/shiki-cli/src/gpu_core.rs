@@ -1,4 +1,4 @@
-//! ADR 0338. Trusted Stage 2 services consume SHKC-1 or the fixed science
+//! ADR 0338. Trusted Stage 2 services consume SHKC or the fixed science
 //! workload. Neither interface accepts guest source for evaluation.
 use super::{diagnostic, status};
 use shiki_interpreter::ir;

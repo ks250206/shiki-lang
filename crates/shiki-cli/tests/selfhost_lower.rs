@@ -489,13 +489,15 @@ fn run() -> Int requires valid(0) { 1 }
         }
     }
     assert_eq!((preserved, unwrapped), (2, 3));
-    // Both the ordinary struct and named variant are matched in the
-    // opposite order from their declarations. Inspect the final projections.
-    let fields = verified(patterns)
+    // The struct still projects in pattern order. The named variant
+    // receives its fields directly from the switch in declaration order.
+    let program = verified(patterns);
+    let pick = program
         .functions
         .iter()
         .find(|f| f.signature.item.name == "pick")
-        .unwrap()
+        .unwrap();
+    let fields = pick
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
@@ -507,15 +509,23 @@ fn run() -> Int requires valid(0) { 1 }
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        fields,
-        [
-            (1, ir::IrTy::String),
-            (0, ir::IrTy::Int),
-            (1, ir::IrTy::String),
-            (0, ir::IrTy::Int)
-        ]
-    );
+    assert_eq!(fields, [(1, ir::IrTy::String), (0, ir::IrTy::Int)]);
+    let named = pick
+        .blocks
+        .iter()
+        .find_map(|b| {
+            let ir::core::Exit::Switch { cases, .. } = &b.terminator.as_ref()?.kind else {
+                return None;
+            };
+            cases.iter().find(|c| c.variant.0 == 1)
+        })
+        .unwrap();
+    let params = &pick.blocks[named.edge.target.0].params;
+    assert_eq!(params[0].ty, ir::IrTy::Int);
+    assert_eq!(params[1].ty, ir::IrTy::String);
+    // A reversed pattern binds the suffix to text and guards on id.
+    let output = run(&program, "main").0;
+    assert!(output.contains("雪") && output.contains("短"), "{output}");
     for ((source, want), text) in extensions.into_iter().zip(extra) {
         let ast = shiki_syntax::parse(source).unwrap();
         let checked = shiki_interpreter::check(&ast).unwrap();

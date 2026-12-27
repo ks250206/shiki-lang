@@ -108,7 +108,7 @@ fn setting(name: &str, value: Option<OsString>) -> Option<OsString> {
 
 fn producer_identity(version: &str, executable: &std::path::Path) -> Option<Sha256> {
     let mut h = Sha256::new();
-    field(&mut h, b"stage2-v1/SHKC-1/rt-4/slot-4/provider-1/host-2");
+    field(&mut h, b"stage2-v1/SHKC-2/rt-4/slot-4/provider-1/host-2");
     field(&mut h, version.as_bytes());
     field(&mut h, env!("SHIKI_TARGET").as_bytes());
     // Stream the producer instead of allocating a second copy of the compiler.

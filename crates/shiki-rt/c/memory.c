@@ -1067,6 +1067,14 @@ static Slot pair_at(Slot v, size_t i) {
   return (Slot){.kind = VARIANT, .owner = v.owner,
                 .ptr = (const ComplexPair *)v.ptr + i, .u.len = 2};
 }
+// An empty named case uses the unit-tag representation with its
+// display suffix. Other named cases have a field descriptor.
+static int named_case(Slot v) {
+  if (v.kind == TAG) return v.ptr && strchr(v.ptr, ' ') != NULL;
+  if (v.kind != VARIANT || !v.owner) return 0;
+  const char *name = display_name(v.owner);
+  return name && *name == ':';
+}
 static U composite_depth(Slot v);
 static inline U depth(Slot v) {
   if (v.kind <= ARRAY || v.kind == OCTETS) return v.owner ? v.owner->depth : 0;
@@ -1093,7 +1101,7 @@ static U composite_depth(Slot v) {
     return v.owner->depth;
   // The container keeps its cached depth until the write fills the hole.
   if (v.kind == VACANT) return (U)v.word;
-  return v.kind == TAG || v.kind == INLINE;
+  return v.kind == TAG ? 1 + named_case(v) : v.kind == INLINE;
 }
 // Rows have a cached depth. Read it without expanding a temporary Slot.
 static U child_depth(const Header *h, size_t i) {

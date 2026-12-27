@@ -487,11 +487,11 @@ async function taskAll(ctx, items, limit, worker, span) {
 }
 
 const depth = Symbol("depth");
-function aggregate(value, parts, span) {
+function aggregate(value, parts, span, levels = 1) {
   let max = 0;
   for (const part of parts) max = Math.max(max, part?.[depth] ?? 0);
-  if (max >= VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
-  value[depth] = max + 1;
+  if (max + levels > VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
+  value[depth] = max + levels;
   return value;
 }
 // Keep the normal JS Array protocol (including slice, map and iteration)
@@ -915,6 +915,9 @@ function record(name, fields, span) {
   const parts = Object.values(fields);
   return claim(aggregate({ name, fields }, parts, span), parts);
 }
+function fieldOrder(value) {
+  return value.names.map((_, i) => i).sort((a, b) => compare(value.names[a], value.names[b]));
+}
 function variant(tag, fields, span, names, ordinal) {
   // Braun branches cache payload depth. Only the deque adds a level.
   if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
@@ -922,7 +925,7 @@ function variant(tag, fields, span, names, ordinal) {
     const d = Math.max(fields[0]?.[depth] ?? 0, fields[2]?.[depth] ?? 0, fields[3]?.[depth] ?? 0);
     return claim({ tag, fields, [depth]: d }, fields);
   }
-  return claim(aggregate(names ? { tag, fields, names } : { tag, fields, ordinal }, fields, span), fields);
+  return claim(aggregate(names ? { tag, fields, names } : { tag, fields, ordinal }, fields, span, names ? 2 : 1), fields);
 }
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
@@ -1367,8 +1370,15 @@ function structural(a, b) {
     }
     return a.length - b.length;
   }
-  if (a !== null && typeof a === "object" && a.tag !== undefined)
-    return compare(variantName(a.tag), variantName(b.tag)) || structural(a.fields, b.fields);
+  if (a !== null && typeof a === "object" && a.tag !== undefined) {
+    const tag = compare(variantName(a.tag), variantName(b.tag));
+    if (tag || !a.names) return tag || structural(a.fields, b.fields);
+    for (const i of fieldOrder(a)) {
+      const d = structural(a.fields[i], b.fields[i]);
+      if (d) return d;
+    }
+    return 0;
+  }
   if (a !== null && typeof a === "object" && a.fields !== undefined) {
     const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
     const c = compare(shortName(a.name), shortName(b.name));
@@ -1802,7 +1812,7 @@ function showValue(out, value, shape) {
     if (value.names) {
       if (!value.names.length) return out.push(name + " {}");
       out.push(name + " { ");
-      const order = value.names.map((_, i) => i).sort((a, b) => compare(value.names[a], value.names[b]));
+      const order = fieldOrder(value);
       showItems(out, order, i => {
         out.push(value.names[i] + ": ");
         showNested(out, value.fields[i], fields?.[i]);
