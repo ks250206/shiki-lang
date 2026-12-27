@@ -2,15 +2,46 @@
 
 [English](README.md) · **日本語**
 
-[公式ガイド](https://ks250206.github.io/shiki-lang/) · [なぜ Shiki？](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [Notebook](https://ks250206.github.io/shiki-lang/playground/?example=notebook) · [VS Code 拡張](https://ks250206.github.io/shiki-lang/guide/tools/)
+**Express. Compose. Compute. Prove.**
 
-Shiki は科学・工学・検証可能な計算のための、静的型付きで式を中心とする実験的な汎用言語です。MoonBit、Lean 4、Dafny や科学技術計算向け言語を参考にしています。
+Shiki は科学・工学・検証可能な計算のための実験的な静的型付き汎用プログラミング言語です。単一のソースから **Native AOT**・**WASI 0.1/0.2**・**WasmGC**・**JavaScript / TypeScript** へコンパイルできます。
 
-## まず動かす
+[公式ガイド](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [標準ライブラリ](https://ks250206.github.io/shiki-lang/reference/std/) · [言語仕様書](SPECIFICATION.md) · [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)
 
-[0.10.0 のダウンロードと SHA-256・来歴証明の確認](https://ks250206.github.io/shiki-lang/guide/rc/)、またはタグ付きリリースの [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) から Linux x86-64・arm64（glibc 2.39 以降、Linux arm64 はタグ付き GitHub Releases で配布）、Apple Silicon 搭載の macOS、Windows x64 向けの Stage 2 組み込み済み CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+## 特長
 
-配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
+- **型と副作用の安全性** — 代数的データ型、トレイト、既定で不変な値、明示的なエフェクト、`@no_alloc` 検査。
+- **組み込みの検証機能** — 実行時契約、篩型、Z3 による静的検証（`shiki prove`）、独立した証明カーネル（`shiki kernel`）。
+- **科学計算と AI** — SI 単位、テンソル、逆モード自動微分、数値計算、`std.learn`、グラフ描画、WebGPU 高速化。
+- **マルチターゲット** — セルフホスト Stage 2 コンパイラにより Native AOT（Cranelift + C99 Runtime ABI v4）・WASI・WasmGC・JS/TS を出力。
+
+## インストール
+
+[0.13.0 のダウンロードと検証手順](https://ks250206.github.io/shiki-lang/guide/rc/)（Linux `x86-64` / `arm64`［glibc 2.39+］・macOS Apple Silicon・Windows `x64` 対応）。配布済み Stage 2 CLI は Rust 不要で動作します（Native リンクは C ツールチェーン、WASI は Wasmtime 51+、JS/WasmGC は Node.js 24+ が必要）。
+
+~~~sh
+# Linux (x86-64 / arm64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+# Homebrew（ks250206/homebrew-tap 公開後に利用可能）
+brew install ks250206/tap/shiki
+~~~
+
+~~~powershell
+# Windows (x64, PowerShell)
+irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+~~~
+
+GitHub Actions:
+
+~~~yaml
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.13.0
+  with:
+    version: v0.13.0
+    verify-attestation: 'true'
+~~~
+
+## クイックスタート
 
 ~~~shiki
 fn main() effects { Console } {
@@ -18,108 +49,27 @@ fn main() effects { Console } {
 }
 ~~~
 
-公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（Linux x86-64 / arm64・macOS Apple Silicon・Windows x64 対応。Linux arm64 はタグ付き GitHub Releases 経由で配布されます。展開前に `SHA256SUMS.txt` で SHA-256 とアーカイブ内容を検証し、一時ディレクトリからアトミックに入れ替えます。既定の導入先は Linux/macOS が `~/.local/share/shiki`、Windows が `%LOCALAPPDATA%\Shiki\toolchain` です）。
-
 ~~~sh
-# Linux (x86-64 / arm64) / macOS (Apple Silicon)
-curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
-
-# 公開済みリリースタグ（vX.Y.Z を置換）の固定 + GitHub Artifact Attestation 検証（`gh` が必要）
-curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z --verify-attestation
-~~~
-
-> **Homebrew（tap 初期セットアップ準備中）:** メンテナーが `ks250206/homebrew-tap` リポジトリとシークレットを用意し最初のタグ付きリリースを公開すると、macOS（Apple Silicon）および Linux（x86-64 / arm64）で `brew install ks250206/tap/shiki` が利用可能になります。それまでは上記の `install.sh` または [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) を使用してください。
-
-~~~powershell
-# Windows (x64, PowerShell)
-irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
-~~~
-
-GitHub Actions（Linux・macOS・Windows）では公式の `setup-shiki` コンポジットアクションを利用できます（アクション参照と導入する CLI の `version` はそれぞれ指定でき、`vX.Y.Z` を公開済みリリースタグに置換するか、`@main` と `version: latest` を使います）。
-
-~~~yaml
-- uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
-  with:
-    version: vX.Y.Z
-    verify-attestation: 'true'
-~~~
-
-導入後は、同梱サンプルをインストール先（既定: `~/.local/share/shiki`、Windows は `%LOCALAPPDATA%\Shiki\toolchain`、`SHIKI_INSTALL_DIR` で変更可）から直接実行できます。
-
-~~~sh
-shiki --version --verbose
 shiki doctor
-shiki run ~/.local/share/shiki/examples/hello.shiki
-shiki run ~/.local/share/shiki/examples/factorial.shiki
-shiki test ~/.local/share/shiki/examples/factorial.shiki
+shiki run hello.shiki
+shiki build hello.shiki --target native -o hello
+shiki test hello.shiki
 ~~~
 
-最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。最後の行は独立した `@test` 関数を実行します。
+## ドキュメント
 
-### ソースからビルドする（開発者向け・Stage 0）
-
-> **注意:** `SHIKI_STAGE2_DIR` を指定せずに `cargo run` や `cargo install --locked --path crates/shiki-cli` でビルドしたバイナリは、Stage 2 コンパイラを埋め込まない **Stage 0 ビルド** であり、公式配布 CLI とは構成が異なります（`shiki doctor` が警告を表示します）。通常利用では [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) の配布アーカイブを使用してください。
-
-コンパイラ開発やソースからの検証では、安定版 Rust、Cargo、C ツールチェーンを用意してリポジトリのルートで次を実行します。
-
-~~~sh
-cargo run --locked -- run examples/hello.shiki
-cargo run --locked -- run examples/factorial.shiki
-cargo run --locked -- test examples/factorial.shiki
-# 開発者向け（Stage 0 のみ、Stage 2 未埋め込み）:
-cargo install --locked --path crates/shiki-cli
-~~~
-
-ブラウザでも [電圧と電流から電力を求める](https://ks250206.github.io/shiki-lang/playground/?example=power)、[U8 と BF16 の精度を試す](https://ks250206.github.io/shiki-lang/playground/?example=precision)、[循環するグラフをたどる](https://ks250206.github.io/shiki-lang/playground/?example=cycles) の各例を実行できます。
-
-## 言語の設計
-
-[言語仕様書](SPECIFICATION.md) に沿い、型・証明・AI 連携・科学計算・Wasm の5分野を重視します。既定で値を不変にし、型と次元を検査し、入出力などの副作用を宣言します。[Edition 2026](specification/edition-2026.md) は移植可能なコアを定めます。[互換性の方針](specification/0013-compatibility.md)と[検証結果](https://ks250206.github.io/shiki-lang/reference/compatibility/)を公開しています。
-
-## AI と科学計算
-
-[ロードマップ](https://ks250206.github.io/shiki-lang/reference/roadmap/)に実装範囲と課題をまとめています。表のファイルは `shiki run` に渡せます。
-
-| ガイド | 実行例 |
-| --- | --- |
-| [逆モードで勾配を計算する](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/autodiff/main.shiki` |
-| [行列積を微分する](https://ks250206.github.io/shiki-lang/guide/tensor-grad/) | `examples/tensor_grad.shiki` |
-| [2層ネットワークを学習して再読込する](https://ks250206.github.io/shiki-lang/guide/neural/) | `examples/neural/main.shiki` |
-| [数値積分と常微分方程式](https://ks250206.github.io/shiki-lang/guide/numerics/) | `examples/numerics.shiki` |
-| [回帰と交差検証](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/classification.shiki` |
-| [2階微分とヘッセ行列ベクトル積](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/curvature.shiki` |
-| [重回帰と多クラス分類](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/multivariate.shiki` |
-| [画像・暦・形式変換の単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/) | `examples/portable.shiki` |
-| [型付きTOML・YAML変換](https://ks250206.github.io/shiki-lang/guide/formats/) | `examples/formats.shiki` |
-| [夏時間の重複を扱う](https://ks250206.github.io/shiki-lang/guide/daylight/) | `examples/daylight.shiki` |
-| [測定レポートの国際化](https://ks250206.github.io/shiki-lang/guide/localization/) | `examples/localization.shiki` |
-| [画像の読み込み・加工・正規化](https://ks250206.github.io/shiki-lang/guide/images/) | `examples/images.shiki` |
-| [測定値と残差を描く](https://ks250206.github.io/shiki-lang/guide/plot/) | `examples/plot/main.shiki` |
-
-ニューラルネットワークの例では Adam で XOR を学習します。`std.learn` は k-means、DBSCAN、主成分分析、決定木、ランダムフォレスト、勾配ブースティング、k 近傍法と分類の評価指標を提供し、シードを固定すれば全環境でビット単位に一致します。`nn.train_regression` は平均二乗誤差で連続値を回帰します。グラフの例は SVG、Playground、オフラインのノートブックで図の定義を共有します。`shiki notebook examples/plot/notebook.shiki --html > histogram.html` で操作できるヒストグラムを保存できます。
-
-標準モジュールの公開 API は [標準ライブラリリファレンス](https://ks250206.github.io/shiki-lang/reference/std/) と [ADR 0067（標準 API の設計規約案）](specification/0067-stdlib-api.md) を参照してください。ADR 0067 に沿い、値の構築・復元はモジュール関数、値に固有の操作は `impl` メソッド（例: `d.add_months(1)?`、`img.to_gray()?.resize(4, 2)?`、`df.group_by("k")?.mean("v")?`、`req.with_header(...)`）、複数設定を受け取る関数では名前付きフィールドのオプション構造体（`CropRect`、`PeakOptions`、`SolveOptions`、`OdeOptions`、`CorsOptions` など）を推奨の入口としつつ、既存のモジュール関数も後方互換として維持しています。
-
-[単位とテンソル](https://ks250206.github.io/shiki-lang/guide/science/) · [インピーダンス解析](https://ks250206.github.io/shiki-lang/guide/eis/) · [FFT](https://ks250206.github.io/shiki-lang/guide/fft/) · [最小二乗法](https://ks250206.github.io/shiki-lang/guide/linear/) · [型状態](https://ks250206.github.io/shiki-lang/guide/typestate/) · [CSVとJSON](https://ks250206.github.io/shiki-lang/guide/data-exchange/)
-
-## 他言語から呼び出す
-
-[JavaScript と TypeScript](https://ks250206.github.io/shiki-lang/guide/javascript/) では、公開関数から ES Modules、ソースマップ、型宣言を生成できます。[Wasm・Python・Rust](https://ks250206.github.io/shiki-lang/guide/interop/) ではコンポーネントやブラウザ用ライブラリ、CPU テンソルを交換するバインディングを作れます。
-
-~~~sh
-shiki build examples/javascript/readings.shiki --target js --bindings typescript -o readings
-shiki build examples/interop/reading.shiki --target wit -o reading.wit
-~~~
+- [導入と開発ツール](https://ks250206.github.io/shiki-lang/guide/tools/) — CLI・LSP・VS Code 拡張・パッケージ管理
+- [ビルドと実行環境](https://ks250206.github.io/shiki-lang/guide/build/) — Native AOT・WASI・WasmGC・JS/TS・GPU
+- [契約と静的検証](https://ks250206.github.io/shiki-lang/guide/proof/) — 契約・`shiki prove`・`shiki kernel`
+- [科学計算と AI](https://ks250206.github.io/shiki-lang/guide/science/) — 単位・テンソル・自動微分・可視化・機械学習
+- [互換性と試験結果](https://ks250206.github.io/shiki-lang/reference/compatibility/) · [ターゲット別対応](https://ks250206.github.io/shiki-lang/reference/targets/) · [ロードマップ](https://ks250206.github.io/shiki-lang/reference/roadmap/) · [セキュリティ方針](SECURITY.md)
 
 ## 対応状況
 
-各項目の対象は [Edition 2026](specification/edition-2026.md) と[個別の設計記録](specification/)で定めます。[公式ガイドの対応表](https://ks250206.github.io/shiki-lang/reference/status/)にも同じ内容を掲載します。機能名から検査コードや計画の根拠を開けます。
+最新の一覧は[公式ガイドの対応表](https://ks250206.github.io/shiki-lang/reference/status/)または `shiki doctor --format json` で確認できます。
 
-- `planned` は仕様書にある計画や設計候補です。現行版では利用できません。
-- `experimental` は試験実装です。API と挙動は変更されることがあります。
-- `partial` は要件の一部を満たし、未達の条件を表に記載した機能です。
-- `supported` は表に記載した範囲で仕様が定まり、正常系と境界値または異常系を試験し、対象環境の CI に合格した機能です。安定版の保証は別途扱います。
-- [判定基準](specification/support.json)は実装と検査結果を合わせてレビューします。Edition 2026 は実装に参加していない AI が Linux x86-64 と WASI で [122 件の互換性試験](specification/reviews/1.44.0-dev.md)を実施しました。[試験結果の JSON](specification/reviews/1.44.0-dev.json) に対象のハッシュを記録しています。 旧版名 `1.44.0-dev` は ADR 0317 で SemVer 0.x に移行する前のレビュー記録に残しています。
+<details>
+<summary>機能別サポート状況の詳細表を開く</summary>
 
 <!-- capabilities:start -->
 | 機能 | 状態 | 対象範囲 | 検証内容または残る課題 |
@@ -203,65 +153,8 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [ビットフィールドとパケット](crates/shiki-interpreter/tests/layouts.rs) | `supported` | LSB0・MSB0 のビット配置、範囲を検査する構築・書き込み・復号、エンディアン付き整数による固定長のバイト列との変換と、shiki prove でのビットの詰め込みの検証 | 重なり・幅の超過・バイト順のない配置の拒否、ビットとバイトの往復、未使用ビットと長さの誤りの拒否、4 つのバックエンドでの std.binary とのバイト単位の一致を検査 |
 <!-- capabilities:end -->
 
-## CLI とコード生成
+</details>
 
-`shiki check FILE` でインポートを含めて型検査し、`shiki run FILE` で引数なしの main を呼び出します。`shiki test FILE` はテストを実行し、最初の失敗で停止します。`shiki doctor --format json` で[対応表の元データ](capabilities.json)を読めます。[診断](specification/diagnostic.schema.json)には元の UTF-8 のバイト位置が入ります。終了コードは成功が 0、診断が 1、使い方の誤りが 2 です。
+---
 
-標準の実行先はインタプリタです。配布版の [単体ビルド](https://ks250206.github.io/shiki-lang/guide/build/) は Native で Cranelift と C99 コンパイラを使い、WASI Preview 1 を直接出力します。WASI の実行には Wasmtime を使います。
-
-~~~sh
-shiki run examples/hello.shiki --target wasm
-shiki build examples/hello.shiki --target native -o hello
-~~~
-
-GPU 版は `cargo run --locked --features gpu -- run examples/curvature.shiki --target gpu` で試せます。F64 にはネイティブの wgpu で `SHADER_F64` に対応する機器が必要です。
-
-## 検証とホスト連携
-
-- [契約](https://ks250206.github.io/shiki-lang/guide/proof/)は実行時に検査します。Z3 を用意すると `shiki prove examples/verified.shiki` で整数ループの証明を試せます。[検証の前提](specification/0007-verification.md)も確認してください。
-- `shiki prove examples/prove-arrays.shiki` は配列を作る・書き換えるコードを証明します。反転と、結果が整列済みで入力の並べ替え（`a.is_permutation_of(b)`）になる挿入ソートが対象です（[ADR 0083](specification/0083-prove-arrays.md)）。
-- `shiki kernel examples/equality.shiki` は Z3 なしで自然数の等式を検査します。`shiki model examples/workflow.json` は有限グラフを探索します。
-- [開発支援](https://ks250206.github.io/shiki-lang/guide/assist/)では型付き穴や MCP を利用できます。[非同期処理](https://ks250206.github.io/shiki-lang/guide/async/)ではホストへのアクセスに権限を明示します。
-- `shiki new demo` でアプリ、`shiki new numbers --lib` でライブラリを作成できます。`demo` 内で `shiki add numbers --path ../numbers` を実行すると依存を追加できます。
-
-## 日本語ガイド
-
-[最初のプログラム](https://ks250206.github.io/shiki-lang/guide/start/) · [文法早見表](https://ks250206.github.io/shiki-lang/reference/syntax/) · [コマンドと診断](https://ks250206.github.io/shiki-lang/reference/cli/)
-
-[モジュールと公開範囲](https://ks250206.github.io/shiki-lang/next/modules/) · [トレイトとメソッド](https://ks250206.github.io/shiki-lang/next/traits/) · [Map・Set と for](https://ks250206.github.io/shiki-lang/next/collections/) · [ローカルパッケージ](https://ks250206.github.io/shiki-lang/next/packages/)
-
-[文字列と安全な整数演算](https://ks250206.github.io/shiki-lang/guide/text/) · [互換性と試験結果](https://ks250206.github.io/shiki-lang/reference/compatibility/)
-
-[依存の固定とオフライン実行](https://ks250206.github.io/shiki-lang/guide/distribution/) · [実行時間の測定と ABI](https://ks250206.github.io/shiki-lang/guide/profile/)
-
-[Starlight 公式ガイド](https://ks250206.github.io/shiki-lang/)では、ブラウザでコードを整形・型検査・実行できます。手元で試すなら `shiki repl`、ファイルを整形するなら `shiki fmt hello.shiki` を使います。[VS Code 拡張の設定手順](https://ks250206.github.io/shiki-lang/guide/tools/)も用意しています。
-
-### ガイドをローカルで開く
-
-Rust と Node.js 24、npm を用意して次のコマンドを実行します。
-
-~~~sh
-rustup target add wasm32-wasip1
-cd docs
-npm ci
-npm run dev
-~~~
-
-起動時に表示された URL の `/playground/` を開いてください。静的サイトは `npm run build` で `docs/dist` に生成されます。ビルド後の `npm test` で WebAssembly 版、掲載した Shiki コードと実行結果は `cargo test --workspace` で検査できます。`main` の CI が通ると、GitHub Actions がガイドと VSIX を GitHub Pages の `/shiki-lang/` に公開します。
-
-## 開発とテスト
-
-~~~sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo test --workspace --locked --release
-cargo test --locked --test backends --test distribution -- --ignored
-cargo test --locked --test proof -- --ignored
-cargo run --locked -- fmt --check examples tests/conformance
-python3 scripts/update_readme.py
-~~~
-
-対応状況を変更する際は `capabilities.json` と `specification/support.json` を更新し、日英両方の表を再生成してください。Lean を導入後に `(cd formal && lake build)` で[形式モデル](formal/Shiki.lean)と、純粋な整数・真偽値の核の [VC 健全性定理](formal/Shiki/Semantics.lean)（ADR 0095）も検査できます。Rust 実装との同値性は未証明です。
-
-本プロジェクトは同名のシンタックスハイライターとは無関係です。[ライセンス](LICENSE)
+*本プロジェクトは同名のシンタックスハイライターとは無関係です。* ライセンス: [MIT](LICENSE)

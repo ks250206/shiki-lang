@@ -2,109 +2,46 @@
 
 **English** · [日本語](README.ja.md)
 
-[Official guide in Japanese](https://ks250206.github.io/shiki-lang/) · [Why Shiki? (Japanese)](https://ks250206.github.io/shiki-lang/guide/why/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [Notebook](https://ks250206.github.io/shiki-lang/playground/?example=notebook) · [VS Code and setup](https://ks250206.github.io/shiki-lang/guide/tools/)
-
 **Express. Compose. Compute. Prove.**
 
-A language for science, engineering, and verified intelligence.
+Shiki is an experimental, statically typed, expression-oriented programming language for science, engineering, and verified computing—compiling from one codebase to **Native AOT**, **WASI 0.1/0.2**, **WasmGC**, and **JavaScript / TypeScript**.
 
-Shiki is an experimental statically typed, expression-oriented, general-purpose programming language inspired by MoonBit, Lean 4, Dafny, and scientific computing languages.
+[Official Guide](https://ks250206.github.io/shiki-lang/) · [Playground](https://ks250206.github.io/shiki-lang/playground/) · [Standard Library](https://ks250206.github.io/shiki-lang/reference/std/) · [Specification (JA)](SPECIFICATION.md) · [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)
 
-## Edition 2026
+## Highlights
 
-[Download **0.10.0** and verify its SHA-256 and provenance attestation](https://ks250206.github.io/shiki-lang/guide/rc/) or get tagged releases from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) for Linux x86-64 / arm64 (glibc 2.39+; Linux arm64 is distributed via tagged GitHub Releases), macOS on Apple Silicon, or Windows x64. The official release archive includes the Stage 2 embedded CLI, native/GPU providers, and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+- **Type & Effect Safety** — algebraic data types, traits, immutable-by-default values, explicit effects, and `@no_alloc` verification.
+- **Built-in Verification** — runtime contracts, refinement types, Z3-backed `shiki prove`, and a standalone proof kernel (`shiki kernel`).
+- **Science & AI Ready** — SI units, tensors, reverse-mode autodiff, numerical solvers, `std.learn`, plotting, and optional WebGPU acceleration.
+- **Portable Targets** — self-hosted Stage 2 compiler targeting Native AOT (Cranelift + C99 Runtime ABI v4), WASI, WasmGC, and JS/TS.
 
-Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
+## Install
 
-See the [core language specification](specification/edition-2026.md), [compatibility policy](specification/0013-compatibility.md) and [public test report](https://ks250206.github.io/shiki-lang/reference/compatibility/). The report checks the interpreter, native and Wasm outputs against independently calculated arithmetic, Unicode and iterator results and verifies migration from v0.9 and the v1.0 development build.
-
-~~~sh
-cargo run --locked -- run examples/text.shiki
-cargo run --locked -- compat --against specification/edition-2026.json
-~~~
-
-[Start with five volts and two amperes](https://ks250206.github.io/shiki-lang/playground/?example=power), [try U8 and BF16](https://ks250206.github.io/shiki-lang/playground/?example=precision), or [trace a cyclic graph](https://ks250206.github.io/shiki-lang/playground/?example=cycles).
-
-[Generic records, enums and tuples](https://ks250206.github.io/shiki-lang/next/generic-data/) can model measurements without losing their types. Run `cargo run --locked -- run examples/readings.shiki` to try the example.
-
-[Files and command-line input](https://ks250206.github.io/shiki-lang/guide/files/) walks through the bundled `examples/stdin.shiki` and `examples/files.shiki` with a minimal access policy.
-
-[Read a measurement CSV and write a typed JSON report](https://ks250206.github.io/shiki-lang/guide/data-exchange/) using the bundled `examples/measurements.shiki`. The example checks voltage and current columns, calculates power in watts, and reports the count, minimum, mean and maximum.
-
-[Complex numbers and SI units](https://ks250206.github.io/shiki-lang/guide/complex/) covers impedance and resistance using the executable example from specification §16.2.
-
-[Explore an impedance spectrum](https://ks250206.github.io/shiki-lang/guide/eis/) with the bundled Shiki module. View Nyquist and Bode plots and estimate a single parallel RC branch in series with a resistor.
-
-[Model a device protocol with affine handles](https://ks250206.github.io/shiki-lang/guide/typestate/) using `examples/typestate/main.shiki`. The simulated device needs no hardware or network access.
-
-[Search and aggregate readings](https://ks250206.github.io/shiki-lang/next/iterator-search/) with lazy iterators in `examples/iterators.shiki`. Compare skipping missing values with stopping on the first error.
-
-[Explore the FFT of a voltage trace](https://ks250206.github.io/shiki-lang/guide/fft/). Run `examples/fft/main.shiki` for a two-tone signal or reuse the module to analyze uniformly sampled data in volts.
-
-[Solve a linear system and fit a calibration line](https://ks250206.github.io/shiki-lang/guide/linear/) with `examples/calibration/main.shiki`. Compare two endpoint measurements with a least-squares fit to all six.
-
-### AI and scientific workflows
-
-The [roadmap](https://ks250206.github.io/shiki-lang/reference/roadmap/) tracks the implemented scope and remaining work. Run the examples below with `shiki run` or open the linked guides to use Playground.
-
-| Guide | Example |
-| --- | --- |
-| [Compute gradients in one reverse pass](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/autodiff/main.shiki` |
-| [Differentiate matrix products](https://ks250206.github.io/shiki-lang/guide/tensor-grad/) | `examples/tensor_grad.shiki` |
-| [Train and reload a two-layer network](https://ks250206.github.io/shiki-lang/guide/neural/) | `examples/neural/main.shiki` |
-| [Integrate functions and solve an ODE](https://ks250206.github.io/shiki-lang/guide/numerics/) | `examples/numerics.shiki` |
-| [Fit and cross-validate small models](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/classification.shiki` |
-| [Compute Hessian-vector products](https://ks250206.github.io/shiki-lang/guide/autodiff/) | `examples/curvature.shiki` |
-| [Fit multiple features and classes](https://ks250206.github.io/shiki-lang/guide/classification/) | `examples/multivariate.shiki` |
-| [Compile image, calendar and codec operations](https://ks250206.github.io/shiki-lang/guide/build/) | `examples/portable.shiki` |
-| [Adapt typed TOML and YAML](https://ks250206.github.io/shiki-lang/guide/formats/) | `examples/formats.shiki` |
-| [Resolve ambiguous local times](https://ks250206.github.io/shiki-lang/guide/daylight/) | `examples/daylight.shiki` |
-| [Localize a measurement report](https://ks250206.github.io/shiki-lang/guide/localization/) | `examples/localization.shiki` |
-| [Decode, process and normalize images](https://ks250206.github.io/shiki-lang/guide/images/) | `examples/images.shiki` |
-| [Plot measurements and residuals](https://ks250206.github.io/shiki-lang/guide/plot/) | `examples/plot/main.shiki` |
-
-The neural network example fits XOR with two dense layers and Adam, then reloads its weights. `std.learn` adds k-means, DBSCAN, PCA, decision trees, random forests, gradient boosting, k-nearest neighbours and classification metrics with seeded results that match bit for bit on every target, and `nn.train_regression` trains networks on continuous targets with the mean squared error. The plotting example shares one chart definition across SVG, Playground and offline notebooks. Run `shiki notebook examples/plot/notebook.shiki --html > histogram.html` for an interactive histogram.
-
-Browse the [standard library reference](https://ks250206.github.io/shiki-lang/reference/std/) and [ADR 0067 (proposed standard API conventions)](specification/0067-stdlib-api.md). Following ADR 0067, standard modules expose constructors as module functions, value-specific operations as `impl` methods (such as `date.add_months(1)?`, `img.to_gray()?.resize(4, 2)?`, `df.group_by("k")?.mean("v")?`, `req.with_header(...)`), and named option structs for multi-parameter configurations (`CropRect`, `PeakOptions`, `SolveOptions`, `OdeOptions`, `CorsOptions`, etc.), while retaining existing module functions for backward compatibility.
-
-## Try Shiki
-
-For everyday use, install the prebuilt Stage 2 CLI for Linux x86-64 / arm64 (`aarch64-unknown-linux-gnu`, distributed via tagged GitHub Releases), macOS (Apple Silicon), or Windows x64 without `sudo` or Administrator privileges. Both official installers verify the archive's SHA-256 checksum against `SHA256SUMS.txt` and validate archive entries before extracting, then atomically swap into the user-local directory (`~/.local/share/shiki` on Linux/macOS, `%LOCALAPPDATA%\Shiki\toolchain` on Windows):
+[Download **0.13.0** and verify checksums & provenance](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux (`x86_64` / `arm64`, glibc 2.39+), macOS (Apple Silicon), or Windows (`x64`). No Rust toolchain is required for the prebuilt Stage 2 CLI (Native linking needs a C toolchain; WASI needs Wasmtime 51+; JS/WasmGC need Node.js 24+).
 
 ~~~sh
 # Linux (x86-64 / arm64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
-# Pin a published release tag (replace vX.Y.Z) and verify GitHub Artifact Attestation (requires `gh`)
-curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z --verify-attestation
+# Homebrew (once ks250206/homebrew-tap is published)
+brew install ks250206/tap/shiki
 ~~~
-
-> **Homebrew (pending initial tap provisioning):** Once the `ks250206/homebrew-tap` repository is provisioned and the first tagged release publishes to it, macOS (Apple Silicon) and Linux (x86-64 / arm64) users will also be able to install via `brew install ks250206/tap/shiki`. Use `install.sh` or [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) in the meantime.
 
 ~~~powershell
 # Windows (x64, PowerShell)
 irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 ~~~
 
-In GitHub Actions (Linux, macOS, and Windows), use the official `setup-shiki` composite action (pin the action ref and CLI `version` independently — replace `vX.Y.Z` with a published release tag, or use `@main` with `version: latest`):
+GitHub Actions:
 
 ~~~yaml
-- uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.13.0
   with:
-    version: vX.Y.Z
+    version: v0.13.0
     verify-attestation: 'true'
 ~~~
 
-You can also download release archives manually from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or the [download and verification guide](https://ks250206.github.io/shiki-lang/guide/rc/)). Once installed, run the bundled examples from the install directory (`$SHIKI_INSTALL_DIR`, default `~/.local/share/shiki` on Linux/macOS or `%LOCALAPPDATA%\Shiki\toolchain` on Windows):
-
-~~~sh
-shiki --version --verbose
-shiki doctor
-shiki run ~/.local/share/shiki/examples/hello.shiki
-shiki test ~/.local/share/shiki/examples/factorial.shiki
-~~~
-
-The first example prints `Hello, Shiki!`. The factorial example prints `3628800` and contains a separate `@test` function.
+## Quick Start
 
 ~~~shiki
 fn main() effects { Console } {
@@ -112,78 +49,27 @@ fn main() effects { Console } {
 }
 ~~~
 
-### Building from source (developers / Stage 0 bootstrap)
-
-> **Note:** A plain `cargo run` or `cargo install --locked --path crates/shiki-cli` builds the **Stage 0** Rust bootstrap CLI without the embedded Stage 2 compiler (`stage2Embedded: false`). It differs from the official distributed CLI (`shiki doctor` emits a warning on Stage 0 builds). Use a release archive from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) unless you are developing the compiler or building with `SHIKI_STAGE2_DIR`.
-
-Install stable Rust with Cargo and a C toolchain. From the repository root, run:
-
 ~~~sh
-cargo run --locked -- run examples/hello.shiki
-cargo run --locked -- run examples/modules/main.shiki
-cargo run --locked -- run examples/traits.shiki
-cargo run --locked -- run examples/collections.shiki
-cargo run --locked -- check examples/tree.shiki
-cargo run --locked -- run examples/factorial.shiki
-cargo run --locked -- test examples/factorial.shiki
-# Developer-only Stage 0 CLI install (no embedded Stage 2):
-cargo install --locked --path crates/shiki-cli
+shiki doctor
+shiki run hello.shiki
+shiki build hello.shiki --target native -o hello
+shiki test hello.shiki
 ~~~
 
-## Guide development
+## Documentation
 
-With Rust, Node.js 24 and npm, add the `wasm32-wasip1` target, then run `npm ci` and `npm run dev` in `docs/`. The command `npm run build` generates `docs/dist/`. Run `npm test` after building with Chrome or Chromium on PATH, or set `CHROME_BIN` to the browser executable. CI publishes the guide and extension on GitHub Pages.
-
-## Design pillars
-
-- **Type Native** — static types, ADTs, traits, immutable-by-default values, GC.
-- **Proof Native** — contracts, refinement types, SMT-based verification, and a proof kernel.
-- **AI Native** — typed LLM interfaces, structured compiler diagnostics, proof holes, and agent-friendly tools.
-- **Science Native** — tensors, SIMD, BF16, physical units, numerical methods, and scientific data.
-- **Wasm Native** — portable execution with validated WASI modules, native builds and optional GPU kernels.
-
-## Specification
-
-[**Shiki Language Specification (Japanese)**](SPECIFICATION.md)
-
-The specification covers syntax, types, semantics, memory management, effects, concurrency, formal verification, scientific computing, standard libraries, AI integration, compilation, tooling, package management, and implementation milestones.
-
-## Runtime contracts
-
-~~~shiki
-fn divide(a: Int, b: Int) -> Int
-  requires b != 0
-  requires !(a == Int.MIN && b == -1)
-  ensures result == a / b
-{
-  a / b
-}
-~~~
-
-Run `cargo run -- run examples/contracts.shiki` to call this function. The interpreter checks contracts at runtime. By default, `check` validates clause types. With Z3 installed on PATH, `shiki prove examples/verified.shiki` checks the annotated integer loop. Use `shiki prove tests/proof/overflow.shiki --format json` to see a counterexample. See the [verification guide](https://ks250206.github.io/shiki-lang/guide/proof/) and [trust boundary](specification/0007-verification.md).
-
-[Check a record invariant and prove array bounds](https://ks250206.github.io/shiki-lang/guide/checked-records/) with the bundled `examples/neutrality.shiki` and `examples/bounds.shiki`. Both run without Z3. Static verification requires Z3 on PATH.
-
-`shiki prove examples/prove-arrays.shiki` proves code that builds and updates arrays: a reverse function, and an insertion sort whose result is sorted and is a permutation of its input (`a.is_permutation_of(b)`). See [ADR 0083](specification/0083-prove-arrays.md).
-
-## Call Shiki from other languages
-
-Generate [JavaScript and TypeScript](https://ks250206.github.io/shiki-lang/guide/javascript/) packages with ES modules, source maps and declarations. The [interop guide](https://ks250206.github.io/shiki-lang/guide/interop/) covers WIT, Wasm components, browser libraries and CPU tensor exchange for Python and Rust.
-
-~~~sh
-shiki build examples/javascript/readings.shiki --target js --bindings typescript -o readings
-shiki build examples/interop/reading.shiki --target wit -o reading.wit
-~~~
+- [Getting Started & Toolchain](https://ks250206.github.io/shiki-lang/guide/tools/) — CLI, LSP, VS Code extension, and package workflow
+- [Building & Targets](https://ks250206.github.io/shiki-lang/guide/build/) — Native AOT, WASI, WasmGC, JS/TS, and GPU
+- [Verification Guide](https://ks250206.github.io/shiki-lang/guide/proof/) — contracts, `shiki prove`, and `shiki kernel`
+- [Science & AI](https://ks250206.github.io/shiki-lang/guide/science/) — units, tensors, autodiff, plotting, and ML
+- [Compatibility & Roadmap](https://ks250206.github.io/shiki-lang/reference/compatibility/) · [Target Support](https://ks250206.github.io/shiki-lang/reference/targets/) · [Security](SECURITY.md)
 
 ## Status
 
-The scope of each row follows [Edition 2026](specification/edition-2026.md) and the [design records](specification/). Select a feature for tests or design goals. The [guide](https://ks250206.github.io/shiki-lang/reference/status/) uses the same data.
+See the [feature status page](https://ks250206.github.io/shiki-lang/reference/status/) or run `shiki doctor --format json`.
 
-- `planned` identifies design goals and proposals unavailable in this build.
-- `experimental` identifies trial implementations whose APIs and behavior may change.
-- `partial` identifies implemented subsets with outstanding acceptance criteria.
-- `supported` means the listed scope has documented behavior, tests for valid and boundary or invalid cases, and passing CI on the applicable targets. It carries no stable release guarantee.
-- [Review criteria](specification/support.json) change together with implementation and test evidence. For Edition 2026, an AI reviewer who took no part in implementation ran [122 independent compatibility checks](specification/reviews/1.44.0-dev.md) on Linux x86-64 and WASI. [Machine-readable results](specification/reviews/1.44.0-dev.json) identify the exact binaries tested. The review retains its original label, `1.44.0-dev`, from before ADR 0317 adopted SemVer 0.x.
+<details>
+<summary>Detailed feature support matrix</summary>
 
 <!-- capabilities:start -->
 | Feature | Status | Scope | Evidence or remaining work |
@@ -267,97 +153,8 @@ The scope of each row follows [Edition 2026](specification/edition-2026.md) and 
 | [Bitfields and packets](crates/shiki-interpreter/tests/layouts.rs) | `supported` | Checked @bitfield layouts in LSB0 or MSB0 order, @packet byte headers and U16Be-style endian integers on every backend, with exact bit packing in shiki prove | Reject overlapping, oversized and byte-order-less layouts, round-trip bits and bytes, reject unused bits and wrong lengths, and match std.binary byte for byte on all four backends |
 <!-- capabilities:end -->
 
-## CLI
+</details>
 
-- `shiki check FILE` checks declarations in the entry file and all imported modules. Dotted imports resolve relative to the entry file’s directory. A library file can omit `main`.
-- `shiki run FILE` checks the file and calls the parameterless `main`. Use `println` for output.
-- `shiki test FILE` checks the file and executes parameterless `@test` functions returning Unit in entry order, followed by imported modules in dependency order. It stops at the first failure.
-- `shiki fmt FILE` formats a file in place. Use `--check` for CI or `--stdout` to preview the result.
-- `shiki repl` starts a session with `:type`, `:reset` and `:quit`.
-- `shiki lsp` starts the language server over stdio. The [VS Code extension](editors/vscode/) launches it automatically.
-- `shiki doctor --format json` prints [the capability manifest](capabilities.json).
+---
 
-Use `--format json` for [versioned diagnostics](specification/diagnostic.schema.json) on stderr. Source ranges are zero-based, half-open byte offsets in the original UTF-8 file. The CLI reports the first error by default. Use `shiki check FILE --all --format json` for independent diagnostics, one JSON object per line. Exit codes are 0 for success, 1 for diagnostics and 2 for invalid usage.
-
-## Compiled execution
-
-Use the distributed Stage 2 CLI with a C99 compiler for native linking and Wasmtime for WASI execution.
-
-~~~sh
-shiki run examples/hello.shiki --target wasm
-shiki build examples/hello.shiki --target native -o hello
-./hello
-~~~
-
-Native builds use Cranelift and the bundled C99 runtime. Stage 2 emits WASI Preview 1 directly. The default run target is the interpreter. See [Building and running](https://ks250206.github.io/shiki-lang/guide/build/).
-
-## Proof kernel and finite models
-
-The [dependent fragment](specification/0035-verification.md) supports vectors with length-indexed reads, and finite models can check AG, AF and AGAF. Run `shiki kernel examples/equality.shiki` to check natural-number equalities without Z3. Use `shiki model examples/workflow.json` to explore a finite graph. See [proofs and certificates](https://ks250206.github.io/shiki-lang/guide/kernel/), [Playground](https://ks250206.github.io/shiki-lang/playground/?example=kernel) and [ADR 0011](specification/0011-kernel.md) for the boundaries of these checks.
-
-## Compiler tools and notebooks
-
-[Multi-file previews](specification/0034-tools.md) check the linked program against a snapshot of all reachable modules. A notebook can accept named imports with `--modules FILE.json`. Use `shiki notebook examples/notebook.shiki --approve show` to compute dependent cells. [Try a typed hole in the Playground](https://ks250206.github.io/shiki-lang/playground/?example=holes) or read the [guide to local AI, MCP and checked patches](https://ks250206.github.io/shiki-lang/guide/assist/) and [ADR 0010](specification/0010-assist.md).
-
-## Async and host access
-
-The native interpreter supports [typed AI, JSON-RPC and SQLite results](specification/0033-host.md) and scoped task groups with up to 32 members. Run `shiki run examples/async.shiki` to see the default denial. Then run `shiki run examples/async.shiki --policy examples/host.json` from the repository root to authorize the in-memory query. Read the [async guide](https://ks250206.github.io/shiki-lang/guide/async/) and [ADR 0009](specification/0009-host.md) before granting access.
-
-## Scientific computing
-
-[Units, tensors and scientific data](https://ks250206.github.io/shiki-lang/guide/science/) · [Try in the browser](https://ks250206.github.io/shiki-lang/playground/?example=science)
-
-~~~sh
-cargo run --locked -- run examples/science.shiki
-cargo run --locked -- science --target cpu --seed 42 --format json
-cargo run --locked --features gpu -- run examples/kernel.shiki --target gpu
-cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
-~~~
-
-The last two commands require a WebGPU adapter. With native wgpu, F64 requires an adapter offering `SHADER_F64`. An unsupported device returns `SHK-B001`. The optional backend accelerates F32 and supported F64 tensor addition, subtraction, multiplication and [matrix products in both directions](specification/0025-tensor-grad.md). The comparison reports the device, seed and maximum absolute error against a scalar calculation. See [ADR 0008](specification/0008-science.md).
-
-## Reproducible packages and profiling
-
-Publish a library to a local directory with `shiki publish numbers --registry store`. In a separate application, run `shiki add numbers --version '^0.1' --registry ../store`, then `shiki lock --registry ../store`. Commit the manifest and lock. Use `shiki check --locked --registry ../store` to populate a fresh cache and `shiki sbom --offline` to export CycloneDX JSON.
-
-Use [signed imports](specification/0037-mirror.md) to populate a local registry from HTTPS with a trusted Ed25519 key.
-
-`shiki profile examples/profile.shiki` measures time, allocation counts and cumulative requested Rust heap bytes in the interpreter. Save a build record with `shiki build examples/hello.shiki --target native -o hello --format json > hello.json` and compare with `shiki abi hello --metadata hello.json`. See the [v0.9 specification review](specification/0012-distribution.md) for guarantees and limits.
-
-## Local packages
-
-With the native CLI installed, create an application and a library in neighboring directories.
-
-~~~sh
-shiki new demo
-shiki new numbers --lib
-shiki test numbers
-cd demo
-shiki add numbers --path ../numbers
-shiki run
-~~~
-
-The generated application prints `Hello, Shiki!`. To use the dependency, put `import numbers` at the top of `src/main.shiki` and replace the greeting with `println(numbers.double(21))`. Run `shiki run` again to print `42`.
-
-Use `shiki init` in an existing directory and `shiki remove numbers` to drop a dependency. With no file argument, `check`, `run` and `test` find the closest ancestor `shiki.toml`. You can also specify the package directory. See [ADR 0004](specification/0004-collections-packages.md) for the supported subset.
-
-## Development
-
-~~~sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo test --workspace --locked --release
-cargo test --locked --test backends --test distribution -- --ignored
-cargo test --locked --test proof -- --ignored
-cargo run --locked -- fmt --check examples tests/conformance
-python3 scripts/update_readme.py
-~~~
-
-Edit `capabilities.json` and `specification/support.json` together and regenerate both README tables when support changes. CI checks the table and runs the examples, golden outputs and compile-fail fixtures. With Lean installed via elan, `(cd formal && lake build)` checks [a simply typed lambda calculus](formal/Shiki.lean). The model includes progress, equality derivations, erasure, an invariant theorem for reachable states and a [VC soundness theorem](formal/Shiki/Semantics.lean) for the pure integer/boolean core (ADR 0095). Equivalence to the Rust implementation remains open.
-
-Shiki is unrelated to the existing Shiki syntax highlighter.
-
-## License
-
-See [LICENSE](LICENSE).
+*Shiki is unrelated to the Shiki syntax highlighter.* Licensed under [MIT](LICENSE).
