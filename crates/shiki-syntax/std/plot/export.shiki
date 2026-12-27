@@ -71,11 +71,6 @@ pub fn encode(page: plot.Scene, kind: ExportFormat, dpi: Int) -> Result[bytes.By
   render(page, kind, dpi, fonts.defaults()?)
 }
 
-/// Export a scene to bytes with the same format and DPI rules as `encode`.
-pub fn export_bytes(page: plot.Scene, kind: ExportFormat, dpi: Int) -> Result[bytes.Bytes, String] {
-  encode(page, kind, dpi)
-}
-
 /// Use explicitly supplied embeddable static TrueType programs for both weights.
 /// Italic spans are slanted. `encode_with` takes true italics and more families.
 pub fn with_fonts(page: plot.Scene, kind: ExportFormat, dpi: Int, regular: bytes.Bytes, bold: bytes.Bytes) -> Result[bytes.Bytes, String] {

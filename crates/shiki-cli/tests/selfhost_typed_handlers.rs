@@ -854,5 +854,19 @@ fn main() effects {{ Console }} {{
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
         let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
         assert_eq!(route["actualRoute"], "core", "{route}");
+        if name == "regex" {
+            let jit = command(dir.path(), false)
+                .args(["run", "main.shiki", "--target", "jit", "--format=json"])
+                .output()
+                .unwrap();
+            assert!(!jit.status.success() && jit.stdout.is_empty(), "{jit:?}");
+            let diagnostic: serde_json::Value = serde_json::from_slice(&jit.stderr).unwrap();
+            assert_eq!(diagnostic["code"], "SHK-B001");
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(
+                message.contains("--target interpreter for std.regex"),
+                "{message}"
+            );
+        }
     }
 }

@@ -9,47 +9,7 @@ fn cli(args: &[&str]) -> Output {
     shiki_command().args(args).output().unwrap()
 }
 
-// The development CLI has no compiled emitter. A timeout must stop the
-// whole process group, including any accidentally spawned interpreter.
-#[cfg(all(target_os = "linux", not(shiki_embedded_stage2)))]
-#[test]
-fn native_auto_plot_export_finishes_without_interpreting_the_compiler() {
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("main.shiki"), r##"import std.plot.export as out
-
-fn main() -> Result[Unit, String] effects { Console } {
-  let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='89mm' height='60mm' viewBox='0 0 252.28 170.08'><rect width='252.28' height='170.08' fill='#ffffff'/><path d='M 20 150 L 230 20' stroke='#0072B2' stroke-width='2' fill='none'/></svg>"
-  let scene = out.parse_svg(svg)?
-  let pdf = out.export_bytes(scene, out.Pdf, 600)?
-  let eps = out.export_bytes(scene, out.Eps, 600)?
-  let png = out.export_bytes(scene, out.Png, 72)?
-  println("pdf=" + pdf.len().to_string() + " eps=" + eps.len().to_string() + " png=" + png.len().to_string())
-  Ok(())
-}
-"##).unwrap();
-    let run = |pipeline: &[&str]| {
-        let out = Command::new("timeout")
-            .current_dir(dir.path())
-            .arg(if cfg!(debug_assertions) { "30s" } else { "5s" })
-            .arg(env!("CARGO_BIN_EXE_shiki"))
-            .args(["run", "--target", "native"])
-            .args(pipeline)
-            .arg("main.shiki")
-            .env_remove("SHIKI_FRONTEND")
-            .env_remove("SHIKI_STAGE2_BIN")
-            .env_remove("SHIKI_PIPELINE")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{pipeline:?}: {out:?}");
-        out.stdout
-    };
-    let legacy = run(&["--pipeline", "legacy"]);
-    assert_eq!(legacy, b"pdf=5380 eps=592 png=2384\n");
-    assert_eq!(run(&[]), legacy);
-}
-
-#[test]
-fn native_package_resolves_siblings_in_each_dependency() {
+fn sibling_package(extra_import: &str) -> tempfile::TempDir {
     let dir = tempdir().unwrap();
     let write = |name: &str, source: &str| {
         let path = dir.path().join(name);
@@ -82,11 +42,16 @@ fn main() effects { Console } {
         "import nested.reading\npub fn value() -> Int { reading.value() }",
     );
     write("dep/src/data.shiki", "pub fn value() -> Int { 4 }");
-    // The plot import selects the package emitter even for a scalar main.
     write(
         "dep/src/nested/reading.shiki",
-        "import std.plot.export as out\nimport data\npub fn value() -> Int { data.value() }",
+        &format!("{extra_import}import data\npub fn value() -> Int {{ data.value() }}"),
     );
+    dir
+}
+
+#[test]
+fn native_package_resolves_siblings_in_each_dependency() {
+    let dir = sibling_package("");
     let run = |args: &[&str]| {
         let out = shiki_command()
             .current_dir(dir.path())
@@ -102,6 +67,62 @@ fn main() effects { Console } {
     let expected = run(&[]);
     assert_eq!(expected, b"50\n");
     assert_eq!(run(&["--target", "native"]), expected);
+}
+
+#[test]
+fn wasm_package_resolves_siblings_in_each_dependency() {
+    assert_package_snapshot("wasm", "");
+}
+
+#[test]
+fn native_package_snapshot_resolves_siblings_in_each_dependency() {
+    // This import selects the native package emitter even for a scalar main.
+    assert_package_snapshot("native", "import std.plot.export as out\n");
+}
+
+fn assert_package_snapshot(target: &str, extra_import: &str) {
+    let stage =
+        std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"));
+    if !cfg!(shiki_embedded_stage2) && stage.is_none() {
+        eprintln!("skipping (no compiled package emitter)");
+        return;
+    }
+    let dir = sibling_package(extra_import);
+    // --offline keeps package loading in the host, even with Stage 2
+    // installed. Strict Core forces the direct Wasm package snapshot.
+    let lock = shiki_command()
+        .current_dir(dir.path().join("app"))
+        .arg("lock")
+        .output()
+        .unwrap();
+    assert!(lock.status.success(), "{lock:?}");
+    let mut cmd = shiki_command();
+    if let Some(bin) = stage {
+        cmd.env("SHIKI_STAGE2_BIN", fs::canonicalize(bin).unwrap());
+    }
+    let trace = dir.path().join("trace.jsonl");
+    let out = cmd
+        .current_dir(dir.path())
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .args([
+            "run",
+            "--offline",
+            "--pipeline",
+            "core",
+            "--target",
+            target,
+            "app",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"50\n");
+    let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    if target == "wasm" {
+        assert_eq!(route["frontend"], "stage0", "{route}");
+    }
+    assert_eq!(route["actualRoute"], "core", "{route}");
 }
 
 #[test]

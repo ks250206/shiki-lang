@@ -2156,7 +2156,17 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         let code = match jit::compile_verified(verified) {
             Ok(code) => code,
             Err(Rejection::Unsupported(u)) => {
-                return Ok(Err(refused(target, &u, &input.sources, json)));
+                // The exchange itself is in std.wire. Name the facade only
+                // when its provider domain survived lowering and optimization.
+                let hint = if jit
+                    && u.feature == "provider call"
+                    && verified.program().provider_domains().contains("pattern")
+                {
+                    ". Try --target interpreter for std.regex"
+                } else {
+                    ""
+                };
+                return Ok(Err(refused(target, &u, &input.sources, json, hint)));
             }
             Err(e) => {
                 let message = format!("JIT: {e:?}");
@@ -2215,13 +2225,14 @@ fn refused(
     u: &crate::ir::Unsupported,
     sources: &[(String, String)],
     json: bool,
+    hint: &str,
 ) -> Vec<String> {
     if u.internal().is_none() {
         reject(By::Stage2, "generate", u.feature);
         stage2_unsupported(Some(target));
     }
     let d = u.diagnostic(|feature| {
-        format!("--target {target} does not support this program yet (core_unsupported: {feature}); nothing was run")
+        format!("--target {target} does not support this program yet (core_unsupported: {feature}); nothing was run{hint}")
     });
     failed(&d, sources, json)
 }
@@ -2995,7 +3006,7 @@ mod tests {
                 end: 4,
             };
             let u = crate::ir::Unsupported { span, feature };
-            super::refused("jit", &u, &sources, json)
+            super::refused("jit", &u, &sources, json, "")
         };
         let message = "--target jit does not support this program yet (core_unsupported: provider call); nothing was run";
         assert_eq!(

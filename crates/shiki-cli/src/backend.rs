@@ -419,21 +419,6 @@ pub fn compile(
         output
     };
     if modules.iter().any(|m| m == "std.plot.export") {
-        // In a source checkout the fallback emitter would interpret the
-        // compiler itself on the entire renderer and its embedded fonts.
-        // Let auto run the already checked program instead. Builds and
-        // explicit Core requests still require the real emitter.
-        #[cfg(not(shiki_embedded_stage2))]
-        if run
-            && crate::pipeline::requested() == crate::pipeline::Requested::Auto
-            && compiled_emitter().is_none()
-        {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                Span::default(),
-                "native plot export requires a compiled Core emitter",
-            ));
-        }
         let request = package_core(sources, modules)?;
         object::publish(
             object::Program::Package {
@@ -566,20 +551,16 @@ fn is_compiled_stage2_binary(path: &Path) -> bool {
         )
 }
 
-#[cfg(not(shiki_embedded_stage2))]
-fn compiled_emitter() -> Option<Command> {
-    let binary = std::env::var_os("SHIKI_STAGE2_BIN")?;
-    (!crate::frontend::stage0_selected() && is_compiled_stage2_binary(Path::new(&binary)))
-        .then(|| Command::new(binary))
-}
-
 // The source-tree CLI can interpret the same WASI emitter as Stage 2.
 // Pass resolved source snapshots on stdin, without granting filesystem access.
 pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     let mut command = {
         #[cfg(not(shiki_embedded_stage2))]
-        if let Some(command) = compiled_emitter() {
-            command
+        if !crate::frontend::stage0_selected()
+            && let Some(binary) = std::env::var_os("SHIKI_STAGE2_BIN")
+            && is_compiled_stage2_binary(Path::new(&binary))
+        {
+            Command::new(binary)
         } else {
             let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
             if !driver.is_file() {
@@ -1151,7 +1132,9 @@ mod snapshot_tests {
         .unwrap();
         let snapshot = package_snapshot(&report.original, &report.modules, None).unwrap();
         let fields: Vec<_> = snapshot.split('\0').collect();
-        let keys: Vec<_> = fields.chunks_exact(4).map(|f| (f[0], f[1])).collect();
+        let (records, remainder) = fields.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let keys: Vec<_> = records.iter().map(|f| (f[0], f[1])).collect();
         assert_eq!(
             keys,
             [
