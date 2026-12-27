@@ -583,7 +583,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
             self.assertIn(f"--expect {suite}={len(names)}", gate_runs)
             runs = "\n".join(s.get("run", "") for s in job["steps"])
-            self.assertIn(f"scripts/shard_tests.py run --suite {suite} --shard ${{{{ matrix.shard }}}}", runs)
+            self.assertIn(f"scripts/shard_tests.py run --name {suite} --shard ${{{{ matrix.shard }}}}", runs)
             self.assertNotIn("--partition", runs)
             upload = next(s for s in job["steps"] if s.get("with", {}).get("name", "").startswith("shiki-test-shard-"))
             self.assertEqual(upload["if"], "always()")

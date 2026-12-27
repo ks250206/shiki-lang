@@ -165,7 +165,7 @@ jobs:
           path: ${{ runner.temp }}/nextest
       - run: |
           mkdir -p target/tmp
-          python3 -B scripts/shard_tests.py run --suite release --shard ${{ matrix.shard }} \
+          python3 -B scripts/shard_tests.py run --name release --shard ${{ matrix.shard }} \
             --report "target/test-shards/release-${{ strategy.job-index }}.json" -- \
             --archive-file "$RUNNER_TEMP/nextest/shiki-release-tests.tar.zst" \
             --workspace-remap . \
@@ -520,7 +520,7 @@ jobs:
       - run: |
           ulimit -s 65536 || true
           mkdir -p target/tmp
-          SHIKI_REQUIRE_WASI=1 python3 -B scripts/shard_tests.py run --suite selfhost --shard ${{ matrix.shard }} \
+          SHIKI_REQUIRE_WASI=1 python3 -B scripts/shard_tests.py run --name selfhost --shard ${{ matrix.shard }} \
             --report "target/test-shards/selfhost-${{ strategy.job-index }}.json" -- \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \
@@ -939,7 +939,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/cleanroom-runner.sh"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"
           mkdir -p target/tmp
-          python3 -B scripts/shard_tests.py run --suite backends --shard ${{ matrix.shard }} \
+          python3 -B scripts/shard_tests.py run --name backends --shard ${{ matrix.shard }} \
             --report "target/test-shards/backends-${{ strategy.job-index }}.json" -- \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \

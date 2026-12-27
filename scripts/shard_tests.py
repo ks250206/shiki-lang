@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Split a nextest suite by measured time, run one shard and prove that no test was left out (ADR 0447).
 
-    shard_tests.py run --suite NAME --shard K/N --report OUT.json -- ARCHIVE_ARGS -E FILTER
+    shard_tests.py run --name NAME --shard K/N --report OUT.json -- ARCHIVE_ARGS -E FILTER
     shard_tests.py gate --expect NAME=N ... REPORT.json ...
     shard_tests.py durations REPORT.json ...
 
@@ -97,15 +97,15 @@ def run(args):
                               stdout=subprocess.PIPE, check=True).stdout
     tests = listed(json.loads(document))
     if not tests:
-        print(f"{args.suite}: the filter selects no test", file=sys.stderr)
+        print(f"{args.name}: the filter selects no test", file=sys.stderr)
         return 1
     durations = json.loads(DURATIONS.read_text("utf-8"))
     shards = plan(tests, durations, total)
     mine = shards[index - 1]
     for i, names in enumerate(shards, 1):
-        print(f"{args.suite} {i}/{total}: {len(names)} tests, "
+        print(f"{args.name} {i}/{total}: {len(names)} tests, "
               f"{sum(durations.get(n, DEFAULT_SECONDS) for n in names):.0f} s expected", flush=True)
-    report = {"suite": args.suite, "shard": index, "total": total, "listed": len(tests), "digest": digest(tests),
+    report = {"suite": args.name, "shard": index, "total": total, "listed": len(tests), "digest": digest(tests),
               "tests": tests, "planned": sorted(mine), "seconds": {}}
     status = 0
     if mine:
@@ -122,7 +122,7 @@ def run(args):
             report["seconds"] = executed(junit)
     args.report.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     if status == 0 and sorted(report["seconds"]) != report["planned"]:
-        print(f"{args.suite} {args.shard}: the tests that ran are not those of the plan", file=sys.stderr)
+        print(f"{args.name} {args.shard}: the tests that ran are not those of the plan", file=sys.stderr)
         return 1
     return status
 
@@ -155,7 +155,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("run", help="run one shard")
-    one.add_argument("--suite", required=True)
+    one.add_argument("--name", required=True)
     one.add_argument("--shard", required=True)
     one.add_argument("--report", required=True, type=Path)
     one.add_argument("nextest", nargs="+", help="arguments of `cargo nextest`, with one -E FILTER")
