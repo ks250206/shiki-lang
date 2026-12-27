@@ -439,7 +439,7 @@ pub(super) fn export(
         // the process with the value as `println` renders it (ADR 0114).
         let host = has_host(f);
         let call = if host {
-            format!("runHost(await cliHost(), async ctx => {id}(ctx))")
+            format!("runHost(await cliHost(), async ctx => {id}(ctx), true)")
         } else {
             format!("{id}(root())")
         };

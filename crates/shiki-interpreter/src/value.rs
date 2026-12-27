@@ -1572,6 +1572,35 @@ impl Value {
             Self::Record(name, fields, _) if exact_kind(name).is_some() => {
                 f.write_str(exact_text(fields))
             }
+            Self::Record(name, fields, _)
+                if matches!(
+                    name.as_ref(),
+                    "<prelude>::WgDeque" | "std::wasmgc_prelude::WgDeque"
+                ) =>
+            {
+                f.write_str("Deque[")?;
+                let root = &fields["root"];
+                if let Self::Variant(_, args, _) = root
+                    && let [_, Self::Lit(Literal::Int(n)), _, _] = &args[..]
+                {
+                    for i in 0..*n {
+                        if i != 0 {
+                            f.write_str(", ")?;
+                        }
+                        let mut t = root;
+                        let mut k = i;
+                        while let Self::Variant(_, node, _) = t {
+                            if k == 0 {
+                                write!(f, "{}", Nested(&node[0]))?;
+                                break;
+                            }
+                            t = &node[if k % 2 == 1 { 2 } else { 3 }];
+                            k = (k - 1) / 2;
+                        }
+                    }
+                }
+                f.write_str("]")
+            }
             // The Core prelude keeps a Map or a Set in a balanced tree.
             Self::Record(name, fields, _)
                 if matches!(

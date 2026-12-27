@@ -56,8 +56,8 @@ const CASES: &[Case] = &[
     case("collections", "", Some("true\n30\na\nb\nc\n12\n")),
     case("records", "", Some("20\n8\n")),
     case("matching", "", Some("negative zero positive\n")),
-    // `panic` itself needs no feature (#641). The emitter has no type `Never`.
-    case("diverging", "", None),
+    // `panic` itself needs no feature (#641). The Err payload needs `Never`.
+    case("diverging", "", Some("42\n")),
     case("test_functions", "", Some("called\n")),
     case("codecs", "", Some("true\n")),
 ];
@@ -124,6 +124,9 @@ fn compiler() -> &'static Path {
     &STAGE
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
+            if let Some(stage) = std::env::var_os("SHIKI_TEST_STAGE2") {
+                return (dir, stage.into());
+            }
             let exe = dir.path().join("stage1.exe");
             stage1::build(&exe);
             (dir, exe)

@@ -2,22 +2,56 @@ async function withHost(options, run) {
   return runHost(validateHost(options), run);
 }
 
-async function runHost({ host, roots }, run) {
+const fileSystemRequirement = "FileSystem requires Node.js on Linux with /proc/self/fd";
+
+function fileBase(dir) {
+  if (dir.fd < 0) throw new Error(fileSystemRequirement);
+  return "/proc/self/fd/" + dir.fd;
+}
+
+// ADR 0451. An open but unlinked directory can still be stat'ed through
+// procfs. Its missing children must not be mistaken for ordinary absence.
+async function validFileDirectory(fs, dir, checkDeletion = false) {
+  try {
+    const actual = await dir.stat({ bigint: true });
+    const viaProc = await fs.stat(fileBase(dir), { bigint: true });
+    if (actual.nlink === 0n || actual.dev !== viaProc.dev || actual.ino !== viaProc.ino) return false;
+    // Shared filesystems can retain a positive link count after rmdir.
+    // Treat an ambiguous procfs deletion marker as an error. Never use
+    // the returned text for a lookup or expose it in a diagnostic.
+    return !checkDeletion || !(await fs.readlink(fileBase(dir))).endsWith(" (deleted)");
+  } catch {
+    return false;
+  }
+}
+
+async function runHost({ host, roots }, run, cli = false) {
   const opened = [];
+  const refuse = () => {
+    if (cli) fail("0:0:0", "SHK-B002", fileSystemRequirement);
+    throw Object.assign(new Error(fileSystemRequirement), { code: "SHK-B002" });
+  };
   try {
     if (roots.length) {
-      if (typeof process === "undefined" || process.platform !== "linux")
-        throw new Error("FileSystem requires Node.js on Linux with /proc/self/fd");
+      if (typeof process === "undefined" || process.platform !== "linux") refuse();
       host.fs = await import("node:fs/promises");
+      host.pendingFiles = new Set();
       const c = host.fs.constants;
       for (const [key, path] of roots) {
+        if (host.unified && opened.length) {
+          host[key] = opened[0];
+          continue;
+        }
         const dir = await host.fs.open(path, c.O_RDONLY | c.O_DIRECTORY);
         opened.push(dir);
+        if (!await validFileDirectory(host.fs, dir)) refuse();
         host[key] = dir;
       }
     }
     return await run({ ...root(), host });
   } finally {
+    // A pending pathname lookup still refers to the numeric root fd.
+    while (host.pendingFiles?.size) await Promise.allSettled(host.pendingFiles);
     await Promise.all(opened.map(dir => dir.close()));
   }
 }
@@ -188,7 +222,8 @@ function abortable(timeout, cancel) {
 // perform a check followed by a second lookup through a mutable ancestor.
 async function fileOp(host, op, raw, value, span) {
   if (op === "Fs.replace_text" || op === "Fs.replace_bytes") return replaceFile(host, op, raw, value);
-  const read = op === "Fs.read_text" || op === "Fs.read_bytes" || op === "Fs.list";
+  const exists = op === "Fs.exists";
+  const read = exists || op === "Fs.read_text" || op === "Fs.read_bytes" || op === "Fs.list";
   let dir = read ? host?.read_root : host?.create_root;
   if (!dir) throw new Error("permission denied: " + op);
   const names = raw.split("/");
@@ -198,26 +233,33 @@ async function fileOp(host, op, raw, value, span) {
   if (trailingSlash && !read && op !== "Fs.create_dir")
     throw new Error("is a directory: " + raw);
   const parts = names.filter(x => x && x !== ".");
-  const leaf = op === "Fs.list" ? undefined : parts.pop();
-  if (!leaf && op !== "Fs.list")
+  const directory = op === "Fs.list" || (exists && (trailingSlash || raw.endsWith("/.")));
+  const leaf = directory ? undefined : parts.pop();
+  if (!leaf && !directory && !exists)
     throw new Error(op === "Fs.create_dir" ? "file already exists: " + raw : "expected a regular file");
   const { fs } = host, c = fs.constants;
-  const base = () => "/proc/self/fd/" + dir.fd;
   const opened = [];
   try {
     for (const part of parts) {
-      dir = await fs.open(base() + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
+      dir = await fs.open(fileBase(dir) + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
       opened.push(dir);
+    }
+    if (exists) {
+      // A bare final link is itself an entry, even when dangling. A
+      // directory suffix instead requires a no-follow directory open.
+      if (leaf) await fs.lstat(fileBase(dir) + "/" + leaf);
+      else if (!parts.length && !await validFileDirectory(fs, dir, true)) throw new Error(fileSystemRequirement);
+      return true;
     }
     if (op === "Fs.list") {
       const items = [];
-      for await (const entry of await fs.opendir(base(), { encoding: "buffer" })) {
+      for await (const entry of await fs.opendir(fileBase(dir), { encoding: "buffer" })) {
         if (items.length >= 16384) throw new Error("directory exceeds 16384 entries");
         items.push(utf8(entry.name));
       }
       return array(items.sort(compare), span);
     }
-    const path = base() + "/" + leaf;
+    const path = fileBase(dir) + "/" + leaf;
     if (op === "Fs.create_dir") return await fs.mkdir(path);
     const text = op.endsWith("_text");
     const limit = text ? host.file_limit : Math.min(host.file_limit, byteLimit);
@@ -247,6 +289,10 @@ async function fileOp(host, op, raw, value, span) {
     const file = await fs.open(path, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW);
     opened.push(file);
     await file.writeFile(bytes);
+  } catch (e) {
+    if (!exists || e.code !== "ENOENT") throw e;
+    if (!await validFileDirectory(fs, dir, true)) throw new Error(fileSystemRequirement);
+    return false;
   } finally {
     await Promise.all(opened.map(file => file.close()));
   }
@@ -271,16 +317,15 @@ async function replaceFile(host, op, raw, value) {
   if (bytes.length > limit)
     throw new Error(!text ? "byte limit exceeded" : limit === 4194304 ? "text exceeds 4 MiB" : "text exceeds " + limit + " bytes");
   const { fs } = host, c = fs.constants;
-  const base = () => "/proc/self/fd/" + dir.fd;
   const opened = [];
   try {
     let mode, path;
     try {
       for (const part of parts) {
-        dir = await fs.open(base() + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
+        dir = await fs.open(fileBase(dir) + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
         opened.push(dir);
       }
-      path = base() + "/" + leaf;
+      path = fileBase(dir) + "/" + leaf;
       const stat = await fs.lstat(path);
       if (!stat.isFile()) throw new Error("expected a regular file");
       mode = stat.mode & 0o7777;
@@ -292,7 +337,7 @@ async function replaceFile(host, op, raw, value) {
     }
     let temporary, file;
     for (let attempt = 0; ; attempt++) {
-      temporary = base() + "/." + leaf + "." + process.pid + "-" + replaceSerial++ + ".shiki-tmp";
+      temporary = fileBase(dir) + "/." + leaf + "." + process.pid + "-" + replaceSerial++ + ".shiki-tmp";
       try {
         file = await fs.open(temporary, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW, 0o666);
         break;
@@ -377,7 +422,13 @@ async function hostTask(op, span, ctx, ...args) {
       }
       // A cancelled scope ends the sleep early (ADR 0172).
       if (await wait(ctx, clock() + Number(args[0]))) throw new Error("timeout or cancellation");
-    } else value = await fileOp(ctx.host, op, args[0], args[1], span);
+    } else {
+      const pending = ctx.host?.pendingFiles;
+      const operation = fileOp(ctx.host, op, args[0], args[1], span);
+      pending?.add(operation);
+      try { value = await operation; }
+      finally { pending?.delete(operation); }
+    }
   } catch (e) {
     // Do not leak host paths or file descriptor names in guest-visible errors;
     // name the path the program passed, as the interpreter does.

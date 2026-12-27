@@ -17,6 +17,9 @@ fn compiler() -> &'static Path {
     &STAGE
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
+            if let Some(stage) = std::env::var_os("SHIKI_TEST_STAGE2") {
+                return (dir, stage.into());
+            }
             let exe = dir.path().join("stage1.exe");
             stage1::build(&exe);
             (dir, exe)
@@ -1191,6 +1194,40 @@ fn snapshot_errors_keep_their_code() {
         "fn main() effects { Console } { println(1) }",
     );
     assert!(found.starts_with("0:30:44: error[SHK-B006]: "), "{found}");
+}
+
+/// The Rust Core verifier still treats Never as opaque. Native can use
+/// its automatic fallback, while JIT must diagnose unsupported lowering.
+#[test]
+fn never_assertions_keep_native_and_jit_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    for body in [
+        "let r: Result[Int, Never] = Ok(5)\n  assert r == Ok(5)",
+        "let o: Option[Never] = None\n  assert o == None",
+    ] {
+        let source =
+            format!("fn main() effects {{ Console }} {{\n  {body}\n  println(\"ok\")\n}}\n");
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let run_target = |target: &str| {
+            Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .env("SHIKI_STAGE2_BIN", compiler())
+                .env_remove("SHIKI_FRONTEND")
+                .env_remove("SHIKI_PIPELINE")
+                .env_remove("SHIKI_STAGE2_HANDOFF")
+                .args(["run", "main.shiki", "--target", target, "--no-cache"])
+                .output()
+                .unwrap()
+        };
+        assert_eq!(printed(run_target("native"), body), "ok\n");
+        let jit = run_target("jit");
+        let message = text(&jit.stderr);
+        assert_eq!(jit.status.code(), Some(1), "{body}: {jit:?}");
+        assert!(
+            message.contains("SHK-B001") && !message.contains("SHK-B006"),
+            "{body}: {message}"
+        );
+    }
 }
 
 /// What has no equality has none inside of another value either.

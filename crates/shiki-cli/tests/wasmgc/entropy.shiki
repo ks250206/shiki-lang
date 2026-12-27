@@ -1,0 +1,20 @@
+import std.nanoid
+import std.ulid
+import std.uuid
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Random, Clock } {
+  assert await Random.bytes(0) == Ok([])
+  let data = await Random.bytes(65536)?
+  assert data.len() == 65536
+  for b in data {
+    assert b >= 0 && b < 256
+  }
+  for n in [-1, 65537, 4294967297] {
+    assert await Random.bytes(n) == Err("expected a random byte count of 0..65536")
+  }
+  println(await Uuid.v4()?)
+  println(uuid.format(await uuid.v4()?))
+  println(await nanoid.new()?)
+  println(ulid.format(await ulid.new()?))
+  Ok(())
+}

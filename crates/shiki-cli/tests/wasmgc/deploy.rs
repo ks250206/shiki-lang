@@ -51,6 +51,16 @@ fn permissions_and_safe_output() {
             r#"["async","clock"]"#,
         ),
         (
+            "random",
+            r#"(import "shiki:entropy" "v4" (func (result i32)))"#,
+            r#"["async","entropy"]"#,
+        ),
+        (
+            "normalization",
+            r#"(import "shiki:unicode" "call" (func (param i32 i32) (result i32)))"#,
+            r#"["unicode"]"#,
+        ),
+        (
             "pure",
             r#"(import "shiki:json" "parse" (func))"#,
             r#"["json"]"#,
@@ -94,6 +104,8 @@ fn portable_fetch_and_browser() {
     build(Path::new("fail.shiki"), "fail.wasm");
     build(&root.join("../../templates/wasm-gc/main.shiki"), "app.wasm");
     bundle(dir, "app.wasm", "bundle");
+    build(&root.join("tests/wasmgc/entropy.shiki"), "entropy.wasm");
+    bundle(dir, "entropy.wasm", "entropy");
 
     // Stage 0 rejects indirect async calls before lowering. Interpret the direct
     // emitter for this fixture, without bootstrapping a compiler (ADR 0298).

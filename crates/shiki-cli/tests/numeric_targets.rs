@@ -292,8 +292,8 @@ fn native_columnar_matches_interpreter() {
 }
 
 /// ADR 0385. The numerical route checks a package with Stage 2, so `std.text`
-/// and the like have their provider form there. The Core VM normalizes text,
-/// `auto` hands other providers to the evaluator, and nothing runs twice.
+/// and the like have their provider form there. The Core VM handles Unicode
+/// and binary calls. Only unsupported providers fall back under `auto`.
 #[test]
 fn numeric_programs_can_use_providers() {
     let dir = tempfile::tempdir().unwrap();
@@ -326,17 +326,33 @@ fn numeric_programs_can_use_providers() {
         )
     };
     let normalize = "  println(text.is_nfc(\"が\"))\n  println(text.nfc(\"か\\u{3099}\"))\n  println(text.nfkd(\"\\u{FDFA}\".repeat(31776)))\n";
-    let hash = "  println(bytes.base64([1, 2, 3]))\n";
-    for (module, body, expected, taken) in [
+    let base64 = "  println(bytes.base64([1, 2, 3]))\n";
+    let compress = "  println(compress.gzip_compress([1, 2, 3]).is_ok())\n";
+    for (module, body, options, expected, taken) in [
         (
             "std.text",
             normalize,
+            &[][..],
             "3\ntrue\nOk(\"が\")\nErr(\"normalization input or output exceeds 1 MiB\")\n",
             "core",
         ),
-        ("std.bytes", hash, "3\nOk(\"AQID\")\n", "legacy_fallback"),
+        ("std.bytes", base64, &[], "3\nOk(\"AQID\")\n", "core"),
+        (
+            "std.bytes",
+            base64,
+            &["--pipeline", "core"],
+            "3\nOk(\"AQID\")\n",
+            "core",
+        ),
+        (
+            "std.compress",
+            compress,
+            &[],
+            "3\ntrue\n",
+            "legacy_fallback",
+        ),
     ] {
-        let (out, err, route) = run(module, body, &[]);
+        let (out, err, route) = run(module, body, options);
         assert_eq!((&*out, &*route), (expected, taken), "{module}: {err}");
         // The provider form adds files. A trap still names the user's.
         assert!(err.starts_with("helper.shiki:1:"), "{module}: {err}");
@@ -344,7 +360,7 @@ fn numeric_programs_can_use_providers() {
     }
     // Refused before the first line is printed.
     for (module, body, options) in [
-        ("std.bytes", hash, ["--pipeline", "core"]),
+        ("std.compress", compress, ["--pipeline", "core"]),
         ("std.text", normalize, ["--target", "jit"]),
     ] {
         let (out, err, route) = run(module, body, &options);

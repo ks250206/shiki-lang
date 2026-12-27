@@ -121,6 +121,7 @@ pub mod io {
             include_str!("../c/host_policy.c"),
             include_str!("../c/jobs.c"),
             include_str!("../c/host_resources.c"),
+            include_str!("../c/host_files_windows.c"),
             include_str!("../c/host_files.c"),
             include_str!("../c/host_process.c"),
             include_str!("../c/host_ops.c"),

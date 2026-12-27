@@ -251,11 +251,11 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅ (clock reads require permission) | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
-| Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Unicode version of the runtime) | ✅ | ❌ |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ✅ (Node.js, including RS256 and ES256) | ❌ | ❌ (`crypto`) |
+| Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ✅ (Unicode version of the runtime) | ✅ (Unicode version of the runtime) | ✅ | ❌ |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:crypto`) | ✅ (Node.js, including RS256 and ES256) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ (SVG, buffered gzip, zlib and deflate) | ✅ | ❌ (Cargo features) |
-| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅ (Web Crypto, `random: true`) | ❌ | ❌ (`entropy`) |
-| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`shiki:entropy`) | ✅ (Web Crypto, `random: true`) | ❌ | ❌ (`entropy`) |
+| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js on Linux, including `Fs.exists`) | ❌ | ❌ |
 | Random access to files (`io.read_at`, `io.seek`, `io.position`, `fs.write_at`) | ✅ (`--policy`) | ✅ (`--policy`; on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Streaming compression and archives (`compress.gzip_reader`, `archive.tar_reader`, …) | ✅ | ✅ (on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅ (Node.js, `environment` grant) | ❌ | ❌ |
@@ -269,13 +269,17 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Wit.call` ([limits for each module](../../guide/wit/#limits)) | ✅ (`--policy`) | ✅ (`--policy`, [fewer types](../../guide/wit/#call-from-a-native-program)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-Windows Native Core supports `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. With `--pipeline core` or object file output, child process operations (`Process.*`), `Signal.*` and `Fs` operations other than file reads (including `fs.write_at`) report `SHK-B001` on Windows. This file restriction also applies to streaming compression and archives. To write files on Windows, use the interpreter or a build that bundles it (`--pipeline legacy`, or `auto` when it falls back to legacy).
+Node.js file grants require Linux with a trusted `/proc/self/fd`. macOS and Windows explicitly reject these grants. See [JavaScript file access](../../guide/javascript/).
+
+Windows Native Core supports `Fs` operations, including `fs.write_at`, temporary entries and file-backed compression and archive streams, as well as `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. Grant access with `--policy`. Read-only roots must be on local NTFS or ReFS volumes. Creating or modifying files and using temporary entries require local NTFS. `Process.*` and `Signal.*` still report `SHK-B001` for Core builds and object output.
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 
 On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combinators in turn. `Channel` and every function of `std.sync` work, and no operation is refused for lack of threads.
 
 All three Wasm targets, the interpreter, Native and JavaScript accept channel capacities from 0 through 1024. With `Channel.new(0)`, a sender hands a value directly to a waiting receiver. A negative capacity or one above 1024 returns `Err("expected a capacity of 0..1024")`.
+
+Commands on all three Wasm targets support `Never`, `@bitfield` and `@packet`. `EnumSet` iterates in declaration order. Use `set.contains(x)` for membership. Native AOT also accepts `x in set`, which reports `SHK-B001` on Wasm. Plotting supports `coordinates()` and `plot.show`. The provider call `Plot.paper` still reports `SHK-B001`.
 
 The following differences apply on Wasm.
 
@@ -285,6 +289,8 @@ The following differences apply on Wasm.
 - Sending a trait object (`dyn`) is refused with `SHK-B001`. On `wasm-gc` so are a `Map` or `Set` with `String` keys and an `affine` record.
 
 ## WasmGC clocks and async programs
+
+`Random.bytes` and `Uuid.v4` require the `shiki:entropy` import. The CLI allows OS randomness only with `{"random":true}` in a policy file. If the grant is missing or false, the call returns `Err("permission denied: Random.bytes")` or `Err("permission denied: Uuid.v4")`. `Random.bytes` checks permission before validating the count. For a browser or Fetch handler, pass `{ async: true, entropy: true }` as permissions. If the embedder omits or denies `entropy`, instantiation fails with `SHK-B002`. The default `shiki:random` capability provides only deterministic draws. Normalization uses the runtime's Unicode version through `shiki:unicode` (enabled by default).
 
 In Shiki, use `await Clock.now_millis()?` for Unix milliseconds and `await Clock.monotonic_nanos()?` for elapsed time. Declare both `Async` and `Clock`. The CLI allows reads by default. With `--policy FILE`, reads require `{"clock":true}`. Check a policy with `shiki policy check main.shiki --target wasm-gc --policy FILE`.
 
@@ -323,7 +329,7 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 ## Built-in Types (All 29 Types)
 
-All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are available on the interpreter and full-runtime targets (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with a UTF-8 bridge in direct Stage 2 builds ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
+All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are available on the interpreter and full-runtime targets (only specialized CNN/FFT `Tensor` ops are unsupported on JS). On `wasm-gc`, `Int`, `Bool`, `F64`, `Char`, `String`, `Array`, `Option`, `Result`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumSet` and `Iterator` work through a built-in prelude (iterators are lazy there, as on the interpreter), and unmodified `std.schema`, `std.serde`, `std.regex`, and `std.crypto` execute over capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto` host imports with a UTF-8 bridge in direct Stage 2 builds ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)). Note that `Regex` on `wasm-gc` delegates to host JS `RegExp`, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns.
 
 ## Explicit SIMD (`Simd[T, N]`)
 

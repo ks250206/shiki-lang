@@ -391,6 +391,7 @@ static const char *op_open_reader(HostCall *c) {
 #include <sys/types.h>
 // Declared here because strict POSIX modes hide it. At most 256 bytes a call.
 int getentropy(void *, size_t);
+#endif
 
 static const char *op_create(HostCall *c) {
     return host_file(c->ctx, c->f, c->name, CREATE_ROOT, c->a, &c->out);
@@ -404,7 +405,6 @@ static const char *op_temporary(HostCall *c) {
     host_unlock();
     return error;
 }
-#endif
 
 // Values never appear in a message. Only Windows needs a converted copy.
 typedef struct { const char *text; char *owned; } EnvValue;
@@ -728,7 +728,6 @@ static const struct {
     {"Fs.open_reader", "s", SELF, op_open_reader},
     {"Fs.lines", "s", READ, op_read},
     {"Fs.csv", "scc", READ, op_read},
-#ifndef _WIN32
     {"Fs.list", "s", READ, op_read},
     {"Fs.metadata", "s", READ, op_read},
     {"Fs.create_dir", "s", CREATE, op_create},
@@ -745,7 +744,6 @@ static const struct {
     {"Fs.create_temp_dir", "s", SELF, op_temporary},
     {"Fs.create_temp_file", "ss", SELF, op_temporary},
     {"Fs.remove_temp", "s", SELF, op_temporary},
-#endif
     {"Env.get", "s", SELF, op_env_get},
     {"Env.list", "", SELF, op_env_list},
     {"Random.bytes", "i", RANDOM, op_random},

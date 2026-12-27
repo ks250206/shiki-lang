@@ -764,6 +764,9 @@ fn bundle_portable_host() -> String {
         &shiki_compiler::compiler_host::compute::module(),
     ));
     out.push('\n');
+    out.push_str(strip_esm_export(include_str!(
+        "../src/backend/javascript/normalization.mjs"
+    )));
     out.push_str(&formats_module());
     out.push('\n');
     out.push_str(&strip_relative_imports(include_str!(
@@ -808,6 +811,10 @@ fn portable_host_capability_enforcement_and_missing_imports() {
         (
             "wasmgc/formatvalues.mjs",
             include_str!("../src/backend/wasmgc/formatvalues.mjs"),
+        ),
+        (
+            "javascript/normalization.mjs",
+            include_str!("../src/backend/javascript/normalization.mjs"),
         ),
         (
             "javascript/documents.mjs",
@@ -1908,6 +1915,31 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn deque_traversal_across_tree_levels() {
+    compare_default(
+        r#"fn main() effects { Console } {
+  let mut q: Deque[Int] = Deque.new()
+  for i in 0..<100000 { q = q.push_front(i) }
+  let mut count = 0
+  for x in q {
+    assert x == 99999 - count
+    count += 1
+  }
+  println(count)
+  println(q.front())
+  let it = q.iter()
+  println(it.take(5).collect())
+  println(it.rev().take(5).collect())
+  println(it.find(fn(x: Int) { x < 99998 }))
+  println(it.take(0).collect())
+  println(it.take(17).rev().collect())
+  println(Deque.new().push_front("a").push_back("b").iter().collect())
+}"#,
+        "",
+    );
+}
+
+#[test]
 fn persistent_ordered_collections() {
     for name in ["ordered", "persistent"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
@@ -1958,4 +1990,96 @@ fn main() effects { Console } {
     );
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"9221120237041090560\n9221120237041090560\n");
+}
+
+#[test]
+fn entropy_policy_and_identifiers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    let args = ["--policy", policy.to_str().unwrap()];
+    let example = root.join("../../examples/crypto.shiki");
+    let fixture = root.join("tests/wasmgc/entropy.shiki");
+    let denied = invoke(&example, "run", "wasm-gc", &[]);
+    assert!(denied.status.success(), "{denied:?}");
+    assert_eq!(denied.stdout, b"Err(\"permission denied: Random.bytes\")\n");
+    fs::write(&policy, r#"{"random":true}"#).unwrap();
+    let crypto = invoke(&example, "run", "wasm-gc", &args);
+    assert!(crypto.status.success(), "{crypto:?}");
+    assert_eq!(crypto.stdout, b"Ok(true)\n");
+    fs::write(&policy, r#"{"random":true,"clock":true}"#).unwrap();
+    let output = invoke(&fixture, "run", "wasm-gc", &args);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let ids: Vec<_> = text.lines().collect();
+    assert_eq!(ids.len(), 4, "{text}");
+    for id in &ids[..2] {
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.as_bytes()[14], b'4');
+        assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    }
+    assert_eq!(ids[2].len(), 21);
+    assert_eq!(ids[3].len(), 26);
+}
+
+#[test]
+fn denied_entropy_is_a_guest_result_before_length_validation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("tests/wasmgc/entropy_denied.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    let args = ["--policy", policy.to_str().unwrap()];
+    for grant in [None, Some(r#"{"random":false}"#), Some("{}")] {
+        if let Some(grant) = grant {
+            fs::write(&policy, grant).unwrap();
+        }
+        let denied = invoke(
+            &fixture,
+            "run",
+            "wasm-gc",
+            if grant.is_some() { &args } else { &[] },
+        );
+        assert!(denied.status.success(), "{denied:?}");
+        assert_eq!(
+            denied.stdout,
+            concat!(
+                "fallback: permission denied: Random.bytes\n",
+                "Err(\"permission denied: Random.bytes\")\n",
+                "Err(\"permission denied: Random.bytes\")\n",
+                "Err(\"permission denied: Uuid.v4\")\n",
+            )
+            .as_bytes()
+        );
+    }
+}
+
+#[test]
+fn unhandled_entropy_denial_preserves_prior_output() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../../tests/wasm-matrix/capability/random.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+    let denied = invoke(
+        &fixture,
+        "run",
+        "wasm-gc",
+        &["--policy", policy.to_str().unwrap()],
+    );
+    assert!(!denied.status.success(), "{denied:?}");
+    assert_eq!(denied.stdout, b"before\n");
+    let message = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        message.contains("SHK-R011") && message.contains("permission denied: Random.bytes"),
+        "{message}"
+    );
+}
+
+#[test]
+fn entropy_host_is_opt_in_and_bounded() {
+    let output = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasmgc/entropy.mjs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }

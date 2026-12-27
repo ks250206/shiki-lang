@@ -1,0 +1,84 @@
+@derive(Eq)
+struct Batch { queue: Deque[Int] }
+
+@derive(Eq)
+enum Event { Pending(Batch), Done }
+
+fn main() effects { Console } {
+  let mut a: Deque[Int] = Deque.new()
+  let mut b: Deque[Int] = Deque.new()
+  assert a.pop_front() == None && b.pop_back() == None
+  for i in 0..<17 {
+    a = a.push_back(i)
+    b = b.push_front(16 - i)
+  }
+  let snapshot = a
+  let before = b.iter()
+  let c = b.push_front(-1).push_back(17).pop_front().unwrap().1.pop_back().unwrap().1
+  assert a == b && b == c && !(a != c)
+  assert a.len() == 17 && c.front() == Some(0) && c.back() == Some(16)
+  assert a.get(-1) == None && b.get(17) == None
+  assert c.iter().collect() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  assert before.take(0).collect() == []
+  assert before.take(5).collect() == [0, 1, 2, 3, 4]
+  assert before.take(100).collect() == c.iter().collect()
+  assert before.find(fn(x: Int) { x == 4 }) == Some(4)
+  assert before.any(fn(x: Int) { x == 1 })
+  assert before.rev().collect() == [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+  let (head, rest) = before.next()
+  let (second_item, tail) = rest.next()
+  assert head == Some(0) && second_item == Some(1)
+  assert tail.rev().take(3).collect() == [16, 15, 14]
+  assert tail.rev().last() == Some(2)
+  assert tail.take(3).collect() == [2, 3, 4]
+  assert before.rev().next().1.take(3).collect() == [15, 14, 13]
+  // Neither reversing a mapped source nor zipping against a one-item
+  // remainder may pull the zero through the division.
+  assert before.map(fn(x: Int) { 16 / x }).rev().take(1).collect() == [1]
+  let one = Deque.from([7, 8]).iter().next().1
+  assert [1, 0].iter().map(fn(x: Int) { 1 / x }).zip(one).collect() == [(1, 8)]
+  let rebuilt = c.iter().to_deque()
+  assert rebuilt == a && Deque.from(c.iter().collect()) == a
+  let mut index = 0
+  for x in rebuilt {
+    assert x == index && a.get(index) == Some(x)
+    index += 1
+  }
+  assert index == 17
+  let left = Pending(Batch { queue: a })
+  let right = Pending(Batch { queue: c })
+  assert left == right && left != Done
+  let nested = Deque.new().push_front(a).push_back(b)
+  assert nested == Deque.new().push_back(c).push_front(rebuilt)
+  let first = Map.new().insert(3, "c").insert(1, "a").insert(2, "b")
+  let second = Map.new().insert(1, "a").insert(2, "b").insert(3, "c")
+  assert Deque.new().push_front(first) == Deque.new().push_back(second)
+  println((a, b, c))
+  println(format("{} {:?}", a, c))
+  println(left)
+  println(nested)
+  println(Deque.new().push_front("b").push_front("a"))
+  println(Deque.new().push_back('x').push_front('y'))
+  for i in 0..<64 {
+    let old = a
+    let (x, rest) = a.push_front(i).pop_back().unwrap()
+    assert old.back() == Some(x)
+    a = rest
+    let (y, tail) = b.push_back(i).pop_front().unwrap()
+    assert y == (if i < 17 { i } else { i - 17 })
+    b = tail
+  }
+  assert before.collect() == snapshot.iter().collect()
+  assert snapshot == c && nested.front() == Some(snapshot)
+  assert a != b && a != snapshot
+  assert a.front() == Some(63) && b.back() == Some(63)
+  println((a, b, snapshot))
+  while let Some((x, rest)) = a.pop_back() {
+    assert Some(x) == b.front()
+    a = rest
+    b = b.pop_front().unwrap().1
+  }
+  assert a.is_empty() && a == b
+  assert a.iter().rev().next().0 == None && b.iter().take(1).collect() == []
+  println(a)
+}

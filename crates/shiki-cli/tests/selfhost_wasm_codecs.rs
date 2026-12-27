@@ -84,6 +84,7 @@ fn shiki(program: &Path, dir: &Path, args: &[&str]) -> Output {
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_STAGE2_HANDOFF")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
         .args(args)
         .output()
@@ -615,4 +616,105 @@ fn positions_name_the_written_module() {
         let actual = execute(dir.path(), "main.shiki", target);
         assert_eq!(actual, expected, "{name} on {target}");
     });
+}
+
+/// The standalone compiler has no host backend to take over a rejection.
+fn direct_wasm_matches_interpreter(file: &str, code: i32) {
+    let root = crate_dir().join("../..");
+    let expected = shiki(
+        Path::new(env!("CARGO_BIN_EXE_shiki")),
+        &root,
+        &[
+            "run",
+            file,
+            "--frontend",
+            "stage0",
+            "--target",
+            "interpreter",
+        ],
+    );
+    assert_eq!(expected.status.code(), Some(code), "{file}: {expected:?}");
+    each(&TARGETS, |target| {
+        if runs(target) {
+            let actual = shiki(
+                compiler(),
+                &root,
+                &[
+                    "run",
+                    file,
+                    "--target",
+                    target,
+                    "--pipeline",
+                    "core",
+                    "--no-cache",
+                ],
+            );
+            assert_eq!(
+                actual.status.code(),
+                Some(code),
+                "{file} on {target}: {actual:?}"
+            );
+            assert_eq!(actual.stdout, expected.stdout, "{file} on {target}");
+            assert_eq!(actual.stderr, expected.stderr, "{file} on {target}");
+        }
+    });
+}
+
+#[test]
+fn never_call_in_value_arm() {
+    for name in [
+        "wasm-never",
+        "wasm-never-values",
+        "wasm-never-effects",
+        "wasm-never-calls",
+    ] {
+        direct_wasm_matches_interpreter(
+            &format!("crates/shiki-cli/tests/fixtures/{name}.shiki"),
+            0,
+        );
+    }
+}
+
+#[test]
+fn never_calls_trap_and_unwind() {
+    let source = include_str!("fixtures/wasm-never-calls.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    for call in ["indirect", "dynamic", "later"] {
+        let file = dir.path().join(format!("{call}.shiki"));
+        // Take each diverging branch. Compare the panic location and all
+        // prior output, including the async defer on the last path.
+        fs::write(
+            &file,
+            source.replace(&format!("{call}(true"), &format!("{call}(false")),
+        )
+        .unwrap();
+        direct_wasm_matches_interpreter(file.to_str().unwrap(), 1);
+    }
+}
+
+/// ADR 0455. Exercise the real packages, including chart.shiki.
+#[test]
+fn direct_wasm_never_binary_layout_and_plot() {
+    for file in [
+        "tests/conformance/syntax-ergonomics.shiki",
+        "tests/conformance/bitfields.shiki",
+        "examples/bitfields.shiki",
+        "examples/plot/main.shiki",
+        "crates/shiki-cli/tests/fixtures/wasm-coordinates.shiki",
+    ] {
+        direct_wasm_matches_interpreter(file, 0);
+    }
+    for target in TARGETS {
+        let file = "tests/fixtures/wasm-plot-paper.shiki";
+        let out = shiki(
+            compiler(),
+            crate_dir(),
+            &["run", file, "--target", target, "--pipeline", "core"],
+        );
+        assert!(!out.status.success(), "{target}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("SHK-B001"),
+            "{target}: {out:?}"
+        );
+    }
 }

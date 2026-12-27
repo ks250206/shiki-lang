@@ -8,6 +8,23 @@ const FIELD: &str = include_str!("typed_handlers/field.shiki");
 const ROUTER: &str = include_str!("typed_handlers/router.shiki");
 const SYNC: &str = include_str!("typed_handlers/sync.shiki");
 
+const IMPL_CODEC: &str = r#"trait Handler { fn call(self: Self, raw: String) -> Result[Unit, String] }
+struct Adapter[T] { marker: Option[T] }
+fn decode[T: Codec](raw: String) -> Result[T, String] { Json.decode(raw) }
+impl[T: Codec] Handler for Adapter[T] {
+  fn call(self: Self, raw: String) -> Result[Unit, String] {
+    let _ = decode[T](raw)?
+    Ok(())
+  }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: None }
+  let s: Adapter[String] = Adapter { marker: None }
+  println(h.call("42").is_ok())
+  println(s.call("42").is_err())
+}
+"#;
+
 fn command(dir: &Path, seed: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
     cmd.current_dir(dir)
@@ -40,6 +57,7 @@ fn seed_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     for (src, reason) in [
         (BODY, "Codec-bound method"),
+        (IMPL_CODEC, "Codec-bound method"),
         (FIELD, "async callback field"),
         (SYNC, "generic impl bound"),
     ] {
@@ -59,6 +77,44 @@ fn seed_fails_closed() {
             );
         }
     }
+}
+
+#[test]
+fn associated_output_uses_the_declared_operator_bound() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"struct Vec2 { x: F64, y: F64 }
+impl Mul[Vec2] for F64 {
+  type Output = Vec2
+  fn mul(self: F64, v: Vec2) -> Vec2 { Vec2 { x: self * v.x, y: self * v.y } }
+}
+fn sum2[T: Add](a: T, b: T) -> T.Output { a + b }
+fn main() effects { Console } { println(sum2(1.5, 2.25)) }
+"#,
+    )
+    .unwrap();
+    let build = command(dir, false)
+        .args([
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "-o",
+            "sum.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new(dir.join("sum.exe")).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"3.75\n");
 }
 
 #[test]
@@ -149,6 +205,43 @@ fn main() effects { Console } {
             "42\n",
         ),
         ("body", BODY, "Ok(42)\n"),
+        ("impl codec", IMPL_CODEC, "true\ntrue\n"),
+        (
+            "impl user static bound",
+            r#"trait Value { fn value(self: Self) -> Int }
+trait Key { fn key() -> Int }
+impl Key for Int { fn key() -> Int { 42 } }
+struct Adapter[T] { marker: Option[T] }
+fn read[T: Key]() -> Int { T.key() }
+impl[T: Key] Value for Adapter[T] {
+  fn value(self: Self) -> Int { read[T]() }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: None }
+  println(h.value())
+}
+"#,
+            "42\n",
+        ),
+        (
+            "impl static bounds",
+            r#"trait Value { fn value(self: Self) -> Int }
+trait Key { fn key(self: Self) -> Int }
+impl Key for Int { fn key(self: Self) -> Int { self } }
+struct Adapter[T] { marker: Option[T] }
+fn read[T: Parse + Default + Key](raw: String) -> Int {
+  raw.parse[T]().unwrap_or(T.default()).key()
+}
+impl[T: Parse + Default + Key] Value for Adapter[T] {
+  fn value(self: Self) -> Int { read[T]("42") }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: None }
+  println(h.value())
+}
+"#,
+            "42\n",
+        ),
         (
             "formats",
             include_str!("typed_handlers/formats.shiki"),
@@ -241,6 +334,11 @@ fn main() {}
             .into(),
             "SHK-P001",
             "expected",
+        ),
+        (
+            IMPL_CODEC.replace("impl[T: Codec]", "impl[T]"),
+            "SHK-T007",
+            "Codec",
         ),
         (
             BODY.replace("json_body[Int]", "json_body[Map[Int, Int]]"),
@@ -351,6 +449,319 @@ impl Context {
 }
 
 #[test]
+fn static_receiver_calls_before_type_inference() {
+    use shiki_compiler::stage2_query;
+
+    let stage = stage();
+    if !cfg!(shiki_embedded_stage2) && stage.is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (bound, helper, body, expected) in [
+        ("Default", "", "T.default()", "0\n"),
+        ("Parse", "", "raw.parse[T]().unwrap()", "42\n"),
+        ("Parse", "", "T.parse(raw).unwrap()", "42\n"),
+        (
+            "Default",
+            "fn first[T: Default](xs: Array[T]) -> T { xs.first().unwrap_or(T.default()) }",
+            "first(self.items)",
+            "42\n",
+        ),
+        (
+            "Default",
+            "fn or_default[T: Default](v: Option[T]) -> T { v.unwrap_or(T.default()) }",
+            "or_default(self.v)",
+            "42\n",
+        ),
+        (
+            "Default",
+            "fn make[T: Default]() -> T { T.default() }",
+            "let x: T = make()\n    x",
+            "0\n",
+        ),
+        (
+            "Default",
+            "impl[T: Default] Adapter[T] { fn d(self: Self) -> T { T.default() } }",
+            "self.d()",
+            "0\n",
+        ),
+        (
+            "Default",
+            "impl[T: Default] Adapter[T] { fn d[U](self: Self, _other: U) -> T { T.default() } }",
+            "self.d[Int](1)",
+            "0\n",
+        ),
+        (
+            "Default",
+            "impl[T] Adapter[T] { fn d[U: Default](self: Self) -> U { U.default() } }",
+            "self.d[T]()",
+            "0\n",
+        ),
+        (
+            "Default",
+            "fn orr[T: Default](v: T, flag: Bool) -> T { if flag { T.default() } else { v } }",
+            "let v = self.item\n    orr(v, false)",
+            "42\n",
+        ),
+    ] {
+        let source = format!(
+            r#"trait Value {{ fn value(self: Self, raw: String) -> Int }}
+trait Key {{ fn key(self: Self) -> Int }}
+impl Key for Int {{ fn key(self: Self) -> Int {{ self }} }}
+struct Adapter[T] {{ item: T, items: Array[T], v: Option[T] }}
+{helper}
+impl[T: {bound} + Key] Value for Adapter[T] {{
+  fn value(self: Self, raw: String) -> Int {{
+    {body}.key()
+  }}
+}}
+fn main() effects {{ Console }} {{
+  let h: Adapter[Int] = Adapter {{ item: 42, items: [42], v: Some(42) }}
+  println(h.value("42"))
+}}
+"#
+        );
+        fs::write(dir.join("main.shiki"), &source).unwrap();
+        // The embedded CLI asks this question before it has a checked program.
+        let files = [("@".to_owned(), source)];
+        let reason = match &stage {
+            Some(bin) => stage2_query::query_requires_stage2_with_binary(bin, &files),
+            None => stage2_query::query_requires_stage2(&files),
+        }
+        .unwrap();
+        assert_eq!(
+            reason.as_deref(),
+            Some("static bound on a trait receiver"),
+            "{body}"
+        );
+        let run = |mut cmd: Command| {
+            let out = cmd
+                .current_dir(dir)
+                .args(["run", "main.shiki"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{body}: {out:?}");
+            assert_eq!(out.stdout, expected.as_bytes(), "{body}");
+        };
+        run(command(dir, false));
+        if let Some(bin) = &stage {
+            let mut standalone = Command::new(bin);
+            standalone
+                .env_remove("SHIKI_STAGE2_HANDOFF")
+                .env_remove("SHIKI_STAGE2_BIN");
+            run(standalone);
+        }
+    }
+}
+
+#[test]
+fn imported_static_bounds_and_unused_legacy_bounds() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("key.shiki"),
+        r#"module key
+pub trait Key { fn key() -> Int }
+impl Key for Int { fn key() -> Int { 42 } }
+"#,
+    )
+    .unwrap();
+    let template = r#"trait Value { fn value(self: Self) -> Int }
+struct Adapter[T] { marker: T }
+impl[T: BOUND] Value for Adapter[T] {
+  fn value(self: Self) -> Int { read[T]() }
+}
+fn main() effects { Console } {
+  let h: Adapter[Int] = Adapter { marker: 7 }
+  println(h.value())
+}
+"#;
+    for (import, bound) in [
+        ("key.{Key}", "Key"),
+        ("key", "key.Key"),
+        ("key as k", "k.Key"),
+    ] {
+        let source = format!(
+            "import {import}\nfn read[T: {bound}]() -> Int {{ T.key() }}\n{}",
+            template.replace("BOUND", bound)
+        );
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let run = command(dir, false)
+            .args(["run", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{import}: {run:?}");
+        assert_eq!(run.stdout, b"42\n");
+        let build = command(dir, false)
+            .args(["build", "main.shiki", "--target", "native", "-o", "app"])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{import}: {build:?}");
+        let native = Command::new(dir.join("app")).output().unwrap();
+        assert!(native.status.success(), "{import}: {native:?}");
+        assert_eq!(native.stdout, b"42\n");
+    }
+    // The bound inherits its associated function from another module.
+    // Here the call's type argument comes entirely from the receiver field.
+    let inferred = format!(
+        "import key.{{Key}}\ntrait Child: Key {{}}\nimpl Child for Int {{}}\nfn read[T: Child](_item: T) -> Int {{ T.key() }}\n{}",
+        template
+            .replace("BOUND", "Child")
+            .replace("read[T]()", "read(self.marker)")
+    );
+    fs::write(dir.join("main.shiki"), inferred).unwrap();
+    let run = command(dir, false)
+        .args(["run", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
+
+    // Neither a constant body nor an unconstrained generic needs a witness.
+    let plain = template.replace("BOUND", "Default");
+    for source in [
+        plain.replace("read[T]()", "42"),
+        format!("fn read[T]() -> Int {{ 42 }}\n{plain}"),
+        format!(
+            "fn read[T](_v: T) -> Int {{ 42 }}\n{}",
+            plain.replace("read[T]()", "read(self.marker)")
+        ),
+    ] {
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let run = command(dir, false)
+            .args(["run", "main.shiki", "--pipeline", "legacy"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(run.stdout, b"42\n");
+    }
+}
+
+#[test]
+fn serde_provider_helpers_are_private() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for call in [r#"native_quote("x")"#, "v_check_depth(1, 1)"] {
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!("import std.serde\nfn main() {{ let _ = serde.{call} }}\n"),
+        )
+        .unwrap();
+        let check = command(dir.path(), false)
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(!check.status.success(), "{call}: {check:?}");
+        let err = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            err.contains("SHK-N001") && err.contains(call.split_once('(').unwrap().0),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn codec_suite_explicit_csv() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("table.shiki"),
+        r#"import std.csv
+struct Row { x: Int }
+@test fn decoded() { assert Csv.decode[Row]("x\n42\n").unwrap()[0].x == 42 }
+"#,
+    )
+    .unwrap();
+    let out = command(dir.path(), false)
+        .args(["test", "table.shiki", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let summary: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(summary["passed"], 1);
+}
+
+#[test]
+fn codec_suite_explicit_serde() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("serde.shiki"),
+        r#"import std.serde
+fn encode(s: String) -> Result[String, String] { Json.encode(s) }
+@test fn quoted() { assert encode("ok") == Ok("\"ok\"") }
+"#,
+    )
+    .unwrap();
+    let test = command(dir.path(), false)
+        .args(["test", "serde.shiki", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(test.status.success(), "{test:?}");
+    let summary: serde_json::Value = serde_json::from_slice(&test.stderr).unwrap();
+    assert_eq!(summary["passed"], 1);
+}
+
+#[test]
+fn codec_suite_imports() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("shiki.toml"),
+        "[package]\nname = \"codec-suite\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.shiki"),
+        r#"module lib
+import std.bytes
+import helper
+@test fn quoted() { assert helper.encode("ok") == Ok("\"ok\"") }
+@bench fn measure() { assert helper.encode("ok") == Ok("\"ok\"") }
+"#,
+    )
+    .unwrap();
+    // Exercise both the injected provider and an explicit import in a dependency.
+    for import in ["", "import std.serde as data\n"] {
+        fs::write(
+            dir.join("src/helper.shiki"),
+            format!("module helper\n{import}pub fn encode(s: String) -> Result[String, String] {{ Json.encode(s) }}\n"),
+        )
+        .unwrap();
+        let test = command(dir, false)
+            .args(["test", ".", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(test.status.success(), "{test:?}");
+        let summary: serde_json::Value = serde_json::from_slice(&test.stderr).unwrap();
+        assert_eq!(summary["passed"], 1);
+        let bench = command(dir, false)
+            .args(["bench", ".", "--iterations", "1", "--warmup", "0"])
+            .output()
+            .unwrap();
+        assert!(bench.status.success(), "{bench:?}");
+        assert!(
+            String::from_utf8_lossy(&bench.stdout).contains("measure"),
+            "{bench:?}"
+        );
+    }
+}
+
+#[test]
 fn stored_suspension_and_backend_limits() {
     if !cfg!(shiki_embedded_stage2) && stage().is_none() {
         return;
@@ -421,4 +832,79 @@ async fn main() effects { Async, Clock, Console } {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stdout, b"42\n43\n");
+}
+
+#[test]
+fn codec_method_with_url_and_regex() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        eprintln!("skipping (no Stage 2 binary)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, imports, calls, expected) in [
+        (
+            "url",
+            "import std.url",
+            r#"println(url.decode("a%20b"))"#,
+            "Ok(42)\nOk(\"a b\")\n",
+        ),
+        (
+            "regex",
+            "import std.regex",
+            r#"println(regex.is_match("a", "a"))"#,
+            "Ok(42)\nOk(true)\n",
+        ),
+        // Both packet domains must work together. A failed replacement also
+        // passes the failed operation and all three operands to the provider.
+        (
+            "mixed",
+            "import std.webformat\nimport std.regex",
+            r#"println(webformat.form("application/x-www-form-urlencoded", [97, 61, 49], 64))
+  println(regex.replace_all("[", "baa", "t"))"#,
+            "Ok(42)\nOk([(\"a\", \"\", \"text/plain\", [49])])\nErr(\"invalid or oversized regex: unclosed character class\")\n",
+        ),
+    ] {
+        let src = format!(
+            r#"{imports}
+struct Body {{ raw: String }}
+impl Body {{
+  fn decode[T: Codec](self: Self) -> Result[T, String] {{ Json.decode(self.raw) }}
+}}
+fn main() effects {{ Console }} {{
+  let body = Body {{ raw: "42" }}
+  println(body.decode[Int]())
+  {calls}
+}}
+"#
+        );
+        fs::write(dir.path().join("main.shiki"), src).unwrap();
+        let trace = dir.path().join(format!("{name}.jsonl"));
+        let out = command(dir.path(), false)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["run", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(route["actualRoute"], "core", "{route}");
+        if name == "regex" {
+            let jit = command(dir.path(), false)
+                .args(["run", "main.shiki", "--target", "jit", "--format=json"])
+                .output()
+                .unwrap();
+            assert!(!jit.status.success() && jit.stdout.is_empty(), "{jit:?}");
+            let diagnostic: serde_json::Value = serde_json::from_slice(&jit.stderr).unwrap();
+            assert_eq!(diagnostic["code"], "SHK-B001");
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(
+                message.contains("--target interpreter for std.regex"),
+                "{message}"
+            );
+        }
+    }
 }

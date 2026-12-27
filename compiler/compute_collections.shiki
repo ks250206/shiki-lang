@@ -91,6 +91,24 @@ fn iter_from[T](xs: Array[T], first: Int) -> WgIter[T] {
   }
 }
 
+// ADR 0452. Reuse the cursor within a block. Refill only on the pull
+// after its last item. As for arrays, the rest has an exact bound.
+fn deque_cursor[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, xs: Array[T], first: Int) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      let i = state_count(s)
+      if what == 1 { return WgView(deque_cursor(d, lo + i, hi, true, [], 0)) }
+      if what == 2 { return WgView(deque_cursor(d, lo, hi, down, xs, i)) }
+      if i >= hi - lo { return WgDone }
+      if i == xs.len() { return iter_moved(iter_pull(deque_refill(d, lo, hi, down, i))) }
+      WgSame(xs[if down { xs.len() - 1 - i } else { i }], WgAt(i + 1))
+    },
+    state: WgAt(first),
+    bound: hi - lo - first,
+    back: if down { 0 } else { 2 },
+  }
+}
+
 // The items of a `Map` or `Set`, which the evaluator reverses by buffering.
 fn keyed[T](xs: Array[T]) -> WgIter[T] { WgIter { back: 0, ..array_iter(xs) } }
 

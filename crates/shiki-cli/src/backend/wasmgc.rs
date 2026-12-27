@@ -113,6 +113,9 @@ pub fn portable_host() -> String {
     out.push('\n');
     out.push_str(&inline_esm_helper(&compute::module()));
     out.push('\n');
+    out.push_str(super::javascript::strip_esm_export(include_str!(
+        "javascript/normalization.mjs"
+    )));
     out.push_str(&formats_module());
     out.push('\n');
     out.push_str(&strip_relative_imports(include_str!("wasmgc/host.mjs")));
@@ -207,7 +210,7 @@ pub fn mark_async(bytes: &mut Vec<u8>) {
 }
 
 pub fn run(bytes: &[u8], policy: Option<&str>) -> Fallible<()> {
-    let clock = shiki_compiler::compiler_host::wasmgc_clock(policy.unwrap_or_default())
+    let grants = shiki_compiler::compiler_host::wasmgc_grants(policy.unwrap_or_default())
         .map_err(|message| Diagnostic::new("SHK-I005", Span::default(), message))?;
     let io = |e: std::io::Error| err(format!("wasm-gc host: {e}"));
     let dir = tempfile::tempdir().map_err(io)?;
@@ -224,7 +227,8 @@ pub fn run(bytes: &[u8], policy: Option<&str>) -> Fallible<()> {
         .arg(&path)
         .arg(&report)
         .arg(&js_string_mode)
-        .arg(if clock { "allow" } else { "deny" })
+        .arg(if grants.clock { "allow" } else { "deny" })
+        .arg(if grants.random { "allow" } else { "deny" })
         .status()
         .map_err(io)?;
     if !status.success() {

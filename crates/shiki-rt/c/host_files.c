@@ -20,6 +20,16 @@ static char *normal_path(const char *path) {
     return out;
 }
 
+static const char *temp_name(Slot part, const char *what, size_t limit) {
+    const unsigned char *p = part.ptr;
+    int valid = part.u.len <= limit;
+    for (size_t i = 0; valid && i < part.u.len; ++i)
+        valid = p[i] >= 32 && p[i] != 127 && !strchr("/\\:", p[i]) &&
+                !(p[i] == 0xc2 && i+1 < part.u.len && p[i+1] < 160);
+    return valid ? NULL : host_error(
+        "temporary %s must be at most %zu bytes without '/', '\\', ':' or control characters", what, limit);
+}
+
 #ifndef _WIN32
 #include <dirent.h>
 static int roots[ROOTS] = {-1, -1, -1};
@@ -418,16 +428,6 @@ static const char *temp_remove(size_t i) {
     return error;
 }
 
-static const char *temp_name(Slot part, const char *what, size_t limit) {
-    const unsigned char *p = part.ptr;
-    int valid = part.u.len <= limit;
-    for (size_t i = 0; valid && i < part.u.len; ++i)
-        valid = p[i] >= 32 && p[i] != 127 && !strchr("/\\:", p[i]) &&
-                !(p[i] == 0xc2 && i+1 < part.u.len && p[i+1] < 160);
-    return valid ? NULL : host_error(
-        "temporary %s must be at most %zu bytes without '/', '\\', ':' or control characters", what, limit);
-}
-
 // Create the policy's area with private permissions and open it.
 static const char *temp_area(char *area, int *out) {
     int dir = roots[CREATE_ROOT];
@@ -526,84 +526,6 @@ static void files_finish(void) {
         if (roots[i] >= 0) close(roots[i]);
         roots[i] = -1;
     }
-}
-#else
-// Windows programs read files only. Verify the final handle, including any
-// intermediate junction resolution, against the canonical root before handing
-// it to the CRT.
-static HANDLE read_root = INVALID_HANDLE_VALUE;
-static wchar_t root_name[32768];
-
-static int host_granted(int root) {
-    return root == READ_ROOT && read_root != INVALID_HANDLE_VALUE;
-}
-static int open_root(int root, const char *path) {
-    wchar_t name[32768];
-    if (root != READ_ROOT) return 1;
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, name, 32768)) return 0;
-    read_root = CreateFileW(name, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    BY_HANDLE_FILE_INFORMATION info;
-    if (read_root == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(read_root, &info)
-        || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
-    DWORD n = GetFinalPathNameByHandleW(read_root, root_name, 32768, 0);
-    if (!n || n >= 32767) return 0;
-    if (root_name[n-1] != L'\\') root_name[n++] = L'\\';
-    root_name[n] = 0;
-    return 1;
-}
-static void files_finish(void) {
-    if (read_root != INVALID_HANDLE_VALUE) CloseHandle(read_root);
-    read_root = INVALID_HANDLE_VALUE;
-}
-static const char *open_guest(char *path, const char *shown, int exists, int *fd, int *found) {
-    wchar_t name[32768], final[32768];
-    size_t prefix = wcslen(root_name);
-    size_t len = strlen(path);
-    int directory = path[len-1] == '/' || (path[len-1] == '.' && (len == 1 || path[len-2] == '/'));
-    // The canonical root starts with "\\?\", which turns off "." and "//".
-    char *plain = normal_path(path);
-    if (!plain) return "allocation failed";
-    memcpy(name, root_name, prefix*sizeof(wchar_t));
-    int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, plain, -1, name+prefix, (int)(32768-prefix));
-    free(plain);
-    if (!converted) return "invalid file name";
-    for (wchar_t *p = name+prefix; *p; ++p) if (*p == L'/') *p = L'\\';
-    HANDLE h = CreateFileW(name, exists ? FILE_READ_ATTRIBUTES : GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
-        int missing = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
-        if (exists && missing) return NULL;
-        return host_error(missing ? "file not found: %s" : "permission denied: %s", shown);
-    }
-    DWORD n = GetFinalPathNameByHandleW(h, final, 32768, 0);
-    BY_HANDLE_FILE_INFORMATION info;
-    // The root itself has no final backslash, unless it is a whole drive.
-    size_t inside = n == prefix-1 ? n : prefix;
-    if (!n || n >= 32768 || wcsncmp(root_name, final, inside) ||
-        !GetFileInformationByHandle(h, &info) || GetFileType(h) != FILE_TYPE_DISK ||
-        (!exists && (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))) {
-        CloseHandle(h);
-        return "expected a regular file";
-    }
-    if (directory && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        CloseHandle(h);
-        return host_error("not a directory: %s", shown);
-    }
-    *found = 1;
-    if (exists) { CloseHandle(h); return NULL; }
-    *fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_RDONLY);
-    if (*fd < 0) { CloseHandle(h); return host_error("permission denied: %s", shown); }
-    return NULL;
-}
-static const char *files_open(char *path, const char *shown, int *fd) {
-    int found = 0;
-    return open_guest(path, shown, 0, fd, &found);
-}
-static const char *files_exists(char *path, const char *shown, int *found) {
-    return open_guest(path, shown, 1, NULL, found);
 }
 #endif
 
@@ -722,7 +644,7 @@ static const char *host_file(Context *ctx, Frame *f, const char *name, int root,
     else if (!strcmp(name, "Fs.write_at")) error = files_patch(path, shown, args[1].word, args[2]);
     else error = files_call(f, name, root, path, shown, args[1], v);
 #else
-    (void)root;
+    else error = win_file(ctx, f, name, root, shown, args, v);
 #endif
     free(shown);
     free(path);

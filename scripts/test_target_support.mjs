@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { moduleTargetSupport } from '../docs/src/target-support.mjs'
+import { builtinTargetSupport, moduleTargetSupport } from '../docs/src/target-support.mjs'
 import { checkTargetSupport } from './check_target_support.mjs'
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
@@ -13,7 +13,9 @@ test('published cells agree with operation evidence', () => {
 
 test('broad defaults cannot hide a partial implementation or an explicit exclusion', () => {
   for (const [slug, column, status] of [
-    ['crypto', 'wasm_gc', 'full'], ['compress', 'wasip2', 'full'], ['archive', 'wasm_gc', 'full'],
+    ['crypto', 'wasm_gc', 'partial'], ['text', 'wasm_gc', 'partial'], ['plot', 'wasm_gc', 'full'],
+    ['uuid', 'wasm_gc', 'no'], ['nanoid', 'wasm_gc', 'partial'], ['ulid', 'wasm_gc', 'partial'],
+    ['fs', 'native', 'partial'], ['fs', 'js', 'full'], ['compress', 'wasip2', 'full'], ['archive', 'wasm_gc', 'full'],
     ['sync', 'wasm_gc', 'no'], ['net', 'wasip2', 'no'], ['net', 'wasm', 'no'],
     ['fs', 'wasm_gc', 'no'], ['sql', 'native', 'no'], ['uuid', 'js', 'no'],
   ]) {
@@ -82,7 +84,9 @@ test('every emitted status needs both a catalog chip and a matrix style', () => 
 
 test('full support requires a passing probe or the exact unrelated failure', () => {
   const bad = structuredClone(report)
-  bad.results.find(row => row.id === 'tests/conformance/bitfields.shiki@wasm').reason = 'unsupported Binary.reader'
+  const row = bad.results.find(row => row.id === 'tests/conformance/bitfields.shiki@wasm')
+  row.status = 'gap'
+  row.reason = 'unsupported Core binary layout'
   assert.match(checkTargetSupport({ report: bad }).join(' '), /binary\/wasm: full support/)
 })
 
@@ -97,6 +101,11 @@ test('detects status drift, unverified operations and unexplained WASI divergenc
     ['compress', 'js', { operations: { zstd_compress: 'full' } }, /expected zstd_compress to be no/],
     ['crypto', 'native', { status: 'no' }, /crypto\/native: expected full/],
     ['net', 'wasip2', { operations: { dns_resolve: 'no' } }, /expected dns_resolve to be full/],
+    ['fs', 'js', { operations: { exists: 'no' } }, /expected exists to be full/],
+    ['fs', 'native', { operations: { write_at: 'no' } }, /expected write_at to be full/],
+    ['plot', 'wasm', { operations: { paper: 'full' } }, /expected paper to be no/],
+    ['plot', 'wasip2', { operations: { coordinates: 'no' } }, /expected coordinates to be full/],
+    ['crypto', 'wasm_gc', { operations: { 'Random.bytes': 'no' } }, /expected Random.bytes to be full/],
     ['sys', 'js', { operations: { unknown: 'full' } }, /unknown: no operation evidence/],
     ['sync', 'wasip2', { status: 'partial' }, /unexplained WASI/],
   ]) {
@@ -138,4 +147,17 @@ test('host and crypto claims require matching dispatch and executable fixtures',
   }).join('\n')
   for (const op of ['Http.request', 'Https.request', 'Crypto.rs256_sign', 'Env.list'])
     assert.ok(errors.includes(op), errors)
+})
+
+test('Wasm command support requires EnumSet, entropy denial and Unicode evidence', () => {
+  const bad = structuredClone(report)
+  bad.results.find(row => row.id === 'tests/wasm-matrix/capability/random.shiki#denied@wasm-gc').status = 'gap'
+  bad.results.find(row => row.id === 'tests/wac/shiki/ledger/app.shiki@wasm').status = 'gap'
+  const errors = checkTargetSupport({
+    report: bad,
+    builtin: name => ({ ...builtinTargetSupport(name), wasip2: { status: 'full' } }),
+    read: path => read(path).replaceAll('shiki:unicode', 'removed'),
+  }).join('\n')
+  for (const term of ['EnumSet/wasip2', 'ledger/app.shiki@wasm', 'missing denial test', 'shiki:unicode'])
+    assert.ok(errors.includes(term), errors)
 })

@@ -3270,7 +3270,26 @@ fn load_snapshot(
         package = id;
     }
     if let Some(r) = report.as_deref_mut() {
-        r.modules.push("@".into());
+        // resolve.load_with reads dependency edges from the entry key.
+        // The root package has the empty id, including for back edges.
+        let owner = |id: usize| {
+            if id == 0 {
+                String::new()
+            } else {
+                id.to_string()
+            }
+        };
+        let mut edges = Vec::new();
+        for (from, package) in project.packages.iter().enumerate() {
+            for (alias, &to) in &package.deps {
+                edges.push(format!("{}:{alias}={}", owner(from), owner(to)));
+            }
+        }
+        r.modules.push(if edges.is_empty() {
+            "@".into()
+        } else {
+            format!("@\0{}", edges.join(","))
+        });
         r.original.push((sources[0].0.clone(), source.clone()));
     }
     #[cfg(not(target_family = "wasm"))]
@@ -3381,6 +3400,13 @@ fn load_snapshot(
     let prelude = prelude
         || dense
         || (report.as_ref().is_some_and(|r| r.native) && mentions("assert") && mentions("Map"));
+    // Explicit Core needs the lazy flat_map adapters. Auto and legacy must
+    // retain the interpreter's built-in iterators and original type scope.
+    #[cfg(not(target_family = "wasm"))]
+    let prelude = prelude
+        || pipeline::native_core()
+            && matches!(current_command(), "run" | "build")
+            && mentions("flat_map");
     let mut extra = project.extra.clone();
     if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
         extra.push(octets::MODULE.into());
@@ -3426,11 +3452,14 @@ fn load_snapshot(
                 content.push_str(extension);
             }
             if let Some(r) = report.as_deref_mut() {
-                r.modules.push(
-                    modules
-                        .get(&(package, module.to_owned()))
-                        .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
-                );
+                // Use the linker's identity even when the first import was
+                // unqualified (e.g. journal inside the plot dependency).
+                r.modules
+                    .push(if package == 0 || module.starts_with("std.") {
+                        module.to_owned()
+                    } else {
+                        format!("#{package}.{module}\0{module}#{package}")
+                    });
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);
@@ -3830,14 +3859,15 @@ fn execute(
             });
         let numeric =
             has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
-        // Clock also covers Task.sleep. Preserve the seed's existing
-        // scheduler when it can handle the program, and use the direct
-        // Shiki emitter for clock reads that it cannot lower.
+        // Preserve the seed scheduler when it can handle the program. The
+        // direct Shiki emitter also supports clocks, entropy and normalization.
         let async_main = program
             .functions
             .iter()
             .find(|f| f.asynchronous && matches!(f.name.text.as_str(), "main" | "@::main"));
-        let clock = async_main.is_some_and(|f| f.effects.labels.contains("Clock"));
+        let host = async_main.is_some_and(|f| {
+            f.effects.labels.contains("Clock") || f.effects.labels.contains("Random")
+        }) || diagnostics.modules.iter().any(|m| m == "std.text");
         // Another emitter would only hide a compiler bug in this one.
         let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
         let mut bytes = if packed_lanes
@@ -3864,7 +3894,7 @@ fn execute(
                     }
                 },
             }
-        } else if (numeric || clock)
+        } else if (numeric || host)
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
         {

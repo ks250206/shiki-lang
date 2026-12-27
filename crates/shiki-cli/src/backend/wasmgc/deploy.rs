@@ -62,9 +62,9 @@ fn manifest(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn std::error::Error
                     let import = import?;
                     match import.module {
                         "shiki:host" | "wasm:js-string" => continue,
-                        "shiki:clock" => {
+                        "shiki:clock" | "shiki:entropy" => {
                             permissions.insert("async");
-                            permissions.insert("clock");
+                            permissions.insert(&import.module[6..]);
                         }
                         "shiki:async" => {
                             permissions.insert("async");
@@ -74,9 +74,9 @@ fn manifest(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn std::error::Error
                         // the explicit COMPUTE_CAPABILITIES in compute.mjs.
                         module => match module.strip_prefix("shiki:") {
                             Some(
-                                cap @ ("json" | "formats" | "calendar" | "compress" | "crypto"
-                                | "digest" | "encoding" | "exact" | "random" | "raster"
-                                | "regex" | "science"),
+                                cap @ ("json" | "formats" | "unicode" | "calendar" | "compress"
+                                | "crypto" | "digest" | "encoding" | "exact" | "random"
+                                | "raster" | "regex" | "science"),
                             ) => {
                                 permissions.insert(cap);
                             }

@@ -115,7 +115,7 @@ impl Body<'_> {
         )
     }
 
-    fn writable(&mut self, t: u32) {
+    pub(super) fn writable(&mut self, t: u32) {
         if self.byte_views(t).is_some() {
             self.put([cast(t)]);
         }
@@ -246,6 +246,7 @@ impl Body<'_> {
             End,
         ]);
     }
+
     pub(super) fn sequence(&mut self, op: &Op, d: &core::Definition) {
         let dst = self.locals[&d.id].0;
         let ty = || self.table.index(&d.ty).unwrap();

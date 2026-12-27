@@ -163,6 +163,40 @@ fn native_count(stderr: &str, field: &str) -> u64 {
 }
 
 #[test]
+fn deque_short_reads_do_not_materialize_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("short_reads.shiki"),
+        r#"fn main() effects { Console } {
+  let q = Deque.from(Array.filled(8192, 7))
+  let mut total = 0
+  for _ in 0..<128 {
+    total += q.iter().take(1).collect()[0]
+    total += q.iter().find(fn(x: Int) { x == 7 }).unwrap()
+    assert q.iter().any(fn(x: Int) { x == 7 })
+  }
+  println(total)
+}"#,
+    )
+    .unwrap();
+    let exe = build(dir, "short_reads");
+    let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(text(&o.stdout).trim(), "1792");
+    let stderr = text(&o.stderr);
+    let count = |field| native_count(&stderr, field);
+    // Even including construction, stay below the payload needed for
+    // one full Int array per pass. Exercise the direct pipeline syntax.
+    assert!(count("payload_bytes=") < 128 * 8192 * 8, "{stderr}");
+    assert_eq!(count("alloc_count="), count("free_count="));
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count=")
+    );
+}
+
+#[test]
 fn compact_map_and_set_keys_do_not_pin_the_source_array() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

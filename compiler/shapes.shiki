@@ -95,8 +95,8 @@ fn named_effects(t: Ty) -> Array[String] {
 // that is still open, and one whose type arguments have no end.
 pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 
-// Declared by lower.ENUM_SET_PRELUDE, which only a library build links. Any
-// other program reports the type as unsupported.
+// Reserve this shape only when a command or component library links
+// lower.ENUM_SET_PRELUDE. Otherwise report the missing type for a retry.
 const ENUM_SET: String = "<prelude>.WgEnumSet"
 
 fn key(t: Ty) -> String {
@@ -399,9 +399,9 @@ pub fn provided(table: Table) -> Array[(String, String)] {
       "State" => table.language.cells,
       "$console" => table.language.console_handlers,
       "Async" => table.language.tasks,
-      // Only the two read operations. WASI supplies its own and a component
-      // library takes its clocks from its world (ADR 0432).
-      "Clock" => table.host.services || table.wasm && !table.wasi && !table.library && table.language.coroutines,
+      // WasmGC commands import clocks and entropy on demand (ADRs 0432, 0453).
+      // WASI supplies its own and a component library uses its world.
+      "Clock" | "Random" => table.host.services || table.wasm && !table.wasi && !table.library && table.language.coroutines,
       "Stream" => table.host.streams,
       _ => table.host.services,
     }
@@ -551,8 +551,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       }
       return Ok(ir.Ty.Tensor(types.show(args[0]), axes))
     },
-    // Removing the first item of the prelude's queue copies the rest. Only
-    // the Wasm targets (ADR 0359) and native programs (ADR 0362) use it.
+    // Native and Wasm use the shared Braun tree (ADR 0452). JS has
+    // its own persistent queue in the full runtime.
     Ty.TyDeque(_) if !table.wasm && !table.language.collections => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),

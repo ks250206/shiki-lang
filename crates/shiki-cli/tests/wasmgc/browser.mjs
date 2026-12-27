@@ -29,6 +29,20 @@ async function load(dir, requiresJSPI) {
 
 async function test() {
   const permissions = { async: true, clock: true };
+  const entropy = await WebAssembly.compileStreaming(fetch("entropy/main.wasm"));
+  const manifest = await (await fetch("entropy/manifest.json")).json();
+  check(manifest.requiredPermissions.join() === "async,clock,entropy", "entropy manifest");
+  check(requiredCapabilities(entropy).capabilities.entropy, "entropy capability");
+  for (const grant of [undefined, false, "true"]) {
+    await rejects(() => instantiate(entropy, {
+      permissions: { ...permissions, random: true, entropy: grant }, imports: { "shiki:entropy": {} },
+    }), "SHK-B002");
+  }
+  let ids = "";
+  check((await run(entropy, {
+    permissions: { ...permissions, entropy: true, random: false }, stdout: s => { ids += s; },
+  })).ok, "Web Crypto entropy");
+  check(/^([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\n){2}[a-zA-Z0-9_-]{21}\n[0-7][0-9A-HJKMNP-TV-Z]{25}\n$/.test(ids), ids);
   const module = await load("bundle", false);
   const nested = await load("nested", true);
   for (const grants of [{}, { async: true }, { clock: true }]) {

@@ -35,7 +35,7 @@ is_nfc, is_nfd, is_nfkc, is_nfkd : (String) -> Bool
 Rust の実装は結果を少しずつ作り、上限を超えた時点で止めるので、入力の 11 倍の領域を先に確保しない。
 ちょうど 1 MiB の結果は成功する。どのターゲットでも、上限、`Err` の文面、境界は同じである。
 
-### 実装を 1 か所に置く
+### Rust の実装を 1 か所に置く
 
 変換は `unicode-normalization` クレートに任せ、自前の表は持たない。
 このクレートは、字句解析器が識別子を NFC で比べるために `shiki-syntax` がすでに依存している。
@@ -75,8 +75,7 @@ Stage 2 の型検査は `Bytes.normalize` を知らない。Stage 2 に渡す `s
 | インタプリタ、Playground、`shiki.wasm` | 共通の実装 | Unicode 18.0.0 |
 | Native Core | `unicode` プロバイダ | Unicode 18.0.0 |
 | `wasm`、`wasip2` | 同梱のプロバイダリアクター | Unicode 18.0.0 |
-| `js` | `String.prototype.normalize` | 実行環境による |
-| `wasm-gc` | `SHK-B001` で拒否 | — |
+| `js`、`wasm-gc` | `String.prototype.normalize` | Node.js やブラウザーの Unicode 版 |
 | `browser`、`component`、Python・Rust・C# ライブラリ | `SHK-B001` で拒否 | — |
 
 `std.numpy` のテンソルを使うプログラムを、インタプリタは Stage 2 が検査した Core から VM で実行する（`auto` の `core` 経路）。
@@ -86,7 +85,11 @@ Stage 2 の型検査は `Bytes.normalize` を知らない。Stage 2 に渡す `s
 拒否するのは、到達可能なコードが正規化を呼ぶ場合だけである（言語バインディングでは、`std.text` の外のコードが呼ぶ場合）。
 `std.text` を import しても正規化を呼ばなければ、これまでどおりビルドできる。
 
-### JavaScript と Unicode の版
+### JavaScript、Wasm-GC と Unicode の版
+
+[ADR 0453](0453-wasmgc-entropy-and-unicode-normalization.md) で Wasm-GC を追加した。
+`shiki:unicode` が `std.wire` のパケットを受け取り、JavaScript と同じ `normalization.mjs` を呼ぶ。
+どちらも Unicode 18.0.0 への固定は求めない。
 
 JavaScript では表を同梱せず、実行環境の `String.prototype.normalize` を使う。
 ホストのバックエンドは `Bytes.normalize` を直接変換する。Stage 2 が直接出力する JavaScript ではプロバイダ呼び出しになるので、
@@ -149,7 +152,7 @@ Unicode の公式データ [NormalizationTest.txt](https://www.unicode.org/Publi
 
 - **`String` のメソッドにする。** Stage 0 と Stage 2 の型検査の両方に組み込みを足す必要があり、凍結の境界を越える。明示して import する `std.text` で足りる。
 - **表を Shiki で書く。** すべてのターゲットで同じ結果になるが、表を二重に保守することになり、Native では既存のクレートより遅い。
-- **Wasm-GC では JavaScript の `normalize` を呼ぶ。** 新しいホスト境界が要り、JavaScript 以外のホストでは動かない。必要になった時点で別に決める。
+- **Wasm-GC では JavaScript の `normalize` を呼ぶ。** 当初は新しいホスト境界が必要なため保留した。ADR 0453 で採用した。
 - **上限なしにする。** 信頼できない入力で、結果が入力の 11 倍に伸びる。
 
 ## 影響

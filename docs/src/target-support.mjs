@@ -102,6 +102,11 @@ const WASI_UUID = {
   ...full('uuid.v4 には random: true が必要', 'uuid.v4 requires a random: true grant.'),
   operations: { v4: 'full' },
 }
+const GC_ENTROPY = full('OS 乱数には shiki:entropy の許可が必要。CLI では random: true を指定', 'OS randomness requires shiki:entropy. Grant random: true in the CLI policy.')
+const WASM_PLOT = {
+  ...partial('coordinates() による単位変換と plot.show に対応。Plot.paper は SHK-B001', 'Supports unit conversion with coordinates() and plot.show. Plot.paper reports SHK-B001.'),
+  operations: { coordinates: 'full', show: 'full', paper: 'no' },
+}
 const JS_RANDOM_ID = full('Random.bytes による生成には random: true が必要', 'Generation with Random.bytes requires a random: true grant.')
 const WASI_SYS = {
   ...partial('Sys.platform と一時ファイルに対応。Sys.cwd とシグナルは対象外', 'Sys.platform and temp files are available. Sys.cwd and signals are out of scope.'),
@@ -151,7 +156,7 @@ function cargoFeatureModule(feat, extra = {}) {
 function streams(operations) {
   const supported = buffered(operations)
   return {
-    native: full('完全対応（ストリームは --pipeline core。--pipeline legacy ではファイルを使うプログラムのみ。Windows の Native Core はファイルの読み取りのみ・同梱: binary, compress）', 'Full support (streams with --pipeline core, or with --pipeline legacy in programs that use files; Native Core on Windows only reads files; bundled: binary, compress)'),
+    native: full('完全対応（ストリームは --pipeline core。--pipeline legacy ではファイルを使うプログラムのみ。Windows の Native Core でもファイルを使うストリームに対応・同梱: binary, compress）', 'Full support (streams with --pipeline core, or with --pipeline legacy in programs that use files; Native Core on Windows supports file-backed streams; bundled: binary, compress)'),
     wasm: supported, wasip2: supported, wasm_gc: supported,
     playground: partial('一部対応（一括処理のみ。ストリームは未実装）', 'Partial (buffered functions only, no streams)'),
   }
@@ -200,6 +205,7 @@ function protocolModule(proto) {
 const MODULE_OVERRIDES = {
   // ---- Bundled pure-Rust scientific / PRNG modules (NO Cargo features) ----
   random: bundledPortable({
+    wasm_gc: GC_ENTROPY,
     native: full('Windows を含め、Random.bytes には random: true が必要', 'Random.bytes requires a random: true grant, including on Windows.'),
     js: full('シード付き乱数に対応。Random.bytes には Web Crypto と random: true が必要', 'Seeded draws work without a grant. Random.bytes requires Web Crypto and random: true.'),
     interpreter: full('完全対応（純粋 PRNG。暗号学的乱数 Random.bytes は別途 entropy 機能・--policy random:true 要）', 'Full support (pure PRNG; cryptographic Random.bytes separately uses entropy feature + policy random:true)'),
@@ -255,7 +261,7 @@ const MODULE_OVERRIDES = {
     native: full('完全対応（正規化は同梱の unicode プロバイダ・Unicode 18.0.0）', 'Full support (normalization uses the bundled unicode provider, Unicode 18.0.0)'),
     wasm: full('完全対応（正規化を呼ぶ場合だけプロバイダを同梱・Unicode 18.0.0）', 'Full support (bundles the provider only for programs that normalize; Unicode 18.0.0)'),
     js: full('完全対応（正規化は実行環境の Unicode の版に従い、新しい文字の結果が異なる場合あり）', 'Full support (normalization follows the Unicode version of the JS runtime, so newer characters can differ)'),
-    wasm_gc: partial('一部対応（`natural_compare`・`display_width` など、ホスト呼び出しのない関数。正規化は SHK-B001）', 'Partial (functions without host calls, such as natural_compare and display_width; normalization reports SHK-B001)'),
+    wasm_gc: full('正規化は shiki:unicode を使い、JavaScript と同じく実行環境の Unicode 版に従います', 'Normalization uses shiki:unicode and follows the runtime Unicode version, as in JavaScript.'),
     playground: full('完全対応（正規化の表は Unicode 18.0.0）', 'Full support (normalization uses Unicode 18.0.0 tables)'),
     browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型。正規化は非対応）', 'Partial (freestanding Core and WIT boundary types; no normalization)'),
   }),
@@ -307,6 +313,7 @@ const MODULE_OVERRIDES = {
   uuid: cargoFeatureModule('binary', {
     native: full('Windows を含め、uuid.v4 には random: true が必要', 'uuid.v4 requires a random: true grant, including on Windows.'),
     wasm: WASI_UUID, wasip2: WASI_UUID,
+    wasm_gc: { ...GC_ENTROPY, operations: { v4: 'full' } },
     js: {
       ...full('parse・bytes・from_bytes・v7 に対応。v4 には Web Crypto と random: true が必要', 'Supports parse, bytes, from_bytes and v7. v4 requires Web Crypto and random: true.'),
       operations: { parse: 'full', bytes: 'full', from_bytes: 'full', v7: 'full', v4: 'full' },
@@ -331,7 +338,7 @@ const MODULE_OVERRIDES = {
   signal: cargoFeatureModule('calendar'),
   plot: cargoFeatureModule('plot', {
     js: partial('Scene の構築と SVG 出力に対応', 'Scene construction and SVG output are supported.'),
-    wasm_gc: partial('Scene の構築と SVG 出力に対応', 'Scene construction and SVG output are supported.'),
+    wasm: WASM_PLOT, wasip2: WASM_PLOT, wasm_gc: WASM_PLOT,
   }),
   'plot.export': purePortable({
     js: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
@@ -348,6 +355,7 @@ const MODULE_OVERRIDES = {
     js: no('未対応（Safetensors.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Safetensors.* / Cnn.* builtins are not lowered to JS)'),
   }),
   nanoid: cargoFeatureModule('entropy', {
+    wasm_gc: GC_ENTROPY,
     interpreter: full('完全対応（Random.bytes を使う生成は --policy random:true 要）', 'Full support (Random.bytes generation requires policy random:true)'),
     native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
     wasm: full('完全対応（WASI・--policy random:true・同梱: entropy）', 'Full support (WASI; policy random:true; bundled: entropy)'),
@@ -355,6 +363,7 @@ const MODULE_OVERRIDES = {
     playground: partial('一部対応（決定論的ヘルパーのみ。OS 乱数生成は非対応）', 'Partial (deterministic helpers only; OS entropy unavailable)'),
   }),
   ulid: cargoFeatureModule('entropy', {
+    wasm_gc: full('生成には shiki:entropy と時計の許可が必要。CLI では random: true と clock: true を指定', 'Generation requires shiki:entropy and clock access. Grant random: true and clock: true in the CLI policy.'),
     interpreter: full('完全対応（生成は --policy random:true 要、parse/format は純粋）', 'Full support (generation requires policy random:true; parse/format are pure)'),
     native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
     wasm: full('完全対応（WASI・--policy random:true・同梱: entropy）', 'Full support (WASI; policy random:true; bundled: entropy)'),
@@ -369,8 +378,8 @@ const MODULE_OVERRIDES = {
     native: full('完全対応（同梱: crypto）', 'Full support (bundled: crypto)'),
     wasm: full('完全対応（同梱の暗号プロバイダ）', 'Full support (bundled crypto provider)'),
     wasm_gc: {
-      ...partial('暗号プリミティブに対応。Random.bytes は未対応のため鍵とノンスは引数で渡す', 'Crypto primitives with caller-supplied keys and nonces. Random.bytes is unsupported.'),
-      operations: { aes256gcm_seal: 'full', 'Random.bytes': 'no' },
+      ...full('暗号操作には shiki:crypto、鍵やノンスの乱数生成には shiki:entropy を使用', 'Uses shiki:crypto for cryptographic operations and shiki:entropy for random keys and nonces.'),
+      operations: { aes256gcm_seal: 'full', 'Random.bytes': 'full' },
     },
     js: full('Node.js で RS256・ES256 の署名と検証を含む暗号操作に対応。Random.bytes には random: true が必要', 'Node.js supports crypto operations including RS256 and ES256 signing and verification. Random.bytes requires random: true.'),
     playground: no('未対応（ブラウザ WASM ビルドでは std.crypto は利用不可）', 'Unsupported (std.crypto is disabled in the browser WASM build)'),
@@ -411,10 +420,16 @@ const MODULE_OVERRIDES = {
   // ---- Filesystem & Environment ----
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
-    native: full('完全対応（--policy 必須・同梱: files。Windows の Native Core では読み取り以外の Fs 操作は SHK-B001。--pipeline legacy では可）', 'Full support (requires --policy & bundled: files; on Windows, Native Core rejects non-read Fs operations with SHK-B001, while --pipeline legacy runs them)'),
+    native: {
+      ...full('Windows の Native Core はローカル NTFS で読み書きと一時ファイルに対応。ReFS は読み取り専用。要 --policy', 'Windows Native Core supports reads, writes and temporary entries on local NTFS. Local ReFS is read-only. Requires --policy.'),
+      operations: { write_at: 'full' },
+    },
     wasm: partial('一部対応（直接出力で許可したルートのみ。Fs.write_at は未実装）', 'Partial (granted roots on the direct backend; no Fs.write_at)'),
     wasm_gc: outside('対象外（ブラウザのローカルファイル操作）', 'Out of scope (local filesystem access)'),
-    js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob/write_at 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob/write_at unsupported)'),
+    js: {
+      ...partial('Linux の Node.js で /proc/self/fd を使い、Fs.exists、読み書き、置換、一覧、ディレクトリ作成に対応。macOS と Windows はファイル権限の付与を拒否', 'Node.js on Linux uses /proc/self/fd for Fs.exists, reads, writes, replacement, listing and directory creation. macOS and Windows reject file grants.'),
+      operations: { exists: 'full', write_at: 'no' },
+    },
     playground: no('未対応（ブラウザ Playground にはホスト FS なし）', 'Unsupported (no host filesystem in Playground)'),
     browser: NO_CARGO_LIB('files'),
   },
@@ -561,6 +576,13 @@ export function moduleTargetSupport(slug) {
 }
 
 export function builtinTargetSupport(typeName) {
+  if (typeName === 'EnumSet') {
+    const command = partial('宣言順で走査。所属判定には in の代わりに contains を使用', 'Iterates in declaration order. Use contains for membership. The in operator reports SHK-B001.')
+    return purePortable({
+      native: full('宣言順で走査し、contains と in に対応', 'Iterates in declaration order and supports both contains and in.'),
+      wasm: command, wasip2: command, wasm_gc: command,
+    })
+  }
   const support = builtinSupport(typeName)
   const wasm_gc = support.wasm_gc ?? (typeName === 'Cell' ? WASM_GC_NO : DIRECT_WASI)
   return { wasm: CORE, ...support, wasm_gc, wasip2: DIRECT_WASI }

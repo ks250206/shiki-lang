@@ -1136,6 +1136,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0447](specification/0447-wasm-matrix-policy-and-target-support.md) | Wasm マトリクスの権限とスタック、合格必須リスト、対応表の整合検証 |
 | [ADR 0448](specification/0448-js-host-runtime-error-elimination.md) | JavaScript のホスト操作、ポリシー検証と未対応操作のビルド時診断 |
 | [ADR 0449](specification/0449-windows-native-basic-hosts-and-net-ci.md) | Windows の Native Core の基本ホスト操作とネットワーク CI |
+| [ADR 0450](specification/0450-windows-native-safe-fs.md) | Windows Native Core の親ディレクトリハンドルを基準とするファイル操作と権限検査 |
+| [ADR 0451](specification/0451-js-nodejs-cross-os-fs.md) | Node.js のファイル操作で親ディレクトリを固定できる OS の判定と Linux の `Fs.exists` |
+| [ADR 0452](specification/0452-deque-amortized-o1-native-wasm.md) | Native と Wasm の Deque を永続 Braun 木に統一 |
+| [ADR 0453](specification/0453-wasmgc-entropy-and-unicode-normalization.md) | Wasm-GC の OS 乱数権限と Unicode 正規化 |
+| [ADR 0454](specification/0454-wasm-enumset-command-route.md) | Wasm 3 ターゲットのコマンドと Native AOT での EnumSet |
+| [ADR 0455](specification/0455-wasm-never-bitfield-and-plot-coordinates.md) | Wasm の Never、バイナリ配置、Plot の座標 |
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 
 ## 15. 保留事項

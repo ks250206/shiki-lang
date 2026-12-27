@@ -179,6 +179,11 @@ function formatPacket(packet) {
 }
 
 export function createFormatsHost() {
+  return createPacketHost(formatPacket, FORMATS_PACKET_LIMIT, malformedPacket);
+}
+
+// Shared transport for the packed formats and Unicode domains (ADR 0453).
+export function createPacketHost(exchange, limit, malformed) {
   // A packet is written in full before it runs, and its reply is read in full
   // before the next packet starts.
   const none = new Uint8Array(0);
@@ -187,7 +192,7 @@ export function createFormatsHost() {
   return {
     call(op, value) {
       if (op === 0 && state === "idle") {
-        if (!Number.isInteger(value) || value < 0 || value > FORMATS_PACKET_LIMIT) malformedPacket();
+        if (!Number.isInteger(value) || value < 0 || value > limit) malformed();
         enter("write", new Uint8Array(value));
         return 0;
       }
@@ -198,7 +203,7 @@ export function createFormatsHost() {
       if (op === 2 && state === "write" && at === bytes.length) {
         const packet = bytes;
         enter("idle", none);
-        const reply = formatPacket(packet);
+        const reply = exchange(packet);
         enter("read", reply);
         return reply.length;
       }
@@ -209,7 +214,7 @@ export function createFormatsHost() {
         return word;
       }
       enter("idle", none);
-      return malformedPacket();
+      return malformed();
     },
   };
 }

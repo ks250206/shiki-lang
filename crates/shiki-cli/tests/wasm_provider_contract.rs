@@ -914,26 +914,34 @@ fn main() effects { Console } {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "68190208\n");
 }
 
-/// ADR 0385. Normalization runs in the reactor. Importing `std.text` without
-/// normalizing links nothing, and `wasm-gc` rejects the operation.
+/// ADRs 0385 and 0453. WASI uses the reactor. WasmGC and JS share the
+/// engine's Unicode tables. A plain import reaches neither provider.
 #[test]
 fn unicode_normalization_is_linked_only_when_used() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("normalization.shiki");
     let fixture = include_str!("fixtures/native_basic/normalization.shiki");
+    // All four forms and predicates, including the 1 MiB input/output
+    // boundaries. Include a recently assigned scalar for the host comparison.
+    let recent = fixture.replace(
+        "  show(\"empty",
+        "  show(\"recent\", \"\\u{16D63}\\u{16D67}\")\n  show(\"empty",
+    );
+    fs::write(&source, recent).unwrap();
+    let js = run(&source, "js");
+    assert!(js.status.success(), "{js:?}");
+    let gc = run(&source, "wasm-gc");
+    assert!(gc.status.success(), "{gc:?}");
+    assert_eq!(gc.stdout, js.stdout);
+    let guest = build(&source, "wasm-gc", &dir.path().join("gc.wasm"));
+    let artifact = inspect_bytes(&guest);
+    assert_eq!(artifact.memories, 0);
+    assert!(
+        artifact
+            .imports
+            .contains(&("shiki:unicode".into(), "call".into()))
+    );
     fs::write(&source, fixture).unwrap();
-    let mut gc = shiki();
-    cleanup(&mut gc);
-    let rejected = gc
-        .arg("build")
-        .arg(&source)
-        .args(["--target", "wasm-gc", "-o"])
-        .arg(dir.path().join("gc.wasm"))
-        .output()
-        .unwrap();
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("SHK-B001"));
-    assert!(!dir.path().join("gc.wasm").exists());
 
     let pure = dir.path().join("pure.shiki");
     fs::write(
@@ -941,6 +949,13 @@ fn unicode_normalization_is_linked_only_when_used() {
         "import std.text\nfn main() effects { Console } { println(text.natural_compare(\"温度2\", \"温度10\")) }\n",
     )
     .unwrap();
+    let guest = build(&pure, "wasm-gc", &dir.path().join("pure-gc.wasm"));
+    assert!(
+        !inspect_bytes(&guest)
+            .imports
+            .iter()
+            .any(|(module, _)| module == "shiki:unicode")
+    );
     if !wasmtime_available() {
         assert!(!require_wasi(), "missing Wasmtime");
         eprintln!("skipping WASI provider tests: Wasmtime unavailable");

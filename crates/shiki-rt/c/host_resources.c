@@ -204,7 +204,7 @@ static int host_write_fd(int fd, const unsigned char *p, size_t n) {
         ssize_t done = write(fd, p, n);
         if (done < 0 && errno == EINTR) continue;
 #endif
-        if (done < 0) return errno;
+        if (done <= 0) return done ? errno : EIO;
         p += done;
         n -= (size_t)done;
     }

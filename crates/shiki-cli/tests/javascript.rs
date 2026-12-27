@@ -1297,6 +1297,37 @@ fn trait_object_dispatch_matches_the_interpreter() {
     assert_eq!(success(run("js")), "3\n5\n0\n");
 }
 
+/// The public JS backend uses queue.mjs. Exercise the Core representation
+/// separately with both spellings of the prelude module (ADR 0452).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn core_deque_logical_order_and_depth() {
+    let temp = tempdir().unwrap();
+    let source = concat!(
+        include_str!("../src/backend/javascript/runtime.mjs"),
+        include_str!("../src/backend/javascript/basics.mjs"),
+        include_str!("../src/backend/javascript/queue.mjs"),
+        include_str!("../src/backend/javascript/views.mjs"),
+        r#"
+for (const m of ["<prelude>", "std::wasmgc_prelude"]) {
+  const tip = variant(m + "::WgTip", [], "");
+  const branch = (x, n, l = tip, r = tip) => variant(m + "::WgBranch", [x, n, l, r], "");
+  const deque = root => record(m + "::WgDeque", { root }, "");
+  const make = x => deque(branch("a", 4n, branch("b", 2n, branch(x, 1n)), branch("c", 1n)));
+  const a = make("d"), nested = deque(branch(a, 1n));
+  if (a[depth] !== 1 || nested[depth] !== 2 || !equal(a, make("d")) || equal(a, make("x")))
+    throw Error(m);
+  console.log(display(a, {f:{root:{v:{WgBranch:["c"]}}}}), display(nested), display(deque(tip)));
+}
+"#
+    );
+    fs::write(temp.path().join("deque.mjs"), source).unwrap();
+    assert_eq!(
+        node(temp.path(), "import './deque.mjs'"),
+        "Deque['a', 'b', 'c', 'd'] Deque[Deque[\"a\", \"b\", \"c\", \"d\"]] Deque[]\n".repeat(2)
+    );
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
 fn nested_collection_branches_share_the_interpreter_cursor_limit() {
@@ -2019,6 +2050,114 @@ async fn main() effects { Async, Clock, Console } {
         standalone(&[])
             .starts_with("Err(\"duration exceeds 10 seconds; raise timeout_ms in the policy\")")
     );
+}
+
+fn build_filesystem_fixture(dir: &Path) {
+    fs::write(
+        dir.join("files.shiki"),
+        include_str!("fixtures/javascript/files.shiki"),
+    )
+    .unwrap();
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("data/item"), "original").unwrap();
+    fs::write(
+        dir.join("policy.json"),
+        r#"{"files":{"root":"data","allow":["read","create","modify"]}}"#,
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "files.shiki", "--target", "js", "-o", "files.mjs"],
+    ));
+}
+
+#[test]
+#[cfg(not(target_os = "linux"))]
+#[ignore = "requires Node.js 24"]
+fn filesystem_rejects_unsupported_platform() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    build_filesystem_fixture(dir);
+    for out in [
+        cli(
+            dir,
+            &[
+                "run",
+                "files.shiki",
+                "--target",
+                "js",
+                "--policy",
+                "policy.json",
+            ],
+        ),
+        Command::new("node")
+            .current_dir(dir)
+            .args(["files.mjs", "--policy", "policy.json"])
+            .output()
+            .unwrap(),
+    ] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            stderr.contains(
+                "error[SHK-B002]: FileSystem requires Node.js on Linux with /proc/self/fd"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("    at ")
+                && !stderr.contains("file://")
+                && !stderr.contains("data/item"),
+            "{stderr}"
+        );
+    }
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {exists, read, save, mock} from "./files.mjs";
+const message = "FileSystem requires Node.js on Linux with /proc/self/fd";
+for (const opts of [{files:{root:"data",allow:["read","create","modify"]}},
+                    {read_root:"data"}, {create_root:"data"}, {modify_root:"data"}]) {
+  for (const call of [read, save, exists])
+    await assert.rejects(call("item", opts), {code:"SHK-B002", message});
+}
+assert.deepEqual(await exists("item"), {tag:"Err", error:"permission denied: Fs.exists"});
+assert.deepEqual(await read("item", {}), {tag:"Err", error:"permission denied: Fs.read_text"});
+assert.deepEqual(await mock(), {tag:"Ok", value:"mock"});
+"#,
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("data/item")).unwrap(),
+        "original"
+    );
+    assert_eq!(fs::read_dir(dir.join("data")).unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn filesystem_exists_and_pinned_directories() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    build_filesystem_fixture(dir);
+    let run = |target| {
+        success(cli(
+            dir,
+            &[
+                "run",
+                "files.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy.json",
+            ],
+        ))
+    };
+    let expected = run("interpreter");
+    fs::remove_file(dir.join("data/new")).unwrap();
+    assert_eq!(run("js"), expected);
+    node(dir, include_str!("fixtures/javascript/files-linux.mjs"));
 }
 
 #[test]
@@ -2908,7 +3047,7 @@ console.log(JSON.stringify(rows.map(row => !/\p{Cn}/u.test(row.join("")))));"#,
     );
 }
 
-/// The chunks of `runtime.mjs` against the engine's own `normalize`. Chunks of
+/// The chunks of `normalization.mjs` against the engine's own `normalize`. Chunks of
 /// one unit try every place in the official rows where a text can be cut.
 #[test]
 #[ignore = "requires Node.js 24"]
@@ -2917,10 +3056,12 @@ fn normalization_in_chunks_matches_the_whole_text() {
     let dir = dir.path();
     let rows = normalization::rows();
     fs::write(dir.join("rows.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
-    let runtime = include_str!("../src/backend/javascript/runtime.mjs");
-    let start = runtime.find("const NORMAL_FORMS").unwrap();
-    let end = runtime.find("// ADR 0342. A builder owns").unwrap();
-    fs::write(dir.join("part.js"), &runtime[start..end]).unwrap();
+    let runtime = include_str!("../src/backend/javascript/normalization.mjs");
+    fs::write(
+        dir.join("part.js"),
+        runtime.split_once("\nexport {").unwrap().0,
+    )
+    .unwrap();
     assert_eq!(
         node(
             dir,

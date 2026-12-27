@@ -76,7 +76,10 @@ impl TargetKind {
     fn supports_capability(self, cap: &str) -> bool {
         match self {
             Self::Interpreter => true,
-            Self::WasmGc => matches!(cap, "console" | "clock" | "clock.sleep" | "effect.Clock"),
+            Self::WasmGc => matches!(
+                cap,
+                "console" | "clock" | "clock.sleep" | "effect.Clock" | "random" | "effect.Random"
+            ),
             Self::Native => !matches!(cap, "unsafe.c_abs" | "unsafe.wit" | "unsafe.wit_apply"),
             Self::Wasi | Self::Wasm => matches!(
                 cap,

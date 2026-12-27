@@ -47,8 +47,8 @@ fn command(source: &Path, target: &str) -> Command {
         .arg("run")
         .arg(source)
         .args(["--no-cache", "--target", target]);
-    if target != "interpreter" {
-        // Core only: a program that needs the interpreter is an error.
+    if target != "interpreter" && target != "js" {
+        // Native and Wasm must exercise the Core prelude. JS uses queue.mjs.
         command
             .env("SHIKI_STAGE2_BIN", stage2())
             .args(["--pipeline", "core"]);
@@ -108,6 +108,22 @@ macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
 fixtures! { unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns interval_elementary }
+
+/// ADR 0452. Share the same reference and fixture with Native and JS.
+#[test]
+fn deque_logical_order_and_snapshots() {
+    if !available() {
+        return;
+    }
+    let source = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/deque.shiki");
+    let expected = parity(&source, 0);
+    for target in ["native", "js"] {
+        let actual = run(&source, target);
+        assert!(actual.status.success(), "{target}: {actual:?}");
+        assert_eq!(text(&actual.stdout), text(&expected.stdout), "{target}");
+        assert_eq!(text(&actual.stderr), text(&expected.stderr), "{target}");
+    }
+}
 
 /// Every method, operator and format of each fixed-width integer.
 #[test]

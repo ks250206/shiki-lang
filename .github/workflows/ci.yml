@@ -1529,6 +1529,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - name: Verify Node.js refuses file grants on unsupported platforms
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p shiki-cli --test javascript filesystem_rejects_unsupported_platform -- --ignored --exact | tee fs-refusal.log
+          grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' fs-refusal.log
       - name: Verify official installers on macOS and Windows
         run: python -B scripts/test_installers.py
       - name: Validate WasmGC types and execute scalar and composite modules in Node
@@ -1572,6 +1578,13 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
+      - run: |
+          $output = cargo test --locked -p shiki-rt --test abi_boundaries windows_directory_handles -- --nocapture
+          $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($output -cnotcontains 'symlink conversion passed') { throw 'Missing Windows symlink probe' }
+        env:
+          SHIKI_REQUIRE_SYMLINKS: "1"
       - run: cargo run --locked -p shiki-cli --features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"
         env:
           SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target

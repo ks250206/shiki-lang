@@ -1240,7 +1240,7 @@ impl<M: Module> Slots<'_, '_, M> {
 fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
     let mut data = vec![0; if token { 0 } else { 4 }];
     let tag = if text { 0 } else { imm as u32 };
-    let depth = u32::from(!text && !matches!(bytes, b"@tree" | b"@result"));
+    let depth = u32::from(!text && !matches!(bytes, b"@tree" | b"@braun" | b"@result"));
     let layout = if cfg!(target_endian = "little") {
         (3 << 24) | depth
     } else {
@@ -1305,6 +1305,11 @@ fn variant_name(p: &Program<Function>, id: ir::AdtId, tag: usize) -> &[u8] {
         b"@tree"
     } else if matches!(
         owner.as_str(),
+        "std::wasmgc_prelude::WgBraun" | "<prelude>::WgBraun"
+    ) {
+        b"@braun"
+    } else if matches!(
+        owner.as_str(),
         "std::wasmgc_prelude::WgOr" | "<prelude>::WgOr"
     ) {
         b"@result"
@@ -1332,7 +1337,8 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
         unreachable!("checked record")
     };
     // `show` prints these by kind, not by their private fields.
-    if (matches!(name, "WgMap" | "WgSet" | "WgDeque" | "WgU64") && fields.len() == 1
+    if (matches!(name, "WgMap" | "WgSet" | "WgEnumSet" | "WgU64") && fields.len() == 1
+        || name == "WgDeque" && matches!(fields.as_slice(), [root] if root.item.name == "root")
         || name == "WgKeyHeap" && fields.len() == 3
         || name == "WgIter")
         && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))

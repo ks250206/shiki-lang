@@ -876,7 +876,7 @@ fn cast(ty: u32) -> Instruction<'static> {
 enum Nest {
     Fields,
     Field(usize),
-    Tree,
+    Tree(usize),
     One,
 }
 /// How `structural` compares two values. `Order` follows the declarations and
@@ -1690,7 +1690,12 @@ impl<'a> Body<'a> {
                     IrTy::Adt(id, _)
                         if self.p.adts[id.0].item.name == ir::prelude::name("Tree") =>
                     {
-                        Nest::Tree
+                        Nest::Tree(3)
+                    }
+                    IrTy::Adt(id, _)
+                        if self.p.adts[id.0].item.name == ir::prelude::name("Braun") =>
+                    {
+                        Nest::Tree(0)
                     }
                     _ => Nest::Fields,
                 };
@@ -1765,6 +1770,37 @@ impl<'a> Body<'a> {
                 self.site(&self.f.signature.item.name, span, "", "");
                 self.put([Call(self.extra.push), Drop]);
                 match *target {
+                    // The private Braun builder owns its array until the
+                    // last write. Avoid copying a prefix on every update.
+                    Callee::Direct(id)
+                        if self.in_prelude()
+                            && self.p.functions[id.0].signature.item.name
+                                == ir::prelude::function("std_filled") =>
+                    {
+                        let array = table.index(ty).unwrap();
+                        self.put([
+                            self.get(args[1]),
+                            self.get(args[0]),
+                            I32WrapI64,
+                            ArrayNew(array),
+                        ]);
+                    }
+                    Callee::Direct(id)
+                        if self.in_prelude()
+                            && self.p.functions[id.0].signature.item.name
+                                == ir::prelude::function("std_write") =>
+                    {
+                        let array = table.index(ty).unwrap();
+                        self.put([self.get(args[0])]);
+                        self.writable(array);
+                        self.put([
+                            self.get(args[1]),
+                            I32WrapI64,
+                            self.get(args[2]),
+                            ArraySet(array),
+                            self.get(args[0]),
+                        ]);
+                    }
                     Callee::Direct(id) => {
                         for x in args {
                             self.put([self.get(*x)])
@@ -1858,8 +1894,8 @@ impl<'a> Body<'a> {
     }
     /// The depth a record of `ty` stores (ADR 0288). The prelude's
     /// collections keep the evaluator's: a `Map` is one level above its
-    /// values and a `Deque` or `BinaryHeap` above its items, whatever
-    /// arrays hold them, and a `Set` is 1.
+    /// values and a `Deque` or `BinaryHeap` above its items, independent
+    /// of storage. A `Set` is 1.
     fn nest(&self, ty: &IrTy) -> Nest {
         let IrTy::Adt(id, _) = ty else {
             return Nest::Fields;
@@ -1875,7 +1911,7 @@ impl<'a> Body<'a> {
                 .map_or(Nest::Fields, Nest::Field)
         };
         match adt.item.name.strip_prefix(&ir::prelude::name("")) {
-            Some("Deque" | "Heap") => field("items"),
+            Some("Heap") => field("items"),
             Some("Set") => Nest::One,
             _ => Nest::Fields,
         }
@@ -1901,7 +1937,8 @@ impl<'a> Body<'a> {
         self.put([I32Const(0), LocalSet(max)]);
         for (i, x) in xs.clone().enumerate() {
             let ty = self.locals[&x].1;
-            if (self.has_depth(ty) && (nest == Nest::Fields || nest == Nest::Tree && i >= 3))
+            if (self.has_depth(ty)
+                && (nest == Nest::Fields || matches!(nest, Nest::Tree(first) if i >= first)))
                 || nest == Nest::Field(i)
             {
                 let depth = self.depth_fn(ty);
@@ -1920,7 +1957,7 @@ impl<'a> Body<'a> {
         }
         match nest {
             Nest::Fields => self.put([LocalGet(max), I32Const(1), I32Add, LocalSet(max)]),
-            Nest::Field(_) | Nest::Tree => {}
+            Nest::Field(_) | Nest::Tree(_) => {}
             Nest::One => self.put([I32Const(1), LocalSet(max)]),
         }
         if !self.in_prelude() {

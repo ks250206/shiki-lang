@@ -9,6 +9,122 @@ fn cli(args: &[&str]) -> Output {
     shiki_command().args(args).output().unwrap()
 }
 
+fn sibling_package(extra_import: &str) -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    let write = |name: &str, source: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    };
+    write(
+        "app/shiki.toml",
+        "[package]\nname = \"manual\"\nversion = \"0.1.0\"\n[dependencies]\nsensors = { path = \"../dep\" }\n",
+    );
+    write(
+        "dep/shiki.toml",
+        "[package]\nname = \"sensors\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        "app/src/main.shiki",
+        r#"import battery
+import data
+import sensors
+import sensors.nested.reading as reading
+fn main() effects { Console } {
+  println(battery.value() + data.value() + sensors.value() + reading.value())
+}
+"#,
+    );
+    write("app/src/battery.shiki", "pub fn value() -> Int { 40 }");
+    write("app/src/data.shiki", "pub fn value() -> Int { 2 }");
+    write(
+        "dep/src/lib.shiki",
+        "import nested.reading\npub fn value() -> Int { reading.value() }",
+    );
+    write("dep/src/data.shiki", "pub fn value() -> Int { 4 }");
+    write(
+        "dep/src/nested/reading.shiki",
+        &format!("{extra_import}import data\npub fn value() -> Int {{ data.value() }}"),
+    );
+    dir
+}
+
+#[test]
+fn native_package_resolves_siblings_in_each_dependency() {
+    let dir = sibling_package("");
+    let run = |args: &[&str]| {
+        let out = shiki_command()
+            .current_dir(dir.path())
+            .arg("run")
+            .args(args)
+            .arg("app")
+            .env_remove("SHIKI_PIPELINE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+    let expected = run(&[]);
+    assert_eq!(expected, b"50\n");
+    assert_eq!(run(&["--target", "native"]), expected);
+}
+
+#[test]
+fn wasm_package_resolves_siblings_in_each_dependency() {
+    assert_package_snapshot("wasm", "");
+}
+
+#[test]
+fn native_package_snapshot_resolves_siblings_in_each_dependency() {
+    // This import selects the native package emitter even for a scalar main.
+    assert_package_snapshot("native", "import std.plot.export as out\n");
+}
+
+fn assert_package_snapshot(target: &str, extra_import: &str) {
+    let stage =
+        std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"));
+    if !cfg!(shiki_embedded_stage2) && stage.is_none() {
+        eprintln!("skipping (no compiled package emitter)");
+        return;
+    }
+    let dir = sibling_package(extra_import);
+    // --offline keeps package loading in the host, even with Stage 2
+    // installed. Strict Core forces the direct Wasm package snapshot.
+    let lock = shiki_command()
+        .current_dir(dir.path().join("app"))
+        .arg("lock")
+        .output()
+        .unwrap();
+    assert!(lock.status.success(), "{lock:?}");
+    let mut cmd = shiki_command();
+    if let Some(bin) = stage {
+        cmd.env("SHIKI_STAGE2_BIN", fs::canonicalize(bin).unwrap());
+    }
+    let trace = dir.path().join("trace.jsonl");
+    let out = cmd
+        .current_dir(dir.path())
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .args([
+            "run",
+            "--offline",
+            "--pipeline",
+            "core",
+            "--target",
+            target,
+            "app",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"50\n");
+    let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    if target == "wasm" {
+        assert_eq!(route["frontend"], "stage0", "{route}");
+    }
+    assert_eq!(route["actualRoute"], "core", "{route}");
+}
+
 #[test]
 fn rejects_unavailable_target_before_invoking_a_toolchain() {
     let out = cli(&[

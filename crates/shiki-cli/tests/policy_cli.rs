@@ -1701,19 +1701,24 @@ fn check_fails_closed_on_unresolved_import_and_preserves_unknowns_for_db_in_and_
 }
 
 #[test]
-fn wasmgc_checks_clock_grants_with_the_runtime_validator() {
+fn wasmgc_checks_clock_and_entropy_grants_with_the_runtime_validator() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     fs::write(
         d.join("clock.shiki"),
-        "async fn main() effects { Async, Clock } { let _ = await Clock.now_millis() }",
+        "async fn main() effects { Async, Clock, Random } { let _ = await Clock.now_millis(); let _ = await Uuid.v4(); let _ = await Random.bytes(1) }",
     )
     .unwrap();
     for (policy, status) in [
-        (r#"{"clock":true}"#, 0),
+        (r#"{"clock":true}"#, 1),
+        (r#"{"clock":true,"random":false}"#, 1),
+        (r#"{"random":true}"#, 1),
+        (r#"{"random":true,"clock":false}"#, 1),
+        (r#"{"clock":true,"entropy":true}"#, 1),
         ("{}", 1),
         (r#"{"clock":false}"#, 1),
-        (r#"{"clock":true,"random":true}"#, 1),
+        (r#"{"clock":true,"random":true}"#, 0),
+        (r#"{"clock":true,"random":"yes"}"#, 1),
     ] {
         fs::write(d.join("policy.json"), policy).unwrap();
         let out = run_with_stage2_if_configured(

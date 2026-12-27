@@ -155,7 +155,9 @@ fn mutable_record(fields: Array[Val]) -> Composite {
 
 pub fn scalar(t: ir.Ty) -> Option[Val] {
   match t {
-    ir.Ty.Unit => Some(Val.I32),
+    // Never has no producer. Give unreachable signatures and variant fields
+    // a scalar slot without allocating a GC type.
+    ir.Ty.Unit | ir.Ty.Never => Some(Val.I32),
     ir.Ty.Bool => Some(Val.I32),
     ir.Ty.Char => Some(Val.I32),
     ir.Ty.Int => Some(Val.I64),
@@ -299,7 +301,6 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
   let mut t = Table { indices: reserved.indices.insert(key(ty), i), ..reserved }
   let env = Val.AnyStruct
   let inner = match ty {
-    ir.Ty.Never => return Err(unsupported(span, "uninhabited or unresolved type")),
     ir.Ty.Param(_) => return Err(unsupported(span, "uninhabited or unresolved type")),
     // Array storage is physically mutable so `Concat`, `Update`, `Push`
     // and `Own` can fill a fresh array; Core never mutates one after
@@ -1033,7 +1034,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     return -1
   }
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
-  if rest == "Deque" || rest == "Heap" {
+  if rest == "Heap" {
     find("items")
   } else if rest == "Set" || rest == "EnumSet" {
     -2
@@ -1047,7 +1048,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(b.p, ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
+    if has_depth(b.p, ty) && (mode == -1 || mode == -4 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -1770,8 +1771,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = aggregate(b, xs, span, index_of(b.t, ty), nest(b, ty))
     },
     ir.Op.Variant(v, xs) => {
-      // WgTree caches the maximum depth of values and child trees.
+      // WgTree skips metadata and keys. WgBraun has only items,
+      // an integer size and children. Neither adds a level.
       let mode = match ty {
+        ir.Ty.Adt(id, _) if [PRELUDE + "::WgBraun", "<prelude>::WgBraun"].contains(b.p.adts[id].item.name) => -4,
         ir.Ty.Adt(id, _) => if [PRELUDE + "::WgTree", "<prelude>::WgTree"].contains(b.p.adts[id].item.name) { -3 } else { -1 },
         _ => -1,
       }
@@ -1970,6 +1973,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return task_op(b, b.p.operations[id].item.name, args, d)
       }
       let name = b.p.operations[id].item.name
+      if !b.x.wasi && !b.x.library && (name == "Random.bytes" || name == "Uuid.v4") {
+        let (ready, id) = entropy_helper(b, name, ty)
+        return Ok(put(if args.is_empty() { ready } else { get(ready, args[0]) }, [call(id)]))
+      }
       if !b.x.wasi && !b.x.library && (name == "Clock.monotonic_nanos" || name == "Clock.now_millis") {
         if let Some(id) = b.x.named.get(name) {
           return Ok(put(b, [call(id)]))
@@ -2149,11 +2156,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let start = put(b, [i32c(op)])
         return Ok(put(get(start, xs[0]), [[0xb8], zero, imported(b.x, "math"), zero, [0x62]]))
       }
-      if name == "dense.formats" && !b.x.wasi {
-        let (ready, helper) = formats_helper(b)
+      if (name == "dense.formats" || name == "dense.unicode") && !b.x.wasi {
+        let (ready, helper) = packet_helper(b, name)
         return Ok(put(get(ready, xs[0]), [call(helper)]))
       }
-      if name.starts_with("dense.") && !["dense.exchange", "dense.formats"].contains(name) {
+      if name.starts_with("dense.") && !["dense.exchange", "dense.formats", "dense.unicode"].contains(name) {
         return Ok(dense_op(b, name, xs, ty))
       }
       if (name == "provider.call" || name == "dense.exchange") && b.x.wasi {
@@ -3951,7 +3958,7 @@ fn tree_label(p: ir.Program, t: ir.Ty) -> String {
   match t {
     ir.Ty.Adt(a, _) => {
       let name = p.adts[a].item.name
-      if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
+      if [PRELUDE + "::WgDeque", "<prelude>::WgDeque"].contains(name) { "Deque" } else if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
     },
     _ => "",
   }
@@ -3972,20 +3979,29 @@ fn tree_access(b: Body, a: Int, args: Array[ir.Ty]) -> (Body, Int, Int, Int) {
   let (x1, sig) = add_type(b.x, func_type([vt], [Val.I32]))
   let (x2, size) = add_helper(x1, sig, [], flat([raw_get(0), read(base, 0), IF_I32, raw_get(0), cast(node), read(node, 3), I32_WRAP, ELSE, i32c(0), END, END]))
   let (x3, select) = add_type(x2, func_type([vt, Val.I32], [vt]))
-  let left = flat([raw_get(0), cast(node), read(node, 6)])
-  let ops = flat([LOOP, left, call(size), ltee(2), raw_get(1), I32_EQ, IF, raw_get(0), RETURN, END, raw_get(1), raw_get(2), I32_LT_U, IF, left, lset(0), ELSE, raw_get(1), raw_get(2), I32_SUB, i32c(1), I32_SUB, lset(1), raw_get(0), cast(node), read(node, 7), lset(0), END, br(0), END, UNREACHABLE, END])
+  // After tag and depth, both variants store size at field 3.
+  // WgBranch(item, size, left, right) selects by parity, then halves.
+  let ops = if tree_label(b.p, ir.Ty.Adt(a, args)) == "Deque" {
+    flat([LOOP, raw_get(1), I32_EQZ, IF, raw_get(0), RETURN, END,
+      raw_get(1), i32c(1), I32_AND, IF, raw_get(0), cast(node), read(node, 4), lset(0),
+      ELSE, raw_get(0), cast(node), read(node, 5), lset(0), END,
+      raw_get(1), i32c(1), I32_SUB, i32c(1), I32_SHR_U, lset(1), br(0), END, UNREACHABLE, END])
+  } else {
+    let left = flat([raw_get(0), cast(node), read(node, 6)])
+    flat([LOOP, left, call(size), ltee(2), raw_get(1), I32_EQ, IF, raw_get(0), RETURN, END, raw_get(1), raw_get(2), I32_LT_U, IF, left, lset(0), ELSE, raw_get(1), raw_get(2), I32_SUB, i32c(1), I32_SUB, lset(1), raw_get(0), cast(node), read(node, 7), lset(0), END, br(0), END, UNREACHABLE, END])
+  }
   let (x4, at) = add_helper(x3, select, [(1, Val.I32)], ops)
   (Body { x: Extra { trees: x4.trees.insert(base, (size, at)), ..x4 }, ..b }, node, size, at)
 }
 
-fn tree_part(base: Int, node: Int, at: Int, i: Int, j: Int) -> Array[Int] {
-  flat([raw_get(i), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)])
+fn tree_part(base: Int, node: Int, at: Int, i: Int, field: Int) -> Array[Int] {
+  flat([raw_get(i), read(base, 1), raw_get(2), call(at), cast(node), read(node, field)])
 }
 
 fn scalar_eq(t: ir.Ty) -> Array[Int] {
   match t {
     ir.Ty.Int => I64_EQ,
-    ir.Ty.Unit => I32_EQ,
+    ir.Ty.Unit | ir.Ty.Never => I32_EQ,
     ir.Ty.Bool => I32_EQ,
     ir.Ty.Char => I32_EQ,
     ir.Ty.F32 | ir.Ty.F64 => [0x61],
@@ -4100,7 +4116,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       if eq { o = o.concat(flat([raw_get(3), raw_get(4), I32_NE, IF, i32c(0), RETURN, END])) }
       o = o.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), raw_get(4), I32_GE_U, br_if(1)]))
       for (j, part) in args.iter().enumerate() {
-        for i in 0..<2 { o = o.concat(tree_part(base, node, at, i, j)) }
+        for i in 0..<2 { o = o.concat(tree_part(base, node, at, i, if tree_label(b.p, t) == "Deque" { 2 } else { 4 + j })) }
         let (next, compare) = compare_part(b, part, eq, span)?
         b = next
         o = o.concat(compare)
@@ -4165,6 +4181,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
   let base = index_of(b.t, t)
   let mut o: Array[Int] = []
   match t {
+    ir.Ty.Never => { o = UNREACHABLE },
     ir.Ty.Octets => {
       o = flat([text(b.x, "["), BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END, i32c(0), i32c(0), raw_get(0), raw_get(2), array_get_u(base), I64_EXTEND_U, call(runtime_index(b.x, PRINT)), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "]")])
     },
@@ -4218,14 +4235,15 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       if !label.is_empty() {
         let (ready, node, size, at) = tree_access(b, a, args)
         b = ready
-        o = flat([text(b.x, label), text(b.x, "{"), raw_get(0), read(base, 1), call(size), lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END])
+        let deque = label == "Deque"
+        o = flat([text(b.x, label), text(b.x, if deque { "[" } else { "{" }), raw_get(0), read(base, 1), call(size), lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END])
         for (j, part) in args.iter().enumerate() {
           if j == 1 { o = o.concat(text(b.x, ": ")) }
           let (next, show) = printer(b, part, span)?
           b = next
-          o = o.concat(flat([tree_part(base, node, at, 0, j), i32c(1), nested_call(b, part, show)]))
+          o = o.concat(flat([tree_part(base, node, at, 0, if deque { 2 } else { 4 + j }), i32c(1), nested_call(b, part, show)]))
         }
-        o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
+        o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, if deque { "]" } else { "}" })]))
         let h = Helper { code: enter.concat(o).concat(END), ..b.x.helpers[slot_at] }
         return Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, h), ..b.x }, ..b }, id))
       }
@@ -4233,12 +4251,12 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       // The other collections of the prelude hold their items in order.
       if let Some(name) = adt.item.name.strip_prefix("<prelude>::Wg").or(adt.item.name.strip_prefix(PRELUDE + "::Wg")) {
         if name == "Iter" { o = text(b.x, "<iterator>") }
-        if name == "Deque" || name == "OrderHeap" {
+        if name == "OrderHeap" {
           if let ir.Shape.Record(fs) = adt.shape {
             let k = fs.iter().position(fn(f: ir.Field) { f.item.name == "items" }).unwrap()
             let (ready, show) = printer(b, verify.subst(fs[k].ty, args), span)?
             b = ready
-            o = flat([text(b.x, if name == "Deque" { "Deque" } else { "BinaryHeap" }), raw_get(0), read(base, k + 1), i32c(1), call(show)])
+            o = flat([text(b.x, "BinaryHeap"), raw_get(0), read(base, k + 1), i32c(1), call(show)])
           }
         }
         if !o.is_empty() {
@@ -5383,12 +5401,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       main = i
     }
   }
-  let proxy = wasi && main < 0
-  if proxy {
-    for (i, f) in source.functions.iter().enumerate() {
-      if ["handle", "@::handle"].contains(f.signature.item.name) { main = i }
-    }
-  }
+  // generate_checked validates the public HTTP function and reachable
+  // queues it as root zero. Later slots can be trait methods named handle.
+  let proxy = wasi && !library && !source.functions.is_empty() && ["handle", "@::handle"].contains(source.functions[0].signature.item.name)
+  if proxy { main = 0 }
   if main < 0 {
     return Err(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "missing main"))
   }
@@ -5413,10 +5429,11 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // through any number of containers. Arithmetic imports are per leaf.
   let mut integers = if t.bigint >= 0 { ["bigint.compare", "bigint.print"] } else { [] }
   let mut clocks: Array[String] = []
+  let mut entropy: Array[String] = []
   let mut nested = false
   let mut shared = Val.I32
   let mut take = consoles || t.bigint >= 0
-  let mut formats = false
+  let mut packets: Array[String] = []
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
@@ -5429,6 +5446,13 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
           if op == "Task.run" && f.signature.item.name != entry.item.name { nested = true }
           if !wasi && !library && (op == "Clock.monotonic_nanos" || op == "Clock.now_millis") {
             if !clocks.contains(op) { clocks = clocks.push(op) }
+            continue
+          }
+          if !wasi && !library && (op == "Random.bytes" || op == "Uuid.v4") {
+            if !entropy.contains(op) {
+              entropy = entropy.push(op)
+              if op == "Random.bytes" { entropy = entropy.push("Random.byte") } else { take = true }
+            }
             continue
           }
           let required = match op {
@@ -5457,8 +5481,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             if op == "bigint.to_int" { integers = integers.push("bigint.fits") }
           }
         }
-        if let ir.Op.Intrinsic("dense.formats", _) = inst.op { formats = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
+          if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
           if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue", "f64.parse", "f64.parses"].contains(name) { math = true }
           if ["value.text", "f64.fixed", "f64.text"].contains(name) { take = true }
           if name.starts_with("host.") && !capabilities.contains(name) { capabilities = capabilities.push(name) }
@@ -5474,8 +5498,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if (wasi || library) && !capabilities.is_empty() {
     return Err(unsupported(entry.item.span, "host capability import"))
   }
-  if (library || wasi) && formats {
-    return Err(unsupported(entry.item.span, "document host import"))
+  if (library || wasi) && !packets.is_empty() {
+    return Err(unsupported(entry.item.span, "packet host import"))
   }
   // The operations that can wait share the calls that continue them.
   let waits = async_sm.WASI_NETWORK.iter().any(fn(op: String) { syscalls.contains("shiki_" + op) })
@@ -5496,10 +5520,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if library { symbols = symbols.concat(syscalls) }
   if !wasi {
     if math { symbols = symbols.push("math") }
-    symbols = symbols.concat(capabilities).concat(integers).concat(clocks)
+    symbols = symbols.concat(capabilities).concat(integers).concat(clocks).concat(entropy)
     if timers { symbols = symbols.push("async.wait") }
     if timers && nested { symbols = symbols.push("async.wait_nested") }
-    if formats { symbols = symbols.push("formats") }
+    symbols = symbols.concat(packets)
     if take { symbols = symbols.push("take") }
   }
   let runtime_count = if hosted { HOSTED_OPEN + 1 } else if library { PRINT + 1 } else if wasi { DECIMAL + 1 } else { READ_SITE + 1 }
@@ -5558,16 +5582,21 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     x = next
     entries = entries.concat(import_entry("shiki:clock", op.split_once(".").unwrap().1, ty))
   }
+  for op in entropy {
+    let (next, ty) = add_type(x, func_type(if op == "Uuid.v4" { [] } else { [Val.I32] }, [Val.I32]))
+    x = next
+    entries = entries.concat(import_entry("shiki:entropy", op.split_once(".").unwrap().1, ty))
+  }
   if timers {
     let (next, ty) = add_type(x, func_type([Val.I64], []))
     x = next
     entries = entries.concat(import_entry("shiki:async", "wait", ty))
     if nested { entries = entries.concat(import_entry("shiki:async", "wait_nested", ty)) }
   }
-  if formats {
+  for name in packets {
     let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
-    x = Extra { named: next.named.insert("import dense.formats", syscall_index(next, "formats")), ..next }
-    entries = entries.concat(import_entry("shiki:formats", "call", ty))
+    x = next
+    entries = entries.concat(import_entry("shiki:" + name.strip_prefix("dense.").unwrap(), "call", ty))
   }
   // `take` finds itself as the last import.
   if take && !wasi {
@@ -5898,16 +5927,16 @@ fn reject(u: Unsupported) -> resolve.Problem {
 // trap sites refer to the same virtual source as the Rust compiler.
 fn assertion_prelude() -> String {
   let mut source = ""
-  source += " ".repeat(1487 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
-  source += " ".repeat(1596 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
-  source += " ".repeat(1654 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
-  source += " ".repeat(3048 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
-  source += " ".repeat(7950 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
-  source += " ".repeat(8457 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
-  source += " ".repeat(8974 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
-  source += " ".repeat(9803 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
-  source += " ".repeat(16555 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(57702 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(1566 - source.byte_len()) + "pub fn intrinsic_value_text[T](a: T) -> String { \"\" }\n"
+  source += " ".repeat(1675 - source.byte_len()) + "pub fn intrinsic_str_byte(s: String, i: Int) -> Int { 0 }\n"
+  source += " ".repeat(1733 - source.byte_len()) + "pub fn intrinsic_str_bytes(s: String, start: Int, end: Int) -> String { \"\" }\n"
+  source += " ".repeat(3127 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
+  source += " ".repeat(8029 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
+  source += " ".repeat(8536 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
+  source += " ".repeat(9053 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9882 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(16634 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
+  source += " ".repeat(61368 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 
@@ -6104,7 +6133,7 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
 // The type checker admits only these dtypes, so no source program reaches the
 // guard. It keeps a future one from borrowing the F64 kernels in silence.
 @test fn rejects_unknown_tensor_elements_with_a_position() {
-  let p = ir.Program { source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
+  let p = ir.Program { wasm: false, source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let t = Table { bigint: -1, host_bigint: true, byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
   let span = ir.Span { file: 0, start: 4, end: 9 }
   for dtype in TENSOR_DTYPES {
@@ -7043,7 +7072,7 @@ fn check_messages(p: ir.Program, wasi: Bool, moved: Array[ir.Span]) -> Result[Un
       ir.Ty.Dyn(_, _) => "a trait object",
       ir.Ty.Adt(a, _) if (!wasi && p.adts[a].affine) || moved.contains(p.adts[a].item.span) => "an affine record",
       // The order of the keys needs `value.cmp` for strings.
-      ir.Ty.Adt(_, args) if !wasi && tree_label(p, t) != "" && !args.is_empty() && inside(p, args[0], text) != "" => "a collection with String keys",
+      ir.Ty.Adt(_, args) if !wasi && tree_label(p, t) != "" && tree_label(p, t) != "Deque" && !args.is_empty() && inside(p, args[0], text) != "" => "a collection with String keys",
       _ => "",
     }
   }
@@ -7215,15 +7244,22 @@ fn message_size(start: Body, h: wasm_tasks.Host, t: ir.Ty, span: ir.Span) -> Res
       let (ready, node, size, at) = tree_access(b, a, args)
       b = ready
       o = o.concat(flat([raw_get(0), read(base, 1), call(size), ltee(3), run("charge")]))
-      let part = fn(j: Int) { flat([raw_get(0), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)]) }
-      let mut body = if args[0] == ir.Ty.String { part(0).concat(text_len(b.x)) } else { i32c(8) }
-      body = body.concat(run("charge"))
-      if args.len() > 1 {
-        let (next, code) = measured(b, h, args[1], part(1), deeper, false, span)?
+      // Defensive only. Send currently rejects Channel[Deque[T]].
+      if tree_label(b.p, t) == "Deque" {
+        let (next, code) = measured(b, h, args[0], tree_part(base, node, at, 0, 2), deeper, false, span)?
         b = next
-        body = body.concat(code)
+        o = o.concat(each(code))
+      } else {
+        let part = fn(j: Int) { flat([raw_get(0), read(base, 1), raw_get(2), call(at), cast(node), read(node, 4 + j)]) }
+        let mut body = if args[0] == ir.Ty.String { part(0).concat(text_len(b.x)) } else { i32c(8) }
+        body = body.concat(run("charge"))
+        if args.len() > 1 {
+          let (next, code) = measured(b, h, args[1], part(1), deeper, false, span)?
+          b = next
+          body = body.concat(code)
+        }
+        o = o.concat(each(body))
       }
-      o = o.concat(each(body))
     },
     ir.Ty.Adt(a, args) => match b.p.adts[a].shape {
       ir.Shape.Record(fs) => {
@@ -7344,16 +7380,16 @@ fn capability_helper(b: Body, name: String) -> (Body, Int) {
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
-// Send a packet to the document host four bytes at a time and read the reply
+// Send a packet to the document or Unicode host four bytes at a time and read the reply
 // the same way (ADR 0371). Locals: the byte count, the position, the current
 // word and the reply.
-fn formats_helper(b: Body) -> (Body, Int) {
-  if let Some(id) = b.x.named.get("dense.formats") {
+fn packet_helper(b: Body, name: String) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
     return (b, id)
   }
   let t = index_of(b.t, ir.Ty.Octets)
   let ref_ty = value_of(b.t, ir.Ty.Octets)
-  let host = call(b.x.named.get("import dense.formats").unwrap())
+  let host = imported(b.x, name)
   let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
   let at = raw_get(2)
   let next_word = flat([at, i32c(3), I32_AND, i32c(3), I32_EQ])
@@ -7372,7 +7408,7 @@ fn formats_helper(b: Body) -> (Body, Int) {
     raw_get(4), AS_NON_NULL, END,
   ])
   let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(reference(t)))], ops)
-  (Body { x: Extra { named: next.named.insert("dense.formats", id), ..next }, ..b }, id)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
 fn syscall_index(x: Extra, name: String) -> Int {
@@ -7400,6 +7436,47 @@ fn wasi_string(b: Body) -> (Body, Int) {
   let code = flat([raw_get(1), new_text(b.x, t), lset(2), BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1), raw_get(2), raw_get(3), raw_get(0), raw_get(3), I32_ADD, LOAD8, array_set(t), raw_get(3), i32c(1), I32_ADD, lset(3), br(0), END, END, raw_get(2), AS_NON_NULL, END])
   let (next, id) = add_helper(x, sig, [(1, nullable(st)), (1, Val.I32)], code)
   (Body { x: next, ..b }, id)
+}
+
+// ADR 0453. Check the full Int before narrowing. The import fills a private
+// host buffer and the guest consumes it immediately, without a suspension.
+fn entropy_helper(b: Body, name: String, ty: ir.Ty) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let (ready, denied) = wasi_error(b, ty, "permission denied: " + name)
+  let (ready, failed) = wasi_error(ready, ty, "OS entropy unavailable")
+  let ok = struct_new(variant_index(b.t, ty, 0))
+  if name == "Uuid.v4" {
+    let (ready, take) = string_helper(ready, "take")
+    let (x, sig) = add_type(ready.x, func_type([], [value_of(b.t, ty)]))
+    let code = flat([
+      imported(x, name), ltee(0), i32c(2), I32_EQ, IF, denied, END,
+      raw_get(0), IF, failed, END, i32c(0), i32c(2), call(take), ok, END,
+    ])
+    let (next, id) = add_helper(x, sig, [(1, Val.I32)], code)
+    return named(ready, name, next, id)
+  }
+  let (ready, invalid) = wasi_error(ready, ty, "expected a random byte count of 0..65536")
+  let (x, sig) = add_type(ready.x, func_type([Val.I64], [value_of(b.t, ty)]))
+  let array = index_of(b.t, ir.Ty.Array(ir.Ty.Int))
+  let len = raw_get(1)
+  let j = raw_get(2)
+  let a = raw_get(3)
+  let code = flat([
+    // A zero-byte request checks policy without drawing entropy. Denial
+    // takes precedence even when the original i64 count is out of range.
+    i32c(0), imported(x, name), i32c(2), I32_EQ, IF, denied, END,
+    raw_get(0), i64c(65536), I64_GT_U, IF, invalid, END,
+    raw_get(0), I32_WRAP, ltee(1), imported(x, name), IF, failed, END,
+    len, array_new_default(array), lset(3),
+    BLOCK, LOOP, j, len, I32_GE_U, br_if(1),
+    a, j, j, imported(x, "Random.byte"), I64_EXTEND_U, array_set(array),
+    j, i32c(1), I32_ADD, lset(2), br(0), END, END,
+    i32c(0), i32c(2), a, AS_NON_NULL, ok, END,
+  ])
+  let (next, id) = add_helper(x, sig, [(2, Val.I32), (1, nullable(reference(array)))], code)
+  named(ready, name, next, id)
 }
 
 // ADR 0312. Each helper returns a Result, including on a denied operation.

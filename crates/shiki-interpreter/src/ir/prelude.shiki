@@ -19,7 +19,12 @@ pub struct WgSet[T] {
 }
 
 pub struct WgDeque[T] {
-  items: Array[T],
+  root: WgBraun[T],
+}
+
+pub enum WgBraun[T] {
+  WgTip,
+  WgBranch(T, Int, WgBraun[T], WgBraun[T]),
 }
 
 // `next()` is the first item and the iterator of the rest, or `None`;
@@ -1372,41 +1377,152 @@ pub fn set_symmetric_difference[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
 
 // ---- Deque -----------------------------------------------------------------
 
-pub fn deque_new[T]() -> WgDeque[T] { WgDeque { items: [] } }
+// ADR 0452. Each branch stores item 0 and the exact subtree size.
+// Left holds odd indices, right holds positive even indices. Their sizes
+// are equal or left has one more: shape depends only on length.
+pub fn deque_new[T]() -> WgDeque[T] { WgDeque { root: WgTip } }
 
-pub fn deque_len[T](d: WgDeque[T]) -> Int { d.items.len() }
+pub fn deque_len[T](d: WgDeque[T]) -> Int {
+  match d.root { WgTip => 0, WgBranch(_, n, _, _) => n }
+}
 
-pub fn deque_is_empty[T](d: WgDeque[T]) -> Bool { d.items.len() == 0 }
+pub fn deque_is_empty[T](d: WgDeque[T]) -> Bool { deque_len(d) == 0 }
+
+// Prepending swaps the halves and prepends the old head to the old right.
+// Appending descends into the half that owns index n.
+fn braun_push[T](t: WgBraun[T], x: T, front: Bool) -> WgBraun[T] {
+  match t {
+    WgTip => WgBranch(x, 1, t, t),
+    WgBranch(y, n, l, r) => {
+      if front { WgBranch(x, n + 1, braun_push(r, y, true), l) }
+      else if n % 2 == 1 { WgBranch(y, n + 1, braun_push(l, x, false), r) }
+      else { WgBranch(y, n + 1, l, braun_push(r, x, false)) }
+    },
+  }
+}
 
 pub fn deque_push_back[T](d: WgDeque[T], x: T) -> WgOr[WgDeque[T]] {
-  if intrinsic_value_nests(x) { WgOk(WgDeque { items: d.items.push(x) }) } else { nested(x, d) }
+  if intrinsic_value_nests(x) { WgOk(WgDeque { root: braun_push(d.root, x, false) }) } else { nested(x, d) }
 }
 
 pub fn deque_push_front[T](d: WgDeque[T], x: T) -> WgOr[WgDeque[T]] {
-  if intrinsic_value_nests(x) { WgOk(WgDeque { items: insert_at(d.items, 0, x) }) } else { nested(x, d) }
+  if intrinsic_value_nests(x) { WgOk(WgDeque { root: braun_push(d.root, x, true) }) } else { nested(x, d) }
+}
+
+fn braun_drop[T](t: WgBraun[T], front: Bool) -> WgBraun[T] {
+  match t {
+    WgTip => t,
+    WgBranch(x, n, l, r) => {
+      if n == 1 { return l }
+      if front {
+        match l {
+          WgTip => l,
+          WgBranch(y, _, _, _) => WgBranch(y, n - 1, r, braun_drop(l, true)),
+        }
+      } else if n % 2 == 0 { WgBranch(x, n - 1, braun_drop(l, false), r) }
+      else { WgBranch(x, n - 1, l, braun_drop(r, false)) }
+    },
+  }
 }
 
 pub fn deque_pop_front[T](d: WgDeque[T]) -> Option[(T, WgDeque[T])] {
-  let n = d.items.len()
-  if n == 0 { None } else { Some((d.items[0], WgDeque { items: range_of(d.items, 1, n) })) }
+  match deque_front(d) {
+    None => None,
+    Some(x) => Some((x, WgDeque { root: braun_drop(d.root, true) })),
+  }
 }
 
 pub fn deque_pop_back[T](d: WgDeque[T]) -> Option[(T, WgDeque[T])] {
-  let n = d.items.len()
-  if n == 0 { None } else { Some((d.items[n - 1], WgDeque { items: range_of(d.items, 0, n - 1) })) }
+  match deque_back(d) {
+    None => None,
+    Some(x) => Some((x, WgDeque { root: braun_drop(d.root, false) })),
+  }
 }
 
-pub fn deque_front[T](d: WgDeque[T]) -> Option[T] { array_first(d.items) }
+pub fn deque_front[T](d: WgDeque[T]) -> Option[T] { deque_get(d, 0) }
 
-pub fn deque_back[T](d: WgDeque[T]) -> Option[T] { array_last(d.items) }
+pub fn deque_back[T](d: WgDeque[T]) -> Option[T] { deque_get(d, deque_len(d) - 1) }
 
-pub fn deque_get[T](d: WgDeque[T], i: Int) -> Option[T] { array_get(d.items, i) }
+pub fn deque_get[T](d: WgDeque[T], i: Int) -> Option[T] {
+  let mut t = d.root
+  let mut k = i
+  while k >= 0 {
+    match t {
+      WgTip => return None,
+      WgBranch(x, _, l, r) => {
+        if k == 0 { return Some(x) }
+        t = if k % 2 == 1 { l } else { r }
+        k = (k - 1) / 2
+      },
+    }
+  }
+  None
+}
 
-pub fn deque_items[T](d: WgDeque[T]) -> Array[T] { d.items }
+// The builder owns this array until every slot has been written once.
+// Wasm replaces these two operations with allocation and in-place writes.
+fn std_filled[T](n: Int, x: T) -> Array[T] {
+  let mut out: Array[T] = []
+  for _ in 0..<n { out = out.push(x) }
+  out
+}
 
-pub fn deque_for_items[T](d: WgDeque[T]) -> Array[T] { d.items }
+fn std_write[T](xs: Array[T], i: Int, x: T) -> Array[T] {
+  let mut out = xs
+  out[i] = x
+  out
+}
 
-pub fn deque_iter[T](d: WgDeque[T]) -> WgIter[T] { array_iter(d.items) }
+// The subtree occupies i, i + step, ... relative to the requested window.
+// Skip disjoint subtrees, including those before a reverse cursor's window.
+fn braun_fill[T](t: WgBraun[T], out: Array[T], i: Int, step: Int) -> Array[T] {
+  if i >= out.len() { return out }
+  match t {
+    WgTip => out,
+    WgBranch(x, n, l, r) => {
+      if i + (n - 1) * step < 0 { return out }
+      let next = if i < 0 { out } else { std_write(out, i, x) }
+      let left = braun_fill(l, next, i + step, step * 2)
+      braun_fill(r, left, i + step * 2, step * 2)
+    },
+  }
+}
+
+fn deque_window[T](d: WgDeque[T], start: Int, n: Int) -> Array[T] {
+  match d.root {
+    WgTip => [],
+    WgBranch(x, _, _, _) => braun_fill(d.root, std_filled(n, x), -start, 1),
+  }
+}
+
+pub fn deque_items[T](d: WgDeque[T]) -> Array[T] { deque_window(d, 0, deque_len(d)) }
+
+pub fn deque_for_items[T](d: WgDeque[T]) -> Array[T] { deque_items(d) }
+
+// Fetch 1, 2, 4, ... items only on demand. Each block covers a disjoint
+// part of [lo, hi). Reverse traversal reads the same blocks from the right.
+fn deque_refill[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, used: Int) -> WgIter[T] {
+  let a = if down { lo } else { lo + used }
+  let b = if down { hi - used } else { hi }
+  let n = int_min(b - a, int_max(1, used * 2))
+  let xs = deque_window(d, if down { b - n } else { a }, n)
+  deque_cursor(d, a, b, down, xs, 0)
+}
+
+fn deque_cursor[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, xs: Array[T], i: Int) -> WgIter[T] {
+  WgIter {
+    next: fn() -> Option[(T, WgIter[T])] {
+      if i >= hi - lo { return None }
+      if i == xs.len() { return iter_pull(deque_refill(d, lo, hi, down, i)) }
+      let x = xs[if down { xs.len() - 1 - i } else { i }]
+      Some((x, deque_cursor(d, lo, hi, down, xs, i + 1)))
+    },
+    bound: hi - lo - i,
+    back: if down { None } else { Some(fn() { deque_cursor(d, lo + i, hi, true, [], 0) }) },
+  }
+}
+
+pub fn deque_iter[T](d: WgDeque[T]) -> WgIter[T] { deque_cursor(d, 0, deque_len(d), false, [], 0) }
 
 // ---- Iterator: a lazy recipe, as the evaluator's `Pipeline` ----------------
 
@@ -1895,7 +2011,7 @@ pub fn iter_to_sorted_set[T](it: WgIter[T]) -> WgSet[T] {
   out
 }
 
-pub fn iter_to_deque[T](it: WgIter[T]) -> WgDeque[T] { WgDeque { items: iter_collect(it) } }
+pub fn iter_to_deque[T](it: WgIter[T]) -> WgDeque[T] { deque_from(iter_collect(it)) }
 
 pub fn iter_counts[T](it: WgIter[T]) -> WgMap[T, Int] {
   let mut out: WgMap[T, Int] = WgMap { root: WgEmpty }
@@ -2785,7 +2901,14 @@ fn array_key_order[T](a: Array[T], b: Array[T]) -> Int {
   intrinsic_value_cmp(a.len(), b.len())
 }
 
-pub fn deque_from[T](xs: Array[T]) -> WgDeque[T] { WgDeque { items: xs } }
+fn braun_from[T](xs: Array[T], i: Int, step: Int, n: Int) -> WgBraun[T] {
+  if n == 0 { return WgTip }
+  let l = braun_from(xs, i + step, step * 2, n / 2)
+  let r = braun_from(xs, i + step * 2, step * 2, (n - 1) / 2)
+  WgBranch(xs[i], n, l, r)
+}
+
+pub fn deque_from[T](xs: Array[T]) -> WgDeque[T] { WgDeque { root: braun_from(xs, 0, 1, xs.len()) } }
 
 pub fn set_from[T](xs: Array[T]) -> WgSet[T] {
   let mut out: WgSet[T] = WgSet { root: WgEmpty }

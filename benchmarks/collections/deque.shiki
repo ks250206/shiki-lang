@@ -1,0 +1,69 @@
+// ADR 0452. Change n to 25000 or 50000 for the smaller samples.
+// Both growing queues are shared across the updates. Then rotate each
+// full queue through both ends before draining it in the opposite order.
+fn main() effects { Console } {
+  let n = 100000
+  let mut a: Deque[Int] = Deque.new()
+  let mut b: Deque[Int] = Deque.new()
+  for i in 0..<n {
+    let old_a = a
+    let old_b = b
+    a = a.push_front(i)
+    b = b.push_back(i)
+    assert old_a.len() == i && old_b.len() == i
+  }
+  let saved_a = a
+  let saved_b = b
+  let mut sum = 0
+  for i in 0..<n {
+    let (x, left) = a.push_front(i + n).pop_back().unwrap()
+    let (y, right) = b.pop_front().unwrap()
+    a = left
+    b = right.push_back(i + n)
+    assert x == i && y == i
+    sum += x + y
+  }
+  for i in 0..<n {
+    let (x, left) = a.pop_front().unwrap()
+    let (y, right) = b.pop_back().unwrap()
+    a = left
+    b = right
+    assert x == 2 * n - 1 - i && y == x
+    sum += x + y
+  }
+  assert a.is_empty() && b.is_empty()
+  assert saved_a.front() == Some(n - 1) && saved_b.back() == Some(n - 1)
+  assert saved_a.back() == Some(0) && saved_b.front() == Some(0)
+  assert sum == 2 * n * (2 * n - 1)
+  println(sum)
+  traversal(20000)
+  traversal(80000)
+}
+
+// Time between the printed markers, excluding construction. Keep this
+// synchronous so the same program runs on the pure Core targets.
+fn traversal(n: Int) effects { Console } {
+  let mut q: Deque[Int] = Deque.new()
+  for i in 0..<n { q = q.push_back(i + 1) }
+  println(n)
+  let mut prefix = 0
+  for _ in 0..<30 {
+    prefix += q.iter().take(1).collect()[0]
+  }
+  assert prefix == 30
+  println(prefix)
+  let mut found = 0
+  for _ in 0..<30 {
+    found += q.iter().find(fn(x: Int) { x == 2 }).unwrap()
+  }
+  assert found == 60
+  println(found)
+  if n == 20000 {
+    let mut sum = 0
+    for _ in 0..<30 {
+      for x in q { sum += x }
+    }
+    assert sum == 15 * n * (n + 1)
+    println(sum)
+  }
+}

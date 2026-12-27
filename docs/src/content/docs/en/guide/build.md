@@ -215,7 +215,7 @@ In native builds, Stage 2 also compiles these basic operations. Results, the ord
 - `Map.from`, `Set.from`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
 - Format specifiers such as `{:>8.2f}`, and `panic`, `todo` and `unreachable`.
 
-`I128`, `U128`, `EnumSet`, `EnumMap`, `Soa`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+`I128`, `U128`, `EnumMap`, `Soa`, `Simd`, linear algebra on `Tensor`, automatic differentiation and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 
@@ -319,7 +319,7 @@ Relative paths start at the directory of the policy file. An unknown key or inva
 
 Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one position, and closing one closes all of them. Open handles and temporary entries are released whether the program ends with `Err`, a trap or `Cli.exit`. Handles have no equality.
 
-- Windows Native Core supports `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*` with the grants above. Child process operations (`Process.*`), `Signal.*` and `Fs` operations other than file reads still report `SHK-B001` on Windows.
+- Windows Native Core supports `Fs` operations, including `fs.write_at`, temporary entries and file-backed compression and archive streams, as well as `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. Grant access with `--policy`. Read-only roots must be on local NTFS or ReFS volumes. Creating or modifying files and using temporary entries require local NTFS. `Process.*` and `Signal.*` still report `SHK-B001` for Core builds and object output.
 - `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `std.sys.with_temp_dir` and test handlers are not available. With `--pipeline core` they report `SHK-B001`.
 - Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas. On Windows it counts active logical processors across all processor groups.
 - `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. So do `inspect` and `decode` of `std.hdf5`. `std.columnar` and the `Bridge` of `std.hdf5` still run their Python scripts as child processes.

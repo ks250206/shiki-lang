@@ -1,5 +1,5 @@
 //! Pure provider operations available to the Core VM (ADRs 0385 and 0410).
-//! Share the Native format implementation, including its limits and YAML hints.
+//! Share Native implementations, including their limits and error messages.
 mod abi {
     pub(super) type Output = Option<Vec<u8>>;
     pub(super) fn text(input: &[u8]) -> Option<&str> {
@@ -14,8 +14,9 @@ use super::interval_math;
 mod exact;
 #[path = "../../../shiki-providers/src/formats.rs"]
 mod formats;
+#[path = "../../../shiki-providers/src/pattern.rs"]
+mod pattern;
 
-#[cfg(not(target_family = "wasm"))]
 #[path = "../../../shiki-providers/src/binary.rs"]
 mod binary;
 #[cfg(not(target_family = "wasm"))]
@@ -71,23 +72,28 @@ fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 fn exchange(input: &[u8]) -> Option<Vec<u8>> {
     let mut rest = input;
+    // WebFormat.form uses the binary provider for strict Latin-1.
+    // Pattern errors prefix the original arguments with the failed op.
+    let run: fn(&str, &[&[u8]]) -> abi::Output;
+    let limit;
     match field(&mut rest)? {
-        b"unicode" => Some(super::unicode::packet(input)),
-        b"formats" => {
-            let op = abi::text(field(&mut rest)?)?;
-            let mut args = Vec::new();
-            while !rest.is_empty() {
-                if args.len() == 2 {
-                    return None;
-                }
-                args.push(field(&mut rest)?);
-            }
-            let mut reply = vec![0];
-            reply.extend(std::panic::catch_unwind(|| formats::run(op, &args)).ok()??);
-            Some(reply)
-        }
-        _ => None,
+        b"unicode" => return Some(super::unicode::packet(input)),
+        b"formats" => (run, limit) = (formats::run, 2),
+        b"binary" => (run, limit) = (binary::run, 2),
+        b"pattern" => (run, limit) = (pattern::run, 4),
+        _ => return None,
     }
+    let op = abi::text(field(&mut rest)?)?;
+    let mut args = Vec::new();
+    while !rest.is_empty() {
+        if args.len() == limit {
+            return None;
+        }
+        args.push(field(&mut rest)?);
+    }
+    let mut reply = vec![0];
+    reply.extend(std::panic::catch_unwind(|| run(op, &args)).ok()??);
+    Some(reply)
 }
 
 pub(crate) fn packet(input: &[u8]) -> Vec<u8> {

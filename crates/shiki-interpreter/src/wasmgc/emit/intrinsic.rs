@@ -2087,7 +2087,8 @@ impl Body<'_> {
         self.structural(t, span, Comparison::Order)
     }
 
-    // Return the WgNode type and helpers for size and zero-based selection.
+    // Return the node type and helpers for size and zero-based selection.
+    // WgBranch has item, count, left, right after the tag and depth.
     // Enum fields follow tag and depth: height, count, key, value, left, right.
     pub(super) fn tree_access(&mut self, id: ir::AdtId, args: &[IrTy]) -> (u32, u32, u32) {
         let ir::Shape::Record(fields) = &self.p.adts[id.0].shape else {
@@ -2117,8 +2118,40 @@ impl Body<'_> {
             ],
         );
         let (at, slot) = self.reserve_helper(vec![vt, I32], vec![vt], vec![(1, I32)]);
-        self.fill(
-            slot,
+        let ops = if matches!(self.collection(id), Some(("Deque", _))) {
+            vec![
+                Loop(Empty),
+                LocalGet(1),
+                I32Eqz,
+                If(Empty),
+                LocalGet(0),
+                Return,
+                End,
+                LocalGet(1),
+                I32Const(1),
+                I32And,
+                If(Empty),
+                LocalGet(0),
+                cast(node),
+                read(node, 4),
+                LocalSet(0),
+                Else,
+                LocalGet(0),
+                cast(node),
+                read(node, 5),
+                LocalSet(0),
+                End,
+                LocalGet(1),
+                I32Const(1),
+                I32Sub,
+                I32Const(1),
+                I32ShrU,
+                LocalSet(1),
+                Br(0),
+                End,
+                Unreachable,
+            ]
+        } else {
             vec![
                 Loop(Empty),
                 LocalGet(0),
@@ -2155,8 +2188,9 @@ impl Body<'_> {
                 Br(0),
                 End,
                 Unreachable,
-            ],
-        );
+            ]
+        };
+        self.fill(slot, ops);
         self.extra.tree_access.insert(base, (size, at));
         (node, size, at)
     }
@@ -2309,9 +2343,12 @@ impl Body<'_> {
                     ]);
                 }
             }
-            IrTy::Adt(id, args) if matches!(self.collection(*id), Some(("Map" | "Set", _))) => {
+            IrTy::Adt(id, args)
+                if matches!(self.collection(*id), Some(("Map" | "Set" | "Deque", _))) =>
+            {
                 let base = self.table.index(t).unwrap();
                 let (node, size, at) = self.tree_access(*id, args);
+                let deque = matches!(self.collection(*id), Some(("Deque", _)));
                 for i in 0..2 {
                     o.extend([LocalGet(i), read(base, 1), Call(size), LocalSet(3 + i)]);
                 }
@@ -2346,7 +2383,7 @@ impl Body<'_> {
                             LocalGet(2),
                             Call(at),
                             cast(node),
-                            read(node, 4 + j),
+                            read(node, if deque { 2 } else { 4 + j }),
                         ]);
                     }
                     if eq {

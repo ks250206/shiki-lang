@@ -183,7 +183,7 @@ export const BUILTIN_DESCRIPTIONS_EN = {
   Char: 'Unicode scalar value (`\'a\'`, `\'式\'`) with ASCII/Unicode classification, digit extraction, and case conversion.',
   Map: 'Key-value dictionary supporting immutable updates, ordered range queries, filtering, value mapping, and merging.',
   Set: 'Unordered/ordered set of unique values supporting union, intersection, difference, symmetric difference, and subset checks.',
-  Deque: 'Double-ended queue with O(1) push/pop at both front and back (`Deque.new()`).',
+  Deque: 'Double-ended queue with O(log n) push/pop at both front and back (`Deque.new()`).',
   BinaryHeap: 'Priority queue supporting min-heap, max-heap, and key-based priority ordering (`BinaryHeap.new()`).',
   EnumMap: 'Total, fixed-size map keyed by every variant of a C-like enum (`EnumMap.filled` / `EnumMap.from_fn`).',
   EnumSet: 'Compact bitmask set over variants of a C-like enum (`EnumSet.empty` / `EnumSet.all`).',

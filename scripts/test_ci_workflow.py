@@ -725,10 +725,31 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         builders = [s for s in job["steps"] if "--bin stage1" in s.get("run", "")]
         self.assertEqual(len(builders), 1)
         self.assertEqual(builders[0]["env"]["SHIKI_PROVIDERS_DIR"], "${{ github.workspace }}/target")
+        probes = [s for s in job["steps"] if "windows_directory_handles" in s.get("run", "")]
+        self.assertEqual(len(probes), 1)
+        self.assertIn("-p shiki-rt --test abi_boundaries", probes[0]["run"])
+        self.assertIn("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", probes[0]["run"])
+        self.assertIn("if ($output -cnotcontains 'symlink conversion passed') { throw", probes[0]["run"])
+        self.assertEqual(probes[0]["env"]["SHIKI_REQUIRE_SYMLINKS"], "1")
+        self.assertLess(job["steps"].index(probes[0]), job["steps"].index(builders[0]))
         self.assertIn('--features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"', builders[0]["run"])
         runs = "\n".join(step.get("run", "") for step in job["steps"])
         for suite in ("windows_native_hosts", "selfhost_net"):
             self.assertIn(f"--test {suite}", runs)
+
+    def test_platform_native_runs_node_filesystem_refusal(self):
+        steps = self.jobs["platform-native"]["steps"]
+        command = ("cargo test --locked -p shiki-cli --test javascript "
+                   "filesystem_rejects_unsupported_platform -- --ignored --exact")
+        matches = [step for step in steps if command in step.get("run", "")]
+        self.assertEqual(len(matches), 1)
+        step = matches[0]
+        self.assertEqual(step["shell"], "bash")
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        self.assertIn("set -o pipefail", step["run"])
+        self.assertIn(command + " | tee fs-refusal.log", step["run"])
+        self.assertIn("grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' fs-refusal.log", step["run"])
 
     def test_wasi_artifacts_exports_full_and_domain_reactors(self):
         import candidate

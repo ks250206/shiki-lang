@@ -61,8 +61,7 @@ pub fn var{n}e(x: W{n}) -> W{n} {{ x }}
     out + OPERATIONS
 }
 
-/// The operations of `EnumSet` (ADR 0110), which only library builds have in
-/// Core. The interpreter prints the same numbers.
+/// The operations of `EnumSet` (ADR 0110) across a component boundary.
 const OPERATIONS: &str = "
 pub enum Step { One, Two, Three, Four }
 fn code(s: EnumSet[Step]) -> Int {

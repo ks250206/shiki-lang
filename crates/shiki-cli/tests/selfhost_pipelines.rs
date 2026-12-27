@@ -197,6 +197,74 @@ async fn main() effects { Async, Clock, Console, State } {
 "#;
 
 #[test]
+fn default_flat_map_keeps_builtin_iteration_and_user_type_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (src, expected) in [
+        (
+            r#"struct V { x: Int }
+fn main() effects { Console } {
+  println([V { x: 1 }, V { x: 2 }].iter().flat_map(fn(v: V) { [v.x, v.x] }).collect())
+}
+"#,
+            "[1, 1, 2, 2]\n",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  println((0..<40000).collect().iter().flat_map(fn(x: Int) { [x, x + 1].iter() }).count())
+}
+"#,
+            "80000\n",
+        ),
+    ] {
+        fs::write(dir.join("p.shiki"), src).unwrap();
+        let out = shiki(dir).args(["run", "p.shiki"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn flat_map_array_and_iterator_callbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = r#"struct Row { curves: Array[Int] }
+fn main() effects { Console } {
+  let rows = [Row { curves: [1, 2] }, Row { curves: [] }, Row { curves: [3] }]
+  println(rows.iter().flat_map(fn(r: Row) { r.curves }).collect())
+  println(rows.iter().flat_map(fn(r: Row) { r.curves.iter() }).collect())
+}
+"#;
+    build(dir, src);
+    let expected = reference(dir, &[]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(expected.stdout, b"[1, 2, 3]\n[1, 2, 3]\n");
+    assert_eq!(native(dir, &[]), expected);
+    // Invoke Stage 2 directly: the distribution CLI can run ordinary
+    // programs through the seed even when a Stage 2 binary is installed.
+    let vm = Command::new(stage())
+        .current_dir(dir)
+        .args(["run", "p.shiki", "--pipeline", "core"])
+        .output()
+        .unwrap();
+    assert_eq!(vm, expected);
+    let seed = |action: &str| {
+        let mut cmd = shiki(dir);
+        cmd.env("SHIKI_FRONTEND", "stage0")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .args([action, "p.shiki", "--pipeline", "core"]);
+        cmd
+    };
+    assert_eq!(seed("run").output().unwrap(), expected);
+    let out = seed("build")
+        .args(["--target", "native", "-o", "p.exe"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(native(dir, &[]), expected);
+}
+
+#[test]
 fn effects_and_early_exits_follow_the_elements() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

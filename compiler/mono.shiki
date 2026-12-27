@@ -2,6 +2,7 @@ module mono
 
 import shapes
 import hir
+import infer
 import ir
 import types
 import types.{Ty}
@@ -242,17 +243,17 @@ pub fn request_declarations(jobs: Queue, tr: Int, count: Int, at: ir.Span) -> Re
 
 // `types.substitute` for an instance: `S.Item` is the associated type of the
 // impl that the argument for S has.
-pub fn instantiate(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
+pub fn instantiate(p: hir.Package, f: resolve.FnSig, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
   let out = types.substitute(t, names, values)
-  if names.is_empty() || names.len() > values.len() { out } else { projected(p, out, names, values) }
+  if names.is_empty() || names.len() > values.len() { out } else { projected(p, f, out, names, values) }
 }
 
-fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
+fn projected(p: hir.Package, f: resolve.FnSig, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
   match t {
     Ty.TyProj(base, item) => {
       for i in 0..<names.len() {
         if names[i] == base {
-          return associated(p, values[i], item).unwrap_or(t)
+          return infer.specialized_item(p.g, f, names, values, i, item).unwrap_or(t)
         }
       }
       t
@@ -260,7 +261,7 @@ fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> 
     Ty.TyOther(text) => {
       if let Some((base, item)) = text.rsplit_once(".") {
         for i in 0..<names.len() { if names[i] == base {
-          return associated(p, values[i], item).unwrap_or(t)
+          return infer.specialized_item(p.g, f, names, values, i, item).unwrap_or(t)
         }
         }
       }
@@ -272,41 +273,17 @@ fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> 
       if items.is_empty() {
         return t
       }
-      types.with_row(types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, x, names, values) }).collect()), fn(x: Ty) { projected(p, x, names, values) })
+      types.with_row(types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, f, x, names, values) }).collect()), fn(x: Ty) { projected(p, f, x, names, values) })
     },
   }
-}
-
-fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
-  let mut found: Option[Ty] = None
-  for interface in resolve.interfaces_of(p.g, t) {
-    for c in resolve.choices(p.g, t, interface) {
-      for (name, ty) in c.info.source.associated {
-        if name.text != item { continue }
-        if let Ok(written) = resolve.lower(p.g, c.info.id.home, c.info.generics, ty) {
-          let value = types.substitute(written, c.info.generics, c.values)
-          // Two impls of one trait can name different types.
-          if found.is_some() && found != Some(value) {
-            return None
-          }
-          found = Some(value)
-        }
-      }
-    }
-  }
-  if found.is_some() {
-    return found
-  }
-  // The operators of the built-in types keep their type.
-  if item == "Output" && (types.is_numeric(t) || t == Ty.TyString) { Some(t) } else { None }
 }
 
 // A selection of the checker in one instance of the function that makes it:
 // the method with its leading type arguments. A bound names no impl, so the
 // closed receiver decides; coherence leaves at most one (ADR 0393).
-pub fn selected(p: hir.Package, chosen: resolve.Selection, member: String, names: Array[String], values: Array[Ty]) -> Option[(hir.Method, Array[Ty])] {
-  let closed = fn(ts: Array[Ty]) { ts.iter().map(fn(t: Ty) { instantiate(p, t, names, values) }).collect() }
-  let receiver = instantiate(p, chosen.receiver, names, values)
+pub fn selected(p: hir.Package, f: resolve.FnSig, chosen: resolve.Selection, member: String, names: Array[String], values: Array[Ty]) -> Option[(hir.Method, Array[Ty])] {
+  let closed = fn(ts: Array[Ty]) { ts.iter().map(fn(t: Ty) { instantiate(p, f, t, names, values) }).collect() }
+  let receiver = instantiate(p, f, chosen.receiver, names, values)
   if let Some(id) = chosen.id {
     return hir.implementation(p, id, member, closed(chosen.values), receiver)
   }
@@ -502,7 +479,7 @@ pub fn row_with(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[t
   // An async function can await a synchronization primitive without
   // declaring Async, and its caller must allow the same operations.
   if f.row.tail.is_none() {
-    let row = types.map_row(f.row, fn(t: Ty) { instantiate(p, t, parameters(f), args) })
+    let row = types.map_row(f.row, fn(t: Ty) { instantiate(p, f, t, parameters(f), args) })
     return shapes.row(p.table, if f.asynchronous { types.Row { callback: true, ..row } } else { row }, at)
   }
   if rows.len() != f.params.len() {
@@ -515,7 +492,7 @@ pub fn row_with(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[t
 // callback are discharged by the callee. Only additional labels instantiate
 // the common tail (see infer.apply).
 pub fn labels(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[types.Row]) -> Array[String] {
-  let closed = fn(row: types.Row) { types.map_row(row, fn(t: Ty) { instantiate(p, t, parameters(f), args) }) }
+  let closed = fn(row: types.Row) { types.map_row(row, fn(t: Ty) { instantiate(p, f, t, parameters(f), args) }) }
   let mut labels = closed(f.row).labels
   if f.row.tail.is_none() || rows.len() != f.params.len() {
     return labels

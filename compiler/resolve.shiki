@@ -1014,7 +1014,8 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
   }
   let mut out: Array[Int] = []
   let mut seen: Set[Int] = Set.new()
-  let mut pending = [0]
+  // load_with visits the implicit prelude after the entry's imports.
+  let mut pending = match index.get("<prelude>") { Some(i) => [i, 0], None => [0] }
   while let Some(i) = pending.last() {
     pending = pending[0..<pending.len() - 1]
     if seen.contains(i) { continue }
@@ -1048,6 +1049,7 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
 fn modules_are_ordered_like_the_loader_numbers_them() {
   let sources = [("@", "import a\nimport b\nfn main() {}"), ("a", "module a\nimport c"), ("b", "module b"), ("spare", "module spare"), ("c", "module c")]
   assert order(sources).0 == [0, 1, 4, 2]
+  assert order(sources.push(("<prelude>", ""))).0 == [0, 1, 4, 2, 5]
   assert load(sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a", "c", "b"]
 }
 

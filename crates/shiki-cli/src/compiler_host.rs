@@ -422,6 +422,10 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
             }
             edited(&edits, include_str!("providers/csv_wasm.shiki"))
         })),
+        "std.text" if !wasi => {
+            static TEXT: Slot = Slot::new();
+            Some(TEXT.get_or_init(|| edited(&[(r#"wire.call_bytes("unicode", "#, "wire.call_unicode(")], "")))
+        }
         "std.wire" => Some(WIRE[target].get_or_init(|| {
             edited(
                 &[],
@@ -1054,7 +1058,19 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         // a program that does not normalize reaches neither (ADR 0385).
         // The TIFF arm of plot export similarly needs the portable
         // SciFormat facade even when the requested format is PNG.
-        "Fs.read_text" if matches!(arg(0)?, "\0std:std.text" | "\0std:std.tiff") => {
+        // Core VM programs also need the explicit webformat import and the
+        // packet-based regex facade instead of the evaluator-only builtins.
+        "Fs.read_text"
+            if matches!(
+                arg(0)?,
+                "\0std:std.text"
+                    | "\0std:std.tiff"
+                    | "\0std:std.url"
+                    | "\0std:std.http"
+                    | "\0std:std.webformat"
+                    | "\0std:std.regex"
+            ) =>
+        {
             vec![provider_source(&arg(0)?[5..]).unwrap().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
@@ -1906,26 +1922,27 @@ pub mod wasi_policy;
 #[path = "backend/wasip2.rs"]
 mod wasip2;
 
-/// Like the interpreter, allow reads without a policy. With one, require
-/// an explicit clock grant. WasmGC has no other configurable host services.
-pub fn wasmgc_clock(path: &str) -> Result<bool, String> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Grants {
-        #[serde(default)]
-        clock: bool,
-    }
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WasmGcGrants {
+    pub clock: bool,
+    pub random: bool,
+}
+
+/// Only clock reads are implicit without a policy. Entropy always needs a grant.
+pub fn wasmgc_grants(path: &str) -> Result<WasmGcGrants, String> {
     if path.is_empty() {
-        return Ok(true);
+        return Ok(WasmGcGrants {
+            clock: true,
+            random: false,
+        });
     }
     let bytes = fs::read(path).map_err(|e| format!("cannot read policy: {e}"))?;
     // Serde can also decode a struct from a sequence such as [true].
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err("invalid policy: expected an object".into());
     }
-    serde_json::from_slice::<Grants>(&bytes)
-        .map(|g| g.clock)
-        .map_err(|e| format!("invalid policy: {e}"))
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid policy: {e}"))
 }
 
 /// Validate a policy file against the exact target-specific runtime validator.
@@ -1933,7 +1950,7 @@ pub fn wasmgc_clock(path: &str) -> Result<bool, String> {
 pub fn validate_policy_for_target(target: &str, path: &str) -> Result<(), String> {
     match target {
         "native" => policy::native_policy(path, "native-core"),
-        "wasm-gc" => wasmgc_clock(path).map(drop),
+        "wasm-gc" => wasmgc_grants(path).map(drop),
         "wasm" | "wasi" => wasi_policy::snapshot(path, false).map(drop),
         "wasip2" => wasi_policy::snapshot(path, true).map(drop),
         _ => shiki_interpreter::Policy::load(path)
@@ -2139,7 +2156,17 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         let code = match jit::compile_verified(verified) {
             Ok(code) => code,
             Err(Rejection::Unsupported(u)) => {
-                return Ok(Err(refused(target, &u, &input.sources, json)));
+                // The exchange itself is in std.wire. Name the facade only
+                // when its provider domain survived lowering and optimization.
+                let hint = if jit
+                    && u.feature == "provider call"
+                    && verified.program().provider_domains().contains("pattern")
+                {
+                    ". Try --target interpreter for std.regex"
+                } else {
+                    ""
+                };
+                return Ok(Err(refused(target, &u, &input.sources, json, hint)));
             }
             Err(e) => {
                 let message = format!("JIT: {e:?}");
@@ -2198,13 +2225,14 @@ fn refused(
     u: &crate::ir::Unsupported,
     sources: &[(String, String)],
     json: bool,
+    hint: &str,
 ) -> Vec<String> {
     if u.internal().is_none() {
         reject(By::Stage2, "generate", u.feature);
         stage2_unsupported(Some(target));
     }
     let d = u.diagnostic(|feature| {
-        format!("--target {target} does not support this program yet (core_unsupported: {feature}); nothing was run")
+        format!("--target {target} does not support this program yet (core_unsupported: {feature}); nothing was run{hint}")
     });
     failed(&d, sources, json)
 }
@@ -2407,6 +2435,7 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     };
                 }
                 asset!("javascript/fmath.mjs");
+                asset!("javascript/normalization.mjs");
                 asset!("javascript/regex.mjs");
                 asset!("javascript/documents.mjs");
                 asset!("javascript/yamlread.mjs");
@@ -2419,16 +2448,14 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                 fs::write(root.join("wasmgc/compute.mjs"), compute::module())?;
                 let runner = root.join("wasmgc/run.mjs");
                 fs::write(&runner, include_str!("backend/wasmgc.js"))?;
+                let grants = wasmgc_grants(policy).map_err(io::Error::other)?;
                 command
                     .arg(runner)
                     .arg(&output)
                     .arg(root.join("trap.json"))
                     .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default())
-                    .arg(if wasmgc_clock(policy).map_err(io::Error::other)? {
-                        "allow"
-                    } else {
-                        "deny"
-                    });
+                    .arg(if grants.clock { "allow" } else { "deny" })
+                    .arg(if grants.random { "allow" } else { "deny" });
             }
             publish(&output, &bytes)
                 .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;
@@ -2641,6 +2668,9 @@ pub fn js_runtime() -> String {
         include_str!("backend/javascript/science.mjs"),
     )
     .to_owned();
+    s.push_str(strip_esm_export(include_str!(
+        "backend/javascript/normalization.mjs"
+    )));
     s.push_str(strip_esm_export(include_str!(
         "backend/javascript/fmath.mjs"
     )));
@@ -2976,7 +3006,7 @@ mod tests {
                 end: 4,
             };
             let u = crate::ir::Unsupported { span, feature };
-            super::refused("jit", &u, &sources, json)
+            super::refused("jit", &u, &sources, json, "")
         };
         let message = "--target jit does not support this program yet (core_unsupported: provider call); nothing was run";
         assert_eq!(

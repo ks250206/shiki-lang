@@ -869,7 +869,15 @@ function record(name, fields, span) {
   const parts = Object.values(fields);
   return claim(aggregate({ name, fields }, parts, span), parts);
 }
-function variant(tag, fields, span) { return claim(aggregate({ tag, fields }, fields, span), fields); }
+function variant(tag, fields, span) {
+  // Braun branches cache payload depth. Only the deque adds a level.
+  if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
+      tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
+    const d = Math.max(fields[0]?.[depth] ?? 0, fields[2]?.[depth] ?? 0, fields[3]?.[depth] ?? 0);
+    return claim({ tag, fields, [depth]: d }, fields);
+  }
+  return claim(aggregate({ tag, fields }, fields, span), fields);
+}
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
   const key = (x) => (typeof x === "string" ? x.codePointAt(0) : x);
@@ -989,111 +997,6 @@ function byteArrayView(bytes) {
     },
     has(target, key) { return index(key) || Reflect.has(target, key); },
   });
-}
-// Unicode normalization of std.text (ADR 0385). The tables are those of the
-// engine, whose Unicode version can differ from the other targets. One scalar
-// grows to at most 18, so the text is normalized in chunks: a result stops at
-// the limit, and a check never builds a text that the engine cannot hold.
-const NORMAL_FORMS = ["NFC", "NFD", "NFKC", "NFKD"];
-const NORMAL_LIMIT = 1048576;
-const NORMAL_CHUNK = 8192;
-const ASCII_TEXT = /^[\0-\x7f]*$/;
-const MARK = /^\p{M}/u;
-// The first scalar at or after `at` that begins with no mark, or a later
-// place after `most` units of marks. Marks move and compose across any
-// distance, so no chunk may begin with one.
-function normalStart(s, at, most = Infinity) {
-  at = normalCut(s, at);
-  const last = at + most;
-  while (at < s.length && at < last) {
-    const c = String.fromCodePoint(s.codePointAt(at));
-    if (!MARK.test(c) && !MARK.test(c.normalize("NFKD"))) break;
-    at += c.length;
-  }
-  return Math.min(at, s.length);
-}
-function scalarEnd(s, at) { return at < s.length ? at + (s.codePointAt(at) > 0xffff ? 2 : 1) : at; }
-// `at`, or the end of the surrogate pair around it.
-function normalCut(s, at) { return at < s.length && (s.charCodeAt(at) & 0xfc00) === 0xdc00 ? at + 1 : at; }
-function isNormalized(s, form) {
-  const same = x => ASCII_TEXT.test(x) || x.normalize(form) === x;
-  for (let start = 0; start < s.length;) {
-    // Every part of a normalized text is normalized, so short parts find the
-    // scalars that would grow. Without them, a long run of marks that has to
-    // stay in one chunk does not grow either.
-    let end = normalCut(s, start + NORMAL_CHUNK);
-    if (!same(s.slice(start, end))) return false;
-    for (;;) {
-      const next = normalStart(s, end, NORMAL_CHUNK);
-      if (next === end) break;
-      if (!same(s.slice(end, next))) return false;
-      end = next;
-    }
-    // With the first scalar of the next chunk, which could compose backwards.
-    if (!same(s.slice(start, scalarEnd(s, end)))) return false;
-    start = end;
-  }
-  return true;
-}
-// The result, or null when the text or the result exceeds the limit.
-function normalized(s, form) {
-  const size = x => ASCII_TEXT.test(x) ? x.length : new TextEncoder().encode(x).length;
-  if (s.length > NORMAL_LIMIT || size(s) > NORMAL_LIMIT) return null;
-  if (ASCII_TEXT.test(s)) return s;
-  const parts = [];
-  let total = 0;
-  for (let start = 0; start < s.length;) {
-    let end = start + NORMAL_CHUNK, text;
-    for (;;) {
-      end = normalStart(s, end);
-      text = s.slice(start, end).normalize(form);
-      if (end === s.length) break;
-      // A few letters that are not marks compose backwards, such as the vowels
-      // of Hangul and U+16D67. Ask the engine, whose version decides.
-      const next = scalarEnd(s, end);
-      if (s.slice(start, next).normalize(form) === text + s.slice(end, next).normalize(form)) break;
-      end = next;
-    }
-    total += size(text);
-    if (total > NORMAL_LIMIT) return null;
-    parts.push(text);
-    start = end;
-  }
-  return parts.join("");
-}
-// The fields of a provider packet, each with a little-endian u32 length, or
-// null for a packet that shiki-providers refuses too.
-function packetFields(input) {
-  const view = new DataView(input.buffer, input.byteOffset, input.length);
-  const fields = [];
-  for (let at = 0; at < input.length;) {
-    if (fields.length === 9 || input.length - at < 4) return null;
-    const start = at + 4;
-    at = start + view.getUint32(at, true);
-    if (at > input.length) return null;
-    fields.push(input.subarray(start, at));
-  }
-  return fields;
-}
-// The provider call of std.wire. The reply begins with a status byte.
-// JavaScript has only the unicode domain.
-function exchangePacket(input) {
-  const refused = Uint8Array.of(1), fields = packetFields(input);
-  if (!fields?.length) return refused;
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  let texts;
-  try { texts = fields.map(field => decoder.decode(field)); } catch { texts = null; }
-  const domain = texts ? texts[0] : new TextDecoder().decode(fields[0]);
-  if (domain !== "unicode") throw new Error("unsupported provider " + domain);
-  if (texts?.length !== 4) return refused;
-  const [, op, form, s] = texts;
-  if (!NORMAL_FORMS.includes(form)) return refused;
-  if (op === "is_normalized") return Uint8Array.of(0, isNormalized(s, form) ? 1 : 0);
-  const text = op === "normalize" ? normalized(s, form) : null;
-  if (text === null) return refused;
-  const data = new TextEncoder().encode(text), reply = new Uint8Array(data.length + 1);
-  reply.set(data, 1);
-  return reply;
 }
 // ADR 0342. A builder owns the suffix after the last published prefix.
 // A saved prefix can be extended independently of its descendants.
@@ -1244,7 +1147,8 @@ function equal(a, b) {
   }
   if (Array.isArray(a)) return a.length === b.length && a.every((x, i) => equal(x, b[i]));
   if (a instanceof ShikiSlice) return sliceEqual(a, b);
-  // Equal trees can have different shapes after different insertions.
+  // WgBraun has one shape per length, so ordinary recursive equality
+  // below compares exactly the deque items. Map and Set can differ in shape.
   if (a.fields?.root && a.name === b.name && ["Map", "Set"].includes(CORE_COLLECTIONS.get(a.name))) {
     const x = Array.from(treeNodes(a.fields.root)), y = Array.from(treeNodes(b.fields.root));
     return x.length === y.length && x.every((n, i) => equal(n[2], y[i][2]) && equal(n[3], y[i][3]));
@@ -1663,9 +1567,23 @@ function* treeNodes(tree) {
     tree = tree.fields[5];
   }
 }
-function showCoreCollection(out, kind, { root, items }, shape) {
+function showCoreCollection(out, kind, { root }, shape) {
   out.push(kind);
-  if (kind === "Deque") return showValue(out, items, shape?.f?.items);
+  if (kind === "Deque") {
+    const items = [];
+    function fill(node, i, step) {
+      if (!node.fields.length) return;
+      const [value, , left, right] = node.fields;
+      items[i] = value;
+      fill(left, i + step, 2 * step);
+      fill(right, i + 2 * step, 2 * step);
+    }
+    fill(root, 0, 1);
+    const item = shape?.f?.root?.v?.WgBranch?.[0];
+    out.push("[");
+    showItems(out, items, x => showNested(out, x, item));
+    return out.push("]");
+  }
   const parts = shape?.f?.root?.v?.WgNode;
   out.push("{");
   showItems(out, treeNodes(root), ([, , key, value]) => {

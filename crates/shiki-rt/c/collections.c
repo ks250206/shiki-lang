@@ -1848,7 +1848,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     // WgTree caches only the maximum payload depth. WgMap adds
     // the collection level once, and prelude results are transparent.
-    // So are the records of Deque and BinaryHeap around their array.
+    // WgBraun includes its item and both children without adding depth.
+    // WgDeque adds one level. Only BinaryHeap wraps an array directly.
     int tree = !shape && op == VARIANT && !strcmp(data, "@tree");
     U d = 0;
     for (size_t i = tree ? 3 : 0; i < n && !(shape && shape->static_depth); i++) {
@@ -1860,10 +1861,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // never its payload, which can change after construction.
     int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
     if (shape) ++d;
-    else if (cell || (op == RECORD && !strcmp(data, "@WgSet")))
+    else if (cell || (op == RECORD && (!strcmp(data, "@WgSet") || !strcmp(data, "@WgEnumSet"))))
       d = 1;
-    else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")) &&
-             !(op == RECORD && queue_name(data)))
+    else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))) &&
+             !(op == RECORD && !strcmp(data, "@WgKeyHeap")))
       ++d;
     if (d > SHIKI_VALUE_DEPTH)
       goto deep;

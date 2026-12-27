@@ -1141,9 +1141,9 @@ pub fn program_reason(p: Program) -> String {
       if !resolve.arguments(b.bound).is_empty() {
         return "generic impl bound"
       }
-    }
-    if resolve.declared_bounds(i.generics, i.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
-      return "Codec-bound method"
+      if resolve.head(b.bound) == "Codec" {
+        return "Codec-bound method"
+      }
     }
     let outer = const_param_names(i.generics)
     for m in i.methods {
@@ -1200,6 +1200,13 @@ pub fn has_dynamic_decls(p: Program) -> Bool {
   if !p.macros.is_empty() || !p.derivations.is_empty() {
     return true
   }
+  // A receiver can forward a bound declared in another module. Confirm
+  // these candidates after linking imports and adding hidden witnesses.
+  for i in p.impls {
+    if i.interface.is_some() && !resolve.declared_bounds(i.generics, i.bounds).is_empty() {
+      return true
+    }
+  }
   for s in p.structs {
     if s.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "derive" }) {
       return true
@@ -1218,18 +1225,6 @@ pub fn has_dynamic_decls(p: Program) -> Bool {
     }
   }
   false
-}
-
-pub fn module_reason(source: String, tree: Option[Program]) -> String {
-  let lex = lexical_reason(source)
-  if lex != "" {
-    return lex
-  }
-  let found = match tree {
-    Some(p) => program_reason(p),
-    None => "",
-  }
-  if found != "" { found } else { callback_reason([source]) }
 }
 
 // ---- callbacks that borrow a handle ----------------------------------------
@@ -1764,6 +1759,96 @@ fn path_makes(x: Scan, start: Int, end: Int, handles: Set[String]) -> Bool {
   made && (k >= end || [")", ",", ";", "else"].contains(ws[k].text))
 }
 
+// A trait receiver has no hidden witness. Only a static call through a
+// bound parameter or passing it to a witnessed generic needs specialization.
+fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[String], witnessed: Set[String]) -> Bool {
+  let p = md.program
+  for i in p.impls {
+    if i.interface.is_none() { continue }
+    let mut params: Set[String] = Set.new()
+    for b in resolve.declared_bounds(i.generics, i.bounds) {
+      let name = resolve.head(b.bound)
+      for q in resolve_candidates(env, idx, name) {
+        if name == "Default" || name == "Parse" || statics.contains(q) {
+          params = params.insert(b.param.text)
+        }
+      }
+    }
+    if params.is_empty() { continue }
+    for m in i.methods {
+      if m.signature.params.is_empty() || m.signature.params[0].name.text != "self" { continue }
+      let mut pending = [m.body]
+      while let Some(id) = pending.last() {
+        let e = p.arena[id]
+        pending = pending[0..<pending.len() - 1].concat(e.children)
+        let candidates = match e.kind {
+          Syntax.Expr(ExprKind.Call(n)) => {
+            // The parser qualifies associated functions as T@default,
+            // T@parse, etc. Other namespaces can retain a dot.
+            if let Some((owner, _)) = n.text.replace("@", ".").split_once(".") {
+              if params.contains(owner) {
+                return true
+              }
+            }
+            if n.text == "@parse" || n.text == "@default" { [n.text] } else { resolve_candidates(env, idx, n.text) }
+          },
+          _ => {
+            let (receiver, member) = match e.kind {
+              Syntax.Expr(ExprKind.Method(n)) => (e.children[0], n.text),
+              // As in infer.explicit_method, self.d[U](x) is an application
+              // of an indexed field until the checker resolves the method.
+              Syntax.Expr(ExprKind.Apply) => {
+                let index = p.arena[e.children[0]]
+                if index.kind != Syntax.Expr(ExprKind.Index) { continue }
+                let field = p.arena[index.children[0]]
+                match field.kind {
+                  Syntax.Expr(ExprKind.Field(n)) => (field.children[0], n.text),
+                  _ => continue,
+                }
+              },
+              _ => continue,
+            }
+            let owner = match p.arena[receiver].kind { Syntax.Expr(ExprKind.Var(v)) => v.text, _ => "" }
+            if params.contains(owner) {
+              return true
+            }
+            let method = "@" + member
+            let q = if owner == "self" { md.prefix + resolve.head(i.target) + method } else { method }
+            if witnessed.contains(q) {
+              return true
+            }
+            if member != "parse" { continue }
+            ["@parse"]
+          },
+        }
+        let mut pos = 0
+        for child in e.children {
+          if let Syntax.Annotation(t) = p.arena[child].kind {
+            if type_mentions_param(t, params) {
+              for q in candidates {
+                if q == "@parse" || q == "@default" || witnessed.contains(q + "#" + pos.to_string()) {
+                  return true
+                }
+              }
+            }
+            pos += 1
+          }
+        }
+        // The preflight query runs before inference. A hidden argument can
+        // come from a nested input, the receiver or the expected result.
+        if pos == 0 {
+          for q in candidates {
+            if witnessed.contains(q) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
 // Authoritative Stage B check over the full expanded package (including
 // imports, dependencies, macro expansions and generated declarations).
 pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
@@ -1774,11 +1859,63 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
     }
   }
   let env = build_type_env_modules(modules)
+  // Resolve static traits in their declaring modules, including inherited
+  // methods across imports. The loader has marked witnessed type arguments.
+  let mut statics: Set[String] = Set.new()
+  let mut witnessed: Set[String] = Set.new()
+  for md in modules {
+    for name in parser.static_traits(md.program.traits) {
+      statics = statics.insert(md.prefix + name)
+    }
+    for f in md.program.functions {
+      let sig = f.signature
+      for j in 0..<sig.generics.len() {
+        let key = sig.generics[j].name.text
+        for param in sig.params {
+          if param.name.text == "@" + key {
+            let q = md.prefix + sig.name.text
+            // Retain both the callee and each witnessed type position.
+            witnessed = witnessed.insert(q).insert(q + "#" + j.to_string())
+          }
+        }
+      }
+    }
+    for i in md.program.impls {
+      if i.interface.is_some() { continue }
+      for m in i.methods {
+        for param in m.signature.params {
+          if param.name.text.starts_with("@") {
+            // Resolve self calls against their owner. For other receivers
+            // the type is not yet known, so retain the method name as well.
+            let method = "@" + m.signature.name.text
+            witnessed = witnessed.insert(md.prefix + resolve.head(i.target) + method).insert(method)
+            break
+          }
+        }
+      }
+    }
+  }
+  loop {
+    let before = statics.len()
+    for idx in 0..<modules.len() {
+      for tr in modules[idx].program.traits {
+        for parent in tr.supers {
+          for q in resolve_candidates(env, idx, resolve.head(parent)) {
+            if statics.contains(q) { statics = statics.insert(env.prefixes[idx] + tr.name.text) }
+          }
+        }
+      }
+    }
+    if before == statics.len() { break }
+  }
   for idx in 0..<modules.len() {
     let md = modules[idx]
     let ast_reason = program_reason(md.program)
     if ast_reason != "" {
       return ast_reason
+    }
+    if forwards_static(env, idx, md, statics, witnessed) {
+      return "static bound on a trait receiver"
     }
     if program_has_local_affine(env, idx, md.program) {
       return "local affine borrow"
