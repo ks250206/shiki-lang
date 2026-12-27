@@ -383,7 +383,11 @@ pub fn wasip2_source(key: &str) -> Option<&'static str> {
             .replace("let parsed = url.parse(target_url)?", "let parsed = p2_url(url.parse(target_url)?, target_url)?")
             .replace("let next_url = validate_http_url(resolved)?", "let next_url = p2_url(resolved, location)?")
             .replace("let mut next_method = method", "if url.origin(next_url) != url.origin(current_url) { return Err(\"refusing cross-origin redirect\") }\n    let mut next_method = method");
-        let hop = include_str!("providers/web_wasip2.shiki");
+        // The standalone fragment declares the same imports for the formatter.
+        // Keep the module's own imports when inserting the replacement.
+        let hop = include_str!("providers/web_wasip2.shiki")
+            .strip_prefix("import std.http\nimport std.url\n\n")
+            .expect("WASI web fragment imports");
         format!("{before}{hop}\nfn content_encoding_tokens({client}")
     }))
 }

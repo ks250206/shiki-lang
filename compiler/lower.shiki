@@ -879,7 +879,9 @@ fn field_type(cx: Context, t: types.Ty, name: String) -> Option[types.Ty] {
   if q == types.TUPLE {
     return args.get(name.to_int().unwrap_or(-1))
   }
-  if is_soa(cx, t) { return Some(types.Ty.TyArray(field_type(cx, args[0], name)?)) }
+  if is_soa(cx, t) {
+    return Some(types.Ty.TyArray(field_type(cx, args[0], name)?))
+  }
   let r = cx.p.g.records.get(q)?
   let f = r.fields.iter().find(fn(f: resolve.FieldInfo) { f.name == name })?
   Some(types.substitute(f.ty, r.generics, args))
@@ -3940,7 +3942,9 @@ fn is_soa(cx: Context, t: types.Ty) -> Bool { cx.p.table.builtin_soa && match t 
 
 fn soa_row_type(cx: Context, t: Ty) -> Option[Ty] {
   if let Ty.Adt(id, args) = t {
-    if id >= cx.p.table.items.len() { return None }
+    if id >= cx.p.table.items.len() {
+      return None
+    }
     let key = cx.p.table.items[id].item.name.strip_prefix(shapes.SOA)?
     return Some(Ty.Adt(cx.p.table.ids.get(key)?, args))
   }
@@ -4093,12 +4097,18 @@ fn soa_method(cx: Context, s: State, at: ir.Span, source: types.Ty, name: String
   let row = mono.close(cx.p, item, at)?
   if name == "to_array" || name == "iter" {
     let (s, rows) = soa_transpose(cx, s, at, t, row, vs[0], true)?
-    if name == "to_array" { return Ok((s, rows)) }
+    if name == "to_array" {
+      return Ok((s, rows))
+    }
     return prelude_apply(cx, s, at, "array_iter", [types.Ty.TyArray(item)], [rows], types.Ty.TyIter(item))
   }
   let (s, len) = cfg.emit(s, at, Ty.Int, Op.Field(vs[0], soa_fields(cx, row).len()))
-  if name == "len" { return Ok((s, len)) }
-  if name == "is_empty" { return Ok(equals(s, at, len, 0)) }
+  if name == "len" {
+    return Ok((s, len))
+  }
+  if name == "is_empty" {
+    return Ok(equals(s, at, len, 0))
+  }
   if name == "push" {
     let (s, one) = number(s, at, 1)
     let (s, n) = emit(cx, s, at, Ty.Int, Op.CheckedAdd(len, one))?
@@ -10847,7 +10857,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Perform(n) if user_operation(cx, n.text).is_some() => Op.Perform(user_operation(cx, n.text).unwrap().id.index, vs),
     ExprKind.Call(n) if (n.text == "Soa.new" || n.text == "Soa.with_capacity" || n.text == "Soa.from_array") && soa_row_type(cx, t).is_some() && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
-      if n.text == "Soa.from_array" { return soa_transpose(cx, s, at, t, soa_row_type(cx, t).unwrap(), vs[0], false) }
+      if n.text == "Soa.from_array" {
+        return soa_transpose(cx, s, at, t, soa_row_type(cx, t).unwrap(), vs[0], false)
+      }
       let (s, zero) = number(s, at, 0)
       let s = if n.text == "Soa.with_capacity" {
         let (s, bad) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", vs[0], zero))

@@ -1,3 +1,6 @@
+import std.http
+import std.url
+
 // ADR 0459. url.parse has already normalized the host and parsed the port.
 // Check the original spelling too, including network-path redirects.
 fn p2_url(parsed: url.Url, raw: String) -> Result[url.Url, String] {
@@ -9,7 +12,9 @@ fn p2_url(parsed: url.Url, raw: String) -> Result[url.Url, String] {
     Some((prefix, rest)) if prefix == "" || web_ascii_lower(prefix) == u.scheme + ":" => {
       let authority = rest.split("/")[0].split("?")[0].split("#")[0]
       for c in authority.chars() {
-        if c.to_int() > 127 { return Err("invalid URL authority") }
+        if c.to_int() > 127 {
+          return Err("invalid URL authority")
+        }
       }
       let original = web_ascii_lower(authority)
       if original != u.host && original != u.host + ":" + effective_port(u).to_string() {
@@ -19,7 +24,9 @@ fn p2_url(parsed: url.Url, raw: String) -> Result[url.Url, String] {
     _ => (),
   }
   if u.scheme == "https" {
-    if u.host.byte_len() > 253 { return Err("invalid URL authority") }
+    if u.host.byte_len() > 253 {
+      return Err("invalid URL authority")
+    }
     let mut numeric = false
     for label in u.host.split(".") {
       if label.is_empty() || label.byte_len() > 63 || label.starts_with("-") || label.ends_with("-") {
@@ -41,7 +48,9 @@ fn p2_url(parsed: url.Url, raw: String) -> Result[url.Url, String] {
       }
       numeric = numeric || hex
     }
-    if numeric { return Err("invalid URL authority") }
+    if numeric {
+      return Err("invalid URL authority")
+    }
   }
   Ok(u)
 }
@@ -54,13 +63,17 @@ async fn p2_fetch(address: String, req: http.Request) -> Result[http.Response, S
 async fn send_single_hop(options: ClientOptions, current_url: url.Url, pinned_addr: Option[String], method: String, headers: Array[(String, String)], body: Array[Int]) -> Result[http.Response, String] effects { Async, Network } {
   let secure = current_url.scheme == "https"
   if options.proxy.is_some() {
-    if secure { return Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported") }
+    if secure {
+      return Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported")
+    }
     return Err("permission denied: HTTP proxy")
   }
   let req = http.Request { method: method, path: url_request_target(current_url), headers: headers, body: body }
   match pinned_addr {
     Some(addr) => {
-      if secure { return Err("WASI HTTP cannot pin an IP address") }
+      if secure {
+        return Err("WASI HTTP cannot pin an IP address")
+      }
       return await p2_numeric(addr, req)
     }
     None => (),

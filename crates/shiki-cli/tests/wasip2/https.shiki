@@ -1,59 +1,103 @@
 import std.web
 import std.http
 
-async fn exercise() -> Result[Unit, String] effects {Async, Network, Clock} {
+async fn exercise() -> Result[Unit, String] effects { Async, Network, Clock } {
   let a = "https://api.test"
-  if (await Http.get("https://API.test", "/a")?) != "api.test" { return Err("default") }
-  if (await Http.get("https://api.test:443", "/b")?) != "api.test" { return Err("explicit") }
-  if (await Http.get("https://api.test:8443", "/c")?) != "api.test:8443" { return Err("alternate") }
-  if (await Http.get("https://xn--bcher-kva.test", "/d")?) != "xn--bcher-kva.test" { return Err("ascii") }
-  let (status, fields, data) = await Http.post(a, "/post?a=1", [("x-ok", "abc")], [0,255])?
-  if status != 201 || http.header_values(fields, "x-pair") != ["a","b"] || data != [0,255] { return Err("post") }
+  if (await Http.get("https://API.test", "/a")?) != "api.test" {
+    return Err("default")
+  }
+  if (await Http.get("https://api.test:443", "/b")?) != "api.test" {
+    return Err("explicit")
+  }
+  if (await Http.get("https://api.test:8443", "/c")?) != "api.test:8443" {
+    return Err("alternate")
+  }
+  if (await Http.get("https://xn--bcher-kva.test", "/d")?) != "xn--bcher-kva.test" {
+    return Err("ascii")
+  }
+  let (status, fields, data) = await Http.post(a, "/post?a=1", [("x-ok", "abc")], [0, 255])?
+  if status != 201 || http.header_values(fields, "x-pair") != ["a", "b"] || data != [0, 255] {
+    return Err("post")
+  }
   let r = await web.request(a, http.get("/cross"))?
-  if r.status != 302 { return Err("unexpected redirect") }
+  if r.status != 302 {
+    return Err("unexpected redirect")
+  }
   let client = await Http.connect(a)?
   let missing = await web.send(client, http.get("/missing"))?
-  if missing.status != 404 { return Err("send") }
+  if missing.status != 404 {
+    return Err("send")
+  }
   let _ = await Http.send(client, "GET", "/again", [], [])?
   await Http.disconnect(client)?
   let fresh = await Http.connect(a)?
   await Http.disconnect(client)?
-  if (await Http.send(client, "GET", "/stale", [], [])).is_ok() { return Err("stale") }
+  if (await Http.send(client, "GET", "/stale", [], [])).is_ok() {
+    return Err("stale")
+  }
   let _ = await web.send(fresh, http.get("/fresh"))?
   await Http.disconnect(fresh)?
   let mut clients: Array[HttpClient] = []
   for i in 0..<32 {
     clients = clients.push(await Http.connect(a)?)
   }
-  if (await Http.connect(a)).is_ok() { return Err("capacity") }
+  if (await Http.connect(a)).is_ok() {
+    return Err("capacity")
+  }
   for active in clients { await Http.disconnect(active)? }
-  if (await Http.connect("https://api.test:444")).is_ok() { return Err("denied connect") }
-  if (await Http.get("api.test:443", "/")).is_ok() { return Err("plain") }
+  if (await Http.connect("https://api.test:444")).is_ok() {
+    return Err("denied connect")
+  }
+  if (await Http.get("api.test:443", "/")).is_ok() {
+    return Err("plain")
+  }
   for bad in ["https://api.test/", "https://127.1", "https://0xff", "https://api.test:0443", "https://a..test", "https://api.test:65536", "https://[::1]"] {
-    if (await Http.get(bad, "/")) != Err("network operation failed: Http.get") { return Err("bad " + bad) }
+    if (await Http.get(bad, "/")) != Err("network operation failed: Http.get") {
+      return Err("bad " + bad)
+    }
   }
   for denied in ["HTTPS://api.test", "http://api.test:80", "ftp://api.test", "https://sub.api.test", "https://api.test:444"] {
-    if (await Http.get(denied, "/")) != Err("permission denied: Http.get") { return Err("denied " + denied) }
+    if (await Http.get(denied, "/")) != Err("permission denied: Http.get") {
+      return Err("denied " + denied)
+    }
   }
   for key in ["hOsT", "Content-Length", "transfer-encoding", "Connection", "proxy-connection", "upgrade", "keep-alive", "TE", "trailer", "expect", "proxy-authorization", "proxy-authenticate", "http2-settings", ":authority", "bad name"] {
-    if (await Http.request(a,"GET","/",[(key,"x")],[])).is_ok() { return Err(key) }
+    if (await Http.request(a, "GET", "/", [(key, "x")], [])).is_ok() {
+      return Err(key)
+    }
   }
   for path in ["//evil", "/bad%z0", "/bad%2", "/a#b", "/a b", "/a\\b", "https://other.test/"] {
-    if (await Http.request(a,"GET",path,[],[])).is_ok() { return Err("target") }
+    if (await Http.request(a, "GET", path, [], [])).is_ok() {
+      return Err("target")
+    }
   }
-  if (await Http.request(a,"GET","/",[("ok","x\r\ny: z")],[])).is_ok() { return Err("CRLF") }
+  if (await Http.request(a, "GET", "/", [("ok", "x\r\ny: z")], [])).is_ok() {
+    return Err("CRLF")
+  }
   let mut many: Array[(String, String)] = []
-  for i in 0..<101 { many = many.push(("x","v")) }
-  if (await Http.request(a,"GET","/",many,[])).is_ok() { return Err("field count") }
-  if (await Http.request(a,"GET","/",[("x","a".repeat(65532))],[])).is_ok() { return Err("field size") }
-  if (await Http.request(a,"CONNECT","/",[],[])).is_ok() { return Err("method") }
-  if (await Http.post(a,"/",[],[256])).is_ok() { return Err("octet") }
-  if (await Http.get("https://other.test","/san")).is_ok() { return Err("SAN") }
+  for i in 0..<101 { many = many.push(("x", "v")) }
+  if (await Http.request(a, "GET", "/", many, [])).is_ok() {
+    return Err("field count")
+  }
+  if (await Http.request(a, "GET", "/", [("x", "a".repeat(65532))], [])).is_ok() {
+    return Err("field size")
+  }
+  if (await Http.request(a, "CONNECT", "/", [], [])).is_ok() {
+    return Err("method")
+  }
+  if (await Http.post(a, "/", [], [256])).is_ok() {
+    return Err("octet")
+  }
+  if (await Http.get("https://other.test", "/san")).is_ok() {
+    return Err("SAN")
+  }
   let c = web.client(web.ClientOptions { max_redirects: 2, use_cookies: true, .. })?
   let cookie = await web.fetch_at(c, "HTTPS://API.test/same", http.get("/"), 0)?
-  if cookie.redirects != 1 || cookie.response.body != [99,111,111,107,105,101] { return Err("cookie") }
-  for path in ["/cross","/port","/down","/loop"] {
-    let leak = http.Request { headers: [("authorization","private"),("cookie","a=b"),("x-private","v")], ..http.get("/") }
+  if cookie.redirects != 1 || cookie.response.body != [99, 111, 111, 107, 105, 101] {
+    return Err("cookie")
+  }
+  for path in ["/cross", "/port", "/down", "/loop"] {
+    let leak = http.Request { headers: [("authorization", "private"), ("cookie", "a=b"), ("x-private", "v")], ..http.get("/") }
     let wanted = if path == "/down" { "refusing HTTPS to HTTP downgrade redirect" } else if path == "/loop" { "redirect loop detected" } else { "refusing cross-origin redirect" }
     match await web.fetch_at(c, a + path, leak, 0) {
       Err(e) if e == wanted => (),
@@ -62,7 +106,9 @@ async fn exercise() -> Result[Unit, String] effects {Async, Network, Clock} {
   }
   let proxied = web.client(web.ClientOptions { proxy: Some("http://proxy.test:8080"), .. })?
   for url in ["https://api.test", "http://plain.example.org/"] {
-    if (await web.fetch_at(proxied, url, http.get("/"), 0)).is_ok() { return Err("proxy") }
+    if (await web.fetch_at(proxied, url, http.get("/"), 0)).is_ok() {
+      return Err("proxy")
+    }
   }
   let plain = web.client(web.client_options())?
   for url in ["http://Plain.Example.org/", "http://plain.example.org:80/", "http://plain.example.org:8080/"] {
@@ -74,10 +120,14 @@ async fn exercise() -> Result[Unit, String] effects {Async, Network, Clock} {
     let gz = web.client(web.ClientOptions { auto_decompress: enabled, .. })?
     let got = await web.fetch_at(gz, a + "/gzip", http.get("/"), 0)?
     if enabled {
-      if got.response.body != [100,101,99,111,100,101,100] { return Err("decode") }
-    } else if got.response.body[0] != 31 || got.response.body[1] != 139 { return Err("raw") }
+      if got.response.body != [100, 101, 99, 111, 100, 101, 100] {
+        return Err("decode")
+      }
+    } else if got.response.body[0] != 31 || got.response.body[1] != 139 {
+      return Err("raw")
+    }
   }
-  for pair in [("https://user@127.0.0.1/","URL userinfo is not allowed"), ("https://127.0.0.1/","HTTPS requires a DNS hostname"), ("https://api.test:0443/","invalid URL authority"), ("https://127.1/","invalid URL authority")] {
+  for pair in [("https://user@127.0.0.1/", "URL userinfo is not allowed"), ("https://127.0.0.1/", "HTTPS requires a DNS hostname"), ("https://api.test:0443/", "invalid URL authority"), ("https://127.1/", "invalid URL authority")] {
     let (url, wanted) = pair
     match await web.fetch_at(plain, url, http.get("/"), 0) {
       Err(e) if e == wanted => (),

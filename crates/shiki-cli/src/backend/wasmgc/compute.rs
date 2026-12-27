@@ -37,7 +37,8 @@ fn bundle(template: &str) -> String {
     for line in template.lines() {
         if line == "  //@modules" {
             source.push_str(&modules);
-        } else if !line.starts_with("import ") || line.contains("Host }")
+        } else if !line.starts_with("import ")
+            || line.contains("Host }")
             || line.contains("fmHypot }")
             || line.contains("JsonTapeReader }")
         {
