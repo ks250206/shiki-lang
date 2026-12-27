@@ -8197,19 +8197,19 @@ fn wasi_web_check(at: ir.Span, member: String, preview1: Bool) -> Result[Unit, P
   // Preview 1 the missing service is HTTP itself, regardless of the URL.
   let reason = match member {
     "request" | "fetch" | "fetch_at" | "client_request" | "client_request_at" if preview1 =>
-      return Err(wasi_reject(at, "network operation Http.request (requires --target wasip2)")),
+    return Err(wasi_reject(at, "network operation Http.request (requires --target wasip2)")),
     "send" if preview1 => return Err(wasi_reject(at, "network operation Http.send (requires --target wasip2)")),
     "https" | "client_https" | "client_https_at" | "https_stream" => "WASI HTTP cannot pin an IP address",
     "http3" => "HTTP/3 is not available on WASI",
     "request_stream" | "send_stream" | "start_upload" | "finish_upload" | "upload" | "abort_stream" |
-    "read_request" | "respond_stream" | "respond_whole" | "respond_events" | "send_event" | "next_event" if preview1 =>
-      "streaming HTTP is not available on WASI",
+      "read_request" | "respond_stream" | "respond_whole" | "respond_events" | "send_event" | "next_event" if preview1 =>
+    "streaming HTTP is not available on WASI",
     "listen_stream" | "listen_stream_tls" | "accept_stream" | "serve_stream" | "serve_stream_until_signal" =>
-      "streaming HTTP is not available on WASI",
+    "streaming HTTP is not available on WASI",
     "listen_with" | "listen_tls_with" | "serve" | "serve_async" | "serve_concurrent" | "serve_until_signal" |
-    "accept" | "respond" | "configure_server" | "remote_addr" => "use a WASI HTTP handle entry point",
+      "accept" | "respond" | "configure_server" | "remote_addr" => "use a WASI HTTP handle entry point",
     "upgrade_websocket" | "upgrade_websocket_with_headers" | "upgrade_stream_websocket" |
-    "upgrade_stream_websocket_with_headers" => "WebSocket upgrade is not available on WASI",
+      "upgrade_stream_websocket_with_headers" => "WebSocket upgrade is not available on WASI",
     _ => return Ok(()),
   }
   Err(wasi_reject(at, "web." + member + ": " + reason))
@@ -8341,7 +8341,9 @@ fn sync_kind(name: String) -> String {
 
 // The built-in operation or combinator of a task expression.
 fn body_io(cx: Context, id: Int, name: String) -> Bool {
-  if !cx.p.table.wasi || cx.p.table.library || !wasi_host.body_io(name) { return false }
+  if !cx.p.table.wasi || cx.p.table.library || !wasi_host.body_io(name) {
+    return false
+  }
   match inferred(cx, async_sm.values(cx.arena, id)[0]) {
     Ok(t) => types.show(types.substitute(t, cx.names, cx.args)).ends_with("TcpStream"),
     Err(_) => false,

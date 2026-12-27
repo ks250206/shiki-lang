@@ -19,6 +19,58 @@ fn run(g: &Guest, peer: &Peer, policy: serde_json::Value, source: &str) -> Strin
 }
 
 #[test]
+fn io_dispatches_to_the_socket_and_deferred_close_frees_the_slot() {
+    for g in guests() {
+        let peer = Peer::new();
+        let policy =
+            serde_json::json!({"network": [peer.address], "max_connections": 1, "max_bytes": 8});
+        g.file("grants.json", &policy.to_string());
+        build(
+            &g,
+            &peer,
+            r#"
+async fn lines() -> Result[Unit, String] effects { Async, Network } {
+  let s = await Tcp.connect("PEER")?
+  defer { let _ = await Io.close(s) }
+  await Io.write(s, "tcp /lines")?
+  await Io.write(s, [10])?
+  await Io.flush(s)?
+  assert (await Io.read_line(s)?) == Some("")
+  assert (await Io.read_line(s)?) == Some("雪")
+  assert (await Io.read_until(s, 33, 2)?) == Some([121, 33])
+  assert (await Io.read(s, 100)?) == Some([122])
+  assert (await Io.read(s, 1)?) == None
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  for i in 0..<50 { await lines()? }
+  let s = await Tcp.connect("PEER")?
+  await Io.write(s, "tcp /hello\n")?
+  assert (await Tcp.read_exact(s, 1)?) == [104]
+  assert (await Io.read_line(s)?) == Some("ello")
+  await Io.close(s)?
+  await Io.close(s)?
+  assert (await Io.flush(s)) == Err("stream closed")
+  assert (await Io.read(s, 1)) == Err("stream closed")
+  println("released")
+  Ok(())
+}
+"#,
+        );
+        // No -S http. Io on a socket must not require the HTTP host.
+        let flags = [
+            "-S",
+            "inherit-network",
+            "-S",
+            LIMITS[3],
+            "-W",
+            "timeout=60000ms",
+        ];
+        assert_eq!(stdout(g.standalone(&flags).output().unwrap()), "released\n");
+    }
+}
+
+#[test]
 fn persistent_streams_share_a_cursor_and_reject_stale_aliases() {
     for g in guests() {
         let peer = Peer::new();

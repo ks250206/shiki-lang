@@ -3,6 +3,7 @@
   ;; carries the same handles in its saved words, never a scratch pointer.
   ;; Modes: reader, upload, response writer, finished upload, reader at EOF.
   (global $body-serial (mut i64) (i64.const 0))
+  (global $eof-serial (mut i64) (i64.const 0))
   (global $exchange (mut i64) (i64.const 0))
   (func $body-index (param i64) (result i32)
     local.get 0 i32.wrap_i64 i32.const 31 i32.and)
@@ -19,17 +20,24 @@
     local.get $i i32.const 128 i32.add i64.extend_i32_u i64.or global.set $b-key
     i32.const 0 global.set $b-count i32.const 1 global.set $b-mode
     i64.const 0 global.set $b-by i32.const 1)
+  ;; Prefer a free row. Only a full table evicts a reader, in EOF order.
   (func $body-new (result i32)
-    (local $i i32)
-    loop $find
-      local.get $i call $b-load-slot
-      ;; An EOF tombstone is readable until the next allocation reuses it.
-      global.get $b-key i64.eqz global.get $b-mode i32.const 5 i32.eq i32.or if
-        global.get $body-max global.set $b-limit global.get $body-idle-max global.set $b-idle
-        local.get $i call $body-renew return
+    (local $i i32) (local $oldest i32) (local $order i64)
+    i64.const -1 local.set $order
+    block $found
+      loop $find
+        local.get $i call $b-load-slot
+        global.get $b-key i64.eqz br_if $found
+        global.get $b-mode i32.const 5 i32.eq global.get $b-eof local.get $order i64.lt_u i32.and if
+          global.get $b-eof local.set $order local.get $i local.set $oldest
+        end
+        local.get $i i32.const 1 i32.add local.tee $i i32.const 32 i32.lt_u br_if $find
       end
-      local.get $i i32.const 1 i32.add local.tee $i i32.const 32 i32.lt_u br_if $find
-    end i32.const 0)
+      local.get $order i64.const -1 i64.eq if i32.const 0 return end
+      local.get $oldest local.tee $i call $b-load-slot
+    end
+    global.get $body-max global.set $b-limit global.get $body-idle-max global.set $b-idle
+    local.get $i call $body-renew)
   (func $body-save (param $s i32)
     local.get $s i32.load global.set $b-token
     local.get $s i32.load offset=12 global.set $b-output
@@ -69,8 +77,7 @@
     (local $i i32)
     loop $each
       local.get $i call $b-load-slot
-      ;; An EOF tombstone is readable until the next allocation reuses it.
-      global.get $b-key i64.eqz global.get $b-mode i32.const 5 i32.eq i32.or if else call $body-drop end
+      global.get $b-key i64.eqz if else call $body-drop end
       local.get $i i32.const 1 i32.add local.tee $i i32.const 32 i32.lt_u br_if $each
     end i64.const 0 global.set $exchange)
   (func (export "shiki_body_cleanup") (param i32 i32) (result i32)
@@ -78,7 +85,7 @@
   (func (export "shiki_Http.stream_abort") (param $src i32) (param i32) (result i32)
     local.get $src i32.load8_u i32.const 128 i32.lt_u if i32.const 31 return end
     local.get $src i64.load call $body-current if call $body-drop end local.get $src)
-  (func $body-close (export "shiki_Http.body_close") (param $src i32) (param i32) (result i32)
+  (func $body-close (param $src i32) (param i32) (result i32)
     (local $r i32)
     local.get $src i32.load8_u i32.const 128 i32.lt_u if i32.const 31 return end
     local.get $src i64.load call $body-current i32.eqz if local.get $src return end
@@ -167,10 +174,6 @@
     local.get $s call $body-save i32.const 3)
   (func $body-overflow (param $s i32) (result i32)
     local.get $s global.get $b-limit i32.store offset=40 call $body-drop i32.const 33)
-  (func $body-write (export "shiki_Http.body_write") (param $src i32) (param $s i32) (result i32)
-    local.get $src local.get $s local.get $src i32.load offset=12 call $body-writing)
-  (func (export "shiki_Http.body_flush") (param $src i32) (param $s i32) (result i32)
-    local.get $src local.get $s i32.const 0 call $body-writing)
   (func $body-writing (param $src i32) (param $s i32) (param $n i32) (result i32)
     (local $status i32)
     local.get $n i32.const 65536 i32.gt_u if i32.const 12 return end
@@ -182,33 +185,6 @@
     local.get $s i32.const 1 i32.store offset=4
     call $body-commit i32.const 3)
 
-  ;; A scan requests one byte at a time to avoid reading past the delimiter.
-  ;; offset 36 holds the delimiter, 40 the remaining read allowance.
-  (func (export "shiki_Http.body_read") (param $src i32) (param $s i32) (result i32)
-    local.get $src i64.load offset=8 i64.const 1 i64.lt_s if i32.const 26 return end
-    local.get $s global.get $body-receive local.get $src i32.load offset=8
-    local.get $src i64.load offset=8 global.get $body-receive i64.extend_i32_u i64.gt_u select i32.store offset=40
-    local.get $src local.get $s i32.const 18 call $body-reading)
-  (func (export "shiki_Http.body_read_until") (param $src i32) (param $s i32) (result i32)
-    local.get $src i64.load offset=8 i64.const 255 i64.gt_u if i32.const 27 return end
-    local.get $src i64.load offset=16 i64.const 1 i64.sub global.get $body-receive i64.extend_i32_u i64.ge_u if
-      local.get $s global.get $body-receive i32.store offset=40 i32.const 38 return
-    end
-    local.get $s local.get $src i32.load offset=8 i32.store offset=36
-    local.get $s local.get $src i32.load offset=16 i32.store offset=40
-    local.get $s local.get $src i32.load offset=16 i32.store offset=44
-    local.get $src local.get $s i32.const 21 call $body-reading)
-  (func (export "shiki_Http.body_read_line") (param $src i32) (param $s i32) (result i32)
-    local.get $s i32.const 10 i32.store offset=36
-    local.get $s global.get $body-receive i32.const 2 i32.add i32.store offset=40
-    local.get $s global.get $body-receive i32.store offset=44
-    local.get $src local.get $s i32.const 22 call $body-reading)
-  (func $body-reading (param $src i32) (param $s i32) (param $kind i32) (result i32)
-    (local $status i32)
-    local.get $src local.get $s local.get $kind call $body-claim local.tee $status if local.get $status return end
-    global.get $b-mode i32.const 5 i32.eq if i32.const 4 return end
-    global.get $b-input i32.eqz if i32.const 21 return end
-    call $body-commit i32.const 3)
   (func $body-read-step (param $s i32) (param $r i32) (param $kind i32) (result i32)
     (local $n i32) (local $left i32)
     local.get $s i32.load offset=40 local.set $n
@@ -223,6 +199,9 @@
       local.get $s i32.const 24 i32.add call $take call $in-finish call $drop-trailers
       global.get $b-response if local.get $s i32.const 32 i32.add call $take call $drop-in-response end
       global.get $b-future if local.get $s i32.const 28 i32.add call $take call $drop-future end
+      ;; A key can reach EOF only once, so this cannot outgrow body-serial.
+      global.get $eof-serial i64.const 1 i64.add global.set $eof-serial
+      global.get $eof-serial global.set $b-eof
       i32.const 5 global.set $b-mode i32.const 4 return
     end
     local.get $r i32.load offset=8 local.tee $n i32.eqz if
@@ -270,7 +249,7 @@
     local.get $status i32.const 4 i32.eq if i64.const 0 global.set $b-by end
     local.get $s call $body-save local.get $status)
   (func $body-result (param $s i32) (param $r i32) (result i32)
-    (local $kind i32) (local $dst i32) (local $n i32) (local $p i32)
+    (local $kind i32) (local $dst i32)
     local.get $s i64.load offset=48 call $body-current i32.eqz if i32.const 5 return end
     local.get $s i32.load offset=8 local.set $kind
     local.get $kind i32.const 16 i32.eq local.get $kind i32.const 20 i32.eq i32.or if
@@ -286,21 +265,9 @@
     end
     local.get $r local.get $s i64.load offset=68 i64.store
     local.get $kind i32.const 22 i32.eq if
-      local.get $r i32.load offset=4 local.tee $n i32.eqz if local.get $r return end
-      local.get $r i32.load local.set $p
-      local.get $p local.get $n i32.add i32.const 1 i32.sub i32.load8_u i32.const 10 i32.eq if
-        local.get $n i32.const 1 i32.sub local.tee $n if
-          local.get $p local.get $n i32.add i32.const 1 i32.sub i32.load8_u i32.const 13 i32.eq if
-            local.get $n i32.const 1 i32.sub local.set $n
-          end
-        end
+      local.get $s local.get $r global.get $receive-limit call $finish-line local.tee $dst if
+        call $body-drop local.get $dst return
       end
-      local.get $n global.get $body-receive i32.gt_u if
-        local.get $s global.get $body-receive i32.store offset=40 call $body-drop i32.const 37 return
-      end
-      local.get $p local.get $n call $text-end local.get $n i32.ne if call $body-drop i32.const 28 return end
-      local.get $r local.get $n i32.store offset=4
-      local.get $n i32.eqz if local.get $r i32.const 1 i32.store end
     end local.get $r)
 
   ;; The proxy receives exchange, method, path, fields, reader, remote_addr

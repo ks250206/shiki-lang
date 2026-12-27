@@ -177,9 +177,12 @@ fn only_a_public_handler_without_main_selects_the_proxy() {
             assert!(!out.status.success(), "{out:?}");
             let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
             assert_eq!(d["code"], "SHK-B001", "{out:?}");
-            assert!(
-                d["message"].as_str().unwrap().contains("pub fn handle"),
-                "{out:?}"
+            assert_eq!(d["line"], 2, "{d}");
+            assert_eq!(d["column"], invalid.find("handle").unwrap() + 1, "{d}");
+            assert_eq!(
+                d["message"],
+                "expected pub fn handle(req: http.Request) -> http.Response or pub async fn handle(req: web.StreamIncoming) -> Unit (optional scheme and authority strings, optional Result with String error)",
+                "{d}"
             );
         }
     }

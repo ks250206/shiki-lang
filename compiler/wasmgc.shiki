@@ -6085,7 +6085,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       let streaming = (f.params == [incoming] || f.params == [incoming, str, str]) && (f.result == unit || f.result == source_types.Ty.TyResult(unit, str))
       let buffered = (f.params == [req] || f.params == [req, str, str]) && (f.result == res || f.result == source_types.Ty.TyResult(res, str))
       if f.function.visibility != ast.Visibility.Public || !f.generics.is_empty() || !streaming && !buffered {
-        return Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "expected pub fn handle(req: http.Request) -> http.Response"))
+        return Err(origins.problem(written.origins, resolve.problem("SHK-B001", f.decl, "expected pub fn handle(req: http.Request) -> http.Response or pub async fn handle(req: web.StreamIncoming) -> Unit (optional scheme and authority strings, optional Result with String error)")))
       }
       for label in f.row.labels {
         if ["FileSystem", "Environment", "Process"].contains(label) {
@@ -7796,7 +7796,9 @@ fn network_bytes(b: Body, ty: ir.Ty) -> (Body, Array[Int]) {
 // An overload with a different arity or last argument needs its own Wasm
 // signature (in particular Tcp.send and the optional receive size).
 fn network_signature(b: Body, name: String, args: Array[Int]) -> String {
-  if args.is_empty() { return name }
+  if args.is_empty() {
+    return name
+  }
   name + ":" + args.len().to_string() + ":" + key(local_ty(b, args[args.len() - 1]))
 }
 
@@ -7805,13 +7807,14 @@ fn stream_errors(start: Body, name: String, ty: ir.Ty, ret: Int) -> (Body, Array
   let mut b = start
   let mut out: Array[Int] = []
   for (i, message) in ["stream closed", "timeout", "TCP reader busy", "TCP writer busy",
-      "TCP read size too small for a UTF-8 character", "invalid TCP UTF-8", "TCP connection limit",
-      "write exceeds 64 KiB", "expected a byte count of 0..16777216", "byte outside 0..255"].iter().enumerate() {
-    if wasi_host.body_operation(name) && i != 0 && i != 7 && i != 9 { continue }
-    let (next, fail) = wasi_error(b, ty, message)
-    b = next
-    out = out.concat(flat([raw_get(ret), i32c(i + 5), I32_EQ, IF, fail, END]))
-  }
+    "TCP read size too small for a UTF-8 character", "invalid TCP UTF-8", "TCP connection limit",
+    "write exceeds 64 KiB", "expected a byte count of 0..16777216", "byte outside 0..255"].iter().enumerate() {
+      // Io operations on TcpStream can also encounter socket timeouts and busy readers/writers.
+      if wasi_host.body_operation(name) && i != 0 && i != 7 && i != 9 && !(name.starts_with("Http.body_") && i <= 3) { continue }
+      let (next, fail) = wasi_error(b, ty, message)
+      b = next
+      out = out.concat(flat([raw_get(ret), i32c(i + 5), I32_EQ, IF, fail, END]))
+    }
   // The adapter leaves the receive limit or the missing byte count at
   // offset 40. Save it before using scratch to format the diagnostic.
   let base = b.x.runtime
@@ -7857,25 +7860,25 @@ fn body_errors(start: Body, name: String, ty: ir.Ty, ret: Int) -> (Body, Array[I
   let mut out: Array[Int] = []
   let statuses = body_statuses(name)
   for (i, message) in ["HTTP stream interrupted", "HTTP stream idle timeout", "HTTP stream busy",
-      "HTTP stream is read-only", "HTTP stream is write-only", "expected the body of an unfinished HTTP request",
-      "HTTP GET cannot stream a request body", "HTTP HEAD cannot stream a request body", "HTTP stream limit",
-      "expected a positive read size", "expected a delimiter byte of 0..255", "invalid UTF-8 line",
-      "use Io on an HTTP stream", "timeout or cancellation", "expected an HTTP stream", "unsupported HTTP method"].iter().enumerate() {
-    if !statuses.contains(i + 17) { continue }
-    let (next, fail) = wasi_error(b, ty, message)
-    b = next
-    out = out.concat(flat([raw_get(ret), i32c(i + 17), I32_EQ, IF, fail, END]))
-  }
+    "HTTP stream is read-only", "HTTP stream is write-only", "expected the body of an unfinished HTTP request",
+    "HTTP GET cannot stream a request body", "HTTP HEAD cannot stream a request body", "HTTP stream limit",
+    "expected a positive read size", "expected a delimiter byte of 0..255", "invalid UTF-8 line",
+    "use Io on an HTTP stream", "timeout or cancellation", "expected an HTTP stream", "unsupported HTTP method"].iter().enumerate() {
+      if !statuses.contains(i + 17) { continue }
+      let (next, fail) = wasi_error(b, ty, message)
+      b = next
+      out = out.concat(flat([raw_get(ret), i32c(i + 17), I32_EQ, IF, fail, END]))
+    }
   let base = b.x.runtime
   for (i, message) in ["HTTP stream exceeds ", "expected an HTTP stream limit of 0..", "expected an HTTP idle timeout of 0..",
-      "delimiter not found within ", "line exceeds ", "expected a read size of 1.."].iter().enumerate() {
-    if !statuses.contains(i + 33) { continue }
-    let suffix = if i == 0 || i == 3 || i == 4 { literal_bytes(base, " bytes") } else { [] }
-    out = out.concat(flat([raw_get(ret), i32c(i + 33), I32_EQ, IF,
-      word(wasm_io.RECORD + 40), lset(ret), assign_word(16, 128), literal_bytes(base, message),
-      raw_get(ret), I64_EXTEND_U, call(base + INTEGER), suffix,
-      i32c(1), i32c(1), call(base + TAKE), struct_new(variant_index(b.t, ty, 1)), RETURN, END]))
-  }
+    "delimiter not found within ", "line exceeds ", "expected a read size of 1.."].iter().enumerate() {
+      if !statuses.contains(i + 33) { continue }
+      let suffix = if i == 0 || i == 3 || i == 4 { literal_bytes(base, " bytes") } else { [] }
+      out = out.concat(flat([raw_get(ret), i32c(i + 33), I32_EQ, IF,
+        word(wasm_io.RECORD + 40), lset(ret), assign_word(16, 128), literal_bytes(base, message),
+        raw_get(ret), I64_EXTEND_U, call(base + INTEGER), suffix,
+        i32c(1), i32c(1), call(base + TAKE), struct_new(variant_index(b.t, ty, 1)), RETURN, END]))
+    }
   (b, out)
 }
 

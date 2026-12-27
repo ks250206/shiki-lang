@@ -49,7 +49,7 @@
     end)
   (func (export "shiki_tcp_cleanup") (param i32 i32) (result i32)
     call $tcp-cleanup i32.const 0)
-  (func (export "shiki_Tcp.close") (param $src i32) (param i32) (result i32)
+  (func $tcp-close (export "shiki_Tcp.close") (param $src i32) (param i32) (result i32)
     ;; Begin bodies
     local.get $src i32.load8_u i32.const 128 i32.ge_u if local.get $src i32.const 0 call $body-close return end
     ;; End bodies
@@ -94,7 +94,7 @@
     global.get $serial i64.const 28 i64.shl local.get $i i64.extend_i32_u i64.or global.set $key
     local.get $s i32.const 8 call $claim)
 
-  (func (export "shiki_Tcp.send") (export "shiki_Tcp.send_text")
+  (func $tcp-write (export "shiki_Tcp.send") (export "shiki_Tcp.send_text")
         (export "shiki_Tcp.send_binary") (export "shiki_Tcp.write")
         (param $src i32) (param $s i32) (result i32)
     ;; Begin bodies
@@ -184,7 +184,7 @@
       end
     end
     local.get $status i32.eqz local.get $status i32.const 10 i32.eq i32.or
-    local.get $status i32.const 16 i32.eq i32.or if
+    local.get $status i32.const 16 i32.ge_u i32.or if
       call $dispose local.get $status return
     end
     local.get $status i32.const 2 i32.eq if
@@ -196,17 +196,27 @@
     end
     call $commit local.get $status)
   (func $stream-finish (param $s i32) (param $r i32) (result i32)
+    (local $status i32)
     local.get $s i32.load offset=8 i32.const 8 i32.eq
     local.get $s i32.load offset=8 i32.const 14 i32.eq i32.or if
       local.get $r local.get $s i64.load offset=48 i64.store
     else
       local.get $r local.get $s i64.load offset=68 i64.store
+      local.get $s i32.load offset=4 i32.const 22 i32.eq if
+        local.get $s local.get $r global.get $receive-limit call $finish-line local.tee $status if
+          local.get $s i64.load offset=48 call $current if call $dispose end
+          local.get $status return
+        end
+      end
     end local.get $r)
 
   (func $stream-read (param $s i32) (param $r i32) (param $kind i32) (result i32)
     (local $p i32) (local $n i32) (local $cap i32) (local $end i32) (local $text i32)
     local.get $kind i32.const 12 i32.eq local.set $text
     local.get $s i32.load offset=40 local.set $cap
+    ;; Scans share the TCP cursor (including a pending UTF-8 prefix).
+    ;; Read one byte per step so the next operation sees every suffix byte.
+    local.get $s i32.load offset=4 i32.const 21 i32.ge_u if i32.const 1 local.set $cap end
     local.get $cap global.get $receive-limit i32.gt_u if global.get $receive-limit local.set $cap end
     global.get $length if
       local.get $r global.get $prefix i32.store offset=16
@@ -250,6 +260,13 @@
     end
     local.get $s local.get $p i32.store offset=68
     local.get $s local.get $n i32.store offset=72
+    local.get $s i32.load offset=4 i32.const 21 i32.ge_u if
+      local.get $p i32.load8_u local.get $s i32.load offset=36 i32.eq if i32.const 4 return end
+      local.get $s local.get $s i32.load offset=40 i32.const 1 i32.sub local.tee $cap i32.store offset=40
+      local.get $cap if i32.const 3 return end
+      local.get $s local.get $s i32.load offset=44 i32.store offset=40
+      local.get $s i32.load offset=4 i32.const 15 i32.add return
+    end
     local.get $kind i32.const 13 i32.eq if
       local.get $s local.get $s i32.load offset=40 local.get $n i32.sub local.tee $n i32.store offset=40
       local.get $n if i32.const 3 return end

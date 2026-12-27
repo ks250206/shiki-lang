@@ -15,8 +15,15 @@ Pass a name such as `https://api.test` to `Http.connect` or
 `web.request_stream` under an `https_hosts` grant. A one-shot request
 disconnects the temporary virtual client in a defer. The body owns its
 exchange independently of that client. GET and HEAD cannot begin an upload.
-A streamed upload is half duplex. The writer ends at `finish_upload`, and
-the response head and a new reader are returned together.
+A streamed upload is half duplex. After `web.start_upload`, always call
+`web.finish_upload` to obtain the response head and reader, or
+`web.abort_stream` to discard the exchange. On an upload writer, `Io.close`
+finishes only the outgoing body. Repeated closes are harmless and keep
+the row and response future available to `web.finish_upload`. For early
+exits, defer `web.abort_stream` immediately after starting the upload.
+`web.upload` does this internally so cancellation while waiting for the
+source also releases its hidden writer. On success the new reader has a
+different generation and the deferred abort has no effect.
 
 The `wasip2:http` world accepts this additional entry signature.
 
@@ -44,10 +51,14 @@ retain their buffered contract.
 parser from ADR 0383. A complete event can arrive while the connection
 remains open. The proxy can use `respond_events` and `send_event`.
 The existing `Io` reader and writer operations and generic `std.io` functions
-use the same TcpStream representation. The compiler specializes them after
-resolving the receiver type. A TCP read on a body reports
-`use Io on an HTTP stream`. Use `Io.close` or `web.abort_stream` for early
-release. Wasm GC has no deterministic last-use finalizer for this handle.
+use the same `TcpStream` representation. The compiler specializes them after
+resolving the receiver type. The [adapter](../crates/shiki-cli/src/backend/wasip2/stream-io.wat)
+dispatches keys with a low byte below 128 to the TCP table. Its reads use
+the socket cursor, including any pending UTF-8 prefix. A socket-only command
+needs no HTTP imports. Socket closes use the deferred reaper of ADR 0458.
+A `Tcp.read` on a body reports `use Io on an HTTP stream`. Use `Io.close`
+or `web.abort_stream` to release a body reader early. Wasm GC has no
+deterministic last-use finalizer for this handle.
 
 Preview 1 has no HTTP streams. Listeners, including `web.listen_stream*`,
 remain unsupported, as do accept and serving loops, socket TLS, IP-pinned
@@ -61,8 +72,13 @@ of scalar globals for [HTTP bodies](../crates/shiki-cli/src/backend/wasip2/http-
 A key contains a nonwrapping 56-bit generation and a low byte in 128–159.
 This disjoint range keeps socket aliases out of the table. Each row holds
 the key, direction/state, total limit, byte count, idle interval, absolute
-deadline, pollable, two streams, two bodies, future and response. A zero key
-is free. An EOF row has no resources and can be reused. An upload changes
+deadline, EOF sequence number, pollable, two streams, two bodies, future
+and response. At EOF the reader releases all host resources. Its row keeps
+returning `Ok(None)` for reads and `web.next_event` until explicitly closed
+or reclaimed. Allocation uses a free (zero-key) row first. Only when all
+32 rows are occupied does it reclaim the reader that reached EOF earliest.
+That reader then reports `stream closed`. If every row is live, allocation
+fails with `HTTP stream limit`. An upload changes
 generation before exposing its response. A stale alias cannot operate on
 the new occupant. The proxy exchange has its own lifetime even if the
 request reader closes first.

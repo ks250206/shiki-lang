@@ -37,10 +37,13 @@ impl Services {
                             services.proxy = true;
                             services.bodies = true;
                         }
+                        // Io.* uses this ABI for both kinds of TcpStream.
+                        // Only an HTTP constructor or handler can introduce a body.
+                        s if s.starts_with("shiki_Http.body_") => (),
+                        "shiki_body_cleanup" => services.bodies = true,
                         s if s.starts_with("shiki_Http.") => {
                             services.http = true;
-                            services.bodies |= s.starts_with("shiki_Http.stream_")
-                                || s.starts_with("shiki_Http.body_");
+                            services.bodies |= s.starts_with("shiki_Http.stream_");
                             services
                                 .operation
                                 .get_or_insert_with(|| s.trim_start_matches("shiki_").to_owned());
@@ -147,6 +150,11 @@ impl Services {
         http_client(&mut source);
         source.push_str(include_str!("wasip2/http.wat"));
         source.push_str(include_str!("wasip2/sockets.wat"));
+        if self.bodies || self.streams {
+            let limit = network.receive_limit.unwrap_or(65_536);
+            writeln!(source, "(global $receive-limit i32 (i32.const {limit}))").unwrap();
+            source.push_str(include_str!("wasip2/stream-io.wat"));
+        }
         if self.bodies {
             body_table(&mut source, network);
             source.push_str(include_str!("wasip2/http-streams.wat"));
@@ -280,13 +288,11 @@ fn tcp_table(source: &mut String, network: &Network) {
     // application's live connection budget. See ADR 0458.
     let slots = connections + 8;
     let timeout = u64::from(network.timeout_ms.unwrap_or(10_000)) * 1_000_000;
-    let limit = network.receive_limit.unwrap_or(65_536);
     writeln!(
         source,
         "(global $capacity i32 (i32.const {slots}))
         (global $connections i32 (i32.const {connections}))
-        (global $timeout i64 (i64.const {timeout}))
-        (global $receive-limit i32 (i32.const {limit}))"
+        (global $timeout i64 (i64.const {timeout}))"
     )
     .unwrap();
     scalar_table(
@@ -306,12 +312,10 @@ fn body_table(source: &mut String, network: &Network) {
         "
         (global $body-max i32 (i32.const {}))
         (global $body-idle-max i32 (i32.const {}))
-        (global $body-head-ns i64 (i64.const {}))
-        (global $body-receive i32 (i32.const {}))",
+        (global $body-head-ns i64 (i64.const {}))",
         network.stream_limit.unwrap_or(64 << 20),
         network.idle_timeout_ms.unwrap_or(30_000),
-        u64::from(network.timeout_ms.unwrap_or(10_000)) * 1_000_000,
-        network.receive_limit.unwrap_or(65_536)
+        u64::from(network.timeout_ms.unwrap_or(10_000)) * 1_000_000
     )
     .unwrap();
     scalar_table(
@@ -325,6 +329,7 @@ fn body_table(source: &mut String, network: &Network) {
             "b-count",
             "b-idle",
             "b-by",
+            "b-eof",
             "b-token",
             "b-output",
             "b-input",
@@ -344,7 +349,10 @@ fn scalar_table(source: &mut String, prefix: &str, slots: u32, fields: &[&str]) 
             writeln!(code, "local.get $index i32.const {index} i32.eq if").unwrap();
         }
         for &field in fields {
-            let ty = if matches!(field, "key" | "read-by" | "write-by" | "b-key" | "b-by") {
+            let ty = if matches!(
+                field,
+                "key" | "read-by" | "write-by" | "b-key" | "b-by" | "b-eof"
+            ) {
                 "i64"
             } else {
                 "i32"

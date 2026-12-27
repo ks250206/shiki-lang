@@ -89,7 +89,9 @@ pub fn suspends(p: hir.Package, name: String) -> Bool {
 // Generic Reader/Writer calls are selected after monomorphization.
 // Keep ordinary files and buffers on their existing synchronous path.
 fn may_wait_for_body(p: hir.Package, file: Int, arena: Array[ast.Expr], id: Int, name: String) -> Bool {
-  if !p.table.wasi || !p.table.language.tasks || !wasi_host.body_io(name) || name == "Io.close" { return false }
+  if !p.table.wasi || !p.table.language.tasks || !wasi_host.body_io(name) || name == "Io.close" {
+    return false
+  }
   let receiver = arena[values(arena, id)[0]]
   match hir.type_at(p, file, receiver.span) {
     Some(types.Ty.TyNamed(q, _)) => q.ends_with("TcpStream") || !q.contains("."),

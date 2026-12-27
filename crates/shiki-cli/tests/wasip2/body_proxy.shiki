@@ -3,17 +3,23 @@ import std.web
 import std.io
 
 async fn flood(w: TcpStream) -> Result[Unit, String] effects { Async, Network } {
-  defer { let _ = await Io.close(w) }
+  defer {
+    let _ = await Io.close(w)
+  }
   let chunk = "x".repeat(65536)
   while true { await Io.write(w, chunk)? }
   Ok(())
 }
 
 pub async fn handle(req: web.StreamIncoming, scheme: String, authority: String) -> Result[Unit, String] effects { Async, Network, Clock } {
-  if scheme != "http" || authority != "incoming.test" { return Err("origin") }
+  if scheme != "http" || authority != "incoming.test" {
+    return Err("origin")
+  }
   let opts = web.stream_options()
   if req.path == "/events" {
+    assert (await Io.read(req.body, 1)?) == None
     let w = await web.respond_events(req, opts)?
+    assert (await Io.read(req.body, 1)?) == None
     await web.send_event(w, http.server_event("hello"))?
     return await Io.close(w)
   }
@@ -30,8 +36,12 @@ pub async fn handle(req: web.StreamIncoming, scheme: String, authority: String) 
     await Io.write(writer, "partial")?
     return await web.abort_stream(writer)
   }
-  if (await web.respond_stream(req, 201, [], opts)).is_ok() { return Err("double response") }
-  if (await io.copy(req.body, writer, 20971520)?) != 20971520 { return Err("short request") }
+  if (await web.respond_stream(req, 201, [], opts)).is_ok() {
+    return Err("double response")
+  }
+  if (await io.copy(req.body, writer, 20971520)?) != 20971520 {
+    return Err("short request")
+  }
   await Io.close(req.body)?
   await Io.close(writer)
 }

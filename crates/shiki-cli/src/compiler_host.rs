@@ -354,6 +354,11 @@ pub fn wasip2_source(key: &str) -> Option<&'static str> {
         // Virtual clients have explicit lifetimes. The returned body owns
         // its own exchange, so release the temporary client even on cancellation.
         let connect = "await send_stream(await Http.connect(address)?, req, options)";
+        // Cancellation can land in a generic source read while the hidden
+        // writer is idle. Successful finish_upload renews the key first.
+        let upload = "let body = await start_upload(client, method, path, headers, options)?";
+        assert_eq!(web.matches(upload).count(), 1);
+        let web = web.replace(upload, &format!("{upload}\n  defer {{ let _ = await abort_stream(body) }}"));
         let respond = "pub async fn respond_whole(";
         assert_eq!(web.matches(connect).count(), 1);
         let (prefix, whole) = web.split_once(respond).unwrap();

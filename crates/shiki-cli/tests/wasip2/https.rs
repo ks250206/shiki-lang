@@ -602,9 +602,11 @@ fn body_limits_deadlines_and_cancellation_release_bounded_handles() {
             program(&g, proxy, include_str!("body_limits.shiki"));
             let (calls, server) = run(&g, proxy, "stream");
             assert!(server.matches("stalled upload").count() >= 2, "{server}");
-            assert_eq!(calls.matches("hook https api.test /idle\n").count(), 52);
+            assert_eq!(calls.matches("hook https api.test /idle\n").count(), 102);
+            assert_eq!(calls.matches("hook https api.test /no-read\n").count(), 53);
             assert_eq!(calls.matches("hook https api.test /events\n").count(), 50);
-            assert!(calls.ends_with("hook https api.test /lines\n"));
+            assert_eq!(calls.matches("hook https api.test /lines\n").count(), 33);
+            assert!(calls.ends_with("hook https api.test /\n"));
         }
     }
 }

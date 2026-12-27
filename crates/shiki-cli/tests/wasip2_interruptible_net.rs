@@ -120,6 +120,7 @@ fn answer(stream: TcpStream, (events, changed): &(Mutex<Events>, Condvar)) -> st
             reply(&mut out, b"opened")?;
         }
         "/hello" => reply(&mut out, b"hello")?,
+        "/lines" => reply(&mut out, "\r\n雪\r\ny!z".as_bytes())?,
         "/duplex" => {
             let mut buf = [0; 3];
             input.read_exact(&mut buf)?;
