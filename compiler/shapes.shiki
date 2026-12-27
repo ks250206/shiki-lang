@@ -99,6 +99,10 @@ pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 // lower.ENUM_SET_PRELUDE. Otherwise report the missing type for a retry.
 const ENUM_SET: String = "<prelude>.WgEnumSet"
 
+// A private nominal shape per row declaration, with the row's generic
+// parameters. The row itself is reserved first by reserve (ADR 0460).
+pub const SOA: String = "@Soa:"
+
 fn key(t: Ty) -> String {
   match t {
     Ty.TyCell(_) => "$Cell",
@@ -113,6 +117,7 @@ fn key(t: Ty) -> String {
     Ty.TyNamed("Complex", args) if args == [Ty.TyF64] => "@Complex",
     Ty.TyNamed("Complex", args) if args.len() == 1 && units.dim(args[0]) != "" => "@ComplexQuantity",
     Ty.TyNamed("Mutex", args) if !args.is_empty() => "@Mutex",
+    Ty.TyNamed("Soa", rows) if rows.len() == 1 => SOA + key(rows[0]),
     // Celsius and Fahrenheit values are stored, and shown, in Kelvin.
     // F32 quantities use `@quantity_f32:` so their record holds `ir.Ty.F32`
     // while preserving `@quantity:` unchanged for Edition 2026 F64 quantities.
@@ -578,7 +583,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       return Ok(ir.Ty.Adt(id, []))
     }
     let mut args: Array[ir.Ty] = []
-    for a in types.parts(t) { args = args.push(lower(table, a, generics, at)?) }
+    let parts = match t { Ty.TyNamed("Soa", rows) if rows.len() == 1 => types.parts(rows[0]), _ => types.parts(t) }
+    for a in parts { args = args.push(lower(table, a, generics, at)?) }
     return Ok(ir.Ty.Adt(id, args))
   }
   if let Ty.TyNamed("Tensor", args) = t { if args.len() >= 2 { checked_nats(table, t, at)? } }
@@ -672,6 +678,16 @@ fn host_record(name: String) -> Array[(String, ir.Ty)] {
 }
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
+  if let Some(row) = name.strip_prefix(SOA) {
+    let source = table.items[table.ids.get(row).unwrap()]
+    let mut columns: Array[ir.Field] = []
+    if let ir.Shape.Record(fs) = source.shape {
+      for f in fs { columns = columns.push(ir.Field { ty: ir.Ty.Array(f.ty), ..f }) }
+    }
+    // Keep a length even for a row with no fields.
+    columns = columns.push(ir.Field { item: generated("@len"), ty: ir.Ty.Int })
+    return Ok(ir.Adt { item: generated(name), shape: ir.Shape.Record(columns), ..source })
+  }
   if name == "$Cell" {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]), affine: false })
   }

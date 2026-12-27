@@ -1145,6 +1145,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0456](specification/0456-wasm-numeric-providers-linear-safetensors.md) | Wasm 3 ターゲットの密行列・PDE・Safetensors と数値許容誤差 |
 | [ADR 0458](specification/0458-wasip2-tcp-connect-handles.md) | WASI 0.2 の TCP 接続ハンドル、期限・取消とリソース解放 |
 | [ADR 0459](specification/0459-wasip2-hostname-https-and-web-client.md) | WASI 0.2 のホスト名限定 HTTPS 権限と std.web クライアント（提案） |
+| [ADR 0460](specification/0460-soa-shared-core-lowering.md) | `Soa[T]` の列指向表現と Native・Wasm 3 種の共有 Core lowering |
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 | [ADR 0462](specification/0462-select-order.md) | `Task.select` は待たずに完了した先頭の枝を選ぶ |
 | [ADR 0463](specification/0463-wasip2-http-body-streaming.md) | WASI 0.2 の HTTP 本文ストリーミング、SSE とプロキシの中断処理 |
