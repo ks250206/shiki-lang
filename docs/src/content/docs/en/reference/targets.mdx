@@ -127,6 +127,12 @@ Unsupported operations such as matrix factorizations (`inverse`, `determinant`, 
 
 ## Standard library on Wasm
 
+`Soa[T]` stores each field of a concrete struct in its own array. Native Core, both WASI commands, Wasm-GC and synchronous Stage 2 JavaScript share the same lowering for column access, row updates and iteration.
+
+All three Wasm targets support dense `Linear.solve`, `least_squares`, `svd` and `eig`, as well as CSR, banded systems, iterative solvers and diffusion. Wasm-GC uses `shiki:science` for direct calls and for `dense.exchange` in `std.pde` and `std.sparse`. Sparse direct factorization and the direct mean-zero solver are unavailable on GC.
+
+`std.safetensors` reads F32 and F64 weights in memory. Both WASI commands can also read a granted file. On GC, pass the bytes in memory. The raw CNN parameter codec works on all three targets. Typed CNN checkpoints, training and `Eis.fit` remain unsupported.
+
 `wasm-gc`, `wasm` and `wasip2` generate the compute-only standard library directly. It covers strings and Unicode, `F64` math, printing and parsing, fixed-width and 128-bit integers, quantities and complex numbers, collections, the columnar data of `std.data`, `std.hash`, `std.crypto`, `std.exact`, `std.regex`, the calendar of `std.time`, `std.compress`, `std.image`, and in-memory Parquet, TIFF, NetCDF and Zarr. Results match the interpreter, including error messages. The one exception is the column of a runtime error inside an f-string.
 
 Most of this runs inside the module, including strings, math and columnar data. For the rest, `wasm` and `wasip2` link only the provider that a program reaches, and `wasm-gc` imports only the capability it uses, such as `shiki:compress` or `shiki:crypto`. One call to compression, cryptography, image or hash operations accepts up to 16 MiB. Native `std.compress` accepts 64 MiB.
@@ -172,7 +178,7 @@ An example `policy.json` grants read access to an existing directory relative to
 {"read_root":"data","environment":["LANG"],"clock":true}
 ```
 
-Use `create_root` for new files and directories, `modify_root` for rename and removal, and `"random": true` for `Random.bytes`. Build checks a supplied policy. File roots, environment values and clock and random permissions stay outside the artifact. Pass the policy again to run or bench. A standalone runtime must supply its own preopens and grant variables. Standard streams and arguments are available without a policy. Published commands report success or failure. `shiki run` preserves numeric exit codes through Wasmtime's `cli-exit-with-code` extension. See [ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md).
+Use `create_root` for new files and directories, `modify_root` for rename and removal, and `"random": true` for `Random.bytes`. Build checks a supplied policy. File roots, environment values and clock and random permissions stay outside the artifact. Pass the policy again to run or bench. A standalone runtime must supply its own preopens and grant variables. Standard streams and arguments are available without a policy. Published commands normally report success or failure. Commands using a static `cli.parse` schema require `wasi:cli/exit@0.2.12` for numeric exit codes. `shiki run` preserves numeric exit codes through Wasmtime's `cli-exit-with-code` extension. See [ADR 0335](https://github.com/ks250206/shiki-lang/blob/main/specification/0335-wasip2-direct-component-target.md).
 
 ## Files, streams and terminals on WASI
 
@@ -180,7 +186,7 @@ Use `create_root` for new files and directories, `modify_root` for rename and re
 
 The policy also accepts `temp` in `files`, `file_limit`, `timeout_ms` and `"system": ["platform"]`. Paths that are absolute or contain `..`, a backslash or `:` are rejected, and so are links that leave the granted directory.
 
-WASI cannot start processes, deliver signals or report the host name, PID, working directory or home directory. These calls are `SHK-B001` at their position. So are `Task.join` and `Task.timeout` around host operations. [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) lists each operation with the reason.
+WASI cannot start processes, deliver signals or report the host name, PID, working directory or home directory. The compiler reports `SHK-B001` at the call site, including inside `Task.join` and `Task.timeout`. [ADR 0358](https://github.com/ks250206/shiki-lang/blob/main/specification/0358-wasi-host-operations.md) lists each operation with the reason.
 
 ## Serve a WASI 0.2 HTTP component
 
@@ -192,6 +198,8 @@ With a public `handle` and no `main`, the same target exports `wasi:http/incomin
 shiki build handler.shiki --target wasip2 -o handler.wasm
 wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
 ```
+
+Commands and socket-enabled handlers support persistent outbound `Tcp.connect` streams. Both command and HTTP components support `std.web` clients, HTTP body streaming and SSE. Grant HTTPS by exact hostname in `https_hosts`. See the [HTTP and TCP policy examples](../http/#outbound-tcp-and-https). Preview 1 rejects network operations with `SHK-B001`.
 
 Outbound operations require `Async` and `Network`. Build and run embed the destinations allowed by `--policy` in the guest. Rebuild after changing them. The default denies all destinations. Standalone hosts must also enable the required services, for example `wasmtime run -S http,inherit-network,allow-ip-name-lookup app.wasm` for a command using all three. Only grant ambient network access to trusted output. See [ADR 0337](https://github.com/ks250206/shiki-lang/blob/main/specification/0337-wasi-http-and-sockets-components.md).
 
@@ -259,10 +267,10 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | Random access to files (`io.read_at`, `io.seek`, `io.position`, `fs.write_at`) | ✅ (`--policy`) | ✅ (`--policy`; on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Streaming compression and archives (`compress.gzip_reader`, `archive.tar_reader`, …) | ✅ | ✅ (on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅ (Node.js, `environment` grant) | ❌ | ❌ |
-| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
-| `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
-| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` and Node.js `Http.request` with a `network` grant) | ❌ | ❌ |
-| TCP servers (`Tcp.listen`, `Tcp.accept`, `Tcp.read_exact`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Node.js) | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ✅ | ✅ | ✅ (CLI) | ❌ | ✅ (Node.js) | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ⚠️ (HTTP, HTTPS, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` and Node.js `Http.request` with a `network` grant) | ❌ | ❌ |
+| TCP servers (`Tcp.listen`, `Tcp.accept`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2, only `Sys.*` on Windows](../../guide/build/#host-operations-and-policies)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
 | `extern "C"` calls ([output arrays, up to 8 parameters](../../guide/async/#calling-a-c-library-from-a-native-executable)) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |

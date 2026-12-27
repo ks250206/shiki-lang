@@ -200,6 +200,14 @@ function protocolModule(proto) {
   }
 }
 
+// ADR 0456. Both WASI command worlds link the Rust science provider.
+const DENSE = full('密行列の連立方程式、最小二乗法、SVD、固有値分解に対応', 'Dense solves, least squares, SVD and eigendecomposition.')
+const SOLVES = full('密行列の連立方程式と最小二乗法に対応', 'Dense linear solves and least squares.')
+const GC_DENSE = full('密行列の計算には shiki:science の許可が必要', 'Dense linear algebra requires shiki:science.')
+const ITERATIVE = partial('CSR・COO、帯行列、CG、BiCGSTAB に対応', 'Supports CSR, COO, banded systems, CG and BiCGSTAB.')
+const GRID = partial('ラプラシアン、反復法による Poisson 方程式の解法と拡散の時間発展に対応', 'Laplacians, iterative Poisson solves and diffusion time stepping.')
+const WEIGHTS = partial('メモリ上の F32・F64 と許可されたファイルの読み込みに対応。型付き CNN 保存は未対応', 'Loads F32 and F64 weights from memory or granted files. Typed CNN checkpoints are unsupported.')
+
 // Per-module target overrides.
 // Modules not listed in OVERRIDES fall back to purePortable() ONLY if verified pure.
 const MODULE_OVERRIDES = {
@@ -216,9 +224,11 @@ const MODULE_OVERRIDES = {
   uncertain: bundledPortable(),
   optimize: bundledPortable(),
   linalg: bundledPortable({
+    wasm: DENSE, wasip2: DENSE, wasm_gc: GC_DENSE,
     js: full('完全対応（Linear.svd / Linear.eig は JS linalg.mjs で実装。eigh / eigh_complex 系は全ターゲット共通の Shiki 実装）', 'Full support (Linear.svd / Linear.eig implemented in JS linalg.mjs; eigh / eigh_complex and their eigenvalue-only forms are the same Shiki code on every target)'),
   }),
   numpy: bundledPortable({
+    wasm: SOLVES, wasip2: SOLVES, wasm_gc: GC_DENSE,
     js: full('完全対応（Linear.solve / Linear.least_squares は JS linalg.mjs で実装）', 'Full support (Linear.solve / Linear.least_squares implemented in JS linalg.mjs)'),
   }),
   interp: bundledPortable(),
@@ -227,13 +237,16 @@ const MODULE_OVERRIDES = {
   gp: bundledPortable(),
   learn: bundledPortable(),
   sparse: bundledPortable({
+    wasm: ITERATIVE, wasip2: ITERATIVE,
+    wasm_gc: partial('shiki:science で CSR・COO、帯行列、CG、BiCGSTAB に対応。疎行列の直接分解は未対応', 'shiki:science supports CSR, COO, banded systems, CG and BiCGSTAB. Sparse direct factorization is unsupported.'),
     js: {
       ...partial('CSR・行列ベクトル積・帯行列・反復法に対応。疎 LU・Cholesky は未対応', 'CSR, matrix-vector products, banded and iterative solvers. No sparse LU or Cholesky.'),
       operations: { mul: 'full', cholesky: 'no', lu: 'no' },
     },
   }),
   pde: bundledPortable({
-    wasip2: partial('laplacian1d に対応', 'Supports laplacian1d'),
+    wasm: GRID, wasip2: GRID,
+    wasm_gc: partial('shiki:science でラプラシアン、拡散と反復解法に対応。平均ゼロの直接解法は未対応', 'shiki:science supports Laplacians, diffusion and iterative solves. The direct mean-zero solver is unsupported.'),
     js: no('未対応（Linear.evolve / laplacian / mean_zero_* は JS 未実装）', 'Unsupported (Linear.evolve / laplacian / mean_zero_* not lowered to JS)'),
   }),
   eis: bundledPortable({
@@ -352,6 +365,8 @@ const MODULE_OVERRIDES = {
     js: no('未対応（Raster.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Raster.* / Cnn.* builtins are not lowered to JS)'),
   }),
   safetensors: cargoFeatureModule('safetensors', {
+    wasm: WEIGHTS, wasip2: WEIGHTS,
+    wasm_gc: partial('shiki:science でメモリ上の F32・F64 と生の CNN パラメーターに対応。ファイルと型付きチェックポイントは未対応', 'shiki:science supports in-memory F32 and F64 weights and raw CNN parameters. Files and typed checkpoints are unsupported.'),
     js: no('未対応（Safetensors.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Safetensors.* / Cnn.* builtins are not lowered to JS)'),
   }),
   nanoid: cargoFeatureModule('entropy', {
@@ -446,10 +461,11 @@ const MODULE_OVERRIDES = {
   // ---- CLI / EventStore / Host-I/O modules ----
   cli: {
     interpreter: full('完全対応（型付き引数解析 cli.parse・補完・終了コード）', 'Full support (typed arg parsing cli.parse, completions, exit codes)'),
-    native: partial('一部対応（Cli.args / stderr / exit は対応。cli.parse はインタプリタ専用: ADR 0209）', 'Partial (Cli.args / stderr / exit work; cli.parse is interpreter-only per ADR 0209)'),
-    wasm: partial('一部対応（直接出力の引数・標準入出力・終了状態）', 'Partial (arguments, standard streams and exit on the direct backend)'),
-    wasm_gc: WASM_GC_NO,
-    js: partial('一部対応（Node.js で Cli.args のみ。cli.parse は未実装）', 'Partial (Node.js Cli.args only; cli.parse unsupported)'),
+    native: partial('静的な cli.parse、行入力、標準エラー出力と終了コードに対応', 'Static cli.parse schemas, line input, stderr and exit codes.'),
+    wasm: partial('コマンドの cli.parse、標準入出力と終了コードに対応', 'Command cli.parse, standard streams and exit codes.'),
+    wasip2: partial('コマンドの cli.parse には wasi:cli/exit@0.2.12 が必要。HTTP ハンドラーは対象外', 'Typed commands require wasi:cli/exit@0.2.12. HTTP handlers have no cli.parse.'),
+    wasm_gc: outside('Cli.args がないため cli.parse は SHK-B001', 'cli.parse reports SHK-B001 because Cli.args is unavailable.'),
+    js: partial('Node.js コマンドで cli.parse、行入力、標準エラー出力と終了コードに対応', 'Node.js commands support cli.parse, line input, stderr and exit codes.'),
     playground: no('未対応', 'Unsupported'),
     browser: no('未対応', 'Unsupported'),
   },
@@ -475,8 +491,8 @@ const MODULE_OVERRIDES = {
     native: full('Native Core のネットワークプロバイダ。接続先の許可が必要', 'Native Core network provider with granted destinations'),
     wasm: { status: 'impossible', ja: 'WASI P1 にはソケット接続 API がありません', en: 'WASI P1 has no socket connect API' },
     wasip2: {
-      ...partial('権限付きの tcp_exchange と dns_resolve に対応。tcp_connect・tcp_connect_tls・ws_connect は SHK-B001', 'Granted tcp_exchange and dns_resolve work. tcp_connect, tcp_connect_tls and ws_connect fail with SHK-B001.'),
-      operations: { tcp_exchange: 'full', dns_resolve: 'full', tcp_connect: 'no', tcp_connect_tls: 'no', ws_connect: 'no' },
+      ...partial('コマンドとソケット対応ハンドラーで DNS、tcp_exchange、持続的な tcp_connect に対応。TLS ソケット・待ち受け・WebSocket は対象外', 'Commands and socket-enabled handlers support DNS, tcp_exchange and persistent tcp_connect streams. No TLS sockets, listeners or WebSockets.'),
+      operations: { tcp_exchange: 'full', dns_resolve: 'full', tcp_connect: 'full', tcp_connect_tls: 'no', ws_connect: 'no' },
     },
   }),
   process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)', {
@@ -498,7 +514,8 @@ const MODULE_OVERRIDES = {
   web: {
     interpreter: full('完全対応（HTTP/1.1・HTTP/2 サーバ/クライアント、本文ストリーミング・SSE、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。HTTP/3 は http3 機能有効時のみ。--policy 要）', 'Full support (HTTP/1.1 & HTTP/2 servers/clients, streamed bodies & SSE, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; HTTP/3 behind the `http3` Cargo feature; requires --policy)'),
     native: full('完全対応（--pipeline core で単体実行ファイルに対応。HTTP/1.1・HTTP/2 の本文ストリーミング・SSE を含む。HTTP/3 は http3 機能有効時のみ。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core, including streamed HTTP/1.1 and HTTP/2 bodies & SSE; HTTP/3 behind the `http3` Cargo feature; requires --policy; gzip auto-decompress bundles compress)'),
-    wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
+    wasm: { status: 'impossible', ja: 'WASI P1 には HTTP 通信機能がありません', en: 'Preview 1 has no HTTP transport.' },
+    wasip2: partial('HTTP、https_hosts で許可した HTTPS、本文ストリーミング、SSE と受信ハンドラーに対応。IP 固定と待ち受けは対象外', 'HTTP, hostname HTTPS via https_hosts, streaming bodies, SSE and incoming handlers. No IP pinning or guest listeners.'),
     wasm_gc: WASM_GC_NO,
     js: {
       ...partial('Node.js で network の許可がある数値アドレスへの web.request（Http.request）に対応。Https.request は SHK-B001', 'Node.js supports web.request (Http.request) for numeric addresses granted in network. Https.request reports SHK-B001.'),
@@ -543,8 +560,8 @@ const CORE_FULL = new Set(`audio autodiff battery binary bytes cache
   prompt protobuf random regex schema semver serde session signal special
   spectroscopy template test text units url webformat xml`.split(/\s+/))
 // These also need host operations, typed codecs or numerical providers.
-const CORE_PARTIAL = new Set(`ai columnar csv http image linalg log ml nanoid
-  netcdf nn numeric numpy optimize parquet plot retry sparse stats tiff time ui
+const CORE_PARTIAL = new Set(`ai columnar csv http image log ml nanoid
+  netcdf nn numeric optimize parquet plot retry stats tiff time ui
   ulid uncertain uuid vector xps zarr`.split(/\s+/))
 const CORE = full('完全対応（Core として直接生成）', 'Full support (generated directly from Core)')
 const CORE_SOME = partial(
@@ -553,13 +570,10 @@ const CORE_SOME = partial(
 )
 const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
 const COMMAND_MODULES = {
-  safetensors: no('すべての読み書きに未対応の Safetensors 組み込みが必要', 'All loaders and writers require unsupported Safetensors intrinsics.'),
-  web: no('std.web はコマンド・ハンドラー出力では使えません。HTTP 本文のストリーミングは #649 で扱います', 'std.web is unavailable in command and handler output. Streamed HTTP bodies are tracked in #649.'),
-  http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
+  http: partial('Request・Response・ヘッダーと HTTP ハンドラーに対応。本文ストリーミングと SSE は std.web を参照', 'Request, Response, headers and HTTP handlers. See std.web for body streaming and SSE.'),
   fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除。write_at は未実装）', 'Partial (read, create, list, rename and remove under granted roots; no write_at)'),
   io: partial('一部対応（ファイルと標準入出力のストリーム。read_at・seek・position は未実装）', 'Partial (file and standard streams; no read_at, seek or position)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
-  cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
 }
 
 export function moduleTargetSupport(slug) {
@@ -576,6 +590,10 @@ export function moduleTargetSupport(slug) {
 }
 
 export function builtinTargetSupport(typeName) {
+  if (typeName === 'Soa') {
+    const columns = full('共有 Core で列アクセス、行の更新と走査に対応', 'Shared Core supports column access, row updates and iteration.')
+    return purePortable({ native: columns, wasm: columns, wasip2: columns, wasm_gc: columns, js: columns })
+  }
   if (typeName === 'EnumSet') {
     const command = partial('宣言順で走査。所属判定には in の代わりに contains を使用', 'Iterates in declaration order. Use contains for membership. The in operator reports SHK-B001.')
     return purePortable({

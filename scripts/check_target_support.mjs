@@ -144,13 +144,17 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
       errors.push('plot/' + column + ': review Plot.paper support')
   }
   // The wrapper must call the operation the WASI scheduler actually lowers.
-  const network = read('compiler/async_sm.shiki').match(/const WASI_NETWORK:[^=]+= \[([^\]]+)\]/)?.[1]
-  if (!network) errors.push('missing WASI network allowlist')
+  const wasi = read('compiler/wasi_host.shiki')
+  const tcp = wasi.match(/const TCP:[^=]+= \[([^\]]+)\]/)?.[1]
+  const network = wasi.match(/fn network\([^}]+}/)?.[0]
+  if (!tcp || !network?.includes('TCP.contains(name)')) errors.push('missing WASI network allowlist')
+  evidence('compiler/async_sm.shiki', 'wasi_host.network(name)')
   for (const [wrapper, builtin] of [['dns_resolve', 'Dns.resolve'], ['tcp_exchange', 'Tcp.exchange'],
     ['tcp_connect', 'Tcp.connect'], ['tcp_connect_tls', 'Tcp.connect_tls'], ['ws_connect', 'WebSocket.connect']]) {
     const body = read('crates/shiki-syntax/std/net.shiki').split('fn ' + wrapper + '(')[1]?.split('}\n')[0]
     if (!body?.includes('await ' + builtin + '(')) errors.push('net: missing wrapper for ' + builtin)
-    operation('net', 'wasip2', wrapper, network?.includes('"' + builtin + '"') ? 'full' : 'no')
+    const supported = [tcp, network].some(group => group?.includes('"' + builtin + '"'))
+    operation('net', 'wasip2', wrapper, supported ? 'full' : 'no')
   }
   evidence(tests + 'wasi_http_sockets.rs', 'await Dns.resolve(')
   evidence(tests + 'javascript.rs', 'unsupported on the js target: Tcp.exchange')
@@ -158,11 +162,37 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   evidence('crates/shiki-providers/src/crypto.rs', '"aes256gcm_seal"')
   evidence(tests + 'fixtures/native_basic/compress.shiki', 'crypto.aes256gcm_seal(')
   expect('crypto', 'native', 'full')
-  for (const column of ['wasm', 'wasip2']) {
-    expect('safetensors', column, 'no')
-    const inference = rows.get('examples/inference/main.shiki@' + targets[column])
-    if (inference?.status !== 'gap' || !inference.reason?.includes('Safetensors.load'))
-      errors.push('safetensors/' + column + ': review loader support')
+  for (const [column, target] of Object.entries(targets)) {
+    for (const slug of ['sparse', 'pde', 'safetensors']) expect(slug, column, 'partial')
+    for (const slug of ['linalg', 'numpy']) expect(slug, column, 'full')
+    for (const path of ['tests/conformance/soa.shiki', 'tests/conformance/soa-direct.shiki',
+      'tests/wasm-matrix/gaps/provider-linear.shiki', 'tests/conformance/std-linalg-dense.shiki',
+      'tests/science-core/svd.shiki', 'examples/pde/diffusion.shiki', 'examples/pde/main.shiki', 'examples/pde/poisson.shiki'])
+      passed(path + '@' + target)
+    if (column !== 'wasm_gc') {
+      passed('examples/inference/main.shiki@' + target)
+      passed('examples/cli-tool.shiki@' + target)
+    }
+  }
+  for (const column of ['native', 'js', ...Object.keys(targets)]) {
+    if (builtin('Soa')[column]?.status !== 'full') errors.push('Soa/' + column + ': expected full')
+    expect('cli', column, column === 'wasm_gc' ? 'out_of_scope' : 'partial')
+  }
+  const cli = rows.get('examples/cli-tool.shiki@wasm-gc')
+  if (cli?.category !== 'intentional_unsupported' || cli.status !== 'pass' ||
+      cli.build?.diagnostic?.code !== 'SHK-B001' || !cli.build.diagnostic.message.includes('Cli.args'))
+    errors.push('cli/wasm_gc: missing Cli.args refusal')
+  expect('web', 'wasip2', 'partial')
+  expect('web', 'wasm', 'impossible')
+  expect('safetensors', 'js', 'no')
+  evidence('compiler/wasmgc.shiki', '"host.science"')
+  evidence(tests + 'wasip2/https.rs', 'https_hosts')
+  evidence(tests + 'wasip2/body.shiki', 'web.request_stream(')
+  evidence(tests + 'wasip2/body_proxy.shiki', 'web.StreamIncoming')
+  for (const name of ['Linear.solve', 'Linear.least_squares', 'Linear.svd', 'Linear.eig', 'Linear.evolve',
+    'Linear.laplacian', 'Linear.cg', 'Safetensors.load', 'Safetensors.save_cnn', 'Safetensors.load_cnn']) {
+    evidence('compiler/compute_std.shiki', name + ' ')
+    evidence('crates/shiki-cli/src/backend/wasmgc/compute.mjs', name + ' ')
   }
   for (const column of ['wasm_gc', 'js']) expect('sys', column, 'partial')
   for (const helper of ['signal_number', 'exit_status'])
