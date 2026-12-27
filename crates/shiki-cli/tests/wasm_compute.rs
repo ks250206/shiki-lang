@@ -893,6 +893,95 @@ fn imports(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn integer_text_boundaries() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("integers.shiki");
+    fs::write(
+        &path,
+        r#"fn main() effects { Console } {
+  for i in [0, 1, -1, 9, 10, -9, -10, 999999999, Int.MAX, Int.MIN] {
+    println(i)
+    let s = i.to_string()
+    println((s, s.len(), s.get(0), format("k={},v={}", i, i), f"k={i},v={i}"))
+  }
+}"#,
+    )
+    .unwrap();
+    parity(&path, 0);
+}
+
+#[test]
+fn integer_text_without_host_capture() {
+    use wasmparser::{Operator, Parser, Payload, TypeRef};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("format.shiki");
+    let artifact = tmp.path().join("format.wasm");
+    // No console output. An observable checksum keeps all conversions live.
+    for expression in [
+        r#"format("k={},v={}", i, v)"#,
+        r#"f"k={i},v={v}""#,
+        r#""k=" + i.to_string() + ",v=" + v.to_string()"#,
+    ] {
+        fs::write(
+            &path,
+            r#"fn main() -> Option[Unit] {
+  let mut sum = 0
+  for i in 0..<80000 {
+    let v = i * 3
+    sum += (EXPRESSION).byte_len()
+  }
+  if sum == 1231850 { Some(()) } else { None }
+}"#
+            .replace("EXPRESSION", expression),
+        )
+        .unwrap();
+        build_gc(&path, &artifact);
+        let bytes = fs::read(&artifact).unwrap();
+        let mut functions = Vec::new();
+        let (mut div, mut rem) = (false, false);
+        for payload in Parser::new(0).parse_all(&bytes) {
+            match payload.unwrap() {
+                Payload::ImportSection(section) => {
+                    for i in section.into_imports().map(Result::unwrap) {
+                        if matches!(i.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
+                            assert_ne!((i.module, i.name), ("shiki:host", "take"), "{expression}");
+                            functions.push((i.module, i.name));
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    for op in body
+                        .get_operators_reader()
+                        .unwrap()
+                        .into_iter()
+                        .map(Result::unwrap)
+                    {
+                        match op {
+                            Operator::Call { function_index }
+                            | Operator::ReturnCall { function_index } => {
+                                assert_ne!(
+                                    functions.get(function_index as usize),
+                                    Some(&("shiki:host", "print")),
+                                    "{expression}"
+                                );
+                            }
+                            Operator::I64DivU => div = true,
+                            Operator::I64RemU => rem = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(div && rem, "{expression}");
+    }
+}
+
 /// ADR 0440. The recurrence imports only direct BigInt operations.
 /// The mixed fixture also exercises the packet path of other exact types.
 #[test]

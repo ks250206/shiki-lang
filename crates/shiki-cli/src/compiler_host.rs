@@ -2390,6 +2390,13 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             }
             let mut runtime = js_runtime();
             runtime.push_str(data);
+            // Hoist a lazy factory after the mapped program. Only static
+            // TOML and YAML codecs need the document packet handler.
+            if data.contains("denseBytes(\"dense.formats\"") {
+                runtime.push_str("\nfunction $formats() {\n");
+                runtime.push_str(&formats_module());
+                runtime.push_str("\nreturn formatPacket;\n}\n");
+            }
             let map_path = output.with_added_extension("map");
             check_output(&map_path)?;
             publish(&output, runtime.as_bytes())?;
@@ -2730,6 +2737,50 @@ pub(crate) fn strip_esm_export(src: &str) -> &str {
         Some(idx) => &src[..=src[..idx].trim_end_matches('\n').len()],
         None => src,
     }
+}
+
+/// Strip relative ES `import ... from "./...";` / `from "../...";` statements
+/// when bundling `wasmgc/host.mjs` and its siblings into a single-file ES module.
+pub fn strip_relative_imports(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut skipping = false;
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if !skipping && trimmed.starts_with("import ") {
+            skipping = true;
+        }
+        if skipping {
+            if trimmed.ends_with(".mjs\";") || trimmed.ends_with(".mjs';") {
+                skipping = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Strip relative ES imports and leading `export ` keywords from an internal
+/// sibling module being inlined into the single-file bundle.
+pub fn inline_esm_helper(src: &str) -> String {
+    let stripped = strip_relative_imports(src);
+    let stripped = stripped.strip_prefix("export ").unwrap_or(&stripped);
+    stripped.replace("\nexport ", "\n")
+}
+
+/// The `shiki:formats` host. The modules behind it go inside its function,
+/// where a program without TOML and YAML never evaluates them.
+pub fn formats_module() -> String {
+    let modules = [
+        include_str!("backend/wasmgc/formatvalues.mjs"),
+        include_str!("backend/javascript/documents.mjs"),
+        include_str!("backend/javascript/yamlread.mjs"),
+    ]
+    .map(strip_esm_export)
+    .concat();
+    inline_esm_helper(include_str!("backend/wasmgc/formats.mjs"))
+        .replace("  //@modules\n", &modules)
 }
 
 /// Shared prefix for Stage 0 and Stage 2. Both source maps count these

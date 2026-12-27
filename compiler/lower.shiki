@@ -930,7 +930,7 @@ fn assigned_type(cx: Context, root: Binding, path: Array[Int]) -> Option[types.T
   for id in path {
     t = match cx.arena[id].kind {
       Syntax.PlaceField(n) => field_type(cx, t, n.text)?,
-      _ => match array_shape(cx, t) { types.Ty.TyArray(item) | types.Ty.TyMap(_, item) => item, types.Ty.TyNamed("Soa", rows) if cx.p.table.builtin_soa => rows[0], _ => return None },
+      _ => match array_shape(cx, t) { types.Ty.TyArray(item) | types.Ty.TyMap(_, item) | types.Ty.TyEnumMap(_, item) => item, types.Ty.TyNamed("Soa", rows) if cx.p.table.builtin_soa => rows[0], _ => return None },
     }
   }
   Some(t)
@@ -1774,11 +1774,14 @@ fn update_array(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: Str
 }
 
 // One step of a place: a field, an array index or a Map key.
-struct PlaceStep { span: ir.Span, container: Ty, item: Ty, key: Int, map: Option[(types.Ty, types.Ty)] }
+struct PlaceStep { span: ir.Span, container: Ty, item: Ty, key: Int, map: Option[types.Ty] }
 
 // Read what a step selects. A Map needs the entry, as an array needs the index.
 fn read_step(cx: Context, s: State, step: PlaceStep, base: Int) -> Out {
-  if let Some((k, v)) = step.map {
+  if let Some(types.Ty.TyEnumMap(k, v)) = step.map {
+    return prelude_apply(cx, s, step.span, "enummap_get", [types.Ty.TyEnumMap(k, v), k], [base, step.key], v)
+  }
+  if let Some(types.Ty.TyMap(k, v)) = step.map {
     let (s, found) = prelude_apply(cx, s, step.span, "map_get", [types.Ty.TyMap(k, v), k], [base, step.key], types.Ty.TyOption(v))?
     return prelude_apply(cx, s, step.span, "map_entry", [types.Ty.TyOption(v), k], [found, step.key], v)
   }
@@ -1818,8 +1821,9 @@ fn keyed(cx: Context, place: Int) -> Bool {
   while cx.arena[id].kind == Syntax.PlaceIndex || is_field_place(cx.arena[id].kind) {
     let owner = cx.arena[id].children[0]
     if cx.arena[id].kind == Syntax.PlaceIndex {
-      if let Ok(types.Ty.TyMap(_, _)) = inferred(cx, owner) {
-        return true
+      match inferred(cx, owner) {
+        Ok(types.Ty.TyMap(_, _)) | Ok(types.Ty.TyEnumMap(_, _)) => return true,
+        _ => (),
       }
     }
     id = owner
@@ -1907,9 +1911,9 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
         match (ty, inferred(cx, node.children[0])) {
           (_, _) if soa_row_type(cx, ty).is_some() => PlaceStep { span, container: ty, item: soa_row_type(cx, ty).unwrap(), key, map: None },
           (Ty.Array(item), _) => PlaceStep { span, container: ty, item, key, map: None },
-          (_, Ok(types.Ty.TyMap(k, v))) => {
+          (_, Ok(types.Ty.TyMap(_, v))) | (_, Ok(types.Ty.TyEnumMap(_, v))) => {
             inserts = op == "=" && receiver.is_none() && id == c[0]
-            PlaceStep { span, container: ty, item: mono.close(cx.p, v, at)?, key, map: Some((k, v)) }
+            PlaceStep { span, container: ty, item: mono.close(cx.p, v, at)?, key, map: Some(inferred(cx, node.children[0])?) }
           },
           _ => return Err(hir.reject(at, "array place")),
         }
@@ -1944,9 +1948,9 @@ fn update_fields(cx: Context, initial: State, at: ir.Span, c: Array[Int], op: St
     let n = steps.len() - k - 1
     let step = steps[n]
     let parent = parents[n]
-    if let Some((key, item)) = step.map {
-      let map = types.Ty.TyMap(key, item)
-      let (end, x) = prelude_apply(cx, state, at, "map_insert", [map, key, item], [parent, step.key, value], map)?
+    if let Some(map) = step.map {
+      let name = match map { types.Ty.TyEnumMap(_, _) => "enummap_set", _ => "map_insert" }
+      let (end, x) = prelude_apply(cx, state, at, name, [map].concat(types.parts(map)), [parent, step.key, value], map)?
       state = end
       value = x
       continue
@@ -4138,7 +4142,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       types.Ty.TyArray(t) => t,
       types.Ty.TySlice(t) => t,
       types.Ty.TySet(t) => t,
-      types.Ty.TyEnumSet(t) => t,
+      types.Ty.TyEnumSet(t) | types.Ty.TyEnumMap(t, _) => t,
       types.Ty.TyMap(t, _) => t,
       types.Ty.TyDeque(t) => t,
       types.Ty.TyHeap(t) => t,
@@ -4152,6 +4156,7 @@ fn iterate(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.Lo
       types.Ty.TyMap(_, _) => prelude_apply(cx, s, extent, "map_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TySet(_) => prelude_apply(cx, s, extent, "set_for_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyDeque(_) => prelude_apply(cx, s, extent, "deque_for_items", [input], [seq], types.Ty.TyArray(item))?,
+      types.Ty.TyEnumMap(_, _) => cfg.emit(s, extent, Ty.Array(mono.close(cx.p, item, extent)?), Op.Field(seq, 0)),
       types.Ty.TyEnumSet(_) => prelude_apply(cx, s, extent, "enumset_items", [input], [seq], types.Ty.TyArray(item))?,
       types.Ty.TyHeap(_) => prelude_apply(cx, s, extent, heap_method(cx, "for_items"), [input], [seq], types.Ty.TyArray(item))?,
       _ => (s, seq),
@@ -6188,8 +6193,7 @@ fn every_case(cx: Context, initial: State, at: ir.Span, result: types.Ty) -> Out
     s = next
     cases = cases.push(value)
   }
-  let (ready, all) = emit(cx, s, at, Ty.Array(ty), Op.Array(cases))?
-  prelude_apply(cx, ready, at, "enumset_from_array", [types.Ty.TyArray(key)], [all], result)
+  emit(cx, s, at, Ty.Array(ty), Op.Array(cases))
 }
 
 fn unsigned_text(cx: Context, s: State, at: ir.Span, value: Int) -> Out {
@@ -6257,6 +6261,7 @@ fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -
         types.Ty.TyResult(_, _) => "text_result",
         types.Ty.TyArray(_) => "text_array",
         types.Ty.TyMap(_, _) => "text_map",
+        types.Ty.TyEnumMap(_, _) => "text_enummap",
         types.Ty.TySet(_) => "text_set",
         types.Ty.TyDeque(_) => "text_deque",
         types.Ty.TyHeap(_) => "text_heap",
@@ -6510,6 +6515,11 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
       let (s, items) = prelude_apply(cx, s, at, "set_to_array", [t], [value], types.Ty.TyArray(item))?
       return items_text(cx, s, at, item, items, "Set{", "}", how)
     },
+    types.Ty.TyEnumMap(k, v) => {
+      let entry = types.tuple([k, v])
+      let (s, items) = prelude_apply(cx, s, at, "enummap_items", [t], [value], types.Ty.TyArray(entry))?
+      return items_text(cx, s, at, entry, items, "EnumMap{", "}", how)
+    },
     types.Ty.TyMap(k, v) => {
       let entry = types.Ty.TyNamed(types.TUPLE, [k, v])
       let (s, items) = prelude_apply(cx, s, at, "map_items", [t], [value], types.Ty.TyArray(entry))?
@@ -6563,7 +6573,7 @@ fn items_text(cx: Context, initial: State, at: ir.Span, item: types.Ty, items: I
   let (s, value) = emit(cx, State { current: run, ..s }, at, ty, Op.Index(items, i))?
   let (s, out) = emit(cx, s, at, Ty.String, Op.Concat(i + 1, i + 2))?
   let (s, out) = match item {
-    types.Ty.TyNamed(_, pair) if first == "Map{" => {
+    types.Ty.TyNamed(_, pair) if first == "Map{" || first == "EnumMap{" => {
       let k = pair[0]
       let v = pair[1]
       let (s, key) = cfg.emit(s, at, mono.close(cx.p, k, at)?, Op.Field(value, 0))
@@ -7388,7 +7398,15 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   if cx.p.table.ids.contains_key("<prelude>.WgOr") && target.is_none() {
     if let Some((owner, member)) = n.text.split_once(".") {
       if n.text == "EnumSet.all" && cx.p.by_name.contains_key("<prelude>.enumset_from_array") {
-        return every_case(cx, s, at, result)
+        let (ready, all) = every_case(cx, s, at, result)?
+        return prelude_apply(cx, ready, at, "enumset_from_array", [types.Ty.TyArray(types.parts(result)[0])], [all], result)
+      }
+      if let types.Ty.TyEnumMap(key, _) = result {
+        if owner == "EnumMap" {
+          let (ready, all) = every_case(cx, s, at, result)?
+          let arg = inferred(cx, cx.arena[id].children.last().unwrap())?
+          return prelude_apply(cx, ready, at, "enummap_" + member, [types.Ty.TyArray(key), arg], [all, vs[0]], result)
+        }
       }
       let owner = if owner == "SortedMap" { "Map" } else if owner == "SortedSet" { "Set" } else { owner }
       if cx.p.table.fixed && owner == "BinaryHeap" {
@@ -8572,7 +8590,11 @@ fn aggregate_fields(cx: Context, k: ExprKind, t: Ty, at: ir.Span) -> Result[Arra
   let mut expected: Array[Ty] = []
   if let Ty.Adt(index, args) = t {
     match (k, cx.p.table.items[index].shape) {
-      (ExprKind.Record(ast.RecordKind.Struct, _, _, names), ir.Shape.Record(fields)) | (ExprKind.Record(ast.RecordKind.DefaultStruct, _, _, names), ir.Shape.Record(fields)) => {
+      (ExprKind.Record(ast.RecordKind.Struct, _, owner, names), ir.Shape.Record(fields)) | (ExprKind.Record(ast.RecordKind.DefaultStruct, _, owner, names), ir.Shape.Record(fields)) => {
+        if owner.text == "EnumMap" && cx.p.table.items[index].item.name == "<prelude>::WgEnumMap" {
+          for _ in names { expected = expected.push(args[1]) }
+          return Ok(expected)
+        }
         for name in names {
           let i = field_index(cx, t, name, at)?
           expected = expected.push(verify.subst(fields[i].ty, args))
@@ -11379,6 +11401,19 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Record(ast.RecordKind.Struct, _, _, names) if soa_row_type(cx, t).is_some() => return soa_columns(cx, s, at, t, names, vs),
     ExprKind.Record(form, _, _, given) if form == ast.RecordKind.Struct && given.len() == vs.len() || form == ast.RecordKind.DefaultStruct && cx.p.table.fixed => {
+      if let types.Ty.TyEnumMap(key, item) = inferred(cx, id)? {
+        // The expressions have already run in source order. Only the slots
+        // in the resulting array are permuted.
+        let (s, keys) = every_case(cx, s, at, inferred(cx, id)?)?
+        let mut items = vs
+        let key_ty = mono.close(cx.p, key, at)?
+        for (i, name) in given.iter().enumerate() {
+          let slot = variant(cx, key_ty, name.split(".").last().unwrap()).ok_or(hir.reject(at, "EnumMap key"))?
+          items[slot] = vs[i]
+        }
+        let (s, values) = emit(cx, s, at, Ty.Array(mono.close(cx.p, item, at)?), Op.Array(items))?
+        return emit(cx, s, at, t, Op.Record([(0, keys), (1, values)]))
+      }
       let (s, names, vs) = if form == ast.RecordKind.Struct { (s, given, vs) } else { defaulted(cx, s, at, inferred(cx, id)?, given, vs)? }
       let mut fields: Array[(Int, Int)] = []
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, record, names[i], at)?, vs[i])) }
@@ -11407,7 +11442,12 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       let receiver = inferred(cx, c[0])?
       return dispatch_in(cx, s, receiver, "index", "Index", Pick { given: [receiver, inferred(cx, c[1])?], ..any_method() }, vs, t, at)
     },
-    ExprKind.Index => return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1])),
+    ExprKind.Index => {
+      if let types.Ty.TyEnumMap(key, item) = inferred(cx, c[0])? {
+        return prelude_apply(cx, s, at, "enummap_get", [types.Ty.TyEnumMap(key, item), key], vs, item)
+      }
+      return emit(cx, s, site(cx, c[1]), t, Op.Index(vs[0], vs[1]))
+    },
     // A bound or a trait object decides before any builtin or intrinsic
     // method that has the same name.
     ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => {

@@ -299,6 +299,22 @@ static int show(Sink *file, Slot root) {
         continue;
       }
     }
+    // The two arrays share declaration order. Visit their elements as
+    // alternating keys and values so nested values use the ordinary printer.
+    if (v.kind == RECORD && v.u.len == 2 && display_name(v.owner) && !strcmp(display_name(v.owner), "@WgEnumMap")) {
+      if (!c->i) put_string("EnumMap{", file);
+      if (c->i / 2 < project(v, 0).u.len) {
+        if (c->i) put_string(c->i % 2 ? ": " : ", ", file);
+        Slot item = logical_field(project(v, c->i % 2), c->i / 2);
+        ++c->i;
+        stack[++top] = (Cursor){item, 0, NULL, 0};
+        continue;
+      }
+      put_byte('}', file);
+      if (!top) break;
+      --top;
+      continue;
+    }
     int deque = is_deque(v);
     int width = deque ? 1 : tree_width(v);
     if (width) {

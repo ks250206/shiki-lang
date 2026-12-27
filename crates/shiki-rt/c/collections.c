@@ -1935,7 +1935,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // ADR 0148. A cell is an opaque shared handle: count it as one level,
     // never its payload, which can change after construction.
     int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
-    if (shape) ++d;
+    if (!shape && op == RECORD && !strcmp(data, "@WgEnumMap"))
+      d = depth(r[s->ids[1]]);
+    else if (shape) ++d;
     else if (cell || (op == RECORD && (!strcmp(data, "@WgSet") || !strcmp(data, "@WgEnumSet"))))
       d = 1;
     else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))) &&

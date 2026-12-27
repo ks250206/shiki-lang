@@ -95,8 +95,9 @@ fn named_effects(t: Ty) -> Array[String] {
 // that is still open, and one whose type arguments have no end.
 pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 
-// Reserve this shape only when a command or component library links
-// lower.ENUM_SET_PRELUDE. Otherwise report the missing type for a retry.
+// Reserve enum collections only when a command or component links
+// their prelude. Otherwise report the missing type for a retry.
+const ENUM_MAP: String = "<prelude>.WgEnumMap"
 const ENUM_SET: String = "<prelude>.WgEnumSet"
 
 // A private nominal shape per row declaration, with the row's generic
@@ -110,6 +111,7 @@ fn key(t: Ty) -> String {
     Ty.TySet(_) => "<prelude>.WgSet",
     Ty.TyDeque(_) => "<prelude>.WgDeque",
     Ty.TyEnumSet(_) => ENUM_SET,
+    Ty.TyEnumMap(_, _) => ENUM_MAP,
     Ty.TyIter(_) => "<prelude>.WgIter",
     Ty.TyHeap(_) => "<prelude>.WgKeyHeap",
     Ty.TyOption(_) => "Option",
@@ -249,7 +251,7 @@ fn reserve(table: Table, g: resolve.Globals, t: Ty) -> Table {
   }
   let name = heap_key(table, t)
   let mut ids = table.ids
-  if name != "" && name != ENUM_SET && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
+  if name != "" && name != ENUM_SET && name != ENUM_MAP && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
   Table { ids, ..table }
 }
 
@@ -781,6 +783,9 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   if library { table = reserve(table, g, types.tuple([Ty.TyInt, Ty.TyInt])) }
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
+  }
+  if g.records.contains_key(ENUM_MAP) {
+    table = Table { ids: table.ids.insert(ENUM_MAP, table.ids.len()), ..table }
   }
   if g.records.contains_key(ENUM_SET) {
     table = Table { ids: table.ids.insert(ENUM_SET, table.ids.len()), ..table }

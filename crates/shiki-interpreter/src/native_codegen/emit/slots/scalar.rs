@@ -149,6 +149,7 @@ pub(super) fn inlined(
             | Op::Compare(..)
             | Op::Index(..)
             | Op::IsVariant(..)
+            | Op::Intrinsic(Intrinsic::EnumOrdinal, _)
             | Op::ByteLength(_)
             | Op::Field(..)
             | Op::Capture(..)
@@ -1113,6 +1114,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 let count = b.ins().iconst(I32, k);
                 let rotated = b.ins().rotl(word, count);
                 b.ins().uextend(I64, rotated)
+            }
+            Op::Intrinsic(Intrinsic::EnumOrdinal, ref args) => {
+                self.tag(args[0], plan.values[&args[0]])
             }
             Op::Intrinsic(op, ref args) => return Ok(self.intrinsic(op, args)),
             Op::IsVariant(x, k) => {

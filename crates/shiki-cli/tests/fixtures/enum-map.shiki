@@ -1,0 +1,25 @@
+enum Key { Z, A }
+enum One { Only }
+struct Box { id: Int, s: String }
+fn read[T](m: EnumMap[Key, T], k: Key) -> T { m[k] }
+fn main() effects { Console } {
+  let a: EnumMap[Key, String] = EnumMap.filled("hello")
+  let b = a.set(Key.A, "new\n")
+  println((a, b, a == b, read(b, Key.A)))
+  println(format("{}", b))
+  let mut c: EnumMap[Key, Array[Int]] = EnumMap.filled([10, 20])
+  let old = c
+  c[Key.Z][1] += 5
+  println((old, c))
+  let d: EnumMap[Key, Box] = EnumMap.filled(Box { id: 42, s: "ok" })
+  println(d)
+  let e: EnumMap[One, Option[Int]] = EnumMap.filled(Some(4))
+  let nested: EnumMap[Key, EnumMap[One, Option[Int]]] = EnumMap.filled(e)
+  println(nested)
+  let ch = EnumMap.filled[Key, Char]('z')
+  let fl = EnumMap.filled[Key, F64](3.25)
+  let bo = EnumMap.from_fn[Key, Bool](fn(k) { k == Key.Z })
+  println((ch, fl, bo))
+  println((a.entries().collect(), a.keys().collect(), a.values().collect()))
+  for (k, v) in b.iter() { println((k, v)) }
+}

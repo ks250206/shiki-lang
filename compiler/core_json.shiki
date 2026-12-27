@@ -146,6 +146,7 @@ fn intrinsic(name: String) -> String {
     "str.upper" => "StrUpper",
     "str.lower" => "StrLower",
     "value.eq" => "ValueEq",
+    "enum.ordinal" => "EnumOrdinal",
     "value.cmp" => "ValueCmp",
     "value.text" => "ValueText",
     "value.nests" => "ValueNests",

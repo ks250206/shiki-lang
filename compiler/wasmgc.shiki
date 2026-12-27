@@ -1036,7 +1036,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     return -1
   }
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
-  if rest == "Heap" {
+  if rest == "Heap" || rest == "EnumMap" {
     find("items")
   } else if rest == "Set" || rest == "EnumSet" {
     -2
@@ -1161,7 +1161,25 @@ fn string_helper(b: Body, name: String) -> (Body, Int) {
   }
   let t = index_of(b.t, ir.Ty.String)
   let st = value_of(b.t, ir.Ty.String)
-  let (sig, locals, code) = if name == "take" {
+  let (sig, locals, code) = if name == "int_to_string" {
+    // Keep the magnitude unsigned, including the bit pattern of Int.MIN.
+    // Locals: magnitude, counting copy, sign, write position, output.
+    let n = raw_get(0)
+    let q = raw_get(1)
+    let sign = raw_get(2)
+    let pos = raw_get(3)
+    let out = raw_get(4)
+    let div10 = flat([i64c(10), [0x80]])
+    let ops = flat([
+      n, i64c(0), I64_LT_S, ltee(2), IF, i64c(0), n, I64_SUB, lset(0), END,
+      sign, lset(3), n, lset(1),
+      LOOP, pos, i32c(1), I32_ADD, lset(3), q, div10, ltee(1), i64c(0), I64_NE, br_if(0), END,
+      pos, new_text(b.x, t), lset(4),
+      LOOP, out, pos, i32c(1), I32_SUB, ltee(3), n, i64c(10), [0x82], I32_WRAP, i32c(48), I32_ADD, array_set(t),
+      n, div10, ltee(0), i64c(0), I64_NE, br_if(0), END,
+      sign, IF, out, i32c(0), i32c(45), array_set(t), END, out, AS_NON_NULL, END])
+    (func_type([Val.I64], [st]), [(1, Val.I64), (2, Val.I32), (1, nullable(st))], ops)
+  } else if name == "take" {
     let ops = flat([i32c(-1), imported(b.x, "take"), ltee(1), new_text(b.x, t), lset(0), BLOCK, LOOP, raw_get(2), raw_get(1), I32_GE_U, br_if(1), raw_get(0), raw_get(2), raw_get(2), imported(b.x, "take"), array_set(t), raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(0), AS_NON_NULL, END])
     (func_type([], [st]), [(1, nullable(st)), (2, Val.I32)], ops)
   } else if name == "str.bytes" {
@@ -2136,6 +2154,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       if name == "f64.bits" {
         return Ok(put(get(b, xs[0]), [I64_REINTERPRET]))
       }
+      if name == "enum.ordinal" {
+        return Ok(put(get(b, xs[0]), [read(idx(b, xs[0]), 0), I64_EXTEND_U]))
+      }
       if name == "value.eq" || name == "value.cmp" {
         let eq = name == "value.eq"
         let (next, f) = structural(b, local_ty(b, xs[0]), eq, span)?
@@ -2158,6 +2179,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let op = if name == "f64.parse" { 32 } else { 33 }
         let parsed = put(get(next, xs[0]), [i32c(0), call(show), i32c(op), double(0), double(0), imported(b.x, "math")])
         return Ok(if op == 33 { put(parsed, [double(0), compare_op("ne", true)]) } else { parsed })
+      }
+      if name == "value.text" && local_ty(b, xs[0]) == ir.Ty.Int {
+        let (ready, convert) = string_helper(b, "int_to_string")
+        return Ok(put(get(ready, xs[0]), [call(convert)]))
       }
       if name == "trap.text" || name == "value.text" || name == "f64.text" {
         let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
@@ -4191,6 +4216,25 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot, h), ..b.x }, ..b }, id))
 }
 
+// The stack holds an array and an index, including for EnumMap slots.
+fn print_element(start: Body, e: ir.Ty, span: ir.Span) -> Result[(Body, Array[Int]), Unsupported] {
+  let mut b = start
+  let mut o: Array[Int] = []
+  if pair(b.p, e) {
+    let (next, load) = pair_access(b, e, false)
+    b = next
+    o = o.concat(call(load))
+  } else {
+    o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
+    if e == ir.Ty.F32 { o = o.push(0xbb) }
+    if index(b.t, e).is_some() { o = o.concat(AS_NON_NULL) }
+  }
+  let (b2, show) = printer(b, e, span)?
+  b = b2
+  o = o.concat(flat([i32c(1), nested_call(b, e, show)]))
+  Ok((b, o))
+}
+
 // One printer per reachable type. Reserve its index before descending
 // into fields so recursive values call the same printer.
 fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsupported] {
@@ -4275,6 +4319,18 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       // The other collections of the prelude hold their items in order.
       if let Some(name) = adt.item.name.strip_prefix("<prelude>::Wg").or(adt.item.name.strip_prefix(PRELUDE + "::Wg")) {
         if name == "Iter" { o = text(b.x, "<iterator>") }
+        if name == "EnumMap" {
+          o = flat([text(b.x, "EnumMap{"), BLOCK, LOOP, raw_get(2), raw_get(0), read(base, 1), ARRAY_LEN, I32_GE_U, br_if(1),
+            raw_get(2), IF, text(b.x, ", "), END])
+          for (j, part) in args.iter().enumerate() {
+            if j == 1 { o = o.concat(text(b.x, ": ")) }
+            o = o.concat(flat([raw_get(0), read(base, j + 1), raw_get(2)]))
+            let (next, code) = print_element(b, part, span)?
+            b = next
+            o = o.concat(code)
+          }
+          o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
+        }
         if name == "OrderHeap" {
           if let ir.Shape.Record(fs) = adt.shape {
             let k = fs.iter().position(fn(f: ir.Field) { f.item.name == "items" }).unwrap()
@@ -4407,18 +4463,9 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
       }
       match element {
         Some(e) => {
-          if pair(b.p, e) {
-            let (next, load) = pair_access(b, e, false)
-            b = next
-            o = o.concat(call(load))
-          } else {
-            o = o.concat(read_element(b, index_of(b.t, ir.Ty.Array(e))))
-            if e == ir.Ty.F32 { o = o.push(0xbb) }
-            if index(b.t, e).is_some() { o = o.concat(AS_NON_NULL) }
-          }
-          let (b2, show) = printer(b, e, span)?
-          b = b2
-          o = o.concat(flat([i32c(1), nested_call(b, e, show)]))
+          let (next, code) = print_element(b, e, span)?
+          b = next
+          o = o.concat(code)
         },
         None => {
           o = o.concat(flat([array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U, call(runtime_index(b.x, PRINT))]))
@@ -5502,6 +5549,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let mut take = consoles || t.bigint >= 0
   let mut packets: Array[String] = []
   for f in p.functions {
+    let mut operands_by_id: Map[Int, ir.Ty] = Map.new()
     for block in f.blocks {
       for inst in block.instructions {
         if let ir.Op.Perform(id, _) = inst.op {
@@ -5549,10 +5597,15 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             if op == "bigint.to_int" { integers = integers.push("bigint.fits") }
           }
         }
-        if let ir.Op.Intrinsic(name, _) = inst.op {
+        if let ir.Op.Intrinsic(name, operands) = inst.op {
           if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
           if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue", "f64.parse", "f64.parses"].contains(name) { math = true }
-          if ["value.text", "f64.fixed", "f64.text"].contains(name) { take = true }
+          if name == "f64.fixed" || name == "f64.text" { take = true }
+          if !take && name == "value.text" {
+            // Integer conversion does not capture the console.
+            if operands_by_id.is_empty() { operands_by_id = core_js.value_types(f) }
+            take = operands_by_id.get(operands[0]) != Some(ir.Ty.Int)
+          }
           if name.starts_with("host.") && !capabilities.contains(name) { capabilities = capabilities.push(name) }
         }
         if let ir.Op.Intrinsic(n, _) = inst.op && (n == "provider.call" || n == "dense.exchange") {

@@ -1089,7 +1089,7 @@ fn compile_fn(
                         op: *op,
                         args: args.iter().map(|v| slot(ty(*v), *v)).collect(),
                         dst: slot(rty, i.result.id),
-                        ty: if *op == Intrinsic::ValueCmp {
+                        ty: if matches!(op, Intrinsic::ValueCmp | Intrinsic::EnumOrdinal) {
                             ty(args[0])
                         } else {
                             rty

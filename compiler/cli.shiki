@@ -6,6 +6,7 @@ import core_js
 import core_opt
 import wasmgc
 import compute_prelude
+import compute_collections
 import wasm_code
 import component
 import sourcemap
@@ -695,15 +696,20 @@ pub async fn full_prelude() -> Result[String, String] effects { Async, FileSyste
   Ok(shared + basic)
 }
 
-// Command and component builds share the optional EnumSet prelude.
-fn enum_set_prelude(sources: Array[(String, String)]) -> String {
-  if sources.iter().any(fn(s: (String, String)) { s.1.contains("EnumSet") }) { "\n" + lower.ENUM_SET_PRELUDE } else { "" }
+// Command and component builds share the optional enum collection prelude.
+fn enum_collection_prelude(sources: Array[(String, String)]) -> String {
+  let mut text = ""
+  for (_, source) in sources {
+    if source.contains("EnumSet") && !text.contains("WgEnumSet") { text += "\n" + lower.ENUM_SET_PRELUDE }
+    if source.contains("EnumMap") && !text.contains("WgEnumMap") { text += "\n" + compute_collections.ENUM_MAP }
+  }
+  text
 }
 
 // WebGPU uses native lowering but keeps the destination's text limit,
 // both for numeric programs and when a missing helper triggers a retry.
-fn command_prelude(shared: String, sources: Array[(String, String)], native: Bool, backend: String) -> String {
-  if native { shared + enum_set_prelude(sources) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+fn command_prelude(shared: String, sources: Array[(String, String)], backend: String) -> String {
+  if backend == "native" || backend == "js" { shared + enum_collection_prelude(sources) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
 }
 
 pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
@@ -856,7 +862,8 @@ fn without(text: String, own: String) -> String {
 // The `<prelude>` of a Wasm program (#643): the shared and the basic text,
 // then the functions of these targets, which replace those of the same name.
 pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)], wasi: Bool, whole: Bool) -> (String, String) {
-  let own = compute_prelude.source(sources, wasi) + enum_set_prelude(sources)
+  let enums = enum_collection_prelude(sources)
+  let own = compute_prelude.source(sources, wasi) + enums + if enums.contains("WgEnumMap") { compute_collections.ENUM_MAP_TEXT } else { "" }
   let basic = without(prelude.1, own)
   ("<prelude>", wasmgc.limited_prelude(without(prelude.0, own)) + (if whole { basic } else { reachable(basic, sources, own) }) + "\n" + own)
 }
@@ -983,9 +990,12 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
   let mut requests: Array[(String, String, types.Ty)] = []
   if direct && native_formats.has_codec_methods(cur_checked) {
     let found = match lower.codec_requests(cur_checked, action, tests) {
-      Err(d) if (needs_prelude(d) || d.code == "SHK-B001") && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => linked(await prelude_parts()?, cur_sources, fn(sources: Array[(String, String)]) {
-        lower.codec_requests(check.check_package(sources)?, action, tests)
-      }),
+      Err(d) if (needs_prelude(d) || d.code == "SHK-B001") && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => {
+        let (shared, basic) = await prelude_parts()?
+        linked((shared + enum_collection_prelude(cur_sources), basic), cur_sources, fn(sources: Array[(String, String)]) {
+          lower.codec_requests(check.check_package(sources)?, action, tests)
+        })
+      },
       other => other,
     }
     requests = found.map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, pkg.files, entry, json) })?
@@ -1878,8 +1888,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut codec_entries: Map[String, String] = Map.new()
   let direct_codecs = !bootstrap && (backend == "native" || backend == "interpreter")
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
-  if chosen.language.codecs && checked.is_some() && native_formats.needs_specialize(bound) {
-    let shelf = if backend == "interpreter" { "\0native:" } else { shelf }
+  let js_maps = backend == "js" && bound.iter().any(fn(src: (String, String)) { src.1.contains("EnumMap") })
+  if (chosen.language.codecs || js_maps) && checked.is_some() && native_formats.needs_specialize(bound) {
+    let shelf = if backend == "interpreter" { "\0native:" } else if js_maps { "\0wasm:" } else { shelf }
     let generated = await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, action, [])?
     rewritten = generated.rewritten
     codec_entries = generated.entries
@@ -1902,7 +1913,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
-      let shared = command_prelude(shared, pkg.sources, native, backend)
+      let shared = command_prelude(shared, pkg.sources, backend)
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -1933,8 +1944,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
         Ok(pair) => pair,
-        Err(d) if hir.needs_prelude(d) => {
-          let prelude = await prelude_parts()?
+        Err(d) if hir.needs_prelude(d) || needs_enum_sets(d) => {
+          let (shared, basic) = await prelude_parts()?
+          let prelude = (shared + enum_collection_prelude(pkg.sources), basic)
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
           match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.configured(sources, files, file, lines, trace_files, disabled) }) {
             Ok(value) => value,
@@ -2013,7 +2025,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let (shared, basic) = await prelude_parts()?
-        let prelude = (command_prelude(shared, pkg.sources, native, backend), basic)
+        let prelude = (command_prelude(shared, pkg.sources, backend), basic)
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)

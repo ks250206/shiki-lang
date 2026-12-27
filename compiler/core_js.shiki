@@ -180,7 +180,7 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
           ir.Op.Handle(id, _, _) => p.operations[id].signature.is_none(),
           ir.Op.Intrinsic(name, _) if scalars && FLOAT_ARITHMETIC.contains(name) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
-          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
+          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
           ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
@@ -207,12 +207,17 @@ struct Emitter {
   raw: Bool,
 }
 
-fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning) -> Emitter {
+pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
   let mut ts: Map[Int, ir.Ty] = Map.new()
   for b in f.blocks {
     for d in b.params { ts = ts.insert(d.id, d.ty) }
     for i in b.instructions { ts = ts.insert(i.result.id, i.result.ty) }
   }
+  ts
+}
+
+fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning) -> Emitter {
+  let ts = value_types(f)
   let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
@@ -487,6 +492,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(e, xs[0]) + ".codePointAt(0),1)",
     ir.Op.Intrinsic("char.is_xid_continue", xs) => "xid(" + v(e, xs[0]) + ".codePointAt(0),2)",
+    ir.Op.Intrinsic("enum.ordinal", xs) => v(e, xs[0]) + ".ordinal",
     ir.Op.Intrinsic(name, xs) if !e.webgpu && name.starts_with("tensor.") => {
       let spec = match t {
         ir.Ty.Tensor(dtype, axes) => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
@@ -587,6 +593,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     },
     ir.Op.Field(x, id) if adt(e, type_of(e, x)).item.name == "@Complex" => v(e, x) + (if id == 0 { ".re" } else { ".im" }),
     ir.Op.Field(x, id) => v(e, x) + ".fields[" + field(e, type_of(e, x), id) + "]",
+    ir.Op.Variant(id, xs) if xs.is_empty() => "variant(" + tag(e, t, id) + ",[]," + s + "," + ir.index_text(id) + "n)",
     ir.Op.Variant(id, xs) => "variant(" + tag(e, t, id) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.IsVariant(x, id) => v(e, x) + ".tag===" + tag(e, type_of(e, x), id),
     ir.Op.Array(xs) if !e.webgpu && t == ir.Ty.Array(ir.Ty.F32) => "f32Array([" + list(e, xs) + "])",
@@ -851,7 +858,7 @@ fn shape(t: types.Ty) -> Option[String] {
   }
 }
 
-fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Span) -> Result[Module, Unsupported] {
+fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Span, result_ty: ir.Ty) -> Result[Module, Unsupported] {
   if name == "then" {
     return Err(unsupported(span, "the ESM export 'then' would be a thenable"))
   }
@@ -872,8 +879,9 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
   if name == "main" {
     // Execution runs main itself, so any `Err` or `None` it returns fails
     // the process with the value as `println` renders it (ADR 0114).
+    let error_shape = match result_ty { ir.Ty.Adt(_, args) if args.len() == 2 => "," + debug_shape(args[1]), _ => "" }
     let failure = match f.result {
-      types.Ty.TyResult(_, _) => " if (status?.tag === 'Err') fail(" + site(span) + ", 'SHK-R011', display(status.fields[0]));",
+      types.Ty.TyResult(_, _) => " if (status?.tag === 'Err') fail(" + site(span) + ", 'SHK-R011', display(status.fields[0]" + error_shape + "));",
       types.Ty.TyOption(_) => " if (status?.tag === 'None') fail(" + site(span) + ", 'SHK-R011', 'main returned None');",
       _ => "",
     }
@@ -978,7 +986,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
     if found < 0 {
       return Err(unsupported(span, "JavaScript export"))
     }
-    m = export(m, f, "$f" + found.to_string(), name, span)?
+    m = export(m, f, "$f" + found.to_string(), name, span, p.functions[found].signature.result)?
   }
   Ok(m)
 }

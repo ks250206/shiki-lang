@@ -536,6 +536,7 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("str.upper", ["String"], "String", true),
     ("str.lower", ["String"], "String", true),
     ("value.eq", ["Any", "Any"], "Bool", true),
+    ("enum.ordinal", ["Any"], "Int", false),
     ("value.cmp", ["Any", "Any"], "Int", true),
     ("value.text", ["Any"], "String", true),
     ("value.nests", ["Any"], "Bool", false),

@@ -910,17 +910,19 @@ function ownedPlaceMethod(ctx, value, path, op, args, span) {
   return fresh;
 }
 function record(name, fields, span) {
+  if (name === "<prelude>::WgEnumMap")
+    return claim({ name, fields, [depth]: fields.items[depth] }, [fields.keys, fields.items]);
   const parts = Object.values(fields);
   return claim(aggregate({ name, fields }, parts, span), parts);
 }
-function variant(tag, fields, span) {
+function variant(tag, fields, span, ordinal) {
   // Braun branches cache payload depth. Only the deque adds a level.
   if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
       tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
     const d = Math.max(fields[0]?.[depth] ?? 0, fields[2]?.[depth] ?? 0, fields[3]?.[depth] ?? 0);
     return claim({ tag, fields, [depth]: d }, fields);
   }
-  return claim(aggregate({ tag, fields }, fields, span), fields);
+  return claim(aggregate({ tag, fields, ordinal }, fields, span), fields);
 }
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
@@ -1167,6 +1169,7 @@ function denseBytes(op, [a, b, c], span) {
     case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);
     case "dense.exchange": return exchangePacket(a);
+    case "dense.formats": return ($formats.run ??= $formats())(a);
     default: throw new Error("unsupported byte operation " + op);
   }
 }
@@ -1732,6 +1735,14 @@ function showValue(out, value, shape) {
   if (value.enumSet !== undefined) {
     out.push("EnumSet{");
     showItems(out, enumSetItems(value, ""), x => showValue(out, x));
+    return out.push("}");
+  }
+  if (value.name === "<prelude>::WgEnumMap") {
+    out.push("EnumMap{");
+    showItems(out, value.fields.keys, (k, i) => {
+      out.push(variantName(k.tag) + ": ");
+      showNested(out, value.fields.items[i], shape?.f?.items?.i);
+    });
     return out.push("}");
   }
   if (value.enumMap !== undefined) {

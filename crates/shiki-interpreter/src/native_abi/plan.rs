@@ -175,6 +175,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "int.shr"
                         | "str.byte"
                         | "value.eq"
+                        | "enum.ordinal"
                         | "value.cmp"
                         | "value.text"
                         | "str.upper"

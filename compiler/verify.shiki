@@ -1346,6 +1346,17 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
     None => ir.Ty.Unit,
   }
   let mut out: Array[Report] = []
+  if name == "enum.ordinal" {
+    let (variants, errors) = enum_variants(c, args.get(0), any)
+    out = out.concat(errors)
+    if let Some(vs) = variants {
+      for fields in vs {
+        if !fields.is_empty() {
+          return shape(args.get(0), "unit enum", any)
+        }
+      }
+    }
+  }
   // `value.nests` takes any type.
   if generic && name != "value.nests" {
     if opaque(c.program.adts, any, c.program.wasm) {

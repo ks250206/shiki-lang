@@ -153,7 +153,7 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn outcome(output: &Output) -> Outcome {
+pub fn outcome(output: &Output) -> Outcome {
     let stderr = text(&output.stderr);
     let failure = stderr
         .split_once("main.shiki:")
