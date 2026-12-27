@@ -205,18 +205,23 @@ fn seen(x: Option[String]) -> Bool { match x { Some(_) => true, None => false } 
 fn main() effects { Console } {
   let xs: Array[Option[String]] = [Some("n" + (1).to_string()), None]
   let mut count = 0
-  for i in 0..<128 { if seen(xs[i % 2]) { count += 1 } }
+  for i in 0..<READS { if seen(xs[i % 2]) { count += 1 } }
   println(count)
 }
 "#;
-    let run = compare(src, |_| {});
+    // Subtract a single pair of reads so the fixed cost of packing the
+    // array cannot mask a second retain of the unused Some payload.
+    let pair = compare(&src.replace("READS", "2"), |_| {});
+    pair.result.unwrap();
+    assert_eq!(pair.output, b"1\n");
+    assert!(pair.counts.retain_count <= 3);
+    let run = compare(&src.replace("READS", "128"), |_| {});
     run.result.unwrap();
     assert_eq!(run.output, b"64\n");
-    // Each Some read retains the indexed element once. A second retain
-    // for the unused payload would double the per-iteration cost.
     assert!(
-        run.counts.retain_count <= 1 + 64,
-        "{:?}",
+        run.counts.retain_count <= pair.counts.retain_count + 63,
+        "retains for 1 and 64 pairs: {} and {}",
+        pair.counts.retain_count,
         run.counts.retain_count
     );
 }

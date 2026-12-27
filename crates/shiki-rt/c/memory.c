@@ -46,9 +46,7 @@ enum {
   DYN,
   TAG,
   INLINE,
-  /* Null-pointer niche `Option[T]` (T: String/Array/non-Option boxed ADT).
-     No discriminant is stored: `owner == NULL` is `None` and
-     `owner != NULL` is `Some(x)`, with x's own fields kept in place. */
+  // Niche Option stores presence in inner, independently of ownership.
   NICHE_OPT,
   NICHE_OK,
   NICHE_ERR,
@@ -65,24 +63,73 @@ enum {
   PAYLOAD_SEPARATE = 0, // `fields` is its own heap block: freed, may be realloc'd
   PAYLOAD_INLINE = 1,   // `fields` lies inside the header's block: never freed alone
   PAYLOAD_TABLE = 2,    // hash_tree Table: inline trie link plus a shared Order
+  PAYLOAD_BYTES = 4,
+  PAYLOAD_TEMP = 5,
   PAYLOAD_IMMORTAL = 3  // read-only Header followed by literal bytes (ADR 0420)
 };
+// A name is diagnostic data only. Private representation and finalization
+// never depend on interning strings or on the address of a code site.
+typedef enum {
+  SLOT_STORAGE, int_lanes, bool_lanes, wide_lanes, narrow_lanes, f32_lanes,
+  complex_lanes, opt_int, opt_bool, opt_float, opt_text, selected_text,
+  short_text, hash_tree, hash_node, TYPED, ROWS, STRINGS, OPTIONS, LIMBS
+} Storage;
+enum { FINAL_NONE, FINAL_HOST, FINAL_TASK, FINAL_NET, FINAL_STREAM };
+typedef struct {
+  uint16_t stride;
+  uint8_t storage, refs, arity, static_depth, alignment, finalizer;
+  uint8_t kinds[8];
+  const char *name;
+} Desc;
 struct Header {
-  size_t strong;
+  union { size_t strong; Header *pending; };
   U tag;
-  // One 32-bit word as before. Depth stays below SHIKI_VALUE_DEPTH + 2.
   unsigned depth : 24, layout : 8;
-  // len counts owned child slots only. Text has no children. An owner of
-  // Slots uses text_len and ascii_prefix for update_array_depth.
-  size_t len, capacity, text_len;
-  const char *descriptor;
-  // Next dead owner during release. A live text allocation keeps its lazily
-  // built rank directory here (utf8.c, ADR 0354). NULL for any other owner.
-  Header *pending;
+  size_t len; // fully initialized fields or rows
+  Desc *desc;
   Slot *fields;
-  size_t stride; // Physical width, also used by CLIF for array windows.
-  size_t ascii_prefix; // Verified bytes from the start of a text allocation.
 };
+typedef struct {
+  Header h;
+  Desc desc;
+  size_t capacity, text_len, ascii_prefix;
+  Header *index;
+} Buffer;
+typedef struct { Header h; Desc desc; Slot slots[]; } FixedObject;
+static Buffer *buffer(const Header *h) { return (Buffer *)(void *)h; }
+// Read-only literals have no relocations. Their descriptor follows Header.
+static const Desc *description(const Header *h) {
+  if (!h) return NULL;
+  return h->layout == PAYLOAD_IMMORTAL ? &buffer(h)->desc : h->desc;
+}
+static Storage storage(const Header *h) {
+  const Desc *d = description(h);
+  return d ? (Storage)d->storage : SLOT_STORAGE;
+}
+// Keep ABI checks at compile time even in C99 and MSVC's default C mode.
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define RT_ASSERT_NAMED(cond, msg, name) _Static_assert(cond, msg)
+#else
+#define RT_ASSERT_NAMED(cond, msg, name) typedef char name[(cond) ? 1 : -1]
+#endif
+#define RT_ASSERT_NAME_(line) shiki_rt_assert_##line
+#define RT_ASSERT_NAME(line) RT_ASSERT_NAME_(line)
+#define RT_STATIC_ASSERT(cond, msg) RT_ASSERT_NAMED(cond, msg, RT_ASSERT_NAME(__LINE__))
+RT_STATIC_ASSERT(offsetof(Desc, refs) == SHIKI_LAYOUT_DESC_REFS && offsetof(Desc, arity) == SHIKI_LAYOUT_DESC_ARITY &&
+               offsetof(Desc, static_depth) == SHIKI_LAYOUT_DESC_DEPTH && offsetof(Desc, alignment) == SHIKI_LAYOUT_DESC_ALIGN &&
+               offsetof(Desc, kinds) == SHIKI_LAYOUT_DESC_KINDS && offsetof(Desc, name) == 16, "static Desc");
+static const char *display_name(const Header *h) {
+  if (h->desc && h->desc->storage == TYPED && !h->desc->name)
+    return (const char *)(h->desc + 1);
+  if (storage(h) == complex_lanes) return "Complex";
+  return h->layout == PAYLOAD_IMMORTAL ? (const char *)(buffer(h) + 1) :
+         h->desc ? h->desc->name : NULL;
+}
+static Desc describe(size_t width) {
+  assert(width <= UINT16_MAX);
+  return (Desc){.stride = (uint16_t)width, .alignment = width % 8 == 0 ? 8 :
+                width % 4 == 0 ? 4 : width % 2 == 0 ? 2 : 1};
+}
 #ifdef SHIKI_USER_HOST
 // Private wrappers of host handles (ADR 0349). The only field is the opaque
 // handle word. Its owner count is the wrapper's, so the last release, also
@@ -102,7 +149,7 @@ static const char task_types[][20] = {
   "<Semaphore>", "<Atomic>"
 };
 static int task_owned(const Header *h) {
-  return (uintptr_t)h->descriptor - (uintptr_t)task_types < sizeof task_types;
+  return h->desc && h->desc->finalizer == FINAL_TASK;
 }
 #endif
 
@@ -114,8 +161,7 @@ static const char net_types[][24] = {
   "<SerialPort>", "<AiStream>", "<TcpListener>"
 };
 static int net_kind(const Header *h) {
-  uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)net_types;
-  return at < sizeof net_types ? (int)(at / sizeof net_types[0]) : -1;
+  return h->desc && h->desc->finalizer == FINAL_NET ? (int)h->tag : -1;
 }
 #endif
 
@@ -128,18 +174,17 @@ static const char stream_types[STREAM_TYPES][16] = {
   "<Stderr>", "<TcpStream>"
 };
 static int stream_owned(const Header *h) {
-  return (uintptr_t)h->descriptor - (uintptr_t)stream_types < sizeof stream_types;
+  return h->desc && h->desc->finalizer == FINAL_STREAM;
 }
 #endif
 
-static const char short_text[] = "@short_text";
 
 // The private link has room for both a flat allocation (ptr) and the
 // persistent trie (owner). A flat snapshot may cache its immutable trie.
 // Both representations feed the same iterative release chain.
-static const char hash_tree[] = "@hash_tree", hash_node[] = "@hash_node";
 typedef struct {
   Header h;
+  size_t capacity;
   uint64_t hash;   // common hash of a collision leaf
   uint32_t bitmap; // zero for leaves, otherwise one bit per child
   Slot slots[];
@@ -159,7 +204,7 @@ typedef struct {
   Order *order;
 } Table;
 static int hashed(Slot t) {
-  return t.owner && t.owner->descriptor == hash_tree;
+  return t.owner && storage(t.owner) == hash_tree;
 }
 static Order *sorted_buckets(Table *t) {
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
@@ -240,7 +285,7 @@ static void cow(Counts *c, size_t bytes) {
   if (c && bytes) { ++c->cow_count; c->cow_bytes += bytes; }
 }
 // Each root invocation owns its chain, including JIT and embedded entries.
-// Keep Context ABI v3 unchanged. Frame and Slot have 8-byte alignment.
+// Frame and Slot have 8-byte alignment.
 // ADR 0060. Each active handle or perform owns one CLIF stack record.
 // The closure stays pinned in the installing frame until the body returns.
 typedef struct Evidence {
@@ -273,31 +318,50 @@ typedef struct Frame {
   size_t n;
   Slot slots[];
 } Frame;
-// The layout marker shares the old 32-bit depth word: the Header keeps its
-// 80 bytes and every offset (checked for CLIF below) on 64-bit hosts.
-typedef char check_payload_layout[
-    offsetof(Header, len) == 16 && offsetof(Header, ascii_prefix) == 72 &&
-    sizeof(Header) == 80 &&
-    SHIKI_VALUE_DEPTH + 2 < (1u << 24) ? 1 : -1];
-// ADR 0333. Native Slots CLIF accesses these fields directly on 64-bit
-// hosts. Reject incompatible C packing, pointer widths and kind changes.
-typedef char check_hybrid_slots[
-    SHIKI_RT_ABI_VERSION == 3 && SHIKI_SLOT_VERSION == 3 &&
-    sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(double) == 8 &&
-    TEXT == 3 && ARRAY == 4 && RECORD == 5 && VARIANT == 6 &&
-    offsetof(Header, tag) == 8 && offsetof(Header, len) == 16 &&
-    offsetof(Header, capacity) == 24 &&
-    offsetof(Header, strong) == 0 && offsetof(Header, fields) == 56 &&
-    offsetof(Header, stride) == 64 && offsetof(Slot, borrowed) == 12 &&
-    offsetof(Frame, chunk) == 8 && offsetof(Frame, counts) == 16 &&
-    offsetof(Frame, n) == 24 && offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
-    offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
-    offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
-    offsetof(Slot, u) == 40 && offsetof(Slot, inner) == 16 &&
-    CLOSURE == 8 && TAG == 10 && INLINE == 11 && NICHE_OPT == 12 &&
-    UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
-    OCTETS == 15 && BYTE_ARRAY == 16 && CHARACTER == 35 && FLOAT64 == 79 &&
-    TENSOR == 121 && FLOAT32 == 122 ? 1 : -1];
+// The producer parses these same macros in build.rs.
+#define CHECK_OFFSET(type, field, key) \
+  RT_ASSERT_NAMED(offsetof(type, field) == SHIKI_LAYOUT_##key, #type "." #field, shiki_rt_offset_##type##_##field)
+CHECK_OFFSET(Header, tag, H_TAG);
+CHECK_OFFSET(Header, len, H_LEN);
+CHECK_OFFSET(Header, desc, H_DESC);
+CHECK_OFFSET(Header, fields, FIELDS);
+CHECK_OFFSET(Buffer, desc, LANE_WIDTH);
+CHECK_OFFSET(Buffer, capacity, CAPACITY);
+CHECK_OFFSET(Slot, kind, KIND);
+CHECK_OFFSET(Slot, borrowed, BORROWED);
+CHECK_OFFSET(Slot, inner, INNER);
+CHECK_OFFSET(Slot, owner, OWNER);
+CHECK_OFFSET(Slot, ptr, PTR);
+CHECK_OFFSET(Slot, u, LEN);
+CHECK_OFFSET(Frame, slots, SLOTS);
+CHECK_OFFSET(Context, depth, DEPTH_OFFSET);
+CHECK_OFFSET(Context, limit, LIMIT_OFFSET);
+CHECK_OFFSET(Context, frame, FRAME_OFFSET);
+CHECK_OFFSET(Context, callers, CALLERS);
+#undef CHECK_OFFSET
+RT_STATIC_ASSERT(sizeof(Header) == SHIKI_LAYOUT_H_SIZE && sizeof(Desc) == SHIKI_LAYOUT_DESC_SIZE &&
+               offsetof(Desc, storage) == SHIKI_LAYOUT_STORAGE &&
+               TYPED == SHIKI_LAYOUT_TYPED && ROWS == SHIKI_LAYOUT_ROWS &&
+               sizeof(FixedObject) == SHIKI_LAYOUT_FIXED_SIZE &&
+               sizeof(Buffer) == SHIKI_LAYOUT_BUFFER_SIZE && offsetof(Desc, stride) == 0 &&
+               sizeof(Slot) == SHIKI_LAYOUT_STRIDE && offsetof(Slot, word) == 0 &&
+               offsetof(Header, strong) == 0 && SHIKI_VALUE_DEPTH + 2 < (1u << 24) &&
+               offsetof(Frame, chunk) == 8 && offsetof(Frame, counts) == 16 &&
+               offsetof(Frame, n) == 24 && sizeof(double) == 8, "ABI v4");
+#ifdef _MSC_VER
+#define RT_ALIGNOF(T) __alignof(T)
+#else
+#define RT_ALIGNOF(T) _Alignof(T)
+#endif
+RT_STATIC_ASSERT(RT_ALIGNOF(Header) <= 16 && RT_ALIGNOF(Desc) <= 16 &&
+               RT_ALIGNOF(Slot) <= 8 && RT_ALIGNOF(Buffer) <= 16 &&
+               offsetof(FixedObject, slots) % RT_ALIGNOF(Slot) == 0, "payload alignment");
+RT_STATIC_ASSERT(SHIKI_RT_ABI_VERSION == 4 && SHIKI_SLOT_VERSION == 4 &&
+               TEXT == 3 && ARRAY == 4 && RECORD == 5 && VARIANT == 6 &&
+               CLOSURE == 8 && TAG == 10 && INLINE == 11 && NICHE_OPT == 12 &&
+               UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
+               OCTETS == 15 && BYTE_ARRAY == 16 && CHARACTER == 35 && FLOAT64 == 79 &&
+               TENSOR == 121 && FLOAT32 == 122, "Slot kinds");
 // A constant site record in the module. Operand ids precede literal bytes.
 typedef struct {
   int64_t imm;
@@ -305,8 +369,7 @@ typedef struct {
   U dst, n;
   U ids[];
 } Site;
-typedef char check_literal_site[offsetof(Site, ids) == 28 && offsetof(Header, tag) == 8 &&
-                                offsetof(Header, text_len) == 32 ? 1 : -1];
+RT_STATIC_ASSERT(offsetof(Site, ids) == 28, "Site");
 
 // Parallel programs share immutable payloads only. Every worker owns its
 // slots and pins shared headers. An in-place update still requires the
@@ -367,9 +430,9 @@ static Slot retain(Frame *f, Slot v) {
 }
 // The rank directory dies with its text, or when unique growth moves it.
 static void drop_index(Header *h) {
-  if (h->pending) {
-    free(h->pending);
-    h->pending = NULL;
+  if ((h->layout == PAYLOAD_SEPARATE || h->layout == PAYLOAD_BYTES) && buffer(h)->index) {
+    free(buffer(h)->index);
+    buffer(h)->index = NULL;
   }
 }
 static Header *queue_child(Frame *f, Header *next, Header *child) {
@@ -382,25 +445,257 @@ static Header *queue_child(Frame *f, Header *next, Header *child) {
   }
   return next;
 }
+// Typed values have up to eight fields. Kinds determine the byte offsets.
+// An owner-only field is legal only if its tag, address and length are
+// recoverable from the header. A view always carries all three words.
+typedef struct { Header *owner; const void *ptr; size_t len; } View;
+RT_STATIC_ASSERT(sizeof(View) == SHIKI_LAYOUT_VIEW_SIZE, "inline view");
+typedef struct { int64_t word; View view; U inner; } OptionalView;
+typedef struct { int64_t word; U kind, present; } OptionalWord;
+static size_t field_size(U kind) {
+  return kind == TEXT || kind == OCTETS || kind == ARRAY || kind == BYTE_ARRAY ||
+         kind == RECORD ? sizeof(View) : 8;
+}
+// Leading words are indexed directly by scalar CLIF loads. Extra words
+// for interior pointers and lengths follow in declaration order.
+static size_t view_offset(const Desc *d, size_t at) {
+  size_t offset = d->arity * 8;
+  for (size_t i = 0; i < at; ++i)
+    if (field_size(d->kinds[i]) == sizeof(View)) offset += 16;
+  return offset;
+}
+static Slot unpack_field(const Desc *d, const void *ptr, size_t i) {
+  const char *p = (const char *)ptr + i * 8;
+  Slot v = {.kind = d->kinds[i]};
+  if (field_size(v.kind) == sizeof(View)) {
+    const char *tail = (const char *)ptr + view_offset(d, i);
+    memcpy(&v.owner, p, sizeof v.owner);
+    memcpy(&v.ptr, tail, sizeof v.ptr);
+    memcpy(&v.u.len, tail + 8, sizeof v.u.len);
+  } else if (v.kind == VARIANT) {
+    memcpy(&v.owner, p, sizeof v.owner);
+    if (!v.owner) return (Slot){0}; // taken field
+    v.word = v.owner->tag;
+    v.ptr = immortal(v.owner) ? (const void *)(buffer(v.owner) + 1) : v.owner->fields;
+    v.u.len = v.owner->len;
+  } else {
+    memcpy(&v.word, p, sizeof v.word);
+  }
+  return v;
+}
+static int typed_desc(Desc *d, const char *name, const Slot *slots, const U *ids, size_t n) {
+  if (!n || n > sizeof d->kinds || !name || !*name || *name == '@' ||
+      *name == '$' || *name == '<') return 0;
+  *d = (Desc){.storage = TYPED, .arity = (uint8_t)n, .name = name,
+              .static_depth = 1, .alignment = 8};
+  for (size_t i = 0; i < n; ++i) {
+    Slot v = slots[ids[i]];
+    switch (v.kind) {
+    case INTEGER: case BOOLEAN: case CHARACTER: case FLOAT32: case FLOAT64: case UNIT:
+      if (v.kind == FLOAT64 && v.inner) return 0;
+      break;
+    case VARIANT:
+      if (!v.owner || hashed(v) || v.word != v.owner->tag ||
+          v.u.len != v.owner->len || (!immortal(v.owner) && v.ptr != v.owner->fields))
+        return 0;
+      d->static_depth = 0;
+      d->refs |= 1u << i;
+      break;
+    case RECORD: case OCTETS: case TEXT: case ARRAY: case BYTE_ARRAY:
+      if (v.word) return 0;
+      if (v.kind != TEXT && v.kind != OCTETS) d->static_depth = 0;
+      d->refs |= 1u << i;
+      break;
+    default: return 0;
+    }
+    d->kinds[i] = (uint8_t)v.kind;
+    d->stride += (uint16_t)field_size(v.kind);
+  }
+  return 1;
+}
+static void pack_fields(Frame *f, Header *h, Slot *slots, const U *ids,
+                        const unsigned char *moves) {
+  char *p = (char *)h->fields;
+  if (!h->desc->refs) {
+    // Scalar moves have no owner to transfer or clear.
+    for (size_t i = 0; i < h->desc->arity; ++i)
+      memcpy(p + 8 * i, &slots[ids[i]].word, 8);
+    h->len = h->desc->arity;
+    return;
+  }
+  char *tail = p + h->desc->arity * 8;
+  for (size_t i = 0; i < h->desc->arity; ++i) {
+    Slot v = moves && moves[i] ? take(&slots[ids[i]]) : retain(f, slots[ids[i]]);
+    if (field_size(v.kind) == sizeof(View)) {
+      memcpy(p, &v.owner, sizeof v.owner);
+      memcpy(tail, &v.ptr, sizeof v.ptr);
+      memcpy(tail + 8, &v.u.len, sizeof v.u.len);
+      tail += 16;
+    } else if (v.kind == VARIANT) {
+      memcpy(p, &v.owner, sizeof v.owner);
+    } else {
+      memcpy(p, &v.word, sizeof v.word);
+    }
+    p += 8;
+    ++h->len;
+  }
+}
+static int compact(Storage k) { return k == ROWS || k == STRINGS || k == OPTIONS; }
+static Slot unpack_item(const Desc *d, Header *h, const void *p) {
+  if (d->storage == ROWS)
+    return (Slot){.kind = RECORD, .owner = h, .ptr = p, .u.len = d->arity};
+  if (d->storage == STRINGS) {
+    const View *x = p;
+    return (Slot){.kind = TEXT, .owner = x->owner, .ptr = x->ptr, .u.len = x->len};
+  }
+  if (d->stride == sizeof(OptionalWord)) {
+    const OptionalWord *x = p;
+    if (!x->present) return (Slot){.kind = TAG, .ptr = "None"};
+    return (Slot){.kind = INLINE, .word = 1, .inner = x->kind,
+                  .u.payload = x->word, .ptr = "Some"};
+  }
+  const OptionalView *x = p;
+  return (Slot){.kind = NICHE_OPT, .inner = x->inner, .owner = x->view.owner,
+                .word = x->word, .ptr = x->view.ptr, .u.len = x->view.len};
+}
+// All references occupy the leading word of their field, including views.
+static Header *row_owner(const void *ptr, size_t i) {
+  Header *child;
+  memcpy(&child, (const char *)ptr + 8 * i, sizeof child);
+  return child;
+}
+static Header *queue_row(Frame *f, Header *next, Header *h, const void *ptr, size_t n) {
+  const Desc *d = h->desc;
+  if (!d->refs) return next;
+  if (d->storage == STRINGS || d->storage == OPTIONS)
+    return queue_child(f, next, unpack_item(d, h, ptr).owner);
+  while (n) {
+    --n;
+    if (d->refs & (1u << n))
+      next = queue_child(f, next, row_owner(ptr, n));
+  }
+  return next;
+}
+
+// Cache only fixed-size typed allocations. The descriptor's stride is
+// immutable until the last decrement. Its class travels with the object,
+// including when a different thread performs the last release.
+RT_STATIC_ASSERT(sizeof(View) * sizeof(((Desc *)0)->kinds) == SHIKI_LAYOUT_MAX_ROW, "row scratch");
+#undef RT_STATIC_ASSERT
+#undef RT_ASSERT_NAME
+#undef RT_ASSERT_NAME_
+#undef RT_ASSERT_NAMED
+enum { CACHE_CLASSES = SHIKI_LAYOUT_MAX_ROW / 8, CACHE_BYTES = 512 * 1024 };
+#ifdef _MSC_VER
+#define RT_TLS __declspec(thread)
+#else
+#define RT_TLS __thread
+#endif
+static RT_TLS struct {
+  unsigned roots;
+  Header *head[CACHE_CLASSES];
+  unsigned count[CACHE_CLASSES];
+} recycle;
+static void cache_begin(void) { ++recycle.roots; }
+static void cache_end(void) {
+  assert(recycle.roots);
+  if (--recycle.roots) return;
+  for (size_t i = 0; i < CACHE_CLASSES; ++i) {
+    Header *h = recycle.head[i];
+    while (h) {
+      Header *next = h->pending;
+      free(h);
+      h = next;
+    }
+    recycle.head[i] = NULL;
+    recycle.count[i] = 0;
+  }
+}
+static void recycle_typed(Header *h) {
+  size_t bin = h->desc->stride / 8 - 1;
+  assert(bin < CACHE_CLASSES);
+  if (recycle.roots && recycle.count[bin] < CACHE_BYTES / (sizeof(FixedObject) + h->desc->stride)) {
+    h->pending = recycle.head[bin];
+    recycle.head[bin] = h;
+    ++recycle.count[bin];
+  } else free(h);
+}
+static void set_shape(Header *h, const Desc *d) {
+  if (d->name) {
+    FixedObject *o = (FixedObject *)h;
+    o->desc = *d;
+    h->desc = &o->desc;
+  } else {
+    // Immutable descriptor in the generated Site pool.
+    h->desc = (Desc *)(void *)d;
+  }
+}
+static Header *allocate_shape(Frame *f, const Desc *d, Header *scratch) {
+  size_t bin = d->stride / 8 - 1;
+  assert(bin < CACHE_CLASSES);
+  Header *h = scratch;
+  if (!h) {
+    h = recycle.head[bin];
+    if (h) {
+      recycle.head[bin] = h->pending;
+      --recycle.count[bin];
+    } else {
+      h = rt_malloc(f->counts, sizeof(FixedObject) + d->stride);
+      if (!h) return NULL;
+    }
+    if (f->counts) {
+      ++f->counts->alloc_count;
+      ++f->counts->inline_count;
+      f->counts->payload_bytes += d->stride;
+    }
+  }
+  FixedObject *o = (FixedObject *)h;
+  o->h = (Header){.strong = 1, .layout = scratch ? PAYLOAD_TEMP : PAYLOAD_INLINE,
+                  .fields = o->slots};
+  set_shape(h, d);
+  return h;
+}
+
+static Header *allocate_typed(Frame *f, Desc d, Header *scratch) {
+  assert(d.name);
+  return allocate_shape(f, &d, scratch);
+}
+
 static Header *release_flat(Frame *f, Table *t, Header *next);
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
-  if (h && immortal(h)) h = NULL;
-  if (h && f->counts) {
+  if (!h || immortal(h)) {
+    memset(v, 0, sizeof(*v));
+    return;
+  }
+  if (h->layout == PAYLOAD_TEMP) {
+    assert(h->strong == 1);
+    if (!h->desc->refs) { memset(v, 0, sizeof(*v)); return; }
+  } else if (f->counts) {
     ++f->counts->release_count;
     if (v->kind == SPENT) ++f->counts->reuse_abandoned_count;
   }
   memset(v, 0, sizeof(*v));
-  if (!h || dec_ref(h))
+  if (dec_ref(h))
     return;
   drop_index(h);
+  h->pending = NULL;
   while (h) {
     Header *next = h->pending;
-    for (size_t i = h->len; i; --i)
-      next = queue_child(f, next, h->fields[i - 1].owner);
+    Storage k = h->desc ? (Storage)h->desc->storage : SLOT_STORAGE;
+    if (k == TYPED) {
+      next = queue_row(f, next, h, h->fields, h->len);
+    } else if (compact(k)) {
+      if (h->desc->refs) for (size_t i = h->len; i; --i)
+        next = queue_row(f, next, h, (char *)h->fields + (i - 1) * h->desc->stride,
+                         h->desc->arity);
+    } else {
+      for (size_t i = h->len; i; --i)
+        next = queue_child(f, next, h->fields[i - 1].owner);
+    }
     // A host resource closes independently of where its payload lives.
 #ifdef SHIKI_USER_HOST
-    if ((uintptr_t)h->descriptor - (uintptr_t)handle_types < sizeof handle_types)
+    if (h->desc && h->desc->finalizer == FINAL_HOST)
       host_drop((uint64_t)h->fields[0].word);
 #endif
 #ifdef SHIKI_TASKS
@@ -421,9 +716,10 @@ static void release(Frame *f, Slot *v) {
       break;
     default: break; // PAYLOAD_INLINE: released with h itself
     }
-    free(h);
-    if (f->counts)
-      ++f->counts->free_count;
+    if (h->layout == PAYLOAD_TEMP) { h = next; continue; }
+    if (k == TYPED) recycle_typed(h);
+    else free(h);
+    if (f->counts) ++f->counts->free_count;
     h = next;
   }
 }
@@ -441,11 +737,12 @@ void shiki_rt_release(Counts *counts, Header *owner) {
 
 static Header *allocate_fields(Frame *f, size_t n, size_t stride, int zero) {
   if (n > SIZE_MAX / stride) return NULL;
-  Header *h = rt_malloc(f->counts, sizeof(*h));
+  Header *h = rt_malloc(f->counts, sizeof(Buffer));
   if (!h)
     return NULL;
-  *h = (Header){.strong = 1, .layout = PAYLOAD_SEPARATE, .capacity = n,
-                .stride = stride, .text_len = stride == 1 ? n : 0};
+  Buffer *b = buffer(h);
+  *b = (Buffer){.h = {.strong = 1, .desc = &b->desc}, .desc = describe(stride),
+                .capacity = n, .text_len = stride == 1 ? n : 0};
   h->fields = zero ? rt_calloc(f->counts, n ? n : 1, stride)
                    : rt_malloc(f->counts, (n ? n : 1) * stride);
   if (!h->fields) {
@@ -481,12 +778,19 @@ static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, i
     ++f->counts->inline_count;
     f->counts->payload_bytes += payload;
   }
-  *h = (Header){.strong = 1, .layout = PAYLOAD_INLINE, .capacity = n,
-                .stride = stride, .fields = (Slot *)((char *)h + base)};
+  Desc *d = (Desc *)(h + 1);
+  *d = describe(stride);
+  *h = (Header){.strong = 1, .desc = d, .layout = PAYLOAD_INLINE,
+                .fields = (Slot *)((char *)h + base)};
+  if (base == sizeof(Buffer)) {
+    h->layout = PAYLOAD_BYTES;
+    buffer(h)->capacity = n;
+    buffer(h)->index = NULL;
+    buffer(h)->ascii_prefix = 0;
+    buffer(h)->text_len = n;
+  }
   return h;
 }
-// Fixed-arity RECORD, VARIANT, ENV and DYN owners. Never grown in place.
-typedef struct { Header h; Slot slots[]; } FixedObject;
 static Header *allocate_fixed(Frame *f, size_t n) {
   return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot), 0);
 }
@@ -510,8 +814,9 @@ static int claim(Frame *f, const Slot *src, size_t n) {
   Counts *c = f->counts;
   if (c) ++c->reuse_candidate_count;
   if (!h || (src->kind != RECORD && src->kind != VARIANT) ||
-      h->layout != PAYLOAD_INLINE || h->stride != sizeof(Slot) ||
-      h->capacity != n || h->len != n || h->text_len || h->pending ||
+      h->layout != PAYLOAD_INLINE ||
+      (storage(h) != TYPED && (storage(h) != SLOT_STORAGE || description(h)->stride != sizeof(Slot))) ||
+      h->len != n || n > UINT32_MAX ||
       h->fields != ((const FixedObject *)h)->slots) {
     if (c) ++c->reuse_incompatible_count;
     return 0;
@@ -526,6 +831,8 @@ static int claim(Frame *f, const Slot *src, size_t n) {
 // without children, so release frees an abandoned one like any other.
 static void spend(Slot *src) {
   Header *h = src->owner;
+  // SPENT has no children. Preserve capacity in the now private tag.
+  h->tag = (U)h->len;
   h->len = 0;
   *src = (Slot){.kind = SPENT, .owner = h};
 }
@@ -538,7 +845,12 @@ static void detach(Frame *f, Slot *src, size_t n) {
   }
   Slot *fields = src->owner->fields;
   for (size_t i = 0; i < n; ++i) {
-    if (fields[i].owner) release(f, &fields[i]);
+    if (storage(src->owner) == TYPED) {
+      if (src->owner->desc->refs & (1u << i)) {
+        Slot child = unpack_field(src->owner->desc, fields, i);
+        release(f, &child);
+      }
+    } else if (fields[i].owner) release(f, &fields[i]);
     else memset(&fields[i], 0, sizeof(Slot));
   }
   spend(src);
@@ -551,14 +863,14 @@ static void detach(Frame *f, Slot *src, size_t n) {
 static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
   Header *h = token->owner;
   if (!h || token->kind != SPENT) return allocate_fixed(f, n);
-  if (!unique(h) || h->len || h->capacity != n || h->layout != PAYLOAD_INLINE ||
-      h->stride != sizeof(Slot) || h->fields != ((FixedObject *)h)->slots) {
+  if (!unique(h) || h->len || h->tag != n || h->layout != PAYLOAD_INLINE || storage(h) != SLOT_STORAGE ||
+      description(h)->stride != sizeof(Slot) || h->fields != ((FixedObject *)h)->slots) {
     release(f, token);
     return allocate_fixed(f, n);
   }
   take(token);
-  *h = (Header){.strong = 1, .layout = PAYLOAD_INLINE, .capacity = n,
-                .stride = sizeof(Slot), .fields = ((FixedObject *)h)->slots};
+  h->tag = h->depth = 0;
+  *h->desc = describe(sizeof(Slot));
   if (f->counts) ++f->counts->reuse_hit_count;
   return h;
 }
@@ -567,40 +879,35 @@ static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
 // Growth copies the bytes out and switches to PAYLOAD_SEPARATE.
 static Header *allocate_text(Frame *f, size_t n) {
   if (n > 24) return allocate(f, n, 1);
-  Header *h = allocate_inline(f, sizeof(Header), 24, 1, 0);
+  Header *h = allocate_inline(f, sizeof(Buffer), 24, 1, 0);
   if (!h) return NULL;
-  h->descriptor = short_text;
-  h->text_len = n;
+  h->desc->storage = short_text;
+  buffer(h)->text_len = n;
   return h;
 }
 static int is_niche(U kind) {
   return kind == NICHE_OK || kind == NICHE_ERR;
 }
-/* `Some(x)` of a null-pointer niche option: decided by the owner alone. */
-static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.owner; }
+// UNIT is never a niche payload.
+static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.inner; }
 // Packed owners have no child slots. Keep ARRAY as the logical kind so
 // projections, comparisons and niche wrappers see exactly the same value.
-static const char int_lanes[] = "@i64";
-static const char bool_lanes[] = "@bool";
 // ADR 0329. Numeric options own words followed by a validity bitmap. The
 // capacity is the original lane count, including for nonzero-offset views.
 // A required text column pins its original Array[String] as its only child.
-static const char opt_int[] = "@option_int", opt_bool[] = "@option_bool",
-                  opt_float[] = "@option_float", opt_text[] = "@option_text",
-                  selected_text[] = "@selected_text";
 static int nullable_words(Slot v) {
   if (v.kind != ARRAY) return 0;
-  const char *d = v.owner->descriptor;
+  Storage d = storage(v.owner);
   return d == opt_int || d == opt_float || d == opt_bool;
 }
 static int text_options(Slot v) {
-  return v.kind == ARRAY && v.owner->descriptor == opt_text;
+  return v.kind == ARRAY && storage(v.owner) == opt_text;
 }
 static int text_selection(Slot v) {
-  return v.kind == ARRAY && v.owner->descriptor == selected_text;
+  return v.kind == ARRAY && storage(v.owner) == selected_text;
 }
 static uint64_t *validity(Header *h) {
-  return (uint64_t *)h->fields + h->capacity;
+  return (uint64_t *)h->fields + buffer(h)->capacity;
 }
 static int valid_word(Slot v, size_t i) {
   size_t j = ((const int64_t *)v.ptr - (const int64_t *)v.owner->fields) + i;
@@ -608,21 +915,33 @@ static int valid_word(Slot v, size_t i) {
 }
 static Slot option_word(Slot v, size_t i) {
   if (!valid_word(v, i)) return (Slot){.kind = TAG, .ptr = "None"};
-  const char *d = v.owner->descriptor;
+  Storage d = storage(v.owner);
   return (Slot){.word = 1, .kind = INLINE, .ptr = "Some",
                 .inner = d == opt_int ? INTEGER : d == opt_float ? FLOAT64 : BOOLEAN,
                 .u.payload = ((const int64_t *)v.ptr)[i]};
 }
+static size_t lane_width(Slot v);
 static Slot array_item(Slot a, size_t i) {
+  if (a.kind == ARRAY && compact(storage(a.owner))) {
+    const Desc *d = a.owner->desc;
+    return unpack_item(d, a.owner, (const char *)a.ptr + d->stride * i);
+  }
   if (nullable_words(a)) return option_word(a, i);
   if (text_selection(a)) {
     int64_t row = ((const int64_t *)a.ptr)[i];
     if (row < 0) return (Slot){.kind = NICHE_OPT};
-    a = a.owner->fields[0];
-    i = (size_t)row;
+    // The selected source can itself be a compact nullable column.
+    return array_item(a.owner->fields[0], (size_t)row);
   }
   if (text_options(a)) {
-    Slot item = ((const Slot *)a.ptr)[i];
+    // Required columns can borrow either a Slot lane or a compact View.
+    Slot item;
+    if (lane_width(a) == sizeof(View)) {
+      Desc text = {.storage = STRINGS};
+      item = unpack_item(&text, NULL, (const View *)a.ptr + i);
+    } else {
+      item = ((const Slot *)a.ptr)[i];
+    }
     item.kind = NICHE_OPT;
     item.inner = TEXT;
     return item;
@@ -633,49 +952,45 @@ static Slot array_item(Slot a, size_t i) {
     v.word = ((const unsigned char *)a.ptr)[i];
     return v;
   }
-  if (a.kind == ARRAY && a.owner->descriptor == int_lanes)
+  if (a.kind == ARRAY && storage(a.owner) == int_lanes)
     return (Slot){.kind = INTEGER, .word = ((const int64_t *)a.ptr)[i]};
-  if (a.kind == ARRAY && a.owner->descriptor == bool_lanes)
+  if (a.kind == ARRAY && storage(a.owner) == bool_lanes)
     return (Slot){.kind = BOOLEAN, .word = ((const uint8_t *)a.ptr)[i]};
   return ((const Slot *)a.ptr)[i];
 }
 // ADR 0343. Packed pairs own no child Slots. The address of this private
 // descriptor distinguishes a numeric window from a record with the same name.
-static const char complex_lanes[] = "Complex";
 typedef struct { int64_t re, im; } ComplexPair;
 static int pair_storage(Slot v) {
-  return v.owner && v.owner->descriptor == complex_lanes;
+  return v.owner && storage(v.owner) == complex_lanes;
 }
 // A standalone pair shares its block with the header. Array-backed pairs
 // (several lanes, growable) keep the separate allocation of `allocate`.
-typedef struct { Header h; ComplexPair pair; } PairObject;
+typedef struct { Header h; Desc desc; ComplexPair pair; } PairObject;
 static Header *allocate_pair(Frame *f) {
   return allocate_inline(f, offsetof(PairObject, pair), 1, sizeof(ComplexPair), 0);
 }
 // Only explicitly binary32 tensors promote their lanes to F64 on read.
 // Array[F32] keeps its own kind. Ordinary Array[F64] always uses wide_lanes.
-static const char narrow_lanes[] = "@compressed_f64";
-static const char f32_lanes[] = "@f32";
 static int is_real(Slot v) { return v.kind == FLOAT64 || v.kind == FLOAT32; }
 static int single_lanes(const Header *h) {
-  return h->descriptor == narrow_lanes || h->descriptor == f32_lanes;
+  return storage(h) == narrow_lanes || storage(h) == f32_lanes;
 }
-static const char wide_lanes[] = "@f64";
 static int real_storage(Slot v) {
   return (v.kind == ARRAY || v.kind == TENSOR) && v.owner &&
-         (single_lanes(v.owner) || v.owner->descriptor == wide_lanes);
+         (single_lanes(v.owner) || storage(v.owner) == wide_lanes);
 }
 static size_t lane_width(Slot v) {
-  return v.owner->stride;
+  return description(v.owner)->stride;
 }
-static const char *integer_lanes(U kind) {
-  return kind == INTEGER ? int_lanes : kind == BOOLEAN ? bool_lanes : NULL;
+static Storage integer_lanes(U kind) {
+  return kind == INTEGER ? int_lanes : kind == BOOLEAN ? bool_lanes : SLOT_STORAGE;
 }
 static size_t integer_width(U kind) {
   return kind == INTEGER ? sizeof(int64_t) : sizeof(uint8_t);
 }
 static void write_integer(Header *h, size_t i, int64_t word) {
-  if (h->descriptor == int_lanes) ((int64_t *)h->fields)[i] = word;
+  if (storage(h) == int_lanes) ((int64_t *)h->fields)[i] = word;
   else ((uint8_t *)h->fields)[i] = (uint8_t)word;
 }
 // Every reader and writer of packed real lanes uses one effective type, float
@@ -693,7 +1008,7 @@ static void put_wide_word(void *lanes, size_t i, int64_t word) {
   memcpy((double *)lanes + i, &x, sizeof x);
 }
 static Slot real_at(Slot v, size_t i) {
-  Slot part = {.kind = v.owner->descriptor == f32_lanes ? FLOAT32 : FLOAT64};
+  Slot part = {.kind = storage(v.owner) == f32_lanes ? FLOAT32 : FLOAT64};
   if (single_lanes(v.owner)) {
     double x = ((const float *)v.ptr)[i];
     memcpy(&part.word, &x, sizeof(x));
@@ -719,31 +1034,52 @@ static Slot pair_at(Slot v, size_t i) {
   return (Slot){.kind = VARIANT, .owner = v.owner,
                 .ptr = (const ComplexPair *)v.ptr + i, .u.len = 2};
 }
-static U depth(Slot v) {
+static U composite_depth(Slot v);
+static inline U depth(Slot v) {
+  if (v.kind <= ARRAY || v.kind == OCTETS) return v.owner ? v.owner->depth : 0;
+  return composite_depth(v);
+}
+static U composite_depth(Slot v) {
+  if (v.kind == RECORD && v.owner && storage(v.owner) == ROWS) {
+    const Desc *d = v.owner->desc;
+    if (d->static_depth) return d->static_depth;
+    U k;
+    memcpy(&k, (const char *)v.ptr + d->stride - sizeof k, sizeof k);
+    return k;
+  }
   if (v.kind == BYTE_ARRAY)
     return 1;
   if ((v.kind == NICHE_OPT || is_niche(v.kind)) && v.inner == BYTE_ARRAY)
     return 2;
   if (v.kind == VARIANT && pair_storage(v)) return 1;
   if (v.kind == NICHE_OPT)
-    return v.owner ? v.owner->depth + 1 : 1;
+    return v.inner ? depth((Slot){.kind = v.inner, .owner = v.owner, .ptr = v.ptr}) + 1 : 1;
   if (is_niche(v.kind))
-    return v.owner->depth + 1;
+    return depth((Slot){.kind = v.inner, .owner = v.owner, .ptr = v.ptr}) + 1;
   if (v.owner)
     return v.owner->depth;
   // The container keeps its cached depth until the write fills the hole.
   if (v.kind == VACANT) return (U)v.word;
   return v.kind == TAG || v.kind == INLINE;
 }
-// Exact depth of an array of Slots after an element that reached h->depth was
+// Rows have a cached depth. Read it without expanding a temporary Slot.
+static U child_depth(const Header *h, size_t i) {
+  const Desc *d = h->desc;
+  if (!compact(d->storage)) return depth(h->fields[i]);
+  if (d->static_depth) return d->static_depth;
+  if (d->storage == STRINGS) return 0;
+  const char *p = (const char *)h->fields + i * d->stride;
+  return depth(unpack_item(d, (Header *)h, p));
+}
+// Exact depth of an array after an element that reached h->depth was
 // dropped or replaced. h->depth is still an upper bound, so reaching it ends
 // the search. The first text_len elements are known to be at most ascii_prefix
 // deep. That prefix ends about sqrt(len) elements before the end: repeated
 // pops visit only the rest, and start over after sqrt(len) pops at the
 // earliest. A new owner starts with the empty prefix.
 static void update_array_depth(Header *h) {
-  size_t n = h->len, step = 64, i = h->text_len;
-  U limit = h->depth, d = (U)h->ascii_prefix + 1;
+  size_t n = h->len, step = 64, i = buffer(h)->text_len;
+  U limit = h->depth, d = (U)buffer(h)->ascii_prefix + 1;
   while (step < n / step) step *= 2;
   if (i > n) {
     i = 0;
@@ -751,13 +1087,13 @@ static void update_array_depth(Header *h) {
   }
   if (n - i > 2 * step)
     for (; i < n - step && d < limit; ++i) {
-      U k = depth(h->fields[i]) + 1;
+      U k = child_depth(h, i) + 1;
       if (k > d) d = k;
     }
-  h->text_len = i;
-  h->ascii_prefix = d - 1;
+  buffer(h)->text_len = i;
+  buffer(h)->ascii_prefix = d - 1;
   for (; i < n && d < limit; ++i) {
-    U k = depth(h->fields[i]) + 1;
+    U k = child_depth(h, i) + 1;
     if (k > d) d = k;
   }
   h->depth = d;
@@ -765,10 +1101,10 @@ static void update_array_depth(Header *h) {
 // Keep the known depth of the prefix before fields[at] is replaced in place by
 // a child of depth `next`. The caller then updates h->depth.
 static void replace_child_depth(Header *h, size_t at, U next) {
-  if (at >= h->text_len) return;
-  if (next >= h->ascii_prefix) h->ascii_prefix = next;
-  else if (depth(h->fields[at]) == h->ascii_prefix)
-    h->text_len = h->ascii_prefix = 0;
+  if (at >= buffer(h)->text_len) return;
+  if (next >= buffer(h)->ascii_prefix) buffer(h)->ascii_prefix = next;
+  else if (child_depth(h, at) == buffer(h)->ascii_prefix)
+    buffer(h)->text_len = buffer(h)->ascii_prefix = 0;
 }
 static Slot project(Slot v, size_t i) {
   Slot out = {0};
@@ -786,13 +1122,15 @@ static Slot project(Slot v, size_t i) {
   }
   if (is_niche(v.kind)) {
     out.kind = v.inner;
-    out.word = (int64_t)v.owner->tag;
+    out.word = v.inner == VARIANT ? (int64_t)v.owner->tag : 0;
     out.owner = v.owner;
     out.ptr = v.ptr;
     out.u.len = v.u.len;
     return out;
   }
   if (v.kind == VARIANT && pair_storage(v)) return pair_part(v, i);
+  if (storage(v.owner) == TYPED || storage(v.owner) == ROWS)
+    return unpack_field(v.owner->desc, v.ptr, i);
   // Ordered prelude consumers see a balanced WgNode over a range of
   // sorted buckets. The switch has already prepared the immutable index.
   if (hashed(v)) {
@@ -827,10 +1165,17 @@ static Slot vacate(Slot *child) {
 static int fixed_slots(const Slot *v) {
   const Header *h = v->owner;
   return (v->kind == RECORD || v->kind == VARIANT) && h &&
-         h->layout == PAYLOAD_INLINE && h->stride == sizeof(Slot) &&
+         h->layout == PAYLOAD_INLINE && storage(h) == SLOT_STORAGE && description(h)->stride == sizeof(Slot) &&
          h->fields == ((const FixedObject *)h)->slots;
 }
 static Slot take_field(Frame *f, Slot *src, size_t i) {
+  if (src->owner && storage(src->owner) == TYPED && i < src->owner->len &&
+      (src->owner->desc->refs & (1u << i)) && sole(src)) {
+    Slot child = project(*src, i);
+    Header *empty = NULL;
+    memcpy((char *)src->owner->fields + i * 8, &empty, sizeof empty);
+    return child;
+  }
   if (fixed_slots(src) && i < src->owner->len && src->owner->fields[i].owner &&
       sole(src))
     return vacate(&src->owner->fields[i]);
@@ -844,6 +1189,13 @@ static Slot take_item(Frame *f, Slot *src, size_t i) {
       src->u.len == h->len && sole(src))
     return vacate(child);
   return retain(f, *child);
+}
+const Slot *shiki_rt_field(Slot *tmp, Header *h, const void *ptr, U i) {
+  if (storage(h) == TYPED || storage(h) == ROWS) {
+    *tmp = unpack_field(h->desc, ptr, i);
+    return tmp;
+  }
+  return (const Slot *)ptr + i;
 }
 static U report(Context *ctx, const Site *s, U code, const char *msg) {
   Trap t = {code, s->span, msg, strlen(msg), ctx->frame};

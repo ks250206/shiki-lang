@@ -1,5 +1,4 @@
 //! Issue #618: the ABI v4 layout prototype (benchmarks/native/abi_v4_eval).
-//! Nothing here is linked into the shipped runtime, which stays on ABI v3.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -116,10 +115,10 @@ fn prototype_invariants() {
     }
 }
 
-/// The prototype's v3 mirror equals the shipped layout (checked at compile
+/// Check real headers including the v4 extensions at compile
 /// time), and no build configuration changes the shipped layout.
 #[test]
-fn shipped_v3_layout_is_the_same_in_every_configuration() {
+fn shipped_v4_layout_is_the_same_in_every_configuration() {
     let dir = Dir::new("layout");
     let source = Path::new(SOURCE).join("shipped_layout.c");
     let mut rows = Vec::new();
@@ -138,7 +137,14 @@ fn shipped_v3_layout_is_the_same_in_every_configuration() {
         rows.push(run(&exe, &[]));
     }
     assert!(rows.iter().all(|r| r == &rows[0]), "{rows:?}");
-    for size in ["Header 80", "Slot 48", "Hamt 96", "Table 144"] {
+    for size in [
+        "Header 40",
+        "Desc 24",
+        "Buffer 96",
+        "Slot 48",
+        "Hamt 64",
+        "Table 104",
+    ] {
         assert!(rows[0].contains(&format!("sizeof {size}\n")), "{}", rows[0]);
     }
 }

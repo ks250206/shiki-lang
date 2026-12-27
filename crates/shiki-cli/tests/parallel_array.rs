@@ -884,8 +884,8 @@ fn stage2_direct_builds() {
         .unwrap()
         .strip_prefix(shiki_interpreter::ir::prelude::SOURCE)
         .expect("full collection and parallel prelude");
-    assert!(format.starts_with("\npub fn exact_unwrap["));
-    assert!(format.contains("\npub fn format_zero("));
+    assert!(format.starts_with("\n  pub fn exact_unwrap["));
+    assert!(format.contains("\n  pub fn format_zero("));
     let core = String::from_utf8(success(
         command(false)
             .arg("build")

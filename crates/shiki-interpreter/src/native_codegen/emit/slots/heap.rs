@@ -3,6 +3,7 @@ use super::*;
 use cranelift_frontend::Variable;
 use direct::Pass;
 use scalar::{INNER, KIND, LEN, OWNER, PTR};
+use shiki_rt::layout::{SLOTS, STRIDE};
 
 const MAX_OPERANDS: usize = 8;
 const MAX_ARGUMENT_WORDS: usize = 12;
@@ -218,7 +219,7 @@ impl Layout {
         if self.scratch == 0 {
             0
         } else {
-            32 + 48 * self.scratch
+            SLOTS as usize + STRIDE as usize * self.scratch
         }
     }
 
@@ -483,6 +484,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut load = |off| b.ins().load(I64, MemFlagsData::new(), at, off);
         match pass {
             Pass::Scalar(ty) => vec![b.ins().load(ty, MemFlagsData::new(), at, 0)],
+            Pass::Boxed(5) => vec![load(OWNER), load(PTR), load(LEN)],
             Pass::Boxed(_) => vec![load(OWNER)],
             Pass::View(_) => vec![load(OWNER), load(PTR), load(LEN)],
             Pass::Closure => vec![load(OWNER), load(0)],
@@ -498,10 +500,16 @@ impl<M: Module> Slots<'_, '_, M> {
         let owner = b.use_var(vars[0]);
         Some(match (pass, off) {
             (_, OWNER) => owner,
-            (Pass::View(_), PTR) | (Pass::Closure, 0) => b.use_var(vars[1]),
-            (Pass::View(_), LEN) => b.use_var(vars[2]),
-            (Pass::Boxed(_), 0) => b.ins().uload32(MemFlagsData::new(), owner, 8),
-            (Pass::Boxed(_), PTR) => b.ins().load(I64, MemFlagsData::new(), owner, 56),
+            (Pass::Boxed(5) | Pass::View(_), PTR) | (Pass::Closure, 0) => b.use_var(vars[1]),
+            (Pass::Boxed(5) | Pass::View(_), LEN) => b.use_var(vars[2]),
+            (Pass::Boxed(_), 0) => {
+                b.ins()
+                    .uload32(MemFlagsData::new(), owner, shiki_rt::layout::H_TAG)
+            }
+            (Pass::Boxed(_), PTR) => {
+                b.ins()
+                    .load(I64, MemFlagsData::new(), owner, shiki_rt::layout::FIELDS)
+            }
             _ => unreachable!("unexpected bundle read {pass:?} at {off}"),
         })
     }
@@ -524,16 +532,19 @@ impl<M: Module> Slots<'_, '_, M> {
         let none = b.ins().iconst(I32, 0);
         let x = lanes[0];
         let (word, kind, inner, owner, ptr, len) = match pass {
+            Pass::Boxed(5) => (z, b.ins().iconst(I32, 5), none, x, lanes[1], lanes[2]),
             Pass::Boxed(_) | Pass::Closure => {
                 let tag = if pass == Pass::Closure {
                     lanes[1]
                 } else {
-                    b.ins().uload32(flags, x, 8)
+                    b.ins().uload32(flags, x, shiki_rt::layout::H_TAG)
                 };
-                let len = b.ins().load(I64, flags, x, 16);
-                let fields = b.ins().load(I64, flags, x, 56);
+                let len = b.ins().load(I64, flags, x, shiki_rt::layout::H_LEN);
+                let fields = b.ins().load(I64, flags, x, shiki_rt::layout::FIELDS);
                 // A static nullary constructor stores its name after Header.
-                let literal = b.ins().iadd_imm_s(x, 80);
+                let literal = b
+                    .ins()
+                    .iadd_imm_s(x, i64::from(shiki_rt::layout::BUFFER_SIZE));
                 let ptr = b.ins().select(fields, fields, literal);
                 let kind = b
                     .ins()
@@ -543,7 +554,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Pass::View(k) => {
                 let mut kind = b.ins().iconst(I32, k);
                 if k == 16 {
-                    let width = b.ins().load(I64, flags, x, 64);
+                    let width = b.ins().uload16(I64, flags, x, scalar::LANE_WIDTH);
                     let byte = b.ins().icmp_imm_s(IntCC::Equal, width, 1);
                     let array = b.ins().iconst(I32, 4);
                     kind = b.ins().select(byte, kind, array);
@@ -589,7 +600,10 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     fn temp(&mut self, n: usize) -> Value {
-        self.body.b.ins().iadd_imm_s(self.frame, 32 + 48 * n as i64)
+        self.body
+            .b
+            .ins()
+            .iadd_imm_s(self.frame, i64::from(SLOTS) + i64::from(STRIDE) * n as i64)
     }
     pub(super) fn stage(&mut self, ids: &[ValueId]) -> Result<(), Error> {
         let z = self.body.b.ins().iconst(I64, 0);
@@ -605,7 +619,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 let b = &mut self.body.b;
                 let kind = b.ins().iconst(I32, r.kind);
                 let flags = MemFlagsData::new();
-                for off in [8, 16, 24, 32, 40] {
+                for off in [KIND, INNER, OWNER, PTR, LEN] {
                     b.ins().store(flags, z, at, off);
                 }
                 b.ins().store(flags, kind, at, KIND);
@@ -641,6 +655,67 @@ impl<M: Module> Slots<'_, '_, M> {
         self.bind(dst, pass, &values);
     }
 
+    // A typed variant field is exactly one owner lane. Records and
+    // views add two lanes in the tail. Read those directly, without
+    // expanding a temporary Slot at every match edge.
+    pub(super) fn heap_field(&mut self, source: ValueId, k: usize, pass: Pass) -> Vec<Value> {
+        use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, H_DESC, ROWS, STORAGE, TYPED};
+        let ptr = self.load(source, PTR, I64);
+        let flags = MemFlagsData::new();
+        if k >= 8 || !matches!(pass, Pass::Boxed(_) | Pass::View(_) | Pass::Scalar(_)) {
+            let addr = self.body.b.ins().iadd_imm_s(ptr, scalar::STRIDE * k as i64);
+            return self.unpack(addr, pass);
+        }
+        let owner = self.load(source, OWNER, I64);
+        let b = &mut self.body.b;
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let storage = b.ins().uload8(I32, flags, desc, STORAGE);
+        let diff = b.ins().iadd_imm_s(storage, -i64::from(TYPED));
+        let typed = b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            diff,
+            i64::from(ROWS - TYPED),
+        );
+        let first = (k * 8) as i32;
+        let slot = k as i32 * STRIDE;
+        if !matches!(pass, Pass::Boxed(5) | Pass::View(_)) {
+            let (ty, off) = if let Pass::Scalar(ty) = pass {
+                (ty, 0)
+            } else {
+                (I64, OWNER)
+            };
+            let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + off));
+            let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
+            let addr = b.ins().select(typed, narrow, wide);
+            return vec![b.ins().load(ty, flags, addr, 0)];
+        }
+        let mut offset = b.ins().uload8(I64, flags, desc, DESC_ARITY);
+        for j in 0..k {
+            let kind = b.ins().uload8(I64, flags, desc, DESC_KINDS + j as i32);
+            let diff = b.ins().iadd_imm_s(kind, -3);
+            let view = b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, diff, 2);
+            let octets = b.ins().icmp_imm_s(IntCC::Equal, kind, 15);
+            let bytes = b.ins().icmp_imm_s(IntCC::Equal, kind, 16);
+            let other = b.ins().bor(octets, bytes);
+            let view = b.ins().bor(view, other);
+            let count = b.ins().uextend(I64, view);
+            let extra = b.ins().ishl_imm_u(count, 1);
+            offset = b.ins().iadd(offset, extra);
+        }
+        let tail = b.ins().ishl_imm_u(offset, 3);
+        let tail = b.ins().iadd(ptr, tail);
+        let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + OWNER));
+        let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
+        let addr = b.ins().select(typed, narrow, wide);
+        let wide_tail = b.ins().iadd_imm_s(ptr, i64::from(slot + PTR));
+        let tail = b.ins().select(typed, tail, wide_tail);
+        vec![
+            b.ins().load(I64, flags, addr, 0),
+            b.ins().load(I64, flags, tail, 0),
+            b.ins().load(I64, flags, tail, 8),
+        ]
+    }
+
     pub(super) fn heap_value(
         &mut self,
         p: &Program<Function>,
@@ -653,10 +728,8 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Op::Field(source, k) = inst.op
             && (!step.take || self.heap.as_ref().unwrap().pins.contains(&source))
         {
-            let fields = self.load(source, PTR, I64);
-            let at = self.body.b.ins().iadd_imm_s(fields, k.0 as i64 * 48);
             let pass = self.heap.as_ref().unwrap().values[&id];
-            let values = self.unpack(at, pass);
+            let values = self.heap_field(source, k.0, pass);
             if pass.owner() && !self.heap.as_ref().unwrap().pins.contains(&id) {
                 self.retain_owner(values[0]);
             }
@@ -708,9 +781,7 @@ impl<M: Module> Slots<'_, '_, M> {
                         None => b.ins().iconst(I64, 0),
                     }]
                 } else {
-                    let fields = self.load(src, PTR, I64);
-                    let at = self.body.b.ins().iadd_imm_s(fields, j as i64 * 48);
-                    self.unpack(at, pass)
+                    self.heap_field(src, j, pass)
                 }
             } else {
                 let src = e.args[j - payload];

@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import random
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -1064,9 +1065,16 @@ def migrate(cli, previous, work, expected):
         encoding="utf-8")
     run(previous, "lock", app, "--registry", store)
     lock = (app / "shiki.lock").read_bytes()
+    require(json.loads(lock)["abiVersion"] == 3, "previous lock ABI")
+    run(cli, "check", app, "--locked", "--offline", status=1)
+    require((app / "shiki.lock").read_bytes() == lock, "rejected lock was rewritten")
+    migrated = work / "migrated"
+    shutil.copytree(app, migrated, ignore=shutil.ignore_patterns("shiki.lock"))
+    run(cli, "lock", migrated, "--registry", store)
+    require(json.loads((migrated / "shiki.lock").read_bytes())["abiVersion"] == 4, "new lock ABI")
     store.rename(work / "unavailable")
-    for tool in [previous, cli]:
-        require(run(tool, "run", app, "--offline").stdout == b"42\n", "offline execution")
+    for tool, project in [(previous, app), (cli, migrated)]:
+        require(run(tool, "run", project, "--offline").stdout == b"42\n", "offline execution")
     require((app / "shiki.lock").read_bytes() == lock, "lock was rewritten")
     artifacts = {}
     for target in ["native", "wasm"]:
@@ -1078,8 +1086,17 @@ def migrate(cli, previous, work, expected):
         require(info["sha256"] == digest(binary.read_bytes()) and info["abiVersion"] == 3, info)
         verify = [cli, "abi", binary, "--metadata", record]
         run(*verify, status=1)
+        run(*verify, "--compatible", status=1)
+        require(json.loads(run(previous, *verify[1:]).stdout) == info, target)
+        artifacts[target] = info["sha256"]
+        # Mutations must be rejected for their own reason, on an otherwise
+        # valid ABI 4 artifact. Old records already fail the version guard.
+        metadata = run(cli, "build", migrated, "--offline", "--target", target,
+                       "-o", binary, "--format=json").stdout
+        record.write_bytes(metadata)
+        info = json.loads(metadata)
         require(json.loads(run(*verify, "--compatible").stdout) == info, target)
-        for key, value in [("abiVersion", 4), ("target", "unknown"), ("features", ["experimental"]),
+        for key, value in [("abiVersion", 3), ("target", "unknown"), ("features", ["experimental"]),
                            ("compilerVersion", "2.0.0"), ("compilerVersion", "1.0.0-unknown")]:
             record.write_text(json.dumps({**info, key: value}), encoding="utf-8")
             run(*verify, "--compatible", status=1)
@@ -1087,7 +1104,6 @@ def migrate(cli, previous, work, expected):
         with binary.open("ab") as f:
             f.write(b"\0")
         run(*verify, "--compatible", status=1)
-        artifacts[target] = info["sha256"]
     return {"previous": version, "lockSha256": digest(lock), "artifacts": artifacts}
 
 
@@ -1187,7 +1203,13 @@ def main():
         development = args.development.resolve()
         old_snapshot = work / "development.json"
         old_snapshot.write_bytes(run(development, "compat").stdout)
-        legacy = json.loads(run(cli, "compat", "--against", old_snapshot).stdout)
+        # Cross-ABI compatibility must fail. Compare the language surface separately.
+        old = json.loads(old_snapshot.read_bytes())
+        require(old["abiVersion"] == 3, old["abiVersion"])
+        run(cli, "compat", "--against", old_snapshot, status=1)
+        language = work / "development-language.json"
+        language.write_text(json.dumps({**old, "abiVersion": 4}), encoding="utf-8")
+        legacy = json.loads(run(cli, "compat", "--against", language).stdout)
         require(legacy["compatible"] and legacy["edition"] == comparison["edition"]
                 and legacy["methodsChecked"] == len(json.loads(old_snapshot.read_bytes())["methods"]),
                 "development snapshot mismatch")

@@ -180,7 +180,7 @@ static int host_argument(Frame *f, Slot *v, const char *arg) {
         memcpy(out+used, valid ? p+start : (const unsigned char *)"\xef\xbf\xbd", len);
         used += len;
     }
-    h->text_len = used;
+    buffer(h)->text_len = used;
     *v = (Slot){.kind = TEXT, .owner = h, .ptr = out, .u.len = used};
     return 1;
 }
@@ -193,7 +193,7 @@ static int host_box(Frame *f, Slot *v, const char *name, U tag) {
     if (!h) return 0;
     h->len = 1;
     h->depth = depth(*v) + 1;
-    h->descriptor = name;
+    h->desc->name = name;
     h->tag = tag;
     h->fields[0] = *v;
     *v = (Slot){.kind = VARIANT, .word = tag, .owner = h, .ptr = h->fields, .u.len = 1};
@@ -276,7 +276,7 @@ static const char *op_color(HostCall *c) {
     if (styled) { memcpy(p, "\x1b[30m", 5); p[3] = (unsigned char)('0' + color); p += 5; }
     if (text.u.len) memcpy(p, text.ptr, text.u.len);
     if (styled) memcpy(p + text.u.len, "\x1b[0m", 4);
-    c->out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = h->text_len};
+    c->out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = buffer(h)->text_len};
     return NULL;
 }
 
@@ -423,7 +423,7 @@ static const char *op_env_list(HostCall *c) {
         if (!pair) return "allocation failed";
         pair->len = 2;
         pair->depth = 1;
-        pair->descriptor = ""; // a tuple displays no name
+        pair->desc->name = ""; // a tuple displays no name
         h->depth = 2;
         h->fields[h->len] = (Slot){.kind = VARIANT, .owner = pair, .ptr = pair->fields, .u.len = 2};
         c->out.u.len = ++h->len;

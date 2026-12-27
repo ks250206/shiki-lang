@@ -135,7 +135,7 @@ static void print_text(Sink *file, Slot v, int nested) {
 // Map compares alternating keys and values, Set only keys.
 static int tree_width(Slot v) {
   if (v.kind != RECORD || v.u.len != 1) return 0;
-  const char *name = v.owner->descriptor;
+  const char *name = display_name(v.owner);
   return !strcmp(name, "@WgMap") ? 2 : !strcmp(name, "@WgSet") ? 1 : 0;
 }
 // The prelude records of Deque and BinaryHeap keep their items in the last field.
@@ -159,6 +159,7 @@ static Slot logical_field(Slot v, size_t i) {
   if (pair_storage(v) && v.kind == ARRAY) return pair_at(v, i);
   if (pair_storage(v) && v.kind == VARIANT) return pair_part(v, i);
   int width = tree_width(v);
+  if (!width && (v.kind == RECORD || v.kind == VARIANT)) return project(v, i);
   if (!width) return array_item(v, i);
   Slot t = v.owner->fields[0];
   size_t rank = i / width;
@@ -209,6 +210,11 @@ static int show_exact(Sink *file, Slot field) {
 }
 
 // Iterative traversal also handles a value near the depth limit.
+// Keep the formatting dispatcher compact when linking the full runtime.
+// Otherwise GCC duplicates conversion and traversal code at each arm.
+#if defined(__GNUC__) && !defined(__clang__) && defined(NDEBUG)
+__attribute__((optimize("Os")))
+#endif
 static int show(Sink *file, Slot root) {
   typedef struct {
     Slot v;
@@ -235,33 +241,33 @@ static int show(Sink *file, Slot root) {
     Cursor *c = &stack[top];
     Slot v = c->v;
     // A named variant displays as its synthetic record (ADR 0120).
-    if (v.kind == VARIANT && v.u.len == 1 && v.owner->descriptor &&
-        !strcmp(v.owner->descriptor, "@record")) {
+    if (v.kind == VARIANT && v.u.len == 1 && display_name(v.owner) &&
+        !strcmp(display_name(v.owner), "@record")) {
       c->v = logical_field(v, 0);
       continue;
     }
-    if (v.kind == RECORD && v.u.len && v.owner->descriptor &&
-        !strcmp(v.owner->descriptor, "@exact")) {
+    if (v.kind == RECORD && v.u.len && display_name(v.owner) &&
+        !strcmp(display_name(v.owner), "@exact")) {
       if (!show_exact(file, project(v, 0))) { free(stack); return 0; }
       if (!top) break;
       --top;
       continue;
     }
-    if (v.kind == RECORD && v.owner->descriptor && !strcmp(v.owner->descriptor, "$Cell")) {
+    if (v.kind == RECORD && display_name(v.owner) && !strcmp(display_name(v.owner), "$Cell")) {
       put_string("<Cell>", file);
       if (!top) break;
       --top;
       continue;
     }
     // A generator's state and the thunks of a pipeline are not data.
-    if (v.kind == RECORD && v.owner->descriptor && !strcmp(v.owner->descriptor, "@WgIter")) {
+    if (v.kind == RECORD && display_name(v.owner) && !strcmp(display_name(v.owner), "@WgIter")) {
       put_string("<iterator>", file);
       if (!top) break;
       --top;
       continue;
     }
-    if (v.kind == RECORD && v.owner->descriptor) {
-      const char *queue = queue_name(v.owner->descriptor);
+    if (v.kind == RECORD && display_name(v.owner)) {
+      const char *queue = queue_name(display_name(v.owner));
       if (queue) {
         put_string(queue, file);
         // A heap keeps its best item last, and displays it first.
@@ -270,7 +276,7 @@ static int show(Sink *file, Slot root) {
         continue;
       }
       // The word of a U64 is stored with its top bit flipped.
-      if (!strcmp(v.owner->descriptor, "@WgU64")) {
+      if (!strcmp(display_name(v.owner), "@WgU64")) {
         char text[24];
         snprintf(text, sizeof text, "%llu",
                  (unsigned long long)logical_field(v, 0).word ^ (1ull << 63));
@@ -340,7 +346,7 @@ static int show(Sink *file, Slot root) {
         put_byte('(', file);
         break;
       case NICHE_OPT:
-        put_string(v.owner ? "Some(" : "None", file);
+        put_string(v.inner ? "Some(" : "None", file);
         break;
       case NICHE_OK:
         put_string("Ok(", file);
@@ -367,7 +373,7 @@ static int show(Sink *file, Slot root) {
         break;
       case VARIANT:
       case RECORD:
-        c->name = immortal(v.owner) ? (const char *)(v.owner + 1) : v.owner->descriptor;
+        c->name = display_name(v.owner);
         if (v.kind == RECORD && v.u.len == 1 &&
             (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10) ||
              !strncmp(c->name, "quantity_f32:", 13) || !strncmp(c->name, "@quantity_f32:", 14))) {
@@ -375,7 +381,7 @@ static int show(Sink *file, Slot root) {
           const char *qdim = !strncmp(c->name, "@quantity_f32:", 14) ? c->name + 14
                              : !strncmp(c->name, "quantity_f32:", 13) ? c->name + 13
                              : c->name[0] == '@' ? c->name + 10 : c->name + 9;
-          Slot mag = v.owner->fields[0];
+          Slot mag = project(v, 0);
           unsigned char text[384];
           size_t n = decimal_text(mag.word, text, sizeof text, mag.kind == FLOAT32, 2);
           write_bytes(file, text, n);
@@ -403,7 +409,7 @@ static int show(Sink *file, Slot root) {
                         decimal_text(logical_field(logical_field(v, i), 0).word,
                                      text, sizeof text, 0, 0));
           }
-          const char *qdim = strchr(part.owner->descriptor, ':') + 1;
+          const char *qdim = strchr(display_name(part.owner), ':') + 1;
           put_byte(')', file);
           if (qdim[0]) {
             put_byte(' ', file);
@@ -419,7 +425,7 @@ static int show(Sink *file, Slot root) {
 #endif
         put_string(c->name, file);
         c->name += strlen(c->name) + 1;
-        if (v.kind == RECORD && *v.owner->descriptor == '<') break; // a handle
+        if (v.kind == RECORD && *display_name(v.owner) == '<') break; // a handle
         if (v.kind == RECORD)
           put_string(v.u.len ? " { " : " {}", file);
         else if (v.u.len)

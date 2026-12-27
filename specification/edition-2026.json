@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "edition": "2026",
-  "abiVersion": 3,
+  "abiVersion": 4,
   "diagnosticSchema": 1,
   "lockSchema": 1,
   "reserved": [

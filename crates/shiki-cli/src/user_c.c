@@ -9,7 +9,7 @@ extern const char *shiki_user_c_resolve(const char *, const char *, const char *
 enum { USER_C_PARAMS = 8 };
 static const char user_c_bool[] = "invalid C Bool result";
 
-static const char *user_c_lanes(U kind) {
+static Storage user_c_lanes(U kind) {
   return kind == FLOAT64 ? wide_lanes : kind == FLOAT32 ? f32_lanes : integer_lanes(kind);
 }
 static size_t user_c_width(U kind) {
@@ -22,7 +22,7 @@ static void *user_c_array(Slot v, U kind) {
   size_t width = user_c_width(kind);
   void *copy = malloc((n ? n : 1) * width);
   if (!copy) return NULL;
-  if (n && v.kind == ARRAY && v.owner && v.owner->descriptor == user_c_lanes(kind)) {
+  if (n && v.kind == ARRAY && v.owner && storage(v.owner) == user_c_lanes(kind)) {
     memcpy(copy, v.ptr, n * width);
     return copy;
   }
@@ -55,14 +55,14 @@ static inline int user_c_output(Frame *f, Slot v, U kind, Slot *out) {
   size_t n = (size_t)project(v, 0).word;
   Header *h = allocate(f, n, user_c_width(kind));
   if (!h) return 0;
-  h->descriptor = user_c_lanes(kind);
+  h->desc->storage = user_c_lanes(kind);
   h->depth = 1;
   *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
   return 1;
 }
 static inline const char *user_c_check(const Slot *out, size_t n) {
   for (size_t i = 0; i < n; ++i) {
-    if (out[i].owner->descriptor != bool_lanes) continue;
+    if (storage(out[i].owner) != bool_lanes) continue;
     const uint8_t *lanes = out[i].ptr;
     for (size_t j = 0; j < out[i].u.len; ++j) if (lanes[j] > 1) return user_c_bool;
   }
@@ -76,7 +76,7 @@ static inline int user_c_record(Frame *f, Slot *fields, size_t n, U kind,
   Header *h = allocate_fixed(f, n);
   if (!h) return 0;
   h->len = n;
-  h->descriptor = descriptor;
+  h->desc->name = descriptor;
   for (size_t i = 0; i < n; ++i) {
     U below = depth(fields[i]);
     if (below >= h->depth) h->depth = below + 1;

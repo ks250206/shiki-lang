@@ -141,7 +141,7 @@ static void positions(Context *ctx, Frame *f, Slot v, size_t step) {
 
 static void correctness(Context *ctx, Frame *f) {
   static const char *units[] = {
-      "a", "ab\n", "\xe6\x97\xa5\xe6\x9c\xac", "\xe3\x81\x82" "b", "\xf0\x9f\x98\x80",
+      "a", "ab\n", "\xe6\x97\xa5\xe6\x9c\xac", "\xe3\x81\x82\x62", "\xf0\x9f\x98\x80",
       // A ZWJ family, a flag, and combining marks count scalars, not clusters.
       "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7",
       "\xf0\x9f\x87\xaf\xf0\x9f\x87\xb5", "e\xcc\x81", "a\xc3\xa9\xe3\x81\x82\xf0\x9f\x98\x80z"};
@@ -170,18 +170,18 @@ static void correctness(Context *ctx, Frame *f) {
         }
         free(starts);
         positions(ctx, f, v, step);
-        assert(sizes[k] > TEXT_BLOCK || !v.owner->pending); // Never for a small text.
+        assert(sizes[k] > TEXT_BLOCK || !buffer(v.owner)->index); // Never for a small text.
         release(f, &v);
       }
   // Without memory for the directory the answers are the same.
-  Slot v = repeated(f, "", "\xe3\x81\x82" "b", 3000);
+  Slot v = repeated(f, "", "\xe3\x81\x82\x62", 3000);
   fail_malloc = 1;
-  assert(length(v) == 1500 && offset(v, 1001) == 2003 && !v.owner->pending);
+  assert(length(v) == 1500 && offset(v, 1001) == 2003 && !buffer(v.owner)->index);
   fail_malloc = 0;
-  assert(length(v) == 1500 && v.owner->pending);
+  assert(length(v) == 1500 && buffer(v.owner)->index);
   release(f, &v);
   // A text without an owner (static data in host calls).
-  Slot s = {.kind = TEXT, .ptr = "\xe3\x81\x82" "b", .u.len = 4};
+  Slot s = {.kind = TEXT, .ptr = "\xe3\x81\x82\x62", .u.len = 4};
   assert(length(s) == 2 && offset(s, 1) == 3 && offset(s, 2) == 4 && char_offset(s, 3) == -1);
 }
 
@@ -213,8 +213,8 @@ static void linear(Context *ctx, Frame *f) {
   for (int op = 0; op < 3; ++op) {
     // Once the first query has verified the prefix nothing is scanned.
     assert(!walk(ctx, f, "abcdefgh", 1 << 16, op));
-    size_t small = walk(ctx, f, "\xe3\x81\x82" "b", (1 << 14) + 100, op);
-    size_t large = walk(ctx, f, "\xe3\x81\x82" "b", (1 << 17) + 100, op);
+    size_t small = walk(ctx, f, "\xe3\x81\x82\x62", (1 << 14) + 100, op);
+    size_t large = walk(ctx, f, "\xe3\x81\x82\x62", (1 << 17) + 100, op);
     assert(large <= 9 * small); // 8 times the positions, never 64.
     printf("scan op=%d %zu %zu\n", op, small, large);
   }
@@ -259,7 +259,7 @@ static void retention(Context *ctx, Frame *f) {
   Counts counts = {0}, *saved = f->counts;
   f->counts = &counts;
   Slot *r = f->slots;
-  static const char *units[] = {"abcdefgh", "\xe3\x81\x82" "b"};
+  static const char *units[] = {"abcdefgh", "\xe3\x81\x82\x62"};
   for (int k = 0; k < 2; ++k)
     for (U op = 46; op <= 117; op += 71) {
       Slot big = repeated(f, "", units[k], 1 << 20);
@@ -280,7 +280,7 @@ static void retention(Context *ctx, Frame *f) {
       release(f, &big); // The large text goes at once, the part remains.
       assert(counts.free_count == freed + 1);
       assert(!memcmp(r[3].ptr, units[k], strlen(units[k])));
-      assert(r[3].owner->capacity <= 64);
+      assert(buffer(r[3].owner)->capacity <= 64);
       release(f, &r[3]);
     }
   // Large parts, and parts of small texts, still share their bytes.
@@ -344,12 +344,12 @@ static void *concurrent(void *arg) {
 }
 // ADR 0420. These live in read-only storage, including the prefix and
 // rank-cache fields. Both static and dynamic parents may own static children.
-static const struct { Header h; char text[521]; size_t marks[3]; } literal = {
-  {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = sizeof literal - sizeof(Header), .text_len = 520,
-   .stride = 1, .ascii_prefix = 1}, "a雪", {0, 254, 510}
+static const struct { Buffer h; char text[521]; size_t marks[3]; } literal = {
+  {.h = {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL}, .capacity = sizeof literal - sizeof(Buffer), .text_len = 520,
+   .desc.stride = 1, .ascii_prefix = 1}, "a雪", {0, 254, 510}
 };
-static const struct { Header h; char name[5]; } leaf = {
-  {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .depth = 1, .stride = sizeof(Slot)}, "Leaf"
+static const struct { Buffer h; char name[5]; } leaf = {
+  {.h = {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .depth = 1}, .desc.stride = sizeof(Slot)}, "Leaf"
 };
 
 static void *share_literals(void *arg) {
@@ -361,7 +361,7 @@ static void *share_literals(void *arg) {
     Slot text = retain(&f, shared[0]), tree = retain(&f, shared[1]);
     assert(!sole(&text) && !sole(&tree));
     assert(length(text) == 518 && offset(text, 2) == 4);
-    assert(!text.owner->pending && depth(tree) == 1);
+    assert(!buffer(text.owner)->index && depth(tree) == 1);
     Slot part;
     assert(text_part(&f, text, 1, 4, &part) && length(part) == 1);
     release(&f, &part);
@@ -384,9 +384,9 @@ static void transition(Frame *f) {
     bytes_text(f, "before", 6), {0}
   };
   // The first ABI v3 literal format ended after the NUL.
-  static const struct { Header h; char text[521]; } old = {
-    {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = 520, .text_len = 520,
-     .stride = 1, .ascii_prefix = 1}, "a雪"
+  static const struct { Buffer h; char text[521]; } old = {
+    {.h = {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL}, .capacity = 520, .text_len = 520,
+     .desc.stride = 1, .ascii_prefix = 1}, "a雪"
   };
   Slot unindexed = {.kind = TEXT, .owner = (Header *)&old.h, .ptr = old.text, .u.len = 520};
   assert(length(unindexed) == 518 && offset(unindexed, 517) == 519);
@@ -429,8 +429,8 @@ static void threads(Context *ctx, Frame *f) {
     Header *h = allocate(f, 1 << 16, 1);
     assert(h);
     for (size_t i = 0; i < n / 2; ++i)
-      memcpy((char *)h->fields + 4 * i, ascii ? "abcd" : "\xe3\x81\x82" "b", 4);
-    h->text_len = 2 * n;
+      memcpy((char *)h->fields + 4 * i, ascii ? "abcd" : "\xe3\x81\x82\x62", 4);
+    buffer(h)->text_len = 2 * n;
     Slot v = {.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = 2 * n};
     Reader workers[WIDTH];
     pthread_t ids[WIDTH];
@@ -516,7 +516,7 @@ static void utf8_validation(Context *ctx, Frame *f) {
 }
 
 int main(void) {
-  assert(sizeof(Header) == 80);
+  assert(sizeof(Header) == 40);
   Context ctx = {0};
   Site params = {.imm = 4};
   Frame *f = shiki_rt_frame(&ctx, NULL, NULL, NULL, &params);

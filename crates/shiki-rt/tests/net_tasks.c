@@ -200,7 +200,26 @@ static U coroutine(Context *ctx, Frame *parent, const Site *call, int64_t *resul
 }
 const Kernel shiki_program_functions[] = {coroutine};
 
+static void timestamp_row(void) {
+    Frame f = {0};
+    Desc d = {.storage = ROWS, .arity = 1, .kinds = {INTEGER}, .stride = 8,
+              .static_depth = 1, .alignment = 8, .name = "Timestamp"};
+    Header *times = new_elements(&f, d, 2);
+    assert(times);
+    times->len = 2;
+    int64_t values[] = {13, 1700040000123};
+    memcpy(times->fields, values, sizeof values);
+    NetCall call = {0};
+    net_values(&call, array_item(array_view(times), 1));
+    assert(!call.failed && call.n == 1 && call.cells[0].kind == SHIKI_CELL_TIME);
+    assert(call.cells[0].number == values[1]);
+    free(call.cells);
+    Slot a = array_view(times);
+    release(&f, &a);
+}
+
 int main(void) {
+    timestamp_row();
     for (stop = NEVER; stop < STOPS; ++stop) {
         uint64_t wake;
         Task t = {.closure = {.kind = CLOSURE}, .state = {.kind = INTEGER, .word = 2}};

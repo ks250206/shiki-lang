@@ -69,7 +69,7 @@ fn baseline_comparison_is_directional_and_fails_closed() {
     assert_eq!(check(&base, 0)["compatible"], true);
     for (key, value) in [
         ("reserved", json!(["match"])),
-        ("abiVersion", json!(4)),
+        ("abiVersion", json!(3)),
         ("lockSchema", json!(2)),
         ("operators", json!({})),
         ("edition", json!("2027")),

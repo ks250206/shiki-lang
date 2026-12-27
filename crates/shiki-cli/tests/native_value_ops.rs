@@ -119,7 +119,7 @@ fn agree(flags: &[&str]) {
     let checked = check(&ast).unwrap();
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
     let sources = vec![("main.shiki", PROGRAM); core.source_file_count];
-    let input = serde_json::json!({ "abi": 3, "sources": sources, "core": core }).to_string();
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
     let tmp = tempfile::tempdir().unwrap();
     let mut seen = Vec::new();
     for (name, disable) in [
@@ -136,7 +136,7 @@ fn agree(flags: &[&str]) {
         let exe = dir.join("app");
         ok(Command::new("cc")
             .current_dir(&dir)
-            .args(["-std=c99", "-DSHIKI_EXPECTED_ABI=3"])
+            .args(["-std=c99", "-DSHIKI_EXPECTED_ABI=4"])
             .args(flags)
             .args(["program.o", "runtime.c", "-lm", "-o"])
             .arg(&exe));
@@ -265,7 +265,7 @@ fn main() effects { Console } {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("nan");
     let sources = vec![("main.shiki", src); core.source_file_count];
-    let input = serde_json::json!({ "abi": 3, "sources": sources, "core": core }).to_string();
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
     emit(&dir, &input, "");
     ok(Command::new("cc").current_dir(&dir).args([
         "-std=c99",
@@ -340,7 +340,7 @@ fn main() effects { Console } {
             "-std=c99",
             "-O1",
             "-g",
-            "-DSHIKI_EXPECTED_ABI=3",
+            "-DSHIKI_EXPECTED_ABI=4",
             "-DSHIKI_PARALLEL",
             flags,
             "-fno-sanitize-recover=all",

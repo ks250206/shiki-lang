@@ -453,7 +453,7 @@ fn rejection(at: ir.Span, message: String) -> resolve.Problem {
 // Only the listing needs storage classes and the pre-optimization ownership
 // plan. The bridge builds the executable plan from optimized Core.
 pub fn describe(p: ir.Program, bootstrap: Bool, display: Bool) -> Result[String, resolve.Problem] {
-  let mut out = if display { "; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n" } else { "" }
+  let mut out = if display { "; shiki ABI 4 slots 4 (before Core optimization and RC elision)\n" } else { "" }
   let host = shapes.user_operations().iter().map(fn(op: (String, String)) { op.1 }).collect()
   let mut main_found = false
   for (i, f) in p.functions.iter().enumerate() {
@@ -536,7 +536,7 @@ fn native_checks_without_a_listing() {
   let body = "  b0 @0:7..20\n    v0: Unit = const () [total] @0:8..10\n    return v0 @0:11..18\nend f0\n"
   let p = ir.read(header + main + body).unwrap()
   assert describe(p, false, false) == Ok("")
-  assert describe(p, false, true).unwrap() == "; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n; f0 main -> Immediate\n; slot v0 Unit()\n; block0 inputs []\n; ssa.i64 v0 = iconst\n; v0 = const () failure\n; sync v0 return\n; edge -1 cleanup\n"
+  assert describe(p, false, true).unwrap() == "; shiki ABI 4 slots 4 (before Core optimization and RC elision)\n; f0 main -> Immediate\n; slot v0 Unit()\n; block0 inputs []\n; ssa.i64 v0 = iconst\n; v0 = const () failure\n; sync v0 return\n; edge -1 cleanup\n"
 
   // The first rejection must survive even when a later check also fails.
   let check = fn(source: String, start: Int, end: Int, reason: String) {

@@ -1,4 +1,4 @@
-//! Typed library outputs, separate from the ABI 3 command targets.
+//! Typed library outputs, separate from the ABI 4 command targets.
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_compiler::compiler_host::component::contract;

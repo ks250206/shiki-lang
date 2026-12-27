@@ -1,0 +1,17 @@
+// Indexed arena and repeated updates of a small, hot set of records.
+struct Node { left: Int, right: Int, hits: Int }
+
+fn main() effects { Console } {
+  let mut nodes: Array[Node] = []
+  for i in 0..<65536 {
+    nodes = nodes.push(Node { left: i / 2, right: (i * 7 + 11) % 65536, hits: 0 })
+  }
+  let mut at = 1
+  let mut total = 0
+  for i in 0..<500000 {
+    nodes[at] = Node { left: nodes[at].left, right: nodes[at].right, hits: nodes[at].hits + 1 }
+    total += nodes[at].hits
+    at = if i % 5 == 0 { nodes[at].left } else { nodes[at].right }
+  }
+  println(total)
+}

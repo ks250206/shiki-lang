@@ -401,7 +401,7 @@ fn main() effects { Console } {
     assert!(!clif.is_empty());
     let symbolic = text.strip_suffix(&clif).expect("final optimized CLIF");
     assert!(
-        symbolic.starts_with("; shiki ABI 3 slots 3 (before Core optimization and RC elision)\n")
+        symbolic.starts_with("; shiki ABI 4 slots 4 (before Core optimization and RC elision)\n")
     );
     assert!(symbolic.lines().all(|line| line.starts_with("; ")));
     assert!(symbolic.contains(" = call %shiki_rt_value("));

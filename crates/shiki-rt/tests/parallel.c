@@ -136,7 +136,7 @@ static void observe(Slot xs) {
     assert(xs.kind == source_kind && !xs.borrowed);
     const char *base = (const char *)source->fields;
     assert((const char *)xs.ptr >= base);
-    assert((size_t)((const char *)xs.ptr - base) % source->stride == 0);
+    assert((size_t)((const char *)xs.ptr - base) % description(source)->stride == 0);
     __atomic_add_fetch(&windows, 1, __ATOMIC_RELAXED);
   } else {
     assert(xs.kind == ARRAY && lane_width(xs) == sizeof(Slot));
@@ -192,7 +192,7 @@ static U kernel(Context *ctx, Frame *parent, const Site *call, int64_t *out, Cou
     int wide = base / 512 % 2;
     Header *h = allocate(f, n, wide ? sizeof(double) : sizeof(float));
     assert(h);
-    h->descriptor = wide ? wide_lanes : narrow_lanes;
+    h->desc->storage = wide ? wide_lanes : narrow_lanes;
     h->depth = 1;
     for (size_t i = 0; i < n; ++i) {
       double x = (double)(base + (int64_t)i) + (wide ? 0.1 : 0.5);
@@ -305,21 +305,21 @@ static int same(Slot a, Slot b) {
 typedef struct {
   size_t strong, len, capacity, stride;
   U depth;
-  const char *descriptor;
+  Storage storage;
   Slot *fields;
   unsigned char *bytes;
   size_t size;
 } Snapshot;
 static Snapshot snapshot(Header *h, size_t size) {
-  Snapshot s = {h->strong, h->len, h->capacity, h->stride, h->depth, h->descriptor, h->fields,
+  Snapshot s = {h->strong, h->len, buffer(h)->capacity, description(h)->stride, h->depth, storage(h), h->fields,
                 (malloc)(size), size};
   assert(s.bytes);
   memcpy(s.bytes, h->fields, size);
   return s;
 }
 static void unchanged(Header *h, Snapshot *s) {
-  assert(h->strong == s->strong && h->len == s->len && h->capacity == s->capacity);
-  assert(h->stride == s->stride && h->depth == s->depth && h->descriptor == s->descriptor);
+  assert(h->strong == s->strong && h->len == s->len && buffer(h)->capacity == s->capacity);
+  assert(description(h)->stride == s->stride && h->depth == s->depth && storage(h) == s->storage);
   assert(h->fields == s->fields && !memcmp(h->fields, s->bytes, s->size));
   (free)(s->bytes);
 }
@@ -355,8 +355,8 @@ static void check(const char *name, Slot xs, size_t size, int window) {
     for (size_t i = 0; i < n; ++i) assert(same(logical_field(a, i), logical_field(b, i)));
     assert(depth(a) == depth(b));
     // Dense ranges of the input stay dense in the joined result.
-    if (mode == RETURN_INPUT && window && xs.kind == ARRAY && dense(h->descriptor))
-      assert(b.owner->descriptor == h->descriptor && b.owner->stride == h->stride);
+    if (mode == RETURN_INPUT && window && xs.kind == ARRAY && dense(storage(h)))
+      assert(storage(b.owner) == storage(h) && description(b.owner)->stride == description(h)->stride);
     shiki_rt_finish(par, NULL, NULL, NULL, UINT32_MAX, 0);
     shiki_rt_finish(serial, NULL, NULL, NULL, UINT32_MAX, 0);
   }
@@ -365,10 +365,10 @@ static void check(const char *name, Slot xs, size_t size, int window) {
          width < 2 ? "serial" : window ? "window" : "copy");
 }
 
-static Slot packed(Frame *f, size_t n, const char *descriptor, size_t stride, U depth_) {
+static Slot packed(Frame *f, size_t n, Storage descriptor, size_t stride, U depth_) {
   Header *h = allocate(f, n, stride);
   assert(h);
-  h->descriptor = descriptor;
+  h->desc->storage = descriptor;
   h->depth = depth_;
   return (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
 }
@@ -430,7 +430,8 @@ static void representations(Frame *f) {
     // A literal keeps its site's descriptor; the address is not private.
     static const char site[] = "";
     Slot shared = ints(f, 3, 100);
-    a = packed(f, n, site, sizeof(Slot), 2);
+    a = packed(f, n, SLOT_STORAGE, sizeof(Slot), 2);
+    a.owner->desc->name = site;
     for (size_t i = 0; i < n; ++i) {
       char s[64];
       snprintf(s, sizeof s, "text-%zu-with-a-long-tail", i);
@@ -452,7 +453,7 @@ static void representations(Frame *f) {
     check("Int slice", a, (n + 37) * 8, window);
     release(f, &a);
     release(f, &base);
-    base = packed(f, n + 5, NULL, sizeof(Slot), 1);
+    base = packed(f, n + 5, SLOT_STORAGE, sizeof(Slot), 1);
     for (size_t i = 0; i < n + 5; ++i)
       base.owner->fields[i] = (Slot){.kind = INTEGER, .word = (int64_t)i * 3};
     base.owner->len = n + 5;
@@ -475,7 +476,7 @@ static void representations(Frame *f) {
     // base, and text options change the element kind. Both keep the copy.
     size_t words = (n + 63) / 64;
     a = packed(f, n + words, opt_int, sizeof(int64_t), 2);
-    a.owner->capacity = n;
+    buffer(a.owner)->capacity = n;
     a.u.len = n;
     for (size_t i = 0; i < n; ++i) {
       ((int64_t *)a.owner->fields)[i] = (int64_t)i;
@@ -529,10 +530,10 @@ static void kernels(void) {
         f->slots[s].word = (int64_t)(intptr_t)types[narrow];
       }
       Slot out = tensor_op(f, ops[k].name, types[narrow], ops[k].n);
-      const char *d = out.owner->descriptor;
+      Storage d = storage(out.owner);
       assert(out.u.len == 4096 && dense(d) && windowed(out));
       assert(d == wide_lanes || d == narrow_lanes || d == f32_lanes);
-      check(ops[k].name, out, 4096 * out.owner->stride, 1);
+      check(ops[k].name, out, 4096 * description(out.owner)->stride, 1);
       release(f, &out);
       release(f, &f->slots[0]);
       release(f, &f->slots[1]);
@@ -584,7 +585,7 @@ static void traps(Frame *f) {
   size_t n = 4096, width = width_for(n);
   Site frame = {.imm = 3};
   Slot shared = ints(f, 4, 0);
-  Slot xs = packed(f, n, NULL, sizeof(Slot), 2);
+  Slot xs = packed(f, n, SLOT_STORAGE, sizeof(Slot), 2);
   for (size_t i = 0; i < n; ++i)
     xs.owner->fields[i] = i % 5 ? (Slot){.kind = INTEGER, .word = (int64_t)i} : retain(f, shared);
   xs.owner->len = n;
@@ -632,7 +633,7 @@ static void failures(Frame *f) {
     } else {
       size_t words = (n + 63) / 64;
       xs = packed(f, n + words, opt_int, sizeof(int64_t), 2);
-      xs.owner->capacity = n;
+      buffer(xs.owner)->capacity = n;
       xs.u.len = n;
     }
     source = xs.owner;
@@ -712,7 +713,7 @@ static void joins(Frame *f) {
   Frame *p = shiki_rt_frame(&ctx, NULL, NULL, &counts, &frame);
   assert(!run(p, xs, MIXED, 0));
   Slot out = p->slots[2];
-  assert(out.u.len == n && out.owner->descriptor == wide_lanes && depth(out) == 1);
+  assert(out.u.len == n && storage(out.owner) == wide_lanes && depth(out) == 1);
   for (size_t i = 0; i < n; ++i) {
     double x;
     memcpy(&x, &(int64_t){logical_field(out, i).word}, 8);

@@ -11,7 +11,7 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
     int wrapped = a.kind == INLINE || b.kind == INLINE ||
                   is_niche(a.kind) || a.kind == NICHE_OPT;
     if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
-      cmp = (a.owner != NULL) - (b.owner != NULL);
+      cmp = (a.inner != 0) - (b.inner != 0);
     } else if (is_real(a) && is_real(b)) {
       double x, y;
       memcpy(&x, &a.word, sizeof x);
@@ -33,7 +33,7 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
       cmp = (a.word > b.word) - (a.word < b.word);
     }
     if (cmp) break;
-    if (wrapped && (a.kind != NICHE_OPT || a.owner)) {
+    if (wrapped && (a.kind != NICHE_OPT || a.inner)) {
       a = project(a, 0);
       b = project(b, 0);
       continue;

@@ -33,6 +33,8 @@ pub(in crate::native_codegen) fn imports(
     for name in [
         "shiki_rt_effect",
         "shiki_rt_retain",
+        "shiki_rt_field",
+        "shiki_rt_index",
         "shiki_rt_release",
         "shiki_rt_frame",
         "shiki_rt_finish",
@@ -109,6 +111,10 @@ pub(in crate::native_codegen) struct Proofs {
 
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
+    stage_row: bool,
+    row_target: Option<(ValueId, ValueId)>,
+    row_slot: Option<cranelift_codegen::ir::StackSlot>,
+    field_slot: Option<cranelift_codegen::ir::StackSlot>,
     frame: Value,
     counts: Value,
     rc: bool,
@@ -154,6 +160,61 @@ impl Runtime {
     }
 }
 impl<M: Module> Body<'_, '_, M> {
+    // Only an AOT root without polling obligations publishes a nonzero
+    // limit. The slow path also owns JIT callers and interrupted tasks.
+    fn enter_frame(&mut self, id: Value) -> Value {
+        use shiki_rt::layout::*;
+        let b = &mut self.b;
+        let flags = MemFlagsData::new();
+        let depth = b.ins().load(I32, flags, self.ctx, DEPTH_OFFSET);
+        let limit = b.ins().load(I32, flags, self.ctx, LIMIT_OFFSET);
+        let valid = b.ins().icmp(IntCC::UnsignedLessThan, depth, limit);
+        let nested = b.ins().icmp_imm_s(IntCC::NotEqual, depth, 0);
+        let valid = b.ins().band(valid, nested);
+        let fast = b.create_block();
+        let slow = b.create_block();
+        let done = b.create_block();
+        let result = b.append_block_param(done, I32);
+        b.ins().brif(valid, fast, &[], slow, &[]);
+        b.switch_to_block(fast);
+        let callers = b.ins().load(I64, flags, self.ctx, CALLERS);
+        let prev = b.ins().load(I32, flags, self.ctx, FRAME_OFFSET);
+        let offset = b.ins().uextend(I64, depth);
+        let offset = b.ins().ishl_imm_u(offset, 2);
+        let dest = b.ins().iadd(callers, offset);
+        b.ins().store(flags, prev, dest, -4);
+        let next = b.ins().iadd_imm_s(depth, 1);
+        b.ins().store(flags, next, self.ctx, DEPTH_OFFSET);
+        b.ins().store(flags, id, self.ctx, FRAME_OFFSET);
+        let zero = b.ins().iconst(I32, 0);
+        b.ins().jump(done, &[zero.into()]);
+        b.switch_to_block(slow);
+        let status = self.status(self.rt.enter, &[self.ctx, id]);
+        self.b.ins().jump(done, &[status.into()]);
+        self.b.switch_to_block(done);
+        result
+    }
+    fn leave_frame(&mut self, previous: Value) {
+        use shiki_rt::layout::*;
+        let b = &mut self.b;
+        let flags = MemFlagsData::new();
+        let limit = b.ins().load(I32, flags, self.ctx, LIMIT_OFFSET);
+        let fast = b.create_block();
+        let slow = b.create_block();
+        let done = b.create_block();
+        b.ins().brif(limit, fast, &[], slow, &[]);
+        b.switch_to_block(fast);
+        let depth = b.ins().load(I32, flags, self.ctx, DEPTH_OFFSET);
+        let next = b.ins().iadd_imm_s(depth, -1);
+        b.ins().store(flags, next, self.ctx, DEPTH_OFFSET);
+        b.ins().store(flags, previous, self.ctx, FRAME_OFFSET);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(slow);
+        let leave = self.m.declare_func_in_func(self.rt.leave, b.func);
+        b.ins().call(leave, &[self.ctx, previous]);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
+    }
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let Some(FuncOrDataId::Func(id)) = self.m.get_name(name) else {
             unreachable!()
@@ -264,6 +325,24 @@ impl<M: Module> Body<'_, '_, M> {
     }
 }
 impl<M: Module> Slots<'_, '_, M> {
+    // The temporary holds one expanded child until the immediate load or retain.
+    fn field_address(&mut self, source: ValueId, index: usize) -> Value {
+        let owner = self.load(source, scalar::OWNER, I64);
+        let ptr = self.load(source, scalar::PTR, I64);
+        let b = &mut self.body.b;
+        let slot = self.field_slot.get_or_insert_with(|| {
+            b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                shiki_rt::layout::STRIDE as u32,
+                3,
+            ))
+        });
+        let tmp = b.ins().stack_addr(I64, *slot, 0);
+        let index = self.body.number(index);
+        self.body
+            .helper("shiki_rt_field", &[tmp, owner, ptr, index])
+            .unwrap()
+    }
     /// A Site whose result and operands are Slots of this frame.
     fn site(
         &mut self,
@@ -661,11 +740,7 @@ impl<M: Module> Slots<'_, '_, M> {
         for depth in (keep..path.len()).rev() {
             let parent = path[..depth].last().map_or(root, |id| id.0);
             let frame = self.body.number(parent);
-            let leave = self
-                .body
-                .m
-                .declare_func_in_func(self.body.rt.leave, self.body.b.func);
-            self.body.b.ins().call(leave, &[self.body.ctx, frame]);
+            self.body.leave_frame(frame);
         }
     }
 
@@ -886,7 +961,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 if repr == Repr::EnumTag {
                     10
                 } else if repr == Repr::NicheOption {
-                    // Null-pointer niche: no discriminant word is written.
+                    // Slot.inner distinguishes Some from None.
                     data.clear();
                     33
                 } else if repr.is_unboxed_option_or_result()
@@ -1024,6 +1099,35 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             op
         };
+        // The pool is read-only. A relative offset keeps each Site and
+        // descriptor position independent in both JIT and object files.
+        let shape = if matches!(op, 5 | 6) {
+            descriptor(p, i, &data)
+        } else {
+            None
+        };
+        let scalar_shape = shape
+            .as_ref()
+            .is_some_and(|d| d[shiki_rt::layout::DESC_REFS as usize] == 0);
+        if let Some(shape) = &shape {
+            let offset = if let Some(&offset) = self.body.rt.shapes.get(shape) {
+                offset
+            } else {
+                let offset = self.body.intern(shape)?;
+                self.body.rt.shapes.insert(shape.clone(), offset);
+                offset
+            };
+            let site = self
+                .body
+                .rt
+                .slot_pool
+                .as_ref()
+                .unwrap()
+                .1
+                .len()
+                .next_multiple_of(8);
+            data = (offset - site as i64).to_ne_bytes().to_vec();
+        }
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
         let op = if self.rc
@@ -1080,12 +1184,46 @@ impl<M: Module> Slots<'_, '_, M> {
             let dst = self.map.slot(i.result.id);
             self.site(i.result.span, dst, imm, &args, &data)?
         };
-        Ok(self.operation(site, op))
+        let mut code = op;
+        if shape.is_some() {
+            code |= shiki_rt::layout::STATIC_DESC as usize;
+        }
+        if matches!(op & !(128 | REUSE | TAKE), 4..=6 | 17 | 18) {
+            code |= shiki_rt::layout::TYPED_VALUE as usize;
+        }
+        if self.stage_row && matches!(i.op, Op::Record(_)) {
+            // A row can be consumed directly from this stack block.
+            // C boxes it on a layout mismatch before publishing the new array.
+            let dst = self.address(i.result.id);
+            let b = &mut self.body.b;
+            let slot = self.row_slot.get_or_insert_with(|| {
+                b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (shiki_rt::layout::FIXED_SIZE + shiki_rt::layout::MAX_ROW) as u32,
+                    3,
+                ))
+            });
+            let ptr = b.ins().stack_addr(I64, *slot, 0);
+            b.ins().store(MemFlagsData::new(), ptr, dst, scalar::PTR);
+            code |= shiki_rt::layout::STAGE_ROW as usize;
+            // If this is a consuming scalar replacement the constructor
+            // can pack straight into the unique destination. The adjacent
+            // update still owns the bounds diagnostic and CoW fallback.
+            if scalar_shape && let Some((source, index)) = self.row_target {
+                let src = self.address(source);
+                let at = self.read(index);
+                let b = &mut self.body.b;
+                b.ins().store(MemFlagsData::new(), src, dst, 0);
+                b.ins().store(MemFlagsData::new(), at, dst, scalar::LEN);
+                code |= shiki_rt::layout::DIRECT_ROW as usize;
+            }
+        }
+        Ok(self.operation(site, code))
     }
 }
 
 /// ADR 0420. The aligned read-only Site pool is owned by the object or
-/// JITModule. No relocations: literal bytes follow the 80-byte Header.
+/// JITModule. No relocations: literal bytes follow the Buffer prefix.
 /// A reuse token, if any, will occupy the four bytes of alignment padding.
 fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
     let mut data = vec![0; if token { 0 } else { 4 }];
@@ -1105,8 +1243,6 @@ fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
     data.extend(u64::MAX.to_ne_bytes());
     data.extend(tag.to_ne_bytes());
     data.extend(layout.to_ne_bytes());
-    // len (children), capacity, text_len, descriptor, pending, fields,
-    // stride and ascii_prefix. Payload addresses are relative to the Header.
     const TEXT_BLOCK: usize = 256;
     let indexed = bytes.len() > TEXT_BLOCK && prefix < len;
     let nul_and_padding = 8 - bytes.len() % 8;
@@ -1116,9 +1252,15 @@ fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
     } else {
         len
     };
-    let stride = if text { 1 } else { 48 };
-    for word in [0, capacity, len, 0, 0, 0, stride, prefix] {
-        data.extend(word.to_ne_bytes());
+    use shiki_rt::layout::*;
+    let start = data.len() - H_LEN as usize;
+    data.resize(start + BUFFER_SIZE as usize, 0);
+    let stride = if text { 1 } else { STRIDE as u16 };
+    let at = start + LANE_WIDTH as usize;
+    data[at..at + 2].copy_from_slice(&stride.to_ne_bytes());
+    let at = start + CAPACITY as usize;
+    for (i, word) in [capacity, len, prefix].into_iter().enumerate() {
+        data[at + 8 * i..at + 8 * i + 8].copy_from_slice(&word.to_ne_bytes());
     }
     data.extend(bytes);
     // utf8.c uses a read-only rank directory after the NUL for long,
@@ -1403,7 +1545,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let one = body.number(1);
     let none = body.number(u32::MAX as usize);
     if !wrapper {
-        let entered = body.status(body.rt.enter, &[ctx, frame]);
+        let entered = body.enter_frame(frame);
         let bad = body.b.create_block();
         let ok = body.b.create_block();
         body.b.ins().brif(entered, bad, &[], ok, &[]);
@@ -1630,8 +1772,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().brif(local, entry, &[], oom, &[]);
         body.b.switch_to_block(oom);
         if !wrapper {
-            let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
-            body.b.ins().call(leave, &[ctx, previous]);
+            body.leave_frame(previous);
         }
         body.b.ins().return_(&[one]);
         if let Some(code) = kernel {
@@ -1680,6 +1821,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .then(|| direct::result_lanes(f, &body.rt.direct));
     let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
     let mut s = Slots {
+        field_slot: None,
+        row_slot: None,
+        stage_row: false,
+        row_target: None,
         deferred: if tracking {
             BTreeSet::new()
         } else {
@@ -1750,6 +1895,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // All copies share the same poll budget. A generic write retries
     // dispatch at the original header after CoW. Read-only fallbacks
     // stay generic because their layout cannot change.
+    let row_reads = if (!frameless || layout.is_some()) && !tracking {
+        project::projections(p, f, &s.regs)
+    } else {
+        project::Reads::default()
+    };
     let polled = loop_edges(f);
     let mut clones = Vec::new();
     let mut originals = blocks
@@ -1859,6 +2009,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            s.stage_row = layout.is_none() && s.rc && matches!(inst.op, Op::Record(_))
+                && block.instructions.get(at + 1).is_some_and(|next|
+                    matches!(next.op, Op::Update { value, .. } | Op::Push(_, value) if value == d.id)
+                    && bp.steps[at + 1].args.contains(&Action::Move(d.id)));
+            s.row_target = if s.stage_row
+                && !tracking
+                && let Op::Update { source, index, .. } = block.instructions[at + 1].op
+                && bp.steps[at + 1].args.first() == Some(&Action::Move(source))
+                && s.regs.contains_key(&index)
+            {
+                Some((source, index))
+            } else {
+                None
+            };
             if let Op::Update {
                 source,
                 index,
@@ -1894,6 +2058,37 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let early = early.get(bi).map(|steps| &steps[at]);
             // Arrays which a later write in this block must find unshared.
             let unread = early.map_or(&[][..], |e| &e.arrays);
+            if let Op::Index(source, index) = inst.op
+                && (row_reads.scalar.contains_key(&d.id) || row_reads.views.contains_key(&d.id))
+            {
+                let offset = s.checked_index(inst, source, index, false, failure)?;
+                if let Some(&n) = row_reads.views.get(&d.id) {
+                    s.row_view(d.id, source, offset, n);
+                } else {
+                    let fields = &row_reads.scalar[&d.id];
+                    if !fields.is_empty() {
+                        s.row_fields(source, offset, fields);
+                    }
+                }
+                if layout.is_some() {
+                    s.release_last(inst, step);
+                } else {
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
+                }
+                continue;
+            }
+            if row_reads.loaded.contains(&d.id) {
+                s.synced.remove(&d.id);
+                if layout.is_none() {
+                    // Match the memory state planned for a last projection.
+                    // No row was retained, so any reuse token stays empty.
+                    if !early::inlined(inst, plan, &s.regs, early) {
+                        s.sync(&[d.id]);
+                    }
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
+                }
+                continue;
+            }
             let value = if early.is_some_and(|e| e.record) {
                 None
             } else {
@@ -2360,7 +2555,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .b
                     .ins()
                     .store(MemFlagsData::new(), caller, ctx, offset);
-                let code = s.body.status(s.body.rt.enter, &[ctx, frame]);
+                let code = s.body.enter_frame(frame);
                 s.check(code, failure);
             } else if polled.contains(&(bi, e.target.0)) {
                 let remaining = s.body.b.use_var(budget);
@@ -2388,7 +2583,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .ins()
                     .store(MemFlagsData::new(), caller, ctx, offset);
                 let callee = s.body.number(target_path[path.len()].0);
-                let code = s.body.status(s.body.rt.enter, &[ctx, callee]);
+                let code = s.body.enter_frame(callee);
                 s.check(code, failure);
             } else {
                 s.leave_inline(n, path, target_path.len());
@@ -2517,8 +2712,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             .icmp(IntCC::UnsignedGreaterThan, current, depth);
         body.b.ins().brif(extra, pop, &[], done, &[]);
         body.b.switch_to_block(pop);
-        let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
-        body.b.ins().call(leave, &[ctx, frame]);
+        body.leave_frame(frame);
         body.b.ins().jump(test, &[]);
         body.b.switch_to_block(done);
     }
@@ -2529,8 +2723,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         );
     }
     if !wrapper {
-        let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
-        body.b.ins().call(leave, &[ctx, previous]);
+        body.leave_frame(previous);
     }
     let mut values = vec![status];
     values.extend(s.returns.into_iter().map(|var| body.b.use_var(var)));
@@ -2538,4 +2731,68 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     body.b.seal_all_blocks();
     body.b.finalize(body.m.target_config());
     Ok(())
+}
+
+/// A static Desc has no relocation. Its name follows its null name word.
+/// The runtime verifies fields with more than one physical representation
+/// (including tracked floats, byte views and unboxed variants).
+fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec<u8>> {
+    use shiki_rt::layout::{
+        DESC_ALIGN, DESC_ARITY, DESC_DEPTH, DESC_KINDS, DESC_REFS, DESC_SIZE, STORAGE, TYPED,
+        VIEW_SIZE,
+    };
+    if matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0)) {
+        return None;
+    }
+    let IrTy::Adt(id, _) = i.result.ty else {
+        return None;
+    };
+    let fields = match (&p.adts[id.0].shape, &i.op) {
+        (Shape::Record(fields), Op::Record(_)) => fields,
+        (Shape::Enum(cases), Op::Variant(tag, _)) => &cases[tag.0].1,
+        _ => return None,
+    };
+    if fields.is_empty() || fields.len() > 8 {
+        return None;
+    }
+    let mut bytes = vec![0; DESC_SIZE as usize];
+    bytes[STORAGE as usize] = TYPED as u8;
+    bytes[DESC_ARITY as usize] = fields.len() as u8;
+    bytes[DESC_DEPTH as usize] = 1;
+    bytes[DESC_ALIGN as usize] = 8;
+    let mut stride = 0u16;
+    for (j, f) in fields.iter().enumerate() {
+        let kind = match f.ty {
+            IrTy::Unit => 0,
+            IrTy::Int => 1,
+            IrTy::Bool => 2,
+            IrTy::String => 3,
+            IrTy::Array(_) => 4,
+            IrTy::Adt(id, _) => match p.adts[id.0].shape {
+                Shape::Record(_) => 5,
+                Shape::Enum(_) => 6,
+            },
+            IrTy::Octets => 15,
+            IrTy::Char => 35,
+            IrTy::F64 => 79,
+            IrTy::F32 => 122,
+            _ => return None,
+        };
+        bytes[DESC_KINDS as usize + j] = kind;
+        if matches!(kind, 3..=6 | 15) {
+            bytes[DESC_REFS as usize] |= 1 << j;
+        }
+        if matches!(kind, 4..=6) {
+            bytes[DESC_DEPTH as usize] = 0;
+        }
+        stride += if matches!(kind, 3..=5 | 15) {
+            VIEW_SIZE as u16
+        } else {
+            8
+        };
+    }
+    bytes[..2].copy_from_slice(&stride.to_ne_bytes());
+    bytes.extend_from_slice(name);
+    bytes.push(0);
+    Some(bytes)
 }

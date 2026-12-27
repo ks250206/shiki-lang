@@ -39,7 +39,7 @@ static uint64_t key_hash(Slot v, size_t *budget) {
     if (isnan(x)) return UINT64_C(0x7ff8000000000000);
   }
   if (v.kind == NICHE_OPT)
-    return v.owner ? mix_word(1 + key_hash(project(v, 0), budget)) : 0;
+    return v.inner ? mix_word(1 + key_hash(project(v, 0), budget)) : 0;
   uint64_t h = v.kind == TENSOR ? 0 : (uint64_t)v.word;
   if (is_niche(v.kind))
     h ^= mix_word(key_hash(project(v, 0), budget));
@@ -508,7 +508,8 @@ static int prepare_order(Counts *counts, Slot root) {
 static Table *new_table(Frame *f) {
   Table *t = rt_calloc(f->counts, 1, sizeof(Table));
   if (!t) return NULL;
-  t->h.descriptor = hash_tree;
+  static Desc tree = {.storage = hash_tree, .name = "@hash_tree"};
+  t->h.desc = &tree;
   t->h.layout = PAYLOAD_TABLE;
   t->h.strong = 1;
   t->h.fields = &t->trie;
@@ -530,8 +531,10 @@ static Hamt *new_node(Frame *f, size_t capacity) {
   if (capacity > (SIZE_MAX - sizeof(Hamt)) / sizeof(Slot)) return NULL;
   Hamt *node = rt_malloc(f->counts, sizeof(Hamt) + capacity * sizeof(Slot));
   if (!node) return NULL;
-  node->h = (Header){.strong = 1, .capacity = capacity, .fields = node->slots,
-                     .descriptor = hash_node, .layout = PAYLOAD_INLINE};
+  static Desc trie = {.storage = hash_node, .name = "@hash_node"};
+  node->capacity = capacity;
+  node->h = (Header){.strong = 1, .fields = node->slots,
+                     .desc = &trie, .layout = PAYLOAD_INLINE};
   node->bitmap = 0;
   node->hash = 0;
   if (f->counts) {
@@ -546,7 +549,7 @@ static Hamt *new_node(Frame *f, size_t capacity) {
 // its children before descending, so no shared descendant can look unique.
 static Hamt *writable_node(Frame *f, Slot *link, size_t extra) {
   Hamt *old = (Hamt *)link->owner;
-  size_t n = old->h.len, cap = old->h.capacity;
+  size_t n = old->h.len, cap = old->capacity;
   int reuse = unique(&old->h);
   if (reuse && n + extra <= cap) return old;
   if (n + extra > cap) cap *= 2;
@@ -1022,7 +1025,7 @@ static int get_probed(Frame *f, Slot *source, int taken, Slot key, int repr, Slo
     h->tag = found;
     h->len = found;
     h->depth = depth(value) + 1;
-    h->descriptor = name;
+    h->desc->name = name;
     if (found) h->fields[0] = entry ? vacate(entry) : retain(f, value);
     *out = (Slot){.kind = VARIANT, .word = found, .owner = h,
                   .ptr = h->fields, .u.len = found};
@@ -1036,22 +1039,47 @@ static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot 
 
 // WgMap and WgSet have a single root field. Reuse the record only when
 // the caller transferred its last reference. The table can still be shared.
-static int edit_collection(Frame *f, Slot map, int consume, Slot key, Slot value,
+static int edit_collection(Frame *f, Slot *source, int consume, Slot key, Slot value,
                            int op, const Slot *probe, Slot *out) {
+  Slot map = *source;
   int reuse = consume && sole(&map) && fixed_slots(&map);
   Slot root;
   if (op == 9) value = (Slot){.kind = BOOLEAN, .word = 1};
-  int ok = edit_probed(f, map.owner->fields[0], reuse, key, value, op == 8, probe, &root);
+  Slot *previous = &map.owner->fields[0];
+  Header *h = map.owner;
+  // On the single-owner flat path the table and its wrapper never
+  // change hands. Avoid a retain/release round trip for each of them.
+  // Text keys still go through the substring retention policy.
+  if (reuse && key.kind == INTEGER && !previous->ptr && hashed(*previous) && sole(previous)) {
+    Table *t = (Table *)previous->owner;
+    if (flat_of(t) && !flat_base(t)) {
+      if (op != 8 && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
+      uint64_t hash = probe ? (uint64_t)probe->word : mix_word((uint64_t)key.word);
+      int ok = flat_edit(f, t, hash ? hash : 1, key, value, op == 8, probe);
+      if (!ok) return 0;
+      if (ok > 0) {
+        *previous = table_root(t);
+        h->depth = t->h.depth + 1;
+        goto commit;
+      }
+      // A displacement limit leaves the table untouched for promotion.
+    }
+  }
+  int ok = edit_probed(f, *previous, reuse, key, value, op == 8, probe, &root);
   if (ok != 1) return ok;
-  Header *h = reuse ? map.owner : allocate_fixed(f, 1);
-  if (!h) { release(f, &root); return 0; }
-  if (reuse) release(f, &h->fields[0]);
-  h->descriptor = map.owner->descriptor;
-  h->tag = map.owner->tag;
+  if (reuse) {
+    release(f, previous);
+  } else {
+    h = allocate_fixed(f, 1);
+    if (!h) { release(f, &root); return 0; }
+    h->desc->name = display_name(map.owner);
+    h->tag = map.owner->tag;
+    h->len = 1;
+  }
   h->depth = depth(root) + 1;
-  h->len = 1;
   h->fields[0] = root;
-  *out = reuse ? retain(f, map) :
+commit:
+  *out = reuse ? take(source) :
       (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .word = map.word, .u.len = 1};
   if (op == 7) {
     // WgOk(map) projects the existing record via the result niche.

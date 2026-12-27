@@ -81,8 +81,8 @@ static size_t scalar_at(const unsigned char *p, size_t len, size_t index) {
 #define TEXT_BLOCK ((size_t)256)
 static int text_ascii(Header *h, size_t base, size_t n, size_t len) {
   // Literal headers have a complete prefix, no writable cache.
-  if (immortal(h)) return base + n <= h->ascii_prefix;
-  size_t prefix = text_load(&h->ascii_prefix), end = base + n;
+  if (immortal(h)) return base + n <= buffer(h)->ascii_prefix;
+  size_t prefix = text_load(&buffer(h)->ascii_prefix), end = base + n;
   if (end <= prefix) return 1;
   if (base > prefix && len <= TEXT_BLOCK) return 0;
   const unsigned char *p = (const unsigned char *)h->fields;
@@ -90,7 +90,7 @@ static int text_ascii(Header *h, size_t base, size_t n, size_t len) {
   while (end - at >= 8 && !(text_word(p + at) & (TEXT_ONES << 7))) at += 8;
   while (at < end && p[at] < 128) ++at;
   SHIKI_TEXT_SCAN(at - prefix);
-  if (at > prefix) text_raise(&h->ascii_prefix, at);
+  if (at > prefix) text_raise(&buffer(h)->ascii_prefix, at);
   return at == end;
 }
 
@@ -106,35 +106,35 @@ static const size_t *text_index(Header *h, size_t end) {
   if (immortal(h)) {
     // literal_header emits complete marks after the 8-byte-aligned
     // NUL-terminated payload. Only long non-ASCII text reaches here.
-    size_t padded = (h->text_len + 8) & ~(size_t)7;
+    size_t padded = (buffer(h)->text_len + 8) & ~(size_t)7;
     // Earlier ABI v3 literals have capacity == text_len and no table.
-    if (h->capacity < padded + (h->text_len / TEXT_BLOCK + 1) * sizeof(size_t)) return NULL;
-    return (const size_t *)((const unsigned char *)(h + 1) + padded);
+    if (buffer(h)->capacity < padded + (buffer(h)->text_len / TEXT_BLOCK + 1) * sizeof(size_t)) return NULL;
+    return (const size_t *)((const unsigned char *)(buffer(h) + 1) + padded);
   }
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-  TextIndex *t = _InterlockedCompareExchangePointer((void *volatile *)&h->pending, NULL, NULL);
+  TextIndex *t = _InterlockedCompareExchangePointer((void *volatile *)&buffer(h)->index, NULL, NULL);
 #elif defined(SHIKI_PARALLEL)
-  TextIndex *t = (TextIndex *)__atomic_load_n(&h->pending, __ATOMIC_ACQUIRE);
+  TextIndex *t = (TextIndex *)__atomic_load_n(&buffer(h)->index, __ATOMIC_ACQUIRE);
 #else
-  TextIndex *t = (TextIndex *)h->pending;
+  TextIndex *t = (TextIndex *)buffer(h)->index;
 #endif
   if (!t) {
     // The capacity is fixed while the allocation can be shared.
-    t = malloc(sizeof *t + (h->capacity / TEXT_BLOCK + 1) * sizeof(size_t));
+    t = malloc(sizeof *t + (buffer(h)->capacity / TEXT_BLOCK + 1) * sizeof(size_t));
     if (!t) return NULL;
     t->ready = t->marks[0] = 0;
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-    TextIndex *seen = _InterlockedCompareExchangePointer((void *volatile *)&h->pending, t, NULL);
+    TextIndex *seen = _InterlockedCompareExchangePointer((void *volatile *)&buffer(h)->index, t, NULL);
     if (seen) { free(t); t = seen; }
 #elif defined(SHIKI_PARALLEL)
     Header *seen = NULL;
-    if (!__atomic_compare_exchange_n(&h->pending, &seen, (Header *)t, 0,
+    if (!__atomic_compare_exchange_n(&buffer(h)->index, &seen, (Header *)t, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       free(t);
       t = (TextIndex *)seen;
     }
 #else
-    h->pending = (Header *)t;
+    buffer(h)->index = (Header *)t;
 #endif
   }
   size_t i = text_load(&t->ready), last = end / TEXT_BLOCK;
@@ -151,7 +151,7 @@ static const size_t *text_index(Header *h, size_t end) {
   return t->marks;
 }
 static const unsigned char *text_bytes(const Header *h) {
-  return immortal(h) ? (const unsigned char *)(h + 1) : (const unsigned char *)h->fields;
+  return immortal(h) ? (const unsigned char *)(buffer(h) + 1) : (const unsigned char *)h->fields;
 }
 static size_t text_mark(const Header *h, const size_t *marks, size_t i) {
   // Even a read via InterlockedCompareExchange64 requires writable memory.
@@ -235,7 +235,7 @@ static int text_range(Slot v, int64_t start, int64_t end, size_t *from, size_t *
 // still share it, as do all parts of an allocation up to 4 KiB. A part
 // therefore retains at most 4 KiB or 64 times its own length.
 static int text_detached(Slot v) {
-  return v.owner && !immortal(v.owner) && v.owner->capacity > 4096 && v.u.len < v.owner->capacity / 64;
+  return v.owner && !immortal(v.owner) && buffer(v.owner)->capacity > 4096 && v.u.len < buffer(v.owner)->capacity / 64;
 }
 static int copy_text_part(Frame *f, Slot v, Slot *out) {
   Header *h = allocate_text(f, v.u.len);

@@ -2480,7 +2480,7 @@ fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
     let manifest_sha = format!("{:x}", Sha256::digest(manifest_text.as_bytes()));
     let lock_json = json!({
         "schemaVersion": 1,
-        "abiVersion": 3,
+        "abiVersion": 4,
         "packages": [
             {
                 "name": "app_locked",
@@ -2601,7 +2601,7 @@ fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
     let mixed_manifest_sha = format!("{:x}", Sha256::digest(mixed_manifest.as_bytes()));
     let mixed_lock_json = json!({
         "schemaVersion": 1,
-        "abiVersion": 3,
+        "abiVersion": 4,
         "packages": [
             {
                 "name": "app_mixed",

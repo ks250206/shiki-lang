@@ -222,7 +222,7 @@ fn c_boundary_elides_unit_and_borrows_environment() {
     };
     assert_eq!(target.header().size, std::mem::size_of::<Header>() as u64);
     assert_eq!(
-        target.header().offsets[5],
+        target.header().offsets[4],
         std::mem::offset_of!(Header, descriptor) as u64
     );
     let c = target

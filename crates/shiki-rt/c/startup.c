@@ -212,7 +212,7 @@ static void check_main_result(Counts *counts, Slot v) {
 }
 #elif defined(SHIKI_MAIN_OPTION)
 static void check_main_result(Counts *counts, Slot v) {
-    if (v.kind == NICHE_OPT ? !v.owner : !v.word)
+    if (v.kind == NICHE_OPT ? !v.inner : !v.word)
         fail(counts, 1, entry, &table.rows[entry], "SHK-R011", "main returned None", 18);
 }
 #endif
@@ -264,7 +264,14 @@ static void emit_failure(void) {
 static U poll_call(Context *, U);
 
 U shiki_rt_enter(Context *ctx, U id) {
-    if (!ctx->depth) entry = id;
+    if (!ctx->depth) {
+        entry = id;
+#ifndef SHIKI_TASKS
+        // A task can change cancellation scope on an arbitrary call.
+        ctx->callers = callers;
+        ctx->limit = ctx->cancel || timeout_ms ? 0 : DEPTH;
+#endif
+    }
     if (poll_call(ctx, id)) return 1;
     if (ctx->depth == DEPTH && !strcmp(str(table.rows[id].name), "<closure>"))
         return fail(ctx->user, DEPTH, ctx->frame, &table.rows[ctx->frame], "SHK-R005", "call depth limit exceeded", 25);
@@ -315,7 +322,7 @@ static U poll_call(Context *ctx, U callee) {
 U shiki_rt_poll(Context *ctx) { return poll_call(ctx, NO_FRAME); }
 
 void shiki_rt_leave(Context *ctx, U previous) {
-    --ctx->depth;
+    if (!--ctx->depth) ctx->limit = 0;
     ctx->frame = previous;
 }
 

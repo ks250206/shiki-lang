@@ -1283,7 +1283,7 @@ fn remote_git_cannot_pull_file_or_http_and_registry_cannot_publish_git_deps() {
 
         let lock = serde_json::json!({
             "schemaVersion": 1,
-            "abiVersion": 3,
+            "abiVersion": 4,
             "packages": [
                 {
                     "name": app_name,

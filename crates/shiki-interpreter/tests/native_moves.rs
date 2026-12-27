@@ -381,3 +381,36 @@ fn the_verifier_rejects_a_visible_hole() {
     assert_eq!(takes, 1);
     assert!(rejected > 0);
 }
+
+#[test]
+fn compact_replacements_do_not_pin_the_array() {
+    child();
+    for (field, init, replacement) in [("Int", "i", "i + 1"), ("Kind", "Kind.A(i)", "Kind.B(i)")] {
+        for swap in [false, true] {
+            let update = if swap {
+                "let old = a[i]\n let other = a[j]\n a[i] = other\n a[j] = old\n assert a[i] == other\n assert a[j] == old".into()
+            } else {
+                format!(
+                    "a[i] = R {{ n: i + 1, value: {replacement} }}\n assert a[i].value == {replacement}"
+                )
+            };
+            let src = format!(
+                "enum Kind {{ A(Int), B(Int) }}
+                 struct R {{ n: Int, value: {field} }}
+                 fn main() {{
+                   let mut a: Array[R] = []
+                   for i in 0..<4000 {{ a = a.push(R {{ n: i, value: {init} }}) }}
+                   for i in 0..<4000 {{
+                     let j = 3999 - i
+                     {update}
+                   }}
+                   assert a[1234].n == {}
+                 }}",
+                if swap { 1234 } else { 1235 }
+            );
+            let (copies, trap) = run("compact_replacements_do_not_pin_the_array", &src);
+            assert_eq!(trap, None);
+            assert_eq!(copies, Copies { count: 0, bytes: 0 }, "{src}");
+        }
+    }
+}

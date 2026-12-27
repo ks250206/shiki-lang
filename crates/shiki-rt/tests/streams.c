@@ -198,7 +198,7 @@ int main(void) {
 
     // A stream inside a stream shifts twice. The value keeps its type.
     wrap("Compress.open_writer");
-    assert(!strcmp(frame->slots[0].owner->descriptor, "<ByteBuffer>") && host_kind(frame->slots[0].owner) < 0);
+    assert(!strcmp(display_name(frame->slots[0].owner), "<ByteBuffer>") && host_kind(frame->slots[0].owner) < 0);
     wrap("Compress.open_writer");
     set(1, TEXT, "abc");
     ok("Io.write", 2);

@@ -665,7 +665,7 @@ static const char *read_all(Context *ctx, Frame *f, int fd, const char *shown, i
             Slot *larger = realloc(h->fields, cap);
             if (!larger) return "allocation failed";
             h->fields = larger;
-            h->capacity = cap;
+            buffer(h)->capacity = cap;
         }
         int64_t got = host_read_fd(fd, (unsigned char *)h->fields + n, cap-n < HOST_CHUNK ? cap-n : HOST_CHUNK);
         if (got < 0) return host_os(errno, shown);
@@ -675,7 +675,7 @@ static const char *read_all(Context *ctx, Frame *f, int fd, const char *shown, i
     if (text && !host_utf8((unsigned char *)h->fields, n))
         return host_error("%s: stream did not contain valid UTF-8", shown);
     if (n > limit) return text ? host_text_size(n, limit) : "byte limit exceeded";
-    h->text_len = n;
+    buffer(h)->text_len = n;
     out->ptr = h->fields;
     out->u.len = n;
     return NULL;

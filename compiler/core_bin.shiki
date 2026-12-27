@@ -177,7 +177,7 @@ fn function(f: ir.Function) -> String {
 
 pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
   let profile = if bootstrap { "\u{1}\u{1}\u{1}" } else { "\0\0" }
-  let mut chunks = ["SHKC\u{1}", num(3), profile, "\0", num(sources.len())]
+  let mut chunks = ["SHKC\u{1}", num(4), profile, "\0", num(sources.len())]
   for (path, source) in sources { chunks = chunks.push(text(path) + text(source)) }
   chunks = chunks.push(num(p.source_file_count)).push(names(p.modules)).push(names(p.traits)).push(num(p.operations.len()))
   for item in p.operations {

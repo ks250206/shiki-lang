@@ -877,3 +877,30 @@ fn the_stage2_bridge_object_uses_both_passes() {
     assert!(ops.0 < off.0 && ops.1 > 0, "{off:?} {ops:?}");
     assert!(both.0 == ops.0 && both.2 < ops.2, "{ops:?} {both:?}");
 }
+
+#[test]
+fn rows_keep_nested_views_alive_after_replacement() {
+    agree(
+        r#"struct Point { label: String, x: Int }
+struct Node { left: Point, right: Point }
+fn pick(row: Node) -> String { row.left.label + row.right.label }
+fn main() effects { Console } {
+  let a = Point { label: "a", x: 1 }
+  let b = Point { label: "b", x: 2 }
+  let mut nodes = [Node { left: a, right: b }, Node { left: b, right: a }]
+  let old = nodes[1]
+  nodes[1] = Node { left: a, right: a }
+  println(pick(old) + pick(nodes[1]))
+  let mut more = nodes.push(Node { left: b, right: b })
+  more[2] = Node { left: b, right: a }
+  println(more.view(1, 3)[1].left.x)
+  println(nodes)
+  let mut xs = [Some(""), None, Some("xyz")]
+  let ys = xs
+  xs[0] = Some("foo")
+  println(ys)
+  println(xs)
+}
+"#,
+    );
+}

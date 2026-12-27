@@ -87,7 +87,7 @@ static Slot array(Frame *f, const double *xs, size_t n, int layout) {
   Header *h = allocate(f, n + 2 * skip, layout == NARROW ? 4 : layout == SLOTS ? sizeof(Slot) : 8);
   CHECK(h);
   h->depth = 1;
-  h->descriptor = layout == NARROW ? narrow_lanes : layout == SLOTS ? NULL : wide_lanes;
+  h->desc->storage = layout == NARROW ? narrow_lanes : layout == SLOTS ? SLOT_STORAGE : wide_lanes;
   if (layout == SLOTS) h->len = n;
   if (skip) {
     put_wide_word(h->fields, 0, bits(-99.0));
@@ -386,7 +386,7 @@ static Slot integers(Frame *f, const int64_t *xs, size_t n, U kind, int slots) {
   CHECK(h);
   h->depth = 1;
   if (slots) h->len = n;
-  else h->descriptor = integer_lanes(kind);
+  else h->desc->storage = integer_lanes(kind);
   for (size_t i = 0; i < n; ++i) {
     if (slots) h->fields[i] = (Slot){.kind = kind, .word = xs[i]};
     else write_integer(h, i, xs[i]);
@@ -604,7 +604,7 @@ static void moves(Context *ctx, Frame *f) {
           CHECK(!simd(ctx, f, SIMD_STORE * 4, 3));
           Slot out = f->slots[3];
           CHECK(out.u.len == n && (!shared || out.owner != dst.owner));
-          if (!shared && layout == WIDE) CHECK(out.owner == dst.owner && out.owner->descriptor == wide_lanes);
+          if (!shared && layout == WIDE) CHECK(out.owner == dst.owner && storage(out.owner) == wide_lanes);
           for (size_t i = 0; i < n; ++i) {
             int in = i >= (size_t)at && i < (size_t)at + count;
             CHECK(logical_field(out, i).word == bits(in ? lanes[i - (size_t)at] : before[i]));

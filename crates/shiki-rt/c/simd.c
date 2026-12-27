@@ -59,8 +59,8 @@ static double simd_canonical(double d) {
 }
 // A SIMD argument is a logical window. Never treat packed bytes as Slots.
 static const int64_t *simd_words(Slot src, size_t base, size_t n, int64_t *scratch) {
-  if (src.owner->descriptor == int_lanes) return (const int64_t *)src.ptr + base;
-  if (src.owner->descriptor == bool_lanes) {
+  if (storage(src.owner) == int_lanes) return (const int64_t *)src.ptr + base;
+  if (storage(src.owner) == bool_lanes) {
     const uint8_t *lanes = (const uint8_t *)src.ptr + base;
     for (size_t i = 0; i < n; ++i) scratch[i] = lanes[i];
   } else {
@@ -70,10 +70,10 @@ static const int64_t *simd_words(Slot src, size_t base, size_t n, int64_t *scrat
   return scratch;
 }
 /* A new packed array. The caller writes every lane. */
-static Header *simd_packed(Frame *f, size_t n, size_t width, const char *lanes) {
+static Header *simd_packed(Frame *f, size_t n, size_t width, Storage lanes) {
   Header *h = allocate_lanes(f, n, width);
   if (h) {
-    h->descriptor = lanes;
+    h->desc->storage = lanes;
     h->depth = 1;
   }
   return h;
@@ -111,8 +111,8 @@ static int simd_arg(Slot v, U kind, Slot *p, size_t *n) {
   *n = v.u.len;
   if (!kind) return 1;
   if (lane_width(v) != sizeof(Slot))
-    return kind == FLOAT64 ? real_storage(v) && v.owner->descriptor != f32_lanes
-                           : v.owner->descriptor == integer_lanes(kind);
+    return kind == FLOAT64 ? real_storage(v) && storage(v.owner) != f32_lanes
+                           : storage(v.owner) == integer_lanes(kind);
   for (size_t i = 0; i < *n; ++i)
     if (((const Slot *)v.ptr)[i].kind != kind) return 0;
   return 1;
@@ -325,22 +325,22 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
 /* Packed forms of the lane moves. Each returns 0 for a layout it does not
    cover, before any side effect, and the Slot path below runs instead. An F64
    with a tape index (inner) has to stay a Slot. */
-static const char *simd_layout(Slot v) {
-  if (v.kind != ARRAY || !v.owner) return NULL;
-  const char *d = v.owner->descriptor;
-  return d == int_lanes || d == bool_lanes || real_storage(v) ? d : NULL;
+static Storage simd_layout(Slot v) {
+  if (v.kind != ARRAY || !v.owner) return SLOT_STORAGE;
+  Storage d = storage(v.owner);
+  return d == int_lanes || d == bool_lanes || real_storage(v) ? d : SLOT_STORAGE;
 }
 static int simd_scalar_is(Slot v, U kind) { return v.kind == kind && !v.inner; }
 /* Lanes [base, base + n) of v, or a broadcast scalar, in the layout `d`. */
 static void simd_put(Counts *counts, Header *h, size_t at, Slot v, size_t base, size_t n) {
-  const char *d = h->descriptor;
-  char *to = (char *)h->fields + at * h->stride;
-  if (v.kind == ARRAY && v.owner->descriptor == d) {
-    rt_copy(counts, to, (const char *)v.ptr + base * h->stride, n * h->stride);
+  Storage d = storage(h);
+  char *to = (char *)h->fields + at * description(h)->stride;
+  if (v.kind == ARRAY && storage(v.owner) == d) {
+    rt_copy(counts, to, (const char *)v.ptr + base * description(h)->stride, n * description(h)->stride);
     return;
   }
   /* Copying lanes into another layout is a copy too. A scalar is not. */
-  if (counts && v.kind == ARRAY) counts->copy_bytes += n * h->stride;
+  if (counts && v.kind == ARRAY) counts->copy_bytes += n * description(h)->stride;
   if (d == wide_lanes) {
     if (n) dense_widen((double *)to, v, base, n);
   } else {
@@ -348,7 +348,7 @@ static void simd_put(Counts *counts, Header *h, size_t at, Slot v, size_t base, 
       write_integer(h, at + i, v.kind == ARRAY ? ((const Slot *)v.ptr)[base + i].word : v.word);
   }
 }
-static int simd_same_kind(Slot v, const char *d) {
+static int simd_same_kind(Slot v, Storage d) {
   U kind = d == int_lanes ? INTEGER : d == bool_lanes ? BOOLEAN : FLOAT64;
   Slot ignored;
   size_t n;
@@ -361,23 +361,23 @@ static int simd_same_kind(Slot v, const char *d) {
 /* 1: stored, 0: not covered, -1: allocation failed. */
 static int simd_packed_store(Frame *f, const Site *s, Slot *dst, Slot src, size_t at,
                              size_t count) {
-  const char *d = simd_layout(*dst);
+  Storage d = simd_layout(*dst);
   size_t n = dst->u.len;
   if (!d || d == f32_lanes || !simd_same_kind(src, d)) return 0;
   /* Exact F32 storage only accepts lanes with the same storage. */
   if (d == narrow_lanes && simd_layout(src) != narrow_lanes) d = wide_lanes;
   Header *h = dst->owner;
-  if (d == h->descriptor && !dst->borrowed && unique(h) && dst->ptr == h->fields &&
+  if (d == storage(h) && !dst->borrowed && unique(h) && dst->ptr == h->fields &&
       src.owner != h) {
     Slot moved = take(dst);
     simd_put(f->counts, h, at, src, 0, count);
     f->slots[s->dst] = moved;
     return 1;
   }
-  h = simd_packed(f, n, d == wide_lanes ? 8 : dst->owner->stride, d);
+  h = simd_packed(f, n, d == wide_lanes ? 8 : description(dst->owner)->stride, d);
   if (!h) return -1;
   /* The lanes kept from a shared destination are its copy on write. */
-  if (!unique(dst->owner)) cow(f->counts, (n - count) * h->stride);
+  if (!unique(dst->owner)) cow(f->counts, (n - count) * description(h)->stride);
   simd_put(f->counts, h, 0, *dst, 0, at);
   simd_put(f->counts, h, at, src, 0, count);
   simd_put(f->counts, h, at + count, *dst, at + count, n - at - count);
@@ -399,7 +399,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
     if (count < 0 || (uint64_t)count > SIMD_LIMIT)
       return SIMD_FALLBACK;
     Slot x = r[s->ids[0]];
-    const char *d = simd_scalar_is(x, FLOAT64) ? wide_lanes : integer_lanes(x.kind);
+    Storage d = simd_scalar_is(x, FLOAT64) ? wide_lanes : integer_lanes(x.kind);
     h = d ? simd_packed(f, (size_t)count, d == bool_lanes ? 1 : 8, d) : simd_new(f, (size_t)count);
     if (!h)
       return report(ctx, s, 7, "allocation failed");
@@ -419,7 +419,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
     int64_t at = r[s->ids[1]].word, count = r[s->ids[2]].word;
     if (at < 0 || count < 0 || (uint64_t)at > n || (uint64_t)count > n - (size_t)at)
       return SIMD_FALLBACK;
-    const char *d = simd_layout(a);
+    Storage d = simd_layout(a);
     h = d ? simd_packed(f, (size_t)count, lane_width(a), d) : simd_new(f, (size_t)count);
     if (!h)
       return report(ctx, s, 7, "allocation failed");
@@ -499,7 +499,7 @@ static U simd_move(Context *ctx, Frame *f, const Site *s, U op) {
         !simd_arg(r[s->ids[1]], 0, &a, &n) || !simd_arg(r[s->ids[2]], 0, &b, &nb) ||
         nm != n || nb != n)
       return SIMD_FALLBACK;
-    const char *d = simd_layout(a);
+    Storage d = simd_layout(a);
     if (d == narrow_lanes) d = wide_lanes;
     if (d && d != f32_lanes && simd_same_kind(a, d) && simd_same_kind(b, d)) {
       h = simd_packed(f, n, d == bool_lanes ? 1 : 8, d);

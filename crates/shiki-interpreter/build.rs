@@ -53,6 +53,8 @@ static U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuff
             "word",
             "value",
             "project",
+            "field",
+            "index",
             "text_eq",
             "edge",
             "seq",

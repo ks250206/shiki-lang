@@ -54,7 +54,7 @@ static Slot make_tensor(Frame *f, const char *desc, const double *xs, size_t n) 
   Header *h = allocate(f, n, narrow ? sizeof(float) : sizeof(double));
   assert(h);
   h->depth = 1;
-  h->descriptor = narrow ? narrow_lanes : wide_lanes;
+  h->desc->storage = narrow ? narrow_lanes : wide_lanes;
   for (size_t i = 0; i < n; ++i)
     write_real(h, i, rounded_bits(xs[i], narrow));
   return (Slot){.kind = TENSOR, .word = (intptr_t)desc, .owner = h,
@@ -65,7 +65,7 @@ static Slot make_array(Frame *f, const double *xs, size_t n) {
   Header *h = allocate(f, n, sizeof(double));
   assert(h);
   h->depth = 1;
-  h->descriptor = wide_lanes;
+  h->desc->storage = wide_lanes;
   for (size_t i = 0; i < n; ++i) put_wide_word(h->fields, i, bits(xs[i]));
   return (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
 }
@@ -96,8 +96,8 @@ static Slot take_result(Frame *f) { return take(&f->slots[2]); }
 static void expect_values(Slot t, const double *xs, size_t n, int narrow) {
   assert(t.kind == TENSOR || t.kind == ARRAY);
   assert(t.u.len == n);
-  assert(t.owner->descriptor == (narrow ? narrow_lanes : wide_lanes));
-  assert(t.owner->stride == (narrow ? sizeof(float) : sizeof(double)));
+  assert(storage(t.owner) == (narrow ? narrow_lanes : wide_lanes));
+  assert(description(t.owner)->stride == (narrow ? sizeof(float) : sizeof(double)));
   for (size_t i = 0; i < n; ++i) {
     int64_t want = rounded_bits(xs[i], narrow);
     assert(logical_field(t, i).word == want);

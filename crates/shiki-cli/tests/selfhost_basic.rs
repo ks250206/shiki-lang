@@ -495,7 +495,7 @@ fn compiler_host_builds_with_bootstrap_numbers() {
         .args([
             "-std=c11",
             "-DNDEBUG",
-            "-DSHIKI_EXPECTED_ABI=3",
+            "-DSHIKI_EXPECTED_ABI=4",
             "-DSHIKI_EMBEDDED_STAGE2",
             "-Wall",
             "-Wextra",

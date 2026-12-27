@@ -88,7 +88,9 @@ static void text(Context *ctx, Frame *f, U dst, const char *bytes) {
   assert(!run(ctx, f, site(dst, 0, NULL, NULL, bytes, (int64_t)strlen(bytes)), TEXT));
 }
 static void inline_owner(const Header *h, size_t n, size_t base) {
-  assert(h->layout == PAYLOAD_INLINE && h->capacity == n && h->strong == 1);
+  assert(h->strong == 1);
+  if (h->layout == PAYLOAD_BYTES) assert(buffer(h)->capacity == n);
+  else assert(h->layout == PAYLOAD_INLINE);
   assert((const char *)h->fields == (const char *)h + base);
   assert((uintptr_t)h->fields % sizeof(int64_t) == 0);
 }
@@ -114,12 +116,12 @@ static void fixed_kinds(void) {
       Header *h = v.owner;
       assert(v.kind == kinds[k] && v.ptr == h->fields && v.u.len == n);
       inline_owner(h, n, offsetof(FixedObject, slots));
-      assert(h->len == n && h->stride == sizeof(Slot) && h->tag == 7);
-      assert(h->depth == (kinds[k] == DYN ? 0u : 1u) && !h->text_len);
+      assert(h->len == n && description(h)->stride == sizeof(Slot) && h->tag == 7);
+      assert(h->depth == (kinds[k] == DYN ? 0u : 1u));
       for (U i = 0; i < n; ++i) assert(h->fields[i].word == 10 + i);
       assert(DELTA(c, alloc_count) == 1 && DELTA(c, inline_count) == 1);
       assert(DELTA(c, malloc_count) == 1 && !DELTA(c, calloc_count));
-      assert(DELTA(c, malloc_bytes) == sizeof(Header) + n * sizeof(Slot));
+      assert(DELTA(c, malloc_bytes) == sizeof(FixedObject) + n * sizeof(Slot));
       assert(!DELTA(c, zero_init_bytes));
       assert(DELTA(c, payload_bytes) == n * sizeof(Slot));
       finish(f);
@@ -164,7 +166,7 @@ static void complex_pairs(void) {
   assert(!run(&ctx, f, site(2, 2, ids, NULL, "@Complex", 0), VARIANT));
   Header *pair = f->slots[2].owner;
   inline_owner(pair, 1, offsetof(PairObject, pair));
-  assert(pair_storage(f->slots[2]) && pair->stride == sizeof(ComplexPair));
+  assert(pair_storage(f->slots[2]) && description(pair)->stride == sizeof(ComplexPair));
   Slot part = pair_part(f->slots[2], 1);
   assert(!memcmp(&part.word, &im, 8));
   assert(DELTA(c, malloc_count) == 1 && DELTA(c, inline_count) == 1);
@@ -174,8 +176,8 @@ static void complex_pairs(void) {
   U array_ids[] = {2, 3};
   assert(!run(&ctx, f, site(4, 2, array_ids, NULL, "", 0), ARRAY));
   Header *lanes = f->slots[4].owner;
-  assert(lanes->layout == PAYLOAD_SEPARATE && lanes->descriptor == complex_lanes);
-  assert(lanes->stride == sizeof(ComplexPair) && !lanes->len);
+  assert(lanes->layout == PAYLOAD_SEPARATE && storage(lanes) == complex_lanes);
+  assert(description(lanes)->stride == sizeof(ComplexPair) && !lanes->len);
   assert(DELTA(c, calloc_count) == 1 && DELTA(c, malloc_count) == 1 && !DELTA(c, inline_count));
   // Push in place: the separate payload may still be reallocated.
   U push[] = {4, 2};
@@ -211,7 +213,7 @@ static void inline_payload_is_never_grown(void) {
   // The copying path leaves the source in its register.
   release(f, &f->slots[1]);
   Header *words = allocate_inline(f, offsetof(FixedObject, slots), 2, sizeof(int64_t), 0);
-  words->descriptor = int_lanes;
+  words->desc->storage = int_lanes;
   write_integer(words, 0, 1);
   write_integer(words, 1, 2);
   words->depth = 1;
@@ -223,15 +225,15 @@ static void inline_payload_is_never_grown(void) {
   // Short text grows once by copying out, then reallocates its own block.
   text(&ctx, f, 1, "ab");
   Header *t = f->slots[1].owner;
-  inline_owner(t, 24, sizeof(Header));
-  assert(t->descriptor == short_text);
+  inline_owner(t, 24, sizeof(Buffer));
+  assert(storage(t) == short_text);
   release(f, &f->slots[2]);
   text(&ctx, f, 2, "0123456789abcdef0123456789");
   U cat[] = {1, 2};
   unsigned char first[] = {1, 0};
   SNAP(c);
   assert(!run(&ctx, f, site(5, 2, cat, first, NULL, 1), 20 | 128));
-  assert(f->slots[5].owner == t && t->layout == PAYLOAD_SEPARATE && !t->descriptor);
+  assert(f->slots[5].owner == t && t->layout == PAYLOAD_SEPARATE && !storage(t));
   assert(DELTA(c, malloc_count) == 1 && !DELTA(c, realloc_count));
   finish(f);
   assert(c.free_count == c.alloc_count);
@@ -419,7 +421,7 @@ static void bulk_sequences(void) {
     Counts before = c;
     r[0] = r[1] = (Slot){.kind = single ? FLOAT32 : FLOAT64, .word = fmBits(0.5)};
     assert(!run(&ctx, f, s, ARRAY));
-    assert(r[2].owner->descriptor == (single ? f32_lanes : wide_lanes));
+    assert(storage(r[2].owner) == (single ? f32_lanes : wide_lanes));
     assert(DELTA(c, payload_bytes) == 2 * (single ? sizeof(float) : sizeof(double)));
     assert(real_at(r[2], 1).word == r[1].word);
     release(f, &r[2]);
@@ -435,7 +437,7 @@ static void bulk_sequences(void) {
   }
   fail_at = SIZE_MAX;
   assert(!sequence(&ctx, f, s, SEQ_CONCAT));
-  assert(r[2].owner != h && r[2].owner->descriptor == narrow_lanes);
+  assert(r[2].owner != h && storage(r[2].owner) == narrow_lanes);
   assert((uint64_t)real_at(r[2], 1).word == fmBits(-0.0));
   release(f, &r[2]);
   release(f, &r[1]);
@@ -443,7 +445,7 @@ static void bulk_sequences(void) {
   write_real(wide, 0, fmBits(0.1));
   r[1] = (Slot){.kind = ARRAY, .owner = wide, .ptr = wide->fields, .u.len = 1};
   assert(!sequence(&ctx, f, s, SEQ_CONCAT));
-  assert(r[2].owner->descriptor == wide_lanes);
+  assert(storage(r[2].owner) == wide_lanes);
   assert((uint64_t)real_at(r[2], 0).word == fmBits(-0.0));
   assert((uint64_t)real_at(r[2], 1).word == fmBits(0.1));
   release(f, &r[2]);
@@ -455,7 +457,7 @@ static void bulk_sequences(void) {
   assert(logical_field(r[2], 1).inner == 17);
   release(f, &r[2]);
   release(f, &r[1]);
-  h->descriptor = f32_lanes;
+  h->desc->storage = f32_lanes;
   r[1] = retain(f, r[0]);
   assert(!sequence(&ctx, f, s, SEQ_CONCAT));
   assert(logical_field(r[2], 1).kind == FLOAT32);
@@ -537,7 +539,7 @@ static void repeated_extend(void) {
   r[0] = retain(f, r[1]);
   assert(!sequence(&ctx, f, s, SEQ_CONCAT));
   acc = r[2].owner;
-  assert(acc->descriptor == int_lanes && acc->stride == 8 && r[2].u.len == 6);
+  assert(storage(acc) == int_lanes && description(acc)->stride == 8 && r[2].u.len == 6);
   release(f, &r[0]);
   r[0] = take(&r[2]);
   SNAP(c);
@@ -568,7 +570,7 @@ static void complex_concat(void) {
   r[1] = retain(f, r[0]);
   assert(!sequence(&ctx, f, s, SEQ_CONCAT));
   Header *acc = r[2].owner;
-  assert(acc != pair && pair_storage(r[2]) && acc->stride == 16 && !acc->len);
+  assert(acc != pair && pair_storage(r[2]) && description(acc)->stride == 16 && !acc->len);
   assert(acc->depth == 2 && pair->strong == 2);
   release(f, &r[0]);
   r[0] = take(&r[2]);

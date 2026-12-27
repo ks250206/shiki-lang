@@ -112,7 +112,7 @@ pub(super) fn build(
         "-std=c99",
         "-O3",
         "-DNDEBUG",
-        "-DSHIKI_EXPECTED_ABI=3",
+        "-DSHIKI_EXPECTED_ABI=4",
         "program.o",
         "runtime.c",
     ]);

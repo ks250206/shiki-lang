@@ -642,3 +642,13 @@ fn c_harnesses_under_sanitizers() {
         assert!(run.status.success(), "{name}: {run:?}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn typed_rows_and_remote_release() {
+    let flags = ["-Wall", "-Wextra", "-Werror"];
+    assert_eq!(
+        c_harness("tests/abi_v4.c", "abi-v4", &flags, &[]),
+        "abi v4 ok\n"
+    );
+}

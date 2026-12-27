@@ -119,8 +119,8 @@ static void unique_node(void) {
   Slot v = f->slots[5];
   CHECK(v.owner == h && c.calloc_count + c.malloc_count == requests && !f->slots[2].owner);
   CHECK(h->strong == 1 && h->tag == 9 && h->len == 2 && h->depth == 1);
-  CHECK(h->layout == PAYLOAD_INLINE && h->capacity == 2 && h->stride == sizeof(Slot));
-  CHECK(!strcmp(h->descriptor, "M") && v.ptr == h->fields && v.u.len == 2);
+  CHECK(h->layout == PAYLOAD_INLINE && h->len == 2 && description(h)->stride == sizeof(Slot));
+  CHECK(!strcmp(display_name(h), "M") && v.ptr == h->fields && v.u.len == 2);
   CHECK(!f->slots[3].owner && !f->slots[4].owner);
   CHECK(h->fields[0].owner == f->slots[0].owner && c.reuse_hit_count == 1);
   finish(f);
@@ -161,7 +161,7 @@ static void incompatible(void) {
   f->slots[7] = (Slot){.kind = VARIANT, .owner = &hamt->h};
   CHECK(!claim(f, &f->slots[7], 1));
   h = allocate_pair(f);
-  h->descriptor = complex_lanes;
+  h->desc->storage = complex_lanes;
   f->slots[8] = (Slot){.kind = VARIANT, .owner = h, .ptr = h->fields, .u.len = 2};
   CHECK(!claim(f, &f->slots[8], 1) && !claim(f, &f->slots[8], 0));
   CHECK(c.reuse_incompatible_count == 7);
@@ -181,10 +181,10 @@ static void mismatched_token(void) {
       CHECK(!make(f, 6, from, fields, 3));
       detach(f, &f->slots[6], from);
       Header *old = f->slots[6].owner;
-      CHECK(f->slots[6].kind == SPENT && old->capacity == from);
+      CHECK(f->slots[6].kind == SPENT && old->tag == from);
       CHECK(!rebuild(f, 5, to, fields, 4, 6));
       Header *h = f->slots[5].owner;
-      CHECK(h->capacity == to && h->len == to && h->strong == 1);
+      CHECK(h->len == to && h->len == to && h->strong == 1);
       CHECK(h->fields == ((FixedObject *)h)->slots && !f->slots[6].owner);
       CHECK(c.reuse_hit_count == (from == to) && c.reuse_abandoned_count == (from != to));
       if (from == to) CHECK(h == old);
@@ -253,7 +253,7 @@ static void failures(void) {
   CHECK(!f->slots[2].owner && c.reuse_abandoned_count == 1);
   // An empty token allocates, and dropping it again does nothing.
   CHECK(!shiki_rt_edge(f, site(0, 0, 1, dead, NULL, 0)));
-  CHECK(!rebuild(f, 5, 1, one, 3, 2) && f->slots[5].owner->capacity == 1);
+  CHECK(!rebuild(f, 5, 1, one, 3, 2) && f->slots[5].owner->len == 1);
   finish(f);
   balanced(&c);
 }
@@ -314,7 +314,7 @@ static void deep_chain(void) {
     CHECK(!rebuild(f, 2, 1, step, 1, 0));
     f->slots[0] = take(&f->slots[2]);
     // The rebuilt header names the last Site: keep it, drop the others.
-    f->slots[0].owner->descriptor = "N";
+    f->slots[0].owner->desc->name = "N";
     while (site_count > mark) free(sites[--site_count]);
   }
   CHECK(c.alloc_count == allocs && c.reuse_hit_count == 1000);
@@ -386,7 +386,9 @@ static void contended(void) {
     balanced(&total);
     while (site_count > mark) free(sites[--site_count]);
   }
-#ifndef SHIKI_PARALLEL
+#ifdef SHIKI_PARALLEL
+  CHECK(hits <= 200);
+#else
   CHECK(hits == 200);
 #endif
 }

@@ -1119,6 +1119,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0430](specification/0430-ad-tracking-scope-and-first-order-tape.md) | 自動微分コールバックの到達範囲と 1 階微分用テープ |
 | [ADR 0431](specification/0431-bigint-direct-abi-and-wasi-transfer.md) | BigInt の Native 直接演算と WASI の一括転送 |
 | [ADR 0432](specification/0432-wasmgc-clock-and-async.md) | WasmGC の時計と非同期実行 |
+| [ADR 0433](specification/0433-runtime-abi-v4.md) | Runtime ABI v4 と Slot ABI v4 |
 
 ## 15. 保留事項
 

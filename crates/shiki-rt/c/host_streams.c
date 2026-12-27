@@ -37,7 +37,7 @@ static uint32_t stream_reply(StreamIo *io, Slot v, ShikiProviderInput *reply) {
     release(io->f, &io->reply);
     io->reply = v;
     if (v.kind == NICHE_OPT) {
-        if (!v.owner) return 1;
+        if (!v.inner) return 1;
         v = project(v, 0);
     }
     if (v.kind == BYTE_ARRAY) *reply = (ShikiProviderInput){v.ptr, v.u.len};
@@ -106,7 +106,7 @@ static int stream_ints(Slot v, int64_t **out, ShikiProviderInts *view) {
 // The new handle displays like the one inside it and has its type.
 static const char *stream_open(Frame *f, const char *name, Slot *args, Slot *v) {
     static const char tcp[] = "<TcpStream>";
-    const char *type = args[0].owner->descriptor;
+    const char *type = display_name(args[0].owner);
     size_t kind = 0;
     if (!strcmp(type, tcp)) kind = STREAM_TYPES - 1;
     else while (kind < STREAM_TYPES && strcmp(type, stream_types[kind])) ++kind;
@@ -127,7 +127,9 @@ static const char *stream_open(Frame *f, const char *name, Slot *args, Slot *v) 
     if (error) return error;
     Header *h = allocate(f, 2, sizeof(Slot));
     if (!h) { shiki_provider_v1_stream_drop(stream); return "allocation failed"; }
-    h->descriptor = stream_types[kind];
+    h->desc->name = stream_types[kind];
+    h->desc->finalizer = FINAL_STREAM;
+    h->tag = (U)(kind);
     h->depth = depth(args[0]) + 1;
     h->fields[0] = (Slot){.kind = INTEGER, .word = (int64_t)(uintptr_t)stream};
     h->fields[1] = retain(f, args[0]);

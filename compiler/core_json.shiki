@@ -408,7 +408,7 @@ fn write_program(x: ir.Program) -> String {
 }
 pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
   let policy = if bootstrap { "\"profile\":\"compiler-bootstrap\",\"host_abi\":1," } else { "\"profile\":\"user\",\"host_abi\":null," }
-  "{" + policy + "\"optimization\":\"default-v1\",\"abi\":" + ("3") + "," + "\"sources\":" + (source_list(sources)) + "," + "\"core\":" + (write_program(p)) + "}"
+  "{" + policy + "\"optimization\":\"default-v1\",\"abi\":" + ("4") + "," + "\"sources\":" + (source_list(sources)) + "," + "\"core\":" + (write_program(p)) + "}"
 }
 
 @test

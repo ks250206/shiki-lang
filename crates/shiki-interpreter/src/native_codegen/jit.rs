@@ -276,6 +276,10 @@ fn compile_verified_internal(
         fn shiki_rt_value();
         #[link_name = "shiki_jit_rt_project"]
         fn shiki_rt_project();
+        #[link_name = "shiki_jit_rt_field"]
+        fn shiki_rt_field();
+        #[link_name = "shiki_jit_rt_index"]
+        fn shiki_rt_index();
         #[link_name = "shiki_jit_rt_text_eq"]
         fn shiki_rt_text_eq();
         #[link_name = "shiki_jit_rt_edge"]
@@ -303,6 +307,8 @@ fn compile_verified_internal(
         ("shiki_rt_effect", shiki_rt_effect as *const u8),
         ("shiki_rt_word", shiki_rt_word as *const u8),
         ("shiki_rt_value", shiki_rt_value as *const u8),
+        ("shiki_rt_field", shiki_rt_field as *const u8),
+        ("shiki_rt_index", shiki_rt_index as *const u8),
         ("shiki_rt_project", shiki_rt_project as *const u8),
         ("shiki_rt_text_eq", shiki_rt_text_eq as *const u8),
         ("shiki_rt_edge", shiki_rt_edge as *const u8),

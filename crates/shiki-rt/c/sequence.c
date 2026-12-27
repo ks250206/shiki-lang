@@ -131,7 +131,7 @@ static int64_t *seq_words(Frame *f, Header **h, size_t n) {
 /* Share the elements of `xs` in `order`. The reads jump around memory:
    fetch each Slot, and then the header it retains, a few elements ahead. */
 static void seq_gather(Frame *f, Slot *out, Slot xs, const SeqKey *order, size_t n) {
-  const Slot *from = xs.owner->stride == sizeof(Slot) ? xs.ptr : NULL;
+  const Slot *from = description(xs.owner)->stride == sizeof(Slot) ? xs.ptr : NULL;
   for (size_t i = 0; i < n; ++i) {
     if (from && n - i > 16) {
       SEQ_FETCH(from + order[i + 16].at);
@@ -141,12 +141,36 @@ static void seq_gather(Frame *f, Slot *out, Slot xs, const SeqKey *order, size_t
   }
 }
 
+// A permutation of a compact view owns its embedded references, not the
+// source column. Rebuild the depth from the selected rows only.
+static Header *seq_rows(Frame *f, Slot xs, const SeqKey *order, size_t n) {
+  const Desc *d = xs.owner->desc;
+  Header *h = new_elements(f, *d, n);
+  if (!h) return NULL;
+  for (size_t i = 0; i < n; ++i) {
+    size_t from = order ? order[i].at : n - 1 - i;
+    void *row = element_at(h, i);
+    rt_copy(f->counts, row, (const char *)xs.ptr + from * d->stride, d->stride);
+    pin_row(f, d, row);
+  }
+  h->len = n;
+  compact_depth(h);
+  return h;
+}
+
 /* `xs` in the order of `keys`. 1: stored in the frame, -1: allocation failed. */
 static int seq_sort(Frame *f, const Site *s, Slot xs, Slot keys) {
   size_t n = xs.u.len;
   SeqKey *block = NULL, *order = n ? seq_order(f->counts, keys, n, &block) : NULL;
   Header *h = NULL;
   if (n && !order) goto done;
+  if (compact(storage(xs.owner))) {
+    h = seq_rows(f, xs, order, n);
+    free(block);
+    if (!h) return -1;
+    f->slots[s->dst] = array_view(h);
+    return 1;
+  }
   if (n && logical_field(xs, 0).kind == INTEGER) {
     int64_t *out = seq_words(f, &h, n);
     if (!out) goto done;
@@ -172,19 +196,25 @@ done:
 }
 
 static int seq_reverse(Frame *f, const Site *s, Slot xs, size_t n) {
-  const char *d = simd_layout(xs);
-  Header *h = d ? simd_packed(f, n, xs.owner->stride, d) : simd_new(f, n);
+  if (compact(storage(xs.owner))) {
+    Header *rows = seq_rows(f, xs, NULL, n);
+    if (!rows) return -1;
+    f->slots[s->dst] = array_view(rows);
+    return 1;
+  }
+  Storage d = simd_layout(xs);
+  Header *h = d ? simd_packed(f, n, description(xs.owner)->stride, d) : simd_new(f, n);
   if (!h) return -1;
   if (!d) {
     for (size_t i = 0; i < n; ++i) h->fields[i] = retain(f, logical_field(xs, n - 1 - i));
     simd_result(f, s, h);
     return 1;
   }
-  if (h->stride == 1) {
+  if (description(h)->stride == 1) {
     const uint8_t *from = xs.ptr;
     uint8_t *to = (uint8_t *)h->fields;
     for (size_t i = 0; i < n; ++i) to[i] = from[n - 1 - i];
-  } else if (h->stride == sizeof(int64_t) && d == int_lanes) {
+  } else if (description(h)->stride == sizeof(int64_t) && d == int_lanes) {
     const int64_t *from = xs.ptr;
     int64_t *to = (int64_t *)h->fields;
     for (size_t i = 0; i < n; ++i) to[i] = from[n - 1 - i];
@@ -208,7 +238,8 @@ static int seq_index(Counts *counts, Slot root) {
   if (order && found && keys) {
     table_ranks(t, found);
     for (size_t i = 0; i < n; ++i) keys[i] = rank_key(t, found[i]);
-    Header h = {.descriptor = "", .fields = keys, .len = n, .stride = sizeof(Slot)};
+    Desc desc = describe(sizeof(Slot));
+    Header h = {.desc = &desc, .fields = keys, .len = n};
     sorted = seq_order(counts, (Slot){.kind = ARRAY, .owner = &h, .ptr = keys, .u.len = n}, n, &block);
   }
   if (sorted) {
@@ -256,7 +287,7 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   return 1;
 }
 
-static const char *seq_layout(Slot v) {
+static Storage seq_layout(Slot v) {
   if (v.kind == BYTE_ARRAY) return int_lanes;
   return pair_storage(v) ? complex_lanes : simd_layout(v);
 }
@@ -266,7 +297,7 @@ static const char *seq_layout(Slot v) {
 static void seq_append(Frame *f, Header *h, size_t at, Slot src) {
   size_t n = src.u.len;
   if (!n) return;
-  if (h->stride == sizeof(Slot)) {
+  if (description(h)->stride == sizeof(Slot)) {
     for (size_t i = 0; i < n; ++i) {
       Slot child = retain(f, logical_field(src, i));
       h->fields[at + i] = child;
@@ -281,7 +312,7 @@ static void seq_append(Frame *f, Header *h, size_t at, Slot src) {
     simd_put(f->counts, h, at, src, 0, n);
     return;
   }
-  if (f->counts) f->counts->copy_bytes += n * h->stride;
+  if (f->counts) f->counts->copy_bytes += n * description(h)->stride;
 }
 
 /* A binary32 tensor view mixed with wide F64 widens once. Other mixed
@@ -296,26 +327,60 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   }
   if (b.u.len > SIZE_MAX - a.u.len) return -1;
   size_t n = a.u.len + b.u.len;
-  const char *other = seq_layout(b), *d = a.u.len ? seq_layout(a) : other;
+  if (a.u.len && compact(storage(a.owner)) && storage(a.owner) == storage(b.owner) &&
+      element_matches(a.owner->desc, array_item(b, 0))) {
+    Header *h = a.owner;
+    size_t width = h->desc->stride;
+    if (n > SIZE_MAX / width) return -1;
+    if (h != b.owner && !a.borrowed && unique(h) && a.ptr == h->fields &&
+        a.u.len == h->len && h->layout == PAYLOAD_SEPARATE) {
+      if (n > buffer(h)->capacity) {
+        size_t cap = n + n / 2;
+        if (cap < n || cap > SIZE_MAX / width) return -1;
+        void *next = rt_realloc(f->counts, h->fields, cap * width);
+        if (!next) return -1;
+        if (f->counts) f->counts->payload_bytes += (cap - buffer(h)->capacity) * width;
+        h->fields = next;
+        buffer(h)->capacity = cap;
+      }
+      (void)take(&f->slots[s->ids[0]]);
+    } else {
+      h = new_elements(f, *a.owner->desc, n);
+      if (!h) return -1;
+      clone_elements(f, h, a, a.u.len, !unique(a.owner));
+      h->len = a.u.len;
+      compact_depth(h);
+    }
+    rt_copy(f->counts, element_at(h, a.u.len), b.ptr, b.u.len * width);
+    for (size_t i = a.u.len; i < n; ++i) {
+      pin_row(f, h->desc, element_at(h, i));
+      U k = child_depth(h, i) + 1;
+      if (k > h->depth) h->depth = k;
+    }
+    h->len = n;
+    f->slots[s->dst] = array_view(h);
+    return 1;
+  }
+  Storage other = seq_layout(b), d = a.u.len ? seq_layout(a) : other;
   if (d != other)
     d = (d == narrow_lanes && other == wide_lanes) ||
-        (d == wide_lanes && other == narrow_lanes) ? wide_lanes : NULL;
+        (d == wide_lanes && other == narrow_lanes) ? wide_lanes : SLOT_STORAGE;
   size_t width = !d ? sizeof(Slot) : d == int_lanes ? sizeof(int64_t) :
                  d == wide_lanes ? sizeof(double) : lane_width(a);
   Header *h = a.owner;
   /* As for push, a Slot view must cover every owned child. Never invalidate
      a borrowed source or a self-extension by reallocating its owner. */
   if (a.kind == ARRAY && h && h != b.owner && !a.borrowed && unique(h) &&
-      h->layout == PAYLOAD_SEPARATE && a.ptr == h->fields && h->stride == width &&
-      (d ? h->descriptor == d : !text_options(a) && a.u.len == h->len)) {
-    if (n > h->capacity) {
+      h->layout == PAYLOAD_SEPARATE && a.ptr == h->fields && description(h)->stride == width &&
+      (d ? storage(h) == d : !text_options(a) && a.u.len == h->len)) {
+    if (n > buffer(h)->capacity) {
       size_t cap = n + n / 2;
       if (cap < n || cap > SIZE_MAX / width) return -1;
       void *next = rt_realloc(f->counts, h->fields, cap * width);
       if (!next) return -1;
-      if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * width;
+      if (f->counts) f->counts->payload_bytes += (cap - buffer(h)->capacity) * width;
       h->fields = next;
-      h->capacity = cap;
+      buffer(h)->capacity = cap;
     }
     (void)take(&f->slots[s->ids[0]]);
   } else {
@@ -361,7 +426,7 @@ static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
 
 /* Packed complex and binary32 lanes keep their own storage rules. */
 static int seq_covers(Slot v) {
-  return v.kind == ARRAY && v.owner && !pair_storage(v) && v.owner->descriptor != f32_lanes;
+  return v.kind == ARRAY && v.owner && !pair_storage(v) && storage(v.owner) != f32_lanes;
 }
 
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
