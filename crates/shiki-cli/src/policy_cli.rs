@@ -154,7 +154,18 @@ impl TargetKind {
                 | "std.web.abort_stream" => {
                     return Some(format!("{op} is not supported on wasip2"));
                 }
-                _ if op.starts_with("Http.stream_") => {
+                _ if op.starts_with("Http.stream_")
+                    || op.strip_prefix("std.web.").is_some_and(|member| {
+                        matches!(
+                            member,
+                            "http3"
+                                | "listen_with"
+                                | "listen_tls_with"
+                                | "listen_stream"
+                                | "listen_stream_tls"
+                        ) || web_server_handle(member)
+                    }) =>
+                {
                     return Some(format!("{op} is not supported on wasip2"));
                 }
                 _ => {}
@@ -1466,6 +1477,34 @@ fn std_function_effects(std_mod: &str, func_name: &str) -> Vec<String> {
     funcs.get(func_name).cloned().unwrap_or_default()
 }
 
+// WASI HTTP handlers cannot acquire server, exchange or upgrade handles.
+// Keep this classification shared by wrapper discovery and target checking.
+fn web_server_handle(member: &str) -> bool {
+    matches!(
+        member,
+        "accept"
+            | "respond"
+            | "serve"
+            | "serve_async"
+            | "serve_concurrent"
+            | "serve_until_signal"
+            | "configure_server"
+            | "remote_addr"
+            | "accept_stream"
+            | "read_request"
+            | "respond_stream"
+            | "respond_whole"
+            | "respond_events"
+            | "send_event"
+            | "serve_stream"
+            | "serve_stream_until_signal"
+            | "upgrade_websocket"
+            | "upgrade_websocket_with_headers"
+            | "upgrade_stream_websocket"
+            | "upgrade_stream_websocket_with_headers"
+    )
+}
+
 /// Classification of a `std.*` wrapper call.
 enum StdWrapperMatch {
     /// Maps directly to one or more exact host operation specs.
@@ -1584,44 +1623,53 @@ fn classify_std_wrapper(std_mod: &str, func: &str) -> Option<StdWrapperMatch> {
             policy_fields: &["http3", "network", "tls"],
             target_mode: ArgPair(0, 1),
         }),
-        ("std.web", "listen_stream") => exact_one(OpSpec {
+        ("std.web", "listen_stream" | "listen_with") => exact_one(OpSpec {
             capability: "network.listen",
             effect: "Network",
             policy_fields: &["listen"],
             target_mode: ArgString(0),
         }),
-        ("std.web", "listen_stream_tls") => exact_one(OpSpec {
+        ("std.web", "listen_stream_tls" | "listen_tls_with") => exact_one(OpSpec {
             capability: "network.tls_listen",
             effect: "Network",
             policy_fields: &["listen", "tls_listen"],
             target_mode: ArgString(0),
         }),
-        ("std.web", "serve_until_signal") => Some(StdWrapperMatch::Exact(vec![
-            OpSpec {
+        ("std.web", "serve_until_signal" | "serve_stream_until_signal") => {
+            Some(StdWrapperMatch::Exact(vec![
+                OpSpec {
+                    capability: "network.handle",
+                    effect: "Network",
+                    policy_fields: &[],
+                    target_mode: None,
+                },
+                OpSpec {
+                    capability: "signals",
+                    effect: "Process",
+                    policy_fields: &["signals"],
+                    target_mode: None,
+                },
+            ]))
+        }
+        ("std.web", member)
+            if web_server_handle(member)
+                || matches!(
+                    member,
+                    "send"
+                        | "send_stream"
+                        | "start_upload"
+                        | "finish_upload"
+                        | "upload"
+                        | "abort_stream"
+                ) =>
+        {
+            exact_one(OpSpec {
                 capability: "network.handle",
                 effect: "Network",
                 policy_fields: &[],
                 target_mode: None,
-            },
-            OpSpec {
-                capability: "signals",
-                effect: "Process",
-                policy_fields: &["signals"],
-                target_mode: None,
-            },
-        ])),
-        (
-            "std.web",
-            "send" | "accept" | "respond" | "serve" | "serve_async" | "serve_concurrent"
-            | "send_stream" | "start_upload" | "finish_upload" | "upload" | "abort_stream"
-            | "accept_stream" | "read_request" | "respond_stream" | "respond_whole"
-            | "respond_events" | "send_event",
-        ) => exact_one(OpSpec {
-            capability: "network.handle",
-            effect: "Network",
-            policy_fields: &[],
-            target_mode: None,
-        }),
+            })
+        }
 
         // std.email wrappers
         ("std.email", "send" | "send_raw") => exact_one(OpSpec {

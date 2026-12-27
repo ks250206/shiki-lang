@@ -6042,18 +6042,6 @@ fn check_preview1_network(p: ir.Program) -> Result[Unit, Unsupported] {
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
-        // Prefer the caller's source site over a later perform inside
-        // the standard wrapper (whose source is absent from user files).
-        if let ir.Op.Call(ir.Callee.Direct(k), _, _) = inst.op {
-          let wrapper = p.functions[k].signature.item.name
-          let member = wrapper.strip_prefix("std.web::").unwrap_or("")
-          let op = match member {
-            "send" => "Http.send",
-            "request" | "fetch" | "fetch_at" | "client_request" | "client_request_at" => "Http.request",
-            _ => "",
-          }
-          if op != "" { return Err(unsupported(inst.result.span, "network operation " + op + " (requires --target wasip2)")) }
-        }
         if let ir.Op.Perform(id, _) = inst.op {
           let op = wasi_host.public_operation(p.operations[id].item.name)
           if wasi_host.network(op) {
@@ -6091,7 +6079,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
           return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP proxy effect " + label))
         }
       }
-      let program = placed(wasi_package(checked, false).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "handle") }))?
+      let program = placed(wasi_package(checked, false).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { preview1, trace_files, ..pkg }, "handle") }))?
       if preview1 {
         return Err(resolve.problem("SHK-B001", f.decl, "unsupported WASI HTTP handler (requires --target wasip2)"))
       }
@@ -6100,7 +6088,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
   }
   // Only an async `main` can await the operations of the WASI host.
   let asynchronous = ["main", "@::main"].iter().any(fn(name: String) { checked.g.functions.get(name).is_some_and(fn(f: resolve.FnSig) { f.asynchronous }) })
-  let lowered = portable(checked, wasi && asynchronous, wasi && asynchronous, features.wasm()).and_then(fn(pkg: hir.Package) { core_opt.faulty(lower.reachable(hir.Package { trace_files, ..pkg }, "main"), fault == "main-result") })
+  let lowered = portable(checked, wasi && asynchronous, wasi && asynchronous, features.wasm()).and_then(fn(pkg: hir.Package) { core_opt.faulty(lower.reachable(hir.Package { preview1, trace_files, ..pkg }, "main"), fault == "main-result") })
   let p = match lowered {
     Ok(p) => origins.program(written.origins, p),
     Err(d) if !wasi && d.message == "unsupported Core record" => return Err(origins.problem(written.origins, affine_message(checked, trace_files, d))),

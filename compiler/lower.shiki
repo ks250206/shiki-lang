@@ -8192,20 +8192,32 @@ fn callee(cx: Context, n: ast.Name) -> Option[Int] {
 }
 
 // Check both direct calls (at the user span) and reachable function values.
-fn wasi_web_check(at: ir.Span, member: String) -> Result[Unit, Problem] {
-  if ["https", "client_https", "client_https_at", "https_stream"].contains(member) {
-    return Err(wasi_reject(at, "web." + member + ": WASI HTTP cannot pin an IP address"))
+fn wasi_web_check(at: ir.Span, member: String, preview1: Bool) -> Result[Unit, Problem] {
+  // The ordinary URL client also contains a pinned HTTPS branch. On
+  // Preview 1 the missing service is HTTP itself, regardless of the URL.
+  let reason = match member {
+    "request" | "fetch" | "fetch_at" | "client_request" | "client_request_at" if preview1 =>
+      return Err(wasi_reject(at, "network operation Http.request (requires --target wasip2)")),
+    "send" if preview1 => return Err(wasi_reject(at, "network operation Http.send (requires --target wasip2)")),
+    "https" | "client_https" | "client_https_at" | "https_stream" => "WASI HTTP cannot pin an IP address",
+    "http3" => "HTTP/3 is not available on WASI",
+    "request_stream" | "send_stream" | "start_upload" | "finish_upload" | "upload" | "abort_stream" |
+    "listen_stream" | "listen_stream_tls" | "accept_stream" | "read_request" | "respond_stream" |
+    "respond_whole" | "respond_events" | "send_event" | "serve_stream" | "serve_stream_until_signal" =>
+      "streaming HTTP is not available on WASI",
+    "listen_with" | "listen_tls_with" | "serve" | "serve_async" | "serve_concurrent" | "serve_until_signal" |
+    "accept" | "respond" | "configure_server" | "remote_addr" => "use a WASI HTTP handle entry point",
+    "upgrade_websocket" | "upgrade_websocket_with_headers" | "upgrade_stream_websocket" |
+    "upgrade_stream_websocket_with_headers" => "WebSocket upgrade is not available on WASI",
+    _ => return Ok(()),
   }
-  if ["request_stream", "send_stream", "start_upload", "finish_upload", "upload", "abort_stream"].contains(member) {
-    return Err(wasi_reject(at, "web." + member + ": streaming HTTP is not available on WASI"))
-  }
-  Ok(())
+  Err(wasi_reject(at, "web." + member + ": " + reason))
 }
 
 fn instance_call(cx: Context, s: State, at: ir.Span, n: ast.Name, source: Int, vs: Array[Int], ts: Array[types.Ty], output: types.Ty) -> Result[(State, Call), Problem] {
   let f = cx.p.functions[source]
   if cx.p.table.wasi && cx.p.g.modules[f.home].path == "std.web" {
-    wasi_web_check(at, f.function.signature.name.text)?
+    wasi_web_check(at, f.function.signature.name.text, cx.p.preview1)?
   }
   if !f.asynchronous {
     return Err(hir.reject(at, "synchronous await"))
@@ -10941,7 +10953,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let names = mono.parameters(f)
   let (open, bound) = body_instance(p, names, job.args, at)?
   if p.table.wasi && p.g.modules[f.home].path == "std.web" {
-    wasi_web_check(at, src.signature.name.text)?
+    wasi_web_check(at, src.signature.name.text, p.preview1)?
   }
   let output = mono.instantiate(p, f, f.result, names, job.args)
   let result = mono.close(p, output, at)?

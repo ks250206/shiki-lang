@@ -88,6 +88,8 @@ fn impl_key(id: resolve.ImplId, member: String) -> String { id.home.to_string() 
 fn default_key(interface: String, member: String) -> String { "default:" + interface + ":" + member }
 
 pub struct Package {
+  // Reject Preview 1 client wrappers before lowering their transport.
+  pub preview1: Bool,
   pub host_bigint: Bool,
   pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
@@ -477,7 +479,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
   }
   let ops = ops_for(table, c.g, order)
   let host_bigint = wasm && !wasi && !library && canonical_bigints(c.g, ts)
-  Ok(Package { host_bigint, stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, instances: c.instances, by_decl, by_name, g: c.g, order, roots, method_module, methods, by_impl, selections, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds, associated: c.associated })
+  Ok(Package { preview1: false, host_bigint, stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, instances: c.instances, by_decl, by_name, g: c.g, order, roots, method_module, methods, by_impl, selections, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds, associated: c.associated })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

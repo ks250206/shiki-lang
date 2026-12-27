@@ -78,6 +78,11 @@ impl WasiHttpHooks for Hooks {
             ) {
                 return Err(Error::HttpRequestUriInvalid);
             }
+            // No timing dependency on the local TLS handshake. The guest must
+            // drop the pending response future when its deadline fires.
+            if req.uri().path() == "/stall" {
+                return std::future::pending().await;
+            }
             let socket = TcpStream::connect(dst).await.map_err(Error::Connect)?;
             let response = if tls {
                 let name = host.to_owned().try_into().unwrap();
@@ -135,7 +140,55 @@ async fn respond(
     }
     let path = req.uri().path();
     let mut res = Response::builder();
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let mut expected = vec![];
     let data = match path {
+        "/full" | "/overflow" => vec![7; LIMIT + usize::from(path == "/overflow")],
+        "/sink" => {
+            ensure!(req.method() == "POST");
+            expected = vec![7; LIMIT];
+            vec![]
+        }
+        "/r301" | "/r302" | "/r303" | "/r307" | "/r308" => {
+            let code = path[2..].parse::<u16>()?;
+            ensure!(req.method() == "POST");
+            ensure!(req.headers()["content-type"] == "application/octet-stream");
+            expected = vec![0, 255];
+            res = res.status(code).header("location", format!("/after{code}"));
+            vec![]
+        }
+        "/after301" | "/after302" | "/after303" => {
+            ensure!(req.method() == "GET");
+            ensure!(!req.headers().contains_key("content-type"));
+            vec![]
+        }
+        "/after307" | "/after308" => {
+            ensure!(req.method() == "POST");
+            ensure!(req.headers()["content-type"] == "application/octet-stream");
+            expected = vec![0, 255];
+            vec![]
+        }
+        "/no-location" | "/two-locations" | "/limit" | "/step" => {
+            res = res.status(302);
+            res = match path {
+                "/two-locations" => res.header("location", "/one").header("location", "/two"),
+                "/limit" => res.header("location", "/step"),
+                "/step" => res.header("location", "/beyond-limit"),
+                _ => res,
+            };
+            vec![]
+        }
+        "/first" => {
+            ensure!(req.headers()["authorization"] == "Bearer first");
+            ensure!(req.headers()["cookie"] == "user=first");
+            res = res.header("set-cookie", "sid=first; Secure; Path=/");
+            vec![]
+        }
+        "/next" => {
+            ensure!(!req.headers().contains_key("authorization"));
+            ensure!(!req.headers().contains_key("cookie"));
+            vec![]
+        }
         "/gzip" => {
             res = res.header("content-encoding", "gzip");
             let mut encoder =
@@ -146,7 +199,8 @@ async fn respond(
         "/post" => {
             ensure!(req.method() == "POST" && req.uri().query() == Some("a=1"));
             res = res.status(201).header("x-pair", "a").header("x-pair", "b");
-            vec![0, 255]
+            expected = vec![0, 255];
+            expected.clone()
         }
         "/cookie" => {
             ensure!(req.headers()["cookie"] == "sid=ok");
@@ -171,11 +225,6 @@ async fn respond(
             vec![]
         }
         _ => host.as_bytes().to_vec(),
-    };
-    let expected = if path == "/post" {
-        vec![0, 255]
-    } else {
-        vec![]
     };
     eprintln!(
         "wire {host} {} {}",
@@ -291,7 +340,8 @@ async fn main() -> Result<()> {
     pipe.read_exact(&mut root)?;
     let mut roots = RootCertStore::empty();
     let file = args.next().context("component path")?;
-    if args.next().as_deref() != Some("untrusted") {
+    let mode = args.next().unwrap_or_default();
+    if mode != "untrusted" {
         roots.add(root.into())?;
     }
     let trust = TlsConnector::from(Arc::new(
@@ -316,6 +366,8 @@ async fn main() -> Result<()> {
     wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
     let component = Component::from_file(&engine, file)?;
     let mut store = Store::new(&engine, state);
+    store.data_mut().table.set_max_capacity(40);
+    store.set_max_component_handles(40);
     if world == "cli" {
         let cmd = wasmtime_wasi::p2::bindings::Command::instantiate_async(
             &mut store, &component, &linker,
@@ -325,27 +377,48 @@ async fn main() -> Result<()> {
     } else {
         ensure!(world == "http");
         let proxy = Proxy::instantiate_async(&mut store, &component, &linker).await?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let req = Request::builder()
-            .uri("http://incoming.test/")
-            .body(Empty::<Bytes>::new())?;
-        let req = store
-            .data_mut()
-            .http()
-            .new_incoming_request(Scheme::Http, req)?;
-        let out = store.data_mut().http().new_response_outparam(tx)?;
-        let handle = proxy
-            .wasi_http_incoming_handler()
-            .call_handle(&mut store, req, out);
-        let receive = async {
-            let res = rx.await??;
-            ensure!(res.status() == 200, "response {}", res.status());
-            res.into_body().collect().await?;
-            Ok::<_, anyhow::Error>(())
+        let paths: &[&str] = if mode == "reuse" {
+            &["/first", "/next", "/next"]
+        } else {
+            &["/"]
         };
-        let (called, read) = tokio::join!(handle, receive);
-        called?;
-        read?;
+        for &path in paths {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut req = Request::builder().uri(format!("http://incoming.test{path}"));
+            if path == "/first" {
+                req = req
+                    .header("authorization", "Bearer first")
+                    .header("cookie", "user=first");
+            }
+            let req = req.body(Empty::<Bytes>::new())?;
+            let req = store
+                .data_mut()
+                .http()
+                .new_incoming_request(Scheme::Http, req)?;
+            let out = store.data_mut().http().new_response_outparam(tx)?;
+            let handle = proxy
+                .wasi_http_incoming_handler()
+                .call_handle(&mut store, req, out);
+            let receive = async {
+                let res = rx.await??;
+                ensure!(res.status() == 200, "response {}", res.status());
+                res.into_body().collect().await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (called, read) = tokio::join!(handle, receive);
+            called?;
+            read?;
+            ensure!(
+                store.data().table.is_empty(),
+                "live resources after {path}: {}",
+                store.data().table.len()
+            );
+        }
     }
+    ensure!(
+        store.data().table.is_empty(),
+        "live resources: {}",
+        store.data().table.len()
+    );
     Ok(())
 }

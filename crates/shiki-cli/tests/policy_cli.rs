@@ -1831,3 +1831,77 @@ async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
         assert!(r["unusedGrants"].to_string().contains("api.test:443"));
     }
 }
+
+#[test]
+fn wasip2_rejects_web_server_wrappers_even_with_outbound_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("grants.json"), r#"{"https_hosts":["api.test"]}"#).unwrap();
+    let mut source = String::from(
+        r#"import std.web
+import std.http
+fn reply(req: http.Request) -> http.Response { http.empty(200) }
+async fn app(req: http.Request) -> Result[http.Response,String] effects { Async } { Ok(reply(req)) }
+async fn streamed(item: web.StreamIncoming) -> Result[Unit,String] effects { Async } { Ok(()) }
+async fn main() -> Result[Unit,String] effects { Async, Network, Clock, Process } {
+  let a = "127.0.0.1:8000"
+  let opts = web.serve_options()
+  let stream = web.stream_options()
+  let s = await web.listen_with(a,opts)?
+  if let Some(item) = await web.accept(s)? { await web.respond(item,http.empty(200))? }
+  if let Some(item) = await web.accept_stream(s)? { await web.respond_whole(item,http.empty(200))? }
+"#,
+    );
+    let calls = [
+        "listen_tls_with(a,opts)",
+        "listen_stream(a,stream)",
+        "listen_stream_tls(a,stream)",
+        "configure_server(s,opts)",
+        "serve(s,reply,1)",
+        "serve_async(s,app,1)",
+        "serve_concurrent(s,app,opts)",
+        "serve_until_signal(s,app,opts,1)",
+        "serve_stream(s,streamed,opts)",
+        "serve_stream_until_signal(s,streamed,opts,1)",
+    ];
+    for call in calls {
+        source.push_str(&format!("  let _ = await web.{call}?\n"));
+    }
+    source.push_str("  Ok(())\n}\n");
+    fs::write(d.join("main.shiki"), source).unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "main.shiki",
+            "--target",
+            "wasip2",
+            "--policy",
+            "grants.json",
+            "--json",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    let result = parse_json(&out.stdout);
+    for member in [
+        "listen_with",
+        "accept",
+        "accept_stream",
+        "respond",
+        "respond_whole",
+    ]
+    .into_iter()
+    .chain(calls.iter().map(|c| c.split_once('(').unwrap().0))
+    {
+        assert!(
+            result["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|err| err["kind"] == "target_unsupported_operation"
+                    && err["operation"] == format!("std.web.{member}")),
+            "{member}: {result}"
+        );
+    }
+}
