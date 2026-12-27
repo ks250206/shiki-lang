@@ -68,7 +68,10 @@ fn answer(stream: TcpStream, (events, changed): &(Mutex<Events>, Condvar)) -> st
     let mut out = stream.try_clone()?;
     let mut input = BufReader::new(stream);
     let mut first = String::new();
-    input.read_line(&mut first)?;
+    // A cancelled connect can reach accept and close before sending a byte.
+    if input.read_line(&mut first)? == 0 {
+        return Ok(());
+    }
     let http = first.contains("HTTP/");
     let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
     let mut chunked = false;

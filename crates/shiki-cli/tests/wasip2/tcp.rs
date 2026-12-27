@@ -1,9 +1,13 @@
 //! ADR 0458. Keep the host's socket grant broader than the embedded policy.
 //! A single leaked pollable, stream or socket per iteration exhausts LIMITS.
 use super::{Guest, LIMITS, Peer, Server, build, guests, single, stdout};
-use std::net::TcpListener;
-#[cfg(unix)]
-use std::{io::Read, thread, time::Duration};
+use std::{
+    io::Read,
+    net::{TcpListener, TcpStream},
+    process::Stdio,
+    thread,
+    time::{Duration, Instant},
+};
 
 fn run(g: &Guest, peer: &Peer, policy: serde_json::Value, source: &str) -> String {
     g.file("grants.json", &policy.to_string());
@@ -31,10 +35,11 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
   let s = await Tcp.connect("PEER")?
   defer { let _ = await Tcp.close(s) }
   assert (await Tcp.connect("PEER")).is_err()
-  assert (await Tcp.recv(s, 9)).is_err()
-  assert (await Tcp.recv_binary(s, 0)).is_err()
-  assert (await Tcp.read(s, 4294967297)).is_err()
-  assert (await Tcp.send(s, [256])).is_err()
+  assert (await Tcp.recv(s, 9)) == Err("expected a read size of 1..8")
+  assert (await Tcp.recv_binary(s, 0)) == Err("expected a read size of 1..8")
+  assert (await Tcp.read(s, 4294967297)) == Err("expected a read size of 1..8")
+  assert (await Tcp.read_exact(s, -1)) == Err("expected a byte count of 0..16777216")
+  assert (await Tcp.send(s, [256])) == Err("byte outside 0..255")
   assert (await Tcp.send_text(s, "x".repeat(65537))).is_err()
   let chunks = await net.tcp_chunks(s, 1)?
   await Tcp.send(s, "tcp /duplex\n")?
@@ -173,7 +178,7 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
     assert (await Tcp.recv(s)) == Err("stream closed")
     let t = await Tcp.connect("PEER")?
     await Tcp.send_text(t, "tcp /hello\n")?
-    assert (await Tcp.read_exact(t, 6)).is_err()
+    assert (await Tcp.read_exact(t, 8)) == Err("unexpected end of stream: 5 of 8 bytes")
     assert (await Tcp.write(t, [])) == Err("stream closed")
   }
   Ok(())
@@ -302,6 +307,181 @@ fn tls_and_listeners_are_positioned_build_errors() {
                     && err.contains(call.split_once('(').unwrap().0),
                 "{err}"
             );
+        }
+    }
+}
+
+// A host stuck inside output-stream.drop cannot observe Wasmtime's epoch
+// timeout. Use a wall-clock watchdog outside the process as well.
+fn timed_command(g: &Guest) -> String {
+    let mut flags = vec!["--env", "SHIKI_WASI_CLOCK=1", "-W", "timeout=8000ms"];
+    flags.extend(LIMITS);
+    let start = Instant::now();
+    let mut child = g
+        .standalone(&flags)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(12) {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!("Wasmtime hung: {out:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let text = stdout(child.wait_with_output().unwrap());
+    eprintln!("seed={} wall={:?} {text}", g.seed, start.elapsed());
+    text
+}
+
+#[test]
+fn overdue_receive_wakes_during_nonblocking_turns() {
+    for g in guests() {
+        let peer = Peer::new();
+        g.file(
+            "grants.json",
+            &serde_json::json!({"network":[peer.address],"timeout_ms":150,"clock":true})
+                .to_string(),
+        );
+        build(
+            &g,
+            &peer,
+            r#"
+async fn relay(from: Channel[Int], to: Channel[Int]) -> Result[Int, String] effects { Async } {
+  while true { await Channel.send(to, (await Channel.recv(from)?).unwrap_or(0))? }
+  Ok(0)
+}
+async fn busy() -> Result[Option[Array[Int]], String] effects { Async } {
+  let a = await Channel.new[Int](1)?
+  let b = await Channel.new[Int](1)?
+  await Channel.send(a, 1)?
+  let _ = await Task.zip(relay(a, b), relay(b, a))
+  Ok(None)
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
+  let s = await Tcp.connect("PEER")?
+  await Tcp.send_text(s, "tcp /idle\n")?
+  let start = await Clock.monotonic_nanos()?
+  let (index, result) = await Task.select(busy(), Tcp.recv(s))
+  assert index == 1 && result == Err("timeout")
+  println((await Clock.monotonic_nanos()? - start) / 1000000)
+  Ok(())
+}
+"#,
+        );
+        let ms = timed_command(&g).trim().parse::<u64>().unwrap();
+        assert!((140..1500).contains(&ms), "receive took {ms}ms");
+    }
+}
+
+// Retain the accepted sockets without reading even a single byte. The
+// receiver can release them after a response to exercise deferred reaping.
+fn stalled(g: &Guest, count: usize, source: &str) -> std::sync::mpsc::Receiver<TcpStream> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    g.file(
+        "grants.json",
+        &serde_json::json!({"network":[addr],"timeout_ms":500,"max_connections":1,"clock":true})
+            .to_string(),
+    );
+    build(
+        g,
+        &Peer::new(),
+        &format!(
+            r#"{source}
+async fn flood(s: TcpStream) -> Result[Unit, String] effects {{ Async, Network }} {{
+  let chunk = "x".repeat(65536)
+  while true {{ await Tcp.send_text(s, chunk)? }}
+  Ok(())
+}}
+"#
+        )
+        .replace("STALL", &addr.to_string()),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for socket in listener.incoming().take(count) {
+            if tx.send(socket.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+#[test]
+fn stalled_writers_do_not_block_cancellation_close_deadline_or_exit() {
+    for g in guests() {
+        let sockets = stalled(
+            &g,
+            3,
+            r#"
+async fn close_later(s: TcpStream) -> Result[Unit, String] effects { Async, Network, Clock } {
+  await Task.sleep(200)
+  await Tcp.close(s)
+}
+async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
+  let a = await Tcp.connect("STALL")?
+  let start = await Clock.monotonic_nanos()?
+  assert (await Task.timeout(200, flood(a))).is_err()
+  println((await Clock.monotonic_nanos()? - start) / 1000000)
+  assert (await Tcp.recv(a)) == Err("stream closed")
+  await Tcp.close(a)?
+  let b = await Tcp.connect("STALL")?
+  let before_close = await Clock.monotonic_nanos()?
+  let (written, closed) = await Task.zip(flood(b), close_later(b))
+  println((await Clock.monotonic_nanos()? - before_close) / 1000000)
+  assert written == Err("stream closed") && closed.is_ok()
+  let c = await Tcp.connect("STALL")?
+  let before_timeout = await Clock.monotonic_nanos()?
+  assert (await flood(c)) == Err("timeout")
+  println((await Clock.monotonic_nanos()? - before_timeout) / 1000000)
+  assert (await Tcp.send_text(c, "late")) == Err("stream closed")
+  Ok(())
+}
+"#,
+        );
+        let text = timed_command(&g);
+        let elapsed: Vec<u64> = text.lines().map(|n| n.parse().unwrap()).collect();
+        assert_eq!(elapsed.len(), 3);
+        for (ms, minimum) in elapsed.iter().zip([180, 180, 490]) {
+            assert!((minimum..2500).contains(ms), "write times {elapsed:?}");
+        }
+        for _ in 0..3 {
+            drop(sockets.recv_timeout(Duration::from_secs(1)).unwrap());
+        }
+    }
+}
+
+#[test]
+fn stalled_proxy_writes_return_and_reap_after_peer_disconnects() {
+    for g in guests() {
+        const ROUNDS: usize = 12;
+        let sockets = stalled(
+            &g,
+            ROUNDS,
+            r#"import std.http
+pub async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
+  let s = await Tcp.connect("STALL")?
+  assert (await flood(s)) == Err("timeout")
+  Ok(http.empty(204))
+}
+"#,
+        );
+        let server = Server::new(&g, "cli,inherit-network");
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            let mut client = server.connect("/");
+            client
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            single(&response, 204, "\r\n\r\n");
+            eprintln!("seed={} proxy={:?}", g.seed, start.elapsed());
+            drop(sockets.recv_timeout(Duration::from_secs(1)).unwrap());
         }
     }
 }

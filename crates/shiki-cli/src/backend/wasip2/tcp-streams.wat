@@ -11,24 +11,40 @@
     local.get $id i64.const 0xfffffffff00000ff i64.and global.get $key i64.eq)
   (func $commit
     global.get $key call $index call $save-slot)
+  ;; Wasmtime may wait for an outstanding write inside output-stream.drop.
+  ;; A retired slot (no key, nonzero socket) owns only the output, its new
+  ;; pollable and the socket. It is never included in a blocking poll.
+  (global $live (mut i32) (i32.const 0))
+  (func $reap (param $i i32)
+    global.get $key i64.eqz global.get $socket i32.eqz i32.eqz i32.and if
+      global.get $writer if
+        global.get $writer call $poll-ready i32.eqz if return end
+        global.get $writer call $drop-poll i32.const 0 global.set $writer
+        global.get $output call $drop-out i32.const 0 global.set $output
+      end
+      global.get $socket call $drop-tcp i32.const 0 global.set $socket
+      local.get $i call $save-slot
+    end)
   (func $dispose
     (local $i i32)
     global.get $key i64.eqz if return end
     global.get $key call $index local.set $i
+    global.get $live i32.const 1 i32.sub global.set $live
+    i64.const 0 global.set $key
     global.get $reader if global.get $reader call $drop-poll end
     global.get $writer if global.get $writer call $drop-poll end
     global.get $input if global.get $input call $drop-in end
-    global.get $output if global.get $output call $drop-out end
-    global.get $socket call $drop-tcp
     i32.const 0 global.set $reader i32.const 0 global.set $writer
-    i32.const 0 global.set $input i32.const 0 global.set $output
-    i32.const 0 global.set $socket i32.const 0 global.set $busy
-    i32.const 0 global.set $length i64.const 0 global.set $key
-    local.get $i call $save-slot)
+    i32.const 0 global.set $input i32.const 0 global.set $busy
+    i32.const 0 global.set $length
+    global.get $output if global.get $output call $out-subscribe global.set $writer end
+    local.get $i call $save-slot
+    local.get $i call $reap)
   (func $tcp-cleanup
     (local $i i32)
     loop $each
-      local.get $i call $load-slot call $dispose
+      local.get $i call $load-slot
+      global.get $key i64.eqz if local.get $i call $reap else call $dispose end
       local.get $i i32.const 1 i32.add local.tee $i global.get $capacity i32.lt_u br_if $each
     end)
   (func (export "shiki_tcp_cleanup") (param i32 i32) (result i32)
@@ -57,10 +73,12 @@
     call $begin local.set $r
     i32.const 1 local.get $src i32.const 0 call $lookup local.tee $a i32.eqz if i32.const 1 return end
     global.get $serial i64.const 0xfffffffff i64.eq if i32.const 11 return end
+    global.get $live global.get $connections i32.ge_u if i32.const 11 return end
     loop $find
       local.get $i global.get $capacity i32.eq if i32.const 11 return end
       local.get $i call $load-slot
-      global.get $key i64.eqz i32.eqz if local.get $i i32.const 1 i32.add local.set $i br $find end
+      local.get $i call $reap
+      global.get $socket if local.get $i i32.const 1 i32.add local.set $i br $find end
     end
     local.get $a i32.load offset=16 local.get $r call $tcp-new
     local.get $r i32.load8_u if i32.const 0 return end
@@ -68,6 +86,7 @@
     global.get $socket call $network local.tee $net local.get $a local.get $r call $connect
     local.get $net call $drop-network
     local.get $r i32.load8_u if global.get $socket call $drop-tcp i32.const 0 return end
+    global.get $live i32.const 1 i32.add global.set $live
     global.get $serial i64.const 1 i64.add global.set $serial
     global.get $serial i64.const 28 i64.shl local.get $i i64.extend_i32_u i64.or global.set $key
     local.get $s i32.const 8 call $claim)
@@ -96,14 +115,14 @@
     (local $size i64)
     local.get $src i64.load offset=8 local.set $size
     local.get $kind i32.const 13 i32.eq if
-      local.get $size i64.const 16777216 i64.gt_u if i32.const 0 return end
+      local.get $size i64.const 16777216 i64.gt_u if i32.const 13 return end
       local.get $size i64.eqz if local.get $s i32.const 13 i32.store offset=8 i32.const 4 return end
     else
       local.get $src i32.load offset=16 i32.const 1 i32.eq if
         global.get $receive-limit i64.extend_i32_u local.set $size
       end
       local.get $size i64.eqz local.get $size global.get $receive-limit i64.extend_i32_u i64.gt_u i32.or
-      if i32.const 0 return end
+      if local.get $s global.get $receive-limit i32.store offset=40 i32.const 15 return end
     end
     local.get $src i64.load call $current i32.eqz if i32.const 5 return end
     local.get $kind i32.const 14 i32.eq if
@@ -157,7 +176,8 @@
         local.get $s local.get $r local.get $kind call $stream-read local.set $status
       end
     end
-    local.get $status i32.eqz local.get $status i32.const 10 i32.eq i32.or if
+    local.get $status i32.eqz local.get $status i32.const 10 i32.eq i32.or
+    local.get $status i32.const 16 i32.eq i32.or if
       call $dispose local.get $status return
     end
     local.get $status i32.const 2 i32.eq if
@@ -228,8 +248,8 @@
     else
       global.get $input local.get $cap i64.extend_i32_u local.get $r call $read-now
       local.get $r i32.load8_u if
-        local.get $r call $stream-error local.get $kind i32.const 13 i32.eq i32.or
-        if i32.const 0 return end
+        local.get $r call $stream-error if i32.const 0 return end
+        local.get $kind i32.const 13 i32.eq if i32.const 16 return end
         i32.const 4 return
       end
       local.get $r i32.load offset=8 local.tee $n i32.eqz if
@@ -261,17 +281,18 @@
     call $monotonic local.set $now
     loop $slot
       local.get $i call $load-slot
-      global.get $reader global.get $writer i32.or if
+      global.get $key i64.eqz if local.get $i call $reap
+      else global.get $reader global.get $writer i32.or if
         i32.const 0 local.set $j
         loop $token
           local.get $p local.get $j i32.add i32.load local.set $h
           local.get $h global.get $reader i32.eq local.get $h global.get $writer i32.eq i32.or if
             global.get $read-by global.get $write-by local.get $h global.get $reader i32.eq select local.set $by
-            local.get $by local.get $now i64.le_u if i64.const 0 return end
+            local.get $by local.get $now i64.le_u if i64.const -2 return end
             local.get $by local.get $now i64.sub local.tee $by local.get $limit i64.lt_u if local.get $by local.set $limit end
           end
           local.get $j i32.const 4 i32.add local.tee $j local.get $n i32.const 4 i32.mul i32.lt_u br_if $token
         end
-      end
+      end end
       local.get $i i32.const 1 i32.add local.tee $i global.get $capacity i32.lt_u br_if $slot
     end local.get $limit)

@@ -50,7 +50,7 @@
   ;; there. A handle is never zero (canonical ABI), so zero means none.
   ;;
   ;; A start or a step returns 0 failed, 1 denied, 2 wait for the token,
-  ;; 3 call again, 4 call shiki_io_finish. TCP statuses 5..12
+  ;; 3 call again, 4 call shiki_io_finish. TCP statuses 5..16
   ;; are terminal errors (wasmgc.tcp_errors). Errors own no resources.
   (func $take (param $p i32) (result i32)
     local.get $p i32.load local.get $p i32.const 0 i32.store)
@@ -210,6 +210,12 @@
     (local $deadline i32) (local $shorter i64)
     ;; Begin streams
     local.get $p local.get $n local.get $limit call $stream-limit local.tee $shorter local.get $limit i64.ne local.set $deadline
+    ;; -2 means overdue, even on a nonblocking turn with a zero limit.
+    ;; Wake all waiters to recheck their deadlines without entering poll.
+    local.get $shorter i64.const -2 i64.eq if
+      local.get $p i32.const 1 local.get $n i32.const 4 i32.mul memory.fill
+      i32.const 0 return
+    end
     local.get $shorter local.set $limit
     ;; End streams
     call $begin local.set $r

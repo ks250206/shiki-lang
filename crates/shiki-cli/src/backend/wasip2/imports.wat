@@ -1,3 +1,4 @@
+  (import "wasi:io/poll@0.2.0" "[method]pollable.ready" (func $poll-ready (param i32) (result i32)))
   (import "wasi:io/poll@0.2.0" "poll" (func $poll (param i32 i32 i32)))
   (import "wasi:io/streams@0.2.0" "[method]input-stream.read" (func $read-now (param i32 i64 i32)))
   (import "wasi:io/streams@0.2.0" "[method]input-stream.subscribe" (func $in-subscribe (param i32) (result i32)))

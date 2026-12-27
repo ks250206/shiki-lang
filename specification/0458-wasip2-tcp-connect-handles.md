@@ -37,8 +37,12 @@ An absent grant returns `Err("permission denied: Tcp.connect")`, even under
 a host with ambient network access. Rebuild to change the grants.
 
 ```json
-{"network":["127.0.0.1:9000"],"timeout_ms":1000,"receive_limit":4096,"max_connections":4}
+{"network":["127.0.0.1:9000"],"timeout_ms":1000,"receive_limit":4096}
 ```
+
+The example uses keys shared with the interpreter. For a WASI component
+only, add `"max_connections":4` to lower its live handle limit. The
+interpreter rejects this key. Use `receive_limit` in portable policies.
 
 The adapter embeds the per-operation `timeout_ms` (default 10,000, maximum
 600,000), `receive_limit` (alias `max_bytes`, default 65,536, maximum 524,288)
@@ -46,6 +50,13 @@ and `max_connections` (default and maximum 32 persistent connections per
 instance, including pending connects). Each minimum is one. The last two
 settings apply to persistent TCP streams. An omitted receive size selects
 the limit. An explicit out-of-range size fails before reading.
+
+The component returns the interpreter's read-size, exact-count and byte
+validation errors. Premature EOF includes progress, for example
+`unexpected end of stream: 5 of 8 bytes`. The WASI wire format retains a
+generic `network operation failed: Tcp.<operation>` for transport failures
+such as reset or connection refusal. It carries no platform error string.
+The bounded table can also report `TCP connection limit`.
 
 ## Ownership and scheduling
 
@@ -59,7 +70,8 @@ before yielding. No pointer into scratch survives a suspension.
 
 The low eight bits of a handle select a row. Bits 8–27 hold the chunk
 size for a `TcpChunks` alias. The high 36 bits are a monotonically increasing
-generation. Zero marks a vacant row. Exhaustion refuses new connections
+generation. A zero key makes the row inaccessible to callers. A zero socket
+also marks it available for reuse. Generation exhaustion refuses connections
 without wrapping. Every resume, cancellation and close validates the row
 and generation before touching its resources.
 
@@ -68,7 +80,10 @@ the same direction returns `TCP reader busy` or `TCP writer busy`. Connect
 uses the reader subscription until `finish-connect` returns its two streams.
 The executor polls ready tokens together with the shorter of the next task
 timer and the earliest applicable socket deadline. A retry keeps its
-original deadline. A policy timeout returns `Err("timeout")`.
+original deadline. A policy timeout returns `Err("timeout")`. The adapter
+distinguishes an already expired deadline from a zero-duration poll with a
+`-2` sentinel. Even while other tasks stay runnable, that turn wakes the
+waiters immediately to recheck their individual deadlines.
 
 Cancellation by `Task.timeout`, a losing `Task.select` arm or a failed sibling
 abandons the pending operation before running `defer`. A cancelled raw
@@ -77,11 +92,37 @@ receive, exact read or write closes the row because ownership or the byte
 position may be uncertain. A deferred `Tcp.close` is safe in all cases.
 The executor wakes other waiters to recheck their generations. The
 [stream adapter](../crates/shiki-cli/src/backend/wasip2/tcp-streams.wat)
-drops pollables first, then input and output streams, then the TCP socket.
-It also sweeps unclosed rows at command return, process exit and handler
+drops each pollable before its stream, then the streams before the TCP
+socket. It sweeps unclosed rows at command return, process exit and handler
 return. The generated proxy wrapper sweeps before rethrowing a Shiki
 exception. A hard engine trap cannot run guest code. The host must discard
 the failed instance as required by ADR 0337.
+
+### Backpressure during close
+
+Dropping a WASI output stream can itself wait for an outstanding write.
+On Wasmtime 52.0.1 on Linux, a loop of 64 KiB writes to an accepting peer
+that never read blocked inside direct drop beyond a three-second watchdog,
+even with `shutdown(both)` first. Both controls returned only after the peer
+disconnected. With a readiness check, a 200 ms task timeout and process
+exit completed in 314 ms while the peer was still connected. No explicit
+shutdown is needed.
+
+Close invalidates the key and releases the live connection budget immediately.
+It drops task subscriptions and the input stream, then tests a new output
+subscription with `pollable.ready`. If it is ready, the adapter drops the
+subscription, output and socket in order. Otherwise the retired row owns
+only those three resources. It cannot be used through an alias or hold up
+a blocking poll. Poll turns, subsequent connects and cleanup sweeps retry
+ready rows without waiting. Eight additional physical rows allow new opens
+while closes are pending. At most `max_connections + 8` sockets can exist
+in the table. Exhaustion fails a new open with `TCP connection limit`.
+
+A peer can remain stalled indefinitely. Its retired resources stay bounded
+until readiness or host teardown of the instance. Wasmtime command exit
+and HTTP response completion both proceed with these resources outstanding.
+The proxy regression keeps the peer open until after each response and
+then disconnects it, repeating beyond the table capacity on one instance.
 
 ## Verification and Wave 3 handoff
 
@@ -99,7 +140,10 @@ Host ABI v2 and Runtime/Slot ABI v4 stay unchanged.
 
 During Wave 3 integration, mark the outbound stream subset of `std.net`
 as supported in `docs/src/target-support.mjs` for commands and socket-enabled
-proxies. Keep the TLS and listener restrictions. Regenerate and review
+proxies. Update both HTTP and network references in
+`docs/src/content/docs/reference/http.md` and
+`docs/src/content/docs/en/reference/http.md`. Keep the TLS and listener
+restrictions. Regenerate and review
 `tests/wasm-matrix/baseline/` together with the required entries on the
 integration branch, including changes from compile-time refusal to guest
 policy denial. Keep Preview 1 refusals.

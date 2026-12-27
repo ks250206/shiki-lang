@@ -192,7 +192,9 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
   out = out.push(define([], [i], [(1, op)], [
     own(me), lset(0), run(h, "io_tick", []),
     set(h, me, wasm_tasks.OPERATION, nil(wasm_tasks.operation(h))), assign(h, wasm_tasks.INFLIGHT, plus(flying, -1)),
-    when(zero(equal(code, READY)), flat([refresh(a), code, RETURN])),
+    // A failure can carry details in the saved words. Restore them after
+    // refreshing waiters, which may have overwritten the shared scratch.
+    when(zero(equal(code, READY)), flat([refresh(a), run(h, "io_load", [a, AS_NON_NULL]), code, RETURN])),
     run(h, "io_load", [a, AS_NON_NULL]), run(h, "io_fill", [part(h, a, IN), i32c(0), part(h, a, LENGTH)]),
     assign_word(IN_AT, i32c(DATA)), assign_word(IN_LENGTH, part(h, a, LENGTH)), ask(io.finish),
   ]))

@@ -7779,15 +7779,31 @@ fn network_signature(b: Body, name: String, args: Array[Int]) -> String {
 }
 
 // Small statuses from tcp-streams.wat are below every result address.
-fn tcp_errors(start: Body, ty: ir.Ty, ret: Int) -> (Body, Array[Int]) {
+fn tcp_errors(start: Body, name: String, ty: ir.Ty, ret: Int) -> (Body, Array[Int]) {
   let mut b = start
   let mut out: Array[Int] = []
   for (i, message) in ["stream closed", "timeout", "TCP reader busy", "TCP writer busy",
       "TCP read size too small for a UTF-8 character", "invalid TCP UTF-8", "TCP connection limit",
-      "write exceeds 64 KiB"].iter().enumerate() {
+      "write exceeds 64 KiB", "expected a byte count of 0..16777216", "byte outside 0..255"].iter().enumerate() {
     let (next, fail) = wasi_error(b, ty, message)
     b = next
     out = out.concat(flat([raw_get(ret), i32c(i + 5), I32_EQ, IF, fail, END]))
+  }
+  // The adapter leaves the receive limit or the missing byte count at
+  // offset 40. Save it before using scratch to format the diagnostic.
+  let base = b.x.runtime
+  let exact = name == "Tcp.read_exact"
+  let count = flat([raw_get(ret), I64_EXTEND_U])
+  let detail = if exact {
+    flat([literal_bytes(base, "unexpected end of stream: "), raw_get(1), count, I64_SUB, call(base + INTEGER),
+      literal_bytes(base, " of "), raw_get(1), call(base + INTEGER), literal_bytes(base, " bytes")])
+  } else {
+    flat([literal_bytes(base, "expected a read size of 1.."), count, call(base + INTEGER)])
+  }
+  if exact || ["Tcp.read", "Tcp.recv", "Tcp.recv_binary", "Tcp.recv_text", "Tcp.chunks", "Tcp.next"].contains(name) {
+    out = out.concat(flat([raw_get(ret), i32c(if exact { 16 } else { 15 }), I32_EQ, IF,
+      word(wasm_io.RECORD + 40), lset(ret), assign_word(16, 128), detail,
+      i32c(1), i32c(1), call(base + TAKE), struct_new(variant_index(b.t, ty, 1)), RETURN, END]))
   }
   (b, out)
 }
@@ -7829,7 +7845,8 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
         code = code.concat(flat([i32c(slot), raw_get(i), call(codec)]))
       }
     }
-    let status = flat([word(12), IF_I32, i32c(0), ELSE, i32c(wasm_io.ARGUMENTS), i32c(wasm_io.RECORD), syscall(b.x, "shiki_" + name), END, assign_word(12, 0)])
+    let invalid = if streamed && wasi_host.TCP.contains(name) { 14 } else { 0 }
+    let status = flat([word(12), IF_I32, i32c(invalid), ELSE, i32c(wasm_io.ARGUMENTS), i32c(wasm_io.RECORD), syscall(b.x, "shiki_" + name), END, assign_word(12, 0)])
     code = code.concat(flat([assign_word(16, 128), wasm_io.begin(h, raw_get(out).concat(AS_NON_NULL), raw_get(length), status), END]))
     let (x, sig) = add_type(b.x, func_type(params, []))
     let (next, id) = add_helper(x, sig, [(1, Val.Ref(true, string)), (1, Val.I32)], code)
@@ -7849,7 +7866,7 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
     let (a, denied) = wasi_error(b, ty, "permission denied: " + name)
     let (ready, failed) = wasi_error(a, ty, "network operation failed: " + name)
     let ret = args.len()
-    let (checked, errors) = if wasi_host.TCP.contains(name) { tcp_errors(ready, ty, ret) } else { (ready, []) }
+    let (checked, errors) = if wasi_host.TCP.contains(name) { tcp_errors(ready, name, ty, ret) } else { (ready, []) }
     let (next, lift) = network_codec(checked, payload, true, span)?
     let mut code: Array[Int] = []
     for i in 0..<args.len() { code = code.concat(raw_get(i)) }

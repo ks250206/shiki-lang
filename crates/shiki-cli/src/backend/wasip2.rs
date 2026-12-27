@@ -183,12 +183,16 @@ impl Services {
 /// fixed rows of scalar globals and copy one row to working globals for the
 /// duration of a synchronous call. Nothing points into the guest's arena.
 fn tcp_table(source: &mut String, network: &Network) {
-    let slots = network.max_connections.unwrap_or(32);
+    let connections = network.max_connections.unwrap_or(32);
+    // Allow a bounded number of stalled closes without consuming the
+    // application's live connection budget. See ADR 0458.
+    let slots = connections + 8;
     let timeout = u64::from(network.timeout_ms.unwrap_or(10_000)) * 1_000_000;
     let limit = network.receive_limit.unwrap_or(65_536);
     writeln!(
         source,
         "(global $capacity i32 (i32.const {slots}))
+        (global $connections i32 (i32.const {connections}))
         (global $timeout i64 (i64.const {timeout}))
         (global $receive-limit i32 (i32.const {limit}))"
     )

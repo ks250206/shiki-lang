@@ -84,7 +84,7 @@ interface terminal-stderr {
 
 package wasi:io@0.2.0 {
     interface poll {
-        resource pollable { block: func(); }
+        resource pollable { block: func(); ready: func() -> bool; }
         poll: func(in: list<borrow<pollable>>) -> list<u32>;
     }
     interface error { resource error; }
