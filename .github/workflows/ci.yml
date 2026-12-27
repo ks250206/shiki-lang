@@ -1578,6 +1578,13 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
+      - run: |
+          $output = cargo test --locked -p shiki-rt --test abi_boundaries windows_directory_handles -- --nocapture
+          $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($output -cnotcontains 'symlink conversion passed') { throw 'Missing Windows symlink probe' }
+        env:
+          SHIKI_REQUIRE_SYMLINKS: "1"
       - run: cargo run --locked -p shiki-cli --features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"
         env:
           SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target

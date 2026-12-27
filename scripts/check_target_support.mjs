@@ -1,7 +1,7 @@
 // ADR 0447. Check the cells returned to Astro, including inherited defaults.
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
-import { TARGET_COLUMNS, moduleTargetSupport, statusLabel, statusSymbol } from '../docs/src/target-support.mjs'
+import { TARGET_COLUMNS, builtinTargetSupport, moduleTargetSupport, statusLabel, statusSymbol } from '../docs/src/target-support.mjs'
 
 const readFile = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
 const targets = { wasm: 'wasm', wasip2: 'wasip2:cli', wasm_gc: 'wasm-gc' }
@@ -10,12 +10,10 @@ const statuses = ['full', 'partial', 'no', 'out_of_scope', 'impossible']
 // ADR 0447. These fixtures fail outside the profiled operation. Match the
 // exact input and diagnostic so a different failure cannot use the exemption.
 const unrelated = [
-  ['binary', 'tests/conformance/bitfields.shiki', 'unsupported Core binary layout', Object.keys(targets)],
-  ['path', 'tests/conformance/syntax-ergonomics.shiki', 'unsupported Core Never', Object.keys(targets)],
   ['dsp', 'examples/audio/main.shiki', 'unsupported Core effect FileSystem', ['wasm_gc']],
 ]
 
-// A passing call proves that operation only. Stream rejection, absent entropy
+// A passing call proves that operation only. Stream rejection
 // and unavailable host operations still constrain the module-level claim.
 const measured = [
   ['compress', 'gzip_text', 'partial'],
@@ -24,7 +22,10 @@ const measured = [
   ['sql', 'first_row', 'partial'],
   ['ffi', 'success', 'partial'],
   ['net', 'tcp_exchange', 'partial', ['wasip2']],
-  ['crypto', 'aes256gcm_seal', 'full', ['wasm', 'wasip2']],
+  ['crypto', 'aes256gcm_seal', 'full'],
+  ['binary', 'reader', 'full'],
+  ['path', 'join', 'full'],
+  ['plot', 'show', 'partial'],
 ]
 
 // Implementation dispatch and the corresponding executable regression fixture.
@@ -32,6 +33,8 @@ const js = 'crates/shiki-cli/src/backend/javascript/'
 const tests = 'crates/shiki-cli/tests/'
 const host = 'crates/shiki-host-providers/'
 const dispatch = [
+  ['fs', 'native', 'full', 'crates/shiki-rt/c/host_files_windows.c', 'Fs.write_at', tests + 'windows_native_hosts.rs', 'await Fs.write_at('],
+  ['fs', 'js', 'partial', js + 'host.mjs', 'Fs.exists', tests + 'fixtures/javascript/files.shiki', 'await Fs.exists('],
   ['sparse', 'js', 'partial', js + 'linalg.mjs', 'Linear.spmv', tests + 'lang_js_dx_batch.rs', 'sparse.mul('],
   ['compress', 'js', 'partial', js + 'compress.mjs', 'Compress.gzip_compress', tests + 'lang_js_dx_batch.rs', 'compress.gzip_compress('],
   ['net', 'native', 'full', host + 'src/tcp.rs', 'Tcp.exchange', host + 'tests/executor.rs', 'shiki_host_v2_tcp_exchange('],
@@ -39,7 +42,7 @@ const dispatch = [
   ['sys', 'native', 'partial', 'crates/shiki-rt/c/host_ops.c', 'Sys.platform', 'crates/shiki-rt/tests/host_ops.c', 'ok("Sys.platform"'],
 ]
 
-export function checkTargetSupport({ support = moduleTargetSupport, read = readFile,
+export function checkTargetSupport({ support = moduleTargetSupport, builtin = builtinTargetSupport, read = readFile,
   manifest = JSON.parse(read('tests/wasm-matrix/manifest.json')),
   report = JSON.parse(read('tests/wasm-matrix/baseline/report.json')) } = {}) {
   const errors = []
@@ -116,9 +119,30 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
       passed(spec.input + '@' + targets[column])
     }
   }
-  expect('crypto', 'wasm_gc', 'partial')
   operation('crypto', 'wasm_gc', 'aes256gcm_seal', 'full')
-  operation('crypto', 'wasm_gc', 'Random.bytes', 'no')
+  operation('crypto', 'wasm_gc', 'Random.bytes', 'full')
+  operation('fs', 'native', 'write_at', 'full')
+  operation('fs', 'js', 'exists', 'full')
+  operation('fs', 'js', 'write_at', 'no')
+  evidence(js + 'lower.rs', '"Fs.exists"')
+  evidence(js + 'host.mjs', 'process.platform !== "linux"')
+  evidence(tests + 'javascript.rs', 'filesystem_rejects_unsupported_platform')
+  evidence(tests + 'fixtures/wasm-coordinates.shiki', '.coordinates()')
+  evidence(tests + 'fixtures/wasm-plot-paper.shiki', 'Plot.paper(')
+  evidence(tests + 'selfhost_wasm_enum_set.rs', 'Phase.Start in phases')
+  evidence(tests + 'fixtures/enum-set.shiki', '.contains(')
+  const enumSet = builtin('EnumSet')
+  if (enumSet.native?.status !== 'full') errors.push('EnumSet/native: expected full')
+  for (const [column, target] of Object.entries(targets)) {
+    if (enumSet[column]?.status !== 'partial') errors.push('EnumSet/' + column + ': expected partial')
+    passed('tests/wac/shiki/ledger/app.shiki@' + target)
+    operation('plot', column, 'show', 'full')
+    operation('plot', column, 'coordinates', 'full')
+    operation('plot', column, 'paper', 'no')
+    const paper = rows.get('examples/plot/publication.shiki@' + target)
+    if (paper?.status !== 'gap' || !paper.reason?.includes('Plot.paper'))
+      errors.push('plot/' + column + ': review Plot.paper support')
+  }
   // The wrapper must call the operation the WASI scheduler actually lowers.
   const network = read('compiler/async_sm.shiki').match(/const WASI_NETWORK:[^=]+= \[([^\]]+)\]/)?.[1]
   if (!network) errors.push('missing WASI network allowlist')
@@ -209,9 +233,23 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
   operation('compress', 'js', 'gzip_reader', 'no')
   passed('tests/conformance/crypto.shiki@wasm-gc')
   evidence('tests/conformance/crypto.shiki', 'crypto.aes256gcm_seal(')
-  const random = rows.get('examples/crypto.shiki@wasm-gc')
-  if (random?.status !== 'gap' || !random.reason?.includes('Random'))
-    errors.push('crypto/wasm_gc: review Random.bytes support')
+  const gc = 'crates/shiki-cli/src/backend/wasmgc/host.mjs'
+  evidence(gc, 'imports["shiki:unicode"]')
+  evidence(tests + 'wasm_provider_contract.rs', 'unicode_normalization_is_linked_only_when_used')
+  evidence(tests + 'fixtures/native_basic/normalization.shiki', 'text.nfc(')
+  expect('text', 'wasm_gc', 'full')
+  evidence(gc, 'permissions.entropy === true')
+  evidence(gc, 'imports["shiki:entropy"]')
+  for (const [slug, call] of [['random', 'Random.bytes'], ['uuid', 'uuid.v4'], ['ulid', 'ulid.new'], ['nanoid', 'nanoid.new']]) {
+    expect(slug, 'wasm_gc', 'full')
+    evidence(tests + 'wasmgc/entropy.shiki', 'await ' + call + '(')
+  }
+  operation('uuid', 'wasm_gc', 'v4', 'full')
+  const random = 'tests/wasm-matrix/capability/random.shiki'
+  passed(random + '@wasm-gc')
+  const denied = rows.get(random + '#denied@wasm-gc')
+  if (denied?.category !== 'required_runtime_error' || denied.status !== 'pass')
+    errors.push('random/wasm_gc: missing denial test')
   for (const [slug, target, status, source, op, fixture, call] of dispatch) {
     expect(slug, target, status)
     evidence(source, '"' + op + '"')

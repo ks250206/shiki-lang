@@ -1265,6 +1265,33 @@ class Evaluation(unittest.TestCase):
             missing = runner.execute(["/nonexistent"], cwd=tmp, limit=1)
             self.assertIsNone(missing["exit"])
 
+    def test_wasmgc_clock_and_entropy_grants_are_independent(self):
+        for grants, flags in [
+            ({}, ["allow", "deny"]),
+            ({"random": False}, ["deny", "deny"]),
+            ({"clock": True}, ["allow", "deny"]),
+            ({"random": True}, ["deny", "allow"]),
+            ({"clock": True, "random": True}, ["allow", "allow"]),
+        ]:
+            item = {"path": "tests/wasm-matrix/capability/random.shiki", "grants": grants}
+            with self.subTest(grants=grants), tempfile.TemporaryDirectory() as tmp, runner.Stage(item, tmp) as stage:
+                with mock.patch.object(runner, "execute", return_value={
+                        "exit": 0, "ms": 1, "stdout": b"", "stderr": b""}) as execute:
+                    runner.run_wasmgc(item, stage, stage.dir / "out.wasm")
+                    self.assertEqual(execute.call_args.args[0][-2:], flags)
+
+    def test_wasmgc_entropy_denials_get_the_cli_policy_hint(self):
+        item = {"path": "tests/wasm-matrix/capability/random.shiki"}
+        for op in ("Random.bytes", "Uuid.v4"):
+            with tempfile.TemporaryDirectory() as tmp, runner.Stage(item, tmp) as stage:
+                message = "permission denied: " + op
+                (stage.dir / "trap.json").write_text(json.dumps([[0, 0, 0, 5, "SHK-R011", message]]))
+                with mock.patch.object(runner, "execute", return_value={
+                        "exit": 1, "ms": 1, "stdout": b"before\n", "stderr": b""}):
+                    row = runner.run_wasmgc(item, stage, stage.dir / "out.wasm")
+                self.assertEqual(row["diagnostic"]["message"], message + "; grant it with --policy FILE")
+                self.assertEqual(row["stdout"], "before\n")
+
     def test_wasmtime_stack_matches_cli(self):
         host = (matrix.ROOT / "crates/shiki-cli/src/compiler_host.rs").read_text("utf-8")
         body = host.split("pub fn wasm_stack_args()", 1)[1].split("}", 1)[0]
