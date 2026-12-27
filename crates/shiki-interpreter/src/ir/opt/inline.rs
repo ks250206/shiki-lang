@@ -328,7 +328,8 @@ fn reserved(f: &Function) -> bool {
 struct Known {
     closures: BTreeMap<ValueId, (FnId, ValueId)>,
     text_keys: BTreeSet<ValueId>,
-    text_probes: BTreeSet<ValueId>,
+    has_text_probe: bool,
+    map_gets: BTreeSet<ValueId>,
     fields: BTreeMap<ValueId, Vec<ValueId>>,
 }
 
@@ -341,7 +342,11 @@ impl Known {
                     ..
                 } => {
                     let callee = &p.functions[id.0];
-                    if matches!(callee.prelude_item(), Some((_, "string_substring")))
+                    let item = callee.prelude_item().map(|(_, name)| name);
+                    if item == Some("map_get") {
+                        self.map_gets.insert(i.result.id);
+                    }
+                    if item == Some("string_substring")
                         || matches!(
                             callee.signature.item.name.as_str(),
                             "std.bytes::from_utf8"
@@ -351,14 +356,14 @@ impl Known {
                         )
                     {
                         self.text_keys.insert(i.result.id);
-                    } else if matches!(callee.prelude_item(), Some((_, name)) if name.starts_with("map_"))
+                    } else if item.is_some_and(|name| name.starts_with("map_"))
                         && callee
                             .signature
                             .params
                             .get(1)
                             .is_some_and(|p| p.ty == IrTy::String)
                     {
-                        self.text_probes.insert(i.result.id);
+                        self.has_text_probe = true;
                     }
                 }
                 Op::Closure(id, env) => {
@@ -379,21 +384,22 @@ impl Known {
                 args,
                 ..
             } => {
-                // Slot probes borrow substring and UTF-8 keys across a direct
-                // unwrap. An extra join between get and insert also ends the
-                // loan, even for a scalar default.
-                if !self.text_keys.is_empty() && !self.text_probes.is_empty() {
-                    match (p.functions[id.0].prelude_item(), args.as_slice()) {
-                        (Some((_, "option_unwrap" | "result_unwrap")), [v])
-                            if self.text_keys.contains(v) =>
-                        {
-                            return None;
-                        }
-                        (Some((_, "option_unwrap_or")), [v, _]) if self.text_probes.contains(v) => {
-                            return None;
-                        }
-                        _ => {}
+                match (p.functions[id.0].prelude_item(), args.as_slice()) {
+                    // Slot probes borrow substring and UTF-8 keys across a direct unwrap.
+                    (Some((_, "option_unwrap" | "result_unwrap")), [v])
+                        if self.has_text_probe && self.text_keys.contains(v) =>
+                    {
+                        return None;
                     }
+                    // Expanding a default creates a join that forgets the
+                    // probe between get and insert, regardless of key type.
+                    (Some((_, "option_unwrap_or")), [v, _])
+                    | (Some((_, "option_unwrap_or_default")), [v])
+                        if self.map_gets.contains(v) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
                 }
                 Some((*id, None))
             }

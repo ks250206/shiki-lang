@@ -285,3 +285,56 @@ impl Probes {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir::prelude;
+
+    #[test]
+    fn map_defaults_keep_get_and_insert_paired_after_inlining() {
+        let src = r#"
+import std.wasmgc_prelude as wg
+fn bump(m: Map[Int, Int], k: Int) -> Map[Int, Int] {
+  m.insert(k, m.get(k).unwrap_or(0) + 1)
+}
+fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for k in 0..<10 {
+    m = m.insert(k, m.get(k).unwrap_or(0) + 1)
+    m = m.insert(k, wg.option_unwrap_or_default(m.get(k)) + 1)
+    m = bump(m, k)
+  }
+  println(m)
+}
+"#;
+        // Stage 0 cannot lower .unwrap_or_default(). Link the same
+        // monomorphic Int match that Stage 2 emits under its prelude name.
+        let default = r#"
+pub fn option_unwrap_or_default(o: Option[Int]) -> Int {
+  match o { Some(x) => x, None => 0 }
+}
+"#;
+        let ast = shiki_syntax::load_package_with(
+            src,
+            &[prelude::MODULE.into()],
+            |_, name| (0, name.into()),
+            |_, _, _| Ok(format!("{}{default}", prelude::stage0())),
+        )
+        .unwrap();
+        let checked = crate::check(&ast).unwrap();
+        let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+        let v = ir::opt::verify_aot(&mut p, &ir::opt::OptConfig::all()).unwrap();
+        let plan = abi::lower(&v).unwrap();
+        let n = p
+            .functions
+            .iter()
+            .position(|f| f.signature.item.name == "@::main")
+            .unwrap();
+        let f = &p.functions[n];
+        let probes = Probes::analyze(&p, f, &plan.functions[n], true);
+        // Both call sites of each pair must be present in main, including
+        // the pair copied from bump when that helper is inlined.
+        assert_eq!(probes.paired.len(), 6);
+    }
+}
