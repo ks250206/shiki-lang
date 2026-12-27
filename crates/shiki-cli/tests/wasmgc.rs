@@ -1,4 +1,6 @@
 use sha2::{Digest, Sha256};
+#[path = "wasmgc/deploy.rs"]
+mod deploy;
 use std::{
     fs,
     path::Path,
@@ -875,6 +877,20 @@ fn portable_host_capability_enforcement_and_missing_imports() {
     let lone_on = build("lone", &lone_src, "on");
 
     let raw_host_mjs = root.join("src/backend/wasmgc/host.mjs");
+    // A previously published module keeps its host-side site stack.
+    let legacy = wat::parse_str(
+        r#"(module
+          (import "shiki:host" "frame" (func $frame (param i32) (result i32)))
+          (import "shiki:host" "trap" (func $trap (param i32 i64 i64 i64)))
+          (@custom "shiki.sites" "[[\"main\",0,4,9,\"\",\"\"],[\"f\",0,25,30,\"SHK-R002\",\"division by zero\"]]")
+          (func (export "main")
+            (drop (call $frame (i32.const -2147483648)))
+            (drop (call $frame (i32.const 0)))
+            (call $trap (i32.const 1) (i64.const 0) (i64.const 0) (i64.const 0))
+            unreachable))"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("legacy.wasm"), legacy).unwrap();
 
     let script = dir.path().join("verify.mjs");
     fs::write(
@@ -899,6 +915,14 @@ const [
 const read = p => fs.readFileSync(p);
 
 assert.equal(supportsJsStringBuiltins(), true, "Node 24+ must support wasm:js-string builtins");
+
+const legacy = await instantiate(read(new URL("legacy.wasm", import.meta.url)));
+for (let i = 0; i < 2; i++) {
+  await assert.rejects(legacy.host.main(), WebAssembly.RuntimeError);
+  assert.deepEqual(legacy.host.trapReport, [
+    ["f", 0, 25, 30, "SHK-R002", "division by zero"], ["main", 0, 4, 9, "", ""],
+  ]);
+}
 
 // 0. P1-1: Direct disk import of raw `crates/shiki-cli/src/backend/wasmgc/host.mjs`
 // without any string substitution executes math (`sin`/`pow`), json, regex, and crypto.
@@ -1086,7 +1110,7 @@ for (const mode of ["native", "polyfill"]) {
   let exp;
   const imports = {
     "shiki:host": {
-      frame: () => 0,
+      enter: () => 0,
       trap() {},
       print(op, type, val) {
         if (type === 0) capturedOut += String(val);

@@ -846,10 +846,26 @@ pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)],
 }
 
 // `linked` for a Wasm program.
-async fn wasm_linked(prelude: (String, String), pkg: Package, wasi: Bool, attempt: fn(infer.Checked, (String, String)) -> Result[Array[Int], resolve.Problem]) -> Result[Array[Int], resolve.Problem] effects { Async, FileSystem, Process } {
+async fn wasm_linked(prelude: (String, String), pkg: Package, wasi: Bool, scope: String, attempt: fn(infer.Checked, (String, String)) -> Result[Array[Int], resolve.Problem]) -> Result[Array[Int], resolve.Problem] effects { Async, FileSystem, Process } {
   let mut last: Result[Array[Int], resolve.Problem] = Ok([])
   for whole in [false, true] {
     let lib = wasm_library(prelude, pkg.sources, wasi, whole)
+    // ADR 0437. A source scan can overestimate the required methods or
+    // miss an implicit call. Only accept a successful checked generation.
+    // Keep the original retry and its diagnostics on any refusal.
+    if !whole {
+      let fields = [lib.1].concat(pkg.sources.iter().map(fn(s: (String, String)) { s.1 }).collect())
+      if let Ok(out) = await Process.spawn("\0wasm-prelude", fields, "", [], "") {
+        if out.stdout != "" {
+          let small = (lib.0, out.stdout)
+          if let Ok((c, _)) = await incremental.prepare(pkg.sources.push(small), pkg.parsed, scope) {
+            if let Ok(bytes) = attempt(c, small) {
+              return Ok(bytes)
+            }
+          }
+        }
+      }
+    }
     last = match await incremental.prepare(pkg.sources.push(lib), pkg.parsed, "") {
       Ok((c, _)) => attempt(c, lib),
       Err(d) => Err(d),
@@ -1538,7 +1554,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true, report)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
-  let pkg = confirm_stage2(pkg)
+  // A bundled module can contain dynamic declarations (e.g. std.octets).
+  // Confirm them against the entire graph once, including user shadowing.
+  let reason_key = if action == "build" && (wasi || gc) && pkg.cache && pkg.has_dynamic && pkg.stage2_reason == "" {
+    await incremental.graph(pkg.sources, pkg.files, [], ["wasm-requirement", backend])
+  } else { "" }
+  let confirmed = await incremental.read("wasm requirement", reason_key) == "clear"
+  let pkg = if confirmed { pkg } else { confirm_stage2(pkg) }
+  if !confirmed && pkg.stage2_reason == "" { await incremental.write(reason_key, "clear") }
   await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" && for_host != "" {
     if for_host.contains("--pipeline legacy") {
@@ -1654,11 +1677,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // executable graph entry. Its type tables can still be reused.
   let in_process = action == "run" && (backend == "interpreter" || backend == "jit")
   // The cache holds no notes, so `--explain` lowers the program again.
-  let key = if !in_process && !explain && !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
-    await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else { "" }])
+  let key = if !in_process && !explain && !device && fault == "" && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
+    await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else if wasi || gc { pipeline } else { "" }])
   } else { "" }
   if report && key == "" { await incremental.skipped("graph", if !pkg.cache { "disabled" } else if in_process { "in_process" } else { "graph_key" }, 1) }
-  let saved = await incremental.read("graph " + action, key)
+  let saved = await incremental.read("graph " + action + (if wasi || gc { " wasm" } else { "" }), key)
   // Host preflight runs as "check" and a WASI module may still require
   // host lowering at validation. Restore translations in each new process.
   let replay = saved.starts_with("host\0")
@@ -1862,7 +1885,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_wasm_prelude(d) => {
-          let retry = await wasm_linked(await prelude_parts()?, pkg, wasi, fn(c: infer.Checked, lib: (String, String)) {
+          let retry = await wasm_linked(await prelude_parts()?, pkg, wasi, scope, fn(c: infer.Checked, lib: (String, String)) {
             let way = origins.then(before, origins.from_adapted(c.origins))
             let written = wasmgc.Written { files: pkg.files.push(lib), trace_files, origins: way }
             wasmgc.generate_checked(origins.checked(before, c), wasi, written, disabled, backend == "wasm", fault)

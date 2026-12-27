@@ -1,5 +1,6 @@
 const vscode = require('vscode')
-const { spawn } = require('node:child_process')
+const { spawn, execFile } = require('node:child_process')
+const { registerTools } = require('./tools.cjs')
 const path = require('node:path')
 const {
   LanguageClient,
@@ -47,7 +48,7 @@ function isMissingCliError(error) {
 }
 
 function isCliSpawnError(error) {
-  if (!error) return false
+  if (typeof error?.code !== 'string') return false
   if (isMissingCliError(error)) return true
   if (typeof error === 'object') {
     if (typeof error.code === 'string' && NON_MISSING_SPAWN_CODES.has(error.code)) return true
@@ -190,11 +191,43 @@ async function openNotebook(command, uri, app) {
   }
 }
 
+async function runTool(args, cwd, token) {
+  const budget = args[0] === 'bench'
+  /** @type {import('vscode').Disposable | undefined} */
+  let cancellation
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = execFile(resolveExecutablePath(), args, {
+        cwd, windowsHide: true, encoding: 'utf8',
+        timeout: budget ? 120_000 : 0, killSignal: 'SIGKILL',
+      }, (error, stdout, stderr) => {
+        if (error?.killed && !error.code) {
+          reject(new Error('Budget check timed out after 120 seconds.'))
+        } else if (error && !(budget && error.code === 1 && stdout.trim())) {
+          // Keep spawn error codes for the install/configuration prompt.
+          reject(isCliSpawnError(error) ? error : new Error(stderr.trim() || error.message))
+        } else {
+          // ADR 0429 reports exceeded limits on stdout and exits with 1.
+          resolve({ stdout, failed: Boolean(error), stderr })
+        }
+      })
+      cancellation = token?.onCancellationRequested(() => child.kill('SIGKILL'))
+    })
+  } finally {
+    cancellation?.dispose()
+  }
+}
+
 exports.activate = async function (context) {
   if (vscode.workspace.isTrusted === false) {
     return
   }
   const command = resolveExecutablePath()
+  const cowCodeLens = vscode.workspace.getConfiguration('shiki').get('cowCodeLens', false)
+  registerTools(vscode, context, LSP_DOCUMENT_SELECTOR, runTool, error => {
+    if (isCliSpawnError(error)) showCliErrorPrompt(resolveExecutablePath(), error)
+    else vscode.window.showErrorMessage('Shiki: ' + errorText(error))
+  })
   context.subscriptions.push(
     vscode.commands.registerCommand('shiki.openNotebook', uri => openNotebook(resolveExecutablePath(), uri, false)),
     vscode.commands.registerCommand('shiki.openNotebookApp', uri => openNotebook(resolveExecutablePath(), uri, true)),
@@ -207,6 +240,7 @@ exports.activate = async function (context) {
   client = new LanguageClient('shiki', 'Shiki', {
     command, args: ['lsp'], transport: TransportKind.stdio,
   }, {
+    initializationOptions: { cowCodeLens },
     documentSelector: LSP_DOCUMENT_SELECTOR.map(entry => ({ ...entry })),
     errorHandler: createBoundedErrorHandler(resolveExecutablePath),
     initializationFailedHandler(error) {

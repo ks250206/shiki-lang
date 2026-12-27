@@ -794,7 +794,7 @@ const NAN_HOST: &str = r#"
 import { readFileSync } from "node:fs";
 const out = [];
 const host = {
-  frame: () => 0,
+  enter: () => 0,
   trap: () => { throw new Error("trap"); },
   print: (mode, tag, bits) => { if (tag === 7) out.push(BigInt.asUintN(64, bits).toString(16)); },
   math: () => { throw new Error("math"); },

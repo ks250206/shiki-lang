@@ -79,11 +79,9 @@ shiki run examples/concurrency.shiki --pipeline core
 shiki run examples/concurrency.shiki --target wasm-gc
 ```
 
-The compiler expands straight-line async functions into at most 32 frames and 128 temporary slots. It supports direct await, join, select, timeout, Channel.new with a literal capacity of 1–1024 and `?`, send, recv and close. Structured calls start children. There is no standalone Task.spawn. An empty channel with a waiting peer transfers directly and marks both frames ready together. Capacity 0 is unsupported in the Core VM; on the regular interpreter, Native, JavaScript, `wasm-gc`, `wasm` and `wasip2`, it hands a value over when a sender and a receiver meet. Cancellation removes pending waits and runs registered defer and errdefer actions in reverse order.
+The Core VM expands straight-line async functions into at most 32 frames and 128 temporary slots. Channel capacities must be integer literals from 1 to 1024 ([ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md)). When all tasks wait, its logical clock advances to the next deadline. On WasmGC a sender and receiver can rendezvous on a zero-capacity channel. Cancelling a task removes pending waits and runs registered cleanups in reverse order.
 
-Core VM and WasmGC support nested timeouts in a closed task tree and synchronization with statically known handles and capacities. Their logical clock advances to the next deadline when all tasks wait. Use the regular CLI for dynamic host handlers and resumable streams.
-
-Use the default interpreter (auto) for wall-clock waits. Explicit Core and WasmGC reject unsupported syntax before execution. See [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md).
+On `wasm-gc`, `await Task.sleep(n)?` waits for a host timer. A timeout alone can advance logical time. Use a direct call to a named async function for portable sleep. Suspending inside an async closure or function value requires JSPI. Clock reads require `Async` and `Clock`. See [WasmGC clocks and async programs](../../reference/targets/#wasmgc-clocks-and-async-programs).
 
 ## Calling a C library from a native executable
 

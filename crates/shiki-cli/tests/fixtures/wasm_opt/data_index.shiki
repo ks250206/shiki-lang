@@ -1,0 +1,54 @@
+// ADR 0436. Include both row ids so duplicate order and the aligned
+// shortcut are observable, even when the output has the left row count.
+import std.data as d
+
+fn frame(keys: Array[Option[String]], side: String) -> Result[d.DataFrame, String] {
+  d.frame([d.Strings(d.nullable("k", keys)), d.Ints(d.series(side, Array.from_fn(keys.len(), fn(i: Int) { i })))])
+}
+
+fn compare(a: Array[Option[String]], b: Array[Option[String]]) -> Result[Unit, String] effects { Console } {
+  let left = frame(a, "l")?
+  let right = frame(b, "r")?
+  let counts = left.group_by("k")?.count_rows("n")?
+  println(counts.strings("k")?.values)
+  println(counts.int_values("n")?)
+  let inner = left.inner_join(right, "k")?
+  println((inner.ints("l")?.values, inner.ints("r")?.values))
+  let outer = left.left_join(right, "k")?
+  println((outer.ints("l")?.values, outer.ints("r")?.values))
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  compare([], [])?
+  compare([], [Some("")])?
+  compare([None, Some("")], [])?
+  compare([None, None], [None, None])?
+  compare([Some("x"), Some("y")], [Some("x"), Some("x")])?
+  // Equal full 32-bit FNV-1a hashes. Only the computed key has an
+  // unmeasured ASCII prefix when the table is built.
+  let liquid = ["liq", "uid"].join("")
+  assert "液🍙".substring(1, 2) == Some("🍙")
+  let a = [Some("costarring"), None, Some(liquid), Some(""), Some("液🍙"), Some("liquid"), Some("a\0"), Some("a"), Some("\0a"), Some("costarring"), Some("a\0b")]
+  let b = [Some("liquid"), Some("a"), None, Some("costarring"), Some("液🍙"), Some(liquid), Some(""), Some("a\0"), Some("costarring")]
+  compare(a, b)?
+  let prefix = "魚\0".repeat(4096)
+  let long = frame([Some(prefix + "y"), Some(prefix + "x"), Some(prefix + "y")], "l")?
+  let dim = frame([Some(prefix + "x"), Some(prefix + "y")], "r")?
+  println(long.group_by("k")?.count_rows("n")?.int_values("n")?)
+  println(long.inner_join(dim, "k")?.int_values("r")?)
+  // Non-sorted first appearances and duplicate chains across resizes.
+  let keys = Array.from_fn(513, fn(i: Int) { Some("k" + ((i * 73) % 257).to_string()) })
+  compare(keys, keys)?
+  // The folded hashes all end in 0xff. Key 65 exceeds the probe budget
+  // even after the 128 -> 256 resize. Retry with no partial results.
+  let ids = [102, 158, 611, 748, 1493, 1875, 2095, 2669, 3200, 3253, 3679, 4233, 5359, 5591, 6288, 6458, 6721, 6791, 7430, 7463, 7577, 8341, 8704, 9185, 9224, 9723, 10388, 10523, 10553, 10697, 11686, 12001, 12029, 12071, 12433, 12502, 12744, 12832, 12856, 12957, 13074, 13344, 13808, 13951, 13985, 14640, 14812, 15007, 15077, 15168, 15346, 15418, 15430, 15442, 15784, 15831, 15892, 16419, 16590, 16722, 17163, 17213, 17639, 17661, 17708]
+  let cluster = Array.from_fn(ids.len(), fn(i: Int) { Some("b" + ids[i].to_string()) })
+  compare(cluster.push(cluster[0]), cluster.push(cluster[1]))?
+  let limit = d.frame([d.Strings(d.series("k", Array.filled(1024, "x")))])?
+  let over = d.frame([d.Strings(d.series("k", Array.filled(1024, "x").push("y")))])?
+  println(limit.inner_join(limit, "k")?.rows)
+  println(over.left_join(limit, "k").map(fn(t: d.DataFrame) { t.rows }))
+  println(over.inner_join(over, "k").map(fn(t: d.DataFrame) { t.rows }))
+  Ok(())
+}

@@ -1,4 +1,5 @@
 //! Keep Console streams separate from the structured trap report.
+pub mod deploy;
 use super::{
     ABI_VERSION, Command, Diagnostic, Digest, Fallible, Path, Sha256, Span, err, fs, json,
     output_error, output_parent,

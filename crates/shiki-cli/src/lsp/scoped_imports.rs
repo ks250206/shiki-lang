@@ -113,6 +113,16 @@ impl Prefixes {
                 modules[file].source.replace_range(at..at + len, "");
             }
         }
+        if let Some(lookup) = &mut result.lookup {
+            for i in &mut lookup.impls {
+                span(&mut i.span);
+            }
+            for item in &mut lookup.items {
+                if let Some(s) = &mut item.span {
+                    span(s);
+                }
+            }
+        }
         for d in &mut result.diagnostics {
             if let Some(s) = &mut d.span {
                 span(s);

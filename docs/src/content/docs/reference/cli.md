@@ -17,6 +17,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build model.shiki --target gpu` | 同梱の GPU プロバイダをリンクして単体実行ファイルを生成 |
 | `shiki build model.shiki --target js --webgpu` | WebGPU 用 JS を生成。WasmGC には `--target wasm-gc --webgpu` を指定 |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | ADT、配列、文字列、ビュー、クロージャ、`dyn` 呼び出しを含む Core から WebAssembly を直接生成・検証 |
+| `shiki wasm-gc-bundle app.wasm -o bundle` | 生成したコマンドを新規ディレクトリにまとめ、`main.wasm`、移植可能な `host.mjs`、`fetch.mjs`、`manifest.json` を出力。配布前に必要な権限と JSPI 対応を確認する。[ブラウザ・Worker 用テンプレート](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc)を参照。 |
 | `shiki run file.shiki --target wasm-gc` | Node.js 24+ で実行。`auto` と `core` に対応し、未対応のプログラムと `legacy` は `SHK-B001` |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |

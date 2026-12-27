@@ -222,7 +222,7 @@ fn unused_provider_imports_and_data_are_absent() {
             assert_eq!(
                 artifact.imports,
                 [
-                    ("shiki:host".into(), "frame".into()),
+                    ("shiki:host".into(), "enter".into()),
                     ("shiki:host".into(), "trap".into()),
                     ("shiki:host".into(), "print".into()),
                 ]

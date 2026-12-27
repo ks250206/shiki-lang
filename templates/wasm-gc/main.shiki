@@ -1,0 +1,10 @@
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let start = await Clock.monotonic_nanos()?
+  let wall = await Clock.now_millis()?
+  await Task.sleep(5)?
+  let elapsed = await Clock.monotonic_nanos()? - start
+  assert elapsed >= 5000000
+  println(wall)
+  println(elapsed)
+  Ok(())
+}

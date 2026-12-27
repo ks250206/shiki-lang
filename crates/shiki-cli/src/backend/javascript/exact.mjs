@@ -956,5 +956,5 @@ function exactBinary(kind, a, op, b, span) {
   return record(a.name, { canonical: value }, span);
 }
 
-export { exactOp };
+export { exactOp, exactInteger, exactPower, exactGcd, exactSqrt, ExactRefusal, EXACT_OVER, EXACT_LIMIT };
 import { fail, floatBits, record, textSize, variant } from "../wasmgc/values.mjs";

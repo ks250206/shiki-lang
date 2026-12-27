@@ -16,7 +16,7 @@
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
 import { variant } from "./values.mjs";
-import { exactOp } from "../javascript/exact.mjs";
+import { exactOp, exactInteger, exactPower, exactGcd, exactSqrt, ExactRefusal, EXACT_OVER, EXACT_LIMIT } from "../javascript/exact.mjs";
 import { calendarOp } from "../javascript/calendar.mjs";
 import { digestOp } from "../javascript/digest.mjs";
 import { byteMethod } from "../javascript/bytes.mjs";
@@ -98,7 +98,7 @@ function computeDomains() {
     }
   }
 
-  return (op, args, result) => {
+  function run(op, args, result) {
     const [owner, name] = op.split(".");
     switch (COMPUTE_OWNERS[owner]) {
       case "regex": return regexCall(name, args, result);
@@ -112,7 +112,8 @@ function computeDomains() {
       case "science": return scienceOp(op, args);
       default: return owner === "Hash" ? digestOp(op, args) : cryptoCall(name, args);
     }
-  };
+  }
+  return { run, exactInteger, exactPower, exactGcd, exactSqrt, ExactRefusal, EXACT_OVER, EXACT_LIMIT };
 }
 
 // The items of a type list, such as ["i", "[f]"] for "i[f]".
@@ -221,7 +222,8 @@ class ComputeWriter {
   }
 }
 
-let computeRun = null;
+let domains;
+function compute() { return domains ??= computeDomains(); }
 let computeTable = null;
 
 function computePacket(capability, packet) {
@@ -248,8 +250,7 @@ function computePacket(capability, packet) {
   const reader = new ComputeReader(packet, ...fields[2]);
   const args = signature[0].map(t => reader.value(t));
   if (reader.at !== reader.end) computeMalformed(capability);
-  computeRun ??= computeDomains();
-  const reply = computeRun(op, args, signature[1]);
+  const reply = compute().run(op, args, signature[1]);
   const out = new ComputeWriter();
   out.byte(0);
   out.byte(reply.tag === "Ok" ? 0 : 1);
@@ -257,10 +258,59 @@ function computePacket(capability, packet) {
   return out;
 }
 
+// ADR 0440. A non-null externref is the JS bigint itself, including 0n.
+// A failed operation stages its message for the immediately following take.
+// The Wasm record owns the reference, so there is no handle table to clear.
+function bigintImports(bridge) {
+  function error(message) {
+    bridge.stage(message);
+    return null;
+  }
+  function checked(fn) {
+    try { return fn(); }
+    catch (e) {
+      if (!(e instanceof compute().ExactRefusal)) throw e;
+      return error(e.message);
+    }
+  }
+  // 2^3483290 < 10^(1048576-1). Only near the signed decimal
+  // limit do we need the exact thresholds, computed once per host.
+  let positiveLimit, negativeLimit;
+  function bounded(x) {
+    const high = x >> 3483290n;
+    if (high === 0n || high === -1n) return x;
+    const { EXACT_LIMIT, EXACT_OVER } = compute();
+    positiveLimit ??= 10n ** BigInt(EXACT_LIMIT);
+    negativeLimit ??= -(positiveLimit / 10n);
+    return x >= positiveLimit || x <= negativeLimit ? error(EXACT_OVER) : x;
+  }
+  return {
+    "bigint.parse": () => checked(() => compute().exactInteger(bridge.capture())),
+    "bigint.print": x => bridge.printInteger(String(x)),
+    "bigint.from_int": x => x,
+    "bigint.fits": x => x >= -9223372036854775808n && x <= 9223372036854775807n,
+    "bigint.to_int": x => x,
+    "bigint.compare": (x, y) => x < y ? -1 : x > y ? 1 : 0,
+    // The canonical alphabet is ASCII, so JS and UTF-8 string order agree.
+    "bigint.compare_text": (x, y) => x === y ? 0 : String(x) < String(y) ? -1 : 1,
+    "bigint.add": (x, y) => bounded(x + y),
+    "bigint.sub": (x, y) => bounded(x - y),
+    "bigint.mul": (x, y) => bounded(x * y),
+    "bigint.div": (x, y) => y === 0n ? error("division by zero") : bounded(x / y),
+    "bigint.rem": (x, y) => y === 0n ? error("division by zero") : x % y,
+    "bigint.neg": x => bounded(-x),
+    "bigint.abs": x => x < 0n ? -x : x,
+    "bigint.pow": (x, e) => checked(() => bounded(compute().exactPower(x, e))),
+    "bigint.gcd": (x, y) => compute().exactGcd(x, y),
+    "bigint.isqrt": x => x < 0n ? error("isqrt of a negative number") : compute().exactSqrt(x),
+  };
+}
+
 /** The import object of one capability. A packet belongs to one call. */
-export function createComputeHost(capability) {
+export function createComputeHost(capability, bridge) {
   let packet = null, size = 0, at = 0, reply = null;
   return {
+    ...(capability === "exact" && bridge ? bigintImports(bridge) : {}),
     call(op, value) {
       switch (op) {
         case 0:

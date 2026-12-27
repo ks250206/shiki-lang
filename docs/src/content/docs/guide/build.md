@@ -31,7 +31,7 @@ fn main() effects { Console } {
    │  ├─ native  → Cranelift → object + shiki-rt → executable
    │  ├─ wasm    → WASI Preview 1 module (default)
    │  ├─ wasip2  → WASI Preview 2 component
-   │  └─ wasm-gc → WasmGC module + ES host
+   │  └─ wasm-gc → WasmGC module
    └─ js → transpile → standalone ES module (+ optional WebGPU)
 ```
 
@@ -348,7 +348,9 @@ shiki build hello.shiki --target wasm -o hello.wasm
 wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 ~~~
 
-ユーザーのビルド中に依存パッケージを取得しません。直接出力で使える標準ライブラリの機能は一部です。型付きの JSON・TOML・YAML 変換や一部の非同期処理は未対応で、コンパイル時に診断を返します。
+Wasm への直接出力では JSON・CSV・TOML・YAML の型付きコーデックを生成します。`wasi:http` のハンドラーには `wasip2` を指定します。
+
+`wasm`・`wasip2`・`wasm-gc` では、Stage 2 がビルドのたびに現在のソースを読みます。依存関係を含むグラフがキャッシュに一致すると、コード生成と計算ライブラリの検査を省きます。Preview 2 のコンポーネントは毎回組み立てます。`SHIKI_CACHE_TRACE=1` で再利用の有無を確認できます。`--no-cache` を付けると、キャッシュを読み書きせずに同じバイト列を生成します。保存先は [CLI リファレンス](../../reference/cli/) を参照してください。
 
 ## 値のコピーが起きる場所を確かめる
 
@@ -356,9 +358,11 @@ wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 
 構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
 
-ネイティブの Core 経路では、フィールドが複数あっても、配列、タプル、`Option`、`Map` の中にあっても同じです。`s = St { xs: s.xs.push(i), ..s }`、`grid[r][c] = v`、`m[k] .= push(x)`、`a = a.swap(i, j)`、`a = a.take(n)` は、ほかの変数がその値を持っていなければ要素をコピーしません。`defer` や効果ハンドラーが更新前の値を読む場合は、読む値を守るためにコピーします（[ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md)）。JavaScript と WasmGC の出力では、配列の `push` は要素数に比例した時間がかかります。長い配列を 1 件ずつ伸ばす処理にはネイティブを使ってください。
+ネイティブの Core 経路では、フィールドが複数あっても、配列、タプル、`Option`、`Map` の中にあっても同じです。`s = St { xs: s.xs.push(i), ..s }`、`grid[r][c] = v`、`m[k] .= push(x)`、`a = a.swap(i, j)`、`a = a.take(n)` は、ほかの変数がその値を持っていなければ要素をコピーしません。`defer` や効果ハンドラーが更新前の値を読む場合は、読む値を守るためにコピーします（[ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md)）。
 
 プログラムで定義した関数の呼び出しでは、変数の引数をほかの引数の後に読みます。`nn = connect(nn, nn.ins, k)` のように変数を渡した後の引数でそのフィールドを読んでも、`nn` はこの呼び出しで最後に使われるので移動し、`connect` の中の更新はコピーしません（[ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)）。引数を評価する順は変わりますが、変数の読み取りには効果がないので結果は同じです。
+
+`wasm`・`wasip2`・`wasm-gc` では、ループで `xs = xs.push(x)` と書き、更新前の値をもう使わないとき、同じバッファを再利用できます。`array-growth` が有効で再利用が続けば、要素数 2²⁴ まで 1 回の追加は償却 O(1) です。更新前の値やビューを残すと再びコピーが必要になることがあります。上限を超えると追加のたびに必要な長さだけ確保します。詳しくは [Wasm の標準ライブラリ](../../reference/targets/#wasm-の標準ライブラリ) を参照してください。
 
 配列や文字列の一部を読むだけなら、`substring` や `slice` で複写する代わりに、元の記憶域を共有するビュー `Slice[T]`・`StrView` を使えます。`local` を付けた引数や束縛は外へ出ないことを型検査器が確かめ、ネイティブと WASI では局所変数のビューのメソッドと添字を参照カウントを増減せずに実行します（[ゼロコピーのビューと local](../local-views/)）。ビューが生きている間に元の配列を更新すると、その記憶域は共有されているのでコピーになります。
 
@@ -400,14 +404,16 @@ shiki build scalar.shiki --target wasm-gc -o scalar.wasm
 shiki run scalar.shiki --target wasm-gc --pipeline core
 ```
 
-この例は `42` を出力します。ビルド時に検証済み Core から直接バイナリを生成し、検証します。実行には Node.js 24+ やブラウザ・エッジ環境（Cloudflare Workers・Deno・Bun）向けのポータブルな ES モジュールホスト（`shiki:host` と機能別 `shiki:json`・`shiki:regex`・`shiki:crypto`、Node 固有 API なし）を使います。どちらのコマンドにも rustc と WASI は不要です。生成物は `main` を公開し、`main() -> Result[T, E]` や `Option[T]` が `Err` / `None` を返した場合はインタプリタと同じ `SHK-R011`（終了コード `1`）を報告します。
+この例は `42` を出力します。コンパイラが検証済み Core から直接バイナリを生成し、WebAssembly エンジンが読み込み時にモジュールを検証します。実行には Node.js 24+ やブラウザ・エッジ環境（Cloudflare Workers・Deno・Bun）向けのポータブルな ES モジュールホスト（`shiki:host` と機能別 `shiki:json`・`shiki:regex`・`shiki:crypto`、Node 固有 API なし）を使います。どちらのコマンドにも rustc と WASI は不要です。生成物は `main` を公開し、`main() -> Result[T, E]` や `Option[T]` が `Err` / `None` を返した場合はインタプリタと同じ `SHK-R011`（終了コード `1`）を報告します。
 
-検証済み Core の検査付き整数演算（ビット演算を含む）、`F64`、`Char`、Bool、Unit、ループ、再帰、契約、構造体、タプル、列挙型（Option・Result を含む）、ガード付き match、配列、UTF-8 文字列、ビュー、クロージャ、`dyn` 呼び出し、後始末ハンドラ、Console に対応します。配列を更新しても、既存の別名やビューからは元の値を読めます。文字列の範囲は Unicode スカラー値単位です。`--target wasm-gc` の `run` と `build` に限り、`Map`・`Set`・`Deque`・`BinaryHeap`・イテレータ・範囲・単位付き数量と、文字列・数値・コレクション・`Bytes.utf8`/`from_utf8`・ホスト境界メソッドを実装した組み込みプレリュードをリンクします。このため `std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、`std.schema`・`std.serde`（動的 `Value`）・`std.regex`・`std.crypto` を使うプログラムも書き換えなしでインタプリタと同じ出力・診断で動きます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。
+検証済み Core の検査付き整数演算（ビット演算を含む）、`F64`、`Char`、Bool、Unit、ループ、再帰、契約、構造体、タプル、列挙型（Option・Result を含む）、ガード付き match、配列、UTF-8 文字列、ビュー、クロージャ、`dyn` 呼び出し、後始末ハンドラ、Console に対応します。配列を更新しても、既存の別名やビューからは元の値を読めます。文字列の範囲は Unicode スカラー値単位です。3 つの Wasm ターゲットの `run` と `build` では、`Map`・`Set`・`Deque`・`BinaryHeap`・イテレータ・範囲・単位付き数量と、文字列・数値・コレクション・`Bytes.utf8`/`from_utf8`・ホスト境界メソッドを実装した組み込みプレリュードをリンクします。このため `std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、`std.schema`・`std.serde`（動的 `Value`）・`std.regex`・`std.crypto` を使うプログラムも書き換えなしでインタプリタと同じ出力・診断で動きます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。
 
 ```sh
 shiki run examples/units.shiki --target wasm-gc
 ```
 
+通常の `wasm-gc` ビルドが出力するのはモジュールだけです。CLI は実行時に `host.mjs` を用意します。経過時間を測るには `Async` と `Clock` を宣言した非同期関数で `await Clock.monotonic_nanos()?` を使います。ホストに組み込む場合は権限を明示してください。詳しくは [WasmGC の時計と非同期処理](../../reference/targets/#wasmgc-の時計と非同期処理) を参照してください。
+
 [自動微分](../autodiff/)（`grad`・`value_and_grad`・`hvp`・`second_derivative`）は `wasm-gc`・`wasm`・`wasip2` で直接生成します。微分する関数の中では `F64` と `F32`・`F64` のテンソルを使えますが、`solve`・`least_squares` と F16・BF16 のテンソルはビルド時に `SHK-B001` になります。微分の外で使えるテンソルの演算は、出力先の対応に従います（[ADR 0370](https://github.com/ks250206/shiki-lang/blob/main/specification/0370-wasm-automatic-differentiation.md)）。
 
-対応が必要なのは `main` から到達するコードだけです。文字列がホスト境界を越える場合は既定で `wasm:js-string` 組み込み（非対応環境では自動 JS ポリフィル）を使い、`SHIKI_WASMGC_JS_STRING=off` で `wasm:js-string` なしの純粋 UTF-8 バイト橋渡しにも切り替えられます。`shiki:host.math`・`shiki:json`・`shiki:regex`・`shiki:crypto`・`shiki:formats` は実際に到達した機能だけをインポートし、ホスト側で機能単位の権限を拒否した場合は実行前に `SHK-B002` で停止します。なお `wasm-gc` の `Regex` は高速経路でホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。型付きの `Json`・`Csv`・`Toml`・`Yaml` コーデックは型ごとに生成され、`Toml` と `Yaml` だけが文法の処理に `shiki:formats` を使います（[ADR 0371](https://github.com/ks250206/shiki-lang/blob/main/specification/0371-wasm-static-codecs.md)）。OS I/O などの未対応機能は `auto`・`core` とも実行前に `SHK-B001` で拒否します。`legacy` 経路はありません。WASI 版と WasmGC 版はともに既定の拡張子が `.wasm` なので、両方を保存するときは出力名を分けてください。
+対応が必要なのは `main` から到達するコードだけです。Stage 2 が直接生成するモジュールはホストとの文字列の受け渡しに UTF-8 を使います。`wasm:js-string` をインポートするモジュールでは、ホストが実行環境の対応状況を調べ、必要に応じて JavaScript のポリフィルを提供します。`shiki:host.math`・`shiki:json`・`shiki:regex`・`shiki:crypto`・`shiki:formats` は実際に到達した機能だけをインポートし、ホスト側で機能単位の権限を拒否した場合は実行前に `SHK-B002` で停止します。なお `wasm-gc` の `Regex` は高速経路でホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。型付きの `Json`・`Csv`・`Toml`・`Yaml` コーデックは型ごとに生成され、`Toml` と `Yaml` だけが文法の処理に `shiki:formats` を使います（[ADR 0371](https://github.com/ks250206/shiki-lang/blob/main/specification/0371-wasm-static-codecs.md)）。OS I/O などの未対応機能は `auto`・`core` とも実行前に `SHK-B001` で拒否します。`legacy` 経路はありません。WASI 版と WasmGC 版はともに既定の拡張子が `.wasm` なので、両方を保存するときは出力名を分けてください。

@@ -29,18 +29,18 @@
           ],
           "rejections": []
         },
-        "bytes": 456,
+        "bytes": 597,
         "sections": {
           "header": 8,
-          "type": 39,
+          "type": 42,
           "import": 59,
-          "function": 6,
+          "function": 9,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 48,
+          "export": 41,
           "element": 3,
           "data_count": 3,
-          "code": 191,
+          "code": 290,
           "data": 18,
           "custom.shiki.sites": 71
         }
@@ -163,18 +163,18 @@
           ],
           "rejections": []
         },
-        "bytes": 1177,
+        "bytes": 1313,
         "sections": {
           "header": 8,
-          "type": 42,
+          "type": 45,
           "import": 59,
-          "function": 8,
+          "function": 11,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 48,
+          "export": 41,
           "element": 3,
           "data_count": 3,
-          "code": 642,
+          "code": 736,
           "data": 3,
           "custom.shiki.sites": 351
         }
@@ -297,18 +297,18 @@
           ],
           "rejections": []
         },
-        "bytes": 7446,
+        "bytes": 7459,
         "sections": {
           "header": 8,
-          "type": 201,
+          "type": 204,
           "import": 77,
-          "function": 25,
+          "function": 28,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 48,
+          "export": 41,
           "element": 3,
           "data_count": 3,
-          "code": 4494,
+          "code": 4465,
           "data": 31,
           "custom.shiki.sites": 2546
         }
@@ -431,18 +431,18 @@
           ],
           "rejections": []
         },
-        "bytes": 9536,
+        "bytes": 9582,
         "sections": {
           "header": 8,
-          "type": 260,
+          "type": 263,
           "import": 77,
-          "function": 22,
+          "function": 25,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 48,
+          "export": 41,
           "element": 3,
           "data_count": 3,
-          "code": 5232,
+          "code": 5236,
           "data": 73,
           "custom.shiki.sites": 3800
         }
@@ -565,18 +565,18 @@
           ],
           "rejections": []
         },
-        "bytes": 1127,
+        "bytes": 1253,
         "sections": {
           "header": 8,
-          "type": 47,
+          "type": 50,
           "import": 59,
-          "function": 9,
+          "function": 12,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 48,
+          "export": 41,
           "element": 3,
           "data_count": 3,
-          "code": 507,
+          "code": 591,
           "data": 3,
           "custom.shiki.sites": 416,
           "custom.shiki.async": 14
@@ -700,18 +700,18 @@
           ],
           "rejections": []
         },
-        "bytes": 12947,
+        "bytes": 13044,
         "sections": {
           "header": 8,
-          "type": 765,
+          "type": 768,
           "import": 96,
-          "function": 64,
+          "function": 67,
           "tag": 5,
-          "global": 112,
-          "export": 26,
+          "global": 134,
+          "export": 41,
           "element": 16,
           "data_count": 3,
-          "code": 8670,
+          "code": 8724,
           "data": 700,
           "custom.shiki.sites": 2468,
           "custom.shiki.async": 14
@@ -984,6 +984,550 @@
           "component.custom.producers": 49
         },
         "note": "Generated directly. #649 adds other tasks, deadlines and cancellation while a request waits."
+      }
+    },
+    "tak": {
+      "wasm-gc": {
+        "inputSha256": "226e899becf8d2314591d7be2aec4ff5bb3e069ce3a91cfa123c3c6162f6f3db",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 1316,
+        "sections": {
+          "header": 8,
+          "type": 47,
+          "import": 59,
+          "function": 11,
+          "tag": 5,
+          "global": 48,
+          "export": 41,
+          "element": 3,
+          "data_count": 3,
+          "code": 604,
+          "data": 3,
+          "custom.shiki.sites": 484
+        }
+      },
+      "wasm": {
+        "inputSha256": "226e899becf8d2314591d7be2aec4ff5bb3e069ce3a91cfa123c3c6162f6f3db",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 6991,
+        "sections": {
+          "header": 8,
+          "type": 91,
+          "import": 153,
+          "function": 19,
+          "memory": 5,
+          "tag": 5,
+          "global": 33,
+          "export": 21,
+          "element": 3,
+          "data_count": 3,
+          "code": 3607,
+          "data": 2506,
+          "custom.shiki.sites": 537
+        }
+      },
+      "wasip2": {
+        "inputSha256": "226e899becf8d2314591d7be2aec4ff5bb3e069ce3a91cfa123c3c6162f6f3db",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 12309,
+        "sections": {
+          "component.header": 8,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
+          "component.framing": 12,
+          "main.header": 8,
+          "main.type": 91,
+          "main.import": 153,
+          "main.function": 19,
+          "main.memory": 5,
+          "main.tag": 5,
+          "main.global": 33,
+          "main.export": 21,
+          "main.element": 3,
+          "main.data_count": 3,
+          "main.code": 3607,
+          "main.data": 2506,
+          "main.custom.shiki.sites": 537,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
+          "component.component": 65,
+          "component.instance": 24,
+          "component.export": 26,
+          "component.custom.component-name": 1892,
+          "component.custom.producers": 49
+        }
+      }
+    },
+    "map": {
+      "wasm-gc": {
+        "inputSha256": "df6076429f0b97a7d005b7bb5ec00025f8d614986f414d5584eefe90fd39201a",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 10246,
+        "sections": {
+          "header": 8,
+          "type": 311,
+          "import": 59,
+          "function": 27,
+          "tag": 5,
+          "global": 48,
+          "export": 41,
+          "element": 3,
+          "data_count": 3,
+          "code": 5315,
+          "data": 72,
+          "custom.shiki.sites": 4354
+        }
+      },
+      "wasm": {
+        "inputSha256": "df6076429f0b97a7d005b7bb5ec00025f8d614986f414d5584eefe90fd39201a",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 28331,
+        "sections": {
+          "header": 8,
+          "type": 350,
+          "import": 153,
+          "function": 35,
+          "memory": 5,
+          "tag": 5,
+          "global": 33,
+          "export": 21,
+          "element": 3,
+          "data_count": 3,
+          "code": 13150,
+          "data": 10158,
+          "custom.shiki.sites": 4407
+        }
+      },
+      "wasip2": {
+        "inputSha256": "df6076429f0b97a7d005b7bb5ec00025f8d614986f414d5584eefe90fd39201a",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 33650,
+        "sections": {
+          "component.header": 8,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
+          "component.framing": 13,
+          "main.header": 8,
+          "main.type": 350,
+          "main.import": 153,
+          "main.function": 35,
+          "main.memory": 5,
+          "main.tag": 5,
+          "main.global": 33,
+          "main.export": 21,
+          "main.element": 3,
+          "main.data_count": 3,
+          "main.code": 13150,
+          "main.data": 10158,
+          "main.custom.shiki.sites": 4407,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
+          "component.component": 65,
+          "component.instance": 24,
+          "component.export": 26,
+          "component.custom.component-name": 1892,
+          "component.custom.producers": 49
+        }
+      }
+    },
+    "bigint": {
+      "wasm-gc": {
+        "inputSha256": "62371b226d050447dc0cd9ca2fb35a5ed0b2d5c19d36967a09fd22cdf9e8e6d4",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 5422,
+        "sections": {
+          "header": 8,
+          "type": 311,
+          "import": 214,
+          "function": 27,
+          "tag": 5,
+          "global": 48,
+          "export": 41,
+          "element": 3,
+          "data_count": 3,
+          "code": 3039,
+          "data": 44,
+          "custom.shiki.sites": 1679
+        }
+      },
+      "wasm": {
+        "inputSha256": "62371b226d050447dc0cd9ca2fb35a5ed0b2d5c19d36967a09fd22cdf9e8e6d4",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:provider_linked",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:provider_linked",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 448463,
+        "sections": {
+          "header": 8,
+          "custom.shiki.sites": 8432,
+          "type": 1104,
+          "import": 153,
+          "function": 796,
+          "table": 7,
+          "memory": 7,
+          "tag": 5,
+          "global": 46,
+          "export": 21,
+          "element": 216,
+          "data_count": 4,
+          "code": 368502,
+          "data": 69162
+        },
+        "note": "Includes the exact reactor built with Rust 1.101.0. For stable toolchain drift see the bigint refresh procedure in benchmarks/wasm/README.md (ADR 0435)."
+      },
+      "wasip2": {
+        "inputSha256": "62371b226d050447dc0cd9ca2fb35a5ed0b2d5c19d36967a09fd22cdf9e8e6d4",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:provider_linked",
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:provider_linked",
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 453782,
+        "sections": {
+          "component.header": 8,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
+          "component.framing": 13,
+          "main.header": 8,
+          "main.custom.shiki.sites": 8432,
+          "main.type": 1104,
+          "main.import": 153,
+          "main.function": 796,
+          "main.table": 7,
+          "main.memory": 7,
+          "main.tag": 5,
+          "main.global": 46,
+          "main.export": 21,
+          "main.element": 216,
+          "main.data_count": 4,
+          "main.code": 368502,
+          "main.data": 69162,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
+          "component.component": 65,
+          "component.instance": 24,
+          "component.export": 26,
+          "component.custom.component-name": 1892,
+          "component.custom.producers": 49
+        },
+        "note": "Includes the exact reactor built with Rust 1.101.0. For stable toolchain drift see the bigint refresh procedure in benchmarks/wasm/README.md (ADR 0435)."
+      }
+    },
+    "db": {
+      "wasm-gc": {
+        "inputSha256": "ceb849caa9f7e71258aa898ecbd515d93dbebc9424241ad1441d4e3d87b14535",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 136533,
+        "sections": {
+          "header": 8,
+          "type": 3288,
+          "import": 77,
+          "function": 495,
+          "tag": 5,
+          "global": 50,
+          "export": 42,
+          "element": 14,
+          "data_count": 3,
+          "code": 76232,
+          "data": 1525,
+          "custom.shiki.sites": 54794
+        }
+      },
+      "wasm": {
+        "inputSha256": "ceb849caa9f7e71258aa898ecbd515d93dbebc9424241ad1441d4e3d87b14535",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 384087,
+        "sections": {
+          "header": 8,
+          "type": 3312,
+          "import": 157,
+          "function": 506,
+          "memory": 5,
+          "tag": 5,
+          "global": 33,
+          "export": 22,
+          "element": 14,
+          "data_count": 4,
+          "code": 171671,
+          "data": 153437,
+          "custom.shiki.sites": 54913
+        }
+      },
+      "wasip2": {
+        "inputSha256": "ceb849caa9f7e71258aa898ecbd515d93dbebc9424241ad1441d4e3d87b14535",
+        "core": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "auto": {
+          "route": "core",
+          "exit": 0,
+          "code": null,
+          "artifact": "direct",
+          "events": [
+            "stage2:adapter_attached",
+            "stage2:output"
+          ],
+          "rejections": []
+        },
+        "bytes": 389406,
+        "sections": {
+          "component.header": 8,
+          "component.type": 405,
+          "component.import": 169,
+          "component.alias": 425,
+          "component.framing": 13,
+          "main.header": 8,
+          "main.type": 3312,
+          "main.import": 157,
+          "main.function": 506,
+          "main.memory": 5,
+          "main.tag": 5,
+          "main.global": 33,
+          "main.export": 22,
+          "main.element": 14,
+          "main.data_count": 4,
+          "main.code": 171671,
+          "main.data": 153437,
+          "main.custom.shiki.sites": 54913,
+          "adapter": 1230,
+          "glue": 394,
+          "component.core_instance": 547,
+          "component.canon": 72,
+          "component.component": 65,
+          "component.instance": 24,
+          "component.export": 26,
+          "component.custom.component-name": 1892,
+          "component.custom.producers": 49
+        }
       }
     }
   }

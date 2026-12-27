@@ -372,6 +372,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit|directory [--world NAME] [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]
+       shiki wasm-gc-bundle FILE.wasm -o NEW_DIRECTORY
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasip2|wasm-gc|native|gpu|js] [--timeout-ms N]
@@ -644,6 +645,12 @@ fn command() -> ExitCode {
         && cmd == "guide"
     {
         return guide::command(rest);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let [cmd, rest @ ..] = argv.as_slice()
+        && cmd == "wasm-gc-bundle"
+    {
+        return backend::wasmgc::deploy::command(rest);
     }
     #[cfg(not(target_family = "wasm"))]
     if let Some(cmd) = argv.first() {
@@ -2616,6 +2623,7 @@ const COMMANDS: &[&str] = &[
     "debug",
     "fuzz",
     "guide",
+    "wasm-gc-bundle",
     "explain",
     "update",
     "new",

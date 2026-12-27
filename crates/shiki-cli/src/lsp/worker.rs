@@ -32,13 +32,17 @@ struct Work {
     verify: BTreeSet<PathBuf>,
     affected: BTreeSet<PathBuf>,
     declaration: Option<String>,
+    lookup_attempted: bool,
 }
 
 impl Work {
     fn plan(state: &mut Server, path: &Path, req: &Request, result: &Analysis) -> Self {
         let mut work = Self::default();
         match req.method.as_str() {
-            "textDocument/references" | "textDocument/rename" | "textDocument/prepareRename" => {
+            "textDocument/implementation"
+            | "textDocument/references"
+            | "textDocument/rename"
+            | "textDocument/prepareRename" => {
                 if let Some((_, decl)) = result.target(&req.params)
                     && result.shared_target(decl)
                 {
@@ -126,6 +130,8 @@ struct Active {
 pub(super) struct Queue {
     events: mpsc::Sender<Event>,
     worker: Option<Worker>,
+    lookup: Option<Worker>,
+    lookup_failures: BTreeSet<PathBuf>,
     active: Option<Active>,
     serial: i64,
     generation: i64,
@@ -138,6 +144,9 @@ pub(super) struct Queue {
     publishing: bool,
     pending: BTreeSet<PathBuf>,
     results: BTreeMap<PathBuf, Box<Analysis>>,
+    // Quarantined until an exact re-resolution of the entire graph. A burst
+    // need not load packages or parse imports until its debounce expires.
+    previous: BTreeMap<PathBuf, Box<Analysis>>,
     closed_bytes: usize,
     // Never publish diagnostics or answer navigation from repaired text.
     completions: BTreeMap<PathBuf, Box<Analysis>>,
@@ -166,6 +175,8 @@ impl Queue {
         Self {
             events,
             worker: None,
+            lookup: None,
+            lookup_failures: BTreeSet::new(),
             active: None,
             serial: 0,
             generation: 0,
@@ -176,6 +187,7 @@ impl Queue {
             publishing: false,
             pending: BTreeSet::new(),
             results: BTreeMap::new(),
+            previous: BTreeMap::new(),
             closed_bytes: 0,
             completions: BTreeMap::new(),
             errors: BTreeMap::new(),
@@ -323,10 +335,16 @@ impl Queue {
         output: &mut impl Write,
     ) -> io::Result<()> {
         self.generation += 1;
+        self.lookup_failures.clear();
         self.reject(-32801, "document graph changed", output)?;
         self.supersede();
         self.publishing = false;
-        self.results.clear();
+        self.previous.append(&mut self.results);
+        self.previous
+            .retain(|path, _| state.docs.contains_key(path));
+        if method == "workspace/didChangeConfiguration" || shiki_compiler::incremental::disabled() {
+            self.previous.clear();
+        }
         self.closed_bytes = 0;
         self.completions.clear();
         self.errors.clear();
@@ -349,7 +367,35 @@ impl Queue {
         Ok(())
     }
 
+    // Keep the optional projection out of the diagnostics circuit breaker.
+    // Retry each failed root only after a graph change, logging once per generation.
+    fn lookup_failed(
+        failures: &mut BTreeSet<PathBuf>,
+        path: &Path,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let first = failures.is_empty();
+        failures.insert(path.to_owned());
+        if first {
+            let message = "Shiki analysis.lookup failed. Using editor information until the next document update.";
+            Message::Notification(Notification::new(
+                "window/logMessage".into(),
+                json!({"type":2,"message":message}),
+            ))
+            .write(output)?;
+        }
+        Ok(())
+    }
+
     fn failed(&mut self, reason: &str, output: &mut impl Write) -> io::Result<()> {
+        if self.lookup.take().is_some() {
+            if let Some(active) = self.active.take()
+                && !active.obsolete
+            {
+                Self::lookup_failed(&mut self.lookup_failures, &active.path, output)?;
+            }
+            return Ok(());
+        }
         self.worker.take();
         if let Some(active) = self.active.take() {
             if active.obsolete {
@@ -397,6 +443,23 @@ impl Queue {
             return Ok(());
         };
         if id != active.id {
+            return Ok(());
+        }
+        if self.lookup.take().is_some() {
+            let active = self.active.take().unwrap();
+            if active.obsolete {
+                return Ok(());
+            }
+            if let Ok(mut projection) = reply
+                && let Some(lookup) = projection.response.lookup.take()
+                && projection.request.graph_generation == self.generation
+                && let Some(analysis) = self.results.get_mut(&active.path)
+                && analysis.request == projection.request
+            {
+                analysis.response.lookup = Some(lookup);
+            } else {
+                Self::lookup_failed(&mut self.lookup_failures, &active.path, output)?;
+            }
             return Ok(());
         }
         let result = match reply {
@@ -460,7 +523,7 @@ impl Queue {
                 }
                 return Ok(None);
             }
-            if self.answering.is_some() {
+            if self.answering.is_some() || self.lookup.is_some() {
                 return Ok(self.active.as_ref().map(|a| a.deadline));
             }
             let repair = self.queries.front().and_then(|(path, req)| {
@@ -480,8 +543,10 @@ impl Queue {
                         .or_else(|| w.verify.first().cloned())
                 }) {
                     next
-                } else if req.method == "textDocument/references"
-                    && self.results.contains_key(path)
+                } else if matches!(
+                    req.method.as_str(),
+                    "textDocument/references" | "textDocument/implementation"
+                ) && self.results.contains_key(path)
                     && let Some(next) = self.pending.first()
                 {
                     next.clone()
@@ -493,6 +558,38 @@ impl Queue {
                 {
                     path.clone()
                 } else if self.results.contains_key(path) || self.errors.contains_key(&uri(path)) {
+                    // One lookup includes all visible impls. Keep it with
+                    // the exact graph that was used for editor navigation.
+                    if let Some(result) = self.results.get(path)
+                        && let Some(work) = &mut self.work
+                        && !work.lookup_attempted
+                        && !self.lookup_failures.contains(path)
+                        && let Some(name) = result.lookup_name(req)
+                    {
+                        if let Some(active) = &self.active {
+                            return Ok(Some(active.deadline));
+                        }
+                        work.lookup_attempted = true;
+                        self.serial += 1;
+                        if let Ok(packet) =
+                            Packet::encode(self.serial, result.request.clone(), Some(name))
+                            && let Ok(child) = Worker::start(self.events.clone(), true)
+                            && child.send(self.serial, packet).is_ok()
+                        {
+                            self.lookup = Some(child);
+                            self.active = Some(Active {
+                                id: self.serial,
+                                candidate: false,
+                                trial: false,
+                                path: path.clone(),
+                                deadline: now + self.timeout.min(Duration::from_millis(750)),
+                                obsolete: false,
+                                deadline_queued: false,
+                            });
+                            return Ok(self.active.as_ref().map(|a| a.deadline));
+                        }
+                        Self::lookup_failed(&mut self.lookup_failures, path, output)?;
+                    }
                     let response = match self.results.get(path) {
                         Some(result)
                             if repair.is_some()
@@ -655,6 +752,21 @@ impl Queue {
                     Ok(request)
                 })
             };
+            if trial.is_none()
+                && self.pending.contains(&path)
+                && let Some(mut prior) = self.previous.remove(&path)
+                && let Ok(current) = &snapshot
+                && prior.request.document_version == current.document_version
+                && prior.request.modules == current.modules
+            {
+                // Keys include package identities and aliases. Paths and text
+                // cover unsaved, newly resolvable and removed imports too.
+                prior.request.graph_generation = self.generation;
+                prior.response.graph_generation = self.generation;
+                self.pending.remove(&path);
+                self.results.insert(path, prior);
+                continue;
+            }
             let packet = snapshot
                 .map_err(|msg| ("SHK-I004", msg))
                 .and_then(|req| Packet::new(self.serial, req).map_err(|msg| ("SHK-B001", msg)));
@@ -689,7 +801,7 @@ impl Queue {
                 deadline_queued: false,
             });
             if self.worker.is_none() {
-                match Worker::start(self.events.clone()) {
+                match Worker::start(self.events.clone(), false) {
                     Ok(w) => self.worker = Some(w),
                     Err(e) => {
                         self.failed(&e.to_string(), output)?;

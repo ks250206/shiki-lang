@@ -18,12 +18,17 @@ use std::{
 use wasm_stage2::{Route, direct, stage2};
 
 const TARGETS: [&str; 3] = ["wasm-gc", "wasm", "wasip2"];
+// The general passes exercised by growth.shiki. data-index needs std.data.
 const PASSES: [&str; 4] = [
     "array-growth",
     "structured-control",
     "range-facts",
     "scalar-operands",
 ];
+
+fn all_wasm_passes() -> String {
+    format!("{},data-index", PASSES.join(","))
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -98,7 +103,7 @@ fn parity(source: &Path, sets: &[&str]) -> Output {
 /// Results, with every pass, without each one, and without any.
 fn fixture(name: &str) {
     if available() {
-        let off = PASSES.join(",");
+        let off = all_wasm_passes();
         let mut sets = vec!["", "all", off.as_str()];
         sets.extend(PASSES);
         let out = parity(&fixtures().join(format!("{name}.shiki")), &sets);
@@ -118,6 +123,46 @@ fn bulk_copies_and_character_offsets() {
     if available() {
         let out = parity(&fixtures().join("bulk.shiki"), &["", "array-growth", "all"]);
         assert!(out.status.success(), "{out:?}");
+    }
+}
+
+/// ADR 0436. Compare the fast path and portable AVL bodies to the interpreter.
+#[test]
+fn string_group_and_join_index() {
+    if !available() {
+        return;
+    }
+    let source = fixtures().join("data_index.shiki");
+    let out = parity(&source, &["", "data-index"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text(&out.stdout).ends_with(
+        "1048576\nErr(\"join exceeds 1048576 rows\")\nErr(\"join exceeds 1048576 rows\")\n"
+    ));
+    // Exercise each matcher independently on a module without char_offset.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("index.wasm");
+    let input = tmp.path().join("index.shiki");
+    for query in [r#"t.group_by("k")?.size"#, r#"t.inner_join(t, "k")?.rows"#] {
+        fs::write(
+            &input,
+            format!(
+                r#"import std.data as d
+fn main() -> Result[Unit, String] effects {{ Console }} {{
+  let t = d.frame([d.Strings(d.series("k", ["a", "a"]))])?
+  println({query})
+  Ok(())
+}}"#
+            ),
+        )
+        .unwrap();
+        let build = |disabled| {
+            let mut cmd = command(&input, "build", "wasm-gc", disabled);
+            cmd.arg("-o").arg(&path);
+            let out = direct(&mut cmd, query);
+            assert!(out.status.success(), "{out:?}");
+            fs::read(&path).unwrap()
+        };
+        assert!(build("") != build("data-index"), "{query}");
     }
 }
 
@@ -165,7 +210,7 @@ fn traps() {
     if !available() {
         return;
     }
-    let off = PASSES.join(",");
+    let off = all_wasm_passes();
     let mut count = 0;
     for entry in fs::read_dir(fixtures().join("traps")).unwrap() {
         let path = entry.unwrap().path();
@@ -189,7 +234,7 @@ fn generated() {
     if !available() {
         return;
     }
-    let off = PASSES.join(",");
+    let off = all_wasm_passes();
     let mut count = 0;
     for entry in fs::read_dir(fixtures().join("generated")).unwrap() {
         let path = entry.unwrap().path();
@@ -226,7 +271,7 @@ fn a_shallow_push_finds_a_deep_array() {
         .unwrap();
         path
     };
-    let off = PASSES.join(",");
+    let off = all_wasm_passes();
     let push = "xs = xs.push(Tree.Leaf)";
     let replace = "xs[1] = Tree.Leaf\n    xs = xs.push(Tree.Leaf)";
     for (target, limit) in [("wasm-gc", 100000), ("wasm", 10000), ("wasip2", 10000)] {
@@ -388,7 +433,7 @@ fn each_pass_has_an_effect() {
             );
         }
         assert!(
-            on.len() < build(target, &PASSES.join(",")).len(),
+            on.len() < build(target, &all_wasm_passes()).len(),
             "{target}"
         );
     }

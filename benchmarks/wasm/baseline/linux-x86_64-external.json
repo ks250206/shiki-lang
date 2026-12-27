@@ -1,0 +1,433 @@
+{
+  "schemaVersion": 1,
+  "provenance": {
+    "gitSha": "f90260366c544800be32d7e016310a5d1d2753e8",
+    "gitDirty": true,
+    "compilerSha": "f90260366c544800be32d7e016310a5d1d2753e8",
+    "compilerParents": [
+      "1f2750ae7e89c265659195dbef7f9a40a8fea83f"
+    ],
+    "measuredAt": "2026-12-26T16:33:49Z",
+    "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 9 9955HX 16-Core Processor",
+    "cores": 32,
+    "loadAverage": [
+      4.93798828125,
+      6.25927734375,
+      4.57861328125
+    ],
+    "python": "3.14.4",
+    "zlib": "1.3.1",
+    "harnessSha256": {
+      "bench_wasm.py": "39c508ffd18079c77256fa8bab56ffd0b7366efd2f447fe1a1f53d89b2e20a0a",
+      "bench_wasm.mjs": "b65aa271e1c5365437a8a6c198d02f7c2c07ab670aa15eb85f275f5b6c2d8daa",
+      "wasm_sections.py": "d36e02c22e54974c4b7211ee73a5b63dcf0e204e003f5110df968e8bffd3b3a7",
+      "native_measure.py": "6561ff4159a68185ad547664fdecc33f95e927c52d6a6cc817858d25dd51170d",
+      "bench_wasm_cross.py": "38b41eb1f67934a4b71804c9e503c1749c478549109f16112a8f0e02a336ef30",
+      "main.go": "f19ac2ccf1de5cb1aa71ddc8a7eea69159635d28d86a1ba89169a9481a34e3e2",
+      "main.mjs": "44396a9a042994bd70328011e697902dcd8301ac39b5084e4451979106b54835"
+    },
+    "cliSha256": "d4227708d0ba53cb8b1b8aded4bb13a040028134c20780cd5169ad0b7fe7aa8e",
+    "stage2Sha256": "a94764335b0d37100bbd1c24aee807af9d96357a9cb381eae1a105d04996bb90",
+    "environment": {
+      "CARGO_BUILD_JOBS": "8",
+      "RAYON_NUM_THREADS": "4",
+      "SHIKI_DATA_THREADS": "4"
+    },
+    "engines": {
+      "wasmtime": {
+        "version": "wasmtime 52.0.1 (f2806c6e8 2026-12-22)",
+        "compile": [
+          "-W",
+          "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
+        ],
+        "run": [
+          "-C",
+          "cache=n",
+          "-W",
+          "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
+        ],
+        "precompiled": [
+          "--allow-precompiled",
+          "-W",
+          "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
+        ],
+        "serve": [
+          "--addr",
+          "127.0.0.1:0",
+          "-S",
+          "cli=n"
+        ]
+      },
+      "node": {
+        "version": "26.15.1",
+        "v8": "14.6.202.34-node.59",
+        "run": [],
+        "compile": [
+          "--no-wasm-lazy-compilation"
+        ],
+        "hostSha256": "210271e934404b3347d026abdefa39ebfa16a84cb1cda624a5f7e48c0dd5cb90"
+      }
+    }
+  },
+  "rows": [
+    {
+      "case": "wasm/wasm_micro",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 14157,
+      "hostBytes": 946429,
+      "outputSha256": "e0888b14728445e1886484f1701605cfa53b5a3911878d20912914d69608860b",
+      "cold": {
+        "samplesNs": [207569678],
+        "iterations": 1,
+        "medianNs": 207569678,
+        "minNs": 207569678,
+        "maxNs": 207569678,
+        "p95Ns": 207569678,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [168554355],
+        "iterations": 1,
+        "medianNs": 168554355,
+        "minNs": 168554355,
+        "maxNs": 168554355,
+        "p95Ns": 168554355,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [118800810, 116407870],
+        "iterations": 2,
+        "medianNs": 117604340.0,
+        "minNs": 116407870,
+        "maxNs": 118800810,
+        "p95Ns": 118800810,
+        "iqrNs": 1196470.0
+      },
+      "peakRssBytes": 111493120,
+      "outputVerified": true
+    },
+    {
+      "case": "scimark/scimark",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 55135,
+      "hostBytes": 946429,
+      "outputSha256": "cddfc17fb5c4e7f985fec7b07b23cb581df41cc9b92bb1d8045ddf4447675062",
+      "cold": {
+        "samplesNs": [13629194804],
+        "iterations": 1,
+        "medianNs": 13629194804,
+        "minNs": 13629194804,
+        "maxNs": 13629194804,
+        "p95Ns": 13629194804,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [13582496675],
+        "iterations": 1,
+        "medianNs": 13582496675,
+        "minNs": 13582496675,
+        "maxNs": 13582496675,
+        "p95Ns": 13582496675,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [13862089854, 13599431618],
+        "iterations": 2,
+        "medianNs": 13730760736.0,
+        "minNs": 13599431618,
+        "maxNs": 13862089854,
+        "p95Ns": 13862089854,
+        "iqrNs": 131329118.0
+      },
+      "peakRssBytes": 146567168,
+      "outputVerified": true,
+      "compositeMflops": [
+        1044.54
+      ]
+    },
+    {
+      "case": "scimark/julia_micro",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 33744,
+      "hostBytes": 946429,
+      "outputSha256": "5c0b854b73ec62feabd56fa40a7ced6a5d5d16650054cbd498aa49cd5d5328e9",
+      "cold": {
+        "samplesNs": [281239905],
+        "iterations": 1,
+        "medianNs": 281239905,
+        "minNs": 281239905,
+        "maxNs": 281239905,
+        "p95Ns": 281239905,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [246096162],
+        "iterations": 1,
+        "medianNs": 246096162,
+        "minNs": 246096162,
+        "maxNs": 246096162,
+        "p95Ns": 246096162,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [212260368, 212023212],
+        "iterations": 2,
+        "medianNs": 212141790.0,
+        "minNs": 212023212,
+        "maxNs": 212260368,
+        "p95Ns": 212260368,
+        "iqrNs": 118578.0
+      },
+      "peakRssBytes": 96292864,
+      "outputVerified": true
+    },
+    {
+      "case": "adbench/adbench",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 162860,
+      "hostBytes": 946429,
+      "outputSha256": "b1e654176189a42ab459b7a0e2314525e89f259d330e5afefe242c9cd41a6bfb",
+      "cold": {
+        "samplesNs": [54052729],
+        "iterations": 1,
+        "medianNs": 54052729,
+        "minNs": 54052729,
+        "maxNs": 54052729,
+        "p95Ns": 54052729,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [17429264],
+        "iterations": 1,
+        "medianNs": 17429264,
+        "minNs": 17429264,
+        "maxNs": 17429264,
+        "p95Ns": 17429264,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [6684970, 7053383],
+        "iterations": 2,
+        "medianNs": 6869176.5,
+        "minNs": 6684970,
+        "maxNs": 7053383,
+        "p95Ns": 7053383,
+        "iqrNs": 184206.5
+      },
+      "peakRssBytes": 89542656,
+      "outputVerified": true
+    },
+    {
+      "case": "clbg/fasta",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 23165,
+      "hostBytes": 946429,
+      "outputSha256": "a81f1717ee564133f2e56b1636b2cb8c34bb6084fa2fc10e521d35c7d193e538",
+      "cold": {
+        "samplesNs": [64795710],
+        "iterations": 1,
+        "medianNs": 64795710,
+        "minNs": 64795710,
+        "maxNs": 64795710,
+        "p95Ns": 64795710,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [27806005],
+        "iterations": 1,
+        "medianNs": 27806005,
+        "minNs": 27806005,
+        "maxNs": 27806005,
+        "p95Ns": 27806005,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [17274061, 15978075],
+        "iterations": 2,
+        "medianNs": 16626068.0,
+        "minNs": 15978075,
+        "maxNs": 17274061,
+        "p95Ns": 17274061,
+        "iqrNs": 647993.0
+      },
+      "peakRssBytes": 86843392,
+      "outputVerified": true
+    },
+    {
+      "case": "clbg/reverse_complement",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 40290,
+      "hostBytes": 946429,
+      "outputSha256": "4a968f442d622aa8c47ea2644a9e06a0f7099c3354e8c0ad282e4135865fefb7",
+      "cold": {
+        "samplesNs": [88190602],
+        "iterations": 1,
+        "medianNs": 88190602,
+        "minNs": 88190602,
+        "maxNs": 88190602,
+        "p95Ns": 88190602,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [50630153],
+        "iterations": 1,
+        "medianNs": 50630153,
+        "minNs": 50630153,
+        "maxNs": 50630153,
+        "p95Ns": 50630153,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [34118986, 33157428],
+        "iterations": 2,
+        "medianNs": 33638207.0,
+        "minNs": 33157428,
+        "maxNs": 34118986,
+        "p95Ns": 34118986,
+        "iqrNs": 480779.0
+      },
+      "peakRssBytes": 105316352,
+      "outputVerified": true
+    },
+    {
+      "case": "clbg/k_nucleotide",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 54638,
+      "hostBytes": 946429,
+      "outputSha256": "5a6ec31aef337333ec3ef4fbf3b4586df1d125d5e5625be844f4d8d690ebef9d",
+      "cold": {
+        "samplesNs": [1321209764],
+        "iterations": 1,
+        "medianNs": 1321209764,
+        "minNs": 1321209764,
+        "maxNs": 1321209764,
+        "p95Ns": 1321209764,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [1277308654],
+        "iterations": 1,
+        "medianNs": 1277308654,
+        "minNs": 1277308654,
+        "maxNs": 1277308654,
+        "p95Ns": 1277308654,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [1270061406, 1243594789],
+        "iterations": 2,
+        "medianNs": 1256828097.5,
+        "minNs": 1243594789,
+        "maxNs": 1270061406,
+        "p95Ns": 1270061406,
+        "iqrNs": 13233308.5
+      },
+      "peakRssBytes": 177094656,
+      "outputVerified": true
+    },
+    {
+      "case": "clbg/regex_redux",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 37156,
+      "hostBytes": 946429,
+      "outputSha256": "377c386028edf1396a52fb91a2a0d9fe45eedd3b9f6ddd41911ad4f2cd6d34c1",
+      "cold": {
+        "samplesNs": [187450727],
+        "iterations": 1,
+        "medianNs": 187450727,
+        "minNs": 187450727,
+        "maxNs": 187450727,
+        "p95Ns": 187450727,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [142497067],
+        "iterations": 1,
+        "medianNs": 142497067,
+        "minNs": 142497067,
+        "maxNs": 142497067,
+        "p95Ns": 142497067,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [118910546, 120348750],
+        "iterations": 2,
+        "medianNs": 119629648.0,
+        "minNs": 118910546,
+        "maxNs": 120348750,
+        "p95Ns": 120348750,
+        "iqrNs": 719102.0
+      },
+      "peakRssBytes": 122400768,
+      "outputVerified": true
+    },
+    {
+      "case": "db-benchmark/db_benchmark",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 180345,
+      "hostBytes": 946429,
+      "outputSha256": "1e9cfe7a099c7218fab6b4efd4632560e49bdc94f0be24e2dce039240af911b1",
+      "cold": {
+        "samplesNs": [2912932732],
+        "iterations": 1,
+        "medianNs": 2912932732,
+        "minNs": 2912932732,
+        "maxNs": 2912932732,
+        "p95Ns": 2912932732,
+        "iqrNs": 0
+      },
+      "firstRun": {
+        "samplesNs": [2838860279],
+        "iterations": 1,
+        "medianNs": 2838860279,
+        "minNs": 2838860279,
+        "maxNs": 2838860279,
+        "p95Ns": 2838860279,
+        "iqrNs": 0
+      },
+      "steady": {
+        "samplesNs": [2768193919, 2543511394],
+        "iterations": 2,
+        "medianNs": 2655852656.5,
+        "minNs": 2543511394,
+        "maxNs": 2768193919,
+        "p95Ns": 2768193919,
+        "iqrNs": 112341262.5
+      },
+      "peakRssBytes": 836849664,
+      "outputVerified": true
+    }
+  ],
+  "skips": {
+    "clbg/pidigits": "N=10000 exceeded 600 s in ADR 0432, pending #807",
+    "1brc/onebrc": "requires filesystem access and argv unavailable on the portable V8 host"
+  },
+  "inputs": {
+    "wasm/wasm_micro": "018dccb050a098d4cee300125bb2bfcb84f853e470594215526d327b3c9b3f53",
+    "scimark/scimark": "a4d295894d88b2b4e0cc3482cbc5a309d96cb6e42d526dfdca02920ca037e64e",
+    "scimark/julia_micro": "1990bbdc594c09075f3e1b7241595269bdebd8f90e5b798cb790f1e38c6ee693",
+    "adbench/adbench": "98d6c9f69783e91e4ceba41ab60fe18d3cf4ef76b92687328719df585a2a0cfe",
+    "clbg/fasta": "33a3bf1894a17b60ca5fdb89686950260e707180e28d65ce8de49276af8fb5b3",
+    "clbg/reverse_complement": "244e09f182d0c113d66791d5d174dad3bfa7b7939f02efb69a68a7aff0e65088",
+    "clbg/k_nucleotide": "c0a6189f2c96b0331c3ece76642728e62c3690edefa71ecaf4c93f116df9b1e3",
+    "clbg/regex_redux": "bc195b13c727106e2bf898fba2154819dfb0f4d12c9dd31d02953fedabc7ca16",
+    "db-benchmark/db_benchmark": "3d849fbe4648f9ca4de91654f9511dd8183590199c8d99570e29090eda0c7f69"
+  },
+  "settings": {
+    "rounds": 1,
+    "warmup": 1,
+    "iterations": 2
+  },
+  "externalSha": "5c9e6c6da4d38a910867c077eb3c122bca4dc471"
+}

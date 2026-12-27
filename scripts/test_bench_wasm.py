@@ -9,13 +9,19 @@ import inspect
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import bench_wasm as bench
+import bench_wasm_cross as cross
 import wasm_sections
 from native_measure import digest
 
@@ -953,6 +959,76 @@ if args[0] == "build" and target == "wasm-gc":
             rows = self.check()
         for target in ("wasm", "wasip2"):
             self.assertIn("wasmtime run exited", " ".join(rows[target]["problems"]))
+
+
+class Cross(unittest.TestCase):
+    def test_default_and_explicit_repeat_counts(self):
+        for options, runner, counts in [
+            ([], "suite", (3, 10, 20)),
+            (["--external", "checkout"], "external_suite", (1, 1, 2)),
+            (["--rounds", "2", "--warmup", "0", "--iterations", "4"], "suite", (2, 0, 4)),
+        ]:
+            with (self.subTest(options=options), patch.object(cross, runner) as run,
+                  patch.object(bench, "provenance", return_value=dict(environment={}, harnessSha256={})),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(cross.main(options), 0)
+                args = run.call_args.args[0]
+                self.assertEqual((args.rounds, args.warmup, args.iterations), counts)
+
+    def test_timing_driver(self):
+        for name, info in bench.CASES.items():
+            if info.get("proxy"):
+                continue
+            source = (bench.SUITE / f"{name}.shiki").read_text()
+            driver = cross.clock_driver(source, 7)
+            self.assertIn("0..<7", driver)
+            call = "await work()" if name.startswith("async_") else "work()"
+            self.assertIn(("let value = " if info["timed"] else "") + call, driver)
+            self.assertEqual(driver.count("fn main()"), 1)
+            self.assertEqual(driver.count("Clock.monotonic_nanos()"), 2)
+
+    def test_all_calls_must_match(self):
+        parse = cross.driver_times
+        self.assertEqual(parse(b"7\n10\n7\n0\n", b"7\n", 2), [10, 0])
+        self.assertEqual(parse(b"a\nb\n123\n", b"a\nb\n", 1), [123])
+        for bad in [b"7\n10\n", b"7\n10\n8\n0\n", b"7\n-1\n7\n0\n", b"7\n10\n7\n0\nextra"]:
+            with self.assertRaises(bench.Failure):
+                parse(bad, b"7\n", 2)
+
+    def test_normalise_every_external_call_including_warmup(self):
+        external = SimpleNamespace(normalise=lambda text: text.replace("2 ms", "# ms").replace("3 ms", "# ms"))
+        data = dict(outputs=["7 # ms\n"] * 3, firstNs=4, steadyNs=[1])
+        result = subprocess.CompletedProcess([], 0, b"7 2 ms\n", b"")
+        with (patch.object(cross.wasm, "succeed", return_value=(result, 20, 512)),
+              patch.object(cross.wasm, "load_json", return_value=data)):
+            args = ("path", "report", b"7 # ms\n", 1, 1, external)
+            self.assertEqual(cross.node_sample(*args), (20, 512, [4, 1]))
+            data["outputs"][1] = "8 3 ms\n"
+            with self.assertRaises(bench.Failure):
+                cross.node_sample(*args)
+            data["outputs"].pop()
+            with self.assertRaises(bench.Failure):
+                cross.node_sample(*args)
+
+    def test_unsupported_collector_is_never_relabelled(self):
+        def probe(args):
+            self.assertIn("cache=n", args)
+            status = int("collector=copying" in args)
+            return subprocess.CompletedProcess(args, status, b"", b"unsupported"), 1, 2
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cross.wasm, "command", side_effect=probe):
+            self.assertEqual(cross.collectors(Path(tmp)), (["drc"], {"copying": "unsupported"}))
+
+    def test_alternation_and_metric_boundaries(self):
+        args = SimpleNamespace(rounds=2)
+        path = cross.REF / "main.mjs"
+        targets = [(t, None, path, None) for t in ("js", "wasm-gc")]
+        with patch.object(cross, "sample", side_effect=[(i, i*2, [5, 6, 7]) for i in range(1, 5)]) as run:
+            a, b = cross.measure("tak", targets, b"7\n", args, None, 42)
+        self.assertEqual([c.args[1] for c in run.call_args_list], ["js", "wasm-gc", "wasm-gc", "js"])
+        self.assertEqual(a["cold"]["samplesNs"], [1, 4])
+        self.assertEqual(b["firstRun"]["samplesNs"], [5, 5])
+        self.assertEqual(a["steady"]["samplesNs"], [6, 7, 6, 7])
+        self.assertEqual((a["peakRssBytes"], a["hostBytes"], b["hostBytes"]), (8, 0, 42))
 
 
 if __name__ == "__main__":

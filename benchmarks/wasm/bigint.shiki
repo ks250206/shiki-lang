@@ -1,0 +1,13 @@
+// A multiply-add recurrence that grows beyond the machine word.
+import std.exact
+
+fn work() -> String {
+  let mut value = exact.bigint_from_int(1)
+  let factor = exact.bigint_from_int(37)
+  for i in 0..<256 {
+    value = value.mul(factor).unwrap().add(exact.bigint_from_int(i)).unwrap()
+  }
+  value.format()
+}
+
+fn main() effects { Console } { println(work()) }

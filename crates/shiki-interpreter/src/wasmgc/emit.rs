@@ -17,7 +17,7 @@ use wasm_encoder::{
 mod intrinsic;
 mod sequence;
 mod show;
-const FRAME: u32 = 0;
+const ENTER: u32 = 0;
 const TRAP: u32 = 1;
 const PRINT: u32 = 2;
 
@@ -96,7 +96,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         id
     };
 
-    // Core host types: frame, trap, print, and exception tag signature `() -> ()`.
+    // Stack helpers, trap, print, and exception tag signature `() -> ()`.
     let ty_frame = add_fn_ty(&mut types, &[I32], &[I32]);
     let ty_trap = add_fn_ty(&mut types, &[I32, I64, I64, I64], &[]);
     let ty_print = add_fn_ty(&mut types, &[I32, I32, I64], &[]);
@@ -117,10 +117,10 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         idx
     };
 
-    let frame_idx = add_import(&mut imports, "shiki:host", "frame", ty_frame);
+    let enter_idx = add_import(&mut imports, "shiki:host", "enter", ty_frame);
     let trap_idx = add_import(&mut imports, "shiki:host", "trap", ty_trap);
     let print_idx = add_import(&mut imports, "shiki:host", "print", ty_print);
-    debug_assert_eq!((frame_idx, trap_idx, print_idx), (FRAME, TRAP, PRINT));
+    debug_assert_eq!((enter_idx, trap_idx, print_idx), (ENTER, TRAP, PRINT));
 
     let mut host = HostSlots::default();
     if needs.math {
@@ -251,10 +251,23 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         host.crypto_error = Some(add_import(&mut imports, "shiki:crypto", "error", ty_err));
     }
 
-    let fn_base = next_fn;
+    let site_array = next_ty;
+    types.ty().array(&StorageType::Val(I32), true);
+    next_ty += 1;
+    let mut funcs = FunctionSection::new();
+    let mut code = CodeSection::new();
+    for (sig, body) in [ty_frame, ty_exn, ty_frame]
+        .into_iter()
+        .zip(site_stack(site_array))
+    {
+        funcs.function(sig);
+        code.function(&body);
+    }
+    let fn_base = next_fn + funcs.len();
     let mut extra = Extra {
         types,
         next: next_ty,
+        push: next_fn,
         fn_base,
         first: fn_base + p.functions.len() as u32,
         options,
@@ -265,8 +278,6 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     if table.byte_views {
         extra.byte_views = Some(sequence::ByteViews::emit(&table, &mut extra));
     }
-    let mut funcs = FunctionSection::new();
-    let mut code = CodeSection::new();
     for (me, f) in p.functions.iter().enumerate() {
         let sig = &f.signature;
         let ty = extra.reserve();
@@ -281,10 +292,16 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     // Check `main` returning `Result[_, E]` or `Option[_]` so `Err`/`None`
     // traps with `SHK-R011` matching the interpreter (ADR 0114, ADR 0290).
     let guest_main = emit_main_wrapper(p, main, &table, &mut extra, ty_exn)?;
-    // Start an entry from the host. A trap can leave the state of an earlier
-    // entry behind. The host resets its own state at the id `NEW_ENTRY`.
+    // Reject re-entry before changing any state of the outer invocation.
     let mut entry_point = Function::new([]);
     for op in [
+        GlobalGet(ACTIVE),
+        Call(ENTER),
+        Drop,
+        I32Const(1),
+        GlobalSet(ACTIVE),
+        I32Const(0),
+        GlobalSet(DEPTH),
         GlobalGet(BASE),
         GlobalSet(STACK),
         I32Const(-1),
@@ -300,13 +317,32 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
             entry_point.instruction(&GlobalSet(slot));
         }
     }
-    for op in [I32Const(NEW_ENTRY), Call(FRAME), Drop, Call(guest_main)] {
+    for op in [
+        Block(BlockType::Result(ValType::EXNREF)),
+        TryTable(Empty, vec![wasm_encoder::Catch::AllRef { label: 0 }].into()),
+        Call(guest_main),
+    ] {
         entry_point.instruction(&op);
     }
     if guest_main == extra.fn_base + main as u32 {
         entry_point.instruction(&Drop);
     }
-    entry_point.instruction(&End);
+    // Clear the stack after unwinding, including on exceptions from JS.
+    for op in [
+        End,
+        I32Const(0),
+        GlobalSet(ACTIVE),
+        Return,
+        End,
+        I32Const(0),
+        GlobalSet(DEPTH),
+        I32Const(0),
+        GlobalSet(ACTIVE),
+        ThrowRef,
+        End,
+    ] {
+        entry_point.instruction(&op);
+    }
     let main_export = extra.helper(ty_exn, entry_point);
 
     // Export minimal u16 array accessors when `wasm:js-string` is imported so
@@ -348,6 +384,27 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
         code.function(&body);
     }
     let mut globals = GlobalSection::new();
+    let counter = GlobalType {
+        val_type: I32,
+        mutable: true,
+        shared: false,
+    };
+    globals.global(counter, &ConstExpr::i32_const(0));
+    globals.global(
+        GlobalType {
+            val_type: ValType::Ref(RefType {
+                nullable: false,
+                heap_type: HeapType::Concrete(site_array),
+            }),
+            mutable: false,
+            shared: false,
+        },
+        &ConstExpr::extended([
+            I32Const(crate::CALL_DEPTH_LIMIT as i32),
+            ArrayNewDefault(site_array),
+        ]),
+    );
+    globals.global(counter, &ConstExpr::i32_const(0));
     // STACK, SITE, FLOOR and BASE. The host replaces BASE (ADR 0269).
     for value in [STACK_DEFAULT, -1, 0, STACK_DEFAULT] {
         globals.global(
@@ -394,6 +451,7 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     let mut exports = ExportSection::new();
     exports.export("main", ExportKind::Func, main_export);
     exports.export("__shiki_stack", ExportKind::Global, BASE);
+    exports.export("__shiki_site", ExportKind::Func, extra.push + 2);
     for (name, idx) in polyfill_exports {
         exports.export(name, ExportKind::Func, idx);
     }
@@ -605,6 +663,7 @@ struct Extra {
     bench_sinks: Vec<ValType>,
     types: TypeSection,
     next: u32,
+    push: u32,
     fn_base: u32,
     first: u32,
     options: EmitOptions,
@@ -633,18 +692,73 @@ struct Extra {
     named: std::collections::BTreeMap<&'static str, u32>,
 }
 
-/// A frame id that no call uses. The host drops the state of an earlier entry.
-const NEW_ENTRY: i32 = i32::MIN;
+/// ADR 0439. Mirror compiler/wasmgc.shiki for the Rust backend.
+const DEPTH: u32 = 0;
+const SITES: u32 = 1;
+const ACTIVE: u32 = 2;
+
+/// Push returns the new logical depth, including the last site at the
+/// limit. Only the host's trap callback reads the live prefix.
+fn site_stack(array: u32) -> [Function; 3] {
+    let mut push = Function::new([]);
+    for op in [
+        GlobalGet(DEPTH),
+        I32Const(crate::CALL_DEPTH_LIMIT as i32),
+        I32GeU,
+        If(Empty),
+        I32Const(-1),
+        I64Const(0),
+        I64Const(0),
+        I64Const(0),
+        Call(TRAP),
+        Throw(0),
+        End,
+        GlobalGet(SITES),
+        GlobalGet(DEPTH),
+        LocalGet(0),
+        ArraySet(array),
+        GlobalGet(DEPTH),
+        I32Const(1),
+        I32Add,
+        GlobalSet(DEPTH),
+        GlobalGet(DEPTH),
+        End,
+    ] {
+        push.instruction(&op);
+    }
+    let mut pop = Function::new([]);
+    for op in [GlobalGet(DEPTH), I32Const(1), I32Sub, GlobalSet(DEPTH), End] {
+        pop.instruction(&op);
+    }
+    let mut at = Function::new([]);
+    for op in [
+        LocalGet(0),
+        GlobalGet(DEPTH),
+        I32GeU,
+        If(Empty),
+        I32Const(-1),
+        Return,
+        End,
+        GlobalGet(SITES),
+        LocalGet(0),
+        ArrayGet(array),
+        End,
+    ] {
+        at.instruction(&op);
+    }
+    [push, pop, at]
+}
+
 /// The remaining engine stack in bytes (ADR 0269 addendum, #641).
-const STACK: u32 = 0;
+const STACK: u32 = 3;
 /// The site that reports `SHK-R005` for a recursive helper.
-const SITE: u32 = 1;
+const SITE: u32 = 4;
 /// The floor of the budget: 0, and `-CLEANUP` once a trap runs cleanups.
-const FLOOR: u32 = 2;
+const FLOOR: u32 = 5;
 /// The budget of a new entry. The benchmark sinks follow the two capture
 /// budgets.
-const BASE: u32 = 3;
-const CAPTURES: u32 = 4;
+const BASE: u32 = 6;
+const CAPTURES: u32 = 7;
 /// The closures and captured values of one entry.
 const CAPTURE_LIMITS: [i32; 2] = [65536, 1 << 20];
 /// The bytes for the cleanups that run after a trap.
@@ -1196,8 +1310,7 @@ impl<'a> Body<'a> {
             Throw(0),
         ];
         s.put([
-            I32Const(-2),
-            Call(FRAME),
+            GlobalGet(DEPTH),
             LocalTee(pc + 1),
             I32Const(crate::CALL_DEPTH_LIMIT as i32),
             I32GeU,
@@ -1262,7 +1375,7 @@ impl<'a> Body<'a> {
             if let Some(args) = tails[k] {
                 let call = &b.instructions[calls];
                 s.site(&f.signature.item.name, call.result.span, "", "");
-                s.put([Call(FRAME)]);
+                s.put([Call(s.extra.push)]);
                 s.depth_limit();
                 let edge = core::Edge {
                     target: ir::BlockId(0),
@@ -1276,7 +1389,7 @@ impl<'a> Body<'a> {
             match &t.kind {
                 Exit::Return(x) => {
                     if looping {
-                        s.put([I32Const(-3), LocalGet(pc + 1), I32Sub, Call(FRAME), Drop]);
+                        s.put([LocalGet(pc + 1), GlobalSet(DEPTH)]);
                     }
                     s.put([
                         s.get(*x),
@@ -1293,7 +1406,7 @@ impl<'a> Body<'a> {
                 // follow them.
                 Exit::TailJump(e) => {
                     s.site(&f.signature.item.name, t.span, "", "");
-                    s.put([Call(FRAME)]);
+                    s.put([Call(s.extra.push)]);
                     s.depth_limit();
                     s.edge(e, loop_depth);
                 }
@@ -1347,11 +1460,8 @@ impl<'a> Body<'a> {
                     End,
                     Unreachable,
                     End,
-                    I32Const(-3),
                     LocalGet(pc + 1),
-                    I32Sub,
-                    Call(FRAME),
-                    Drop,
+                    GlobalSet(DEPTH),
                     LocalGet(pc + 8),
                     GlobalSet(STACK),
                     I32Const(-CLEANUP),
@@ -1652,7 +1762,7 @@ impl<'a> Body<'a> {
                 ..
             } => {
                 self.site(&self.f.signature.item.name, span, "", "");
-                self.put([Call(FRAME), Drop]);
+                self.put([Call(self.extra.push), Drop]);
                 match *target {
                     Callee::Direct(id) => {
                         for x in args {
@@ -1691,7 +1801,7 @@ impl<'a> Body<'a> {
                         ]);
                     }
                 }
-                self.put([I32Const(-1), Call(FRAME), Drop]);
+                self.put([Call(self.extra.push + 1)]);
             }
             Op::Perform(id, ref args) if self.p.operations[id.0].item.name == "$dbg" => {
                 for &arg in args {

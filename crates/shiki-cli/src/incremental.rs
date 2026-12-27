@@ -106,17 +106,42 @@ fn setting(name: &str, value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| name != "SHIKI_PIPELINE" || !v.is_empty() && v != "auto")
 }
 
+fn producer_identity(version: &str, executable: &std::path::Path) -> Option<Sha256> {
+    let mut h = Sha256::new();
+    field(&mut h, b"stage2-v1/SHKC-1/rt-4/slot-4/provider-1/host-2");
+    field(&mut h, version.as_bytes());
+    field(&mut h, env!("SHIKI_TARGET").as_bytes());
+    // Stream the producer instead of allocating a second copy of the compiler.
+    // Standalone native stages ship a replaceable compiler host beside them.
+    let companion = executable.with_file_name(format!(
+        "{}shiki_compiler{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    ));
+    for path in [executable, &companion] {
+        if path == companion && !path.try_exists().ok()? {
+            field(&mut h, b"static");
+            break;
+        }
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let mut producer = fs::File::open(path).ok()?;
+        h.update(metadata.len().to_le_bytes());
+        if std::io::copy(&mut producer, &mut h).ok()? != metadata.len() {
+            return None;
+        }
+    }
+    Some(h)
+}
+
 fn identity() -> Option<&'static Sha256> {
     static ID: OnceLock<Option<Sha256>> = OnceLock::new();
     ID.get_or_init(|| {
-        let mut h = Sha256::new();
-        field(&mut h, b"stage2-v1/SHKC-1/rt-4/host-1");
-        field(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
-        field(&mut h, env!("SHIKI_TARGET").as_bytes());
-        // Include the producer even on a development build with an
-        // unchanged workspace version, and the host-provided prelude.
-        field(&mut h, &fs::read(env::current_exe().ok()?).ok()?);
+        let mut h = producer_identity(env!("CARGO_PKG_VERSION"), &env::current_exe().ok()?)?;
         field(&mut h, crate::compiler_host::PRELUDE.as_bytes());
+        field(&mut h, shiki_interpreter::ir::prelude::BASIC.as_bytes());
         field(&mut h, shiki_interpreter::ir::prelude::COMPLEX.as_bytes());
         field(&mut h, shiki_interpreter::ir::prelude::PARALLEL.as_bytes());
         // A standalone compiler can load a newer companion library. Source
@@ -125,6 +150,7 @@ fn identity() -> Option<&'static Sha256> {
         for variable in [
             "SHIKI_PIPELINE",
             "SHIKI_OPT_DISABLE",
+            "SHIKI_WASMGC_JS_STRING",
             "SHIKI_NATIVE_INSTRUMENT",
             "SHIKI_NATIVE_OPT_ENABLE",
             "SHIKI_NATIVE_OPT_DISABLE",
@@ -307,6 +333,29 @@ mod tests {
     use super::*;
     use shiki_interpreter::wit_schema::{Limits, Schema};
     use std::path::Path;
+
+    #[test]
+    fn version_executable_and_companion_change_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("compiler");
+        let companion = dir.path().join(format!(
+            "{}shiki_compiler{}",
+            env::consts::DLL_PREFIX,
+            env::consts::DLL_SUFFIX
+        ));
+        let hash = |version| producer_identity(version, &exe).unwrap().finalize();
+        fs::write(&exe, b"first").unwrap();
+        let first = hash("1");
+        assert_ne!(first, hash("2"));
+        fs::write(&exe, b"other").unwrap();
+        let second = hash("1");
+        assert_ne!(first, second);
+        fs::write(&companion, b"abc").unwrap();
+        let third = hash("1");
+        assert_ne!(second, third);
+        fs::write(&companion, b"xyz").unwrap();
+        assert_ne!(third, hash("1"));
+    }
 
     #[test]
     fn the_default_pipeline_has_one_cache_key() {

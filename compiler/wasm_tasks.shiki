@@ -207,7 +207,9 @@ pub struct Host {
   pub nested_timer: Int,
   // Whether the module performs an operation of `Channel` or `std.sync`.
   pub sync: Bool,
+  // WASI frame function and WasmGC depth global, respectively.
   pub frame: Int,
+  pub depth: Int,
   pub trap: Int,
   pub print: Int,
   pub take: Int,
@@ -702,12 +704,12 @@ pub fn functions(h: Host) -> Array[Function] {
   out = out.push(define([one], [], [(1, some), (3, i), (2, i), (3, int), (1, Val.Ref(true, h.string)), (1, i)], [
     global(h, CURRENT), lset(1), assign(h, CURRENT, a), mark(h, a, STATUS, RUNNING), field(h, a, CANCELLED), lset(11), save,
     when(asked, on(h, "clear", a)),
-    i32c(-2), call(h.frame), lset(2), i32c(1), lset(3),
+    if h.wasi { i32c(-2).concat(call(h.frame)) } else { gget(h.depth) }, lset(2), i32c(1), lset(3),
     // A trap of the poll function continues after the block.
     BLOCK, [0x1f, 0x40, 1, 0, 0, 0],
     a, asked, [0x04, 0x7e], i64c(-1), ELSE, first, END, mark(h, a, STARTED, 1), field(h, a, STEP), call_ref(step(h)), lset(4), i32c(0), lset(3),
     END, END,
-    i32c(-3), c, I32_SUB, call(h.frame), DROP,
+    if h.wasi { flat([i32c(-3), c, I32_SUB, call(h.frame), DROP]) } else { c.concat(gset(h.depth)) },
     assign(h, CURRENT, b), mark(h, a, DEAD, 0),
     when(flat([failed, field(h, a, CANCELLED), I32_EQZ, I32_AND]), keep), restore,
     when(flat([asked, failed, I32_OR, tag, i32c(2), I32_LT_U, I32_OR]), flat([

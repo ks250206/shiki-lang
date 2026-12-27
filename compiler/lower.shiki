@@ -906,6 +906,11 @@ fn assign_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, old: Int
 
 fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: Int) -> Out {
   if types.exact_operator(operand, "-") || operand == types.Ty.TyNamed("std.exact.BigFloat", []) {
+    if operand == types.Ty.TyNamed("std.exact.BigInt", []) && cx.p.host_bigint {
+      let wrapped = types.Ty.TyResult(operand, types.Ty.TyString)
+      let (s, r) = cfg.emit(s, at, mono.close(cx.p, wrapped, at)?, Op.Intrinsic("bigint.neg", [value]))
+      return prelude_apply(cx, s, at, "exact_unwrap", [wrapped], [r], operand)
+    }
     // Only the text facade implements negation in the portable prelude.
     // Both synchronous and asynchronous WASI use the packed facade.
     if cx.p.table.fixed && !has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "encoded") {
@@ -10755,6 +10760,24 @@ fn generated(p: hir.Package, f: resolve.FnSig, result: Ty) -> Bool {
   }
 }
 
+// Replace only the bundled facade bodies. Keeping the functions themselves
+// preserves calls through function values, diagnostic sites and stack guards.
+fn bigint_leaf(cx: Context) -> String {
+  let f = cx.p.functions[cx.source]
+  if cx.p.g.modules[f.home].path != "std.exact" || !cx.p.host_bigint {
+    return ""
+  }
+  let member = f.function.signature.name.text
+  if cx.source < cx.p.roots {
+    return match member { "bigint" => "bigint.parse", "bigint_from_int" => "bigint.from_int", _ => "" }
+  }
+  if f.params.is_empty() || parameter(cx, 0) != types.Ty.TyNamed("std.exact.BigInt", []) {
+    return ""
+  }
+  let name = "bigint." + member
+  if ir.bigint_arity(name).is_some() { name } else { "" }
+}
+
 fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -> Lowered {
   let job = jobs.items[index]
   // A slot can acquire more implementations later in the queue. Reserve
@@ -10900,7 +10923,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
       }
     }
   }
-  let (s, value) = expr(cx, entry, src.body)?
+  let leaf = bigint_leaf(cx)
+  let (s, value) = if leaf == "" { expr(cx, entry, src.body)? } else {
+    cfg.emit(entry, extent, result, Op.Intrinsic(leaf, defs.iter().map(fn(d: ir.Definition) { d.id }).collect()))
+  }
   let s = if owners.any(p) { unwind(cx, s, 0, false, closing(extent))? } else { s }
   let mut end = leave(cx, s, extent, value)?
   if end.ret >= 0 {

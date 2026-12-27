@@ -678,7 +678,20 @@ fn compute_intrinsic(op: String) -> Option[(Array[String], String, Bool)] {
   }
 }
 
+// ADR 0440. Private to the JS-hosted WasmGC target. The verifier checks
+// the nominal BigInt and the payloads of Result and Option.
+pub fn bigint_arity(name: String) -> Option[Int] {
+  match name {
+    "bigint.parse" | "bigint.from_int" | "bigint.to_int" | "bigint.abs" | "bigint.neg" | "bigint.isqrt" => Some(1),
+    "bigint.compare" | "bigint.add" | "bigint.sub" | "bigint.mul" | "bigint.div" | "bigint.rem" | "bigint.gcd" | "bigint.pow" => Some(2),
+    _ => None,
+  }
+}
+
 pub fn intrinsic(name: String) -> Option[(Array[String], String, Bool)] {
+  if let Some(n) = bigint_arity(name) {
+    return Some((Array.filled(n, "Dynamic"), "Dynamic", true))
+  }
   if let Some(op) = name.strip_prefix("compute.") {
     return compute_intrinsic(op)
   }

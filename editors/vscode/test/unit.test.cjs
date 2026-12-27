@@ -16,6 +16,8 @@ function loadExtensionWithMocks(options = {}) {
   const {
     isTrusted = true,
     executablePath = 'shiki',
+    guideLanguage = 'auto',
+    execFileImpl = () => { throw new Error('unexpected CLI execution') },
     openInBrowser = false,
     startBehavior = async () => {},
     sendRequestBehavior = async () => 'pub fn ok() {}',
@@ -55,10 +57,24 @@ function loadExtensionWithMocks(options = {}) {
     openedExternal: [],
     languageClients: [],
     spawnCalls: [],
+    output: [],
+    runs: [],
   }
 
   const mockVscode = {
     Uri: MockUri,
+    ProgressLocation: { Notification: 15 },
+    CodeActionKind: { QuickFix: 'quickfix' },
+    CodeAction: class {},
+    Range: class {},
+    CodeLens: class {
+      constructor(range, command) { Object.assign(this, { range, command }) }
+    },
+    languages: {
+      registerCodeActionsProvider(selector, provider) { state.actions = provider; return {} },
+      registerCompletionItemProvider(selector, provider) { state.completions = provider; return {} },
+      registerCodeLensProvider(selector, provider) { state.lenses = provider; return {} },
+    },
     workspace: {
       isTrusted,
       textDocuments,
@@ -66,7 +82,9 @@ function loadExtensionWithMocks(options = {}) {
         assert.equal(section, 'shiki')
         return {
           get(key, fallback) {
+            if (key === 'cowCodeLens') return options.cowCodeLens ?? fallback
             if (key === 'executablePath') return executablePath
+            if (key === 'guide.language') return guideLanguage
             if (key === 'notebook.openInBrowser') return openInBrowser
             return fallback
           },
@@ -76,8 +94,28 @@ function loadExtensionWithMocks(options = {}) {
         state.contentProviders.set(scheme, provider)
         return { dispose() {} }
       },
+      openTextDocument(uri) {
+        return state.contentProviders.get(uri.scheme).provideTextDocumentContent({ path: uri.fsPath })
+      },
     },
     window: {
+      withProgress(options, task) {
+        assert.equal(options.location, 15)
+        assert.equal(options.cancellable, true)
+        const token = {
+          isCancellationRequested: false,
+          onCancellationRequested(listener) {
+            state.cancel = () => { token.isCancellationRequested = true; listener() }
+            return { dispose() { state.cancel = undefined } }
+          },
+        }
+        return task({}, token)
+      },
+      createOutputChannel() {
+        return { show() {}, appendLine(text) { state.output.push(text) }, dispose() {} }
+      },
+      showTextDocument(text) { return text },
+      showQuickPick(items) { return items[0] },
       activeTextEditor: activeUri ? { document: { uri: activeUri } } : undefined,
       showErrorMessage(message, ...items) {
         state.errorMessages.push({ message, items })
@@ -99,6 +137,7 @@ function loadExtensionWithMocks(options = {}) {
       },
     },
     env: {
+      language: 'en',
       async openExternal(uri) {
         state.openedExternal.push(uri.toString())
         return true
@@ -150,6 +189,10 @@ function loadExtensionWithMocks(options = {}) {
   }
 
   const mockChildProcess = {
+    execFile(cmd, args, opts, callback) {
+      state.runs.push({ cmd, args, opts })
+      return execFileImpl(args, callback)
+    },
     spawn(cmd, args, opts) {
       state.spawnCalls.push({ cmd, args, opts })
       return spawnImpl(cmd, args, opts)
@@ -174,6 +217,140 @@ function loadExtensionWithMocks(options = {}) {
 
   return { ext, state, MockUri }
 }
+
+test('guide lists localized CLI topics and follows SHK quick fixes', async () => {
+  const { ext, state } = loadExtensionWithMocks({
+    guideLanguage: 'ja',
+    execFileImpl(args, done) {
+      done(null, args[1] === 'list' ? 'Header\r\n\r\n  effects      Async calls\r\n' : args[1], '')
+    },
+  })
+  await ext.activate({ subscriptions: [] })
+  const guide = state.registeredCommands.get('shiki.guide')
+  assert.equal(await guide(), 'effects')
+  assert.deepEqual(state.runs.map(r => r.args), [
+    ['guide', 'list', '--lang', 'ja'], ['guide', 'effects', '--lang', 'ja'],
+  ])
+  const diagnostics = [{ code: { value: 'SHK-T014' } }, { code: 'SHK-T007' }, { code: 'other' }]
+  const actions = state.actions.provideCodeActions({}, {}, { diagnostics })
+  assert.deepEqual(actions.map(a => a.command.arguments[0]), ['performance', 'traits'])
+  assert.equal(actions[0].command.command, 'shiki.guide')
+  assert.equal(await guide(...actions[0].command.arguments), 'performance')
+  for (const code of ['SHK-T001', 'SHK-T002', 'SHK-T004']) {
+    const [browse] = state.actions.provideCodeActions({}, {}, { diagnostics: [{ code }] })
+    assert.match(browse.command.title, /Browse topics/)
+    assert.equal(await guide(...browse.command.arguments), 'effects')
+    assert.equal(state.runs.at(-2).args[1], 'list')
+  }
+})
+
+test('guide preserves missing executable guidance', async () => {
+  const { ext, state } = loadExtensionWithMocks({
+    execFileImpl(_args, done) { done({ code: 'ENOENT', message: 'missing' }, '', '') },
+  })
+  await ext.activate({ subscriptions: [] })
+  await state.registeredCommands.get('shiki.guide')()
+  assert.match(state.errorMessages[0].message, /Install Shiki/)
+  assert.deepEqual(state.errorMessages[0].items, ['Install Shiki (Releases)', 'Configure shiki.executablePath'])
+})
+
+test('guide shows CLI stderr even when a diagnostic sounds like a missing executable', async () => {
+  for (const stderr of ['cannot find the file: guide.txt', 'command not found: example']) {
+    const { ext, state } = loadExtensionWithMocks({
+      execFileImpl(_args, done) {
+        done({ code: 1, message: 'Command failed: shiki guide list\n' + stderr }, '', stderr)
+      },
+    })
+    await ext.activate({ subscriptions: [] })
+    await state.registeredCommands.get('shiki.guide')()
+    assert.deepEqual(state.errorMessages, [{ message: 'Shiki: ' + stderr, items: [] }])
+  }
+})
+
+test('manual checks are single-flight, cancellable, bounded and retain CLI diagnostics', async () => {
+  const documents = []
+  let calls = 0
+  let killed = false
+  const { ext, state, MockUri } = loadExtensionWithMocks({
+    textDocuments: documents,
+    execFileImpl(_args, done) {
+      calls++
+      if (calls === 1) return {
+        kill() { killed = true; done({ killed: true, code: null }, '', '') },
+      }
+      if (calls === 2) done({ killed: true, code: null }, '', '')
+      else done({ code: 1 }, 'building...', 'Native toolchain unavailable')
+    },
+  })
+  await ext.activate({ subscriptions: [] })
+  const doc = { uri: MockUri.file('bench.shiki'), version: 1, languageId: 'shiki',
+    getText: () => '@bench fn sum() {}', positionAt: i => i }
+  documents.push(doc)
+  const [lens] = state.lenses.provideCodeLenses(doc)
+  const click = () => state.registeredCommands.get(lens.command.command)(...lens.command.arguments)
+  const pending = click()
+  await click()
+  assert.equal(calls, 1)
+  assert.equal(state.runs[0].opts.timeout, 120_000)
+  state.cancel()
+  await pending
+  assert.ok(killed)
+  assert.equal(state.cancel, undefined)
+  assert.match(state.output.at(-1), /cancelled/)
+  assert.equal(state.errorMessages.length, 0)
+  await click()
+  assert.match(state.errorMessages.at(-1).message, /timed out/)
+  await click()
+  assert.equal(state.errorMessages.at(-1).message, 'Shiki: Native toolchain unavailable')
+})
+
+test('budget snippets respect both keys, order and multiline attributes', () => {
+  const { budgetCompletions, benchmarks } = require('../src/tools.cjs')
+  assert.match(budgetCompletions('@bu')[0][1], /^budget\(allocs = .*copy_bytes = /)
+  assert.equal(budgetCompletions('@bench @')[0][0], 'budget')
+  assert.deepEqual(budgetCompletions('@budget(').map(([k]) => k), ['allocs', 'copy_bytes'])
+  assert.deepEqual(budgetCompletions('@budget(\ncopy_bytes = 1,\n al').map(([k]) => k), ['allocs'])
+  assert.deepEqual(budgetCompletions('@budget(allocs = 0, copy_bytes = 0, '), [])
+  assert.deepEqual(budgetCompletions('fn main() {}'), [])
+  const code = '// @bench fn hidden() {}\n@budget(\n allocs = 1,\n)\n@no_alloc @bench pub fn α() {}\n@bench fn b() {}'
+  assert.deepEqual(benchmarks(code).map(b => b.name), ['α', 'b'])
+})
+
+test('lenses are inert until clicked and show CLI exit 1 as measured overrun', async () => {
+  const documents = []
+  const { ext, state, MockUri } = loadExtensionWithMocks({
+    textDocuments: documents, executablePath: 'custom-shiki',
+    execFileImpl(_args, done) {
+      done({ code: 1 }, '{"schemaVersion":1,"benchmarks":[{"name":"sum","budget":' +
+        '{"allocs":{"observed":1,"limit":0,"passed":false},' +
+        '"copy_bytes":{"observed":3,"limit":9223372036854775807,"passed":true}}},{"name":"sum2"}]}', '')
+    },
+  })
+  await ext.activate({ subscriptions: [] })
+  const doc = { uri: MockUri.file(path.join(EXT_ROOT, 'with spaces.shiki')), version: 1,
+    languageId: 'shiki', getText: () => '@bench\n@budget(allocs = 0)\nfn sum() {}', positionAt: i => i }
+  documents.push(doc)
+  const [lens] = state.lenses.provideCodeLenses(doc)
+  assert.equal(state.runs.length, 0)
+  const click = () => state.registeredCommands.get(lens.command.command)(...lens.command.arguments)
+  doc.isDirty = true
+  await click()
+  doc.isDirty = false
+  doc.version++
+  await click()
+  assert.equal(state.runs.length, 0)
+  doc.version--
+  await click()
+  assert.equal(state.runs.length, 1)
+  assert.equal(state.runs[0].cmd, 'custom-shiki')
+  assert.deepEqual(state.runs[0].args, ['bench', doc.uri.fsPath, '--target', 'native', '--filter',
+    'sum', '--check-budget', '--json'])
+  assert.match(state.output.at(-1), /FAIL allocs observed 1 \/ limit 0/)
+  assert.match(state.output.at(-1), /PASS copy_bytes observed 3 \/ limit 9223372036854775807/)
+  assert.match(state.output.at(-1), /sum2 — no @budget/)
+  const { budgetReport } = require('../src/tools.cjs')
+  assert.throws(() => budgetReport({ stdout: '{}', failed: true, stderr: 'unavailable' }), /unavailable/)
+})
 
 test('package.json is ready for Marketplace and Open VSX publication and preserves Workspace Trust', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'))
@@ -255,6 +432,7 @@ test('activate configures LSP for both file and untitled buffers while preservin
     args: ['lsp'],
     transport: 'stdio',
   })
+  assert.deepEqual(lc.clientOptions.initializationOptions, { cowCodeLens: false })
   assert.deepEqual(lc.clientOptions.documentSelector, [
     { language: 'shiki', scheme: 'file' },
     { language: 'shiki', scheme: 'untitled' },
@@ -272,6 +450,17 @@ test('activate configures LSP for both file and untitled buffers while preservin
 
   await ext.deactivate()
   assert.equal(lc.stopped, true)
+})
+
+test('shiki.cowCodeLens is opt-in and forwarded at initialization', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'))
+  const setting = pkg.contributes.configuration.properties['shiki.cowCodeLens']
+  assert.equal(setting.type, 'boolean')
+  assert.equal(setting.default, false)
+  const { ext, state } = loadExtensionWithMocks({ cowCodeLens: true })
+  await ext.activate({ subscriptions: [] })
+  assert.deepEqual(state.languageClients[0].clientOptions.initializationOptions, { cowCodeLens: true })
+  await ext.deactivate()
 })
 
 test('Workspace Trust: untrusted workspace refuses LSP spawn and Notebook execution', async () => {

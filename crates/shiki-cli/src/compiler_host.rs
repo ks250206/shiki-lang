@@ -8,6 +8,7 @@ pub mod route;
 mod test_process;
 pub(crate) mod test_runner;
 mod wasm_nan;
+mod wasm_prelude;
 use route::By;
 
 /// Tests break the result type of `main` with SHIKI_TEST_CORE_FAULT, to check
@@ -1128,6 +1129,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0artifact" => artifact_by(&args[2..], By::Stage2, &|| {
             stage2_route(args.get(2).copied(), "core", None)
         })?,
+        "Process.spawn" if arg(0)? == "\0wasm-prelude" => {
+            let mut result = status(true);
+            result[1] = wasm_prelude::select(arg(2)?, &args[3..]).unwrap_or_default();
+            result
+        }
         "Process.spawn" if arg(0)? == "\0cache" => {
             vec![
                 "0".into(),

@@ -387,14 +387,50 @@ fn wasmgc_clocks_suspend_without_replaying_user_code() {
     let immediate = project(
         "async fn value() -> Int effects { Async } { 42 }\nasync fn main() effects { Async, Console } { println(await value()) }\n",
     );
-    let sync = project("fn main() effects { Console } { println(42) }\n");
+    let sync = project(
+        r#"fn count(n: Int) -> Int effects { Console } {
+  if n == 0 { println(42); 0 } else { 1 + count(n - 1) }
+}
+fn main() effects { Console } { let _ = count(99) }
+"#,
+    );
     let nested = project(include_str!("wasmgc/nested_sleep.shiki"));
+    let siblings = project(
+        r#"fn divide(n: Int) -> Int { 7 / n }
+fn outer(n: Int) -> Int { divide(n) }
+async fn fail() -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(1)?
+  Ok(outer(0))
+}
+async fn other() -> Result[Int, String] effects { Async, Clock } {
+  await Task.sleep(2)?
+  Ok(42)
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.join(fail(), other()))
+}
+"#,
+    );
+    let lifted = project(
+        r#"fn divide(n: Int) -> Int { 7 / n }
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let nap = async fn(ms: Int) -> Result[Int, String] effects { Async, Clock } {
+    await Task.sleep(ms)?
+    Ok(divide(ms - 1))
+  }
+  println(await nap(1)?)
+  Ok(())
+}
+"#,
+    );
     let out = Command::new("node")
         .arg(root().join("crates/shiki-cli/tests/wasmgc/clock.mjs"))
         .arg(module)
         .arg(build(immediate.path(), "wasm-gc"))
         .arg(build(sync.path(), "wasm-gc"))
         .arg(build(nested.path(), "wasm-gc"))
+        .arg(build(siblings.path(), "wasm-gc"))
+        .arg(build(lifted.path(), "wasm-gc"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

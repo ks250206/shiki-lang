@@ -1120,6 +1120,13 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0431](specification/0431-bigint-direct-abi-and-wasi-transfer.md) | BigInt の Native 直接演算と WASI の一括転送 |
 | [ADR 0432](specification/0432-wasmgc-clock-and-async.md) | WasmGC の時計と非同期実行 |
 | [ADR 0433](specification/0433-runtime-abi-v4.md) | Runtime ABI v4 と Slot ABI v4 |
+| [ADR 0434](specification/0434-lsp-multi-doc-latency-and-codelens.md) | LSP の複数文書の応答時間と実装元、コピー理由の表示 |
+| [ADR 0435](specification/0435-wasm-cross-target-benchmark-harness.md) | Wasm・Native・Go・JS の横並び計測と Wasmtime の GC 比較 |
+| [ADR 0436](specification/0436-wasm-std-data-hash-indexing.md) | Wasm の std.data で文字列のグループ化と結合に使うハッシュ索引 |
+| [ADR 0437](specification/0437-wasm-build-cache-and-docs-sync.md) | Wasm ビルド時の計算ライブラリの選択とキャッシュ、ガイドの更新 |
+| [ADR 0438](specification/0438-vscode-guide-budget-and-wasmgc-deploy-e2e.md) | VS Code のガイドと予算検査、WasmGC の配布とブラウザ実機テスト |
+| [ADR 0439](specification/0439-wasmgc-inmodule-depth-and-site-stack.md) | WasmGC モジュール内での呼び出し深さと呼び出し位置の管理 |
+| [ADR 0440](specification/0440-wasmgc-exact-bigint.md) | WasmGC の BigInt を JavaScript の externref で保持 |
 
 ## 15. 保留事項
 

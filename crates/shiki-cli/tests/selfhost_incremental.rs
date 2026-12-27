@@ -1354,3 +1354,232 @@ fn default_run_rechecks_modules_before_interpreter_handoff() {
     fs::write(dir.join("dep.shiki"), DEP.replace("{ 7 }", "{ 86 }")).unwrap();
     assert_eq!(run(b"86\n")["module"]["hit"], 1);
 }
+
+#[test]
+fn wasm_build_cache_reuses_the_prelude_and_rebuilds_invalid_graphs() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let strings = include_str!("../../../benchmarks/wasm/strings.shiki");
+    let file = dir.join("main.shiki");
+    let output = dir.join("out.wasm");
+    fs::write(&file, strings).unwrap();
+    for target in ["wasm", "wasip2", "wasm-gc"] {
+        let args = ["build", "main.shiki", "--target", target, "-o", "out.wasm"];
+        let build = || cmd(dir, &args);
+        let bytes = || fs::read(&output).unwrap();
+        let cold = trace(dir, &args);
+        let graph = cache_entry(dir, &cold, "graph build");
+        assert!(cold.contains("miss module <prelude> "), "{cold}");
+        let original = bytes();
+        fs::remove_file(&output).unwrap();
+        // Assert which work was avoided instead of racing a wall-clock threshold.
+        let warm = trace(dir, &args);
+        assert!(
+            warm.contains("hit graph build") && !warm.contains("module "),
+            "{warm}"
+        );
+        assert_eq!(bytes(), original);
+        let bypass = ok(build().arg("--no-cache").output().unwrap());
+        assert!(!bypass.contains("shiki cache "), "{bypass}");
+        assert_eq!(bytes(), original);
+        fs::write(&graph, b"torn").unwrap();
+        let recovered = trace(dir, &args);
+        assert!(
+            recovered.contains("miss graph build") && recovered.contains("hit module <prelude> "),
+            "{recovered}"
+        );
+        assert_eq!(bytes(), original);
+        replace_payload(&graph, "obsolete");
+        assert!(trace(dir, &args).contains("hit module <prelude> "));
+        assert_eq!(bytes(), original);
+        assert!(trace(dir, &args).contains("hit graph build"));
+        fs::write(&file, strings.replace("row-", "key-")).unwrap();
+        assert!(trace(dir, &args).contains("miss graph build"));
+        assert_ne!(bytes(), original);
+        fs::write(&file, strings).unwrap();
+        let disabled = ok(build().env("SHIKI_OPT_DISABLE", "all").output().unwrap());
+        assert!(disabled.contains("miss graph build"), "{disabled}");
+        let unoptimized = bytes();
+        ok(build()
+            .env("SHIKI_OPT_DISABLE", "all")
+            .arg("--no-cache")
+            .output()
+            .unwrap());
+        assert_eq!(bytes(), unoptimized);
+        assert_ne!(unoptimized, original);
+        assert!(trace(dir, &args).contains("hit graph build"));
+        assert_eq!(bytes(), original);
+    }
+}
+
+#[test]
+fn wasm_build_cache_concurrent_http_and_bypass() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        include_str!("../../../benchmarks/wasm/http.shiki"),
+    )
+    .unwrap();
+    let build = |out| {
+        cmd(
+            dir,
+            &["build", "main.shiki", "--target", "wasip2", "-o", out],
+        )
+    };
+    ok(build("ref.wasm").arg("--no-cache").output().unwrap());
+    assert!(!dir.join("cache").exists());
+    let reference = fs::read(dir.join("ref.wasm")).unwrap();
+    let children = ["one.wasm", "two.wasm"]
+        .map(|out| (out, build(out).stderr(Stdio::piped()).spawn().unwrap()));
+    for (out, child) in children {
+        ok(child.wait_with_output().unwrap());
+        assert_eq!(fs::read(dir.join(out)).unwrap(), reference);
+    }
+    let warm = ok(build("warm.wasm").output().unwrap());
+    assert!(
+        warm.contains("hit wasm requirement") && warm.contains("hit graph build"),
+        "{warm}"
+    );
+    assert_eq!(fs::read(dir.join("warm.wasm")).unwrap(), reference);
+}
+
+#[cfg(unix)]
+#[test]
+fn wasm_build_cache_honors_xdg_and_build_options() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let build = |options: &[&str]| {
+        ok(cmd(
+            dir,
+            &[
+                "build",
+                "main.shiki",
+                "--target",
+                "wasm-gc",
+                "-o",
+                "out.wasm",
+            ],
+        )
+        .env_remove("SHIKI_CACHE_DIR")
+        .env_remove("SHIKI_BUILD_CACHE")
+        .env("XDG_CACHE_HOME", dir.join("xdg"))
+        .args(options)
+        .output()
+        .unwrap())
+    };
+    let cold = build(&[]);
+    assert!(
+        cold.contains("miss graph build") && !cold.contains("module <prelude> "),
+        "{cold}"
+    );
+    assert!(dir.join("xdg/shiki/stage2-v1").is_dir());
+    assert!(build(&[]).contains("hit graph build"));
+    assert!(build(&["--pipeline", "core"]).contains("miss graph build"));
+    assert!(build(&["--no-dbg"]).contains("miss graph build"));
+    fs::write(dir.join("dep.shiki"), DEP.replace('7', "8")).unwrap();
+    assert!(build(&[]).contains("miss graph build"));
+}
+
+#[test]
+fn wasm_build_cache_implicit_helpers_match_the_full_prelude() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    // No calls named map_entry, map_insert, int_pow or assertion_message.
+    // The string method makes the emitter request a prelude.
+    fs::write(
+        dir.join("main.shiki"),
+        r#"fn main() effects { Console } {
+  let mut counts: Map[Int, Int] = Map.new()
+  counts[1] = 2 ** 3
+  counts[1] += 1
+  assert counts.get(1).unwrap() == 9
+  println("row-1;雪".split(";"))
+}
+"#,
+    )
+    .unwrap();
+    let args = [
+        "build",
+        "main.shiki",
+        "--target",
+        "wasm-gc",
+        "-o",
+        "out.wasm",
+    ];
+    let path = dir.join("out.wasm");
+    let cold = trace(dir, &args);
+    assert!(cold.contains("miss module <prelude> "), "{cold}");
+    let selected = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(trace(dir, &args).contains("hit graph build"));
+    assert_eq!(fs::read(&path).unwrap(), selected);
+    for full in ["0", "1"] {
+        fs::remove_file(&path).unwrap();
+        ok(cmd(dir, &args)
+            .arg("--no-cache")
+            .env("SHIKI_TEST_WASM_FULL_PRELUDE", full)
+            .output()
+            .unwrap());
+        assert_eq!(fs::read(&path).unwrap(), selected);
+    }
+}
+
+#[test]
+fn wasm_build_cache_replays_preview1_link_diagnostics() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        include_str!("../../../benchmarks/wasm/http.shiki"),
+    )
+    .unwrap();
+    let build = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command
+            .current_dir(dir)
+            .env("SHIKI_STAGE2_BIN", compiler())
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .env_remove("SHIKI_NO_CACHE")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_CACHE_TRACE")
+            .args([
+                "build",
+                "main.shiki",
+                "--target",
+                "wasm",
+                "--pipeline",
+                "core",
+                "-o",
+                "out.wasm",
+            ]);
+        command
+    };
+    let cold = build().env("SHIKI_CACHE_TRACE", "1").output().unwrap();
+    assert!(!cold.status.success());
+    let log = String::from_utf8(cold.stderr).unwrap();
+    assert!(cache_entry(dir, &log, "graph build").is_file(), "{log}");
+    let warm = build().env("SHIKI_CACHE_TRACE", "1").output().unwrap();
+    let bypass = build().arg("--no-cache").output().unwrap();
+    assert!(!warm.status.success());
+    assert_eq!(warm.status, bypass.status);
+    assert_eq!(warm.stdout, bypass.stdout);
+    let hit = String::from_utf8(warm.stderr).unwrap();
+    assert!(hit.contains("hit graph build "), "{hit}");
+    // Remove only the leading cache trace, preserving every diagnostic
+    // byte including line endings and the final newline.
+    for trace in [&log, &hit] {
+        let diagnostic: String = trace
+            .split_inclusive('\n')
+            .skip_while(|line| line.starts_with("shiki cache "))
+            .collect();
+        assert_eq!(diagnostic.as_bytes(), bypass.stderr);
+    }
+    let error = String::from_utf8(bypass.stderr).unwrap();
+    assert!(
+        error.contains("SHK-B001")
+            && error.contains("WASI network operations require --target wasip2"),
+        "{error}"
+    );
+    assert!(!dir.join("out.wasm").exists());
+}
