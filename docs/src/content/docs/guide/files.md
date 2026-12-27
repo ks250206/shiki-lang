@@ -265,7 +265,7 @@ async fn main() effects { Async, FileSystem, Console } {
 - `write_at` は書き換えを直接行うため、途中で失敗すると一部だけが書き換わることがあります。全体を原子的に置き換えるには `Fs.replace_bytes` を使ってください。
 - `TcpStream` や `Stdin` のように位置を持たないハンドルを渡すと、型検査で `SHK-T001` になります。
 
-インタプリタとネイティブ（`--pipeline core` を含む）で同じ結果になります。Windows では、`write_at` はインタプリタと、インタプリタを同梱するビルド（`--pipeline legacy`、または `auto` が切り替えた場合）で動きます。Windows の Native Core はファイルの読み取りにだけ対応するため、`--pipeline core` とオブジェクトファイルの出力は、ほかの書き込みと同じく `SHK-B001` になります。WASM・JavaScript・ブラウザ向けのビルドは `SHK-B001` を返します。設計の理由は [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) にあります。
+インタプリタとネイティブビルド（Windows の Native Core を含む）で `Fs.write_at` を使えます。Windows の Native Core では、ローカルの NTFS と ReFS でディレクトリの一覧とメタデータを取得できます。書き込み・置換・名前変更・削除や、一時ファイル・一時ディレクトリの作成にはローカルの NTFS が必要です。Windows の Native Core で `Process`・`Signal` を使うと、引き続き `SHK-B001` になります。WASM・JavaScript・ブラウザ向けのビルドで `Fs.write_at` を使うと `SHK-B001` になります。設計の理由は [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) にあります。
 
 ## 入力の種類によらずに読み書きする
 
@@ -421,7 +421,7 @@ async fn main() effects { Async, FileSystem, Console } {
 | --- | --- | --- |
 | インタプリタ | ○ | ○ |
 | Linux と macOS の Native Core（`--target native --pipeline core`） | ○ | ○ |
-| Windows の Native Core | ファイルの読み取りのみ。ファイルに書くプログラムは `SHK-B001` | ○ |
+| Windows の Native Core | ○（ファイルへの書き出しにはローカルの NTFS が必要） | ○ |
 | インタプリタを同梱するネイティブビルド（`--pipeline legacy`、またはそこへ切り替わった `auto`） | ファイルを使うプログラムのみ | ○ |
 | `wasm`・`wasip2` | `SHK-B001` | ○ |
 | `js` | `SHK-B001` | 非圧縮の tar のみ |

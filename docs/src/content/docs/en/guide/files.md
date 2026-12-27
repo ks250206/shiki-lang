@@ -110,7 +110,7 @@ async fn main() effects { Async, FileSystem, Console } {
 - `write_at` changes the file in place, so a failure can leave part of the data written. Use `Fs.replace_bytes` to replace a whole file atomically.
 - A handle without a position, such as `TcpStream` or `Stdin`, is a type error (`SHK-T001`).
 
-The interpreter and native builds, including `--pipeline core`, give the same results. On Windows, `write_at` works in the interpreter and in builds that bundle it (`--pipeline legacy`, or `auto` as its fallback). Native Core for Windows only reads files, so `--pipeline core` and object files report `SHK-B001`, as for every other write. WebAssembly, JavaScript and browser builds report `SHK-B001`. [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) explains the design.
+The interpreter and native builds, including Windows Native Core, support `Fs.write_at`. On Windows, Native Core can list directories and read metadata on local NTFS and ReFS volumes. Writing, replacing, renaming and removing entries and creating temporary files and directories require local NTFS. The `Process` and `Signal` effects still report `SHK-B001` on Windows Native Core. WebAssembly, JavaScript and browser builds report `SHK-B001` for `Fs.write_at`. [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) explains the design.
 
 ## Accept any source of input
 
@@ -257,7 +257,7 @@ The streaming functions work on fewer targets than the buffered ones:
 | --- | --- | --- |
 | Interpreter | yes | yes |
 | Native Core (`--target native --pipeline core`) on Linux and macOS | yes | yes |
-| Native Core on Windows | only reading files; a program that writes files reports `SHK-B001` | yes |
+| Native Core on Windows | yes, with local NTFS for file output | yes |
 | Native builds that bundle the interpreter (`--pipeline legacy`, or `auto` as its fallback) | in programs that use files | yes |
 | `wasm`, `wasip2` | `SHK-B001` | yes |
 | `js` | `SHK-B001` | tar without compression |

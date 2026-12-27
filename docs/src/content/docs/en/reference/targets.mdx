@@ -269,7 +269,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#native-servers-and-databases)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Wit.call` ([limits for each module](../../guide/wit/#limits)) | ✅ (`--policy`) | ✅ (`--policy`, [fewer types](../../guide/wit/#call-from-a-native-program)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-Windows Native Core supports `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. With `--pipeline core` or object file output, child process operations (`Process.*`), `Signal.*` and `Fs` operations other than file reads (including `fs.write_at`) report `SHK-B001` on Windows. This file restriction also applies to streaming compression and archives. To write files on Windows, use the interpreter or a build that bundles it (`--pipeline legacy`, or `auto` when it falls back to legacy).
+Windows Native Core supports `Fs` operations, including `fs.write_at`, temporary entries and file-backed compression and archive streams, as well as `Env.get`, `Env.list`, `Random.bytes`, `Uuid.v4` and `Sys.*`. Grant access with `--policy`. Read-only roots must be on local NTFS or ReFS volumes. Creating or modifying files and using temporary entries require local NTFS. `Process.*` and `Signal.*` still report `SHK-B001` for Core builds and object output.
 
 Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 

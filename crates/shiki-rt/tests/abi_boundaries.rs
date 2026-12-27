@@ -1,5 +1,34 @@
 use shiki_rt::{HEADER, SHIKI_RT_ABI_VERSION, check_abi};
 
+#[cfg(windows)]
+#[test]
+fn windows_directory_handles() {
+    use std::{fs, process::Command};
+    let dir = std::env::temp_dir().join(format!("shiki-ntfs-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("probe.exe");
+    let result = Command::new("clang")
+        .args([
+            "-std=c99",
+            "-Werror",
+            "-Wno-deprecated-declarations",
+            "-I",
+            env!("OUT_DIR"),
+        ])
+        .args(["tests/windows_files.c", "-o"])
+        .arg(&exe)
+        .status()
+        .unwrap();
+    let passed = result.success()
+        && Command::new(exe)
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(passed);
+}
+
 // The C harnesses, optionally under ASan and UBSan (SHIKI_RT_SANITIZE=1).
 #[cfg(unix)]
 fn cc() -> std::process::Command {

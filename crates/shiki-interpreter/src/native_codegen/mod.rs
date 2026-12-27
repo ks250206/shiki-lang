@@ -452,27 +452,7 @@ pub fn is_user_host(name: &str) -> bool {
 /// Operations whose C runtime uses POSIX interfaces. A Windows program that
 /// performs one is an unsupported program, never one with weaker checks.
 fn posix_host(name: &str) -> bool {
-    let (owner, member) = name.split_once('.').unwrap_or_default();
-    match owner {
-        "Process" | "Signal" => true,
-        "Fs" => !matches!(
-            member,
-            "read_text"
-                | "read_bytes"
-                | "open_reader"
-                | "exists"
-                | "lines"
-                | "next"
-                | "close"
-                | "csv"
-                | "next_record"
-                | "close_records"
-                | "read_at"
-                | "seek"
-                | "position"
-        ),
-        _ => false,
-    }
+    name.starts_with("Process.") || name.starts_with("Signal.")
 }
 
 /// Whether the runtime must include child processes and signal handlers. The
