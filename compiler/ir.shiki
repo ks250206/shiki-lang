@@ -356,6 +356,9 @@ pub fn group_of(p: Program, op: Int) -> Option[Int] {
 }
 
 pub struct Program {
+  // Internal verification context, preserved by optimization. Serialized
+  // Core always uses the shared (non-Wasm) structural intrinsic rules.
+  pub wasm: Bool,
   pub source_file_count: Int,
   pub modules: Array[Named],
   pub traits: Array[Named],
@@ -1712,7 +1715,7 @@ pub fn read(text: String) -> Result[Program, String] {
     Ok((n, _)) => n,
     Err(e) => return Err("line 1: " + e),
   }
-  let empty = Program { source_file_count: count, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
+  let empty = Program { wasm: false, source_file_count: count, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let mut r = Reader { program: empty, adt: None, function: None, block: None }
   for n in 1..<lines.len() - 1 {
     let result = match tokens(lines[n]) {

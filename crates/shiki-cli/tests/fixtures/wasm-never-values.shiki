@@ -27,6 +27,8 @@ fn main() effects { Console } {
   println(via_absurd(r))
   println(r == Ok(5))
   println(empty == None)
+  assert r == Ok(5)
+  assert empty == None
   println(Number(1) == Number(2))
   println(r)
   println(r.unwrap())

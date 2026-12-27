@@ -1012,6 +1012,9 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
   let operand = mono.close(cx.p, receiver, at)?
   if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 && operand != Ty.F32 {
     if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
+      if !cx.p.table.wasm && cx.p.table.language.diverging && verify.opaque(cx.p.table.items, operand, false) {
+        return Err(hir.reject(at, "structural equality of an opaque value"))
+      }
       let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
       if op == "==" {
         return Ok((state, eq))
@@ -5745,7 +5748,7 @@ fn plain_text(cx: Context, at: ir.Span, t: types.Ty) -> Result[Bool, Problem] {
   if hides_carrier(cx, t) {
     return Ok(false)
   }
-  Ok(!verify.opaque(cx.p.table.items, closed))
+  Ok(!verify.opaque(cx.p.table.items, closed, cx.p.table.wasm))
 }
 
 // How to write a value: as the language shows it, or as the canonical text
@@ -5767,7 +5770,7 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     if scalar != "" {
       return prelude_apply(cx, s, at, scalar + "_hash_text", [if whole { types.Ty.TyInt } else { t }], [value], types.Ty.TyString)
     }
-  } else if coded(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?) {
+  } else if coded(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm) {
     return wasm_text(cx, s, at, value, t)
   } else if plain_text(cx, at, t)? {
     let quoted = nested && [types.Ty.TyString, types.Ty.TyChar].contains(t)
@@ -11388,7 +11391,7 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
       adts = adts.push(frames[found])
     }
   }
-  let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts }
+  let program = ir.Program { wasm: p.table.wasm, source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts }
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
   // remain valid, without renumbering any retained type.

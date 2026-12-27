@@ -6135,7 +6135,7 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
 // The type checker admits only these dtypes, so no source program reaches the
 // guard. It keeps a future one from borrowing the F64 kernels in silence.
 @test fn rejects_unknown_tensor_elements_with_a_position() {
-  let p = ir.Program { source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
+  let p = ir.Program { wasm: false, source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let t = Table { bigint: -1, host_bigint: true, byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
   let span = ir.Span { file: 0, start: 4, end: 9 }
   for dtype in TENSOR_DTYPES {
