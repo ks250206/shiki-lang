@@ -83,6 +83,8 @@ The Core VM expands straight-line async functions into at most 32 frames and 128
 
 On `wasm-gc`, `await Task.sleep(n)?` waits for a host timer. A timeout alone can advance logical time. Use a direct call to a named async function for portable sleep. Suspending inside an async closure or function value requires JSPI. Clock reads require `Async` and `Clock`. See [WasmGC clocks and async programs](../../reference/targets/#wasmgc-clocks-and-async-programs).
 
+For OS randomness on `wasm-gc`, declare `Async` and `Random`. Run `shiki run examples/crypto.shiki --target wasm-gc --policy policy.json` with `{"random":true}` in the policy. This enables `await Random.bytes(n)` (0–65,536 bytes), `await Uuid.v4()` and `std.nanoid`. For `ulid.new()`, also grant `"clock":true`. An embedder grants `permissions.async` and `permissions.entropy` explicitly. The seeded generator in `std.random` requires neither grant.
+
 ## Calling a C library from a native executable
 
 Save this as `total.shiki`. The declaration gives the C result type. A

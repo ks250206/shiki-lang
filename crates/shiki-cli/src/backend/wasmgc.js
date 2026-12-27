@@ -10,11 +10,15 @@ if (isMainThread) {
     stderr: true,
     workerData: process.argv.slice(2),
     resourceLimits: { stackSizeMb: STACK_MB },
+  }).on("error", error => {
+    if (error.code !== "SHK-B002") throw error;
+    console.error("error[SHK-B002]: " + error.message);
+    process.exitCode = 1;
   });
 } else {
   const fs = await import("node:fs");
   const { run } = await import("./host.mjs");
-  const [path, report, jsStringMode, clock] = workerData;
+  const [path, report, jsStringMode, clock, entropy] = workerData;
   const mode = jsStringMode === "polyfill" ? "off" : (jsStringMode || "auto");
   const allowPolyfill = jsStringMode !== "no-polyfill";
   // A pipe can take only a part of the text, or none of it for now.
@@ -33,7 +37,7 @@ if (isMainThread) {
   const result = await run(fs.readFileSync(path), {
     // As on the interpreter, an explicit policy must grant clock reads.
     // Task scheduling is intrinsic and requires the checked Async effect.
-    permissions: { async: true, clock: true },
+    permissions: { async: true, clock: true, entropy: entropy === "allow" },
     denyClockReads: clock !== "allow",
     jsStringBuiltins: mode,
     allowJsStringPolyfill: allowPolyfill,

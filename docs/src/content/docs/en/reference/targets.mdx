@@ -251,10 +251,10 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅ (clock reads require permission) | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
-| Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Unicode version of the runtime) | ✅ | ❌ |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ✅ (Node.js, including RS256 and ES256) | ❌ | ❌ (`crypto`) |
+| Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ✅ (Unicode version of the runtime) | ✅ (Unicode version of the runtime) | ✅ | ❌ |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:crypto`) | ✅ (Node.js, including RS256 and ES256) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ (SVG, buffered gzip, zlib and deflate) | ✅ | ❌ (Cargo features) |
-| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅ (Web Crypto, `random: true`) | ❌ | ❌ (`entropy`) |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`shiki:entropy`) | ✅ (Web Crypto, `random: true`) | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
 | Random access to files (`io.read_at`, `io.seek`, `io.position`, `fs.write_at`) | ✅ (`--policy`) | ✅ (`--policy`; on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Streaming compression and archives (`compress.gzip_reader`, `archive.tar_reader`, …) | ✅ | ✅ (on Windows see below) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -285,6 +285,8 @@ The following differences apply on Wasm.
 - Sending a trait object (`dyn`) is refused with `SHK-B001`. On `wasm-gc` so are a `Map` or `Set` with `String` keys and an `affine` record.
 
 ## WasmGC clocks and async programs
+
+`Random.bytes` and `Uuid.v4` require the `shiki:entropy` import. The CLI grants it only with `{"random":true}` in a policy file. For a browser or Fetch handler, pass `{ async: true, entropy: true }` as permissions. Missing or false grants stop instantiation with `SHK-B002`. The default `shiki:random` capability provides only deterministic draws. Normalization uses the runtime's Unicode version through `shiki:unicode` (enabled by default).
 
 In Shiki, use `await Clock.now_millis()?` for Unix milliseconds and `await Clock.monotonic_nanos()?` for elapsed time. Declare both `Async` and `Clock`. The CLI allows reads by default. With `--policy FILE`, reads require `{"clock":true}`. Check a policy with `shiki policy check main.shiki --target wasm-gc --policy FILE`.
 

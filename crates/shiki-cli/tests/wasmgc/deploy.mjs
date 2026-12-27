@@ -18,6 +18,13 @@ const { createFetchHandler } = await import(new URL("fetch.mjs", bundle));
 const module = await WebAssembly.compile(readFileSync(new URL("main.wasm", bundle)));
 const request = new Request("https://example.org/");
 const handle = createFetchHandler(module, { clock: true, async: true });
+const entropy = await WebAssembly.compile(readFileSync(join(dir, "entropy/main.wasm")));
+const grants = { async: true, clock: true };
+await assert.rejects(createFetchHandler(entropy, grants)(request), /shiki:entropy/);
+const ids = await createFetchHandler(entropy, { ...grants, entropy: true })(request);
+assert.equal(ids.status, 200);
+assert.match(await ids.text(), /^[0-9a-f-]{14}4[0-9a-f-]{4}[89ab]/);
+
 await assert.rejects(createFetchHandler(module, {})(request), { code: "SHK-B002" });
 for (const result of await Promise.all([handle(request), handle(request)])) {
   assert.equal(result.status, 200);
@@ -76,7 +83,7 @@ async function browserTest(executable) {
     files.set("/" + file, new URL("../../../../templates/wasm-gc/" + file, import.meta.url));
   }
   files.set("/browser.mjs", new URL("./browser.mjs", import.meta.url));
-  for (const folder of ["bundle", "nested"]) {
+  for (const folder of ["bundle", "nested", "entropy"]) {
     for (const file of ["host.mjs", "fetch.mjs", "manifest.json", "main.wasm"]) {
       files.set("/" + folder + "/" + file, join(dir, folder, file));
     }

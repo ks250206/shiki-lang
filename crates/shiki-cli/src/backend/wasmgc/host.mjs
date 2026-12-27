@@ -11,7 +11,8 @@ import { createJsonHost } from "./json.mjs";
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
 import { COMPUTE_CAPABILITIES, createComputeHost } from "./compute.mjs";
-import { createFormatsHost } from "./formats.mjs";
+import { exchangePacket } from "../javascript/normalization.mjs";
+import { createFormatsHost, createPacketHost } from "./formats.mjs";
 
 const UTF8_ENC = new TextEncoder();
 // The most UTF-8 bytes one case conversion makes on Wasm (ADR 0354).
@@ -68,7 +69,9 @@ export function requiredCapabilities(module) {
     capabilities: {
       json: modules.has("shiki:json"),
       ...(modules.has("shiki:clock") ? { clock: true } : {}),
-      ...(modules.has("shiki:async") || modules.has("shiki:clock")
+      ...(modules.has("shiki:entropy") ? { entropy: true } : {}),
+      ...(modules.has("shiki:unicode") ? { unicode: true } : {}),
+      ...(modules.has("shiki:async") || modules.has("shiki:clock") || modules.has("shiki:entropy")
         || WebAssembly.Module.customSections(module, "shiki.async").length ? { async: true } : {}),
       regex: modules.has("shiki:regex"),
       crypto: modules.has("shiki:crypto"),
@@ -183,6 +186,44 @@ function waitForTimer(ms, signal) {
   });
 }
 
+// One request fits Web Crypto's 65,536-byte quota. Consume each byte once,
+// in order, and clear the temporary buffer even if a later request fails.
+function entropyImports(bridge) {
+  let data = new Uint8Array(0), at = 0;
+  function bytes(n) {
+    data.fill(0);
+    at = 0;
+    if (!Number.isInteger(n) || n < 0 || n > 65536) throw new RangeError("invalid entropy length");
+    data = new Uint8Array(n);
+    try {
+      if (n) globalThis.crypto.getRandomValues(data);
+      return 0;
+    } catch {
+      data.fill(0);
+      data = new Uint8Array(0);
+      return 1;
+    }
+  }
+  return {
+    bytes,
+    byte(i) {
+      if (i !== at || i >= data.length) throw new RangeError("invalid entropy offset");
+      const value = data[i];
+      data[at++] = 0;
+      return value;
+    },
+    v4() {
+      if (bytes(16)) return 1;
+      data[6] = (data[6] & 15) | 64;
+      data[8] = (data[8] & 63) | 128;
+      const hex = Array.from(data, b => b.toString(16).padStart(2, "0")).join("");
+      data.fill(0);
+      bridge.stage([hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-"));
+      return 0;
+    },
+  };
+}
+
 export function createHost(options = {}) {
   return prepareHost(options).host;
 }
@@ -194,6 +235,7 @@ function prepareHost(options) {
     json: true,
     ...Object.fromEntries(COMPUTE_CAPABILITIES.map(name => [name, true])),
     formats: true,
+    unicode: true,
     ...(options.permissions ?? {}),
   };
 
@@ -542,6 +584,7 @@ function prepareHost(options) {
   };
 
   const imports = { "shiki:host": shikiHost };
+  if (permissions.entropy === true) imports["shiki:entropy"] = entropyImports(bridge);
   if (permissions.clock === true) imports["shiki:clock"] = clockImports(options.denyClockReads);
   // The driver yields between polls, outside all user frames. Only this
   // instance's private token means suspension. Traps keep their own path.
@@ -569,6 +612,8 @@ function prepareHost(options) {
   for (const name of COMPUTE_CAPABILITIES) {
     if (permissions[name]) imports["shiki:" + name] = { ...imports["shiki:" + name], ...createComputeHost(name, bridge) };
   }
+  if (permissions.unicode) imports["shiki:unicode"] = createPacketHost(exchangePacket, 0x7fffffff,
+    () => { throw new RangeError("shiki:unicode received a malformed packet"); });
   if (permissions.formats) imports["shiki:formats"] = createFormatsHost();
 
   // Leave the admission hooks outside the callback they guard. JSPI
@@ -692,7 +737,8 @@ function setStackBudget(instance, stackSize, usesJSPI) {
  * in bytes when the thread has more stack than the default, for example with
  * `node --stack-size` or `resourceLimits.stackSizeMb`. JSPI entries cap
  * this estimate at 768 KiB before the 160 KiB reserve. For async programs
- * grant `permissions.async`, plus `permissions.clock` for reads, and call
+ * grant `permissions.async`, `permissions.clock` for reads and `permissions.entropy`
+ * for OS randomness. Call
  * `await loaded.host.main()`. An optional AbortSignal cancels a timer. */
 export async function instantiate(source, options = {}) {
   const mode = options.jsStringBuiltins ?? "auto";
@@ -736,9 +782,9 @@ export async function instantiate(source, options = {}) {
   const { host, linkImports } = prepareHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
-  for (const cap of ["json", ...COMPUTE_CAPABILITIES, "formats", "clock", "async"]) {
+  for (const cap of ["json", ...COMPUTE_CAPABILITIES, "formats", "unicode", "clock", "entropy", "async"]) {
     const grant = host.permissions[cap];
-    if (capabilities[cap] && (cap === "clock" || cap === "async" ? grant !== true : !grant)) {
+    if (capabilities[cap] && (cap === "clock" || cap === "entropy" || cap === "async" ? grant !== true : !grant)) {
       throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability 'shiki:${cap}'`);
     }
   }

@@ -195,8 +195,8 @@ true
 - 変換の戻り値は `Result[String, String]` です。入力か結果が UTF-8 で 1 MiB を超えると `Err` になります。
 - 正規化は明示して呼んだときだけ行います。`==`、`Map` のキー、`len()` の結果は変わりません。`Map` のキーをそろえるには、入れるときと引くときの両方で同じ変換を呼びます。
 - 正規化しても大文字と小文字はそろいません。上の `key` のように `to_lower()` を組み合わせます。
-- 文字の表は Unicode 18.0.0 です。`--target js` だけは実行環境の表を使うため、その環境より新しい文字を含むと結果が変わることがあります。Node.js では `process.versions.unicode` で版を確認できます。
-- `wasm-gc` とブラウザ向けライブラリでは、正規化を呼ぶプログラムのビルドは `SHK-B001` になります。詳しくは [ADR 0385](https://github.com/ks250206/shiki-lang/blob/main/specification/0385-unicode-normalization.md) を参照してください。
+- インタプリタ、Native、WASI は Unicode 18.0.0 の表を使います。`--target js` と `--target wasm-gc` は Node.js やブラウザーの `String.prototype.normalize` とその環境の Unicode 表を使います。新しい版で追加された文字を含むと結果が変わることがあります。Node.js では `process.versions.unicode` で版を確認できます。
+- `--target browser` のライブラリでは、正規化を呼ぶプログラムのビルドは `SHK-B001` になります。詳しくは [ADR 0385](https://github.com/ks250206/shiki-lang/blob/main/specification/0385-unicode-normalization.md) を参照してください。
 
 ## 前後を除き、区切りで分ける
 

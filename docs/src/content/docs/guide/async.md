@@ -432,6 +432,8 @@ Core VM は直線的な非同期関数を最大 32 フレーム、補助スロ�
 
 `wasm-gc` の `await Task.sleep(n)?` はホストのタイマーを待ちます。期限だけなら論理時計をすぐに進められます。環境を問わずスリープするには名前付きの非同期関数を直接呼びます。非同期クロージャーや関数値の中で待機するには JSPI が必要です。時計を読むには `Async` と `Clock` を宣言します。詳しくは [WasmGC の時計と非同期処理](../../reference/targets/#wasmgc-の時計と非同期処理) を参照してください。
 
+`wasm-gc` で OS 乱数を使う関数には `Async` と `Random` を宣言します。`policy.json` に `{"random":true}` を書き、`shiki run examples/crypto.shiki --target wasm-gc --policy policy.json` を実行してください。`await Random.bytes(n)`（0〜65,536 バイト）、`await Uuid.v4()`、`std.nanoid` が使えます。`ulid.new()` には `"clock":true` も必要です。組み込み先では `permissions.async` と `permissions.entropy` を明示的に許可します。シードを指定する `std.random` にはどちらの権限も不要です。
+
 ## Native の Core パイプラインで実行する
 
 `shiki build FILE --target native --pipeline core` は、`async fn`、非同期クロージャー、`async trait` のメソッド、`generator fn` を Core IR の状態機械として直接コンパイルします。各 `await` と `yield` で関数を分け、再開後にも使う値と、`defer` や `errdefer` が参照する値だけをフレームに保存します。

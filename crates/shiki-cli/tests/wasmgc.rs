@@ -764,6 +764,9 @@ fn bundle_portable_host() -> String {
         &shiki_compiler::compiler_host::compute::module(),
     ));
     out.push('\n');
+    out.push_str(strip_esm_export(include_str!(
+        "../src/backend/javascript/normalization.mjs"
+    )));
     out.push_str(&formats_module());
     out.push('\n');
     out.push_str(&strip_relative_imports(include_str!(
@@ -808,6 +811,10 @@ fn portable_host_capability_enforcement_and_missing_imports() {
         (
             "wasmgc/formatvalues.mjs",
             include_str!("../src/backend/wasmgc/formatvalues.mjs"),
+        ),
+        (
+            "javascript/normalization.mjs",
+            include_str!("../src/backend/javascript/normalization.mjs"),
         ),
         (
             "javascript/documents.mjs",
@@ -1958,4 +1965,64 @@ fn main() effects { Console } {
     );
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"9221120237041090560\n9221120237041090560\n");
+}
+
+#[test]
+fn entropy_policy_and_identifiers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    let args = ["--policy", policy.to_str().unwrap()];
+    let example = root.join("../../examples/crypto.shiki");
+    let fixture = root.join("tests/wasmgc/entropy.shiki");
+    fs::write(&policy, r#"{"random":true}"#).unwrap();
+    let crypto = invoke(&example, "run", "wasm-gc", &args);
+    assert!(crypto.status.success(), "{crypto:?}");
+    assert_eq!(crypto.stdout, b"Ok(true)\n");
+    fs::write(&policy, r#"{"random":true,"clock":true}"#).unwrap();
+    let output = invoke(&fixture, "run", "wasm-gc", &args);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let ids: Vec<_> = text.lines().collect();
+    assert_eq!(ids.len(), 4, "{text}");
+    for id in &ids[..2] {
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.as_bytes()[14], b'4');
+        assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    }
+    assert_eq!(ids[2].len(), 21);
+    assert_eq!(ids[3].len(), 26);
+    for (path, grant) in [
+        (&example, None),
+        (&example, Some("{}")),
+        (&fixture, Some(r#"{"clock":true,"random":false}"#)),
+    ] {
+        if let Some(grant) = grant {
+            fs::write(&policy, grant).unwrap();
+        }
+        let denied = invoke(
+            path,
+            "run",
+            "wasm-gc",
+            if grant.is_some() { &args } else { &[] },
+        );
+        let message = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+        assert!(
+            message.contains("SHK-B002") && message.contains("shiki:entropy"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn entropy_host_is_opt_in_and_bounded() {
+    let output = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasmgc/entropy.mjs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }

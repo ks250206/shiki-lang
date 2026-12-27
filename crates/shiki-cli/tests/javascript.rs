@@ -3016,7 +3016,7 @@ console.log(JSON.stringify(rows.map(row => !/\p{Cn}/u.test(row.join("")))));"#,
     );
 }
 
-/// The chunks of `runtime.mjs` against the engine's own `normalize`. Chunks of
+/// The chunks of `normalization.mjs` against the engine's own `normalize`. Chunks of
 /// one unit try every place in the official rows where a text can be cut.
 #[test]
 #[ignore = "requires Node.js 24"]
@@ -3025,10 +3025,12 @@ fn normalization_in_chunks_matches_the_whole_text() {
     let dir = dir.path();
     let rows = normalization::rows();
     fs::write(dir.join("rows.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
-    let runtime = include_str!("../src/backend/javascript/runtime.mjs");
-    let start = runtime.find("const NORMAL_FORMS").unwrap();
-    let end = runtime.find("// ADR 0342. A builder owns").unwrap();
-    fs::write(dir.join("part.js"), &runtime[start..end]).unwrap();
+    let runtime = include_str!("../src/backend/javascript/normalization.mjs");
+    fs::write(
+        dir.join("part.js"),
+        runtime.split_once("\nexport {").unwrap().0,
+    )
+    .unwrap();
     assert_eq!(
         node(
             dir,

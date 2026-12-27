@@ -227,8 +227,8 @@ Use `nfkc` and `nfkd` for matching, not for storage. They turn `x²` into `x2`, 
 - A conversion returns `Result[String, String]`. It gives `Err` when the input or the result exceeds 1 MiB of UTF-8.
 - Shiki normalizes only when you call these functions. `==`, `Map` keys and `len()` are unchanged. To match `Map` keys, apply the same conversion when you insert and when you look up.
 - Normalization keeps upper and lower case. Combine it with `to_lower()`, as `key` does above.
-- The character tables are Unicode 18.0.0. `--target js` uses the tables of the JavaScript runtime instead, so results can differ for characters newer than the runtime. In Node.js, `process.versions.unicode` gives the version.
-- A program that normalizes does not build for `wasm-gc` or as a browser library. The compiler reports `SHK-B001`. See [ADR 0385](https://github.com/ks250206/shiki-lang/blob/main/specification/0385-unicode-normalization.md).
+- The interpreter, native and WASI targets use Unicode 18.0.0. Both `--target js` and `--target wasm-gc` use `String.prototype.normalize` and the Unicode tables of the Node.js or browser runtime. Characters added in later versions can give different results. In Node.js, `process.versions.unicode` gives the version.
+- A program that normalizes does not build as a `--target browser` library. The compiler reports `SHK-B001`. See [ADR 0385](https://github.com/ks250206/shiki-lang/blob/main/specification/0385-unicode-normalization.md).
 
 ## Trim, split and search
 

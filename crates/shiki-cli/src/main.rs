@@ -3830,14 +3830,15 @@ fn execute(
             });
         let numeric =
             has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
-        // Clock also covers Task.sleep. Preserve the seed's existing
-        // scheduler when it can handle the program, and use the direct
-        // Shiki emitter for clock reads that it cannot lower.
+        // Preserve the seed scheduler when it can handle the program. The
+        // direct Shiki emitter also supports clocks, entropy and normalization.
         let async_main = program
             .functions
             .iter()
             .find(|f| f.asynchronous && matches!(f.name.text.as_str(), "main" | "@::main"));
-        let clock = async_main.is_some_and(|f| f.effects.labels.contains("Clock"));
+        let host = async_main.is_some_and(|f| {
+            f.effects.labels.contains("Clock") || f.effects.labels.contains("Random")
+        }) || diagnostics.modules.iter().any(|m| m == "std.text");
         // Another emitter would only hide a compiler bug in this one.
         let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
         let mut bytes = if packed_lanes
@@ -3864,7 +3865,7 @@ fn execute(
                     }
                 },
             }
-        } else if (numeric || clock)
+        } else if (numeric || host)
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
         {

@@ -1970,6 +1970,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         return task_op(b, b.p.operations[id].item.name, args, d)
       }
       let name = b.p.operations[id].item.name
+      if !b.x.wasi && !b.x.library && (name == "Random.bytes" || name == "Uuid.v4") {
+        let (ready, id) = entropy_helper(b, name, ty)
+        return Ok(put(if args.is_empty() { ready } else { get(ready, args[0]) }, [call(id)]))
+      }
       if !b.x.wasi && !b.x.library && (name == "Clock.monotonic_nanos" || name == "Clock.now_millis") {
         if let Some(id) = b.x.named.get(name) {
           return Ok(put(b, [call(id)]))
@@ -2149,11 +2153,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let start = put(b, [i32c(op)])
         return Ok(put(get(start, xs[0]), [[0xb8], zero, imported(b.x, "math"), zero, [0x62]]))
       }
-      if name == "dense.formats" && !b.x.wasi {
-        let (ready, helper) = formats_helper(b)
+      if (name == "dense.formats" || name == "dense.unicode") && !b.x.wasi {
+        let (ready, helper) = packet_helper(b, name)
         return Ok(put(get(ready, xs[0]), [call(helper)]))
       }
-      if name.starts_with("dense.") && !["dense.exchange", "dense.formats"].contains(name) {
+      if name.starts_with("dense.") && !["dense.exchange", "dense.formats", "dense.unicode"].contains(name) {
         return Ok(dense_op(b, name, xs, ty))
       }
       if (name == "provider.call" || name == "dense.exchange") && b.x.wasi {
@@ -5413,10 +5417,11 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // through any number of containers. Arithmetic imports are per leaf.
   let mut integers = if t.bigint >= 0 { ["bigint.compare", "bigint.print"] } else { [] }
   let mut clocks: Array[String] = []
+  let mut entropy: Array[String] = []
   let mut nested = false
   let mut shared = Val.I32
   let mut take = consoles || t.bigint >= 0
-  let mut formats = false
+  let mut packets: Array[String] = []
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
@@ -5429,6 +5434,13 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
           if op == "Task.run" && f.signature.item.name != entry.item.name { nested = true }
           if !wasi && !library && (op == "Clock.monotonic_nanos" || op == "Clock.now_millis") {
             if !clocks.contains(op) { clocks = clocks.push(op) }
+            continue
+          }
+          if !wasi && !library && (op == "Random.bytes" || op == "Uuid.v4") {
+            if !entropy.contains(op) {
+              entropy = entropy.push(op)
+              if op == "Random.bytes" { entropy = entropy.push("Random.byte") } else { take = true }
+            }
             continue
           }
           let required = match op {
@@ -5457,8 +5469,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             if op == "bigint.to_int" { integers = integers.push("bigint.fits") }
           }
         }
-        if let ir.Op.Intrinsic("dense.formats", _) = inst.op { formats = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
+          if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
           if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue", "f64.parse", "f64.parses"].contains(name) { math = true }
           if ["value.text", "f64.fixed", "f64.text"].contains(name) { take = true }
           if name.starts_with("host.") && !capabilities.contains(name) { capabilities = capabilities.push(name) }
@@ -5474,8 +5486,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if (wasi || library) && !capabilities.is_empty() {
     return Err(unsupported(entry.item.span, "host capability import"))
   }
-  if (library || wasi) && formats {
-    return Err(unsupported(entry.item.span, "document host import"))
+  if (library || wasi) && !packets.is_empty() {
+    return Err(unsupported(entry.item.span, "packet host import"))
   }
   // The operations that can wait share the calls that continue them.
   let waits = async_sm.WASI_NETWORK.iter().any(fn(op: String) { syscalls.contains("shiki_" + op) })
@@ -5496,10 +5508,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if library { symbols = symbols.concat(syscalls) }
   if !wasi {
     if math { symbols = symbols.push("math") }
-    symbols = symbols.concat(capabilities).concat(integers).concat(clocks)
+    symbols = symbols.concat(capabilities).concat(integers).concat(clocks).concat(entropy)
     if timers { symbols = symbols.push("async.wait") }
     if timers && nested { symbols = symbols.push("async.wait_nested") }
-    if formats { symbols = symbols.push("formats") }
+    symbols = symbols.concat(packets)
     if take { symbols = symbols.push("take") }
   }
   let runtime_count = if hosted { HOSTED_OPEN + 1 } else if library { PRINT + 1 } else if wasi { DECIMAL + 1 } else { READ_SITE + 1 }
@@ -5558,16 +5570,21 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     x = next
     entries = entries.concat(import_entry("shiki:clock", op.split_once(".").unwrap().1, ty))
   }
+  for op in entropy {
+    let (next, ty) = add_type(x, func_type(if op == "Uuid.v4" { [] } else { [Val.I32] }, [Val.I32]))
+    x = next
+    entries = entries.concat(import_entry("shiki:entropy", op.split_once(".").unwrap().1, ty))
+  }
   if timers {
     let (next, ty) = add_type(x, func_type([Val.I64], []))
     x = next
     entries = entries.concat(import_entry("shiki:async", "wait", ty))
     if nested { entries = entries.concat(import_entry("shiki:async", "wait_nested", ty)) }
   }
-  if formats {
+  for name in packets {
     let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
-    x = Extra { named: next.named.insert("import dense.formats", syscall_index(next, "formats")), ..next }
-    entries = entries.concat(import_entry("shiki:formats", "call", ty))
+    x = next
+    entries = entries.concat(import_entry("shiki:" + name.strip_prefix("dense.").unwrap(), "call", ty))
   }
   // `take` finds itself as the last import.
   if take && !wasi {
@@ -7344,16 +7361,16 @@ fn capability_helper(b: Body, name: String) -> (Body, Int) {
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
-// Send a packet to the document host four bytes at a time and read the reply
+// Send a packet to the document or Unicode host four bytes at a time and read the reply
 // the same way (ADR 0371). Locals: the byte count, the position, the current
 // word and the reply.
-fn formats_helper(b: Body) -> (Body, Int) {
-  if let Some(id) = b.x.named.get("dense.formats") {
+fn packet_helper(b: Body, name: String) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
     return (b, id)
   }
   let t = index_of(b.t, ir.Ty.Octets)
   let ref_ty = value_of(b.t, ir.Ty.Octets)
-  let host = call(b.x.named.get("import dense.formats").unwrap())
+  let host = imported(b.x, name)
   let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
   let at = raw_get(2)
   let next_word = flat([at, i32c(3), I32_AND, i32c(3), I32_EQ])
@@ -7372,7 +7389,7 @@ fn formats_helper(b: Body) -> (Body, Int) {
     raw_get(4), AS_NON_NULL, END,
   ])
   let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(reference(t)))], ops)
-  (Body { x: Extra { named: next.named.insert("dense.formats", id), ..next }, ..b }, id)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 
 fn syscall_index(x: Extra, name: String) -> Int {
@@ -7400,6 +7417,40 @@ fn wasi_string(b: Body) -> (Body, Int) {
   let code = flat([raw_get(1), new_text(b.x, t), lset(2), BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1), raw_get(2), raw_get(3), raw_get(0), raw_get(3), I32_ADD, LOAD8, array_set(t), raw_get(3), i32c(1), I32_ADD, lset(3), br(0), END, END, raw_get(2), AS_NON_NULL, END])
   let (next, id) = add_helper(x, sig, [(1, nullable(st)), (1, Val.I32)], code)
   (Body { x: next, ..b }, id)
+}
+
+// ADR 0453. Check the full Int before narrowing. The import fills a private
+// host buffer and the guest consumes it immediately, without a suspension.
+fn entropy_helper(b: Body, name: String, ty: ir.Ty) -> (Body, Int) {
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let (ready, failed) = wasi_error(b, ty, "OS entropy unavailable")
+  let ok = struct_new(variant_index(b.t, ty, 0))
+  if name == "Uuid.v4" {
+    let (ready, take) = string_helper(ready, "take")
+    let (x, sig) = add_type(ready.x, func_type([], [value_of(b.t, ty)]))
+    let code = flat([imported(x, name), IF, failed, END, i32c(0), i32c(2), call(take), ok, END])
+    let (next, id) = add_helper(x, sig, [], code)
+    return named(ready, name, next, id)
+  }
+  let (ready, invalid) = wasi_error(ready, ty, "expected a random byte count of 0..65536")
+  let (x, sig) = add_type(ready.x, func_type([Val.I64], [value_of(b.t, ty)]))
+  let array = index_of(b.t, ir.Ty.Array(ir.Ty.Int))
+  let len = raw_get(1)
+  let j = raw_get(2)
+  let a = raw_get(3)
+  let code = flat([
+    raw_get(0), i64c(65536), I64_GT_U, IF, invalid, END,
+    raw_get(0), I32_WRAP, ltee(1), imported(x, name), IF, failed, END,
+    len, array_new_default(array), lset(3),
+    BLOCK, LOOP, j, len, I32_GE_U, br_if(1),
+    a, j, j, imported(x, "Random.byte"), I64_EXTEND_U, array_set(array),
+    j, i32c(1), I32_ADD, lset(2), br(0), END, END,
+    i32c(0), i32c(2), a, AS_NON_NULL, ok, END,
+  ])
+  let (next, id) = add_helper(x, sig, [(2, Val.I32), (1, nullable(reference(array)))], code)
+  named(ready, name, next, id)
 }
 
 // ADR 0312. Each helper returns a Result, including on a denied operation.

@@ -251,10 +251,10 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅（時計の読み取りには許可が必要） | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo 機能) |
-| Unicode 正規化 (`text.nfc` など) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (実行環境の Unicode の版) | ✅ | ❌ |
-| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️（`Random.bytes` 以外） | ✅（Node.js、RS256・ES256 を含む） | ❌ | ❌ (`crypto`) |
+| Unicode 正規化 (`text.nfc` など) | ✅ | ✅ | ✅ | ✅ | ✅ (実行環境の Unicode の版) | ✅ (実行環境の Unicode の版) | ✅ | ❌ |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:crypto`) | ✅（Node.js、RS256・ES256 を含む） | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️（SVG、gzip・zlib・deflate の一括処理） | ✅ | ❌ (Cargo 機能) |
-| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ✅（Web Crypto、`random: true`） | ❌ | ❌ (`entropy`) |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`shiki:entropy`) | ✅（Web Crypto、`random: true`） | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
 | ファイルの位置指定（`io.read_at`・`io.seek`・`io.position`・`fs.write_at`） | ✅ (`--policy`) | ✅ (`--policy`、Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | ストリームの圧縮とアーカイブ（`compress.gzip_reader`・`archive.tar_reader` など） | ✅ | ✅ (Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -285,6 +285,8 @@ Wasm でほかの実行方法と異なるのは次の点です。
 - トレイトオブジェクト（`dyn`）を値として送ると `SHK-B001` になります。`wasm-gc` では、`String` をキーに持つ `Map` と `Set`、`affine` なレコードも送れません。
 
 ## WasmGC の時計と非同期処理
+
+`Random.bytes` と `Uuid.v4` は `shiki:entropy` を使います。CLI ではポリシーファイルの `{"random":true}` で許可します。ブラウザーや Fetch ハンドラーでは権限として `{ async: true, entropy: true }` を渡してください。許可の省略や `false` はインスタンス化の前に `SHK-B002` になります。既定で有効な `shiki:random` は決定論的な疑似乱数専用です。正規化には既定で有効な `shiki:unicode` を通じて実行環境の Unicode 版を使います。
 
 Unix 時刻をミリ秒で読むには `await Clock.now_millis()?`、経過時間を測るには `await Clock.monotonic_nanos()?` を使い、`Async` と `Clock` を宣言します。CLI は既定で時計の読み取りを許可します。`--policy FILE` を指定する場合は `{"clock":true}` が必要です。`shiki policy check main.shiki --target wasm-gc --policy FILE` で事前に検証できます。
 
