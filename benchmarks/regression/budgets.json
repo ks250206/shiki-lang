@@ -462,21 +462,21 @@
     "native/baseline/adt": {
      "inputSha256": "b51db7d8fc02b146107f991867965646ed37412de5132b323f04b244fb2b6fbf",
      "metrics": {
-      "alloc_count": 2000,
-      "requests": 1003,
-      "retain_count": 1000,
-      "release_count": 3000,
+      "alloc_count": 1000,
+      "requests": 1002,
+      "retain_count": 0,
+      "release_count": 1000,
       "cow_count": 0,
       "frame_count": 1,
-      "opcode_count": 4001,
+      "opcode_count": 1001,
       "sync_count": 1002,
-      "reload_count": 1000,
+      "reload_count": 0,
       "core_functions": 2,
-      "requested_bytes": 366440,
-      "payload_bytes": 56000,
+      "requested_bytes": 366328,
+      "payload_bytes": 8000,
       "copy_bytes": 0,
       "cow_bytes": 0,
-      "frame_init_bytes": 336,
+      "frame_init_bytes": 144,
       "binary_bytes": 617000
      }
     },
@@ -643,19 +643,19 @@
      "metrics": {
       "alloc_count": 306670,
       "requests": 306672,
-      "retain_count": 1383847,
-      "release_count": 1690517,
+      "retain_count": 1364066,
+      "release_count": 1670736,
       "cow_count": 0,
-      "frame_count": 594354,
+      "frame_count": 554789,
       "opcode_count": 1175136,
-      "sync_count": 967308,
-      "reload_count": 1599241,
+      "sync_count": 1468960,
+      "reload_count": 2634134,
       "core_functions": 5,
       "requested_bytes": 78769848,
       "payload_bytes": 58880640,
       "copy_bytes": 0,
       "cow_bytes": 0,
-      "frame_init_bytes": 349464576,
+      "frame_init_bytes": 317638368,
       "binary_bytes": 637592
      }
     },
@@ -788,21 +788,21 @@
     "regression/containers": {
      "inputSha256": "6a7cd686473aa07542ae3985b041ddcdd1d852fc33c743759efed05a3caf2092",
      "metrics": {
-      "alloc_count": 100320,
-      "requests": 81658,
+      "alloc_count": 60319,
+      "requests": 81656,
       "retain_count": 44377,
-      "release_count": 144697,
+      "release_count": 104696,
       "cow_count": 20000,
       "frame_count": 64231,
-      "opcode_count": 301526,
-      "sync_count": 184715,
+      "opcode_count": 201524,
+      "sync_count": 144714,
       "reload_count": 108228,
       "core_functions": 34,
-      "requested_bytes": 8220992,
-      "payload_bytes": 3198808,
+      "requested_bytes": 8220752,
+      "payload_bytes": 958752,
       "copy_bytes": 61208,
       "cow_bytes": 20000,
-      "frame_init_bytes": 13865664,
+      "frame_init_bytes": 13865712,
       "binary_bytes": 708256
      }
     },
@@ -891,7 +891,7 @@
      }
     }
    },
-   "revision": "2f5ca9d6f2a07f4c8d9185d9b050523cb3e23235",
+   "revision": "86e6f1321c1099db882d801f3eddea9faa0319d9",
    "cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
   }

@@ -2094,7 +2094,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let program = if bootstrap || backend == "gpu" { program } else {
       let r = refine.apply(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       sites = r.sites
-      if backend == "native" && emit != "core" && emit != "core-json" {
+      // The CLIF listing must be reproducible from the emitted Core request.
+      if backend == "native" && (emit == "obj" || emit == "exe") {
         core_opt.scalar_calls(r.program, disabled, core_opt.barrier).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       } else { r.program }
     }

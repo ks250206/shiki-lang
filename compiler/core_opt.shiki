@@ -655,11 +655,21 @@ fn scalar_exit(t: Exit, split: Parts) -> Exit {
   }
 }
 
+// Host handles carry a runtime owner outside the visible record fields.
+// Even a local reconstruction would lose that owner.
+fn host_record(adts: Array[ir.Adt], ty: ir.Ty) -> Bool {
+  if let ir.Ty.Adt(id, _) = ty {
+    let name = adts[id].item.name
+    return name == "@Handle" || name.starts_with("@host::")
+  }
+  false
+}
+
 // A loop can carry a record through several joins (header, continue and
 // exit). Split the whole connected set at once. Rebuild an escaping value
 // only in a terminal block. The projected arrays are still
 // ordinary SSA values, with all their uses visible to CoW analysis.
-fn loop_records(f: Function) -> Function {
+fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
   let mut carried: Set[Int] = Set.new()
   let mut ts: Map[Int, ir.Ty] = Map.new()
   let mut records: Parts = Map.new()
@@ -687,6 +697,7 @@ fn loop_records(f: Function) -> Function {
   for header in carried {
     if split.contains_key(header) { continue }
     let ty = ts.get(header).unwrap()
+    if host_record(adts, ty) { continue }
     let mut template: Array[Int] = []
     let mut ok = true
     // Conservatively require the whole type to be local to this function.
@@ -773,10 +784,10 @@ fn loop_records(f: Function) -> Function {
     let terminator = Some(ir.Terminator { kind: Exit.Return(value(ids, returned)), ..t })
     blocks[n] = Block { instructions, terminator, ..b }
   }
-  replace_parts(f, blocks, split, false)
+  replace_parts(f, blocks, split, adts, false)
 }
 
-fn scalarize(f: Function, retry: Bool) -> Function {
+fn scalarize(f: Function, adts: Array[ir.Adt], retry: Bool) -> Function {
   if f.blocks.is_empty() || verify.reach(f.blocks, [0], true).contains(false) {
     return f
   }
@@ -795,7 +806,11 @@ fn scalarize(f: Function, retry: Bool) -> Function {
     for i in b.instructions {
       ts = ts.insert(i.result.id, i.result.ty)
       if let Some(pair) = parts(i.op) {
-        constructors = constructors.insert(i.result.id, pair)
+        if host_record(adts, i.result.ty) {
+          blocked = blocked.insert(i.result.id)
+        } else {
+          constructors = constructors.insert(i.result.id, pair)
+        }
       } else if matches_adt(i.result.ty) {
         blocked = blocked.insert(i.result.id)
       }
@@ -878,10 +893,10 @@ fn scalarize(f: Function, retry: Bool) -> Function {
     }
     blocks = blocks.push(Block { params, ..b })
   }
-  replace_parts(f, blocks, split, retry)
+  replace_parts(f, blocks, split, adts, retry)
 }
 
-fn replace_parts(f: Function, blocks: Array[Block], split: Parts, retry: Bool) -> Function {
+fn replace_parts(f: Function, blocks: Array[Block], split: Parts, adts: Array[ir.Adt], retry: Bool) -> Function {
   let mut aliases: Ids = Map.new()
   let mut result: Array[Block] = []
   let mut pruned = false
@@ -907,7 +922,21 @@ fn replace_parts(f: Function, blocks: Array[Block], split: Parts, retry: Bool) -
     result = result.push(Block { instructions, terminator, ..b })
   }
   let out = unreachable_blocks(compact(Function { blocks: result, ..f }, aliases, Map.new()))
-  if retry && pruned { scalarize(out, false) } else { out }
+  if retry && pruned { scalarize(out, adts, false) } else { out }
+}
+
+// The root module qualifies user declarations with "@::". Other @ names
+// and compiler-generated records have reserved layouts.
+fn reserved_record(name: String) -> Bool {
+  name.starts_with("$") || name.starts_with("<") || (name.starts_with("@") && !name.starts_with("@::"))
+}
+
+@test fn private_record_names() {
+  for name in ["@host::HttpStream", "@host::ByteBuffer", "@Handle", "$Cell", "<prelude>::Wrapper"] {
+    assert reserved_record(name)
+  }
+  assert !reserved_record("@::Wrap")
+  assert !reserved_record("geometry::Pos")
 }
 
 // Closed executables only. Preserve the nominal record at every observable
@@ -917,7 +946,7 @@ fn replace_parts(f: Function, blocks: Array[Block], split: Parts, retry: Bool) -
 fn carrier(p: Program, t: ir.Ty) -> ir.Ty {
   if let ir.Ty.Adt(id, args) = t {
     let adt = p.adts[id]
-    if adt.affine || adt.item.name == "$Cell" || adt.item.name == "@Handle" {
+    if adt.affine || reserved_record(adt.item.name) {
       return t
     }
     if let ir.Shape.Record([field]) = adt.shape {
@@ -1126,7 +1155,7 @@ fn escape(p: Program, exports: Set[String], inline: Bool) -> Program {
   let mut functions = p.functions
   let mut promoted: Set[Int] = Set.new()
   for id in 0..<functions.len() {
-    let f = scalarize(loop_records(functions[id]), true)
+    let f = scalarize(loop_records(functions[id], p.adts), p.adts, true)
     functions[id] = f
     let defs = definitions(f)
     let counts = uses(f)
@@ -1328,12 +1357,12 @@ fn tail_rec(p: Program, referenced_ids: Set[Int], exports: Set[String]) -> Progr
 // replacement. Expose the same finite loops and record fields before that
 // analysis, without changing the Core wire format or the bootstrap route.
 pub fn native_loops(input: Program, spec: String) -> Result[Program, resolve.Problem] {
-  let skip = disabled(spec)?
+  let skip = disabled(spec).unwrap_or(Set.new())
   let mut p = input
   if !skip.contains("tail-rec") { p = tail_rec(p, referenced(p), Set.new()) }
   if !skip.contains("escape-analysis") {
     let mut functions: Array[Function] = []
-    for f in p.functions { functions = functions.push(loop_records(f)) }
+    for f in p.functions { functions = functions.push(loop_records(f, p.adts)) }
     p = Program { functions, ..p }
   }
   certify(p)?

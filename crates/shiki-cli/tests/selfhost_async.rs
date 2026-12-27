@@ -204,7 +204,7 @@ fn rejected_coroutines_report_their_site() {
         // The interpreter runs this cleanup when an unfinished iterator is
         // dropped; a native frame cannot.
         (
-            "generator fn bad() -> Iterator[Int] {\n  defer { assert false }\n  yield 1\n}\n\nfn main() effects { Console } {\n  println(bad().first())\n}\n",
+            "generator fn bad() -> Iterator[Int] {\n  defer { assert false }\n  yield 1\n}\n\nfn main() effects { Console } {\n  let mut it = bad()\n  println(it.next())\n}\n",
             "SHK-B001",
             "defer across yield in a Native generator",
         ),
