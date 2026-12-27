@@ -5,6 +5,8 @@
 //! same, balance their references and stay clean under ASan and UBSan, and
 //! only the default build may reserve the smaller frames.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/compact.rs"]
+mod compact;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
@@ -560,4 +562,129 @@ fn direct_options_match_the_slot_boundary_on_the_shipped_route() {
             same(name, &run(dir, "san.exe", false), &new);
         }
     }
+}
+
+/// Exercise byte-backed station keys, branch joins and both forms of AXPY
+/// through the user bridge. Compare floating point bits, including signed
+/// zeros, canonical NaNs and a multiply/add that would round differently fused.
+#[test]
+fn chunked_map_and_axpy_match_the_interpreter() {
+    let source = r#"import std.bytes
+
+struct Stats { lo: Int, hi: Int }
+
+fn row(mut m: Map[String, Stats], b: Array[Int], t: Int) -> Result[Map[String, Stats], String] {
+  let key = bytes.from_utf8(b)?
+  match m.get(key) {
+    Some(v) => {
+      let lo = if t < v.lo { t } else { v.lo }
+      let hi = if t > v.hi { t } else { v.hi }
+      m = m.insert(key, Stats { lo: lo, hi: hi })
+    },
+    None => { m = m.insert(key, Stats { lo: t, hi: t }) },
+  }
+  Ok(m)
+}
+
+fn stream() effects { Console } {
+  let raw = bytes.utf8("!雪\r\n雪").unwrap()
+  let joined = raw[1..<2].extend(raw[2..<raw.len()])
+  let mut m: Map[String, Stats] = Map.new()
+  m = row(m, joined[0..<3], 4).unwrap()
+  let old = m
+  m = row(m, joined[5..<joined.len()], 7).unwrap()
+  m = row(m, joined[0..<3], -2).unwrap()
+  println((old, m, joined, raw))
+  println(row(m, raw[1..<2].extend(raw[3..<5]), 1))
+  for changed in [false, true] {
+    let mut a: Map[Int, Int] = Map.new()
+    a = a.insert(1, 9).insert(2, 3)
+    let b = a.insert(1, 20)
+    let x = a.get(1).unwrap_or(0)
+    if changed { a = a.remove(1) }
+    a = a.insert(1, x + 1)
+    let y = a.get(2).unwrap_or(0)
+    let z = b.get(1).unwrap_or(0)
+    a = a.insert(2, y + z)
+    let prior = a
+    let w = a.get(1).unwrap_or(0)
+    a = a.insert(3, w)
+    let v = a.get(1).unwrap_or(0)
+    let different = b.insert(1, v)
+    let key = if changed { 3 } else { 4 }
+    let prev = a.get(key).unwrap_or(0)
+    if changed { a = a.insert(4, prev) }
+    a = a.insert(key, prev + 1)
+    println((prior, a, different))
+  }
+}
+
+fn ax(mut a: Array[F64], d: Int, s: Int, n: Int, k: F64) -> Array[F64] {
+  for j in 0..<n { a[d + j] = a[d + j] + k * a[s + j] }
+  a
+}
+
+fn sub(mut a: Array[F64], b: Array[F64], d: Int, s: Int, n: Int, k: F64) -> Array[F64] {
+  for j in 0..<n { a[d + j] = a[d + j] - b[s + j] * k }
+  a
+}
+
+fn bits(a: Array[F64]) effects { Console } {
+  println(a.iter().map(fn(x: F64) { x.to_bits() }).collect())
+}
+
+fn main() effects { Console } {
+  stream()
+  let input = [-1.0, -0.0, 0.0, F64.INFINITY, -F64.INFINITY, F64.NAN, 1.0, 0.1,
+               0.9999999999999998, -0.0, 0.0, -F64.INFINITY, F64.INFINITY, 4.0, F64.NAN, -0.1]
+  bits(ax(input, 0, 8, 8, 1.0000000000000002))
+  bits(input)
+  bits(sub(input, input, 0, 8, 8, 0.0))
+  for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65] {
+    let a = (0..<(2*n + 2)).map(fn(i: Int) { i.to_f64() + 0.1 }).collect()
+    bits(ax(a, 1, n+1, n, 0.7))
+    bits(ax(a, 1, 0, n, 0.7))
+    bits(ax(a, 0, 1, n, 0.7))
+    bits(ax(a, 1, 1, n, 0.7))
+    bits(sub(Array.filled(n, 0.5), a, 0, 1, n, 0.7))
+    bits(a)
+  }
+}
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = dir.join("stage1.exe");
+    stage1::build(&stage);
+    fs::write(dir.join("kernels.shiki"), source).unwrap();
+    let reference = command(Path::new(env!("CARGO_BIN_EXE_shiki")), dir)
+        .args([
+            "run",
+            "kernels.shiki",
+            "--target",
+            "interpreter",
+            "--pipeline",
+            "legacy",
+            "--format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{}", text(&reference.stderr));
+    assert!(text(&reference.stdout).contains("invalid UTF-8"));
+    let cc = sanitizer(dir);
+    build_with(
+        &stage,
+        dir,
+        "kernels",
+        "kernels.exe",
+        "",
+        cc.as_deref(),
+        true,
+    );
+    let native = run(dir, "kernels.exe", true);
+    assert!(native.status.success(), "{}", text(&native.stderr));
+    assert_eq!(text(&native.stdout), text(&reference.stdout));
+    let c = fields(&text(&native.stderr), "native_counts");
+    assert!(c["vector_checks_elided"] > 0);
+    assert_eq!(c["alloc_count"], c["free_count"]);
+    assert_eq!(c["alloc_count"] + c["retain_count"], c["release_count"]);
 }

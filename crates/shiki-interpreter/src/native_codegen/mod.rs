@@ -1107,6 +1107,7 @@ struct Runtime {
     /// During tape emission only. Closure tags, vtables and diagnostics
     /// always use the original Core ID, even across the adapter boundary.
     tracked: BTreeMap<usize, FuncId>,
+    vtable: BTreeMap<usize, FuncId>,
     /// The convention of each frameless function, for both sides (#610).
     direct: Vec<Option<emit::slots::DirectCall>>,
     /// One result area per activation. Off with `composite-calls`.
@@ -1255,6 +1256,7 @@ fn generate_internal<M: Module>(
             })
             .collect(),
         tracked: BTreeMap::new(),
+        vtable: BTreeMap::new(),
         direct: vec![],
         exclusions: vec![],
         share_results: policy.composite_calls,
@@ -1315,6 +1317,27 @@ fn generate_internal<M: Module>(
         ) {
             rt.exclusions.push(call.as_ref().err().cloned());
             rt.direct.push(call.ok());
+        }
+        // A direct method can also be address-taken. Emit its verified
+        // body once more with the uniform Slot entry, so even recursive
+        // calls inside that entry still target the private direct ABI.
+        for i in funcs
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+        {
+            if let ir::core::Op::MakeDyn { methods, .. } = &i.op {
+                for &ir::FnId(n) in methods {
+                    if rt.direct[n].is_some() && !rt.vtable.contains_key(&n) {
+                        let mut sig = m.make_signature();
+                        sig.params.extend([AbiParam::new(ptr); 5]);
+                        sig.returns.push(AbiParam::new(I32));
+                        let id =
+                            m.declare_function(&format!("shiki_dyn_{n}"), Linkage::Local, &sig)?;
+                        rt.vtable.insert(n, id);
+                    }
+                }
+            }
         }
     }
 
@@ -1377,6 +1400,7 @@ fn generate_internal<M: Module>(
             if rt.adapters.is_empty() {
                 break;
             }
+            rt.vtable.clear();
             rt.direct.fill(None);
             rt.exclusions
                 .fill(Some(Exclusion::Root("differentiation", None)));
@@ -1394,8 +1418,15 @@ fn generate_internal<M: Module>(
                 rt.tracked.insert(n, out.functions[n]);
             }
         }
-        for (n, f) in funcs.iter().enumerate() {
-            let id = if tracking {
+        let indirect = rt.vtable.clone();
+        for (n, entry) in (0..funcs.len())
+            .map(|n| (n, None))
+            .chain(indirect.into_iter().map(|(n, id)| (n, Some(id))))
+        {
+            let f = &funcs[n];
+            let id = if let Some(id) = entry {
+                id
+            } else if tracking {
                 let Some(&id) = rt.tracked.get(&n) else {
                     continue;
                 };
@@ -1433,6 +1464,7 @@ fn generate_internal<M: Module>(
                     config,
                     proofs,
                     policy.slot_compression,
+                    entry.is_some(),
                 )?;
             } else {
                 emit::translate(m, b, &mut rt, &mut out, n, f)?;

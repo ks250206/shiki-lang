@@ -403,7 +403,7 @@ fn recover(st: St) -> St { St { strict: false, ..st } }
 fn moved(st: St, i: Int) -> Result[St, String] { Ok(step(st, i)?) }
 fn kept(st: St, i: Int) -> Result[St, String] {
   match step(st, i) {
-    Ok(next) => Ok(next),
+    Ok(next) => if st.items.len() == next.items.len() { Ok(recover(st)) } else { Ok(next) },
     Err(_) => Ok(recover(st)),
   }
 }

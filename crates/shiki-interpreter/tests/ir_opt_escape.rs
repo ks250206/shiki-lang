@@ -544,6 +544,10 @@ fn scalar_replacement_in_verified_aot() {
             (2, 0, 1),
         ),
         (
+            "enum E { A(Int), B } fn f(x: Int) -> Int { let e = if x > 0 { E.A(x) } else { E.B }; match e { E.A(n) => n, E.B => 0 } }",
+            (2, 0, 1),
+        ),
+        (
             "fn f(s: String) -> String { let p = (s, s); p.0 + p.1 }",
             (1, 2, 0),
         ),
@@ -562,8 +566,9 @@ fn whole_values_and_unproven_depth_stay_materialized() {
         "fn f(x: Int) -> Array[(Int, Int)] { [(x, x)] }",
         "trait Tag { fn tag(self: Self) -> Int } struct P { a: Int } impl Tag for P { fn tag(self: Self) -> Int { self.a } } fn f(x: Int) -> Int { let t: dyn Tag = P { a: x }; t.tag() }",
         "fn f(x: Int) -> fn(Int) -> Int { let p = (x, x); fn(n: Int) { p.0 + n } }",
-        "enum E { A(Int), B } fn f(x: Int) -> Int { let e = if x > 0 { E.A(x) } else { E.B }; match e { E.A(n) => n, E.B => 0 } }",
         "fn f(x: Int, q: (Int, Int)) -> Int { let p = if x > 0 { (x, 1) } else { q }; p.0 }",
+        "struct P { a: Int } fn f(x: Int, q: P) -> Int { let p = if x > 0 { P { a: x } } else { q }; p.a }",
+        "struct P { a: Int } fn f(x: Int) -> P { let mut p = P { a: 0 }; for _ in 0..<x { p = P { a: p.a + 1 } }; p }",
         "enum L { Nil, Cons(L) } fn f(l: L) -> Int { let p = (42, l); p.0 }",
         "fn f(x: Int) -> Int effects { Console } { let p = (x, x); println(x); p.0 }",
     ] {

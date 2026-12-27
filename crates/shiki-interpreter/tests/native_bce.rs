@@ -405,6 +405,53 @@ fn facts(p: &Program<core::Function>) -> (usize, usize) {
 }
 
 #[test]
+fn inclusive_stride_is_guarded_only_in_the_private_bool_loop() {
+    let src = r#"
+fn mark(start: Int, limit: Int, step: Int) -> Bool {
+  let mut bits = [false, false, false, false, false]
+  let mut i = start
+  while i <= limit {
+    bits[i] = true
+    i += step
+  }
+  bits[4]
+}
+fn main() { assert mark(0, 4, 2) }
+"#;
+    let (error, [(on, checks), (off, disabled)]) = parity(src);
+    assert!(error.is_none());
+    assert_eq!(disabled, (0, 0));
+    // The assignment lowers to an Index and an Update at the same index.
+    assert_eq!(checks, (2, 1));
+    assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
+    // An increment depending on the current counter cannot be hoisted.
+    let varying = src.replace("i += step", "i += i + step");
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (0, 0));
+
+    // A zero stride at a valid index never exits. The ordinary loop must
+    // remain interruptible, even though it keeps writing the same byte.
+    let stalled = src.replace("mark(0, 4, 2)", "mark(0, 4, 0)");
+    let jit = jit_of(&stalled, "none");
+    let err = jit
+        .call(
+            jit.function("main").unwrap(),
+            Some(jit::Deadline::after(20)),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SHK-R009");
+
+    // Use a valid invariant index so an OOB diagnostic cannot mask the
+    // final addition when the counter itself is close to Int.MAX.
+    let near_max = src
+        .replace("bits[i]", "bits[4]")
+        .replace("mark(0, 4, 2)", "mark(Int.MAX - 1, Int.MAX, 2)");
+    let (error, _) = parity(&near_max);
+    let error = error.unwrap();
+    assert_eq!(error.code, "SHK-R001");
+    assert_eq!(error.span.start, near_max.find("i += step").unwrap());
+}
+
+#[test]
 fn increment_proof_is_independent_and_local() {
     use Shape2::*;
     // i < len <= Int.MAX: proven even from Int.MAX, where the guard fails.
@@ -434,6 +481,74 @@ fn native(p: &Program<core::Function>, disable: &str) -> Jit {
     let cfg = OptConfig::from_disable_list(disable).unwrap();
     let verified = ir::verify(p).unwrap();
     jit::compile_verified_with_opt(&verified, NativeOptConfig::default(), &cfg).unwrap()
+}
+
+/// The private latch advances by two, but a second edge enters the same
+/// header at 6 + q. Only the first entry is known to start at zero.
+fn inclusive_reentry(q: i64) -> Program<core::Function> {
+    let s = span();
+    program("main", |f| {
+        f.signature.params.clear();
+        let array = IrTy::Array(Box::new(IrTy::Bool));
+        let b0 = f.block(s, []);
+        let h = f.block(s, [(s, array.clone()), (s, IrTy::Int), (s, IrTy::Bool)]);
+        let body = f.block(s, []);
+        let out = f.block(s, []);
+        let again = f.block(s, []);
+        let done = f.block(s, []);
+        let edge = |target, args| Edge { target, args };
+        let branch = |condition, yes, no| Exit::Branch {
+            condition,
+            then_: edge(yes, vec![]),
+            else_: edge(no, vec![]),
+        };
+        let no = f.emit(b0, s, IrTy::Bool, Op::Literal(Literal::Bool(false)));
+        let yes = f.emit(b0, s, IrTy::Bool, Op::Literal(Literal::Bool(true)));
+        let bits = f.emit(b0, s, array.clone(), Op::Array(vec![no; 5]));
+        let zero = f.emit(b0, s, IrTy::Int, Op::Literal(Literal::Int(0)));
+        let bound = f.emit(b0, s, IrTy::Int, Op::Literal(Literal::Int(4)));
+        f.finish(b0, s, Exit::Jump(edge(h, vec![bits, zero, yes])));
+        let (a, i, first) = (f.param(h, 0), f.param(h, 1), f.param(h, 2));
+        let more = f.emit(h, s, IrTy::Bool, Op::Compare(Compare::Le, i, bound));
+        f.finish(h, s, branch(more, body, out));
+        let updated = f.emit(
+            body,
+            s,
+            array,
+            Op::Update {
+                source: a,
+                index: i,
+                value: yes,
+            },
+        );
+        let two = f.emit(body, s, IrTy::Int, Op::Literal(Literal::Int(2)));
+        let next = f.emit(body, s, IrTy::Int, Op::CheckedAdd(i, two));
+        f.finish(body, s, Exit::Jump(edge(h, vec![updated, next, first])));
+        f.finish(out, s, branch(first, again, done));
+        let delta = f.emit(again, s, IrTy::Int, Op::Literal(Literal::Int(q)));
+        let restart = f.emit(again, s, IrTy::Int, Op::CheckedAdd(i, delta));
+        f.finish(again, s, Exit::Jump(edge(h, vec![a, restart, no])));
+        f.finish(done, s, Exit::Return(i));
+    })
+}
+
+#[test]
+fn inclusive_loop_checks_the_lower_bound_on_reentry() {
+    for q in [-6, -4, -7, -8, -30] {
+        let p = inclusive_reentry(q);
+        for disable in MODES {
+            let jit = native(&p, disable);
+            let expected = if disable == "none" { (1, 1) } else { (0, 0) };
+            assert_eq!(jit.elided_checks(), expected, "q={q}, {disable}");
+            let result = jit.call(jit.function("main").unwrap(), None);
+            if q >= -6 {
+                assert_eq!(result.unwrap(), Literal::Int(6));
+            } else {
+                let d = result.unwrap_err();
+                assert_eq!((d.code, d.span), ("SHK-R007", span()), "q={q}, {disable}");
+            }
+        }
+    }
 }
 
 /// `counted` called from a zero-argument entry with `[1, 2, 3]`.

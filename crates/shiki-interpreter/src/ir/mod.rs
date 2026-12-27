@@ -217,6 +217,18 @@ pub struct Adt {
     pub affine: bool,
 }
 
+impl Adt {
+    /// Reserved types can carry runtime state absent from their Core fields.
+    /// In particular, rebuilding an @host handle from its Int loses the owner.
+    pub(crate) fn has_reserved_name(&self) -> bool {
+        // The package frontend qualifies user types in the root module as @::T.
+        let name = &self.item.name;
+        name.strip_prefix("@::")
+            .unwrap_or(name)
+            .starts_with(['@', '$', '<'])
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Shape {
     Record(Vec<Field>),

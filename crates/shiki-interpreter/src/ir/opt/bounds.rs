@@ -66,7 +66,7 @@ pub(crate) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// A strict upper bound. Only `counted_loops` certifies nonnegative starts.
+/// Only `counted_loops` certifies strict bounds, unit steps and nonnegative starts.
 /// Use `array` to select an array lane. Byte lengths never qualify.
 pub(crate) struct CountedLoop {
     pub header: usize,
@@ -77,7 +77,8 @@ pub(crate) struct CountedLoop {
     pub array: Option<ValueId>,
     #[cfg(not(target_family = "wasm"))]
     pub byte_bound: bool,
-    pub(crate) increments: Vec<ValueId>,
+    /// Checked addition and its stride, paired for the exact latch edge.
+    pub(crate) increments: Vec<(ValueId, ValueId)>,
     pub(crate) dynamic_start: bool,
 }
 
@@ -85,8 +86,8 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
     loop_headers(f, preds, false)
 }
 
-/// The versioner can additionally guard the actual counter on entry. It
-/// must verify that its private latch passes one of the recorded increments.
+/// The versioner can additionally guard the actual counter on entry and
+/// prove an inclusive bound and positive stride for its private latch.
 pub(crate) fn loop_headers(
     f: &Function,
     preds: &[Vec<usize>],
@@ -118,9 +119,13 @@ pub(crate) fn loop_headers(
         else {
             continue;
         };
-        let Some(Op::Compare(Compare::Lt, i, len)) = ops.get(condition) else {
+        let Some(Op::Compare(cmp, i, len)) = ops.get(condition) else {
             continue;
         };
+        let inclusive = guard_start && *cmp == Compare::Le;
+        if !inclusive && *cmp != Compare::Lt {
+            continue;
+        }
         let Some(position) = b
             .params
             .iter()
@@ -153,10 +158,18 @@ pub(crate) fn loop_headers(
                         init = true;
                         true
                     }
-                    Some((v, Op::CheckedAdd(x, one)))
-                        if x == i && matches!(ops.get(one), Some(Op::Literal(Literal::Int(1)))) =>
+                    Some((v, Op::CheckedAdd(x, stride)))
+                        if x == i
+                            && (inclusive
+                                || matches!(
+                                    ops.get(stride),
+                                    Some(Op::Literal(Literal::Int(1)))
+                                )) =>
                     {
-                        increments.push(v);
+                        // Only the private latch proves its stride positive.
+                        // Another checked addition can re-enter below zero.
+                        dynamic_start |= inclusive;
+                        increments.push((v, *stride));
                         true
                     }
                     _ if guard_start => {
@@ -183,7 +196,7 @@ pub(crate) fn loop_headers(
                 byte_bound: matches!(ops.get(len), Some(Op::ByteLength(_))),
                 #[cfg(not(target_family = "wasm"))]
                 array: match ops.get(len) {
-                    Some(Op::Length(a)) if sequences.contains(a) => Some(*a),
+                    Some(Op::Length(a)) if !inclusive && sequences.contains(a) => Some(*a),
                     _ => None,
                 },
                 increments,
@@ -407,7 +420,7 @@ pub fn proven_increments(f: &Function) -> BTreeSet<ValueId> {
         .flat_map(|(n, b)| b.instructions.iter().map(move |i| (i.result.id, n)))
         .collect();
     for l in loops {
-        for inc in l.increments {
+        for (inc, _) in l.increments {
             if let Some(&site) = defined_in.get(&inc)
                 && idom[site].is_some()
                 && dominates(l.body, site)

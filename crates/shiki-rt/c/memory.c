@@ -118,7 +118,25 @@ static Storage storage(const Header *h) {
 RT_STATIC_ASSERT(offsetof(Desc, refs) == SHIKI_LAYOUT_DESC_REFS && offsetof(Desc, arity) == SHIKI_LAYOUT_DESC_ARITY &&
                offsetof(Desc, static_depth) == SHIKI_LAYOUT_DESC_DEPTH && offsetof(Desc, alignment) == SHIKI_LAYOUT_DESC_ALIGN &&
                offsetof(Desc, kinds) == SHIKI_LAYOUT_DESC_KINDS && offsetof(Desc, name) == 16, "static Desc");
+// ABI v4 keeps Desc unchanged. An unused kind in a TYPED variant
+// identifies its schema. ROWS uses a tag word followed by raw scalar words.
+#define ENUM_ROW 255
+static int enum_rows(const Desc *d) {
+  return d && d->storage == ROWS && d->kinds[0] == ENUM_ROW;
+}
+static int enum_shape(const Desc *d) {
+  return d && d->storage == TYPED && d->arity < 8 && d->kinds[7] == ENUM_ROW;
+}
+static const char *enum_case(const char *schema, size_t tag) {
+  const char *entry = schema + 3;
+  while (tag--) entry += 9 + strlen(entry + 8);
+  return entry;
+}
 static const char *display_name(const Header *h) {
+  // A ROWS schema is binary. Only its active Slot has a variant name.
+  if (enum_rows(h->desc)) return "@enum";
+  if (enum_shape(h->desc) && h->desc->name)
+    return enum_case(h->desc->name, h->tag) + 8;
   if (h->desc && h->desc->storage == TYPED && !h->desc->name)
     return (const char *)(h->desc + 1);
   if (storage(h) == complex_lanes) return "Complex";
@@ -548,8 +566,16 @@ static void pack_fields(Frame *f, Header *h, Slot *slots, const U *ids,
 }
 static int compact(Storage k) { return k == ROWS || k == STRINGS || k == OPTIONS; }
 static Slot unpack_item(const Desc *d, Header *h, const void *p) {
+  if (enum_rows(d)) {
+    int64_t tag;
+    memcpy(&tag, p, 8);
+    const char *entry = enum_case(d->name, (size_t)tag);
+    return (Slot){.kind = VARIANT, .word = tag, .owner = h,
+                  .ptr = (const char *)p + 8, .u.len = (uint8_t)*entry};
+  }
   if (d->storage == ROWS)
-    return (Slot){.kind = RECORD, .owner = h, .ptr = p, .u.len = d->arity};
+    return (Slot){.kind = d->name && !*d->name ? VARIANT : RECORD,
+                  .owner = h, .ptr = p, .u.len = d->arity};
   if (d->storage == STRINGS) {
     const View *x = p;
     return (Slot){.kind = TEXT, .owner = x->owner, .ptr = x->ptr, .u.len = x->len};
@@ -1047,7 +1073,7 @@ static inline U depth(Slot v) {
   return composite_depth(v);
 }
 static U composite_depth(Slot v) {
-  if (v.kind == RECORD && v.owner && storage(v.owner) == ROWS) {
+  if ((v.kind == RECORD || v.kind == VARIANT) && v.owner && storage(v.owner) == ROWS) {
     const Desc *d = v.owner->desc;
     if (d->static_depth) return d->static_depth;
     U k;
@@ -1130,12 +1156,20 @@ static Slot project(Slot v, size_t i) {
   if (is_niche(v.kind)) {
     out.kind = v.inner;
     out.word = v.inner == VARIANT ? (int64_t)v.owner->tag : 0;
+    if (v.inner == VARIANT && enum_rows(v.owner->desc))
+      memcpy(&out.word, (const char *)v.ptr - 8, 8);
     out.owner = v.owner;
     out.ptr = v.ptr;
     out.u.len = v.u.len;
     return out;
   }
   if (v.kind == VARIANT && pair_storage(v)) return pair_part(v, i);
+  if (v.kind == VARIANT && v.owner && enum_rows(v.owner->desc)) {
+    const char *entry = enum_case(v.owner->desc->name, (size_t)v.word);
+    Slot field = {.kind = (uint8_t)entry[1 + i]};
+    memcpy(&field.word, (const char *)v.ptr + 8 * i, 8);
+    return field;
+  }
   if (storage(v.owner) == TYPED || storage(v.owner) == ROWS)
     return unpack_field(v.owner->desc, v.ptr, i);
   // Ordered prelude consumers see a balanced WgNode over a range of

@@ -13,6 +13,7 @@ mod escape;
 pub mod fusion;
 mod inline;
 pub mod metrics;
+mod rows;
 mod sroa;
 mod tco;
 
@@ -533,7 +534,19 @@ pub(crate) fn verify_with_inline_frames<'p>(
         }
         remaining.inline = false;
     }
-    verify_native_counted(program, &remaining)
+    if !config.escape_analysis {
+        return verify_native_counted(program, &remaining);
+    }
+    if rows::flatten(program) {
+        verify(program)?;
+    }
+    // CSE has forwarded the inlined return parameters. A mixed join
+    // can now feed the caller's switch without another aggregate copy.
+    let (_, folded) = verify_native_counted(program, &remaining)?;
+    for f in &mut program.functions {
+        sroa::native::run(f, &program.adts);
+    }
+    verify(program).map(|verified| (verified, folded))
 }
 
 /// Only the GPU VM and its standalone image consume fused intrinsics.

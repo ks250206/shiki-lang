@@ -15,7 +15,7 @@ const FLOAT32: i64 = 122;
 #[derive(Clone, Copy)]
 pub(super) struct Register {
     var: Variable,
-    ty: Type,
+    pub(super) ty: Type,
     pub(super) kind: i64,
 }
 
@@ -53,6 +53,53 @@ pub(super) fn registers(
                     kind,
                 },
             ))
+        })
+        .collect()
+}
+
+// Match the final mask only. The intermediate SSA values may have other
+// uses, and all source shift guards (including their spans) remain intact.
+pub(super) fn rotations(f: &Function) -> BTreeMap<ValueId, (ValueId, i64)> {
+    use Intrinsic::{IntBitAnd, IntBitOr, IntShl, IntShr};
+    let instructions = || f.blocks.iter().flat_map(|b| &b.instructions);
+    if !instructions().any(|i| matches!(i.op, Op::Intrinsic(IntShr, _))) {
+        return BTreeMap::new();
+    }
+    let ops: BTreeMap<_, _> = instructions().map(|i| (i.result.id, &i.op)).collect();
+    let literal = |id| match ops.get(&id) {
+        Some(Op::Literal(Literal::Int(n))) => Some(*n),
+        _ => None,
+    };
+    let binary = |id, op| match ops.get(&id) {
+        Some(Op::Intrinsic(kind, xs)) if *kind == op => Some((xs[0], xs[1])),
+        _ => None,
+    };
+    let masked = |id| {
+        let (x, y) = binary(id, IntBitAnd)?;
+        let mask = Some(i64::from(u32::MAX));
+        if literal(x) == mask {
+            Some(y)
+        } else {
+            (literal(y) == mask).then_some(x)
+        }
+    };
+    let rotate = |left, right| {
+        let (x, k) = binary(left, IntShl)?;
+        let (y, j) = binary(right, IntShr)?;
+        let k = literal(k)?;
+        // Arithmetic right shift is logical only on the zero-extended
+        // input. High bits on the left cannot survive the result mask.
+        let input = masked(y)?;
+        ((1..=31).contains(&k)
+            && literal(j) == Some(32 - k)
+            && (x == y || x == input || masked(x) == Some(input)))
+        .then_some((input, k))
+    };
+    instructions()
+        .filter_map(|i| {
+            let id = i.result.id;
+            let (a, b) = binary(masked(id)?, IntBitOr)?;
+            Some((id, rotate(a, b).or_else(|| rotate(b, a))?))
         })
         .collect()
 }
@@ -535,6 +582,22 @@ impl<M: Module> Slots<'_, '_, M> {
                 .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
             self.require(valid, fallback);
         }
+        // On the first taken inclusive edge 0 <= first <= bound. Prove
+        // even the *last* checked increment safe before writing anything.
+        // A positive step also proves bound + 1 fits, so existing exclusive
+        // length and affine endpoint guards apply without changing the loop.
+        let bound = if let Some(arg) = l.arrays.inclusive_stride {
+            let step = self.argument(arg);
+            let b = &mut self.body.b;
+            let positive = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, step, 0);
+            let (_, overflow) = b.ins().sadd_overflow(bound, step);
+            let fits = b.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
+            let valid = b.ins().band(positive, fits);
+            self.require(valid, fallback);
+            self.body.b.ins().iadd_imm_s(bound, 1)
+        } else {
+            bound
+        };
         for (&id, row) in &l.arrays.rows {
             let vars = row.kinds[..row.count]
                 .iter()
@@ -545,7 +608,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 .collect();
             promotion.rows.insert(id, vars);
         }
-        if let Some((id, _)) = l.arrays.carried {
+        for &id in l.arrays.carried.keys() {
             let data = self.load(id, PTR, I64);
             let owner = self.load(id, OWNER, I64);
             let borrowed = self.load(id, BORROWED, I32);
@@ -553,7 +616,7 @@ impl<M: Module> Slots<'_, '_, M> {
             self.require(unique, fallback);
             self.guard_row(owner, l.arrays.rows[&id], false, fallback);
             self.load_row(&promotion.rows[&id], data);
-            promotion.writeback = Some((id, data));
+            promotion.writeback.push((id, data));
         }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
             let (owner, data, len) = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
@@ -579,7 +642,15 @@ impl<M: Module> Slots<'_, '_, M> {
             for (_, offset) in l.arrays.offsets.iter().filter(|(a, _)| *a == source) {
                 self.guard_offset(offset, first, bound, len, fallback);
             }
-            let writable = if Some(source) == l.arrays.write {
+            // Borrowed views may share an owner without incrementing RC.
+            // Compare owners too, before entering any mutating clone.
+            for (&other, buffer) in &promotion.buffers {
+                if l.arrays.write.contains(&source) || l.arrays.write.contains(&other) {
+                    let distinct = self.body.b.ins().icmp(IntCC::NotEqual, owner, buffer.owner);
+                    self.require(distinct, fallback);
+                }
+            }
+            let writable = if l.arrays.write.contains(&source) {
                 let borrowed = self.load(source, BORROWED, I32);
                 let unique = self.unique_buffer(owner, data, borrowed);
                 // Header.len counts initialized children. Packed numeric
@@ -608,13 +679,21 @@ impl<M: Module> Slots<'_, '_, M> {
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
             let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
             if last {
-                b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
+                // AXPY consumes a prefix before the cloned header test.
+                let entry = l.blocks[&l.axpy.as_ref().map_or(l.first, |a| a.header)];
+                b.ins().brif(hit, entry, &[], fallback, &[]);
             } else {
                 self.require(hit, fallback);
             }
-            promotion
-                .buffers
-                .insert(source, version::Buffer { lane, data, len });
+            promotion.buffers.insert(
+                source,
+                version::Buffer {
+                    lane,
+                    owner,
+                    data,
+                    len,
+                },
+            );
         }
         if !l.arrays.invariants.is_empty() {
             for (&id, &(source, arg)) in &l.arrays.invariants {
@@ -1026,6 +1105,15 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(Intrinsic::StrByte, ref args) => {
                 self.indexed(i, args[0], args[1], reg.ty, failure)?
             }
+            Op::Intrinsic(Intrinsic::IntBitAnd, _) if self.rotations.contains_key(&d.id) => {
+                let (input, k) = self.rotations[&d.id];
+                let x = self.read(input);
+                let b = &mut self.body.b;
+                let word = b.ins().ireduce(I32, x);
+                let count = b.ins().iconst(I32, k);
+                let rotated = b.ins().rotl(word, count);
+                b.ins().uextend(I64, rotated)
+            }
             Op::Intrinsic(op, ref args) => return Ok(self.intrinsic(op, args)),
             Op::IsVariant(x, k) => {
                 let tag = self.tag(x, plan.values[&x]);
@@ -1073,6 +1161,84 @@ impl<M: Module> Slots<'_, '_, M> {
 }
 
 impl<M: Module> Slots<'_, '_, M> {
+    // Run inside the versioned header, after the ownership, layout and
+    // checked affine endpoint guards. Leave the iteration that exhausts
+    // the shared poll budget to the scalar latch, including its cleanup.
+    pub(super) fn axpy(&mut self, a: &simd::Axpy, budget: Variable) {
+        let first = self.read(a.index);
+        let bound = self.read(a.limit);
+        let alpha = self.read(a.alpha);
+        let resume = self.body.b.create_block();
+        let [dst, src] = a.slices.map(|(array, base)| {
+            let ptr = self.promoted.buffers[&array].data;
+            let offset = self.read(base);
+            let valid = self
+                .body
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, offset, 0);
+            self.require(valid, resume);
+            let b = &mut self.body.b;
+            let bytes = b.ins().imul_imm_s(offset, 8);
+            b.ins().iadd(ptr, bytes)
+        });
+        let b = &mut self.body.b;
+        let pairs = b.create_block();
+        let pos = b.append_block_param(pairs, I64);
+        // Compare actual address ranges, including the offset of a view.
+        // A partial overlap in either direction stays sequential.
+        let size = b.ins().imul_imm_s(bound, 8);
+        let dend = b.ins().iadd(dst, size);
+        let send = b.ins().iadd(src, size);
+        let left = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, dend, src);
+        let right = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, send, dst);
+        let disjoint = b.ins().bor(left, right);
+        let remaining = b.use_var(budget);
+        let room = b.ins().iadd_imm_s(remaining, -1);
+        let room = b.ins().uextend(I64, room);
+        let len = b.ins().isub(bound, first);
+        let count = b.ins().umin(room, len);
+        let count = b.ins().band_imm_s(count, -2);
+        let enough = b.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
+        let ok = b.ins().band(disjoint, enough);
+        let stop = b.ins().iadd(first, count);
+        let scale = b.ins().splat(F64X2, alpha);
+        b.ins().brif(ok, pairs, &[first.into()], resume, &[]);
+        b.switch_to_block(pairs);
+        self.count(std::mem::offset_of!(Counts, vector_checks_elided), 8);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let off = b.ins().imul_imm_s(pos, 8);
+        let to = b.ins().iadd(dst, off);
+        let from = b.ins().iadd(src, off);
+        let y = b.ins().load(F64X2, flags, to, 0);
+        let x = b.ins().load(F64X2, flags, from, 0);
+        // Separate roundings. Only the stored result exposes NaN bits.
+        let product = b.ins().fmul(scale, x);
+        let result = if a.subtract {
+            b.ins().fsub(y, product)
+        } else {
+            b.ins().fadd(y, product)
+        };
+        let nan = b.ins().fcmp(FloatCC::Unordered, result, result);
+        let mask = b.ins().bitcast(F64X2, flags, nan);
+        let canon = b.ins().f64const(Ieee64::NAN);
+        let canon = b.ins().splat(F64X2, canon);
+        let clean = b.ins().bitselect(mask, canon, result);
+        b.ins().store(flags, clean, to, 0);
+        let next = b.ins().iadd_imm_s(pos, 2);
+        let more = b.ins().icmp(IntCC::UnsignedLessThan, next, stop);
+        let done = b.create_block();
+        b.ins().brif(more, pairs, &[next.into()], done, &[]);
+        b.switch_to_block(done);
+        let used = b.ins().ireduce(I32, count);
+        let left = b.ins().isub(remaining, used);
+        b.def_var(budget, left);
+        self.define(a.index, stop);
+        self.body.b.ins().jump(resume, &[]);
+        self.body.b.switch_to_block(resume);
+    }
+
     // Vectorize only the products. Reassociation or FMA here would change
     // results. Re-enter the ordinary header for tails and all failed guards.
     pub(super) fn dot(&mut self, d: simd::Dot, failure: Block) -> Result<(), Error> {

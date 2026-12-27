@@ -227,6 +227,138 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn specialized_leaves_still_check_each_logical_entry() {
+    // The caller is deliberately too large to inline into the recursion.
+    // Its 48 calls have a constant guard and a runtime-varying operand.
+    let body = "  x = select_word(x, 1)\n".repeat(48);
+    for (frames, ok) in [(4, true), (3, false)] {
+        let src = format!(
+            r#"
+fn select_word(x: Int, k: Int) -> Int {{
+  if k == 1 {{ return x ^ 17 }} else {{ return x + k }}
+}}
+fn mix(seed: Int) -> Int {{
+  let mut x = seed
+{body}
+  x
+}}
+fn down(n: Int) -> Int {{
+  if n == 0 {{ mix(n) }} else {{ down(n - 1) }}
+}}
+fn main() effects {{ Console }} {{ println(down({})) }}
+"#,
+            CALL_DEPTH_LIMIT - frames
+        );
+        let run = compare(&src, |p| {
+            let mix = named(p, "mix");
+            assert_eq!(calls(mix), 0);
+            assert_eq!(
+                mix.blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+                    .count(),
+                48
+            );
+        });
+        if ok {
+            run.result.unwrap();
+            assert_eq!(run.output, b"0\n");
+        } else {
+            let d = run.result.unwrap_err();
+            assert_eq!(d.code, "SHK-R005");
+            assert_eq!(d.backtrace.unwrap().frames[0].function, "select_word");
+        }
+    }
+}
+
+#[test]
+fn specialized_rotations_leave_module_budget_for_later_callers() {
+    use ir::{
+        IrTy::{Bool, Int},
+        Literal,
+        core::{Compare, Edge, Exit},
+        intrinsic::Intrinsic::{IntBitAnd, IntBitOr, IntShl, IntShr},
+    };
+
+    let mut src = "fn rotate(x: Int, k: Int) -> Int { x }\n".to_owned();
+    let rotations = "  x = rotate(x, 7)\n".repeat(50);
+    // Four callers would exhaust MODULE at the original price. Keep adding
+    // callers after the unrelated one to exercise the module cap as well.
+    for n in 0..30 {
+        if n == 4 {
+            src.push_str("fn inc(x: Int) -> Int { x + 1 }\nfn later(mut x: Int) -> Int {\n");
+            src.push_str(&"  x = inc(x)\n".repeat(12));
+            src.push_str("  x\n}\n");
+        }
+        src.push_str(&format!(
+            "fn mix{n}(mut x: Int) -> Int {{\n{rotations}  x\n}}\n"
+        ));
+    }
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+
+    // Use the shipped frontend's guarded shift shape. The Rust frontend
+    // lowers shifts to prelude calls, which are deliberately never inlined.
+    let mut f = Function::new(named(&p, "rotate").signature.clone());
+    let s = f.signature.item.span;
+    let entry = f.block(s, [(s, Int), (s, Int)]);
+    let (x, k) = (f.param(entry, 0), f.param(entry, 1));
+    let mask = f.emit(entry, s, Int, Op::Literal(Literal::Int(4294967295)));
+    let word = f.emit(entry, s, Int, Op::Intrinsic(IntBitAnd, vec![x, mask]));
+    let width = f.emit(entry, s, Int, Op::Literal(Literal::Int(32)));
+    let j = f.emit(entry, s, Int, Op::CheckedSub(width, k));
+    let mut block = entry;
+    for count in [k, j] {
+        let next = f.block(s, []);
+        let trap = f.block(s, []);
+        let high = f.emit(block, s, Int, Op::Literal(Literal::Int(-64)));
+        let bits = f.emit(block, s, Int, Op::Intrinsic(IntBitAnd, vec![count, high]));
+        let zero = f.emit(block, s, Int, Op::Literal(Literal::Int(0)));
+        let valid = f.emit(block, s, Bool, Op::Compare(Compare::Eq, bits, zero));
+        let edge = |target| Edge {
+            target,
+            args: vec![],
+        };
+        f.finish(
+            block,
+            s,
+            Exit::Branch {
+                condition: valid,
+                then_: edge(next),
+                else_: edge(trap),
+            },
+        );
+        f.finish(
+            trap,
+            s,
+            Exit::Trap {
+                code: "SHK-R001".into(),
+                message: "invalid shift".into(),
+            },
+        );
+        block = next;
+    }
+    let l = f.emit(block, s, Int, Op::Intrinsic(IntShl, vec![word, k]));
+    let r = f.emit(block, s, Int, Op::Intrinsic(IntShr, vec![word, j]));
+    let joined = f.emit(block, s, Int, Op::Intrinsic(IntBitOr, vec![l, r]));
+    let result = f.emit(block, s, Int, Op::Intrinsic(IntBitAnd, vec![joined, mask]));
+    f.finish(block, s, Exit::Return(result));
+    *p.functions
+        .iter_mut()
+        .find(|f| f.signature.item.name == "rotate")
+        .unwrap() = f;
+
+    verify_aot(&mut p, &OptConfig::all()).unwrap();
+    assert_eq!(calls(named(&p, "later")), 0);
+    for n in 0..4 {
+        assert_eq!(calls(named(&p, &format!("mix{n}"))), 0);
+    }
+    assert_eq!(calls(named(&p, "mix29")), 50);
+}
+
+#[test]
 fn diamonds_have_bounded_growth() {
     let mut src = "fn f0(x: Int) -> Int { x + 1 }\n".to_owned();
     for i in 1..=120 {
@@ -297,5 +429,77 @@ fn main() effects { Console } {
     assert_eq!(
         run.result.unwrap_err().span.start,
         src.find("false").unwrap()
+    );
+}
+
+#[test]
+fn mixed_tags_and_carried_records_pass_only_the_selected_payload() {
+    let run = compare(
+        r#"
+struct Sample { v: Int }
+fn step(x: Int) -> Option[Int] {
+  if x % 3 == 0 { None } else { Some(x + 1) }
+}
+fn main() effects { Console } {
+  let mut s = Sample { v: 1 }
+  let mut sum = 0
+  for i in 0..<12 {
+    if let Some(x) = step(i) { s = Sample { v: s.v + x } }
+    sum += s.v
+  }
+  println(sum)
+}
+"#,
+        |p| {
+            let main = named(p, "main");
+            assert_eq!(calls(main), 0);
+            for b in &main.blocks {
+                assert!(!matches!(
+                    b.terminator.as_ref().unwrap().kind,
+                    ir::core::Exit::Switch { .. }
+                ));
+                assert!(
+                    !b.instructions
+                        .iter()
+                        .any(|i| matches!(i.op, Op::Record(_) | Op::Field(..) | Op::Variant(..)))
+                );
+            }
+        },
+    );
+    run.result.unwrap();
+    assert_eq!(run.counts.alloc_count, 0);
+}
+
+#[test]
+fn heap_payloads_survive_mixed_joins_and_error_cleanup() {
+    let run = compare(
+        r#"
+fn choose(n: Int) -> Result[String, String] {
+  if n == 2 { Err("bad" + "!") } else { Ok("hi" + "!") }
+}
+fn read(n: Int) -> Result[String, String] effects { Console } {
+  errdefer { println(9) }
+  let s = choose(n)?
+  Ok(s + s)
+}
+fn main() effects { Console } {
+  for i in 0..<3 { println(read(i)) }
+}
+"#,
+        |p| {
+            // The ? operator can take the selected payload straight from
+            // choose, including the error passed through errdefer.
+            let read = named(p, "read");
+            assert_eq!(calls(read), 0);
+            assert!(read.blocks.iter().all(|b| !matches!(
+                b.terminator.as_ref().unwrap().kind,
+                ir::core::Exit::Switch { .. }
+            )));
+        },
+    );
+    run.result.unwrap();
+    assert_eq!(
+        run.output,
+        b"Ok(\"hi!hi!\")\nOk(\"hi!hi!\")\n9\nErr(\"bad!\")\n"
     );
 }

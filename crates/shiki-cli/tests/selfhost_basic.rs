@@ -121,6 +121,87 @@ fn same(label: &str, native: &Output, expected: &Output) {
 }
 
 #[test]
+fn guarded_word_rotations_and_inclusive_bool_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = r#"import std.cli
+fn twist(x: Int, k: Int) -> Int {
+  let u = 4294967295 & x
+  4294967295 & ((u >> (32 - k)) | (u << k))
+}
+fn words(x: Int) effects { Console } {
+  println(twist(x, 0))
+  println(twist(x, 1))
+  println(twist(x, 31))
+  println(twist(x, 32))
+  println(((x >> 5) | (x << 27)) & 4294967295)
+  let u = x & 4294967295
+  println(((u >> 5) | (u << 27)) & 4294967295)
+  println(((u >> 5) | (u << 26)) & 4294967295)
+  println((u >> 5) | (u << 27))
+}
+fn mark(mut bits: Array[Bool], start: Int, n: Int, p: Int) -> Array[Bool] {
+  let mut m = start
+  while m <= n {
+    bits[m] = true
+    m += p
+  }
+  bits
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
+  let case = args[0].to_int().unwrap()
+  let bits = Array.filled(15, false)
+  match case {
+    0 => {
+      for x in [Int.MIN, Int.MAX, -1, -17, 0, 1, 4294967296, 4294967299] { words(x) }
+      for p in [2, 3, 7] { println(mark(Array.filled(15, false), 0, 14, p)) }
+      let alias = bits
+      println(mark(bits, 4, 14, 2))
+      println(alias)
+      println(mark(bits, 16, 14, 0))
+      println(mark(bits, 0, -1, -1))
+    },
+    1 => println(mark(bits, 0, 15, 3)),
+    2 => println(mark(bits, -1, 14, 2)),
+    3 => println(mark(bits, 1, 14, -2)),
+    4 => println(mark(bits, 15, 15, 0)),
+    5 => println(mark(bits, 1, 14, Int.MAX)),
+    6 => println(mark(bits, 1, Int.MAX, Int.MAX)),
+    7 => println(twist(-1, -1)),
+    8 => println(twist(1, 64)),
+    9 => println(twist(1, 33)),
+    _ => println(twist(1, case)),
+  }
+  Ok(())
+}
+"#;
+    fs::write(dir.join("guards.shiki"), src).unwrap();
+    let exe = build(dir, "guards");
+    for case in (0..=9).chain([65]) {
+        let arg = case.to_string();
+        let expected = interpreter(dir, "guards", &[&arg]);
+        assert_eq!(expected.status.success(), case == 0, "{expected:?}");
+        if case != 0 {
+            let code = if case <= 4 { "SHK-R007" } else { "SHK-R001" };
+            assert!(text(&expected.stderr).contains(code), "{expected:?}");
+        }
+        let native = run(Command::new(&exe).current_dir(dir).arg(&arg));
+        same(&arg, &native, &expected);
+    }
+    let clif = run(Command::new(compiler()).current_dir(dir).args([
+        "build",
+        "guards.shiki",
+        "--emit",
+        "clif",
+    ]));
+    assert!(clif.status.success(), "{clif:?}");
+    // Only the two interior counts and the complementary masked right
+    // rotation qualify. The other shifts must retain their full Int result.
+    assert_eq!(text(&clif.stdout).matches(" = rotl ").count(), 3);
+}
+
+#[test]
 fn programs_match_the_interpreter() {
     compare_programs(PROGRAMS);
 }
@@ -216,29 +297,78 @@ fn compact_map_and_set_keys_do_not_pin_the_source_array() {
     );
 }
 
+fn measure_loop(dir: &Path, name: &str, source: &str) -> (String, (u64, u64, u64)) {
+    fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+    let exe = build(dir, name);
+    let out = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
+    assert!(out.status.success(), "{out:?}");
+    let counts = text(&out.stderr);
+    let count = |key| native_count(&counts, key);
+    assert_eq!(count("alloc_count="), count("free_count="), "{counts}");
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count="),
+        "{counts}"
+    );
+    (
+        text(&out.stdout),
+        (
+            count("alloc_count="),
+            count("retain_count="),
+            count("frame_count="),
+        ),
+    )
+}
+
+#[test]
+fn scalar_wrappers_and_unwraps_have_constant_native_cost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let sources = [
+        r#"newtype Pos = Int where self >= 0
+fn step(s: Pos) -> Pos {
+  let n = s.value() + 1
+  if n >= 0 { Pos.try_from(n).unwrap() } else { s }
+}
+fn main() effects { Console } {
+  let mut x = Pos.try_from(0).unwrap()
+  let mut sum = 0
+  for _ in 0..<1000 {
+    x = step(x)
+    sum += x.value()
+  }
+  println(sum)
+}"#,
+        r#"fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new().insert(0, 0)
+  let mut sum = 0
+  for _ in 0..<1000 {
+    m = m.insert(0, m.get(0).unwrap() + 1)
+    sum += m.get(0).unwrap_or(-1)
+  }
+  println(sum)
+}"#,
+    ];
+    for source in sources {
+        let measure = |n: u64| {
+            let (answer, counts) =
+                measure_loop(dir, "loop", &source.replace("1000", &n.to_string()));
+            assert_eq!(answer.trim(), (n * (n + 1) / 2).to_string());
+            counts
+        };
+        assert_eq!(measure(1000), measure(10), "{source}");
+    }
+}
+
 #[test]
 fn existing_map_updates_allocate_no_frames_or_objects() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let program = include_str!("../../../benchmarks/collections/map_accumulate.shiki");
-    let measure = |name: &str, source: &str| {
-        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
-        let exe = build(dir, name);
-        let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
-        assert!(o.status.success(), "{o:?}");
-        let stderr = text(&o.stderr);
-        let count = |field| native_count(&stderr, field);
-        assert_eq!(count("alloc_count="), count("free_count="));
-        (
-            text(&o.stdout),
-            count("alloc_count="),
-            count("frame_count="),
-        )
-    };
-    let (_, allocs, frames) = measure("initial", &program.replace("400000", "997"));
-    let (answer, total, calls) = measure("updates", program);
+    let (_, initial) = measure_loop(dir, "initial", &program.replace("400000", "997"));
+    let (answer, updates) = measure_loop(dir, "updates", program);
     assert_eq!(answer.trim(), "575828121");
-    assert_eq!((total, calls), (allocs, frames));
+    assert_eq!(updates, initial);
     // The first pass creates eight detached keys. Every later substring
     // and every hit must cost zero additional allocated objects or frames.
     let keys = r#"fn main() effects { Console } {
@@ -250,10 +380,10 @@ fn existing_map_updates_allocate_no_frames_or_objects() {
       }
       println(m.get("ACGTGA"))
     }"#;
-    let (_, allocs, frames) = measure("keys", &keys.replace("8000", "8"));
-    let (answer, total, calls) = measure("views", keys);
+    let (_, initial) = measure_loop(dir, "keys", &keys.replace("8000", "8"));
+    let (answer, updates) = measure_loop(dir, "views", keys);
     assert_eq!(answer.trim(), "Some(1000)");
-    assert_eq!((total, calls), (allocs, frames));
+    assert_eq!(updates, initial);
 }
 
 fn compare_programs(programs: &[(&str, &str)]) {

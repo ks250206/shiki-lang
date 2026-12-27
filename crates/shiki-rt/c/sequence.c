@@ -327,6 +327,19 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   }
   if (b.u.len > SIZE_MAX - a.u.len) return -1;
   size_t n = a.u.len + b.u.len;
+  /* Keep a partial line plus the next chunk byte-addressable. Copy only
+     the visible ranges, even for overlapping views of the same owner.
+     Bound copying to twice the appended length: repeated small appends
+     switch to the geometrically growing integer buffer below. */
+  if (a.kind == BYTE_ARRAY && b.kind == BYTE_ARRAY && a.u.len <= b.u.len) {
+    Header *h = allocate_text(f, n);
+    if (!h) return -1;
+    if (a.u.len) rt_copy(f->counts, h->fields, a.ptr, a.u.len);
+    rt_copy(f->counts, (char *)h->fields + a.u.len, b.ptr, b.u.len);
+    if (a.owner && !unique(a.owner)) cow(f->counts, a.u.len);
+    f->slots[s->dst] = (Slot){.kind = BYTE_ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+    return 1;
+  }
   if (a.u.len && compact(storage(a.owner)) && storage(a.owner) == storage(b.owner) &&
       element_matches(a.owner->desc, array_item(b, 0))) {
     Header *h = a.owner;
