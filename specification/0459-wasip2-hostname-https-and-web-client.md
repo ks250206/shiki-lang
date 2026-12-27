@@ -80,10 +80,33 @@ port      = 1..65535 の十進 ASCII 数字列、符号と先頭ゼロなし
    `Network.sockets` や `Network.dns` を有効にしない。
    `snapshot` で読み取った同一内容をビルド・実行に使い、Core キャッシュ取得後に
    整数定数として埋め込む。公開済み成果物の権限変更には再ビルドが必要。
-4. ゲストも同じ文法で検査し、**同じ正規形を照合と送信用 authority の両方に使う**。
+4. ゲストも同じ文法で検査する。**照合キーには既定ポートも含める**。
    HTTPS は種別 6 の完全一致だけを許す。`network`、`dns`、`http`、TCP ハンドル、
    受信リクエストの authority は代用できない。逆に 6 は平文 HTTP、DNS、TCP、UDP、
    TLS ソケット、待受を許可しない。同名同ポートを両スキームで許すには別々の許可が要る。
+
+### 照合キーと送信用 authority
+
+[Wasmtime 51 の HTTP 実装](https://github.com/bytecodealliance/wasmtime/blob/v51.0.0/crates/wasi-http/src/p2/http_impl.rs)
+は既定で authority をそのまま Host に写す。許可を確認したホストと実効ポートから
+送信用 authority を組み立て、[web_connect](../crates/shiki-interpreter/src/host/web.rs)
+と [url_authority](../crates/shiki-syntax/std/web.shiki) に合わせて、次の経路では
+明示された既定ポートも省く。呼び出し側から Host を渡して補正しない。
+
+| 経路と入力 | 照合キー | `$set-authority` と Host |
+| --- | --- | --- |
+| 全 HTTPS 経路で `https://API.test` または `https://api.test:443` | `api.test:443` | `api.test` |
+| 全 HTTPS 経路で `https://api.test:8443` | `api.test:8443` | `api.test:8443` |
+| fetch / fetch_at で `http://Plain.Example.org/` または `http://plain.example.org:80/` | `plain.example.org:80` | `plain.example.org` |
+| fetch / fetch_at で `http://plain.example.org:8080/` | `plain.example.org:8080` | `plain.example.org:8080` |
+
+HTTP の fetch / fetch_at では種別 5 のポリシー側と URL 側のホスト名をともに
+ASCII 小文字化して比較する。ポートは完全一致。`{"http":["Plain.Example.org:80"]}`
+は表の 80 番の両 URL と `web.request("Plain.Example.org:80", req)` を許可する。
+数値 HTTP の fetch も 80 を省き、IPv6 の角括弧は残す。種別 1 は数値完全一致のまま。
+従来のスキームなしの平文呼び出しは引き続き大文字小文字を含め完全一致とし、
+送信にも明示ポートを残す。平文の仮想クライアントと `client_request*` もこれに従う。
+照合キーは仮想枠の再検査にも使い、送信用に短縮した値を照合に戻さない。
 
 | 項目 | 14.9b での契約 |
 | --- | --- |
@@ -106,11 +129,33 @@ port      = 1..65535 の十進 ASCII 数字列、符号と先頭ゼロなし
 | P1 の `snapshot(..., false)` に有効な非空リスト | `invalid policy: network requires --target wasip2` |
 | 別ターゲット `component` の `Library::parse` に非空リスト | `invalid policy: a component library cannot use 'https_hosts'` |
 
-既存の `http` の検査・大文字小文字・明示ポート規則は変えない。
-[policy_cli.rs](../crates/shiki-cli/src/policy_cli.rs) の静的な権限照合でも、
-P2 の `Http.*`・`web.request`・`fetch` 系の既知の HTTPS 宛先は `https_hosts` だけに
-照合する。動的宛先は未確定と報告する。現状の `network.tls` に対する `via_http` 判定で
-固定 API を許可済みと表示してはならない。最終判断は常にゲスト内で行う。
+### shiki policy の静的検査
+
+[policy_cli.rs](../crates/shiki-cli/src/policy_cli.rs) にも同じ規則を適用する。
+実行時には静的な検査結果にかかわらずゲストが各宛先を照合する。
+
+1. P2 の `PolicyGrants::from_json` は検証済みの `https_hosts` を正規化した集合に
+   取り込み、`has_any_network`、`fallback_effect_requirement("Network")` の
+   フィールド一覧と `effect.Network` の判定に含める。
+2. 組み込みと標準ラッパーの `policy_fields` を揃える。Http.get/post/request/connect、
+   web.request は第 1 引数、web.fetch/fetch_at は第 2 引数から宛先を取る。
+   P2 で HTTPS が確定したものは `https_hosts` だけ、平文は `network` と `http`、
+   どちらもあり得る場合は 3 項目を候補とする。共有の `network.connect` 分岐で
+   TCP にまで権限を広げない。send/disconnect はハンドル操作として扱う。
+3. `shiki policy check --target wasip2` は許可照合より先に
+   `unsupported_operation_reason` で `Https.request`、`Https.get`、`Https.connect`、
+   `web.https`、`web.https_stream`、`web.client_https`、`web.client_https_at` を
+   引数の静的判定可否によらず拒否する。
+   ビルドの SHK-B001 と同じ IP 固定不可の理由を示し、policy check は既存の
+   `target_unsupported_operation` と非ゼロ終了を使う。`network.tls` の
+   `via_http` と動的な宛先に対する同様の代替判定を適用しない。
+4. `GrantUsage` に HTTPS の使用済みキー集合と全件候補フラグを分けて持つ。
+   リテラルは照合したキーだけを記録し、不一致は `denied_target`。
+   HTTP の fetch は一致した元の許可表記を記録する。動的宛先は候補の許可が
+   なければ `missing_capability`、あれば未確定の警告とし、該当する集合だけを
+   全件候補にする。効果しか分からない場合は HTTPS も全件候補とする。
+   `collect_unused_grants` は全件候補でない未使用の各 `https_hosts[host:port]`
+   を `unusedGrants` に出す。固定 API の拒否で HTTPS を使用済みにしない。
 
 ## 呼び出し契約
 
@@ -141,6 +186,13 @@ ADR 0337 の `pub [async] fn handle` を公開する `wasi:http/incoming-handler
 連結だけ。前者はポート 443 でも平文。後者に末尾の `/` も付けない。
 `http://`、完全 URL、未知スキーム、壊れた HTTPS を平文として再試行しない。
 パスとクエリは独立した `path` に渡す。完全 URL は `web.fetch` 系で扱う。
+
+低水準 API は引数の符号化成功後、先頭の 8 バイトが厳密に `https://` なら
+HTTPS として authority を検査する。文法違反（IP、パス付きなど）は 0
+（`network operation failed: OP`）、有効で許可なしは 1（`permission denied: OP`）。
+接頭辞が一致しなければ従来どおり入力全体を平文の許可に完全一致で照合する。
+`HTTPS://host`、`http://host:80`、`ftp://host` は合法な平文キーに一致せず
+すべて 1。スキームを取り除かず、どの場合も拒否時の送信は 0 回。
 
 **仮想クライアントの寿命**。connect は DNS、TCP、TLS を開始せず、接続可能性や
 証明書の有効性は最初の send まで分からない。各 send は独立した
@@ -180,7 +232,7 @@ ADR 0337 の `pub [async] fn handle` を公開する `wasi:http/incoming-handler
 | `client_https(client, name, a, req)`、`client_https_at(client, name, a, req, now_ms)` | SHK-B001 | SHK-B001 | 初回から IP 固定。共有ループに入る前に拒否 |
 | `stream_options()`、`StreamResponse.header`、`event_source`、`event_source_limit`、`EventSource.last_event_id` | 純粋 | 純粋 | 値の構築・参照だけ。HTTP 本文ハンドルを取得する機能は含まない |
 | `request_stream`、`send_stream`、`https_stream`、`start_upload`、`finish_upload`、`upload`、`abort_stream` | SHK-B001 | SHK-B001 | [ADR 0383](0383-http-streaming-and-sse.md) の本文操作は #832 へ。https_stream の IP 固定要件も残る |
-| HTTP 本文の `next_event` | SHK-B001 | SHK-B001 | SSE の逐次受信は #832。関数自体は Io.read を使うため #830 の通常の TcpStream に対する読み取りを一律拒否しない |
+| `next_event(source)` | Io.read に従う | Io.read に従う | 単独では拒否しない。通常の TcpStream は #830 の読み取り対応範囲に従う。HTTP の SSE では本文を生成する request_stream 等の呼び出し位置で SHK-B001（#832 へ延期） |
 
 `web.request`、`web.send` は status、headers、body を組み直すだけで、自動転送、
 展開、Cookie 保存はしない。設定付きの 4 関数は `Result[web.FetchResult, String]`
@@ -214,7 +266,7 @@ WebSocket upgrade、`Http.stream_*`、`Https.stream_listen`、`Tcp.listen`、
 
 1. ゲストで引数を符号化し、宛先を検査して許可を照合する。続いてメソッド、
    ターゲット、ヘッダー、本文長を検査する。すべて通るまで WIT の fields や
-   request を作らず、ホストへの送信は 0 回。検査に使った値をそのまま送る。
+   request を作らず、ホストへの送信は 0 回。送信用 authority は上記の表に従う。
 2. メソッドは GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS の完全一致。
    ターゲットは先頭が単一の `/` の origin-form、クエリ込み 1..65,536 バイト。
    `//` 始まり、絶対 URL、バックスラッシュ、`#`、空白・制御文字、DEL、非 ASCII、
@@ -242,15 +294,26 @@ WebSocket upgrade、`Http.stream_*`、`Https.stream_listen`、`Tcp.listen`、
 は 3xx を応答として返す。WIT に自動追従を無効にするスイッチはない。
 勝手に転送するホストはこの契約を満たさず、ゲストから隠れた転送を検査できない。
 
-- `web.fetch` と `fetch_at` は HTTP(S) の階層 URL を受け取る。
-  [std.url](../crates/shiki-syntax/std/url.shiki) の `parse` は入力 8,192 バイトまで。
-  `url.parse` と `url.resolve` はホストを小文字化しポートを整数化するため、
-  **初期 URL と authority を含む Location は変換前にも検査**する。
-  スキームは ASCII 大文字小文字を無視。userinfo、非 ASCII の authority、
-  空ポート、先頭ゼロを拒否。HTTPS は上記の名前規則、HTTP は ADR 0337 の
-  宛先を使い、既定ポートはそれぞれ 443 と 80。URL の空パスは `/`、
-  fragment は送信しない。HTTP の名前は小文字化して明示ポートを補い `http` に照合する。
-  ホスト名を解決して別の数値許可に読み替えない。明示的な数値 HTTP はそのまま送る。
+`web.fetch` と `fetch_at` は HTTP(S) の階層 URL を受け取る。初期 URL と
+Location（`//host/path` を含む）での検査順は次のとおり。失敗した時点で停止する。
+
+1. 小文字化・ポート整数化で元の表記が失われるため、入力の authority を変換前に
+   保存する。この時点では診断しない。[std.url](../crates/shiki-syntax/std/url.shiki)
+   の parse（入力 8,192 バイトまで）または resolve が失敗したら、その構文エラーを返す。
+   相対参照に authority がなければ検証済みのものを継承する。
+2. `validate_http_url` の順でスキーム、userinfo、ホスト、ターゲットを検査する。
+   スキームは ASCII 大文字小文字を無視し、`HTTPS://api.test/` は有効。
+   他のスキームは `unsupported URL scheme`。HTTPS で userinfo と IPv4 が
+   共存すれば `URL userinfo is not allowed` を優先する。空パスは `/`、fragment は送信しない。
+3. HTTPS で `is_ip_host` が真（通常の IPv4 または角括弧付き IPv6）なら
+   `HTTPS requires a DNS hostname`。次に保存した生の authority を検査し、
+   非 ASCII、空ポート、先頭ゼロ、HTTPS の短縮数値表記などの追加違反は
+   `invalid URL authority`。以上の ADR 0384 のエラーをこの汎用エラーで覆わない。
+4. 既定ポートは HTTPS が 443、HTTP が 80。転送時には以下のオリジン制限を適用し、
+   各送信で照合キーを再構成する。HTTP の名前を DNS で数値許可に読み替えない。
+
+設定とホップ間の処理は次の規則に従う。
+
 - `ClientOptions.proxy` は P2 の直接送信権限の対象外。値の構築時は ADR 0384 と
   同じ構文検証を行う。実行時に再検証し、Some なら送信前に HTTPS では
   `Err("HTTPS via HTTP proxy (CONNECT tunnel) is not supported")`、HTTP では
@@ -317,6 +380,11 @@ WebSocket upgrade、`Http.stream_*`、`Https.stream_listen`、`Tcp.listen`、
    Http.request に渡す前に専用経路で追加の入力制限を検査する。解決済みの標準モジュールに限定し、
    ユーザーの同名関数を書き換えない。現状の `wasm_source(key, wasi)` の bool だけでは
    P1 と P2 を区別できないため、選択とキャッシュキーにターゲットを反映する。
+   `auto_decompress` は実行時オプションなので、既定の false でも `web.fetch` から
+   `maybe_decompress` を経て `gzip_decompress_limit` への経路がビルド時に残る。両 world で
+   [ADR 0414](0414-domain-split-provider-wasm.md) の圧縮プロバイダーを静的リンクする
+   （単独なら `shiki_providers_compress.wasm`、必要に応じフル版）。
+   web.request/send だけの利用にこの依存を加えない。
 2. [shapes](../compiler/shapes.shiki) の WASI 操作表と
    [wasmgc](../compiler/wasmgc.shiki) の import 収集・`check_preview1_network`
    に connect/send/disconnect を加える。[wasi_host](../compiler/wasi_host.shiki)
@@ -330,10 +398,12 @@ WebSocket upgrade、`Http.stream_*`、`Https.stream_listen`、`Tcp.listen`、
    Http.request と同じ。再開時に二重送信しない。
 4. [wasip2.rs](../crates/shiki-cli/src/backend/wasip2.rs) の `shiki_Http.*` 検出を
    維持し、[http.wat](../crates/shiki-cli/src/backend/wasip2/http.wat) に仮想枠と
-   共通の宛先検査を置く。`$begin` 後にポリシーを展開し、`$lookup` と同じ長さ・
-   バイト一致を要求する。5 スロットの `$http` で `$set-scheme` に
-   Some(HTTP=0) または Some(HTTPS=1) を渡し、`$set-authority` に接頭辞なしの
-   許可済み宛先、`$set-path` にターゲットを渡す。既存の
+   共通の宛先検査を置く。`$begin` 後にポリシーを展開し、照合キーを `$lookup` で
+   完全一致させる。平文 fetch / fetch_at のみ、解決済みの標準ライブラリからの
+   呼び出しを専用の内部入口で区別し、種別 5 の比較時にホスト部分を ASCII 小文字化する。
+   公開 API、5 スロットの引数、診断上の名前 Http.request は共通とする。
+   `$http` で `$set-scheme` に Some(HTTP=0) または Some(HTTPS=1)、
+   `$set-authority` に表の送信用 authority、`$set-path` にターゲットを渡す。既存の
    [imports.wat](../crates/shiki-cli/src/backend/wasip2/imports.wat) と
    [command.wit](../crates/shiki-cli/src/backend/wasip2/command.wit) で足りる。
    HTTPS だけで socket、名前検索、CLI 環境、追加の TLS import を要求しない。
@@ -372,6 +442,15 @@ future・応答の順に所有しているものだけを 1 回解放する。�
 プロキシの単一応答を再利用する。仮想クライアントには body を持たせない。
 16 MiB 超の逐次処理、アイドル期限、SSE はその段階で検証する。
 
+### Phase 2 から Wave 3 統合への引き継ぎ
+
+- [wasm_matrix_run.py](../scripts/wasm_matrix_run.py) の `WASI_GRANTS` に
+  `https_hosts` を追加し、生成された P2 用ポリシーに許可が残ることを両 world で検証する。
+  P1 の非対応試験には P2 用ポリシーを渡さない。
+- HTTP リファレンスの [日本語版](../docs/src/content/docs/reference/http.md) と
+  [英語版](../docs/src/content/docs/en/reference/http.md) に同じ権限例と
+  既定ポート、IP 固定の拒否、仮想接続、転送制限、ホストの責任範囲を反映する。
+
 ## 受け入れ条件（実装後に実施）
 
 [既存の HTTP・ソケット試験](../crates/shiki-cli/tests/wasi_http_sockets.rs)、
@@ -381,6 +460,22 @@ future・応答の順に所有しているものだけを 1 回解放する。�
 
 ### 外部ネットワークを使わない TLS 試験
 
+試験専用ホストは `crates/shiki-wasip2-https-test-host/` に置く。
+[component-helper](../crates/shiki-component-helper/Cargo.toml) と同様に
+独立した `[workspace]` と Cargo.lock を持ち、[ルート](../Cargo.toml) の
+`workspace.exclude` に加える。配布物、通常ビルド、ルート Cargo.lock に含めない。
+`wasmtime`、`wasmtime-wasi`、`wasmtime-wasi-http` はいずれも `=51.0.0` に固定し、
+CI の CLI と HTTP の処理・フック API を揃える。別用途の component-helper の
+エンジン版には追随しない。CLI 更新時はこの固定と Host の挙動を同時に再検証する。
+
+[ci.yml](../.github/workflows/ci.yml) の `linux-wasi-test-build` で依存を
+事前取得し、独立 manifest から `--locked --offline` で一度ビルドする。
+実行ファイルを試験専用 artifact として渡し、`selfhost-wasi` の両 shard で
+取得して該当の nextest から起動する。ホストの欠落をスキップ扱いにしない。
+`audit` ジョブの [scripts/audit.py](../scripts/audit.py) に
+`crates/shiki-wasip2-https-test-host/Cargo.lock` を登録し、component-helper と同じ
+RustSec 検査、警告・除外の検査、依存数と SHA-256 の記録を行う。
+
 [CI が固定する Wasmtime 51.0.0](../.github/actions/install-wasmtime/action.yml)
 の既定送信処理は組み込みの Web PKI ルートを使う。環境変数で自己署名 CA を
 追加できると仮定しない。次の二経路を必須とする。
@@ -388,10 +483,14 @@ future・応答の順に所有しているものだけを 1 回解放する。�
 - テスト専用の Wasmtime 51 ホストで実際のコンポーネントをロードする。
   [WasiHttpHooks::send_request](https://github.com/bytecodealliance/wasmtime/blob/v51.0.0/crates/wasi-http/src/ctx.rs)
   で送信回数と authority を記録し、テスト名 `api.test`、`other.test`、
-  `xn--bcher-kva.test` だけを
+  `xn--bcher-kva.test`、平文用の `plain.example.org` だけを
   ループバックに割り当てる。別プロセスのローカル TLS サーバーを
-  `127.0.0.1:0` に bind し、確定ポートを許可に渡す。443 省略試験ではホスト側で
-  論理 443 をそのポートに割り当て、受け取った authority を検証する。
+  `127.0.0.1:0` に bind する。ホストは論理ポート 443 と 8443 の接続先だけを
+  テスト用ポートに向け、URI、SNI、Host を書き換えない。平文も別のループバック
+  サーバーに 80 と 8080 を割り当てる。両 world で「照合キーと送信用 authority」の
+  表の各入力を個別に実行し、フックの
+  authority とサーバーが受信した唯一の Host 値を完全一致で検査する。
+  443 省略と明示 443 はともに `api.test`、8443 は `api.test:8443` とする。
   一時 CA と SAN に api.test と xn--bcher-kva.test を持つ短命証明書を生成し、ホスト内の試験用 rustls
   ストアだけに CA を登録する。実際に TLS を確立し、SNI、Host、本文をサーバーで
   照合する。誤った SAN と別 CA も試す。自動転送・検証無効化・外部 DNS・
@@ -399,11 +498,14 @@ future・応答の順に所有しているものだけを 1 回解放する。�
 - 標準の `wasmtime run -S http` と `wasmtime serve -S cli=n` でも
   `localhost` のループバック TLS を試す。localhost の SAN と未信頼 CA を使い、
   TLS 到達後の検証失敗と平文再試行 0 件を確認する。接続失敗だけでは合格にしない。
-  試験専用ホストはルートワークスペース外で依存を固定・事前キャッシュして
-  オフライン実行する。配布物、通常ビルド、ルート Cargo.lock に追加しない。
+
+### 判定表
 
 | 対象 | 入力と観測する結果 |
 | --- | --- |
+| policy check | HTTPS 単独の許可、許可漏れ、動的 URL、未使用の別ポート、大文字小文字が混在する平文許可を検査。固定 API は http と https_hosts の併記でも `target_unsupported_operation`。 |
+| 両方・診断順 | 低水準の `HTTPS://host`、`http://host:80`、未知スキームは 1、`https://host/` は 0。fetch では大文字 HTTPS を受理し、userinfo 付き IP、IP 単独、先頭ゼロのポートでそれぞれ上記の別のエラーと送信 0 回を確認。 |
+| wasip2:http・圧縮 | web.fetch を呼ぶ handle を圧縮プロバイダー込みでリンクし、未解決 import がないことを確認。同一成果物で実行時の auto_decompress を切り替え、false は gzip の生バイト、true は展開済み本文を返す。 |
 | 両方・成功 | 名前のみ、大小文字、明示 443、非標準ポート、ASCII の xn-- 名。Http.get の UTF-8、Http.post と Http.request の 201・重複ヘッダー・バイナリ 0/255・クエリ、web.request の GET/POST、4xx と 3xx の非追従を実測。HTTPS 単独で socket・DNS import なし。 |
 | 両方・拒否 | なし、空、http のみ、network と dns のみ、別名・別ポート・サブドメイン、HTTPS 許可だけで平文。正確な OP の拒否とホスト送信 0 回。connect 自体の拒否も確認。許可と拒否を同じ Core キャッシュで再ビルドし、以前の成果物は元の判定を維持。 |
 | 両方・入力 | 数値・短縮 IPv4、IPv6、Unicode、末尾ドット、空ラベル、64 バイトラベル、254 バイト名、0・65536・先頭ゼロ、URL、重複、未知キー、CA・pin・型違いはポリシーで SHK-I005。実行引数の不正、Host 混入、CR/LF、CONNECT、origin-form 違反、101 ヘッダー、65,537 バイト、本文の 256 は送信 0 回。 |
