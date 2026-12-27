@@ -264,7 +264,7 @@ CORE_ROUTE = {"command": "build", "target": "native", "requestedPipeline": "core
 
 def native_route(trace, executable):
     """Two independent facts: what the compiler recorded, and what the binary is. Returns
-    (route, problem). `--pipeline auto` succeeds with a bundled interpreter, so an exit status of 0
+    (route, problem). `--pipeline legacy` succeeds with a bundled interpreter, so an exit status of 0
     says nothing about the Core path."""
     lines = trace.read_text(encoding="utf-8").splitlines() if trace.is_file() else []
     try:
@@ -389,19 +389,17 @@ def wasi_grants(policy, base):
             for arg in (f"--dir={root}::/{name}", f"--env=SHIKI_WASI_{name.upper()}={fd}")]
 
 
-# The ES host is not part of the published module. These are the files that `shiki run` unpacks.
+# Keep the relative imports of the ES host, including the compute and format providers.
 BACKEND = ROOT / "crates/shiki-cli/src/backend"
-ES_HOST = {"javascript/fmath.mjs": "javascript/fmath.mjs", "javascript/regex.mjs": "javascript/regex.mjs",
-           **{f"wasmgc/{n}.mjs": f"wasmgc/{n}.mjs" for n in ("host", "crypto", "json", "regex")},
-           "wasmgc/run.mjs": "wasmgc.js"}
 
 
 def unpack_es_host(work):
-    for name, origin in ES_HOST.items():
-        path = work / "es-host" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(BACKEND / origin, path)
-    return work / "es-host/wasmgc/run.mjs"
+    for folder in ("javascript", "wasmgc"):
+        destination = work / "es-host" / folder
+        destination.mkdir(parents=True, exist_ok=True)
+        for module in (BACKEND / folder).glob("*.mjs"):
+            shutil.copyfile(module, destination / module.name)
+    return shutil.copyfile(BACKEND / "wasmgc.js", work / "es-host/wasmgc/run.mjs")
 
 
 def with_trap(outcome, report, source):

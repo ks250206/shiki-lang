@@ -211,7 +211,7 @@ class RunnerFailures(unittest.TestCase):
             with patch.object(apps, "wasm_problem", damage or real):
                 row = apps.Runner(CLI, STAGE2).direct("wasm-gc", self.app, self.work)
             self.assertEqual(row["status"], status, row)
-        self.assertIn("CompileError", row["differences"]["stderr"]["actual"])
+        self.assertIn("error[SHK-B002]: failed to compile WasmGC module", row["differences"]["stderr"]["actual"])
 
     # --- WASI policy and exit status ---
 
@@ -400,16 +400,19 @@ class RunnerFailures(unittest.TestCase):
         self.assertIn("wasmtime", row["reason"])
 
     @unittest.skipUnless(BUILT, "needs a built Stage 2")
-    def test_real_auto_build_of_a_refused_program_is_a_route_mismatch(self):
+    def test_real_native_refusal_and_explicit_legacy_bundle(self):
         source = self.root / "fallback.shiki"
-        # Not supported by Native Core on the recorded baseline. #657 will need another example here.
-        apps.write_text(source, "fn main() effects { Console } { println([1, 2, 3, 4].windows(2).len()) }\n")
-        app = replace(self.app, source=source, stdout=b"3\n")
+        # ADR 0368 rejects unsupported programs on both auto and core. Only legacy bundles a runner.
+        apps.write_text(source, "fn main() effects { Console } {\n  let x: Simd[Int, 4] = Simd.splat(2)\n"
+                                "  println(x.reduce_add())\n}\n")
+        app = replace(self.app, source=source, stdout=b"8\n")
         runner = apps.Runner(CLI, STAGE2)
-        for pipeline, status in (("core", "rejected"), ("auto", "route_mismatch")):
+        for pipeline, status in (("core", "rejected"), ("auto", "rejected"), ("legacy", "route_mismatch")):
             with tempfile.TemporaryDirectory() as tmp:
                 row = runner.native(app, Path(tmp).resolve(), pipeline)
             self.assertEqual(row["status"], status, row)
+            if status == "rejected":
+                self.assertEqual(row["route"]["actualRoute"], "unsupported", row)
         self.assertTrue(row["route"]["bundledRunner"], row)
 
 
