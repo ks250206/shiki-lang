@@ -69,6 +69,7 @@ NEGATIVE = {
 }
 EMIT = {"emit-js": ["case.shiki", "out.mjs", "0"], "emit-wasmgc": [], "emit-wasi": []}
 STAGE2_ARTIFACTS = ("core.json", "target", "program.o", "runtime.c", "compiler_host.c")
+STAGE_ROOTS = {2: "s2", 3: "independent-longer-stage3"}
 
 
 def require(condition, detail):
@@ -365,21 +366,14 @@ def bootstrap(
     keep_standalone=None,
     keep_artifacts=None,
     keep_stage3=None,
+    until_stage2=None,
 ):
     bootstrap_start = time.monotonic_ns()
     report["sources"] = compiler_sources()
     stages = report["stages"]
     host = metadata("release" if release else "debug")
-    measurements = report["measurements"] = []
+    report["measurements"] = []
     timings = report["timings"] = {}
-    peak = None
-
-    def run_build(args, check):
-        nonlocal peak
-        result, _, _, peak = observed(args, capture=False)
-        if check:
-            result.check_returncode()
-        return result
 
     start = time.monotonic_ns()
     cargo_builds = [
@@ -400,7 +394,6 @@ def bootstrap(
         "darwin": "libshiki_compiler.dylib",
         "win32": "shiki_compiler.dll.lib",
     }.get(sys.platform, "libshiki_compiler.so")
-    roots = [work / "s2", work / "independent-longer-stage3"]
     # Candidate packaging can replace Cargo's unversioned CLI and bridge
     # while Stage 3 is compiling. Pin the exact seed and host being compared.
     copy_start = time.monotonic_ns()
@@ -420,7 +413,7 @@ def bootstrap(
         "totalMs": stage0_total_ms,
     }
     binaries = [seed, work / ("stage1" + suffix)]
-    for i in range(4):
+    for i in range(2):
         if i == 1:
             start = time.monotonic_ns()
             stage1_timings_path = work / "stage1-timings.json"
@@ -430,23 +423,6 @@ def bootstrap(
                 env=stage1_env,
                 check=True,
             )
-        if i >= 2:
-            start = time.monotonic_ns()
-            root = roots[i - 2]
-            name = f"stage{i}" + suffix
-            meta = capture(
-                argparse.Namespace(
-                    directory=root,
-                    cc="clang" if suffix else "cc",
-                    compiler=binaries[-1],
-                    compiler_host=lib,
-                    entry=ENTRY,
-                    name=name,
-                ),
-                run_build=run_build,
-            )
-            binaries.append(root / name)
-            report["toolchain"] = meta["toolchain"]
         elapsed = time.monotonic_ns() - start
         build_ms = stage0_total_ms if i == 0 else round(elapsed / 1_000_000)
         stages[f"stage{i}"] = dict(buildMs=build_ms, **info(binaries[i]))
@@ -457,36 +433,103 @@ def bootstrap(
                 else None
             )
             timings["stage1"] = {"totalMs": build_ms, "phases": stage1_phases}
-        if i >= 2:
-            stage = stages[f"stage{i}"]
-            if i == 2:
-                stage["coreInstances"] = meta["coreInstances"]
-                stage["coreGrowthReviewed"] = os.getenv("SHIKI_CORE_GROWTH_REVIEWED") == "1"
-                check_core_instances(stage["coreInstances"], stage["coreGrowthReviewed"])
-            timings[f"stage{i}"] = {
-                "totalMs": build_ms,
-                "compileMs": round(meta["seconds"] * 1000),
-                "probeMs": max(0, build_ms - round(meta["seconds"] * 1000)),
-            }
-            measurements.append(dict(
-                host, target="native", purpose=f"stage{i-1}_to_stage{i}",
-                frontend=f"stage{i-1}", requestedRoute="compiler-bootstrap",
-                actualRoute=meta["toolchain"]["profile"], cache="bootstrap",
-                input="compiler/main.shiki", inputSha256=digest(
-                    json.dumps(report["sources"], sort_keys=True).encode()),
-                outputSha256=stage["sha256"], binaryBytes=stage["bytes"],
-                outputVerified=None, status="unverified", warmup=0,
-                buildMs=stage["buildMs"], peakRssBytes=peak,
-                build=summary([elapsed]), buildConfig=meta["toolchain"]["optimization"],
-            ))
         if i == 0:
             stages["stage0"]["library"] = info(lib)
         print(f"Stage {i}", stages[f"stage{i}"], flush=True)
+    binaries.append(native_stage(2, work, report, host, binaries, lib))
+
+    def export_stage2():
+        artifacts = work / STAGE_ROOTS[2] / "artifacts"
+        if keep_stage1:
+            keep_stage1.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(binaries[1], keep_stage1)
+        if keep_stage2:
+            keep_stage2_inputs(artifacts, keep_stage2)
+        if keep_artifacts:
+            keep_stage2_artifacts(artifacts, keep_artifacts)
+        if keep_standalone:
+            keep_stage2_standalone(binaries[2], lib, keep_standalone)
+
+    if until_stage2:
+        # The verifying job shows that these are the fixed point. Until it passes they are candidates.
+        require(compiler_sources() == report["sources"], "compiler sources changed during bootstrap")
+    else:
+        verify(work, report, host, binaries, lib)
+    export_start = time.monotonic_ns()
+    export_stage2()
+    if keep_stage3:
+        keep_stage3.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(binaries[3], keep_stage3)
+    timings["exportMs"] = _elapsed_ms(export_start)
+    timings["totalMs"] = _elapsed_ms(bootstrap_start)
+    if until_stage2:
+        save_state(work, binaries, lib, report, host, until_stage2)
+    print("Timings", json.dumps(timings), flush=True)
+
+
+def native_stage(i, work, report, host, binaries, lib):
+    """Compile the compiler with the last binary, check its Core size and return the new executable."""
+    stages, timings, peak = report["stages"], report["timings"], None
+
+    def run_build(args, check):
+        nonlocal peak
+        result, _, _, peak = observed(args, capture=False)
+        if check:
+            result.check_returncode()
+        return result
+
+    suffix = ".exe" if sys.platform == "win32" else ""
+    start = time.monotonic_ns()
+    root = work / STAGE_ROOTS[i]
+    name = f"stage{i}" + suffix
+    meta = capture(
+        argparse.Namespace(
+            directory=root,
+            cc="clang" if suffix else "cc",
+            compiler=binaries[-1],
+            compiler_host=lib,
+            entry=ENTRY,
+            name=name,
+        ),
+        run_build=run_build,
+    )
+    report["toolchain"] = meta["toolchain"]
+    elapsed = time.monotonic_ns() - start
+    build_ms = round(elapsed / 1_000_000)
+    stage = stages[f"stage{i}"] = dict(buildMs=build_ms, **info(root / name))
+    if i == 2:
+        stage["coreInstances"] = meta["coreInstances"]
+        stage["coreGrowthReviewed"] = os.getenv("SHIKI_CORE_GROWTH_REVIEWED") == "1"
+        check_core_instances(stage["coreInstances"], stage["coreGrowthReviewed"])
+    timings[f"stage{i}"] = {
+        "totalMs": build_ms,
+        "compileMs": round(meta["seconds"] * 1000),
+        "probeMs": max(0, build_ms - round(meta["seconds"] * 1000)),
+    }
+    report["measurements"].append(dict(
+        host, target="native", purpose=f"stage{i-1}_to_stage{i}",
+        frontend=f"stage{i-1}", requestedRoute="compiler-bootstrap",
+        actualRoute=meta["toolchain"]["profile"], cache="bootstrap",
+        input="compiler/main.shiki", inputSha256=digest(
+            json.dumps(report["sources"], sort_keys=True).encode()),
+        outputSha256=stage["sha256"], binaryBytes=stage["bytes"],
+        outputVerified=None, status="unverified", warmup=0,
+        buildMs=stage["buildMs"], peakRssBytes=peak,
+        build=summary([elapsed]), buildConfig=meta["toolchain"]["optimization"],
+    ))
+    print(f"Stage {i}", stage, flush=True)
+    return root / name
+
+
+def verify(work, report, host, binaries, lib):
+    """Build Stage 3 with Stage 2, compare them and run the conformance cases on every stage."""
+    stages, timings = report["stages"], report["timings"]
+    binaries.append(native_stage(3, work, report, host, binaries, lib))
     parity_start = time.monotonic_ns()
-    report["parity"] = parity(*roots)
+    report["parity"] = parity(*(work / STAGE_ROOTS[i] for i in (2, 3)))
     timings["parityMs"] = _elapsed_ms(parity_start)
     diff = report["parity"]["firstDifference"]
-    for row in measurements:
+    for row in report["measurements"]:
         row.update(outputVerified=diff is None,
                    status="verified" if diff is None else "checksum_mismatch")
     require(diff is None, f"Stage 2/3 first difference: {diff}")
@@ -513,22 +556,40 @@ def bootstrap(
         compiler_sources() == report["sources"],
         "compiler sources changed during bootstrap",
     )
-    export_start = time.monotonic_ns()
-    if keep_stage1:
-        keep_stage1.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binaries[1], keep_stage1)
-    if keep_stage2:
-        keep_stage2_inputs(roots[0] / "artifacts", keep_stage2)
-    if keep_artifacts:
-        keep_stage2_artifacts(roots[0] / "artifacts", keep_artifacts)
-    if keep_stage3:
-        keep_stage3.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(binaries[3], keep_stage3)
-    if keep_standalone:
-        keep_stage2_standalone(binaries[2], lib, keep_standalone)
-    timings["exportMs"] = _elapsed_ms(export_start)
-    timings["totalMs"] = _elapsed_ms(bootstrap_start)
-    print("Timings", json.dumps(timings), flush=True)
+
+
+def save_state(work, binaries, lib, report, host, destination):
+    """Keep what `verify` needs, for another job on the same commit."""
+    destination.mkdir(parents=True, exist_ok=True)
+    libraries = [lib, lib.with_suffix("")] if lib.name.endswith(".dll.lib") else [lib]
+    for path in [*binaries[:2], *libraries]:
+        shutil.copy2(path, destination / path.name)
+    shutil.copytree(work / STAGE_ROOTS[2], destination / STAGE_ROOTS[2])
+    files = {p.relative_to(destination).as_posix(): info(p) for p in sorted(destination.rglob("*")) if p.is_file()}
+    (destination / "state.json").write_text(json.dumps({
+        "revision": git_revision(), "report": report, "host": host, "library": lib.name, "files": files,
+        "binaries": [p.relative_to(work).as_posix() for p in binaries],
+    }, indent=2) + "\n", encoding="utf-8")
+
+
+def resume(state, work, report):
+    """Verify the Stage 2 that `save_state` kept. The files must be the ones that it recorded."""
+    start = time.monotonic_ns()
+    saved = json.loads((state / "state.json").read_text(encoding="utf-8"))
+    require(saved["revision"] == git_revision(), "the saved stages belong to another commit")
+    for name, expected in saved["files"].items():
+        require(info(state / name) == expected, f"the saved stages have another {name}")
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(state / name, work / name)
+    binaries = [work / name for name in saved["binaries"]]
+    for path in binaries:
+        path.chmod(0o755)  # Workflow artifacts lose the mode.
+    report.update(saved["report"])
+    verify(work, report, saved["host"], binaries, work / saved["library"])
+    timings = report["timings"]
+    timings["verifyMs"] = _elapsed_ms(start)
+    timings["totalMs"] += timings["verifyMs"]
+    print("Timings", json.dumps(report["timings"]), flush=True)
 
 
 def main():
@@ -551,6 +612,11 @@ def main():
         help="export the complete verified Stage 2 bundle for packaging",
     )
     parser.add_argument("--keep-stage3", type=Path, help="copy verified Stage 3 executable for comparison")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--until-stage2", type=Path, metavar="DIR",
+                       help="stop after Stage 2 and keep the stages for --verify. Nothing is verified yet")
+    split.add_argument("--verify", type=Path, metavar="DIR",
+                       help="only build Stage 3, compare and run the conformance cases, for the stages kept in DIR")
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
         "--report", type=Path, default=Path("target/selfhost-bootstrap/report.json")
@@ -563,6 +629,12 @@ def main():
     args = parser.parse_args()
     args.report = args.report.absolute()
     args.failure_artifacts = args.failure_artifacts.absolute()
+    if args.keep_stage3 and (args.until_stage2 or args.verify):
+        parser.error("--keep-stage3 needs the whole bootstrap")
+    if args.until_stage2:
+        args.until_stage2 = args.until_stage2.resolve()
+    if args.verify:
+        args.verify = args.verify.resolve()
     if args.keep_stage1:
         args.keep_stage1 = args.keep_stage1.resolve()
     if args.keep_stage3:
@@ -587,16 +659,20 @@ def main():
     }
     with tempfile.TemporaryDirectory(dir=args.report.parent) as tmp:
         try:
-            bootstrap(
-                Path(tmp),
-                args.release,
-                report,
-                args.keep_stage1,
-                args.keep_stage2,
-                args.keep_stage2_standalone,
-                args.keep_stage2_artifacts,
-                args.keep_stage3,
-            )
+            if args.verify:
+                resume(args.verify, Path(tmp), report)
+            else:
+                bootstrap(
+                    Path(tmp),
+                    args.release,
+                    report,
+                    args.keep_stage1,
+                    args.keep_stage2,
+                    args.keep_stage2_standalone,
+                    args.keep_stage2_artifacts,
+                    args.keep_stage3,
+                    args.until_stage2,
+                )
         except (
             OSError,
             ValueError,

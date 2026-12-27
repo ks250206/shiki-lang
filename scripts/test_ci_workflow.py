@@ -540,6 +540,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertIn("shiki-linux-wasi-tests.tar.zst", wasi_build_runs)
 
         for job_name, archive in (
+            ("release", "shiki-release-tests.tar.zst"),
             ("selfhost", "shiki-linux-tests.tar.zst"),
             ("backends", "shiki-linux-tests.tar.zst"),
             ("portable", "shiki-linux-tests.tar.zst"),
@@ -571,6 +572,43 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             any("libshiki_compiler.so" in str(e.get("SHIKI_TEST_COMPILER_HOST_LIB", "")) for e in selfhost_envs),
             "selfhost must pass prebuilt SHIKI_TEST_COMPILER_HOST_LIB",
         )
+
+    def test_time_based_shards_are_complete(self):
+        """ADR 0461. The gate expects the shards that the matrix starts, and the build runs what the shards leave out."""
+        gate_runs = "\n".join(s.get("run", "") for s in self.jobs["test-shards-gate"]["steps"])
+        self.assertEqual(set(self.jobs["test-shards-gate"]["needs"]), {"scope", "release", "selfhost", "backends"})
+        for suite in ("release", "selfhost", "backends"):
+            job = self.jobs[suite]
+            names = job["strategy"]["matrix"]["shard"]
+            self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
+            self.assertIn(f"--expect {suite}={len(names)}", gate_runs)
+            runs = "\n".join(s.get("run", "") for s in job["steps"])
+            self.assertIn(f"scripts/shard_tests.py run --name {suite} --shard ${{{{ matrix.shard }}}}", runs)
+            self.assertNotIn("--partition", runs)
+            upload = next(s for s in job["steps"] if s.get("with", {}).get("name", "").startswith("shiki-test-shard-"))
+            self.assertEqual(upload["if"], "always()")
+
+        build = "\n".join(s.get("run", "") for s in self.jobs["release-build"]["steps"])
+        here = re.search(r"nextest run --workspace --locked --release -E '([^']*)'", build)[1]
+        shards = "\n".join(s.get("run", "") for s in self.jobs["release"]["steps"])
+        # The archive must hold everything that the shards are to list.
+        archived = re.search(r"nextest archive --workspace [^']*-E '([^']*)'", build)[1]
+        self.assertIn(f"-E 'not ({here}) and {archived}'", shards)
+        self.assertIn("cargo +stable test --workspace --locked --release --doc", build)
+
+    def test_stage2_users_do_not_wait_for_the_fixed_point_but_merging_and_publishing_do(self):
+        """ADR 0461."""
+        first = "\n".join(s.get("run", "") for s in self.jobs["selfhost-bootstrap"]["steps"])
+        second = "\n".join(s.get("run", "") for s in self.jobs["selfhost-fixed-point"]["steps"])
+        self.assertIn("--until-stage2 target/selfhost-bootstrap/state", first)
+        self.assertIn("--verify target/selfhost-bootstrap/state", second)
+        waiting = {name for name, job in self.jobs.items() if "selfhost-fixed-point" in job.get("needs", [])}
+        self.assertEqual(waiting, {"pages", "ci-required"})
+        self.assertIn("needs.selfhost-fixed-point.result == 'success'", self.jobs["pages"]["if"])
+        self.assertEqual(ci_gate.REQUIRED_JOBS["selfhost-fixed-point"], "selfhost")
+        # A tagged release builds and verifies all stages in one job.
+        tagged = _load_yaml(WORKFLOWS_DIR / "release.yml")["jobs"]["selfhost-bootstrap"]["steps"]
+        self.assertNotIn("--until-stage2", "\n".join(s.get("run", "") for s in tagged))
 
     def test_cleanroom_isolation_in_backends_portable_and_candidates(self):
         for job_name in ("backends", "portable"):
@@ -923,7 +961,9 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             set(matrix_job["needs"]),
             {"scope", "selfhost-bootstrap", "linux-wasi-test-build"},
         )
-        self.assertEqual(len(matrix_job["strategy"]["matrix"]["shard"]), 8)
+        names = matrix_job["strategy"]["matrix"]["shard"]
+        self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
+        self.assertGreaterEqual(len(names), 8)
         matrix_steps = matrix_job["steps"]
         self.assertTrue(
             any(
@@ -940,13 +980,13 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         matrix_runs = "\n".join(s.get("run", "") for s in matrix_steps)
         self.assertNotIn("cargo +stable build", matrix_runs)
         self.assertNotIn("cargo build", matrix_runs)
-        self.assertIn("scripts/wasm_matrix.py run", matrix_runs)
+        self.assertIn("scripts/wasm_matrix_parallel.py --jobs 4", matrix_runs)
         self.assertIn("--shard", matrix_runs)
 
         gate_job = self.jobs["wasm-matrix-gate"]
         self.assertEqual(set(gate_job["needs"]), {"scope", "wasm-matrix"})
         gate_runs = "\n".join(s.get("run", "") for s in gate_job["steps"])
-        self.assertIn("scripts/wasm_matrix_gate.py", gate_runs)
+        self.assertIn("scripts/wasm_matrix_gate.py target/wasm-matrix/wasm-matrix-shard-*.json", gate_runs)
         self.assertIn("--no-fallback", gate_runs)
         self.assertIn("--no-regressions", gate_runs)
         self.assertIn("--required-pass tests/wasm-matrix/required-pass-v0.14.json", gate_runs)

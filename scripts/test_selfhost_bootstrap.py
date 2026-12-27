@@ -15,8 +15,10 @@ from selfhost_bootstrap import (
     keep_stage2_artifacts,
     keep_stage2_standalone,
     parity,
+    resume,
     run_timed_cargo,
     rust_host,
+    save_state,
     stage0_cargo_command,
 )
 from selfhost_determinism import raise_stack_limit
@@ -329,13 +331,28 @@ class Bootstrap(unittest.TestCase):
                 patch("selfhost_bootstrap.metadata", return_value={"platform": "test"}),
             ):
                 bootstrap(work, True, report, keep_stage1=None)
+                self.assertEqual(report["stages"]["stage2"]["coreInstances"], 6521)
+                self.assertEqual(len(cargo_calls), 1)
+                self.assertEqual(cargo_calls[0][0], "stage0_unified")
+                self.assertEqual(cargo_calls[0][1], stage0_cargo_command(True))
+                self.assertEqual(len(stage1_runs), 1)
+                self.assertEqual(Path(stage1_runs[0][0][0]), base / ("stage1" + suffix))
 
-            self.assertEqual(report["stages"]["stage2"]["coreInstances"], 6521)
-            self.assertEqual(len(cargo_calls), 1)
-            self.assertEqual(cargo_calls[0][0], "stage0_unified")
-            self.assertEqual(cargo_calls[0][1], stage0_cargo_command(True))
-            self.assertEqual(len(stage1_runs), 1)
-            self.assertEqual(Path(stage1_runs[0][0][0]), base / ("stage1" + suffix))
+                split = root / "split"
+                split.mkdir()
+                state = root / "state"
+                with patch("selfhost_bootstrap.git_revision", return_value="one"):
+                    bootstrap(split, True, {"stages": {}}, keep_stage1=None, until_stage2=state)
+                    saved = json.loads((state / "state.json").read_text())["report"]["timings"]
+                    self.assertIn("exportMs", saved)
+                    self.assertGreaterEqual(saved["totalMs"], saved["exportMs"])
+                    resumed = root / "resumed"
+                    resumed.mkdir()
+                    out = {}
+                    resume(state, resumed, out)
+                    timings = out["timings"]
+                    self.assertEqual(timings["exportMs"], saved["exportMs"])
+                    self.assertEqual(timings["totalMs"], saved["totalMs"] + timings["verifyMs"])
 
             timings = report["timings"]
             self.assertEqual(timings["stage0"]["shikiInterpreterCompiles"], 1)
@@ -350,6 +367,65 @@ class Bootstrap(unittest.TestCase):
                 self.assertIn(key, timings["conformance"])
             self.assertIn("exportMs", timings)
             self.assertIn("totalMs", timings)
+
+    def test_stages_are_verified_by_another_job(self):
+        """`--until-stage2` keeps the stages and `--verify` builds only Stage 3 from the same files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, state = root / "first", root / "state"
+            artifacts = first / "s2/artifacts"
+            artifacts.mkdir(parents=True)
+            (artifacts / "core.json").write_text("{}")
+            lib = first / "libshiki_compiler.so"
+            binaries = [first / "stage0", first / "stage1", first / "s2/stage2"]
+            for path in [lib, *binaries]:
+                path.write_bytes(path.name.encode())
+            report = {"sources": {"main.shiki": "a"}, "measurements": [], "timings": {"exportMs": 3, "totalMs": 123},
+                      "stages": {f"stage{i}": {} for i in range(3)}}
+            built = []
+
+            def fake_capture(ns, run_build=None):
+                built.append((ns.compiler.name, ns.compiler_host.name, ns.name, os.access(ns.compiler, os.X_OK)))
+                ns.directory.mkdir()
+                (ns.directory / ns.name).write_bytes(b"stage3")
+                return {"seconds": 1.0, "coreInstances": 1, "toolchain": {"profile": "p", "optimization": "o"}}
+
+            def verify(number, parity_result=None, sources="a"):
+                work, out = root / f"work{number}", {"stages": {}}
+                work.mkdir()
+                with (
+                    patch("selfhost_bootstrap.capture", side_effect=fake_capture),
+                    patch("selfhost_bootstrap.parity",
+                          return_value={"stage2EqualsStage3": not parity_result, "firstDifference": parity_result}),
+                    patch("selfhost_bootstrap.suite", return_value={"passed": 1, "failed": 0, "cases": {}}) as suite,
+                    patch("selfhost_bootstrap.compiler_sources", return_value={"main.shiki": sources}),
+                    patch("selfhost_bootstrap.git_revision", return_value=revision),
+                ):
+                    resume(state, work, out)
+                    self.assertEqual([c.args[0].name for c in suite.call_args_list],
+                                     ["stage0", "stage1", "stage2", "stage3"])
+                return out
+
+            revision = "one"
+            with patch("selfhost_bootstrap.git_revision", return_value="one"):
+                save_state(first, binaries, lib, report, {"platform": "test"}, state)
+            for name in ("stage0", "stage1", "s2/stage2"):
+                (state / name).chmod(0o644)
+            out = verify(1)
+            self.assertEqual(built, [("stage2", "libshiki_compiler.so", "stage3", True)])
+            self.assertEqual(out["measurements"][0]["status"], "verified")
+            self.assertEqual(out["stages"]["stage3"]["conformance"]["passed"], 1)
+            with self.assertRaisesRegex(ValueError, "first difference"):
+                verify(2, {"stage": "object"})
+            with self.assertRaisesRegex(ValueError, "sources changed"):
+                verify(3, sources="b")
+            revision = "two"
+            with self.assertRaisesRegex(ValueError, "another commit"):
+                verify(4)
+            revision = "one"
+            (state / "s2/artifacts/core.json").write_text("{ }")
+            with self.assertRaisesRegex(ValueError, "another s2/artifacts/core.json"):
+                verify(5)
 
 
 if __name__ == "__main__":

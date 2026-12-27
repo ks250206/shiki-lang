@@ -75,6 +75,8 @@ def main():
         "scripts/test_ci_workflow.py",
         "scripts/test_pre_ci.py",
         "scripts/test_selfhost_bootstrap.py",
+        "scripts/test_shard_tests.py",
+        "scripts/test_wasm_matrix_parallel.py",
         "scripts/test_stage2_native.py",
         "scripts/test_native_coverage.py",
         "scripts/test_bench_regression.py",
