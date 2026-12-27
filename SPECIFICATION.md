@@ -1133,6 +1133,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0444](specification/0444-static-borrow-rc-elimination-and-map-views.md) | 配列・ビュー・Map 読取の静的借用とキーの直接参照 |
 | [ADR 0445](specification/0445-array-struct-direct-and-clif-loop-specialization.md) | 構造体配列の直接アクセスと CLIF の数値ループ特殊化 |
 | [ADR 0446](specification/0446-v013-final-gate-and-measurements.md) | v0.13.0 の最終検査、Stage 2 の Core インスタンス数と性能測定 |
+| [ADR 0447](specification/0447-wasm-matrix-policy-and-target-support.md) | Wasm マトリクスの権限とスタック、合格必須リスト、対応表の整合検証 |
 
 ## 15. 保留事項
 

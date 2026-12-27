@@ -1453,6 +1453,25 @@ def combine_shards(manifest, shard_reports, root=ROOT):
     return combined, problems
 
 
+def check_regressions(report, baseline):
+    """Fail if any entry that passed in `baseline` regressed out of `pass`."""
+    problems = []
+    baseline_pass = {
+        row["id"] for row in baseline.get("results") or [] if row.get("status") == "pass"
+    }
+    current = {row["id"]: row for row in report.get("results") or []}
+    for eid in sorted(baseline_pass):
+        row = current.get(eid)
+        if row is None:
+            problems.append(f"regression: baseline passing entry missing: {eid}")
+        elif row.get("status") != "pass":
+            problems.append(
+                f"regression: {eid} was 'pass' in baseline, now {row.get('status')!r} "
+                f"({row.get('reason')})"
+            )
+    return problems
+
+
 def check_required_pass(report, required):
     """Wave commitments are independent of which rows passed in the baseline."""
     if not isinstance(required, list) or not required or not all(isinstance(k, str) and k for k in required):
@@ -1481,6 +1500,8 @@ def main(argv=None):
     check.add_argument("--strict", action="store_true", help="also fail while an entry is unmet")
     check.add_argument("--no-fallback", action="store_true",
                        help="also fail if any build attempted automatic wasip1 interpreter fallback (ADR 0373)")
+    check.add_argument("--no-regressions", action="store_true", help="preserve passing entries from --baseline")
+    check.add_argument("--baseline", type=Path, default=ROOT / REPORT, help="comparison report for --no-regressions")
     check.add_argument("--required-pass", type=Path, nargs="?", const=ROOT / REQUIRED_PASS,
                        help="require listed entries to pass (default list for v0.14)")
     sub.add_parser("summary", help="rewrite the Markdown summary from the report")
@@ -1522,10 +1543,12 @@ def main(argv=None):
         if report is not None and args.strict:
             problems += [f"{r['id']}: {r['status']}" for r in report["results"] if r["status"] != "pass"]
     if args.command == "summary" or getattr(args, "report", False) or (
-            args.command == "check" and (args.strict or args.no_fallback or args.required_pass)):
+            args.command == "check" and (args.strict or args.no_fallback or args.no_regressions or args.required_pass)):
         report_path = getattr(args, "report", None) or ROOT / REPORT
         report = load(report_path)
         problems += check_report(manifest, report)
+        if not problems and args.command == "check" and args.no_regressions:
+            problems += check_regressions(report, load(args.baseline))
         if not problems and args.command == "check" and args.required_pass:
             problems += check_required_pass(report, load(args.required_pass))
         text = summary(manifest, report) if not problems else None

@@ -66,3 +66,43 @@ test('JS runtime executes the documented sparse, compression and UUID operations
   assert.equal(result.tag, 'Ok')
   assert.deepEqual(Array.from(result.fields[0]), [15, 8])
 })
+
+test('every emitted status needs both a catalog chip and a matrix style', () => {
+  for (const prefix of ['.t-', '.target-']) {
+    for (const status of ['full', 'partial', 'no', 'impossible', 'out_of_scope']) {
+      const selector = prefix + status
+      const errors = checkTargetSupport({
+        report,
+        read: path => path.endsWith('.css') ? read(path).replaceAll(selector, '.missing') : read(path),
+      })
+      assert.ok(errors.includes('missing CSS rule for ' + selector), selector)
+    }
+  }
+})
+
+test('full support requires a passing probe or the exact unrelated failure', () => {
+  const bad = structuredClone(report)
+  bad.results.find(row => row.id === 'tests/conformance/bitfields.shiki@wasm').reason = 'unsupported Binary.reader'
+  assert.match(checkTargetSupport({ report: bad }).join(' '), /binary\/wasm: full support/)
+})
+
+test('detects status drift, unverified operations and unexplained WASI divergence', () => {
+  for (const [slug, column, patch, expected] of [
+    ['safetensors', 'wasip2', { status: 'full' }, /safetensors\/wasip2: full support/],
+    ['net', 'js', { status: 'full' }, /net\/js: expected no/],
+    ['crypto', 'native', { status: 'no' }, /crypto\/native: expected full/],
+    ['net', 'wasip2', { operations: { dns_resolve: 'no' } }, /expected dns_resolve to be full/],
+    ['sys', 'js', { operations: { unknown: 'full' } }, /unknown: no operation evidence/],
+    ['sync', 'wasip2', { status: 'partial' }, /unexplained WASI/],
+  ]) {
+    const support = name => {
+      const cells = moduleTargetSupport(name)
+      if (name === slug) {
+        const cell = cells[column]
+        cells[column] = { ...cell, ...patch, operations: { ...cell.operations, ...patch.operations } }
+      }
+      return cells
+    }
+    assert.match(checkTargetSupport({ support, report }).join(' '), expected)
+  }
+})

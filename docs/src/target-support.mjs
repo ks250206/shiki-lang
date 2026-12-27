@@ -97,6 +97,7 @@ function buffered(operations) {
     operations,
   }
 }
+const SYS_HELPERS = partial('signal_number と exit_status のみ。OS シグナル操作は対象外', 'Only signal_number and exit_status. OS signal handling is out of scope.')
 const WASI_SYS = {
   ...partial('Sys.platform と一時ファイルに対応。Sys.cwd とシグナルは対象外', 'Sys.platform and temp files are available. Sys.cwd and signals are out of scope.'),
   operations: { platform: 'full', cwd: 'out_of_scope', listen_signals: 'out_of_scope' },
@@ -110,7 +111,6 @@ function purePortable(extra = {}) {
   return {
     interpreter: full('完全対応（純粋モジュール）', 'Full support (pure module)'),
     native: full('完全対応（追加依存なし・直接/ランタイム経路）', 'Full support (no Cargo features needed)'),
-    wasm: full('完全対応（WASI Preview 1・追加依存なし）', 'Full support (WASI Preview 1, no Cargo features)'),
     js: full('完全対応（ESM / TypeScript 型生成対応）', 'Full support (ESM & TypeScript bindings)'),
     playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
     browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型）', 'Partial (freestanding Core and WIT boundary types)'),
@@ -123,7 +123,6 @@ function bundledPortable(extra = {}) {
   return {
     interpreter: full('完全対応（組み込み純粋 Rust 実装）', 'Full support (bundled pure-Rust runtime)'),
     native: full('完全対応', 'Full support'),
-    wasm: full('完全対応（WASI Preview 1）', 'Full support (WASI Preview 1)'),
     js: full('完全対応（JS ランタイムに同梱）', 'Full support (bundled in JS runtime)'),
     playground: full('完全対応（Playground で実行可能）', 'Full support (runs in Playground)'),
     browser: no('未対応（組み込み Rust ランタイムが必要）', 'Unsupported (requires the bundled Rust runtime)'),
@@ -136,7 +135,6 @@ function cargoFeatureModule(feat, extra = {}) {
   return {
     interpreter: full('完全対応', 'Full support'),
     native: full(`完全対応（同梱: ${feat}）`, `Full support (bundled: ${feat})`),
-    wasm: full(`完全対応（WASI P1・同梱: ${feat}）`, `Full support (WASI P1; bundled: ${feat})`),
     js: full('完全対応（JS ランタイムモジュールに実装）', 'Full support (implemented in JS runtime)'),
     playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
     browser: NO_CARGO_LIB(feat),
@@ -294,7 +292,9 @@ const MODULE_OVERRIDES = {
     js: partial('一部対応（WAV / PCM エンコード・デコードは動作。rfft を使うスペクトル解析は JS 未実装）', 'Partial (WAV/PCM encode & decode work; rfft-based spectral analysis unsupported on JS)'),
   }),
   // WebFormat is std.webformat, which JS runs like every target (ADR 0291).
-  http: cargoFeatureModule('binary'),
+  http: cargoFeatureModule('binary', {
+    wasm: partial('Request・Response・ヘッダーに対応。HTTP ハンドラーは WASI P2 のみ', 'Request, Response and headers. HTTP handlers require WASI P2.'),
+  }),
   otp: cargoFeatureModule('binary'),
   uuid: cargoFeatureModule('binary', {
     js: {
@@ -340,14 +340,14 @@ const MODULE_OVERRIDES = {
   nanoid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（Random.bytes を使う生成は --policy random:true 要）', 'Full support (Random.bytes generation requires policy random:true)'),
     native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
-    wasm: full('完全対応（WASI P1・--policy random:true・同梱: entropy）', 'Full support (WASI P1; policy random:true; bundled: entropy)'),
+    wasm: full('完全対応（WASI・--policy random:true・同梱: entropy）', 'Full support (WASI; policy random:true; bundled: entropy)'),
     js: partial('一部対応（Ident は Shiki 実装の std.ident で、from_random と step は動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so from_random & step work; Random.bytes generation unsupported on JS)'),
     playground: partial('一部対応（決定論的ヘルパーのみ。OS 乱数生成は非対応）', 'Partial (deterministic helpers only; OS entropy unavailable)'),
   }),
   ulid: cargoFeatureModule('entropy', {
     interpreter: full('完全対応（生成は --policy random:true 要、parse/format は純粋）', 'Full support (generation requires policy random:true; parse/format are pure)'),
     native: full('完全対応（--policy random:true・同梱: entropy）', 'Full support (policy random:true; bundled: entropy)'),
-    wasm: full('完全対応（WASI P1・--policy random:true・同梱: entropy）', 'Full support (WASI P1; policy random:true; bundled: entropy)'),
+    wasm: full('完全対応（WASI・--policy random:true・同梱: entropy）', 'Full support (WASI; policy random:true; bundled: entropy)'),
     js: partial('一部対応（Ident は Shiki 実装の std.ident で、parse・format・単調増加ヘルパーは動作。Random.bytes を使う生成は JS 未実装）', 'Partial (Ident is the Shiki module std.ident, so parse, format & monotonic helpers work; Random.bytes generation unsupported on JS)'),
     playground: partial('一部対応（parse / 単調増加生成ヘルパーは動作）', 'Partial (parse & monotonic helpers work)'),
   }),
@@ -450,8 +450,8 @@ const MODULE_OVERRIDES = {
     native: full('Native Core のネットワークプロバイダ。接続先の許可が必要', 'Native Core network provider with granted destinations'),
     wasm: { status: 'impossible', ja: 'WASI P1 にはソケット接続 API がありません', en: 'WASI P1 has no socket connect API' },
     wasip2: {
-      ...partial('権限付きの net.tcp_exchange と名前解決に対応。TLS 接続は未対応', 'Granted net.tcp_exchange and DNS lookups. No TLS connections.'),
-      operations: { tcp_exchange: 'full', dns_resolve: 'full', tcp_connect_tls: 'no' },
+      ...partial('権限付きの tcp_exchange と dns_resolve に対応。tcp_connect・tcp_connect_tls・ws_connect は SHK-B001', 'Granted tcp_exchange and dns_resolve work. tcp_connect, tcp_connect_tls and ws_connect fail with SHK-B001.'),
+      operations: { tcp_exchange: 'full', dns_resolve: 'full', tcp_connect: 'no', tcp_connect_tls: 'no', ws_connect: 'no' },
     },
   }),
   process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)', {
@@ -467,6 +467,7 @@ const MODULE_OVERRIDES = {
   sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
     native: partial('システム情報・一時ファイルに対応。シグナルは OS に依存', 'System facts and temp files. Signal support depends on the OS.'),
     wasm: WASI_SYS, wasip2: WASI_SYS,
+    wasm_gc: SYS_HELPERS, js: SYS_HELPERS,
     browser: NO_CARGO_LIB('files'),
   }),
   web: {
@@ -522,17 +523,15 @@ const CORE_SOME = partial(
   '一部対応（計算だけの関数。型付きの直列化、ホスト操作、数値計算 provider は対象外）',
   'Partial (compute-only functions, without typed codecs, host operations and numerical providers)',
 )
-const CORE_NOT = no('未対応（直接生成できない操作に依存）', 'Unsupported (depends on operations without direct lowering)')
 const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
 const COMMAND_MODULES = {
-  safetensors: CORE_NOT,
+  safetensors: no('すべての読み書きに未対応の Safetensors 組み込みが必要', 'All loaders and writers require unsupported Safetensors intrinsics.'),
   web: no('std.web はコマンド・ハンドラー出力では使えません。HTTP 本文のストリーミングは #649 で扱います', 'std.web is unavailable in command and handler output. Streamed HTTP bodies are tracked in #649.'),
   http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
   fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除。write_at は未実装）', 'Partial (read, create, list, rename and remove under granted roots; no write_at)'),
   io: partial('一部対応（ファイルと標準入出力のストリーム。read_at・seek・position は未実装）', 'Partial (file and standard streams; no read_at, seek or position)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
-  text: partial('一部対応（直接出力できる Core 演算と、同梱プロバイダによる正規化。Unicode 18.0.0）', 'Partial (directly supported Core operations, and normalization with the bundled provider, Unicode 18.0.0)'),
 }
 
 export function moduleTargetSupport(slug) {
@@ -540,16 +539,18 @@ export function moduleTargetSupport(slug) {
   const core = CORE_FULL.has(slug) ? CORE : CORE_PARTIAL.has(slug) ? CORE_SOME : null
   const wasip2 = support.wasip2
     ?? COMMAND_MODULES[slug]
-    ?? core
-    ?? (support.wasm.status === 'no' ? support.wasm : DIRECT_WASI)
+    ?? (support.wasm?.status === 'full' ? support.wasm : core)
+    ?? (support.wasm?.status === 'no' ? support.wasm : DIRECT_WASI)
+  // The two WASI targets share direct lowering unless a host service differs.
+  const wasm = support.wasm ?? wasip2
   const wasm_gc = support.wasm_gc ?? core ?? WASM_GC_NO
-  return { ...support, wasm_gc, wasip2 }
+  return { ...support, wasm, wasm_gc, wasip2 }
 }
 
 export function builtinTargetSupport(typeName) {
   const support = builtinSupport(typeName)
   const wasm_gc = support.wasm_gc ?? (typeName === 'Cell' ? WASM_GC_NO : DIRECT_WASI)
-  return { ...support, wasm_gc, wasip2: DIRECT_WASI }
+  return { wasm: CORE, ...support, wasm_gc, wasip2: DIRECT_WASI }
 }
 
 function builtinSupport(typeName) {

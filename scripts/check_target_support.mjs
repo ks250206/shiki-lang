@@ -7,6 +7,14 @@ const readFile = path => readFileSync(new URL('../' + path, import.meta.url), 'u
 const targets = { wasm: 'wasm', wasip2: 'wasip2:cli', wasm_gc: 'wasm-gc' }
 const statuses = ['full', 'partial', 'no', 'out_of_scope', 'impossible']
 
+// ADR 0447. These fixtures fail outside the profiled operation. Match the
+// exact input and diagnostic so a different failure cannot use the exemption.
+const unrelated = [
+  ['binary', 'tests/conformance/bitfields.shiki', 'unsupported Core binary layout', Object.keys(targets)],
+  ['path', 'tests/conformance/syntax-ergonomics.shiki', 'unsupported Core Never', Object.keys(targets)],
+  ['dsp', 'examples/audio/main.shiki', 'unsupported Core effect FileSystem', ['wasm_gc']],
+]
+
 // A passing call proves that operation only. Stream rejection, absent entropy
 // and unavailable host operations still constrain the module-level claim.
 const measured = [
@@ -14,6 +22,7 @@ const measured = [
   ['archive', 'default_extract_options', 'partial'],
   ['sync', 'channel', 'full'],
   ['sql', 'first_row', 'partial'],
+  ['ffi', 'success', 'partial'],
   ['net', 'tcp_exchange', 'partial', ['wasip2']],
   ['crypto', 'aes256gcm_seal', 'full', ['wasm', 'wasip2']],
 ]
@@ -35,17 +44,39 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
   manifest = JSON.parse(read('tests/wasm-matrix/manifest.json')),
   report = JSON.parse(read('tests/wasm-matrix/baseline/report.json')) } = {}) {
   const errors = []
+  const verified = new Set()
+  const css = read('docs/src/styles/theme.css').replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const status of statuses) {
+    for (const prefix of ['.t-', '.target-']) {
+      const selector = prefix + status
+      const found = css.split('}').some(rule => {
+        const [selectors, declarations] = rule.split('{')
+        return declarations?.includes(':') && selectors.split(',').some(s => s.trim() === selector)
+      })
+      if (!found) errors.push('missing CSS rule for ' + selector)
+    }
+  }
   const rows = new Map(report.results.map(row => [row.id, row]))
   const probes = new Map(report.probes.map(probe => [probe.module, probe]))
   const modules = new Map(manifest.std.filter(m => m.class === 'public').map(m => [m.module.slice(4), m]))
   for (const slug of modules.keys()) {
     const cells = support(slug)
     const probe = probes.get('std.' + slug)
+    if ((cells.wasm?.status === 'full') !== (cells.wasip2?.status === 'full'))
+      errors.push(slug + ': unexplained WASI full-support divergence')
     for (const [column, target] of Object.entries(targets)) {
       const row = rows.get(modules.get(slug).input + '@' + target)
       const cell = cells[column]
+      if (!row || !probe?.calls || probe.operation !== modules.get(slug).operation || probe.input !== modules.get(slug).input)
+        errors.push(slug + '/' + column + ': missing row or operation probe')
+      if (cell?.status === 'full' && row?.category?.startsWith('required_') && row.status !== 'pass') {
+        const exempt = row.status === 'gap' && unrelated.some(([mod, input, reason, columns]) =>
+          mod === slug && row.input === input && row.reason === reason && columns.includes(column))
+        if (!exempt) errors.push(slug + '/' + column + ': full support contradicts ' + row.id)
+      }
+      const available = ['full', 'partial']
       if (probe?.calls > 0 && row?.category === 'required_ok' && row.status === 'pass' &&
-          !['full', 'partial'].includes(cell?.operations?.[probe.operation] ?? cell?.status))
+          (!available.includes(cell?.status) || !available.includes(cell.operations?.[probe.operation] ?? cell.status)))
         errors.push(slug + '/' + column + ': passing probe ' + probe.operation + ' contradicts refusal')
     }
     for (const { id } of TARGET_COLUMNS) {
@@ -62,6 +93,7 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
       errors.push(slug + '/' + target + ': expected ' + status)
   }
   function operation(slug, target, name, status) {
+    verified.add([slug, target, name].join('/'))
     if (support(slug)[target]?.operations?.[name] !== status)
       errors.push(slug + '/' + target + ': expected ' + name + ' to be ' + status)
   }
@@ -88,8 +120,39 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
   expect('crypto', 'wasm_gc', 'partial')
   operation('crypto', 'wasm_gc', 'aes256gcm_seal', 'full')
   operation('crypto', 'wasm_gc', 'Random.bytes', 'no')
-  operation('net', 'wasip2', 'tcp_exchange', 'full')
-  operation('net', 'wasip2', 'tcp_connect_tls', 'no')
+  // The wrapper must call the operation the WASI scheduler actually lowers.
+  const network = read('compiler/async_sm.shiki').match(/const WASI_NETWORK:[^=]+= \[([^\]]+)\]/)?.[1]
+  if (!network) errors.push('missing WASI network allowlist')
+  for (const [wrapper, builtin] of [['dns_resolve', 'Dns.resolve'], ['tcp_exchange', 'Tcp.exchange'],
+    ['tcp_connect', 'Tcp.connect'], ['tcp_connect_tls', 'Tcp.connect_tls'], ['ws_connect', 'WebSocket.connect']]) {
+    const body = read('crates/shiki-syntax/std/net.shiki').split('fn ' + wrapper + '(')[1]?.split('}\n')[0]
+    if (!body?.includes('await ' + builtin + '(')) errors.push('net: missing wrapper for ' + builtin)
+    operation('net', 'wasip2', wrapper, network?.includes('"' + builtin + '"') ? 'full' : 'no')
+  }
+  evidence(tests + 'wasi_http_sockets.rs', 'await Dns.resolve(')
+  evidence(tests + 'javascript.rs', 'unsupported on the js target: Tcp.exchange')
+  expect('net', 'js', 'no')
+  evidence('crates/shiki-providers/src/crypto.rs', '"aes256gcm_seal"')
+  evidence(tests + 'fixtures/native_basic/compress.shiki', 'crypto.aes256gcm_seal(')
+  expect('crypto', 'native', 'full')
+  for (const column of ['wasm', 'wasip2']) {
+    expect('safetensors', column, 'no')
+    const inference = rows.get('examples/inference/main.shiki@' + targets[column])
+    if (inference?.status !== 'gap' || !inference.reason?.includes('Safetensors.load'))
+      errors.push('safetensors/' + column + ': review loader support')
+  }
+  for (const column of ['wasm_gc', 'js']) expect('sys', column, 'partial')
+  for (const helper of ['signal_number', 'exit_status'])
+    evidence('crates/shiki-syntax/std/sys.shiki', 'pub fn ' + helper + '(')
+  for (const name of ['cholesky', 'lu']) {
+    const builtin = 'Linear.sparse_' + name
+    evidence('crates/shiki-syntax/std/sparse.shiki', builtin + '(')
+    if (read(js + 'lower.rs').includes('"' + builtin + '"')) errors.push('review JS support for ' + builtin)
+    operation('sparse', 'js', name, 'no')
+  }
+  operation('uuid', 'js', 'v7', 'full')
+  evidence(js + 'digest.mjs', 'case "Uuid.v7"')
+  evidence(tests + 'lang_js_dx_batch.rs', 'uuid.v7(')
   operation('sparse', 'js', 'mul', 'full')
   operation('uuid', 'js', 'parse', 'full')
   operation('compress', 'js', 'gzip_compress', 'full')
@@ -111,18 +174,46 @@ export function checkTargetSupport({ support = moduleTargetSupport, read = readF
   expect('net', 'wasm_gc', 'no')
   expect('fs', 'wasm_gc', 'out_of_scope')
   for (const column of Object.keys(targets)) {
+    operation('compress', column, 'gzip_text', 'full')
+    operation('archive', column, 'default_extract_options', 'full')
     operation('compress', column, 'gzip_reader', 'no')
     operation('archive', column, 'tar_writer', 'no')
     expect('process', column, 'out_of_scope')
-    expect('ffi', column, 'partial')
+    for (const [fixture, op] of [['extern-c', 'extern "C"'], ['sqlite', 'Sql.query_int']]) {
+      const input = manifest.inputs.find(i => i.path === 'tests/wasm-matrix/unsupported/' + fixture + '.shiki')
+      const exclusion = input?.unsupported?.[targets[column]]
+      if (exclusion?.operation !== op || exclusion.kind !== 'out_of_scope')
+        errors.push(column + ': missing scope evidence for ' + op)
+    }
   }
+  // The same pure helpers are available even where host calls are excluded.
+  evidence('crates/shiki-syntax/std/ffi.shiki', 'pub fn success[')
+  evidence('crates/shiki-syntax/std/sql.shiki', 'pub fn first_row[')
+  evidence('crates/shiki-syntax/std/sql.shiki', 'pub fn exact_one[')
+  evidence('tests/wasm-matrix/std/ffi.shiki', 'ffi.success(')
+  evidence('tests/wasm-matrix/std/sql.shiki', 'sql.exact_one(')
   for (const column of [...Object.keys(targets), 'js']) {
+    operation('ffi', column, 'success', 'full')
+    operation('sql', column, 'first_row', 'full')
+    operation('sql', column, 'exact_one', 'full')
     operation('ffi', column, 'extern "C"', 'out_of_scope')
     operation('sql', column, 'query_int', 'out_of_scope')
   }
   for (const column of ['wasm', 'wasip2']) {
     operation('sys', column, 'platform', 'full')
     operation('sys', column, 'cwd', 'out_of_scope')
+    operation('sys', column, 'listen_signals', 'out_of_scope')
+  }
+  evidence('compiler/wasi_host.shiki', '"Sys.platform"')
+  evidence(tests + 'wasi_host.rs', '"Sys.cwd()"')
+  evidence(tests + 'wasi_host.rs', '"Signal.listen()"')
+  for (const slug of modules.keys()) {
+    for (const [column, cell] of Object.entries(support(slug))) {
+      for (const name of Object.keys(cell?.operations ?? {})) {
+        const key = [slug, column, name].join('/')
+        if (!verified.has(key)) errors.push(key + ': no operation evidence')
+      }
+    }
   }
   return errors
 }

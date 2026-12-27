@@ -27,8 +27,10 @@ import wasm_matrix as matrix
 ROOT = matrix.ROOT
 BUILD_LIMIT, RUN_LIMIT, NODE_STACK = 180, 60, 256
 BUILD_FLAGS = ["--pipeline", "auto", "--no-cache", "--format", "json"]
-WASMTIME = ["-C", "cache=n", "-W",
-            "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"]
+# Proxies have no command environment. Keep the same engine stack for serve.
+WASMTIME_SERVE = ["-C", "cache=n", "-W",
+                  "gc=y,function-references=y,exceptions=y,max-wasm-stack=268435456"]
+WASMTIME = [*WASMTIME_SERVE, "--env=SHIKI_WASM_STACK=268435456"]
 WASMGC_HOST = ROOT / "crates/shiki-cli/src/backend/wasmgc/host.mjs"
 # The bundled runner exports the address of the program it interprets (backend/bundle.rs).
 RUNNER_MARKERS = [b"SHIKI_BUNDLE"]
@@ -508,7 +510,7 @@ def run_http(item, stage, artifact):
     lines, start = [], time.monotonic()
     with log.open("wb") as sink:
         try:
-            p = subprocess.Popen(["wasmtime", "serve", "--addr", "127.0.0.1:0", *WASMTIME, *extra, str(artifact)],
+            p = subprocess.Popen(["wasmtime", "serve", "--addr", "127.0.0.1:0", *WASMTIME_SERVE, *extra, str(artifact)],
                                  cwd=stage.dir, stdout=sink, stderr=sink, start_new_session=True)
         except OSError as e:
             return failed(str(e), stage)
@@ -637,7 +639,8 @@ def write_report(report, path):
 def conditions(cli_sha, stage2_shas, tools):
     """Everything besides the input that an observation depends on."""
     return {"cli": cli_sha, "stage2": stage2_shas, "tools": tools, "limits": {"build": BUILD_LIMIT, "run": RUN_LIMIT},
-            "flags": {"wasmtime": WASMTIME, "node": [f"Worker resourceLimits.stackSizeMb={NODE_STACK}"],
+            "flags": {"wasmtime": WASMTIME, "wasmtimeServe": WASMTIME_SERVE,
+                      "node": [f"Worker resourceLimits.stackSizeMb={NODE_STACK}"],
                       "build": BUILD_FLAGS},
             "harness": matrix.harness_digests(), "host": matrix.digest(WASMGC_HOST.read_bytes())}
 

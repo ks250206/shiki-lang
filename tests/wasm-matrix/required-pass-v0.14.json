@@ -1,4 +1,6 @@
 [
   "examples/audio/main.shiki@wasm",
-  "examples/audio/main.shiki@wasip2:cli"
+  "examples/audio/main.shiki@wasip2:cli",
+  "tests/apps/02_calc.shiki@wasm",
+  "tests/apps/02_calc.shiki@wasip2:cli"
 ]

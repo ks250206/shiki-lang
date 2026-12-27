@@ -103,23 +103,7 @@ def combine_shards(manifest, shard_reports, root=matrix.ROOT):
     return combined, env_problems + problems
 
 
-def check_regressions(report, baseline):
-    """Fail if any entry that passed in `baseline` regressed out of `pass`."""
-    problems = []
-    baseline_pass = {
-        row["id"] for row in baseline.get("results") or [] if row.get("status") == "pass"
-    }
-    current = {row["id"]: row for row in report.get("results") or []}
-    for eid in sorted(baseline_pass):
-        row = current.get(eid)
-        if row is None:
-            problems.append(f"regression: baseline passing entry missing: {eid}")
-        elif row.get("status") != "pass":
-            problems.append(
-                f"regression: {eid} was 'pass' in baseline, now {row.get('status')!r} "
-                f"({row.get('reason')})"
-            )
-    return problems
+check_regressions = matrix.check_regressions
 
 
 def evaluate_shards(manifest, shard_reports, *, baseline=None, no_fallback=True,

@@ -15,7 +15,6 @@
 {"id": "generator", "owner": "#638", "title": "Generators", "pattern": "^generator$", "reproduction": "tests/wasm-matrix/gaps/generator.shiki"},
 {"id": "effect-handler", "owner": "#639", "title": "User effects, handlers and Console.capture", "pattern": "WASI effect|support effect|Console\\.capture|Console value", "reproduction": "tests/conformance/dyn-trait.shiki"},
 {"id": "state", "owner": "#640", "title": "Cell and the State effect", "pattern": "Core effect State", "reproduction": "tests/wasm-matrix/gaps/cell.shiki"},
-{"id": "stack-depth", "owner": "#641", "title": "Call depth limit on WASI", "pattern": "SHK-R005: call depth limit exceeded", "reproduction": "tests/apps/02_calc.shiki"},
 {"id": "sync", "owner": "#647", "title": "std.sync", "pattern": "^std\\.sync$", "reproduction": "tests/wasm-matrix/std/sync.shiki"},
 {"id": "network", "owner": "#649", "title": "Streams, TLS, WebSocket and other network handles", "pattern": "expected a direct async call|type (Tcp|WebSocket|AiStream)|HttpExchange|Core effect (Network|LLM)|async operation (Tcp\\.connect|Http3\\.request|Http\\.connect|WebRtc\\.loopback|WebSocket\\.connect)", "reproduction": "examples/ai-services.shiki"},
 {"id": "serial", "owner": "#648", "title": "Serial ports", "pattern": "SerialPort|Core effect Serial", "reproduction": "examples/serial.shiki"},

@@ -55,7 +55,7 @@ The list can require an improvement while the committed baseline still records a
 Check a candidate with:
 
 ```console
-python3 scripts/wasm_matrix.py check --report target/wasm-matrix-combined.json --no-fallback --required-pass
+python3 scripts/wasm_matrix.py check --report target/wasm-matrix-combined.json --no-fallback --no-regressions --required-pass
 ```
 
-Omit the report path to check the committed baseline. See [ADR 0447](../../specification/0447-wasm-matrix-policy-and-target-support.md).
+Omit the report path to check the committed baseline. Use `--baseline PATH` to compare against a saved earlier report. See [ADR 0447](../../specification/0447-wasm-matrix-policy-and-target-support.md).

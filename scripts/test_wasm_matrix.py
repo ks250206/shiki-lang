@@ -118,9 +118,19 @@ class Repository(unittest.TestCase):
 
     def test_wave_one_required_pass_commitments(self):
         ids = matrix.load(matrix.ROOT / matrix.REQUIRED_PASS)
-        self.assertTrue({"examples/audio/main.shiki@wasm", "examples/audio/main.shiki@wasip2:cli"} <= set(ids))
+        for path in ("examples/audio/main.shiki", "tests/apps/02_calc.shiki"):
+            self.assertTrue({path + "@wasm", path + "@wasip2:cli"} <= set(ids))
         rows = [{**e, "status": "pass"} for e in matrix.entries(self.manifest)]
         self.assertEqual(matrix.check_required_pass({"results": rows}, ids), [])
+
+    def test_check_compares_to_the_selected_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "old.json"
+            baseline.write_text(json.dumps({"results": [{"id": "removed@wasm", "status": "pass"}]}))
+            with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                code = matrix.main(["check", "--report", "--no-regressions", "--baseline", str(baseline)])
+            self.assertEqual(code, 1)
+            self.assertIn("baseline passing entry missing: removed@wasm", err.getvalue())
 
     def test_every_standard_module_has_one_class(self):
         self.assertEqual(len(self.std), 124)
@@ -1254,6 +1264,14 @@ class Evaluation(unittest.TestCase):
             self.assertLess(row["ms"], 10_000)
             missing = runner.execute(["/nonexistent"], cwd=tmp, limit=1)
             self.assertIsNone(missing["exit"])
+
+    def test_wasmtime_stack_matches_cli(self):
+        host = (matrix.ROOT / "crates/shiki-cli/src/compiler_host.rs").read_text("utf-8")
+        body = host.split("pub fn wasm_stack_args()", 1)[1].split("}", 1)[0]
+        flags = re.findall(r'"([^"]+)"', body)
+        self.assertEqual(runner.WASMTIME, ["-C", "cache=n", *flags])
+        self.assertEqual(runner.WASMTIME_SERVE, [a for a in runner.WASMTIME if not a.startswith("--env=")])
+        self.assertIn("--env=SHIKI_WASM_STACK=268435456", flags)
 
     def test_a_finished_entry_is_reused_only_under_the_same_conditions(self):
         base = runner.conditions("cli", {"standaloneExecutableSha256": "x"}, ["v26"])
