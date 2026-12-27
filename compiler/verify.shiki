@@ -995,7 +995,8 @@ fn kind_ty(k: String, any: ir.Ty) -> ir.Ty {
 }
 
 // `intrinsic::opaque`: whether `t` holds a function, environment, trait
-// object, open parameter or Never, which the structural intrinsics refuse.
+// object or open parameter, which the structural intrinsics refuse.
+// Never has no values to compare or print, including inside a variant.
 pub fn opaque(adts: Array[ir.Adt], t: ir.Ty) -> Bool { opaque_in(adts, t, [], []).0 }
 
 // `path` holds the declarations around `t`. The fields of one that contains
@@ -1007,7 +1008,6 @@ fn opaque_in(adts: Array[ir.Adt], t: ir.Ty, seen: Array[ir.Ty], path: Array[Int]
     ir.Ty.Environment(_) => (true, seen),
     ir.Ty.Dyn(_, _) => (true, seen),
     ir.Ty.Param(_) => (true, seen),
-    ir.Ty.Never => (true, seen),
     ir.Ty.Array(e) => opaque_in(adts, e, seen, path),
     ir.Ty.Slice(e) => opaque_in(adts, e, seen, path),
     ir.Ty.Adt(id, args) => {

@@ -361,9 +361,8 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
 
 fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
   let ready = if ir.behavior(op) == ir.Behavior.Total { s } else { protect(cx, s, at)? }
-  // A call returning Never can unwind, but has no normal successor to
-  // supply a value to an enclosing expression (for example a match arm).
-  if cx.p.table.wasm && t == Ty.Never && let Op.Call(_, _, _) = op {
+  // Keep the unwind edge of a diverging operation, but no normal successor.
+  if cx.p.table.wasm && t == Ty.Never && match op { Op.Call(_, _, _) | Op.Perform(_, _) | Op.Field(_, _) | Op.Index(_, _) => true, _ => false } {
     let (end, _) = cfg.emit(ready, at, t, op)
     return Ok((cfg.finish(end, at, Exit.Unreachable), -1))
   }
@@ -9830,6 +9829,16 @@ fn access_payload(cx: Context, initial: State, id: Int) -> Out {
   Ok((cfg.enter(State { locals: s.locals, cleanups: s.cleanups, ..end }, dest, ids, 1), end.blocks[dest].params[0].id))
 }
 
+// Bindings, including variant payloads, need no load instruction. Use the
+// binding type: synthetic control-flow expressions can share a Never span.
+fn read_binding(cx: Context, s: State, i: Int, at: ir.Span) -> Out {
+  let next = owners.consume(s, i, at)
+  if cx.p.table.wasm && s.locals[i].ty == Ty.Never {
+    return Ok((cfg.finish(next, at, Exit.Unreachable), -1))
+  }
+  Ok((next, s.locals[i].value))
+}
+
 fn expr(cx: Context, initial: State, id: Int) -> Out {
   // Nothing runs after an expression that diverges.
   if initial.current < 0 {
@@ -9838,7 +9847,7 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
   if cx.held {
     let i = find_local(initial, OPERAND - id)
     if i >= 0 {
-      return Ok((owners.consume(initial, i, site(cx, id)), initial.locals[i].value))
+      return read_binding(cx, initial, i, site(cx, id))
     }
   }
   for (node, v, _) in cx.given { if node == id && v >= 0 {
@@ -10062,7 +10071,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       // declaration span as its constructor. Prefer the lexical binding.
       if n.text == "self" {
         if let Ok(i) = lookup(cx, initial, n) {
-          return Ok((owners.consume(initial, i, at), initial.locals[i].value))
+          return read_binding(cx, initial, i, at)
         }
       }
       if let Some(source) = cx.p.by_decl.get(target.unwrap_or(-1)) {
@@ -10170,7 +10179,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         }
       }
       let i = lookup(cx, initial, n)?
-      return Ok((owners.consume(initial, i, at), initial.locals[i].value))
+      return read_binding(cx, initial, i, at)
     },
     ExprKind.Handle(_) if c.len() >= 3 => {
       let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }

@@ -1,0 +1,35 @@
+enum Choice { Impossible(Never), Number(Int) }
+
+fn absurd(n: Never) -> Int { match n {} }
+
+fn get(r: Result[Int, Never]) -> Int {
+  match r { Ok(v) => v, Err(n) => n }
+}
+
+fn via_absurd(r: Result[Int, Never]) -> Int {
+  match r { Ok(v) => v, Err(n) => absurd(n) }
+}
+
+struct Empty { item: Never }
+
+fn field(r: Result[Int, Empty]) -> Int {
+  match r { Ok(v) => v, Err(e) => e.item }
+}
+
+fn index(xs: Array[Never]) -> Int {
+  if xs.is_empty() { 8 } else { xs[0] }
+}
+
+fn main() effects { Console } {
+  let r: Result[Int, Never] = Ok(5)
+  let empty: Option[Never] = None
+  println(get(r))
+  println(via_absurd(r))
+  println(r == Ok(5))
+  println(empty == None)
+  println(Number(1) == Number(2))
+  println(r)
+  println(r.unwrap())
+  println(field(Ok(9)))
+  println(index([]))
+}

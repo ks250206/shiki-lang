@@ -619,7 +619,7 @@ fn positions_name_the_written_module() {
 }
 
 /// The standalone compiler has no host backend to take over a rejection.
-fn direct_wasm_matches_interpreter(file: &str) {
+fn direct_wasm_matches_interpreter(file: &str, code: i32) {
     let root = crate_dir().join("../..");
     let expected = shiki(
         Path::new(env!("CARGO_BIN_EXE_shiki")),
@@ -633,7 +633,7 @@ fn direct_wasm_matches_interpreter(file: &str) {
             "interpreter",
         ],
     );
-    assert!(expected.status.success(), "{file}: {expected:?}");
+    assert_eq!(expected.status.code(), Some(code), "{file}: {expected:?}");
     each(&TARGETS, |target| {
         if runs(target) {
             let actual = shiki(
@@ -649,7 +649,11 @@ fn direct_wasm_matches_interpreter(file: &str) {
                     "--no-cache",
                 ],
             );
-            assert!(actual.status.success(), "{file} on {target}: {actual:?}");
+            assert_eq!(
+                actual.status.code(),
+                Some(code),
+                "{file} on {target}: {actual:?}"
+            );
             assert_eq!(actual.stdout, expected.stdout, "{file} on {target}");
             assert_eq!(actual.stderr, expected.stderr, "{file} on {target}");
         }
@@ -658,7 +662,34 @@ fn direct_wasm_matches_interpreter(file: &str) {
 
 #[test]
 fn never_call_in_value_arm() {
-    direct_wasm_matches_interpreter("crates/shiki-cli/tests/fixtures/wasm-never.shiki");
+    for name in [
+        "wasm-never",
+        "wasm-never-values",
+        "wasm-never-effects",
+        "wasm-never-calls",
+    ] {
+        direct_wasm_matches_interpreter(
+            &format!("crates/shiki-cli/tests/fixtures/{name}.shiki"),
+            0,
+        );
+    }
+}
+
+#[test]
+fn never_calls_trap_and_unwind() {
+    let source = include_str!("fixtures/wasm-never-calls.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    for call in ["indirect", "dynamic", "later"] {
+        let file = dir.path().join(format!("{call}.shiki"));
+        // Take each diverging branch. Compare the panic location and all
+        // prior output, including the async defer on the last path.
+        fs::write(
+            &file,
+            source.replace(&format!("{call}(true"), &format!("{call}(false")),
+        )
+        .unwrap();
+        direct_wasm_matches_interpreter(file.to_str().unwrap(), 1);
+    }
 }
 
 /// ADR 0455. Exercise the real packages, including chart.shiki.
@@ -671,7 +702,7 @@ fn direct_wasm_never_binary_layout_and_plot() {
         "examples/plot/main.shiki",
         "crates/shiki-cli/tests/fixtures/wasm-coordinates.shiki",
     ] {
-        direct_wasm_matches_interpreter(file);
+        direct_wasm_matches_interpreter(file, 0);
     }
     for target in TARGETS {
         let file = "tests/fixtures/wasm-plot-paper.shiki";

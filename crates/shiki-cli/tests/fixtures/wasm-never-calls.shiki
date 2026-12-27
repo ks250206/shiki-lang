@@ -1,0 +1,28 @@
+trait Stop { fn stop(self: Self) -> Never }
+struct Failure { message: String }
+impl Stop for Failure {
+  fn stop(self: Self) -> Never { panic(self.message) }
+}
+
+fn indirect(b: Bool, f: fn() -> Never) -> Int {
+  if b { 2 } else { f() }
+}
+
+fn dynamic(b: Bool, x: dyn Stop) -> Int {
+  if b { 3 } else { x.stop() }
+}
+
+fn fail() -> Never { panic("missing") }
+
+async fn die() -> Never effects { Async } { fail() }
+
+async fn later(b: Bool) -> Int effects { Async, Console } {
+  defer { println("cleanup") }
+  if b { 4 } else { await die() }
+}
+
+async fn main() effects { Async, Console } {
+  println(indirect(true, fn() -> Never { fail() }))
+  println(dynamic(true, Failure { message: "missing" }))
+  println(await later(true))
+}

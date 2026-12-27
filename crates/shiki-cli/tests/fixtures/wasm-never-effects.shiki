@@ -1,0 +1,11 @@
+effect Quit(n: Int) -> Never
+
+fn choose(b: Bool) -> Int effects { Quit } {
+  if b { 1 } else { Quit(3) }
+}
+
+fn stop(n: Int) -> Never { panic(n.to_string()) }
+
+fn main() effects { Console } {
+  println(Quit.handle(fn() effects { Quit } { choose(true) }, stop))
+}
