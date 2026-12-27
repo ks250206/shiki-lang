@@ -1144,6 +1144,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0455](specification/0455-wasm-never-bitfield-and-plot-coordinates.md) | Wasm の Never、バイナリ配置、Plot の座標 |
 | [ADR 0456](specification/0456-wasm-numeric-providers-linear-safetensors.md) | Wasm 3 ターゲットの密行列・PDE・Safetensors と数値許容誤差 |
 | [ADR 0458](specification/0458-wasip2-tcp-connect-handles.md) | WASI 0.2 の TCP 接続ハンドル、期限・取消とリソース解放 |
+| [ADR 0459](specification/0459-wasip2-hostname-https-and-web-client.md) | WASI 0.2 のホスト名限定 HTTPS 権限と std.web クライアント（提案） |
 | [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 | [ADR 0462](specification/0462-select-order.md) | `Task.select` は待たずに完了した先頭の枝を選ぶ |
 
