@@ -259,8 +259,8 @@ fn convention(
                 }
                 | Op::Intrinsic(
                     CharCode | F64Bits | F64FromBits | F64Neg | F64Abs | F64Sqrt | IntToF64
-                    | F64ToInt | F64IsNan | IntShl | IntShr | IntBitAnd | IntBitOr | IntBitXor
-                    | F64Add | F64Sub | F64Mul | F64Div,
+                    | F64ToF32 | F64ToInt | F64IsNan | IntShl | IntShr | IntBitAnd | IntBitOr
+                    | IntBitXor | F64Add | F64Sub | F64Mul | F64Div,
                     _,
                 ) => true,
                 Op::Variant(..) => {

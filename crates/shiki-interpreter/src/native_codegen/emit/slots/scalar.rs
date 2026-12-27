@@ -115,6 +115,7 @@ fn inline_intrinsic(op: Intrinsic) -> bool {
             | F64Abs
             | F64Sqrt
             | IntToF64
+            | F64ToF32
             | F64ToInt
             | F64IsNan
             | IntShl
@@ -193,7 +194,7 @@ fn constant_division(b: &mut FunctionBuilder<'_>, x: Value, n: i64, rem: bool) -
 
 fn arithmetic(op: Intrinsic) -> bool {
     use Intrinsic::*;
-    matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt)
+    matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt | F64ToF32)
 }
 
 /// NaNs in these registers can only be arithmetic NaNs. Carry them through
@@ -488,6 +489,12 @@ impl<M: Module> Slots<'_, '_, M> {
             F64Abs => b.ins().fabs(x),
             F64Sqrt => b.ins().sqrt(x),
             IntToF64 => b.ins().fcvt_from_sint(F64, x),
+            // Like runtime opcode 62, round once to binary32 and observe
+            // canonical NaNs through the deferred arithmetic path.
+            F64ToF32 => {
+                let narrow = b.ins().fdemote(cranelift_codegen::ir::types::F32, x);
+                b.ins().fpromote(F64, narrow)
+            }
             F64ToInt => b.ins().fcvt_to_sint_sat(I64, x),
             F64IsNan => {
                 let nan = b.ins().fcmp(FloatCC::Unordered, x, x);

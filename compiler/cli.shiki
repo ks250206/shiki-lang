@@ -2094,7 +2094,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let program = if bootstrap || backend == "gpu" { program } else {
       let r = refine.apply(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       sites = r.sites
-      r.program
+      if backend == "native" && emit != "core" && emit != "core-json" {
+        core_opt.scalar_calls(r.program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
+      } else { r.program }
     }
     let program = if backend == "native" && !bootstrap {
       core_opt.native_loops(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?

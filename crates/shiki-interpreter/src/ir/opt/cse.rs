@@ -109,7 +109,7 @@ fn edges_mut(exit: &mut Exit) -> Vec<&mut Edge> {
 /// use of a container between the read and the write of its child. Scalars
 /// keep their parameters: they own nothing, and the range analysis of loops
 /// recognizes the counter by them.
-fn forward(f: &mut Function) {
+pub(super) fn forward(f: &mut Function) {
     let mut to: HashMap<ValueId, ValueId> = HashMap::new();
     let resolve = |to: &HashMap<ValueId, ValueId>, mut v: ValueId| {
         while let Some(&next) = to.get(&v) {

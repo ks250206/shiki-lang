@@ -1485,11 +1485,12 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
     return unsigned_binary(cx, s, at, t, op, a, b)
   }
   if let Some(w) = carried_width(cx, source) {
-    let member = match op {
-      "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "<<" => "shl", ">>" => "shr", _ => "",
-    }
-    if member != "" {
-      return fixed_call(cx, s, at, w, member, [source, source], [a, b], source)
+    // Comparisons and bitwise operators already have the right meaning on
+    // zero- or sign-extended operands. In particular &, | and ^ preserve
+    // every copy of the sign bit.
+    match op {
+      "+" | "-" | "*" | "/" | "%" | "<<" | ">>" => return narrow_binary(cx, s, at, w, op, a, b),
+      _ => {},
     }
   }
   if op == "**" {
@@ -1557,6 +1558,58 @@ fn u64_binary(cx: Context, s: State, at: ir.Span, op: String, right: types.Ty, v
     return Ok(Some(u64_call(cx, s, at, member, [u64, types.Ty.TyInt], [vs[0], count], u64)?))
   }
   Ok(Some(u64_call(cx, s, at, member, [u64, right], vs, u64)?))
+}
+
+// The operands of a carried width have already been extended to Int.
+fn narrow_binary(cx: Context, s: State, at: ir.Span, w: String, op: String, a: Int, b: Int) -> Out {
+  let (lo, hi, bits) = shapes.limits(w).unwrap()
+  if op == "<<" || op == ">>" {
+    // Widths are powers of two. Reject negative and too-large counts
+    // before Core masks them. Left shift discards bits (fixed_shl).
+    let (s, mask) = number(s, at, -bits)
+    let (s, high) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_and", [b, mask]))
+    let (s, zero) = number(s, at, 0)
+    let (s, bad) = cfg.emit(s, at, Ty.Bool, Op.Compare("ne", high, zero))
+    let s = trap_if(cx, s, at, bad, "SHK-R001", "integer overflow")?
+    if op == ">>" {
+      return emit(cx, s, at, Ty.Int, Op.Intrinsic("int.shr", [a, b]))
+    }
+    let (s, x) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.shl", [a, b]))
+    if lo == 0 {
+      let (s, mask) = number(s, at, hi)
+      return emit(cx, s, at, Ty.Int, Op.Intrinsic("int.bit_and", [x, mask]))
+    }
+    let (s, shift) = number(s, at, 64 - bits)
+    let (s, left) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.shl", [x, shift]))
+    return emit(cx, s, at, Ty.Int, Op.Intrinsic("int.shr", [left, shift]))
+  }
+  if op == "%" {
+    // MIN % -1 overflows even though the mathematical remainder is zero.
+    let mut s = s
+    if lo < 0 {
+      let (next, min) = number(s, at, lo)
+      let (next, neg) = number(next, at, -1)
+      let (next, x) = cfg.emit(next, at, Ty.Int, Op.Intrinsic("int.bit_xor", [a, min]))
+      let (next, y) = cfg.emit(next, at, Ty.Int, Op.Intrinsic("int.bit_xor", [b, neg]))
+      let (next, diff) = cfg.emit(next, at, Ty.Int, Op.Intrinsic("int.bit_or", [x, y]))
+      let (next, zero) = number(next, at, 0)
+      let (next, bad) = cfg.emit(next, at, Ty.Bool, Op.Compare("eq", diff, zero))
+      s = trap_if(cx, next, at, bad, "SHK-R001", "integer overflow")?
+    }
+    return binary(cx, s, at, Ty.Int, op, a, b)
+  }
+  // CheckedMul catches products outside signed Int (including U32.MAX
+  // squared). CheckedDiv handles zero. Check the narrower range afterwards.
+  let (s, x) = binary(cx, s, at, Ty.Int, op, a, b)?
+  let (s, max) = number(s, at, hi)
+  let (s, high) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", x, max))
+  let s = trap_if(cx, s, at, high, "SHK-R001", "integer overflow")?
+  if lo < 0 || op == "-" {
+    let (s, min) = number(s, at, lo)
+    let (s, low) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", x, min))
+    return Ok((trap_if(cx, s, at, low, "SHK-R001", "integer overflow")?, x))
+  }
+  Ok((s, x))
 }
 
 // A prelude `fixed_` function: the limits of `w` follow the arguments.
@@ -3005,20 +3058,7 @@ fn numeric_step(cx: Context, s: State, at: ir.Span, item: types.Ty, ty: Ty, sum:
       }
       emit(cx, s, at, ty, Op.Intrinsic("component." + w + "." + (if sum { "+" } else { "*" }), [acc, x]))
     },
-    types.Ty.TyFixed(w) if carried_width(cx, item).is_some() => {
-      let (lo, hi, _) = shapes.limits(w).unwrap()
-      let (s, raw) = emit(cx, s, at, Ty.Int, if sum { Op.CheckedAdd(acc, x) } else { Op.CheckedMul(acc, x) })?
-      let (s, hi_v) = number(s, at, hi)
-      let (s, high) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", raw, hi_v))
-      let s = trap_if(cx, s, at, high, "SHK-R001", "integer overflow")?
-      if lo < 0 {
-        let (s, lo_v) = number(s, at, lo)
-        let (s, low) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", raw, lo_v))
-        let s = trap_if(cx, s, at, low, "SHK-R001", "integer overflow")?
-        return Ok((s, raw))
-      }
-      Ok((s, raw))
-    },
+    types.Ty.TyFixed(w) if carried_width(cx, item).is_some() => narrow_binary(cx, s, at, w, if sum { "+" } else { "*" }, acc, x),
     _ if is_u64(cx, item) => u64_call(cx, s, at, if sum { "add" } else { "mul" }, [item, item], [acc, x], item),
     _ => Err(hir.reject(at, if sum { "sum" } else { "product" })),
   }
@@ -10812,6 +10852,25 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     }
   }
   match k {
+    // layout.Gen.convert emits two checked conversions for a bitfield
+    // whose storage and field have different widths. The generated
+    // from_bits function has already shifted and masked to a field whose
+    // declared size fits its unsigned type. All three widths share Int.
+    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && cx.p.table.native.numbers && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
+      let conversion = cx.arena[c[0]]
+      if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
+        let input = conversion.children[0]
+        if m.text == "to_int" {
+          if let types.Ty.TyFixed(w) = inferred(cx, input)? {
+            if shapes.limits(w).is_some() {
+              return expr(cx, initial, input)
+            }
+          }
+        } else if ["to_u8", "to_u16", "to_u32"].contains(m.text) {
+          return expr(cx, initial, input)
+        }
+      }
+    },
     ExprKind.Method(n) if terminal(cx, id, n, c) => return fused(cx, initial, id, n.text, c),
     ExprKind.Field(_) => if let Some(i) = component(cx, initial, id) {
       return solid(cx, initial, at, bound_item(initial, i))

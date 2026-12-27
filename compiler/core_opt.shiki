@@ -479,18 +479,18 @@ fn parts(op: Op) -> Option[(Int, Array[Int])] {
   }
 }
 
-fn expanded(e: Edge, forwarded: Parts) -> Edge {
+fn expanded(e: Edge, split: Parts) -> Edge {
   let mut args: Array[Int] = []
   for v in e.args {
-    args = match forwarded.get(v) { Some((_, xs)) => args.concat(xs), None => args.push(v), }
+    args = match split.get(v) { Some((_, xs)) => args.concat(xs), None => args.push(v), }
   }
   Edge { args, ..e }
 }
 
-fn scalar_exit(t: Exit, split: Parts, forwarded: Parts) -> Exit {
+fn scalar_exit(t: Exit, split: Parts) -> Exit {
   match t {
-    Exit.Jump(e) => Exit.Jump(expanded(e, forwarded)),
-    Exit.Branch(v, a, b) => Exit.Branch(v, expanded(a, forwarded), expanded(b, forwarded)),
+    Exit.Jump(e) => Exit.Jump(expanded(e, split)),
+    Exit.Branch(v, a, b) => Exit.Branch(v, expanded(a, split), expanded(b, split)),
     Exit.Switch(v, cases, fallback) => {
       if let Some((tag, xs)) = split.get(v) {
         for c in cases {
@@ -624,112 +624,122 @@ fn loop_records(f: Function) -> Function {
     let terminator = Some(ir.Terminator { kind: Exit.Return(value(ids, returned)), ..t })
     blocks[n] = Block { instructions, terminator, ..b }
   }
-  replace_parts(f, blocks, split, split)
+  replace_parts(f, blocks, split, false)
 }
 
-fn scalarize(f: Function) -> Function {
+fn scalarize(f: Function, retry: Bool) -> Function {
   if f.blocks.is_empty() || verify.reach(f.blocks, [0], true).contains(false) {
     return f
   }
-  let counts = uses(f)
+  // Each component of the undirected argument/parameter graph must
+  // agree on a single layout. One escape invalidates the whole component,
+  // including loop backedges, forwarded parameters and swaps.
   let mut ts: Map[Int, ir.Ty] = Map.new()
-  let mut regions: Ids = Map.new()
-  let mut reads: Ids = Map.new()
   let mut constructors: Parts = Map.new()
-  let mut region = 0
-  let mut ends: Ids = Map.new()
+  let mut blocked: Set[Int] = Set.new()
+  let mut links: Map[Int, Array[Int]] = Map.new()
   for (n, b) in f.blocks.iter().enumerate() {
-    region += 1
     for p in b.params {
       ts = ts.insert(p.id, p.ty)
-      regions = regions.insert(p.id, region)
+      if n == 0 { blocked = blocked.insert(p.id) }
     }
     for i in b.instructions {
-      if ir.behavior(i.op) == Behavior.Effect { region += 1 } else if let Op.Call(_, _, _) = i.op { region += 1 }
       ts = ts.insert(i.result.id, i.result.ty)
-      regions = regions.insert(i.result.id, region)
-      if let Some(pair) = parts(i.op) { constructors = constructors.insert(i.result.id, pair) }
-      let v = match i.op { Op.Field(x, _) => x, Op.IsVariant(x, _) => x, _ => -1, }
-      if regions.get(v) == Some(region) { reads = reads.insert(v, reads.get(v).unwrap_or(0) + 1) }
+      if let Some(pair) = parts(i.op) {
+        constructors = constructors.insert(i.result.id, pair)
+      } else if matches_adt(i.result.ty) {
+        blocked = blocked.insert(i.result.id)
+      }
+      match i.op {
+        Op.Field(_, _) | Op.IsVariant(_, _) => {},
+        _ => for x in verify.operands(i.op) { blocked = blocked.insert(x) },
+      }
     }
-    if let Exit.Switch(v, _, _) = b.terminator.unwrap().kind {
-      if regions.get(v) == Some(region) { reads = reads.insert(v, reads.get(v).unwrap_or(0) + 1) }
-    }
-    ends = ends.insert(n, region)
-  }
-  if constructors.is_empty() {
-    return f
-  }
-  let mut safe: Parts = Map.new()
-  let mut split: Parts = Map.new()
-  for v in constructors {
-    let pair = constructors.get(v).unwrap()
-    let mut ok = true
-    for x in pair.1 { if !shallow(ts.get(x).unwrap()) { ok = false } }
-    if ok {
-      safe = safe.insert(v, pair)
-      if counts.get(v) == reads.get(v) { split = split.insert(v, pair) }
-    }
-  }
-  let mut next = ts.len()
-  let mut forwarded: Parts = Map.new()
-  let mut blocks: Array[Block] = []
-  for (n, b) in f.blocks.iter().enumerate() {
-    let mut params: Array[Definition] = []
-    for (k, p) in b.params.iter().enumerate() {
-      if n == 0 || !matches_adt(p.ty) || counts.get(p.id) != reads.get(p.id) {
-        params = params.push(p)
+    let t = b.terminator.unwrap().kind
+    if let Exit.Return(v) = t { blocked = blocked.insert(v) }
+    let ordinary = match t { Exit.Jump(_) | Exit.Branch(_, _, _) => true, _ => false, }
+    for e in edges(t) {
+      let params = f.blocks[e.target].params
+      if !ordinary {
+        // Switch payloads are implicit. Keep these joins and tail entries.
+        for x in e.args { blocked = blocked.insert(x) }
+        for d in params { blocked = blocked.insert(d.id) }
         continue
       }
-      let mut incoming: Array[Int] = []
-      let mut tag = -2
-      let mut ok = true
-      for (m, pred) in f.blocks.iter().enumerate() {
-        let t = pred.terminator.unwrap().kind
-        for e in edges(t) {
-          if e.target != n { continue }
-          if let Exit.Switch(_, _, _) = t { ok = false;
-            continue
-          }
-          if let Exit.TailJump(_) = t { ok = false;
-            continue
-          }
-          let v = e.args[k]
-          if let Some(pair) = safe.get(v) {
-            if counts.get(v) != Some(1) || regions.get(v) != ends.get(m) || (tag != -2 && tag != pair.0) { ok = false }
-            tag = pair.0
-            incoming = incoming.push(v)
-          } else { ok = false }
+      for (k, d) in params.iter().enumerate() {
+        if !matches_adt(d.ty) { continue }
+        let x = e.args[k]
+        links = links.insert(x, links.get(x).unwrap_or([]).push(d.id))
+        links = links.insert(d.id, links.get(d.id).unwrap_or([]).push(x))
+      }
+    }
+  }
+  let mut leaves: Set[Int] = Set.new()
+  for v in constructors {
+    let mut ok = true
+    for x in constructors.get(v).unwrap().1 { if !shallow(ts.get(x).unwrap()) { ok = false } }
+    if ok { leaves = leaves.insert(v) }
+  }
+  let mut split: Parts = Map.new()
+  let mut seen: Set[Int] = Set.new()
+  for root in constructors {
+    if seen.contains(root) { continue }
+    let first = constructors.get(root).unwrap()
+    let mut group = [root]
+    seen = seen.insert(root)
+    let mut ok = true
+    let mut k = 0
+    while k < group.len() {
+      let v = group[k]
+      k += 1
+      if blocked.contains(v) { ok = false }
+      if let Some(pair) = constructors.get(v) {
+        if pair.0 != first.0 { ok = false }
+        // One level of known constructors also covers Ok(record).
+        for x in pair.1 { if !shallow(ts.get(x).unwrap()) && !leaves.contains(x) { ok = false } }
+      }
+      for x in links.get(v).unwrap_or([]) {
+        if !seen.contains(x) {
+          group = group.push(x)
+          seen = seen.insert(x)
         }
       }
-      if !ok || incoming.is_empty() {
-        params = params.push(p)
-        continue
-      }
-      let mut ids: Array[Int] = []
-      for x in safe.get(incoming[0]).unwrap().1 {
-        ids = ids.push(next)
-        params = params.push(Definition { id: next, ty: ts.get(x).unwrap(), span: p.span })
-        next += 1
-      }
-      split = split.insert(p.id, (tag, ids))
-      for x in incoming { forwarded = forwarded.insert(x, safe.get(x).unwrap()) }
     }
-    blocks = blocks.push(Block { params, ..b })
+    if ok {
+      for v in group { split = split.insert(v, constructors.get(v).unwrap_or(first)) }
+    }
   }
   if split.is_empty() {
     return f
   }
-  replace_parts(f, blocks, split, forwarded)
+  let mut next = ts.len()
+  let mut blocks: Array[Block] = []
+  for b in f.blocks {
+    let mut params: Array[Definition] = []
+    for p in b.params {
+      if let Some((tag, fields)) = split.get(p.id) {
+        let mut ids: Array[Int] = []
+        for x in fields {
+          ids = ids.push(next)
+          params = params.push(Definition { id: next, ty: ts.get(x).unwrap(), span: p.span })
+          next += 1
+        }
+        split = split.insert(p.id, (tag, ids))
+      } else { params = params.push(p) }
+    }
+    blocks = blocks.push(Block { params, ..b })
+  }
+  replace_parts(f, blocks, split, retry)
 }
 
-fn replace_parts(f: Function, blocks: Array[Block], split: Parts, forwarded: Parts) -> Function {
+fn replace_parts(f: Function, blocks: Array[Block], split: Parts, retry: Bool) -> Function {
   let mut aliases: Ids = Map.new()
   let mut result: Array[Block] = []
+  let mut pruned = false
   for b in blocks {
     let mut instructions: Array[Instruction] = []
     for i in b.instructions {
-      if split.contains_key(i.result.id) || forwarded.contains_key(i.result.id) { continue }
+      if split.contains_key(i.result.id) { continue }
       if let Op.Field(v, k) = i.op {
         if let Some((_, xs)) = split.get(v) {
           aliases = aliases.insert(i.result.id, xs[k])
@@ -743,10 +753,148 @@ fn replace_parts(f: Function, blocks: Array[Block], split: Parts, forwarded: Par
       instructions = instructions.push(Instruction { op, ..i })
     }
     let t = b.terminator.unwrap()
-    let terminator = Some(ir.Terminator { kind: scalar_exit(t.kind, split, forwarded), ..t })
+    if let Exit.Switch(v, _, _) = t.kind { if split.contains_key(v) { pruned = true } }
+    let terminator = Some(ir.Terminator { kind: scalar_exit(t.kind, split), ..t })
     result = result.push(Block { instructions, terminator, ..b })
   }
-  unreachable_blocks(compact(Function { blocks: result, ..f }, aliases, Map.new()))
+  let out = unreachable_blocks(compact(Function { blocks: result, ..f }, aliases, Map.new()))
+  if retry && pruned { scalarize(out, false) } else { out }
+}
+
+// Closed executables only. Preserve the nominal record at every observable
+// use. The existing scalar replacement pass removes the temporary records
+// and projections around internal calls, leaving ordinary scalar signatures
+// for both Direct CC and WasmGC. No host or Slot layout changes.
+fn carrier(p: Program, t: ir.Ty) -> ir.Ty {
+  if let ir.Ty.Adt(id, args) = t {
+    let adt = p.adts[id]
+    if adt.affine || adt.item.name == "$Cell" || adt.item.name == "@Handle" {
+      return t
+    }
+    if let ir.Shape.Record([field]) = adt.shape {
+      let x = verify.subst(field.ty, args)
+      match x {
+        ir.Ty.Int | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Bool | ir.Ty.Char => return x,
+        _ => {},
+      }
+    }
+  }
+  t
+}
+
+pub fn scalar_calls(p: Program, spec: String) -> Result[Program, resolve.Problem] {
+  if disabled(spec).unwrap_or(Set.new()).contains("escape-analysis") {
+    return Ok(p)
+  }
+  certify(p)?
+  let mut direct: Set[Int] = Set.new()
+  let mut skip: Set[Int] = Set.new()
+  let mut callees: Array[Array[Int]] = []
+  for (id, f) in p.functions.iter().enumerate() {
+    let mut calls: Array[Int] = []
+    for b in f.blocks {
+      if let Exit.TailJump(_) = b.terminator.unwrap().kind { skip = skip.insert(id) }
+      for i in b.instructions {
+        match i.op {
+          Op.Call(Callee.Direct(g), _, _) => {
+            direct = direct.insert(g)
+            calls = calls.push(g)
+          },
+          Op.Environment(g, _) | Op.Closure(g, _) => { skip = skip.insert(g) },
+          Op.MakeDyn(_, ms) => for g in ms { skip = skip.insert(g) },
+          Op.Call(_, _, _) | Op.Handle(_, _, _) | Op.HandleGroup(_, _, _) | Op.Perform(_, _) => { skip = skip.insert(id) },
+          _ => {},
+        }
+      }
+    }
+    callees = callees.push(calls)
+  }
+  // Prove acyclicity bottom up, with a small bound on compiler work.
+  let mut ready: Set[Int] = Set.new()
+  let mut change: Set[Int] = Set.new()
+  for _ in 0..<8 {
+    let before = ready.len()
+    for id in direct {
+      if ready.contains(id) || skip.contains(id) { continue }
+      let mut ok = true
+      for g in callees[id] { if !ready.contains(g) { ok = false } }
+      if !ok { continue }
+      ready = ready.insert(id)
+      let f = p.functions[id]
+      let sig = f.signature
+      if !plain(f) || f.blocks.is_empty() || sig.row != ir.pure() || barrier(sig.item.name) || ["main", "@::main", "handle", "@::handle"].contains(sig.item.name) { continue }
+      if carrier(p, sig.result) != sig.result { change = change.insert(id) }
+      for d in sig.params { if carrier(p, d.ty) != d.ty { change = change.insert(id) } }
+    }
+    if ready.len() == before { break }
+  }
+  if change.is_empty() {
+    return Ok(p)
+  }
+  let mut functions = p.functions
+  for (id, f) in p.functions.iter().enumerate() {
+    let mut edit = change.contains(id)
+    for g in callees[id] { if change.contains(g) { edit = true } }
+    if !edit { continue }
+    let mut next = 0
+    for b in f.blocks { next += b.params.len() + b.instructions.len() }
+    let mut ps = f.signature.params
+    let result = if change.contains(id) { carrier(p, f.signature.result) } else { f.signature.result }
+    let mut blocks: Array[Block] = []
+    for (n, b) in f.blocks.iter().enumerate() {
+      let mut params = b.params
+      let mut instructions: Array[Instruction] = []
+      if n == 0 && change.contains(id) {
+        for (k, d) in b.params.iter().enumerate() {
+          let ty = carrier(p, d.ty)
+          if ty == d.ty { continue }
+          ps[k] = ir.Param { ty, ..ps[k] }
+          params[k] = Definition { id: next, ty, ..d }
+          instructions = instructions.push(Instruction { result: d, op: Op.Record([(0, next)]) })
+          next += 1
+        }
+      }
+      for i in b.instructions {
+        if let Op.Call(Callee.Direct(g), xs, row) = i.op {
+          if change.contains(g) {
+            let mut args = xs
+            for (k, d) in p.functions[g].signature.params.iter().enumerate() {
+              let ty = carrier(p, d.ty)
+              if ty == d.ty { continue }
+              instructions = instructions.push(Instruction { result: Definition { id: next, ty, ..i.result }, op: Op.Field(xs[k], 0) })
+              args[k] = next
+              next += 1
+            }
+            let op = Op.Call(Callee.Direct(g), args, row)
+            let ty = carrier(p, i.result.ty)
+            if ty == i.result.ty {
+              instructions = instructions.push(Instruction { op, ..i })
+            } else {
+              instructions = instructions.push(Instruction { op, result: Definition { id: next, ty, ..i.result } })
+              instructions = instructions.push(Instruction { op: Op.Record([(0, next)]), ..i })
+              next += 1
+            }
+            continue
+          }
+        }
+        instructions = instructions.push(i)
+      }
+      let mut t = b.terminator.unwrap()
+      if result != f.signature.result {
+        if let Exit.Return(x) = t.kind {
+          instructions = instructions.push(Instruction { result: Definition { id: next, ty: result, span: t.span }, op: Op.Field(x, 0) })
+          t = ir.Terminator { kind: Exit.Return(next), ..t }
+          next += 1
+        }
+      }
+      blocks = blocks.push(Block { params, instructions, terminator: Some(t), ..b })
+    }
+    let signature = ir.Signature { params: ps, result, ..f.signature }
+    functions[id] = compact(Function { signature, blocks, ..f }, Map.new(), Map.new())
+  }
+  let out = Program { functions, ..p }
+  certify(out)?
+  Ok(out)
 }
 
 // A private HOF with one direct caller needs no clone. Replace its callback
@@ -826,7 +974,7 @@ fn escape(p: Program, exports: Set[String], inline: Bool) -> Program {
   let mut functions = p.functions
   let mut promoted: Set[Int] = Set.new()
   for id in 0..<functions.len() {
-    let f = scalarize(loop_records(functions[id]))
+    let f = scalarize(loop_records(functions[id]), true)
     functions[id] = f
     let defs = definitions(f)
     let counts = uses(f)

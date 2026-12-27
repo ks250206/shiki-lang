@@ -309,6 +309,7 @@ fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
       "f64.neg" => "fneg",
       "f64.abs" => "fabs",
       "f64.sqrt" => "sqrt",
+      "f64.to_f32" => "fdemote f32, fpromote f64",
       "f64.is_nan" => "fcmp uno",
       "int.to_f64" => "fcvt_from_sint",
       "f64.to_int" => "fcvt_to_sint_sat",

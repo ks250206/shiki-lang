@@ -1546,8 +1546,10 @@ fn niche_option_discriminant_uses_payload_kind() {
     let src = r#"
 fn pick(flag: Bool, s: String) -> Option[String] { if flag { Some(s) } else { None } }
 fn main() effects { Console } {
-  match pick(true, "a") { Some(s) => println(s), None => println("n") }
-  match pick(false, "b") { Some(s) => println(s), None => println("n") }
+  // A constant selector is folded before the niche load is emitted.
+  for flag in [true, false] {
+    match pick(flag, "a") { Some(s) => println(s), None => println("n") }
+  }
   println([pick(true, "d"), pick(false, "e")])
 }
 "#;

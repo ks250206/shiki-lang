@@ -1,0 +1,12 @@
+@bitfield(U16, lsb0)
+struct Word { @bits(5) a: U8, @bits(11) b: U16 }
+fn main() effects { Console } {
+  let mut a: U16 = 1234;
+  let mut s = 0
+  for _ in 0..<100 {
+    let w = Word.from_bits(a).unwrap();
+    s += Int.from(w.a) + Int.from(w.b);
+    a = a ^ 54321
+  }
+  println(s)
+}

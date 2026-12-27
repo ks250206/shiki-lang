@@ -571,8 +571,13 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::UnreachableBlocks => dce::eliminate_unreachable_blocks(program),
         OptPass::EscapeAnalysis => {
             let mut changed = escape::localize(program);
+            let unwraps: Vec<_> = program
+                .functions
+                .iter()
+                .map(|f| f.signature.item.name == "<prelude>::result_unwrap")
+                .collect();
             for f in &mut program.functions {
-                changed |= sroa::run(f);
+                changed |= sroa::run(f, &unwraps);
             }
             changed
         }

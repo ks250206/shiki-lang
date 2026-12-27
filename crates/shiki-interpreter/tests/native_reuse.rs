@@ -43,10 +43,21 @@ fn sites(plan: &abi::Plan) -> (usize, usize) {
 /// `SHIKI_OPT_DISABLE` is process-wide, so each variant runs in a child.
 /// Returns the counters without and with reuse.
 fn run(test: &str, src: &str, error: Option<&str>) -> [Counts; 2] {
-    measure(test, src, error, false)
+    measure(test, src, error, false, "")
 }
 
-fn measure(test: &str, src: &str, error: Option<&str>, compare_slots: bool) -> [Counts; 2] {
+// Keep the record materialized when testing its reuse token specifically.
+fn boxed(test: &str, src: &str, error: Option<&str>) -> [Counts; 2] {
+    measure(test, src, error, false, ",escape-analysis")
+}
+
+fn measure(
+    test: &str,
+    src: &str,
+    error: Option<&str>,
+    compare_slots: bool,
+    extra: &str,
+) -> [Counts; 2] {
     const KEY: &str = "SHIKI_REUSE_CHILD";
     // The source travels in the variable: one test can run several programs.
     if let Ok(src) = std::env::var(KEY) {
@@ -62,7 +73,7 @@ fn measure(test: &str, src: &str, error: Option<&str>, compare_slots: bool) -> [
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env(KEY, src)
-            .env("SHIKI_OPT_DISABLE", disable)
+            .env("SHIKI_OPT_DISABLE", format!("{disable}{extra}"))
             .env("SHIKI_NATIVE_COUNTS", "full")
             .output()
             .unwrap();
@@ -166,7 +177,7 @@ fn a_unique_tree_is_rebuilt_in_place() {
     let src = format!(
         "{TREE}\nfn main() {{ let t = bump(bump(build(0, 100), 1), 2)\n assert sum(t) == 5250 }}"
     );
-    let [off, on] = measure("a_unique_tree_is_rebuilt_in_place", &src, None, true);
+    let [off, on] = measure("a_unique_tree_is_rebuilt_in_place", &src, None, true, "");
     // Rebuild 100 nodes twice. The 101 leaves have static storage.
     assert_eq!(off.alloc_count, 3 * 100);
     assert_eq!((on.alloc_count, on.reuse_hit_count), (100, 200));
@@ -181,7 +192,7 @@ fn a_shared_tree_is_never_changed() {
     let src = format!(
         "{TREE}\nfn main() {{ let t = build(0, 100)\n let u = bump(t, 1)\n assert sum(u) == 5050\n assert sum(t) == 4950\n assert t == build(0, 100) }}"
     );
-    let [off, on] = measure("a_shared_tree_is_never_changed", &src, None, true);
+    let [off, on] = measure("a_shared_tree_is_never_changed", &src, None, true, "");
     assert_eq!((on.alloc_count, on.reuse_hit_count), (off.alloc_count, 0));
     assert_eq!(on.reuse_shared_count, 100);
     assert_eq!(on.reuse_incompatible_count, 101);
@@ -336,7 +347,7 @@ fn main() {
     assert s.count == 20 && s.names.len() == 20 && s.tail == Some("19")
     assert swap(swap(("a", "b"))) == ("a", "b")
 }"#;
-    let [off, on] = run("records_and_tuples_reuse_after_the_last_field", src, None);
+    let [off, on] = boxed("records_and_tuples_reuse_after_the_last_field", src, None);
     assert_eq!((on.reuse_hit_count, on.reuse_candidate_count), (22, 22));
     // The array moves out of the state with or without reuse (#659), and the
     // last field read releases the old record (#580).
@@ -448,7 +459,7 @@ fn main() {
     let l = chain(99999)
     let p = wrap(Pair { list: Nil, n: 0 }, l)
 }"#;
-    let [_, on] = run(
+    let [_, on] = boxed(
         "the_failing_constructor_itself_does_not_consume",
         src,
         Some("SHK-R005"),

@@ -6237,6 +6237,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       return Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature))
     }
   }
+  let p = core_opt.scalar_calls(p, disabled)?
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, [], disabled) {
     // Even a non-suspending async main has an explicit host permission.
     Ok(bs) if !wasi && asynchronous => Ok(bs.concat(section(0, name("shiki.async")))),
