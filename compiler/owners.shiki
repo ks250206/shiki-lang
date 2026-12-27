@@ -204,7 +204,7 @@ pub fn adopt(p: hir.Package, s: State, i: Int, name: String, at: ir.Span) -> Sta
   }
   let (next, v) = constant(s, at, true)
   let locals = next.locals.push(Binding { key: FLAG - i, ty: Ty.Bool, mutable: true, value: v })
-  State { locals, cleanups: next.cleanups.push((-1 - i, false, next.locals.len())), owned: next.owned.insert(i, name), ..next }
+  State { locals, cleanups: next.cleanups.push(cfg.Cleanup { id: -1 - i, err: false, scope: next.locals.len(), source: -1, instance: -1, suspended: false }), owned: next.owned.insert(i, name), ..next }
 }
 
 // A temporary value that waits, for example for the later operands of a call.

@@ -3,6 +3,8 @@
 //! and a number of allocations that does not depend on the element count.
 //! The default CI seed is Stage 1. SHIKI_TEST_STAGE2 selects the self-build.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/fusion.rs"]
+mod fusion;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 
@@ -1697,5 +1699,62 @@ fn generator_and_array_flat_map_fusion() {
                 "{name}: {js:?}"
             );
         }
+    }
+}
+
+#[test]
+fn fused_cleanup_ownership_and_nested_size() {
+    for &(name, source) in fusion::FAILURES
+        .iter()
+        .chain(fusion::NESTED)
+        .chain(&[("collision", fusion::MAIN)])
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        if name == "collision" {
+            fs::write(dir.join("gen.shiki"), fusion::GEN).unwrap();
+        }
+        build(dir, source);
+        let expected = reference(dir, &[]);
+        assert_eq!(
+            expected.status.success(),
+            matches!(name, "abandon" | "nested" | "literals"),
+            "{name}: {expected:?}"
+        );
+        assert_eq!(native(dir, &[]), expected, "{name}");
+        let count = allocations(dir, &[]);
+        if name == "nested" {
+            assert_eq!(count, 0, "shared yields must not allocate frames");
+        }
+    }
+}
+
+#[test]
+fn nested_fusion_has_bounded_core() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    for &(name, src) in fusion::NESTED {
+        let mut child = Command::new(stage())
+            .args(["lower", "--features", "native"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(src.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success() && out.stdout.starts_with(b"shiki-core "),
+            "{name}: {out:?}"
+        );
+        assert!(
+            out.stdout.len() < 100_000,
+            "{name}: {} bytes of Core",
+            out.stdout.len()
+        );
     }
 }

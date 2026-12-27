@@ -3,6 +3,8 @@
 //! must print what the reference interpreter prints and fail where it fails,
 //! on `wasm-gc`, `wasm` (WASI preview 1) and `wasip2`.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/fusion.rs"]
+mod fusion;
 #[macro_use]
 #[path = "selfhost/wasm.rs"]
 mod wasm;
@@ -631,4 +633,85 @@ fn direct_generators_and_array_flat_maps() {
         "15000250001\n15000150000\n10000200001\n",
         None,
     );
+}
+
+#[test]
+fn fused_cleanup_ownership() {
+    // The first trap masks later traps. Compare the debug lines too, so
+    // running a suspended generator's errdefer cannot go unnoticed.
+    let traces = |stderr: &[u8]| {
+        text(stderr)
+            .lines()
+            .filter(|s| s.starts_with('['))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for &(name, source) in fusion::FAILURES
+        .iter()
+        .chain(&[("collision", fusion::MAIN)])
+    {
+        let tmp = project(source);
+        let dir = tmp.path();
+        if name == "collision" {
+            fs::write(dir.join("gen.shiki"), fusion::GEN).unwrap();
+        }
+        let expected = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .args([
+                "run",
+                "main.shiki",
+                "--target",
+                "interpreter",
+                "--pipeline",
+                "legacy",
+            ])
+            .output()
+            .unwrap();
+        let failed = name != "abandon";
+        assert_eq!(!expected.status.success(), failed, "{name}: {expected:?}");
+        assert!(!traces(&expected.stderr).is_empty());
+        for target in targets() {
+            let module = build(dir, target);
+            let out = run_module(dir, target, &module, None);
+            assert_eq!(out.stdout, expected.stdout, "{name} {target}");
+            assert_eq!(
+                traces(&out.stderr),
+                traces(&expected.stderr),
+                "{name} {target}"
+            );
+            if *target == "wasm-gc" {
+                assert!(out.status.success(), "{out:?}");
+                let report = dir.join("trap.json");
+                assert_eq!(report.exists(), failed, "{name}");
+                if failed {
+                    assert!(fs::read_to_string(report).unwrap().contains("SHK-R002"));
+                }
+            } else {
+                assert_eq!(!out.status.success(), failed, "{name} {target}");
+                if failed {
+                    assert!(text(&out.stderr).contains("SHK-R002"), "{out:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_fusion_has_bounded_wasm() {
+    for &(name, source) in fusion::NESTED {
+        let tmp = project(source);
+        let dir = tmp.path();
+        let expected = interpret(dir);
+        assert!(expected.success, "{name}: {expected:?}");
+        for target in targets() {
+            let start = std::time::Instant::now();
+            let module = build(dir, target);
+            let elapsed = start.elapsed();
+            let bytes = fs::metadata(&module).unwrap().len();
+            // Size is deterministic. Allow extra time for concurrent CI jobs.
+            assert!(bytes < 100_000, "{name} {target}: {bytes} bytes");
+            assert!(elapsed.as_secs() < 10, "{name} {target}: {elapsed:?}");
+            assert_eq!(execute(dir, target, &module), expected, "{name} {target}");
+        }
+    }
 }

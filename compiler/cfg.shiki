@@ -12,6 +12,10 @@ pub struct Point { pub block: Int, pub payload: Int, pub span: ir.Span, pub name
 // Where `lower` drops a value that owns a resource (see owners). `flag` is the
 // Bool that guards the drop, or -1.
 pub struct Site { pub block: Int, pub flag: Int, pub name: String, pub at: ir.Span, pub labels: Array[String] }
+// The lexical owner and its fusion instance disambiguate file-local node
+// IDs in handler keys. A suspended producer is closed, not failed, by a
+// fault in its consumer. This distinction is part of the key too.
+pub struct Cleanup { pub id: Int, pub err: Bool, pub scope: Int, pub source: Int, pub instance: Int, pub suspended: Bool }
 pub struct State {
   // Coroutine bodies carry every binding through joins, so a resume edge
   // never reads a definition it does not dominate.
@@ -20,9 +24,9 @@ pub struct State {
   pub ret: Int,
   // The expression of each open cleanup, whether only a failure runs it, and
   // how many bindings were in scope where it was registered.
-  pub cleanups: Array[(Int, Bool, Int)],
+  pub cleanups: Array[Cleanup],
   // A handler for each cleanup stack and the bindings that it reads.
-  pub handlers: Array[(Array[(Int, Bool, Int)], Array[(Int, Int)], Int)],
+  pub handlers: Array[(Array[Cleanup], Array[(Int, Int)], Int)],
   pub jobs: mono.Queue,
   pub blocks: Array[ir.Block],
   pub current: Int,
@@ -83,7 +87,7 @@ pub fn carried(s: State) -> Array[Int] {
 // one counts too: a cleanup that holds another `defer` is lowered once for each
 // exit, and every copy defines its own values.
 pub fn visible(s: State) -> Array[(Int, Int)] {
-  let scope = if s.cleanups.is_empty() { 0 } else { s.cleanups[s.cleanups.len() - 1].2 }
+  let scope = if s.cleanups.is_empty() { 0 } else { s.cleanups[s.cleanups.len() - 1].scope }
   let mut out: Array[(Int, Int)] = []
   for (i, b) in s.locals.iter().enumerate() {
     if i < scope || b.mutable || s.coroutine { out = out.push((b.key, b.value)) }

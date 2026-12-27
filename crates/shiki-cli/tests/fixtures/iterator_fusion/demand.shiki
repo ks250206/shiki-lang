@@ -14,7 +14,18 @@ generator fn nested() -> Iterator[Int] {
     yield v + 10
   }
 }
+generator fn lazy(n: Int) -> Iterator[Int] {
+  yield n
+  yield n + 1
+  yield 1 / n
+}
 fn main() effects { Console } {
+  println(lazy(0).take(2).sum())
+  for n in lazy(0) {
+    if n == 0 { continue }
+    println(n)
+    break
+  }
   println(g(5).take(5).filter(fn(x: Int) { false }).count())
   println(g(8).flat_map(fn(x: Int) { [x, x + 10] }).take(9).collect())
   println(nested().collect())
