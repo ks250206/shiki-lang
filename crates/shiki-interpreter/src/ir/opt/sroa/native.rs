@@ -1,7 +1,7 @@
 //! After native inlining and parameter forwarding, a constructor and its
 //! consumer may live in different logical frames.
 use super::*;
-use crate::ir::{Shape, opt::cse};
+use crate::ir::{Adt, Shape, opt::cse};
 
 pub(in crate::ir::opt) fn run(f: &mut Function, adts: &[Adt]) {
     if !f
