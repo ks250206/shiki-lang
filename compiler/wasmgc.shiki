@@ -5423,6 +5423,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let t = if wasi || consoles { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
   let mut syscalls: Array[String] = if bench.is_empty() { [] } else { ["clock_time_get"] }
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
+  let mut waits = false
   let mut math = false
   let mut capabilities: Array[String] = []
   // The structural comparator and nested printer can reach a BigInt
@@ -5455,8 +5456,9 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             }
             continue
           }
+          if async_sm.wasi_wait(op) { waits = true }
           let required = match op {
-            "Http.request" | "Http.get" | "Http.post" | "Tcp.exchange" | "Dns.resolve" | "Udp.bind" | "Udp.send_to" | "Udp.recv_from" | "Udp.close" => ["shiki_" + op],
+            _ if wasi_host.network(op) => ["shiki_" + op],
             "Cli.args" => ["args_sizes_get", "args_get"],
             // Two names, because a world can import one clock without the other.
             "Clock.monotonic_nanos" if library => ["shiki_monotonic_clock"],
@@ -5505,7 +5507,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     return Err(unsupported(entry.item.span, "packet host import"))
   }
   // The operations that can wait share the calls that continue them.
-  let waits = async_sm.WASI_NETWORK.iter().any(fn(op: String) { syscalls.contains("shiki_" + op) })
+  if proxy && syscalls.contains("shiki_Tcp.connect") { syscalls = syscalls.push("shiki_tcp_cleanup") }
   if waits { syscalls = syscalls.concat(["shiki_io_step", "shiki_io_finish", "shiki_io_release", "shiki_io_cancel", "shiki_io_wait", "shiki_io_now"]) }
   let tasks = !library && (waits || shapes.uses_tasks(p))
   if tasks { take = true }
@@ -6042,7 +6044,7 @@ fn check_preview1_network(p: ir.Program) -> Result[Unit, Unsupported] {
       for inst in block.instructions {
         if let ir.Op.Perform(id, _) = inst.op {
           let op = p.operations[id].item.name
-          if ["Http.request", "Http.get", "Http.post", "Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.close"].contains(op) {
+          if wasi_host.network(op) {
             return Err(unsupported(inst.result.span, "network operation " + op + " (requires --target wasip2)"))
           }
         }
@@ -7637,6 +7639,13 @@ fn network_codec(start: Body, ty: ir.Ty, lift: Bool, span: ir.Span) -> Result[(B
   match ty {
     ir.Ty.Int => { code = if lift { flat([addr, [0x29, 3, 0]]) } else { flat([addr, value, [0x37, 3, 0]]) } },
     ir.Ty.Unit => { code = i32c(0) },
+    // TCP receives distinguish EOF (None) from the bytes of a nonempty read.
+    ir.Ty.Adt(id, args) if lift && b.p.adts[id].item.name == "Option" => {
+      let (next, codec) = network_codec(b, args[0], true, span)?
+      b = next
+      code = flat([addr, [0x28, 2, 4], I32_EQZ, IF, i32c(0), i32c(1), struct_new(variant_index(b.t, ty, 0)), RETURN, END,
+        i32c(1), i32c(2), addr, call(codec), struct_new(variant_index(b.t, ty, 1))])
+    },
     ir.Ty.Adt(id, args) => {
       let fields = match b.p.adts[id].shape {
         ir.Shape.Record(fs) => fs,
@@ -7762,6 +7771,27 @@ fn network_bytes(b: Body, ty: ir.Ty) -> (Body, Array[Int]) {
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, call(id))
 }
 
+// An overload with a different arity or last argument needs its own Wasm
+// signature (in particular Tcp.send and the optional receive size).
+fn network_signature(b: Body, name: String, args: Array[Int]) -> String {
+  if args.is_empty() { return name }
+  name + ":" + args.len().to_string() + ":" + key(local_ty(b, args[args.len() - 1]))
+}
+
+// Small statuses from tcp-streams.wat are below every result address.
+fn tcp_errors(start: Body, ty: ir.Ty, ret: Int) -> (Body, Array[Int]) {
+  let mut b = start
+  let mut out: Array[Int] = []
+  for (i, message) in ["stream closed", "timeout", "TCP reader busy", "TCP writer busy",
+      "TCP read size too small for a UTF-8 character", "invalid TCP UTF-8", "TCP connection limit",
+      "write exceeds 64 KiB"].iter().enumerate() {
+    let (next, fail) = wasi_error(b, ty, message)
+    b = next
+    out = out.concat(flat([raw_get(ret), i32c(i + 5), I32_EQ, IF, fail, END]))
+  }
+  (b, out)
+}
+
 // ADR 0367. An operation that can wait: `lower.network` performs it for a
 // status until it is not -2 and then for its result. The first of these
 // starts it. Where the caller cannot suspend, the second alone starts it and
@@ -7769,11 +7799,12 @@ fn network_bytes(b: Body, ty: ir.Ty) -> (Body, Array[Int]) {
 fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
   let run = fn(helper: String) { call(wasm_tasks.index(h, helper)) }
   let string = index_of(start.t, ir.Ty.String)
-  let streamed = ["Http.post", "Http.request", "Tcp.exchange", "Udp.send_to"].contains(name)
+  let streamed = ["Http.post", "Http.request", "Tcp.exchange", "Udp.send_to", "Tcp.send", "Tcp.send_text", "Tcp.send_binary", "Tcp.write"].contains(name)
+  let signature = network_signature(start, name, args)
   let mut b = start
   let mut params: Array[Val] = []
   for arg in args { params = params.push(value_of(b.t, local_ty(b, arg))) }
-  let cache = "network:start:" + name
+  let cache = "network:start:" + signature
   if b.x.named.get(cache).is_none() {
     let out = args.len()
     // Zero for operations without an outgoing stream. Preserve the exact
@@ -7784,6 +7815,8 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
       i32c(wasm_io.DATA), call(runtime_index(b.x, 9)), assign_word(12, 0), assign_word(16, wasm_io.DATA),
       i32c(wasm_io.RECORD), i32c(0), i32c(wasm_io.DATA - wasm_io.RECORD), [0xfc, 11, 0], i32c(0), array_new_default(string), lset(out),
     ])
+    // Word 16 distinguishes a missing read size from an explicit zero.
+    if wasi_host.TCP.contains(name) { code = code.concat(assign_word(wasm_io.ARGUMENTS + 16, args.len())) }
     for (i, arg) in args.iter().enumerate() {
       let slot = wasm_io.ARGUMENTS + i * 8
       if streamed && i + 1 == args.len() {
@@ -7811,16 +7844,17 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
     ir.Ty.Adt(id, ts) if b.p.adts[id].item.name == "Result" => ts[0],
     _ => return Err(unsupported(span, name)),
   }
-  let cached = "network:result:" + name
+  let cached = "network:result:" + signature
   if b.x.named.get(cached).is_none() {
     let (a, denied) = wasi_error(b, ty, "permission denied: " + name)
     let (ready, failed) = wasi_error(a, ty, "network operation failed: " + name)
-    let (next, lift) = network_codec(ready, payload, true, span)?
     let ret = args.len()
+    let (checked, errors) = if wasi_host.TCP.contains(name) { tcp_errors(ready, ty, ret) } else { (ready, []) }
+    let (next, lift) = network_codec(checked, payload, true, span)?
     let mut code: Array[Int] = []
     for i in 0..<args.len() { code = code.concat(raw_get(i)) }
     code = code.concat(flat([
-      begin, run("io_settle"), run("io_take"), ltee(ret), i32c(wasm_io.DENIED), I32_EQ, IF, denied, END, raw_get(ret), I32_EQZ, IF, failed, END,
+      begin, run("io_settle"), run("io_take"), ltee(ret), i32c(wasm_io.DENIED), I32_EQ, IF, denied, END, errors, raw_get(ret), I32_EQZ, IF, failed, END,
       i32c(0), i32c(4), raw_get(ret), call(lift), word(12), IF, assign_word(12, 0), failed, END, struct_new(variant_index(b.t, ty, 0)), END,
     ]))
     let (x, sig) = add_type(next.x, func_type(params, [value_of(b.t, ty)]))
@@ -7857,12 +7891,18 @@ fn http_wrapper(p: ir.Program, obj: Object) -> Result[(Extra, Int), Unsupported]
     }
   }
   let (next, lower) = network_codec(b, response, false, obj.entry)?
-  code = code.concat(flat([assign_word(16, 192), assign_word(12, 0), call(lower), word(12), br_if(0), i32c(128), i32c(0), imported(b.x, "shiki_respond"), DROP, END, END]))
-  Ok(add_helper(next.x, obj.ty_exn, locals, code))
+  code = code.concat(flat([assign_word(16, 192), assign_word(12, 0), call(lower), word(12), br_if(0), i32c(128), i32c(0), imported(b.x, "shiki_respond"), DROP, END]))
+  // wit-component cannot encode exception handlers in the adapter. Catch
+  // Shiki failures here, close the request's streams and resume the failure.
+  if b.x.imports.contains("shiki_tcp_cleanup") {
+    code = flat([BLOCK, [0x1f, 0x40, 1, 0, 0, 0], code, RETURN, END, END,
+      i32c(0), i32c(0), imported(b.x, "shiki_tcp_cleanup"), DROP, THROW0])
+  }
+  Ok(add_helper(next.x, obj.ty_exn, locals, code.concat(END)))
 }
 
 fn wasi_effect(start: Body, name: String, args: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
-  if let Some(h) = start.x.tasks && async_sm.WASI_NETWORK.contains(name) {
+  if let Some(h) = start.x.tasks && async_sm.wasi_wait(name) {
     return network_task(start, h, name, args, ty, span)
   }
   let payload = match ty {

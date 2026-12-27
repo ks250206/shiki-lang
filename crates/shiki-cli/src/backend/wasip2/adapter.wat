@@ -49,10 +49,14 @@
   ;; Begin command
   (export "wasi:cli/run@0.2.0#run" (func $run))
   (func $run (result i32)
-    call $start i32.const 0)
+    call $start
+    ;; Release command streams
+    i32.const 0)
   (func $exit-status (param i32)
+    ;; Release command streams
     local.get 0 i32.const 0 i32.ne call $exit unreachable)
   (func $exit-code (param i32)
+    ;; Release command streams
     local.get 0 i32.const 1 local.get 0 i32.const 255 i32.le_u select call $exit-code-host unreachable)
   ;; build.rs selects the exit API for published and temporary commands.
   (export "proc_exit" (func $exit-status))

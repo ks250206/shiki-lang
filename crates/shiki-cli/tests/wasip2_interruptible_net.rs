@@ -6,6 +6,8 @@
 #![cfg(not(target_family = "wasm"))]
 #[path = "wasip2/support.rs"]
 mod support;
+#[path = "wasip2/tcp.rs"]
+mod tcp;
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -115,6 +117,20 @@ fn answer(stream: TcpStream, (events, changed): &(Mutex<Events>, Condvar)) -> st
             reply(&mut out, b"opened")?;
         }
         "/hello" => reply(&mut out, b"hello")?,
+        "/duplex" => {
+            let mut buf = [0; 3];
+            input.read_exact(&mut buf)?;
+            assert_eq!(&buf, "式".as_bytes());
+            out.write_all("🍵".as_bytes())?;
+            input.read_exact(&mut buf[..2])?;
+            assert_eq!(&buf[..2], &[0, 255]);
+            out.write_all(&[1, 2])?;
+            input.read_exact(&mut buf)?;
+            assert_eq!(&buf, b"abc");
+            out.write_all(b"xyz")?;
+        }
+        "/idle" => abandoned(&mut out, &mut input, true),
+        "/invalid" => out.write_all(&[255])?,
         "/gate" => {
             let (mut events, timeout) = changed
                 .wait_timeout_while(events.lock().unwrap(), LIMIT, |e| e.open == 0)
@@ -854,6 +870,7 @@ fn wasip1_still_rejects_the_network() {
         for call in [
             r#"Http.get("127.0.0.1:1", "/")"#,
             r#"Tcp.exchange("127.0.0.1:1", "x")"#,
+            r#"Tcp.connect("127.0.0.1:1")"#,
             r#"Udp.bind("127.0.0.1:0")"#,
         ] {
             g.source(&format!(

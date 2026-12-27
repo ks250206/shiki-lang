@@ -8367,7 +8367,7 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
   if cx.p.table.host.services && async_sm.NETWORK.contains(name) {
     return network(cx, initial, id, name, output, at)
   }
-  let hosted = cx.p.table.wasi && async_sm.WASI_NETWORK.contains(name)
+  let hosted = cx.p.table.wasi && async_sm.wasi_wait(name)
   let suspendable = match cx.co { Some(co) => co.gen.is_none(), None => false }
   if hosted && (cx.cleanup || suspendable) {
     return wasi_network(cx, initial, id, name, output, at)
@@ -8569,7 +8569,7 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
   if handle {
     let t = types.show(types.substitute(inferred(cx, sources[0])?, cx.names, cx.args))
     if t.ends_with("TcpStream") {
-      return Err(wasi_reject(here, name + " on TcpStream: WASI socket streams are not implemented"))
+      return Err(wasi_reject(here, name + " on TcpStream: use Tcp operations on WASI socket streams"))
     }
     let (next, c) = emit(cx, s, at, stream, Op.Field(vs[0], 0))?
     s = next

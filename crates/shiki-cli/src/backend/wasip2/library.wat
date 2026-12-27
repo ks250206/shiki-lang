@@ -20,6 +20,8 @@
   (func $drop-addresses (param i32))
   (func $drop-tcp (param i32))
   (func $udp-abandon (param i32))
+  (func $unwatch (param i32) unreachable)
+  (func $stream-cancel (param i32) unreachable)
   (func $tcp-step (param i32 i32) (result i32) unreachable)
   (func $dns-step (param i32 i32) (result i32) unreachable)
   (func $dns-finish (param i32) (result i32) unreachable)

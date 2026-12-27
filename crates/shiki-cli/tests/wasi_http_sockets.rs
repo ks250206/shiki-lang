@@ -586,6 +586,10 @@ fn missing_network_effect_and_invalid_grants_are_rejected() {
         for policy in [
             r#"{"http":["*.invalid:80"]}"#,
             r#"{"network":["127.0.0.1:0"]}"#,
+            r#"{"receive_limit":0}"#,
+            r#"{"max_bytes":524289}"#,
+            r#"{"max_connections":33}"#,
+            r#"{"timeout_ms":600001}"#,
             r#"{"udp":[{"bind":"127.0.0.1:0","peers":[]}]}"#,
         ] {
             g.file("grants.json", policy);

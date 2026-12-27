@@ -22,6 +22,9 @@ struct Grants {
     random: bool,
     file_limit: Option<u32>,
     timeout_ms: Option<u32>,
+    #[serde(alias = "max_bytes")]
+    receive_limit: Option<u32>,
+    max_connections: Option<u32>,
     system: Vec<String>,
     network: Vec<SocketAddr>,
     dns: Vec<String>,
@@ -76,8 +79,10 @@ pub struct Network {
     pub records: Vec<u8>,
     pub sockets: bool,
     pub dns: bool,
-    // Proxies have no CLI environment. Only these two grants and the
-    // destination records are carried into the component.
+    pub timeout_ms: Option<u32>,
+    pub receive_limit: Option<u32>,
+    pub max_connections: Option<u32>,
+    // Proxies have no CLI environment. Embed their clock and random grants.
     pub proxy_random: bool,
     pub proxy_clock: bool,
 }
@@ -129,6 +134,9 @@ fn destinations(g: &Grants) -> Result<Network, String> {
     let mut net = Network {
         sockets: !g.network.is_empty() || !g.udp.is_empty(),
         dns: !g.dns.is_empty(),
+        timeout_ms: bounded(g.timeout_ms, 600_000)?,
+        receive_limit: bounded(g.receive_limit, 524_288)?,
+        max_connections: bounded(g.max_connections, 32)?,
         proxy_random: g.random,
         proxy_clock: g.clock,
         ..Default::default()
@@ -233,6 +241,8 @@ impl Library {
             (!grants.udp.is_empty(), "udp"),
             (temp, "files.temp"),
             (grants.timeout_ms.is_some(), "timeout_ms"),
+            (grants.receive_limit.is_some(), "receive_limit"),
+            (grants.max_connections.is_some(), "max_connections"),
         ] {
             if present {
                 return Err(format!(
@@ -313,7 +323,11 @@ pub fn snapshot(path: &str, component: bool) -> Result<(Arguments, Network), Str
     let grants: Grants =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid policy: {e}"))?;
     let network = destinations(&grants)?;
-    if !component && !network.records.is_empty() {
+    if !component
+        && (!network.records.is_empty()
+            || grants.receive_limit.is_some()
+            || grants.max_connections.is_some())
+    {
         return Err("invalid policy: network requires --target wasip2".into());
     }
     let base = Path::new(path).parent().unwrap_or(Path::new("."));

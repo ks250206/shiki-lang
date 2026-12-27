@@ -14,6 +14,17 @@ module wasi_host
 
 pub const PATH: String = "std.wasi_host"
 
+// ADR 0458. Only the component adapter owns these streams. Keep this list
+// shared by operation registration, suspension and the Preview 1 diagnostic.
+pub const TCP: Array[String] = [
+  "Tcp.connect", "Tcp.read", "Tcp.read_exact", "Tcp.recv", "Tcp.recv_text", "Tcp.recv_binary",
+  "Tcp.write", "Tcp.send", "Tcp.send_binary", "Tcp.send_text", "Tcp.chunks", "Tcp.next", "Tcp.close"
+]
+
+pub fn network(name: String) -> Bool {
+  TCP.contains(name) || ["Http.request", "Http.get", "Http.post", "Tcp.exchange", "Dns.resolve", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.close"].contains(name)
+}
+
 // Operations of the public API implemented by SOURCE. Io operations also
 // depend on the type of the written value.
 pub const OPERATIONS: Array[String] = [
@@ -32,6 +43,8 @@ pub const OPERATIONS: Array[String] = [
 // reports these at the call instead of failing when the program runs.
 pub fn unavailable(name: String) -> String {
   match name {
+    "Tcp.connect_tls" => "the WASI 0.2 socket adapter has no TLS client",
+    "Tcp.listen" | "Tcp.accept" | "Tcp.local_address" => "the WASI 0.2 socket adapter has no TCP listeners",
     "Process.run" | "Process.spawn" => "WASI cannot start a process",
     "Signal.listen" | "Signal.next" => "WASI delivers no signals",
     "Sys.hostname" => "WASI has no host name",

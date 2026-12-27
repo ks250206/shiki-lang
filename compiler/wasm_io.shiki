@@ -182,12 +182,17 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
     br(0), END, END,
   ]))
 
+  // A TCP failure or cancellation can also invalidate the opposite
+  // direction. Unpark its task before the next poll can use a stale token.
+  let refresh = fn(o: Array[Int]) {
+    when(flat([part(h, o, WORDS), i32c(2), array_get(wasm_tasks.words(h)), i32c(7), I32_GT_U]), run(h, "io_refresh", []))
+  }
   // io_take() -> address: end the operation of the current task. 0 and 1 are
   // failures. The outcome is valid until the next call of the adapter.
   out = out.push(define([], [i], [(1, op)], [
     own(me), lset(0), run(h, "io_tick", []),
     set(h, me, wasm_tasks.OPERATION, nil(wasm_tasks.operation(h))), assign(h, wasm_tasks.INFLIGHT, plus(flying, -1)),
-    when(zero(equal(code, READY)), code.concat(RETURN)),
+    when(zero(equal(code, READY)), flat([refresh(a), code, RETURN])),
     run(h, "io_load", [a, AS_NON_NULL]), run(h, "io_fill", [part(h, a, IN), i32c(0), part(h, a, LENGTH)]),
     assign_word(IN_AT, i32c(DATA)), assign_word(IN_LENGTH, part(h, a, LENGTH)), ask(io.finish),
   ]))
@@ -198,7 +203,7 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
   out = out.push(define([one], [], [(1, op)], [
     own(a), lset(1), when(empty(b), RETURN), run(h, "io_unpark", [a]), run(h, "io_tick", []),
     set(h, a, wasm_tasks.OPERATION, nil(wasm_tasks.operation(h))), assign(h, wasm_tasks.INFLIGHT, plus(flying, -1)),
-    when(flat([mine, i32c(DENIED), I32_GT_U]), flat([run(h, "io_load", [b, AS_NON_NULL]), ask(io.cancel), DROP])),
+    when(flat([mine, i32c(WAITS), I32_SUB, i32c(3), I32_LT_U]), flat([refresh(b), run(h, "io_load", [b, AS_NON_NULL]), ask(io.cancel), DROP])),
   ]))
 
   // io_park(task): it suspended during its operation. The list is in the

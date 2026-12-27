@@ -14,6 +14,7 @@ pub(super) struct Services {
     proxy: bool,
     http: bool,
     tcp: bool,
+    streams: bool,
     udp: bool,
     dns: bool,
     operation: Option<String>,
@@ -39,6 +40,7 @@ impl Services {
                         }
                         s if s.starts_with("shiki_Tcp.") => {
                             services.tcp = true;
+                            services.streams |= s != "shiki_Tcp.exchange";
                             services
                                 .operation
                                 .get_or_insert_with(|| s.trim_start_matches("shiki_").to_owned());
@@ -137,6 +139,10 @@ impl Services {
         .unwrap();
         source.push_str(include_str!("wasip2/http.wat"));
         source.push_str(include_str!("wasip2/sockets.wat"));
+        if self.streams {
+            tcp_table(&mut source, network);
+            source.push_str(include_str!("wasip2/tcp-streams.wat"));
+        }
         // `shiki_io_step` and its neighbours serve every kind of operation.
         // Without the arms of the others, a component imports no more than
         // its own services need.
@@ -144,6 +150,7 @@ impl Services {
             ("http", self.http),
             ("body", self.http || self.proxy),
             ("tcp", self.tcp),
+            ("streams", self.streams),
             ("dns", self.dns),
             ("udp", self.udp),
         ] {
@@ -153,14 +160,69 @@ impl Services {
                     .replace(&format!(";; End {kind}\n"), ";)\n");
             }
         }
-        if self.proxy && self.udp {
-            source = source.replace(";; Release request-scoped sockets", "call $udp-cleanup");
+        let mut cleanup = String::new();
+        if self.streams {
+            cleanup.push_str("call $tcp-cleanup ");
+        }
+        if self.udp {
+            cleanup.push_str("call $udp-cleanup");
+        }
+        source = source.replace(";; Release request-scoped sockets", &cleanup);
+        if self.streams {
+            source = source.replace(";; Release command streams", "call $tcp-cleanup");
         }
         // Adapters cannot have data segments. Materialize the validated
         // records in scratch. Only integer constants enter the WAT source.
         source.push_str(&library::records(&network.records));
         source.push(')');
         wat::parse_str(source).map_err(io::Error::other)
+    }
+}
+
+/// wit-component adapters have neither private memory nor tables. Generate
+/// fixed rows of scalar globals and copy one row to working globals for the
+/// duration of a synchronous call. Nothing points into the guest's arena.
+fn tcp_table(source: &mut String, network: &Network) {
+    let slots = network.max_connections.unwrap_or(32);
+    let timeout = u64::from(network.timeout_ms.unwrap_or(10_000)) * 1_000_000;
+    let limit = network.receive_limit.unwrap_or(65_536);
+    writeln!(
+        source,
+        "(global $capacity i32 (i32.const {slots}))
+        (global $timeout i64 (i64.const {timeout}))
+        (global $receive-limit i32 (i32.const {limit}))"
+    )
+    .unwrap();
+    let mut load = String::from("(func $load-slot (param $index i32)\n");
+    let mut save = String::from("(func $save-slot (param $index i32)\n");
+    for index in 0..slots {
+        for code in [&mut load, &mut save] {
+            writeln!(code, "local.get $index i32.const {index} i32.eq if").unwrap();
+        }
+        for field in [
+            "key", "socket", "input", "output", "busy", "prefix", "length", "reader", "writer",
+            "read-by", "write-by",
+        ] {
+            let ty = if matches!(field, "key" | "read-by" | "write-by") {
+                "i64"
+            } else {
+                "i32"
+            };
+            let mut global = |name: &str| {
+                writeln!(source, "(global ${name} (mut {ty}) ({ty}.const 0))").unwrap();
+            };
+            if index == 0 {
+                global(field);
+            }
+            global(&format!("{field}-{index}"));
+            writeln!(load, "global.get ${field}-{index} global.set ${field}").unwrap();
+            writeln!(save, "global.get ${field} global.set ${field}-{index}").unwrap();
+        }
+        load.push_str("return end\n");
+        save.push_str("return end\n");
+    }
+    for code in [load, save] {
+        writeln!(source, "{code} unreachable)").unwrap();
     }
 }
 

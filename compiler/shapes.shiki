@@ -257,6 +257,7 @@ pub fn host_operations() -> Array[(String, String)] {
 pub fn wasi_operations() -> Array[(String, String)] {
   let mut ops = host_operations().iter().filter(fn(op: (String, String)) { op.0 != "Unsafe" }).collect()
   for name in wasi_host.PRIMITIVES { ops = ops.push(("Wasi", "$wasi." + name)) }
+  for name in wasi_host.TCP { ops = ops.push(("Network", name)) }
   ops.concat([
     ("FileSystem", "Fs.create_dir"), ("Clock", "Clock.now_millis"), ("Environment", "Env.get"),
     ("Random", "Random.bytes"), ("Process", "Process.exit"), ("FileSystem", "Fs.remove"),
