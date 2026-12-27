@@ -273,6 +273,92 @@ fn main() effects {{ Console }} {{ println(down({})) }}
 }
 
 #[test]
+fn specialized_rotations_leave_module_budget_for_later_callers() {
+    use ir::{
+        IrTy::{Bool, Int},
+        Literal,
+        core::{Compare, Edge, Exit},
+        intrinsic::Intrinsic::{IntBitAnd, IntBitOr, IntShl, IntShr},
+    };
+
+    let mut src = "fn rotate(x: Int, k: Int) -> Int { x }\n".to_owned();
+    let rotations = "  x = rotate(x, 7)\n".repeat(50);
+    // Four callers would exhaust MODULE at the original price. Keep adding
+    // callers after the unrelated one to exercise the module cap as well.
+    for n in 0..30 {
+        if n == 4 {
+            src.push_str("fn inc(x: Int) -> Int { x + 1 }\nfn later(mut x: Int) -> Int {\n");
+            src.push_str(&"  x = inc(x)\n".repeat(12));
+            src.push_str("  x\n}\n");
+        }
+        src.push_str(&format!(
+            "fn mix{n}(mut x: Int) -> Int {{\n{rotations}  x\n}}\n"
+        ));
+    }
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+
+    // Use the shipped frontend's guarded shift shape. The Rust frontend
+    // lowers shifts to prelude calls, which are deliberately never inlined.
+    let mut f = Function::new(named(&p, "rotate").signature.clone());
+    let s = f.signature.item.span;
+    let entry = f.block(s, [(s, Int), (s, Int)]);
+    let (x, k) = (f.param(entry, 0), f.param(entry, 1));
+    let mask = f.emit(entry, s, Int, Op::Literal(Literal::Int(4294967295)));
+    let word = f.emit(entry, s, Int, Op::Intrinsic(IntBitAnd, vec![x, mask]));
+    let width = f.emit(entry, s, Int, Op::Literal(Literal::Int(32)));
+    let j = f.emit(entry, s, Int, Op::CheckedSub(width, k));
+    let mut block = entry;
+    for count in [k, j] {
+        let next = f.block(s, []);
+        let trap = f.block(s, []);
+        let high = f.emit(block, s, Int, Op::Literal(Literal::Int(-64)));
+        let bits = f.emit(block, s, Int, Op::Intrinsic(IntBitAnd, vec![count, high]));
+        let zero = f.emit(block, s, Int, Op::Literal(Literal::Int(0)));
+        let valid = f.emit(block, s, Bool, Op::Compare(Compare::Eq, bits, zero));
+        let edge = |target| Edge {
+            target,
+            args: vec![],
+        };
+        f.finish(
+            block,
+            s,
+            Exit::Branch {
+                condition: valid,
+                then_: edge(next),
+                else_: edge(trap),
+            },
+        );
+        f.finish(
+            trap,
+            s,
+            Exit::Trap {
+                code: "SHK-R001".into(),
+                message: "invalid shift".into(),
+            },
+        );
+        block = next;
+    }
+    let l = f.emit(block, s, Int, Op::Intrinsic(IntShl, vec![word, k]));
+    let r = f.emit(block, s, Int, Op::Intrinsic(IntShr, vec![word, j]));
+    let joined = f.emit(block, s, Int, Op::Intrinsic(IntBitOr, vec![l, r]));
+    let result = f.emit(block, s, Int, Op::Intrinsic(IntBitAnd, vec![joined, mask]));
+    f.finish(block, s, Exit::Return(result));
+    *p.functions
+        .iter_mut()
+        .find(|f| f.signature.item.name == "rotate")
+        .unwrap() = f;
+
+    verify_aot(&mut p, &OptConfig::all()).unwrap();
+    assert_eq!(calls(named(&p, "later")), 0);
+    for n in 0..4 {
+        assert_eq!(calls(named(&p, &format!("mix{n}"))), 0);
+    }
+    assert_eq!(calls(named(&p, "mix29")), 50);
+}
+
+#[test]
 fn diamonds_have_bounded_growth() {
     let mut src = "fn f0(x: Int) -> Int { x + 1 }\n".to_owned();
     for i in 1..=120 {

@@ -166,6 +166,9 @@ pub(crate) fn loop_headers(
                                     Some(Op::Literal(Literal::Int(1)))
                                 )) =>
                     {
+                        // Only the private latch proves its stride positive.
+                        // Another checked addition can re-enter below zero.
+                        dynamic_start |= inclusive;
                         increments.push((v, *stride));
                         true
                     }

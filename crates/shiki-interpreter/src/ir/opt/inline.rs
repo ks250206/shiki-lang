@@ -426,7 +426,8 @@ impl Known {
 }
 
 // Charge a guarded scalar leaf by the work left after constant arguments
-// remove its branches. Keep the full, pre-fold cost for SITE and MODULE.
+// remove its branches. SITE still limits the original body. MODULE pays
+// for the full shape of the copy actually spliced into the caller.
 // In particular, never discount nested calls, probes or recursive callers.
 fn specialize(
     body: &Function,
@@ -709,7 +710,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                         continue;
                     };
                     let price = costs[id.0];
-                    if id.0 == caller || price > SITE || price > remaining {
+                    if id.0 == caller || price > SITE {
                         continue;
                     }
                     let body = &p.functions[id.0];
@@ -719,9 +720,11 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     }
                     let specialized = specialize(body, i, &known, &mut attempts);
                     let frame = specialized.is_none().then_some(id);
-                    let (body, debit) =
-                        specialized.as_ref().map_or((body, price), |(f, n)| (f, *n));
-                    if debit > budget {
+                    let (body, debit, module_debit) = match &specialized {
+                        Some((copy, work)) => (copy, *work, cost(copy, config).max(*work)),
+                        None => (body, price, price),
+                    };
+                    if debit > budget || module_debit > remaining {
                         continue;
                     }
                     let base = f.blocks.len();
@@ -730,7 +733,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
                     budget -= debit;
-                    remaining -= price;
+                    remaining -= module_debit;
                     break;
                 }
             }
