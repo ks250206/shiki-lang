@@ -289,7 +289,7 @@ fn main() effects { Console } {
         fs::write(dir.join("nan.wasm"), wasm).unwrap();
         let host = r#"
 const bytes = require('fs').readFileSync('nan.wasm');
-const host = {frame:()=>0, print:()=>{}, trap:()=>{throw Error('trap')},
+const host = {enter:()=>0, print:()=>{}, trap:()=>{throw Error('trap')},
               math:()=>{throw Error('math')}, take:()=>{throw Error('take')}};
 const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {'shiki:host':host});
 instance.exports.main();"#;
