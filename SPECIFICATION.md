@@ -1136,6 +1136,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0447](specification/0447-wasm-matrix-policy-and-target-support.md) | Wasm マトリクスの権限とスタック、合格必須リスト、対応表の整合検証 |
 | [ADR 0448](specification/0448-js-host-runtime-error-elimination.md) | JavaScript のホスト操作、ポリシー検証と未対応操作のビルド時診断 |
 | [ADR 0449](specification/0449-windows-native-basic-hosts-and-net-ci.md) | Windows の Native Core の基本ホスト操作とネットワーク CI |
+| [ADR 0461](specification/0461-ci-scheduling.md) | 実測時間に基づく CI の分割と Stage 2 完成時点での後続ジョブ開始 |
 
 ## 15. 保留事項
 

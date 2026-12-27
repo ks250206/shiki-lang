@@ -453,18 +453,17 @@ def bootstrap(
     if until_stage2:
         # The verifying job shows that these are the fixed point. Until it passes they are candidates.
         require(compiler_sources() == report["sources"], "compiler sources changed during bootstrap")
-        export_start = time.monotonic_ns()
-        export_stage2()
-        save_state(work, binaries, lib, report, host, until_stage2)
     else:
         verify(work, report, host, binaries, lib)
-        export_start = time.monotonic_ns()
-        export_stage2()
-        if keep_stage3:
-            keep_stage3.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(binaries[3], keep_stage3)
+    export_start = time.monotonic_ns()
+    export_stage2()
+    if keep_stage3:
+        keep_stage3.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(binaries[3], keep_stage3)
     timings["exportMs"] = _elapsed_ms(export_start)
     timings["totalMs"] = _elapsed_ms(bootstrap_start)
+    if until_stage2:
+        save_state(work, binaries, lib, report, host, until_stage2)
     print("Timings", json.dumps(timings), flush=True)
 
 
@@ -587,7 +586,9 @@ def resume(state, work, report):
         path.chmod(0o755)  # Workflow artifacts lose the mode.
     report.update(saved["report"])
     verify(work, report, saved["host"], binaries, work / saved["library"])
-    report["timings"]["verifyMs"] = _elapsed_ms(start)
+    timings = report["timings"]
+    timings["verifyMs"] = _elapsed_ms(start)
+    timings["totalMs"] += timings["verifyMs"]
     print("Timings", json.dumps(report["timings"]), flush=True)
 
 

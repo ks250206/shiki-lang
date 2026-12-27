@@ -58,6 +58,14 @@ class Plan(unittest.TestCase):
                             '<testcase name="b" classname="p::b"><skipped/></testcase></testsuite></testsuites>')
             self.assertEqual(shards.executed(path), {"p::b a": 1.5})
 
+    def test_duplicate_execution_in_one_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "j.xml"
+            case = '<testcase name="a" classname="p::b" time="1.5"/>'
+            path.write_text(f"<testsuite>{case}{case}</testsuite>")
+            with self.assertRaisesRegex(ValueError, "duplicate test execution: p::b a"):
+                shards.executed(path)
+
     def test_new_times_are_blended_with_the_recorded_ones(self):
         reports = [{"seconds": {"b x": 30.0, "b new": 8.0}}, {"seconds": {"b x": 50.0}}]
         self.assertEqual(shards.blend(reports, {"b x": 20, "b gone": 9}), {"b x": 30.0, "b new": 8.0})

@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import wasm_matrix as matrix
 import wasm_matrix_parallel as parallel
@@ -64,24 +64,61 @@ class Driver(unittest.TestCase):
                       if not name.startswith(("reference ", "probe "))]
         self.assertEqual(sorted(found), sorted(e["id"] for e in matrix.entries(self.manifest)))
 
-    def test_a_time_limit_is_left_to_the_serial_run(self):
-        todo = [("ok", False, lambda: {"id": "ok", "raw": {"build": {"ms": 1}}}),
-                ("late", False, lambda: {"id": "late", "raw": {"run": {"timeout": True}}})]
-        self.assertEqual([r["id"] for r in parallel.measure(todo, 2, {})], ["ok"])
+    def test_regressions_survive_even_when_the_reference_needs_a_retry(self):
+        baseline = matrix.load(parallel.BASELINE)
+        good = next(r for r in baseline["results"] if r["category"] == "required_ok" and r["status"] == "pass")
+        entry = next(e for e in matrix.entries(self.manifest) if e["id"] == good["id"])
+        name = matrix.input_id(entry["item"])
+        ref = {"reference": baseline["references"][name]}
+        build, run = good["build"], good["run"]
+        fallback = dict(build, route=dict(build["route"], actualRoute="legacy_fallback"))
+        for made, ran, expected in (
+            (fallback, {"timeout": True}, "legacy_fallback"),
+            (dict(build, bundled=True), None, "legacy_fallback"),
+            (build, dict(run, stdout="wrong output EAGAIN"), "mismatch"),
+            (dict(build, route=None, exit=1, published=False,
+                  diagnostic={"code": "E", "message": "compile error"}), None, "gap"),
+        ):
+            with self.subTest(expected=expected):
+                first = {"raw": {"build": made, "run": ran}}
+                target = Mock(side_effect=[first, {"raw": {"build": build, "run": run}}])
+                reference = Mock(side_effect=[{"reference": {"timeout": True}}, ref])
+                rows = parallel.measure([(good["id"], False, target), (name, False, reference)], 2, {})
+                target.assert_called_once()
+                self.assertIn(ref, rows)
+                raw = next(r["raw"] for r in rows if "raw" in r)
+                status, _, _ = matrix.evaluate(entry, raw, ref["reference"])
+                self.assertEqual(status, expected)
+                report = {"results": [dict(good, **raw, status=status)]}
+                self.assertTrue(matrix.check_regressions(report, {"results": [good]}))
+                if expected == "legacy_fallback":
+                    self.assertTrue(matrix.check_no_fallback(report))
 
-    def test_an_unexpected_failure_is_left_to_the_serial_run_with_its_reference(self):
-        entries = [e for e in matrix.entries(self.manifest) if e["category"] == "required_ok"]
-        entries = list({matrix.input_id(e["item"]): e for e in entries}.values())[:4]
-        same, better, worse, new = entries
-        rows = [{"id": e["id"], "raw": {}} for e in entries]
-        rows += [{"id": matrix.input_id(e["item"]), "reference": {}} for e in entries] + [{"id": "std.x", "probe": {}}]
-        verdict = {same["id"]: ("gap", "stdout differs", None), better["id"]: ("pass", None, None),
-                   worse["id"]: ("mismatch", "EAGAIN", {"stdout": False}), new["id"]: ("gap", "new", None)}
-        before = {same["id"]: ("gap", "A", None), better["id"]: ("gap", "A", None), worse["id"]: ("gap", "A", None)}
-        with (patch.object(matrix, "evaluate", side_effect=lambda e, *_: verdict[e["id"]]),
-              patch.object(matrix, "classify", side_effect=lambda reason, _: "A" if reason == "stdout differs" else "unassigned")):
-            kept = [r["id"] for r in parallel.settled(rows, self.manifest, before)]
-        self.assertEqual(kept, [same["id"], better["id"], *(matrix.input_id(e["item"]) for e in (same, better)), "std.x"])
+    def test_only_parallel_transients_are_retried_once_and_logged(self):
+        for failure, reason in (({"timeout": True}, "timeout"), ({"error": "EAGAIN"}, "EAGAIN"),
+                                ({"exit": 1, "stderr": "Error: EAGAIN: resource temporarily unavailable, write\n"
+                                                     "    at Module.writeSync (node:fs:923:3)"},
+                                 "EAGAIN")):
+            with self.subTest(failure=failure):
+                threads = []
+                good = {"raw": {"run": {"exit": 0}}}
+
+                def measure():
+                    threads.append(threading.current_thread())
+                    return {"id": "x@wasm-gc", "raw": {"run": failure}} if len(threads) == 1 else good
+
+                with patch("builtins.print") as log:
+                    self.assertEqual(parallel.measure([("x", False, measure)], 2, {}), [good])
+                self.assertEqual(len(threads), 2)
+                self.assertIs(threads[1], threading.current_thread())
+                self.assertTrue(any(reason in call.args[0] for call in log.call_args_list))
+
+    def test_no_retry_for_serial_timeout_or_unrelated_environment_error(self):
+        for jobs, error in ((1, {"timeout": True}), (2, {"error": "missing tool"})):
+            row = {"raw": {"build": error}}
+            task = Mock(return_value=row)
+            self.assertEqual(parallel.measure([("x", False, task)], jobs, {}), [row])
+            task.assert_called_once()
 
     def test_inputs_with_peers_never_overlap(self):
         active, most, lock = 0, 0, threading.Lock()
@@ -111,12 +148,11 @@ class Driver(unittest.TestCase):
             parallel.measure([("x", False, broken)], 2, {})
 
     def test_the_baseline_gives_the_estimates(self):
-        ms, late, verdicts = parallel.previous()
+        ms, late = parallel.previous()
         self.assertTrue(late)
         ids = {e["id"] for e in matrix.entries(self.manifest)}
         self.assertTrue(late <= ids)
         self.assertTrue(ids & ms.keys())
-        self.assertTrue(late <= verdicts.keys())
 
 
 if __name__ == "__main__":

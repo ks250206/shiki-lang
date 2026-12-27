@@ -1,4 +1,4 @@
-# ADR 0450 — CI scheduling by measured time
+# ADR 0461 — CI scheduling by measured time
 
 2026-12-27 · #844 (Epic #818)
 
@@ -52,11 +52,11 @@ change, so the baseline stays valid.
 
 Load can change a result. The runner of the harness writes to a pipe
 without a retry, so a program with more than 64 KiB of output can stop with
-`EAGAIN` when the reader is late. The driver therefore discards a row that
-reaches a time limit, and a row that does not pass and differs from the
-baseline. The serial run measures these again alone, with their references.
-A real regression fails there too. A pass needs every comparison to hold,
-so load cannot produce one.
+`EAGAIN` when the reader is late. After all workers finish, the driver logs and retries
+only the individual measurements that timed out or reported a transient
+`EAGAIN` I/O error. It retries each once, serially. Fallback evidence takes
+precedence over a timeout. A failed comparison or compiler diagnostic never
+triggers a retry. Retrying a reference leaves its target measurements intact.
 
 ## Not chosen
 

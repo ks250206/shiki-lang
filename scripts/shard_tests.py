@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Split a nextest suite by measured time, run one shard and prove that no test was left out (ADR 0450).
+"""Split a nextest suite by measured time, run one shard and prove that no test was left out (ADR 0461).
 
     shard_tests.py run --name NAME --shard K/N --report OUT.json -- ARCHIVE_ARGS -E FILTER
     shard_tests.py gate --expect NAME=N ... REPORT.json ...
@@ -78,11 +78,15 @@ def config(names, durations, junit):
 
 def executed(junit):
     """Seconds of every test that ran, by name. A skipped test did not run."""
-    return {
-        f"{case.get('classname')} {case.get('name')}": float(case.get("time") or 0)
-        for case in ET.parse(junit).getroot().iter("testcase")
-        if case.find("skipped") is None
-    }
+    seconds = {}
+    for case in ET.parse(junit).getroot().iter("testcase"):
+        if case.find("skipped") is not None:
+            continue
+        name = f"{case.get('classname')} {case.get('name')}"
+        if name in seconds:
+            raise ValueError(f"{junit}: duplicate test execution: {name}")
+        seconds[name] = float(case.get("time") or 0)
+    return seconds
 
 
 def digest(names):
