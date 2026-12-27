@@ -411,6 +411,29 @@ impl Context {
 }
 
 #[test]
+fn codec_suite_explicit_serde() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("serde.shiki"),
+        r#"import std.serde
+fn encode(s: String) -> Result[String, String] { Json.encode(s) }
+@test fn quoted() { assert encode("ok") == Ok("\"ok\"") }
+"#,
+    )
+    .unwrap();
+    let test = command(dir.path(), false)
+        .args(["test", "serde.shiki", "--format=json"])
+        .output()
+        .unwrap();
+    assert!(test.status.success(), "{test:?}");
+    let summary: serde_json::Value = serde_json::from_slice(&test.stderr).unwrap();
+    assert_eq!(summary["passed"], 1);
+}
+
+#[test]
 fn stored_suspension_and_backend_limits() {
     if !cfg!(shiki_embedded_stage2) && stage().is_none() {
         return;

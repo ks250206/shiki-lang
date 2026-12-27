@@ -169,7 +169,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
     let jit_exact = providers == "jit" && key == "std.exact"
-    let facade = if providers != "" && providers != "jit" { providers } else if jit_exact || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    // Explicit serde imports must supply the same helpers as the provider
+    // injected by specialize_codecs, including for tests and the Core VM.
+    let facade = if providers != "" && providers != "jit" { providers } else if jit_exact || ["std.octets", "std.bytes", "std.serde", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
     if bundled && source == "" { continue }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
