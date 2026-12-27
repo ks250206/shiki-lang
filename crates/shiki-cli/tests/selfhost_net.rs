@@ -729,7 +729,13 @@ fn cleanups_of_a_cancelled_wait_run_their_own_operations() {
     let silent = serve(|mut s| {
         let _ = s.read_to_end(&mut vec![]);
     });
-    let chatty = serve(|mut s| while s.write_all(b"tick").is_ok() {});
+    // Keep data arriving during the 2–4 ms timeouts without letting 16
+    // busy writers starve the client on small Windows runners.
+    let chatty = serve(|mut s| {
+        while s.write_all(b"tick").is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
     let at = address();
     let [quiet, ready, sender] = [(); 3].map(|()| {
         let free = UdpSocket::bind("127.0.0.1:0").unwrap();
