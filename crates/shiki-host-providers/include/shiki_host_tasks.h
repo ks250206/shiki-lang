@@ -30,7 +30,9 @@ extern "C" {
 #define SHIKI_TASK_FAILED 2u    /* a failure the parent must report */
 #define SHIKI_TASK_CANCELLED 3u /* stopped by a cancellation request */
 
-/* Poll modes besides the first poll, which receives the index in the group. */
+/* The first poll receives the group index, or SHIKI_TASK_CANCEL (-1) if
+ * cancelled before starting. In that case release resources without running
+ * the body. Later polls receive SHIKI_TASK_RESUME or SHIKI_TASK_CANCEL. */
 #define SHIKI_TASK_RESUME 0
 #define SHIKI_TASK_CANCEL (-1)
 #define SHIKI_TASK_NEVER UINT64_MAX

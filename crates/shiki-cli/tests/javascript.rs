@@ -177,11 +177,7 @@ fn main() effects { Console, State } {
     assert_eq!(success(out), expected);
 }
 
-/// Channels of capacity 0 in `sync.mjs` when the events of one turn meet: a
-/// cancelled task is not chosen any more, a receiver that is cancelled after a
-/// sender chose it passes the message on, and nothing stays registered
-/// (ADR 0181).
-/// ADR 0451: a branch that ends without a wait wins over all later ones.
+/// ADR 0462: a branch that ends without a wait wins over all later ones.
 #[test]
 fn select_starts_its_branches_in_argument_order() {
     let dir = tempdir().unwrap();
@@ -189,10 +185,62 @@ fn select_starts_its_branches_in_argument_order() {
     fs::write(dir.path().join("main.shiki"), source).unwrap();
     assert_eq!(
         success(cli(dir.path(), &["run", "main.shiki", "--target", "js"])),
-        "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n"
+        "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n(0, 0)\n"
     );
 }
 
+#[test]
+fn select_turn_counts_async_iterations_independently_of_function_entries() {
+    let dir = tempdir().unwrap();
+    let source = r#"
+async fn done(n: Int) -> Int effects { Async } { n }
+async fn churn() -> Int effects { Async } {
+  let _ = await done(0)
+  while true { let _ = await done(0) }
+  0
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(300, Task.select(churn(), done(1))))
+}"#;
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    assert_eq!(
+        success(cli(dir.path(), &["run", "main.shiki", "--target", "js"])),
+        "Ok((1, 1))\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn select_passes_on_filesystem_io_but_keeps_immediate_rejections() {
+    let dir = tempdir().unwrap();
+    let source = r#"
+async fn done(n: Int) -> Int effects { Async } { n }
+async fn read(path: String, times: Int) -> Int effects { Async, FileSystem } {
+  for _ in 0..<times {
+    match await Fs.read_text(path) { Ok(_) => (), Err(_) => return -1 }
+  }
+  0
+}
+async fn main() effects { Async, Clock, Console, FileSystem } {
+  println(await Task.select(read("../denied", 1), done(1)))
+  println(await Task.timeout(50, Task.select(read("input", 1000), done(1))))
+}"#;
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    fs::write(dir.path().join("input"), "ok").unwrap();
+    fs::write(dir.path().join("p.json"), r#"{"read_root":"."}"#).unwrap();
+    assert_eq!(
+        success(cli(
+            dir.path(),
+            &["run", "main.shiki", "--target", "js", "--policy", "p.json"],
+        )),
+        "(0, -1)\nOk((1, 1))\n"
+    );
+}
+
+/// Channels of capacity 0 in `sync.mjs` when the events of one turn meet: a
+/// cancelled task is not chosen any more, a receiver that is cancelled after a
+/// sender chose it passes the message on, and nothing stays registered
+/// (ADR 0181).
 #[test]
 fn a_cancelled_rendezvous_loses_no_message() {
     let temp = tempdir().unwrap();

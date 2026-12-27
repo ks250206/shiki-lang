@@ -31,7 +31,7 @@ const THREADS: usize = 512;
 /// more thread starts: a loop that never awaits must not starve the rest.
 ///
 /// Also how long a branch of a `Task.select` may compute before the branch
-/// after it starts (ADR 0451).
+/// after it starts (ADR 0462).
 const PATIENCE: u64 = 100_000_000;
 
 #[repr(C)]
@@ -836,23 +836,8 @@ impl State {
         self.launch(id);
     }
 
-    /// Whether a later branch of a `Task.select` around `id` cannot start yet
-    /// because `id` belongs to the branch before it.
-    fn holds_turn(&self, mut id: u64) -> bool {
-        while let Some(task) = self.tasks.get(id)
-            && task.parent != 0
-        {
-            let group = self.tasks.get(task.parent).and_then(|t| t.group.as_ref());
-            if group.is_some_and(|g| g.holds_turn(task.index)) {
-                return true;
-            }
-            id = task.parent;
-        }
-        false
-    }
-
     /// `id` begins to wait for something other than its children, so its
-    /// branch of every `Task.select` around it has had its turn (ADR 0451).
+    /// branch of every `Task.select` around it has had its turn (ADR 0462).
     fn pass_turn(&mut self, mut id: u64) {
         while let Some(task) = self.tasks.get(id)
             && task.parent != 0
@@ -860,17 +845,20 @@ impl State {
             let (parent, index) = (task.parent, task.index);
             let group = self.tasks.get(parent).and_then(|t| t.group.as_ref());
             if group.is_some_and(|g| g.holds_turn(index)) {
+                self.disarm(parent);
                 self.launch(parent);
             }
             id = parent;
         }
     }
 
-    /// Give the turn of a running task to the next branch after a while, even
-    /// if it never waits.
+    /// The select owns the timer. Its branch keeps the same deadline across
+    /// polls, including while it runs nested groups with their own timers.
     fn limit_turn(&mut self, id: u64) {
-        if self.holds_turn(id) {
-            self.arm(id, now().saturating_add(PATIENCE));
+        let task = self.task(id);
+        let (parent, index) = (task.parent, task.index);
+        if self.group(parent).holds_turn(index) {
+            self.arm(parent, now().saturating_add(PATIENCE));
         }
     }
 
@@ -967,7 +955,7 @@ impl State {
     /// Start the next `width` children. A later batch waits for the whole
     /// previous one, as the interpreter's `Task.all` does. The branches of a
     /// `Task.select` start one by one, in argument order: one that ends without
-    /// a wait wins over all later ones (ADR 0451).
+    /// a wait wins over all later ones (ADR 0462).
     fn launch(&mut self, id: u64) {
         let serial = self.task(id).serial;
         let group = self.group(id);
@@ -1246,6 +1234,7 @@ impl State {
 
     /// Fire due timers, then resolve a deadlock.
     fn fire(&mut self) {
+        let mut expired_turn = false;
         while let Some((&key, &id)) = self.timers.first_key_value() {
             if key.0 > now() {
                 break;
@@ -1255,11 +1244,15 @@ impl State {
             let task = self.task(id);
             match &mut task.group {
                 Some(group) if group.phase == Phase::Running => {
-                    group.error = Some(TIMEOUT);
-                    self.stop(id);
+                    if group.kind == Kind::Select {
+                        self.launch(id);
+                        expired_turn = true;
+                    } else {
+                        group.error = Some(TIMEOUT);
+                        self.stop(id);
+                    }
                 }
                 _ if task.status == Status::Parked => self.ready(id),
-                _ if task.status == Status::Running => self.pass_turn(id),
                 _ => {}
             }
         }
@@ -1270,30 +1263,35 @@ impl State {
         {
             self.deadlock();
         }
-        self.relieve();
+        self.relieve(expired_turn);
     }
 
     fn full(&self) -> bool {
         self.running >= self.cap + self.lent
     }
 
-    fn relieve(&mut self) {
+    fn relieve(&mut self, expired_turn: bool) {
         if self.queue.is_empty() || !self.full() {
             self.relief = None;
             return;
         }
         let now = now();
-        match self.relief {
-            Some((at, _)) if now < at => return,
-            Some((_, polls)) if polls == self.polls => {
-                self.lent += 1;
-                self.relief = None;
+        // A select turn already waited PATIENCE. If its next branch has
+        // no worker, lend one now instead of starting a second interval.
+        if !expired_turn {
+            if let Some((at, _)) = self.relief
+                && now < at
+            {
                 return;
             }
-            _ => {}
+            if self.relief.is_none_or(|(_, polls)| polls != self.polls) {
+                self.relief = Some((now + PATIENCE, self.polls));
+                IDLE.notify_one();
+                return;
+            }
         }
-        self.relief = Some((now + PATIENCE, self.polls));
-        IDLE.notify_one();
+        self.lent += 1;
+        self.relief = None;
     }
 
     /// Provide a thread for what can run now or when the next timer fires.
@@ -1548,12 +1546,15 @@ fn run(mut state: MutexGuard<'static, State>, id: u64) {
     } else {
         task.index as i64
     };
+    let first = !task.started;
     task.started = true;
     let (data, serial) = (task.data, u32::from(task.serial));
     state.running += 1;
     state.polls += 1;
     state.peak = state.peak.max(state.running);
-    state.limit_turn(id);
+    if first {
+        state.limit_turn(id);
+    }
     state.settle();
     after(state);
     let mut wake = u64::MAX;
@@ -1660,7 +1661,6 @@ pub fn block(id: u64) -> bool {
         }
         state = lock();
     }
-    state.limit_turn(id);
     after(state);
     drain();
     true

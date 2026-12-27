@@ -605,7 +605,7 @@ impl Vm<'_> {
         };
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
-        // The branches of a select start in argument order (ADR 0451).
+        // The branches of a select start in argument order (ADR 0462).
         let turns = select.then(Arc::<crate::host::Turns>::default);
         let turns = turns.as_ref();
         // Output streams in argument order while the tasks run (ADR 0166).

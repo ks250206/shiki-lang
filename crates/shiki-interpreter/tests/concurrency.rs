@@ -135,7 +135,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
     );
 }
 
-/// ADR 0451: a branch that ends without a wait wins over all later ones, even
+/// ADR 0462: a branch that ends without a wait wins over all later ones, even
 /// when more threads want to run than the machine has processors.
 #[test]
 fn select_prefers_the_first_branch_that_never_waits_under_load() {
@@ -156,12 +156,15 @@ fn select_prefers_the_first_branch_that_never_waits_under_load() {
         let outputs: Vec<_> = runs.into_iter().map(|run| run.join()).collect();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for output in outputs {
-            assert_eq!(output.unwrap(), "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n");
+            assert_eq!(
+                output.unwrap(),
+                "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n(0, 0)\n"
+            );
         }
     });
 }
 
-/// ADR 0451: a branch that neither ends nor waits does not keep the later ones
+/// ADR 0462: a branch that neither ends nor waits does not keep the later ones
 /// from running.
 #[test]
 fn select_passes_an_endless_loop() {

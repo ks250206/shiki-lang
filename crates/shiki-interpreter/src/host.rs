@@ -210,7 +210,7 @@ impl Scope {
     }
 }
 
-/// The branches of a `Task.select` start in argument order (ADR 0451): each one
+/// The branches of a `Task.select` start in argument order (ADR 0462): each one
 /// starts once the branch before it has ended, begun its first wait or run for
 /// long. A branch that ends without a wait therefore wins over all later ones,
 /// however the threads are scheduled.
@@ -1213,6 +1213,10 @@ impl Policy {
             let limit = self.wait_limit().as_millis() as u64;
             if ms > limit {
                 return Err(sleep_limit(limit).into());
+            }
+            // A zero sleep is ready on its first poll, even between Tokio ticks.
+            if ms == 0 {
+                return Ok(Value::Lit(Literal::Unit));
             }
             // The duration bounds the wait; only cancellation ends it early.
             return tokio::select! {

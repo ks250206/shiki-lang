@@ -1,5 +1,5 @@
 // Task.select starts its branches in argument order: one that ends without a
-// wait wins over all later ones, whatever else runs meanwhile (ADR 0451).
+// wait wins over all later ones, whatever else runs meanwhile (ADR 0462).
 async fn done(n: Int) -> Int effects { Async } { n }
 async fn count(n: Int) -> Int effects { Async } {
   let mut s = 0
@@ -25,6 +25,10 @@ async fn queued() -> Int effects { Async } {
   let _ = await Channel.recv(q)
   0
 }
+async fn boom() -> Int effects { Async } {
+  assert false
+  1
+}
 async fn noisy(n: Int) -> Int effects { Async, Console } { println("branch " + n.to_string());
   n
 }
@@ -46,5 +50,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(wins)
   // A later branch never starts once an earlier one has won.
   println(await Task.select(noisy(0), noisy(1)))
+  // Zero is already due. Starting the second branch would fail the select.
+  println(await Task.select(nap(0), boom()))
   Ok(())
 }

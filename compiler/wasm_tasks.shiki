@@ -71,9 +71,11 @@ pub const GIVEN: Int = 34
 // The lock of its group, and whether the group holds a permit of it.
 pub const GATE: Int = 35
 const PERMIT: Int = 36
-const FIELDS: Int = 37
+// Child groups started during this branch's turn, including nested groups.
+const GROUPS: Int = 37
+const FIELDS: Int = 38
 // The host operation of the task, only with `Host.io`.
-pub const OPERATION: Int = 37
+pub const OPERATION: Int = 38
 
 const HELD: Int = 0
 const READY: Int = 1
@@ -541,13 +543,14 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // start: begin the group that the task waits for.
   out = out.push(define([one], [], [], [
+    run(h, "pass", [a, i32c(0)]),
     mark(h, a, PHASE, STARTED_PHASE),
     when(zero(size(h, a)), on(h, "finish", a).concat(RETURN)),
     if h.sync {
       let permits = gate(PERMITS)
       when(equal(field(h, a, KIND), GUARD), choose(permits,
         flat([field(h, a, GATE), plus(permits, -1), store(channel(h), PERMITS), mark(h, a, PERMIT, 1)]),
-        flat([on(h, "pass", a), run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(-1), i32c(0)]), RETURN])))
+        flat([run(h, "pass", [a, i32c(1)]), run(h, "enlist", [a, AS_NON_NULL, field(h, a, GATE), AS_NON_NULL, nil(message(h)), i32c(-1), i32c(0)]), RETURN])))
     } else { [] },
     when(equal(field(h, a, KIND), TIMEOUT), flat([
       when(flat([field(h, a, DEADLINE), i64c(1), I64_LT_S]), flat([
@@ -571,19 +574,22 @@ pub fn functions(h: Host) -> Array[Function] {
     while_(flat([b, c, I32_LT_U]), flat([on(h, "ready", child(h, a, b)), plus(b, 1), lset(1)])),
   ]))
 
-  // pass: the task begins to wait for something other than its children. The
-  // next branch of every select around it starts now, not before: a branch that
-  // ends without a wait wins over all later ones (ADR 0451).
-  out = out.push(define([one], [], [(2, some)], [
-    a, lset(1),
+  // pass(task, waiting): a real wait releases every enclosing turn at
+  // once. Starting a group only counts against the branch's budget, so
+  // short joins keep their turn but an endless chain cannot (ADR 0462).
+  out = out.push(define([one, i], [], [(2, some)], [
+    a, lset(2),
     LOOP,
-    field(h, b, PARENT), lset(2),
-    when(empty(c), RETURN),
+    field(h, c, PARENT), lset(3),
+    when(empty(d), RETURN),
     when(flat([
-      equal(field(h, c, KIND), SELECT), equal(field(h, c, PHASE), STARTED_PHASE), I32_AND, zero(field(h, c, STOPPED)), I32_AND,
-      field(h, c, LAUNCHED), plus(field(h, b, INDEX), 1), I32_EQ, I32_AND, field(h, c, LAUNCHED), size(h, c), I32_LT_U, I32_AND,
-    ]), on(h, "launch", c)),
-    c, lset(1), br(0), END,
+      equal(field(h, d, KIND), SELECT), equal(field(h, d, PHASE), STARTED_PHASE), I32_AND, zero(field(h, d, STOPPED)), I32_AND,
+      field(h, d, LAUNCHED), plus(field(h, c, INDEX), 1), I32_EQ, I32_AND, field(h, d, LAUNCHED), size(h, d), I32_LT_U, I32_AND,
+    ]), flat([
+      set(h, c, GROUPS, plus(field(h, c, GROUPS), 1)),
+      when(flat([b, equal(field(h, c, GROUPS), 65536), I32_OR]), on(h, "launch", d)),
+    ])),
+    d, lset(2), br(0), END,
   ]))
 
   // enqueue: append to the ready tasks.
@@ -738,7 +744,7 @@ pub fn functions(h: Host) -> Array[Function] {
   out = out.push(define([one], [], [], [
     mark(h, a, STATUS, PARKED),
     when(field(h, a, WAITING), choose(field(h, a, CANCELLED), on(h, "stop", a), on(h, "start", a)).concat(RETURN)),
-    on(h, "pass", a),
+    run(h, "pass", [a, i32c(1)]),
     when(flat([field(h, a, CANCELLED), I32_EQZ, field(h, a, UNTIL), i64c(0), I64_LT_S, I32_EQZ, I32_AND]), flat([a, field(h, a, UNTIL), call(index(h, "arm")), RETURN])),
     if h.io.is_some() { when(zero(empty(field(h, a, OPERATION))), io("io_park", flat([a, AS_NON_NULL])).concat(RETURN)) } else { [] },
     when(flat([empty(field(h, a, WAITS)), field(h, a, CANCELLED), I32_OR]), on(h, "ready", a)),

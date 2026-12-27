@@ -192,7 +192,7 @@ let writeOutput = text => {
   else console.log(text.replace(/\n$/, ""));
 };
 let nextTask = 1;
-function newTask(parent) { return { id: nextTask++, parent }; }
+function newTask(parent) { return { id: nextTask++, parent, iterations: 0 }; }
 function root() { return { depth: 0, workers: 1, emit: writeOutput, task: newTask(null) }; }
 // Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
 // `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
@@ -217,15 +217,18 @@ function check(ctx, span) {
 }
 // Function entries and loop iterations in a scope. They read the clock
 // once in 64 ticks; a task resumed after an await checks at once.
-// Whether an async loop should let the event loop run other tasks.
 let ticks = 0;
 function tick(ctx, span) {
-  if ((++ticks & 63) !== 0) return false;
-  check(ctx, span);
-  return (ticks & 255) === 0;
+  if ((++ticks & 63) === 0) check(ctx, span);
+}
+// Only async loop iterations can pause. Function entries and other tasks
+// must never consume the iteration that yields to the event loop.
+function loopTick(ctx, span) {
+  tick(ctx, span);
+  return (++ctx.task.iterations & 255) === 0;
 }
 const later = globalThis.setImmediate ?? (resume => setTimeout(resume, 0));
-// The branches of `Task.select` start in argument order (ADR 0451): each one
+// The branches of `Task.select` start in argument order (ADR 0462): each one
 // once the branch before it has ended, begun its first wait or run for long.
 // A branch that ends without a wait wins over all later ones.
 const TURN = 256;
@@ -286,7 +289,7 @@ function watch(ctx, until) {
   return { promise, dispose };
 }
 function wait(ctx, until) {
-  passTurn(ctx);
+  if (until > clock()) passTurn(ctx);
   return watch(ctx, until).promise;
 }
 // Runs a host operation that `start(signal)` begins; a cancelled scope

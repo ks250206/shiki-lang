@@ -70,7 +70,7 @@ struct State {
     task_chain: Vec<u64>,
 }
 /// Loop iterations after which a branch of `Task.select` that has not waited
-/// lets the next one start (ADR 0451).
+/// lets the next one start (ADR 0462).
 const TURN: u32 = 1 << 16;
 /// How much longer a cleanup may run than the scopes around it.
 const GRACE: Duration = Duration::from_millis(250);
@@ -1291,7 +1291,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
         let mut written: Fallible<()> = Ok(());
         // The branches of a select start in argument order: each one once the
         // branch before it waits or has run for long. One that ends without a
-        // wait wins over all later ones (ADR 0451).
+        // wait wins over all later ones (ADR 0462).
         let mut started = if select { 1 } else { children.len() };
         poll_fn(|cx| {
             let mut pending = false;
@@ -2015,6 +2015,17 @@ mod tests {
             (two("Channel.send"), one("Channel.try_recv"), "Ok(None)"),
             (one("Channel.recv"), two("Channel.try_send"), "Ok(false)"),
         ]
+    }
+
+    #[test]
+    fn zero_sleep_keeps_the_select_turn() {
+        let span = Span::default();
+        let zero = Box::pin(async move {
+            clock("Task.sleep", vec![number(0)], span).await?;
+            Ok(number(0))
+        });
+        let boom = Box::pin(async { panic!("later branch started") });
+        assert_eq!(run(group(vec![zero, boom], true, span)), "(0, 0)");
     }
 
     /// The loser of a select has not been polled since the select was

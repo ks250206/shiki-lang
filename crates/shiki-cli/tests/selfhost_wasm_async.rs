@@ -30,6 +30,16 @@ fn native_coroutine_programs_match_the_interpreter() {
 }
 
 #[test]
+fn select_passes_repeated_ready_joins() {
+    prints(
+        "select_churn",
+        include_str!("fixtures/native_async/select_churn.shiki"),
+        "(1, 1)\n",
+        None,
+    );
+}
+
+#[test]
 fn suspension_cleanup_and_early_drop_match_the_interpreter() {
     all(
         fixtures!["wasm_async": "suspension", "losers", "generators", "unfinished", "groups", "arms", "reported"],
