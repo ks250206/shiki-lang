@@ -2246,7 +2246,7 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
                 }
                 // Keep the first location and feature in both output formats
                 // and in the single rejection recorded for this route.
-                let hint = match refused_task(&verified, &vm) {
+                let hint = match refused_host_operation(&verified, &vm) {
                     Some(name) => format!(
                         ". Core VM cannot execute {name}. JIT fallback: {}. Try --target native",
                         u.feature
@@ -2281,15 +2281,15 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         .or_else(|| code.function("@::main"))
         .ok_or_else(|| io::Error::other("missing main function"))?;
     stage2_route(Some(target), "core", None);
-    Ok(match code.call(main, None) {
-        Ok(_) => status(true),
+    Ok(match code.run_entry(main, None) {
+        Ok(()) => status(true),
         Err(d) => failed(&d, &input.sources, json),
     })
 }
 
 /// The synthesized async driver can have several operations at the same
 /// source span. Follow VM compilation order to identify its first host call.
-fn refused_task<'a>(
+fn refused_host_operation<'a>(
     verified: &'a crate::ir::Verified<'_>,
     vm: &crate::ir::Unsupported,
 ) -> Option<&'a str> {
@@ -2297,7 +2297,7 @@ fn refused_task<'a>(
         return None;
     }
     let program = verified.program();
-    let op = program
+    program
         .functions
         .iter()
         .flat_map(|f| &f.blocks)
@@ -2310,10 +2310,7 @@ fn refused_task<'a>(
                     .then_some(name)
             }
             _ => None,
-        })?;
-    shiki_interpreter::native_codegen::TASK_HOST
-        .contains(&op)
-        .then_some(op)
+        })
 }
 
 /// The program is outside the subset of `target`, and nothing ran. An

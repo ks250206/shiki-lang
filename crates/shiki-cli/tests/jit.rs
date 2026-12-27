@@ -103,6 +103,32 @@ fn main() { let r = shadow(count(true, half(9))) }
 ";
 
 #[test]
+fn fallible_main_matches_the_interpreter() {
+    let dir = tempdir().unwrap();
+    for (body, status) in [
+        ("Result[Unit, Int] { Err(42) }", 1),
+        ("Option[Unit] { None }", 1),
+        ("Result[Unit, String] { Ok(()) }", 0),
+        ("Option[Unit] { Some(()) }", 0),
+        // Traps inside main keep their original backtrace.
+        ("Option[Unit] { let _ = 1 / 0; Some(()) }", 1),
+    ] {
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!("fn main() -> {body}"),
+        )
+        .unwrap();
+        for args in [
+            &["run", "main.shiki"][..],
+            &["run", "main.shiki", "--format=json"],
+        ] {
+            let jit = agree(dir.path(), args);
+            assert_eq!(jit.status, status, "{body}: {}", jit.stderr);
+        }
+    }
+}
+
+#[test]
 fn or_patterns_share_bindings_and_skip_the_arm_after_a_failed_guard() {
     let dir = tempdir().unwrap();
     let source = r#"enum Choice { A(Int), B(Int) }

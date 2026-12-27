@@ -8,6 +8,8 @@
 //! unsupported construct, and never runs partly. [`Jit::call`] then runs one
 //! zero-argument function against an in-process runtime that reports traps
 //! with the evaluator's codes, messages, spans and backtraces.
+mod entry;
+
 use super::{
     EXPLICIT_TRAP, Error, Frame, Generated, IMPORTS, NativeOptConfig, emit, generate_internal,
 };
@@ -45,6 +47,8 @@ pub struct Jit {
     module: Option<JITModule>,
     generated: Generated,
     entries: Vec<*const u8>,
+    // Original main and its private, Unit-returning entry adapter.
+    entry: Option<(FnId, FnId)>,
     params: Vec<usize>,
     results: Vec<IrTy>,
     names: Vec<String>,
@@ -336,6 +340,19 @@ fn compile_verified_internal(
     ] {
         builder.symbol(name, ptr);
     }
+    let adapted;
+    let checked;
+    let (verified, entry) = if let Some((main, wrapper)) = entry::adapter(verified.program()) {
+        let mut core = ir::opt::clone_program(verified.program());
+        let id = FnId(core.functions.len());
+        core.functions.push(wrapper);
+        adapted = core;
+        checked = ir::verify(&adapted)
+            .map_err(|errors| Rejection::Backend(ir::internal(&errors).message))?;
+        (&checked, Some((main, id)))
+    } else {
+        (verified, None)
+    };
     let mut module = JITModule::new(builder);
     let generated = policy
         .map_or_else(super::ambient, Ok)
@@ -361,6 +378,7 @@ fn compile_verified_internal(
         .collect();
     let functions = &verified.program().functions;
     Ok(Jit {
+        entry,
         entries,
         params: functions.iter().map(|f| f.signature.params.len()).collect(),
         results: functions
@@ -435,6 +453,16 @@ impl Jit {
         self.generated.elided_syncs
     }
 
+    /// Run main with the CLI's Result/Option exit contract (ADR 0114).
+    /// Ordinary calls, including calls to main from user code, return normally.
+    pub fn run_entry(&self, main: FnId, deadline: Option<Deadline>) -> Fallible<()> {
+        let f = self
+            .entry
+            .filter(|(id, _)| *id == main)
+            .map_or(main, |(_, wrapper)| wrapper);
+        self.call(f, deadline).map(|_| ())
+    }
+
     /// Run the zero-argument function `f`. A trap carries the evaluator's
     /// code, span, message and backtrace; past `deadline` the call stops at
     /// its next function entry or cycle edge and reports `SHK-R009`.
@@ -499,6 +527,7 @@ impl Jit {
         }
         let mut rt = Runtime {
             frames: &self.generated.frames,
+            adapter: self.entry.is_some_and(|(_, wrapper)| wrapper == f),
             callers: vec![],
             error: None,
             deadline: deadline.map(|d| d.at),
@@ -669,6 +698,8 @@ native_counts!(
 /// Per-call state behind `RtContext::user`.
 struct Runtime<'a> {
     frames: &'a [Frame],
+    // The private outermost call is invisible to backtraces and depth checks.
+    adapter: bool,
     output: Option<&'a mut Vec<u8>>,
     /// Caller locations of the active frames below the current one.
     callers: Vec<u32>,
@@ -684,8 +715,11 @@ impl Runtime<'_> {
     /// Record `d` with the evaluator's backtrace: the trapping function at
     /// the trap, then every caller at its call site, innermost first.
     fn fail(&mut self, id: u32, mut d: Diagnostic) -> u32 {
-        d.push_frame(&self.frames[id as usize].name, d.span);
-        for &caller in self.callers.iter().rev() {
+        let skip = usize::from(self.adapter);
+        if self.callers.len() >= skip {
+            d.push_frame(&self.frames[id as usize].name, d.span);
+        }
+        for &caller in self.callers.iter().skip(skip).rev() {
             let f = &self.frames[caller as usize];
             d.push_frame(&f.name, f.span);
         }
@@ -715,7 +749,8 @@ unsafe fn runtime<'a>(ctx: &RtContext) -> &'a mut Runtime<'a> {
 
 extern "C" fn enter(ctx: &mut RtContext, id: u32) -> u32 {
     let rt = unsafe { runtime(ctx) };
-    if ctx.depth as usize == CALL_DEPTH_LIMIT && rt.frames[id as usize].name == "<closure>" {
+    let limit = CALL_DEPTH_LIMIT + usize::from(rt.adapter);
+    if ctx.depth as usize == limit && rt.frames[id as usize].name == "<closure>" {
         let span = rt.frames[ctx.frame as usize].span;
         return rt.fail(
             ctx.frame,
@@ -725,7 +760,7 @@ extern "C" fn enter(ctx: &mut RtContext, id: u32) -> u32 {
     if ctx.depth > 0 {
         rt.callers.push(ctx.frame);
     }
-    let status = if ctx.depth as usize == CALL_DEPTH_LIMIT {
+    let status = if ctx.depth as usize == limit {
         let span = rt.frames[id as usize].span;
         rt.fail(
             id,
@@ -961,6 +996,7 @@ mod tests {
         }];
         let mut rt = Runtime {
             frames: &frames,
+            adapter: false,
             output: None,
             callers: vec![],
             error: None,
