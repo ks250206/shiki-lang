@@ -961,7 +961,9 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             set(matrix_job["needs"]),
             {"scope", "selfhost-bootstrap", "linux-wasi-test-build"},
         )
-        self.assertEqual(len(matrix_job["strategy"]["matrix"]["shard"]), 8)
+        names = matrix_job["strategy"]["matrix"]["shard"]
+        self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
+        self.assertGreaterEqual(len(names), 8)
         matrix_steps = matrix_job["steps"]
         self.assertTrue(
             any(
@@ -984,7 +986,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         gate_job = self.jobs["wasm-matrix-gate"]
         self.assertEqual(set(gate_job["needs"]), {"scope", "wasm-matrix"})
         gate_runs = "\n".join(s.get("run", "") for s in gate_job["steps"])
-        self.assertIn("scripts/wasm_matrix_gate.py", gate_runs)
+        self.assertIn("scripts/wasm_matrix_gate.py target/wasm-matrix/wasm-matrix-shard-*.json", gate_runs)
         self.assertIn("--no-fallback", gate_runs)
         self.assertIn("--no-regressions", gate_runs)
         self.assertIn("--required-pass tests/wasm-matrix/required-pass-v0.14.json", gate_runs)

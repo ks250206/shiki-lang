@@ -30,7 +30,9 @@ hide a test: `test-shards-gate` compares the tests that ran, from the
 JUnit reports, with the tests that every shard listed. A missing, repeated
 or unlisted test fails the gate.
 
-Refresh the times with the `shiki-test-shard-*` artifacts of a run:
+Update the times with all `shiki-test-shard-*` artifacts of a run. The
+command takes the mean with the recorded time, because the same test can
+take twice as long in the next run:
 
 ```sh
 python3 scripts/shard_tests.py durations path/to/*.json
@@ -45,9 +47,16 @@ three shards. It also runs the documentation tests and the tests of
 measuring functions of the harness of [ADR 0363](0363-wasm-target-matrix.md)
 and stores their rows where an interrupted run would. The unchanged serial
 run then resumes from them, judges every row and writes the report. Inputs
-with peers use fixed ports, so they never overlap. A row that reaches a
-time limit is discarded and measured again alone. The harness files did not
+with peers use fixed ports, so they never overlap. The harness files did not
 change, so the baseline stays valid.
+
+Load can change a result. The runner of the harness writes to a pipe
+without a retry, so a program with more than 64 KiB of output can stop with
+`EAGAIN` when the reader is late. The driver therefore discards a row that
+reaches a time limit, and a row that does not pass and differs from the
+baseline. The serial run measures these again alone, with their references.
+A real regression fails there too. A pass needs every comparison to hold,
+so load cannot produce one.
 
 ## Not chosen
 

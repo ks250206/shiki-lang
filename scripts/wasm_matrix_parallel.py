@@ -5,8 +5,8 @@
 
 This is a driver, not another harness. It calls the measuring functions of wasm_matrix_run.py and writes their
 rows to results.jsonl under the keys that the serial run uses. Then it starts the serial run, which resumes: it
-measures alone whatever is missing here, judges every row and writes the report. A row that hit a time limit is
-not kept, because other processes may have caused it.
+measures alone whatever is missing here, judges every row and writes the report. A row is left to it when other
+processes may have caused the result: it hit a time limit, or it did not pass and differs from the baseline.
 """
 
 import argparse
@@ -26,9 +26,9 @@ PORTS = threading.Lock()
 
 
 def previous():
-    """Milliseconds of every baseline row and reference, and the rows that ran into a time limit."""
+    """Milliseconds of every baseline row and reference, the rows that ran into a time limit, and the verdicts."""
     if not BASELINE.is_file():
-        return {}, set()
+        return {}, set(), {}
     report = json.loads(BASELINE.read_text("utf-8"))
     ms, late = {}, set()
     for row in report["results"]:
@@ -37,7 +37,7 @@ def previous():
             late.add(row["id"])
     for name, row in report["references"].items():
         ms["reference " + name] = row.get("ms") or 0
-    return ms, late
+    return ms, late, {row["id"]: (row["status"], row["class"], row["comparison"]) for row in report["results"]}
 
 
 def timed_out(row):
@@ -85,14 +85,13 @@ def conditions(args):
                              [runner.tool(t, "--version") for t in ("node", "wasmtime", "z3")])
 
 
-def measure(work, todo, jobs, ms):
-    """Run the tasks, the longest first, and append their rows to results.jsonl. Return how many were kept."""
+def measure(todo, jobs, ms):
+    """Run the tasks, the longest first. Return the rows that did not hit a time limit."""
     typical = sorted(ms.values())[len(ms) // 2] if ms else 0
     todo = sorted(todo, key=lambda t: (-ms.get(t[0], typical), t[0]))
-    write, kept = threading.Lock(), 0
+    rows = []
 
     def one(task):
-        nonlocal kept
         name, ports, function = task
         began = time.monotonic()
         if ports:
@@ -103,17 +102,35 @@ def measure(work, todo, jobs, ms):
         if timed_out(row):
             print(f"{name}: time limit, to be measured alone", flush=True)
             return
-        with write:
-            sink.write(json.dumps(row, ensure_ascii=False) + "\n")
-            sink.flush()
-            kept += 1
+        rows.append(row)
         print(f"{name}: {time.monotonic() - began:.1f} s", flush=True)
 
-    with (work / "results.jsonl").open("a", encoding="utf-8") as sink, \
-            concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         for done in concurrent.futures.as_completed([pool.submit(one, t) for t in todo]):
             done.result()
-    return kept
+    return rows
+
+
+def settled(rows, manifest, verdicts):
+    """Without the rows that did not pass and differ from the baseline, and without their references. A pass needs
+    every comparison to hold, so load cannot produce it. Load can break a program, for example when Node writes
+    more than a pipe holds before the reader runs. A real change gives the same result again when measured alone."""
+    entries = {e["id"]: e for e in matrix.entries(manifest)}
+    refs = {r["id"]: r["reference"] for r in rows if "reference" in r}
+    rules = matrix.load(matrix.ROOT / matrix.CLASSES)
+    again = set()
+    for row in rows:
+        if "raw" not in row:
+            continue
+        entry = entries[row["id"]]
+        name = matrix.input_id(entry["item"])
+        if name not in refs:
+            continue  # The serial run measures the reference and judges this row by it.
+        status, reason, compare = matrix.evaluate(entry, row["raw"], refs[name], matrix.source_of(entry["item"]))
+        if status != "pass" and (status, matrix.classify(reason, rules), compare) != verdicts.get(row["id"]):
+            print(f"{row['id']}: {status} ({reason}), to be measured alone", flush=True)
+            again |= {row["id"], "reference " + name}
+    return [r for r in rows if "probe" in r or ("reference " if "reference" in r else "") + r["id"] not in again]
 
 
 def main(argv=None):
@@ -130,11 +147,13 @@ def main(argv=None):
     scratch = args.work / "parallel"
     scratch.mkdir(parents=True, exist_ok=True)
     manifest = matrix.load(matrix.ROOT / matrix.MANIFEST)
-    ms, late = previous()
+    ms, late, verdicts = previous()
     todo = tasks(args, manifest, conditions(args), scratch.resolve(), late)
     start = time.monotonic()
-    kept = measure(args.work, todo, own.jobs, ms)
-    print(f"{kept}/{len(todo)} rows measured by {own.jobs} jobs in {time.monotonic() - start:.0f} s", flush=True)
+    kept = settled(measure(todo, own.jobs, ms), manifest, verdicts)
+    with (args.work / "results.jsonl").open("a", encoding="utf-8") as sink:
+        sink.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in kept)
+    print(f"{len(kept)}/{len(todo)} rows measured by {own.jobs} jobs in {time.monotonic() - start:.0f} s", flush=True)
     return matrix.main(["run", *rest])
 
 

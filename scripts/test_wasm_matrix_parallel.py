@@ -33,9 +33,6 @@ class Driver(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def rows(self):
-        return [json.loads(line) for line in (self.work / "results.jsonl").read_text("utf-8").splitlines()]
-
     def test_the_serial_run_finds_every_row_and_measures_only_what_is_missing(self):
         """The keys are those of wasm_matrix_run.py, so it resumes after the driver."""
         late = {e["id"] for e in matrix.shard_slice(list(matrix.entries(self.manifest)), (3, 8))[:2]}
@@ -49,7 +46,9 @@ class Driver(unittest.TestCase):
         with patch.multiple(runner, **fakes):
             setting = parallel.conditions(self.args)
             todo = parallel.tasks(self.args, self.manifest, setting, self.work, late)
-            self.assertEqual(parallel.measure(self.work, todo, 4, {}), len(todo))
+            rows = parallel.measure(todo, 4, {})
+            self.assertEqual(len(rows), len(todo))
+            (self.work / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         unexpected = unittest.mock.Mock(side_effect=AssertionError("measured again"))
         with (patch.multiple(runner, measure=measured, reference=unexpected, probe=unexpected, assemble=lambda *_, **__: {},
                              write_report=lambda *_: None),
@@ -68,8 +67,21 @@ class Driver(unittest.TestCase):
     def test_a_time_limit_is_left_to_the_serial_run(self):
         todo = [("ok", False, lambda: {"id": "ok", "raw": {"build": {"ms": 1}}}),
                 ("late", False, lambda: {"id": "late", "raw": {"run": {"timeout": True}}})]
-        self.assertEqual(parallel.measure(self.work, todo, 2, {}), 1)
-        self.assertEqual([r["id"] for r in self.rows()], ["ok"])
+        self.assertEqual([r["id"] for r in parallel.measure(todo, 2, {})], ["ok"])
+
+    def test_an_unexpected_failure_is_left_to_the_serial_run_with_its_reference(self):
+        entries = [e for e in matrix.entries(self.manifest) if e["category"] == "required_ok"]
+        entries = list({matrix.input_id(e["item"]): e for e in entries}.values())[:4]
+        same, better, worse, new = entries
+        rows = [{"id": e["id"], "raw": {}} for e in entries]
+        rows += [{"id": matrix.input_id(e["item"]), "reference": {}} for e in entries] + [{"id": "std.x", "probe": {}}]
+        verdict = {same["id"]: ("gap", "stdout differs", None), better["id"]: ("pass", None, None),
+                   worse["id"]: ("mismatch", "EAGAIN", {"stdout": False}), new["id"]: ("gap", "new", None)}
+        before = {same["id"]: ("gap", "A", None), better["id"]: ("gap", "A", None), worse["id"]: ("gap", "A", None)}
+        with (patch.object(matrix, "evaluate", side_effect=lambda e, *_: verdict[e["id"]]),
+              patch.object(matrix, "classify", side_effect=lambda reason, _: "A" if reason == "stdout differs" else "unassigned")):
+            kept = [r["id"] for r in parallel.settled(rows, self.manifest, before)]
+        self.assertEqual(kept, [same["id"], better["id"], *(matrix.input_id(e["item"]) for e in (same, better)), "std.x"])
 
     def test_inputs_with_peers_never_overlap(self):
         active, most, lock = 0, 0, threading.Lock()
@@ -84,7 +96,7 @@ class Driver(unittest.TestCase):
                 active -= 1
             return {"id": "p"}
 
-        parallel.measure(self.work, [(str(i), True, peer) for i in range(8)], 4, {})
+        parallel.measure([(str(i), True, peer) for i in range(8)], 4, {})
         self.assertEqual(most, 1)
         with_peers = {matrix.input_id(i) for i in self.manifest["inputs"] if i.get("peers")}
         self.args.shard = None
@@ -96,14 +108,15 @@ class Driver(unittest.TestCase):
         def broken():
             raise OSError("no space")
         with self.assertRaisesRegex(OSError, "no space"):
-            parallel.measure(self.work, [("x", False, broken)], 2, {})
+            parallel.measure([("x", False, broken)], 2, {})
 
     def test_the_baseline_gives_the_estimates(self):
-        ms, late = parallel.previous()
+        ms, late, verdicts = parallel.previous()
         self.assertTrue(late)
         ids = {e["id"] for e in matrix.entries(self.manifest)}
         self.assertTrue(late <= ids)
         self.assertTrue(ids & ms.keys())
+        self.assertTrue(late <= verdicts.keys())
 
 
 if __name__ == "__main__":

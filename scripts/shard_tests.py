@@ -162,7 +162,7 @@ def main(argv=None):
     gate = sub.add_parser("gate", help="check that the shards ran every test once")
     gate.add_argument("--expect", action="append", required=True, metavar="SUITE=N")
     gate.add_argument("reports", nargs="+", type=Path)
-    times = sub.add_parser("durations", help="rewrite the measured durations from shard reports")
+    times = sub.add_parser("durations", help="update the recorded durations from the reports of all suites")
     times.add_argument("reports", nargs="+", type=Path)
     args = parser.parse_args(argv)
     if args.command == "run":
@@ -181,12 +181,19 @@ def main(argv=None):
                 print(f"{suite}: {parts[0]['listed']} tests ran once in {len(parts)} shards, "
                       f"{sum(sum(r['seconds'].values()) for r in parts) / 60:.0f} test minutes")
         return 1 if problems else 0
-    seconds = {}
+    write_durations(blend(reports, json.loads(DURATIONS.read_text("utf-8"))))
+    return 0
+
+
+def blend(reports, recorded):
+    """The mean of the new and the recorded time. The same test can take twice as long in another run, so one run
+    alone is a poor estimate. A test that no report names is dropped."""
+    ran = {}
     for r in reports:
         for name, s in r["seconds"].items():
-            seconds[name] = max(s, seconds.get(name, 0))
-    write_durations(seconds)
-    return 0
+            ran.setdefault(name, []).append(s)
+    new = {name: sum(times) / len(times) for name, times in ran.items()}
+    return {name: (s + recorded[name]) / 2 if name in recorded else s for name, s in new.items()}
 
 
 def write_durations(seconds):

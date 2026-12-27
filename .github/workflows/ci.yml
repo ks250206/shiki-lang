@@ -481,7 +481,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
+        shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -685,7 +685,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
+        shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -770,7 +770,7 @@ jobs:
           path: target/wasm-matrix
       - name: Verify full 3-target matrix, zero automatic fallbacks, and zero regressions
         run: |
-          python3 -B scripts/wasm_matrix_gate.py target/wasm-matrix/wasm-matrix-shard-[1-8].json \
+          python3 -B scripts/wasm_matrix_gate.py target/wasm-matrix/wasm-matrix-shard-*.json \
             --out target/wasm-matrix-combined.json \
             --baseline tests/wasm-matrix/baseline/report.json \
             --no-fallback \
@@ -972,7 +972,7 @@ jobs:
         run: |
           expect=(--expect release=3)
           if [ "$SELFHOST" = "true" ]; then
-            expect+=(--expect selfhost=8 --expect backends=4)
+            expect+=(--expect selfhost=12 --expect backends=4)
           fi
           python3 -B scripts/shard_tests.py gate "${expect[@]}" target/test-shards/*.json
 

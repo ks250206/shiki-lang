@@ -58,6 +58,10 @@ class Plan(unittest.TestCase):
                             '<testcase name="b" classname="p::b"><skipped/></testcase></testsuite></testsuites>')
             self.assertEqual(shards.executed(path), {"p::b a": 1.5})
 
+    def test_new_times_are_blended_with_the_recorded_ones(self):
+        reports = [{"seconds": {"b x": 30.0, "b new": 8.0}}, {"seconds": {"b x": 50.0}}]
+        self.assertEqual(shards.blend(reports, {"b x": 20, "b gone": 9}), {"b x": 30.0, "b new": 8.0})
+
     def test_recorded_durations(self):
         data = json.loads(shards.DURATIONS.read_text("utf-8"))
         self.assertTrue(data)
