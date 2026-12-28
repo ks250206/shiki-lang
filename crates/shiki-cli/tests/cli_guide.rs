@@ -246,6 +246,14 @@ fn json_list_topics_and_errors() {
             &["guide", "--bogus", "--json"],
             "unexpected option '--bogus'",
         ),
+        (
+            &["guide", "--json", "--frontend"],
+            "expected --frontend stage0",
+        ),
+        (
+            &["guide", "--frontend", "nope", "--json"],
+            "expected --frontend stage0",
+        ),
         (&["guide", "--json", "testing", "traits"], "one guide topic"),
     ] {
         let out = invoke(dir, args, &[]);

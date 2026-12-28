@@ -33,7 +33,7 @@ None
 
 <!-- shiki-guide errors: Result と ? で回復可能な失敗を伝える -->
 
-`Result[T, E]` は成功時の `Ok(T)` と失敗時の `Err(E)` を区別します。`?` で失敗を伝播するときは、内側と外側のエラー型 `E` を一致させるか、次の節のように `From` で変換します。
+`Result[T, E]` は成功時の `Ok(T)` と失敗時の `Err(E)` を区別します。`?` で失敗を伝播するときは、内側と外側のエラー型 `E` を一致させるか、`From` で変換します。
 
 ```shiki title="divide.shiki"
 fn divide(a: Int, b: Int) -> Result[Int, String] {

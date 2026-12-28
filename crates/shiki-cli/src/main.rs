@@ -634,7 +634,9 @@ fn command() -> ExitCode {
         .position(|s| s == "--frontend")
     {
         if argv.get(i + 1).map(String::as_str) != Some("stage0") {
-            return usage_error("expected --frontend stage0");
+            let guide_json =
+                argv.first().map(String::as_str) == Some("guide") && guide::wants_json(&argv[1..]);
+            return guide::usage_error("expected --frontend stage0", guide_json);
         }
         argv.drain(i..i + 2);
     }

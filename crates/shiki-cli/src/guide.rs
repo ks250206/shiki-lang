@@ -33,7 +33,13 @@ fn japanese_locale() -> bool {
         })
 }
 
-fn guide_usage_error(message: &str, json_mode: bool) -> ExitCode {
+pub(crate) fn wants_json(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json")
+}
+
+pub(crate) fn usage_error(message: &str, json_mode: bool) -> ExitCode {
     if json_mode {
         eprintln!(
             "{}",
@@ -60,13 +66,13 @@ fn guide_invalid_value(
             Some(value) => format!("invalid value '{value}' for '{option}'; {expected}"),
             None => format!("missing value for '{option}'; {expected}"),
         };
-        return guide_usage_error(&message, true);
+        return usage_error(&message, true);
     }
     crate::invalid_value(option, value, values)
 }
 
 pub fn command(args: &[String]) -> ExitCode {
-    let json_requested = args.iter().any(|arg| arg == "--json");
+    let json_requested = wants_json(args);
     let mut args = args.iter().map(String::as_str);
     let mut topic = None;
     let mut language = None;
@@ -74,12 +80,12 @@ pub fn command(args: &[String]) -> ExitCode {
     while let Some(arg) = args.next() {
         if arg == "--json" {
             if json {
-                return guide_usage_error("specify --json only once", true);
+                return usage_error("specify --json only once", true);
             }
             json = true;
         } else if arg == "--lang" || arg.starts_with("--lang=") {
             if language.is_some() {
-                return guide_usage_error("specify --lang only once", json_requested);
+                return usage_error("specify --lang only once", json_requested);
             }
             let value = arg.strip_prefix("--lang=").or_else(|| args.next());
             language = Some(match value {
@@ -89,9 +95,9 @@ pub fn command(args: &[String]) -> ExitCode {
             });
         } else if arg.starts_with('-') {
             let hint = shiki_syntax::suggest::did_you_mean(arg, ["--lang", "--json", "--help"]);
-            return guide_usage_error(&format!("unexpected option '{arg}'{hint}"), json_requested);
+            return usage_error(&format!("unexpected option '{arg}'{hint}"), json_requested);
         } else if topic.replace(arg).is_some() {
-            return guide_usage_error("expected at most one guide topic", json_requested);
+            return usage_error("expected at most one guide topic", json_requested);
         }
     }
 
@@ -136,7 +142,7 @@ pub fn command(args: &[String]) -> ExitCode {
     let Some(t) = TOPICS.iter().find(|t| t.name == name) else {
         let names = TOPICS.iter().map(|t| t.name).chain(["list"]);
         let hint = shiki_syntax::suggest::did_you_mean(name, names);
-        return guide_usage_error(
+        return usage_error(
             &format!(
                 "unknown guide topic '{name}'{hint}\nrun `shiki guide list` for available topics"
             ),

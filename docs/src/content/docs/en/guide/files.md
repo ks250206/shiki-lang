@@ -127,7 +127,7 @@ Files, standard streams, TCP connections and in-memory buffers share the `Io` op
 
 <!-- shiki-guide files: Stream lines from any Reader including in-memory buffers -->
 
-The following function accepts any `Reader` and tests it against an in-memory buffer.
+The following function finds the longest line in any `Reader`. The example uses an in-memory buffer.
 
 ```shiki title="longest.shiki"
 import std.io
