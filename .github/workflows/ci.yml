@@ -469,7 +469,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest" "$RUNNER_TEMP/wasi-cli"
           cargo +stable nextest archive --locked --release -p shiki-cli \
             --test wasip2 --test wasi_host --test wasi_http_sockets --test wasip2_interruptible_net \
-            --test wasm_provider_contract --test interop --test selfhost_routes --test pipeline_fallback \
+            --test wasm_provider_contract --test interop --test selfhost_routes --test pipeline_fallback --test javascript \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst"
           test -x target/release/shiki
           cp target/release/shiki "$RUNNER_TEMP/wasi-cli/shiki"
@@ -662,6 +662,20 @@ jobs:
             --workspace-remap . \
             --extract-to . \
             --extract-overwrite \
+            --partition hash:${{ matrix.shard }}
+      # `interop` runs these with the Stage 0 CLI, which takes other routes than the shipped one.
+      - name: Exercise the default JavaScript target with embedded Stage 2
+        run: |
+          ulimit -s 65536 || true
+          npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
+          export PATH="$RUNNER_TEMP/ts/node_modules/.bin:$PATH"
+          cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --run-ignored only \
+            -E 'binary(javascript)' \
             --partition hash:${{ matrix.shard }}
       # Uses the CLI with embedded Stage 2 extracted from the test archive above. Timing runs in wasm-perf.yml.
       - name: Check Wasm routes, sizes and output against their budgets

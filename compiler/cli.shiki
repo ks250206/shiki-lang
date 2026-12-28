@@ -815,7 +815,9 @@ pub fn reachable(basic: String, sources: Array[(String, String)], text: String) 
 // Run `attempt` with the reachable prelude. If it still lacks a function,
 // which an implicit call in the source can cause, use the whole prelude.
 fn linked[T](prelude: (String, String), sources: Array[(String, String)], attempt: fn(Array[(String, String)]) -> Result[T, resolve.Problem]) -> Result[T, resolve.Problem] {
-  match attempt(sources.push(("<prelude>", prelude.0 + reachable(prelude.1, sources, "")))) {
+  // The lowering of a failed `assert` shows its operands through this helper.
+  let implied = if sources.iter().any(fn(s: (String, String)) { s.1.contains("assert") }) { "assertion_message" } else { "" }
+  match attempt(sources.push(("<prelude>", prelude.0 + reachable(prelude.1, sources, implied)))) {
     Err(d) if needs_prelude(d) => attempt(sources.push(("<prelude>", prelude.0 + prelude.1))),
     result => result,
   }
@@ -1951,7 +1953,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
-      let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
+      // A package that only Stage 2 accepts has no other backend.
+      let refused = if pkg.stage2_reason == "" { core_js.measured(checked.unwrap()) } else { None }
+      let generated = match refused {
+        Some(d) => Err(d),
+        None => core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled),
+      }
+      let (code, mapping) = match generated {
         Ok(pair) => pair,
         Err(d) if hir.needs_prelude(d) => {
           let (shared, basic) = await prelude_parts()?

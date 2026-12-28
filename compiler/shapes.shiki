@@ -247,7 +247,10 @@ fn reserve(table: Table, g: resolve.Globals, t: Ty) -> Table {
   }
   for a in types.parts(t).concat(types.row_arguments(t)) { table = reserve(table, g, a) }
   if let Ty.TyDyn(r) = t {
-    return if r.args.is_empty() { table } else { trait_instance(table, r) }
+    // No module declares the standard trait `Error`. Its objects get a table of
+    // their own, like an instance of a generic trait.
+    let plain = r.args.is_empty() && (r.name != "Error" || resolve.traits(g, r.name).is_empty())
+    return if plain { table } else { trait_instance(table, r) }
   }
   let name = heap_key(table, t)
   let mut ids = table.ids
@@ -800,7 +803,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
     table = reserve(table, g, t)
   }
-  for t in coercions { if let Ty.TyDyn(r) = t { if !r.args.is_empty() { table = reserve(table, g, t) } } }
+  for t in coercions { if let Ty.TyDyn(_) = t { table = reserve(table, g, t) } }
   if table.objects.open { table = inherited(table, g, entries) }
   // Exported types and the payloads of variants that the program never builds
   // need not have an expression of their own, but `declaration` lowers every

@@ -4208,7 +4208,38 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.functions = g.functions.insert(name, signature(g, m, name, [], f)?)
     }
   }
-  Ok(g)
+  Ok(if !g.modules[0].types.contains_key("Error") && modules.iter().any(names_error) { with_error(g) } else { g })
+}
+
+// Whether a module writes the trait `Error` in a `dyn` type or a bound.
+fn names_error(m: Module) -> Bool {
+  let input = m.program.cst.input
+  for (i, t) in input.tokens.iter().enumerate() {
+    if t.kind != lexer.Kind.Ident || t.end - t.start != 5 || lexer.text(input.source, t) != "Error" { continue }
+    let mut k = i - 1
+    while k >= 0 && [lexer.Kind.Trivia, lexer.Kind.Newline].contains(input.tokens[k].kind) { k -= 1 }
+    if k >= 0 && ["dyn", ":", "+"].contains(lexer.text(input.source, input.tokens[k])) {
+      return true
+    }
+  }
+  false
+}
+
+// `Error` is the standard trait whose objects and bounds have methods of their
+// own. No module declares it, so give those calls a declaration without a
+// place in the source. Coherence has already checked the impls, and the parser
+// has given each of them the default of `source`.
+fn with_error(g: Globals) -> Globals {
+  let span = ast.Span { start: 0, end: 0 }
+  let mut methods: Array[ast.Prototype] = []
+  let text = TypeExpr { span, kind: TypeKind.Named(Name { text: "String", span }, []) }
+  for (name, result) in [("message", text), ("source", TypeExpr { span, kind: TypeKind.Named(Name { text: "Option", span }, [text]) })] {
+    let receiver = TypeExpr { span, kind: TypeKind.Named(Name { text: "Self", span }, []) }
+    let params = [ast.Param { name: Name { text: "self", span }, borrowed: false, once: false, mutable: false, annotation: Some(receiver), default_value: None }]
+    methods = methods.push(ast.Prototype { attributes: [], no_alloc: false, name: Name { text: name, span }, generics: [], params, result: Some(result), effect_row: ast.no_effects(), bounds: [], nats: [], asynchronous: false })
+  }
+  let item = (0, ast.Trait { name: Name { text: "Error", span }, generics: [], supers: [], associated: [], methods, defaults: [], visibility: ast.Visibility.Public })
+  Globals { has_traits: true, traits: grouped(g.traits, "Error", item), declaring: grouped(grouped(g.declaring, "message", item), "source", item), ..g }
 }
 
 // A local nominal declaration takes precedence over the layout (ADR 0109).

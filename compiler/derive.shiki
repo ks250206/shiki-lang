@@ -737,6 +737,30 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
   Ok(generated)
 }
 
+// `Error.source` is the only default method of a standard trait. No module
+// declares it, so each impl that lacks it gets the body `None`.
+pub fn error_sources(input: Generated) -> Generated {
+  let mut arena = input.arena
+  let mut impls = input.impls
+  for k in 0..<impls.len() {
+    let item = impls[k]
+    let interface = match item.interface { Some(t) => t, None => continue }
+    match interface.kind {
+      TypeKind.Named(n, []) if n.text == "Error" => (),
+      _ => continue,
+    }
+    if item.derived || item.methods.iter().any(fn(f: Function) { f.signature.name.text == "source" }) { continue }
+    // The span of a name finds its declaration, and that of an expression its
+    // type. So the body has a place of its own.
+    let s = interface.span
+    arena = arena.push(variable(Span { start: s.end, end: s.end }, "None"))
+    let result = TypeExpr { span: s, kind: TypeKind.Named(named("Option", s), [plain(named("String", s))]) }
+    let method = unary(named("source", s), item.generics, item.target, result, arena.len() - 1, ast.Visibility.Private)
+    impls[k] = ast.Impl { methods: item.methods.push(method), inherited: item.inherited.push("source"), ..item }
+  }
+  Generated { arena, impls }
+}
+
 pub struct Wrapper { pub constructor: Function, pub getter: ast.Impl, pub arena: Array[Expr] }
 
 fn unary(key: Name, generics: Array[ast.TypeParam], input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {

@@ -968,6 +968,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         wasi_build_runs = "\n".join(s.get("run", "") for s in wasi_build_steps)
         self.assertIn("--test selfhost_routes", wasi_build_runs)
         self.assertIn("--test pipeline_fallback", wasi_build_runs)
+        self.assertIn("--test javascript", wasi_build_runs)
         self.assertTrue(
             any(s.get("with", {}).get("name") == "shiki-linux-wasi-cli" for s in wasi_build_steps),
             "linux-wasi-test-build must upload shiki-linux-wasi-cli for zero-compile wasm-matrix shards",
@@ -975,6 +976,13 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
 
         wasi_runs = "\n".join(s.get("run", "") for s in self.jobs["selfhost-wasi"]["steps"])
         self.assertIn("scripts/bench_wasm.py --check", wasi_runs)
+        # The shipped CLI embeds Stage 2, so its default JavaScript route needs the Node.js tests too.
+        embedded_js = [
+            s["run"] for s in self.jobs["selfhost-wasi"]["steps"] if "binary(javascript)" in s.get("run", "")
+        ]
+        self.assertEqual(len(embedded_js), 1)
+        for option in ("shiki-linux-wasi-tests.tar.zst", "--run-ignored only", "--partition hash:${{ matrix.shard }}"):
+            self.assertIn(option, embedded_js[0])
         self.assertIn("scripts/test_bench_wasm.py Live", wasi_runs)
 
         matrix_job = self.jobs["wasm-matrix"]

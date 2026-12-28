@@ -1114,10 +1114,9 @@ fn lower_assert(cx: Context, initial: State, id: Int) -> Result[State, Problem] 
 }
 
 // The module that formats the operands of a failed assertion: the slice
-// `portable` adds, or the full prelude when a Wasm program loads it.
+// `portable` adds, or the full prelude when a program loads it.
 fn assertion_owner(cx: Context) -> Option[String] {
-  let owners = if cx.p.table.fixed { [hir.PRELUDE, "<prelude>"] } else { [hir.PRELUDE] }
-  for owner in owners {
+  for owner in [hir.PRELUDE, "<prelude>"] {
     if cx.p.by_name.contains_key(owner + ".assertion_message") {
       return Some(owner)
     }

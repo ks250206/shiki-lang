@@ -501,10 +501,9 @@ function aggregate(value, parts, span, levels = 1) {
 let utf8Text = "", utf8Cache = new Uint8Array();
 function utf8Bytes(s) {
   if (s.length < 256) return new TextEncoder().encode(s);
-  if (s !== utf8Text) {
-    utf8Cache = new TextEncoder().encode(s);
-    utf8Text = s;
-  }
+  if (s !== utf8Text) utf8Cache = new TextEncoder().encode(s);
+  // Also for an equal text: comparing two objects reads them all.
+  utf8Text = s;
   return utf8Cache;
 }
 // Synchronous scalar operations for the numeric Core prelude.

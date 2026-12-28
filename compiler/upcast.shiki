@@ -206,9 +206,9 @@ fn family(c: infer.Checked, r: TraitRef) -> Array[Table] {
 }
 
 // A type in the signature of a method. That of a generic trait depends on the
-// instance; any other keeps its text.
+// instance, and the standard trait `Error` has no text; any other keeps its own.
 fn slot_type(c: infer.Checked, s: Scope, owner: Table, src: lexer.Source, t: TypeExpr) -> (Scope, String) {
-  if owner.args.is_empty() {
+  if owner.args.is_empty() && t.span.end > 0 {
     return retype(c, s, owner.home, src, t)
   }
   let names = resolve.generic_names(owner.declared.generics)

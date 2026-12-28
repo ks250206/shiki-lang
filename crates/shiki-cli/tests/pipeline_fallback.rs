@@ -1484,3 +1484,46 @@ fn wasip1_explicit_legacy_bundles_with_shk_b007_deprecation_warning() {
     let record: Value = serde_json::from_str(&json_run.stdout).unwrap();
     assert_eq!(record["backend"], "wasm");
 }
+
+/// No module declares the standard trait `Error`, so its objects, its default
+/// `source` and its subtraits need a declaration of their own (#876).
+#[test]
+#[cfg(shiki_embedded_stage2)]
+fn error_objects_stay_in_core_on_every_target() {
+    const ERRORS: &str = r#"
+trait Coded: Error { fn code(self: Self) -> Int }
+struct Plain { m: String }
+struct Tagged[T] { tag: T }
+impl Error for Plain { fn message(self: Self) -> String { self.m } }
+impl[T: Display] Error for Tagged[T] {
+  fn message(self: Self) -> String { "tag " + self.tag.to_string() }
+  fn source(self: Self) -> Option[String] { Some("root") }
+}
+impl Coded for Plain { fn code(self: Self) -> Int { 7 } }
+fn show[E: Error](e: E) -> String { e.message() + "/" + e.source().unwrap_or("-") }
+fn up(e: dyn Coded) -> dyn Error { e }
+fn main() effects { Console } {
+  let coded: dyn Coded = Plain { m: "a" }
+  println((coded.message(), coded.source(), coded.code()))
+  let all: Array[dyn Error] = [Plain { m: "b" }, Tagged { tag: 3 }, up(coded)]
+  for e in all { println((e.message(), e.source())) }
+  println(show(Plain { m: "c" }))
+  println(show(Tagged { tag: "s" }))
+}
+"#;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), ERRORS).unwrap();
+    for target in ["native", "js", "wasm", "wasip2", "wasm-gc"] {
+        let run = shiki(
+            dir.path(),
+            &["run", "@", "--target", target, "--pipeline", "core"],
+            &[],
+        );
+        assert_eq!(run.status, 0, "{target}: {}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "(\"a\", None, 7)\n(\"b\", None)\n(\"tag 3\", Some(\"root\"))\n(\"a\", None)\nc/-\ntag s/root\n",
+            "{target}"
+        );
+    }
+}
