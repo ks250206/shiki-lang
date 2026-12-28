@@ -58,7 +58,8 @@ checks go. All others stay with their positions.
 It also gives a limit to values that cannot be negative (#904): a literal, the
 result of `&` with such a value, and `|`, `^`, `+` and `>>` of values with a
 limit. The sum or difference of two values below 2^62 needs no check, so
-`(a + b) & 0xffff_ffff` adds two masked words with one `i64.add`. A parameter
+`(a + b) & 0xffff_ffff` adds two masked words with one `i64.add`. A rotation
+that became one `i32.rotl` (#901) is also a 32-bit word. A parameter
 of a block counts as a 32-bit word if every edge passes one. Function
 arguments, payloads, array elements and the state of a cleanup have no limit.
 A mask of the sum itself proves nothing: `(Int.MAX + 1) & 0xffff_ffff` still

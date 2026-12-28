@@ -196,7 +196,7 @@ fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
     if let Some(h) = b.unwind {
       for p in f.blocks[h].params { open = open.insert(p.id) }
     }
-    for i in b.instructions { if let Op.Intrinsic("int.bit_and", _) = i.op { masks = true } }
+    for i in b.instructions { if let Op.Intrinsic("int.bit_and" | "int.rotl", _) = i.op { masks = true } }
   }
   if !masks {
     return high
@@ -218,6 +218,8 @@ fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
             (None, Some(y)) => y,
             _ => -1,
           },
+          // `rotations` in wasmgc.shiki has replaced a mask with this (#901).
+          Op.Intrinsic("int.rotl", _) => WORD,
           // Core shifts right by 0..63.
           Op.Intrinsic("int.shr", xs) => high.get(xs[0]).unwrap_or(-1),
           Op.CheckedAdd(x, y) => total(high, x, y),

@@ -606,6 +606,20 @@ fn sums_of_words_are_not_checked() {
         ),
         ("(0xffff_ffff & x) + 1", true),
         ("(x & 0xffff_ffff) - (y & 0xffff_ffff)", true),
+        // `int.rotl` replaces the last mask here (#901), and all of them below.
+        (
+            "((((x & 0xffff_ffff) << 7) | ((x & 0xffff_ffff) >> 25)) & 0xffff_ffff) + (y & 0xffff_ffff)",
+            true,
+        ),
+        (
+            "((((x & 0xffff_ffff) << 7) | ((x & 0xffff_ffff) >> 25)) & 0xffff_ffff) + 1",
+            true,
+        ),
+        // Not a rotation: the mask is not the last operation.
+        (
+            "((x << 7) | ((x & 0xffff_ffff) >> 25)) + (y & 0xffff_ffff)",
+            false,
+        ),
         ("x + y", false),
         ("(x + y) & 0xffff_ffff", false),
         ("(x & 0xffff_ffff) + y", false),
@@ -648,6 +662,41 @@ fn sums_of_words_are_not_checked() {
                 }
             }
         });
+    }
+}
+
+/// #901, #904. The function with the 48 `i32.rotl` of ChaCha20 also computes
+/// each sum of words once, although rotations have replaced the masks of many
+/// operands. The two loop conditions compare, and so does `x12 + blk`: the
+/// block number has no limit.
+#[test]
+fn sums_of_rotations_are_not_checked() {
+    use wasmparser::{Operator, Parser, Payload};
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let module = tmp.path().join("chacha20.wasm");
+    for target in TARGETS {
+        for (disabled, expected) in [("", (67, 4)), ("range-facts", (131, 100))] {
+            let source = fixtures().join("chacha20.shiki");
+            let mut build = command(&source, "build", target, disabled);
+            let out = direct(build.arg("-o").arg(&module), target);
+            assert!(out.status.success(), "{target}: {out:?}");
+            let mut found = vec![];
+            for payload in Parser::new(0).parse_all(&fs::read(&module).unwrap()) {
+                let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+                    continue;
+                };
+                let ops = body.get_operators_reader().unwrap().into_iter();
+                let ops: Vec<_> = ops.map(Result::unwrap).collect();
+                let count = |op: Operator| ops.iter().filter(|&o| *o == op).count();
+                if count(Operator::I32Rotl) == 48 {
+                    found.push((count(Operator::I64Add), count(Operator::I64LtS)));
+                }
+            }
+            assert_eq!(found, [expected], "{target} [{disabled}]");
+        }
     }
 }
 
