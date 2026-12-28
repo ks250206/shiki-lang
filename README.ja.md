@@ -17,7 +17,7 @@ Shiki は科学・工学・検証可能な計算のための実験的な静的�
 
 ## インストール
 
-[0.13.0 のダウンロードと検証手順](https://ks250206.github.io/shiki-lang/guide/rc/)（Linux `x86-64` / `arm64`［glibc 2.39+］・macOS Apple Silicon・Windows `x64` 対応）。配布済み Stage 2 CLI は Rust 不要で動作します（Native リンクは C ツールチェーン、WASI は Wasmtime 51+、JS/WasmGC は Node.js 24+ が必要）。
+[0.13.0 のダウンロードと検証手順](https://ks250206.github.io/shiki-lang/guide/rc/)（Linux `x86-64` / `arm64`［glibc 2.39+］・macOS Apple Silicon・Windows `x64` 対応）。配布済み Stage 2 CLI は Rust 不要で動作します（Native リンクは C ツールチェーン、WASI は Wasmtime 51+、JS/WasmGC は Node.js 24.2+ が必要）。
 
 ~~~sh
 # Linux (x86-64 / arm64) / macOS (Apple Silicon)
@@ -39,6 +39,52 @@ GitHub Actions:
   with:
     version: v0.13.0
     verify-attestation: 'true'
+~~~
+
+### ソースからビルド
+
+**前提ツール:** Rust stable（完全パッケージ化には `rustup target add wasm32-wasip1` と `rustup component add rust-docs` が必要）、Python 3.11+、C ツールチェーン（Linux/macOS は `cc`、Windows は MSVC と `clang`）。
+
+**完全な Stage 2 埋め込み CLI（リリースバイナリ相当、WASI/Native プロバイダーおよび GPU を含む）:**
+
+~~~sh
+# Linux / macOS
+git clone https://github.com/ks250206/shiki-lang.git
+cd shiki-lang
+rustup target add wasm32-wasip1
+rustup component add rust-docs
+ulimit -s 65536
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+python3 scripts/candidate.py --target "$HOST"
+./target/release/shiki --version --verbose
+~~~
+
+~~~powershell
+# Windows (PowerShell)
+git clone https://github.com/ks250206/shiki-lang.git
+cd shiki-lang
+rustup target add wasm32-wasip1
+rustup component add rust-docs
+$hostTriple = (rustc -vV | Select-String '^host: ').ToString().Split(' ')[1]
+python scripts/candidate.py --target $hostTriple
+.\target\release\shiki.exe --version --verbose
+~~~
+
+`scripts/candidate.py` はパッケージ済みの配布 ZIP（`lib/shiki/`、ライセンス表記、チェックサムを同梱）も `target/candidate/shiki-<version>-<host>.zip` に出力します。
+
+**開発用の高速ビルド CLI（Stage 0、WASI パッケージ化なし）:**
+
+~~~sh
+cargo build --release --locked -p shiki-cli --bin shiki
+~~~
+
+WebGPU 対応を有効にする場合は `--features gpu`、HTTP/3・WebRTC を有効にする場合は `--features http3,webrtc` を追加できます。
+
+**Stage 2 == Stage 3 不動点ブートストラップ検証:**
+
+~~~sh
+ulimit -s 65536 && python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/stage2-standalone
+SHIKI_STAGE2_DIR="$PWD/target/stage2" cargo build --release --locked -p shiki-cli --bin shiki
 ~~~
 
 ## クイックスタート

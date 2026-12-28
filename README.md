@@ -17,7 +17,7 @@ Shiki is an experimental, statically typed, expression-oriented programming lang
 
 ## Install
 
-[Download **0.13.0** and verify checksums & provenance](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux (`x86_64` / `arm64`, glibc 2.39+), macOS (Apple Silicon), or Windows (`x64`). No Rust toolchain is required for the prebuilt Stage 2 CLI (Native linking needs a C toolchain; WASI needs Wasmtime 51+; JS/WasmGC need Node.js 24+).
+[Download **0.13.0** and verify checksums & provenance](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux (`x86_64` / `arm64`, glibc 2.39+), macOS (Apple Silicon), or Windows (`x64`). No Rust toolchain is required for the prebuilt Stage 2 CLI (Native linking needs a C toolchain; WASI needs Wasmtime 51+; JS/WasmGC need Node.js 24.2+).
 
 ~~~sh
 # Linux (x86-64 / arm64) / macOS (Apple Silicon)
@@ -39,6 +39,52 @@ GitHub Actions:
   with:
     version: v0.13.0
     verify-attestation: 'true'
+~~~
+
+### Build from Source
+
+**Prerequisites:** Rust stable (`rustup target add wasm32-wasip1` and `rustup component add rust-docs` for full packaging), Python 3.11+, and a C toolchain (`cc` on Linux/macOS; MSVC and `clang` on Windows).
+
+**Full Stage 2 embedded CLI (release-equivalent, with WASI/Native providers and GPU):**
+
+~~~sh
+# Linux / macOS
+git clone https://github.com/ks250206/shiki-lang.git
+cd shiki-lang
+rustup target add wasm32-wasip1
+rustup component add rust-docs
+ulimit -s 65536
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+python3 scripts/candidate.py --target "$HOST"
+./target/release/shiki --version --verbose
+~~~
+
+~~~powershell
+# Windows (PowerShell)
+git clone https://github.com/ks250206/shiki-lang.git
+cd shiki-lang
+rustup target add wasm32-wasip1
+rustup component add rust-docs
+$hostTriple = (rustc -vV | Select-String '^host: ').ToString().Split(' ')[1]
+python scripts/candidate.py --target $hostTriple
+.\target\release\shiki.exe --version --verbose
+~~~
+
+`scripts/candidate.py` also writes the packaged release ZIP (including `lib/shiki/`, license notices, and checksums) to `target/candidate/shiki-<version>-<host>.zip`.
+
+**Quick development CLI (Stage 0, without WASI packaging):**
+
+~~~sh
+cargo build --release --locked -p shiki-cli --bin shiki
+~~~
+
+Pass `--features gpu` for WebGPU support or `--features http3,webrtc` for optional networking features.
+
+**Stage 2 == Stage 3 fixed-point bootstrap verification:**
+
+~~~sh
+ulimit -s 65536 && python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/stage2-standalone
+SHIKI_STAGE2_DIR="$PWD/target/stage2" cargo build --release --locked -p shiki-cli --bin shiki
 ~~~
 
 ## Quick Start
