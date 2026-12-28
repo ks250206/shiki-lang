@@ -453,6 +453,14 @@ impl Jit {
         self.generated.elided_syncs
     }
 
+    /// Emitted (own, shared) entry tests of `NativeCallCheck` (Issue #896).
+    pub fn call_checks(&self) -> (usize, usize) {
+        (
+            self.generated.call_checks,
+            self.generated.shared_call_checks,
+        )
+    }
+
     /// Run main with the CLI's Result/Option exit contract (ADR 0114).
     /// Ordinary calls, including calls to main from user code, return normally.
     pub fn run_entry(&self, main: FnId, deadline: Option<Deadline>) -> Fallible<()> {

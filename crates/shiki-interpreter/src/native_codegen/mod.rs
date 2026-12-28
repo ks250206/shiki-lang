@@ -129,6 +129,12 @@ pub struct Generated {
     /// Issue #611: scalar Slot stores not emitted because a dominating block
     /// already wrote the same value.
     pub elided_syncs: usize,
+    /// Issue #896: entry checks of inlined scalar leaves which load and
+    /// compare the logical depth.
+    pub call_checks: usize,
+    /// Issue #896: entry checks which reuse the test of an earlier one in the
+    /// same straight-line region. Each keeps its own slow path.
+    pub shared_call_checks: usize,
     pub(crate) slots: bool,
     /// Issue #609: static Slot layout per emitted function.
     pub slot_frames: Vec<SlotStats>,
