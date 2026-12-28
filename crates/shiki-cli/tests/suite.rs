@@ -49,8 +49,6 @@ mod notebook;
 mod phase0_combinators;
 #[path = "phase0_ergonomics.rs"]
 mod phase0_ergonomics;
-#[path = "pipeline_fallback.rs"]
-mod pipeline_fallback;
 #[path = "process_start.rs"]
 mod process_start;
 #[path = "quick_wins_batch1.rs"]
@@ -83,12 +81,19 @@ mod workspace_batch;
 #[test]
 fn every_test_file_is_registered() {
     let mut registered = std::collections::BTreeSet::new();
+    // A file in two binaries runs every test twice (#878).
+    let mut register = |stem: &str| {
+        assert!(
+            registered.insert(stem.to_owned()),
+            "{stem}.rs is registered twice"
+        );
+    };
     for line in include_str!("suite.rs").lines() {
         if let Some(rest) = line.trim().strip_prefix("#[path = \"")
             && let Some(stem) = rest.strip_suffix(".rs\"]")
             && !stem.contains('/')
         {
-            registered.insert(stem.to_owned());
+            register(stem);
         }
     }
     let mut in_test = false;
@@ -106,7 +111,7 @@ fn every_test_file_is_registered() {
             && let Some(rest) = trimmed.strip_prefix("path = \"tests/")
             && let Some(stem) = rest.strip_suffix(".rs\"")
         {
-            registered.insert(stem.to_owned());
+            register(stem);
         }
     }
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

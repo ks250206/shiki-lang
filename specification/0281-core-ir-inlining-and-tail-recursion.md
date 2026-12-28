@@ -158,7 +158,7 @@ bridge applies the rewrite.
 cargo test -p shiki-interpreter --test ir_opt_inline_tco -- --nocapture
 cargo test -p shiki-interpreter --test ir_opt --test ir_cleanup --test ir_phase1c --test ir_vm --test guide
 cargo test -p shiki-cli --test selfhost_ir
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 # #587: JIT differential, then Stage 2 AOT against the interpreter
 cargo test -p shiki-interpreter --test native_tail_jump -- --test-threads=1
 cargo test -p shiki-cli --test selfhost_tail_jump -- --test-threads=1

@@ -37,6 +37,7 @@ impl Case {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
         cmd.current_dir(self.dir.path())
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_STAGE2_HANDOFF")
             .env("SHIKI_CACHE_DIR", self.dir.path().join("cache"));

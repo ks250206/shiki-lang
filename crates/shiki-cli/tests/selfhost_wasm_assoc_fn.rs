@@ -94,6 +94,7 @@ fn execute(target: Target, dir: &Path, entry: &str) -> Output {
             let mut c = Command::new(env!("CARGO_BIN_EXE_shiki"));
             c.env("SHIKI_FRONTEND", "stage0")
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .args(["run", entry]);
             c
         }
@@ -650,6 +651,7 @@ fn main() {}
         .current_dir(dir.path())
         .env("SHIKI_FRONTEND", "stage0")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .args(["check", "main.shiki"])
         .output()
         .unwrap();

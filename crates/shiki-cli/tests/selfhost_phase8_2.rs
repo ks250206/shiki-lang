@@ -48,7 +48,8 @@ fn virtual_deadline_during_stream_resume() {
     stage1::build(&root.join("stage1.exe"));
     let cli = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
-        cmd.env_remove("SHIKI_STAGE2_BIN");
+        cmd.env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
         #[cfg(not(shiki_embedded_stage2))]
         cmd.env("SHIKI_STAGE2_BIN", root.join("stage1.exe"));
         run(cmd.args(args), root)

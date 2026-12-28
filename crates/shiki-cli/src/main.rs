@@ -3884,7 +3884,7 @@ fn execute(
                     pipeline::enter_direct(cmd, "wasm-gc");
                     bytes
                 }
-                Err(e) if bug(&e) => {
+                Err(e) if backend::terminal(&e) => {
                     pipeline::unsupported(cmd, "wasm-gc", &e);
                     return emitted(e);
                 }
@@ -4381,6 +4381,7 @@ fn execute(
             Err(d)
                 if direct
                     && sources.len() == 1
+                    && !backend::terminal(&d)
                     && (d.message.starts_with("unsupported Core ")
                         || d.message.contains(": the WASI scheduler ")) =>
             {

@@ -63,6 +63,7 @@ fn build_core(dir: &Path, stage: Option<&Path>, src: &Path, exe: &Path, trace: &
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_CACHE_DIR", dir.join("cache"))
         .env("SHIKI_PIPELINE", "core")
         .env("SHIKI_PIPELINE_TRACE", trace)
@@ -563,6 +564,7 @@ fn json_reader_is_private(dir: &Path, stage: Option<&Path>) {
         cmd.current_dir(dir)
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env("SHIKI_CACHE_DIR", dir.join("cache"))
             .arg("build")
             .arg(&src)
@@ -793,6 +795,7 @@ fn main() effects { Console } {
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env("SHIKI_CACHE_DIR", pkg.join("cache"))
             .env("SHIKI_PIPELINE", "core")
             .env("SHIKI_PIPELINE_TRACE", &trace)
@@ -846,6 +849,7 @@ fn main() effects { Console } {
             cmd.current_dir(&pkg)
                 .env_remove("SHIKI_FRONTEND")
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .env("SHIKI_CACHE_DIR", pkg.join("cache_js"))
                 .args(["build", "src/main.shiki", "--target=js", "-o"])
                 .arg(&js_out);
@@ -863,6 +867,7 @@ fn main() effects { Console } {
                 .current_dir(&pkg)
                 .env_remove("SHIKI_FRONTEND")
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .env("SHIKI_CACHE_DIR", pkg.join("cache_wasmgc"))
                 .args(["run", "src/main.shiki", "--target=wasm-gc"]);
             if let Some(s) = stage {
@@ -884,6 +889,7 @@ fn main() effects { Console } {
             cmd.current_dir(&pkg)
                 .env_remove("SHIKI_FRONTEND")
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .env("SHIKI_CACHE_DIR", pkg.join("cache_wasi"))
                 .args(["build", "src/main.shiki", "--target=wasm", "-o"])
                 .arg(&wasm_out);
@@ -1147,6 +1153,7 @@ fn main() effects { Console } {
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env("SHIKI_CACHE_DIR", app.join("cache"))
             .env("SHIKI_PIPELINE", "core")
             .env("SHIKI_PIPELINE_TRACE", &trace)
@@ -1583,6 +1590,7 @@ fn main() effects { Console } {
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env("SHIKI_CACHE_DIR", app.join("cache"))
             .env("SHIKI_PIPELINE", "core")
             .env("SHIKI_PIPELINE_TRACE", &trace)

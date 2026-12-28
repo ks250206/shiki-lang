@@ -32,6 +32,7 @@ fn command(dir: &Path, seed: bool) -> Command {
     for name in [
         "SHIKI_FRONTEND",
         "SHIKI_STAGE2_BIN",
+        "SHIKI_TEST_EMITTER",
         "SHIKI_PIPELINE",
         "SHIKI_STAGE2_HANDOFF",
         "SHIKI_TEST_FORCE_LEGACY_FALLBACK",
@@ -556,7 +557,8 @@ fn main() effects {{ Console }} {{
             let mut standalone = Command::new(bin);
             standalone
                 .env_remove("SHIKI_STAGE2_HANDOFF")
-                .env_remove("SHIKI_STAGE2_BIN");
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER");
             run(standalone);
         }
     }

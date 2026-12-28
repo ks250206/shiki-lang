@@ -3380,6 +3380,7 @@ fn main() effects { Console } {
             .current_dir(root_dir)
             .env("SHIKI_FRONTEND", "stage0")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .args(["check", "main.shiki"])
             .output()
             .unwrap()

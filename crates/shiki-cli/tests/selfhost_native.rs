@@ -257,8 +257,18 @@ fn updates_in_place_core_and_diagnostics() {
 }
 
 #[test]
-fn updates_in_place_order() {
-    run_updates_in_place(moves::compare_order);
+fn updates_in_place_order_1_of_3() {
+    run_updates_in_place(|dir, stage| moves::compare_order(dir, stage, 0));
+}
+
+#[test]
+fn updates_in_place_order_2_of_3() {
+    run_updates_in_place(|dir, stage| moves::compare_order(dir, stage, 1));
+}
+
+#[test]
+fn updates_in_place_order_3_of_3() {
+    run_updates_in_place(|dir, stage| moves::compare_order(dir, stage, 2));
 }
 
 #[test]

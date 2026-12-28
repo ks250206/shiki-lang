@@ -73,6 +73,7 @@ pub fn stage2(dir: &Path, args: &[&str]) -> Output {
     let output = Command::new(compiler())
         .current_dir(dir)
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE")
         .env("SHIKI_STAGE2_HANDOFF", &marker)
         .env("SHIKI_NO_CACHE", "1")
@@ -171,6 +172,7 @@ pub fn interpret(dir: &Path) -> Outcome {
         .current_dir(dir)
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .args(["run", "main.shiki"])
         .output()
         .unwrap();

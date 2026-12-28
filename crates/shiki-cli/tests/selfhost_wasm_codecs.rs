@@ -84,6 +84,7 @@ fn shiki(program: &Path, dir: &Path, args: &[&str]) -> Output {
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_STAGE2_HANDOFF")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
         .args(args)

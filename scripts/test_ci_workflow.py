@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -595,6 +596,25 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         archived = re.search(r"nextest archive --workspace [^']*-E '([^']*)'", build)[1]
         self.assertIn(f"-E 'not ({here}) and {archived}'", shards)
         self.assertIn("cargo +stable test --workspace --locked --release --doc", build)
+
+    def test_release_shards_run_every_shared_test_file_once(self):
+        """#878. A binary outside the filters below would run nowhere, and one also in `suite` twice."""
+        tests = ROOT / "crates/shiki-cli/tests"
+        suite = set(re.findall(r'#\[path = "([^"/]+)\.rs"\]', (tests / "suite.rs").read_text("utf-8")))
+        manifest = tomllib.loads((ROOT / "crates/shiki-cli/Cargo.toml").read_text("utf-8"))
+        alone = {Path(t["path"]).stem for t in manifest["test"]}
+        self.assertEqual(suite & alone, set())
+        shards = "\n".join(s.get("run", "") for s in self.jobs["release"]["steps"])
+        excluded = re.search(r"package\(shiki-cli\) and binary\(/(.*?)/\)", shards)[1]
+        for name in ("enum_collections", "pipeline_fallback"):
+            self.assertIn(name, alone)
+            self.assertIsNone(re.search(excluded, name))
+        # Only the packaged CLI of `backends` generates native code for it.
+        backends = "\n".join(s.get("run", "") for s in self.jobs["backends"]["steps"])
+        built = "\n".join(s.get("run", "") for s in self.jobs["linux-test-build"]["steps"])
+        self.assertIn("enum_collections$", re.search(r"-E 'binary\(/(.*?)/\)'", backends)[1])
+        self.assertIn("enum_collections$", re.search(r're\.compile\(r"(.*?)"\)', built)[1])
+        self.assertNotIn("#[ignore", (tests / "enum_collections.rs").read_text("utf-8"))
 
     def test_stage2_users_do_not_wait_for_the_fixed_point_but_merging_and_publishing_do(self):
         """ADR 0461."""

@@ -266,6 +266,7 @@ fn run(root: &Path, args: &[&str], code: &str) -> std::process::Output {
     cmd.current_dir(root)
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE_TRACE")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
         .env("SHIKI_TEST_CACHE", root.join("cache"));

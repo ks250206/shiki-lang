@@ -56,6 +56,7 @@ fn invoke(dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
         "LC_ALL",
         "LC_MESSAGES",
         "SHIKI_STAGE2_BIN",
+        "SHIKI_TEST_EMITTER",
     ] {
         cmd.env_remove(key);
     }
@@ -329,6 +330,7 @@ fn every_listed_example_matches_the_guide_and_executes() {
                 let out = Command::new(binary(dir))
                     .current_dir(dir)
                     .env_remove("SHIKI_STAGE2_BIN")
+                    .env_remove("SHIKI_TEST_EMITTER")
                     .args([cmd, "main.shiki"])
                     .output()
                     .unwrap();

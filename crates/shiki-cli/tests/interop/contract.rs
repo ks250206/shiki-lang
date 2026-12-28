@@ -31,6 +31,7 @@ pub fn command(
         .env("CARGO", "/nonexistent/cargo")
         .env("SHIKI_CACHE_DIR", dir.join("cache"))
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_NO_CACHE");
     if let Some(stage) = stage {
         command.env("SHIKI_STAGE2_BIN", stage);

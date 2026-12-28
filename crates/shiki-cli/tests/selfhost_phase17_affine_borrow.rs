@@ -50,6 +50,7 @@ fn shiki_cmd(dir: &Path, stage2: Option<&Path>) -> Command {
         "SHIKI_PIPELINE",
         "SHIKI_PIPELINE_TRACE",
         "SHIKI_STAGE2_BIN",
+        "SHIKI_TEST_EMITTER",
         "SHIKI_STAGE2_HANDOFF",
         "SHIKI_STAGE2_OFFLINE",
         "SHIKI_STAGE2_REGISTRY",

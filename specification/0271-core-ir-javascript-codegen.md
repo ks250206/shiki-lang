@@ -71,7 +71,7 @@ observations, with no pass threshold.
 
 ```sh
 cargo test -p shiki-cli --test core_js --test selfhost_ir -- --nocapture
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 cargo build -p shiki-cli --bin shiki
 python3 -B scripts/test_conformance_fallback.py
 cargo build -p shiki-cli --bin shiki --release

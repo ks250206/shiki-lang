@@ -74,7 +74,7 @@ target/debug/shiki build /tmp/bench475.shiki --target native --release -o /tmp/b
 ```sh
 cargo test -p shiki-interpreter --test native_abi --test native_clif --test native_jit --test native_composites --test ir_phase1c --test guide
 cargo test -p shiki-cli --test jit --test native_object --test selfhost_ir
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 python3 -B scripts/test_conformance_fallback.py
 python3 -B scripts/conformance.py --cli target/debug/shiki --backends-only
 ```

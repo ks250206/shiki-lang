@@ -58,6 +58,22 @@ only the individual measurements that timed out or reported a transient
 precedence over a timeout. A failed comparison or compiler diagnostic never
 triggers a retry. Retrying a reference leaves its target measurements intact.
 
+**Emit with the compiled emitter in tests of Stage 0** (#878, 2026-12-28).
+A source build interprets `compiler/main.shiki` for each WASI module, about
+a hundred times slower than Stage 2 runs the same source. Four suites did
+this for hundreds of modules, so single tests took up to 16 minutes. In
+`selfhost_wasm_stack`, `selfhost_wasm_tensor`, one test of
+`selfhost_core_verify` and one of `selfhost_routes`, the front end stays
+Stage 0 and `SHIKI_TEST_EMITTER` names the compiled emitter. Only a build
+without an embedded Stage 2 reads that variable. When that emitter is
+missing, fails without a diagnostic or writes no valid module, the error is
+final. The CLI then tries no evaluator and no other emitter, because either
+would let the test pass without the code it is about. Reference runs on the
+interpreter remove the variable. Each of these files still
+interprets the emitter for a few programs and compares the modules or the
+diagnostics, so the other cases hold for it too. Without a prebuilt Stage 2
+every case is interpreted as before.
+
 ## Not chosen
 
 - Keeping `results.jsonl` between runs. Its key contains the digest of the

@@ -1,3 +1,7 @@
+//! Enum sets and maps on `--target native`, against the interpreter. The
+//! `release` shards run a CLI without Stage 2, whose `run` answers with the
+//! evaluator. `backends` runs the packaged CLI (`SHIKI_TEST_CLI`), which must
+//! generate the native program itself (#878).
 use std::{
     fs,
     path::Path,
@@ -6,9 +10,11 @@ use std::{
 use tempfile::tempdir;
 
 fn cli(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shiki"))
+    let packaged = std::env::var_os("SHIKI_TEST_CLI");
+    Command::new(packaged.unwrap_or_else(|| env!("CARGO_BIN_EXE_shiki").into()))
         .current_dir(dir)
         .args(args)
+        .env("SHIKI_PIPELINE_TRACE", dir.join("trace.jsonl"))
         .output()
         .unwrap()
 }
@@ -23,9 +29,8 @@ fn ok_stdout(out: Output, context: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// Differential conformance across interpreter and native (run in CI `backends`).
+/// Differential conformance across interpreter and native.
 #[test]
-#[ignore = "requires rustc (run in CI backends)"]
 fn enum_set_and_map_match_interpreter_and_native() {
     let mut big_variants = Vec::new();
     for i in 0..70 {
@@ -117,11 +122,17 @@ fn main() effects {{ Console }} {{
         "native",
     );
     assert_eq!(native, interp, "native vs interpreter mismatch");
+    if std::env::var_os("SHIKI_TEST_CLI").is_some() {
+        let trace = fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        let last: serde_json::Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
+        assert_eq!(last["target"], "native", "{trace}");
+        assert_eq!(last["actualRoute"], "core", "{trace}");
+    }
 }
 
-/// Differential JSON and TOML codec checks across interpreter and native (run in CI `backends`).
+/// Differential JSON and TOML codec checks across interpreter and native. No
+/// native code is generated for these codecs yet, so any route may answer.
 #[test]
-#[ignore = "requires rustc and fetched runtime dependencies (run in CI backends)"]
 fn enum_set_and_map_codecs_match_interpreter_and_native() {
     let source = r#"
 enum Perm { Read, Write, Exec }

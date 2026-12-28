@@ -7,6 +7,8 @@
 //! an embedded one. A development build alone checks the Stage 0 frontend.
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "selfhost/emitter.rs"]
+mod emitter;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,6 +35,8 @@ fn stage2() -> Option<Option<PathBuf>> {
 struct Lab {
     dir: tempfile::TempDir,
     stage: Option<PathBuf>,
+    /// Take the compiled emitter for modules of the host (#878).
+    compiled: bool,
 }
 
 type Companions = Vec<(String, Vec<u8>)>;
@@ -65,7 +69,11 @@ impl Lab {
     fn with(stage: Option<PathBuf>, source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("main.shiki"), source).unwrap();
-        Self { dir, stage }
+        Self {
+            dir,
+            stage,
+            compiled: false,
+        }
     }
 
     fn command(&self, exe: &Path) -> Command {
@@ -79,6 +87,7 @@ impl Lab {
             "SHIKI_PIPELINE_TRACE",
             "SHIKI_STAGE2_BIN",
             "SHIKI_STAGE2_HANDOFF",
+            "SHIKI_TEST_EMITTER",
             "SHIKI_TEST_FORCE_LEGACY_FALLBACK",
         ] {
             cmd.env_remove(name);
@@ -122,6 +131,9 @@ impl Lab {
             let mut cmd = self.command(exe);
             if let Some(stage) = self.stage.as_deref().filter(|s| *s != exe) {
                 cmd.env("SHIKI_STAGE2_BIN", stage);
+            }
+            if self.compiled {
+                emitter::compiled(&mut cmd);
             }
             if traced {
                 cmd.env("SHIKI_PIPELINE_TRACE", &trace);
@@ -1331,9 +1343,11 @@ fn a_run_is_recorded_before_the_guest_starts() {
 #[test]
 fn a_damaged_event_file_does_not_stop_a_handoff() {
     let mut lab = Lab::with(None, HELLO);
+    // The interpreted emitter. The handoffs below must give the same bytes.
     let direct = lab.build("wasm", &["--frontend", "stage0"]).0;
     let stage = lab.dir.path().join("stage2");
     lab.stage = Some(stage.clone());
+    lab.compiled = true;
     for damage in [
         "",
         "printf '[{\"event\":\"stage2_rej' > \"$events\"",

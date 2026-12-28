@@ -25,6 +25,7 @@ fn stage0(command: &mut Command) {
     command
         .env("SHIKI_FRONTEND", "stage0")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("RUSTC", "/nonexistent/rustc")
         .env("CARGO", "/nonexistent/cargo");
 }

@@ -343,7 +343,7 @@ pub fn compile(
                 && !numeric_package
                 && !package
                 && e.span == Span::default()
-                && e.code != shiki_interpreter::ir::INTERNAL
+                && !terminal(&e)
                 && crate::pipeline::native_core()
                 && let Err(u) = shiki_interpreter::ir::lower_checked_to_core(checked)
             {
@@ -372,7 +372,13 @@ pub fn compile(
             crate::pipeline::enter_direct(if run { "run" } else { "build" }, target)
         })
         .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
+            // Only the validator gives this inner error. A test's emitter must
+            // not write such a module.
+            let invalid = e
+                .get_ref()
+                .is_some_and(|e| e.is::<wasmparser::BinaryReaderError>());
+            if e.kind() == std::io::ErrorKind::InvalidData && !(invalid && test_emitter().is_some())
+            {
                 let message = e.to_string();
                 let message = message.strip_prefix("SHK-B001 ").unwrap_or(&message);
                 if target == "wasm"
@@ -551,12 +557,30 @@ fn is_compiled_stage2_binary(path: &Path) -> bool {
         )
 }
 
+/// A compiled compiler/main.shiki that takes the place of the interpreted one,
+/// also under Stage 0. Only a test sets it (#878).
+fn test_emitter() -> Option<std::ffi::OsString> {
+    if cfg!(shiki_embedded_stage2) {
+        return None;
+    }
+    std::env::var_os("SHIKI_TEST_EMITTER")
+}
+
+/// Whether no other emitter, runner or reference lowering may take over after
+/// `d`: it would hide a compiler bug, or that a test's emitter did not work.
+/// A refusal which that emitter reports with a place is not final.
+pub fn terminal(d: &Diagnostic) -> bool {
+    d.code == shiki_interpreter::ir::INTERNAL || d.code == "SHK-B002" && test_emitter().is_some()
+}
+
 // The source-tree CLI can interpret the same WASI emitter as Stage 2.
 // Pass resolved source snapshots on stdin, without granting filesystem access.
 pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     let mut command = {
         #[cfg(not(shiki_embedded_stage2))]
-        if !crate::frontend::stage0_selected()
+        if let Some(emitter) = test_emitter() {
+            Command::new(emitter)
+        } else if !crate::frontend::stage0_selected()
             && let Some(binary) = std::env::var_os("SHIKI_STAGE2_BIN")
             && is_compiled_stage2_binary(Path::new(&binary))
         {
@@ -584,6 +608,7 @@ pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     command
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_STAGE2_HANDOFF")
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_PIPELINE_TRACE");
@@ -596,18 +621,26 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
     if crate::NO_DBG.get() == Some(&true) && command.get_args().any(|arg| arg == "--package") {
         command.arg("--no-dbg");
     }
+    let test_failure = |reason: String| err(format!("SHIKI_TEST_EMITTER failed: {reason}"));
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(io)?;
+        .map_err(|e| match test_emitter() {
+            Some(_) => test_failure(e.to_string()),
+            None => io(e),
+        })?;
     let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let result = child.wait_with_output().map_err(io)?;
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(emitter_error(&stderr)
-            .unwrap_or_else(|| Diagnostic::new("SHK-B001", Span::default(), stderr.trim())));
+        return Err(
+            emitter_error(&stderr).unwrap_or_else(|| match test_emitter() {
+                Some(_) => test_failure(format!("{}: {}", result.status, stderr.trim())),
+                None => Diagnostic::new("SHK-B001", Span::default(), stderr.trim()),
+            }),
+        );
     }
     sent.map_err(io)?;
     String::from_utf8(result.stdout).map_err(|_| err("invalid emitter output"))

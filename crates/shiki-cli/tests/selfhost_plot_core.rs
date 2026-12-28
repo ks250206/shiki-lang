@@ -18,6 +18,7 @@ fn run(source: &str, args: &[&str], stage: Option<&std::path::Path>) -> String {
         .args(args)
         .env("SHIKI_CACHE_DIR", dir.path().join("cache"))
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_FRONTEND");
     if let Some(stage) = stage {
         command.env("SHIKI_STAGE2_BIN", stage);

@@ -70,7 +70,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace --all-targets
 cargo check -p shiki-interpreter --target wasm32-unknown-unknown
 cargo test -p shiki-interpreter --test ir_phase1c --test guide
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 cargo test -p shiki-cli --test core_rust_wasi --test selfhost_ir
 python3 -B scripts/test_conformance_fallback.py
 cargo build -p shiki-cli --bin shiki --release

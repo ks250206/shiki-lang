@@ -51,7 +51,7 @@ ADR 0260 lowers the basic subset (Unit, Int, Bool, immutable `let`, `if`, direct
 ```sh
 cargo test -p shiki-interpreter --test ir_vm --test ir_lower --test ir_verify_dump
 cargo build -p shiki-cli --bin shiki
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 python3 -B scripts/test_conformance_fallback.py
 python3 -B scripts/conformance.py --cli target/debug/shiki --backends-only
 # Reproduce a case by hand:

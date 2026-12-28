@@ -114,6 +114,7 @@ fn native_core_reads_hdf5_as_the_interpreter() {
     build
         .current_dir(dir)
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_CACHE_DIR", dir.join("cache"))
         .args(["build", "main.shiki", "--target=native", "--pipeline=core"])
         .args(["-o", "main.exe"]);

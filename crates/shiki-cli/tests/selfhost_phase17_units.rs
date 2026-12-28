@@ -83,6 +83,7 @@ fn cli(dir: &Path) -> Command {
     for var in [
         "SHIKI_FRONTEND",
         "SHIKI_STAGE2_BIN",
+        "SHIKI_TEST_EMITTER",
         "SHIKI_STAGE2_HANDOFF",
         "SHIKI_TEST_FORCE_LEGACY_FALLBACK",
         "SHIKI_NO_CACHE",

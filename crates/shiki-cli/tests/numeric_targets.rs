@@ -228,6 +228,7 @@ fn native_columnar_matches_interpreter() {
         .join(format!("frame{}", std::env::consts::EXE_SUFFIX));
     let reference = shiki_command()
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_FRONTEND", "stage0")
         .arg("run")
         .arg(&source)

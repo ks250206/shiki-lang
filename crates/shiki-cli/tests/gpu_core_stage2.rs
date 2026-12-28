@@ -16,6 +16,7 @@ fn run_gpu(stage0: bool, args: &[&str], mask_f64: bool) -> Output {
     cmd.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_PIPELINE_TRACE", &path)
         .env("SHIKI_PIPELINE", "core")
         .env_remove("SHIKI_GPU_DISABLE_F64")
@@ -359,6 +360,7 @@ fn legacy_is_rejected_before_gpu_build_or_science() {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
                 cmd.env_remove("SHIKI_FRONTEND")
                     .env_remove("SHIKI_STAGE2_BIN")
+                    .env_remove("SHIKI_TEST_EMITTER")
                     .env("SHIKI_PIPELINE_TRACE", &path)
                     .env("SHIKI_PIPELINE", if flag { "core" } else { "legacy" })
                     .current_dir(dir.path())
@@ -482,6 +484,7 @@ fn bench(target: &str, json: bool, disable: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
     command
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_FRONTEND")
         .env("SHIKI_GPU_STATS", "1")
         .env("RUSTC", "/nonexistent/rustc")

@@ -57,7 +57,7 @@ dev-rt-v1 以下でソース（ABI と上限値を含む）、ホスト、CC 名
 cargo build --release -p shiki-cli
 python3 -B scripts/bench_native_object.py
 cargo test -p shiki-cli --test native_object -- --include-ignored
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 cargo test -p shiki-interpreter --test native_abi --test native_clif --test guide --test ir_vm
 python3 -B scripts/test_conformance_fallback.py
 ```

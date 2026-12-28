@@ -26,7 +26,8 @@ impl Cli {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
-        cmd.env_remove("SHIKI_STAGE2_BIN");
+        cmd.env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
         #[cfg(not(shiki_embedded_stage2))]
         cmd.env("SHIKI_STAGE2_BIN", self.dir.path().join("stage.exe"));
         cmd.current_dir(self.dir.path())

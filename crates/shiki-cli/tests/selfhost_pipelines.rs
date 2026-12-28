@@ -95,6 +95,7 @@ fn reference(dir: &Path, args: &[&str]) -> Output {
     shiki(dir)
         .env("SHIKI_FRONTEND", "stage0")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .args(["run", "p.shiki", "--target", "interpreter"])
         .args(["--pipeline", "legacy", "--format=json", "--"])
         .args(args)
@@ -254,6 +255,7 @@ fn main() effects { Console } {
         let mut cmd = shiki(dir);
         cmd.env("SHIKI_FRONTEND", "stage0")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .args([action, "p.shiki", "--pipeline", "core"]);
         cmd
     };

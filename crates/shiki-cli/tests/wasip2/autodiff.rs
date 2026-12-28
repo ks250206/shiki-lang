@@ -506,6 +506,7 @@ fn direct(guest: &Guest, compiler: &Path, target: &str) -> Command {
     build
         .env("LD_LIBRARY_PATH", compiler.parent().unwrap())
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_STAGE2_HANDOFF")
         .args(["build", "main.shiki", "--no-cache", "--target", target]);
     build
