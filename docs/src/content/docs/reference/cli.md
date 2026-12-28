@@ -97,8 +97,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
 | `shiki doctor` | 対応機能、Stage 2 埋め込み状態（Stage 0 時は警告）、C コンパイラ、Wasmtime（51 以降）、Node.js（24.2 以降）、Z3、cvc5 を確認します。 |
-| `shiki --version [--verbose] [--format json\|--json]` | 処理系のバージョン（`--verbose` / `--json` でコミット SHA・Stage 2 埋め込み有無・実効 `primaryPipeline` も表示） |
-| `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
+| `shiki -V\|--version [-v\|--verbose] [--format json\|--json]` | 処理系のバージョン（`-v` / `--verbose` / `--json` でコミット SHA・Stage 2 埋め込み有無・実効 `primaryPipeline` も表示） |
+| `shiki --help` / `shiki help` / `shiki help --all` | カテゴリ別の概要（`--all` で全コマンドの書式一覧）を表示 |
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
@@ -553,7 +553,7 @@ shiki doctor --format json
 
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
-終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` と `shiki --help` は全体を、`shiki help COMMAND` と各コマンドの `--help` はそのコマンドの書式を表示して終了コード `0` で終わります。`shiki plot` の使い方の誤り（未対応の拡張子や範囲外の `--dpi` など）も `error: ...` と書式を表示して `2` で終わり、図を出すプログラムの誤りは `check` と同じ `file:line:column: error[CODE]: message` の形で `1` です。`shiki fmt` などの失敗は `error: ` で始まる 1 行で示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
+終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` は全体の概要を標準エラーに表示して終了コード `2` で終わり、`shiki --help`（`-h`）・`shiki help`・`shiki help --all`、および `shiki help COMMAND` と各コマンドの `--help`（`-h`）は標準出力に表示して終了コード `0` で終わります。`shiki plot` の使い方の誤り（未対応の拡張子や範囲外の `--dpi` など）も `error: ...` と書式を表示して `2` で終わり、図を出すプログラムの誤りは `check` と同じ `file:line:column: error[CODE]: message` の形で `1` です。`shiki fmt` などの失敗は `error: ` で始まる 1 行で示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
 
 `shiki build` と `shiki plot` の出力（`.js`・`.js.map`・TypeScript のパッケージ・`.wit`・Python のバインディングと共有ライブラリ・図など）は、一時ファイルに書いてから置き換えますが、権限は通常の新しいファイルと同じく umask に従います（umask `022` なら `0644`、実行ファイルと共有ライブラリは `0755`）。
 

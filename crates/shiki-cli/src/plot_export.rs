@@ -10,23 +10,6 @@ use tempfile::tempdir;
 
 const USAGE: &str =
     "usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]";
-const HELP: &str =
-    "Usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]
-
-Run FILE.shiki with the default policy, or read standard input with -, and
-write its single plot.publication figure to a new file. The output of
-plot.show and plot.svg is not accepted.
-
-Options:
-  -o FILE    Output path. The extension selects the format; the file must not
-             exist unless --force is given.
-  --dpi N    Resolution for png and tiff, 72..2400 (default 600).
-  --force    Replace an existing regular file at the output path.
-
-External tools:
-  svg              None.
-  pdf, eps, png    Inkscape 1.x as `inkscape` on PATH.
-  tiff             Inkscape 1.x, and ImageMagick as `convert` on PATH.";
 const MAX_INPUT: usize = 32 * 1024 * 1024 + 2;
 
 /// Why `shiki plot` stopped: wrong arguments (status 2, like every other
@@ -54,8 +37,12 @@ fn usage(reason: &str) -> Failure {
 }
 
 pub fn command(args: &[String]) -> ExitCode {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{HELP}");
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-h" || a == "--help")
+    {
+        println!("{}", crate::help::render_command("plot").unwrap());
         return ExitCode::SUCCESS;
     }
     match export(args) {

@@ -20,41 +20,187 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+const ALL_COMMANDS: &[&str] = &[
+    "run",
+    "check",
+    "build",
+    "test",
+    "fmt",
+    "lint",
+    "doc",
+    "show",
+    "bench",
+    "prove",
+    "policy",
+    "debug",
+    "fuzz",
+    "profile",
+    "science",
+    "kernel",
+    "model",
+    "explain",
+    "new",
+    "init",
+    "add",
+    "remove",
+    "lock",
+    "update",
+    "publish",
+    "mirror",
+    "sbom",
+    "abi",
+    "plot",
+    "wit-bindings",
+    "wasm-gc-bundle",
+    "notebook",
+    "compat",
+    "repl",
+    "lsp",
+    "mcp",
+    "inspect",
+    "patch",
+    "cache",
+    "guide",
+    "doctor",
+    "help",
+];
+
 #[test]
 fn every_command_answers_help_and_shiki_help_names_one() {
     let dir = tempfile::tempdir().unwrap();
-    for cmd in [
-        "run", "check", "test", "build", "fmt", "lint", "doc", "bench", "explain", "debug", "fuzz",
-        "notebook", "new", "init", "repl", "lsp", "doctor", "compat", "cache", "kernel",
+
+    // Top-level overview: `shiki -h`, `shiki --help`, and `shiki help` are identical,
+    // categorized, concise, and list every command once.
+    let overview = text(&shiki(dir.path(), &["--help"]).stdout);
+    assert_eq!(overview, text(&shiki(dir.path(), &["-h"]).stdout));
+    assert_eq!(overview, text(&shiki(dir.path(), &["help"]).stdout));
+    assert!(overview.contains("Usage: shiki [--frontend stage0] <COMMAND> [ARGS]..."));
+    assert!(overview.contains("Global options:\n"));
+    assert!(overview.contains("Common command options (pass after <COMMAND>):\n"));
+    for category in [
+        "Development:",
+        "Verification & Diagnostics:",
+        "Packages & Workspaces:",
+        "Interop, Plots & Notebooks:",
+        "IDE, Guidance & Maintenance:",
     ] {
-        for flag in ["--help", "-h"] {
-            let out = shiki(dir.path(), &[cmd, flag]);
-            assert_eq!(out.status.code(), Some(0), "{cmd} {flag}: {out:?}");
-            let stdout = text(&out.stdout);
-            assert!(
-                stdout.starts_with("Usage:\n") && stdout.contains(&format!("shiki {cmd}"))
-                    || stdout.contains(&format!("|{cmd}|"))
-                    || stdout.contains(&format!("<{cmd}|")),
-                "{cmd} {flag}: {stdout}"
-            );
-        }
+        assert!(
+            overview.contains(category),
+            "overview missing category {category}:\n{overview}"
+        );
     }
+    assert!(overview.contains("shiki <COMMAND> --help"));
+    assert!(overview.contains("shiki help --all"));
+
+    // Every command works with `<CMD> -h`, `<CMD> --help`, and `help <CMD>`.
+    for &cmd in ALL_COMMANDS {
+        let prefix = format!("  {cmd} ");
+        assert_eq!(
+            overview.lines().filter(|l| l.starts_with(&prefix)).count(),
+            1,
+            "overview must list '{cmd}' exactly once"
+        );
+        let by_long = shiki(dir.path(), &[cmd, "--help"]);
+        let by_short = shiki(dir.path(), &[cmd, "-h"]);
+        let by_help = shiki(dir.path(), &["help", cmd]);
+        assert_eq!(by_long.status.code(), Some(0), "{cmd} --help: {by_long:?}");
+        assert_eq!(by_short.status.code(), Some(0), "{cmd} -h: {by_short:?}");
+        assert_eq!(by_help.status.code(), Some(0), "help {cmd}: {by_help:?}");
+        let stdout = text(&by_long.stdout);
+        assert_eq!(stdout, text(&by_short.stdout), "{cmd} -h vs --help");
+        assert_eq!(stdout, text(&by_help.stdout), "help {cmd} vs --help");
+        assert!(
+            stdout.starts_with("Usage:\n")
+                && stdout.contains(&format!("shiki {cmd}"))
+                && stdout.contains("\nOptions:\n")
+                && stdout.contains("\nExamples:\n"),
+            "{cmd} --help missing structured sections:\n{stdout}"
+        );
+    }
+
+    // `shiki help --all` prints the complete flat synopsis including build --profile/--pipeline.
+    let all_out = shiki(dir.path(), &["help", "--all"]);
+    assert_eq!(all_out.status.code(), Some(0), "{all_out:?}");
+    let all_text = text(&all_out.stdout);
+    assert!(
+        all_text
+            .contains("shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]"),
+        "{all_text}"
+    );
+    assert!(
+        all_text.contains("shiki help [COMMAND | --all]"),
+        "{all_text}"
+    );
+    assert!(
+        all_text.contains("--profile typed|checked")
+            && all_text.contains("--pipeline auto|core|legacy"),
+        "{all_text}"
+    );
+
+    // Invalid top-level help invocations must exit 2 with a usage error.
+    for bad in [
+        &["--help", "extra"][..],
+        &["-h", "--bogus"][..],
+        &["--bogus", "--help"][..],
+        &["--version", "--help"][..],
+        &["tset", "--help"][..],
+    ] {
+        let out = shiki(dir.path(), bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(
+            text(&out.stderr).starts_with("error: "),
+            "{bad:?}: {}",
+            text(&out.stderr)
+        );
+    }
+
+    // Spot-check precision details in per-command help.
+    let run_help = text(&shiki(dir.path(), &["run", "--help"]).stdout);
+    assert!(
+        run_help.contains("Allow the executed program to read standard input"),
+        "{run_help}"
+    );
+    let build_help = text(&shiki(dir.path(), &["build", "--help"]).stdout);
+    assert!(
+        build_help.contains(
+            "shiki build [file.shiki|directory] --target js --bindings typescript -o DIR"
+        ) && build_help
+            .contains("shiki build [file.shiki|directory] --target native|wasm --explain"),
+        "{build_help}"
+    );
+    let mirror_help = text(&shiki(dir.path(), &["mirror", "--help"]).stdout);
+    assert!(
+        mirror_help.contains("https://example.com/registry/"),
+        "{mirror_help}"
+    );
+    let bench_help = text(&shiki(dir.path(), &["bench", "--help"]).stdout);
+    assert!(
+        bench_help.contains("shiki bench --suite arrays")
+            && bench_help.contains("--format text|json"),
+        "{bench_help}"
+    );
+    let debug_help = text(&shiki(dir.path(), &["debug", "--help"]).stdout);
+    assert!(
+        debug_help.contains("cannot combine with --format json"),
+        "{debug_help}"
+    );
+    let add_help = text(&shiki(dir.path(), &["add", "--help"]).stdout);
+    assert!(add_help.contains("--offline"), "{add_help}");
+    let kernel_help = text(&shiki(dir.path(), &["kernel", "--help"]).stdout);
+    let model_help = text(&shiki(dir.path(), &["model", "--help"]).stdout);
+    assert!(kernel_help.contains("--format json"), "{kernel_help}");
+    assert!(model_help.contains("--format json"), "{model_help}");
+
     // A file name before the flag does not matter; after `--` it belongs to
     // the program.
     let out = shiki(dir.path(), &["notebook", "missing.shiki", "--help"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let out = shiki(dir.path(), &["help"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(text(&out.stdout).contains("shiki help [COMMAND]"));
-    assert!(
-        text(&out.stdout)
-            .contains("shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]")
-    );
     let out = shiki(dir.path(), &["help", "test"]);
     assert_eq!(out.status.code(), Some(0));
+    let test_help = text(&out.stdout);
     assert!(
-        text(&out.stdout).contains("      [--timeout-ms N] [--watch]"),
-        "{out:?}"
+        test_help.contains("--timeout-ms N") && test_help.contains("--watch"),
+        "{test_help}"
     );
     let out = shiki(dir.path(), &["help", "tset"]);
     assert_eq!(out.status.code(), Some(2));
@@ -64,7 +210,13 @@ fn every_command_answers_help_and_shiki_help_names_one() {
     );
     let out = shiki(dir.path(), &["plot", "--help"]);
     assert_eq!(out.status.code(), Some(0));
-    assert!(text(&out.stdout).contains("--force    Replace"));
+    let plot_help = text(&out.stdout);
+    assert!(
+        plot_help.contains("--force")
+            && plot_help.contains("Replace an existing regular file")
+            && plot_help.contains("Inkscape 1.x"),
+        "{plot_help}"
+    );
 }
 
 #[test]
@@ -297,29 +449,84 @@ fn token_boundary_matcher_rejects_prefix_and_suffix_substrings() {
 #[test]
 fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
     let dir = tempfile::tempdir().unwrap();
-    let help_out = shiki(dir.path(), &["--help"]);
-    assert_eq!(help_out.status.code(), Some(0));
-    let help_text = text(&help_out.stdout);
+    let overview_out = shiki(dir.path(), &["--help"]);
+    assert_eq!(overview_out.status.code(), Some(0));
+    let all_out = shiki(dir.path(), &["help", "--all"]);
+    assert_eq!(all_out.status.code(), Some(0));
 
-    // Collect every long flag (`--foo`) and command/subcommand mentioned in `shiki --help`.
+    let mut help_texts = vec![text(&overview_out.stdout), text(&all_out.stdout)];
+    for &cmd in ALL_COMMANDS {
+        let out = shiki(dir.path(), &[cmd, "--help"]);
+        assert_eq!(out.status.code(), Some(0), "{cmd} --help: {out:?}");
+        help_texts.push(text(&out.stdout));
+    }
+
+    // Collect every long flag (`--foo`) and command/subcommand mentioned across
+    // `shiki --help`, `shiki help --all`, and every `shiki <CMD> --help`.
     let mut help_flags = std::collections::BTreeSet::new();
-    let bytes = help_text.as_bytes();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        let prev_ok = i == 0 || !is_cli_token_byte(bytes[i - 1]);
-        if prev_ok && bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2].is_ascii_lowercase()
-        {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
-                j += 1;
+    let mut help_commands = std::collections::BTreeSet::new();
+    let mut help_subcommands = std::collections::BTreeSet::new();
+    for help_text in &help_texts {
+        let bytes = help_text.as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            let prev_ok = i == 0 || !is_cli_token_byte(bytes[i - 1]);
+            if prev_ok
+                && bytes[i] == b'-'
+                && bytes[i + 1] == b'-'
+                && bytes[i + 2].is_ascii_lowercase()
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                    j += 1;
+                }
+                if j == bytes.len() || !is_cli_token_byte(bytes[j]) {
+                    help_flags.insert(help_text[i..j].to_owned());
+                }
+                i = j;
+                continue;
             }
-            if j == bytes.len() || !is_cli_token_byte(bytes[j]) {
-                help_flags.insert(help_text[i..j].to_owned());
-            }
-            i = j;
-            continue;
+            i += 1;
         }
-        i += 1;
+        let mut in_examples = false;
+        for raw_line in help_text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed == "Examples:" {
+                in_examples = true;
+                continue;
+            }
+            if !raw_line.starts_with(' ') && !trimmed.is_empty() {
+                in_examples = false;
+            }
+            if in_examples {
+                continue;
+            }
+            let body = trimmed.trim_start_matches("Usage: ");
+            let Some(rest) = body.strip_prefix("shiki ") else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let Some(head) = parts.next() else { continue };
+            let is_cmd_word = |s: &str| {
+                s.starts_with(|c: char| c.is_ascii_lowercase())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
+            if let Some(group) = head.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                for item in group.split('|') {
+                    if is_cmd_word(item) {
+                        help_commands.insert(item.to_owned());
+                    }
+                }
+            } else if is_cmd_word(head) {
+                help_commands.insert(head.to_owned());
+                if let Some(sub) = parts.next()
+                    && is_cmd_word(sub)
+                {
+                    help_subcommands.insert(format!("{head} {sub}"));
+                }
+            }
+        }
     }
     assert!(
         help_flags.len() >= 70,
@@ -327,31 +534,6 @@ fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
         help_flags.len()
     );
     help_flags.insert("--frontend".to_owned());
-
-    let mut help_commands = std::collections::BTreeSet::new();
-    let mut help_subcommands = std::collections::BTreeSet::new();
-    for raw_line in help_text.lines() {
-        let body = raw_line.trim().trim_start_matches("Usage: ");
-        let Some(rest) = body.strip_prefix("shiki ") else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let Some(head) = parts.next() else { continue };
-        if let Some(group) = head.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-            for item in group.split('|') {
-                if item.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
-                    help_commands.insert(item.to_owned());
-                }
-            }
-        } else if head.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
-            help_commands.insert(head.to_owned());
-            if let Some(sub) = parts.next()
-                && sub.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-            {
-                help_subcommands.insert(format!("{head} {sub}"));
-            }
-        }
-    }
 
     // Collect every SHK-* code registered in development.rs `explain()`.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
