@@ -170,6 +170,40 @@ time on `wasm-gc`. `chain` has 5,000 items:
 - `range-facts` and `scalar-operands` mostly save bytes. V8 removes some of
   these checks by itself.
 
+## Dominated checks (#903)
+
+2026-12-28. `buf[i + j] = buf[i + j] + x` reads the element once before the
+right side, once in it, and then updates it. Each of the three compared the
+index with the length, and the update also tested the ownership flag.
+
+**`range-facts`** now gives one name to equal pure operations on equal values,
+and one root to arrays of equal length. Core arrays never change, so only an
+update keeps the root. A checked index proves every later access to the same
+root and index that it dominates, and a checked addition or subtraction proves
+its repetitions. A fact starts after its instruction. An exception can leave a
+protected block before that, so a handler gets no fact from the block. A guard
+`m <= n` proves an index of an array of `n + 1` items, and also `i <= n` if
+`n` is the length minus a positive constant. The counter must not be negative:
+the start and each step come from literals, lengths, squares, and checked sums
+and products of such values. The addition that ends the loop keeps its overflow
+check. The length of an array is known if `Array.filled` made it.
+
+**`array-growth`** follows the ownership flag along all edges. An update drops
+its test if the web holds the buffer alone on every path. The entry, a handler
+and each use that takes the array out of the web share the buffer. The array of
+`Array.filled` has no other holder, so its first update no longer copies it.
+This needs the call and its switch in one block: a loop could repeat a later
+switch and get the same array again.
+
+| Checks in the loop function | Bounds | Ownership |
+| --- | ---: | ---: |
+| `dominated_matmul`, before → after | 10 → 6 | 3 → 0 |
+| `dominated_sieve`, before → after | 8 → 3 | 3 → 0 |
+
+`dominated_checks_leave_the_module` counts them. If another function made the
+array, one test stays in the sieve and two in the product, because the loops
+that fill it can be empty.
+
 ## Rejected or deferred
 
 - **Wasm SIMD: deferred.** V8, SpiderMonkey, JavaScriptCore and Wasmtime all

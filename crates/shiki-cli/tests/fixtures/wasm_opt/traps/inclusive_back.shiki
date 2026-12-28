@@ -1,0 +1,14 @@
+fn mark(n: Int, start: Int, step: Int) -> Int effects { Console } {
+  let mut xs = Array.filled(n + 1, 0)
+  let mut m = start
+  while m <= n {
+    println(m)
+    xs[m] = 1
+    m += step
+  }
+  m
+}
+fn main() effects { Console } {
+  println(mark(5, 4, 1))
+  println(mark(5, 4, -3))
+}

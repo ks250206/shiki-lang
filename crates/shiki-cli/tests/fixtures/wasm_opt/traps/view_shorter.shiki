@@ -1,0 +1,8 @@
+fn main() effects { Console } {
+  let mut xs = [1, 2, 3, 4]
+  let i = 2
+  xs[i] = xs[i] + 1
+  let v = xs[0..<2]
+  println(xs[i])
+  println(v[i])
+}

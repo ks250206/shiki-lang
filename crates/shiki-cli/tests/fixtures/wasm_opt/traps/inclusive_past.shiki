@@ -1,0 +1,10 @@
+fn main() effects { Console } {
+  let n = 6
+  let mut xs = Array.filled(n, 0)
+  let mut m = 0
+  while m <= n {
+    println(m)
+    xs[m] = xs[m] + 1
+    m += 2
+  }
+}

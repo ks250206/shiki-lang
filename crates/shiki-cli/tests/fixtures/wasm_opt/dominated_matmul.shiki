@@ -1,0 +1,31 @@
+// The number at the end marks this function in the module.
+fn matmul(n: Int) -> F64 {
+  let nn = n * n
+  let mut buf = Array.filled(3 * nn, 0.0)
+  for i in 0..<nn {
+    buf[i] = (i % 13).to_f64()
+    buf[nn + i] = (i % 17).to_f64()
+  }
+  let mut i = 0
+  while i < n {
+    let cirow = 2 * nn + i * n
+    let mut k = 0
+    while k < n {
+      let aik = buf[i * n + k]
+      let bkrow = nn + k * n
+      let mut j = 0
+      while j < n {
+        buf[cirow + j] = buf[cirow + j] + aik * buf[bkrow + j]
+        j += 1
+      }
+      k += 1
+    }
+    i += 1
+  }
+  let mut sum = 0.0
+  for i in 0..<nn { sum += buf[2 * nn + i] }
+  sum + 987654321.0
+}
+fn main() effects { Console } {
+  for n in [0, 1, 2, 24] { println(matmul(n)) }
+}

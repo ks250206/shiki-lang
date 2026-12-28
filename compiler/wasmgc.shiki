@@ -579,6 +579,8 @@ pub struct Extra {
   pub fn_base: Int,
   pub transfer: Map[Int, Int],
   pub reserve: Set[Int],
+  // The instances of `Array.filled`.
+  pub filled: Set[Int],
   pub first: Int,
   pub helpers: Array[Helper],
   pub declared: Array[Int],
@@ -632,9 +634,11 @@ struct Notes {
   transfer: Bool,
   // The growing buffer of an array value: the first of its four locals.
   webs: Map[Int, Int],
+  // Updates and parameters of `wasm_opt.Growth.owned`.
+  owned: Set[Int],
 }
 
-fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -955,7 +959,7 @@ fn moves(start: Body, e: ir.Edge) -> Body {
   while k > 0 {
     k -= 1
     if stays(k) { continue }
-    b = match b.notes.webs.get(params[k].id) { Some(w) => adopt(b, w, params[k].ty), None => put(b, [lset(slot(b, params[k].id))]), }
+    b = match b.notes.webs.get(params[k].id) { Some(w) => put(adopt(b, w, params[k].ty), [if b.notes.owned.contains(params[k].id) { i32c(1).concat(lset(w + 2)) } else { [] }]), None => put(b, [lset(slot(b, params[k].id))]), }
   }
   b
 }
@@ -3401,7 +3405,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       b = put(b, [I32_SUB, struct_new(t)])
     },
     ir.Op.Update(x, i, v) => {
-      b = bounds(b, x, i, None, span)
+      if !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, span) }
       // Only these sealed prelude kernels own all their written buffers.
       // complex_radix begins with a copy, the others allocate fresh
       // scratch space. Never elide a copy in a user function or view.
@@ -3893,7 +3897,7 @@ fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
   let ty = d.ty
   let need = start.pc + 6
   let x = match o { ir.Op.Push(x, _) => x, ir.Op.Update(x, _, _) => x, ir.Op.Concat(x, _) => x, _ => return start }
-  let mut b = match o { ir.Op.Update(_, i, _) => bounds(start, x, i, None, d.span), _ => start }
+  let mut b = match o { ir.Op.Update(_, i, _) if !start.notes.proven.contains(d.id) => bounds(start, x, i, None, d.span), _ => start }
   if b.notes.webs.get(x) != Some(w) { b = adopt(get(b, x), w, ty) }
   let deep = deep_items(b, ty)
   if deep {
@@ -3912,7 +3916,7 @@ fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
     },
     ir.Op.Update(_, i, v) => {
       item = v
-      b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, ty, raw_get(w + 1))
+      if !b.notes.owned.contains(d.id) { b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, ty, raw_get(w + 1)) }
       b = write_item(put(get(writable(b, w, ty), i), [I32_WRAP]), ty, v)
     },
     ir.Op.Concat(_, y) => {
@@ -5210,11 +5214,12 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // A declaration has no blocks.
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
-    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new() } }
+    let sizes = wasm_opt.sized(f, g, x.filled)
+    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g, sizes) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new() } }
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
     frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
@@ -5229,6 +5234,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       constants: if tune.scalars { facts.constants } else { Map.new() },
       proven: if tune.facts { facts.proven } else { Set.new() },
       webs,
+      owned: grown.owned,
     }, ..b
     }
   }
@@ -5769,12 +5775,14 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
   let mut transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Map.new() }
   let mut reserve: Set[Int] = Set.new()
+  let mut filled: Set[Int] = Set.new()
   for (i, f) in p.functions.iter().enumerate() {
     // An indirect adapter can tail-call the item without its wrapper.
     if let Some(target) = core_js.item_target(f) { transfer = transfer.remove(target) }
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
+    if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, reserve, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut x = Extra { transfer, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))

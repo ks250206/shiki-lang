@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  let mut xs = Array.filled(3, 0)
+  for i in 0..<5 {
+    println(i)
+    xs[i] = xs[i] + xs[2 * i]
+  }
+}

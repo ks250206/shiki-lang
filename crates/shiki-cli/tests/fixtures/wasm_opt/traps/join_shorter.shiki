@@ -1,0 +1,11 @@
+fn get(short: Bool, i: Int) -> Int {
+  let mut xs = [1, 2, 3, 4]
+  xs[i] = xs[i] + 1
+  if short { xs = [7, 8] }
+  xs[i] = xs[i] + 1
+  xs[i]
+}
+fn main() effects { Console } {
+  println(get(false, 3))
+  println(get(true, 3))
+}

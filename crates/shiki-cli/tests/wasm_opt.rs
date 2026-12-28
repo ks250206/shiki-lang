@@ -224,7 +224,7 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 38);
+    assert_eq!(count, 53);
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -713,6 +713,172 @@ fn main() effects { Console } {
             .any(|s| s == "realloc_count=0"),
         "{run:?}"
     );
+}
+
+/// #903. Facts that a check or an update leaves for what it dominates, with
+/// snapshots, joins, views, cleanups and inclusive bounds between them.
+#[test]
+fn dominated_checks() {
+    for name in ["dominated", "dominated_matmul", "dominated_sieve"] {
+        fixture(name);
+    }
+}
+
+/// How often the function that returns the marked number compares an index
+/// with a length, and how often it tests an ownership flag before a write.
+fn checks(module: &[u8]) -> [usize; 2] {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut found = vec![];
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+            continue;
+        };
+        let ops: Vec<_> = body
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let marked = ops.iter().any(|op| match op {
+            Operator::I64Const { value } => *value == 987_654_321,
+            Operator::F64Const { value } => value.bits() == 987_654_321_f64.to_bits(),
+            _ => false,
+        });
+        if marked {
+            let bounds = ops.iter().filter(|op| matches!(op, Operator::I64GeU));
+            let flags = ops.windows(3).filter(|w| {
+                matches!(
+                    w,
+                    [
+                        Operator::LocalGet { .. },
+                        Operator::I32Eqz,
+                        Operator::If { .. }
+                    ]
+                )
+            });
+            found.push([bounds.count(), flags.count()]);
+        }
+    }
+    assert_eq!(found.len(), 1);
+    found[0]
+}
+
+/// #903. The bounds checks and ownership tests that stay in the two loops.
+/// An array from another function may have other holders. Then the first
+/// update tests the flag, and only those that it dominates do not.
+#[test]
+fn dominated_checks_leave_the_module() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("app.shiki");
+    let path = tmp.path().join("app.wasm");
+    for (name, on, off, borrowed) in [
+        ("matmul", [6, 0], [10, 0], [6, 2]),
+        ("sieve", [3, 0], [8, 0], [5, 1]),
+    ] {
+        let program =
+            fs::read_to_string(fixtures().join(format!("dominated_{name}.shiki"))).unwrap();
+        let (head, main) = program.split_once("fn main()").unwrap();
+        let other = format!(
+            "{}fn made[T](n: Int, x: T) -> Array[T] {{ Array.filled(n, x) }}\nfn main(){main}",
+            head.replace("Array.filled(", "made(")
+        );
+        for (text, disabled, expected) in [
+            (&program, "", on),
+            (&program, "range-facts", off),
+            (&other, "", borrowed),
+        ] {
+            fs::write(&source, text).unwrap();
+            let mut cmd = command(&source, "build", "wasm-gc", disabled);
+            let out = direct(cmd.arg("-o").arg(&path), name);
+            assert!(out.status.success(), "{out:?}");
+            let found = checks(&fs::read(&path).unwrap());
+            assert_eq!(found, expected, "{name} [{disabled}]");
+        }
+    }
+}
+
+/// #903. Lowering puts the switch on `Array.filled` in the block of the call.
+/// In verified Core it can also stand in a loop after the call and give out
+/// one array again and again. The fixture stops if an update reached the array
+/// of an earlier round.
+#[test]
+fn a_repeated_switch_shares_its_array() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for file in fs::read_dir(root().join("compiler")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| e == "shiki") && !path.ends_with("main.shiki") {
+            fs::copy(&path, tmp.path().join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let outside = fs::read_to_string(fixtures().join("repeated_switch.core")).unwrap();
+    let call = outside
+        .split_inclusive('\n')
+        .find(|line| line.contains("call f1"))
+        .unwrap();
+    let start = "    v3: Int = param @0:0..1\n";
+    let inside = outside
+        .replace(call, "")
+        .replace(start, &format!("{start}{call}"));
+    let driver = tmp.path().join("driver.shiki");
+    fs::write(
+        &driver,
+        format!(
+            r#"module driver
+import ir
+import verify
+import wasm_opt
+import wasmgc
+fn main() effects {{ Console }} {{
+  for text in [{outside:?}, {inside:?}] {{
+    let p = ir.read(text).unwrap()
+    assert verify.verify(p).is_empty()
+    let f = p.functions[0]
+    let g = wasm_opt.flow(f)
+    let sizes = wasm_opt.sized(f, g, Set.new().insert(1))
+    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes).owned
+    println((sizes.len(), owned.contains(4), owned.contains(7)))
+    println(wasmgc.emit(p).unwrap().iter().map(fn(b: Int) {{ b.to_string() }}).collect().join(","))
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let out = command(&driver, "run", "interpreter", "").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 4, "{printed}");
+    let host = root().join("crates/shiki-cli/src/backend/wasmgc/host.mjs");
+    let runner = tmp.path().join("run.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"import {{ pathToFileURL }} from "node:url";
+const {{ instantiate }} = await import(pathToFileURL({:?}));
+const bytes = Uint8Array.from(process.argv[2].split(",").map(Number));
+const loaded = await instantiate(await WebAssembly.compile(bytes, {{ builtins: ["js-string"] }}), {{}});
+await loaded.host.main();
+console.log("done");
+"#,
+            host.canonicalize().unwrap()
+        ),
+    )
+    .unwrap();
+    for (name, owned, module) in [
+        ("outside", "(0, false, false)", 1),
+        ("inside", "(1, true, true)", 3),
+    ] {
+        assert_eq!(lines[module - 1], owned, "{name}");
+        let out = Command::new("node")
+            .arg(&runner)
+            .arg(lines[module])
+            .output()
+            .unwrap();
+        assert_eq!(text(&out.stdout), "done\n", "{name}: {out:?}");
+    }
 }
 
 #[test]

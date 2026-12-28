@@ -1,0 +1,11 @@
+fn main() effects { Console } {
+  let mut xs = Array.filled(4, 0)
+  for start in [2, -1] {
+    let mut m = start
+    while m <= 3 {
+      println(m)
+      xs[m] = 1
+      m += 1
+    }
+  }
+}
