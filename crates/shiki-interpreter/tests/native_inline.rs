@@ -8,6 +8,7 @@ use shiki_interpreter::{
         opt::{OptConfig, OptPass, verify_aot, verify_aot_counted},
     },
     native_abi,
+    native_codegen::jit,
 };
 use shiki_syntax::parse;
 #[path = "support/native_frames.rs"]
@@ -270,6 +271,136 @@ fn main() effects {{ Console }} {{ println(down({})) }}
             assert_eq!(d.backtrace.unwrap().frames[0].function, "select_word");
         }
     }
+}
+
+/// A leaf that `specialize` turns into one `NativeCallCheck` per call.
+const LEAF: &str = r#"
+fn leaf(x: Int, k: Int) -> Int {
+  if k == 1 { return x ^ 17 } else { return x + k }
+}
+fn opaque(n: Int) -> Int { if n <= 0 { 1 } else { opaque(n - 1) } }
+"#;
+
+/// (own, shared) entry tests emitted for `main` programs over [`LEAF`].
+fn entry_tests(src: &str, rename: &[(&str, &str)]) -> (usize, usize) {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    verify_aot(&mut p, &OptConfig::all()).unwrap();
+    for (from, to) in rename {
+        let f = p.functions.iter_mut();
+        let mut found = f.filter(|f| f.signature.item.name == *from);
+        found.next().unwrap().signature.item.name = (*to).to_owned();
+    }
+    let checks = p
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+        .count();
+    let v = ir::verify(&p).unwrap();
+    let (own, shared) = jit::compile_verified(&v).unwrap().call_checks();
+    // Sharing never removes a check from Core, nor its slow path.
+    assert_eq!(own + shared, checks);
+    (own, shared)
+}
+
+#[test]
+fn an_entry_test_is_shared_only_in_a_straight_line_region() {
+    let leaf = "x = leaf(x, 1)\n";
+    for (name, body, want) in [
+        ("first", leaf.to_owned(), (1, 0)),
+        ("straight", leaf.repeat(6), (1, 5)),
+        (
+            "checked arithmetic",
+            format!("{leaf} x = x * 3 + 1\n {leaf} x = x / 2\n {leaf}"),
+            (1, 2),
+        ),
+        (
+            "call",
+            format!("{leaf}{leaf} x += opaque(x)\n {leaf}"),
+            (2, 1),
+        ),
+        (
+            "perform",
+            format!("{leaf} println(x)\n {leaf}{leaf}"),
+            (2, 1),
+        ),
+        (
+            "allocation",
+            format!("{leaf} let xs = [x, 2]\n {leaf} x += xs[1]"),
+            (2, 0),
+        ),
+        (
+            "join",
+            format!("{leaf}{leaf} if x > n {{ {leaf} }} else {{ {leaf}{leaf} }}\n {leaf}{leaf}"),
+            (4, 3),
+        ),
+        (
+            "back edge",
+            format!("{leaf} while x < n {{ {leaf}{leaf} x += 40 }}\n {leaf}{leaf}"),
+            (3, 2),
+        ),
+    ] {
+        let src = format!(
+            "{LEAF}fn main() effects {{ Console }} {{\n\
+             let n = opaque(3)\n let mut x = n\n {body}\n println(x) }}"
+        );
+        compare(&src, |_| {}).result.unwrap();
+        assert_eq!(entry_tests(&src, &[]), want, "{name}");
+    }
+}
+
+/// The entry of an `std.ffi` helper is no cancellation point in a task build
+/// (ADR 0375), so its test says nothing about the check of another callee.
+#[test]
+fn an_ffi_entry_test_never_covers_another_callee() {
+    let f = "x = c_leaf(x, 1)\n";
+    let g = "x = leaf(x, 1)\n";
+    let c_leaf = LEAF.replace("leaf", "c_leaf").replace("opaque", "unused");
+    for (body, plain, ffi) in [
+        (format!("{f}{g}"), (1, 1), (2, 0)),
+        (format!("{g}{f}"), (1, 1), (1, 1)),
+        (format!("{f}{f}"), (1, 1), (1, 1)),
+        // The test of `leaf` replaces that of the helper from there on.
+        (format!("{f}{g}{f}{g}"), (1, 3), (2, 2)),
+        (format!("{g}{f}{g}"), (1, 2), (1, 2)),
+    ] {
+        let src = format!(
+            "{LEAF}{c_leaf}fn main() effects {{ Console }} {{\n\
+             let mut x = opaque(3)\n {body} println(x) }}"
+        );
+        assert_eq!(entry_tests(&src, &[]), plain, "{body}");
+        assert_eq!(
+            entry_tests(&src, &[("c_leaf", "std.ffi.c_leaf")]),
+            ffi,
+            "{body}"
+        );
+    }
+}
+
+/// The JIT reads the deadline on every 1024th function entry. Each check in a
+/// shared region has to count as an entry, although a region tests only once.
+#[test]
+fn every_shared_check_stays_an_observation_point() {
+    const CALLS: usize = 48;
+    let body = "  x = leaf(x, 1)\n".repeat(CALLS);
+    let calls = "  x = mix(x)\n  println(x)\n".repeat(30);
+    let src = format!(
+        "{LEAF}fn mix(seed: Int) -> Int {{\n  let mut x = seed\n{body}  x\n}}\n\
+         fn main() effects {{ Console }} {{\n  let mut x = 1\n{calls}}}\n"
+    );
+    assert_eq!(entry_tests(&src, &[]), (1, CALLS - 1));
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let v = verify_aot(&mut p, &OptConfig::all()).unwrap();
+    let run = jit_run(&v, Some(jit::Deadline::after(0)));
+    assert_eq!(run.result.unwrap_err().code, "SHK-R009");
+    // `main`, then `mix` and its calls, over and over.
+    let finished = (1024 - 1 - 1) / (CALLS + 1);
+    assert_eq!(run.output, b"1\n".repeat(finished));
 }
 
 #[test]
