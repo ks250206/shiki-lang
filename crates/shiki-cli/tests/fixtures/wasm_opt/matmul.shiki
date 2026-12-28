@@ -1,0 +1,40 @@
+// #899. The i-k-j kernel of the MatMul benchmark in one flat array.
+fn bench_matmul(n: Int, mut buf: Array[F64]) -> (Int, Array[F64]) {
+  let nn = n * n
+  let total = nn * 3
+  if buf.len() < total {
+    buf = Array.filled(total, 0.0)
+  }
+  let boff = nn
+  let coff = nn * 2
+  for i in 0..<n {
+    let row = i * n
+    for j in 0..<n {
+      buf[row + j] = ((i * 131 + j * 17) & 255).to_f64() * 0.00390625
+      buf[boff + row + j] = ((i * 19 + j * 97) & 255).to_f64() * 0.00390625
+      buf[coff + row + j] = 0.0
+    }
+  }
+  for i in 0..<n {
+    let irow = i * n
+    let cirow = coff + irow
+    for k in 0..<n {
+      let aik = buf[irow + k]
+      let bkrow = boff + k * n
+      for j in 0..<n {
+        buf[cirow + j] = buf[cirow + j] + aik * buf[bkrow + j]
+      }
+    }
+  }
+  let mut acc = 0.0
+  for idx in 0..<nn {
+    acc = acc + buf[coff + idx]
+  }
+  ((acc * 65536.0).to_int().unwrap(), buf)
+}
+
+fn main() effects { Console } {
+  let (first, buf) = bench_matmul(17, [])
+  let (second, _) = bench_matmul(17, buf)
+  println((first, second))
+}
