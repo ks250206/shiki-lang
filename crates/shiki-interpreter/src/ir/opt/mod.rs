@@ -13,6 +13,8 @@ mod escape;
 pub mod fusion;
 mod inline;
 pub mod metrics;
+#[cfg(not(target_family = "wasm"))]
+pub mod range;
 mod rows;
 mod sroa;
 mod tco;

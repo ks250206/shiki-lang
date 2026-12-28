@@ -106,6 +106,95 @@ pub(super) fn rotations(f: &Function) -> BTreeMap<ValueId, (ValueId, i64)> {
         .collect()
 }
 
+const WORD: i64 = u32::MAX as i64;
+
+/// The operand of `x & 0xffffffff`, in either order.
+fn masked_word(op: &Op, integers: &BTreeMap<ValueId, i64>) -> Option<ValueId> {
+    let Op::Intrinsic(Intrinsic::IntBitAnd, xs) = op else {
+        return None;
+    };
+    let word = |v| integers.get(v) == Some(&WORD);
+    if word(&xs[1]) {
+        Some(xs[0])
+    } else {
+        word(&xs[0]).then_some(xs[1])
+    }
+}
+
+/// Operations whose low 32 result bits depend only on the low 32 bits of
+/// both operands.
+fn modular(op: &Op) -> Option<(ValueId, ValueId)> {
+    match op {
+        Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) => Some((*x, *y)),
+        Op::Intrinsic(Intrinsic::IntBitAnd | Intrinsic::IntBitOr | Intrinsic::IntBitXor, xs) => {
+            Some((xs[0], xs[1]))
+        }
+        _ => None,
+    }
+}
+
+/// Values computed in 32 bits (Issue #895): modular operations of which every
+/// use reads the low word only, that is a 32-bit mask, a recognized rotation,
+/// or another such operation. A checked one also needs its overflow proof,
+/// since a mask never removes a trap. Any other use, including an edge
+/// argument, a shift or a comparison, keeps the full `i64` operation.
+pub(super) fn narrow(
+    f: &Function,
+    integers: &BTreeMap<ValueId, i64>,
+    rotations: &BTreeMap<ValueId, (ValueId, i64)>,
+    no_overflow: &BTreeSet<ValueId>,
+) -> BTreeSet<ValueId> {
+    let instructions = || f.blocks.iter().flat_map(|b| &b.instructions);
+    let mask = |i: &Instruction| masked_word(&i.op, integers).is_some();
+    let mut words = BTreeSet::new();
+    if !instructions().any(mask) {
+        return words;
+    }
+    let mut operands = BTreeMap::new();
+    for i in instructions() {
+        let checked = matches!(
+            i.op,
+            Op::CheckedAdd(..) | Op::CheckedSub(..) | Op::CheckedMul(..)
+        );
+        if let Some(xs) = modular(&i.op)
+            && !mask(i)
+            && (!checked || no_overflow.contains(&i.result.id))
+        {
+            operands.insert(i.result.id, xs);
+        }
+    }
+    // Start from the low reads and drop whatever is also read in full.
+    let mut full = Vec::new();
+    for i in instructions() {
+        let id = i.result.id;
+        if let Some(&(input, _)) = rotations.get(&id) {
+            // The absorbed shifts and OR are not read at all.
+            words.insert(input);
+        } else if let Some(x) = masked_word(&i.op, integers) {
+            words.insert(x);
+        } else if let Some(&(x, y)) = operands.get(&id) {
+            words.extend([x, y]);
+        } else {
+            ir::opt::visit_op_values(&i.op, |v| full.push(v));
+        }
+    }
+    for b in &f.blocks {
+        let exit = &b.terminator.as_ref().unwrap().kind;
+        ir::opt::visit_exit_values(exit, |v| full.push(v));
+    }
+    // An operation outside `words` is emitted in full and reads its operands
+    // in full.
+    full.extend(operands.keys().filter(|v| !words.contains(v)));
+    words.retain(|v| operands.contains_key(v));
+    while let Some(v) = full.pop() {
+        words.remove(&v);
+        if let Some((x, y)) = operands.remove(&v) {
+            full.extend([x, y]);
+        }
+    }
+    words
+}
+
 fn inline_intrinsic(op: Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(
@@ -274,6 +363,44 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             value
         }
+    }
+
+    /// The low 32 bits of an Int. The words of this block are at hand. A word
+    /// of another block arrives zero-extended in its register.
+    fn low(&mut self, id: ValueId) -> Value {
+        if let Some(&word) = self.words.get(&id) {
+            return word;
+        }
+        let x = self.read(id);
+        let word = self.body.b.ins().ireduce(I32, x);
+        self.words.insert(id, word);
+        word
+    }
+
+    /// Define `id` as a zero-extended word, which every Slot store, edge and
+    /// 64-bit operation then sees.
+    fn extend(&mut self, id: ValueId, word: Value) -> Value {
+        self.words.insert(id, word);
+        self.body.b.ins().uextend(I64, word)
+    }
+
+    /// Emit a member of [`narrow`].
+    fn narrowed(&mut self, i: &Instruction) -> Value {
+        let (x, y) = modular(&i.op).expect("a modular operation");
+        let (x, y) = (self.low(x), self.low(y));
+        let b = &mut self.body.b;
+        let word = match i.op {
+            Op::CheckedAdd(..) => b.ins().iadd(x, y),
+            Op::CheckedSub(..) => b.ins().isub(x, y),
+            Op::CheckedMul(..) => b.ins().imul(x, y),
+            Op::Intrinsic(Intrinsic::IntBitAnd, _) => b.ins().band(x, y),
+            Op::Intrinsic(Intrinsic::IntBitOr, _) => b.ins().bor(x, y),
+            _ => b.ins().bxor(x, y),
+        };
+        if self.proofs.no_overflow.contains(&i.result.id) {
+            self.elided.1 += 1;
+        }
+        self.extend(i.result.id, word)
     }
 
     pub(super) fn edge_value(&mut self, dst: ValueId, src: ValueId) -> Value {
@@ -771,9 +898,15 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn promoted_update(&mut self, source: ValueId, index: ValueId, item: ValueId) {
-        let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         self.elided.0 += 1;
         let at = self.read(index);
+        self.promoted_store(source, at, item);
+    }
+
+    /// Write an element of a buffer that the guards of this copy found to be
+    /// dense and unshared. The caller has checked `at`.
+    pub(super) fn promoted_store(&mut self, source: ValueId, at: Value, item: ValueId) {
+        let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         if matches!(lane, version::Lane::Row(_)) {
             let ptr = self.row_address(self.promoted.buffers[&source], at);
             self.store_row(item, ptr);
@@ -801,7 +934,107 @@ impl<M: Module> Slots<'_, '_, M> {
     fn sequence_len(&mut self, source: ValueId) -> Value {
         match self.promoted.buffers.get(&source) {
             Some(buffer) => buffer.len,
-            None => self.load(source, LEN, I64),
+            None => self.load(self.promoted.root(source), LEN, I64),
+        }
+    }
+
+    /// Emit the guards of a general loop into its entry block. `original` is
+    /// the untouched header. Nothing in here writes, so a failed guard leaves
+    /// no trace.
+    ///
+    /// An array which the loop only reads may be shared, or pinned by the
+    /// caller: every write to a shared buffer copies it first, and the pin
+    /// outlives the frame. An array which the loop updates must hold the only
+    /// reference. If it does not, the original loop copies it at the first
+    /// update, if there is one. A borrowed view does not count as a reference,
+    /// so no other array of the loop may have the same owner.
+    ///
+    /// A view with an offset shows in the data pointer and stays in the
+    /// original loop. One without is accepted for reading: it only differs in
+    /// the length, and the length is that of the Slot. A packed buffer records
+    /// no other (ADR 0445).
+    pub(super) fn promote(&mut self, r: &general::Region, original: Block) -> version::Promotion {
+        self.body.b.switch_to_block(r.entry);
+        let mut promotion = version::Promotion {
+            names: r.names.clone(),
+            guarded: r.guarded.clone(),
+            ..Default::default()
+        };
+        let mut owners = Vec::<(ValueId, Value)>::new();
+        for (&root, &lane) in &r.lanes {
+            let owner = self.load(root, OWNER, I64);
+            // The loop may start with an empty array, which has no Header.
+            self.require(owner, original);
+            let data = self.load(root, PTR, I64);
+            let len = self.load(root, LEN, I64);
+            let flags = MemFlagsData::trusted();
+            let write = r.writes.contains(&root);
+            let mut ok = if write {
+                let borrowed = self.load(root, BORROWED, I32);
+                self.unique_buffer(owner, data, borrowed)
+            } else {
+                let b = &mut self.body.b;
+                let base = b.ins().load(I64, flags, owner, FIELDS);
+                b.ins().icmp(IntCC::Equal, data, base)
+            };
+            let b = &mut self.body.b;
+            let width = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
+            let dense = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
+            ok = b.ins().band(ok, dense);
+            for &(other, base) in &owners {
+                if write || r.writes.contains(&other) {
+                    let distinct = b.ins().icmp(IntCC::NotEqual, owner, base);
+                    ok = b.ins().band(ok, distinct);
+                }
+            }
+            owners.push((root, owner));
+            self.require(ok, original);
+            let buffer = version::Buffer {
+                lane,
+                owner,
+                data,
+                len,
+            };
+            let names = r.names.iter().filter(|&(_, &v)| v == root);
+            promotion
+                .buffers
+                .extend(names.map(|(&name, _)| (name, buffer)));
+        }
+        self.body.b.ins().jump(r.blocks[&r.header], &[]);
+        promotion
+    }
+
+    /// Leave the copy of a general loop. Move each array from the Slot of its
+    /// root to the one where the original loop keeps it at this exit. Read
+    /// all of them first: the Slot of one root may belong to another array.
+    pub(super) fn settle(&mut self, displaced: &[(ValueId, ValueId)]) {
+        let flags = MemFlagsData::trusted();
+        let mut slots = Vec::new();
+        for &(root, name) in displaced {
+            if self.map.slot(root) == self.map.slot(name) {
+                continue;
+            }
+            let src = self.address(root);
+            let words: Vec<_> = (0..STRIDE as i32)
+                .step_by(8)
+                .map(|at| self.body.b.ins().load(I64, flags, src, at))
+                .collect();
+            slots.push((src, name, words));
+        }
+        if slots.is_empty() {
+            return;
+        }
+        let zero = self.body.b.ins().iconst(I64, 0);
+        for (src, _, _) in &slots {
+            for at in (0..STRIDE as i32).step_by(8) {
+                self.body.b.ins().store(flags, zero, *src, at);
+            }
+        }
+        for (_, name, words) in slots {
+            let dst = self.address(name);
+            for (at, word) in (0..).step_by(8).zip(words) {
+                self.body.b.ins().store(flags, word, dst, at);
+            }
         }
     }
 
@@ -828,6 +1061,8 @@ impl<M: Module> Slots<'_, '_, M> {
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, at, len);
             let ok = self.cold(bad);
+            // The diagnostic reads the length from the Slot with the array.
+            let source = self.promoted.root(source);
             // Only the error path needs the index Slot for the formatted diagnostic.
             // Do not mark it synchronized on the success path.
             if self.heap.is_some() {
@@ -837,8 +1072,13 @@ impl<M: Module> Slots<'_, '_, M> {
             } else {
                 self.spill(index);
                 // The failed check never writes a result. Its scalar destination
-                // may not even have a Slot, so name the index instead.
-                let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
+                // may not even have a Slot, so name the index instead. Do so
+                // for an update too: its Slot is not in use in a loop copy.
+                let dst = match i.op {
+                    Op::Update { .. } => None,
+                    _ => self.map.get(i.result.id),
+                };
+                let dst = dst.unwrap_or(self.map.slot(index));
                 let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
                 self.operation(site, if bytes { 41 } else { 15 });
             }
@@ -1058,6 +1298,7 @@ impl<M: Module> Slots<'_, '_, M> {
             return Ok(None);
         };
         let value = match i.op {
+            _ if self.narrow.contains(&d.id) => self.narrowed(i),
             Op::Variant(tag, _) if reg.kind == TAG => self.body.b.ins().iconst(I64, tag.0 as i64),
             Op::Intrinsic(op @ (Intrinsic::ValueEq | Intrinsic::ValueCmp), ref args)
                 if args.iter().all(|v| plan.values[v] == Repr::EnumTag) =>
@@ -1153,17 +1394,23 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::Intrinsic(Intrinsic::IntBitAnd, _) if self.rotations.contains_key(&d.id) => {
                 let (input, k) = self.rotations[&d.id];
-                let x = self.read(input);
+                let word = self.low(input);
                 let b = &mut self.body.b;
-                let word = b.ins().ireduce(I32, x);
                 let count = b.ins().iconst(I32, k);
                 let rotated = b.ins().rotl(word, count);
-                b.ins().uextend(I64, rotated)
+                self.extend(d.id, rotated)
             }
             Op::Intrinsic(Intrinsic::EnumOrdinal, ref args) => {
                 self.tag(args[0], plan.values[&args[0]])
             }
-            Op::Intrinsic(op, ref args) => return Ok(self.intrinsic(op, args)),
+            Op::Intrinsic(op, ref args) => match masked_word(&i.op, &self.integers) {
+                // Sound for every i64: both forms keep the low 32 bits.
+                Some(x) => {
+                    let word = self.low(x);
+                    self.extend(d.id, word)
+                }
+                None => return Ok(self.intrinsic(op, args)),
+            },
             Op::IsVariant(x, k) => {
                 let tag = self.tag(x, plan.values[&x]);
                 let bit = self.body.b.ins().icmp_imm_s(IntCC::Equal, tag, k.0 as i64);

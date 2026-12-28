@@ -193,8 +193,20 @@ name = "native_bce"
 path = "tests/native_bce.rs"
 
 [[test]]
+name = "native_range"
+path = "tests/native_range.rs"
+
+[[test]]
+name = "native_words"
+path = "tests/native_words.rs"
+
+[[test]]
 name = "native_array_loops"
 path = "tests/native_array_loops.rs"
+
+[[test]]
+name = "native_general_loops"
+path = "tests/native_general_loops.rs"
 
 [[test]]
 name = "native_pass_interactions"

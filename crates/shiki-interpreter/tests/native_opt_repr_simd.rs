@@ -6,7 +6,7 @@
 use object::{Object, ObjectSection};
 use serde_json::{Value, json};
 use shiki_interpreter::{
-    ABI_VERSION, check, ir,
+    ABI_VERSION, CALL_DEPTH_LIMIT, check, ir,
     native_abi::{
         self, NATIVE_OPT_DISABLE_ENV, NATIVE_OPT_ENABLE_ENV, NativeOptConfig, NativeOptPass, Repr,
         Scalar,
@@ -159,6 +159,8 @@ struct NativeRunOutcome {
     /// names only from the AOT `--format=json` diagnostic.
     backtrace: Option<Backtrace>,
     backtrace_functions: Vec<String>,
+    /// Line and column of each AOT backtrace frame.
+    backtrace_sites: Vec<(usize, usize)>,
 }
 
 fn run_jit(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usize) {
@@ -195,6 +197,7 @@ fn run_jit(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usiz
             error_message,
             backtrace,
             backtrace_functions,
+            backtrace_sites: vec![],
         },
         compiled.simd_loops(),
         compiled.clif().len(),
@@ -202,6 +205,15 @@ fn run_jit(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usiz
 }
 
 fn run_aot(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usize) {
+    run_aot_for(src, config, None)
+}
+
+/// [`run_aot`] with the deadline of the test runner, in milliseconds.
+fn run_aot_for(
+    src: &str,
+    config: NativeOptConfig,
+    deadline: Option<u32>,
+) -> (NativeRunOutcome, usize, usize) {
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let obj_bytes = native_codegen::object_with_config(&checked, config, |frames, sites| {
@@ -243,6 +255,7 @@ fn run_aot(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usiz
         .arg("--format=json")
         .env("SHIKI_NATIVE_COUNTS", "1")
         .env("SHIKI_BACKTRACE", "full")
+        .envs(deadline.map(|ms| ("SHIKI_NATIVE_TIMEOUT_MS", ms.to_string())))
         .output()
         .unwrap();
 
@@ -275,11 +288,16 @@ fn run_aot(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usiz
         }
     }
     let counts = counts.expect("missing SHIKI_NATIVE_COUNTS line");
+    let mut backtrace_sites = vec![];
     let (error_code, error_span, error_message, backtrace_functions) = if out.status.success() {
         assert!(diag_json.is_none(), "unexpected error JSON on success");
         (None, None, None, vec![])
     } else {
         let d = diag_json.expect("missing JSON diagnostic on non-zero exit");
+        for f in d["backtrace"].as_array().into_iter().flatten() {
+            let at = |k: &str| f[k].as_u64().unwrap() as usize;
+            backtrace_sites.push((at("line"), at("column")));
+        }
         let frames = d["backtrace"]
             .as_array()
             .map(|frames| {
@@ -309,6 +327,7 @@ fn run_aot(src: &str, config: NativeOptConfig) -> (NativeRunOutcome, usize, usiz
             error_message,
             backtrace: None,
             backtrace_functions,
+            backtrace_sites,
         },
         text_bytes,
         obj_bytes.len(),
@@ -420,6 +439,104 @@ fn assert_differential_all_configs(src: &str) -> Vec<(NativeOptConfig, Counts)> 
         results.push((config, jit_out.counts));
     }
     results
+}
+
+// ============================================================================
+// Entry checks of inlined scalar leaves (Issue #896)
+// ============================================================================
+
+/// `calls` entry checks in one straight-line region, `depth` frames down.
+fn leaves(calls: usize, depth: usize) -> String {
+    let body = "  x = leaf(x, 1)\n".repeat(calls);
+    format!(
+        r#"
+fn leaf(x: Int, k: Int) -> Int {{
+  if k == 1 {{ return x ^ 17 }} else {{ return x + k }}
+}}
+fn mix(seed: Int) -> Int {{
+  let mut x = seed
+{body}  x
+}}
+fn down(n: Int) -> Int {{ if n == 0 {{ mix(n) }} else {{ down(n - 1) }} }}
+fn main() effects {{ Console }} {{
+  defer {{ println("done") }}
+  println(down({depth}))
+}}
+"#
+    )
+}
+
+// Only an AOT image publishes a limit, so only there the entry test passes and
+// the other checks of the region are skipped. The JIT always takes the runtime
+// entry of each check.
+#[test]
+fn shared_entry_tests_keep_the_exact_depth_boundary() {
+    // `main`, `down` for each n, `mix`, then `leaf`.
+    let depth = |deepest: usize| deepest - 4;
+    for (deepest, calls) in [
+        (CALL_DEPTH_LIMIT - 1, 48),
+        (CALL_DEPTH_LIMIT, 48),
+        (CALL_DEPTH_LIMIT + 1, 48),
+        // Now `mix` itself is one too deep.
+        (CALL_DEPTH_LIMIT + 2, 48),
+    ] {
+        let src = leaves(calls, depth(deepest));
+        let config = NativeOptConfig::all();
+        let run = || (run_interpreter(&src), run_jit(&src, config).0);
+        let ((out, expected), jit) = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(s, run)
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let aot = run_aot(&src, config).0;
+        assert_eq!((&jit.stdout, &aot.stdout), (&out, &out), "{deepest}");
+        assert_eq!(expected.is_ok(), deepest <= CALL_DEPTH_LIMIT, "{deepest}");
+        let Err(d) = expected else {
+            assert_eq!((jit.error_code, aot.error_code), (None, None), "{deepest}");
+            continue;
+        };
+        assert_eq!(d.code, "SHK-R005");
+        for native in [&jit, &aot] {
+            assert_eq!(native.error_code.as_deref(), Some(d.code));
+            assert_eq!(native.error_span, Some((d.span.start, d.span.end)));
+            assert_eq!(native.error_message.as_deref(), Some(d.message.as_str()));
+        }
+        let trace = d.backtrace.unwrap();
+        assert_eq!(jit.backtrace.as_ref(), Some(&*trace));
+        // Innermost first: the first call of the region is the one that fails.
+        let callee = if deepest > CALL_DEPTH_LIMIT + 1 {
+            "mix"
+        } else {
+            "leaf"
+        };
+        assert_eq!(trace.frames[0].function, callee);
+        for (k, frame) in trace.frames.iter().enumerate().take(8) {
+            assert_eq!(aot.backtrace_functions[k], frame.function);
+            if k > 0 {
+                let site = line_column(&src, frame.span.start);
+                assert_eq!(aot.backtrace_sites[k], site, "{deepest} {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_entry_tests_observe_a_deadline() {
+    let src = leaves(48, 0).replace(
+        "println(down(0))",
+        "let mut s = 0\n  while s >= 0 { s = mix(s) }\n  println(s)",
+    );
+    let (run, _, _) = run_aot_for(&src, NativeOptConfig::all(), Some(20));
+    assert_eq!(run.error_code.as_deref(), Some("SHK-R009"), "{run:?}");
+    assert_eq!(run.stdout, "done\n");
+    // A deadline that is far away changes nothing but the path taken.
+    let src = leaves(48, 5);
+    let [slow, fast] =
+        [Some(600_000), None].map(|ms| run_aot_for(&src, NativeOptConfig::all(), ms).0);
+    assert_eq!((slow.error_code, &slow.stdout), (None, &fast.stdout));
 }
 
 // ============================================================================

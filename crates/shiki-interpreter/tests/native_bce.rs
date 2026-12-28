@@ -235,8 +235,11 @@ fn counterexamples_keep_r007_and_spans() {
         if src.contains("b[i]") || src.contains("-1..<") {
             assert!(*index > 0 && checks(on) > 0, "{src}");
         } else {
+            // A read-only loop has a second copy with registers for the
+            // buffer (#898). It keeps the check just like the original.
+            let copies = if src.contains("..=") { 2 } else { 1 };
             assert_eq!(*index, 0, "{src}");
-            assert_eq!(checks(off), checks(on), "{src}");
+            assert_eq!(checks(off) * copies, checks(on), "{src}");
         }
     }
 }
@@ -421,12 +424,15 @@ fn main() { assert mark(0, 4, 2) }
     let (error, [(on, checks), (off, disabled)]) = parity(src);
     assert!(error.is_none());
     assert_eq!(disabled, (0, 0));
-    // The assignment lowers to an Index and an Update at the same index.
-    assert_eq!(checks, (2, 1));
+    // The assignment lowers to an Index and an Update at the same index. In
+    // the ordinary loop the Update follows that Index (Issue #894).
+    assert_eq!(checks, (3, 1));
     assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
-    // An increment depending on the current counter cannot be hoisted.
+    // An increment depending on the current counter cannot be hoisted. The
+    // original loop (#894) and its general copy (#900) both keep the check of
+    // the Index, and the Update at the same index does not repeat it.
     let varying = src.replace("i += step", "i += i + step");
-    assert_eq!(jit_of(&varying, "none").elided_checks(), (0, 0));
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (2, 0));
 
     // A zero stride at a valid index never exits. The ordinary loop must
     // remain interruptible, even though it keeps writing the same byte.
@@ -610,9 +616,14 @@ fn int_max_boundary_traps_only_where_unproven() {
             }
             elided.push(jit.elided_checks());
         }
-        let copies = if matches!(shape, Canonical(..)) { 2 } else { 1 };
-        let index = copies * usize::from(!matches!(shape, Decrement));
-        let proven = copies * usize::from(matches!(shape, Canonical(..)));
+        // Every shape has an original and a specialized copy (#612, #898).
+        let index = 2 * usize::from(!matches!(shape, Decrement));
+        // In `Decrement`, i + 1 and i - 1 follow the access a[i] (Issue #894).
+        let proven = 2 * match shape {
+            Canonical(..) => 1,
+            Decrement => 2,
+            _ => 0,
+        };
         assert_eq!(elided, [(index, proven), (0, 0)]);
     }
 }
@@ -790,7 +801,9 @@ fn carried_proof_rejects_rebinding_and_accepts_a_shorter_bound() {
     let rebound = src.replace("a[i] = a[i] + 2", "a[i] = a[i] + 2; a = [0]");
     let (err, [(_, (on, _)), _]) = parity(&rebound);
     assert_eq!(err.unwrap().code, "SHK-R007");
-    assert_eq!(on, 0);
+    // The failing first read is checked. The Index and the Update of the
+    // assignment repeat it on an array of the same length (Issue #894).
+    assert_eq!(on, 2);
 }
 
 #[test]
