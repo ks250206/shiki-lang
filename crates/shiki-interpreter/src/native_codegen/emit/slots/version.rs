@@ -130,11 +130,27 @@ pub(super) struct Arrays {
 const MAX_BLOCKS: usize = 8;
 const MAX_OPS: usize = 96;
 const MAX_BUFFERS: usize = 8;
-const MAX_COPIES: usize = 6;
-const FUNCTION_BUDGET: usize = 256;
+pub(super) const MAX_COPIES: usize = 6;
+pub(super) const FUNCTION_BUDGET: usize = 256;
 
+/// What one copy takes from [`FUNCTION_BUDGET`], for either kind of loop:
+/// its instructions, the fields of its virtual records, four for each guard
+/// beyond those of a plain buffer and two for each buffer (ADR 0445).
+pub(super) fn cost(
+    f: &Function,
+    blocks: impl IntoIterator<Item = usize>,
+    fields: usize,
+    guards: usize,
+    buffers: usize,
+) -> usize {
+    let ops = blocks.into_iter().map(|i| f.blocks[i].instructions.len());
+    ops.sum::<usize>() + fields + guards * 4 + buffers * 2
+}
+
+/// `budget` keeps what the copies found here leave for general loops.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze(
+    budget: &mut usize,
     literals: &BTreeMap<ValueId, i64>,
     p: &Program<Function>,
     f: &Function,
@@ -155,7 +171,6 @@ pub(super) fn analyze(
         return found;
     }
     let preds = bounds::predecessors(f);
-    let mut budget = FUNCTION_BUDGET;
     for l in bounds::loop_headers(f, &preds, proofs.enabled) {
         if l.byte_bound || dots.contains_key(&l.header) {
             continue;
@@ -164,17 +179,17 @@ pub(super) fn analyze(
         else {
             continue;
         };
-        let cost = chain
-            .iter()
-            .map(|&i| f.blocks[i].instructions.len())
-            .sum::<usize>()
-            + arrays.rows.values().map(|r| r.count).sum::<usize>()
-            + arrays.offsets.len() * 4
-            + arrays.lanes.len() * 2;
-        if cost > budget {
+        let cost = cost(
+            f,
+            chain.iter().copied(),
+            arrays.rows.values().map(|r| r.count).sum(),
+            arrays.offsets.len(),
+            arrays.lanes.len(),
+        );
+        if cost > *budget {
             continue;
         }
-        budget -= cost;
+        *budget -= cost;
         let axpy = if vectorize
             && arrays.guarded.len() == 4
             && arrays.lanes.values().all(|lane| matches!(lane, Lane::F64))
@@ -630,7 +645,7 @@ fn switch_loop(
     Some((chain, arrays))
 }
 
-fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
+pub(super) fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
     Some(match ty {
         IrTy::Int => Lane::Int,
         IrTy::Bool => Lane::Bool,
@@ -638,6 +653,29 @@ fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
         IrTy::F32 => Lane::F32,
         _ => Lane::Row(Row::of(p, ty)?),
     })
+}
+
+/// The copy of a loop to which an emitted block belongs.
+#[derive(Clone, Copy)]
+pub(super) enum Version<'a> {
+    Counted(&'a Loop),
+    General(&'a general::Region),
+}
+
+impl<'a> Version<'a> {
+    pub fn blocks(self) -> &'a BTreeMap<usize, Block> {
+        match self {
+            Self::Counted(l) => &l.blocks,
+            Self::General(r) => &r.blocks,
+        }
+    }
+
+    pub fn counted(self) -> Option<&'a Loop> {
+        match self {
+            Self::Counted(l) => Some(l),
+            Self::General(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -651,6 +689,9 @@ pub(super) struct Buffer {
 #[derive(Clone, Default)]
 pub(super) struct Promotion {
     pub buffers: BTreeMap<ValueId, Buffer>,
+    /// Names of an array whose reference stays in the Slot of another value
+    /// throughout this copy (see [`general`]).
+    pub names: BTreeMap<ValueId, ValueId>,
     pub guarded: BTreeSet<ValueId>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Vec<(Variable, Type)>>,
@@ -658,6 +699,13 @@ pub(super) struct Promotion {
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,
+}
+
+impl Promotion {
+    /// The value whose Slot holds the array `v` in this copy.
+    pub fn root(&self, v: ValueId) -> ValueId {
+        self.names.get(&v).copied().unwrap_or(v)
+    }
 }
 
 #[cfg(test)]

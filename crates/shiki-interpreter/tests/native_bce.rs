@@ -235,8 +235,11 @@ fn counterexamples_keep_r007_and_spans() {
         if src.contains("b[i]") || src.contains("-1..<") {
             assert!(*index > 0 && checks(on) > 0, "{src}");
         } else {
+            // A read-only loop has a second copy with registers for the
+            // buffer (#898). It keeps the check just like the original.
+            let copies = if src.contains("..=") { 2 } else { 1 };
             assert_eq!(*index, 0, "{src}");
-            assert_eq!(checks(off), checks(on), "{src}");
+            assert_eq!(checks(off) * copies, checks(on), "{src}");
         }
     }
 }
@@ -425,9 +428,11 @@ fn main() { assert mark(0, 4, 2) }
     // the ordinary loop the Update follows that Index (Issue #894).
     assert_eq!(checks, (3, 1));
     assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
-    // An increment depending on the current counter cannot be hoisted.
+    // An increment depending on the current counter cannot be hoisted. The
+    // original loop (#894) and its general copy (#900) both keep the check of
+    // the Index, and the Update at the same index does not repeat it.
     let varying = src.replace("i += step", "i += i + step");
-    assert_eq!(jit_of(&varying, "none").elided_checks(), (1, 0));
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (2, 0));
 
     // A zero stride at a valid index never exits. The ordinary loop must
     // remain interruptible, even though it keeps writing the same byte.
@@ -611,11 +616,12 @@ fn int_max_boundary_traps_only_where_unproven() {
             }
             elided.push(jit.elided_checks());
         }
-        let copies = if matches!(shape, Canonical(..)) { 2 } else { 1 };
-        let index = copies * usize::from(!matches!(shape, Decrement));
+        // Every shape has an original and a specialized copy (#612, #898).
+        let index = 2 * usize::from(!matches!(shape, Decrement));
         // In `Decrement`, i + 1 and i - 1 follow the access a[i] (Issue #894).
-        let proven = match shape {
-            Canonical(..) | Decrement => 2,
+        let proven = 2 * match shape {
+            Canonical(..) => 1,
+            Decrement => 2,
             _ => 0,
         };
         assert_eq!(elided, [(index, proven), (0, 0)]);

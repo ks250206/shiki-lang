@@ -13,6 +13,7 @@ use cranelift_module::FuncOrDataId;
 mod direct;
 mod early;
 mod flow;
+mod general;
 mod heap;
 mod map;
 mod probes;
@@ -2139,11 +2140,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
     }
+    // Counted and general loops share one budget for their copies.
+    let mut copying = version::FUNCTION_BUDGET;
     let loops = if !frameless
         && !tracking
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
     {
         version::analyze(
+            &mut copying,
             &s.integers,
             p,
             f,
@@ -2157,9 +2161,33 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
+    // Other loops that access a dense array through one unchanged buffer. The
+    // `bce` switch disables them together with every other range fact.
+    let regions = if !frameless
+        && !tracking
+        && s.proofs.enabled
+        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
+        let context = general::Context {
+            p,
+            f,
+            plan,
+            regs: &s.regs,
+            early: &early,
+            map: &s.map,
+            polled: &polled,
+            order: &order,
+        };
+        general::analyze(&context, &mut s.body.b, copying, loops.len(), |b| {
+            dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b))
+        })
+    } else {
+        BTreeMap::new()
+    };
     let versioned: BTreeSet<_> = loops
         .values()
         .flat_map(|l| l.blocks.keys().copied())
+        .chain(regions.values().flat_map(|r| r.blocks.keys().copied()))
         .collect();
     // All copies share the same poll budget. A generic write retries
     // dispatch at the original header after CoW. Read-only fallbacks
@@ -2174,6 +2202,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let chained = straight_line(f);
     let mut entries = BTreeMap::new();
     let mut clones = Vec::new();
+    for r in regions.values() {
+        let promotion = s.promote(r, blocks[r.header]);
+        clones.extend(r.blocks.iter().map(|(&i, &dest)| {
+            let version = (version::Version::General(r), promotion.clone());
+            (i, dest, Some(version))
+        }));
+    }
     let mut originals = blocks
         .iter()
         .enumerate()
@@ -2205,10 +2240,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         } else {
             s.body.number(logical)
         };
-        let active = version.map(|(v, promotion): (&version::Loop, version::Promotion)| {
-            s.promoted = promotion;
-            v
-        });
+        let active = version.map(
+            |(v, promotion): (version::Version<'_>, version::Promotion)| {
+                s.promoted = promotion;
+                v
+            },
+        );
         if active.is_none() {
             s.promoted = Default::default();
         }
@@ -2254,7 +2291,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.body.b.switch_to_block(next);
             s.check(status, failure);
         }
-        if let Some(l) = active
+        if let Some(l) = active.and_then(version::Version::counted)
             && let Some(a) = &l.axpy
             && a.header == bi
         {
@@ -2325,10 +2362,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 index,
                 value,
             } = inst.op
-                && active.is_some_and(|v| v.arrays.write.contains(&source))
+                && let Some(version) = active
             {
-                s.promoted_update(source, index, value);
-                continue;
+                match version {
+                    version::Version::General(_) => {
+                        let at = s.checked_index(inst, source, index, false, failure)?;
+                        s.promoted_store(source, at, value);
+                        continue;
+                    }
+                    version::Version::Counted(v) if v.arrays.write.contains(&source) => {
+                        s.promoted_update(source, index, value);
+                        continue;
+                    }
+                    version::Version::Counted(_) => {}
+                }
             }
             if let Op::Field(v, k) = inst.op
                 && let Some(values) = s.fields.get(&v)
@@ -3036,7 +3083,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // Keep the owners in their original header Slots. Virtual records
             // have no runtime owners, tokens or cleanup until the normal exit.
             if let Some(v) = active {
-                if let Some(&dest) = v.blocks.get(&e.target.0) {
+                if let Some(&dest) = v.blocks().get(&e.target.0) {
                     if let Some(src) = selector {
                         for (k, &dst) in edge.dst[..edge.payload].iter().enumerate() {
                             let bits = s.body.b.use_var(s.promoted.rows[&src][1 + k].0);
@@ -3048,7 +3095,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             s.define(dst, value);
                         }
                     }
-                    if bi == v.latch {
+                    if let Some(v) = v.counted().filter(|v| bi == v.latch) {
                         let mut lanes = Vec::new();
                         for (&dst, &src) in &v.arrays.carried {
                             for ((to, _), (from, _)) in
@@ -3069,6 +3116,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 for (id, ptr) in s.promoted.writeback.clone() {
                     s.store_row(id, ptr);
+                }
+                if let version::Version::General(r) = v {
+                    s.settle(&r.displaced[&bi]);
                 }
             }
             let kept = edge.keep_in_place(&s.map, transfer);
@@ -3140,8 +3190,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.define(id, value);
             }
             let target = e.target.0;
-            let dest = if let Some(v) = active {
-                v.blocks.get(&target).copied().unwrap_or(blocks[target])
+            // Inside a copy, `continue` above has taken every inner edge. The
+            // latch of an original loop that writes also asks again: a shared
+            // array has its own buffer after the first update.
+            let dest = if let Some(r) = regions
+                .get(&target)
+                .filter(|r| !r.blocks.contains_key(&bi) || !r.writes.is_empty())
+            {
+                r.entry
+            } else if active.is_some() {
+                blocks[target]
             } else if let Some(l) = loops.get(&target).filter(|l| l.latch == bi) {
                 l.generic.unwrap_or(blocks[target])
             } else {
@@ -3153,11 +3211,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     if let Some(generic) = l.generic {
                         clones.push((bi, generic, None));
                     }
-                    clones.extend(
-                        l.blocks
-                            .iter()
-                            .map(|(&i, &dest)| (i, dest, Some((l, promotion.clone())))),
-                    );
+                    clones.extend(l.blocks.iter().map(|(&i, &dest)| {
+                        let version = (version::Version::Counted(l), promotion.clone());
+                        (i, dest, Some(version))
+                    }));
                 }
                 blocks[target]
             };
