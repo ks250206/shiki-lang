@@ -55,7 +55,7 @@ pub(crate) struct CommandSpec {
     pub(crate) extra: &'static [ExtraSection],
 }
 
-/// Global options shown in `shiki -h` / `shiki --help` and `shiki help --all`.
+/// Global options accepted before `<COMMAND>` (or standalone).
 pub(crate) const GLOBAL_OPTIONS: &[OptionSpec] = &[
     OptionSpec {
         flags: "-h, --help",
@@ -63,8 +63,16 @@ pub(crate) const GLOBAL_OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         flags: "-V, --version",
-        description: "Print version (supports --verbose, --format json, --json)",
+        description: "Print version (-v/--verbose, --format json, --json)",
     },
+    OptionSpec {
+        flags: "--frontend stage0",
+        description: "Force the Stage 0 fallback frontend",
+    },
+];
+
+/// Shared command options passed after `<COMMAND>` across many subcommands.
+pub(crate) const COMMON_COMMAND_OPTIONS: &[OptionSpec] = &[
     OptionSpec {
         flags: "--format json",
         description: "Emit machine-readable JSON output",
@@ -77,14 +85,10 @@ pub(crate) const GLOBAL_OPTIONS: &[OptionSpec] = &[
         flags: "--no-cache",
         description: "Bypass incremental cache (check/run/test/build/bench/lsp)",
     },
-    OptionSpec {
-        flags: "--frontend stage0",
-        description: "Force the Stage 0 fallback frontend",
-    },
 ];
 
-/// Version invocation line included in `shiki help --all`.
-pub(crate) const VERSION_USAGE: &str = "shiki -V|--version [--verbose] [--format json|--json]";
+/// Version invocation line included in `shiki -h` and `shiki help --all`.
+pub(crate) const VERSION_USAGE: &str = "shiki -V|--version [-v|--verbose] [--format json|--json]";
 
 /// Internal or handoff long options parsed in `main.rs` that are not shown in
 /// user-facing help output, kept registered for option validation and doc sync.
@@ -126,7 +130,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--stdin",
-                description: "Read program source from standard input",
+                description: "Allow the executed program to read standard input (interpreter target only)",
             },
             OptionSpec {
                 flags: "--watch",
@@ -178,8 +182,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Type-, effect-, contract-, and policy-check sources",
         description: "Statically check types, effects, contracts, and capability policies on a file, directory, package, or workspace without running code.",
         usage: &[
-            "shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--format json]",
-            "shiki check [file.shiki|directory] --profile typed|checked|verified|strict [--proof-terms] [--emit-certificate | --certificate FILE]",
+            "shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--profile typed|checked] [--format json]",
+            "shiki check [file.shiki|directory] --profile verified|strict [--proof-terms] [--emit-certificate | --certificate FILE] [--format json]",
             "shiki check FILE --profile verified|strict --proof-terms --trust kernel|checked|solver [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]",
         ],
         options: &[
@@ -269,11 +273,13 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Compile to native, Wasm, WASI, JS, WIT, or FFI targets",
         description: "Compile a Shiki file, directory, package, or workspace to an executable, Wasm/WASI component, JavaScript/TypeScript module, or FFI library.",
         usage: &[
-            "shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [-o FILE]",
+            "shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [--profile typed|checked] [--pipeline auto|core|legacy] [-o FILE]",
             "shiki build [file.shiki|directory] --target component --wit FILE.wit|directory [--world NAME] [--policy FILE] [-o FILE]",
-            "shiki build [file.shiki|directory] --target native [--release] [--explain] [-o FILE]",
+            "shiki build [file.shiki|directory] --target native [--release] [-o FILE]",
+            "shiki build [file.shiki|directory] --target native|wasm --explain [-o FILE]",
             "shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]",
-            "shiki build [file.shiki|directory] [--target native|js] --bindings typescript|python|rust|csharp [-o FILE|DIR]",
+            "shiki build [file.shiki|directory] --target js --bindings typescript -o DIR",
+            "shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE|DIR]",
         ],
         options: &[
             OptionSpec {
@@ -282,7 +288,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "-o FILE",
-                description: "Output file or directory path",
+                description: "Output file or directory path (required with --bindings typescript)",
             },
             OptionSpec {
                 flags: "--release",
@@ -290,7 +296,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--explain",
-                description: "Explain native copy/allocation decisions (--target native)",
+                description: "Explain copy/allocation decisions (--target native or wasm)",
             },
             OptionSpec {
                 flags: "--webgpu",
@@ -298,7 +304,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--bindings LANG",
-                description: "Generate language bindings (typescript, python, rust, csharp)",
+                description: "Generate bindings (typescript with --target js -o DIR; python, rust, csharp with native)",
             },
             OptionSpec {
                 flags: "--wit PATH",
@@ -367,7 +373,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Discover and execute `@test` functions in a file, directory, package, or workspace.",
         usage: &[
             "shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--list] [--failed] [-u|--update-snapshots] [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture] [--format json]",
-            "shiki test [file.shiki|directory] [--target jit] [--profile typed|checked]",
+            "shiki test [file.shiki|directory] --target jit [--pipeline auto|core|legacy] [--profile typed|checked]",
+            "shiki test [file.shiki|directory] --profile typed|checked",
         ],
         options: &[
             OptionSpec {
@@ -405,6 +412,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--target TARGET",
                 description: "Execution backend (jit)",
+            },
+            OptionSpec {
+                flags: "--pipeline MODE",
+                description: "Compilation pipeline with --target jit (auto, core, legacy)",
             },
             OptionSpec {
                 flags: "--profile LEVEL",
@@ -624,12 +635,13 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Run @bench benchmarks and check Native @budget limits",
         description: "Measure mean, median, p95, and throughput for `@bench` functions or built-in benchmark suites across execution targets.",
         usage: &[
-            "shiki bench [file.shiki|directory | --suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--target TARGETS] [--baseline FILE.json] [--check-budget] [--json | --format json]",
+            "shiki bench [file.shiki|directory] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--target TARGETS] [--baseline FILE.json] [--policy FILE] [--check-budget] [--json | --format text|json]",
+            "shiki bench --suite arrays [--no-dbg] [--iterations N] [--json | --format text|json]",
         ],
         options: &[
             OptionSpec {
                 flags: "--suite NAME",
-                description: "Run a built-in benchmark suite (arrays)",
+                description: "Run a built-in benchmark suite (arrays; cannot combine with file, --filter, --warmup, --target, --baseline, or --check-budget)",
             },
             OptionSpec {
                 flags: "--filter TEXT",
@@ -668,8 +680,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Emit machine-readable JSON benchmark report",
             },
             OptionSpec {
-                flags: "--format json",
-                description: "Emit machine-readable JSON benchmark report",
+                flags: "--format MODE",
+                description: "Output format (text, json)",
             },
             OptionSpec {
                 flags: "--no-cache",
@@ -803,7 +815,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Run the step debugger with breakpoints and step limits",
         description: "Execute a Shiki program under the step debugger with line breakpoints, step budgets, or interactive stepping.",
         usage: &[
-            "shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]",
+            "shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--format json]",
+            "shiki debug [file.shiki|directory] [--break LINE] [--steps N] --interactive",
         ],
         options: &[
             OptionSpec {
@@ -816,11 +829,11 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--interactive",
-                description: "Start an interactive step-debugging session",
+                description: "Start an interactive step-debugging session (cannot combine with --format json)",
             },
             OptionSpec {
                 flags: "--format json",
-                description: "Emit machine-readable JSON debug trace",
+                description: "Emit machine-readable JSON debug trace (cannot combine with --interactive)",
             },
         ],
         examples: &[
@@ -913,7 +926,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         category: Category::Verification,
         summary: "Check dependent equality proofs and certificates",
         description: "Run the dependent equality proof kernel on a file, optionally emitting or replaying a JSON certificate.",
-        usage: &["shiki kernel FILE [--emit-certificate | --certificate JSON]"],
+        usage: &["shiki kernel FILE [--emit-certificate | --certificate JSON] [--format json]"],
         options: &[
             OptionSpec {
                 flags: "--emit-certificate",
@@ -922,6 +935,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--certificate JSON",
                 description: "Replay and verify an existing JSON certificate",
+            },
+            OptionSpec {
+                flags: "--format json",
+                description: "Emit machine-readable JSON output",
             },
         ],
         examples: &[
@@ -935,8 +952,11 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         category: Category::Verification,
         summary: "Run the finite-state machine model checker",
         description: "Explore reachable states and verify safety invariants for a finite-state machine JSON specification.",
-        usage: &["shiki model MACHINE.json"],
-        options: &[],
+        usage: &["shiki model MACHINE.json [--format json]"],
+        options: &[OptionSpec {
+            flags: "--format json",
+            description: "Emit machine-readable JSON output",
+        }],
         examples: &["shiki model protocol.json"],
         extra: &[],
     },
@@ -1002,8 +1022,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Add a local path, versioned registry, or Git repository dependency under the specified alias in `shiki.toml`.",
         usage: &[
             "shiki add <alias> --path <directory>",
-            "shiki add <alias> [--package <NAME>] --version <requirement> [--registry DIR]",
-            "shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]",
+            "shiki add <alias> [--package <NAME>] --version <requirement> [--registry DIR] [--offline]",
+            "shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH] [--offline]",
         ],
         options: &[
             OptionSpec {
@@ -1021,6 +1041,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--registry DIR",
                 description: "Local package registry directory",
+            },
+            OptionSpec {
+                flags: "--offline",
+                description: "Do not access network or remote registries",
             },
             OptionSpec {
                 flags: "--git URL",
@@ -1103,14 +1127,14 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         name: "mirror",
         category: Category::Packages,
         summary: "Verify and mirror a signed package archive",
-        description: "Download a package archive, verify its Ed25519 signature, and mirror it into a local registry.",
+        description: "Download a package archive from an HTTPS registry base URL (ending in `/`), verify its Ed25519 signature, and mirror it into a local registry.",
         usage: &["shiki mirror URL NAME VERSION ED25519_HEX --registry DIR"],
         options: &[OptionSpec {
             flags: "--registry DIR",
             description: "Target local registry directory (required)",
         }],
         examples: &[
-            "shiki mirror https://example.com/pkg.tar.gz mypkg 0.1.0 <ED25519_HEX> --registry ./registry",
+            "shiki mirror https://example.com/registry/ mypkg 0.1.0 <ED25519_HEX> --registry ./registry",
         ],
         extra: &[],
     },
@@ -1492,14 +1516,25 @@ pub(crate) fn is_command(name: &str) -> bool {
 pub(crate) fn render_overview() -> String {
     let mut out = String::new();
     out.push_str("Shiki — typed, effect-checked systems and scientific language\n");
-    out.push_str("Usage: shiki [OPTIONS] <COMMAND> [ARGS]...\n\n");
-    out.push_str("Options:\n");
+    out.push_str("Usage: shiki [--frontend stage0] <COMMAND> [ARGS]...\n");
+    out.push_str(&format!("       {VERSION_USAGE}\n\n"));
     let opt_width = GLOBAL_OPTIONS
         .iter()
+        .chain(COMMON_COMMAND_OPTIONS.iter())
         .map(|o| o.flags.len())
         .max()
         .unwrap_or(0);
+    out.push_str("Global options:\n");
     for opt in GLOBAL_OPTIONS {
+        out.push_str(&format!(
+            "  {:<width$}  {}\n",
+            opt.flags,
+            opt.description,
+            width = opt_width
+        ));
+    }
+    out.push_str("\nCommon command options (pass after <COMMAND>):\n");
+    for opt in COMMON_COMMAND_OPTIONS {
         out.push_str(&format!(
             "  {:<width$}  {}\n",
             opt.flags,
@@ -1536,15 +1571,25 @@ pub(crate) fn render_overview() -> String {
 pub(crate) fn render_all() -> String {
     let mut out = String::new();
     out.push_str("Shiki CLI — complete command synopsis\n");
-    out.push_str("Usage: shiki [OPTIONS] <COMMAND> [ARGS]...\n\n");
+    out.push_str("Usage: shiki [--frontend stage0] <COMMAND> [ARGS]...\n\n");
     out.push_str("Global & Version:\n");
     out.push_str(&format!("  {VERSION_USAGE}\n"));
     let opt_width = GLOBAL_OPTIONS
         .iter()
+        .chain(COMMON_COMMAND_OPTIONS.iter())
         .map(|o| o.flags.len())
         .max()
         .unwrap_or(0);
     for opt in GLOBAL_OPTIONS {
+        out.push_str(&format!(
+            "  {:<width$}  {}\n",
+            opt.flags,
+            opt.description,
+            width = opt_width
+        ));
+    }
+    out.push_str("\nCommon command options (pass after <COMMAND>):\n");
+    for opt in COMMON_COMMAND_OPTIONS {
         out.push_str(&format!(
             "  {:<width$}  {}\n",
             opt.flags,
@@ -1683,7 +1728,7 @@ pub(crate) fn options() -> &'static [&'static str] {
         .get_or_init(|| {
             let mut set = BTreeSet::new();
             collect_long_and_p_flags(VERSION_USAGE, &mut set);
-            for opt in GLOBAL_OPTIONS {
+            for opt in GLOBAL_OPTIONS.iter().chain(COMMON_COMMAND_OPTIONS.iter()) {
                 collect_long_and_p_flags(opt.flags, &mut set);
                 collect_long_and_p_flags(opt.description, &mut set);
             }
@@ -1797,7 +1842,9 @@ mod tests {
     #[test]
     fn overview_lists_every_command_once_and_stays_concise() {
         let overview = render_overview();
-        assert!(overview.contains("Usage: shiki [OPTIONS] <COMMAND> [ARGS]..."));
+        assert!(overview.contains("Usage: shiki [--frontend stage0] <COMMAND> [ARGS]..."));
+        assert!(overview.contains("Global options:\n"));
+        assert!(overview.contains("Common command options (pass after <COMMAND>):\n"));
         for &cmd in &COMMANDS {
             let prefix = format!("  {cmd} ");
             let count = overview

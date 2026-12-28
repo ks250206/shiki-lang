@@ -74,7 +74,9 @@ fn every_command_answers_help_and_shiki_help_names_one() {
     let overview = text(&shiki(dir.path(), &["--help"]).stdout);
     assert_eq!(overview, text(&shiki(dir.path(), &["-h"]).stdout));
     assert_eq!(overview, text(&shiki(dir.path(), &["help"]).stdout));
-    assert!(overview.contains("Usage: shiki [OPTIONS] <COMMAND> [ARGS]..."));
+    assert!(overview.contains("Usage: shiki [--frontend stage0] <COMMAND> [ARGS]..."));
+    assert!(overview.contains("Global options:\n"));
+    assert!(overview.contains("Common command options (pass after <COMMAND>):\n"));
     for category in [
         "Development:",
         "Verification & Diagnostics:",
@@ -116,7 +118,7 @@ fn every_command_answers_help_and_shiki_help_names_one() {
         );
     }
 
-    // `shiki help --all` prints the complete flat synopsis.
+    // `shiki help --all` prints the complete flat synopsis including build --profile/--pipeline.
     let all_out = shiki(dir.path(), &["help", "--all"]);
     assert_eq!(all_out.status.code(), Some(0), "{all_out:?}");
     let all_text = text(&all_out.stdout);
@@ -129,6 +131,65 @@ fn every_command_answers_help_and_shiki_help_names_one() {
         all_text.contains("shiki help [COMMAND | --all]"),
         "{all_text}"
     );
+    assert!(
+        all_text.contains("--profile typed|checked")
+            && all_text.contains("--pipeline auto|core|legacy"),
+        "{all_text}"
+    );
+
+    // Invalid top-level help invocations must exit 2 with a usage error.
+    for bad in [
+        &["--help", "extra"][..],
+        &["-h", "--bogus"][..],
+        &["--bogus", "--help"][..],
+        &["--version", "--help"][..],
+        &["tset", "--help"][..],
+    ] {
+        let out = shiki(dir.path(), bad);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(
+            text(&out.stderr).starts_with("error: "),
+            "{bad:?}: {}",
+            text(&out.stderr)
+        );
+    }
+
+    // Spot-check precision details in per-command help.
+    let run_help = text(&shiki(dir.path(), &["run", "--help"]).stdout);
+    assert!(
+        run_help.contains("Allow the executed program to read standard input"),
+        "{run_help}"
+    );
+    let build_help = text(&shiki(dir.path(), &["build", "--help"]).stdout);
+    assert!(
+        build_help.contains(
+            "shiki build [file.shiki|directory] --target js --bindings typescript -o DIR"
+        ) && build_help
+            .contains("shiki build [file.shiki|directory] --target native|wasm --explain"),
+        "{build_help}"
+    );
+    let mirror_help = text(&shiki(dir.path(), &["mirror", "--help"]).stdout);
+    assert!(
+        mirror_help.contains("https://example.com/registry/"),
+        "{mirror_help}"
+    );
+    let bench_help = text(&shiki(dir.path(), &["bench", "--help"]).stdout);
+    assert!(
+        bench_help.contains("shiki bench --suite arrays")
+            && bench_help.contains("--format text|json"),
+        "{bench_help}"
+    );
+    let debug_help = text(&shiki(dir.path(), &["debug", "--help"]).stdout);
+    assert!(
+        debug_help.contains("cannot combine with --format json"),
+        "{debug_help}"
+    );
+    let add_help = text(&shiki(dir.path(), &["add", "--help"]).stdout);
+    assert!(add_help.contains("--offline"), "{add_help}");
+    let kernel_help = text(&shiki(dir.path(), &["kernel", "--help"]).stdout);
+    let model_help = text(&shiki(dir.path(), &["model", "--help"]).stdout);
+    assert!(kernel_help.contains("--format json"), "{kernel_help}");
+    assert!(model_help.contains("--format json"), "{model_help}");
 
     // A file name before the flag does not matter; after `--` it belongs to
     // the program.
@@ -446,16 +507,21 @@ fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
             };
             let mut parts = rest.split_whitespace();
             let Some(head) = parts.next() else { continue };
+            let is_cmd_word = |s: &str| {
+                s.starts_with(|c: char| c.is_ascii_lowercase())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
             if let Some(group) = head.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
                 for item in group.split('|') {
-                    if item.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                    if is_cmd_word(item) {
                         help_commands.insert(item.to_owned());
                     }
                 }
-            } else if head.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+            } else if is_cmd_word(head) {
                 help_commands.insert(head.to_owned());
                 if let Some(sub) = parts.next()
-                    && sub.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                    && is_cmd_word(sub)
                 {
                     help_subcommands.insert(format!("{head} {sub}"));
                 }

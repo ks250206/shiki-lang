@@ -470,6 +470,11 @@ fn help(args: &[String]) -> Option<ExitCode> {
             println!("{}", help::render_overview());
             return Some(ExitCode::SUCCESS);
         }
+        [flag, extra, ..] if flag == "-h" || flag == "--help" => {
+            return Some(usage_error(&format!(
+                "unexpected argument '{extra}' after '{flag}'"
+            )));
+        }
         [first, rest @ ..] if first == "help" => match rest {
             [] => {
                 println!("{}", help::render_overview());
@@ -484,6 +489,10 @@ fn help(args: &[String]) -> Option<ExitCode> {
             _ => return Some(usage_error("usage: shiki help [COMMAND | --all]")),
         },
         [first, rest @ ..] if help::is_command(first) && asked(rest) => first.as_str(),
+        [first, rest @ ..] if !first.starts_with('-') && asked(rest) => {
+            let hint = shiki_syntax::suggest::did_you_mean(first, help::COMMANDS.iter().copied());
+            return Some(usage_error(&format!("unknown command '{first}'{hint}")));
+        }
         _ => return None,
     };
     match help::render_command(cmd) {
@@ -908,10 +917,6 @@ fn command() -> ExitCode {
                 value => return invalid_value("--format", value.as_deref(), &["json"]),
             },
             "--format=json" => json = true,
-            "-h" | "--help" => {
-                println!("{}", help::render_overview());
-                return ExitCode::SUCCESS;
-            }
             "-V" | "--version" if !show_version => show_version = true,
             "-v" | "--verbose" if !verbose => verbose = true,
             "--json" if !version_json => version_json = true,

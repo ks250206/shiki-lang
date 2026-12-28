@@ -9,7 +9,7 @@ function withOverrides(overrides) {
   return path => (Object.hasOwn(overrides, path) ? overrides[path] : realRead(path))
 }
 
-test('repository CLI reference matches help.rs metadata, main.rs parsed flags, and explain()', () => {
+test('repository CLI reference matches help.rs metadata, dispatchers, delegated parsers, and explain()', () => {
   assert.deepEqual(checkCliReference(), [])
 })
 
@@ -17,6 +17,79 @@ test('detects missing parsed flag in help.rs metadata', () => {
   const helpRs = realRead('crates/shiki-cli/src/help.rs').replaceAll('--webgpu', '--removed-gpu-flag')
   const errors = checkCliReference({ read: withOverrides({ 'crates/shiki-cli/src/help.rs': helpRs }) })
   assert.ok(errors.some(e => e.includes('--webgpu') && e.includes('help metadata')), errors.join('\n'))
+})
+
+test('detects deleting an implemented command (fuzz) from help.rs and both docs', () => {
+  const helpRs = realRead('crates/shiki-cli/src/help.rs').replace(
+    /\s*CommandSpec\s*\{\s*name:\s*"fuzz",[\s\S]*?extra:\s*&\[\],\s*\},/,
+    '',
+  )
+  const jaCli = realRead('docs/src/content/docs/reference/cli.md').replaceAll('shiki fuzz', 'shiki removed-cmd')
+  const enCli = realRead('docs/src/content/docs/en/reference/cli.md').replaceAll('shiki fuzz', 'shiki removed-cmd')
+  const errors = checkCliReference({
+    read: withOverrides({
+      'crates/shiki-cli/src/help.rs': helpRs,
+      'docs/src/content/docs/reference/cli.md': jaCli,
+      'docs/src/content/docs/en/reference/cli.md': enCli,
+    }),
+  })
+  assert.ok(
+    errors.some(e => e.includes("dispatched command 'fuzz'") && e.includes('COMMAND_SPECS')),
+    errors.join('\n'),
+  )
+})
+
+test('detects dropping a delegated flag (--impls in show) from help.rs and both docs', () => {
+  const helpRs = realRead('crates/shiki-cli/src/help.rs')
+    .replace('shiki show NAME [--impls] [--json]', 'shiki show NAME [--json]')
+    .replace(/\s*OptionSpec\s*\{\s*flags:\s*"--impls",[\s\S]*?\},/, '')
+  const jaCli = realRead('docs/src/content/docs/reference/cli.md').replaceAll('--impls', '--removed-impls')
+  const enCli = realRead('docs/src/content/docs/en/reference/cli.md').replaceAll('--impls', '--removed-impls')
+  const errors = checkCliReference({
+    read: withOverrides({
+      'crates/shiki-cli/src/help.rs': helpRs,
+      'docs/src/content/docs/reference/cli.md': jaCli,
+      'docs/src/content/docs/en/reference/cli.md': enCli,
+    }),
+  })
+  assert.ok(
+    errors.some(e => e.includes('delegated flag --impls') && e.includes('show.rs')),
+    errors.join('\n'),
+  )
+})
+
+test('rejects unsupported raw string literal in OptionSpec flags', () => {
+  const helpRs = realRead('crates/shiki-cli/src/help.rs').replace('flags: "--impls",', 'flags: r"--impls",')
+  assert.throws(
+    () => checkCliReference({ read: withOverrides({ 'crates/shiki-cli/src/help.rs': helpRs }) }),
+    /raw string literal/,
+  )
+})
+
+test('rejects non-literal const identifier in OptionSpec flags and usage slice', () => {
+  const helpConstFlag = realRead('crates/shiki-cli/src/help.rs').replace('flags: "--impls",', 'flags: IMPLS_FLAG,')
+  assert.throws(
+    () => checkCliReference({ read: withOverrides({ 'crates/shiki-cli/src/help.rs': helpConstFlag }) }),
+    /expected plain string literal/,
+  )
+
+  const helpRawUsage = realRead('crates/shiki-cli/src/help.rs').replace(
+    'usage: &["shiki show NAME [--impls] [--json]"],',
+    'usage: &[r"shiki show NAME [--impls] [--json]"],',
+  )
+  assert.throws(
+    () => checkCliReference({ read: withOverrides({ 'crates/shiki-cli/src/help.rs': helpRawUsage }) }),
+    /raw string literal/,
+  )
+
+  const helpConstUsage = realRead('crates/shiki-cli/src/help.rs').replace(
+    'usage: &["shiki show NAME [--impls] [--json]"],',
+    'usage: &[SHOW_USAGE],',
+  )
+  assert.throws(
+    () => checkCliReference({ read: withOverrides({ 'crates/shiki-cli/src/help.rs': helpConstUsage }) }),
+    /expected plain string literal/,
+  )
 })
 
 test('detects usage flag missing from per-command options in help.rs', () => {
