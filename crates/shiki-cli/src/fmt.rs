@@ -418,6 +418,7 @@ fn run_workspace_fmt(
 pub fn command(args: &[String]) -> ExitCode {
     let mut check = false;
     let mut stdout = false;
+    #[cfg(not(target_family = "wasm"))]
     let mut stdin_dash = false;
     let mut json = false;
     #[cfg(not(target_family = "wasm"))]
@@ -439,7 +440,10 @@ pub fn command(args: &[String]) -> ExitCode {
             },
             "--format=json" => json = true,
             "-" => {
-                stdin_dash = true;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    stdin_dash = true;
+                }
                 stdout = true;
                 positional.push("-");
             }

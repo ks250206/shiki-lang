@@ -2522,6 +2522,7 @@ pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static s
 /// Package-wide Stage 0-only classification across a slice of `(key, source)` pairs.
 /// Handles cross-module `local` affine borrows even when either the defining or
 /// importing module contains Stage 2 syntax such as `f"..."` interpolations.
+#[cfg(any(not(target_family = "wasm"), test))]
 pub fn stage0_only_reason_for_sources(
     sources: &[(String, String)],
     guidance: Guidance,

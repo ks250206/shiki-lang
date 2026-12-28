@@ -2,10 +2,9 @@
 // them in the same way.
 /// The other computing builtins, which only the Wasm targets call (#643).
 /// Native archives keep one provider per domain (ADR 0313).
-#[cfg(all(
-    feature = "binary",
-    feature = "crypto",
-    any(target_family = "wasm", test)
+#[cfg(any(
+    all(feature = "wasm-binary", target_family = "wasm"),
+    all(feature = "binary", feature = "crypto", test)
 ))]
 #[path = "../../../shiki-interpreter/src/standard/binary.rs"]
 pub(super) mod binary;
@@ -79,10 +78,9 @@ mod sparse;
 pub(super) mod tiff;
 #[cfg(all(feature = "exact", any(target_family = "wasm", test)))]
 use crate::interval_math;
-#[cfg(all(
-    feature = "binary",
-    feature = "crypto",
-    any(target_family = "wasm", test)
+#[cfg(any(
+    all(feature = "wasm-binary", target_family = "wasm"),
+    all(feature = "binary", feature = "crypto", test)
 ))]
 use common::fixed_bytes;
 #[allow(unused_imports)]
@@ -93,8 +91,10 @@ const PLAYGROUND: bool = false;
 /// WASI reactor so `std.hash` SHA-2 programs do not need `encoding_rs`/`binary`.
 #[cfg(all(
     feature = "crypto",
-    not(feature = "binary"),
-    any(target_family = "wasm", test)
+    any(
+        all(target_family = "wasm", not(feature = "wasm-binary")),
+        all(test, not(feature = "binary"))
+    )
 ))]
 pub(super) fn hash_call(
     name: &str,
@@ -102,9 +102,18 @@ pub(super) fn hash_call(
     span: shiki_syntax::Span,
 ) -> shiki_syntax::Fallible<crate::value::Value> {
     use sha2::{Digest, Sha256, Sha512};
+    fn hex_lower(digest: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(digest.len() * 2);
+        for &b in digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
     let out = match name {
-        "Hash.sha256" => bytes(&args[0]).map(|b| string(hex::encode(Sha256::digest(b)))),
-        "Hash.sha512" => bytes(&args[0]).map(|b| string(hex::encode(Sha512::digest(b)))),
+        "Hash.sha256" => bytes(&args[0]).map(|b| string(hex_lower(&Sha256::digest(b)))),
+        "Hash.sha512" => bytes(&args[0]).map(|b| string(hex_lower(&Sha512::digest(b)))),
         "Hash.sha256_bytes" => bytes(&args[0]).and_then(|b| array_slice(&Sha256::digest(b))),
         "Hash.sha512_bytes" => bytes(&args[0]).and_then(|b| array_slice(&Sha512::digest(b))),
         _ => Err("unsupported hash operation".into()),

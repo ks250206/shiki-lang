@@ -237,18 +237,36 @@ pub extern "C" fn shiki_provider_v1_alloc(len: usize) -> *mut u8 {
     Box::into_raw(bytes.into_boxed_slice()).cast()
 }
 
-// Packet dispatch works with any single domain feature (for domain-split WASI
-// reactors, ADR 0414) as well as the full provider set.
+// Packet dispatch works with any single domain feature on WASI (for
+// domain-split WASI reactors, ADR 0414), standalone `unicode`, or the full
+// native provider set.
 #[cfg(any(
-    feature = "crypto",
-    feature = "pattern",
-    feature = "formats",
-    feature = "calendar",
-    feature = "compress",
-    feature = "raster",
-    feature = "exact",
-    feature = "binary",
-    feature = "science",
-    feature = "unicode"
+    all(
+        any(test, target_os = "wasi"),
+        any(
+            feature = "crypto",
+            feature = "pattern",
+            feature = "formats",
+            feature = "calendar",
+            feature = "compress",
+            feature = "raster",
+            feature = "exact",
+            feature = "binary",
+            feature = "science",
+            feature = "unicode"
+        )
+    ),
+    feature = "unicode",
+    all(
+        feature = "crypto",
+        feature = "pattern",
+        feature = "formats",
+        feature = "calendar",
+        feature = "compress",
+        feature = "raster",
+        feature = "exact",
+        feature = "binary",
+        feature = "science"
+    )
 ))]
 mod packet;

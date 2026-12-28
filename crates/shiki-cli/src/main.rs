@@ -80,6 +80,7 @@ struct Project {
     /// every module in it.
     source: Option<String>,
     /// A single file run on its own, outside any package it may sit in.
+    #[cfg(not(target_family = "wasm"))]
     loose: bool,
     /// The modules of the entry's package that `check` and `test` load
     /// besides those its imports reach.
@@ -108,6 +109,7 @@ impl Project {
                 registry: false,
             }],
             source: None,
+            #[cfg(not(target_family = "wasm"))]
             loose: true,
             extra: vec![],
             generated: Default::default(),
@@ -3557,6 +3559,8 @@ fn execute(
     ),
     tests: &testing::Options,
 ) -> Fallible<ExitCode> {
+    #[cfg(target_family = "wasm")]
+    let _ = (contract, explain);
     #[cfg(not(target_family = "wasm"))]
     let _recording = (cmd == "profile").then(allocations::start);
     #[cfg(not(target_family = "wasm"))]
@@ -3647,6 +3651,7 @@ fn execute(
     };
     if all {
         let mut status = ExitCode::SUCCESS;
+        #[cfg(not(target_family = "wasm"))]
         let mut diags = Vec::new();
         #[cfg(not(target_family = "wasm"))]
         if cmd == "check"
@@ -3680,9 +3685,7 @@ fn execute(
             diags = collect_diagnostics(result, sources);
         }
         #[cfg(target_family = "wasm")]
-        {
-            diags = collect_diagnostics(result, sources);
-        }
+        let diags = collect_diagnostics(result, sources);
         for mut d in diagnostics.merge(diags, sources) {
             d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];

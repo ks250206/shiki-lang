@@ -79,6 +79,7 @@ pub(crate) struct CountedLoop {
     pub byte_bound: bool,
     /// Checked addition and its stride, paired for the exact latch edge.
     pub(crate) increments: Vec<(ValueId, ValueId)>,
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) dynamic_start: bool,
 }
 
@@ -138,6 +139,7 @@ pub(crate) fn loop_headers(
             continue;
         }
         let mut init = false;
+        #[cfg(not(target_family = "wasm"))]
         let mut dynamic_start = false;
         let mut increments = Vec::new();
         let valid = preds[h].iter().all(|&from| {
@@ -168,13 +170,19 @@ pub(crate) fn loop_headers(
                     {
                         // Only the private latch proves its stride positive.
                         // Another checked addition can re-enter below zero.
-                        dynamic_start |= inclusive;
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            dynamic_start |= inclusive;
+                        }
                         increments.push((v, *stride));
                         true
                     }
                     _ if guard_start => {
                         init = true;
-                        dynamic_start = true;
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            dynamic_start = true;
+                        }
                         true
                     }
                     _ => false,
@@ -200,6 +208,7 @@ pub(crate) fn loop_headers(
                     _ => None,
                 },
                 increments,
+                #[cfg(not(target_family = "wasm"))]
                 dynamic_start,
             });
         }

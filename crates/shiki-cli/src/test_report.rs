@@ -25,8 +25,11 @@ pub(crate) struct Case {
     pub case: Option<usize>,
     pub arguments: Option<String>,
     pub snapshot: bool,
+    #[cfg(not(target_family = "wasm"))]
     pub timeout_ms: Option<u32>,
+    #[cfg(not(target_family = "wasm"))]
     pub ignore: bool,
+    #[cfg(not(target_family = "wasm"))]
     pub skip: bool,
 }
 

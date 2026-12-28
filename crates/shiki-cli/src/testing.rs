@@ -7,8 +7,9 @@ pub(crate) use crate::test_report::*;
 use serde_json::json;
 use shiki_interpreter::{Checked, TestCase, TestOptions};
 use shiki_syntax::{Diagnostic, Fallible, Span};
+#[cfg(not(target_family = "wasm"))]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -306,8 +307,12 @@ fn run_on(
             case: c.case,
             arguments: c.arguments.clone(),
             snapshot: c.snapshot,
+            #[cfg(not(target_family = "wasm"))]
             timeout_ms: c.timeout_ms,
-            ..Case::default()
+            #[cfg(not(target_family = "wasm"))]
+            ignore: false,
+            #[cfg(not(target_family = "wasm"))]
+            skip: false,
         })
         .collect();
     let mut snapshots = Snapshots::default();

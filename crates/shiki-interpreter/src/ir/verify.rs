@@ -118,6 +118,7 @@ impl Unsupported {
     }
 
     /// Cranelift rejected the function which was generated for `span`.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn invalid_clif(span: Span, detail: &str) -> Self {
         Self::bug(bug(span, "Cranelift IR", detail))
     }
