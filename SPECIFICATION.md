@@ -1151,6 +1151,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0462](specification/0462-select-order.md) | `Task.select` は待たずに完了した先頭の枝を選ぶ |
 | [ADR 0463](specification/0463-wasip2-http-body-streaming.md) | WASI 0.2 の HTTP 本文ストリーミング、SSE とプロキシの中断処理 |
 | [ADR 0464](specification/0464-v015-js-core-unification-and-core-budget.md) | v0.14.0 の最終検証と v0.15.0 の JS バックエンドの Core IR 統合・インスタンス削減案 |
+| [ADR 0465](specification/0465-constructor-values-package-views-and-run-policy.md) | 関数値としての列挙子、パッケージ単位の lint・doc、Core 実行での `run --policy`、同名の列挙子の codec |
 
 ## 15. 保留事項
 

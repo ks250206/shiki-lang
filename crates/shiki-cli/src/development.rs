@@ -310,6 +310,12 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut docs = Docs::default();
     let mut lint_reports = Vec::new();
     let mut status = ExitCode::SUCCESS;
+    #[cfg(not(target_family = "wasm"))]
+    let mut views = if matches!(cmd.as_str(), "lint" | "doc") {
+        PackageViews::collect(&projects)
+    } else {
+        PackageViews::default()
+    };
     for project in &projects {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
         let result = read_entry(project).and_then(|original| {
@@ -323,6 +329,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                         &opts,
                         lint_json_dir.then_some(&mut lint_reports),
                         &mut sources,
+                        &mut views,
                     ),
                     "doc" => doc_stage2(
                         project,
@@ -330,6 +337,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                         several.then(|| module_name(project)),
                         &mut docs,
                         &mut sources,
+                        &mut views,
                     ),
                     _ => unreachable!(),
                 };
@@ -485,6 +493,8 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
         let mut member_docs = Docs::default();
         let mut member_ok = true;
         let mut member_error: Option<String> = None;
+        #[cfg(not(target_family = "wasm"))]
+        let mut views = PackageViews::collect(&projects);
 
         for project in &projects {
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
@@ -499,6 +509,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
                             opts,
                             opts.json.then_some(&mut member_lint_reports),
                             &mut sources,
+                            &mut views,
                         ),
                         "doc" => doc_stage2(
                             project,
@@ -506,6 +517,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
                             several.then(|| module_name(project)),
                             &mut member_docs,
                             &mut sources,
+                            &mut views,
                         ),
                         _ => unreachable!(),
                     };
@@ -2130,6 +2142,122 @@ fn first_stage2_error(
     None
 }
 
+/// Results that one analysis gave for several modules of a package (ADR 0465).
+/// A module is checked together with everything it imports, so analyzing each
+/// module of a package on its own checks the shared ones again every time.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct PackageViews(
+    std::collections::HashMap<
+        String,
+        (
+            Vec<crate::stage2_query::AnalysisModuleInput>,
+            crate::stage2_query::AnalysisView,
+        ),
+    >,
+);
+
+#[cfg(not(target_family = "wasm"))]
+impl PackageViews {
+    /// Any failure leaves the module out: its own analysis reports it.
+    fn collect(projects: &[Project]) -> Self {
+        let mut out = Self::default();
+        if projects.len() < 2 || crate::frontend::primary() != "stage2" {
+            return out;
+        }
+        let mut graphs = Vec::new();
+        for project in projects.iter().filter(|p| p.source.is_none()) {
+            let Ok(source) = read_entry(project) else {
+                continue;
+            };
+            let path = project.entry.display().to_string();
+            graphs.push(super::gather_analysis_modules(project, &path, source));
+        }
+        // An entry that imports every module needs one analysis. Modules that
+        // cannot meet in one program, such as two scripts with the same
+        // `impl`, still share the analysis of a module that imports them.
+        if let Some(root) = Self::importer(projects) {
+            graphs = out.analyze(root, graphs);
+        }
+        graphs.sort_by_key(|g| std::cmp::Reverse(g.len()));
+        while graphs.len() > 1 {
+            let before = graphs.len();
+            let root = graphs[0].clone();
+            graphs = out.analyze(root, graphs);
+            if graphs.len() == before {
+                graphs.remove(0);
+            }
+        }
+        out
+    }
+
+    /// The modules of an entry that imports each project by its path.
+    fn importer(projects: &[Project]) -> Option<Vec<crate::stage2_query::AnalysisModuleInput>> {
+        let host = projects.iter().find(|p| p.source.is_none())?;
+        let mut source = String::new();
+        for project in projects {
+            let name = module_name(project);
+            let line = format!("import {name} as module_{}\n", source.len());
+            if project.packages[0].src == host.packages[0].src
+                && host.module_file(0, &name) == project.entry
+                && crate::imports::parse_imports(&line)
+                    .is_ok_and(|found| found.len() == 1 && found[0].path == name)
+            {
+                source += &line;
+            }
+        }
+        Some(super::gather_analysis_modules(host, "<package>", source))
+    }
+
+    /// Analyze `root` for each of `graphs` that it contains and return the others.
+    fn analyze(
+        &mut self,
+        root: Vec<crate::stage2_query::AnalysisModuleInput>,
+        graphs: Vec<Vec<crate::stage2_query::AnalysisModuleInput>>,
+    ) -> Vec<Vec<crate::stage2_query::AnalysisModuleInput>> {
+        let at: std::collections::HashMap<&str, usize> = root
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.path.as_str(), i))
+            .collect();
+        let (covered, rest): (Vec<_>, Vec<_>) = graphs.into_iter().partition(|g| {
+            g.iter().all(|m| {
+                at.get(m.path.as_str())
+                    .is_some_and(|&i| root[i].source == m.source)
+            })
+        });
+        if covered.len() < 2 {
+            return [covered, rest].concat();
+        }
+        let files: Vec<_> = covered.iter().map(|g| at[g[0].path.as_str()]).collect();
+        let request = crate::stage2_query::AnalysisRequest {
+            document_version: 0,
+            graph_generation: 0,
+            modules: root,
+        };
+        let views = match crate::stage2_query::query_views(&request, &files) {
+            Ok(response) => response.views,
+            _ => vec![],
+        };
+        if views.is_empty() {
+            return [covered, rest].concat();
+        }
+        for (graph, view) in covered.into_iter().zip(views) {
+            self.0.insert(graph[0].path.clone(), (graph, view));
+        }
+        rest
+    }
+
+    /// `--fix` may have changed a module since: then the result is stale.
+    fn take(
+        &mut self,
+        modules: &[crate::stage2_query::AnalysisModuleInput],
+    ) -> Option<crate::stage2_query::AnalysisView> {
+        let (graph, view) = self.0.remove(&modules.first()?.path)?;
+        (graph == modules).then_some(view)
+    }
+}
+
 /// Collect lint warnings emitted directly by Stage 2 (`analysis` query API).
 /// Rust handles only `// shiki-allow` suppression, `[lint]` severity config,
 /// atomic UTF-8 fix span validation & refusal, and display — never lint rule
@@ -2140,6 +2268,7 @@ fn stage2_warnings_from_modules(
     modules: Vec<crate::stage2_query::AnalysisModuleInput>,
     original: &str,
     sources: &mut Vec<(String, String)>,
+    view: Option<crate::stage2_query::AnalysisView>,
 ) -> Fallible<(Vec<Finding>, Option<Diagnostic>)> {
     if modules.is_empty() {
         return Ok((vec![], None));
@@ -2148,26 +2277,33 @@ fn stage2_warnings_from_modules(
     for m in &modules {
         sources.push((m.path.clone(), m.source.clone()));
     }
-    let req = crate::stage2_query::AnalysisRequest {
-        document_version: 0,
-        graph_generation: 0,
-        modules,
+    let diagnostics = match view {
+        Some(view) => view.diagnostics,
+        None => {
+            let req = crate::stage2_query::AnalysisRequest {
+                document_version: 0,
+                graph_generation: 0,
+                modules,
+            };
+            crate::stage2_query::query_analysis(&req)
+                .map_err(|err| {
+                    Diagnostic::new(
+                        "SHK-B001",
+                        Span::default(),
+                        format!("Stage 2 analysis query failed during `shiki lint`: {err}"),
+                    )
+                })?
+                .diagnostics
+        }
     };
-    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
-        Diagnostic::new(
-            "SHK-B001",
-            Span::default(),
-            format!("Stage 2 analysis query failed during `shiki lint`: {err}"),
-        )
-    })?;
-    let mut first_error = first_stage2_error(&resp.diagnostics, sources);
+    let mut first_error = first_stage2_error(&diagnostics, sources);
     if let Some(e) = &mut first_error {
         e.message = project.user_names(&e.message);
     }
     let ranges = line_ranges(original);
     let list = suppressions(original);
     let mut out = Vec::new();
-    for diag in resp.diagnostics {
+    for diag in diagnostics {
         if diag.severity != "warning" {
             continue;
         }
@@ -2852,7 +2988,7 @@ fn recheck_stage2_candidate(
     let step_modules = super::gather_analysis_modules(project, entry_path, candidate.to_owned());
     let mut step_sources = Vec::new();
     let (mut next_found, step_err) =
-        stage2_warnings_from_modules(project, step_modules, candidate, &mut step_sources)?;
+        stage2_warnings_from_modules(project, step_modules, candidate, &mut step_sources, None)?;
     if let Some(err) = step_err {
         return Ok(Err(err));
     }
@@ -2877,11 +3013,14 @@ fn lint_stage2(
     o: &Options,
     collect: Option<&mut Vec<serde_json::Value>>,
     sources: &mut Vec<(String, String)>,
+    views: &mut PackageViews,
 ) -> Fallible<bool> {
     let path = &project.entry;
     let entry_path = path.display().to_string();
     let modules = super::gather_analysis_modules(project, &entry_path, original.to_owned());
-    let (mut found, first_err) = stage2_warnings_from_modules(project, modules, original, sources)?;
+    let view = views.take(&modules);
+    let (mut found, first_err) =
+        stage2_warnings_from_modules(project, modules, original, sources, view)?;
     if let Some(err) = first_err {
         return Err(err);
     }
@@ -3169,6 +3308,7 @@ fn doc_stage2(
     module: Option<String>,
     docs: &mut Docs,
     sources: &mut Vec<(String, String)>,
+    views: &mut PackageViews,
 ) -> Fallible<bool> {
     let entry_path = project.entry.display().to_string();
     let is_bundled_std = project.source.is_some() && entry_path.starts_with("std.");
@@ -3185,23 +3325,29 @@ fn doc_stage2(
     for m in &modules {
         sources.push((m.path.clone(), m.source.clone()));
     }
-    let req = crate::stage2_query::AnalysisRequest {
-        document_version: 0,
-        graph_generation: 0,
-        modules,
+    let (diagnostics, docs_found) = match views.take(&modules) {
+        Some(view) => (view.diagnostics, view.docs),
+        None => {
+            let req = crate::stage2_query::AnalysisRequest {
+                document_version: 0,
+                graph_generation: 0,
+                modules,
+            };
+            let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
+                Diagnostic::new(
+                    "SHK-B001",
+                    Span::default(),
+                    format!("Stage 2 analysis query failed during `shiki doc`: {err}"),
+                )
+            })?;
+            (resp.diagnostics, resp.docs)
+        }
     };
-    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
-        Diagnostic::new(
-            "SHK-B001",
-            Span::default(),
-            format!("Stage 2 analysis query failed during `shiki doc`: {err}"),
-        )
-    })?;
-    if let Some(err) = first_stage2_error(&resp.diagnostics, sources) {
+    if let Some(err) = first_stage2_error(&diagnostics, sources) {
         return Err(err);
     }
     let judgments = verify_stage2_proofs(sources)?;
-    let mut stage2_docs = resp.docs.ok_or_else(|| {
+    let mut stage2_docs = docs_found.ok_or_else(|| {
         Diagnostic::new(
             "SHK-B001",
             Span::default(),

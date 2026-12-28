@@ -439,16 +439,48 @@ fn requires_stage2_conflict_and_fail_closed_routing() {
     assert_eq!(row["actualRoute"], "unsupported", "{row}");
     assert_eq!(row["reason"], "legacy_pipeline_unsupported", "{row}");
 
-    // 3. `--policy` on default interpreter `run` must NOT fall back to Stage 0
+    // 3. `--policy` on default interpreter `run` executes the same Core, and
+    // must NOT fall back to Stage 0 (ADR 0465).
+    let trace = dir.path().join("policy.jsonl");
+    let mut cmd = shiki_cmd(dir.path(), stage.as_deref());
+    cmd.env("SHIKI_PIPELINE_TRACE", &trace)
+        .args(["run", "--policy", "policy.json", "main.shiki"]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+    let row: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+    assert_eq!(row["actualRoute"], "core", "{row}");
+
+    // An invalid policy stops the program before it runs.
+    fs::write(dir.path().join("broken.json"), "{").unwrap();
+    for name in ["broken.json", "absent.json"] {
+        let out = run_stage2(dir.path(), &stage, &["run", "--policy", name, "main.shiki"]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("SHK-I005"), "{name}: {stderr}");
+    }
+
+    // A policy grants nothing that Core execution cannot perform.
+    fs::write(dir.path().join("input.txt"), "secret").unwrap();
+    fs::write(
+        dir.path().join("files.json"),
+        r#"{"files":{"root":".","allow":["input.txt"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("reads.shiki"),
+        "import dynlib\nasync fn main() effects { Async, Console, FileSystem } {\n  println(dynlib.compute(35))\n  println(await Fs.read_text(\"input.txt\"))\n}\n",
+    )
+    .unwrap();
     let out = run_stage2(
         dir.path(),
         &stage,
-        &["run", "--policy", "policy.json", "main.shiki"],
+        &["run", "--policy", "files.json", "reads.shiki"],
     );
-    assert!(!out.status.success(), "--policy on default run must fail");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("SHK-B001") && stderr.contains("--policy"),
+        stderr.contains("SHK-B001") && stderr.contains("--target native"),
         "{stderr}"
     );
 

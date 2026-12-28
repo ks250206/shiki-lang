@@ -1888,3 +1888,118 @@ fn stage2_lint_and_doc_keep_a_nested_lib_directory_of_a_transitive_dependency() 
         }
     }
 }
+
+/// One analysis serves every module that it contains (ADR 0465). The result
+/// for a module must be the one that its own analysis gives.
+#[test]
+fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path();
+    write_pkg(
+        pkg,
+        "[package]\nname = \"views\"\nversion = \"0.1.0\"\n",
+        &[
+            (
+                "lib.shiki",
+                "module views\npub import base.{Point, origin}\nimport shapes\n/// Count.\npub fn count(p: Point, spare: Int) -> Int { shapes.area(p) }\n",
+            ),
+            (
+                "base.shiki",
+                "module base\n/// 日本語の点。\npub struct Point { pub x: Int, y: Int }\n/// Zero.\npub fn origin() -> Point { Point { x: 0, y: 0 } }\npub fn y(p: Point) -> Int { let unused = 1\n  p.y }\nfn dead() -> Int { 1 }\n",
+            ),
+            (
+                "shapes.shiki",
+                "module shapes\nimport base\nimport base.{Point, origin}\nfn fallible() -> Result[Int, String] { Ok(1) }\n/// Area.\npub fn area(p: Point) -> Int {\n  let mut n = p.x\n  fallible()\n  n * base.y(p)\n}\n",
+            ),
+            // No other module imports this one.
+            (
+                "alone.shiki",
+                "module alone\npub fn one(n: Int) -> Int { 1 }\n",
+            ),
+        ],
+    );
+    fs::create_dir_all(pkg.join("tests")).unwrap();
+    fs::write(
+        pkg.join("tests/all.shiki"),
+        "import base\n@test fn zero() { let extra = 1\n  assert base.y(base.origin()) == 0 }\n",
+    )
+    .unwrap();
+
+    let json = |args: &[&str]| -> Value {
+        let out = run_stage2(pkg, &stage, args);
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {out:?}"))
+    };
+    let whole = json(&["lint", "--format=json", "."]);
+    let files = whole["files"].as_array().unwrap();
+    assert!(files.len() >= 4, "{whole}");
+    let mut codes = Vec::new();
+    for file in files {
+        let path = file["path"].as_str().unwrap();
+        assert_eq!(*file, json(&["lint", "--format=json", path]), "{path}");
+        codes.extend(
+            file["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["code"].as_str().unwrap().to_owned()),
+        );
+    }
+    for code in [
+        "SHK-W001", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W011",
+    ] {
+        assert!(codes.iter().any(|c| c == code), "{code}: {codes:?}");
+    }
+
+    let docs = json(&["doc", "--format=json", "."]);
+    for name in ["lib", "base", "shapes", "alone"] {
+        let path = format!("src/{name}.shiki");
+        let own = json(&["doc", "--format=json", &path]);
+        for kind in ["functions", "types", "constants", "reexports"] {
+            for item in own[kind].as_array().unwrap() {
+                let found = docs[kind].as_array().unwrap().iter().any(|d| {
+                    item.as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(key, value)| d.get(key) == Some(value))
+                });
+                assert!(found, "{path} {kind}: {item}\n{docs}");
+            }
+        }
+    }
+
+    // A fix changes a module that a later one imports: its result is stale.
+    run_stage2(pkg, &stage, &["lint", "--fix", "."]);
+    let fixed = json(&["lint", "--format=json", "."]);
+    for file in fixed["files"].as_array().unwrap() {
+        let path = file["path"].as_str().unwrap();
+        assert_eq!(*file, json(&["lint", "--format=json", path]), "{path}");
+        assert!(
+            file["diagnostics"].as_array().unwrap().iter().all(|d| {
+                !["SHK-W001", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W011"]
+                    .contains(&d["code"].as_str().unwrap())
+            }),
+            "{file}"
+        );
+    }
+
+    // An error stays with the modules that see it.
+    fs::write(
+        pkg.join("src/shapes.shiki"),
+        "module shapes\nimport base.{Point}\npub fn area(p: Point) -> Int { p.x + true }\n",
+    )
+    .unwrap();
+    let broken = json(&["lint", "--format=json", "."]);
+    for file in broken["files"].as_array().unwrap() {
+        let failed =
+            file["diagnostics"].as_array().unwrap().iter().any(|d| {
+                d["severity"] == "error" && d["code"].as_str().unwrap().starts_with("SHK-T")
+            });
+        let path = file["path"].as_str().unwrap();
+        let sees = path.ends_with("shapes.shiki") || path.ends_with("lib.shiki");
+        assert_eq!(failed, sees, "{file}");
+    }
+}

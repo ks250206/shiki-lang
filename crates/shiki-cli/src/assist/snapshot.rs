@@ -732,6 +732,7 @@ mod tests {
         let call_start = src.find("mk_hole").unwrap();
         let call_end = call_start + "mk_hole!()".len();
         let resp = AnalysisResponse {
+            views: vec![],
             lookup: None,
             docs: None,
             editor: None,

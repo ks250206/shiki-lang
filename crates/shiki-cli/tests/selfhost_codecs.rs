@@ -1692,3 +1692,44 @@ fn main() effects { Console } {
 "#,
     );
 }
+
+/// The tree names a tag that two enums of a module declare `Enum@Tag`.
+#[test]
+fn enums_with_the_same_tags_have_codecs() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "shared_tags",
+        r#"
+enum Plain { Off, Float(F64), Both(Int, String), Named { low: Int } }
+enum Other { Off, Float { low: F64 }, Both(Int), Named(String) }
+@serde(tag = "kind")
+enum Inner { Off, Named { low: Int } }
+@serde(tag = "kind", content = "data")
+enum Beside { Off, Float(F64), Both(Int, String), Named { low: Int } }
+@serde(untagged)
+enum Bare { Float(F64), Named(String), Both(Int, String) }
+@serde(rename_all = "snake_case", unit = "string")
+enum Word { Off, Both }
+struct All { a: Array[Plain], b: Array[Other], c: Array[Inner], d: Array[Beside], e: Array[Bare], f: Array[Word] }
+fn main() effects { Console } {
+  let all = All {
+    a: [Plain.Off, Plain.Float(1.5), Plain.Both(1, "x"), Plain.Named { low: 2 }],
+    b: [Other.Off, Other.Float { low: 0.5 }, Other.Both(3), Other.Named("n")],
+    c: [Inner.Off, Inner.Named { low: 4 }],
+    d: [Beside.Off, Beside.Float(2.5), Beside.Both(5, "y"), Beside.Named { low: 6 }],
+    e: [Bare.Float(3.5), Bare.Named("m"), Bare.Both(7, "z")],
+    f: [Word.Off, Word.Both],
+  }
+  let json = Json.encode(all).unwrap()
+  println(json)
+  let back: Result[All, String] = Json.decode(json)
+  println(back)
+  let wrong: Result[Plain, String] = Json.decode("{\"Missing\":1}")
+  println(wrong)
+}
+"#,
+    );
+}

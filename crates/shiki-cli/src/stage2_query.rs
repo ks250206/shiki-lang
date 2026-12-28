@@ -345,6 +345,18 @@ pub struct AnalysisResponse {
     pub docs: Option<AnalysisDocs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup: Option<Lookup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<AnalysisView>,
+}
+
+/// The lints and the documentation of one module of the request, with the
+/// spans that a request with this module first returns: its file is 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisView {
+    pub file: usize,
+    pub diagnostics: Vec<AnalysisDiagnostic>,
+    pub docs: Option<AnalysisDocs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,6 +725,33 @@ pub fn query_analysis(request: &AnalysisRequest) -> Result<AnalysisResponse, Que
     let input = build_analysis_input(request)?;
     let raw = invoke_query("analysis", input)?;
     parse_analysis_response(&raw, request.document_version, request.graph_generation)
+}
+
+/// Lint and document several modules of one request, checked once (ADR 0465).
+/// `views` is empty if the package has an error. The extra header field makes
+/// old backends reject the request by arity.
+pub fn query_views(
+    request: &AnalysisRequest,
+    files: &[usize],
+) -> Result<AnalysisResponse, QueryError> {
+    let mut input = build_analysis_input(request)?;
+    let list: Vec<String> = files.iter().map(usize::to_string).collect();
+    input.insert(3, format!("\0views={}", list.join(",")));
+    let raw = invoke_query("analysis", input)?;
+    let response =
+        parse_analysis_response(&raw, request.document_version, request.graph_generation)?;
+    if !response.views.is_empty()
+        && !response
+            .views
+            .iter()
+            .map(|v| v.file)
+            .eq(files.iter().copied())
+    {
+        return Err(QueryError::Transport(
+            "Stage 2 analysis answered for other modules than requested".into(),
+        ));
+    }
+    Ok(response)
 }
 
 /// Request the lookup projection instead of lint and documentation extraction.
