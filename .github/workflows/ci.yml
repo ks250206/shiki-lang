@@ -58,10 +58,13 @@ jobs:
       - run: python3 -B scripts/test_cleanroom_e2e.py
       - run: python3 -B scripts/test_stage0_freeze.py
       - run: python3 scripts/check_stage0_freeze.py
+      - run: python3 -B scripts/test_check_spec_links.py
       - run: python3 scripts/check_spec_links.py
       - run: python3 -B scripts/test_version_sync.py
       - run: python3 scripts/wasm_matrix.py check --report --no-fallback
       - run: python3 -B scripts/test_wasm_matrix.py
+      - run: python3 -B scripts/test_bench_v012.py
+      - run: python3 -B scripts/test_practical_harness.py
       - run: node scripts/check_target_support.mjs
       - run: node --test scripts/test_target_support.mjs
       - run: python3 scripts/update_readme.py && git diff --exit-code README.md README.ja.md
@@ -861,7 +864,18 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
-      - run: cargo +stable nextest run --workspace --locked --partition hash:${{ matrix.shard }} -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
+      - name: Run the tests of this shard
+        run: |
+          python3 -B scripts/shard_tests.py run --name rust --shard ${{ matrix.shard }} \
+            --report "target/test-shards/rust-${{ strategy.job-index }}.json" -- \
+            --workspace --locked \
+            -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-test-shard-rust-${{ strategy.job-index }}
+          path: target/test-shards/*.json
+          if-no-files-found: ignore
       - if: matrix.shard == '1/2'
         run: cargo +stable test --workspace --locked --doc
       - if: matrix.shard == '1/2'
@@ -986,7 +1000,7 @@ jobs:
 
   # Each test of the time-based suites ran in exactly one shard (ADR 0461).
   test-shards-gate:
-    needs: [scope, release, selfhost, backends]
+    needs: [scope, rust, release, selfhost, backends]
     if: ${{ !cancelled() && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1001,7 +1015,7 @@ jobs:
         env:
           SELFHOST: ${{ needs.scope.outputs.selfhost }}
         run: |
-          expect=(--expect release=3)
+          expect=(--expect rust=2 --expect release=3)
           if [ "$SELFHOST" = "true" ]; then
             expect+=(--expect selfhost=12 --expect backends=4)
           fi
@@ -1309,7 +1323,9 @@ jobs:
         with:
           name: shiki-stage2-artifacts
           path: dist/stage2
-      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
+      # 256 codegen units like the writer of the cache, or no dependency is a hit. release.yml builds
+      # what a tag ships with 16 (ADR 0461).
+      - run: python scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
@@ -1317,6 +1333,47 @@ jobs:
           if-no-files-found: error
 
   candidate-linux:
+    needs: [scope, package-linux]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+      - name: Use the packaged CLI for benchmarks
+        run: |
+          unzip -jo target/candidate/shiki-*.zip '*/shiki' -d target/release
+          chmod +x target/release/shiki
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Test the ZIP in an empty network namespace
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 /usr/bin/python3 scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target x86_64-unknown-linux-gnu
+      - name: Verify array workloads, timings and allocation budgets
+        run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
+      - name: Check the LangArena port against its small inputs
+        run: TARGET=interpreter benchmarks/langarena/test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-array-performance
+          path: array-performance.json
+          if-no-files-found: warn
+
+  # Conformance of the packaged CLI. Its report is an input of `guide` and `pages`. Only `guide`
+  # stops waiting for the cleanroom and benchmark steps of `candidate-linux`. `pages` waits for
+  # both jobs (ADR 0461).
+  conformance:
     needs: [scope, package-linux]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
@@ -1362,26 +1419,11 @@ jobs:
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
           path: target/candidate
-      - name: Use the packaged CLI for benchmarks and conformance
+      - name: Use the packaged CLI
         run: |
           # A baseline build may have left its own shiki in target/release.
           unzip -jo target/candidate/shiki-*.zip '*/shiki' -d target/release
           chmod +x target/release/shiki
-      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
-      - name: Test the ZIP in an empty network namespace
-        run: |
-          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
-            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 /usr/bin/python3 scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target x86_64-unknown-linux-gnu
-      - name: Verify array workloads, timings and allocation budgets
-        run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
-      - name: Check the LangArena port against its small inputs
-        run: TARGET=interpreter benchmarks/langarena/test
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: shiki-array-performance
-          path: array-performance.json
-          if-no-files-found: warn
       - name: Run direct WASI Preview 1 and WASI 0.2 conformance with the packaged CLI
         run: python scripts/conformance.py --cli target/release/shiki
       - name: Detect silent fallback from the Core pipeline (ADR 0262)
@@ -1750,7 +1792,7 @@ jobs:
           if-no-files-found: error
 
   guide:
-    needs: [scope, editor, package-linux, candidate-linux, audit]
+    needs: [scope, editor, package-linux, conformance, audit]
     if: >-
       github.event_name == 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
@@ -1758,7 +1800,7 @@ jobs:
       && needs.scope.outputs.guide == 'true'
       && (needs.scope.outputs.selfhost != 'true'
           || needs.scope.outputs.draft == 'true'
-          || (needs.package-linux.result == 'success' && needs.candidate-linux.result == 'success'))
+          || (needs.package-linux.result == 'success' && needs.conformance.result == 'success'))
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -1814,13 +1856,14 @@ jobs:
   # Non-gating Pages build and deployment artifact job (excluded from `ci-required`).
   # Designated writer for `docs-pages` rust-cache on main.
   pages:
-    needs: [scope, editor, selfhost-fixed-point, package-linux, candidate-linux, candidate-macos, candidate-windows, audit]
+    needs: [scope, editor, selfhost-fixed-point, package-linux, candidate-linux, conformance, candidate-macos, candidate-windows, audit]
     if: >-
       github.event_name != 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
       && needs.scope.outputs.docs_only != 'true' && needs.package-linux.result == 'success'
       && needs.selfhost-fixed-point.result == 'success' && needs.candidate-linux.result == 'success'
+      && needs.conformance.result == 'success'
       && needs.candidate-macos.result == 'success' && needs.candidate-windows.result == 'success'
     env:
       SHIKI_BASE: /shiki-lang/
@@ -1900,6 +1943,7 @@ jobs:
       - component-helper
       - package-linux
       - candidate-linux
+      - conformance
       - candidate-prepare-windows
       - candidate-windows
       - candidate-macos

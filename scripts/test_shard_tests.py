@@ -4,6 +4,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import shard_tests as shards
 
@@ -71,11 +72,27 @@ class Plan(unittest.TestCase):
         self.assertEqual(shards.blend(reports, {"b x": 20, "b gone": 9}), {"b x": 30.0, "b new": 8.0})
 
     def test_recorded_durations(self):
-        data = json.loads(shards.DURATIONS.read_text("utf-8"))
-        self.assertTrue(data)
-        for name, seconds in data.items():
-            self.assertRegex(name, r"^\S+ \S+$")
-            self.assertGreater(seconds, shards.DEFAULT_SECONDS)
+        for path in (shards.DURATIONS, shards.DEV_DURATIONS):
+            data = json.loads(path.read_text("utf-8"))
+            self.assertTrue(data)
+            for name, seconds in data.items():
+                self.assertRegex(name, r"^\S+ \S+$")
+                self.assertGreater(seconds, shards.DEFAULT_SECONDS)
+
+    def test_times_of_the_development_profile_are_recorded_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            optimized, dev = Path(tmp) / "optimized.json", Path(tmp) / "dev.json"
+            optimized.write_text('{"b x": 10}')
+            dev.write_text('{"b x": 30}')
+            paths = []
+            for suite, seconds in (("rust", 50.0), ("release", 20.0)):
+                paths.append(Path(tmp) / f"{suite}-0.json")
+                paths[-1].write_text(json.dumps({"suite": suite, "seconds": {"b x": seconds}}))
+            with patch.object(shards, "DURATIONS", optimized), patch.object(shards, "DEV_DURATIONS", dev):
+                self.assertEqual(shards.main(["durations", str(paths[0])]), 0)
+                self.assertEqual([json.loads(p.read_text()) for p in (optimized, dev)], [{"b x": 10}, {"b x": 40}])
+                self.assertEqual(shards.main(["durations", str(paths[1])]), 0)
+                self.assertEqual([json.loads(p.read_text()) for p in (optimized, dev)], [{"b x": 15}, {"b x": 40}])
 
 
 class Gate(unittest.TestCase):

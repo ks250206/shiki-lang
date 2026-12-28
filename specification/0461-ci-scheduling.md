@@ -23,8 +23,11 @@ the comparison fails at `toolchain`. That is intended. Run the job again.
 **Split by time.** [`shard_tests.py`](../scripts/shard_tests.py) lists a
 nextest suite, gives the longest test to the least loaded shard and starts
 the longest tests of a shard first. It replaces the hash partition of
-`selfhost` and `backends` and splits `release`. The times are in
-[`ci_test_durations.json`](../scripts/ci_test_durations.json). An unknown
+`selfhost`, `backends` and `rust` and splits `release`. The times are in
+[`ci_test_durations.json`](../scripts/ci_test_durations.json). `rust` runs in
+the development profile, where the times of the same tests have other
+proportions, so it has
+[its own file](../scripts/ci_test_durations_dev.json). An unknown
 test counts as one second. A wrong time makes a shard slower. It cannot
 hide a test: `test-shards-gate` compares the tests that ran, from the
 JUnit reports, with the tests that every shard listed. A missing, repeated
@@ -41,6 +44,20 @@ python3 scripts/shard_tests.py durations path/to/*.json
 **Build `release` once.** `release-build` archives the test binaries for
 three shards. It also runs the documentation tests and the tests of
 `shiki-providers` and `shiki-rt`, which start Cargo themselves.
+
+**Reuse the dependencies in `package-linux`** (v0.14.0, 2026-12-28). The job
+restored the `linux-release` cache of 256 codegen units and then built with
+16, so Cargo compiled every dependency again. Now it uses 256 like the job
+that writes the cache. The CLI is about 7% larger. On three array programs
+the interpreter was as fast within 3%. The ZIP of a CI run, which Pages
+offers, is therefore not the one of a tag: `release.yml` still builds the
+Linux packages with 16.
+
+**Report conformance in its own job** (v0.14.0, 2026-12-28). `guide` renders
+and checks the conformance report, so it needs that report and the package.
+It does not need the cleanroom test and the benchmarks, which ran before the
+report in `candidate-linux`. `conformance` now runs beside that job and is
+required too. Pages waits for both.
 
 **Measure the Wasm matrix with four processes.**
 [`wasm_matrix_parallel.py`](../scripts/wasm_matrix_parallel.py) calls the

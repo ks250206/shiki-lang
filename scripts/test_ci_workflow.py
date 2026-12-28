@@ -22,6 +22,16 @@ ACTIONS_DIR = ROOT / ".github" / "actions"
 
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
 _BLOCK_SCALAR_RE = re.compile(r"^([|>])([-+]?)([1-9]?)$")
+# A command that sets CARGO_PROFILE_*. Reading a variable is no match. Case is ignored as Windows does.
+_CARGO_PROFILE_SET_RE = re.compile(
+    r"""
+      (?<![\w$]) CARGO_PROFILE_\w+ :?\+?= (?!=)               # NAME=, export NAME=, env NAME=, set NAME=, ${NAME:=
+    | \$\{? env: CARGO_PROFILE_\w+ \}? \s* \+?= (?!=)         # $env:NAME =
+    | \b(?:set-item|new-item|set-content|si|ni|sc)\b [^\n;|]*? (?<![\w${]) env:[\\/]? CARGO_PROFILE_
+    | SetEnvironmentVariable \s* \( \s* ["'] CARGO_PROFILE_
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 
 
 def _strip_comment(text):
@@ -577,8 +587,8 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
     def test_time_based_shards_are_complete(self):
         """ADR 0461. The gate expects the shards that the matrix starts, and the build runs what the shards leave out."""
         gate_runs = "\n".join(s.get("run", "") for s in self.jobs["test-shards-gate"]["steps"])
-        self.assertEqual(set(self.jobs["test-shards-gate"]["needs"]), {"scope", "release", "selfhost", "backends"})
-        for suite in ("release", "selfhost", "backends"):
+        self.assertEqual(set(self.jobs["test-shards-gate"]["needs"]), {"scope", "rust", "release", "selfhost", "backends"})
+        for suite in ("rust", "release", "selfhost", "backends"):
             job = self.jobs[suite]
             names = job["strategy"]["matrix"]["shard"]
             self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
@@ -596,6 +606,79 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         archived = re.search(r"nextest archive --workspace [^']*-E '([^']*)'", build)[1]
         self.assertIn(f"-E 'not ({here}) and {archived}'", shards)
         self.assertIn("cargo +stable test --workspace --locked --release --doc", build)
+
+    def test_every_test_target_runs_in_the_rust_shards_or_in_the_job_that_replaces_them(self):
+        """ADR 0461. The gate compares what ran with what was listed, so nothing may be missing from the list."""
+        def runs(job):
+            return "\n".join(s.get("run", "") for s in self.jobs[job]["steps"])
+
+        def binaries(job):
+            return re.search(r"-E 'binary\(/(.*?)/\)", runs(job))[1]
+
+        shards = re.search(r"shard_tests\.py run --name rust .*?-- \\\n(.*?)'\n", runs("rust"), re.S)[1]
+        # Only shiki-cli has exceptions. All targets of the other packages are listed.
+        left_out = re.fullmatch(
+            r"\s*--workspace --locked \\\n\s*-E 'not \(package\(shiki-cli\) and binary\(/(.*)/\)\)", shards)[1]
+        release = re.search(r"package\(shiki-cli\) and binary\(/(.*?)/\)", runs("release"))[1]
+        archived = re.search(r're\.compile\(r"(.*?)"\)', runs("linux-test-build"))[1]
+        wasi = set(re.findall(r"--test (\w+)", runs("linux-wasi-test-build")))
+
+        manifest = tomllib.loads((ROOT / "crates/shiki-cli/Cargo.toml").read_text("utf-8"))
+        targets = [t["name"] for t in manifest["test"]]
+        self.assertEqual(len(targets), len(set(targets)))
+        replaced = [name for name in targets if re.search(left_out, name)]
+        self.assertTrue(replaced)
+        self.assertLess(len(replaced), len(targets))
+        for name in replaced:
+            jobs = [job for job in ("selfhost", "backends", "portable")
+                    if re.search(binaries(job), name) and re.search(archived, name)]
+            jobs += ["selfhost-wasi"] * (name in wasi)
+            if name == "wasmgc":
+                jobs += ["release"] * (not re.search(release, name))
+            self.assertTrue(jobs, f"no job replaces the rust shards for the test target {name}")
+
+    def test_guide_waits_for_the_conformance_report_but_not_for_candidate_linux(self):
+        """ADR 0461. The split moved steps between required jobs and dropped none."""
+        def runs(job):
+            return "\n".join(s.get("run", "") for s in self.jobs[job]["steps"])
+
+        def artifacts(job, action):
+            return [s["with"]["name"] for s in self.jobs[job]["steps"]
+                    if s.get("uses", "").startswith(f"actions/{action}-artifact@") and "name" in s["with"]]
+
+        candidate, conformance = self.jobs["candidate-linux"], self.jobs["conformance"]
+        for name, job in (("candidate-linux", candidate), ("conformance", conformance)):
+            self.assertEqual(set(job["needs"]), {"scope", "package-linux"})
+            self.assertEqual(job["if"], self.jobs["package-linux"]["if"])
+            self.assertIn(name, self.jobs["ci-required"]["needs"])
+            self.assertEqual(ci_gate.REQUIRED_JOBS[name], "selfhost")
+            # Both test the CLI of the package.
+            self.assertIn("shiki-cli-x86_64-unknown-linux-gnu", artifacts(name, "download"))
+            self.assertIn("unzip -jo target/candidate/shiki-*.zip '*/shiki' -d target/release", runs(name))
+        for command in ("scripts/cleanroom_e2e.py --zip", "scripts/bench_arrays.py --check", "benchmarks/langarena/test"):
+            self.assertIn(command, runs("candidate-linux"))
+        steps = [s.get("run", "").strip() for s in conformance["steps"]]
+        self.assertIn("python scripts/conformance.py --cli target/release/shiki", steps)
+        self.assertIn("python3 -B scripts/test_conformance_fallback.py --cli target/release/shiki", steps)
+        self.assertTrue(any("--previous" in s and "--development" in s and "> conformance.json" in s for s in steps))
+        for job in (candidate, conformance):
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step)
+
+        writers = [name for name in self.jobs if "shiki-conformance" in artifacts(name, "upload")]
+        self.assertEqual(writers, ["conformance"])
+        for reader in ("guide", "pages"):
+            self.assertIn("shiki-conformance", artifacts(reader, "download"))
+            self.assertIn("conformance", self.jobs[reader]["needs"])
+            self.assertIn("needs.conformance.result == 'success'", self.jobs[reader]["if"])
+            self.assertIn("node --test scripts/links.test.mjs", runs(reader))
+        self.assertNotIn("candidate-linux", self.jobs["guide"]["needs"])
+        self.assertNotIn("candidate-linux", self.jobs["guide"]["if"])
+        # Nothing is published before the package passed the cleanroom.
+        self.assertIn("needs.candidate-linux.result == 'success'", self.jobs["pages"]["if"])
+        baselines = [name for name, job in self.jobs.items() for s in job["steps"]
+                     if str(s.get("with", {}).get("key", "")).startswith("shiki-baselines-")]
+        self.assertEqual(baselines, ["conformance"])
 
     def test_release_shards_run_every_shared_test_file_once(self):
         """#878. A binary outside the filters below would run nowhere, and one also in `suite` twice."""
@@ -949,6 +1032,13 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
                 for key in entries:
                     cargo_envs_by_key.setdefault(key, []).append((job_name, merged))
 
+                # The cache restores with the environment of the job, but Cargo compares the profile of the
+                # command. An override there is a full cache hit that compiles every dependency again.
+                for other in job["steps"]:
+                    self.assertNotRegex(other.get("run", ""), _CARGO_PROFILE_SET_RE, job_name)
+                    self.assertFalse(
+                        [k for k in other.get("env") or {} if str(k).upper().startswith("CARGO_PROFILE_")], job_name)
+
         for key, entries in cargo_envs_by_key.items():
             first_job, expected = entries[0]
             for job_name, actual in entries[1:]:
@@ -957,6 +1047,41 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
                     expected,
                     f"rust-cache key {key!r}: {job_name} CARGO_* env {actual!r} != {first_job} {expected!r}",
                 )
+
+    def test_cargo_profile_overrides_are_told_from_reads(self):
+        for command in (
+            'echo "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS"',
+            'echo "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"',
+            'test "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" = 256',
+            '[[ $CARGO_PROFILE_RELEASE_CODEGEN_UNITS == 256 ]]',
+            'units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS',
+            "printenv CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "Write-Output $env:Cargo_Profile_Release_Codegen_Units",
+            'if ($env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -eq "256") { exit 0 }',
+            "Get-Item Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "Set-Item Env:UNITS $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "echo %CARGO_PROFILE_RELEASE_CODEGEN_UNITS%",
+        ):
+            with self.subTest(allowed=command):
+                self.assertNotRegex(command, _CARGO_PROFILE_SET_RE)
+        for command in (
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py",
+            "cargo fetch\nCARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build",
+            "export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16",
+            "env CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build",
+            ': "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:=16}"',
+            'echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"',
+            '$env:Cargo_Profile_Release_Codegen_Units = "16"',
+            '$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"',
+            '${env:Cargo_Profile_Release_Codegen_Units} = "16"',
+            "Set-Item Env:Cargo_Profile_Release_Codegen_Units 16",
+            "Set-Item -Path 'Env:\\Cargo_Profile_Release_Codegen_Units' -Value 16",
+            '[Environment]::SetEnvironmentVariable("Cargo_Profile_Release_Codegen_Units", "16")',
+            "set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16",
+            'set "Cargo_Profile_Release_Codegen_Units=16"',
+        ):
+            with self.subTest(rejected=command):
+                self.assertRegex(command, _CARGO_PROFILE_SET_RE)
 
     def test_ci_required_covers_all_required_jobs_and_matches_gate_script(self):
         gate = self.jobs["ci-required"]
@@ -981,6 +1106,9 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             "python3 -B scripts/test_bench_wasm.py",
             "python3 scripts/check_stage0_freeze.py",
             "python3 scripts/check_spec_links.py",
+            "python3 -B scripts/test_check_spec_links.py",
+            "python3 -B scripts/test_bench_v012.py",
+            "python3 -B scripts/test_practical_harness.py",
         ):
             self.assertIn(cmd, scope_runs, f"scope job missing gate: {cmd}")
 
