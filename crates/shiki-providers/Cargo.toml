@@ -9,20 +9,22 @@ publish.workspace = true
 crate-type = ["staticlib", "rlib", "cdylib"]
 
 [features]
-default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary", "c-ffi", "science", "unicode"]
+default = ["crypto", "pattern", "calendar", "compress", "raster", "exact", "formats", "binary", "c-ffi", "science", "unicode", "wasm-binary"]
 c-ffi = ["dep:libloading", "dep:serde", "dep:serde_json"]
-crypto = ["dep:shiki-jose", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize", "dep:hex"]
+crypto = ["dep:shiki-jose", "dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 pattern = ["dep:regex", "dep:serde_json"]
 calendar = ["dep:jiff"]
 compress = ["dep:flate2", "dep:ruzstd"]
 raster = ["dep:image"]
 exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 formats = ["dep:serde", "dep:serde_json", "dep:toml", "dep:serde-saphyr"]
-binary = ["dep:encoding_rs", "dep:base64", "dep:crc32fast", "dep:hex", "dep:uuid"]
+binary = ["dep:encoding_rs", "dep:base64"]
 science = ["dep:shiki-syntax", "dep:flate2", "dep:serde", "dep:serde_json"]
 unicode = ["dep:shiki-syntax"]
 # Lightweight WASI builtin packet dispatch for single-domain reactors (ADR 0414).
 wasm-builtins = ["dep:shiki-syntax"]
+# WASI builtin packet dispatch for Bytes/Hash/Uuid (`standard/binary.rs`).
+wasm-binary = ["binary", "crypto", "wasm-builtins", "dep:crc32fast", "dep:hex", "dep:uuid"]
 
 # The first nine domains share these tests. The unicode domain has its own.
 [[test]]

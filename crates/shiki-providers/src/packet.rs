@@ -1,7 +1,6 @@
 //! The native slot runtime and WasmGC use the same byte envelope. Each
 //! argument (including domain and operation) has a little-endian u32 length.
 use super::*;
-use std::slice;
 type Call = unsafe extern "C" fn(*const Input, usize, *mut Buffer) -> u32;
 fn decode(
     bytes: &[u8],
@@ -102,7 +101,7 @@ unsafe fn shiki_provider_v1_packet(input: *const u8, len: usize, out: *mut Buffe
     if input.is_null() || out.is_null() || len > isize::MAX as usize {
         return 1;
     }
-    let bytes = unsafe { slice::from_raw_parts(input, len) };
+    let bytes = unsafe { std::slice::from_raw_parts(input, len) };
     let out = unsafe { &mut *out };
     *out = Buffer {
         data: ptr::null_mut(),
@@ -113,7 +112,23 @@ unsafe fn shiki_provider_v1_packet(input: *const u8, len: usize, out: *mut Buffe
 
 // Keep the native entry points independent so a single-domain executable
 // never takes a reference to the full reactor dispatch table.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(
+        feature = "unicode",
+        all(
+            feature = "crypto",
+            feature = "pattern",
+            feature = "formats",
+            feature = "calendar",
+            feature = "compress",
+            feature = "raster",
+            feature = "exact",
+            feature = "binary",
+            feature = "science"
+        )
+    )
+))]
 macro_rules! packet {
     ($name:ident,$domain:literal,$call:ident) => {
         /// # Safety
@@ -123,7 +138,7 @@ macro_rules! packet {
             if input.is_null() || out.is_null() || len > isize::MAX as usize {
                 return 1;
             }
-            let bytes = unsafe { slice::from_raw_parts(input, len) };
+            let bytes = unsafe { std::slice::from_raw_parts(input, len) };
             let out = unsafe { &mut *out };
             *out = Buffer {
                 data: ptr::null_mut(),
@@ -256,7 +271,7 @@ mod tests {
         assert_eq!(dispatch(&data, &mut out), Some(0));
         // SAFETY: a successful call owns its nonempty output until free.
         unsafe {
-            assert_eq!(slice::from_raw_parts(out.data, out.len), b"1");
+            assert_eq!(std::slice::from_raw_parts(out.data, out.len), b"1");
             shiki_provider_v1_free(&mut out);
         }
     }
@@ -290,7 +305,7 @@ mod tests {
             assert_eq!(dispatch(&data, &mut out), Some(0));
             // SAFETY: a successful parse owns a nonempty output until free.
             unsafe {
-                assert_eq!(slice::from_raw_parts(out.data, out.len), br#"{"a":1}"#);
+                assert_eq!(std::slice::from_raw_parts(out.data, out.len), br#"{"a":1}"#);
                 shiki_provider_v1_free(&mut out);
             }
             assert!(out.data.is_null());
@@ -311,7 +326,7 @@ mod tests {
         }
         // SAFETY: a successful call owns its output until free.
         unsafe {
-            let bytes = slice::from_raw_parts(out.data, out.len).to_vec();
+            let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
             shiki_provider_v1_free(&mut out);
             Some(bytes)
         }
@@ -387,7 +402,7 @@ mod tests {
             };
             assert_eq!(status, 0);
             // SAFETY: a successful call owns its output until free.
-            let bytes = unsafe { slice::from_raw_parts(out.data, out.len) }.to_vec();
+            let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec();
             unsafe { shiki_provider_v1_free(&mut out) };
             match expected {
                 None => {

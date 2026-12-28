@@ -19,9 +19,13 @@ mod standard;
 #[allow(dead_code)]
 pub(crate) mod value;
 
+#[cfg(any(feature = "science", target_os = "wasi", test))]
 use super::abi::Output;
+#[cfg(any(feature = "science", target_os = "wasi", test))]
 mod codec;
+#[cfg(any(feature = "science", target_os = "wasi", test))]
 use codec::answer;
+#[cfg(any(feature = "science", target_os = "wasi", test))]
 use value::{Value, array, bytes};
 
 /// Rounding of the shared matrix kernels.
@@ -43,6 +47,7 @@ pub(crate) fn matmul(
     Ok(linear::matmul(a, b, dims))
 }
 
+#[cfg(any(feature = "science", target_os = "wasi", test))]
 fn arguments(name: &str) -> Option<&'static str> {
     if cfg!(feature = "science") {
         codec::arguments(name).or_else(|| builtin(name))
@@ -58,14 +63,18 @@ fn builtin(name: &str) -> Option<&'static str> {
         .map(|line| line.split(' '))
         .find_map(|mut line| (line.next() == Some(name)).then(|| line.next())?)
 }
-#[cfg(not(any(target_family = "wasm", test)))]
+#[cfg(all(feature = "science", not(any(target_family = "wasm", test))))]
 fn builtin(_: &str) -> Option<&'static str> {
     None
 }
 
 /// Internal entry point used by `packet.rs` in single-domain WASI reactors
 /// compiled with `wasm-builtins` instead of full `science` (ADR 0414).
-#[cfg(all(not(feature = "science"), feature = "wasm-builtins"))]
+#[cfg(all(
+    not(feature = "science"),
+    feature = "wasm-builtins",
+    any(target_os = "wasi", test)
+))]
 pub(crate) unsafe extern "C" fn wasm_invoke(
     inputs: *const super::Input,
     count: usize,
@@ -74,6 +83,7 @@ pub(crate) unsafe extern "C" fn wasm_invoke(
     unsafe { super::abi::invoke(inputs, count, out, run) }
 }
 
+#[cfg(any(feature = "science", target_os = "wasi", test))]
 pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
     let call: fn(&str, &[Value], shiki_syntax::Span) -> shiki_syntax::Fallible<Value> =
         match op.split_once('.')?.0 {
@@ -91,16 +101,17 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
             "Safetensors" => standard::safetensors::call,
             #[cfg(feature = "science")]
             "SciFormat" => standard::sciformat::call,
-            #[cfg(all(
-                feature = "binary",
-                feature = "crypto",
-                any(target_family = "wasm", test)
+            #[cfg(any(
+                all(feature = "wasm-binary", target_family = "wasm"),
+                all(feature = "binary", feature = "crypto", test)
             ))]
             "Bytes" | "Hash" | "Uuid" => standard::binary::call,
             #[cfg(all(
                 feature = "crypto",
-                not(feature = "binary"),
-                any(target_family = "wasm", test)
+                any(
+                    all(target_family = "wasm", not(feature = "wasm-binary")),
+                    all(test, not(feature = "binary"))
+                )
             ))]
             "Hash" => standard::hash_call,
             #[cfg(all(feature = "calendar", any(target_family = "wasm", test)))]
