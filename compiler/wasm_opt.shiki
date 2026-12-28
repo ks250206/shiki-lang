@@ -133,7 +133,8 @@ fn settle(incoming: Map[Int, Array[Int]], params: Array[Int], start: Map[Int, In
 
 // `Array.filled(n, x)` returns a variant, and only its first case has an array.
 // Map that payload to `n`. Nothing else can reach the new array if the switch
-// is the only use of the variant.
+// is the only use of the variant and ends the block of the call. In a later
+// block, a loop could repeat the switch on one array that it already gave out.
 pub fn sized(f: Function, flow: Flow, filled: Set[Int]) -> Map[Int, Int] {
   let mut calls: Map[Int, Int] = Map.new()
   let mut out: Map[Int, Int] = Map.new()
@@ -141,8 +142,10 @@ pub fn sized(f: Function, flow: Flow, filled: Set[Int]) -> Map[Int, Int] {
     return out
   }
   for b in f.blocks {
-    for i in b.instructions {
-      if let Op.Call(Callee.Direct(g), xs, _) = i.op { if filled.contains(g) { calls = calls.insert(i.result.id, xs[0]) } }
+    if let Exit.Switch(v, _, _) = b.terminator.unwrap().kind {
+      for i in b.instructions {
+        if let Op.Call(Callee.Direct(g), xs, _) = i.op { if i.result.id == v && filled.contains(g) { calls = calls.insert(v, xs[0]) } }
+      }
     }
   }
   if calls.is_empty() {

@@ -192,6 +192,8 @@ check. The length of an array is known if `Array.filled` made it.
 its test if the web holds the buffer alone on every path. The entry, a handler
 and each use that takes the array out of the web share the buffer. The array of
 `Array.filled` has no other holder, so its first update no longer copies it.
+This needs the call and its switch in one block: a loop could repeat a later
+switch and get the same array again.
 
 | Checks in the loop function | Bounds | Ownership |
 | --- | ---: | ---: |

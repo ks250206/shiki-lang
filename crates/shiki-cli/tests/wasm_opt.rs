@@ -663,6 +663,90 @@ fn dominated_checks_leave_the_module() {
     }
 }
 
+/// #903. Lowering puts the switch on `Array.filled` in the block of the call.
+/// In verified Core it can also stand in a loop after the call and give out
+/// one array again and again. The fixture stops if an update reached the array
+/// of an earlier round.
+#[test]
+fn a_repeated_switch_shares_its_array() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for file in fs::read_dir(root().join("compiler")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| e == "shiki") && !path.ends_with("main.shiki") {
+            fs::copy(&path, tmp.path().join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let outside = fs::read_to_string(fixtures().join("repeated_switch.core")).unwrap();
+    let call = outside
+        .split_inclusive('\n')
+        .find(|line| line.contains("call f1"))
+        .unwrap();
+    let start = "    v3: Int = param @0:0..1\n";
+    let inside = outside
+        .replace(call, "")
+        .replace(start, &format!("{start}{call}"));
+    let driver = tmp.path().join("driver.shiki");
+    fs::write(
+        &driver,
+        format!(
+            r#"module driver
+import ir
+import verify
+import wasm_opt
+import wasmgc
+fn main() effects {{ Console }} {{
+  for text in [{outside:?}, {inside:?}] {{
+    let p = ir.read(text).unwrap()
+    assert verify.verify(p).is_empty()
+    let f = p.functions[0]
+    let g = wasm_opt.flow(f)
+    let sizes = wasm_opt.sized(f, g, Set.new().insert(1))
+    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes).owned
+    println((sizes.len(), owned.contains(4), owned.contains(7)))
+    println(wasmgc.emit(p).unwrap().iter().map(fn(b: Int) {{ b.to_string() }}).collect().join(","))
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let out = command(&driver, "run", "interpreter", "").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 4, "{printed}");
+    let host = root().join("crates/shiki-cli/src/backend/wasmgc/host.mjs");
+    let runner = tmp.path().join("run.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"import {{ pathToFileURL }} from "node:url";
+const {{ instantiate }} = await import(pathToFileURL({:?}));
+const bytes = Uint8Array.from(process.argv[2].split(",").map(Number));
+const loaded = await instantiate(await WebAssembly.compile(bytes, {{ builtins: ["js-string"] }}), {{}});
+await loaded.host.main();
+console.log("done");
+"#,
+            host.canonicalize().unwrap()
+        ),
+    )
+    .unwrap();
+    for (name, owned, module) in [
+        ("outside", "(0, false, false)", 1),
+        ("inside", "(1, true, true)", 3),
+    ] {
+        assert_eq!(lines[module - 1], owned, "{name}");
+        let out = Command::new("node")
+            .arg(&runner)
+            .arg(lines[module])
+            .output()
+            .unwrap();
+        assert_eq!(text(&out.stdout), "done\n", "{name}: {out:?}");
+    }
+}
+
 #[test]
 fn array_transfer_parameters_and_modules() {
     use wasmparser::{CompositeInnerType, Parser, Payload, ValType};
