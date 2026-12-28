@@ -12,7 +12,7 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 | `Console` | `print`, `println`, `eprintln`, `Cli.stderr`, `Cli.stdin` | *(stdout/stderr allowed by default; `--stdin` for standard input)* |
 | `State` | `Cell.*` | *(always allowed)* |
 | `Async` | `Task.*`, `Channel.*`, `Mutex.*`, `Semaphore.*` | *(always allowed; child operations still need their own grants)* |
-| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `Task.sleep` | *(allowed by default on interpreter; `"clock": false` denies reads; `"clock": true` under `--policy` on WASI / Wasm-GC)* |
+| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `Task.sleep` | *(clock reads default to allowed on interpreter where `"clock": false` denies them; Native, WASI, and Wasm-GC require explicit `"clock": true` for clock reads; `Task.sleep` is bounded independently by `timeout_ms` and stays allowed even with `"clock": false`)* |
 | `Random` | `Random.bytes`, `Uuid.v4` | `"random": true` *(denied without it)* |
 | `FileSystem` | `Fs.*`, `Io.*` (files) | [`"files": { "root": "data", "allow": ["read", "create", "modify"], "temp": "tmp" }`](../../guide/files/) *(or legacy `read_root`, `create_root`, `modify_root`)* |
 | `Environment` | `Env.get`, `Env.list`, `Sys.*` | `"environment": ["VAR_NAME"]`, `"system": ["platform"]` |
@@ -25,7 +25,7 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 
 ### Example `policy.json`
 
-Every unknown field is rejected with `SHK-I005`. Relative paths are resolved from the directory containing the policy file:
+Every unknown field is rejected with `SHK-I005`. Relative paths are resolved from the directory containing the policy file. The `files.root` directory (`data/` below) must already exist on disk before loading the policy (otherwise `SHK-I005` is reported), and `files.temp` (`tmp`) is resolved relative to `files.root`:
 
 ```json title="policy.json"
 {

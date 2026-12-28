@@ -150,6 +150,96 @@ fn getting_started_policies_are_valid() {
     assert_eq!(checked, 2, "expected both JA and EN policy.json snippets");
 }
 
+/// Returns true when an inline code span looks like a top-level JSON policy
+/// key-value pair (`"key": <value>`), allowing arbitrary whitespace around `:`.
+fn is_inline_policy_kv(s: &str) -> bool {
+    let Some(after_open_quote) = s.strip_prefix('"') else {
+        return false;
+    };
+    let mut chars = after_open_quote.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            let after_key = &after_open_quote[idx + 1..];
+            return after_key.trim_start().starts_with(':');
+        }
+    }
+    false
+}
+
+/// Extract and validate every fenced JSON block (```` ```json ```` or `~~~json`)
+/// and inline policy JSON snippet in `text` against `Policy::load`.
+fn validate_policy_doc(
+    rel: &str,
+    text: &str,
+    data_dir: &Path,
+    policy_path: &Path,
+) -> Result<usize, String> {
+    let data_dir_str = data_dir.to_string_lossy().replace('\\', "\\\\");
+    let validate = |line_no: usize, raw: &str| -> Result<(), String> {
+        let rendered = raw.replace("/abs/path/to/data", &data_dir_str);
+        fs::write(policy_path, &rendered).map_err(|e| e.to_string())?;
+        shiki_interpreter::Policy::load(policy_path.to_str().unwrap())
+            .map(|_| ())
+            .map_err(|e| {
+                format!("{rel}:{line_no}: invalid policy JSON snippet:\n{rendered}\nerror: {e}")
+            })
+    };
+
+    let mut lines = text.lines().enumerate();
+    let mut count = 0usize;
+    while let Some((idx, line)) = lines.next() {
+        let trimmed = line.trim();
+        let fence = if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        if let Some(fence) = fence {
+            let is_json = trimmed
+                .strip_prefix(fence)
+                .and_then(|rest| rest.split_whitespace().next())
+                == Some("json");
+            let mut block = String::new();
+            for (_, l) in lines.by_ref() {
+                if l.trim() == fence {
+                    break;
+                }
+                block.push_str(l);
+                block.push('\n');
+            }
+            if is_json {
+                validate(idx + 1, &block)?;
+                count += 1;
+            }
+            continue;
+        }
+        // Scan inline backtick code spans for JSON policy objects (`{"key": ...}`)
+        // and top-level policy key-value pairs (`"key": ...` / `"key" : ...`).
+        let mut rest = line;
+        while let Some((_, after_open)) = rest.split_once('`') {
+            let Some((span, after_close)) = after_open.split_once('`') else {
+                break;
+            };
+            rest = after_close;
+            let s = span.trim();
+            if s.starts_with('{') && s.ends_with('}') && s[1..].trim_start().starts_with('"') {
+                validate(idx + 1, s)?;
+                count += 1;
+            } else if is_inline_policy_kv(s) {
+                validate(idx + 1, &format!("{{{s}}}"))?;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
 /// Extract and validate every fenced JSON policy block and inline policy JSON
 /// snippet in the EN/JA effects reference, effects guide, and getting-started
 /// docs against the real `Policy::load` parser so broken policy docs cannot recur.
@@ -160,15 +250,6 @@ fn effects_and_guide_policy_json_are_valid() {
     let data_dir = tmp.join("data");
     fs::create_dir_all(&data_dir).unwrap();
     let policy_path = tmp.join("policy.json");
-    let data_dir_str = data_dir.to_string_lossy().replace('\\', "\\\\");
-
-    let validate = |rel: &str, line_no: usize, raw: &str| {
-        let rendered = raw.replace("/abs/path/to/data", &data_dir_str);
-        fs::write(&policy_path, &rendered).unwrap();
-        shiki_interpreter::Policy::load(policy_path.to_str().unwrap()).unwrap_or_else(|e| {
-            panic!("{rel}:{line_no}: invalid policy JSON snippet:\n{rendered}\nerror: {e}")
-        });
-    };
 
     let pages = [
         ("reference/effects.md", 1usize),
@@ -182,47 +263,8 @@ fn effects_and_guide_policy_json_are_valid() {
     let mut total = 0usize;
     for (rel, min_expected) in pages {
         let text = fs::read_to_string(root.join(rel)).unwrap();
-        let mut lines = text.lines().enumerate();
-        let mut count = 0usize;
-        while let Some((idx, line)) = lines.next() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("```") {
-                let is_json = trimmed
-                    .strip_prefix("```")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    == Some("json");
-                let mut block = String::new();
-                for (_, l) in lines.by_ref() {
-                    if l.trim() == "```" {
-                        break;
-                    }
-                    block.push_str(l);
-                    block.push('\n');
-                }
-                if is_json {
-                    validate(rel, idx + 1, &block);
-                    count += 1;
-                }
-                continue;
-            }
-            // Scan inline backtick code spans for JSON policy objects (`{"key": ...}`)
-            // and top-level policy key-value pairs (`"key": ...`).
-            let mut rest = line;
-            while let Some((_, after_open)) = rest.split_once('`') {
-                let Some((span, after_close)) = after_open.split_once('`') else {
-                    break;
-                };
-                rest = after_close;
-                let s = span.trim();
-                if s.starts_with('{') && s.ends_with('}') && s[1..].trim_start().starts_with('"') {
-                    validate(rel, idx + 1, s);
-                    count += 1;
-                } else if s.starts_with('"') && s.contains("\":") {
-                    validate(rel, idx + 1, &format!("{{{s}}}"));
-                    count += 1;
-                }
-            }
-        }
+        let count = validate_policy_doc(rel, &text, &data_dir, &policy_path)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(
             count >= min_expected,
             "{rel}: expected at least {min_expected} policy JSON snippets, found {count}"
@@ -234,6 +276,54 @@ fn effects_and_guide_policy_json_are_valid() {
         total >= 16,
         "expected at least 16 policy snippets, got {total}"
     );
+}
+
+#[test]
+fn policy_json_validator_rejects_broken_snippets() {
+    let tmp = std::env::temp_dir().join(format!("shiki-effects-policy-neg-{}", std::process::id()));
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let policy_path = tmp.join("policy.json");
+
+    let broken_cases = [
+        (
+            "inline_whitespace_before_colon",
+            r#"Use `"bogus" : true` in policy.json."#,
+        ),
+        (
+            "tilde_json_fence_unknown_field",
+            "~~~json\n{\"serial\": [\"/dev/ttyUSB0\"]}\n~~~\n",
+        ),
+        (
+            "old_broken_files_schema",
+            r#"| `FileSystem` | `Fs.*` | `"files": { "read": ["data"], "write": ["data"] }` |"#,
+        ),
+        (
+            "old_broken_network_schema",
+            r#"| `Network` | `Http.*` | `"network": { "clients": ["127.0.0.1:8080"], "servers": [] }` |"#,
+        ),
+        (
+            "old_broken_databases_engine_schema",
+            r#"| `Database` | `Db.*` | `"databases": { "app": { "engine": "sqlite" } }` |"#,
+        ),
+        (
+            "old_broken_serial_schema",
+            r#"| `Serial` | `Serial.*` | `"serial": ["/dev/ttyUSB0"]` |"#,
+        ),
+        (
+            "old_broken_ai_array_schema",
+            r#"| `LLM` | `Ai.*` | `"ai": ["llama3"]` |"#,
+        ),
+    ];
+
+    for (name, doc) in broken_cases {
+        let res = validate_policy_doc(name, doc, &data_dir, &policy_path);
+        assert!(
+            res.is_err(),
+            "{name}: expected policy validator to reject broken snippet, got {res:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 /// Every `~~~shiki` example in SPECIFICATION.md type-checks, and runs when it

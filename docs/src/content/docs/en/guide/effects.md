@@ -10,10 +10,10 @@ Every Shiki function is **pure by default**. Any operation that touches the outs
 | `Console` | `print`, `println`, `eprintln`, `Cli.stderr`, `Cli.stdin` | No *(use `--stdin` for standard input)* |
 | `State` | `Cell.get`, `Cell.set`, `Cell.update`, `Cell.replace` | No |
 | `Async` | `await`, `Task.*`, `Channel`, `Mutex`, `Semaphore` | No |
-| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `Task.sleep` | No *(set `"clock": false` to deny, or `"clock": true` under `--policy` on WASI / Wasm-GC)* |
+| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `Task.sleep` | Target-dependent *(clock reads default to allowed on interpreter where `"clock": false` denies them; Native, WASI, and Wasm-GC require explicit `"clock": true` for clock reads; `Task.sleep` is bounded independently by `timeout_ms` and stays allowed even with `"clock": false`)* |
 | `Random` | `Random.bytes`, `Uuid.v4` | Yes (`"random": true`) |
 | `FileSystem` | `Fs.*`, `std.fs`, file `Io` | Yes (`files`) |
-| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`, `listen`, `http_clients`, `tcp_listen`, `tls`, `dns`, `udp`, `smtp`) |
+| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`, `listen`, `http_clients`, `tcp_listen`, `tls`, `tls_listen`, `http3`, `dns`, `udp`, `smtp`) |
 | `Database` | `Sql.*`, `Db.*`, `std.eventstore` | Yes (`sqlite`, `database`, `databases`, `event_store`) |
 | `Environment` | `Env.get`, `Env.list`, `Sys.*` | Yes (`environment`, `system`) |
 | `Process` | `Process.*`, `std.process`, `Signal.*` | Yes (`processes`, `spawns`, [`starts`](../process/), `signals`) |
