@@ -13,6 +13,7 @@ mod escape;
 pub mod fusion;
 mod inline;
 pub mod metrics;
+pub mod range;
 mod rows;
 mod sroa;
 mod tco;

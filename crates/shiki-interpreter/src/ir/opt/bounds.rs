@@ -374,8 +374,12 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
 
 /// Loop increments `CheckedAdd(i, 1)` that cannot overflow (Issue #607).
 ///
-/// The proof is independent of overflow checking. It never assumes that this
-/// or any other addition traps, and it never consults [`proven_in_bounds`].
+/// Like every fact in this module and in [`super::range`], the proof holds in
+/// the original program, in which each access and each checked operation still
+/// has its check. A proven check never fires there. Removing any set of proven
+/// checks at once therefore leaves every execution unchanged, even where one
+/// proof relies on an earlier check that another proof removes. This proof
+/// itself assumes nothing about other checks: it rests on the guard alone.
 /// The increment must be a counter argument of the header's back edge in a
 /// [`counted_loops`] shape, and the true successor `body` of the guard
 /// `i < bound` must dominate the block defining it. Dominance uses

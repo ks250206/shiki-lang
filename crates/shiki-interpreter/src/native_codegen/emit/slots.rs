@@ -111,7 +111,8 @@ pub(in crate::native_codegen) struct Proofs {
     pub enabled: bool,
     /// Access results whose offset is below the length of the same sequence.
     pub in_bounds: BTreeSet<ValueId>,
-    /// `CheckedAdd(i, 1)` loop increments that cannot overflow.
+    /// Checked additions, subtractions and multiplications that cannot
+    /// overflow: loop increments, and results of the interval analysis.
     pub no_overflow: BTreeSet<ValueId>,
 }
 

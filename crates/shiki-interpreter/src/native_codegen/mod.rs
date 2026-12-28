@@ -151,8 +151,9 @@ struct Policy {
     /// Issue #617: build an ADT in the storage of a dead unique one.
     reuse: bool,
     /// Issue #607: omit checks certified on the final verified Core by
-    /// [`ir::opt::bounds::proven_in_bounds`] and
-    /// [`ir::opt::bounds::proven_increments`]. Off with `bce`.
+    /// [`ir::opt::bounds::proven_in_bounds`],
+    /// [`ir::opt::bounds::proven_increments`] and
+    /// [`ir::opt::range::analyze`] (Issue #894). Off with `bce`.
     bce: bool,
     /// Issue #609: share physical Slots between values that never hold one
     /// at the same time. Off with `slot-compression`, which keeps the Core
@@ -1444,10 +1445,15 @@ fn generate_internal<M: Module>(
                 // Recompute the facts on this final verified function (after AD
                 // lowering and every pass), never reusing IDs from earlier Core.
                 let proofs = if policy.bce {
+                    let mut facts = ir::opt::range::analyze(f);
+                    facts.in_bounds.extend(ir::opt::bounds::proven_in_bounds(f));
+                    facts
+                        .no_overflow
+                        .extend(ir::opt::bounds::proven_increments(f));
                     emit::slots::Proofs {
                         enabled: true,
-                        in_bounds: ir::opt::bounds::proven_in_bounds(f),
-                        no_overflow: ir::opt::bounds::proven_increments(f),
+                        in_bounds: facts.in_bounds,
+                        no_overflow: facts.no_overflow,
                     }
                 } else {
                     emit::slots::Proofs::default()
