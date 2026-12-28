@@ -17,7 +17,7 @@ Shiki は科学・工学・検証可能な計算のための実験的な静的�
 
 ## インストール
 
-[0.13.0 のダウンロードと検証手順](https://ks250206.github.io/shiki-lang/guide/rc/)（Linux `x86-64` / `arm64`［glibc 2.39+］・macOS Apple Silicon・Windows `x64` 対応）。配布済み Stage 2 CLI は Rust 不要で動作します（Native リンクは C ツールチェーン、WASI は Wasmtime 51+、JS/WasmGC は Node.js 24.2+ が必要）。
+[0.14.0 のダウンロードと検証手順](https://ks250206.github.io/shiki-lang/guide/rc/)（Linux `x86-64` / `arm64`［glibc 2.39+］・macOS Apple Silicon・Windows `x64` 対応）。配布済み Stage 2 CLI は Rust 不要で動作します（Native リンクは C ツールチェーン、WASI は Wasmtime 51+、JS/WasmGC は Node.js 24.2+ が必要）。
 
 ~~~sh
 # Linux (x86-64 / arm64) / macOS (Apple Silicon)
@@ -35,9 +35,9 @@ irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 GitHub Actions:
 
 ~~~yaml
-- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.13.0
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.14.0
   with:
-    version: v0.13.0
+    version: v0.14.0
     verify-attestation: 'true'
 ~~~
 
