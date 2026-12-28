@@ -140,20 +140,7 @@ impl Server {
                 };
                 let (id, module) = project.resolve(from, &name);
                 if let Some(&index) = seen.get(&(id, module.clone())) {
-                    // `resolve.build_package_tables` reads another spelling
-                    // together with the package that uses it.
-                    let importer = if from == 0 {
-                        String::new()
-                    } else {
-                        from.to_string()
-                    };
-                    let alias = format!("alias={name}#{importer}");
-                    let key = &mut modules[index].key;
-                    if key.split('\0').next() != Some(&name) && !key.split('\0').any(|s| s == alias)
-                    {
-                        key.push('\0');
-                        key.push_str(&alias);
-                    }
+                    scoped_imports::spell(&mut modules[index].key, from, &name);
                     continue;
                 }
                 let path = project.module_file(id, &module);
@@ -180,10 +167,16 @@ impl Server {
                 } else {
                     self.client_uri(&path)
                 };
-                let key = if id == 0 || name.starts_with("std.") {
+                // As `gather_analysis_modules`, but the text of the entry has
+                // to stay the key `@`: each import carries its own spelling
+                // instead of the edges between packages.
+                let key = if name.starts_with("std.") {
                     name
                 } else {
-                    format!("{name}\0{module}#{id}")
+                    let mut key = project.module_key(id, &module);
+                    scoped_imports::show(&mut key, |path| project.user_names(path));
+                    scoped_imports::spell(&mut key, from, &name);
+                    key
                 };
                 current = modules.len();
                 seen.insert((id, module), current);

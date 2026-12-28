@@ -138,7 +138,7 @@ impl Analysis {
                 let owner = i.target?;
                 if self.text(owner) != Some(name)
                     || module.is_some_and(|m| {
-                        self.request.modules[owner.file].key.split('\0').next() != Some(m)
+                        scoped_imports::shown(&self.request.modules[owner.file].key) != m
                     })
                 {
                     return None;

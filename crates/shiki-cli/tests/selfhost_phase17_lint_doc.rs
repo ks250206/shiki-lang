@@ -1802,3 +1802,89 @@ fn stage2_lint_and_doc_keep_the_modules_of_each_package_apart() {
     assert_eq!(err.matches("[SHK-").count(), 1, "{err}");
     assert!(!err.contains('#'), "{err}");
 }
+
+/// A module below the directory `lib` of a transitive dependency keeps that
+/// part of its name. Only the module `lib` itself goes by the bare alias.
+#[test]
+fn stage2_lint_and_doc_keep_a_nested_lib_directory_of_a_transitive_dependency() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 nested lib test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let count = |name: &str| {
+        format!(
+            "pub struct Count {{\n  pub n: Int,\n}}\n\npub fn {name}() -> Count {{\n  Count {{ n: 1 }}\n}}\n"
+        )
+    };
+    write_pkg(
+        &root.join("a"),
+        &manifest("a", ""),
+        &[
+            ("lib.shiki", &count("top")),
+            ("sub.shiki", &count("outer")),
+            ("lib/sub.shiki", &count("inner")),
+            ("lib/more/deep.shiki", &count("deep")),
+            // Not a module of the type `Count`, even if case is ignored.
+            ("lib/count.shiki", &count("other")),
+        ],
+    );
+    write_pkg(
+        &root.join("b"),
+        &manifest("b", "dep = { path = \"../a\" }\n"),
+        &[(
+            "lib.shiki",
+            "pub import dep.{top}\npub import dep.lib.more.deep.{deep}\npub import dep.lib.sub.{Count, inner}\npub import dep.sub.{outer}\n",
+        )],
+    );
+    let package = |name: &str, source: &str| {
+        write_pkg(
+            &root.join(name),
+            &manifest(name, "b = { path = \"../b\" }\n"),
+            &[("lib.shiki", source)],
+        );
+    };
+    package(
+        "c",
+        "import b.{deep, inner, outer, top}\n\npub import b.{Count}\n\npub fn one() -> Result[Count, Int] {\n  Ok(inner())\n}\n\npub fn two() -> Count {\n  let n = outer().n + deep().n + top().n\n  Count { n }\n}\n",
+    );
+    let json = succeed(
+        run_stage2(root, &stage, &["doc", "c", "--format", "json"]),
+        "doc",
+    );
+    let doc: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["reexports"][0]["from"], "b");
+    assert_eq!(doc["reexports"][0]["declaredIn"], "dep.lib.sub");
+    assert_eq!(
+        doc["functions"][0]["type"],
+        "fn() -> Result[dep.lib.sub.Count, Int]"
+    );
+    assert_eq!(doc["functions"][1]["type"], "fn() -> dep.lib.sub.Count");
+    let text = succeed(run_stage2(root, &stage, &["doc", "c"]), "doc");
+    assert!(text.contains("declared in `dep.lib.sub`."), "{text}");
+
+    for (function, found) in [
+        ("outer", "dep.sub.Count"),
+        ("deep", "dep.lib.more.deep.Count"),
+        ("top", "dep.Count"),
+    ] {
+        package(
+            "c",
+            &format!(
+                "import b.{{Count, {function}}}\n\npub fn bad() -> Count {{\n  {function}()\n}}\n"
+            ),
+        );
+        let expected = format!("expected dep.lib.sub.Count, found {found}\n");
+        for command in ["lint", "doc"] {
+            for out in [
+                run_stage2(root, &stage, &[command, "c"]),
+                run_stage0(root, &[command, "c"]),
+            ] {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(1), "{command}: {err}");
+                assert!(err.contains(&expected), "{command} {function}: {err}");
+            }
+        }
+    }
+}

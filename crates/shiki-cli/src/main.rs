@@ -223,18 +223,19 @@ impl Project {
             let tail = &rest[at + 1..];
             let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
             let linked = digits > 0 && tail[digits..].starts_with('.');
-            match tail[..digits]
-                .parse()
-                .ok()
-                .filter(|_| linked)
-                .and_then(alias)
-            {
-                Some(name) => {
+            let id = tail[..digits].parse().ok().filter(|_| linked);
+            match id.and_then(|id| Some((id, alias(id)?))) {
+                Some((id, name)) => {
                     out.push_str(name);
                     let module = &tail[digits..];
-                    // `import plib` names the dependency's lib module.
+                    // `import plib` names the dependency's lib module, but
+                    // `import plib.lib.sub` one below the directory `lib`.
                     rest = match module.strip_prefix(".lib") {
-                        Some(after) if after.is_empty() || after.starts_with(['.', ':', '\'']) => {
+                        Some(after)
+                            if after.is_empty()
+                                || after.starts_with([':', '\''])
+                                || after.starts_with('.') && !self.below_lib(id, after) =>
+                        {
                             after
                         }
                         _ => module,
@@ -248,6 +249,39 @@ impl Project {
         }
         out.push_str(rest);
         out
+    }
+
+    /// Whether `.a.b.C` after a linked `lib` starts with the rest of a module
+    /// path, `lib.a` or `lib.a.b`. Otherwise it is an item of the lib module.
+    fn below_lib(&self, package: usize, after: &str) -> bool {
+        let package = &self.packages[package];
+        // Read the directories, as some file systems ignore the case of a
+        // name: `lib/count.shiki` is not a module `lib.Count`.
+        let listed = |dir: &Path, name: &str| {
+            fs::read_dir(dir).is_ok_and(|mut entries| {
+                entries.any(|e| e.is_ok_and(|e| e.file_name().to_str() == Some(name)))
+            })
+        };
+        let mut key = "lib".to_owned();
+        let mut dir = package.src.join("lib");
+        for part in after[1..].split('.') {
+            let end = part.find(|c: char| c != '_' && !c.is_alphanumeric());
+            let name = &part[..end.unwrap_or(part.len())];
+            let file = format!("{name}.shiki");
+            let found = match &package.snapshot {
+                Some(files) => files.contains_key(&format!("{key}/{file}")),
+                None => listed(&dir, &file),
+            };
+            if found {
+                return true;
+            }
+            if end.is_some() || package.snapshot.is_none() && !listed(&dir, name) {
+                return false;
+            }
+            key = format!("{key}/{name}");
+            dir.push(name);
+        }
+        false
     }
 
     /// The generated modules, if `module` of `package` can only be one of them.

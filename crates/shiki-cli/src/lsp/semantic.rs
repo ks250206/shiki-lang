@@ -606,7 +606,7 @@ impl Analysis {
                 }
                 _ if name.is_empty() => format!(
                     "module {}",
-                    self.request.modules[decl.file].key.split('\0').next()?
+                    scoped_imports::shown(&self.request.modules[decl.file].key)
                 ),
                 _ => {
                     let ty = symbol
@@ -1142,7 +1142,7 @@ impl Analysis {
                 self.request
                     .modules
                     .iter()
-                    .position(|f| f.key.split('\0').next() == Some(m))
+                    .position(|f| scoped_imports::shown(&f.key) == m)
             })
             .or_else(|| self.index.selected.get(owner).map(|d| d.file))
             .or_else(|| {
