@@ -440,6 +440,140 @@ fn each_pass_has_an_effect() {
     }
 }
 
+/// The normalizations that directly follow each F64 operation of a module, as
+/// pairs of inline sequences and calls of a function with the same body.
+fn normalizations(module: &[u8]) -> Vec<(usize, usize)> {
+    use wasmparser::{Operator, Parser, Payload, TypeRef};
+    let canonical = |ops: &[Operator]| {
+        matches!(ops, [
+            Operator::F64Const { value },
+            Operator::LocalGet { local_index: a },
+            Operator::LocalGet { local_index: b },
+            Operator::F64Eq,
+            Operator::Select,
+            ..
+        ] if value.bits() == 0x7ff8_0000_0000_0000 && a == b)
+    };
+    let (mut imports, mut first, mut bodies) = (0, 0, vec![]);
+    for payload in Parser::new(0).parse_all(module) {
+        match payload.unwrap() {
+            // A component holds the guest and its adapters.
+            Payload::Version { .. } => (imports, first) = (0, bodies.len()),
+            Payload::ImportSection(items) => {
+                imports = items
+                    .into_imports()
+                    .filter(|i| matches!(i.as_ref().unwrap().ty, TypeRef::Func(_)))
+                    .count();
+            }
+            Payload::CodeSectionEntry(body) => {
+                let ops = body.get_operators_reader().unwrap().into_iter();
+                bodies.push((imports, first, ops.map(Result::unwrap).collect::<Vec<_>>()));
+            }
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    for (imports, first, ops) in &bodies {
+        for (i, op) in ops.iter().enumerate() {
+            if !matches!(
+                op,
+                Operator::F64Add
+                    | Operator::F64Sub
+                    | Operator::F64Mul
+                    | Operator::F64Div
+                    | Operator::F64Sqrt
+            ) {
+                continue;
+            }
+            let (mut rest, mut inline, mut calls) = (&ops[i + 1..], 0, 0);
+            loop {
+                match rest {
+                    [Operator::LocalTee { .. }, tail @ ..] if canonical(tail) => {
+                        inline += 1;
+                        rest = &tail[5..];
+                    }
+                    [Operator::Call { function_index }, tail @ ..]
+                        if (*function_index as usize)
+                            .checked_sub(*imports)
+                            .is_some_and(|f| {
+                                let body = &bodies[first + f].2;
+                                body.len() == 7
+                                    && matches!(body[0], Operator::LocalGet { local_index: 0 })
+                                    && canonical(&body[1..])
+                            }) =>
+                    {
+                        calls += 1;
+                        rest = tail;
+                    }
+                    _ => break,
+                }
+            }
+            found.push((inline, calls));
+        }
+    }
+    found
+}
+
+/// #899. The host drops the helper calls of the WasmGC emitter for the inline
+/// sequence, which is all that WASI has.
+#[test]
+fn matmul_canonicalizes_each_f64_operation_once() {
+    if !available() {
+        return;
+    }
+    let source = fixtures().join("matmul.shiki");
+    assert!(parity(&source, &["", "all"]).status.success());
+    let tmp = tempfile::tempdir().unwrap();
+    let artifact = tmp.path().join("matmul.wasm");
+    for target in TARGETS {
+        let mut build = command(&source, "build", target, "");
+        let out = direct(build.arg("-o").arg(&artifact), target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        // Two products of the setup, the multiply-add, the sum and its scaling.
+        assert_eq!(
+            normalizations(&fs::read(&artifact).unwrap()),
+            [(1, 0); 6],
+            "{target}"
+        );
+    }
+}
+
+/// #899. A raw WasmGC module also runs without the host, so the emitter keeps
+/// its helper calls. Only `decode_guest` replaces them.
+#[test]
+fn raw_wasmgc_modules_keep_their_helper_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("raw.shiki");
+    fs::write(
+        &source,
+        "fn f(x: F64, y: F64) -> F64 { ((x + y) * (x - y) / y).sqrt() }\n\
+         fn main() effects { Console } { println(f(3.0, 2.0)) }\n",
+    )
+    .unwrap();
+    let out = Command::new(stage2())
+        .arg("emit-wasmgc")
+        .stdin(fs::File::open(&source).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let hex = text(&out.stdout);
+    let raw = shiki_compiler::compiler_host::decode_hex(hex.trim()).unwrap();
+    assert_eq!(normalizations(&raw), [(0, 1); 5]);
+    let guest = shiki_compiler::compiler_host::decode_guest(hex.trim()).unwrap();
+    assert_eq!(normalizations(&guest), [(1, 0); 5]);
+}
+
+/// ADR 0420. The bits of F64 results do not depend on the engine.
+#[test]
+fn f64_results_have_the_bits_of_the_interpreter() {
+    if !available() {
+        return;
+    }
+    let out = parity(&fixtures().join("f64_bits.shiki"), &["", "all"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout).lines().count(), 1 + 28 * (1 + 3 * 28));
+}
+
 /// Private update calls and scalarized fields must not change snapshots.
 /// A cleanup can still inspect a borrowed argument after a later trap.
 #[test]

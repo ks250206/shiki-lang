@@ -1,0 +1,48 @@
+// ADR 0420, #899. Every result as raw bits: both zeros, infinities, quiet and
+// signaling NaNs with payloads, subnormals, and values that round.
+fn bits(xs: Array[F64]) -> String {
+  xs.iter().map(fn(x: F64) { x.to_bits().to_string() }).collect().join(" ")
+}
+
+// A result that meets another operation, a sign change or a comparison first.
+fn chains(x: F64, y: F64, z: F64) -> String {
+  let mut kept = [x, y]
+  kept[0] = kept[0] + y * z
+  kept[1] = -(x / y)
+  let n = (x - y).sqrt()
+  bits([x * y + z, (x + y) * (x - y), kept[0], kept[1], n.abs(), -n]) + " " + (x * y == x * y).to_string() + " " + (x + y < z).to_string()
+}
+
+fn main() effects { Console } {
+  let magnitudes = [
+    F64.from_bits(0),
+    F64.from_bits(1),
+    F64.from_bits(0x000f_ffff_ffff_ffff),
+    F64.from_bits(0x0010_0000_0000_0000),
+    0.1,
+    1.0,
+    F64.from_bits(0x3ff0_0000_0000_0001),
+    3.0,
+    F64.from_bits(0x7fef_ffff_ffff_ffff),
+    F64.from_bits(0x7ff0_0000_0000_0000),
+    F64.from_bits(0x7ff0_0000_0000_0001),
+    F64.from_bits(0x7ff4_0000_0000_0042),
+    F64.from_bits(0x7ff8_0000_0000_0000),
+    F64.from_bits(0x7ff8_0000_0000_0042),
+  ]
+  let mut values: Array[F64] = []
+  for m in magnitudes {
+    values = values.push(m)
+    values = values.push(-m)
+  }
+  // Storage alone keeps every bit.
+  println(bits(values))
+  for x in values {
+    println(bits([x.sqrt(), -x, x.abs()]))
+    for y in values {
+      println(bits([x + y, x - y, x * y, x / y]))
+      println(chains(x, y, 0.1))
+      println(chains(x, y, x))
+    }
+  }
+}
