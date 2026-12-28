@@ -224,7 +224,7 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 53);
+    assert_eq!(count, 63);
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -566,6 +566,95 @@ fn raw_wasmgc_modules_keep_their_helper_calls() {
         panic!("no F64 operation");
     };
     assert_eq!((inner, root), (&[(0, 0); 4][..], &(1, 0)));
+}
+
+/// The number of `i64.add` or `i64.sub` and of `i64.lt_s` in the functions that hold the
+/// constant `marker`.
+fn sums(module: &[u8], marker: i64) -> (usize, usize) {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut found = (0, 0);
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+            continue;
+        };
+        let ops = body.get_operators_reader().unwrap().into_iter();
+        let ops: Vec<_> = ops.map(Result::unwrap).collect();
+        if ops.contains(&Operator::I64Const { value: marker }) {
+            let count = |op: Operator| ops.iter().filter(|&o| *o == op).count();
+            found.0 += count(Operator::I64Add) + count(Operator::I64Sub);
+            found.1 += count(Operator::I64LtS);
+        }
+    }
+    found
+}
+
+/// #904. A checked sum is computed for the comparison and again for the
+/// result. One of two words is computed once and compared with nothing.
+#[test]
+fn sums_of_words_are_not_checked() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("sum.shiki");
+    let marker = 0x5a5a_0904;
+    for (sum, proven) in [
+        ("(x & 0xffff_ffff) + (y & 0xffff_ffff)", true),
+        (
+            "((x & 0xffff_ffff) + (y & 0xffff_ffff)) & 0xffff_ffff",
+            true,
+        ),
+        ("(0xffff_ffff & x) + 1", true),
+        ("(x & 0xffff_ffff) - (y & 0xffff_ffff)", true),
+        ("x + y", false),
+        ("(x + y) & 0xffff_ffff", false),
+        ("(x & 0xffff_ffff) + y", false),
+        ("x + (y & 0xffff_ffff)", false),
+        ("(x & -2) + (y & 0xffff_ffff)", false),
+        ("(x & 0xffff_ffff) + 9223372036854775807", false),
+        ("((x & 0xffff_ffff) << 8) + (y & 0xffff_ffff)", false),
+        (
+            "((x & 0xffff_ffff) - (y & 0xffff_ffff)) + (y & 0xffff_ffff)",
+            false,
+        ),
+    ] {
+        // The branch keeps `f` out of `main`, whose loop has a comparison.
+        fs::write(
+            &source,
+            format!(
+                "fn f(x: Int, y: Int) -> Int {{ if x == y {{ {marker} }} else {{ ({sum}) ^ {marker} }} }}\n\
+                 fn main() effects {{ Console }} {{\n  let xs = [3, 4, 5]\n  \
+                 println(xs.iter().map(fn(x: Int) {{ f(x, xs[0]) }}).collect())\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            for target in TARGETS {
+                for disabled in ["", "range-facts"] {
+                    let (source, artifact) = (&source, tmp.path());
+                    s.spawn(move || {
+                        let case = format!("{sum} on {target} [{disabled}]");
+                        let artifact = artifact.join(format!("{target}{disabled}.wasm"));
+                        let mut build = command(source, "build", target, disabled);
+                        let out = direct(build.arg("-o").arg(&artifact), &case);
+                        assert!(out.status.success(), "{out:?}");
+                        let found = sums(&fs::read(&artifact).unwrap(), marker);
+                        if proven && disabled.is_empty() {
+                            assert_eq!(found, (1, 0), "{case}");
+                        } else {
+                            assert!(found.0 >= 2 && found.1 >= 1, "{case}: {found:?}");
+                        }
+                    });
+                }
+            }
+        });
+    }
+}
+
+/// Values at the limits, in straight code and through loop parameters.
+#[test]
+fn words() {
+    fixture("words");
 }
 
 /// ADR 0420. The bits of F64 results do not depend on the engine.

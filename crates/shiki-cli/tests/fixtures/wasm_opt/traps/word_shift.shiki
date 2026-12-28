@@ -1,0 +1,6 @@
+// #904. A word shifted left can have any value.
+fn sum(x: Int, k: Int) -> Int { ((x & 0xffff_ffff) << k) + ((x & 0xffff_ffff) << k) }
+fn main() effects { Console } {
+  println(sum(1, 61))
+  println(sum(1, 62))
+}

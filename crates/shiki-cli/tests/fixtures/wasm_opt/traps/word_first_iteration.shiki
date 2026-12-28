@@ -1,0 +1,14 @@
+// #904. The loop masks its state, but the first iteration gets an argument.
+fn state(seed: Int, n: Int) -> Int {
+  let mut h = seed
+  for i in 0..<n {
+    h = (h + 7) & 0xffff_ffff
+    if i == 0 { h = (h + h) & 0xffff_ffff }
+  }
+  h
+}
+fn main() effects { Console } {
+  println(state(-1, 3))
+  println(state(Int.MAX - 7, 3))
+  println(state(Int.MAX - 6, 3))
+}

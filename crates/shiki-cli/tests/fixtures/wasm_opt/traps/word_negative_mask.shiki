@@ -1,0 +1,7 @@
+// #904. A negative mask gives no limit.
+fn sum(x: Int, y: Int) -> Int { ((x & -2) + (y & -2)) & 0xffff_ffff }
+fn main() effects { Console } {
+  println(sum(-1, -1))
+  println(sum(Int.MIN, 0))
+  println(sum(Int.MIN, -1))
+}

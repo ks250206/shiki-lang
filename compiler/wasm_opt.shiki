@@ -172,6 +172,87 @@ pub fn sized(f: Function, flow: Flow, filled: Set[Int]) -> Map[Int, Int] {
   out
 }
 
+const WORD: Int = 0xffff_ffff
+
+// A limit for each value that is known not to be negative (#904). No limit
+// reaches 2^62, so the sum of two such values cannot overflow, here or in the
+// program. The source of every limit is a literal or a mask with one: `x & m`
+// lies in 0..=m for every x if m is not negative.
+//
+// A block parameter counts as a 32-bit word only if every edge passes one. The
+// first round assumes that of each parameter, and each round drops those that
+// the last one refuted. The arguments of the function are never known.
+fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
+  let mut high: Map[Int, Int] = Map.new()
+  let mut masks = false
+  let mut order = Array.filled(f.blocks.len(), -1)
+  let mut open: Set[Int] = Set.new()
+  for (n, b) in f.blocks.iter().enumerate() {
+    if flow.number[n] < 0 { continue }
+    order[flow.number[n]] = n
+    if n == 0 {
+      for p in b.params { open = open.insert(p.id) }
+    }
+    if let Some(h) = b.unwind {
+      for p in f.blocks[h].params { open = open.insert(p.id) }
+    }
+    for i in b.instructions { if let Op.Intrinsic("int.bit_and", _) = i.op { masks = true } }
+  }
+  if !masks {
+    return high
+  }
+  for round in 0..=8 {
+    high = Map.new()
+    for n in order {
+      if n < 0 { continue }
+      // Too many rounds: assume nothing.
+      if round < 8 {
+        for p in f.blocks[n].params { if !open.contains(p.id) { high = high.insert(p.id, WORD) } }
+      }
+      for i in f.blocks[n].instructions {
+        let limit = match i.op {
+          Op.Literal(Literal.Int(x)) if x >= 0 => x,
+          Op.Intrinsic("int.bit_and", xs) => match (high.get(xs[0]), high.get(xs[1])) {
+            (Some(x), Some(y)) => if x < y { x } else { y },
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            _ => -1,
+          },
+          // Core shifts right by 0..63.
+          Op.Intrinsic("int.shr", xs) => high.get(xs[0]).unwrap_or(-1),
+          Op.CheckedAdd(x, y) => total(high, x, y),
+          // Neither `|` nor `^` exceeds the sum.
+          Op.Intrinsic("int.bit_or", xs) => total(high, xs[0], xs[1]),
+          Op.Intrinsic("int.bit_xor", xs) => total(high, xs[0], xs[1]),
+          _ => -1,
+        }
+        if limit >= 0 && limit < 1 << 62 { high = high.insert(i.result.id, limit) }
+      }
+    }
+    let mut stable = true
+    for n in order {
+      if n < 0 { continue }
+      for e in core_opt.edges(f.blocks[n].terminator.unwrap().kind) {
+        // A switch passes payload fields before the arguments.
+        let params = f.blocks[e.target].params
+        let skip = params.len() - e.args.len()
+        for (k, p) in params.iter().enumerate() {
+          if !open.contains(p.id) && (k < skip || high.get(e.args[k - skip]).unwrap_or(WORD + 1) > WORD) {
+            open = open.insert(p.id)
+            stable = false
+          }
+        }
+      }
+    }
+    if stable { break }
+  }
+  high
+}
+
+fn total(high: Map[Int, Int], x: Int, y: Int) -> Int {
+  match high.get(x) { Some(a) => match high.get(y) { Some(b) => a + b, None => -1 }, None => -1 }
+}
+
 pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
   let mut ops: Map[Int, Op] = Map.new()
   let mut constants: Map[Int, Int] = Map.new()
@@ -298,6 +379,7 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
     if g.kind == 0 { above = above.insert(high, above.get(high).unwrap_or([]).push(known)) }
   }
   let mut proven: Set[Int] = Set.new()
+  let high = limits(f, flow)
   let one = fn(v: Int) -> Bool { constants.get(v) == Some(1) }
   let some = fn(v: Int) -> Bool { constants.get(v).unwrap_or(0) > 0 }
   // The checks that have passed before and after each block: a root and an
@@ -324,6 +406,8 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
     for i in f.blocks[n].instructions {
       let mut fact = -1 - resolve(copies, i.result.id)
       let ok = match i.op {
+        // Two values in 0..<2^62.
+        Op.CheckedAdd(x, y) | Op.CheckedSub(x, y) if high.contains_key(x) && high.contains_key(y) => true,
         // i < n, or i <= n and i != n.
         Op.CheckedAdd(x, y) if one(y) => {
           let gs = holds(below.get(resolve(copies, x)).unwrap_or([]))

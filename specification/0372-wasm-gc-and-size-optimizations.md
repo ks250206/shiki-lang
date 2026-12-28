@@ -55,6 +55,15 @@ cannot overflow, and that `xs[i]` is in range if `i` counts up from a constant
 that is not negative and is compared with the length of the same array. Those
 checks go. All others stay with their positions.
 
+It also gives a limit to values that cannot be negative (#904): a literal, the
+result of `&` with such a value, and `|`, `^`, `+` and `>>` of values with a
+limit. The sum or difference of two values below 2^62 needs no check, so
+`(a + b) & 0xffff_ffff` adds two masked words with one `i64.add`. A parameter
+of a block counts as a 32-bit word if every edge passes one. Function
+arguments, payloads, array elements and the state of a cleanup have no limit.
+A mask of the sum itself proves nothing: `(Int.MAX + 1) & 0xffff_ffff` still
+stops with SHK-R001 at the addition.
+
 **`scalar-operands`.** Small literals are repeated instead of stored in locals.
 Checked `+`, `-`, `*`, `/` and `%` with a constant need one comparison or none.
 A product of two factors that fit in 32 bits skips the division of the
@@ -242,7 +251,7 @@ three targets and compares every byte, the status and the diagnostic with the
 interpreter. Five fixtures cover aliases of growing arrays, control flow with
 trait objects, every iterator stage, the rests of `next()`, and views, equality
 and special floats. They run with all passes, without each one, without the
-four, and without any Core pass. 38 programs that stop with an error, and eight
+four, and without any Core pass. 48 programs that stop with an error, and eight
 generated programs that mix aliases, loops, early exits and `defer`, run with
 and without the four. One test pushes shallow items to an array at the depth
 limit of each target. Two tests keep an append loop of 1,000,000 items and a

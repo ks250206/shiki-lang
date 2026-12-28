@@ -1,0 +1,6 @@
+// #904. The difference of two words has no limit of its own.
+fn drop(x: Int, y: Int, z: Int) -> Int { ((x & 0xffff_ffff) - (y & 0xffff_ffff)) - z }
+fn main() effects { Console } {
+  println(drop(0, 1, Int.MAX))
+  println(drop(0, 2, Int.MAX))
+}

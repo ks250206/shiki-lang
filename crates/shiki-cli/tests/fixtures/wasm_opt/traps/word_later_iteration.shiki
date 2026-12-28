@@ -1,0 +1,14 @@
+// #904. The first value is a word, but not every path masks the next one.
+fn state(n: Int, wide: Int) -> Int {
+  let mut h = 5
+  for i in 0..<n {
+    h = (h + h) & 0xffff_ffff
+    if i == 2 { h = wide }
+  }
+  h
+}
+fn main() effects { Console } {
+  println(state(3, Int.MAX))
+  println(state(4, Int.MAX / 2))
+  println(state(4, Int.MAX / 2 + 1))
+}

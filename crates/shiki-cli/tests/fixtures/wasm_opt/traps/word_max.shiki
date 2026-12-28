@@ -1,0 +1,6 @@
+// #904. A mask of the sum does not hide its overflow.
+fn low(x: Int) -> Int { (x + 1) & 0xffff_ffff }
+fn main() effects { Console } {
+  println(low(Int.MAX - 1))
+  println(low(Int.MAX))
+}
