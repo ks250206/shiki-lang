@@ -49,15 +49,27 @@ _SELFHOST_SENSITIVE_DOCS = {
 # shiki-cli/build.rs embeds summaries, prose and code. Even a marker-only
 # change needs the Rust cli_guide tests in addition to the guide runner.
 _CLI_GUIDE_DOCS = {
+    b"docs/src/content/docs/en/guide/async.md",
     b"docs/src/content/docs/en/guide/effects.md",
     b"docs/src/content/docs/en/guide/errors.md",
+    b"docs/src/content/docs/en/guide/files.md",
+    b"docs/src/content/docs/en/guide/local-views.md",
     b"docs/src/content/docs/en/guide/no-alloc.md",
+    b"docs/src/content/docs/en/guide/science.md",
+    b"docs/src/content/docs/en/guide/text.md",
     b"docs/src/content/docs/en/guide/tools.md",
     b"docs/src/content/docs/en/guide/values.md",
     b"docs/src/content/docs/en/next/traits.md",
+    b"docs/src/content/docs/guide/async.md",
     b"docs/src/content/docs/guide/contracts.md",
     b"docs/src/content/docs/guide/effects.md",
+    b"docs/src/content/docs/guide/errors.md",
+    b"docs/src/content/docs/guide/files.md",
+    b"docs/src/content/docs/guide/local-views.md",
     b"docs/src/content/docs/guide/no-alloc.md",
+    b"docs/src/content/docs/guide/science.md",
+    b"docs/src/content/docs/guide/text.md",
+    b"docs/src/content/docs/guide/values.md",
     b"docs/src/content/docs/next/functions.md",
     b"docs/src/content/docs/next/traits.md",
 }

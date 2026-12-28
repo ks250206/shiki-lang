@@ -5,6 +5,8 @@ description: Handle recoverable failures with Option and Result, propagate error
 
 ## `Option`, `Result`, and `?`
 
+<!-- shiki-guide errors: Propagate recoverable failures with Result and ? -->
+
 Shiki has no null values and no unchecked exceptions. Recoverable failures use `Result[T, E]` and `Option[T]`, propagating cleanly with `?` (which converts error types via `From`):
 
 ```shiki

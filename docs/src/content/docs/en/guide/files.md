@@ -125,6 +125,10 @@ Files, standard streams, TCP connections and in-memory buffers share the `Io` op
 | `Stdout`, `Stderr` | `Io.stdout()`, `Io.stderr()` | | ✅ | | `Console` |
 | `ByteBuffer` | `Io.buffer()`, `io.from_text(text)` | ✅ | ✅ | | none |
 
+<!-- shiki-guide files: Stream lines from any Reader including in-memory buffers -->
+
+The following function accepts any `Reader` and tests it against an in-memory buffer.
+
 ```shiki title="longest.shiki"
 import std.io
 

@@ -57,6 +57,8 @@ Fields require `Display`. Add `@derive(Display)` to a struct to show its value. 
 
 ## Multiline and raw strings
 
+<!-- shiki-guide text: Multiline and raw strings -->
+
 Enclose multiline text in `"""`. Shiki drops the newline immediately after the opening delimiter, omits the line containing only the closing delimiter and removes common indentation. Raw strings such as `r"..."` preserve backslashes. Add hashes around the quotes, as in `r#"..."#`, to include double quotes in the string.
 
 ```shiki

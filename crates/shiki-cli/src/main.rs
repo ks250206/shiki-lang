@@ -388,7 +388,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
                    [--check-budget] (Native @bench only)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
-       shiki guide [list|TOPIC] [--lang en|ja]
+       shiki guide [list|TOPIC] [--lang en|ja] [--json]
        shiki explain CODE [--format json]
        shiki update [directory] [--registry DIR]
        shiki new <directory> [--lib] [--name NAME]
