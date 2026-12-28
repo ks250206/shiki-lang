@@ -1156,3 +1156,69 @@ fn main() effects {{ Console }} {{
         }
     }
 }
+
+/// A package with a Codec-bound method is specialized in Core before it runs.
+/// Constructors must be functions there too (ADR 0465).
+#[test]
+fn enum_constructors_are_functions_in_a_codec_package() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        eprintln!("skipping (no Stage 2 binary)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import errors
+import errors.{Failure, Missing}
+enum Fault { Bad(String), Pair(Int, String), Other }
+enum Boxed[T] { Full(T), Empty }
+struct Route[T] { marker: Option[T] }
+impl[T: Codec] Route[T] {
+  fn read(self: Self, raw: String) -> Result[T, Fault] { Json.decode(raw).map_err(Bad) }
+  fn full(self: Self, raw: String) -> Result[Boxed[T], Fault] { Json.decode[T](raw).map(Full).map_err(Bad) }
+}
+fn show(fault: Fault) -> String {
+  match fault { Bad(s) => "bad " + s, Pair(n, s) => n.to_string() + s, Other => "other" }
+}
+fn apply(f: fn(Int, String) -> Fault) -> Fault { f(3, "x") }
+fn local() -> String {
+  let Bad = fn(s: String) -> Fault { Pair(0, s) }
+  let made: Result[Int, Fault] = Err("local").map_err(Bad)
+  match made { Err(f) => show(f), Ok(_) => "ok" }
+}
+fn main() effects { Console } {
+  let route: Route[Int] = Route { marker: None }
+  println(route.read("41").map(fn(n: Int) { n + 1 }).is_ok())
+  println(match route.read("{") { Err(Bad(_)) => "bad", _ => "?" })
+  println(match route.full("7") { Ok(Full(n)) => n + 1, _ => 0 })
+  println(show(apply(Pair)))
+  println(["a", "b"].iter().map(Bad).map(show).collect())
+  let later = Fault.Bad
+  println(show(later("later")))
+  let failed: Result[Int, Failure] = Err("file").map_err(Missing)
+  println(match failed { Err(f) => errors.text(f), Ok(_) => "ok" })
+  println([1, 2].iter().map(Some).collect())
+  println(local())
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("errors.shiki"),
+        "module errors\npub enum Failure { Missing(String) }\npub fn text(f: Failure) -> String { match f { Missing(s) => \"missing \" + s } }\n",
+    )
+    .unwrap();
+    let expected = "true\nbad\n8\n3x\n[\"bad a\", \"bad b\"]\nbad later\nmissing file\n[Some(1), Some(2)]\n0local\n";
+    for target in ["interpreter", "native"] {
+        let out = command(dir.path(), false)
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{target}");
+    }
+}

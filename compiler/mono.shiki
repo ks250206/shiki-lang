@@ -12,7 +12,8 @@ pub const MAX_INSTANCES: Int = 8192
 
 // `Task` is the task expression of a thunk (ADR 0352).
 // `Forward` is a slot of an object that another object wraps (ADR 0395).
-pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int), Forward(Int, Int) }
+// `Variant` is a constructor of an enum as a function value.
+pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int), Forward(Int, Int), Variant(Int) }
 // `output` and `row` describe a thunk: the source type of its result and the
 // effects of the function that starts it.
 pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)], pub output: Ty, pub row: ir.Effects }
@@ -157,6 +158,7 @@ fn target_key(target: Target) -> String {
     Target.Operation(i) => "O:" + i.to_string(),
     Target.Task(i) => "T:" + i.to_string(),
     Target.Forward(tr, slot) => "D:" + tr.to_string() + ":" + slot.to_string(),
+    Target.Variant(tag) => "V:" + tag.to_string(),
   }
 }
 

@@ -1692,7 +1692,10 @@ fn collect_lint_warnings(
   let mut local_file0_spans: Set[(Int, Int)] = Set.new()
   let mut cross_file_targets: Set[Int] = Set.new()
   let mut cross_file_target_locs: Set[Int] = Set.new()
+  // A file that this one imports cannot refer back to it, and the uses that a
+  // later importer adds are no concern of this file.
   for (site, target) in checked.defs {
+    if site.file != md.file { continue }
     if site != target {
       let tk = resolve.packed(target)
       let prev = all_refs.get(tk).unwrap_or([])
@@ -2565,6 +2568,7 @@ fn extract_docs_json(
   sources: Array[(String, String)],
   checked: infer.Checked,
   mapper: SpanMapper,
+  own: Bool,
 ) -> Option[String] {
   let mut entry_opt: Option[Module] = None
   for md in checked.g.modules {
@@ -2589,7 +2593,8 @@ fn extract_docs_json(
   let mut type_by_loc: Map[Int, String] = Map.new()
   for (at, ty) in checked.types {
     if at.file == md.file && at.start >= 0 && at.start < SYNTHETIC && at.end < SYNTHETIC {
-      type_by_loc = type_by_loc.insert(resolve.packed(at), types.show(ty))
+      let shown = types.show(ty)
+      type_by_loc = type_by_loc.insert(resolve.packed(at), if own { own_names(shown, md.prefix) } else { shown })
     }
   }
 
@@ -3131,7 +3136,7 @@ fn editor_facts(modules: Array[Module], mapper: SpanMapper, trees: Map[String, P
 
 // Stage 2: versioned full semantic analysis over an in-memory module snapshot.
 pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)]) -> (Bool, String) {
-  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, "")
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, "", [])
   (ok, rendered)
 }
 
@@ -3211,7 +3216,124 @@ fn restore(fresh: infer.Checked, old: Snapshot, hits: Set[Int]) -> infer.Checked
   infer.Checked { defs, types: inferred, selections, reread, ..fresh }
 }
 
-fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool, lookup: String) -> (Bool, String, Snapshot) {
+fn part_of_name(c: Char) -> Bool { c.is_alphanumeric() || c == '_' }
+
+// A module that is the entry of its package has no `prefix` in its names.
+// `prefix` also starts the names of a module below it, which keep it.
+fn own_names(text: String, prefix: String) -> String {
+  if prefix == "" || !text.contains(prefix) {
+    return text
+  }
+  let parts = text.split(prefix)
+  let mut out = parts[0]
+  for i in 1..<parts.len() {
+    let inside = match out.chars().last() { Some(c) => part_of_name(c) || c == '.' || c == '#', None => false }
+    let below = parts[i].chars().find(fn(c: Char) { !part_of_name(c) }) == Some('.')
+    out += (if inside || below { prefix } else { "" }) + parts[i]
+  }
+  out
+}
+
+// The request as it would be with `file` first. Lint and documentation
+// extraction describe the first file of a request (ADR 0465).
+fn seen_from(sources: Array[(String, String)], mapper: SpanMapper, file: Int) -> (Array[(String, String)], SpanMapper) {
+  let mut from = sources
+  let mut limits = mapper.limits
+  let mut synthetics = mapper.synthetics
+  from[0] = sources[file]
+  from[file] = sources[0]
+  limits[0] = mapper.limits[file]
+  limits[file] = mapper.limits[0]
+  synthetics[0] = mapper.synthetics[file]
+  synthetics[file] = mapper.synthetics[0]
+  let file_map = mapper.file_map.iter().map(fn(i: Int) { if i == 0 { file } else if i == file { 0 } else { i } }).collect()
+  (from, SpanMapper { limits, synthetics, file_map })
+}
+
+// Whether checking `m` as the entry of its own request gives the same result
+// as checking it with every other module of `g`. An entry must handle its
+// effects, and methods are found on a type wherever their `impl` is.
+fn stands_alone(g: resolve.Globals, m: Int) -> Bool {
+  if m == 0 {
+    return true
+  }
+  for f in g.modules[m].program.functions {
+    if f.signature.name.text == "main" && f.signature.effect_row.labels.iter().any(fn(l: Name) { !parser.builtin_effect(l.text) }) {
+      return false
+    }
+  }
+  let mut reached = Set.from([m])
+  let mut next = [m]
+  while let Some(at) = next.last() {
+    next = next.slice(0, next.len() - 1).unwrap()
+    for imp in g.modules[at].program.imports {
+      if let Some(dep) = resolve.module_by_path(g, imp.path) {
+        if !reached.contains(dep) {
+          reached = reached.insert(dep)
+          next = next.push(dep)
+        }
+      }
+    }
+  }
+  for md in g.modules {
+    if reached.contains(md.file) { continue }
+    let own = Set.from(md.program.structs.iter().map(fn(r: ast.Struct) { r.name.text }).collect().concat(md.program.enums.iter().map(fn(e: ast.Enum) { e.name.text }).collect()))
+    if md.program.impls.iter().any(fn(i: ast.Impl) { !own.contains(resolve.head(i.target)) }) {
+      return false
+    }
+    for f in md.program.functions {
+      if let Some((owner, _)) = f.signature.name.text.split_once("@") {
+        if !own.contains(owner) {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+// The warnings of the checker for every file and the lints of the first file.
+fn file_warnings(sources: Array[(String, String)], checked: infer.Checked, mapper: SpanMapper, lint: Bool) -> Array[AnalysisDiag] {
+  let mut diagnostics: Array[AnalysisDiag] = []
+  let mut seen_warnings: Set[String] = Set.new()
+  for w in checked.warnings {
+    if let Some(mapped) = map_loc(mapper, w.at) {
+      let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
+      if !seen_warnings.contains(dedup) {
+        seen_warnings = seen_warnings.insert(dedup)
+        diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
+      }
+    }
+  }
+  if lint {
+    for lw in collect_lint_warnings(sources, checked, mapper) {
+      let dedup = match lw.span {
+        Some(mapped) => lw.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + lw.message,
+        None => lw.code + ":" + lw.message,
+      }
+      if !seen_warnings.contains(dedup) {
+        seen_warnings = seen_warnings.insert(dedup)
+        diagnostics = diagnostics.push(lw)
+      }
+    }
+  }
+  diagnostics
+}
+
+fn analysis_files_json(sources: Array[(String, String)], paths: Array[String]) -> String {
+  let mut files_json: Array[String] = []
+  for (i, (key, _)) in sources.iter().enumerate() {
+    files_json = files_json.push("{\"file\":" + i.to_string() + ",\"key\":" + quote(key) + ",\"path\":" + quote(paths[i]) + "}")
+  }
+  list(files_json)
+}
+
+// A request for views reads no symbols, types or references.
+fn analysis_views_json(doc_version: Int, graph_gen: Int, sources: Array[(String, String)], paths: Array[String], diagnostics: Array[AnalysisDiag], views: String) -> String {
+  "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + analysis_files_json(sources, paths) + ",\"diagnostics\":" + list(diagnostics.iter().map(diag_json).collect()) + ",\"symbols\":[],\"types\":[],\"references\":[]" + views + "}"
+}
+
+fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool, lookup: String, views: Array[Int]) -> (Bool, String, Snapshot) {
   let mut saved = cold()
   if entries.is_empty() {
     return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"), saved)
@@ -3253,6 +3375,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   let mut ref_groups: Array[(Loc, Array[Loc])] = []
   let mut docs_opt: Option[String] = None
   let mut index_json = ""
+  let mut views_json = ""
 
   let mut facts = "[]"
   let mut defaults = "[]"
@@ -3312,30 +3435,26 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                 // both warning collection and documentation extraction here.
                 if lookup != "" && problems.is_empty() {
                   index_json = ",\"lookup\":" + show_index(sources, checked.g, mapper, lookup)
-                } else if !editor {
-                  let mut seen_warnings: Set[String] = Set.new()
-                  for w in checked.warnings {
-                    if let Some(mapped) = map_loc(mapper, w.at) {
-                      let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
-                      if !seen_warnings.contains(dedup) {
-                        seen_warnings = seen_warnings.insert(dedup)
-                        diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
-                      }
-                    }
-                  }
+                } else if !views.is_empty() {
                   if problems.is_empty() {
-                    for lw in collect_lint_warnings(sources, checked, mapper) {
-                      let dedup = match lw.span {
-                        Some(mapped) => lw.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + lw.message,
-                        None => lw.code + ":" + lw.message,
-                      }
-                      if !seen_warnings.contains(dedup) {
-                        seen_warnings = seen_warnings.insert(dedup)
-                        diagnostics = diagnostics.push(lw)
-                      }
+                    let mut items: Array[String] = []
+                    for file in views {
+                      let (from, seen) = seen_from(sources, mapper, file)
+                      let Some(md) = checked.g.modules.iter().find(fn(md: Module) { map_file(seen, md.file) == 0 }) else { continue }
+                      // The caller analyzes a module without a view on its own.
+                      if !stands_alone(checked.g, md.file) { continue }
+                      let prefix = md.prefix
+                      let found = file_warnings(from, checked, seen, true).iter().map(fn(d: AnalysisDiag) { if d.code == "SHK-W011" { AnalysisDiag { message: own_names(d.message, prefix), ..d } } else { d } }).filter(fn(d: AnalysisDiag) { d.span.map(fn(l: Loc) { l.file == 0 }).unwrap_or(false) }).map(diag_json).collect()
+                      items = items.push("{\"file\":" + file.to_string() + ",\"diagnostics\":" + list(found) + ",\"docs\":" + extract_docs_json(from, checked, seen, true).unwrap_or("null") + "}")
                     }
-                    docs_opt = extract_docs_json(sources, checked, mapper)
+                    views_json = ",\"views\":" + list(items)
                   }
+                } else if !editor {
+                  diagnostics = diagnostics.concat(file_warnings(sources, checked, mapper, problems.is_empty()))
+                  if problems.is_empty() { docs_opt = extract_docs_json(sources, checked, mapper, false) }
+                }
+                if !views.is_empty() {
+                  return (true, analysis_views_json(doc_version, graph_gen, sources, paths, diagnostics, views_json), saved)
                 }
                 // Map resolved types to original-source byte spans, deduplicated and sorted.
                 let mut seen_types: Set[Int] = Set.new()
@@ -3388,10 +3507,6 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     }
   }
 
-  let mut files_json: Array[String] = []
-  for (i, (key, _)) in sources.iter().enumerate() {
-    files_json = files_json.push("{\"file\":" + i.to_string() + ",\"key\":" + quote(key) + ",\"path\":" + quote(paths[i]) + "}")
-  }
   let diags_json = list(diagnostics.iter().map(diag_json).collect())
   let syms_json = list(symbols.iter().map(symbol_json).collect())
   let types_json = list(type_entries.iter().map(fn(item: (Loc, String)) {
@@ -3407,7 +3522,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     for i in 1..<sources.len() { dependencies = dependencies.push(editor_tokens(sources[i].1)) }
     ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + ",\"defaultStructs\":" + defaults + "}"
   } else { "" }
-  let mut result_json = "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json
+  let mut result_json = "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + analysis_files_json(sources, paths) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json
   if let Some(djson) = docs_opt {
     result_json = result_json + ",\"docs\":" + djson
   }
@@ -3418,7 +3533,8 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
   let input = await Fs.list("\0host-input")?
   if !input.is_empty() {
     let lookup = input.get(3).unwrap_or("").strip_prefix("\0show=").unwrap_or("")
-    let first = if lookup == "" { 3 } else { 4 }
+    let targets = input.get(3).unwrap_or("").strip_prefix("\0views=").unwrap_or("")
+    let first = if lookup == "" && targets == "" { 3 } else { 4 }
     if input.len() < first || input[0] != SCHEMA_VERSION.to_string() || (input.len() - first) % 3 != 0 {
       return await Fs.write_text("\0host-diagnostics", analysis_error_json(0, 0, "unsupported analysis request schemaVersion or arity"))
     }
@@ -3434,7 +3550,16 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
     for i in 0..<((input.len() - first) / 3) {
       entries = entries.push((input[first + 3 * i], input[first + 1 + 3 * i], input[first + 2 + 3 * i]))
     }
-    let (_, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, lookup)
+    let mut views: Array[Int] = []
+    if targets != "" {
+      for item in targets.split(",") {
+        match item.to_int() {
+          Some(n) if n >= 0 && n < entries.len() => { views = views.push(n) },
+          _ => return await Fs.write_text("\0host-diagnostics", analysis_error_json(doc_version, graph_gen, "invalid 'views': expected indexes of requested modules")),
+        }
+      }
+    }
+    let (_, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, lookup, views)
     return await Fs.write_text("\0host-diagnostics", rendered)
   }
   let body = await Cli.stdin()?
@@ -3475,7 +3600,7 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
       return Ok(())
     },
   }
-  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, field(req, "lookup").as_string().unwrap_or(""))
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, field(req, "lookup").as_string().unwrap_or(""), [])
   print(rendered)
   if !ok {
     await Cli.exit(1)
@@ -3512,7 +3637,7 @@ fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String
     }
     paths = paths.insert(path)
   }
-  analyze(version, generation, entries, old, editor, "")
+  analyze(version, generation, entries, old, editor, "", [])
 }
 
 // Only the parent reads files and resolves packages. Invalid host frames
@@ -3750,4 +3875,11 @@ fn analysis_extracts_stage2_docs_for_phase17_and_reexports() {
   assert json_lib.contains("Generic display trait.")
   assert json_lib.contains("Audit effect.")
   assert json_lib.contains("\"name\":\"Audit\"")
+}
+
+@test
+fn own_names_drop_only_the_prefix_of_their_module() {
+  assert own_names("fn(a.T, std.a.T) -> Result[a.b.U, a.T]", "a.") == "fn(T, std.a.T) -> Result[a.b.U, T]"
+  assert own_names("Array[ba.T]", "a.") == "Array[ba.T]"
+  assert own_names("a.T", "") == "a.T"
 }

@@ -8506,6 +8506,8 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
       captures = captures.push((l.key, l.ty, span))
       values = values.push(l.value)
     }
+  } else if let mono.Target.Variant(_) = target {
+    // Its type is known only here: a tag does not identify the wrapper.
   } else if let Some(found) = mono.find_lifted(s.jobs, target) {
     index = found
   }
@@ -8576,6 +8578,7 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   }
   let (next, v) = match info.target {
     mono.Target.Operation(op) => emit(child, s, at, result, Op.Perform(op, args))?,
+    mono.Target.Variant(tag) => emit(child, s, at, result, Op.Variant(tag, args))?,
     mono.Target.Function(f) if owns_frame(cx.plan, s.jobs.items[f]) && !cx.plan.generators.contains(s.jobs.items[f].source) => {
       // A coroutine as a function value: its caller cannot suspend, so the
       // thread waits for one child task.
@@ -10992,6 +10995,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         let ty = mono.close(cx.p, inferred(cx, id)?, at)?
         if let Some(tag) = variant(cx, ty, n.text) {
           return emit(cx, initial, at, ty, Op.Variant(tag, []))
+        }
+        if let Ty.Function(_, built, _) = ty {
+          if lookup(cx, initial, n).is_err() {
+            if let Some(tag) = variant(cx, built, n.text) {
+              return lift(cx, initial, id, mono.Target.Variant(tag))
+            }
+          }
         }
       }
       // Zero-overhead monomorphization substitution for `const N: Nat`

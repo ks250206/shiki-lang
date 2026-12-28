@@ -1230,6 +1230,10 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         && !(matches!(target, Some("wasm" | "wasip2"))
             || wit > 0
             || matches!(cmd, "run" | "build") && target == Some("native"));
+    // Core execution on the interpreter performs only Console operations, so
+    // no policy has anything to grant or to deny there (ADR 0465).
+    let interpreted = cmd == "run" && matches!(target, None | Some("interpreter"));
+    let host_policy = host_policy && !interpreted;
     if host_policy {
         host_reasons.push("--policy".into());
     }
@@ -1243,7 +1247,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     {
         test_host_flags.push(format!("--target {t}"));
     }
-    let default_run = cmd == "run" && matches!(target, None | Some("interpreter")) && !host;
+    let default_run = interpreted && !host;
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
         || !(cmd == "build" && matches!(target, Some("wit" | "component" | "browser")))

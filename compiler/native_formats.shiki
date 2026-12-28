@@ -520,8 +520,12 @@ fn payload_body(g: resolve.Globals, md: resolve.Module, q: String, r: resolve.Re
 }
 
 fn decoded_variant(v: ast.Variant, head: String, arg: String) -> String {
-  if resolve.named_payload(v) { arg } else { head + "." + v.name.text + "(" + arg + ")" }
+  if resolve.named_payload(v) { arg } else { head + "." + variant_tag(v) + "(" + arg + ")" }
 }
+
+// A tag that several enums of a module declare is `Enum@Tag` in the tree. The
+// source and the wire formats spell only the tag.
+fn variant_tag(v: ast.Variant) -> String { v.name.text.split("@").last().unwrap() }
 
 fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> Option[(Gen, String)] {
   let t = Ty.TyNamed(q, args)
@@ -718,8 +722,8 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
         let unit_str = codec.attr_option(attrs, "unit") == "string"
         let mut arms: Array[String] = []
         for variant in info.source.variants {
-          let vname = variant.name.text
-          let v = gen.g.variants.get(q + "." + vname)?
+          let vname = variant_tag(variant)
+          let v = gen.g.variants.get(q + "." + variant.name.text)?
           let ext = codec.attr_external(variant.attributes, vname, style, "serde")
           let ext_lit = quote_lit(ext)
           let fields = subst_fields(v.fields, info.generics, args)
@@ -1354,8 +1358,8 @@ fn jdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   let dom = gen.dom
   let mut lines: Array[String] = ["let mut __saved = __c0"]
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     if fields.is_empty() {
@@ -1400,8 +1404,8 @@ fn jdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   ]
   let mut first = true
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
@@ -1451,8 +1455,8 @@ fn jdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   ]
   let mut first = true
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
@@ -1502,8 +1506,8 @@ fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     "__st = " + fast_or(dom + ".js_expect(__t, __st, " + byte + ")", dom + ".jx_expect(__c, __st, " + byte + ", " + quote_lit(label) + ")?")
   }
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     if unit_str && fields.is_empty() {
@@ -2116,8 +2120,8 @@ fn vdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   let mut gen = gen_in
   let mut lines: Array[String] = []
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     if fields.is_empty() {
@@ -2160,8 +2164,8 @@ fn vdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   ]
   let mut first = true
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
@@ -2213,8 +2217,8 @@ fn vdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   ]
   let mut first = true
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
@@ -2257,8 +2261,8 @@ fn vdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   if unit_str {
     lines = lines.push("if let Some(__uk) = __v.as_string() {")
     for variant in info.source.variants {
-      let vname = variant.name.text
-      let v = gen.g.variants.get(q + "." + vname)?
+      let vname = variant_tag(variant)
+      let v = gen.g.variants.get(q + "." + variant.name.text)?
       if !v.fields.is_empty() { continue }
       let ext = codec.attr_external(variant.attributes, vname, style, "serde")
       lines = lines.push("  if __uk == " + quote_lit(ext) + " { return Ok((__r1, " + ehead + "." + vname + ")) }")
@@ -2272,8 +2276,8 @@ fn vdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
   lines = lines.push("let (__vk, __vv) = __pairs[0]")
   let mut first = true
   for variant in info.source.variants {
-    let vname = variant.name.text
-    let v = gen.g.variants.get(q + "." + vname)?
+    let vname = variant_tag(variant)
+    let v = gen.g.variants.get(q + "." + variant.name.text)?
     if unit_str && v.fields.is_empty() { continue }
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
     let fields = subst_fields(v.fields, info.generics, args)
@@ -2528,7 +2532,7 @@ fn csv_encode_scalar(gen: Gen, t: Ty, val_expr: String, unit_opt: Option[(String
       let style = codec.attr_option(info.source.attributes, "rename_all")
       let mut arms: Array[String] = []
       for variant in info.source.variants {
-        let vname = variant.name.text
+        let vname = variant_tag(variant)
         let ext = codec.attr_external(variant.attributes, vname, style, "serde")
         arms = arms.push(ehead + "." + vname + " => " + quote_lit(ext))
       }
@@ -2643,7 +2647,7 @@ fn csv_decode_scalar(gen: Gen, t: Ty, text_expr: String, quoted_expr: String, un
       let style = codec.attr_option(info.source.attributes, "rename_all")
       let mut branches: Array[String] = []
       for variant in info.source.variants {
-        let vname = variant.name.text
+        let vname = variant_tag(variant)
         let ext = codec.attr_external(variant.attributes, vname, style, "serde")
         branches = branches.push(quote_lit(ext) + " => " + ehead + "." + vname)
       }
@@ -3104,8 +3108,8 @@ fn schema_enum(st: Schema, q: String, args: Array[Ty]) -> Option[(Schema, String
   let mut st = st
   let mut options: Array[String] = []
   for variant in info.source.variants {
-    let name = variant.name.text
-    let fields = subst_fields(st.gen.g.variants.get(q + "." + name)?.fields, info.generics, args)
+    let name = variant_tag(variant)
+    let fields = subst_fields(st.gen.g.variants.get(q + "." + variant.name.text)?.fields, info.generics, args)
     let ext = codec.attr_external(variant.attributes, name, style, "serde")
     let named = "{\"const\":" + json_text(ext) + "}"
     let mut additional = open
