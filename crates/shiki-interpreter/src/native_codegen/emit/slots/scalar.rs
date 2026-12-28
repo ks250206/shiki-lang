@@ -801,7 +801,85 @@ impl<M: Module> Slots<'_, '_, M> {
     fn sequence_len(&mut self, source: ValueId) -> Value {
         match self.promoted.buffers.get(&source) {
             Some(buffer) => buffer.len,
-            None => self.load(source, LEN, I64),
+            None => self.load(self.promoted.root(source), LEN, I64),
+        }
+    }
+
+    /// Emit the guards of a general loop into its entry block. `original` is
+    /// the untouched header. Nothing in here writes, so a failed guard leaves
+    /// no trace.
+    ///
+    /// A shared array and an argument which the caller pins are fine: every
+    /// write to a shared buffer copies it first, and the pin outlives the
+    /// frame. A view needs the ordinary address computation. It shows in the
+    /// data pointer, or it is a prefix, which only differs in the length. The
+    /// length is that of the Slot. A packed buffer records no other.
+    pub(super) fn promote(&mut self, r: &general::Region, original: Block) -> version::Promotion {
+        self.body.b.switch_to_block(r.entry);
+        let mut promotion = version::Promotion {
+            names: r.names.clone(),
+            ..Default::default()
+        };
+        for (&root, &lane) in &r.lanes {
+            let owner = self.load(root, OWNER, I64);
+            // The loop may start with an empty array, which has no Header.
+            self.require(owner, original);
+            let data = self.load(root, PTR, I64);
+            let len = self.load(root, LEN, I64);
+            let b = &mut self.body.b;
+            let flags = MemFlagsData::trusted();
+            let base = b.ins().load(I64, flags, owner, FIELDS);
+            let full = b.ins().icmp(IntCC::Equal, data, base);
+            let width = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
+            let dense = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
+            let ok = b.ins().band(full, dense);
+            self.require(ok, original);
+            let buffer = version::Buffer {
+                lane,
+                owner,
+                data,
+                len,
+            };
+            let names = r.names.iter().filter(|&(_, &v)| v == root);
+            promotion
+                .buffers
+                .extend(names.map(|(&name, _)| (name, buffer)));
+        }
+        self.body.b.ins().jump(r.blocks[&r.header], &[]);
+        promotion
+    }
+
+    /// Leave the copy of a general loop. Move each array from the Slot of its
+    /// root to the one where the original loop keeps it at this exit. Read
+    /// all of them first: the Slot of one root may belong to another array.
+    pub(super) fn settle(&mut self, displaced: &[(ValueId, ValueId)]) {
+        let flags = MemFlagsData::trusted();
+        let mut slots = Vec::new();
+        for &(root, name) in displaced {
+            if self.map.slot(root) == self.map.slot(name) {
+                continue;
+            }
+            let src = self.address(root);
+            let words: Vec<_> = (0..STRIDE as i32)
+                .step_by(8)
+                .map(|at| self.body.b.ins().load(I64, flags, src, at))
+                .collect();
+            slots.push((src, name, words));
+        }
+        if slots.is_empty() {
+            return;
+        }
+        let zero = self.body.b.ins().iconst(I64, 0);
+        for (src, _, _) in &slots {
+            for at in (0..STRIDE as i32).step_by(8) {
+                self.body.b.ins().store(flags, zero, *src, at);
+            }
+        }
+        for (_, name, words) in slots {
+            let dst = self.address(name);
+            for (at, word) in (0..).step_by(8).zip(words) {
+                self.body.b.ins().store(flags, word, dst, at);
+            }
         }
     }
 
@@ -828,6 +906,8 @@ impl<M: Module> Slots<'_, '_, M> {
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, at, len);
             let ok = self.cold(bad);
+            // The diagnostic reads the length from the Slot with the array.
+            let source = self.promoted.root(source);
             // Only the error path needs the index Slot for the formatted diagnostic.
             // Do not mark it synchronized on the success path.
             if self.heap.is_some() {

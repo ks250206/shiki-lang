@@ -235,8 +235,11 @@ fn counterexamples_keep_r007_and_spans() {
         if src.contains("b[i]") || src.contains("-1..<") {
             assert!(*index > 0 && checks(on) > 0, "{src}");
         } else {
+            // A read-only loop has a second copy with registers for the
+            // buffer (#898). It keeps the check just like the original.
+            let copies = if src.contains("..=") { 2 } else { 1 };
             assert_eq!(*index, 0, "{src}");
-            assert_eq!(checks(off), checks(on), "{src}");
+            assert_eq!(checks(off) * copies, checks(on), "{src}");
         }
     }
 }
@@ -610,9 +613,9 @@ fn int_max_boundary_traps_only_where_unproven() {
             }
             elided.push(jit.elided_checks());
         }
-        let copies = if matches!(shape, Canonical(..)) { 2 } else { 1 };
-        let index = copies * usize::from(!matches!(shape, Decrement));
-        let proven = copies * usize::from(matches!(shape, Canonical(..)));
+        // Every shape has an original and a specialized copy (#612, #898).
+        let index = 2 * usize::from(!matches!(shape, Decrement));
+        let proven = 2 * usize::from(matches!(shape, Canonical(..)));
         assert_eq!(elided, [(index, proven), (0, 0)]);
     }
 }

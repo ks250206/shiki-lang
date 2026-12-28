@@ -183,7 +183,9 @@ fn main() {
 }
 "#
     ));
-    for (text, polls) in clif.split("\n}").zip([2, 4]) {
+    // `rows`: both copies of each inner loop, then the outer one. The branch
+    // on `b[i]` leaves its loop to the general promotion (#898).
+    for (text, polls) in clif.split("\n}").zip([2, 5]) {
         let all = blocks(text);
         let cyclic = |blocks: &Blocks<'_>| {
             blocks

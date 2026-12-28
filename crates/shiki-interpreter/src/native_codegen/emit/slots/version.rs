@@ -130,8 +130,8 @@ pub(super) struct Arrays {
 const MAX_BLOCKS: usize = 8;
 const MAX_OPS: usize = 96;
 const MAX_BUFFERS: usize = 8;
-const MAX_COPIES: usize = 6;
-const FUNCTION_BUDGET: usize = 256;
+pub(super) const MAX_COPIES: usize = 6;
+pub(super) const FUNCTION_BUDGET: usize = 256;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze(
@@ -630,7 +630,7 @@ fn switch_loop(
     Some((chain, arrays))
 }
 
-fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
+pub(super) fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
     Some(match ty {
         IrTy::Int => Lane::Int,
         IrTy::Bool => Lane::Bool,
@@ -638,6 +638,29 @@ fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
         IrTy::F32 => Lane::F32,
         _ => Lane::Row(Row::of(p, ty)?),
     })
+}
+
+/// The copy of a loop to which an emitted block belongs.
+#[derive(Clone, Copy)]
+pub(super) enum Version<'a> {
+    Counted(&'a Loop),
+    General(&'a general::Region),
+}
+
+impl<'a> Version<'a> {
+    pub fn blocks(self) -> &'a BTreeMap<usize, Block> {
+        match self {
+            Self::Counted(l) => &l.blocks,
+            Self::General(r) => &r.blocks,
+        }
+    }
+
+    pub fn counted(self) -> Option<&'a Loop> {
+        match self {
+            Self::Counted(l) => Some(l),
+            Self::General(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -651,6 +674,9 @@ pub(super) struct Buffer {
 #[derive(Clone, Default)]
 pub(super) struct Promotion {
     pub buffers: BTreeMap<ValueId, Buffer>,
+    /// Names of an array whose reference stays in the Slot of another value
+    /// throughout this copy (see [`general`]).
+    pub names: BTreeMap<ValueId, ValueId>,
     pub guarded: BTreeSet<ValueId>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Vec<(Variable, Type)>>,
@@ -658,6 +684,13 @@ pub(super) struct Promotion {
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,
+}
+
+impl Promotion {
+    /// The value whose Slot holds the array `v` in this copy.
+    pub fn root(&self, v: ValueId) -> ValueId {
+        self.names.get(&v).copied().unwrap_or(v)
+    }
 }
 
 #[cfg(test)]
