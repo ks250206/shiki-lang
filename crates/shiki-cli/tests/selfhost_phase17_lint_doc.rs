@@ -1909,7 +1909,7 @@ fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
             ),
             (
                 "base.shiki",
-                "module base\n/// 日本語の点。\npub struct Point { pub x: Int, y: Int }\n/// Zero.\npub fn origin() -> Point { Point { x: 0, y: 0 } }\npub fn y(p: Point) -> Int { let unused = 1\n  p.y }\nfn dead() -> Int { 1 }\n",
+                "module base\n/// 日本語の点。\npub struct Point { pub x: Int, y: Int }\n/// Zero.\npub fn origin() -> Point { Point { x: 0, y: 0 } }\npub fn y(p: Point) -> Int { let unused = 1\n  p.y }\nfn dead() -> Int { 1 }\n@test fn zero() { assert origin().x == 0 }\n",
             ),
             (
                 "shapes.shiki",

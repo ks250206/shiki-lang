@@ -389,7 +389,7 @@ fn requires_stage2_conflict_and_fail_closed_routing() {
     )
     .unwrap();
     let policy = dir.path().join("policy.json");
-    fs::write(&policy, r#"{"schemaVersion":1,"allow":["Console"]}"#).unwrap();
+    fs::write(&policy, r#"{"clock":false}"#).unwrap();
 
     // 1. `requires_stage2 && requires_host` conflict (`dyn Generic[Int]` + `generator fn`)
     fs::write(
@@ -464,7 +464,7 @@ fn requires_stage2_conflict_and_fail_closed_routing() {
     fs::write(dir.path().join("input.txt"), "secret").unwrap();
     fs::write(
         dir.path().join("files.json"),
-        r#"{"files":{"root":".","allow":["input.txt"]}}"#,
+        r#"{"files":{"root":".","allow":["read"]}}"#,
     )
     .unwrap();
     fs::write(
