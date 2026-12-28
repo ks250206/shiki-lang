@@ -1370,8 +1370,9 @@ jobs:
           path: array-performance.json
           if-no-files-found: warn
 
-  # Conformance of the packaged CLI. Its report is an input of `guide` and `pages`, which
-  # do not wait for the cleanroom and benchmark steps of `candidate-linux` (ADR 0461).
+  # Conformance of the packaged CLI. Its report is an input of `guide` and `pages`. Only `guide`
+  # stops waiting for the cleanroom and benchmark steps of `candidate-linux`. `pages` waits for
+  # both jobs (ADR 0461).
   conformance:
     needs: [scope, package-linux]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'

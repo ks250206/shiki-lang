@@ -22,6 +22,16 @@ ACTIONS_DIR = ROOT / ".github" / "actions"
 
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
 _BLOCK_SCALAR_RE = re.compile(r"^([|>])([-+]?)([1-9]?)$")
+# A command that sets CARGO_PROFILE_*. Reading a variable is no match. Case is ignored as Windows does.
+_CARGO_PROFILE_SET_RE = re.compile(
+    r"""
+      (?<![\w$]) CARGO_PROFILE_\w+ :?\+?= (?!=)               # NAME=, export NAME=, env NAME=, set NAME=, ${NAME:=
+    | \$\{? env: CARGO_PROFILE_\w+ \}? \s* \+?= (?!=)         # $env:NAME =
+    | \b(?:set-item|new-item|set-content|si|ni|sc)\b [^\n;|]*? (?<![\w${]) env:[\\/]? CARGO_PROFILE_
+    | SetEnvironmentVariable \s* \( \s* ["'] CARGO_PROFILE_
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 
 
 def _strip_comment(text):
@@ -1025,9 +1035,9 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
                 # The cache restores with the environment of the job, but Cargo compares the profile of the
                 # command. An override there is a full cache hit that compiles every dependency again.
                 for other in job["steps"]:
-                    self.assertNotIn("CARGO_PROFILE_", other.get("run", ""), job_name)
+                    self.assertNotRegex(other.get("run", ""), _CARGO_PROFILE_SET_RE, job_name)
                     self.assertFalse(
-                        [k for k in other.get("env") or {} if str(k).startswith("CARGO_PROFILE_")], job_name)
+                        [k for k in other.get("env") or {} if str(k).upper().startswith("CARGO_PROFILE_")], job_name)
 
         for key, entries in cargo_envs_by_key.items():
             first_job, expected = entries[0]
@@ -1037,6 +1047,41 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
                     expected,
                     f"rust-cache key {key!r}: {job_name} CARGO_* env {actual!r} != {first_job} {expected!r}",
                 )
+
+    def test_cargo_profile_overrides_are_told_from_reads(self):
+        for command in (
+            'echo "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS"',
+            'echo "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"',
+            'test "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" = 256',
+            '[[ $CARGO_PROFILE_RELEASE_CODEGEN_UNITS == 256 ]]',
+            'units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS',
+            "printenv CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "Write-Output $env:Cargo_Profile_Release_Codegen_Units",
+            'if ($env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -eq "256") { exit 0 }',
+            "Get-Item Env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "Set-Item Env:UNITS $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "echo %CARGO_PROFILE_RELEASE_CODEGEN_UNITS%",
+        ):
+            with self.subTest(allowed=command):
+                self.assertNotRegex(command, _CARGO_PROFILE_SET_RE)
+        for command in (
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python scripts/candidate.py",
+            "cargo fetch\nCARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build",
+            "export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16",
+            "env CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build",
+            ': "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:=16}"',
+            'echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"',
+            '$env:Cargo_Profile_Release_Codegen_Units = "16"',
+            '$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"',
+            '${env:Cargo_Profile_Release_Codegen_Units} = "16"',
+            "Set-Item Env:Cargo_Profile_Release_Codegen_Units 16",
+            "Set-Item -Path 'Env:\\Cargo_Profile_Release_Codegen_Units' -Value 16",
+            '[Environment]::SetEnvironmentVariable("Cargo_Profile_Release_Codegen_Units", "16")',
+            "set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16",
+            'set "Cargo_Profile_Release_Codegen_Units=16"',
+        ):
+            with self.subTest(rejected=command):
+                self.assertRegex(command, _CARGO_PROFILE_SET_RE)
 
     def test_ci_required_covers_all_required_jobs_and_matches_gate_script(self):
         gate = self.jobs["ci-required"]
