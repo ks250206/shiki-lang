@@ -53,7 +53,7 @@ git clone https://github.com/ks250206/shiki-lang.git
 cd shiki-lang
 rustup target add wasm32-wasip1
 rustup component add rust-docs
-ulimit -s 65536
+ulimit -s 65536 || true
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 python3 scripts/candidate.py --target "$HOST"
 ./target/release/shiki --version --verbose
@@ -78,13 +78,14 @@ python scripts/candidate.py --target $hostTriple
 cargo build --release --locked -p shiki-cli --bin shiki
 ~~~
 
-Pass `--features gpu` for WebGPU support or `--features http3,webrtc` for optional networking features.
+Pass `--features gpu` for GPU acceleration in the Stage 0 dev build (`--webgpu` requires a Stage 2 CLI), or `--features http3,webrtc` for optional networking features.
 
-**Stage 2 == Stage 3 fixed-point bootstrap verification:**
+**Stage 2 == Stage 3 fixed-point bootstrap verification (requires Node.js 24.2+ for WasmGC conformance):**
 
 ~~~sh
-ulimit -s 65536 && python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/stage2-standalone
-SHIKI_STAGE2_DIR="$PWD/target/stage2" cargo build --release --locked -p shiki-cli --bin shiki
+ulimit -s 65536 || true
+python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/stage2-standalone && \
+  SHIKI_STAGE2_DIR="$PWD/target/stage2" cargo build --release --locked -p shiki-cli --bin shiki
 ~~~
 
 ## Quick Start

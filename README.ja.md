@@ -53,7 +53,7 @@ git clone https://github.com/ks250206/shiki-lang.git
 cd shiki-lang
 rustup target add wasm32-wasip1
 rustup component add rust-docs
-ulimit -s 65536
+ulimit -s 65536 || true
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 python3 scripts/candidate.py --target "$HOST"
 ./target/release/shiki --version --verbose
@@ -78,13 +78,14 @@ python scripts/candidate.py --target $hostTriple
 cargo build --release --locked -p shiki-cli --bin shiki
 ~~~
 
-WebGPU 対応を有効にする場合は `--features gpu`、HTTP/3・WebRTC を有効にする場合は `--features http3,webrtc` を追加できます。
+Stage 0 開発ビルドで GPU 高速化を有効にする場合は `--features gpu`（`--webgpu` には Stage 2 CLI が必要）、HTTP/3・WebRTC を有効にする場合は `--features http3,webrtc` を追加できます。
 
-**Stage 2 == Stage 3 不動点ブートストラップ検証:**
+**Stage 2 == Stage 3 不動点ブートストラップ検証（WasmGC 適合性検査のため Node.js 24.2+ が必要）:**
 
 ~~~sh
-ulimit -s 65536 && python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/stage2-standalone
-SHIKI_STAGE2_DIR="$PWD/target/stage2" cargo build --release --locked -p shiki-cli --bin shiki
+ulimit -s 65536 || true
+python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/stage2-standalone && \
+  SHIKI_STAGE2_DIR="$PWD/target/stage2" cargo build --release --locked -p shiki-cli --bin shiki
 ~~~
 
 ## クイックスタート
