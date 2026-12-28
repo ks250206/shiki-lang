@@ -106,6 +106,95 @@ pub(super) fn rotations(f: &Function) -> BTreeMap<ValueId, (ValueId, i64)> {
         .collect()
 }
 
+const WORD: i64 = u32::MAX as i64;
+
+/// The operand of `x & 0xffffffff`, in either order.
+fn masked_word(op: &Op, integers: &BTreeMap<ValueId, i64>) -> Option<ValueId> {
+    let Op::Intrinsic(Intrinsic::IntBitAnd, xs) = op else {
+        return None;
+    };
+    let word = |v| integers.get(v) == Some(&WORD);
+    if word(&xs[1]) {
+        Some(xs[0])
+    } else {
+        word(&xs[0]).then_some(xs[1])
+    }
+}
+
+/// Operations whose low 32 result bits depend only on the low 32 bits of
+/// both operands.
+fn modular(op: &Op) -> Option<(ValueId, ValueId)> {
+    match op {
+        Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) => Some((*x, *y)),
+        Op::Intrinsic(Intrinsic::IntBitAnd | Intrinsic::IntBitOr | Intrinsic::IntBitXor, xs) => {
+            Some((xs[0], xs[1]))
+        }
+        _ => None,
+    }
+}
+
+/// Values computed in 32 bits (Issue #895): modular operations of which every
+/// use reads the low word only, that is a 32-bit mask, a recognized rotation,
+/// or another such operation. A checked one also needs its overflow proof,
+/// since a mask never removes a trap. Any other use, including an edge
+/// argument, a shift or a comparison, keeps the full `i64` operation.
+pub(super) fn narrow(
+    f: &Function,
+    integers: &BTreeMap<ValueId, i64>,
+    rotations: &BTreeMap<ValueId, (ValueId, i64)>,
+    no_overflow: &BTreeSet<ValueId>,
+) -> BTreeSet<ValueId> {
+    let instructions = || f.blocks.iter().flat_map(|b| &b.instructions);
+    let mask = |i: &Instruction| masked_word(&i.op, integers).is_some();
+    let mut words = BTreeSet::new();
+    if !instructions().any(mask) {
+        return words;
+    }
+    let mut operands = BTreeMap::new();
+    for i in instructions() {
+        let checked = matches!(
+            i.op,
+            Op::CheckedAdd(..) | Op::CheckedSub(..) | Op::CheckedMul(..)
+        );
+        if let Some(xs) = modular(&i.op)
+            && !mask(i)
+            && (!checked || no_overflow.contains(&i.result.id))
+        {
+            operands.insert(i.result.id, xs);
+        }
+    }
+    // Start from the low reads and drop whatever is also read in full.
+    let mut full = Vec::new();
+    for i in instructions() {
+        let id = i.result.id;
+        if let Some(&(input, _)) = rotations.get(&id) {
+            // The absorbed shifts and OR are not read at all.
+            words.insert(input);
+        } else if let Some(x) = masked_word(&i.op, integers) {
+            words.insert(x);
+        } else if let Some(&(x, y)) = operands.get(&id) {
+            words.extend([x, y]);
+        } else {
+            ir::opt::visit_op_values(&i.op, |v| full.push(v));
+        }
+    }
+    for b in &f.blocks {
+        let exit = &b.terminator.as_ref().unwrap().kind;
+        ir::opt::visit_exit_values(exit, |v| full.push(v));
+    }
+    // An operation outside `words` is emitted in full and reads its operands
+    // in full.
+    full.extend(operands.keys().filter(|v| !words.contains(v)));
+    words.retain(|v| operands.contains_key(v));
+    while let Some(v) = full.pop() {
+        words.remove(&v);
+        if let Some((x, y)) = operands.remove(&v) {
+            full.extend([x, y]);
+        }
+    }
+    words
+}
+
 fn inline_intrinsic(op: Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(
@@ -274,6 +363,44 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             value
         }
+    }
+
+    /// The low 32 bits of an Int. The words of this block are at hand. A word
+    /// of another block arrives zero-extended in its register.
+    fn low(&mut self, id: ValueId) -> Value {
+        if let Some(&word) = self.words.get(&id) {
+            return word;
+        }
+        let x = self.read(id);
+        let word = self.body.b.ins().ireduce(I32, x);
+        self.words.insert(id, word);
+        word
+    }
+
+    /// Define `id` as a zero-extended word, which every Slot store, edge and
+    /// 64-bit operation then sees.
+    fn extend(&mut self, id: ValueId, word: Value) -> Value {
+        self.words.insert(id, word);
+        self.body.b.ins().uextend(I64, word)
+    }
+
+    /// Emit a member of [`narrow`].
+    fn narrowed(&mut self, i: &Instruction) -> Value {
+        let (x, y) = modular(&i.op).expect("a modular operation");
+        let (x, y) = (self.low(x), self.low(y));
+        let b = &mut self.body.b;
+        let word = match i.op {
+            Op::CheckedAdd(..) => b.ins().iadd(x, y),
+            Op::CheckedSub(..) => b.ins().isub(x, y),
+            Op::CheckedMul(..) => b.ins().imul(x, y),
+            Op::Intrinsic(Intrinsic::IntBitAnd, _) => b.ins().band(x, y),
+            Op::Intrinsic(Intrinsic::IntBitOr, _) => b.ins().bor(x, y),
+            _ => b.ins().bxor(x, y),
+        };
+        if self.proofs.no_overflow.contains(&i.result.id) {
+            self.elided.1 += 1;
+        }
+        self.extend(i.result.id, word)
     }
 
     pub(super) fn edge_value(&mut self, dst: ValueId, src: ValueId) -> Value {
@@ -1058,6 +1185,7 @@ impl<M: Module> Slots<'_, '_, M> {
             return Ok(None);
         };
         let value = match i.op {
+            _ if self.narrow.contains(&d.id) => self.narrowed(i),
             Op::Variant(tag, _) if reg.kind == TAG => self.body.b.ins().iconst(I64, tag.0 as i64),
             Op::Intrinsic(op @ (Intrinsic::ValueEq | Intrinsic::ValueCmp), ref args)
                 if args.iter().all(|v| plan.values[v] == Repr::EnumTag) =>
@@ -1153,17 +1281,23 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::Intrinsic(Intrinsic::IntBitAnd, _) if self.rotations.contains_key(&d.id) => {
                 let (input, k) = self.rotations[&d.id];
-                let x = self.read(input);
+                let word = self.low(input);
                 let b = &mut self.body.b;
-                let word = b.ins().ireduce(I32, x);
                 let count = b.ins().iconst(I32, k);
                 let rotated = b.ins().rotl(word, count);
-                b.ins().uextend(I64, rotated)
+                self.extend(d.id, rotated)
             }
             Op::Intrinsic(Intrinsic::EnumOrdinal, ref args) => {
                 self.tag(args[0], plan.values[&args[0]])
             }
-            Op::Intrinsic(op, ref args) => return Ok(self.intrinsic(op, args)),
+            Op::Intrinsic(op, ref args) => match masked_word(&i.op, &self.integers) {
+                // Sound for every i64: both forms keep the low 32 bits.
+                Some(x) => {
+                    let word = self.low(x);
+                    self.extend(d.id, word)
+                }
+                None => return Ok(self.intrinsic(op, args)),
+            },
             Op::IsVariant(x, k) => {
                 let tag = self.tag(x, plan.values[&x]);
                 let bit = self.body.b.ins().icmp_imm_s(IntCC::Equal, tag, k.0 as i64);

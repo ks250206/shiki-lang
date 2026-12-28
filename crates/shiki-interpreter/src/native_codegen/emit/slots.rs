@@ -131,6 +131,11 @@ struct Slots<'a, 'b, M> {
     deferred: BTreeSet<ValueId>,
     integers: BTreeMap<ValueId, i64>,
     rotations: BTreeMap<ValueId, (ValueId, i64)>,
+    /// Values computed in 32 bits, see [`scalar::narrow`].
+    narrow: BTreeSet<ValueId>,
+    /// The low words defined so far in the block being emitted. Its copies
+    /// (loop versions) define their own.
+    words: BTreeMap<ValueId, Value>,
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
@@ -2000,22 +2005,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             tag_names.insert(d.id, offset);
         }
     }
+    let integers: BTreeMap<_, _> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i.op {
+            Op::Literal(Literal::Int(n)) => Some((i.result.id, n)),
+            _ => None,
+        })
+        .collect();
+    let rotations = scalar::rotations(f);
     let mut s = Slots {
-        rotations: scalar::rotations(f),
+        narrow: scalar::narrow(f, &integers, &rotations, &proofs.no_overflow),
+        words: BTreeMap::new(),
+        rotations,
         tag_names,
         field_slot: None,
         row_slot: None,
         stage_row: false,
         row_target: None,
-        integers: f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.instructions)
-            .filter_map(|i| match i.op {
-                Op::Literal(Literal::Int(n)) => Some((i.result.id, n)),
-                _ => None,
-            })
-            .collect(),
+        integers,
         deferred: if tracking {
             BTreeSet::new()
         } else {
@@ -2115,6 +2124,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let block = &f.blocks[bi];
         s.synced.clear();
         s.occupant.clear();
+        s.words.clear();
         s.region = bi;
         if let Some(flow) = &mut s.flow {
             let delivered = flow.enter(bi);
