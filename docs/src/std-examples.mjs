@@ -2,7 +2,7 @@
 // built-in types and std modules that don't yet have a dedicated guide snippet.
 
 export const BUILTIN_CATEGORIES = [
-  { id: 'collections', title: 'コレクション・反復', description: '配列、遅延イテレータ、連想配列、集合、両端キュー、優先度キュー' },
+  { id: 'collections', title: 'コレクション・反復', description: '配列、遅延イテレータ、連想配列、集合、列指向配列（Soa）、両端キュー、優先度キュー' },
   { id: 'text', title: '文字列・文字', description: 'UTF-8 文字列と Unicode スカラー値の検索・分割・変換' },
   { id: 'core', title: '値・エラー・真偽', description: 'null を排した Option、失敗を型で扱う Result、真偽値' },
   { id: 'numbers', title: '数値・テンソル', description: '64 ビット整数・浮動小数点、固定幅数値型、静的形状テンソル' },
@@ -234,6 +234,47 @@ fn main() effects { Console } {
   println(weights.values().collect())
 }`,
         output: `1\n20\n[1, 20, 3]`,
+        runnable: true,
+      },
+    ],
+  },
+  Soa: {
+    category: 'collections',
+    guide: 'next/collections',
+    description: '構造体 T の行をフィールドごとの共有配列（列）として保持する列指向コンテナ（ADR 0109、Edition 2026 prelude 外の組み込み型）。xs.f で列を Array[F] として複製せずに取り出し、xs.f = col や xs[i].f = v で Copy-on-Write 更新できます。',
+    examples: [
+      {
+        title: '列の一括演算とスナップショットの保持',
+        titleEn: 'Bulk column operations with shared snapshots',
+        code: `struct Particle { x: F64, vx: F64, id: Int }
+
+fn main() effects { Console } {
+  let mut ps: Soa[Particle] = Soa.new()
+  for i in 0..<3 {
+    ps = ps.push(Particle { x: i.to_f64(), vx: 0.5, id: i })
+  }
+  let before = ps
+  ps.x = ps.x.add_scaled(2.0, ps.vx)
+  ps[1].id = 10
+  println(ps.x)
+  println(ps[1])
+  println(before.x)
+}`,
+        output: `[1, 2, 3]\nParticle { id: 10, vx: 0.5, x: 2 }\n[0, 1, 2]`,
+        runnable: true,
+      },
+      {
+        title: '列からの構築と行の取り出し',
+        titleEn: 'Constructing from columns and popping rows',
+        code: `struct Point { x: Int, y: Int }
+
+fn main() effects { Console } {
+  let pts = Soa.from_columns(Point { x: [1, 2, 3], y: [10, 20, 30] })
+  println((pts.len(), pts.is_empty(), pts.get(1)))
+  let (last, rest) = pts.pop().unwrap()
+  println((last, rest.to_array()))
+}`,
+        output: `(3, false, Some(Point { x: 2, y: 20 }))\n(Point { x: 3, y: 30 }, [Point { x: 1, y: 10 }, Point { x: 2, y: 20 }])`,
         runnable: true,
       },
     ],

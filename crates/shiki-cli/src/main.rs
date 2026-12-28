@@ -2652,10 +2652,18 @@ const COMMANDS: &[&str] = &[
     "help",
 ];
 const OPTIONS: &[&str] = &[
+    "--against",
     "--stdin",
+    "--stdio",
     "--impls",
     "--cache-report",
+    "--compatible",
+    "--emit",
+    "--frontend",
+    "--list",
     "--locked",
+    "--metadata",
+    "--no-dbg",
     "--offline",
     "--registry",
     "--policy",
@@ -2670,6 +2678,7 @@ const OPTIONS: &[&str] = &[
     "--failed",
     "--update-snapshots",
     "--watch",
+    "--webgpu",
     "--coverage-lcov",
     "--junit",
     "--lang",
@@ -4903,5 +4912,25 @@ mod tests {
             reject_unsupported_workspace_flags(&user_argv),
             Some(ExitCode::from(2))
         );
+    }
+
+    #[test]
+    fn options_includes_every_parsed_long_flag_in_main() {
+        for flag in [
+            "--against",
+            "--compatible",
+            "--emit",
+            "--frontend",
+            "--list",
+            "--metadata",
+            "--no-dbg",
+            "--stdio",
+            "--webgpu",
+        ] {
+            assert!(
+                OPTIONS.contains(&flag),
+                "OPTIONS is missing user-facing flag {flag}"
+            );
+        }
     }
 }

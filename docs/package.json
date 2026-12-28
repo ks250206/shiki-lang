@@ -8,7 +8,7 @@
     "preview": "astro preview",
     "predev": "node scripts/build-playground.mjs",
     "prebuild": "node scripts/build-playground.mjs",
-    "test": "node --test scripts/runner.test.mjs scripts/plot.test.mjs"
+    "test": "node --test scripts/runner.test.mjs scripts/plot.test.mjs scripts/cli_reference.test.mjs"
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.0",

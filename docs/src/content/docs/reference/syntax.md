@@ -31,6 +31,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `enum Color { Red, Green, Blue }` | 列挙型 |
 | `enum Shape { Rect { w: F64, h: F64 }, Empty }` | [フィールドに名前を付けた列挙子](../../guide/match/#フィールドに名前を付けた列挙子) |
 | `@derive(Eq, Hash, Ord, Default, Display)` | [標準トレイトの実装を生成する](../../next/traits/#標準トレイトと-derive) |
+| `pub derive Label for T { ... }` | [独自の `derive` テンプレートを定義する](../../next/traits/#宣言からトレイトの実装を作る) |
+| `@command(name = "app") struct Args { @arg(short = "n") n: Int }` | [構造体・列挙型から CLI 引数パーサーを宣言する](../../guide/cli-tools/)（`cli.parse[Args]()`） |
+| `generator fn squares() -> Iterator[Int] { yield x }` | [値を 1 つずつ生成するジェネレーターと `yield`](../../guide/generator/) |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
 | `@test(cases = [(1, 2), (3, 4)], timeout_ms = 500, snapshot)` | [パラメーター化・タイムアウト・スナップショット](../../guide/contracts/#パラメーター化テスト) |
 | `@describe("name") { ... }` | [テストのグループ](../../guide/contracts/#グループと前後処理) |
@@ -44,11 +47,14 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | --- | --- |
 | `async fn f() effects { Async } {}` | [非同期関数を定義する](../../guide/async/) |
 | `await Task.join(f(), g())` | 2つの処理の完了を待つ |
+| `await Task.select(f(), g())` | [2つの非同期処理のうち先に完了した方を選ぶ](../../guide/concurrency/#複数の入力から1つ選ぶ)（決定的な選択順） |
 | `let (a, b) = await Task.zip(f(), g())` | 型の異なる2つの処理の結果をタプルで受け取る |
 | `await Task.all(xs, 4, fn(x) { f(x, k) })` | [配列の要素ごとの処理を最大4件ずつ並べて待つ](../../guide/concurrency/#件数が実行時に決まるタスクをまとめて待つ) |
 | `theorem same(n: Nat): n == n by { rfl }` | [論理宣言と証明](../../guide/kernel/) |
 | `Map.new().insert("本", 3)` | [キーと値を対応付ける](../../next/collections/) |
 | `Set.new().insert(3)` | 集合を作る |
+| `EnumSet.from_array([Perm.Read])`、`EnumMap { Read: "r", ... }` | [ユニット列挙型のビットセット集合と全列挙子マップ](../../next/collections/#列挙型の集合-enumset-と全列挙子マップ-enummap) |
+| `Soa.new()`、`Soa.from_columns(P { x: xs, ... })`、`ps.x` | [構造体の配列をフィールドごとの列配列として保持する `Soa[T]`](../../next/collections/#構造体の配列を列ごとに持つ)（[API リファレンス](../std/builtin/Soa/)） |
 | `for i in 0..<n { ... }` | 0 から `n` の手前まで繰り返す |
 | `1..=5` | 1 から 5 を含む整数の範囲 |
 | `'a'..='e'`、`0u8..<10u8` | 文字と固定幅整数の範囲 |

@@ -222,3 +222,89 @@ fn diagnostics_show_an_excerpt_on_request_and_positions_in_json() {
         "w.shiki:1:18: warning[SHK-W001]: unused parameter y\n  |\n1 | pub fn f(x: Int, y: Int) -> Int { x }\n  |                  ^\n"
     );
 }
+
+#[test]
+fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let help_out = shiki(dir.path(), &["--help"]);
+    assert_eq!(help_out.status.code(), Some(0));
+    let help_text = text(&help_out.stdout);
+
+    // Collect every long flag (`--foo`) mentioned in `shiki --help`.
+    let mut help_flags = std::collections::BTreeSet::new();
+    let bytes = help_text.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        let prev_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'-'
+                || bytes[i - 1] == b'_');
+        if prev_ok && bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2].is_ascii_lowercase()
+        {
+            let mut j = i + 2;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                j += 1;
+            }
+            help_flags.insert(help_text[i..j].to_owned());
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    assert!(
+        help_flags.len() >= 70,
+        "unexpectedly few HELP flags: {}",
+        help_flags.len()
+    );
+
+    // Collect every SHK-* code registered in development.rs `explain()`.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dev_rs = fs::read_to_string(root.join("crates/shiki-cli/src/development.rs")).unwrap();
+    let explain_start = dev_rs
+        .find("fn explain(code: &str) -> Option<&'static str> {")
+        .unwrap();
+    let explain_end = dev_rs[explain_start..].find("\n}").unwrap() + explain_start;
+    let explain_body = &dev_rs[explain_start..explain_end];
+    let mut explain_codes = std::collections::BTreeSet::new();
+    let mut rest = explain_body;
+    while let Some(pos) = rest.find("\"SHK-") {
+        let candidate = &rest[pos + 1..];
+        if let Some(end) = candidate.find('"') {
+            let code = &candidate[..end];
+            if code.len() == 8 && code.starts_with("SHK-") {
+                explain_codes.insert(code.to_owned());
+            }
+            rest = &candidate[end + 1..];
+        } else {
+            break;
+        }
+    }
+    assert!(
+        explain_codes.len() >= 70,
+        "unexpectedly few explain codes: {}",
+        explain_codes.len()
+    );
+
+    // Spot-check that `shiki explain` recognizes an extracted code.
+    let exp = shiki(dir.path(), &["explain", "SHK-T006"]);
+    assert_eq!(exp.status.code(), Some(0), "{exp:?}");
+
+    for rel in [
+        "docs/src/content/docs/reference/cli.md",
+        "docs/src/content/docs/en/reference/cli.md",
+    ] {
+        let doc = fs::read_to_string(root.join(rel)).unwrap();
+        for flag in &help_flags {
+            assert!(
+                doc.contains(flag.as_str()),
+                "{rel} is missing CLI flag {flag} from `shiki --help`"
+            );
+        }
+        for code in &explain_codes {
+            assert!(
+                doc.contains(code.as_str()),
+                "{rel} is missing diagnostic code {code} from `shiki explain`"
+            );
+        }
+    }
+}

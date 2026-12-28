@@ -1,6 +1,6 @@
 // Complete English descriptions for all 116 stdlib modules, 8 categories,
-// 4 built-in categories, 30 built-in types, and bilingual (JA + EN) docs
-// for all 1,034 built-in receiver methods in Edition 2026.
+// 4 built-in categories, 31 built-in types, and bilingual (JA + EN) docs
+// for all 1,045 built-in receiver methods and constructors.
 
 export const CATEGORIES_EN = {
   core: {
@@ -40,7 +40,7 @@ export const CATEGORIES_EN = {
 export const BUILTIN_CATEGORIES_EN = {
   collections: {
     title: 'Collections & Iteration',
-    description: 'Dynamic arrays, lazy iterators, maps, sets, enum-indexed collections, deques, and priority queues.',
+    description: 'Dynamic arrays, lazy iterators, maps, sets, enum-indexed collections, struct-of-arrays (Soa), deques, and priority queues.',
   },
   text: {
     title: 'Strings & Characters',
@@ -187,6 +187,7 @@ export const BUILTIN_DESCRIPTIONS_EN = {
   BinaryHeap: 'Priority queue supporting min-heap, max-heap, and key-based priority ordering (`BinaryHeap.new()`).',
   EnumMap: 'Total, fixed-size map keyed by every variant of a C-like enum (`EnumMap.filled` / `EnumMap.from_fn`).',
   EnumSet: 'Compact bitmask set over variants of a C-like enum (`EnumSet.empty` / `EnumSet.all`).',
+  Soa: 'Struct-of-arrays container storing one shared `Array` column per field of a concrete struct `T` (ADR 0109; outside the Edition 2026 prelude so user-declared `Soa` takes precedence). Access columns directly as `xs.field` and update with copy-on-write semantics (`xs.field = col`, `xs[i].field = v`).',
   Option: 'Represents an optional value (`Some(v)` or `None`), eliminating null pointer errors.',
   Result: 'Represents either success (`Ok(v)`) or a typed error (`Err(e)`), integrating seamlessly with the `?` operator.',
   Bool: 'Boolean truth value (`true` / `false`).',
@@ -387,6 +388,9 @@ const SHARED_METHOD_DOCS = {
   pop_back: { ja: '末尾要素を取り出します。', en: 'Removes and returns the back element.' },
   peek: { ja: '優先度最高の要素を削除せずに Option で返します。', en: 'Peeks at the top priority element without removing it.' },
   new: { ja: '新しいインスタンスを作成します。', en: 'Constructs a new instance.' },
+  with_capacity: { ja: '最初の push で n 行分の領域を確保する空の Soa[T] を作成します（上限 65,536 行、負値は SHK-R007）。', en: 'Constructs an empty Soa[T] that reserves capacity for n rows on first push (clamped at 65,536; negative n traps with SHK-R007).' },
+  from_array: { ja: '行の配列 Array[T] をフィールドごとの列に分解して Soa[T] を構築します。', en: 'Builds a Soa[T] by splitting an Array[T] of struct rows into per-field columns.' },
+  from_columns: { ja: '各フィールドに列配列 Array[F] を並べた構造体リテラルから Soa[T] を構築します（列長不一致は SHK-R007、不変条件付き構造体は SHK-T012）。', en: 'Builds a Soa[T] from a struct literal whose fields are column arrays Array[F] (mismatched lengths trap with SHK-R007; invariant-guarded structs report SHK-T012).' },
   replace: { ja: '値を置き換えて旧値（String では置換後文字列）を返します。', en: 'Replaces the value (or all substring matches for String).' },
   with: { ja: '指定キーの値を変更した新しい EnumMap を返します。', en: 'Returns a new EnumMap with one variant updated.' },
   // String & Char
