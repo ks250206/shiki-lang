@@ -210,8 +210,10 @@ mod tests {
         wasmparser::Validator::new().validate_all(bytes).unwrap();
     }
 
-    /// The function bodies and the bytes of every other section.
-    fn parts(bytes: &[u8]) -> (Vec<Vec<Operator<'_>>>, Vec<(u8, &[u8])>) {
+    /// The function bodies, and the id and bytes of every other section.
+    type Parts<'a> = (Vec<Vec<Operator<'a>>>, Vec<(u8, &'a [u8])>);
+
+    fn parts(bytes: &[u8]) -> Parts<'_> {
         let (mut bodies, mut sections) = (vec![], vec![]);
         for part in Parser::new(0).parse_all(bytes) {
             let part = part.unwrap();
