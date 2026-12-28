@@ -55,6 +55,16 @@ cannot overflow, and that `xs[i]` is in range if `i` counts up from a constant
 that is not negative and is compared with the length of the same array. Those
 checks go. All others stay with their positions.
 
+It also gives a limit to values that cannot be negative (#904): a literal, the
+result of `&` with such a value, and `|`, `^`, `+` and `>>` of values with a
+limit. The sum or difference of two values below 2^62 needs no check, so
+`(a + b) & 0xffff_ffff` adds two masked words with one `i64.add`. A rotation
+that became one `i32.rotl` (#901) is also a 32-bit word. A parameter
+of a block counts as a 32-bit word if every edge passes one. Function
+arguments, payloads, array elements and the state of a cleanup have no limit.
+A mask of the sum itself proves nothing: `(Int.MAX + 1) & 0xffff_ffff` still
+stops with SHK-R001 at the addition.
+
 **`scalar-operands`.** Small literals are repeated instead of stored in locals.
 Checked `+`, `-`, `*`, `/` and `%` with a constant need one comparison or none.
 A product of two factors that fit in 32 bits skips the division of the
@@ -170,6 +180,40 @@ time on `wasm-gc`. `chain` has 5,000 items:
 - `range-facts` and `scalar-operands` mostly save bytes. V8 removes some of
   these checks by itself.
 
+## Dominated checks (#903)
+
+2026-12-28. `buf[i + j] = buf[i + j] + x` reads the element once before the
+right side, once in it, and then updates it. Each of the three compared the
+index with the length, and the update also tested the ownership flag.
+
+**`range-facts`** now gives one name to equal pure operations on equal values,
+and one root to arrays of equal length. Core arrays never change, so only an
+update keeps the root. A checked index proves every later access to the same
+root and index that it dominates, and a checked addition or subtraction proves
+its repetitions. A fact starts after its instruction. An exception can leave a
+protected block before that, so a handler gets no fact from the block. A guard
+`m <= n` proves an index of an array of `n + 1` items, and also `i <= n` if
+`n` is the length minus a positive constant. The counter must not be negative:
+the start and each step come from literals, lengths, squares, and checked sums
+and products of such values. The addition that ends the loop keeps its overflow
+check. The length of an array is known if `Array.filled` made it.
+
+**`array-growth`** follows the ownership flag along all edges. An update drops
+its test if the web holds the buffer alone on every path. The entry, a handler
+and each use that takes the array out of the web share the buffer. The array of
+`Array.filled` has no other holder, so its first update no longer copies it.
+This needs the call and its switch in one block: a loop could repeat a later
+switch and get the same array again.
+
+| Checks in the loop function | Bounds | Ownership |
+| --- | ---: | ---: |
+| `dominated_matmul`, before → after | 10 → 6 | 3 → 0 |
+| `dominated_sieve`, before → after | 8 → 3 | 3 → 0 |
+
+`dominated_checks_leave_the_module` counts them. If another function made the
+array, one test stays in the sieve and two in the product, because the loops
+that fill it can be empty.
+
 ## Rejected or deferred
 
 - **Wasm SIMD: deferred.** V8, SpiderMonkey, JavaScriptCore and Wasmtime all
@@ -208,7 +252,7 @@ three targets and compares every byte, the status and the diagnostic with the
 interpreter. Five fixtures cover aliases of growing arrays, control flow with
 trait objects, every iterator stage, the rests of `next()`, and views, equality
 and special floats. They run with all passes, without each one, without the
-four, and without any Core pass. 38 programs that stop with an error, and eight
+four, and without any Core pass. 48 programs that stop with an error, and eight
 generated programs that mix aliases, loops, early exits and `defer`, run with
 and without the four. One test pushes shallow items to an array at the depth
 limit of each target. Two tests keep an append loop of 1,000,000 items and a

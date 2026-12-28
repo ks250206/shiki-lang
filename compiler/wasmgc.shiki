@@ -536,6 +536,7 @@ pub fn ref_null(t: Int) -> Array[Int] { [0xd0].concat(sleb(t)) }
 const IS_NULL: Array[Int] = [0xd1]
 const SELECT: Array[Int] = [0x1b]
 const I32_SHR_U: Array[Int] = [0x76]
+const I32_ROTL: Array[Int] = [0x77]
 const I32_LT_S: Array[Int] = [0x48]
 const I32_GT_S: Array[Int] = [0x4a]
 const I64_AND: Array[Int] = [0x83]
@@ -578,6 +579,8 @@ pub struct Extra {
   pub fn_base: Int,
   pub transfer: Map[Int, Int],
   pub reserve: Set[Int],
+  // The instances of `Array.filled`.
+  pub filled: Set[Int],
   pub first: Int,
   pub helpers: Array[Helper],
   pub declared: Array[Int],
@@ -631,9 +634,11 @@ struct Notes {
   transfer: Bool,
   // The growing buffer of an array value: the first of its four locals.
   webs: Map[Int, Int],
+  // Updates and parameters of `wasm_opt.Growth.owned`.
+  owned: Set[Int],
 }
 
-fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -954,7 +959,7 @@ fn moves(start: Body, e: ir.Edge) -> Body {
   while k > 0 {
     k -= 1
     if stays(k) { continue }
-    b = match b.notes.webs.get(params[k].id) { Some(w) => adopt(b, w, params[k].ty), None => put(b, [lset(slot(b, params[k].id))]), }
+    b = match b.notes.webs.get(params[k].id) { Some(w) => put(adopt(b, w, params[k].ty), [if b.notes.owned.contains(params[k].id) { i32c(1).concat(lset(w + 2)) } else { [] }]), None => put(b, [lset(slot(b, params[k].id))]), }
   }
   b
 }
@@ -2101,6 +2106,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       // ADR 0370. `ad.set` gets only buffers that the runtime allocated.
       match name {
         "ad.stop_gradient" => return Ok(get(b, xs[0])),
+        // `rotations` runs only with the pass that keeps literals here.
+        "int.rotl" => if let Some(ir.Literal.Int(k)) = b.notes.literals.get(xs[1]) {
+          return Ok(put(get(b, xs[0]), [I32_WRAP, i32c(k), I32_ROTL, I64_EXTEND_U]))
+        },
         "ad.buffer" => return Ok(put(lane_count(put(get(b, xs[0]), [I32_WRAP]), ty), [array_new_default(index_of(b.t, ty))])),
         "ad.set" => {
           let t = index_of(b.t, ty)
@@ -3396,7 +3405,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       b = put(b, [I32_SUB, struct_new(t)])
     },
     ir.Op.Update(x, i, v) => {
-      b = bounds(b, x, i, None, span)
+      if !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, span) }
       // Only these sealed prelude kernels own all their written buffers.
       // complex_radix begins with a copy, the others allocate fresh
       // scratch space. Never elide a copy in a user function or view.
@@ -3492,6 +3501,62 @@ fn bulk_arrays(p: ir.Program, source: ir.Function) -> ir.Function {
       _ => inst,
     }
   })
+}
+
+// #901. The two operands of an `int.*` operation, or none.
+fn operands_of(ops: Map[Int, ir.Op], v: Int, name: String) -> Array[Int] {
+  match ops.get(v) { Some(ir.Op.Intrinsic(n, xs)) if n == name => xs, _ => [] }
+}
+
+fn literal_int(ops: Map[Int, ir.Op], v: Int) -> Int {
+  match ops.get(v) { Some(ir.Op.Literal(ir.Literal.Int(n))) => n, _ => -1 }
+}
+
+// What `v` masks to its low 32 bits, or -1.
+fn low_word(ops: Map[Int, ir.Op], v: Int) -> Int {
+  match operands_of(ops, v, "int.bit_and") {
+    [x, m] if literal_int(ops, m) == 0xffffffff => x,
+    [m, x] if literal_int(ops, m) == 0xffffffff => x,
+    _ => -1,
+  }
+}
+
+// #901. `((x << k) | (x >> (32 - k))) & 0xffffffff` with literal counts, as
+// `rotations` in slots/scalar.rs finds it for Native. An arithmetic right
+// shift is logical only if its operand is masked. High bits on the left
+// cannot survive the last mask. Only the emitter sees `int.rotl`. It reads x
+// after the shifts, so the coloring must know of this use.
+fn rotations(f: ir.Function) -> ir.Function {
+  if !f.blocks.iter().any(fn(b: ir.Block) { b.instructions.iter().any(fn(i: ir.Instruction) { match i.op { ir.Op.Intrinsic("int.shr", _) => true, _ => false } }) }) {
+    return f
+  }
+  let ops = core_opt.definitions(f)
+  let mut found = false
+  let mut blocks: Array[ir.Block] = []
+  for b in f.blocks {
+    let mut instructions: Array[ir.Instruction] = []
+    for i in b.instructions {
+      let mut op = i.op
+      if let [p, q] = operands_of(ops, low_word(ops, i.result.id), "int.bit_or") {
+        for (left, right) in [(p, q), (q, p)] {
+          if let [x, k] = operands_of(ops, left, "int.shl") {
+            if let [y, j] = operands_of(ops, right, "int.shr") {
+              let input = low_word(ops, y)
+              let n = literal_int(ops, k)
+              if input >= 0 && n >= 1 && n <= 31 && literal_int(ops, j) == 32 - n && (x == y || x == input || low_word(ops, x) == input) {
+                op = ir.Op.Intrinsic("int.rotl", [input, k])
+                found = true
+              }
+            }
+          }
+        }
+      }
+      instructions = instructions.push(ir.Instruction { op, ..i })
+    }
+    blocks = blocks.push(ir.Block { instructions, ..b })
+  }
+  // The shifts may have other uses.
+  if found { core_opt.dce(ir.Function { blocks, ..f }) } else { f }
 }
 
 // ADR 0436. Only these two closed std.data kernels own a private string
@@ -3832,7 +3897,7 @@ fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
   let ty = d.ty
   let need = start.pc + 6
   let x = match o { ir.Op.Push(x, _) => x, ir.Op.Update(x, _, _) => x, ir.Op.Concat(x, _) => x, _ => return start }
-  let mut b = match o { ir.Op.Update(_, i, _) => bounds(start, x, i, None, d.span), _ => start }
+  let mut b = match o { ir.Op.Update(_, i, _) if !start.notes.proven.contains(d.id) => bounds(start, x, i, None, d.span), _ => start }
   if b.notes.webs.get(x) != Some(w) { b = adopt(get(b, x), w, ty) }
   let deep = deep_items(b, ty)
   if deep {
@@ -3851,7 +3916,7 @@ fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
     },
     ir.Op.Update(_, i, v) => {
       item = v
-      b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, ty, raw_get(w + 1))
+      if !b.notes.owned.contains(d.id) { b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, ty, raw_get(w + 1)) }
       b = write_item(put(get(writable(b, w, ty), i), [I32_WRAP]), ty, v)
     },
     ir.Op.Concat(_, y) => {
@@ -5127,6 +5192,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     return Ok((x, char_offset(t, x)))
   }
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
+  let f = if x.tune.scalars { rotations(f) } else { f }
   let transfer = x.transfer.contains_key(me)
   let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
   let c = color(f, t, transfer)
@@ -5148,11 +5214,12 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // A declaration has no blocks.
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
-    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new() } }
+    let sizes = wasm_opt.sized(f, g, x.filled)
+    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g, sizes) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new() } }
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve) } else { wasm_opt.Growth { webs: Map.new(), types: [] } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
     frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
@@ -5167,6 +5234,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       constants: if tune.scalars { facts.constants } else { Map.new() },
       proven: if tune.facts { facts.proven } else { Set.new() },
       webs,
+      owned: grown.owned,
     }, ..b
     }
   }
@@ -5707,12 +5775,14 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
   let mut transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Map.new() }
   let mut reserve: Set[Int] = Set.new()
+  let mut filled: Set[Int] = Set.new()
   for (i, f) in p.functions.iter().enumerate() {
     // An indirect adapter can tail-call the item without its wrapper.
     if let Some(target) = core_js.item_target(f) { transfer = transfer.remove(target) }
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
+    if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, reserve, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut x = Extra { transfer, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -6307,6 +6377,60 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
   match optimize_executable(p, "").and_then(fn(q: ir.Program) { module_bytes(q, wasi, [], [], "").map_err(reject) }) {
     Ok(bs) => hex(bs) + "\n",
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), d.message),
+  }
+}
+
+// The instructions and the calls of a source for Wasm before and after
+// `inline` alone. The program has `copies` of the function after `main`.
+fn inlined(src: String, copies: Int) -> Array[(Int, Int)] {
+  let once = lower.core(hir.portable_wasm(infer.check(resolve.globals(resolve.load([("@", src)]).unwrap()).unwrap()).unwrap(), false, features.wasm()).unwrap()).unwrap()
+  let mut functions = once.functions
+  for _ in 1..<copies { functions = functions.push(once.functions[1]) }
+  let p = ir.Program { functions, ..once }
+  let mut out: Array[(Int, Int)] = []
+  for program in [p, core_opt.optimize(p, "tail-rec,fusion,bce,const-fold,dce,escape").unwrap()] {
+    let mut n = 0
+    let mut calls = 0
+    for f in program.functions {
+      for b in f.blocks {
+        n += b.instructions.len()
+        for i in b.instructions { if let ir.Op.Call(ir.Callee.Direct(_), _, _) = i.op { calls += 1 } }
+      }
+    }
+    out = out.push((n, calls))
+  }
+  out
+}
+
+// #901. Every copy counts, whether its source has one block or several.
+fn bounded_growth(leaf: String, args: String, calls: Int, copies: Int) {
+  let src = "fn main() effects { Console } { println(w(1)) }\nfn w(a: Int) -> Int { let mut x = a; " + ("x = leaf(" + args + "); ").repeat(calls) + "x }\nfn leaf(" + leaf + " }"
+  let counts = inlined(src, copies)
+  let growth = counts[1].0 - counts[0].0
+  assert growth <= 8192
+  // Only this limit stopped it.
+  assert growth > 8192 - 40
+  assert counts[1].1 > copies
+}
+
+@test fn inlining_limits_the_copies_of_single_blocks() {
+  bounded_growth("x: Int, y: Int) -> Int { x" + " ^ y".repeat(15), "x, x", 20, 35)
+}
+
+@test fn inlining_limits_the_copies_of_guarded_leaves() {
+  bounded_growth("x: Int, k: Int) -> Int { if k > 0 { x" + " ^ x".repeat(6) + " } else { 0 }", "x, 1", 40, 45)
+}
+
+@test fn inlining_refuses_guarded_functions_with_calls() {
+  let main = "fn main() effects { Console } { println(f(7, 0)) }"
+  for (src, left) in [
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { x } }", 0),
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { f(x, k - 1) } }", 2),
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { g(x, k - 1) } }\nfn g(x: Int, k: Int) -> Int { if k == 0 { x } else { f(x, k - 1) } }", 3),
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { g(x, k) } }\nfn g(x: Int, k: Int) -> Int { if k == x { x } else { k } }", 2),
+  ] {
+    let counts = inlined(main + "\n" + src, 1)
+    assert counts[1].1 == left
   }
 }
 

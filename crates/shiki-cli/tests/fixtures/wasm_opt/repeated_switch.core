@@ -1,0 +1,58 @@
+shiki-core v1 sources 1
+module m0 "<prelude>" @0:0..0
+module m1 "@" @0:0..0
+enum a0 m0 [T0 "T" @0:0..1] "<prelude>::WgOr" @0:0..1
+  variant #0 "<prelude>::WgOk" @0:0..1
+    field .0 "0" @0:0..1: T0
+  variant #1 "<prelude>::WgFail" @0:0..1
+    field .0 "0" @0:0..1: String
+fn f0 m1 "@::main" @0:0..1 -> Unit !{}
+  b0 @0:0..1
+    v0: Int = const 1 [total] @0:0..1
+    v1: Int = const 0 [total] @0:0..1
+    v2: a0[Array[Int]] = call f1(v0, v1) !{} [trap] @0:0..1
+    jump b1(v1) @0:0..1
+  b1 @0:0..1
+    v3: Int = param @0:0..1
+    switch v2 @0:0..1
+      case #0 b2()
+      case #1 b5()
+  b2 @0:0..1
+    v4: Array[Int] = param @0:0..1
+    v5: Int = index v4, v1 [trap] @0:0..1
+    v6: Bool = eq v5, v1 [total] @0:0..1
+    branch v6 b3() b6() @0:0..1
+  b3 @0:0..1
+    v7: Array[Int] = update v4, v1, v0 [trap] @0:0..1
+    v8: Int = index v7, v1 [trap] @0:0..1
+    v9: Int = checked_add v3, v8 [trap] @0:0..1
+    v10: Int = const 3 [total] @0:0..1
+    v11: Bool = lt v9, v10 [total] @0:0..1
+    branch v11 b1(v9) b4() @0:0..1
+  b4 @0:0..1
+    v12: Unit = const () [total] @0:0..1
+    return v12 @0:0..1
+  b5 @0:0..1
+    v13: String = param @0:0..1
+    trap "SHK-R003" "no array" @0:0..1
+  b6 @0:0..1
+    trap "SHK-R003" "the first array changed" @0:0..1
+end f0
+fn f1 m0 "<prelude>::array_filled" @0:0..1 -> a0[Array[Int]] !{}
+  param 0 "n" @0:0..1: Int
+  param 1 "x" @0:0..1: Int
+  b0 @0:0..1
+    v0: Int = param @0:0..1
+    v1: Int = param @0:0..1
+    v2: Int = const 1 [total] @0:0..1
+    v3: Bool = eq v0, v2 [total] @0:0..1
+    branch v3 b1() b2() @0:0..1
+  b1 @0:0..1
+    v4: Array[Int] = array [v1] [resource] @0:0..1
+    v5: a0[Array[Int]] = variant #0(v4) [resource] @0:0..1
+    return v5 @0:0..1
+  b2 @0:0..1
+    v6: String = text "length" [total] @0:0..1
+    v7: a0[Array[Int]] = variant #1(v6) [resource] @0:0..1
+    return v7 @0:0..1
+end f1

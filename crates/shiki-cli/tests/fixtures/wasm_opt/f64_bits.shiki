@@ -13,6 +13,21 @@ fn chains(x: F64, y: F64, z: F64) -> String {
   bits([x * y + z, (x + y) * (x - y), kept[0], kept[1], n.abs(), -n]) + " " + (x * y == x * y).to_string() + " " + (x + y < z).to_string()
 }
 
+// #904. An intermediate result with one reader, with two, and one that a
+// sign, a comparison, a call, a store, a branch or its bits observe first.
+fn same(x: F64) -> F64 { if x < 0.0 { x } else { x + 0.0 } }
+
+fn readers(x: F64, y: F64, z: F64) -> String {
+  let p = x * y
+  let q = x / y
+  let mut stored = [x * y, z]
+  stored[1] = stored[0] + z
+  let mut sum = x
+  for i in 0..<3 { sum = sum * y + z / x }
+  let chosen = if x < y { x * z } else { x - z }
+  bits([p + z, p, z - q, -q, -(x * y) + z, (x * y).abs() - z, (x * y + z).sqrt(), ((x + z) * (y - z) / x - y).sqrt(), same(x - y) * z, stored[0], stored[1], sum, chosen + y]) + " " + (x * y).to_bits().to_string() + " " + (p == q).to_string() + " " + (x * y >= z).to_string()
+}
+
 fn main() effects { Console } {
   let magnitudes = [
     F64.from_bits(0),
@@ -43,6 +58,7 @@ fn main() effects { Console } {
       println(bits([x + y, x - y, x * y, x / y]))
       println(chains(x, y, 0.1))
       println(chains(x, y, x))
+      println(readers(x, y, 0.1))
     }
   }
 }

@@ -1,0 +1,12 @@
+// #904. A handler gets a state that no edge of the program passes to it.
+fn work(x: Int) -> Int effects { Console } {
+  let mut h = x & 0xffff_ffff
+  defer { println((h + (x & 0xffff_ffff)) & 0xffff_ffff) }
+  h = x
+  h = h + 1
+  h & 0xffff_ffff
+}
+fn main() effects { Console } {
+  println(work(41))
+  println(work(Int.MAX))
+}

@@ -224,7 +224,7 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 38);
+    assert_eq!(count, 63);
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -514,10 +514,11 @@ fn normalizations(module: &[u8]) -> Vec<(usize, usize)> {
     found
 }
 
-/// #899. The host drops the helper calls of the WasmGC emitter for the inline
-/// sequence, which is all that WASI has.
+/// #899, #904. The host drops the helper calls of the WasmGC emitter for the
+/// inline sequence, which is all that WASI has. The product of the inner loop
+/// has neither, since the sum is its only reader.
 #[test]
-fn matmul_canonicalizes_each_f64_operation_once() {
+fn matmul_canonicalizes_what_leaves_its_arithmetic() {
     if !available() {
         return;
     }
@@ -532,7 +533,7 @@ fn matmul_canonicalizes_each_f64_operation_once() {
         // Two products of the setup, the multiply-add, the sum and its scaling.
         assert_eq!(
             normalizations(&fs::read(&artifact).unwrap()),
-            [(1, 0); 6],
+            [(1, 0), (1, 0), (0, 0), (1, 0), (1, 0), (1, 0)],
             "{target}"
         );
     }
@@ -560,7 +561,149 @@ fn raw_wasmgc_modules_keep_their_helper_calls() {
     let raw = shiki_compiler::compiler_host::decode_hex(hex.trim()).unwrap();
     assert_eq!(normalizations(&raw), [(0, 1); 5]);
     let guest = shiki_compiler::compiler_host::decode_guest(hex.trim()).unwrap();
-    assert_eq!(normalizations(&guest), [(1, 0); 5]);
+    // Only the root leaves the function.
+    let [inner @ .., root] = &normalizations(&guest)[..] else {
+        panic!("no F64 operation");
+    };
+    assert_eq!((inner, root), (&[(0, 0); 4][..], &(1, 0)));
+}
+
+/// The number of `i64.add` or `i64.sub` and of `i64.lt_s` in the functions that hold the
+/// constant `marker`.
+fn sums(module: &[u8], marker: i64) -> (usize, usize) {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut found = (0, 0);
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+            continue;
+        };
+        let ops = body.get_operators_reader().unwrap().into_iter();
+        let ops: Vec<_> = ops.map(Result::unwrap).collect();
+        if ops.contains(&Operator::I64Const { value: marker }) {
+            let count = |op: Operator| ops.iter().filter(|&o| *o == op).count();
+            found.0 += count(Operator::I64Add) + count(Operator::I64Sub);
+            found.1 += count(Operator::I64LtS);
+        }
+    }
+    found
+}
+
+/// #904. A checked sum is computed for the comparison and again for the
+/// result. One of two words is computed once and compared with nothing.
+#[test]
+fn sums_of_words_are_not_checked() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("sum.shiki");
+    let marker = 0x5a5a_0904;
+    for (sum, proven) in [
+        ("(x & 0xffff_ffff) + (y & 0xffff_ffff)", true),
+        (
+            "((x & 0xffff_ffff) + (y & 0xffff_ffff)) & 0xffff_ffff",
+            true,
+        ),
+        ("(0xffff_ffff & x) + 1", true),
+        ("(x & 0xffff_ffff) - (y & 0xffff_ffff)", true),
+        // `int.rotl` replaces the last mask here (#901), and all of them below.
+        (
+            "((((x & 0xffff_ffff) << 7) | ((x & 0xffff_ffff) >> 25)) & 0xffff_ffff) + (y & 0xffff_ffff)",
+            true,
+        ),
+        (
+            "((((x & 0xffff_ffff) << 7) | ((x & 0xffff_ffff) >> 25)) & 0xffff_ffff) + 1",
+            true,
+        ),
+        // Not a rotation: the mask is not the last operation.
+        (
+            "((x << 7) | ((x & 0xffff_ffff) >> 25)) + (y & 0xffff_ffff)",
+            false,
+        ),
+        ("x + y", false),
+        ("(x + y) & 0xffff_ffff", false),
+        ("(x & 0xffff_ffff) + y", false),
+        ("x + (y & 0xffff_ffff)", false),
+        ("(x & -2) + (y & 0xffff_ffff)", false),
+        ("(x & 0xffff_ffff) + 9223372036854775807", false),
+        ("((x & 0xffff_ffff) << 8) + (y & 0xffff_ffff)", false),
+        (
+            "((x & 0xffff_ffff) - (y & 0xffff_ffff)) + (y & 0xffff_ffff)",
+            false,
+        ),
+    ] {
+        // The branch keeps `f` out of `main`, whose loop has a comparison.
+        fs::write(
+            &source,
+            format!(
+                "fn f(x: Int, y: Int) -> Int {{ if x == y {{ {marker} }} else {{ ({sum}) ^ {marker} }} }}\n\
+                 fn main() effects {{ Console }} {{\n  let xs = [3, 4, 5]\n  \
+                 println(xs.iter().map(fn(x: Int) {{ f(x, xs[0]) }}).collect())\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::thread::scope(|s| {
+            for target in TARGETS {
+                for disabled in ["", "range-facts"] {
+                    let (source, artifact) = (&source, tmp.path());
+                    s.spawn(move || {
+                        let case = format!("{sum} on {target} [{disabled}]");
+                        let artifact = artifact.join(format!("{target}{disabled}.wasm"));
+                        let mut build = command(source, "build", target, disabled);
+                        let out = direct(build.arg("-o").arg(&artifact), &case);
+                        assert!(out.status.success(), "{out:?}");
+                        let found = sums(&fs::read(&artifact).unwrap(), marker);
+                        if proven && disabled.is_empty() {
+                            assert_eq!(found, (1, 0), "{case}");
+                        } else {
+                            assert!(found.0 >= 2 && found.1 >= 1, "{case}: {found:?}");
+                        }
+                    });
+                }
+            }
+        });
+    }
+}
+
+/// #901, #904. The function with the 48 `i32.rotl` of ChaCha20 also computes
+/// each sum of words once, although rotations have replaced the masks of many
+/// operands. The two loop conditions compare, and so does `x12 + blk`: the
+/// block number has no limit.
+#[test]
+fn sums_of_rotations_are_not_checked() {
+    use wasmparser::{Operator, Parser, Payload};
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let module = tmp.path().join("chacha20.wasm");
+    for target in TARGETS {
+        for (disabled, expected) in [("", (67, 4)), ("range-facts", (131, 100))] {
+            let source = fixtures().join("chacha20.shiki");
+            let mut build = command(&source, "build", target, disabled);
+            let out = direct(build.arg("-o").arg(&module), target);
+            assert!(out.status.success(), "{target}: {out:?}");
+            let mut found = vec![];
+            for payload in Parser::new(0).parse_all(&fs::read(&module).unwrap()) {
+                let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+                    continue;
+                };
+                let ops = body.get_operators_reader().unwrap().into_iter();
+                let ops: Vec<_> = ops.map(Result::unwrap).collect();
+                let count = |op: Operator| ops.iter().filter(|&o| *o == op).count();
+                if count(Operator::I32Rotl) == 48 {
+                    found.push((count(Operator::I64Add), count(Operator::I64LtS)));
+                }
+            }
+            assert_eq!(found, [expected], "{target} [{disabled}]");
+        }
+    }
+}
+
+/// Values at the limits, in straight code and through loop parameters.
+#[test]
+fn words() {
+    fixture("words");
 }
 
 /// ADR 0420. The bits of F64 results do not depend on the engine.
@@ -571,7 +714,7 @@ fn f64_results_have_the_bits_of_the_interpreter() {
     }
     let out = parity(&fixtures().join("f64_bits.shiki"), &["", "all"]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(text(&out.stdout).lines().count(), 1 + 28 * (1 + 3 * 28));
+    assert_eq!(text(&out.stdout).lines().count(), 1 + 28 * (1 + 4 * 28));
 }
 
 /// Private update calls and scalarized fields must not change snapshots.
@@ -715,6 +858,172 @@ fn main() effects { Console } {
     );
 }
 
+/// #903. Facts that a check or an update leaves for what it dominates, with
+/// snapshots, joins, views, cleanups and inclusive bounds between them.
+#[test]
+fn dominated_checks() {
+    for name in ["dominated", "dominated_matmul", "dominated_sieve"] {
+        fixture(name);
+    }
+}
+
+/// How often the function that returns the marked number compares an index
+/// with a length, and how often it tests an ownership flag before a write.
+fn checks(module: &[u8]) -> [usize; 2] {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut found = vec![];
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+            continue;
+        };
+        let ops: Vec<_> = body
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let marked = ops.iter().any(|op| match op {
+            Operator::I64Const { value } => *value == 987_654_321,
+            Operator::F64Const { value } => value.bits() == 987_654_321_f64.to_bits(),
+            _ => false,
+        });
+        if marked {
+            let bounds = ops.iter().filter(|op| matches!(op, Operator::I64GeU));
+            let flags = ops.windows(3).filter(|w| {
+                matches!(
+                    w,
+                    [
+                        Operator::LocalGet { .. },
+                        Operator::I32Eqz,
+                        Operator::If { .. }
+                    ]
+                )
+            });
+            found.push([bounds.count(), flags.count()]);
+        }
+    }
+    assert_eq!(found.len(), 1);
+    found[0]
+}
+
+/// #903. The bounds checks and ownership tests that stay in the two loops.
+/// An array from another function may have other holders. Then the first
+/// update tests the flag, and only those that it dominates do not.
+#[test]
+fn dominated_checks_leave_the_module() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("app.shiki");
+    let path = tmp.path().join("app.wasm");
+    for (name, on, off, borrowed) in [
+        ("matmul", [6, 0], [10, 0], [6, 2]),
+        ("sieve", [3, 0], [8, 0], [5, 1]),
+    ] {
+        let program =
+            fs::read_to_string(fixtures().join(format!("dominated_{name}.shiki"))).unwrap();
+        let (head, main) = program.split_once("fn main()").unwrap();
+        let other = format!(
+            "{}fn made[T](n: Int, x: T) -> Array[T] {{ Array.filled(n, x) }}\nfn main(){main}",
+            head.replace("Array.filled(", "made(")
+        );
+        for (text, disabled, expected) in [
+            (&program, "", on),
+            (&program, "range-facts", off),
+            (&other, "", borrowed),
+        ] {
+            fs::write(&source, text).unwrap();
+            let mut cmd = command(&source, "build", "wasm-gc", disabled);
+            let out = direct(cmd.arg("-o").arg(&path), name);
+            assert!(out.status.success(), "{out:?}");
+            let found = checks(&fs::read(&path).unwrap());
+            assert_eq!(found, expected, "{name} [{disabled}]");
+        }
+    }
+}
+
+/// #903. Lowering puts the switch on `Array.filled` in the block of the call.
+/// In verified Core it can also stand in a loop after the call and give out
+/// one array again and again. The fixture stops if an update reached the array
+/// of an earlier round.
+#[test]
+fn a_repeated_switch_shares_its_array() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for file in fs::read_dir(root().join("compiler")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| e == "shiki") && !path.ends_with("main.shiki") {
+            fs::copy(&path, tmp.path().join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let outside = fs::read_to_string(fixtures().join("repeated_switch.core")).unwrap();
+    let call = outside
+        .split_inclusive('\n')
+        .find(|line| line.contains("call f1"))
+        .unwrap();
+    let start = "    v3: Int = param @0:0..1\n";
+    let inside = outside
+        .replace(call, "")
+        .replace(start, &format!("{start}{call}"));
+    let driver = tmp.path().join("driver.shiki");
+    fs::write(
+        &driver,
+        format!(
+            r#"module driver
+import ir
+import verify
+import wasm_opt
+import wasmgc
+fn main() effects {{ Console }} {{
+  for text in [{outside:?}, {inside:?}] {{
+    let p = ir.read(text).unwrap()
+    assert verify.verify(p).is_empty()
+    let f = p.functions[0]
+    let g = wasm_opt.flow(f)
+    let sizes = wasm_opt.sized(f, g, Set.new().insert(1))
+    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes).owned
+    println((sizes.len(), owned.contains(4), owned.contains(7)))
+    println(wasmgc.emit(p).unwrap().iter().map(fn(b: Int) {{ b.to_string() }}).collect().join(","))
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let out = command(&driver, "run", "interpreter", "").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.len(), 4, "{printed}");
+    let host = root().join("crates/shiki-cli/src/backend/wasmgc/host.mjs");
+    let runner = tmp.path().join("run.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"import {{ pathToFileURL }} from "node:url";
+const {{ instantiate }} = await import(pathToFileURL({:?}));
+const bytes = Uint8Array.from(process.argv[2].split(",").map(Number));
+const loaded = await instantiate(await WebAssembly.compile(bytes, {{ builtins: ["js-string"] }}), {{}});
+await loaded.host.main();
+console.log("done");
+"#,
+            host.canonicalize().unwrap()
+        ),
+    )
+    .unwrap();
+    for (name, owned, module) in [
+        ("outside", "(0, false, false)", 1),
+        ("inside", "(1, true, true)", 3),
+    ] {
+        assert_eq!(lines[module - 1], owned, "{name}");
+        let out = Command::new("node")
+            .arg(&runner)
+            .arg(lines[module])
+            .output()
+            .unwrap();
+        assert_eq!(text(&out.stdout), "done\n", "{name}: {out:?}");
+    }
+}
+
 #[test]
 fn array_transfer_parameters_and_modules() {
     use wasmparser::{CompositeInnerType, Parser, Payload, ValType};
@@ -844,4 +1153,189 @@ fn collect_reserves_only_compatible_lanes() {
             assert_eq!(out.stdout, b"(false, Some(199999), 200000, \"b\")\n");
         }
     }
+}
+
+/// For each function body of a module, its `i32.rotl` and its calls of the
+/// signature `(i64, i64) -> i64`, which only `rotl32` has in the fixture.
+fn rotations(bytes: &[u8]) -> Vec<(usize, usize)> {
+    use wasmparser::{CompositeInnerType, Operator, Parser, Payload, TypeRef, ValType};
+    let (mut binary, mut functions, mut bodies) = (vec![], vec![], vec![]);
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(section) => {
+                for ty in section.into_iter().flat_map(|g| g.unwrap().into_types()) {
+                    binary.push(
+                        matches!(&ty.composite_type.inner, CompositeInnerType::Func(sig)
+                        if sig.params() == [ValType::I64; 2] && sig.results() == [ValType::I64]),
+                    );
+                }
+            }
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    if let TypeRef::Func(ty) = import.unwrap().ty {
+                        functions.push(ty);
+                    }
+                }
+            }
+            Payload::FunctionSection(section) => functions.extend(section.into_iter().flatten()),
+            Payload::CodeSectionEntry(body) => {
+                let ops: Vec<_> = body.get_operators_reader().unwrap().into_iter().collect();
+                let ops: Vec<_> = ops.into_iter().map(Result::unwrap).collect();
+                let calls = ops.iter().filter(|op| {
+                    matches!(op, Operator::Call { function_index: f }
+                        if binary[functions[*f as usize] as usize])
+                });
+                let calls = calls.count();
+                let mut rotations = 0;
+                for (i, op) in ops.iter().enumerate() {
+                    if matches!(op, Operator::I32Rotl) {
+                        rotations += 1;
+                        assert!(
+                            matches!(
+                                ops[i - 2..=i + 1],
+                                [
+                                    Operator::I32WrapI64,
+                                    Operator::I32Const { value: 1..=31 },
+                                    _,
+                                    Operator::I64ExtendI32U
+                                ]
+                            ),
+                            "{:?}",
+                            &ops[i - 2..=i + 1]
+                        );
+                    }
+                }
+                bodies.push((rotations, calls));
+            }
+            _ => {}
+        }
+    }
+    bodies
+}
+
+/// #901. A guarded `rotl32` with a literal count is copied into its caller
+/// and becomes one `i32.rotl`. Each half also works without the other.
+#[test]
+fn guarded_rotations() {
+    if !available() {
+        return;
+    }
+    let chacha = fixtures().join("chacha20.shiki");
+    let looks = fixtures().join("rotations.shiki");
+    std::thread::scope(|s| {
+        for source in [&chacha, &looks] {
+            s.spawn(move || {
+                let out = parity(source, &["", "inline", "scalar-operands", "all"]);
+                assert!(out.status.success(), "{out:?}");
+            });
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let build = |source: &Path, target: &str, disabled: &str| {
+        let module = tmp.path().join("app.wasm");
+        let mut build = command(source, "build", target, disabled);
+        let out = direct(build.arg("-o").arg(&module), target);
+        assert!(out.status.success(), "{target} [{disabled}]: {out:?}");
+        rotations(&fs::read(&module).unwrap())
+    };
+    // The third target wraps the module of the second in a component.
+    for target in ["wasm-gc", "wasm"] {
+        let on = build(&chacha, target, "");
+        assert!(on.contains(&(48, 0)), "{target}: {on:?}");
+        assert!(on.iter().all(|(_, calls)| *calls == 0), "{target}: {on:?}");
+        let calls = build(&chacha, target, "inline");
+        assert!(calls.contains(&(0, 48)), "{target}: {calls:?}");
+        let shifts = build(&chacha, target, "scalar-operands");
+        assert!(shifts.iter().all(|b| *b == (0, 0)), "{target}: {shifts:?}");
+        // Only the first group of the fixture. `show` then takes four of
+        // them, `rot(x, 1)` and `rot(x, 31)`. `rot(305419896, 8)` becomes a
+        // constant. An unknown count, an unknown branch, a loop, two
+        // residuals that can trap and three functions that could recurse
+        // leave their eight calls.
+        let found = build(&looks, target, "inline");
+        let sum = |bodies: &[(usize, usize)]| bodies.iter().map(|b| b.0).sum::<usize>();
+        assert_eq!(sum(&found), 5, "{target}: {found:?}");
+        let found = build(&looks, target, "");
+        assert!(found.contains(&(6, 8)), "{target}: {found:?}");
+    }
+}
+
+/// #901. A copy takes no logical frame, so it may only replace a call that
+/// cannot reach the limit. The shift errors keep the span of the operator.
+#[test]
+fn guarded_leaves_keep_traps_and_the_call_depth() {
+    if !available() {
+        return;
+    }
+    const ROT: &str = "fn rot(x: Int, k: Int) -> Int {\n  let v = x & 4294967295\n  ((v << k) | (v >> (32 - k))) & 4294967295\n}\n";
+    let count = |k: i32| {
+        (
+            format!("count {k}"),
+            format!(
+                "{ROT}fn main() effects {{ Console }} {{\n  println(1)\n  println(rot(-5, {k}))\n}}"
+            ),
+            (!(0..=32).contains(&k)).then_some("SHK-R001"),
+        )
+    };
+    // `main`, n + 1 frames of `down` and one of `leaf`.
+    let depth = |n: i32| {
+        (
+            format!("depth {}", n + 3),
+            format!(
+                "fn leaf(n: Int) -> Int {{ if n > 100 {{ 1 }} else {{ n }} }}\nfn down(n: Int) -> Int {{ if n == 0 {{ leaf(9) }} else {{ leaf(1) + down(n - 1) }} }}\nfn main() effects {{ Console }} {{\n  println(1)\n  println(down({n}))\n}}"
+            ),
+            (n + 3 > 10000).then_some(":1:4: error[SHK-R005]"),
+        )
+    };
+    let mut cases: Vec<_> = [-1, 0, 1, 31, 32, 33, 64].map(count).into();
+    cases.extend([9996, 9997, 9998].map(depth));
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, cases) = (tmp.path(), &cases);
+    std::thread::scope(|s| {
+        for (i, (name, source, trap)) in cases.iter().enumerate() {
+            s.spawn(move || {
+                let path = tmp.join(format!("case{i}.shiki"));
+                fs::write(&path, source).unwrap();
+                let out = parity(&path, &["", "inline", "all"]);
+                assert_eq!(out.status.success(), trap.is_none(), "{name}: {out:?}");
+                assert!(out.stdout.starts_with(b"1\n"), "{name}: {out:?}");
+                assert!(
+                    text(&out.stderr).contains(trap.unwrap_or("")),
+                    "{name}: {out:?}"
+                );
+            });
+        }
+    });
+    // The interpreter names the caller when `rot` itself exceeds the limit.
+    let path = tmp.join("rot.shiki");
+    for (n, code) in [(9997, 0), (9998, 1)] {
+        let source = format!(
+            "{ROT}fn down(n: Int) -> Int {{ if n == 0 {{ rot(9, 7) }} else {{ rot(1, 1) + down(n - 1) }} }}\nfn main() effects {{ Console }} {{ println(down({n})) }}"
+        );
+        fs::write(&path, source).unwrap();
+        for target in TARGETS {
+            for disabled in ["", "inline"] {
+                let out = direct(&mut command(&path, "run", target, disabled), target);
+                assert_eq!(out.status.code(), Some(code), "{target}: {out:?}");
+                let at = text(&out.stderr).contains("rot.shiki:1:4: error[SHK-R005]");
+                assert_eq!(at, code == 1, "{target}: {out:?}");
+            }
+        }
+    }
+}
+
+/// #901. The Core that `inline` makes: a module grows by at most 8,192
+/// instructions, and a function with a call in any block is never copied.
+#[test]
+fn inlining_limits() {
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(root())
+        .env_remove("SHIKI_STAGE2_BIN")
+        .args(["test", "compiler/wasmgc.shiki", "--filter", "inlining_"])
+        .args(["--timeout-ms", "120000"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(report.contains("3 test(s) passed"), "{report}");
 }

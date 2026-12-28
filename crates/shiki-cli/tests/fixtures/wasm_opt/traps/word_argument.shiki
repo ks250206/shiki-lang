@@ -1,0 +1,6 @@
+// #904. One operand is a word, the other one is an argument.
+fn low(x: Int, y: Int) -> Int { ((x & 0xffff_ffff) + y) & 0xffff_ffff }
+fn main() effects { Console } {
+  println(low(-1, Int.MAX - 0xffff_ffff))
+  println(low(-1, Int.MAX - 0xffff_fffe))
+}

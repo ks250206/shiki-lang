@@ -1,0 +1,11 @@
+// #904. A payload has no limit, although every argument of the match is a word.
+enum E { A(Int), B }
+fn next(e: E, x: Int) -> Int {
+  let w = match e { E.A(n) => n, E.B => x & 0xffff_ffff }
+  (w + (x & 0xffff_ffff)) & 0xffff_ffff
+}
+fn main() effects { Console } {
+  println(next(E.B, -1))
+  println(next(E.A(Int.MAX - 1), 1))
+  println(next(E.A(Int.MAX), 1))
+}

@@ -1,0 +1,12 @@
+fn run(xs: Array[Int], i: Int, d: Int) -> Int effects { Console } {
+  let mut ys = xs
+  defer { println(f"cleanup {ys[0]} {xs[i]}") }
+  ys[0] = 10 / d
+  ys[i] = ys[i] + 1
+  ys[0] = ys[0] + ys[i]
+  ys[0]
+}
+fn main() effects { Console } {
+  println(run([1, 2, 3], 2, 5))
+  println(run([1, 2, 3], 3, 0))
+}

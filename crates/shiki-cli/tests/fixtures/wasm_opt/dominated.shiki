@@ -1,0 +1,195 @@
+struct Box { xs: Array[Int], n: Int }
+
+// A snapshot between two updates, and one that only a branch takes.
+fn snapshots(flag: Bool) -> (Array[Int], Array[Int], Array[Int]) {
+  let mut xs = Array.filled(4, 0)
+  xs[0] = 1
+  let a = xs
+  xs[0] = xs[0] + 1
+  xs[1] = 5
+  let mut b = a
+  if flag { b = xs }
+  xs[1] = xs[1] + 1
+  xs[2] = 7
+  (xs, a, b)
+}
+
+fn in_loop(n: Int) -> (Array[Array[Int]], Array[Int]) {
+  let mut kept: Array[Array[Int]] = []
+  let mut xs = Array.filled(3, 0)
+  for i in 0..<n {
+    xs[i % 3] = xs[i % 3] + i
+    if i % 2 == 0 { kept = kept.push(xs) }
+    xs[0] = xs[0] + 10
+  }
+  (kept, xs)
+}
+
+// The filled array has a second holder before the first update.
+fn shared(n: Int) -> (Array[Int], Array[Int], Array[Int]) {
+  let first = Array.filled(n, 3)
+  let mut a = first
+  let mut b = first
+  for i in 0..<n {
+    a[i] = a[i] + i
+    b[i] = b[i] * i
+  }
+  (first, a, b)
+}
+
+fn parameter(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n { ys[i] = ys[i] * 2 }
+  if n > 0 { ys[0] = ys[0] + 1 }
+  ys
+}
+
+fn views(n: Int) -> (Int, Int, Array[Int]) {
+  let mut xs = Array.filled(n, 1)
+  xs[1] = 4
+  let v = xs[1..<3]
+  xs[1] = xs[1] + 9
+  xs[2] = 8
+  let w = xs[1..<3]
+  xs[2] = 0
+  (v[0] + v[1], w[0] + w[1], xs)
+}
+
+fn captured(n: Int) -> (Int, Int) {
+  let mut xs = Array.filled(n, 1)
+  xs[0] = 2
+  let old = xs
+  let f = fn(i: Int) { old[i] }
+  xs[0] = 40
+  xs[1] = xs[1] + 40
+  (f(0) + f(1), xs[0] + xs[1])
+}
+
+fn boxed(n: Int) -> (Box, Box, Array[Int]) {
+  let mut xs = Array.filled(n, 0)
+  xs[0] = 1
+  let a = Box { xs, n }
+  xs[0] = 2
+  let b = Box { xs, n: n + 1 }
+  xs[0] = xs[0] + 1
+  (a, b, xs)
+}
+
+fn rows(n: Int) -> (Array[Array[Int]], Array[Int]) {
+  let row = Array.filled(n, 0)
+  let mut m = Array.filled(n, row)
+  for i in 0..<n {
+    for j in 0..<n {
+      m[i][j] = m[i][j] + i * n + j
+      m[j][i] = m[j][i] + 1
+    }
+  }
+  let kept = m[0]
+  m[0][0] = m[0][0] + 100
+  (m.push(kept), row)
+}
+
+fn swap(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n {
+    let mut j = i
+    while j > 0 && ys[j - 1] > ys[j] {
+      let t = ys[j - 1]
+      ys[j - 1] = ys[j]
+      ys[j] = t
+      j -= 1
+    }
+  }
+  ys
+}
+
+// Different lengths meet before the last index.
+fn joined(flag: Bool, i: Int) -> Int {
+  let mut xs = [1, 2, 3, 4, 5]
+  let mut t = 0
+  if i < xs.len() { t += xs[i] }
+  if flag { xs = [7, 8] } else { xs[i] = xs[i] + 1 }
+  if i < xs.len() { t += xs[i] }
+  t
+}
+
+fn grown(n: Int) -> Array[Int] {
+  let mut xs: Array[Int] = []
+  for i in 0..<n {
+    xs = xs.push(i)
+    xs[i] = xs[i] + 1
+    xs[0] = xs[0] + xs[i]
+  }
+  xs
+}
+
+// Inclusive bounds: an empty loop, the last item, and steps of zero.
+fn inclusive(n: Int, start: Int, step: Int) -> (Int, Int) {
+  let mut xs = Array.filled(n + 1, 0)
+  let mut m = start
+  let mut rounds = 0
+  while m <= n {
+    xs[m] = xs[m] + 1
+    m += step
+    rounds += 1
+    if rounds > 50 { break }
+  }
+  let last = xs.len() - 1
+  let mut i = 0
+  let mut t = 0
+  while i <= last {
+    t = t * 3 + xs[i]
+    i += 1
+  }
+  (t, m)
+}
+
+// The bound is the largest Int, so only the guard inside ends the loop.
+fn largest(xs: Array[Int], step: Int) -> Int {
+  let mut m = 0
+  let mut t = 0
+  while m <= Int.MAX {
+    if m >= xs.len() { break }
+    t += xs[m]
+    m += step
+  }
+  t
+}
+
+fn cleanup(n: Int) -> Int effects { Console } {
+  let mut xs = Array.filled(n, 1)
+  xs[0] = 5
+  defer { println(f"cleanup {xs[0]} {xs[1]}") }
+  xs[1] = xs[1] + xs[0]
+  xs[0] = xs[0] + 1
+  xs[0] + xs[1]
+}
+
+fn text(s: String) -> Int {
+  let cs = s.chars().collect()
+  let mut seen = Array.filled(4, 0)
+  for i in 0..<cs.len() { seen[i % 4] = seen[i % 4] + 1 }
+  seen[0] * 10 + seen[3]
+}
+
+fn main() effects { Console } {
+  println(snapshots(true))
+  println(snapshots(false))
+  for n in [0, 1, 5] { println(in_loop(n)) }
+  for n in [0, 1, 4] { println(shared(n)) }
+  let given = [1, 2, 3]
+  println((parameter(given, 0), parameter(given, 3), given))
+  println(views(4))
+  println(captured(3))
+  println(boxed(2))
+  for n in [1, 3] { println(rows(n)) }
+  println((swap(given, 3), swap([3, 1, 2, 0], 4)))
+  for i in [0, 1, 4] { println((joined(true, i), joined(false, i))) }
+  println((grown(0), grown(1), grown(9)))
+  for (n, start, step) in [(-1, 0, 1), (0, 0, 1), (0, 1, 1), (9, 0, 1), (9, 9, 1), (9, 1, 3), (9, 2, 0), (9, 4, 100)] {
+    println(inclusive(n, start, step))
+  }
+  println((largest([], 1), largest([1, 2, 3], 1), largest([1, 2, 3], 2)))
+  println(cleanup(3))
+  println(text("a雪bcdé"))
+}

@@ -1,0 +1,50 @@
+// #904. Sums of 32-bit words need no overflow check, those of other values do.
+const MASK32: Int = 0xffff_ffff
+
+fn add(x: Int, y: Int) -> Int { (x & MASK32) + (y & MASK32) }
+
+fn difference(x: Int, y: Int) -> Int { (x & MASK32) - (y & MASK32) }
+
+// Every value between the masks has a limit: words, their sums, `|`, `^`, `>>`.
+fn mix(x: Int, y: Int, z: Int) -> Int {
+  let a = x & MASK32
+  let b = y & MASK32
+  let c = z & 0x7fff_ffff
+  let s = ((a << 7) | (a >> 25)) & MASK32
+  let t = (s ^ b) + (a | c) + (b >> 3) + 0x428a_2f98
+  (t + (a & b) + c) & MASK32
+}
+
+// Each edge into the loop passes a word, so its first sum needs no check.
+fn quarter(rounds: Int, x: Int, y: Int, z: Int, w: Int) -> (Int, Int, Int, Int) {
+  let mut a = x & MASK32
+  let mut b = y & MASK32
+  let mut c = z & MASK32
+  let mut d = w & MASK32
+  for _ in 0..<rounds {
+    a = (a + b) & MASK32
+    d = (((d ^ a) << 16) | ((d ^ a) >> 16)) & MASK32
+    c = (c + d) & MASK32
+    b = (((b ^ c) << 12) | ((b ^ c) >> 20)) & MASK32
+  }
+  (a, b, c, d)
+}
+
+// The first iteration adds an argument. The later ones add words.
+fn seeded(n: Int, seed: Int) -> Int {
+  let mut h = seed
+  for i in 0..<n { h = (h + (i & MASK32)) & MASK32 }
+  h
+}
+
+// A mask with a sign keeps negative values.
+fn signed(x: Int, y: Int) -> Int { (x & -256) + (y & -256) }
+
+fn main() effects { Console } {
+  let values = [0, 1, -1, 0x7fff_ffff, 0x8000_0000, MASK32, MASK32 + 1, Int.MAX, Int.MIN, 0x0123_4567_89ab_cdef]
+  for x in values {
+    for y in values { println((add(x, y), difference(x, y), mix(x, y, x ^ y), quarter(20, x, y, ~x, ~y))) }
+    println((seeded(0, x), if x < Int.MAX { seeded(3, x) } else { 0 }))
+  }
+  println((signed(-1, -1), signed(Int.MIN, 255), signed(Int.MAX, 0)))
+}

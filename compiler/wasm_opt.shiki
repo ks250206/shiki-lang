@@ -105,69 +105,267 @@ fn resolve(copies: Map[Int, Int], v: Int) -> Int {
   x
 }
 
-// The counter starts at a constant that is not negative, and only grows. An
-// addition that would overflow has trapped before the next iteration.
-fn counts_up(f: Function, flow: Flow, ops: Map[Int, Op], copies: Map[Int, Int], params: Map[Int, (Int, Int)], v: Int) -> Bool {
-  if let Some(Op.Literal(Literal.Int(n))) = ops.get(v) {
-    return n >= 0
-  }
-  let (block, k) = match params.get(v) { Some(p) => p, None => return false }
-  if block == 0 {
-    return false
-  }
-  for p in flow.preds[block] {
-    if f.blocks[p].unwind == Some(block) {
-      return false
-    }
-    for e in core_opt.edges(f.blocks[p].terminator.unwrap().kind) {
-      if e.target != block { continue }
-      // A switch passes payload fields before the arguments.
-      if e.args.len() != f.blocks[block].params.len() {
-        return false
+// Link each block parameter to the only value that every edge passes. A loop
+// may also pass the parameter itself back. That value dominates the block.
+fn settle(incoming: Map[Int, Array[Int]], params: Array[Int], start: Map[Int, Int]) -> Map[Int, Int] {
+  let mut links = start
+  let mut changed = true
+  while changed {
+    changed = false
+    for p in params {
+      if links.contains_key(p) { continue }
+      let mut only = -1
+      let mut same = true
+      for a in incoming.get(p).unwrap_or([]) {
+        let v = resolve(links, a)
+        if v == p || v == only { continue }
+        if only >= 0 { same = false }
+        only = v
       }
-      let ok = match ops.get(resolve(copies, e.args[k])) {
-        Some(Op.Literal(Literal.Int(n))) => n >= 0,
-        Some(Op.CheckedAdd(x, y)) => {
-          let (x, y) = if resolve(copies, x) == v { (x, y) } else { (y, x) }
-          resolve(copies, x) == v && (match ops.get(y) { Some(Op.Literal(Literal.Int(n))) => n >= 0, _ => false })
-        },
-        _ => resolve(copies, e.args[k]) == v,
-      }
-      if !ok {
-        return false
+      if same && only >= 0 {
+        links = links.insert(p, only)
+        changed = true
       }
     }
   }
-  true
+  links
 }
 
-pub fn facts(f: Function, flow: Flow) -> Facts {
-  let mut ops: Map[Int, Op] = Map.new()
-  let mut constants: Map[Int, Int] = Map.new()
-  let mut params: Map[Int, (Int, Int)] = Map.new()
-  let mut copies: Map[Int, Int] = Map.new()
-  let mut guards: Array[Guard] = []
+// `Array.filled(n, x)` returns a variant, and only its first case has an array.
+// Map that payload to `n`. Nothing else can reach the new array if the switch
+// is the only use of the variant and ends the block of the call. In a later
+// block, a loop could repeat the switch on one array that it already gave out.
+pub fn sized(f: Function, flow: Flow, filled: Set[Int]) -> Map[Int, Int] {
+  let mut calls: Map[Int, Int] = Map.new()
+  let mut out: Map[Int, Int] = Map.new()
+  if filled.is_empty() {
+    return out
+  }
+  for b in f.blocks {
+    if let Exit.Switch(v, _, _) = b.terminator.unwrap().kind {
+      for i in b.instructions {
+        if let Op.Call(Callee.Direct(g), xs, _) = i.op { if i.result.id == v && filled.contains(g) { calls = calls.insert(v, xs[0]) } }
+      }
+    }
+  }
+  if calls.is_empty() {
+    return out
+  }
+  let mut uses: Map[Int, Int] = Map.new()
+  for b in f.blocks {
+    let mut vs = core_opt.exit_operands(b.terminator.unwrap().kind)
+    for i in b.instructions { vs = vs.concat(verify.operands(i.op)) }
+    for v in vs { if calls.contains_key(v) { uses = uses.insert(v, uses.get(v).unwrap_or(0) + 1) } }
+  }
   for (n, b) in f.blocks.iter().enumerate() {
     if flow.number[n] < 0 { continue }
-    for (k, p) in b.params.iter().enumerate() { params = params.insert(p.id, (n, k)) }
+    if let Exit.Switch(v, cases, _) = b.terminator.unwrap().kind {
+      if uses.get(v) != Some(1) { continue }
+      for c in cases {
+        let t = c.edge.target
+        let params = f.blocks[t].params
+        if t == 0 || flow.preds[t].len() != 1 || params.len() != 1 || !c.edge.args.is_empty() { continue }
+        if let ir.Ty.Array(_) = params[0].ty { out = out.insert(params[0].id, calls.get(v).unwrap()) }
+      }
+    }
+  }
+  out
+}
+
+const WORD: Int = 0xffff_ffff
+
+// A limit for each value that is known not to be negative (#904). No limit
+// reaches 2^62, so the sum of two such values cannot overflow, here or in the
+// program. The source of every limit is a literal or a mask with one: `x & m`
+// lies in 0..=m for every x if m is not negative.
+//
+// A block parameter counts as a 32-bit word only if every edge passes one. The
+// first round assumes that of each parameter, and each round drops those that
+// the last one refuted. The arguments of the function are never known.
+fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
+  let mut high: Map[Int, Int] = Map.new()
+  let mut masks = false
+  let mut order = Array.filled(f.blocks.len(), -1)
+  let mut open: Set[Int] = Set.new()
+  for (n, b) in f.blocks.iter().enumerate() {
+    if flow.number[n] < 0 { continue }
+    order[flow.number[n]] = n
+    if n == 0 {
+      for p in b.params { open = open.insert(p.id) }
+    }
+    if let Some(h) = b.unwind {
+      for p in f.blocks[h].params { open = open.insert(p.id) }
+    }
+    for i in b.instructions { if let Op.Intrinsic("int.bit_and" | "int.rotl", _) = i.op { masks = true } }
+  }
+  if !masks {
+    return high
+  }
+  for round in 0..=8 {
+    high = Map.new()
+    for n in order {
+      if n < 0 { continue }
+      // Too many rounds: assume nothing.
+      if round < 8 {
+        for p in f.blocks[n].params { if !open.contains(p.id) { high = high.insert(p.id, WORD) } }
+      }
+      for i in f.blocks[n].instructions {
+        let limit = match i.op {
+          Op.Literal(Literal.Int(x)) if x >= 0 => x,
+          Op.Intrinsic("int.bit_and", xs) => match (high.get(xs[0]), high.get(xs[1])) {
+            (Some(x), Some(y)) => if x < y { x } else { y },
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            _ => -1,
+          },
+          // `rotations` in wasmgc.shiki has replaced a mask with this (#901).
+          Op.Intrinsic("int.rotl", _) => WORD,
+          // Core shifts right by 0..63.
+          Op.Intrinsic("int.shr", xs) => high.get(xs[0]).unwrap_or(-1),
+          Op.CheckedAdd(x, y) => total(high, x, y),
+          // Neither `|` nor `^` exceeds the sum.
+          Op.Intrinsic("int.bit_or", xs) => total(high, xs[0], xs[1]),
+          Op.Intrinsic("int.bit_xor", xs) => total(high, xs[0], xs[1]),
+          _ => -1,
+        }
+        if limit >= 0 && limit < 1 << 62 { high = high.insert(i.result.id, limit) }
+      }
+    }
+    let mut stable = true
+    for n in order {
+      if n < 0 { continue }
+      for e in core_opt.edges(f.blocks[n].terminator.unwrap().kind) {
+        // A switch passes payload fields before the arguments.
+        let params = f.blocks[e.target].params
+        let skip = params.len() - e.args.len()
+        for (k, p) in params.iter().enumerate() {
+          if !open.contains(p.id) && (k < skip || high.get(e.args[k - skip]).unwrap_or(WORD + 1) > WORD) {
+            open = open.insert(p.id)
+            stable = false
+          }
+        }
+      }
+    }
+    if stable { break }
+  }
+  high
+}
+
+fn total(high: Map[Int, Int], x: Int, y: Int) -> Int {
+  match high.get(x) { Some(a) => match high.get(y) { Some(b) => a + b, None => -1 }, None => -1 }
+}
+
+pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
+  let mut ops: Map[Int, Op] = Map.new()
+  let mut constants: Map[Int, Int] = Map.new()
+  let mut params: Array[Int] = []
+  // The arguments of a parameter, or none if an edge passes something else.
+  let mut incoming: Map[Int, Array[Int]] = Map.new()
+  let mut order = Array.filled(f.blocks.len(), -1)
+  let mut count = 1
+  for (n, b) in f.blocks.iter().enumerate() {
+    if flow.number[n] < 0 { continue }
+    order[flow.number[n]] = n
+    for (k, d) in b.params.iter().enumerate() {
+      params = params.push(d.id)
+      if d.id >= count { count = d.id + 1 }
+      let mut args: Array[Int] = []
+      let mut known = n != 0
+      for from in flow.preds[n] {
+        if f.blocks[from].unwind == Some(n) { known = false }
+        for e in core_opt.edges(f.blocks[from].terminator.unwrap().kind) {
+          if e.target != n { continue }
+          // A switch passes payload fields before the arguments.
+          if e.args.len() == b.params.len() { args = args.push(e.args[k]) } else { known = false }
+        }
+      }
+      if known { incoming = incoming.insert(d.id, args) }
+    }
     for i in b.instructions {
       ops = ops.insert(i.result.id, i.op)
+      if i.result.id >= count { count = i.result.id + 1 }
       if let Op.Literal(Literal.Int(x)) = i.op { constants = constants.insert(i.result.id, x) }
     }
   }
+  // One name for all values that the same pure operation computes from the
+  // same values. An operand cannot change between two points if the first
+  // dominates the second, so a fact about a name holds at every such point.
+  let mut copies = settle(incoming, params, Map.new())
+  let mut numbers: Map[Int, Int] = Map.new()
+  let mut names: Map[Int, Int] = Map.new()
+  for n in order {
+    if n < 0 { continue }
+    for i in f.blocks[n].instructions {
+      let id = i.result.id
+      let (kind, a, c) = match i.op {
+        Op.CheckedAdd(a, c) => (1, a, c),
+        Op.CheckedSub(a, c) => (2, a, c),
+        Op.CheckedMul(a, c) => (3, a, c),
+        Op.Index(a, c) => (4, a, c),
+        Op.Length(a) => (5, a, a),
+        Op.Field(a, k) => (6 + k, a, a),
+        _ => (0, id, id),
+      }
+      let first = match constants.get(id) {
+        Some(x) => numbers.get(x).unwrap_or(id),
+        None => {
+          let key = (kind * count + resolve(copies, a)) * count + resolve(copies, c)
+          let first = names.get(key).unwrap_or(id)
+          if kind > 0 { names = names.insert(key, first) }
+          first
+        },
+      }
+      if let Some(x) = constants.get(id) { numbers = numbers.insert(x, first) }
+      if first != id { copies = copies.insert(id, first) }
+    }
+  }
+  // Values of one root have the same length. Only an update keeps it.
+  let mut roots = copies
+  for b in f.blocks {
+    for i in b.instructions { if let Op.Update(a, _, _) = i.op { roots = roots.insert(i.result.id, a) } }
+  }
+  roots = settle(incoming, params, roots)
+  // Which values can be negative. Assume none until an operation or an edge
+  // shows otherwise: checked arithmetic traps instead of wrapping.
+  let mut negative = Array.filled(count, false)
+  let mut changed = true
+  while changed {
+    changed = false
+    for d in params {
+      if negative[d] { continue }
+      let mut bad = !incoming.contains_key(d)
+      for a in incoming.get(d).unwrap_or([]) { if negative[resolve(copies, a)] { bad = true } }
+      if bad {
+        negative[d] = true
+        changed = true
+      }
+    }
+    for n in order {
+      if n < 0 { continue }
+      for i in f.blocks[n].instructions {
+        if negative[i.result.id] { continue }
+        let ok = match i.op {
+          Op.Literal(Literal.Int(x)) => x >= 0,
+          Op.CheckedAdd(a, c) => !negative[resolve(copies, a)] && !negative[resolve(copies, c)],
+          Op.CheckedMul(a, c) => resolve(copies, a) == resolve(copies, c) || !negative[resolve(copies, a)] && !negative[resolve(copies, c)],
+          Op.Length(_) => true,
+          _ => false,
+        }
+        if !ok {
+          negative[i.result.id] = true
+          changed = true
+        }
+      }
+    }
+  }
+  let mut guards: Array[Guard] = []
   for (n, b) in f.blocks.iter().enumerate() {
     if flow.number[n] < 0 { continue }
     let only = fn(target: Int) -> Bool { target != 0 && flow.preds[target].len() == 1 && b.unwind != Some(target) }
     match b.terminator.unwrap().kind {
-      Exit.Jump(e) => if only(e.target) {
-        for (k, p) in f.blocks[e.target].params.iter().enumerate() { copies = copies.insert(p.id, e.args[k]) }
-      },
       Exit.Branch(c, yes, no) => {
         for (e, taken) in [(yes, true), (no, false)] {
-          if only(e.target) {
-            for (k, p) in f.blocks[e.target].params.iter().enumerate() { copies = copies.insert(p.id, e.args[k]) }
-            if let Some(g) = guard(ops, c, taken, e.target) { guards = guards.push(g) }
-          }
+          if only(e.target) { if let Some(g) = guard(ops, c, taken, e.target) { guards = guards.push(g) } }
         }
       },
       _ => {},
@@ -183,16 +381,35 @@ pub fn facts(f: Function, flow: Flow) -> Facts {
     if g.kind == 0 { above = above.insert(high, above.get(high).unwrap_or([]).push(known)) }
   }
   let mut proven: Set[Int] = Set.new()
+  let high = limits(f, flow)
   let one = fn(v: Int) -> Bool { constants.get(v) == Some(1) }
-  for (n, b) in f.blocks.iter().enumerate() {
-    if flow.number[n] < 0 { continue }
+  let some = fn(v: Int) -> Bool { constants.get(v).unwrap_or(0) > 0 }
+  // The checks that have passed before and after each block: a root and an
+  // index, or an addition as a negative key. A block enters with those of its
+  // immediate dominator. An exception can leave a protected block before a
+  // check, so only its ordinary edges pass on what the block itself has shown.
+  let mut before: Array[Map[Int, Int]] = []
+  for _ in f.blocks { before = before.push(Map.new()) }
+  let mut after = before
+  for n in order {
+    if n < 0 { continue }
+    let mut seen: Map[Int, Int] = Map.new()
+    if n != 0 {
+      let d = flow.idom[n]
+      let unwind = f.blocks[d].unwind
+      seen = if unwind.is_none() || flow.preds[n].len() == 1 && unwind != Some(n) { after[d] } else { before[d] }
+    }
+    before[n] = seen
     let holds = fn(gs: Array[Guard]) -> Array[Guard] {
       let mut out: Array[Guard] = []
       for g in gs { if async_sm.dominates(flow.idom, g.block, n) { out = out.push(g) } }
       out
     }
-    for i in b.instructions {
+    for i in f.blocks[n].instructions {
+      let mut fact = -1 - resolve(copies, i.result.id)
       let ok = match i.op {
+        // Two values in 0..<2^62.
+        Op.CheckedAdd(x, y) | Op.CheckedSub(x, y) if high.contains_key(x) && high.contains_key(y) => true,
         // i < n, or i <= n and i != n.
         Op.CheckedAdd(x, y) if one(y) => {
           let gs = holds(below.get(resolve(copies, x)).unwrap_or([]))
@@ -205,19 +422,32 @@ pub fn facts(f: Function, flow: Flow) -> Facts {
           }
           found
         },
-        Op.CheckedSub(x, y) if one(y) => !holds(above.get(resolve(copies, x)).unwrap_or([])).is_empty(),
-        Op.Index(a, k) => {
+        Op.CheckedAdd(_, _) => false,
+        Op.CheckedSub(x, y) => one(y) && !holds(above.get(resolve(copies, x)).unwrap_or([])).is_empty(),
+        Op.Index(a, k) | Op.Update(a, k, _) => {
           let index = resolve(copies, k)
+          let array = resolve(roots, a)
+          fact = array * count + index
+          // Whether a value is the length of this array.
+          let size = resolve(copies, sizes.get(array).unwrap_or(-1))
+          let full = fn(v: Int) -> Bool {
+            v == size || (match ops.get(v) { Some(Op.Length(s)) => resolve(roots, s) == array, _ => false })
+          }
           let mut found = false
           for g in holds(below.get(index).unwrap_or([])) {
-            if let Some(Op.Length(s)) = ops.get(g.high) { if g.kind == 0 && resolve(copies, s) == resolve(copies, a) { found = true } }
+            // i < length, i <= length - 1, or i <= n in an array of n + 1.
+            let under = match ops.get(g.high) { Some(Op.CheckedSub(x, y)) => some(y) && full(resolve(copies, x)), _ => false }
+            let over = match ops.get(size) { Some(Op.CheckedAdd(x, y)) => some(y) && resolve(copies, x) == g.high, _ => false }
+            if g.kind == 0 && full(g.high) || g.kind != 2 && (under || over) { found = true }
           }
-          found && counts_up(f, flow, ops, copies, params, index)
+          found && !negative[index]
         },
-        _ => false,
+        _ => continue,
       }
-      if ok { proven = proven.insert(i.result.id) }
+      if ok || seen.contains_key(fact) { proven = proven.insert(i.result.id) }
+      seen = seen.insert(fact, 0)
     }
+    after[n] = seen
   }
   Facts { constants, proven }
 }
@@ -230,6 +460,9 @@ pub fn facts(f: Function, flow: Flow) -> Facts {
 pub struct Growth {
   pub webs: Map[Int, Int],
   pub types: Array[ir.Ty],
+  // Updates that find their web as the only holder of the buffer, and
+  // parameters that bring a new array which nothing else can reach.
+  pub owned: Set[Int],
 }
 
 struct Value { id: Int, ty: ir.Ty, block: Int, at: Int }
@@ -300,7 +533,7 @@ fn clash(values: Array[Value], live: Live, operands: Array[Array[Int]], a: Int, 
 }
 
 pub fn growth(f: Function, flow: Flow) -> Growth {
-  growth_with_calls(f, flow, Map.new(), Set.new())
+  growth_with_calls(f, flow, Map.new(), Set.new(), Map.new())
 }
 
 // Only private direct functions can change their Wasm signature. A function
@@ -339,8 +572,8 @@ pub fn transfers(p: ir.Program) -> Map[Int, Int] {
   candidates
 }
 
-pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int]) -> Growth {
-  let none = Growth { webs: Map.new(), types: [] }
+pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int], sizes: Map[Int, Int]) -> Growth {
+  let none = Growth { webs: Map.new(), types: [], owned: Set.new() }
   let mut tys: Map[Int, ir.Ty] = Map.new()
   let mut grows = false
   for b in f.blocks {
@@ -460,7 +693,70 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
       types = types.push(values[ks[0]].ty)
     }
   }
-  Growth { webs, types }
+  Growth { webs, types, owned: owners(f, flow, webs, types.len(), sizes) }
+}
+
+// Follow the ownership flag of each web, as the emitter sets it. A web shares
+// its buffer from the entry, from a handler, and from any use that takes the
+// array out of the web or a new array into it. The first update after that
+// copies the buffer. A join shares what any of its edges shares.
+fn owners(f: Function, flow: Flow, webs: Map[Int, Int], count: Int, sizes: Map[Int, Int]) -> Set[Int] {
+  let mut shared: Array[Array[Bool]] = []
+  for _ in f.blocks { shared = shared.push(Array.filled(count, false)) }
+  let mut owned: Set[Int] = Set.new()
+  if count == 0 {
+    return owned
+  }
+  shared[0] = Array.filled(count, true)
+  for b in f.blocks { if let Some(h) = b.unwind { shared[h] = Array.filled(count, true) } }
+  let mut changed = true
+  while changed {
+    changed = false
+    owned = Set.new()
+    for (n, b) in f.blocks.iter().enumerate() {
+      if flow.number[n] < 0 { continue }
+      let mut now = shared[n]
+      for i in b.instructions {
+        let web = webs.get(i.result.id).unwrap_or(-1)
+        let vs = verify.operands(i.op)
+        let (makes, stays) = match i.op {
+          Op.Array(_) => (true, false),
+          Op.Push(x, _) | Op.Update(x, _, _) | Op.Concat(x, _) => (true, webs.get(x) == Some(web)),
+          Op.Index(_, _) | Op.Length(_) | Op.ByteLength(_) => (false, true),
+          _ => (false, false),
+        }
+        if let Op.Update(_, _, _) = i.op { if web >= 0 && stays && !now[web] { owned = owned.insert(i.result.id) } }
+        if web >= 0 { now[web] = !makes }
+        for (k, v) in vs.iter().enumerate() {
+          if k == 0 && stays { continue }
+          if let Some(w) = webs.get(v) { now[w] = true }
+        }
+      }
+      for e in core_opt.edges(b.terminator.unwrap().kind) {
+        let params = f.blocks[e.target].params
+        let skip = params.len() - e.args.len()
+        let mut next = now
+        for (k, d) in params.iter().enumerate() {
+          let to = webs.get(d.id).unwrap_or(-1)
+          let from = if k < skip { -1 } else { webs.get(e.args[k - skip]).unwrap_or(-1) }
+          if to == from { continue }
+          if from >= 0 { next[from] = true }
+          if to >= 0 {
+            let fresh = k < skip && sizes.contains_key(d.id)
+            next[to] = !fresh
+            if fresh { owned = owned.insert(d.id) }
+          }
+        }
+        for w in 0..<count {
+          if next[w] && !shared[e.target][w] {
+            shared[e.target][w] = true
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  owned
 }
 
 // Small literals are cheaper to repeat than to keep in a local.

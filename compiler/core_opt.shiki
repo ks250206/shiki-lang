@@ -115,7 +115,7 @@ fn uses(f: Function) -> Ids {
   counts
 }
 
-fn definitions(f: Function) -> Ops {
+pub fn definitions(f: Function) -> Ops {
   let mut defs: Ops = Map.new()
   for b in f.blocks {
     for i in b.instructions { defs = defs.insert(i.result.id, i.op) }
@@ -170,7 +170,7 @@ fn deletable(op: Op) -> Bool {
   behavior == Behavior.Total
 }
 
-fn dce(start: Function) -> Function {
+pub fn dce(start: Function) -> Function {
   let mut f = start
   let mut changed = true
   while changed {
@@ -372,10 +372,116 @@ fn leaf(f: Function) -> Option[Int] {
   match b.terminator.unwrap().kind { Exit.Return(v) => Some(v), _ => None, }
 }
 
-fn inline_leaves(p: Program, f: Function, only: Set[Int]) -> Function {
-  let mut budget = 64
-  let mut next = 0
-  for b in f.blocks { next += b.params.len() + b.instructions.len() }
+// #901. The work of a copy: literals cost the caller neither time nor a local.
+fn work(b: Block) -> Int {
+  let mut n = 0
+  for i in b.instructions { if let Op.Literal(_) = i.op { continue } else { n += 1 } }
+  n
+}
+
+// `const_fold` keeps bit operations, which guard no trap of their own.
+// Here they can decide a branch.
+fn evaluate(defs: Ops, op: Op) -> Option[Literal] {
+  match op {
+    Op.Intrinsic("int.bit_and", xs) => arithmetic(defs, "&", xs[0], xs[1]),
+    Op.Intrinsic("int.bit_or", xs) => arithmetic(defs, "|", xs[0], xs[1]),
+    Op.Intrinsic("int.bit_xor", xs) => arithmetic(defs, "^", xs[0], xs[1]),
+    Op.Intrinsic("int.shl", xs) => arithmetic(defs, "<<", xs[0], xs[1]),
+    Op.Intrinsic("int.shr", xs) => arithmetic(defs, ">>", xs[0], xs[1]),
+    _ => fold(defs, op),
+  }
+}
+
+// #901. The one block that a guarded scalar function runs for the literals
+// among `args`, as `specialize` in ir/opt/inline.rs does for Native. Every
+// branch on the way must be decided and what remains must be total, so only
+// the call itself could have failed. A call in any block, even one that these
+// literals never reach, is refused: the function is no leaf and may recurse.
+// Blocks are visited in ascending order, hence at most once. The emitter
+// knows some library functions by name.
+fn specialized(f: Function, args: Array[Int], known: Ops) -> Option[Function] {
+  let name = f.signature.item.name
+  if !plain(f) || f.blocks.len() < 2 || f.blocks.len() > 8 || f.signature.row != ir.pure() || f.signature.result != ir.Ty.Int || barrier(name) || name.starts_with("<") || name.starts_with("std::") || name.starts_with("std.") {
+    return None
+  }
+  for b in f.blocks {
+    for i in b.instructions {
+      if let Op.Call(_, _, _) = i.op {
+        return None
+      }
+    }
+  }
+  let mut defs: Ops = Map.new()
+  for (k, p) in f.blocks[0].params.iter().enumerate() {
+    if p.ty != ir.Ty.Int {
+      return None
+    }
+    if let Some(n) = integer(known, args[k]) { defs = defs.insert(p.id, Op.Literal(Literal.Int(n))) }
+  }
+  if defs.is_empty() {
+    return None
+  }
+  let mut ids: Ids = Map.new()
+  let mut instructions: Array[Instruction] = []
+  let mut at = 0
+  while true {
+    let b = f.blocks[at]
+    if b.unwind.is_some() || instructions.len() + b.instructions.len() > 32 {
+      return None
+    }
+    for i in b.instructions {
+      let mut op = operands(ids, i.op)
+      if let Some(l) = evaluate(defs, op) { op = Op.Literal(l) }
+      if !deletable(op) || i.result.ty != ir.Ty.Int && i.result.ty != ir.Ty.Bool {
+        return None
+      }
+      defs = defs.insert(i.result.id, op)
+      instructions = instructions.push(Instruction { op, ..i })
+    }
+    let t = b.terminator.unwrap()
+    let e = match t.kind {
+      Exit.Return(v) => {
+        let body = Block { instructions, params: f.blocks[0].params, terminator: Some(ir.Terminator { kind: Exit.Return(value(ids, v)), ..t }), ..b }
+        let short = dce(Function { blocks: [body], ..f })
+        return if work(short.blocks[0]) < 8 { Some(short) } else { None }
+      },
+      Exit.Jump(e) => e,
+      Exit.Branch(v, yes, no) => match defs.get(value(ids, v)) {
+        Some(Op.Literal(Literal.Bool(c))) => if c { yes } else { no },
+        _ => return None,
+      },
+      _ => return None,
+    }
+    if e.target <= at {
+      return None
+    }
+    for (k, p) in f.blocks[e.target].params.iter().enumerate() { ids = ids.insert(p.id, value(ids, e.args[k])) }
+    at = e.target
+  }
+  None
+}
+
+// The limits of ir/opt/inline.rs, for the work added to one caller and for
+// the instructions added to a Wasm program.
+const CALLER: Int = 320
+const MODULE: Int = 8192
+
+fn size(f: Function) -> Int {
+  let mut n = 0
+  for b in f.blocks { n += b.params.len() + b.instructions.len() }
+  n
+}
+
+// `room` is what a Wasm program may still grow by, and no copy may exceed
+// it. It is negative for the other backends, which have no such limit and copy
+// only what is one block already. So does the pass over promoted closures.
+fn inline_leaves(p: Program, f: Function, only: Set[Int], room: Int) -> Function {
+  let mut left = room
+  let wasm = room >= 0
+  let wide = wasm && only.is_empty()
+  let mut budget = if wide { CALLER } else { 64 }
+  let known = if wide { definitions(f) } else { Map.new() }
+  let mut next = size(f)
   let mut aliases: Ids = Map.new()
   let mut blocks: Array[Block] = []
   let live = verify.reach(f.blocks, [0], true)
@@ -384,14 +490,18 @@ fn inline_leaves(p: Program, f: Function, only: Set[Int]) -> Function {
     for i in b.instructions {
       if live[n] {
         if let Op.Call(Callee.Direct(g), args, row) = i.op {
-          let callee = p.functions[g]
-          if let Some(result) = if row == ir.pure() && b.unwind.is_none() && (only.is_empty() || only.contains(g)) { leaf(callee) } else { None } {
+          let mut callee = p.functions[g]
+          let open = row == ir.pure() && b.unwind.is_none() && (only.is_empty() || only.contains(g))
+          if open && wide && left > 0 && budget > 0 { callee = specialized(callee, args, known).unwrap_or(callee) }
+          if let Some(result) = if open { leaf(callee) } else { None } {
             let body = callee.blocks[0]
-            if body.instructions.len() > budget {
+            let price = if wide { work(body) + 1 } else { body.instructions.len() }
+            if price > budget || wasm && size(callee) > left {
               instructions = instructions.push(i)
               continue
             }
-            budget -= body.instructions.len()
+            budget -= price
+            left -= size(callee)
             let mut ids: Ids = Map.new()
             for (k, param) in body.params.iter().enumerate() { ids = ids.insert(param.id, args[k]) }
             for inst in body.instructions {
@@ -1136,7 +1246,7 @@ fn specialize(f: Function, at: Int, g: Int, lambda: Function) -> Option[Function
   Some(compact(Function { blocks, signature: ir.Signature { params: ps, ..f.signature }, ..f }, Map.new(), Map.new()))
 }
 
-fn escape(p: Program, exports: Set[String], inline: Bool) -> Program {
+fn escape(p: Program, exports: Set[String], inline: Bool, room: Int) -> Program {
   let mut references: Ids = Map.new()
   let mut constructors: Ids = Map.new()
   for f in p.functions {
@@ -1216,9 +1326,11 @@ fn escape(p: Program, exports: Set[String], inline: Bool) -> Program {
   if inline && !promoted.is_empty() {
     let direct = Program { functions, ..p }
     let deep = referenced(direct)
+    let mut room = room
     for (id, f) in direct.functions.iter().enumerate() {
       if plain(f) && !f.blocks.is_empty() && !deep.contains(id) {
-        functions[id] = inline_leaves(direct, f, promoted)
+        functions[id] = inline_leaves(direct, f, promoted, room)
+        if p.wasm { room += size(f) - size(functions[id]) }
       }
     }
   }
@@ -1591,18 +1703,23 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
   let skip = disabled(spec)?
   certify(input)?
   let mut p = input
+  let mut room = if p.wasm { MODULE } else { -1 }
   for pass in PASSES {
     if skip.contains(pass) { continue }
     if pass == "tail-rec" {
       p = tail_rec(p, referenced(p), exports)
     } else if pass == "escape-analysis" {
-      p = escape(p, exports, !skip.contains("inline"))
+      p = escape(p, exports, !skip.contains("inline"), room)
     } else {
       let used = if pass == "inline" { referenced(p) } else { Set.new() }
       let mut functions: Array[Function] = []
       for (id, f) in p.functions.iter().enumerate() {
         let next = if f.blocks.is_empty() { f } else { match pass {
-          "inline" if plain(f) && !used.contains(id) => inline_leaves(p, f, Set.new()),
+          "inline" if plain(f) && !used.contains(id) => {
+            let grown = inline_leaves(p, f, Set.new(), room)
+            if p.wasm { room += size(f) - size(grown) }
+            grown
+          },
           "iterator-fusion" => fusion(p, f),
           "bounds-check-elim" => bounds(f),
           "const-fold" => const_fold(f),

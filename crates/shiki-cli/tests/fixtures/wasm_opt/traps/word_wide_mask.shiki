@@ -1,0 +1,10 @@
+// #904. Two masks of 62 bits are safe, and the sum of the sums is not.
+fn sum(x: Int) -> Int {
+  let m = x & 0x3fff_ffff_ffff_ffff
+  let s = m + m
+  s + s
+}
+fn main() effects { Console } {
+  println(sum(0x1fff_ffff_ffff_ffff))
+  println(sum(-1))
+}

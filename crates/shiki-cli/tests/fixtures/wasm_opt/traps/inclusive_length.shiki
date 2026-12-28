@@ -1,0 +1,10 @@
+fn main() effects { Console } {
+  let mut xs = [0, 0, 0]
+  let n = xs.len()
+  let mut m = 1
+  while m <= n {
+    println(m)
+    xs[m] = 1
+    m += 1
+  }
+}
