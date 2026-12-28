@@ -22,6 +22,7 @@ pub enum Domain {
     Unicode,
 }
 
+#[cfg(not(shiki_providers))]
 impl Domain {
     pub const fn file_name(self) -> &'static str {
         match self {

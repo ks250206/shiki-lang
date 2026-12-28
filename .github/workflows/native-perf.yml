@@ -7,31 +7,37 @@ on:
     inputs:
       baseline:
         description: Commit to compare with
-        default: HEAD~20
+        default: HEAD~1
 
 permissions:
   contents: read
 
 concurrency:
   group: native-perf
+  cancel-in-progress: false
 
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       SHIKI_DATA_THREADS: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: native-perf
           cache-bin: false
       - name: Build both compilers
         env:
-          BASELINE: ${{ inputs.baseline || 'HEAD~20' }}
+          BASELINE: ${{ inputs.baseline || 'HEAD~1' }}
           REVIEWED_SHA: ${{ vars.SHIKI_CORE_REVIEWED_SHA }}
         run: |
           git worktree add ../baseline "$(git rev-parse --verify "$BASELINE^{commit}")"
