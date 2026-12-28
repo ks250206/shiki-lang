@@ -1961,10 +1961,14 @@ fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
         for kind in ["functions", "types", "constants", "reexports"] {
             for item in own[kind].as_array().unwrap() {
                 let found = docs[kind].as_array().unwrap().iter().any(|d| {
-                    item.as_object()
-                        .unwrap()
-                        .iter()
-                        .all(|(key, value)| d.get(key) == Some(value))
+                    // The documentation of several modules qualifies the names.
+                    item.as_object().unwrap().iter().all(|(key, value)| {
+                        if key == "name" {
+                            d[key] == format!("{name}.{}", value.as_str().unwrap())
+                        } else {
+                            d.get(key) == Some(value)
+                        }
+                    })
                 });
                 assert!(found, "{path} {kind}: {item}\n{docs}");
             }
