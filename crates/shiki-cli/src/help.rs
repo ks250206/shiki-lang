@@ -279,7 +279,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             "shiki build [file.shiki|directory] --target native|wasm --explain [-o FILE]",
             "shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]",
             "shiki build [file.shiki|directory] --target js --bindings typescript -o DIR",
-            "shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE|DIR]",
+            "shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]",
         ],
         options: &[
             OptionSpec {
@@ -373,7 +373,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Discover and execute `@test` functions in a file, directory, package, or workspace.",
         usage: &[
             "shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--list] [--failed] [-u|--update-snapshots] [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture] [--format json]",
-            "shiki test [file.shiki|directory] --target jit [--pipeline auto|core|legacy] [--profile typed|checked]",
+            "shiki test [file.shiki|directory] --target jit [--pipeline auto|core] [--profile typed|checked]",
             "shiki test [file.shiki|directory] --profile typed|checked",
         ],
         options: &[
@@ -415,7 +415,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--pipeline MODE",
-                description: "Compilation pipeline with --target jit (auto, core, legacy)",
+                description: "Compilation pipeline with --target jit (auto, core)",
             },
             OptionSpec {
                 flags: "--profile LEVEL",
