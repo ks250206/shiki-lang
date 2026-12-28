@@ -1,0 +1,88 @@
+// #901. Rotations and look-alikes. The number of each kind is checked in
+// wasm_opt.rs: only the functions of the first group are rotations.
+const M: Int = 4294967295
+
+fn both(x: Int, y: Int) -> Int { x ^ y * 3 }
+
+// The right shift needs a masked operand. The left one does not.
+fn plain(x: Int) -> Int {
+  let v = x & M;
+  ((v << 7) | (v >> 25)) & M
+}
+fn swapped(x: Int) -> Int {
+  let v = M & x;
+  M & ((v >> 25) | (v << 7))
+}
+fn raw_left(x: Int) -> Int { ((x << 1) | ((x & M) >> 31)) & M }
+fn masked_twice(x: Int) -> Int { (((x & M) << 31) | ((M & x) >> 1)) & M }
+// The parts have other uses, and x is read again after them.
+fn reused(x: Int) -> Int {
+  let v = x & M
+  let a = v << 13
+  let b = v >> 19
+  let c = a | b
+  let d = both(a, b)
+  let r = c & M
+  r ^ both(c, d) ^ both(v, x)
+}
+
+fn signed(x: Int) -> Int { ((x << 7) | (x >> 25)) & M }
+fn short(x: Int) -> Int {
+  let v = x & M;
+  ((v << 7) | (v >> 24)) & M
+}
+fn long(x: Int) -> Int {
+  let v = x & M;
+  ((v << 7) | (v >> 26)) & M
+}
+fn narrow(x: Int) -> Int {
+  let v = x & M;
+  ((v << 7) | (v >> 25)) & 2147483647
+}
+fn wide(x: Int) -> Int {
+  let v = x & M;
+  (v << 7) | (v >> 25)
+}
+fn half(x: Int) -> Int {
+  let v = x & 65535;
+  ((v << 7) | (v >> 25)) & M
+}
+fn other(x: Int, y: Int) -> Int { (((x & M) << 7) | ((y & M) >> 25)) & M }
+fn exclusive(x: Int) -> Int {
+  let v = x & M;
+  ((v << 7) ^ (v >> 25)) & M
+}
+fn zero(x: Int) -> Int {
+  let v = x & M;
+  ((v << 0) | (v >> 32)) & M
+}
+fn full(x: Int) -> Int {
+  let v = x & M;
+  ((v << 32) | (v >> 0)) & M
+}
+
+// Calls: literal and unknown counts, both literal, a branch on a mask, and
+// a residual that can still trap.
+fn rot(x: Int, k: Int) -> Int {
+  let v = x & M;
+  ((v << k) | (v >> (32 - k))) & M
+}
+fn odd(x: Int, k: Int) -> Int { if k & 1 == 1 { x ^ k } else { x & k } }
+fn sign(x: Int, k: Int) -> Int { if x < 0 { k } else { 0 - k } }
+fn plus(x: Int, k: Int) -> Int { if k > 3 { x + k } else { x - k } }
+fn loops(x: Int, k: Int) -> Int {
+  let mut n = k;
+  while n > 3 { n -= 1 };
+  x ^ n
+}
+
+fn show(x: Int) effects { Console } {
+  println([plain(x), swapped(x), raw_left(x), masked_twice(x), reused(x)])
+  println([signed(x), short(x), long(x), narrow(x), wide(x), half(x), other(x, x + 1), exclusive(x), zero(x), full(x)])
+  println([rot(x, 0), rot(x, 1), rot(x, 31), rot(x, 32), rot(x, x & 31), rot(305419896, 8)])
+  println([odd(x, 6), odd(x, 7), sign(x, 5), plus(x, 3), plus(x, 4), loops(x, 9)])
+}
+
+fn main() effects { Console } {
+  for x in [0, 1, -1, 2147483648, 4294967295, 4294967296, 81985529216486895, -81985529216486895] { show(x) }
+}

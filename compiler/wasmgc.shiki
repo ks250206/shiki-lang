@@ -536,6 +536,7 @@ pub fn ref_null(t: Int) -> Array[Int] { [0xd0].concat(sleb(t)) }
 const IS_NULL: Array[Int] = [0xd1]
 const SELECT: Array[Int] = [0x1b]
 const I32_SHR_U: Array[Int] = [0x76]
+const I32_ROTL: Array[Int] = [0x77]
 const I32_LT_S: Array[Int] = [0x48]
 const I32_GT_S: Array[Int] = [0x4a]
 const I64_AND: Array[Int] = [0x83]
@@ -2101,6 +2102,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       // ADR 0370. `ad.set` gets only buffers that the runtime allocated.
       match name {
         "ad.stop_gradient" => return Ok(get(b, xs[0])),
+        // `rotations` runs only with the pass that keeps literals here.
+        "int.rotl" => if let Some(ir.Literal.Int(k)) = b.notes.literals.get(xs[1]) {
+          return Ok(put(get(b, xs[0]), [I32_WRAP, i32c(k), I32_ROTL, I64_EXTEND_U]))
+        },
         "ad.buffer" => return Ok(put(lane_count(put(get(b, xs[0]), [I32_WRAP]), ty), [array_new_default(index_of(b.t, ty))])),
         "ad.set" => {
           let t = index_of(b.t, ty)
@@ -3492,6 +3497,62 @@ fn bulk_arrays(p: ir.Program, source: ir.Function) -> ir.Function {
       _ => inst,
     }
   })
+}
+
+// #901. The two operands of an `int.*` operation, or none.
+fn operands_of(ops: Map[Int, ir.Op], v: Int, name: String) -> Array[Int] {
+  match ops.get(v) { Some(ir.Op.Intrinsic(n, xs)) if n == name => xs, _ => [] }
+}
+
+fn literal_int(ops: Map[Int, ir.Op], v: Int) -> Int {
+  match ops.get(v) { Some(ir.Op.Literal(ir.Literal.Int(n))) => n, _ => -1 }
+}
+
+// What `v` masks to its low 32 bits, or -1.
+fn low_word(ops: Map[Int, ir.Op], v: Int) -> Int {
+  match operands_of(ops, v, "int.bit_and") {
+    [x, m] if literal_int(ops, m) == 0xffffffff => x,
+    [m, x] if literal_int(ops, m) == 0xffffffff => x,
+    _ => -1,
+  }
+}
+
+// #901. `((x << k) | (x >> (32 - k))) & 0xffffffff` with literal counts, as
+// `rotations` in slots/scalar.rs finds it for Native. An arithmetic right
+// shift is logical only if its operand is masked. High bits on the left
+// cannot survive the last mask. Only the emitter sees `int.rotl`. It reads x
+// after the shifts, so the coloring must know of this use.
+fn rotations(f: ir.Function) -> ir.Function {
+  if !f.blocks.iter().any(fn(b: ir.Block) { b.instructions.iter().any(fn(i: ir.Instruction) { match i.op { ir.Op.Intrinsic("int.shr", _) => true, _ => false } }) }) {
+    return f
+  }
+  let ops = core_opt.definitions(f)
+  let mut found = false
+  let mut blocks: Array[ir.Block] = []
+  for b in f.blocks {
+    let mut instructions: Array[ir.Instruction] = []
+    for i in b.instructions {
+      let mut op = i.op
+      if let [p, q] = operands_of(ops, low_word(ops, i.result.id), "int.bit_or") {
+        for (left, right) in [(p, q), (q, p)] {
+          if let [x, k] = operands_of(ops, left, "int.shl") {
+            if let [y, j] = operands_of(ops, right, "int.shr") {
+              let input = low_word(ops, y)
+              let n = literal_int(ops, k)
+              if input >= 0 && n >= 1 && n <= 31 && literal_int(ops, j) == 32 - n && (x == y || x == input || low_word(ops, x) == input) {
+                op = ir.Op.Intrinsic("int.rotl", [input, k])
+                found = true
+              }
+            }
+          }
+        }
+      }
+      instructions = instructions.push(ir.Instruction { op, ..i })
+    }
+    blocks = blocks.push(ir.Block { instructions, ..b })
+  }
+  // The shifts may have other uses.
+  if found { core_opt.dce(ir.Function { blocks, ..f }) } else { f }
 }
 
 // ADR 0436. Only these two closed std.data kernels own a private string
@@ -5127,6 +5188,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     return Ok((x, char_offset(t, x)))
   }
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
+  let f = if x.tune.scalars { rotations(f) } else { f }
   let transfer = x.transfer.contains_key(me)
   let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
   let c = color(f, t, transfer)

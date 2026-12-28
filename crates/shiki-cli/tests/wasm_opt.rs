@@ -710,3 +710,171 @@ fn collect_reserves_only_compatible_lanes() {
         }
     }
 }
+
+/// For each function body of a module, its `i32.rotl` and its calls of the
+/// signature `(i64, i64) -> i64`, which only `rotl32` has in the fixture.
+fn rotations(bytes: &[u8]) -> Vec<(usize, usize)> {
+    use wasmparser::{CompositeInnerType, Operator, Parser, Payload, TypeRef, ValType};
+    let (mut binary, mut functions, mut bodies) = (vec![], vec![], vec![]);
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            Payload::TypeSection(section) => {
+                for ty in section.into_iter().flat_map(|g| g.unwrap().into_types()) {
+                    binary.push(
+                        matches!(&ty.composite_type.inner, CompositeInnerType::Func(sig)
+                        if sig.params() == [ValType::I64; 2] && sig.results() == [ValType::I64]),
+                    );
+                }
+            }
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    if let TypeRef::Func(ty) = import.unwrap().ty {
+                        functions.push(ty);
+                    }
+                }
+            }
+            Payload::FunctionSection(section) => functions.extend(section.into_iter().flatten()),
+            Payload::CodeSectionEntry(body) => {
+                let ops: Vec<_> = body.get_operators_reader().unwrap().into_iter().collect();
+                let ops: Vec<_> = ops.into_iter().map(Result::unwrap).collect();
+                let calls = ops.iter().filter(|op| {
+                    matches!(op, Operator::Call { function_index: f }
+                        if binary[functions[*f as usize] as usize])
+                });
+                let calls = calls.count();
+                let mut rotations = 0;
+                for (i, op) in ops.iter().enumerate() {
+                    if matches!(op, Operator::I32Rotl) {
+                        rotations += 1;
+                        assert!(
+                            matches!(
+                                ops[i - 2..=i + 1],
+                                [
+                                    Operator::I32WrapI64,
+                                    Operator::I32Const { value: 1..=31 },
+                                    _,
+                                    Operator::I64ExtendI32U
+                                ]
+                            ),
+                            "{:?}",
+                            &ops[i - 2..=i + 1]
+                        );
+                    }
+                }
+                bodies.push((rotations, calls));
+            }
+            _ => {}
+        }
+    }
+    bodies
+}
+
+/// #901. A guarded `rotl32` with a literal count is copied into its caller
+/// and becomes one `i32.rotl`. Each half also works without the other.
+#[test]
+fn guarded_rotations() {
+    if !available() {
+        return;
+    }
+    let chacha = fixtures().join("chacha20.shiki");
+    let looks = fixtures().join("rotations.shiki");
+    std::thread::scope(|s| {
+        for source in [&chacha, &looks] {
+            s.spawn(move || {
+                let out = parity(source, &["", "inline", "scalar-operands", "all"]);
+                assert!(out.status.success(), "{out:?}");
+            });
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let build = |source: &Path, target: &str, disabled: &str| {
+        let module = tmp.path().join("app.wasm");
+        let mut build = command(source, "build", target, disabled);
+        let out = direct(build.arg("-o").arg(&module), target);
+        assert!(out.status.success(), "{target} [{disabled}]: {out:?}");
+        rotations(&fs::read(&module).unwrap())
+    };
+    // The third target wraps the module of the second in a component.
+    for target in ["wasm-gc", "wasm"] {
+        let on = build(&chacha, target, "");
+        assert!(on.contains(&(48, 0)), "{target}: {on:?}");
+        assert!(on.iter().all(|(_, calls)| *calls == 0), "{target}: {on:?}");
+        let calls = build(&chacha, target, "inline");
+        assert!(calls.contains(&(0, 48)), "{target}: {calls:?}");
+        let shifts = build(&chacha, target, "scalar-operands");
+        assert!(shifts.iter().all(|b| *b == (0, 0)), "{target}: {shifts:?}");
+        // Only the first group of the fixture. `show` then takes four of
+        // them, `rot(x, 1)` and `rot(x, 31)`. `rot(305419896, 8)` becomes a
+        // constant. An unknown count, an unknown branch, a loop and two
+        // residuals that can trap leave their five calls.
+        let found = build(&looks, target, "inline");
+        let sum = |bodies: &[(usize, usize)]| bodies.iter().map(|b| b.0).sum::<usize>();
+        assert_eq!(sum(&found), 5, "{target}: {found:?}");
+        let found = build(&looks, target, "");
+        assert!(found.contains(&(6, 5)), "{target}: {found:?}");
+    }
+}
+
+/// #901. A copy takes no logical frame, so it may only replace a call that
+/// cannot reach the limit. The shift errors keep the span of the operator.
+#[test]
+fn guarded_leaves_keep_traps_and_the_call_depth() {
+    if !available() {
+        return;
+    }
+    const ROT: &str = "fn rot(x: Int, k: Int) -> Int {\n  let v = x & 4294967295\n  ((v << k) | (v >> (32 - k))) & 4294967295\n}\n";
+    let count = |k: i32| {
+        (
+            format!("count {k}"),
+            format!(
+                "{ROT}fn main() effects {{ Console }} {{\n  println(1)\n  println(rot(-5, {k}))\n}}"
+            ),
+            (!(0..=32).contains(&k)).then_some("SHK-R001"),
+        )
+    };
+    // `main`, n + 1 frames of `down` and one of `leaf`.
+    let depth = |n: i32| {
+        (
+            format!("depth {}", n + 3),
+            format!(
+                "fn leaf(n: Int) -> Int {{ if n > 100 {{ 1 }} else {{ n }} }}\nfn down(n: Int) -> Int {{ if n == 0 {{ leaf(9) }} else {{ leaf(1) + down(n - 1) }} }}\nfn main() effects {{ Console }} {{\n  println(1)\n  println(down({n}))\n}}"
+            ),
+            (n + 3 > 10000).then_some(":1:4: error[SHK-R005]"),
+        )
+    };
+    let mut cases: Vec<_> = [-1, 0, 1, 31, 32, 33, 64].map(count).into();
+    cases.extend([9996, 9997, 9998].map(depth));
+    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, cases) = (tmp.path(), &cases);
+    std::thread::scope(|s| {
+        for (i, (name, source, trap)) in cases.iter().enumerate() {
+            s.spawn(move || {
+                let path = tmp.join(format!("case{i}.shiki"));
+                fs::write(&path, source).unwrap();
+                let out = parity(&path, &["", "inline", "all"]);
+                assert_eq!(out.status.success(), trap.is_none(), "{name}: {out:?}");
+                assert!(out.stdout.starts_with(b"1\n"), "{name}: {out:?}");
+                assert!(
+                    text(&out.stderr).contains(trap.unwrap_or("")),
+                    "{name}: {out:?}"
+                );
+            });
+        }
+    });
+    // The interpreter names the caller when `rot` itself exceeds the limit.
+    let path = tmp.join("rot.shiki");
+    for (n, code) in [(9997, 0), (9998, 1)] {
+        let source = format!(
+            "{ROT}fn down(n: Int) -> Int {{ if n == 0 {{ rot(9, 7) }} else {{ rot(1, 1) + down(n - 1) }} }}\nfn main() effects {{ Console }} {{ println(down({n})) }}"
+        );
+        fs::write(&path, source).unwrap();
+        for target in TARGETS {
+            for disabled in ["", "inline"] {
+                let out = direct(&mut command(&path, "run", target, disabled), target);
+                assert_eq!(out.status.code(), Some(code), "{target}: {out:?}");
+                let at = text(&out.stderr).contains("rot.shiki:1:4: error[SHK-R005]");
+                assert_eq!(at, code == 1, "{target}: {out:?}");
+            }
+        }
+    }
+}
