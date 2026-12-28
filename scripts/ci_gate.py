@@ -39,6 +39,7 @@ REQUIRED_JOBS = {
     "component-helper": "selfhost",
     "package-linux": "selfhost",
     "candidate-linux": "selfhost",
+    "conformance": "selfhost",
     "candidate-prepare-windows": "selfhost",
     "candidate-windows": "selfhost",
     "candidate-macos": "selfhost",

@@ -20,10 +20,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DURATIONS = ROOT / "scripts/ci_test_durations.json"
+# `rust` runs many tests of `release` in the development profile, where their times have other proportions.
+DEV_DURATIONS = ROOT / "scripts/ci_test_durations_dev.json"
 # Tests that are absent from the file are new or took less than a second.
 DEFAULT_SECONDS = 1.0
 # nextest accepts priorities from -100 to 100.
 HIGHEST, LEVELS = 100, 200
+
+
+def durations_of(suite):
+    return DEV_DURATIONS if suite == "rust" else DURATIONS
 
 
 def parse_shard(spec):
@@ -103,7 +109,7 @@ def run(args):
     if not tests:
         print(f"{args.name}: the filter selects no test", file=sys.stderr)
         return 1
-    durations = json.loads(DURATIONS.read_text("utf-8"))
+    durations = json.loads(durations_of(args.name).read_text("utf-8"))
     shards = plan(tests, durations, total)
     mine = shards[index - 1]
     for i, names in enumerate(shards, 1):
@@ -185,7 +191,10 @@ def main(argv=None):
                 print(f"{suite}: {parts[0]['listed']} tests ran once in {len(parts)} shards, "
                       f"{sum(sum(r['seconds'].values()) for r in parts) / 60:.0f} test minutes")
         return 1 if problems else 0
-    write_durations(blend(reports, json.loads(DURATIONS.read_text("utf-8"))))
+    for path in (DURATIONS, DEV_DURATIONS):
+        # Without a report of its suites, a file stays as it is.
+        if mine := [r for r in reports if durations_of(r["suite"]) == path]:
+            write_durations(blend(mine, json.loads(path.read_text("utf-8"))), path)
     return 0
 
 
@@ -200,9 +209,9 @@ def blend(reports, recorded):
     return {name: (s + recorded[name]) / 2 if name in recorded else s for name, s in new.items()}
 
 
-def write_durations(seconds):
+def write_durations(seconds, path):
     kept = {n: round(s) for n, s in sorted(seconds.items()) if s > DEFAULT_SECONDS + 0.5}
-    DURATIONS.write_text(json.dumps(kept, indent=0) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(kept, indent=0) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
