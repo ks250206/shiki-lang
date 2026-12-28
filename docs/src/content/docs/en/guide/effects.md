@@ -7,16 +7,19 @@ Every Shiki function is **pure by default**. Any operation that touches the outs
 
 | Effect | Operations | Policy Required? |
 | :--- | :--- | :---: |
-| `Console` | `print`, `println`, `eprintln`, `Cli.stderr` | No |
+| `Console` | `print`, `println`, `eprintln`, `Cli.stderr`, `Cli.stdin` | No *(use `--stdin` for standard input)* |
 | `State` | `Cell.get`, `Cell.set`, `Cell.update`, `Cell.replace` | No |
 | `Async` | `await`, `Task.*`, `Channel`, `Mutex`, `Semaphore` | No |
-| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `std.time` | No |
-| `Random` | `Random.bytes`, `Uuid.v4` | No |
+| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `Task.sleep` | No *(set `"clock": false` to deny, or `"clock": true` under `--policy` on WASI / Wasm-GC)* |
+| `Random` | `Random.bytes`, `Uuid.v4` | Yes (`"random": true`) |
 | `FileSystem` | `Fs.*`, `std.fs`, file `Io` | Yes (`files`) |
-| `Network` | `Http.*`, `Https.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`, and `tcp_listen` for TCP servers) |
-| `Database` | `Sql.*`, `Db.*`, `std.eventstore` | Yes (`databases`) |
-| `Environment` | `Env.get`, `Env.list` | Yes (`environment`) |
-| `Process` | `Process.*`, `std.process` | Yes (`spawns`, [`starts`](../process/)) |
+| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | Yes (`network`, `listen`, `http_clients`, `tcp_listen`, `tls`, `dns`, `udp`, `smtp`) |
+| `Database` | `Sql.*`, `Db.*`, `std.eventstore` | Yes (`sqlite`, `database`, `databases`, `event_store`) |
+| `Environment` | `Env.get`, `Env.list`, `Sys.*` | Yes (`environment`, `system`) |
+| `Process` | `Process.*`, `std.process`, `Signal.*` | Yes (`processes`, `spawns`, [`starts`](../process/), `signals`) |
+| `Serial` | `Serial.*` | Yes (`serial_ports`) |
+| `LLM` | `Ai.*` | Yes (`ai`, `ai_embed`, `ai_rerank`, `ai_stream`, `ai_tools`, plus `network`) |
+| `Unsafe` | `C.abs`, `extern "C"`, `Wit.*` | Yes (`c_abs`, `c_functions`, `wit`, `wit_modules`) |
 
 ## Polymorphic Effects
 

@@ -150,6 +150,92 @@ fn getting_started_policies_are_valid() {
     assert_eq!(checked, 2, "expected both JA and EN policy.json snippets");
 }
 
+/// Extract and validate every fenced JSON policy block and inline policy JSON
+/// snippet in the EN/JA effects reference, effects guide, and getting-started
+/// docs against the real `Policy::load` parser so broken policy docs cannot recur.
+#[test]
+fn effects_and_guide_policy_json_are_valid() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");
+    let tmp = std::env::temp_dir().join(format!("shiki-effects-policy-{}", std::process::id()));
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let policy_path = tmp.join("policy.json");
+    let data_dir_str = data_dir.to_string_lossy().replace('\\', "\\\\");
+
+    let validate = |rel: &str, line_no: usize, raw: &str| {
+        let rendered = raw.replace("/abs/path/to/data", &data_dir_str);
+        fs::write(&policy_path, &rendered).unwrap();
+        shiki_interpreter::Policy::load(policy_path.to_str().unwrap()).unwrap_or_else(|e| {
+            panic!("{rel}:{line_no}: invalid policy JSON snippet:\n{rendered}\nerror: {e}")
+        });
+    };
+
+    let pages = [
+        ("reference/effects.md", 1usize),
+        ("en/reference/effects.md", 10),
+        ("guide/effects.md", 0),
+        ("en/guide/effects.md", 1),
+        ("guide/getting-started.mdx", 2),
+        ("en/guide/getting-started.mdx", 2),
+    ];
+
+    let mut total = 0usize;
+    for (rel, min_expected) in pages {
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        let mut lines = text.lines().enumerate();
+        let mut count = 0usize;
+        while let Some((idx, line)) = lines.next() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                let is_json = trimmed
+                    .strip_prefix("```")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    == Some("json");
+                let mut block = String::new();
+                for (_, l) in lines.by_ref() {
+                    if l.trim() == "```" {
+                        break;
+                    }
+                    block.push_str(l);
+                    block.push('\n');
+                }
+                if is_json {
+                    validate(rel, idx + 1, &block);
+                    count += 1;
+                }
+                continue;
+            }
+            // Scan inline backtick code spans for JSON policy objects (`{"key": ...}`)
+            // and top-level policy key-value pairs (`"key": ...`).
+            let mut rest = line;
+            while let Some((_, after_open)) = rest.split_once('`') {
+                let Some((span, after_close)) = after_open.split_once('`') else {
+                    break;
+                };
+                rest = after_close;
+                let s = span.trim();
+                if s.starts_with('{') && s.ends_with('}') && s[1..].trim_start().starts_with('"') {
+                    validate(rel, idx + 1, s);
+                    count += 1;
+                } else if s.starts_with('"') && s.contains("\":") {
+                    validate(rel, idx + 1, &format!("{{{s}}}"));
+                    count += 1;
+                }
+            }
+        }
+        assert!(
+            count >= min_expected,
+            "{rel}: expected at least {min_expected} policy JSON snippets, found {count}"
+        );
+        total += count;
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    assert!(
+        total >= 16,
+        "expected at least 16 policy snippets, got {total}"
+    );
+}
+
 /// Every `~~~shiki` example in SPECIFICATION.md type-checks, and runs when it
 /// has a `main` (#214).
 #[test]

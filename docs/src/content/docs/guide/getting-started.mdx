@@ -5,7 +5,7 @@ description: Shiki のインストール、shiki new によるプロジェクト
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
-配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。WIT・コンポーネント・ブラウザ用ライブラリもオフラインで生成できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。WIT・コンポーネント・ブラウザ用ライブラリもオフラインで生成できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24.2 以上を用意してください。
 
 このページでは、Shiki プロジェクトの立ち上げから日々の開発・テスト・静的検証・マルチターゲットビルド・配布までの **ツールチェーン全体** を 1 ページで網羅します。
 
@@ -258,7 +258,7 @@ Shiki のファイルはディレクトリ階層とドット区切りモジュ�
 Shiki は同一ソースコードを **6 つの実行・配布形態** と **他言語 FFI バインディング** に出力できます。各標準モジュールの対応表は [実行環境・ターゲット対応マトリクス](../../reference/targets/) を参照してください。
 
 <Aside type="note" title="Wasm-GC について">
-  Shiki の WebAssembly 出力は **線形メモリベースの WASI Preview 1（`--target wasm`）**・**Wasm Component Model（`--target component`）**・**ブラウザ向け Wasm（`--target browser`）** に加え、実験的な Core 向けの **WasmGC ターゲット（`--target wasm-gc`）** に対応しています（Node.js 24+ の `shiki:host` で実行し、`Int`・`Bool`・`Unit`・ADT・配列・文字列・ビュー・クロージャ・`dyn` 呼び出し・契約・後始末・`Console` をサポート。`legacy` 経路はありません）。
+  Shiki の WebAssembly 出力は **線形メモリベースの WASI Preview 1（`--target wasm`）**・**Wasm Component Model（`--target component`）**・**ブラウザ向け Wasm（`--target browser`）** に加え、実験的な Core 向けの **WasmGC ターゲット（`--target wasm-gc`）** に対応しています（Node.js 24.2+ の `shiki:host` で実行し、`Int`・`Bool`・`Unit`・ADT・配列・文字列・ビュー・クロージャ・`dyn` 呼び出し・契約・後始末・`Console` をサポート。`legacy` 経路はありません）。
 </Aside>
 
 <Tabs>

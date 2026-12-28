@@ -17,12 +17,12 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |
-| **Wasm-GC** | `--target wasm-gc` | `.wasm`（AOT 専用）、実行時に `host.mjs` を使用 | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console・Clock・非同期エントリ・UTF-8 文字列、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。計算だけの標準モジュールは[下記](#wasm-の標準ライブラリ)のとおり対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
+| **Wasm-GC** | `--target wasm-gc` | `.wasm`（AOT 専用）、実行時に `host.mjs` を使用 | Node.js 24.2+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console・Clock・非同期エントリ・UTF-8 文字列、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。計算だけの標準モジュールは[下記](#wasm-の標準ライブラリ)のとおり対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | 単体の ES モジュール（`.mjs`）、任意で `.d.ts` | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・[ホスト操作](../../guide/javascript/)（基本的な `Fs`・`Cli.args`・`Env`・`Random.bytes`・`Uuid.v4`・`Http.get`・`Http.request`）に対応 |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / 単体実行ファイル | Metal、Vulkan、DX12 | GPU 対応 CLI。単体ビルドには事前ビルド済みプロバイダが必要 |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES モジュール / Wasm-GC + ES ホスト | WebGPU・モジュール Worker・共有メモリ | Stage 2 の Tensor・逆伝播・推論 |
 | **Playground** | ブラウザ Wasm 処理系 | ブラウザ内インタプリタ | モダンブラウザ | 純粋計算・`Plot`/`Image`/`Compress`/`Regex`/`Time`/`Exact` 等に対応（ホスト I/O と `std.crypto` 系は非対応） |
-| **Browser / Component** | `--target browser` / `component` / `wit` | ES ローダーと Wasm、コンポーネント、または WIT | モダンブラウザ、Node.js 24+、Wasmtime 51+ | Shiki で Core Wasm と Canonical ABI を直接生成。rustc・Cargo なしでオフラインビルド可能。 |
+| **Browser / Component** | `--target browser` / `component` / `wit` | ES ローダーと Wasm、コンポーネント、または WIT | モダンブラウザ、Node.js 24.2+、Wasmtime 51+ | Shiki で Core Wasm と Canonical ABI を直接生成。rustc・Cargo なしでオフラインビルド可能。 |
 | **ネイティブ FFI** | `--bindings python \| rust \| csharp` | ネイティブライブラリとバインディング | Python / Rust / .NET | 安定版 Rust とリンカーが必要。 |
 
 Stage 2 の Native、JIT、Core JS、WasmGC、直接 WASI は、コード生成前に Core IR の 8 パスを順に実行し、各段階で検証します。比較には `SHIKI_OPT_DISABLE=all`、個別のパスを調べるには `SHIKI_OPT_DISABLE=inline,const-fold` のように指定します。検査付き演算と後始末の順序は変わりません。有限の末尾再帰をループに変換した場合の呼び出し深さは下記を参照してください。[ADR 0332](https://github.com/ks250206/shiki-lang/blob/main/specification/0332-stage2-core-optimization-and-runtime-cache.md) に適用条件と測定結果を示します。Wasm の 3 ターゲットには `array-growth`、`structured-control`、`range-facts`、`scalar-operands` もあります（[ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)）。`data-index` は `std.data` の文字列キーによるグループ化と結合を高速化します（[ADR 0436](https://github.com/ks250206/shiki-lang/blob/main/specification/0436-wasm-std-data-hash-indexing.md)）。ほかのターゲットはこれらの名前を無視します。Native、JIT、Core JS では、これらのパスの前に、証明できた `newtype` と `invariant` の検査を省く `refinement-elision` が働きます（[ADR 0404](https://github.com/ks250206/shiki-lang/blob/main/specification/0404-deterministic-refinement-elision.md)）。Wasm の 3 ターゲットでは、各関数がフレームの大きさを残りのスタックと比べるため、適用しません。WebGPU、GPU、Component のビルドにも適用しません。
@@ -48,8 +48,8 @@ Stage 2 の Native、JIT、Core JS、WasmGC、直接 WASI は、コード生成�
 | --- | --- | --- | --- | --- |
 | `shiki run` | 3つすべて | 256 MiB（モジュールに伝達済み） | 10,000 | 不要 |
 | Wasmtime 51 以上 | `wasm`、`wasip2` | 512 KiB | 約 2,200 | `-W max-wasm-stack=N` **と** `--env SHIKI_WASM_STACK=N` |
-| Node.js 24 以上、メインスレッド | `wasm-gc` | 約 984 KiB（`host.mjs` が測定） | 約 3,000 | `node --stack-size=K` と、`run` か `instantiate` の `stackSize: K * 1024` |
-| Node.js 24 以上、ワーカー | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }` と `stackSize: (M - 1) * 1024 * 1024` |
+| Node.js 24.2 以上、メインスレッド | `wasm-gc` | 約 984 KiB（`host.mjs` が測定） | 約 3,000 | `node --stack-size=K` と、`run` か `instantiate` の `stackSize: K * 1024` |
+| Node.js 24.2 以上、ワーカー | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }` と `stackSize: (M - 1) * 1024 * 1024` |
 
 局所変数の多い関数は、より多くのスタックを使います。呼び出しをまたいで使う局所変数が 24 個ある関数では、Wasmtime の既定で約 470 段、Node.js の既定で約 1,100 段です。通常のスタックが 256 MiB あれば、局所変数が数百個ある関数も 10,000 段に届きます。
 
@@ -350,14 +350,17 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 ## 明示 SIMD（`Simd[T, N]`）の対応
 
-[`Simd[T, N]`](../../guide/science/#simd-でまとめて計算する) は、どのターゲットでも同じ出力と同じ診断になります（[ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)）。
+[`Simd[T, N]`](../../guide/science/#simd-でまとめて計算する) は、対応する全ターゲットで同じ出力と同じ診断になります（[ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)）。
 
-| レーン型 | インタプリタ | ネイティブ AOT | JIT | WASM (WASI P1) | Wasm-GC | JavaScript |
+| レーン型 | インタプリタ | ネイティブ AOT（`build` / `run`） | JIT | WASM WASI P1（`build` / `run`） | Wasm-GC | JavaScript |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `F64`・`Int`・`I64`・`Bool` | ✅（一括ループ） | ✅（C ランタイムのハードウェア SIMD） | ✅ | ✅ | ✅ | ✅ |
-| `F32`・`I8`〜`I32`・`U8`〜`U64` | ✅（`F32` は一括ループ） | ✅（同梱の実行系） | ❌ `SHK-B001` | ✅ | ❌ `SHK-B001` | ✅ |
+| `F64`・`Int`・`I64`・`Bool` | ✅（一括ループ） | `build`: ❌ `SHK-B001` / `run`: ✅（C ランタイムのハードウェア SIMD） | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
+| `F32` | ✅（一括ループ） | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
+| `I8`〜`I32`・`U8`〜`U64` | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅（ランナーへフォールバック） | ❌ `SHK-B001` | `build`: ❌ `SHK-B001` / `run`: ✅（ランナーへフォールバック） | ❌ `SHK-B001` | ✅ |
 
-JIT と Wasm-GC は Core IR だけを使うため、スカラーの `F32` や固定幅整数と同じく `SHK-B001` になります。整数レーンのトラップ位置は、レーン演算を定義する `<simd>` の行で報告されます。呼び出し元はバックトレースに表示されます。
+- **配布版 CLI での `shiki build` と `shiki run` の違い**: 配布版の Stage 2 コンパイラは `Simd` を直接 Core IR へ変換しないため、`shiki build --target native`（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）と `shiki build --target wasm`（[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）は既定（`--pipeline auto`）および `--pipeline core` で `SHK-B001` を返してビルドを拒否します（移行用に同梱ランナーが必要な場合のみ非推奨の `--pipeline legacy` を明示してください。`SHK-B007` 警告が出ます）。一方、`shiki run --target native` と `shiki run --target wasm` は既定の `--pipeline auto` でホスト側の正規化・ランナー経路へフォールバックして全レーン型を実行できます（`F64`・`Int`・`I64`・`Bool` のネイティブ実行では C ランタイムのハードウェア SIMD を使用します）。
+- **JIT と Wasm-GC**: Core IR を直接使うため `F64`・`Int`・`I64`・`Bool` に加えて `F32` レーンにも対応します。固定幅整数（`I8`〜`I32`・`U8`〜`U64`）は Core IR 未対応のため `SHK-B001` になります。
+- **トラップ位置**: 整数レーンのトラップ位置は、レーン演算を定義する `<simd>` の行で報告されます。呼び出し元はバックトレースに表示されます。
 
 ## 全 116 標準モジュールのターゲット対応表
 
