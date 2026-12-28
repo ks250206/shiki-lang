@@ -20,6 +20,7 @@ import check
 import refine
 import resolve
 import types
+import verify
 import ast
 import sourcemap
 
@@ -229,6 +230,9 @@ struct Emitter {
   types: Map[Int, ir.Ty],
   structured: Option[wasm_opt.Flow],
   webs: Map[Int, Int],
+  // The values that an instruction, a condition or the result reads, directly
+  // or through block parameters. Only filled for a function with webs.
+  used: Set[Int],
   wide: Set[Int],
   scalars: Bool,
   raw: Bool,
@@ -245,7 +249,7 @@ pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
 
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning) -> Emitter {
   let ts = value_types(f)
-  let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
@@ -277,6 +281,36 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning)
       if let ir.Ty.Array(_) = growth.types[w] { webs = webs.insert(x, w) }
     }
   }
+  let mut used: Set[Int] = Set.new()
+  if webs.len() > 0 {
+    for b in f.blocks {
+      for i in b.instructions {
+        for x in verify.operands(i.op) { used = used.insert(x) }
+      }
+      match b.terminator.unwrap().kind {
+        ir.Exit.Return(x) => { used = used.insert(x) },
+        ir.Exit.Branch(x, _, _) => { used = used.insert(x) },
+        ir.Exit.Switch(x, _, _) => { used = used.insert(x) },
+        _ => {},
+      }
+    }
+    // An argument counts only if something reads the parameter in the end.
+    let mut before = -1
+    while before < used.len() {
+      before = used.len()
+      let mut k = f.blocks.len()
+      while k > 0 {
+        k -= 1
+        for to in core_opt.edges(f.blocks[k].terminator.unwrap().kind) {
+          let params = f.blocks[to.target].params
+          let skip = params.len() - to.args.len()
+          for (j, x) in to.args.iter().enumerate() {
+            if used.contains(params[skip + j].id) { used = used.insert(x) }
+          }
+        }
+      }
+    }
+  }
   let scalars = tuning.scalars && loops && ts.len() <= limit
   // Keep checked BigInt products and sums feeding a remainder wide until
   // reduction. Normalizing these intermediates can alternate Number and
@@ -296,7 +330,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning)
       }
     }
   }
-  Emitter { structured, webs, wide, scalars, ..plain }
+  Emitter { structured, webs, used, wide, scalars, ..plain }
 }
 
 fn adt(e: Emitter, t: ir.Ty) -> ir.Adt {
@@ -339,6 +373,8 @@ fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, args: String) -> Module {
 
 // Crossing a web boundary shares the buffer on both sides. Invalidate
 // after the parallel move, including duplicate arguments and switch payloads.
+// Nothing reads the buffer of an unused parameter, so it shares nothing:
+// `a[i] = if c { x } else { y }` passes the old `a` to such a parameter.
 fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: String) -> Result[Module, Unsupported] {
   let params = e.f.blocks[to.target].params
   let skip = params.len() - to.args.len()
@@ -348,7 +384,7 @@ fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: Strin
   for (k, d) in params.iter().enumerate() {
     let src = if k < skip { None } else { e.webs.get(to.args[k - skip]) }
     let dst = e.webs.get(d.id)
-    if src != dst {
+    if src != dst && e.used.contains(d.id) {
       if let Some(w) = src { copied = line(copied, s, owned(w) + "=false;") }
       if let Some(w) = dst { copied = line(copied, s, owned(w) + "=false;") }
     }

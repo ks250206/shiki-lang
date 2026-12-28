@@ -371,11 +371,23 @@ pub fn expand(sources: Array[(String, String)], files: Array[(String, String)], 
     let mut out = ""
     let mut needs_env = false
     let mut reject: Option[Problem] = None
+    // The arena holds impl methods after the functions of the file. Sort the
+    // calls as written, so each excerpt starts where the last one ended.
+    let mut sites: Array[(Loc, Loc)] = []
     for e in md.program.arena {
       let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Call(n)) => n, _ => continue }
       if !resolve.cli_parse(checked.g, md.file, n.text) { continue }
       let site = resolve.at(md.file, e.span)
       let at = check.written_at(checked, site)
+      let mut k = sites.len()
+      sites = sites.push((site, at))
+      while k > 0 && sites[k - 1].1.start > at.start {
+        sites[k] = sites[k - 1]
+        k -= 1
+      }
+      sites[k] = (site, at)
+    }
+    for (site, at) in sites {
       let mut data = Ty.TyUnit
       for (loc, t) in checked.types {
         if loc == site {

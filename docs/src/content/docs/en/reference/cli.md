@@ -488,6 +488,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-B008` | `--explain` note: whether the runtime check of a `newtype` or `invariant` was removed, and why. See [Checks the compiler removes](../../guide/data/#checks-the-compiler-removes) |
 | `SHK-W001`–`SHK-W011` | `shiki lint` warnings: unused parameter (`SHK-W001`), formatting diff (`SHK-W002`), unused local (`SHK-W003`), unnecessary `let mut` (`SHK-W004`), unused import (`SHK-W005`), unused private function (`SHK-W006`), unreachable code (`SHK-W007`), invalid `// shiki-allow` (`SHK-W008`), shadowed integer match arm (`SHK-W009`), adjacent-only `group_by_key` hint (`SHK-W010`), and Stage 2 discarded `Result` (`SHK-W011` / `unused_result`) |
 | `SHK-D001` / `SHK-D002` | `shiki debug` stopped at `--steps` limit (`SHK-D001`) or `--break LINE` lies outside the entry file (`SHK-D002`) |
+| `SHK-X000` | Expression, statement or assignment target that the self-hosted (Stage 2) checker does not support, or an unexpected syntax node inside it. Rewrite the code at the reported position; if it is valid Shiki, report the whole message with the program |
 
 ## Exit Codes & Environment Variables
 

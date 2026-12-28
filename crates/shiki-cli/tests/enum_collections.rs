@@ -176,3 +176,103 @@ fn main() effects { Console } {
     );
     assert_eq!(native, interp, "native vs interpreter codecs mismatch");
 }
+
+/// A type of the entry module may have the name of a type parameter of the
+/// linked preludes. Without `beside` the host reported `SHK-T002` inside
+/// `<std.wasmgc_prelude>` or `<complex>`.
+#[test]
+fn entry_types_named_like_prelude_type_parameters() {
+    // A type for every letter, so that the replacements need longer names.
+    let letters = ('A'..='Z').fold(String::new(), |s, c| {
+        format!("{s}struct {c} {{ x: Int }}\n")
+    }) + r#"fn main() effects { Console } {
+  let b: Bytes = Bytes.from_array([1, 2]).unwrap()
+  println((Z { x: 1 }, b.len(), [1, 2].par_map(fn(x: Int) { x * 2 })))
+}"#;
+    let programs = [
+        // The byte container links the whole prelude on every target.
+        (
+            r#"enum K { A, B }
+struct V { x: Int }
+fn main() effects { Console } {
+  let b: Bytes = Bytes.from_array([1, 2]).unwrap()
+  println((K.B, V { x: 3 }, b.len()))
+}"#,
+            "(B, V { x: 3 }, 2)\n",
+            &["interpreter", "native", "wasm-gc"][..],
+        ),
+        // The parallel subset is a file of its own.
+        (
+            r#"enum T { A, B }
+struct U { x: Int }
+fn id[D](x: D) -> D { x }
+fn main() effects { Console } {
+  println([1, 2, 3].par_map(fn(x: Int) { x * 2 }))
+  println([1, 2, 3].par_reduce(0, fn(a: Int, b: Int) { a + b }))
+  println((id(T.A), id(U { x: 4 })))
+}"#,
+            "[2, 4, 6]\n6\n(A, U { x: 4 })\n",
+            &["interpreter", "native", "js", "wasm-gc"],
+        ),
+        (
+            r#"enum T { A, B }
+fn main() effects { Console } {
+  let xs = [1.0, 2.0].fft().unwrap()
+  println((T.B, xs.len()))
+}"#,
+            "(B, 2)\n",
+            &["interpreter"],
+        ),
+        (
+            r#"@derive(Eq, Hash)
+enum K { A, B }
+enum E { C }
+fn main() effects { Console } {
+  let m: Map[K, Int] = Map.new().insert(K.B, 2)
+  assert m.len() == 1
+  println((m, [E.C].iter().map(fn(e: E) { e }).collect()))
+}"#,
+            "(Map{B: 2}, [C])\n",
+            &["interpreter", "native", "js", "wasm-gc"],
+        ),
+        // The prelude has locals named `x`, which are not type parameters.
+        (
+            r#"struct x { value: Int }
+fn main() effects { Console } {
+  println((x { value: 3 }, Bytes.from_array([1, 2]).unwrap().len()))
+}"#,
+            "(x { value: 3 }, 2)\n",
+            &["interpreter", "native", "wasm-gc"],
+        ),
+        // The variants leave no other letter, but they shadow no type.
+        (
+            r#"enum K { D,F,G,H,I,J,L,M,N,O,P,Q,R,S,W,X,Y,Z }
+fn main() effects { Console } {
+  println((K.D, K.Z, Bytes.from_array([1, 2]).unwrap().len()))
+}"#,
+            "(D, Z, 2)\n",
+            &["interpreter", "native", "wasm-gc"],
+        ),
+        (
+            &letters,
+            "(Z { x: 1 }, 2, [2, 4])\n",
+            &["interpreter", "native", "wasm-gc"],
+        ),
+    ];
+    let dir = tempdir().unwrap();
+    for (i, (source, expected, targets)) in programs.into_iter().enumerate() {
+        let file = dir.path().join(format!("names{i}.shiki"));
+        fs::write(&file, source).unwrap();
+        for target in targets {
+            let out = cli(
+                dir.path(),
+                &["run", file.to_str().unwrap(), "--target", target],
+            );
+            assert_eq!(
+                ok_stdout(out, &format!("{source}\non {target}")),
+                expected,
+                "{target}"
+            );
+        }
+    }
+}

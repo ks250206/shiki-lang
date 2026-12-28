@@ -1,0 +1,60 @@
+pub fn choose(n: Int) -> Int {
+  let mut a = Array.filled(n, 0)
+  for i in 0..<n { a[i] = if i % 2 == 0 { i } else { 0 - i } }
+  a[n - 1] + a.len()
+}
+pub fn nested(n: Int) -> Int {
+  let mut a = Array.filled(n, 0)
+  let mut b = Array.filled(n, 1)
+  for i in 0..<n {
+    a[i] = if i % 3 == 0 { b[i] } else { if i % 3 == 1 { a[i] + 2 } else { 5 } }
+    b[i] = match a[i] { 1 => 7, 2 => a[0], _ => b[n - 1 - i] }
+  }
+  a[n - 1] * 100 + b[n - 1]
+}
+pub fn saved(n: Int) -> Int {
+  let mut a = Array.filled(n, 0)
+  let mut log: Array[Array[Int]] = []
+  for i in 0..<n {
+    if i % 100 == 0 { log = log.push(a) }
+    a[i] = if i % 2 == 0 { i } else { 0 - i }
+  }
+  let mut sum = a[n - 1]
+  for (k, old) in log.iter().enumerate() {
+    for x in old { sum += x * (k + 1) }
+  }
+  sum
+}
+fn aliased(n: Int) -> (Array[Int], Array[Int], Array[Int]) {
+  let mut a = Array.filled(n, 0)
+  let mut b = a
+  let mut c = a
+  for i in 0..<n {
+    a[i] = if i % 3 == 0 { i } else { 7 }
+    if i % 2 == 0 { b = a }
+    b[i] = if i % 5 == 0 { a[i] } else { 9 }
+    if i == 4 { c = b }
+    let swapped = if i % 4 == 3 { (b, a) } else { (a, b) }
+    a = swapped.0
+    b = swapped.1
+    c[0] = if i > 6 { b[i] } else { c[0] + 1 }
+  }
+  (a, b, c)
+}
+// Both parameters of the join receive one array, and one of them is unused.
+fn forked(n: Int, flag: Bool) -> (Array[Int], Array[Int]) {
+  let mut a = Array.filled(n, 1)
+  let mut kept = a
+  for i in 0..<n {
+    a[i] = if flag { i } else { 0 - i }
+    kept = if i % 2 == 0 { a } else { kept }
+    a[i] = if kept[i] == i { 40 } else { 50 }
+  }
+  (a, kept)
+}
+fn main() effects { Console } {
+  println((choose(9), nested(12), saved(230)))
+  println(aliased(12))
+  println(forked(6, true))
+  println(forked(6, false))
+}

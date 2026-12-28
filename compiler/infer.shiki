@@ -8268,9 +8268,6 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
   if let Some(r) = st.g.records.get(owner) {
     for (index, f) in r.fields.iter().enumerate() {
       if name == "Default" && r.source.fields[index].default_value != None { continue }
-      // ADR 0440 permits BigInt inside a structural key. BigInt itself
-      // still has no Hash instance for direct Map and Set keys.
-      if name == "Hash" && f.ty == Ty.TyNamed("std.exact.BigInt", []) { continue }
       fields = fields.push((f.name, f.ty))
     }
   } else if name == "Ord" || name == "Hash" {
@@ -8281,7 +8278,9 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
     }
   }
   for (label, t) in fields {
-    if implemented(st, t, name) { continue }
+    // ADR 0440 permits BigInt inside a structural key, as a field or an enum
+    // payload. BigInt itself has no Hash instance for direct Map and Set keys.
+    if name == "Hash" && t == Ty.TyNamed("std.exact.BigInt", []) || implemented(st, t, name) { continue }
     let field = if label == "@inner" { "its base type is " } else { "'" + label + "' has type " }
     let message = "cannot derive " + name + " for " + owner + ": " + field + types.show(t)
     if let Some(float) = unordered_float(t) && name == "Ord" {

@@ -424,6 +424,16 @@ fn explain_known_diagnostics_and_update_project_lock() {
     let help = value(cli(d, &["explain", "SHK-T001", "--format=json"], 0));
     assert!(help["advice"].as_str().unwrap().contains("type"));
     cli(d, &["explain", "SHK-Z999"], 1);
+    // The only code that ends in 000 is known, also to the spelling hint.
+    let help = value(cli(d, &["explain", "SHK-X000", "--format=json"], 0));
+    assert!(
+        help["advice"]
+            .as_str()
+            .unwrap()
+            .contains("self-hosted checker")
+    );
+    let hint = value(cli(d, &["explain", "SHK-X00", "--format=json"], 1));
+    assert!(hint["error"].as_str().unwrap().contains("SHK-X000"));
     cli(d, &["new", "demo"], 0);
     cli(d, &["update", "demo"], 0);
     assert!(d.join("demo/shiki.lock").is_file());

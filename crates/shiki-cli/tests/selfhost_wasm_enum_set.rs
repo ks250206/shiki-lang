@@ -89,3 +89,43 @@ fn main() effects { Console } {
     );
     assert_eq!(result.stdout, "(true, false, true)\n");
 }
+
+/// A declared `EnumSet` hides the built-in one in its module only. An enum may
+/// also have the name of a type parameter of the prelude.
+#[test]
+fn declared_enum_set_and_prelude_parameter_names() {
+    assert_eq!(
+        compare(
+            r#"enum Color { Red, Green }
+struct EnumSet[K] { items: Array[K], tag: Int }
+fn make[K](x: K) -> EnumSet[K] { EnumSet { items: [x], tag: 7 } }
+fn main() effects { Console } {
+  let s: EnumSet[Color] = make(Color.Green)
+  println((s, s.items.len()))
+}"#
+        ),
+        "(EnumSet { items: [Green], tag: 7 }, 1)\n"
+    );
+    assert_eq!(
+        compare(
+            r#"enum EnumSet { A, B(Int) }
+fn main() effects { Console } { println([EnumSet.A, EnumSet.B(3)]) }"#
+        ),
+        "[A, B(3)]\n"
+    );
+    for name in ["K", "T"] {
+        let source = r#"enum NAME { A, B, C }
+struct WgEnumSet { n: Int }
+fn enumset_items(x: Int) -> Int { x }
+fn main() effects { Console } {
+  let all: EnumSet[NAME] = EnumSet.all()
+  let s = all.remove(NAME.B)
+  println((s, s.contains(NAME.C), WgEnumSet { n: enumset_items(1) }))
+}"#
+        .replace("NAME", name);
+        assert_eq!(
+            compare(&source),
+            "(EnumSet{A, C}, true, WgEnumSet { n: 1 })\n"
+        );
+    }
+}

@@ -79,8 +79,9 @@ pub fn prepare(program: &mut Program, sources: &mut Vec<(String, String)>) -> Fa
     if !used {
         return Ok(());
     }
-    let mut module = shiki_syntax::parse_file(prelude::COMPLEX, sources.len())?;
-    sources.push(("<complex>".into(), prelude::COMPLEX.into()));
+    let text = prelude::beside(prelude::COMPLEX, &sources[0].1).into_owned();
+    let mut module = shiki_syntax::parse_file(&text, sources.len())?;
+    sources.push(("<complex>".into(), text));
     for f in &mut module.functions {
         f.name.text = prelude::function(&f.name.text);
         visit("Complex", &mut f.body, false, &mut |e, _| {

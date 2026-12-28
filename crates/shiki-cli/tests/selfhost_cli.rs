@@ -1839,6 +1839,99 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
     );
 }
 
+/// ADR 0464 §4, #829. Each generated schema replaces the call that asked for it.
+/// The parser keeps impl methods apart from functions, so the calls of this file
+/// are not in its order. The text before them is not ASCII either.
+#[test]
+fn cli_parse_in_a_method_before_main() {
+    const SOURCE: &str = r#"import std.cli as cli
+struct Args {
+  verbose: Bool,
+  @arg(positional) name: String,
+}
+struct Other {
+  @arg(positional) name: String,
+  verbose: Bool,
+}
+trait Loader {
+  async fn load(self: Self) -> Result[Args, String] effects { Async, Console }
+}
+struct App { tag: String }
+impl Loader for App {
+  async fn load(self: Self) -> Result[Args, String] effects { Async, Console } {
+    println("雪 " + self.tag)
+    let args: Args = (await cli.parse())?
+    Ok(args)
+  }
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let other: Other = (await cli.parse())?
+  println(other)
+  let loader: dyn Loader = App { tag: "é" }
+  println((await loader.load())?)
+  let last: Args = (await cli.parse())?
+  println(last.name)
+  Ok(())
+}
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // CI supplies the compiler. A local run builds one, so nothing skips here.
+    let stage = dir.join("stage.exe");
+    if !cfg!(shiki_embedded_stage2) {
+        stage1::build(&stage);
+    }
+    fs::write(dir.join("main.shiki"), SOURCE).unwrap();
+    let mut targets = vec!["native", "js"];
+    if Command::new("wasmtime").arg("--version").output().is_ok() {
+        targets.extend(["wasm", "wasip2"]);
+    } else {
+        assert!(
+            std::env::var_os("SHIKI_REQUIRE_WASI").is_none(),
+            "missing Wasmtime"
+        );
+    }
+    for target in targets {
+        let file = match target {
+            "native" => "tool.exe",
+            "js" => "tool.mjs",
+            _ => "tool.wasm",
+        };
+        let path = dir.join(file);
+        let mut build = Command::new(RUST);
+        build
+            .current_dir(dir)
+            .env_remove("SHIKI_FRONTEND")
+            .args(["build", "main.shiki", "--target", target, "-o"])
+            .arg(&path);
+        if !cfg!(shiki_embedded_stage2) {
+            build.env("SHIKI_STAGE2_BIN", &stage);
+        }
+        if target == "native" {
+            build.args(["--pipeline", "core"]);
+        }
+        let built = build.output().unwrap();
+        assert!(built.status.success(), "{target}: {built:?}");
+        let mut run = match target {
+            "native" => Command::new(&path),
+            "js" => Command::new("node"),
+            _ => Command::new("wasmtime"),
+        };
+        match target {
+            "native" => run.arg("--"),
+            "js" => run.arg(&path).arg("--"),
+            _ => run.arg("run").arg(&path),
+        };
+        let out = run.args(["--verbose", "x"]).output().unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "Other { name: \"x\", verbose: true }\n雪 é\nArgs { name: \"x\", verbose: true }\nx\n",
+            "{target}"
+        );
+    }
+}
+
 #[test]
 fn unified_cli() {
     let tmp = tempfile::tempdir().unwrap();

@@ -3296,6 +3296,7 @@ fn load_snapshot(
                         text = prelude::stage0_wasm();
                     }
                 }
+                text = prelude::beside(&text, &source).into_owned();
                 sources.push((format!("<{module}>"), text.clone()));
                 return Ok(text);
             }

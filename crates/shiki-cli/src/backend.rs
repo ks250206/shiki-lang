@@ -293,8 +293,10 @@ pub fn compile(
     }
     // Source checkouts can run the same direct emitter under Stage 0.
     // Packaged compilers always use the embedded Stage 2 entrypoint.
-    let parallel_prelude =
-        sources.len() == 2 && sources[1].1 == shiki_interpreter::ir::prelude::PARALLEL;
+    let parallel_prelude = sources.len() == 2 && {
+        use shiki_interpreter::ir::prelude::{PARALLEL, beside};
+        sources[1].1 == beside(PARALLEL, &sources[0].1)
+    };
     let numeric_package = target == "wasm"
         && (differentiates(sources)
             || sources.iter().any(|(p, _)| p == "<complex>")

@@ -63,9 +63,9 @@ unexpected implementation failures.
   order. The checker rejects direct BigInt keys and tuple keys containing
   BigInt in `Map` and `Set` (SHK-T008, missing Hash) and generic `sorted()`
   on BigInt (SHK-T007, missing Ord). Stage 2 accepts a struct deriving
-  `Eq, Hash` with a BigInt field. For such keys the structural comparator
-  compares the field's canonical text, preserving the order on native and
-  WASI. For example, both collections visit −1, −10, 10, 2, 9 in that order.
+  `Eq, Hash` with a BigInt field and an enum with a BigInt payload. For such
+  keys the structural comparator compares the field's canonical text,
+  preserving the order on native and WASI. For example, both collections visit −1, −10, 10, 2, 9 in that order.
   Only structural ordering needs the host's `bigint.compare_text` operation.
 * Display and Debug print unquoted digits, including inside aggregates.
   `format`, `to_string`, encoding the declared field and conversion to

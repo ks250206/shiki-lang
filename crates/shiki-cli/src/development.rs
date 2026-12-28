@@ -205,7 +205,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         let Some(advice) = explain(&code) else {
             // Codes are SHK- plus a category letter and three digits.
             let known: Vec<String> = ('A'..='Z')
-                .flat_map(|c| (1..=99).map(move |n| format!("SHK-{c}{n:03}")))
+                .flat_map(|c| (0..=99).map(move |n| format!("SHK-{c}{n:03}")))
                 .filter(|c| explain(c).is_some())
                 .collect();
             let hint = shiki_syntax::suggest::did_you_mean(&code, known.iter().map(String::as_str));
@@ -854,6 +854,9 @@ fn explain(code: &str) -> Option<&'static str> {
         }
         "SHK-D001" => "The debugger stopped. Increase --steps to inspect a longer trace.",
         "SHK-D002" => "Choose a --break line within the entry file.",
+        "SHK-X000" => {
+            "The self-hosted checker does not support this expression, statement or assignment target. Rewrite it at the reported position. If the code is valid Shiki, report the whole message with the program."
+        }
         _ => return None,
     })
 }

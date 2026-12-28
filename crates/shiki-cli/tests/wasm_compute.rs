@@ -1162,6 +1162,90 @@ fn main() effects { Console } {
     }
 }
 
+// Enum payloads follow the rule of record fields. BigInt itself and a tuple
+// that holds one are still no keys, and other payloads still need Hash.
+#[test]
+fn bigint_payloads_in_enum_keys() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("payloads.shiki");
+    fs::write(
+        &path,
+        r#"import std.exact
+
+@derive(Eq, Hash)
+enum K { P(exact.BigInt), N { n: exact.BigInt, tag: Int }, Z }
+
+fn main() effects { Console } {
+  let mut map: Map[K, Int] = Map.new()
+  let mut set: Set[K] = Set.new()
+  for n in [10, 9, -1] {
+    let p = K.P(exact.bigint_from_int(n))
+    let q = K.N { n: exact.bigint_from_int(n), tag: 1 }
+    map = map.insert(p, n).insert(q, n * 2)
+    set = set.insert(p).insert(q).insert(K.Z).insert(p)
+  }
+  for k in map { println(k) }
+  println((map.len(), set.len(), set.contains(K.Z)))
+  let nine = exact.bigint("+009").unwrap()
+  println((map.get(K.P(nine)), map.get(K.N { n: nine, tag: 1 }), map.get(K.N { n: nine, tag: 2 })))
+}
+"#,
+    )
+    .unwrap();
+    for target in ["wasm-gc", "wasm", "native"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stdout),
+            "N { n: -1, tag: 1 }\nN { n: 10, tag: 1 }\nN { n: 9, tag: 1 }\nP(-1)\nP(10)\nP(9)\n(6, 7, true)\n(Some(9), Some(18), None)\n",
+            "{target}"
+        );
+    }
+    let field = "cannot derive Hash for K";
+    for (declared, key, code, message) in [
+        ("", "exact.BigInt", "SHK-T008", "std.exact.BigInt"),
+        ("", "(exact.BigInt, Int)", "SHK-T008", "std.exact.BigInt"),
+        ("enum K { A(exact.Decimal), B }", "K", "SHK-T007", field),
+        (
+            "enum K { A { n: exact.Rational }, B }",
+            "K",
+            "SHK-T007",
+            field,
+        ),
+        ("struct K { n: exact.Decimal }", "K", "SHK-T007", field),
+        (
+            "enum K { A((exact.BigInt, Int)), B }",
+            "K",
+            "SHK-T007",
+            field,
+        ),
+    ] {
+        let derive = if declared.is_empty() {
+            ""
+        } else {
+            "@derive(Eq, Hash)\n"
+        };
+        fs::write(
+            &path,
+            format!(
+                "import std.exact\n{derive}{declared}\nfn main() effects {{ Console }} {{\n  let m: Map[{key}, Int] = Map.new()\n  println(m.len())\n}}\n"
+            ),
+        )
+        .unwrap();
+        for target in ["wasm-gc", "native"] {
+            let out = command(&path, target).output().unwrap();
+            let error = text(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains(code) && error.contains(message),
+                "{declared} {key} on {target}: {error}"
+            );
+        }
+    }
+}
+
 #[test]
 fn bigint_codec_keeps_the_declared_text_field() {
     if !available() {

@@ -834,10 +834,8 @@ impl<M: Module> Slots<'_, '_, M> {
             let hit = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
             let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
-            if last {
-                // AXPY consumes a prefix before the cloned header test.
-                let entry = l.blocks[&l.axpy.as_ref().map_or(l.first, |a| a.header)];
-                b.ins().brif(hit, entry, &[], fallback, &[]);
+            if last && l.axpy.is_none() {
+                b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
             } else {
                 self.require(hit, fallback);
             }
@@ -859,6 +857,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 promotion.invariants.insert(id);
             }
             self.body.b.ins().jump(l.blocks[&l.first], &[]);
+        } else if let Some(a) = &l.axpy {
+            // AXPY consumes a prefix before the cloned header test.
+            promotion.pairs = Some(self.axpy_guard(a, &promotion));
+            self.body.b.ins().jump(l.blocks[&a.header], &[]);
         }
         self.body.b.switch_to_block(fallback);
         promotion
@@ -1457,38 +1459,59 @@ impl<M: Module> Slots<'_, '_, M> {
 }
 
 impl<M: Module> Slots<'_, '_, M> {
+    // Decide once, on entry to the clone, whether pairs may run. The bases,
+    // the bound and both buffers are invariant there, so an overlapping loop
+    // pays only a test of this value on each scalar iteration.
+    fn axpy_guard(&mut self, a: &simd::Axpy, promotion: &version::Promotion) -> Value {
+        let bound = self.read(a.limit);
+        let [(d, dst), (s, src)] = a.slices.map(|(array, base)| {
+            let offset = self.read(base);
+            (offset, self.axpy_start(promotion.buffers[&array], offset))
+        });
+        let b = &mut self.body.b;
+        // A counter above zero allows a negative base, whose address is no
+        // part of the buffer.
+        let bases = b.ins().bor(d, s);
+        let valid = b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bases, 0);
+        // Compare addresses, which include the offset of a view. A pair loads
+        // both lanes before it stores them. This matches sequential execution
+        // unless a store reaches a later load, that is src < dst < src + size.
+        let size = b.ins().imul_imm_s(bound, 8);
+        let send = b.ins().iadd(src, size);
+        let behind = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, dst, src);
+        let beyond = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, send, dst);
+        let apart = b.ins().bor(behind, beyond);
+        b.ins().band(valid, apart)
+    }
+
+    fn axpy_start(&mut self, buffer: version::Buffer, offset: Value) -> Value {
+        let b = &mut self.body.b;
+        let bytes = b.ins().imul_imm_s(offset, 8);
+        b.ins().iadd(buffer.data, bytes)
+    }
+
     // Run inside the versioned header, after the ownership, layout and
     // checked affine endpoint guards. Leave the iteration that exhausts
     // the shared poll budget to the scalar latch, including its cleanup.
     pub(super) fn axpy(&mut self, a: &simd::Axpy, budget: Variable) {
+        let resume = self.body.b.create_block();
+        let pairs = self
+            .promoted
+            .pairs
+            .expect("dispatch evaluates the AXPY guard");
+        self.require(pairs, resume);
         let first = self.read(a.index);
         let bound = self.read(a.limit);
         let alpha = self.read(a.alpha);
-        let resume = self.body.b.create_block();
         let [dst, src] = a.slices.map(|(array, base)| {
-            let ptr = self.promoted.buffers[&array].data;
             let offset = self.read(base);
-            let valid = self
-                .body
-                .b
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, offset, 0);
-            self.require(valid, resume);
-            let b = &mut self.body.b;
-            let bytes = b.ins().imul_imm_s(offset, 8);
-            b.ins().iadd(ptr, bytes)
+            self.axpy_start(self.promoted.buffers[&array], offset)
         });
         let b = &mut self.body.b;
         let pairs = b.create_block();
         let pos = b.append_block_param(pairs, I64);
-        // Compare actual address ranges, including the offset of a view.
-        // A partial overlap in either direction stays sequential.
-        let size = b.ins().imul_imm_s(bound, 8);
-        let dend = b.ins().iadd(dst, size);
-        let send = b.ins().iadd(src, size);
-        let left = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, dend, src);
-        let right = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, send, dst);
-        let disjoint = b.ins().bor(left, right);
         let remaining = b.use_var(budget);
         let room = b.ins().iadd_imm_s(remaining, -1);
         let room = b.ins().uextend(I64, room);
@@ -1496,10 +1519,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let count = b.ins().umin(room, len);
         let count = b.ins().band_imm_s(count, -2);
         let enough = b.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
-        let ok = b.ins().band(disjoint, enough);
         let stop = b.ins().iadd(first, count);
         let scale = b.ins().splat(F64X2, alpha);
-        b.ins().brif(ok, pairs, &[first.into()], resume, &[]);
+        b.ins().brif(enough, pairs, &[first.into()], resume, &[]);
         b.switch_to_block(pairs);
         self.count(std::mem::offset_of!(Counts, vector_checks_elided), 8);
         let b = &mut self.body.b;
