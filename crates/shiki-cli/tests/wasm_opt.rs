@@ -514,10 +514,11 @@ fn normalizations(module: &[u8]) -> Vec<(usize, usize)> {
     found
 }
 
-/// #899. The host drops the helper calls of the WasmGC emitter for the inline
-/// sequence, which is all that WASI has.
+/// #899, #904. The host drops the helper calls of the WasmGC emitter for the
+/// inline sequence, which is all that WASI has. The product of the inner loop
+/// has neither, since the sum is its only reader.
 #[test]
-fn matmul_canonicalizes_each_f64_operation_once() {
+fn matmul_canonicalizes_what_leaves_its_arithmetic() {
     if !available() {
         return;
     }
@@ -532,7 +533,7 @@ fn matmul_canonicalizes_each_f64_operation_once() {
         // Two products of the setup, the multiply-add, the sum and its scaling.
         assert_eq!(
             normalizations(&fs::read(&artifact).unwrap()),
-            [(1, 0); 6],
+            [(1, 0), (1, 0), (0, 0), (1, 0), (1, 0), (1, 0)],
             "{target}"
         );
     }
@@ -560,7 +561,11 @@ fn raw_wasmgc_modules_keep_their_helper_calls() {
     let raw = shiki_compiler::compiler_host::decode_hex(hex.trim()).unwrap();
     assert_eq!(normalizations(&raw), [(0, 1); 5]);
     let guest = shiki_compiler::compiler_host::decode_guest(hex.trim()).unwrap();
-    assert_eq!(normalizations(&guest), [(1, 0); 5]);
+    // Only the root leaves the function.
+    let [inner @ .., root] = &normalizations(&guest)[..] else {
+        panic!("no F64 operation");
+    };
+    assert_eq!((inner, root), (&[(0, 0); 4][..], &(1, 0)));
 }
 
 /// ADR 0420. The bits of F64 results do not depend on the engine.
@@ -571,7 +576,7 @@ fn f64_results_have_the_bits_of_the_interpreter() {
     }
     let out = parity(&fixtures().join("f64_bits.shiki"), &["", "all"]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(text(&out.stdout).lines().count(), 1 + 28 * (1 + 3 * 28));
+    assert_eq!(text(&out.stdout).lines().count(), 1 + 28 * (1 + 4 * 28));
 }
 
 /// Private update calls and scalarized fields must not change snapshots.

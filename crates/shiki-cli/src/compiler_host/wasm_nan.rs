@@ -8,14 +8,24 @@
 //! as long for the call, which is why the sequence stays and not the helper.
 //! Only the type and the exact body prove a helper, never its name or index.
 //! The function itself remains, so no index changes and other uses stay valid.
-use std::{collections::HashSet, io};
+//!
+//! An operation needs no canonical result if its only reader is another one
+//! (#904). A NaN operand gives a NaN whatever its bits are, and the reader
+//! fixes those. This also drops the helper call of the operation. The emitter
+//! still writes every call, so raw modules defer nothing.
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+};
 use wasm_encoder::{
     CodeSection, Function,
     Instruction::*,
     Module, RawSection, ValType,
     reencode::{Reencode, RoundtripReencoder},
 };
-use wasmparser::{CompositeInnerType, FuncType, Operator, Parser, Payload, TypeRef};
+use wasmparser::{
+    CompositeInnerType, FuncType, Operator, OperatorsReader, Parser, Payload, TypeRef,
+};
 
 /// The body of `canonical_arithmetic_nan` in both WasmGC emitters. It gives
 /// the same bits as the sequence that `normalize` inserts. Any other encoding
@@ -99,6 +109,161 @@ impl Guest {
     }
 }
 
+fn is_arithmetic(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::F64Add
+            | Operator::F64Sub
+            | Operator::F64Mul
+            | Operator::F64Div
+            | Operator::F64Sqrt
+    )
+}
+
+/// The length of a call of a proven helper at the current position, or 0. It
+/// decodes no other instruction and does not copy the control stack of `ops`.
+fn helper_call(ops: &OperatorsReader, helpers: &HashSet<u32>) -> usize {
+    if helpers.is_empty() {
+        return 0;
+    }
+    let mut next = ops.get_binary_reader();
+    let start = next.original_position();
+    // `call` and its index. A tail call has another opcode.
+    match (next.read_u8(), next.read_var_u32()) {
+        (Ok(0x10), Ok(f)) if helpers.contains(&f) => next.original_position() - start,
+        _ => 0,
+    }
+}
+
+/// A `local.set` or `local.tee`.
+struct Write {
+    local: u32,
+    reads: usize,
+    /// The height and the identity of the innermost frame around it.
+    height: usize,
+    frame: usize,
+    /// The number of open loops.
+    loops: usize,
+}
+
+/// Which arithmetic operations of a function, by their order, leave a NaN as
+/// it is because another one of them is the only reader of the result. The
+/// result reaches it on the operand stack or through one local. Only constants,
+/// local accesses and arithmetic may lie between the two, so nothing there can
+/// branch, trap, call or observe the result.
+fn deferred(ops: OperatorsReader, helpers: &HashSet<u32>) -> io::Result<Vec<bool>> {
+    let mut deferred = vec![];
+    // Operations with a reader if the write is only read once.
+    let mut stored = vec![];
+    // The operand stack since the last instruction of another kind, and the
+    // locals written since. Each value has its operation, if that is known,
+    // and the write that it was read from. A missing operand is unknown.
+    let mut stack: Vec<Option<(usize, Option<usize>)>> = vec![];
+    let mut held: HashMap<u32, (usize, usize)> = HashMap::new();
+    // A read gets the value of the last write before it in the code if the
+    // frame around that write is still open and no open loop began after it:
+    // a branch from elsewhere cannot enter the code between the two. Any other
+    // read may get the value of every write, so its local is `shared`.
+    let mut writes: Vec<Write> = vec![];
+    let mut last: HashMap<u32, usize> = HashMap::new();
+    let mut shared = HashSet::new();
+    let (mut frames, mut begun, mut loops) = (vec![(0, false)], 0, 0);
+    let mut arithmetic = false;
+    for op in ops {
+        let op = op.map_err(io::Error::other)?;
+        let follows = std::mem::replace(&mut arithmetic, is_arithmetic(&op));
+        match op {
+            _ if arithmetic => {
+                let operands = if op == Operator::F64Sqrt { 1 } else { 2 };
+                for _ in 0..operands {
+                    match stack.pop().flatten() {
+                        Some((from, None)) => deferred[from] = true,
+                        Some((from, Some(write))) => stored.push((from, write)),
+                        None => {}
+                    }
+                }
+                stack.push(Some((deferred.len(), None)));
+                deferred.push(false);
+            }
+            // `normalize` drops this call in any case.
+            Operator::Call { function_index } if follows && helpers.contains(&function_index) => {}
+            Operator::I32Const { .. }
+            | Operator::I64Const { .. }
+            | Operator::F32Const { .. }
+            | Operator::F64Const { .. } => stack.push(None),
+            Operator::LocalGet { local_index } => {
+                match last.get(&local_index).map(|&w| &mut writes[w]) {
+                    Some(w)
+                        if w.loops == loops
+                            && frames.get(w.height).is_some_and(|f| f.0 == w.frame) =>
+                    {
+                        w.reads += 1;
+                    }
+                    _ => {
+                        shared.insert(local_index);
+                    }
+                }
+                stack.push(held.get(&local_index).map(|&(from, w)| (from, Some(w))));
+            }
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                let value = stack.pop().flatten();
+                held.remove(&local_index);
+                if matches!(op, Operator::LocalTee { .. }) {
+                    // The stack keeps a second copy.
+                    stack.push(None);
+                } else if let Some((from, None)) = value {
+                    held.insert(local_index, (from, writes.len()));
+                }
+                last.insert(local_index, writes.len());
+                writes.push(Write {
+                    local: local_index,
+                    reads: 0,
+                    height: frames.len() - 1,
+                    frame: frames.last().map_or(0, |f| f.0),
+                    loops,
+                });
+            }
+            _ => {
+                stack.clear();
+                held.clear();
+                let ends = matches!(
+                    op,
+                    Operator::End
+                        | Operator::Else
+                        | Operator::Catch { .. }
+                        | Operator::CatchAll
+                        | Operator::Delegate { .. }
+                );
+                if ends && let Some((_, true)) = frames.pop() {
+                    loops -= 1;
+                }
+                let is_loop = matches!(op, Operator::Loop { .. });
+                if is_loop
+                    || matches!(
+                        op,
+                        Operator::Block { .. }
+                            | Operator::If { .. }
+                            | Operator::Else
+                            | Operator::TryTable { .. }
+                            | Operator::Try { .. }
+                            | Operator::Catch { .. }
+                            | Operator::CatchAll
+                    )
+                {
+                    begun += 1;
+                    frames.push((begun, is_loop));
+                    loops += usize::from(is_loop);
+                }
+            }
+        }
+    }
+    for (from, write) in stored {
+        let Write { local, reads, .. } = &writes[write];
+        deferred[from] = *reads == 1 && !shared.contains(local);
+    }
+    Ok(deferred)
+}
+
 pub(super) fn normalize(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     let guest = Guest::inspect(&bytes)?;
     let mut module = Module::new();
@@ -112,15 +277,9 @@ pub(super) fn normalize(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
                 let mut ops = body.get_operators_reader().map_err(io::Error::other)?;
                 let mut start = ops.original_position();
                 let mut output = None;
+                let mut bare = vec![].into_iter();
                 while !ops.eof() {
-                    if !matches!(
-                        ops.read().map_err(io::Error::other)?,
-                        Operator::F64Add
-                            | Operator::F64Sub
-                            | Operator::F64Mul
-                            | Operator::F64Div
-                            | Operator::F64Sqrt
-                    ) {
+                    if !is_arithmetic(&ops.read().map_err(io::Error::other)?) {
                         continue;
                     }
                     // Append a private scratch local. Existing indices, including
@@ -143,30 +302,33 @@ pub(super) fn normalize(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
                         }
                         locals.push((1, ValType::F64));
                         output = Some((Function::new(locals), scratch));
+                        let ops = body.get_operators_reader().map_err(io::Error::other)?;
+                        bare = deferred(ops, &guest.helpers)?.into_iter();
                     }
                     let (f, slot) = output.as_mut().unwrap();
                     let end = ops.original_position();
                     f.raw(bytes[start..end].iter().copied());
                     start = end;
-                    for op in [
-                        LocalTee(*slot),
-                        F64Const(wasm_encoder::Ieee64::new(0x7ff8_0000_0000_0000)),
-                        LocalGet(*slot),
-                        LocalGet(*slot),
-                        F64Eq,
-                        Select,
-                    ] {
-                        f.instruction(&op);
+                    if !bare.next().unwrap_or(false) {
+                        for op in [
+                            LocalTee(*slot),
+                            F64Const(wasm_encoder::Ieee64::new(0x7ff8_0000_0000_0000)),
+                            LocalGet(*slot),
+                            LocalGet(*slot),
+                            F64Eq,
+                            Select,
+                        ] {
+                            f.instruction(&op);
+                        }
                     }
-                    // The result is canonical now, so a proven helper would return
-                    // it unchanged. Nothing can branch in between two adjacent
-                    // instructions. Leave out a plain call, no tail call.
-                    let mut next = ops.clone();
-                    if matches!(next.read(), Ok(Operator::Call { function_index })
-                        if guest.helpers.contains(&function_index))
-                    {
-                        ops = next;
-                        start = ops.original_position();
+                    // The result is canonical now, or its reader makes it so.
+                    // A proven helper adds nothing. No branch can enter between
+                    // two adjacent instructions. Leave out a plain call, no
+                    // tail call.
+                    let call = helper_call(&ops, &guest.helpers);
+                    if call > 0 {
+                        ops.read().map_err(io::Error::other)?;
+                        start += call;
                     }
                 }
                 if let Some((mut f, _)) = output {
@@ -229,22 +391,11 @@ mod tests {
         (bodies, sections)
     }
 
-    fn is_arithmetic(op: &Operator) -> bool {
-        matches!(
-            op,
-            Operator::F64Add
-                | Operator::F64Sub
-                | Operator::F64Mul
-                | Operator::F64Div
-                | Operator::F64Sqrt
-        )
-    }
-
-    /// Normalizes `text` and returns the number of operations and of dropped
-    /// calls. Each operation must have the sequence. Without it, the bodies
-    /// must be the original ones except for calls of function `helper` that
-    /// directly follow an operation. No other section may change.
-    fn normalized(text: &str, helper: u32) -> (usize, usize) {
+    /// Normalizes `text` and returns the number of operations, of dropped
+    /// calls and of operations without the sequence. Without the sequences,
+    /// the bodies must be the original ones except for calls of function
+    /// `helper` that directly follow an operation. No other section may change.
+    fn normalized(text: &str, helper: u32) -> (usize, usize, usize) {
         let bytes = compile(text);
         let out = normalize(bytes.clone()).unwrap();
         validate(&out);
@@ -252,7 +403,7 @@ mod tests {
         let (after, kept) = parts(&out);
         assert_eq!(sections, kept, "{text}");
         assert_eq!(before.len(), after.len(), "{text}");
-        let (mut arithmetic, mut dropped) = (0, 0);
+        let (mut arithmetic, mut dropped, mut bare) = (0, 0, 0);
         for (before, after) in before.iter().zip(&after) {
             let (mut before, mut after) = (before.iter().peekable(), after.as_slice());
             while let Some(op) = before.next() {
@@ -262,20 +413,18 @@ mod tests {
                     continue;
                 }
                 arithmetic += 1;
-                let [
-                    Operator::LocalTee { local_index: a },
-                    Operator::F64Const { value },
-                    Operator::LocalGet { local_index: b },
-                    Operator::LocalGet { local_index: c },
-                    Operator::F64Eq,
-                    Operator::Select,
-                    rest @ ..,
-                ] = after
-                else {
-                    panic!("{op:?} is not normalized: {text}");
-                };
-                assert!(a == b && b == c && value.bits() == 0x7ff8_0000_0000_0000);
-                after = rest;
+                match after {
+                    [
+                        Operator::LocalTee { local_index: a },
+                        Operator::F64Const { value },
+                        Operator::LocalGet { local_index: b },
+                        Operator::LocalGet { local_index: c },
+                        Operator::F64Eq,
+                        Operator::Select,
+                        rest @ ..,
+                    ] if a == b && b == c && value.bits() == 0x7ff8_0000_0000_0000 => after = rest,
+                    _ => bare += 1,
+                }
                 let call = Operator::Call {
                     function_index: helper,
                 };
@@ -287,7 +436,7 @@ mod tests {
             }
             assert!(after.is_empty(), "{text}");
         }
-        (arithmetic, dropped)
+        (arithmetic, dropped, bare)
     }
 
     #[test]
@@ -313,14 +462,16 @@ mod tests {
                     3,
                 ),
             ] {
-                assert_eq!(normalized(&text, helper), (1, 1), "{text}");
+                assert_eq!(normalized(&text, helper), (1, 1, 0), "{text}");
             }
         }
     }
 
     #[test]
     fn only_a_call_directly_after_an_operation_is_dropped() {
-        // Of two calls in a row, the second one follows no operation.
+        // Of two calls in a row, the second one follows no operation. The
+        // product has no call, and the sum is its only reader. The sum has a
+        // call, but the difference is its only reader too.
         let text = format!(
             "(module {EXACT} (func (param f64 f64) (result f64)
                local.get 0 local.get 1 f64.mul
@@ -328,7 +479,7 @@ mod tests {
                local.get 0 f64.sub call $h call $h)
              (func (param f64) (result f64) local.get 0 f64.sqrt))"
         );
-        assert_eq!(normalized(&text, 0), (4, 2));
+        assert_eq!(normalized(&text, 0), (4, 2, 2));
         // Bits that no arithmetic produced are not touched in either case.
         for text in [
             "(module (func (param i64) (result f64) local.get 0 f64.reinterpret_i64))".to_owned(),
@@ -351,15 +502,184 @@ mod tests {
              (func (type $t) local.get 0 i32.const 0 call_indirect (type $t))
              (func (type $t) local.get 0 ref.func $h call_ref $t))"
         );
-        assert_eq!(normalized(&text, 1), (1, 1));
+        assert_eq!(normalized(&text, 1), (1, 1, 0));
     }
 
-    /// The WASI emitter has no helper calls at all.
+    /// A module with the helper and one function with `body`. `H` stands for
+    /// its call, or for nothing as in the WASI emitter.
+    fn chain(body: &str, call: &str) -> String {
+        let body = body.replace('H', call);
+        format!(
+            "(module (memory 1) (global $g (mut f64) (f64.const 0)) (tag $t)
+             (type $a (array (mut f64))) {EXACT}
+             (func $f (param f64) (result f64) local.get 0)
+             (func (param $x f64) (param $y f64) (param $i i32) (param $r (ref $a)) (result f64)
+             (local $p f64) (local $q f64) (local $s f64) (local $n i64) {body}))"
+        )
+    }
+
+    /// Both emitters: the operations and how many of them leave their NaN to
+    /// their only reader.
+    fn check(body: &str, operations: usize, bare: usize) {
+        for call in ["", "call $h"] {
+            let text = chain(body, call);
+            let (all, dropped, left) = normalized(&text, 0);
+            let expected = if call.is_empty() {
+                0
+            } else {
+                body.matches('H').count()
+            };
+            assert_eq!((all, dropped, left), (operations, expected, bare), "{text}");
+        }
+    }
+
     #[test]
-    fn without_a_helper_every_operation_is_normalized() {
-        let text = "(module (func (param f64 f64) (result f64)
-            local.get 0 local.get 1 f64.mul local.get 1 f64.add local.get 0 f64.div f64.sqrt))";
-        assert_eq!(normalized(text, 0), (4, 0));
+    fn a_single_reader_makes_the_result_canonical() {
+        for (body, operations, bare) in [
+            // On the operand stack, on either side.
+            ("local.get $x local.get $y f64.mul H local.get $y f64.add H local.get $x f64.div H f64.sqrt H", 4, 3),
+            ("local.get $x local.get $x local.get $y f64.mul H f64.sub H", 2, 1),
+            // Through a local, as both emitters write `x + x * y`.
+            ("local.get $x local.get $y f64.mul H local.set $p local.get $x local.get $p f64.add H", 2, 1),
+            ("local.get $x local.get $y f64.add H local.set $p local.get $x local.get $y f64.sub H local.set $q
+              local.get $p local.get $q f64.mul H local.set $p local.get $p f64.sqrt H", 4, 3),
+            ("local.get $x local.get $y f64.mul H local.set $p f64.const 2 local.set $q i64.const 1 local.set $n
+              local.get $p local.get $q f64.div H", 2, 1),
+            // One local serves several chains, also in the next iteration.
+            ("loop local.get $x local.get $y f64.mul H local.set $p local.get $x local.get $p f64.add H local.set $q
+              local.get $i br_if 0
+              local.get $y local.get $y f64.mul H local.set $p local.get $p local.get $x f64.sub H local.set $q end
+              f64.const 0", 4, 2),
+            // Another value of the local may cross a guard. Its write is still
+            // the last one before its read.
+            ("local.get $x local.set $p local.get $i if unreachable end local.get $p global.set $g
+              local.get $x local.get $y f64.mul H local.set $p local.get $p local.get $x f64.add H", 2, 1),
+            ("local.get $x local.set $p loop local.get $i br_if 0 end local.get $p global.set $g
+              local.get $x local.get $y f64.mul H local.set $p local.get $p local.get $x f64.add H", 2, 1),
+        ] {
+            check(body, operations, bare);
+        }
+    }
+
+    /// In each body the product keeps its sequence. Where a sum follows, it is
+    /// not the only reader or not the next one.
+    #[test]
+    fn an_observed_result_is_canonical() {
+        let product = "local.get $x local.get $y f64.mul H";
+        for (rest, operations) in [
+            // Every way out: the result, a branch, memory, objects and calls.
+            ("", 1),
+            ("return", 1),
+            ("local.set $p (block (result f64) local.get $p br 0)", 1),
+            ("global.set $g f64.const 0", 1),
+            (
+                "local.set $p i32.const 0 local.get $p f64.store f64.const 0",
+                1,
+            ),
+            (
+                "local.set $p local.get $r i32.const 0 local.get $p array.set $a f64.const 0",
+                1,
+            ),
+            ("call $f local.get $x f64.add H", 2),
+            (
+                "local.set $p local.get $p call $h local.get $x f64.add H",
+                2,
+            ),
+            ("throw $t", 1),
+            ("drop f64.const 0", 1),
+            // Bits, signs, comparisons, conversions and the other operations.
+            ("i64.reinterpret_f64 local.set $n f64.const 0", 1),
+            ("f64.neg local.get $x f64.add H", 2),
+            ("f64.abs local.get $x f64.add H", 2),
+            ("local.get $y f64.copysign local.get $x f64.add H", 2),
+            ("local.get $y f64.min local.get $x f64.add H", 2),
+            ("f64.floor local.get $x f64.add H", 2),
+            ("local.get $x f64.eq drop f64.const 0", 1),
+            ("local.get $x f64.lt drop f64.const 0", 1),
+            ("f32.demote_f64 f64.promote_f32 local.get $x f64.add H", 2),
+            ("i64.trunc_sat_f64_s local.set $n f64.const 0", 1),
+            ("local.get $x local.get $i select local.get $x f64.add H", 2),
+            // More than one reader.
+            ("local.set $p local.get $p local.get $p f64.add H", 2),
+            (
+                "local.set $p local.get $x local.get $p f64.add H local.get $p f64.lt drop f64.const 0",
+                2,
+            ),
+            (
+                "local.set $p local.get $x local.get $p f64.add H drop local.get $i if local.get $p global.set $g end f64.const 0",
+                2,
+            ),
+            ("local.tee $p local.get $x f64.add H drop local.get $p", 2),
+            ("local.tee $p local.get $x f64.add H", 2),
+            // A second local.
+            (
+                "local.set $p local.get $p local.set $q local.get $q local.get $x f64.add H",
+                2,
+            ),
+            // Something that can branch, trap or call lies between the two.
+            (
+                "local.set $p local.get $i if unreachable end local.get $p local.get $x f64.add H",
+                2,
+            ),
+            (
+                "local.set $p block local.get $p local.get $x f64.add H global.set $g end f64.const 0",
+                2,
+            ),
+            (
+                "local.set $p block local.get $i br_if 0 end local.get $p local.get $x f64.add H",
+                2,
+            ),
+            (
+                "local.set $p local.get $r i32.const 0 array.get $a local.get $p f64.add H",
+                2,
+            ),
+            (
+                "local.set $p i32.const 0 f64.load local.get $p f64.add H",
+                2,
+            ),
+            (
+                "local.set $p i64.const 1 local.get $n i64.div_s local.set $n local.get $x local.get $p f64.add H",
+                2,
+            ),
+            (
+                "local.set $p local.get $x call $f local.get $p f64.add H",
+                2,
+            ),
+            ("(block (param f64) (result f64)) local.get $x f64.add H", 2),
+        ] {
+            check(&format!("{product} {rest}"), operations, 0);
+        }
+        // The second of two calls stays and reads the product.
+        let text = chain(&format!("{product} H local.get $x f64.add H"), "call $h");
+        assert_eq!(normalized(&text, 0), (2, 2, 0));
+    }
+
+    /// Another read of the local gets the product on some path.
+    #[test]
+    fn a_later_iteration_or_a_merge_is_a_reader() {
+        let sum = "local.get $x local.get $y f64.mul H local.set $p local.get $x local.get $p f64.add H local.set $s";
+        for body in [
+            // The next iteration.
+            format!("loop local.get $p global.set $g {sum} local.get $i br_if 0 end local.get $s"),
+            format!(
+                "local.get $x local.set $p loop local.get $p global.set $g {sum} local.get $i br_if 0 end local.get $s"
+            ),
+            // A write in only one arm, or one that a branch skips.
+            format!("{sum} local.get $i if local.get $x local.set $p end local.get $p"),
+            format!(
+                "{sum} local.get $i if local.get $x local.set $p else local.get $p global.set $g end local.get $s"
+            ),
+            format!("{sum} block local.get $i br_if 0 local.get $x local.set $p end local.get $p"),
+            format!("local.get $x local.set $p local.get $i if {sum} end local.get $p"),
+            // A handler sees what the body wrote.
+            format!(
+                "local.get $x local.set $p block try_table (catch_all 0) {sum} throw $t end end local.get $p"
+            ),
+            // Nothing wrote the initial value, so it may come from the product.
+            format!("loop {sum} local.get $i br_if 0 end local.get $p"),
+        ] {
+            check(&body, 2, 0);
+        }
     }
 
     /// None of these is a plain call of a proven helper with the result as
@@ -386,7 +706,7 @@ mod tests {
                 "(module (func $canonical_arithmetic_nan (export \"canonical_arithmetic_nan\") {one} {body})
                  (func {one} local.get 0 f64.sqrt call $canonical_arithmetic_nan))"
             );
-            assert_eq!(normalized(&text, 0), (1, 0), "{text}");
+            assert_eq!(normalized(&text, 0), (1, 0, 0), "{text}");
         }
         let body =
             "local.get 0 f64.const nan:0x8000000000000 local.get 0 local.get 0 f64.eq select";
@@ -430,7 +750,7 @@ mod tests {
         ] {
             // The callee is function 0 or 1. Neither call may disappear.
             for helper in [0, 1] {
-                assert_eq!(normalized(&text, helper), (1, 0), "{text}");
+                assert_eq!(normalized(&text, helper), (1, 0, 0), "{text}");
             }
         }
     }
