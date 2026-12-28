@@ -219,7 +219,7 @@
   "gaps": {
     "diagnostics/builtin_trait_indistinct.shiki": {
       "status": "assigned_issue",
-      "issue": "#591",
+      "issue": "#882",
       "reason": "the Stage 2 checker does not see that Char does not satisfy the bound",
       "outcome": "mismatch",
       "diagnostic": "auto: built",
@@ -231,7 +231,7 @@
     },
     "diagnostics/unknown_label.shiki": {
       "status": "assigned_issue",
-      "issue": "#591",
+      "issue": "#882",
       "reason": "Stage 2 reports an unknown loop label with other words",
       "outcome": "mismatch",
       "diagnostic": "auto: SHK-T005 unknown loop label 'row",
