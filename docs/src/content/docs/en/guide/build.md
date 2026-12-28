@@ -454,7 +454,9 @@ The shared generator in [ADR 0273](https://github.com/ks250206/shiki-lang/blob/m
 
 ### Frame reuse for self tail recursion
 
-Direct Stage 2 output of `shiki build --target native` turns a function that calls itself last and returns the result unchanged into a loop that reuses one native frame, such as `fn sum(n: Int, acc: Int) -> Int { if n <= 0 { acc } else { sum(n - 1, acc + n) } }`. Calls are still counted logically. The depth limit (10,000), the `SHK-R005` location, trap backtraces, and cancellation and timeout checks match ordinary calls. Only physical stack use changes: it stays constant regardless of the iteration count.
+Stage 2 first looks for finite self-tail recursion, such as a pure function that increments an integer toward a fixed bound. On Native, Core JS, Wasm-GC and direct WASI, it can turn this into an ordinary loop. Even 15,000 iterations then count as one activation in the backtrace. The tree-walking interpreter counts each call.
+
+For remaining self calls, `shiki build --target native` can turn a function that calls itself last and returns the result unchanged into a loop that reuses one native frame, such as `fn sum(n: Int, acc: Int) -> Int { if n <= 0 { acc } else { sum(n - 1, acc + n) } }`. Calls are still counted logically. The depth limit (10,000), the `SHK-R005` location, trap backtraces, and cancellation and timeout checks match ordinary calls. Only physical stack use changes: it stays constant regardless of the iteration count.
 
 The rewrite applies to functions without other calls, performed effects (such as `println`) or `defer`. Other recursion, mutual recursion and calls through closures keep ordinary calls. Set `SHIKI_OPT_DISABLE=tail-rec` to keep every call. [ADR 0281](https://github.com/ks250206/shiki-lang/blob/main/specification/0281-core-ir-inlining-and-tail-recursion.md) has the full rules.
 

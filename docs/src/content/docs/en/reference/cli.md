@@ -221,6 +221,8 @@ shiki policy check . --policy policy.json --target interpreter --locked --offlin
 
 ### Stage 2 Unified CLI (ADR 0309)
 
+Pass command arguments after `--`. For example, `shiki run examples/cli-tool.shiki --target js -- --help` uses Node.js. Stage 2 builds a static schema for `std.cli.parse` on Node.js, Native and both WASI commands. See [target support](../targets/) for host requirements and Core optimization switches such as `SHIKI_OPT_DISABLE=tail-rec`.
+
 Stage 2 accepts a source file, package directory or `shiki.toml`. Use `--locked` to require a current lockfile for local path dependencies. Native is the default. JIT runs in process and has no build artifact. JS emits a source map alongside the module. JS and WasmGC use Node.js, direct WASI uses Wasmtime 51 or later, and proofs use Z3. Run trusted inputs only.
 
 Stage 2 emits Preview 1 directly without rustc. Use `--policy FILE` with

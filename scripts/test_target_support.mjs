@@ -11,6 +11,37 @@ test('published cells agree with operation evidence', () => {
   assert.deepEqual(checkTargetSupport({ report }), [])
 })
 
+test('EnumMap and Soa need full coverage on all five compiled targets', () => {
+  for (const type of ['EnumMap', 'Soa']) {
+    for (const column of ['native', 'js', 'wasm', 'wasip2', 'wasm_gc']) {
+      const builtin = name => {
+        const cells = builtinTargetSupport(name)
+        if (name === type) cells[column] = { ...cells[column], status: 'partial' }
+        return cells
+      }
+      assert.ok(checkTargetSupport({ builtin, report }).includes(type + '/' + column + ': expected full'))
+    }
+  }
+})
+
+test('browser and component libraries reject EnumMap with SHK-B001 in both languages', () => {
+  const { browser } = builtinTargetSupport('EnumMap')
+  assert.equal(browser.status, 'no')
+  for (const lang of ['ja', 'en']) assert.match(browser[lang], /SHK-B001/)
+  for (const [patch, message] of [
+    [{ status: 'partial' }, 'expected no'],
+    [{ ja: '未対応' }, 'missing SHK-B001 in ja'],
+    [{ en: 'Unsupported' }, 'missing SHK-B001 in en'],
+  ]) {
+    const builtin = name => {
+      const cells = builtinTargetSupport(name)
+      if (name === 'EnumMap') cells.browser = { ...cells.browser, ...patch }
+      return cells
+    }
+    assert.ok(checkTargetSupport({ builtin, report }).includes('EnumMap/browser: ' + message))
+  }
+})
+
 test('broad defaults cannot hide a partial implementation or an explicit exclusion', () => {
   for (const [slug, column, status] of [
     ['crypto', 'wasm_gc', 'partial'], ['text', 'wasm_gc', 'partial'], ['plot', 'wasm_gc', 'full'],
@@ -107,6 +138,7 @@ test('detects status drift, unverified operations and unexplained WASI divergenc
     ['fs', 'native', { operations: { write_at: 'no' } }, /expected write_at to be full/],
     ['plot', 'wasm', { operations: { paper: 'full' } }, /expected paper to be no/],
     ['plot', 'wasip2', { operations: { coordinates: 'no' } }, /expected coordinates to be full/],
+    ['plot.export', 'wasm_gc', { status: 'full' }, /plot\.export\/wasm_gc: expected partial/],
     ['crypto', 'wasm_gc', { operations: { 'Random.bytes': 'no' } }, /expected Random.bytes to be full/],
     ['sys', 'js', { operations: { unknown: 'full' } }, /unknown: no operation evidence/],
     ['sync', 'wasip2', { status: 'partial' }, /unexplained WASI/],

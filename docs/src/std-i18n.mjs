@@ -1,6 +1,6 @@
-// Complete English descriptions for all 109 stdlib modules, 8 categories,
-// 4 built-in categories, 29 built-in types, and bilingual (JA + EN) docs
-// for every built-in receiver method in Edition 2026.
+// Complete English descriptions for all 116 stdlib modules, 8 categories,
+// 4 built-in categories, 30 built-in types, and bilingual (JA + EN) docs
+// for all 1,034 built-in receiver methods in Edition 2026.
 
 export const CATEGORIES_EN = {
   core: {

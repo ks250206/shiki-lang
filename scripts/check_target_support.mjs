@@ -26,6 +26,7 @@ const measured = [
   ['binary', 'reader', 'full'],
   ['path', 'join', 'full'],
   ['plot', 'show', 'partial'],
+  ['plot.export', 'format', 'partial'],
 ]
 
 // Implementation dispatch and the corresponding executable regression fixture.
@@ -130,6 +131,8 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   evidence(tests + 'fixtures/wasm-coordinates.shiki', '.coordinates()')
   evidence(tests + 'fixtures/wasm-plot-paper.shiki', 'Plot.paper(')
   evidence(tests + 'selfhost_wasm_enum_set.rs', 'Phase.Start in phases')
+  evidence(tests + 'selfhost_wasm_enum_map.rs', 'fn operations_and_order()')
+  evidence('tests/conformance/explicit-type-arguments-imported.shiki', 'EnumMap.from_fn(')
   evidence(tests + 'fixtures/enum-set.shiki', '.contains(')
   const enumSet = builtin('EnumSet')
   if (enumSet.native?.status !== 'full') errors.push('EnumSet/native: expected full')
@@ -165,7 +168,9 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const [column, target] of Object.entries(targets)) {
     for (const slug of ['sparse', 'pde', 'safetensors']) expect(slug, column, 'partial')
     for (const slug of ['linalg', 'numpy']) expect(slug, column, 'full')
-    for (const path of ['tests/conformance/soa.shiki', 'tests/conformance/soa-direct.shiki',
+    for (const path of ['tests/conformance/explicit-type-arguments-imported.shiki',
+      'tests/plot-scene/clip_rgba_cmyk.shiki', 'tests/plot-scene/bitmap_rasterizer_perf_parity.shiki',
+      'tests/conformance/soa.shiki', 'tests/conformance/soa-direct.shiki',
       'tests/wasm-matrix/gaps/provider-linear.shiki', 'tests/conformance/std-linalg-dense.shiki',
       'tests/science-core/svd.shiki', 'examples/pde/diffusion.shiki', 'examples/pde/main.shiki', 'examples/pde/poisson.shiki'])
       passed(path + '@' + target)
@@ -175,8 +180,16 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
     }
   }
   for (const column of ['native', 'js', ...Object.keys(targets)]) {
-    if (builtin('Soa')[column]?.status !== 'full') errors.push('Soa/' + column + ': expected full')
+    for (const type of ['EnumMap', 'Soa']) {
+      if (builtin(type)[column]?.status !== 'full') errors.push(type + '/' + column + ': expected full')
+    }
     expect('cli', column, column === 'wasm_gc' ? 'out_of_scope' : 'partial')
+  }
+  const browserMap = builtin('EnumMap').browser
+  if (browserMap?.status !== 'no') errors.push('EnumMap/browser: expected no')
+  for (const lang of ['ja', 'en']) {
+    if (!browserMap?.[lang]?.includes('SHK-B001'))
+      errors.push('EnumMap/browser: missing SHK-B001 in ' + lang)
   }
   const cli = rows.get('examples/cli-tool.shiki@wasm-gc')
   if (cli?.category !== 'intentional_unsupported' || cli.status !== 'pass' ||

@@ -2,7 +2,7 @@
 // and built-in types. Grounded directly in:
 //   - crates/shiki-interpreter/src/backend.rs (native / wasm / runtime_features / lower_library)
 //   - crates/shiki-interpreter/src/standard.rs (runtime feature mapping & wasm crypto guard)
-//   - crates/shiki-cli/src/backend/javascript/lower.rs (JS / TS backend lowering)
+//   - compiler/core_js.shiki and crates/shiki-cli/src/backend/javascript/ (JS / TS routes)
 //   - compiler/component.shiki and crates/shiki-cli/src/interop/wasm.rs (typed Wasm libraries)
 //   - crates/shiki-syntax/std/*.shiki (transitive imports and host/builtin calls)
 
@@ -103,6 +103,10 @@ const WASI_UUID = {
   operations: { v4: 'full' },
 }
 const GC_ENTROPY = full('OS 乱数には shiki:entropy の許可が必要。CLI では random: true を指定', 'OS randomness requires shiki:entropy. Grant random: true in the CLI policy.')
+const WASI_EXPORT = partial(
+  'SVG・PDF・EPS・PNG をメモリ上で生成。ファイル保存には書き込み権限が必要',
+  'Encode SVG, PDF, EPS and PNG in memory. Saving files requires a write grant.',
+)
 const WASM_PLOT = {
   ...partial('coordinates() による単位変換と plot.show に対応。Plot.paper は SHK-B001', 'Supports unit conversion with coordinates() and plot.show. Plot.paper reports SHK-B001.'),
   operations: { coordinates: 'full', show: 'full', paper: 'no' },
@@ -355,8 +359,9 @@ const MODULE_OVERRIDES = {
   }),
   'plot.export': purePortable({
     js: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
-    wasm_gc: partial('形式の選択に対応。バイナリ出力はホスト機能に依存します。', 'Format selection works. Binary output requires host codecs.'),
-    wasm: partial('バイナリ出力はホスト機能に依存します。', 'Binary output requires host codecs.'),
+    native: full('Native Core で SVG・PDF・EPS・PNG 出力に対応', 'Native Core encodes SVG, PDF, EPS and PNG.'),
+    wasm: WASI_EXPORT, wasip2: WASI_EXPORT,
+    wasm_gc: partial('メモリ上で出力。ファイル保存は対象外。フォント埋め込み時の圧縮結果はホストに依存', 'In-memory export only. Compressed bytes for embedded fonts can vary by host.'),
   }),
   xps: cargoFeatureModule('plot', {
     js: partial('一部対応（ピークフィッティング・バックグラウンド除去は動作。Plot 描画は JS 未実装）', 'Partial (peak fitting & background subtraction work; Plot rendering unsupported on JS)'),
@@ -462,10 +467,10 @@ const MODULE_OVERRIDES = {
   cli: {
     interpreter: full('完全対応（型付き引数解析 cli.parse・補完・終了コード）', 'Full support (typed arg parsing cli.parse, completions, exit codes)'),
     native: partial('静的な cli.parse、行入力、標準エラー出力と終了コードに対応', 'Static cli.parse schemas, line input, stderr and exit codes.'),
-    wasm: partial('コマンドの cli.parse、標準入出力と終了コードに対応', 'Command cli.parse, standard streams and exit codes.'),
-    wasip2: partial('コマンドの cli.parse には wasi:cli/exit@0.2.12 が必要。HTTP ハンドラーは対象外', 'Typed commands require wasi:cli/exit@0.2.12. HTTP handlers have no cli.parse.'),
+    wasm: partial('コマンドの静的な cli.parse、標準入出力と終了コードに対応', 'Static cli.parse schemas, standard streams and exit codes.'),
+    wasip2: partial('コマンドの静的な cli.parse には wasi:cli/exit@0.2.12 が必要。HTTP ハンドラーは対象外', 'Static cli.parse schemas require wasi:cli/exit@0.2.12. HTTP handlers have no cli.parse.'),
     wasm_gc: outside('Cli.args がないため cli.parse は SHK-B001', 'cli.parse reports SHK-B001 because Cli.args is unavailable.'),
-    js: partial('Node.js コマンドで cli.parse、行入力、標準エラー出力と終了コードに対応', 'Node.js commands support cli.parse, line input, stderr and exit codes.'),
+    js: partial('Node.js コマンドで静的な cli.parse（--pipeline auto）、行入力、標準エラー出力と終了コードに対応', 'Node.js commands support static cli.parse schemas (--pipeline auto), line input, stderr and exit codes.'),
     playground: no('未対応', 'Unsupported'),
     browser: no('未対応', 'Unsupported'),
   },
@@ -590,13 +595,24 @@ export function moduleTargetSupport(slug) {
 }
 
 export function builtinTargetSupport(typeName) {
+  if (typeName === 'EnumMap') {
+    const total = full('データを持たない列挙型の全バリアントをキーにし、宣言順に走査', 'Maps every variant of a fieldless enum and iterates in declaration order.')
+    return purePortable({
+      native: total, wasm: total, wasip2: total, wasm_gc: total, js: total,
+      browser: no('ブラウザ・コンポーネントライブラリでは EnumMap は未対応（SHK-B001）', 'Browser and component libraries reject EnumMap with SHK-B001.'),
+    })
+  }
   if (typeName === 'Soa') {
     const columns = full('共有 Core で列アクセス、行の更新と走査に対応', 'Shared Core supports column access, row updates and iteration.')
-    return purePortable({ native: columns, wasm: columns, wasip2: columns, wasm_gc: columns, js: columns })
+    return purePortable({
+      native: columns, wasm: columns, wasip2: columns, wasm_gc: columns,
+      js: full('Stage 2 の同期 JS は共有 Core、非同期 JS はホスト側で変換', 'Synchronous Stage 2 JS uses shared Core. Async JS uses the host backend.'),
+    })
   }
   if (typeName === 'EnumSet') {
     const command = partial('宣言順で走査。所属判定には in の代わりに contains を使用', 'Iterates in declaration order. Use contains for membership. The in operator reports SHK-B001.')
     return purePortable({
+      js: full('宣言順で走査。--pipeline auto でホスト側の JS 変換を使用', 'Iterates in declaration order via the host JS backend with --pipeline auto.'),
       native: full('宣言順で走査し、contains と in に対応', 'Iterates in declaration order and supports both contains and in.'),
       wasm: command, wasip2: command, wasm_gc: command,
     })
