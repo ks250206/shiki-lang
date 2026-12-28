@@ -2076,11 +2076,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
     }
+    // Counted and general loops share one budget for their copies.
+    let mut copying = version::FUNCTION_BUDGET;
     let loops = if !frameless
         && !tracking
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
     {
         version::analyze(
+            &mut copying,
             &s.integers,
             p,
             f,
@@ -2111,7 +2114,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             polled: &polled,
             order: &order,
         };
-        general::analyze(&context, &mut s.body.b, &loops, |b| {
+        general::analyze(&context, &mut s.body.b, copying, loops.len(), |b| {
             dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b))
         })
     } else {

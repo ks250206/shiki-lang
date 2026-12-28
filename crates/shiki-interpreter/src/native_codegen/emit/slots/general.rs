@@ -9,6 +9,15 @@
 //! length in registers. That copy keeps every bounds check, every overflow
 //! check and every poll. Nothing is assumed about the element that ends a scan.
 //!
+//! Which arrays may enter the copy depends on what the loop does with them:
+//!
+//! * One which it only reads may be shared, pinned by the caller, or a view
+//!   that starts at the first element. Such a prefix has the data pointer and
+//!   the lanes of its owner, and the length in the Slot, which every check
+//!   uses, is its own. A view with an offset runs the original loop.
+//! * One which it updates must be the whole buffer: not borrowed, with the
+//!   only reference, and with another owner than every other array of the loop.
+//!
 //! The facts live in the [`version::Promotion`] of the copy. They never enter
 //! [`Proofs`], and a failed guard continues in the original loop.
 //!
@@ -23,8 +32,8 @@ use super::*;
 use crate::ir::{opt::bounds, seq};
 use version::Lane;
 
-// Every accepted block is emitted twice. The instruction budget and the
-// number of copies are shared with the counted loops (ADR 0445).
+// Every accepted block is emitted twice. The weighted budget and the number
+// of copies are shared with the counted loops (ADR 0445).
 const MAX_BLOCKS: usize = 24;
 const MAX_OPS: usize = 96;
 const MAX_BUFFERS: usize = 4;
@@ -63,11 +72,13 @@ pub(super) struct Context<'a> {
     pub order: &'a [usize],
 }
 
-/// `taken` holds the blocks of the loops which are already specialized.
+/// `budget` is what the `counted` copies have left, and `taken` holds the
+/// blocks of the loops which are already specialized.
 pub(super) fn analyze(
     x: &Context<'_>,
     b: &mut FunctionBuilder<'_>,
-    counted: &BTreeMap<usize, version::Loop>,
+    mut budget: usize,
+    counted: usize,
     taken: impl Fn(usize) -> bool,
 ) -> BTreeMap<usize, Region> {
     let mut found = BTreeMap::new();
@@ -80,17 +91,13 @@ pub(super) fn analyze(
     {
         return found;
     }
-    let cost = |blocks: &mut dyn Iterator<Item = &usize>| {
-        blocks
-            .map(|&b| x.f.blocks[b].instructions.len())
-            .sum::<usize>()
-    };
-    let used = counted
-        .values()
-        .map(|l| cost(&mut l.blocks.keys()))
-        .sum::<usize>();
-    let mut budget = version::FUNCTION_BUDGET.saturating_sub(used);
-    let preds = bounds::predecessors(x.f);
+    // Core may keep blocks that no path reaches, with edges into a loop. They
+    // never run, and the walk in `candidate` does not visit them.
+    let reachable: BTreeSet<_> = x.order.iter().copied().collect();
+    let mut preds = bounds::predecessors(x.f);
+    for from in &mut preds {
+        from.retain(|b| reachable.contains(b));
+    }
     let mut latches = BTreeMap::<_, Vec<_>>::new();
     for &(from, to) in x.polled {
         latches.entry(to).or_default().push(from);
@@ -104,23 +111,31 @@ pub(super) fn analyze(
     loops.sort_by_key(|(header, body)| (std::cmp::Reverse(body.len()), *header));
     let mut covered = BTreeSet::new();
     for (header, body) in loops {
-        if counted.len() + found.len() == version::MAX_COPIES {
+        if counted + found.len() == version::MAX_COPIES {
             break;
         }
-        let ops = cost(&mut body.iter());
+        let ops = version::cost(x.f, body.iter().copied(), 0, 0, 0);
         if ops > budget.min(MAX_OPS) || body.iter().any(|&b| taken(b) || covered.contains(&b)) {
             continue;
         }
         let Some(arrays) = candidate(x, header, &body) else {
             continue;
         };
+        // The entry compares the owner of each written array with the others.
+        let (all, written) = (arrays.lanes.len(), arrays.writes.len());
+        let read = all - written;
+        let distinct = all * all.saturating_sub(1) / 2 - read * read.saturating_sub(1) / 2;
+        let cost = version::cost(x.f, body.iter().copied(), 0, distinct, all);
+        if cost > budget {
+            continue;
+        }
         // A read-only copy repeats all checks of the original.
         let guarded = if arrays.writes.is_empty() {
             BTreeSet::new()
         } else {
             dominated(x, header, &body, &arrays.names)
         };
-        budget -= ops;
+        budget -= cost;
         covered.extend(body.iter().copied());
         found.insert(
             header,
@@ -139,9 +154,9 @@ pub(super) fn analyze(
     found
 }
 
-/// The blocks which reach a latch without passing the header. The header must
-/// be their only entry, over ordinary and exceptional edges alike. It then
-/// dominates all of them.
+/// The blocks which reach a latch without passing the header. `preds` lists
+/// reachable blocks only. The header must be their only entry, over ordinary
+/// and exceptional edges alike. It then dominates all of them.
 fn natural_loop(
     preds: &[Vec<usize>],
     header: usize,
@@ -332,7 +347,12 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
         }
     }
     let inputs = &plan.blocks[header].inputs;
-    if lanes.is_empty() || lanes.len() > MAX_BUFFERS || lanes.keys().any(|v| !inputs.contains(v)) {
+    // Every copied block needs a state for its exits.
+    if displaced.len() != body.len()
+        || lanes.is_empty()
+        || lanes.len() > MAX_BUFFERS
+        || lanes.keys().any(|v| !inputs.contains(v))
+    {
         return None;
     }
     Some(Arrays {

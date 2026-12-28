@@ -822,9 +822,10 @@ impl<M: Module> Slots<'_, '_, M> {
     /// update, if there is one. A borrowed view does not count as a reference,
     /// so no other array of the loop may have the same owner.
     ///
-    /// A view needs the ordinary address computation. It shows in the data
-    /// pointer, or it is a prefix, which only differs in the length. The length
-    /// is that of the Slot. A packed buffer records no other.
+    /// A view with an offset shows in the data pointer and stays in the
+    /// original loop. One without is accepted for reading: it only differs in
+    /// the length, and the length is that of the Slot. A packed buffer records
+    /// no other (ADR 0445).
     pub(super) fn promote(&mut self, r: &general::Region, original: Block) -> version::Promotion {
         self.body.b.switch_to_block(r.entry);
         let mut promotion = version::Promotion {

@@ -133,8 +133,24 @@ const MAX_BUFFERS: usize = 8;
 pub(super) const MAX_COPIES: usize = 6;
 pub(super) const FUNCTION_BUDGET: usize = 256;
 
+/// What one copy takes from [`FUNCTION_BUDGET`], for either kind of loop:
+/// its instructions, the fields of its virtual records, four for each guard
+/// beyond those of a plain buffer and two for each buffer (ADR 0445).
+pub(super) fn cost(
+    f: &Function,
+    blocks: impl IntoIterator<Item = usize>,
+    fields: usize,
+    guards: usize,
+    buffers: usize,
+) -> usize {
+    let ops = blocks.into_iter().map(|i| f.blocks[i].instructions.len());
+    ops.sum::<usize>() + fields + guards * 4 + buffers * 2
+}
+
+/// `budget` keeps what the copies found here leave for general loops.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze(
+    budget: &mut usize,
     literals: &BTreeMap<ValueId, i64>,
     p: &Program<Function>,
     f: &Function,
@@ -155,7 +171,6 @@ pub(super) fn analyze(
         return found;
     }
     let preds = bounds::predecessors(f);
-    let mut budget = FUNCTION_BUDGET;
     for l in bounds::loop_headers(f, &preds, proofs.enabled) {
         if l.byte_bound || dots.contains_key(&l.header) {
             continue;
@@ -164,17 +179,17 @@ pub(super) fn analyze(
         else {
             continue;
         };
-        let cost = chain
-            .iter()
-            .map(|&i| f.blocks[i].instructions.len())
-            .sum::<usize>()
-            + arrays.rows.values().map(|r| r.count).sum::<usize>()
-            + arrays.offsets.len() * 4
-            + arrays.lanes.len() * 2;
-        if cost > budget {
+        let cost = cost(
+            f,
+            chain.iter().copied(),
+            arrays.rows.values().map(|r| r.count).sum(),
+            arrays.offsets.len(),
+            arrays.lanes.len(),
+        );
+        if cost > *budget {
             continue;
         }
-        budget -= cost;
+        *budget -= cost;
         let axpy = if vectorize
             && arrays.guarded.len() == 4
             && arrays.lanes.values().all(|lane| matches!(lane, Lane::F64))

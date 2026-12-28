@@ -7,7 +7,11 @@
 mod array_clif;
 use array_clif::stride_loads;
 use shiki_interpreter::{
-    check, ir,
+    check,
+    ir::{
+        self, IrTy, Literal,
+        core::{Edge, Exit, Op},
+    },
     native_abi::NativeOptConfig,
     native_codegen::{self, jit},
 };
@@ -17,6 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Run `main` everywhere and return the CLIF with promotion. The `bce` switch
 /// turns every loop specialization off, so that build has the original loops.
 fn compare(src: &str, error: Option<(&str, &str)>) -> String {
+    compare_without(src, error, "none")
+}
+
+/// Like `compare`, with further passes turned off in both builds.
+fn compare_without(src: &str, error: Option<(&str, &str)>, passes: &str) -> String {
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let expected = checked.run(&mut vec![]).err();
@@ -28,7 +37,12 @@ fn compare(src: &str, error: Option<(&str, &str)>) -> String {
     }
     let mut clif = String::new();
     for disable in ["bce", "none"] {
-        let opt = ir::opt::OptConfig::from_disable_list(disable).unwrap();
+        let list = if passes == "none" {
+            disable.to_owned()
+        } else {
+            [disable, passes].join(",").replace("none,", "")
+        };
+        let opt = ir::opt::OptConfig::from_disable_list(&list).unwrap();
         let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
         let verified = ir::opt::verify_native(&mut core, &opt).unwrap();
         let jit =
@@ -71,14 +85,19 @@ fn graph(clif: &str) -> Graph<'_> {
     blocks
 }
 
+/// Branch targets in the order of the text.
+fn successors(block: &str) -> Vec<&str> {
+    block
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.starts_with("block"))
+        .collect()
+}
+
 fn reachable<'a>(graph: &'a Graph<'_>, start: &str) -> BTreeSet<&'a str> {
     let mut work = vec![start];
     let mut seen = BTreeSet::new();
     while let Some(id) = work.pop() {
-        for to in graph[id]
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| s.starts_with("block"))
-        {
+        for to in successors(&graph[id]) {
             if seen.insert(to) {
                 work.push(to);
             }
@@ -121,6 +140,109 @@ fn promoted(cycles: &[String]) -> Vec<&String> {
         .filter(|c| c.contains(" = load.") || c.contains("uload8"))
         .filter(|c| stride_loads(c) == 0 && slot_loads(c) == 0)
         .collect()
+}
+
+/// An array Slot and the Header of its owner, as the guards of a copy see
+/// them. A view keeps the owner and the width. It is borrowed, it has a length
+/// of its own, and its data pointer is `offset` bytes into the buffer.
+#[derive(Debug, Clone, Copy)]
+struct Array {
+    owned: bool,
+    strong: i64,
+    borrowed: i64,
+    offset: i64,
+    len: i64,
+    width: i64,
+}
+
+const WHOLE: Array = Array {
+    owned: true,
+    strong: 1,
+    borrowed: 0,
+    offset: 0,
+    len: 5,
+    width: 8,
+};
+
+/// Execute the emitted guards of the one promoted loop in function `n`, which
+/// must have a single array, and report whether they select the copy.
+fn takes_copy(clif: &str, n: usize, array: Array) -> bool {
+    let body = clif.split("\n}").nth(n).unwrap();
+    let graph = graph(body);
+    let all = cycles(clif, n);
+    let [fast] = promoted(&all)[..] else {
+        panic!("{clif}")
+    };
+    let inside = |b: &str| fast.contains(graph[b].as_str());
+    // A null test, the other tests and a jump are the only way in.
+    let from = |to: &str| {
+        let into = |b: &&&str| !inside(b) && successors(&graph[**b]).contains(&to);
+        let found: Vec<_> = graph.keys().filter(into).copied().collect();
+        assert_eq!(found.len(), 1, "{clif}");
+        found[0]
+    };
+    let header = graph
+        .keys()
+        .find(|b| !inside(b) && successors(&graph[**b]).into_iter().any(inside))
+        .unwrap();
+    let guards = [from(from(header)), from(header), *header];
+    // The first load reads the owner, so it tells which address is the Slot.
+    // All values from outside the guards are addresses in the frame.
+    const SLOT: i64 = 0x1000;
+    const OWNER: i64 = 0x2000;
+    const DATA: i64 = 0x3000;
+    let load = |at: i64| match at - SLOT {
+        12 => array.borrowed,
+        24 => OWNER * i64::from(array.owned),
+        32 => DATA + array.offset,
+        40 => array.len,
+        _ => match at - OWNER {
+            0 => array.strong,
+            32 => DATA,
+            40 => array.width,
+            _ => panic!("load at {at:#x}: {clif}"),
+        },
+    };
+    let mut values = BTreeMap::<&str, i64>::new();
+    let mut block = guards[0];
+    while guards.contains(&block) {
+        let text = graph[block].as_str();
+        let mut next = block;
+        for line in text.lines().map(|l| l.split(';').next().unwrap().trim()) {
+            let words: Vec<_> = line.split([' ', ',']).filter(|w| !w.is_empty()).collect();
+            let bool = |v: bool| i64::from(v);
+            let (id, value) = match words[..] {
+                ["brif", c, ..] => {
+                    next = successors(line)[usize::from(values[c] == 0)];
+                    continue;
+                }
+                ["jump", ..] => {
+                    next = successors(line)[0];
+                    continue;
+                }
+                [] | [_, "->", _] => continue,
+                [id, "=", op, k] if op.starts_with("iconst") => (id, k.parse().unwrap()),
+                [id, "=", op, .., at] if op.starts_with("load") || op.starts_with("uload16") => {
+                    let (base, offset) = at.split_once('+').unwrap_or((at, "0"));
+                    (id, load(values[base] + offset.parse::<i64>().unwrap()))
+                }
+                [id, "=", op, base, _] if op.starts_with("iadd") => {
+                    assert!(!values.contains_key(base), "{line}");
+                    (id, SLOT)
+                }
+                [id, "=", op, cond, a, b] if op.starts_with("icmp") => match cond {
+                    "eq" => (id, bool(values[a] == values[b])),
+                    "ne" => (id, bool(values[a] != values[b])),
+                    _ => panic!("{line}"),
+                },
+                [id, "=", op, a, b] if op.starts_with("band") => (id, values[a] & values[b]),
+                _ => panic!("{line}"),
+            };
+            values.insert(id, value);
+        }
+        block = next;
+    }
+    inside(block)
 }
 
 const SCANS: &str = r#"
@@ -238,7 +360,7 @@ fn a_scan_past_either_end_traps_at_the_index() {
 }
 
 #[test]
-fn views_run_the_original_loop() {
+fn only_views_with_an_offset_run_the_original_loop() {
     let views = r#"
 fn ints(a: Slice[Int], pivot: Int) -> Int {
     let mut i = 0
@@ -246,11 +368,12 @@ fn ints(a: Slice[Int], pivot: Int) -> Int {
     i
 }
 "#;
-    parity(&format!(
+    let clif = parity(&format!(
         "{views}{}",
         r#"
 fn main() {
     let a = [9, 1, 2, 9, 3]
+    assert ints(a.view(0, 2), 5) == 0
     assert ints(a.view(1, 5), 5) == 2
     assert ints(a.view(0, 5), 5) == 0
     assert ints(a.view(1, 4), 5) == 2
@@ -258,6 +381,67 @@ fn main() {
 }
 "#
     ));
+    // Those calls are correct on either path. Which one they take is up to
+    // the guard, see `Array` for the states.
+    for (array, copy) in [
+        (WHOLE, true),
+        (Array { strong: 2, ..WHOLE }, true),
+        (
+            Array {
+                borrowed: 1,
+                ..WHOLE
+            },
+            true,
+        ),
+        // `view(0, 2)` and `view(0, 0)`.
+        (
+            Array {
+                borrowed: 1,
+                len: 2,
+                ..WHOLE
+            },
+            true,
+        ),
+        (
+            Array {
+                borrowed: 1,
+                len: 0,
+                ..WHOLE
+            },
+            true,
+        ),
+        // `view(1, 3)`, and `view(5, 5)` at the end of the buffer.
+        (
+            Array {
+                borrowed: 1,
+                offset: 8,
+                len: 2,
+                ..WHOLE
+            },
+            false,
+        ),
+        (
+            Array {
+                borrowed: 1,
+                offset: 40,
+                len: 0,
+                ..WHOLE
+            },
+            false,
+        ),
+        // Elements in Slots, and an empty array without an owner.
+        (Array { width: 48, ..WHOLE }, false),
+        (
+            Array {
+                owned: false,
+                len: 0,
+                ..WHOLE
+            },
+            false,
+        ),
+    ] {
+        assert_eq!(takes_copy(&clif, 0, array), copy, "{array:?}: {clif}");
+    }
     for view in ["1, 3", "4, 5", "2, 2", "5, 5"] {
         // The element after the view would stop the scan. It is not visible.
         compare(
@@ -1043,4 +1227,292 @@ fn random_loops_agree_with_the_evaluator() {
     });
     // The generator must keep reaching the interesting cases.
     assert!(hits > 30 && traps > 15, "{hits} promoted, {traps} trapped");
+}
+
+#[test]
+fn only_a_unique_whole_array_is_written_in_its_copy() {
+    let clif = parity(
+        r#"
+fn wipe(mut a: Array[Int]) -> Array[Int] {
+    let mut i = 0
+    while a[i] != 0 { a[i] = 0; i += 1 }
+    a
+}
+fn main() { assert wipe([1, 2, 0]) == [0, 0, 0] }
+"#,
+    );
+    for (array, copy) in [
+        (WHOLE, true),
+        (Array { strong: 2, ..WHOLE }, false),
+        // A static array is never unique.
+        (
+            Array {
+                strong: i64::MAX,
+                ..WHOLE
+            },
+            false,
+        ),
+        // The read-only scans accept these two.
+        (
+            Array {
+                borrowed: 1,
+                ..WHOLE
+            },
+            false,
+        ),
+        (
+            Array {
+                borrowed: 1,
+                len: 2,
+                ..WHOLE
+            },
+            false,
+        ),
+        (
+            Array {
+                offset: 8,
+                len: 2,
+                ..WHOLE
+            },
+            false,
+        ),
+        (Array { width: 48, ..WHOLE }, false),
+        (
+            Array {
+                owned: false,
+                len: 0,
+                ..WHOLE
+            },
+            false,
+        ),
+    ] {
+        assert_eq!(takes_copy(&clif, 0, array), copy, "{array:?}: {clif}");
+    }
+}
+
+#[test]
+fn a_dead_branch_into_a_loop_does_not_matter() {
+    // Folding `if false` leaves blocks that nothing reaches, with edges into
+    // the loop and out of it.
+    let src = r#"
+fn scan(a: Array[Int]) -> Int {
+    let mut i = 0
+    while a[i] != 0 {
+        if false { if a[i] > 0 { break } }
+        i += 1
+    }
+    i
+}
+fn wipe(mut a: Array[Int]) -> Array[Int] {
+    let mut i = 0
+    while a[i] != 0 {
+        if false { if a[i] > 0 { break } else { a[i] = 7 } }
+        a[i] = 0
+        i += 1
+    }
+    a
+}
+fn main() {
+    let a = [1, 2, 0]
+    assert scan(a) == 2
+    assert wipe(a) == [0, 0, 0]
+    assert wipe([3, 0]) == [0, 0]
+    assert a == [1, 2, 0]
+}
+"#;
+    for passes in [
+        "none",
+        "unreachable-blocks",
+        "dce",
+        "unreachable-blocks,dce",
+    ] {
+        let clif = compare_without(src, None, passes);
+        for n in 0..2 {
+            assert_eq!(promoted(&cycles(&clif, n)).len(), 1, "{passes}: {clif}");
+        }
+        let past = src.replace("scan(a) == 2", "scan([1, 2]) == 2");
+        let i = compare_without(&past, Some(("SHK-R007", "i")), passes);
+        assert!(!i.is_empty());
+    }
+}
+
+fn lower(src: &str) -> ir::Program<ir::core::Function> {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap()
+}
+
+fn targets(block: &ir::core::BasicBlock) -> Vec<usize> {
+    let edges = match &block.terminator.as_ref().unwrap().kind {
+        Exit::Jump(e) => vec![e],
+        Exit::Branch { then_, else_, .. } => vec![then_, else_],
+        _ => vec![],
+    };
+    edges.into_iter().map(|e| e.target.0).collect()
+}
+
+/// The blocks of `f` on a cycle, by strongly connected component.
+fn loops(f: &ir::core::Function) -> Vec<Vec<usize>> {
+    let reach: Vec<_> = (0..f.blocks.len())
+        .map(|b| {
+            let mut seen = BTreeSet::new();
+            let mut work = vec![b];
+            while let Some(b) = work.pop() {
+                let next = targets(&f.blocks[b]).into_iter();
+                work.extend(next.filter(|&t| seen.insert(t)));
+            }
+            seen
+        })
+        .collect();
+    let mut found = BTreeSet::new();
+    for (b, seen) in reach.iter().enumerate() {
+        if seen.contains(&b) {
+            let both = seen.iter().copied().filter(|&t| reach[t].contains(&b));
+            found.insert(both.collect::<Vec<_>>());
+        }
+    }
+    found.into_iter().collect()
+}
+
+#[test]
+fn verified_core_may_enter_a_loop_from_an_unreachable_block() {
+    let src = r#"
+fn run(a: Array[Int]) -> Int {
+    let mut i = 0
+    while a[i] != 0 { i += 1 }
+    i
+}
+fn main() { assert run(CALL) == 2 }
+"#;
+    let opt = ir::opt::OptConfig::default();
+    // The dead block enters the loop at the header or in the body. It may also
+    // leave past the loop, which needs the state of an exit, or repeat.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Also {
+        Nothing,
+        Exit,
+        Itself,
+    }
+    let shapes = [Also::Nothing, Also::Exit, Also::Itself]
+        .into_iter()
+        .flat_map(|also| [(false, also), (true, also)]);
+    for (inner, also) in shapes {
+        for (call, code) in [("[1, 2, 0]", None), ("[1, 2]", Some("SHK-R007"))] {
+            let mut core = lower(&src.replace("CALL", call));
+            let f = &mut core.functions[0];
+            let body = loops(f).pop().unwrap();
+            let params = |&b: &usize| !f.blocks[b].params.is_empty();
+            let header = body.iter().copied().find(params).unwrap();
+            let within = body.iter().copied().find(|b| *b != header).unwrap();
+            let outside = body
+                .iter()
+                .flat_map(|&b| targets(&f.blocks[b]))
+                .find(|t| !body.contains(t))
+                .unwrap();
+            let span = f.blocks[header].span;
+            let dead = f.block(span, []);
+            let enter = if inner { within } else { header };
+            let other = match also {
+                Also::Nothing => None,
+                Also::Exit => Some(outside),
+                Also::Itself => Some(dead.0),
+            };
+            let mut edge = |target: usize| Edge {
+                target: ir::BlockId(target),
+                args: (0..f.blocks[target].params.len())
+                    .map(|_| f.emit(dead, span, IrTy::Int, Op::Literal(Literal::Int(0))))
+                    .collect(),
+            };
+            let enter = edge(enter);
+            let other = other.map(edge);
+            let exit = match other {
+                None => Exit::Jump(enter),
+                Some(else_) => Exit::Branch {
+                    condition: f.emit(dead, span, IrTy::Bool, Op::Literal(Literal::Bool(true))),
+                    then_: enter,
+                    else_,
+                },
+            };
+            f.finish(dead, span, exit);
+            let verified = ir::verify(&core).unwrap_or_else(|e| panic!("{e:?}"));
+            let config = NativeOptConfig::default();
+            let jit = jit::compile_verified_with_opt(&verified, config, &opt).unwrap();
+            let clif = jit.clif();
+            assert_eq!(promoted(&cycles(clif, 0)).len(), 1, "{also:?}: {clif}");
+            let mut counts = jit::Counts::default();
+            let main = jit.function("main").unwrap();
+            let error = jit.call_counted(main, None, &mut counts).err();
+            assert_eq!(error.map(|d| d.code), code);
+            assert_eq!(counts.alloc_count, counts.free_count);
+            let mut clif = String::new();
+            native_codegen::bridge_object(
+                &verified,
+                |_, _| Ok(vec![0; 16]),
+                Some(&mut clif),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(promoted(&cycles(&clif, 0)).len(), 1, "{clif}");
+        }
+    }
+}
+
+#[test]
+fn copies_share_one_weighted_budget() {
+    // ADR 0445 charges a copy its instructions and two for every buffer.
+    const BUDGET: usize = 256;
+    let scan = |fill: usize| {
+        format!(
+            "i = 0
+            while a[i] + b[i] + c[i] + d[i] < p {{ {} i += 1 }}\n",
+            "s = s + i\n".repeat(fill)
+        )
+    };
+    let program = |loops: &str| {
+        format!(
+            "fn run(a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int], p: Int) -> Int {{
+                let mut s = 0
+                let mut i = 0
+                {loops} s
+            }}
+            fn main() {{ let x = [1, 2, 9]\n assert run(x, x, x, x, 9) >= 0 }}"
+        )
+    };
+    // Return the weights of all loops and the number of general copies.
+    let measure = |src: &str, counted: usize| {
+        let mut core = lower(src);
+        ir::opt::verify_native(&mut core, &ir::opt::OptConfig::default()).unwrap();
+        let f = &core.functions[0];
+        let weights: Vec<_> = loops(f)
+            .iter()
+            .map(|l| l.iter().map(|&b| f.blocks[b].instructions.len()).sum())
+            .collect::<Vec<usize>>();
+        let clif = parity(src);
+        let all = cycles(&clif, 0);
+        // The copies of a general loop keep one check for each array.
+        let checked = |c: &&&String| c.matches(" uge ").count() == 4;
+        let copies = promoted(&all).iter().filter(checked).count();
+        assert_eq!(weights.len(), 4, "{src}");
+        let (_, general) = weights.split_at(counted);
+        assert!(general.iter().all(|n| n == &general[0]), "{weights:?}");
+        (weights, copies)
+    };
+    for (fill, ops, copies) in [(46, 56, 4), (47, 57, 3), (52, 62, 3)] {
+        let (weights, found) = measure(&program(&scan(fill).repeat(4)), 0);
+        assert_eq!(weights, [ops; 4]);
+        assert_eq!(4 * (ops + 4 * 2) <= BUDGET, copies == 4);
+        assert_eq!(found, copies, "{ops}");
+    }
+    // A counted loop with one buffer comes first and leaves less for them.
+    for extra in [0, 1] {
+        let counted = format!(
+            "for k in 0..<a.len() {{ s = s + a[k]\n {} }}\n",
+            "s = s + k\n".repeat(39 + extra)
+        );
+        let (weights, found) = measure(&program(&(counted + &scan(52).repeat(3))), 1);
+        let used = weights[0] + 2 + 3 * (weights[1] + 4 * 2);
+        assert_eq!((weights[1], used), (62, BUDGET + extra), "{weights:?}");
+        assert_eq!(found, 3 - extra);
+    }
 }
