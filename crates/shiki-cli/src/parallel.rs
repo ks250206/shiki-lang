@@ -61,8 +61,9 @@ pub fn prepare(
     if used && !full_prelude {
         // Give the four generic declarations their own file and the same
         // qualified names as the full hidden prelude. No user bytes move.
-        let mut module = shiki_syntax::parse_file(prelude::PARALLEL, sources.len())?;
-        sources.push((format!("<{}>", prelude::MODULE), prelude::PARALLEL.into()));
+        let text = prelude::beside(prelude::PARALLEL, &sources[0].1).into_owned();
+        let mut module = shiki_syntax::parse_file(&text, sources.len())?;
+        sources.push((format!("<{}>", prelude::MODULE), text));
         for f in &mut module.functions {
             f.name.text = prelude::function(&f.name.text);
             visit("Parallel", &mut f.body, false, &mut |e, _| {

@@ -989,6 +989,10 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertIn("--test selfhost_routes", wasi_build_runs)
         self.assertIn("--test pipeline_fallback", wasi_build_runs)
         self.assertIn("--test javascript", wasi_build_runs)
+        # The shipped CLI embeds Stage 2. `platform-native` and `release` run wasmgc with Stage 0.
+        self.assertIn("--test wasmgc", wasi_build_runs)
+        platform_runs = "\n".join(s.get("run", "") for s in self.jobs["platform-native"]["steps"])
+        self.assertIn("--test wasmgc", platform_runs)
         self.assertTrue(
             any(s.get("with", {}).get("name") == "shiki-linux-wasi-cli" for s in wasi_build_steps),
             "linux-wasi-test-build must upload shiki-linux-wasi-cli for zero-compile wasm-matrix shards",

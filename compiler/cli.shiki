@@ -696,8 +696,10 @@ pub async fn full_prelude() -> Result[String, String] effects { Async, FileSyste
   Ok(shared + basic)
 }
 
-// Command and component builds share the optional enum collection prelude.
-// JS delegates EnumSet to the host for ordinal ordering and display.
+// The enum collections that a command names. JS leaves EnumSet to the host
+// for ordinal ordering and display. A component build does not come here: it
+// adds ENUM_SET_PRELUDE in a retry (`needs_enum_sets`), because a set crosses
+// its boundary as WIT flags. EnumMap has no boundary representation.
 fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> String {
   let mut text = ""
   for (_, source) in sources {

@@ -162,6 +162,49 @@ fn snapshots_and_structured_exits() {
     assert!(!code.contains("switch (pc)"));
 }
 
+/// ADR 0464 §4. The join after `if` receives the old array in a parameter that
+/// nothing reads. Only a real alias makes the next write copy the buffer.
+#[test]
+fn a_chosen_element_keeps_the_ownership_of_its_array() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let code = compare(dir, include_str!("../fixtures/core-js-choices.shiki"), None);
+    let counted = r#"
+let copied = 0;
+const buffer = coreBuffer;
+coreBuffer = a => { copied += a.length; return buffer(a); };
+export const count = () => { const n = copied; copied = 0; return n; };
+"#;
+    fs::write(dir.join("counted.mjs"), code + counted).unwrap();
+    let out = Command::new("node")
+        .current_dir(dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+import * as m from './counted.mjs';
+for (const n of [400, 1600]) {
+  for (const [name, limit] of [['choose', n], ['nested', 2 * n], ['saved', n * (n / 100 + 1)]]) {
+    await m[name](BigInt(n));
+    const copied = m.count();
+    assert.ok(copied <= limit, `${name}(${n}) copied ${copied}`);
+  }
+}
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn standalone_float_loop_and_lane_widening() {
     if !has_stage2() {

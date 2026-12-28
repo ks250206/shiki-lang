@@ -469,7 +469,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest" "$RUNNER_TEMP/wasi-cli"
           cargo +stable nextest archive --locked --release -p shiki-cli \
             --test wasip2 --test wasi_host --test wasi_http_sockets --test wasip2_interruptible_net \
-            --test wasm_provider_contract --test interop --test selfhost_routes --test pipeline_fallback --test javascript \
+            --test wasm_provider_contract --test interop --test selfhost_routes --test pipeline_fallback --test javascript --test wasmgc \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-wasi-tests.tar.zst"
           test -x target/release/shiki
           cp target/release/shiki "$RUNNER_TEMP/wasi-cli/shiki"

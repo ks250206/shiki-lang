@@ -689,6 +689,72 @@ fn main() effects { Console } {
     assert_eq!(c["alloc_count"] + c["retain_count"], c["release_count"]);
 }
 
+/// ADR 0464 §4. The overlap test of AXPY runs once, on entry to the loop. A
+/// store may reach a later load only if the destination starts after the
+/// source. Count the pairs, so that no case passes by falling back.
+#[test]
+fn axpy_takes_pairs_unless_a_store_reaches_a_later_load() {
+    let kernel = r#"
+fn ax(mut a: Array[F64], d: Int, s: Int, from: Int, n: Int, k: F64) -> Array[F64] {
+  for j in from..<n { a[d + j] = a[d + j] + k * a[s + j] }
+  a
+}
+fn other(mut a: Array[F64], b: Array[F64], d: Int, s: Int, n: Int, k: F64) -> Array[F64] {
+  for j in 0..<n { a[d + j] = a[d + j] - b[s + j] * k }
+  a
+}
+fn main() effects { Console } {
+  let a = (0..<2100).map(fn(i: Int) { (i * 7 % 31).to_f64() / 8.0 - 1.5 }).collect()
+  for n in [0, 1, 2, 3, 8, 31, 1022, 1025, 2050] {
+    println(CALL.iter().map(fn(x: F64) { x.to_bits() }).collect())
+  }
+}
+"#;
+    let cases = [
+        ("equal starts", "ax(a, 3, 3, 0, n, 0.3)", true),
+        ("destination one before", "ax(a, 0, 1, 0, n, 0.3)", true),
+        ("destination far before", "ax(a, 2, 40, 0, n, 0.3)", true),
+        ("destination one after", "ax(a, 1, 0, 0, n, 0.3)", false),
+        ("destination far after", "ax(a, 40, 2, 0, n, 0.3)", true),
+        ("last element shared", "ax(a, 30, 0, 0, n, 0.3)", true),
+        ("disjoint", "ax(a, 0, 1050, 0, n / 2, 0.3)", true),
+        ("two arrays", "other(a, a, 5, 0, n, 0.3)", true),
+        ("late start", "ax(a, 0, 1, 2, n, 0.3)", true),
+        ("negative base", "ax(a, 0 - 2, 1, 2, n, 0.3)", false),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = std::env::var_os("SHIKI_TEST_STAGE2")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe = dir.join("stage1.exe");
+            stage1::build(&exe);
+            exe
+        });
+    std::thread::scope(|scope| {
+        for (i, (name, call, pairs)) in cases.into_iter().enumerate() {
+            let stage = &stage;
+            scope.spawn(move || {
+                let base = format!("axpy{i}");
+                let file = format!("{base}.shiki");
+                fs::write(dir.join(&file), kernel.replace("CALL", call)).unwrap();
+                let reference = command(Path::new(env!("CARGO_BIN_EXE_shiki")), dir)
+                    .args(["run", &file, "--target", "interpreter"])
+                    .output()
+                    .unwrap();
+                assert!(reference.status.success(), "{}", text(&reference.stderr));
+                let exe = format!("{base}.exe");
+                build_with(stage, dir, &base, &exe, "", None, true);
+                let native = run(dir, &exe, true);
+                assert!(native.status.success(), "{name}: {}", text(&native.stderr));
+                assert_eq!(text(&native.stdout), text(&reference.stdout), "{name}");
+                let c = fields(&text(&native.stderr), "native_counts");
+                assert_eq!(c["vector_checks_elided"] > 0, pairs, "{name}: {c:?}");
+            });
+        }
+    });
+}
+
 #[test]
 fn scalar_calls_and_cross_block_owners() {
     let tmp = tempfile::tempdir().unwrap();

@@ -343,28 +343,56 @@ target, continue reduction before integrating JS. Keep the existing
 
 ## 4. Non-blocking v0.14.0 review follow-ups for v0.15.0
 
-- **#829.** In [cli_schema.shiki](../compiler/cli_schema.shiki#L374),
-  order parse sites within each file by authored `at.start` before assigning
-  IDs and rewriting text. Test an impl method preceding `main`.
-- **Wave 3.** [derived_fields](../compiler/infer.shiki#L8273) exempts
-  direct BigInt record fields from `@derive(Hash)` checks. Reconcile named
-  and positional enum payloads with that rule while keeping standalone
-  BigInt keys excluded. Add equivalent positive and negative tests.
-  Also run `--test wasmgc` against the embedded Stage 2 test archive in
-  [CI](../.github/workflows/ci.yml), retaining platform coverage.
-- **#869.** Move the overlapping AXPY `d <= s` guard out of the cloned
-  [scalar loop header](../crates/shiki-interpreter/src/native_codegen/emit/slots/scalar.rs).
-  Compare both overlap directions, equal starts and disjoint slices with
-  sequential execution.
+**Status, 2026-12-28 (v0.14.0 Batch 2a).** Six items are resolved and two
+stay open. The Stage 2 request holds 6,691 functions before and after them
+(main at `26a5b584`), and the frozen seed is unchanged.
+
+### Resolved
+
+- **#829.** [cli_schema.shiki](../compiler/cli_schema.shiki#L374) sorts the
+  parse sites of a file by authored `at.start` before it assigns IDs and
+  rewrites text. The arena holds impl methods after functions. A method that
+  parsed before `main` therefore garbled the source and failed with
+  `SHK-P001`. The [method fixture](../crates/shiki-cli/tests/cli_tools.rs)
+  covers Native, JS and both WASI targets.
+- **Wave 3, BigInt keys.** [derived_fields](../compiler/infer.shiki#L8255)
+  applies the BigInt exemption of `@derive(Hash)` to record fields and to
+  positional and named enum payloads. BigInt itself, a tuple that holds one
+  and the other exact numbers are still rejected. The
+  [payload tests](../crates/shiki-cli/tests/wasm_compute.rs) have both kinds.
+  The frozen Stage 0 checker still rejects BigInt in either position.
+- **Wave 3, `--test wasmgc`.** The embedded Stage 2 archive in
+  [CI](../.github/workflows/ci.yml) contains the suite, and `selfhost-wasi`
+  runs it. `platform-native` keeps its macOS and Windows runs.
+- **#869.** The AXPY [overlap guard](../crates/shiki-interpreter/src/native_codegen/emit/slots/scalar.rs)
+  runs once, on entry to the cloned loop. The header tests its result. The
+  guard also admits `d <= s`: a pair loads both lanes before it stores them,
+  so a store reaches a later load only for `s < d < s + n`. The
+  [direction tests](../crates/shiki-cli/tests/selfhost_slots.rs) compare equal
+  starts, both overlaps and disjoint slices with the interpreter and check
+  whether pairs ran.
+- **#858.** [JS edge moves](../compiler/core_js.shiki#L378) keep the ownership
+  of an array passed to a parameter that nothing reads. For
+  `a[i] = if c { x } else { y }` over 1,000 elements, the copied elements fall
+  from 1,000,000 to 1,000. The [choice fixture](../crates/shiki-cli/tests/fixtures/core-js-choices.shiki)
+  covers shared arrays and duplicate arguments.
+- **#859.** The [prelude comment](../compiler/cli.shiki#L699) says that the
+  component retry adds the EnumSet prelude and that EnumMap has no boundary
+  representation.
+
+The audit of `EnumSet[K]` found no clash for a declared `EnumSet`. The fault
+was in the preludes that the Rust host links. The frozen checker read a type
+`K`, `V`, `T`, `U` or `E` of the entry module as shadowing the type parameter
+of a prelude function. A program with `enum K` and `Bytes`, or `enum T` and
+`par_map`, failed with `SHK-T002` in `<std.wasmgc_prelude>` even under the
+default `shiki run`. [prelude::beside](../crates/shiki-interpreter/src/ir/prelude.rs)
+gives such a parameter an unused letter of the same length.
+
+### Open
+
 - **#850.** Tune the generator fusion consumer-copy limit
-  [MAX_COPIES](../compiler/lower.shiki#L2941), currently eight. Measure
+  [MAX_COPIES](../compiler/lower.shiki#L2940), currently eight. Measure
   nested loops, consecutive yields and `flat_map` for code growth and time.
-- **#858.** In [JS edge moves](../compiler/core_js.shiki#L319), avoid
-  clearing ownership for an unused block parameter in
-  `a[i] = if c { x } else { y }`. Test shared arrays and duplicate arguments.
 - **#864.** Reduce `Repr::EnumTag` sync/reload traffic in `red_black`.
   Extend compact rows to enums mixing named and positional variants and
   check layout, mutation and aliasing against the general representation.
-- **#859.** Correct the [prelude comment](../compiler/cli.shiki#L699).
-  The component retry adds the EnumSet prelude. Command EnumMap support
-  does not establish a component boundary representation.
