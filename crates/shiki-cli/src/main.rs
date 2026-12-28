@@ -18,6 +18,7 @@ mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod frontend;
 mod guide;
+mod help;
 mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
@@ -355,81 +356,6 @@ impl Project {
     }
 }
 
-const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--stdin | --watch] [-- ARG...]
-       shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--format json]
-       shiki <run|test> [file.shiki|directory] [--format json]
-       shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--list] [--failed] [-u|--update-snapshots]
-                 [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
-       shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
-       shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
-       shiki <check|prove> [file.shiki|directory] --profile verified|strict
-                 [--proof-terms] [--emit-certificate | --certificate FILE]
-       shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
-       shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
-                 [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--no-dbg] [--target wasm|wasip2|wasm-gc|native|gpu|js|wit|component|browser|core-ir] [-o FILE]
-       shiki build [file.shiki|directory] --target component --wit FILE.wit|directory [--world NAME] [--policy FILE] [-o FILE]
-       shiki build [file.shiki|directory] --target native --release
-       shiki build [file.shiki|directory] --target native --explain
-       shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
-       shiki wit-bindings FILE.wit|directory [--world NAME] [-o FILE.shiki]
-       shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]
-       shiki wasm-gc-bundle FILE.wasm -o NEW_DIRECTORY
-       shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
-       shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasip2|wasm-gc|native|gpu|js] [--timeout-ms N]
-       shiki run [file.shiki|directory] --target js|wasm-gc --webgpu
-       shiki test [file.shiki|directory] --target jit
-       shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
-       shiki science [--seed N] [--target cpu|gpu] [--format json]
-       shiki lint [file.shiki|directory] [--fix] [--format json]
-       shiki doc [file.shiki|directory|std.module] [--format json]
-       shiki show NAME [--impls] [--json]
-       shiki bench [file.shiki|directory|--suite arrays] [--json] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
-                   [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
-                   [--check-budget] (Native @bench only)
-       shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
-       shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
-       shiki guide [list|TOPIC] [--lang en|ja] [--json]
-       shiki explain CODE [--format json]
-       shiki update [directory] [--registry DIR]
-       shiki new <directory> [--lib] [--name NAME]
-       shiki init [directory] [--lib] [--name NAME]
-       shiki add <alias> --path <directory>
-       shiki add <alias> [--package <NAME>] --version <requirement> [--registry DIR]
-       shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]
-       shiki remove <alias>
-       shiki publish [directory] --registry DIR
-       shiki mirror URL NAME VERSION ED25519_HEX --registry DIR
-       shiki lock [directory] [--registry DIR]
-       shiki sbom [directory] [--offline]
-       shiki profile [file.shiki|directory] [--policy FILE]
-       shiki abi [artifact --metadata FILE [--compatible]]
-       shiki compat [--against FILE] [--format json]
-       shiki cache info [--format json]
-       shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]
-       shiki policy explain [file.shiki|directory] [--json|--format json]
-       shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasm-gc|wasip2] [--json|--format json]
-       Cache option for check/run/test/build/bench/lsp: --no-cache
-       shiki <check|test|run> [file.shiki|package] --cache-report[=json] (single Stage 2 invocation)
-       Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
-       Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
-       shiki fmt [--check|--stdout] [file.shiki|directory|-]
-       shiki kernel FILE [--emit-certificate | --certificate JSON]
-       shiki model MACHINE.json
-       shiki inspect FILE [--format json]
-       shiki patch FILE PATCH.json
-       shiki notebook FILE [--html | --ipynb] [-o FILE] [--modules FILE.json] [--policy FILE]
-                 [--approve NAME ...] [--timeout-ms N] | notebook --stdio
-       shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME ...]
-                 [--modules FILE.json] [--timeout-ms N]
-       shiki mcp [--stdio]
-       shiki lsp
-       shiki repl
-       shiki doctor [--format json]
-       shiki help [COMMAND]
-       shiki <COMMAND> --help
-       shiki --version [--verbose] [--format json|--json]";
 const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
@@ -530,9 +456,9 @@ fn main() -> ExitCode {
     command()
 }
 
-/// `shiki help [COMMAND]` and `shiki COMMAND --help` (or `-h`) before any
-/// `--`: the usage lines of that command, or the whole usage. Every command
-/// answers the same way, whichever module parses its arguments.
+/// `shiki -h`, `shiki --help`, `shiki help [COMMAND | --all]`, and
+/// `shiki COMMAND --help` (or `-h`) before any `--`: every command answers
+/// from the structured metadata table in `help.rs`.
 fn help(args: &[String]) -> Option<ExitCode> {
     let asked = |rest: &[String]| {
         rest.iter()
@@ -540,34 +466,36 @@ fn help(args: &[String]) -> Option<ExitCode> {
             .any(|a| a == "-h" || a == "--help")
     };
     let cmd = match args {
+        [flag] if flag == "-h" || flag == "--help" => {
+            println!("{}", help::render_overview());
+            return Some(ExitCode::SUCCESS);
+        }
         [first, rest @ ..] if first == "help" => match rest {
             [] => {
-                println!("{HELP}");
+                println!("{}", help::render_overview());
                 return Some(ExitCode::SUCCESS);
             }
-            [flag] if flag == "-h" || flag == "--help" => {
-                println!("{HELP}");
+            [flag] if flag == "--all" => {
+                println!("{}", help::render_all());
                 return Some(ExitCode::SUCCESS);
             }
-            [cmd] => cmd,
-            _ => return Some(usage_error("usage: shiki help [COMMAND]")),
+            [flag] if flag == "-h" || flag == "--help" => "help",
+            [cmd] => cmd.as_str(),
+            _ => return Some(usage_error("usage: shiki help [COMMAND | --all]")),
         },
-        // plot has a longer help of its own.
-        [first, ..] if first == "plot" => return None,
-        [first, rest @ ..] if COMMANDS.contains(&first.as_str()) && asked(rest) => first,
+        [first, rest @ ..] if help::is_command(first) && asked(rest) => first.as_str(),
         _ => return None,
     };
-    #[cfg(not(target_family = "wasm"))]
-    if cmd == "plot" {
-        return Some(plot_export::command(&["--help".to_owned()]));
+    match help::render_command(cmd) {
+        Some(text) => {
+            println!("{text}");
+            Some(ExitCode::SUCCESS)
+        }
+        None => {
+            let hint = shiki_syntax::suggest::did_you_mean(cmd, help::COMMANDS.iter().copied());
+            Some(usage_error(&format!("unknown command '{cmd}'{hint}")))
+        }
     }
-    let lines = command_usage(cmd);
-    if !COMMANDS.contains(&cmd.as_str()) || lines.is_empty() {
-        let hint = shiki_syntax::suggest::did_you_mean(cmd, COMMANDS.iter().copied());
-        return Some(usage_error(&format!("unknown command '{cmd}'{hint}")));
-    }
-    println!("Usage:\n{lines}\n\nRun `shiki --help` for every command and option.");
-    Some(ExitCode::SUCCESS)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -981,7 +909,7 @@ fn command() -> ExitCode {
             },
             "--format=json" => json = true,
             "-h" | "--help" => {
-                println!("{HELP}");
+                println!("{}", help::render_overview());
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" if !show_version => show_version = true,
@@ -1000,10 +928,11 @@ fn command() -> ExitCode {
                 positional.push(arg)
             }
             _ if arg.starts_with('-') => {
-                let hint = if OPTIONS.contains(&arg.as_str()) {
+                let options = help::options();
+                let hint = if options.contains(&arg.as_str()) {
                     String::new()
                 } else {
-                    shiki_syntax::suggest::did_you_mean(&arg, OPTIONS.iter().copied())
+                    shiki_syntax::suggest::did_you_mean(&arg, options.iter().copied())
                 };
                 return usage_error(&format!("unexpected option '{arg}'{hint}"));
             }
@@ -1454,8 +1383,8 @@ fn command() -> ExitCode {
     ] = args.as_slice()
     else {
         return match args.first() {
-            Some(cmd) if !COMMANDS.contains(cmd) => {
-                let hint = shiki_syntax::suggest::did_you_mean(cmd, COMMANDS.iter().copied());
+            Some(cmd) if !help::is_command(cmd) => {
+                let hint = shiki_syntax::suggest::did_you_mean(cmd, help::COMMANDS.iter().copied());
                 usage_error(&format!("unknown command '{cmd}'{hint}"))
             }
             _ => usage(),
@@ -2561,184 +2490,24 @@ fn explain_wasm(
 #[cfg(not(target_family = "wasm"))]
 use shiki_compiler::compiler_host::native::explain_copies;
 
-/// Invalid arguments. Without any argument print the whole usage; otherwise
+/// Invalid arguments. Without any argument print the overview; otherwise
 /// only the usage lines of the command, so the error stays readable.
 fn usage() -> ExitCode {
     let Some(cmd) = env::args().skip(1).find(|a| !a.starts_with('-')) else {
-        eprintln!("{HELP}");
+        eprintln!("{}", help::render_overview());
         return ExitCode::from(2);
     };
-    if !COMMANDS.contains(&cmd.as_str()) {
+    if !help::is_command(&cmd) {
         return usage_error(&format!("unknown command '{cmd}'"));
     }
     eprintln!("error: invalid arguments for shiki {cmd}");
-    let lines = command_usage(&cmd);
+    let lines = help::command_usage(&cmd);
     if !lines.is_empty() {
         eprintln!("usage:\n{lines}");
     }
     eprintln!("run `shiki --help` for usage");
     ExitCode::from(2)
 }
-
-/// The lines of HELP that show `cmd`, with their continuation lines.
-fn command_usage(cmd: &str) -> String {
-    let mut out = vec![];
-    let mut keep = false;
-    for line in HELP.lines() {
-        let body = line.trim_start().trim_start_matches("Usage: ");
-        if let Some(rest) = body.strip_prefix("shiki ") {
-            let head = rest.split_whitespace().next().unwrap_or("");
-            keep = head == cmd
-                || head.starts_with('<')
-                    && head
-                        .trim_matches(|c| c == '<' || c == '>')
-                        .split('|')
-                        .any(|c| c == cmd);
-        } else if !line.starts_with("                 ") {
-            keep = false;
-        }
-        if keep {
-            // Continuation lines stay indented under their usage line.
-            let continued = line.starts_with("                 ");
-            out.push(format!(
-                "{}{}",
-                if continued { "      " } else { "  " },
-                line.trim_start().trim_start_matches("Usage: ")
-            ));
-        }
-    }
-    out.join("\n")
-}
-
-/// Commands and options named in HELP, for close-name suggestions.
-const COMMANDS: &[&str] = &[
-    "run",
-    "check",
-    "test",
-    "prove",
-    "build",
-    "plot",
-    "wit-bindings",
-    "science",
-    "lint",
-    "doc",
-    "show",
-    "bench",
-    "debug",
-    "fuzz",
-    "guide",
-    "wasm-gc-bundle",
-    "explain",
-    "update",
-    "new",
-    "init",
-    "add",
-    "remove",
-    "publish",
-    "mirror",
-    "lock",
-    "sbom",
-    "profile",
-    "abi",
-    "compat",
-    "cache",
-    "policy",
-    "fmt",
-    "kernel",
-    "model",
-    "inspect",
-    "patch",
-    "notebook",
-    "mcp",
-    "lsp",
-    "repl",
-    "doctor",
-    "help",
-];
-const OPTIONS: &[&str] = &[
-    "--against",
-    "--app",
-    "--approve",
-    "--break",
-    "--build",
-    "--check",
-    "--check-budget",
-    "--deps",
-    "--dpi",
-    "--dry-run",
-    "--failed-tests",
-    "--fix",
-    "--force",
-    "--html",
-    "--interactive",
-    "--ipynb",
-    "--legacy",
-    "--modules",
-    "--no-cache",
-    "--port",
-    "--stdin",
-    "--stdio",
-    "--stdout",
-    "--steps",
-    "--suite",
-    "--impls",
-    "--cache-report",
-    "--compatible",
-    "--emit",
-    "--frontend",
-    "--list",
-    "--locked",
-    "--metadata",
-    "--no-dbg",
-    "--offline",
-    "--registry",
-    "--policy",
-    "--seed",
-    "--timeout-ms",
-    "--all",
-    "--filter",
-    "--warmup",
-    "--iterations",
-    "--baseline",
-    "--no-capture",
-    "--failed",
-    "--update-snapshots",
-    "--watch",
-    "--webgpu",
-    "--coverage-lcov",
-    "--junit",
-    "--lang",
-    "--explain",
-    "--release",
-    "--profile",
-    "--proof-terms",
-    "--emit-lean",
-    "--trust",
-    "--solver",
-    "--emit-certificate",
-    "--certificate",
-    "--target",
-    "--pipeline",
-    "--bindings",
-    "--wit",
-    "--world",
-    "--format",
-    "--help",
-    "--version",
-    "--verbose",
-    "--json",
-    "--lib",
-    "--name",
-    "--package",
-    "-p",
-    "--workspace",
-    "--path",
-    "--git",
-    "--tag",
-    "--rev",
-    "--branch",
-    "--subdir",
-];
 
 /// One specific line and a pointer to the full usage text.
 fn usage_error(message: &str) -> ExitCode {
@@ -4944,31 +4713,45 @@ mod tests {
 
     #[test]
     fn options_includes_every_help_and_parsed_long_flag() {
-        let bytes = HELP.as_bytes();
-        let mut i = 0;
-        while i + 2 < bytes.len() {
-            let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || bytes[i - 1] == b'-'
-                    || bytes[i - 1] == b'_');
-            if prev_ok
-                && bytes[i] == b'-'
-                && bytes[i + 1] == b'-'
-                && bytes[i + 2].is_ascii_lowercase()
-            {
-                let mut j = i + 2;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
-                    j += 1;
+        let options = help::options();
+        let mut rendered = vec![help::render_overview(), help::render_all()];
+        for &cmd in &help::COMMANDS {
+            rendered.push(help::render_command(cmd).unwrap());
+        }
+        for text in &rendered {
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i + 2 < bytes.len() {
+                let prev_ok = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'-'
+                        || bytes[i - 1] == b'_');
+                if prev_ok
+                    && bytes[i] == b'-'
+                    && bytes[i + 1] == b'-'
+                    && bytes[i + 2].is_ascii_lowercase()
+                {
+                    let mut j = i + 2;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-')
+                    {
+                        j += 1;
+                    }
+                    if j == bytes.len()
+                        || !(bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'-'
+                            || bytes[j] == b'_')
+                    {
+                        let flag = &text[i..j];
+                        assert!(
+                            options.contains(&flag),
+                            "help::options() is missing rendered help flag {flag}"
+                        );
+                    }
+                    i = j;
+                    continue;
                 }
-                let flag = &HELP[i..j];
-                assert!(
-                    OPTIONS.contains(&flag),
-                    "OPTIONS is missing HELP flag {flag}"
-                );
-                i = j;
-                continue;
+                i += 1;
             }
-            i += 1;
         }
         for flag in [
             "--against",
@@ -4980,10 +4763,11 @@ mod tests {
             "--no-dbg",
             "--stdio",
             "--webgpu",
+            "-p",
         ] {
             assert!(
-                OPTIONS.contains(&flag),
-                "OPTIONS is missing user-facing flag {flag}"
+                options.contains(&flag),
+                "help::options() is missing user-facing flag {flag}"
             );
         }
     }

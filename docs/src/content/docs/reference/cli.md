@@ -97,8 +97,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
 | `shiki doctor` | 対応機能、Stage 2 埋め込み状態（Stage 0 時は警告）、C コンパイラ、Wasmtime（51 以降）、Node.js（24.2 以降）、Z3、cvc5 を確認します。 |
-| `shiki --version [--verbose] [--format json\|--json]` | 処理系のバージョン（`--verbose` / `--json` でコミット SHA・Stage 2 埋め込み有無・実効 `primaryPipeline` も表示） |
-| `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
+| `shiki -V\|--version [--verbose] [--format json\|--json]` | 処理系のバージョン（`--verbose` / `--json` でコミット SHA・Stage 2 埋め込み有無・実効 `primaryPipeline` も表示） |
+| `shiki --help` / `shiki help` / `shiki help --all` | カテゴリ別の概要（`--all` で全コマンドの書式一覧）を表示 |
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
