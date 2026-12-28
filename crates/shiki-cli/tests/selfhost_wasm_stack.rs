@@ -1557,3 +1557,152 @@ fn default_and_stated_stacks() {
         "{out:?}"
     );
 }
+
+/// #901. The copies of guarded leaves and `i32.rotl` change the locals of a
+/// frame, and a function that was inlined takes no frame. Neither may let the
+/// engine end the guest, nor move the logical limit of 10,000 frames.
+#[test]
+fn rotations_keep_the_call_depth_and_the_stack() {
+    if !tools() {
+        return;
+    }
+    let list = |k: usize, f: &dyn Fn(usize) -> String| (0..k).map(f).collect::<String>();
+    let rot = "fn rot(x: Int, k: Int) -> Int { let v = x & 4294967295; ((v << k) | (v >> (32 - k))) & 4294967295 }\n";
+    // Rotations in the source of the recursive function itself.
+    let turn = |k: usize| {
+        format!(
+            "((n + {k} & 4294967295) << {0} | (n + {k} & 4294967295) >> {1}) & 4294967295",
+            k % 31 + 1,
+            31 - k % 31
+        )
+    };
+    let lets = |k: usize| list(k, &|i| format!("  let v{i} = {}\n", turn(i)));
+    let uses = |k: usize| list(k, &|i| format!(" ^ v{i}"));
+    // Calls that are copied into the caller of the recursion only.
+    let mix = |k: usize| {
+        list(k, &|i| {
+            format!("  let v{i} = rot(n + {i}, {})\n", i % 31 + 1)
+        })
+    };
+    let tiny = "fn f(n: Int) -> Int { if n == 0 { 0 } else { 1 + f(n - 1) } }";
+    let entered = |k: usize, f: &str| {
+        format!(
+            "{rot}{f}\nfn enter(n: Int) -> Int {{\n{}  let r = f(n)\n  r{}\n}}",
+            mix(k),
+            uses(k)
+        )
+    };
+    // The other frames beside the n + 1 of `f(n)`: `main`, `enter`, `rot`.
+    let cases = [
+        (
+            "one rotation",
+            format!(
+                "fn f(n: Int) -> Int {{ if n == 0 {{ 1 }} else {{ {} ^ f(n - 1) }} }}",
+                turn(6)
+            ),
+            "f",
+            1,
+        ),
+        (
+            "24 live rotations in one block",
+            format!(
+                "fn f(n: Int) -> Int {{\n  if n == 0 {{ return 1 }}\n{}  let r = f(n - 1)\n  r{}\n}}",
+                lets(24),
+                uses(24)
+            ),
+            "f",
+            1,
+        ),
+        (
+            "64 live rotations across blocks",
+            format!(
+                "fn f(n: Int) -> Int {{\n{}  let r = if n == 0 {{ 1 }} else {{ f(n - 1) }}\n  r{}\n}}",
+                lets(64),
+                uses(64)
+            ),
+            "f",
+            1,
+        ),
+        (
+            "50 copies around the recursion",
+            entered(50, tiny),
+            "enter",
+            2,
+        ),
+        (
+            "copies around rotations and calls",
+            entered(
+                50,
+                &format!(
+                    "fn f(n: Int) -> Int {{\n  let a = rot(n, 7)\n{}  let r = if n == 0 {{ 1 }} else {{ f(n - 1) }}\n  r ^ a{}\n}}",
+                    lets(8),
+                    uses(8)
+                ),
+            ),
+            "enter",
+            3,
+        ),
+        // The last frame is a leaf that could be copied, but for its caller.
+        (
+            "a rotation at the limit",
+            format!(
+                "{rot}fn f(n: Int) -> Int {{ if n == 0 {{ rot(9, 7) }} else {{ 1 + f(n - 1) }} }}"
+            ),
+            "f",
+            2,
+        ),
+    ];
+    each(&cases, |(name, items, call, others)| {
+        // 9,999 and 10,000 frames, then one too many.
+        let last = 9999 - others;
+        let depths = [1, 100, 2500, 5000, 7500, last - 1, last, last + 1];
+        let body = list(depths.len(), &|i| {
+            format!("  println({call}({}))\n", depths[i])
+        });
+        let engine = Engine::new(&program(items, &body));
+        let reference = shiki(engine.dir.path(), true, &["run", "main.shiki"]);
+        let reference = String::from_utf8(reference.stdout).unwrap();
+        let expected: Vec<_> = reference.lines().collect();
+        // `start`, the depths within the limit and the cleanup.
+        assert_eq!(expected.len(), depths.len() + 1, "{name}: {reference}");
+        for seed in stages() {
+            for target in TARGETS {
+                engine.build(seed, target);
+                let small = if target == "wasm-gc" {
+                    2 << 20
+                } else {
+                    128 << 10
+                };
+                for stack in [
+                    None,
+                    Some(small),
+                    Some(3 << 20),
+                    Some(8 << 20),
+                    Some(64 << 20),
+                ] {
+                    let out = engine.run(target, stack);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let at = format!("{name} {target} stage0={seed} {stack:?}: {stdout} {stderr}");
+                    assert_eq!(out.status.code(), Some(1), "{at}");
+                    assert_eq!(stderr.matches("SHK-R005").count(), 1, "{at}");
+                    assert!(stderr.contains("call depth limit exceeded"), "{at}");
+                    assert!(!ENGINE.iter().any(|e| stderr.contains(e)), "{at}");
+                    // A small stack stops earlier, but with the same results.
+                    let lines: Vec<_> = stdout.lines().collect();
+                    assert_eq!(lines.last(), expected.last(), "{at}");
+                    assert!(lines.len() > 2, "{at}");
+                    assert_eq!(
+                        lines[..lines.len() - 1],
+                        expected[..lines.len() - 1],
+                        "{at}"
+                    );
+                    // Stage 0 shifts in a function, which takes a frame more.
+                    if stack == Some(64 << 20) && !seed {
+                        assert_eq!(lines, expected, "{at}");
+                    }
+                }
+            }
+        }
+    });
+}
