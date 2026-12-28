@@ -786,3 +786,46 @@ fn registers_manifest_and_source_watchers_when_supported() {
     c.send(json!({"id":req["id"],"result":null}));
     c.finish();
 }
+
+/// #909. The editor must resolve both names of a file of a dependency.
+#[test]
+fn dependency_submodules_resolve_in_any_import_order() {
+    let manifest =
+        |name: &str| format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2026'\n");
+    for imports in [
+        "import a.plate as p\nimport a.journal as k\n",
+        "import a.journal as k\nimport a.plate as p\n",
+    ] {
+        let Some(mut c) = client(false) else { return };
+        c.write("a/shiki.toml", &manifest("a"));
+        c.write("a/src/lib.shiki", "pub import plate.{two}\n");
+        c.write("a/src/journal.shiki", "pub fn one() -> Int { 1 }\n");
+        c.write(
+            "a/src/plate.shiki",
+            "import journal as j\npub fn two() -> Int { j.one() + 1 }\n",
+        );
+        c.write(
+            "b/shiki.toml",
+            &format!("{}[dependencies]\na = {{ path = '../a' }}\n", manifest("b")),
+        );
+        // The root package also has a module with the local name.
+        c.write("b/src/journal.shiki", "pub fn other() -> Int { 3 }\n");
+        let src = format!(
+            "{imports}import journal\npub fn three() -> Int {{ p.two() + k.one() + journal.other() }}\n"
+        );
+        c.write("b/src/plot.shiki", &src);
+        c.write("b/src/lib.shiki", "pub import plot.{three}\n");
+        c.uri = c.url("b/src/plot.shiki");
+        c.open(&src);
+        assert_eq!(c.report(1)["diagnostics"], json!([]), "{imports}");
+        for (name, file) in [
+            ("two()", "a/src/plate.shiki"),
+            ("one()", "a/src/journal.shiki"),
+            ("other()", "b/src/journal.shiki"),
+        ] {
+            let found = c.ask("definition", &src, name, "");
+            assert_eq!(found["result"]["uri"], c.url(file), "{imports}: {found}");
+        }
+        c.finish();
+    }
+}

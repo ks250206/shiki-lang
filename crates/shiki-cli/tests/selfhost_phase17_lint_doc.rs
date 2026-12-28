@@ -1534,3 +1534,271 @@ fn stage2_doc_succeeds_for_every_public_std_module() {
         failures.join("\n")
     );
 }
+
+fn manifest(name: &str, dependencies: &str) -> String {
+    let package =
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    if dependencies.is_empty() {
+        package
+    } else {
+        format!("{package}\n[dependencies]\n{dependencies}")
+    }
+}
+
+/// Run a command that must succeed, and return its standard output.
+fn succeed(out: Output, what: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{what} failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    let items = list.as_array().unwrap().iter();
+    items.map(|x| x["name"].as_str().unwrap()).collect()
+}
+
+/// #909. A file of a dependency has one name inside its package (`journal`)
+/// and another outside it (`a.journal`). Either can come first.
+#[test]
+fn stage2_lint_and_doc_resolve_dependency_submodules_in_any_import_order() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 dependency submodule test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_pkg(
+        &root.join("a"),
+        &manifest("a", ""),
+        &[
+            // The unused binding would be a warning in a linted file.
+            (
+                "journal.shiki",
+                "pub fn one() -> Int {\n  let idle = 2\n  1\n}\n",
+            ),
+            (
+                "plate.shiki",
+                "import journal as j\n\npub fn two() -> Int {\n  j.one() + 1\n}\n",
+            ),
+            ("lib.shiki", "pub import plate.{two}\n"),
+        ],
+    );
+    let three = "pub fn three() -> Int {\n  let dead = 1\n  p.two() + k.one()\n}\n";
+    let mut docs = Vec::new();
+    for imports in [
+        "import a.plate as p\nimport a.journal as k\n",
+        "import a.journal as k\nimport a.plate as p\n",
+    ] {
+        write_pkg(
+            &root.join("b"),
+            &manifest("b", "a = { path = \"../a\" }\n"),
+            &[
+                (
+                    "lib.shiki",
+                    "import x.plot as q\n\npub import a.{two}\npub import a.journal.{one}\n\npub fn five() -> Int {\n  q.three()\n}\n",
+                ),
+                ("x/plot.shiki", &format!("{imports}\n{three}")),
+            ],
+        );
+        succeed(run_stage2(root, &stage, &["check", "b"]), "check");
+
+        // The only finding is the unused binding of `b`, once.
+        for out in [
+            run_stage2(root, &stage, &["lint", "b", "--format", "json"]),
+            run_stage0(root, &["lint", "b", "--format", "json"]),
+        ] {
+            assert_eq!(out.status.code(), Some(1), "{imports}: {out:?}");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let found: Vec<_> = report["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|f| f["diagnostics"].as_array().unwrap())
+                .map(|d| (d["code"].as_str().unwrap(), d["message"].as_str().unwrap()))
+                .collect();
+            assert_eq!(found.len(), 1, "{imports}: {report}");
+            assert!(found[0].1.contains("dead"), "{imports}: {report}");
+        }
+
+        let json = succeed(
+            run_stage2(root, &stage, &["doc", "b", "--format", "json"]),
+            "doc",
+        );
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(names(&doc["functions"]), ["lib.five", "x.plot.three"]);
+        assert_eq!(names(&doc["reexports"]), ["lib.two", "lib.one"]);
+        let homes: Vec<_> = doc["reexports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["from"].as_str().unwrap(),
+                    r["declaredIn"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(homes, [("a", "a.plate"), ("a.journal", "a.journal")]);
+        let seed = succeed(run_stage0(root, &["doc", "b", "--format", "json"]), "doc");
+        let seed: Value = serde_json::from_str(&seed).unwrap();
+        assert_eq!(doc["functions"], seed["functions"]);
+        assert_eq!(names(&doc["reexports"]), names(&seed["reexports"]));
+
+        let text = succeed(run_stage2(root, &stage, &["doc", "b"]), "doc");
+        for title in ["lib.two", "lib.one", "lib.five", "x.plot.three"] {
+            let heading = format!("## `{title}`");
+            assert_eq!(text.matches(&heading).count(), 1, "{heading}: {text}");
+        }
+        docs.push((json, text));
+    }
+    assert_eq!(
+        docs[0], docs[1],
+        "the import order must not change the docs"
+    );
+
+    // A module that is missing in the dependency is still an error, even if
+    // the root package has one with that name.
+    fs::write(
+        root.join("b/src/util.shiki"),
+        "pub fn n() -> Int {\n  1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("a/src/plate.shiki"),
+        "import util\n\npub fn two() -> Int {\n  util.n()\n}\n",
+    )
+    .unwrap();
+    for command in ["lint", "doc"] {
+        let out = run_stage2(root, &stage, &[command, "b/src/x/plot.shiki"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command}: {err}");
+        assert!(
+            err.contains("plate.shiki:1:8: error[SHK-I002]: cannot import 'util': not found"),
+            "{command}: {err}"
+        );
+    }
+}
+
+/// Nested, transitive, renamed and repeated dependencies, whose modules share
+/// names with each other and with the root package (#909).
+#[test]
+fn stage2_lint_and_doc_keep_the_modules_of_each_package_apart() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 package identity test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_pkg(
+        &root.join("base"),
+        &manifest("base", ""),
+        &[
+            (
+                "lib.shiki",
+                "pub import sub.deep.leaf.{leaf}\npub import util.{Count}\n",
+            ),
+            ("util.shiki", "pub struct Count {\n  pub n: Int,\n}\n"),
+            ("sub/peer.shiki", "pub fn peer() -> Int {\n  10\n}\n"),
+            (
+                "sub/deep/leaf.shiki",
+                "module sub.deep.leaf\n\nimport sub.peer\nimport util as u\n\npub fn leaf() -> u.Count {\n  u.Count { n: peer.peer() }\n}\n",
+            ),
+        ],
+    );
+    write_pkg(
+        &root.join("text"),
+        &manifest("text", ""),
+        &[(
+            "lib.shiki",
+            "/// Only `mid` depends on this package.\npub struct Deep {\n  pub v: Int,\n}\n\npub fn make() -> Result[Deep, Int] {\n  Ok(Deep { v: 100 })\n}\n",
+        )],
+    );
+    // Another package under the same alias `util`.
+    write_pkg(
+        &root.join("number"),
+        &manifest("number", ""),
+        &[("lib.shiki", "pub fn make() -> Int {\n  1000\n}\n")],
+    );
+    write_pkg(
+        &root.join("side"),
+        &manifest("side", "util = { path = \"../number\" }\n"),
+        &[(
+            "lib.shiki",
+            "import util\n\npub fn side() -> Int {\n  util.make()\n}\n",
+        )],
+    );
+    write_pkg(
+        &root.join("mid"),
+        &manifest(
+            "mid",
+            "below = { path = \"../base\" }\nutil = { path = \"../text\" }\n",
+        ),
+        &[(
+            "lib.shiki",
+            "import below\nimport below.sub.peer\nimport util\n\npub import util.{Deep}\n\npub fn total() -> Int {\n  below.leaf().n + peer.peer()\n}\n\npub fn deep() -> Result[Deep, Int] {\n  util.make()\n}\n",
+        )],
+    );
+    let main = "import util\nimport sub.peer\nimport first.lib as f\nimport first.sub.peer as p\nimport mid\nimport second.sub.deep.leaf as l\nimport side\n\npub import first.lib.{leaf}\npub import mid.{Deep, total}\n\npub fn deep() -> Result[Deep, Int] {\n  mid.deep()\n}\n\npub fn all() -> Int {\n  f.leaf().n + p.peer() + l.leaf().n + mid.total() + side.side() + peer.peer().byte_len() + util.name().byte_len()\n}\n";
+    write_pkg(
+        &root.join("app"),
+        &manifest(
+            "app",
+            "first = { path = \"../base\" }\nmid = { path = \"../mid\" }\nsecond = { path = \"../base\" }\nside = { path = \"../side\" }\n",
+        ),
+        &[
+            ("main.shiki", main),
+            // The names of two modules of `base`, with other types.
+            (
+                "sub/peer.shiki",
+                "pub fn peer() -> String {\n  \"app\"\n}\n",
+            ),
+            ("util.shiki", "pub fn name() -> String {\n  \"app\"\n}\n"),
+        ],
+    );
+    succeed(run_stage2(root, &stage, &["check", "app"]), "check");
+    for out in [
+        run_stage2(root, &stage, &["lint", "app"]),
+        run_stage0(root, &["lint", "app"]),
+    ] {
+        assert_eq!(succeed(out, "lint"), "");
+    }
+    let json = succeed(
+        run_stage2(root, &stage, &["doc", "app", "--format", "json"]),
+        "doc",
+    );
+    let doc: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        names(&doc["functions"]),
+        ["main.deep", "main.all", "sub.peer.peer", "util.name"]
+    );
+    assert_eq!(
+        names(&doc["reexports"]),
+        ["main.leaf", "main.Deep", "main.total"]
+    );
+    let homes: Vec<_> = doc["reexports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["declaredIn"].as_str().unwrap())
+        .collect();
+    assert_eq!(homes, ["second.sub.deep.leaf", "util", "mid"]);
+    // No output has the resolver's `#id` for a package that `app` cannot name.
+    assert!(!json.contains('#'), "{json}");
+    assert!(json.contains("Result[util."), "{json}");
+
+    // The message of a warning has the same names.
+    fs::write(
+        root.join("app/src/main.shiki"),
+        "import mid\n\npub fn run() -> Int {\n  mid.deep()\n  1\n}\n",
+    )
+    .unwrap();
+    let out = run_stage2(root, &stage, &["lint", "app/src/main.shiki"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(err.matches("[SHK-").count(), 1, "{err}");
+    assert!(!err.contains('#'), "{err}");
+}

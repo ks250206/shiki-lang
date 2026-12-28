@@ -353,6 +353,45 @@ impl Project {
             None => (from, import.into()),
         }
     }
+
+    /// The key of the entry for `resolve.load_with`. It carries the
+    /// dependency edges of every package, without which the resolver compares
+    /// imports with keys as text. The root package has the empty id, including
+    /// for back edges.
+    fn entry_key(&self) -> String {
+        let owner = |id: usize| match id {
+            0 => String::new(),
+            _ => id.to_string(),
+        };
+        let mut edges = Vec::new();
+        for (from, package) in self.packages.iter().enumerate() {
+            for (alias, &to) in &package.deps {
+                edges.push(format!("{}:{alias}={}", owner(from), owner(to)));
+            }
+        }
+        if edges.is_empty() {
+            "@".into()
+        } else {
+            format!("@\0{}", edges.join(","))
+        }
+    }
+
+    /// The one key of `module` of package `id`, however its importers spell
+    /// it. A direct dependency goes by its alias in the root package. No
+    /// source can write the `#id` of any other package, which `user_names`
+    /// turns into an alias.
+    #[cfg(not(target_family = "wasm"))]
+    fn module_key(&self, id: usize, module: &str) -> String {
+        if id == 0 {
+            return module.to_owned();
+        }
+        let path = match self.packages[0].deps.iter().rfind(|(_, to)| **to == id) {
+            Some((alias, _)) if module == "lib" => alias.clone(),
+            Some((alias, _)) => format!("{alias}.{module}"),
+            None => format!("#{id}.{module}"),
+        };
+        format!("{path}\0{module}#{id}")
+    }
 }
 
 const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--stdin | --watch] [-- ARG...]
@@ -3132,11 +3171,11 @@ fn gather_analysis_modules(
     let entry_key = if project.source.is_some() && entry_path.starts_with("std.") {
         entry_path.to_owned()
     } else {
-        "@".to_owned()
+        project.entry_key()
     };
     let mut inputs = vec![(entry_key.clone(), entry_path.to_owned(), entry_source)];
     let mut modules = BTreeMap::new();
-    if entry_key != "@" {
+    if !entry_key.starts_with('@') {
         modules.insert((0usize, entry_key), 0usize);
     }
     let mut pending: Vec<_> = project
@@ -3220,10 +3259,10 @@ fn gather_analysis_modules(
             (display, content)
         };
         let Ok(content) = content else { continue };
-        let key = if id == 0 || name.starts_with("std.") {
+        let key = if name.starts_with("std.") {
             name
         } else {
-            format!("{name}\0{module}#{id}")
+            project.module_key(id, &module)
         };
         modules.insert((id, module), inputs.len());
         inputs.push((key, path_display, content));
@@ -3305,26 +3344,7 @@ fn load_snapshot(
         package = id;
     }
     if let Some(r) = report.as_deref_mut() {
-        // resolve.load_with reads dependency edges from the entry key.
-        // The root package has the empty id, including for back edges.
-        let owner = |id: usize| {
-            if id == 0 {
-                String::new()
-            } else {
-                id.to_string()
-            }
-        };
-        let mut edges = Vec::new();
-        for (from, package) in project.packages.iter().enumerate() {
-            for (alias, &to) in &package.deps {
-                edges.push(format!("{}:{alias}={}", owner(from), owner(to)));
-            }
-        }
-        r.modules.push(if edges.is_empty() {
-            "@".into()
-        } else {
-            format!("@\0{}", edges.join(","))
-        });
+        r.modules.push(project.entry_key());
         r.original.push((sources[0].0.clone(), source.clone()));
     }
     #[cfg(not(target_family = "wasm"))]

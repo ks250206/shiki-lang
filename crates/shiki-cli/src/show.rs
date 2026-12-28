@@ -183,41 +183,12 @@ fn snapshot(name: &str) -> Result<Scope> {
         for (i, m) in imports.iter().enumerate() {
             source.push_str(&format!("import {m} as lookup{i}\n"));
         }
-        let mut modules = gather_analysis_modules(&project, "<show>", source);
-        // A dependency's own 'import util' must not bind a sibling package's
-        // util. Use the package edges and canonical identities of cli.gather.
-        let mut edges = Vec::new();
-        for (id, pkg) in project.packages.iter().enumerate() {
-            let from = if id == 0 {
-                String::new()
-            } else {
-                id.to_string()
-            };
-            for (alias, to) in &pkg.deps {
-                edges.push(format!("{from}:{alias}={to}"));
-            }
-        }
-        if !edges.is_empty() {
-            modules[0].key = format!("@\0{}", edges.join(","));
-            for m in modules.iter_mut().skip(1) {
-                let Some((_, tag)) = m.key.split_once('\0') else {
-                    continue;
-                };
-                let Some((local, id)) = tag.rsplit_once('#') else {
-                    continue;
-                };
-                let path = match id.parse::<usize>().ok().and_then(|i| aliases.get(&i)) {
-                    Some(alias) if local == "lib" => alias.to_string(),
-                    Some(alias) => format!("{alias}.{local}"),
-                    None => {
-                        // Keep distinct resolver keys even for dependencies
-                        // that use the same alias in different packages.
-                        let key = format!("#{id}.{local}");
-                        transitive.insert(key.clone(), project.user_names(&key));
-                        key
-                    }
-                };
-                m.key = format!("{path}\0{tag}");
+        let modules = gather_analysis_modules(&project, "<show>", source);
+        for m in &modules {
+            // A module of a dependency that the root package does not name.
+            let path = m.key.split('\0').next().unwrap();
+            if path.starts_with('#') {
+                transitive.insert(path.to_owned(), project.user_names(path));
             }
         }
         modules

@@ -140,13 +140,19 @@ impl Server {
                 };
                 let (id, module) = project.resolve(from, &name);
                 if let Some(&index) = seen.get(&(id, module.clone())) {
+                    // `resolve.build_package_tables` reads another spelling
+                    // together with the package that uses it.
+                    let importer = if from == 0 {
+                        String::new()
+                    } else {
+                        from.to_string()
+                    };
+                    let alias = format!("alias={name}#{importer}");
                     let key = &mut modules[index].key;
-                    if key.split('\0').next() != Some(&name)
-                        && !key
-                            .split('\0')
-                            .any(|s| s.strip_prefix("alias=") == Some(&name))
+                    if key.split('\0').next() != Some(&name) && !key.split('\0').any(|s| s == alias)
                     {
-                        key.push_str(&format!("\0alias={name}"));
+                        key.push('\0');
+                        key.push_str(&alias);
                     }
                     continue;
                 }

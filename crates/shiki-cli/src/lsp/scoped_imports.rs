@@ -5,21 +5,27 @@ use super::*;
 use shiki_compiler::stage2_query::{AnalysisModuleInput, AnalysisResponse, SourceLoc};
 
 fn package(key: &str) -> Option<&str> {
-    key.split('\0').nth(1)?.rsplit_once('#').map(|(_, id)| id)
+    let tag = key.split('\0').nth(1)?;
+    // A module of the root package has no tag but those of its aliases.
+    if tag.starts_with("alias=") {
+        return None;
+    }
+    tag.rsplit_once('#').map(|(_, id)| id)
 }
 
 pub(super) fn resolve(modules: &[AnalysisModuleInput], from: usize, path: &str) -> Option<usize> {
     let owner = package(&modules[from].key);
-    modules
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            m.key
-                .split('\0')
-                .any(|k| k.strip_prefix("alias=").unwrap_or(k) == path)
-        })
-        .min_by_key(|(_, m)| package(&m.key) != owner)
-        .map(|(file, _)| file)
+    // As in compiler/resolve.shiki, a spelling of this package comes first.
+    let alias = format!("alias={path}#{}", owner.unwrap_or_default());
+    let named = |m: &AnalysisModuleInput| m.key.split('\0').any(|k| k == alias);
+    modules.iter().position(named).or_else(|| {
+        modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.key.split('\0').next() == Some(path))
+            .min_by_key(|(_, m)| package(&m.key) != owner)
+            .map(|(file, _)| file)
+    })
 }
 
 #[derive(Default)]
@@ -47,7 +53,8 @@ pub(super) fn qualify(modules: &mut [AnalysisModuleInput]) -> Prefixes {
             continue;
         };
         let imports = crate::imports::parse_imports(&m.source).unwrap_or_default();
-        let (tokens, _) = shiki_syntax::lex_recovering(&m.source);
+        let (mut tokens, _) = shiki_syntax::lex_recovering(&m.source);
+        tokens.retain(|t| t.kind != shiki_syntax::Kind::Trivia);
         let starts = tokens
             .windows(2)
             .filter(|w| w[0].text(&m.source) == "import")
