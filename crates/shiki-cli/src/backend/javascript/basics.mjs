@@ -3,15 +3,31 @@ const textLimit = 1048576;
 // A replacement or a case conversion follows its input (ADR 0221): 16 MiB.
 // The WasmGC host of WebGPU sets 1 MiB.
 let mappedLimit = 16777216;
+// What the last few long texts measure, the most recent first. One operation
+// reads at most four: a text, a pattern, a replacement and the result.
+function recall(entries, text) {
+  for (let i = 0; i < entries.length; i++) {
+    const found = entries[i];
+    if (found.text !== text) continue;
+    // An equal text takes the place: comparing two objects reads them all.
+    found.text = text;
+    for (let k = i; k > 0; k--) entries[k] = entries[k - 1];
+    entries[0] = found;
+    return found;
+  }
+}
+function remember(entries, text, value) {
+  entries.unshift({ text, value });
+  if (entries.length > 4) entries.pop();
+  return value;
+}
 // The UTF-8 length of s, as TextEncoder would encode it (a lone surrogate
 // becomes U+FFFD, three bytes), without allocating the encoding. A search in
-// the Core prelude asks for it at every match, so keep the size of the last
-// long text.
-let sizedText = "", sizedBytes = 0;
+// the Core prelude asks for the sizes of its text and pattern at every match.
+const sizedTexts = [];
 function textSize(s) {
   const n = s.length;
-  // An equal text becomes the last one: comparing two objects reads them all.
-  if (n >= 256 && s === sizedText) { sizedText = s; return sizedBytes; }
+  if (n >= 256) { const known = recall(sizedTexts, s); if (known) return known.value; }
   let size = n;
   for (let i = 0; i < n; i++) {
     const c = s.charCodeAt(i);
@@ -20,7 +36,7 @@ function textSize(s) {
     else if (c <= 0xdbff && c >= 0xd800 && i + 1 < n && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { size += 2; i++; }
     else size += 2;
   }
-  if (n >= 256) { sizedText = s; sizedBytes = size; }
+  if (n >= 256) remember(sizedTexts, s, size);
   return size;
 }
 function checkedText(s, span) {

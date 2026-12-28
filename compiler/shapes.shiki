@@ -249,7 +249,7 @@ fn reserve(table: Table, g: resolve.Globals, t: Ty) -> Table {
   if let Ty.TyDyn(r) = t {
     // No module declares the standard trait `Error`. Its objects get a table of
     // their own, like an instance of a generic trait.
-    let plain = r.args.is_empty() && (r.name != "Error" || resolve.traits(g, r.name).is_empty())
+    let plain = r.args.is_empty() && (r.name != resolve.standard_error(g) || resolve.traits(g, r.name).is_empty())
     return if plain { table } else { trait_instance(table, r) }
   }
   let name = heap_key(table, t)

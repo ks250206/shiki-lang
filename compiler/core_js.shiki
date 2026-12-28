@@ -961,9 +961,10 @@ fn is_async(c: infer.Checked) -> Option[ir.Span] {
 }
 
 // The lowering drops the measure of a recursive function, which runs at each
-// call. A driver that has another backend refuses the program with this
-// problem. The measure of an enum value, or in a ghost function, is a proof.
-pub fn measured(c: infer.Checked) -> Option[resolve.Problem] {
+// call. Refuse such a program: another backend checks it, and a package that
+// only Stage 2 accepts must not run without the check. The measure of an enum
+// value, or in a ghost function, is a proof.
+fn measured(c: infer.Checked) -> Option[resolve.Problem] {
   for md in c.g.modules {
     for f in md.program.functions.concat(md.program.impls.iter().flat_map(fn(i: ast.Impl) { i.methods }).collect()) {
       let id = match f.measure {
@@ -973,7 +974,7 @@ pub fn measured(c: infer.Checked) -> Option[resolve.Problem] {
       let span = md.program.arena[id].span
       let at = resolve.Loc { file: md.file, start: span.start, end: span.end }
       if c.types.contains((at, types.Ty.TyInt)) {
-        return Some(reject(unsupported(ir.Span { file: at.file, start: at.start, end: at.end }, "contract")))
+        return Some(reject(unsupported(ir.Span { file: at.file, start: at.start, end: at.end }, "decreases of a function")))
       }
     }
   }
@@ -1068,6 +1069,9 @@ pub fn configured(sources: Array[(String, String)], files: Array[(String, String
 pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
+  }
+  if let Some(d) = measured(checked) {
+    return Err(d)
   }
   let pkg = hir.selected(checked, features.js())?
   // A public JS entry may receive a larger argument than any local caller.
@@ -1189,7 +1193,7 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
     assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
   }
   let down = "fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n) } }\n"
-  assert measured(check.check_package([("@", down)]).unwrap()).unwrap().message.ends_with("contract")
+  assert measured(check.check_package([("@", down)]).unwrap()).unwrap().message.ends_with("decreases of a function")
   assert measured(check.check_package([("@", "ghost " + down)]).unwrap()) == None
 }
 

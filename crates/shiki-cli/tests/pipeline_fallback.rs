@@ -1527,3 +1527,213 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[cfg(shiki_embedded_stage2)]
+const TARGETS: [&str; 5] = ["native", "js", "wasm", "wasip2", "wasm-gc"];
+
+/// An impl of `Error` that disagrees with the trait is a type error before any
+/// backend sees it, also in a package that only Stage 2 accepts.
+#[cfg(shiki_embedded_stage2)]
+#[test]
+fn an_invalid_impl_of_error_is_a_type_error_on_every_target() {
+    let named = "trait Named[T] { fn name(self: Self, x: T) -> String }\nimpl Named[Int] for A { fn name(self: Self, x: Int) -> String { \"n\" } }\nfn call(e: dyn Named[Int]) -> String { e.name(1) }\n";
+    let object = "fn show(e: dyn Error) -> String { e.message() }\n";
+    let dir = tempdir().unwrap();
+    // The host words its own check of an ordinary file differently.
+    for (methods, message) in [
+        (
+            "fn message(self: Self) -> String { \"m\" }\n  fn source(self: Self) -> Int { 1 }",
+            "method 'source' must",
+        ),
+        (
+            "fn message(self: Self) -> Int { 1 }",
+            "method 'message' must",
+        ),
+        (
+            "fn source(self: Self) -> Option[String] { None }",
+            "missing method 'message'",
+        ),
+    ] {
+        for (more, main) in [
+            ("", "1"),
+            (object, "show(A { x: 1 })"),
+            (named, "call(A { x: 1 })"),
+        ] {
+            let source = format!(
+                "struct A {{ x: Int }}\n{more}impl Error for A {{\n  {methods}\n}}\nfn main() effects {{ Console }} {{ println({main}) }}\n"
+            );
+            fs::write(dir.path().join("main.shiki"), source).unwrap();
+            let mut runs = vec![shiki(dir.path(), &["check", "@", "--format=json"], &[])];
+            for target in TARGETS {
+                runs.push(shiki(
+                    dir.path(),
+                    &["run", "@", "--target", target, "--format=json"],
+                    &[],
+                ));
+            }
+            for run in runs {
+                assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{more}");
+                let d: Value = serde_json::from_str(&run.stderr).unwrap();
+                assert_eq!(d["code"], "SHK-T007", "{d}");
+                assert!(d["message"].as_str().unwrap().contains(message), "{d}");
+            }
+        }
+    }
+}
+
+/// The default `source` of `Error` shares its name with a common field.
+#[cfg(shiki_embedded_stage2)]
+#[test]
+fn a_field_named_source_keeps_the_default_of_error() {
+    let source = r#"struct Fault { source: String }
+impl Error for Fault { fn message(self: Self) -> String { "fault " + self.source } }
+fn bound[E: Error](e: E) -> Option[String] { e.source() }
+fn main() effects { Console } {
+  let fault = Fault { source: "disk" }
+  println((fault.message(), fault.source, fault.source(), bound(fault)))
+  let e: dyn Error = fault
+  println((e.message(), e.source()))
+}
+"#;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    for target in TARGETS {
+        for pipeline in ["auto", "core"] {
+            let run = shiki(
+                dir.path(),
+                &["run", "@", "--target", target, "--pipeline", pipeline],
+                &[],
+            );
+            assert_eq!(run.status, 0, "{target}: {}", run.stderr);
+            assert_eq!(
+                run.stdout, "(\"fault disk\", \"disk\", None, None)\n(\"fault disk\", None)\n",
+                "{target}"
+            );
+        }
+    }
+}
+
+/// A declaration of `Error` hides the standard trait in its own module only.
+/// The entry also needs the standard one when it converts an object to it.
+#[cfg(shiki_embedded_stage2)]
+#[test]
+fn an_error_of_one_module_leaves_the_standard_trait_to_the_others() {
+    const FAULT: &str = r#"pub trait Coded: Error { fn code(self: Self) -> Int }
+pub struct Fault { pub x: Int }
+impl Error for Fault { fn message(self: Self) -> String { "fault" } }
+impl Coded for Fault { fn code(self: Self) -> Int { self.x } }
+pub fn show(e: dyn Error) -> String { e.message() + "/" + e.source().unwrap_or("-") }
+pub fn coded(x: Int) -> dyn Coded { Fault { x } }
+pub fn text() -> String { show(coded(1)) }
+"#;
+    let uses = "trait Error { fn code(self: Self) -> Int }\nstruct Own { x: Int }\nimpl Error for Own { fn code(self: Self) -> Int { 7 } }\nfn own(e: dyn Error) -> Int { e.code() }\n";
+    let main = |body: &str| format!("fn main() effects {{ Console }} {{ println({body}) }}\n");
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("fault.shiki"), FAULT).unwrap();
+    fs::write(
+        dir.path().join("local.shiki"),
+        format!("import fault\n{uses}pub fn text() -> String {{ fault.show(fault.coded(own(Own {{ x: 1 }}))) }}\n"),
+    )
+    .unwrap();
+    for (entry, expected) in [
+        (
+            format!(
+                "import fault\nstruct Error {{ x: Int }}\n{}",
+                main("(fault.text(), Error { x: 1 }.x)")
+            ),
+            "(\"fault/-\", 1)\n",
+        ),
+        (
+            format!(
+                "import fault\nenum Error {{ Bad }}\n{}",
+                main("fault.show(fault.coded(2))")
+            ),
+            "fault/-\n",
+        ),
+        (
+            format!(
+                "import fault\n{uses}{}",
+                main(
+                    "(own(Own { x: 1 }), fault.show(fault.coded(2)), fault.Fault { x: 3 }.message())"
+                )
+            ),
+            "(7, \"fault/-\", \"fault\")\n",
+        ),
+        // A module between the two, whose entry uses the standard trait.
+        (
+            format!(
+                "import local\nstruct A {{ x: Int }}\nimpl Error for A {{ fn message(self: Self) -> String {{ \"a\" }} }}\nfn show(e: dyn Error) -> String {{ e.message() }}\n{}",
+                main("(local.text(), show(A { x: 1 }))")
+            ),
+            "(\"fault/-\", \"a\")\n",
+        ),
+    ] {
+        fs::write(dir.path().join("main.shiki"), &entry).unwrap();
+        for target in TARGETS {
+            let run = shiki(
+                dir.path(),
+                &["run", "@", "--target", target, "--pipeline", "core"],
+                &[],
+            );
+            assert_eq!(run.status, 0, "{target}: {}\n{entry}", run.stderr);
+            assert_eq!(run.stdout, expected, "{target}\n{entry}");
+        }
+    }
+}
+
+/// Core JavaScript has no check for the `decreases` of a function. A package
+/// that only Stage 2 accepts has no backend that does, so it is refused.
+#[cfg(shiki_embedded_stage2)]
+#[test]
+fn javascript_never_drops_the_measure_of_a_function() {
+    let named = "trait Named[T] { fn name(self: Self, x: T) -> String }\nstruct A { x: Int }\nimpl Named[Int] for A { fn name(self: Self, x: Int) -> String { \"n\" } }\nfn call(e: dyn Named[Int]) -> String { e.name(1) }\n";
+    let down = "fn down(n: Int) -> Int decreases 1 { if n == 0 { 0 } else { down(n - 1) } }\n";
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("main.shiki");
+    let out = dir.path().join("out.mjs");
+    let json = |run: &Run| serde_json::from_str::<Value>(&run.stderr).unwrap();
+    fs::write(
+        &source,
+        format!("{named}{down}fn main() effects {{ Console }} {{ println(call(A {{ x: 1 }})); println(down(3)) }}\n"),
+    )
+    .unwrap();
+    for pipeline in ["auto", "core"] {
+        for command in ["run", "build"] {
+            let mut args = vec![
+                command,
+                "@",
+                "--target",
+                "js",
+                "--pipeline",
+                pipeline,
+                "--format=json",
+            ];
+            if command == "build" {
+                args.extend(["-o", out.to_str().unwrap()]);
+            }
+            let run = shiki(dir.path(), &args, &[]);
+            assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{args:?}");
+            let d = json(&run);
+            assert_eq!(d["code"], "SHK-B001", "{d}");
+            assert!(d["message"].as_str().unwrap().contains("decreases"), "{d}");
+            assert!(!out.exists());
+        }
+    }
+    // Any other package takes the backend that checks it. Only the object sends
+    // the second one through Stage 2 first.
+    for object in ["", "fn shown(x: dyn Display) -> String { x.to_string() }\n"] {
+        fs::write(
+            &source,
+            format!("{object}{down}fn main() effects {{ Console }} {{ println(down(3)) }}\n"),
+        )
+        .unwrap();
+        let run = shiki(
+            dir.path(),
+            &["run", "@", "--target", "js", "--format=json"],
+            &[],
+        );
+        assert_eq!(run.stdout, "");
+        assert_eq!(json(&run)["code"], "SHK-R004", "{}", run.stderr);
+        assert_eq!(route(&run).1, "legacy_fallback", "{:?}", run.trace);
+    }
+}

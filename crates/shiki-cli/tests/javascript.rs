@@ -659,26 +659,83 @@ fn main() effects { Console } {
     }
 }
 
-/// A search measures and encodes its text at every match, and an equal text
-/// may be another object. Both took minutes for 1 MB (#876).
+/// A search measures its text and pattern at every match, and reads them in
+/// turn byte by byte. Measuring or encoding a text each time took minutes for
+/// 1 MB (#876). Counts what the program encodes, which no machine changes.
 #[test]
 #[ignore = "requires Node.js 24"]
 fn searches_in_a_long_text_take_linear_time() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
+    let counter = dir.join("count.mjs");
     fs::write(
-        dir.join("search.shiki"),
-        r#"fn main() effects { Console } {
-  println("a".repeat(1048575).replacen("a", "bb", 1).byte_len())
-  println("a".repeat(1048575).replace("a", "").len())
-}
+        &counter,
+        r#"import { appendFileSync } from "node:fs";
+const encode = TextEncoder.prototype.encode;
+let units = 0;
+TextEncoder.prototype.encode = function (text) {
+  units += text?.length ?? 0;
+  return encode.call(this, text);
+};
+process.on("exit", () => appendFileSync("encoded", units + "\n"));
 "#,
     )
     .unwrap();
-    let start = std::time::Instant::now();
-    let out = success(cli(dir, &["run", "search.shiki", "--target", "js"]));
-    assert_eq!(out, "1048576\n0\n");
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    // The shipped CLI gives an ordinary file to the host without Stage 2. A
+    // trait object needs Stage 2, so `core` below is its Core JavaScript.
+    let source = r#"fn shown(x: dyn Display) -> String { x.to_string() }
+fn main() effects { Console } {
+  println(shown(7))
+  println("a".repeat(1048575).replacen("a", "bb", 1).byte_len())
+  println("a".repeat(1048575).replace("a", "").len())
+  println("a".repeat(65536).contains("a".repeat(255) + "b"))
+  println(("a".repeat(1048000) + "c".repeat(300)).find("c".repeat(300)))
+  println("\u{FEFF}a-\u{FEFF}b".split("-").iter().map(fn(x: String) { x.byte_len() }).collect())
+}
+"#;
+    let mut routes = vec!["auto", "legacy"];
+    if cfg!(shiki_embedded_stage2) {
+        routes.push("core");
+    }
+    fs::write(dir.join("program.shiki"), source).unwrap();
+    for pipeline in routes {
+        let trace = dir.join("trace.jsonl");
+        let _ = fs::remove_file(&trace);
+        let build = "build program.shiki --target js -o program.mjs --pipeline";
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .args(build.split(' ').chain([pipeline]))
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .output()
+            .unwrap();
+        success(out);
+        if cfg!(shiki_embedded_stage2) && pipeline != "legacy" {
+            let route: Value =
+                serde_json::from_str(fs::read_to_string(&trace).unwrap().trim()).unwrap();
+            assert_eq!(route["frontend"], "stage2", "{route}");
+            assert_eq!(route["actualRoute"], "core", "{route}");
+        }
+        let _ = fs::remove_file(dir.join("encoded"));
+        let start = std::time::Instant::now();
+        let out = Command::new("node")
+            .current_dir(dir)
+            .arg("program.mjs")
+            .env(
+                "NODE_OPTIONS",
+                format!("--import=file://{}", counter.display()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            success(out),
+            "7\n1048576\n0\nfalse\nSome(1048000)\n[4, 4]\n",
+            "{pipeline}"
+        );
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        let encoded = fs::read_to_string(dir.join("encoded")).unwrap();
+        let units: usize = encoded.lines().map(|n| n.parse::<usize>().unwrap()).sum();
+        assert!(units < 16 << 20, "{pipeline} encoded {units} units");
+    }
 }
 
 /// A closure literal passed to a builtin `fold` or to `Cell.update` that

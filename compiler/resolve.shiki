@@ -2802,7 +2802,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       }
       let known = !traits_in(g, home, raw).is_empty()
       // dyn_objection has rejected the built-in traits without a table.
-      if !known && q != "Display" && q != "Error" {
+      if !known && q != "Display" && q != standard_error(g) {
         if q == "Send" || q == "Sync" {
           return Err(problem("SHK-T007", at(file, n.span), "dyn requires a declared trait; Send and Sync can only follow it"))
         }
@@ -3410,7 +3410,22 @@ pub fn member_key(g: Globals, m: Int, i: ast.Impl, member: String) -> String {
 }
 
 pub fn canonical(g: Globals, m: Int, raw: String) -> String {
-  type_name(g, m, raw).unwrap_or(raw)
+  type_name(g, m, raw).unwrap_or(if raw == "Error" || raw == SHADOWED_ERROR { standard_error(g) } else { raw })
+}
+
+// The name of the standard trait `Error`. The names of the entry have no
+// prefix, so the trait has another name where the entry declares an `Error`:
+// a module that does not still means the standard one.
+pub fn standard_error(g: Globals) -> String { if g.modules[0].types.contains_key("Error") { SHADOWED_ERROR } else { "Error" } }
+
+// The standard trait in every module, for the text that `upcast` adds.
+pub const SHADOWED_ERROR: String = "Error__std"
+
+// Whether `member` of an impl is the default `source` that the parser gives an
+// impl of the standard trait `Error`. A field may have its name: no text of the
+// program declares the method, and `x.source` still reads the field.
+fn default_source(g: Globals, m: Int, i: ast.Impl, member: String) -> Bool {
+  member == "source" && i.inherited.contains(member) && canonical(g, m, interface_name(i)) == standard_error(g)
 }
 
 pub fn interfaces(g: Globals, owner: String) -> Array[String] { g.interfaces.get(owner).unwrap_or([]) }
@@ -3515,7 +3530,12 @@ fn impl_table(g: Globals) -> Result[Globals, Problem] {
 // The traits of a full name, and those that module `home` declares as `raw`.
 pub fn traits(g: Globals, name: String) -> Array[(Int, ast.Trait)] { g.traits.get(name).unwrap_or([]) }
 
-pub fn traits_in(g: Globals, home: Int, raw: String) -> Array[(Int, ast.Trait)] { traits(g, g.modules[home].prefix + raw) }
+pub fn traits_in(g: Globals, home: Int, raw: String) -> Array[(Int, ast.Trait)] {
+  traits(g, if standard(g, home, raw) { standard_error(g) } else { g.modules[home].prefix + raw })
+}
+
+// Whether `raw` means the standard trait `Error` in module `home`.
+fn standard(g: Globals, home: Int, raw: String) -> Bool { (raw == "Error" || raw == SHADOWED_ERROR) && !g.modules[home].types.contains_key(raw) }
 
 // The implementations that module `home` itself writes for its trait `raw`.
 pub fn specializations(g: Globals, home: Int, raw: String) -> Array[ast.Impl] { g.instances.get(instance_key(home, raw)).unwrap_or([]) }
@@ -3721,7 +3741,7 @@ fn orphan(g: Globals, m: Int, info: ImplInfo) -> Result[Unit, Problem] {
   let name = info.interface.replace("::", ".")
   let shown = types.show(info.receiver)
   let (home, raw) = origin(g, m, interface_name(info.source))
-  let declared = !traits_in(g, home, raw).is_empty()
+  let declared = !standard(g, home, raw) && !traits_in(g, home, raw).is_empty()
   if info.blanket {
     if home == m && declared {
       return Ok(())
@@ -3752,7 +3772,7 @@ fn orphan(g: Globals, m: Int, info: ImplInfo) -> Result[Unit, Problem] {
   let local = mentions_own(g, m, info.receiver)
   if !declared {
     // The compiler gives the built-in types their standard traits.
-    if nominal && local || !nominal && !specialized(info.source) {
+    if nominal && local || !nominal && !specialized(info.source) && !standard(g, home, raw) {
       return Ok(())
     }
     if !nominal {
@@ -3916,7 +3936,10 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     if i.derived { continue }
     let info = match describe(g, m, index) { Ok(info) => Some(info), Err(_) => None }
     if let Some(info) = info { orphan(g, m, info)? }
-    for (_, t) in traits_in(g, home, raw) {
+    // The standard trait `Error` is only among the traits of a program that uses
+    // its objects or bounds, but each impl of it must agree with it.
+    let declared = if standard(g, home, raw) { [(home, error_trait(name))] } else { traits_in(g, home, raw) }
+    for (_, t) in declared {
       for (wanted, args) in parents(g, name, match info { Some(info) => info.arguments, None => [] }, match info { Some(info) => info.receiver, None => Ty.TyOther(owner) }) {
         let found = match info { Some(info) => choices(g, info.receiver, wanted).iter().any(fn(c: Choice) { args.is_empty() || trait_arguments(c) == args }) || info.blanket && implied(g, m, info.generics, declared_bounds(i.generics, i.bounds), owner)?.contains((wanted, args)), None => implements(g, owner, wanted) }
         if !found {
@@ -3948,6 +3971,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
         // An inherited method takes precedence over a callable field too.
         // A blanket receiver has no single entry in the record table.
         if let Some(impl_info) = info {
+          if default_source(g, m, i, member) { continue }
           let records = if impl_info.blanket { g.records.values().collect() } else { match g.records.get(owner) { Some(r) => [r], None => [] } }
           for r in records {
             if !r.fields.iter().any(fn(x: FieldInfo) { x.name == member }) { continue }
@@ -4053,6 +4077,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
   let (builtins, statics) = builtin_table(used)
   let mut g = Globals { nats: Some([]), impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
   g = implementation_tables(g)
+  if modules.iter().any(names_error) { g = with_error(g) }
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
   for m in 0..<count {
@@ -4161,7 +4186,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
           Some(r) => r.fields.iter().any(fn(x: FieldInfo) { x.name == member }),
           None => false,
         }
-        if field {
+        if field && !default_source(g, m, i, member) {
           return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + shown))
         }
         let sig = signature(g, m, owner + "." + member, outer, f)?
@@ -4208,7 +4233,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.functions = g.functions.insert(name, signature(g, m, name, [], f)?)
     }
   }
-  Ok(if !g.modules[0].types.contains_key("Error") && modules.iter().any(names_error) { with_error(g) } else { g })
+  Ok(g)
 }
 
 // Whether a module writes the trait `Error` in a `dyn` type or a bound.
@@ -4227,9 +4252,14 @@ fn names_error(m: Module) -> Bool {
 
 // `Error` is the standard trait whose objects and bounds have methods of their
 // own. No module declares it, so give those calls a declaration without a
-// place in the source. Coherence has already checked the impls, and the parser
-// has given each of them the default of `source`.
+// place in the source. The parser has given each impl the default of `source`.
 fn with_error(g: Globals) -> Globals {
+  let name = standard_error(g)
+  let item = (0, error_trait(name))
+  Globals { has_traits: true, traits: grouped(g.traits, name, item), declaring: grouped(grouped(g.declaring, "message", item), "source", item), ..g }
+}
+
+fn error_trait(name: String) -> ast.Trait {
   let span = ast.Span { start: 0, end: 0 }
   let mut methods: Array[ast.Prototype] = []
   let text = TypeExpr { span, kind: TypeKind.Named(Name { text: "String", span }, []) }
@@ -4238,8 +4268,7 @@ fn with_error(g: Globals) -> Globals {
     let params = [ast.Param { name: Name { text: "self", span }, borrowed: false, once: false, mutable: false, annotation: Some(receiver), default_value: None }]
     methods = methods.push(ast.Prototype { attributes: [], no_alloc: false, name: Name { text: name, span }, generics: [], params, result: Some(result), effect_row: ast.no_effects(), bounds: [], nats: [], asynchronous: false })
   }
-  let item = (0, ast.Trait { name: Name { text: "Error", span }, generics: [], supers: [], associated: [], methods, defaults: [], visibility: ast.Visibility.Public })
-  Globals { has_traits: true, traits: grouped(g.traits, "Error", item), declaring: grouped(grouped(g.declaring, "message", item), "source", item), ..g }
+  ast.Trait { name: Name { text: name, span }, generics: [], supers: [], associated: [], methods, defaults: [], visibility: ast.Visibility.Public }
 }
 
 // A local nominal declaration takes precedence over the layout (ADR 0109).
@@ -4293,6 +4322,43 @@ fn trait_impls_have_receiver_patterns_and_do_not_overlap() {
     assert err.code == "SHK-T007" && err.message.contains(message)
   }
   assert build(base + "impl[A] Tag for Pair[A, A]" + body + "impl Tag for Pair[Int, String]" + body).is_ok()
+}
+
+@test
+fn an_impl_of_the_standard_error_agrees_with_it() {
+  let build = fn(sources: Array[(String, String)]) { globals(load(sources).unwrap()) }
+  let base = "struct S { x: Int }\n"
+  let message = "fn message(self: Self) -> String { \"\" }"
+  let objects = "fn f(e: dyn Error) -> Int { 1 }\n"
+  for (body, text) in [
+    ("fn message(self: Self) -> Int { 1 }", "method 'message' must return String"),
+    (message + "\nfn source(self: Self) -> Int { 1 }", "method 'source' must return Option[String]"),
+    ("fn source(self: Self) -> Option[String] { None }", "missing method 'message'"),
+    (message + "\nfn code(self: Self) -> Int { 1 }", "method 'code' is not declared in trait Error"),
+  ] {
+    // With and without a use that puts the trait among those of the program.
+    for more in ["", objects] {
+      let err = build([("@", base + more + "impl Error for S { " + body + " }")]).unwrap_err()
+      assert err.code == "SHK-T007" && err.message.contains(text)
+    }
+  }
+  assert build([("@", objects + "impl Error for Int { " + message + " }")]).unwrap_err().message.contains("Error is a standard trait")
+  // The default `source` leaves the name to a field; a written one does not.
+  let fault = "struct S { source: String }\n" + objects + "impl Error for S { " + message
+  assert build([("@", fault + " }")]).is_ok()
+  assert build([("@", fault + "\nfn source(self: Self) -> Option[String] { None } }")]).unwrap_err().message.contains("already a field")
+}
+
+@test
+fn an_error_of_the_entry_hides_the_standard_one_there_only() {
+  let lib = ("lib", "pub struct S { pub x: Int }\nimpl Error for S { fn message(self: Self) -> String { \"\" } }\npub fn f(e: dyn Error) -> Int { 1 }\n")
+  for (own, name) in [("", "Error"), ("struct Error { x: Int }", SHADOWED_ERROR), ("enum Error { Bad }", SHADOWED_ERROR), ("trait Error { fn code(self: Self) -> Int }", SHADOWED_ERROR)] {
+    let g = globals(load([("@", "import lib\n" + own + "\nfn main() { }"), lib]).unwrap()).unwrap()
+    assert canonical(g, 1, "Error") == name && canonical(g, 0, "Error") == "Error"
+    assert traits_in(g, 1, "Error").len() == 1 && implements(g, "lib.S", name)
+  }
+  let err = globals(load([("@", "import lib\nstruct Error { x: Int }\nfn g(e: dyn Error) -> Int { 1 }\nfn main() { }"), lib]).unwrap()).unwrap_err()
+  assert err.message == "dyn requires a trait, found type 'Error'"
 }
 
 @test

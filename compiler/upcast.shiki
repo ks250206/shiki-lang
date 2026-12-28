@@ -35,6 +35,9 @@ fn declares(c: infer.Checked, m: Int, raw: String) -> Bool { c.g.modules[m].type
 // How module `s.m` writes the declaration the checker calls `q`.
 fn spell(c: infer.Checked, s: Scope, q: String) -> (Scope, String) {
   let here = c.g.modules[s.m]
+  if q == resolve.standard_error(c.g) {
+    return (s, if declares(c, s.m, "Error") || here.selected.contains_key("Error") { resolve.SHADOWED_ERROR } else { "Error" })
+  }
   for h in 0..<c.g.modules.len() {
     let md = c.g.modules[h]
     if !q.starts_with(md.prefix) { continue }
