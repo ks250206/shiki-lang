@@ -17,12 +17,12 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 | **Cranelift JIT** | `--target jit` for `shiki run` / `shiki test` | In-process machine code | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Core IR including aggregates, views, closures, Console and plain tests. Unsupported inputs report `SHK-B001` ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)) |
 | **WASM (WASI P1)** | `--target wasm` | Single `.wasm` file | Wasmtime 51+ | Direct modules require GC, function references and exceptions. Programs bundled with `shiki.wasm` also run in Node WASI. Direct commands can use granted directories and environment names. |
 | **WASI 0.2 component** | `--target wasip2` | Single `.wasm` Component | Wasmtime 51+ | AOT only. Commands and HTTP handlers can use `wasi:http` and `wasi:sockets` subject to policy. |
-| **Wasm-GC** | `--target wasm-gc` | `.wasm` (AOT), uses `host.mjs` at run time | Node.js 24+, modern browsers, Cloudflare Workers, Deno, Bun | Experimental Core with scalars, `F64`, `Char`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup, Console, Clock and async entry points. UTF-8 strings and capability-gated `Json`, `Regex` and `Crypto` host boundaries; compute-only standard modules as described [below](#standard-library-on-wasm) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)) |
+| **Wasm-GC** | `--target wasm-gc` | `.wasm` (AOT), uses `host.mjs` at run time | Node.js 24.2+, modern browsers, Cloudflare Workers, Deno, Bun | Experimental Core with scalars, `F64`, `Char`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup, Console, Clock and async entry points. UTF-8 strings and capability-gated `Json`, `Regex` and `Crypto` host boundaries; compute-only standard modules as described [below](#standard-library-on-wasm) ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)) |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | Standalone ES module (`.mjs`), optional `.d.ts` | Node.js 24.2+, Deno, Bun, Browser | Pure compute, `Json`/`Csv`/`Toml`/`Yaml`, `exact`, `regex`, `time`, `hash`, `crypto`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, [host operations](../../guide/javascript/) including basic `Fs`, `Cli.args`, `Env`, `Random.bytes`, `Uuid.v4`, `Http.get` and `Http.request` |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / standalone binary | Metal, Vulkan, DX12 | GPU-enabled CLI and prebuilt provider for standalone builds |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES module / Wasm-GC + ES host | WebGPU with module workers and shared memory | Stage 2 Tensor, reverse-mode autodiff and inference |
 | **Playground** | Browser Wasm Interpreter | In-browser Shiki VM | Modern browsers | Pure compute plus `Plot`, `Image`, `Compress`, `Regex`, `Time`, `Exact` (no host I/O or `std.crypto` family) |
-| **Browser / Component** | `--target browser` / `component` / `wit` | ES loader + Wasm, a component or its WIT | Modern browsers, Node.js 24+, Wasmtime 51+ | Direct Shiki Core Wasm and Canonical ABI. Builds offline without rustc or Cargo. |
+| **Browser / Component** | `--target browser` / `component` / `wit` | ES loader + Wasm, a component or its WIT | Modern browsers, Node.js 24.2+, Wasmtime 51+ | Direct Shiki Core Wasm and Canonical ABI. Builds offline without rustc or Cargo. |
 | **Native FFI** | `--bindings python \| rust \| csharp` | Native library and bindings | Python / Rust / .NET | Requires stable Rust and a native linker. |
 
 Stage 2 runs eight Core IR passes before generating native, JIT, Core JS, WasmGC or direct WASI code. Each pass must produce valid IR. Set `SHIKI_OPT_DISABLE=all` for a baseline, or name specific passes, for example `SHIKI_OPT_DISABLE=inline,const-fold`. Transformations preserve checked arithmetic and cleanup order. Finite self-tail loops have special depth rules below. [ADR 0332](https://github.com/ks250206/shiki-lang/blob/main/specification/0332-stage2-core-optimization-and-runtime-cache.md) records the safety conditions and measurements. The three Wasm targets also support `array-growth`, `structured-control`, `range-facts` and `scalar-operands` ([ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)). The `data-index` pass accelerates string grouping and joins in `std.data` ([ADR 0436](https://github.com/ks250206/shiki-lang/blob/main/specification/0436-wasm-std-data-hash-indexing.md)). Other targets ignore these names. Before these passes, `refinement-elision` removes the proven checks of `newtype` and `invariant` for native, JIT and Core JS ([ADR 0404](https://github.com/ks250206/shiki-lang/blob/main/specification/0404-deterministic-refinement-elision.md)). The three Wasm targets skip it, because each function there compares its frame with the stack that is left. WebGPU, GPU and Component builds skip it too.
@@ -48,8 +48,8 @@ The table covers ordinary thread stacks. When WebAssembly Promise Integration (J
 | --- | --- | --- | --- | --- |
 | `shiki run` | all three | 256 MiB, already stated to the module | 10,000 | not needed |
 | Wasmtime 51+ | `wasm`, `wasip2` | 512 KiB | about 2,200 | `-W max-wasm-stack=N` **and** `--env SHIKI_WASM_STACK=N` |
-| Node.js 24+, main thread | `wasm-gc` | about 984 KiB, measured by `host.mjs` | about 3,000 | `node --stack-size=K`, and `stackSize: K * 1024` for `run` or `instantiate` |
-| Node.js 24+, worker | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }`, and `stackSize: (M - 1) * 1024 * 1024` |
+| Node.js 24.2+, main thread | `wasm-gc` | about 984 KiB, measured by `host.mjs` | about 3,000 | `node --stack-size=K`, and `stackSize: K * 1024` for `run` or `instantiate` |
+| Node.js 24.2+, worker | `wasm-gc` | 4 MiB | 10,000 | `resourceLimits: { stackSizeMb: M }`, and `stackSize: (M - 1) * 1024 * 1024` |
 
 A function with many local variables takes more stack. 24 locals that live across a call allow about 470 calls on the Wasmtime default and 1,100 on the Node.js default. On an ordinary 256 MiB stack, functions with several hundred locals also reach 10,000 calls.
 
@@ -351,14 +351,17 @@ The reference lists 30 built-in types and 1,034 methods. Check each type for tar
 
 ## Explicit SIMD (`Simd[T, N]`)
 
-[`Simd[T, N]`](../../guide/science/#compute-in-simd-lanes) prints the same output and reports the same diagnostics on every target ([ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)).
+[`Simd[T, N]`](../../guide/science/#compute-in-simd-lanes) prints the same output and reports the same diagnostics on every target that supports it ([ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)).
 
-| Lane type | Interpreter | Native AOT | JIT | WASM (WASI P1) | Wasm-GC | JavaScript |
+| Lane type | Interpreter | Native AOT (`build` / `run`) | JIT | WASM WASI P1 (`build` / `run`) | Wasm-GC | JavaScript |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `F64`, `Int`, `I64`, `Bool` | ✅ (batch loops) | ✅ (hardware SIMD in the C runtime) | ✅ | ✅ | ✅ | ✅ |
-| `F32`, `I8` to `I32`, `U8` to `U64` | ✅ (batch loops for `F32`) | ✅ (bundled runtime) | ❌ `SHK-B001` | ✅ | ❌ `SHK-B001` | ✅ |
+| `F64`, `Int`, `I64`, `Bool` | ✅ (batch loops) | `build`: ❌ `SHK-B001` / `run`: ✅ (hardware SIMD in C runtime) | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
+| `F32` | ✅ (batch loops) | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
+| `I8` to `I32`, `U8` to `U64` | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ (runner fallback) | ❌ `SHK-B001` | `build`: ❌ `SHK-B001` / `run`: ✅ (runner fallback) | ❌ `SHK-B001` | ✅ |
 
-JIT and Wasm-GC use Core IR only, so these lanes are `SHK-B001`, as scalar `F32` and fixed-width integers are. An integer lane trap is reported at the line of `<simd>` that defines the lane operation. The caller appears in the backtrace.
+- **`shiki build` refusal vs `shiki run` fallback**: The distributed Stage 2 compiler does not lower `Simd` directly to Core IR, so `shiki build --target native` ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) and `shiki build --target wasm` ([ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)) reject `Simd` with `SHK-B001` under both default `--pipeline auto` and `--pipeline core` (only explicit, deprecated `--pipeline legacy` bundles the interpreter, emitting `SHK-B007`). By contrast, `shiki run --target native` and `shiki run --target wasm` under default `--pipeline auto` fall back to the host normalization / runner path and execute all lane types (using hardware SIMD batch loops in the C runtime for `F64`, `Int`, `I64`, and `Bool` on Native).
+- **JIT and Wasm-GC**: Both lower `F64`, `Int`, `I64`, `Bool`, and `F32` lanes through Core IR. Fixed-width integer lanes (`I8` to `I32`, `U8` to `U64`) remain outside Core IR and report `SHK-B001`.
+- **Trap locations**: An integer lane trap is reported at the line of `<simd>` that defines the lane operation. The caller appears in the backtrace.
 
 ## All 116 Standard Library Modules
 

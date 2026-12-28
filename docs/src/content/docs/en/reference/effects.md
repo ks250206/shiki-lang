@@ -9,18 +9,58 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 
 | Effect | Host Namespaces | `policy.json` Section |
 | :--- | :--- | :--- |
-| `Console` | `print`, `println`, `eprintln`, `Cli.stderr` | *(always allowed)* |
+| `Console` | `print`, `println`, `eprintln`, `Cli.stderr`, `Cli.stdin` | *(stdout/stderr allowed by default; `--stdin` for standard input)* |
 | `State` | `Cell.*` | *(always allowed)* |
-| `Async` | `Task.*`, `Channel.*`, `Mutex.*`, `Semaphore.*` | *(always allowed)* |
-| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos` | *(always allowed)* |
-| `Random` | `Random.bytes`, `Uuid.v4` | *(always allowed)* |
-| `FileSystem` | `Fs.*`, `Io.*` (files) | `"files": { "read": [...], "write": [...] }` |
-| `Environment` | `Env.get`, `Env.list` | `"environment": ["VAR_NAME"]` |
-| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | `"network": { "clients": [...], "servers": [...] }` |
-| `Database` | `Sql.*`, `Db.*`, `EventStore.*` | `"databases": { "app": { "engine": "sqlite", ... } }` |
-| `Process` | `Process.*`, `std.process`, `Sys.*`, `Signal.*` | `"spawns": [...]`, [`"starts": [...]`](../../guide/process/) |
-| `Serial` | `Serial.*` | `"serial": [...]` |
-| `Ai` / `Llm` | `Ai.*` (remote calls) | `"ai": [...]` |
+| `Async` | `Task.*`, `Channel.*`, `Mutex.*`, `Semaphore.*` | *(always allowed; child operations still need their own grants)* |
+| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos`, `Task.sleep` | *(clock reads default to allowed on interpreter where `"clock": false` denies them; Native, WASI, and Wasm-GC require explicit `"clock": true` for clock reads; `Task.sleep` is bounded independently by `timeout_ms` and stays allowed even with `"clock": false`)* |
+| `Random` | `Random.bytes`, `Uuid.v4` | `"random": true` *(denied without it)* |
+| `FileSystem` | `Fs.*`, `Io.*` (files) | [`"files": { "root": "data", "allow": ["read", "create", "modify"], "temp": "tmp" }`](../../guide/files/) *(or legacy `read_root`, `create_root`, `modify_root`)* |
+| `Environment` | `Env.get`, `Env.list`, `Sys.*` | `"environment": ["VAR_NAME"]`, `"system": ["platform"]` |
+| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | [`"network": ["127.0.0.1:8080"]`](../http/), `"listen": ["127.0.0.1:8080"]`, `"http_clients": [{ "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }]`, `"tcp_listen"`, `"tls"`, `"tls_listen"`, `"dns": ["example.com"]`, `"udp"`, `"http3"`, `"smtp"` |
+| `Database` | `Sql.*`, `Db.*`, `EventStore.*` | `"databases": { "app": { "driver": "sqlite", "path": "app.sqlite3", "statements": { "list": "SELECT 1" } } }`, `"sqlite": true`, `"database"`, `"event_store": "events.sqlite3"` |
+| `Process` | `Process.*`, `std.process`, `Signal.*` | `"processes": [["/bin/echo", "hi"]]`, `"spawns": [{ "argv": ["/bin/echo", "hi"] }]`, [`"starts"`](../../guide/process/), `"signals": ["interrupt"]` |
+| `Serial` | `Serial.*` | `"serial_ports": ["/dev/ttyUSB0"]` |
+| `LLM` | `Ai.generate`, `Ai.embed`, `Ai.embed_batch`, `Ai.rerank`, `Ai.stream`, `Ai.tool` | `"ai": { "address": "127.0.0.1:11434", "model": "llama3" }` *(also `ai_embed`, `ai_rerank`, `ai_stream`, `ai_tools`; requires `Network` and `"network"`)* |
+| `Unsafe` | `C.abs`, `extern "C"`, `Wit.apply`, `Wit.call` | `"c_abs": true`, [`"c_functions"`](../../guide/async/), `"wit"`, [`"wit_modules"`](../../guide/wit/) |
+
+### Example `policy.json`
+
+Every unknown field is rejected with `SHK-I005`. Relative paths are resolved from the directory containing the policy file. The `files.root` directory (`data/` below) must already exist on disk before loading the policy (otherwise `SHK-I005` is reported), and `files.temp` (`tmp`) is resolved relative to `files.root`:
+
+```json title="policy.json"
+{
+  "files": {
+    "root": "data",
+    "allow": ["read", "create", "modify"],
+    "temp": "tmp"
+  },
+  "environment": ["APP_ENV"],
+  "system": ["platform"],
+  "random": true,
+  "network": ["127.0.0.1:8080", "127.0.0.1:11434"],
+  "listen": ["127.0.0.1:8080"],
+  "http_clients": [
+    { "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }
+  ],
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "app.sqlite3",
+      "statements": {
+        "list": "SELECT id, title FROM notes ORDER BY id"
+      }
+    }
+  },
+  "spawns": [
+    { "argv": ["/bin/echo", "hello"] }
+  ],
+  "serial_ports": ["/dev/ttyUSB0"],
+  "ai": {
+    "address": "127.0.0.1:11434",
+    "model": "llama3"
+  }
+}
+```
 
 ## Inspecting and Checking Policies Before Execution
 

@@ -76,7 +76,7 @@ shiki test hello.shiki
 | --- | --- | --- | --- |
 | [構文解析](crates/shiki-syntax/tests/parser.rs) | `supported` | 無損失CST・Unicode識別子・バイト位置・構文エラーからの復帰 | 複数のエラー後も原文と位置を保持 |
 | [型](crates/shiki-interpreter/tests/precision.rs) | `supported` | 局所型推論・符号ありとなしの8〜128ビット整数・F16・BF16・F32・F64 | 整数の境界・丸め・明示的な変換を検査 |
-| [Edition 2026](scripts/edition_review.py) | `supported` | 規範文法・標準API・CLI・ABI 3とv0.9／v1.0開発版からの移行 | 実装に参加していないAIがLinuxとWASIで互換性122件を検査 |
+| [Edition 2026](scripts/edition_review.py) | `supported` | 規範文法・標準API・CLI・ABI 4とv0.9／v1.0開発版からの移行 | 実装に参加していないAIがLinuxとWASIで互換性122件を検査 |
 | [文字列と検査付き演算](scripts/conformance.py) | `supported` | Unicode 文字列の検索・幅揃え、文字列と数値の書式、検査付き整数演算、有限な F64 の変換、三角関数とべき乗 | Unicodeとオーバーフローの結果を独立計算と照合 |
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック、if let、while let、for、値を返す loop、代入、return、パイプ、再帰、Option・Result の合成 | 評価順・早期終了・トラップを検査 |
 | [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体の既定値・フィールド代入・更新/省略構築構文（..）・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否、フィールド代入が別名に波及しないことを検査 |
@@ -99,7 +99,7 @@ shiki test hello.shiki
 | [パッケージ](crates/shiki-cli/tests/distribution.rs) | `supported` | ローカル依存・署名付きHTTPS配布物の取り込み・版管理・固定・オフライン・SBOM | 配布元・公開鍵・内容・同一版の上書き拒否・オフライン利用を検査 |
 | [プロファイル](crates/shiki-cli/tests/distribution.rs) | `supported` | インタプリタの時間・回数・段階別と関数別のRustヒープ割り当て回数と要求バイト数 | 負荷による割り当ての増加と異常終了時の動作を検査 |
 | [総称データ型](crates/shiki-interpreter/tests/generics.rs) | `supported` | 総称構造体と列挙型への一様なimpl・タプル・分解束縛 | 総称レシーバの検査と不正な特殊化の拒否 |
-| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | ネイティブ、WASI Preview 1 モジュール、WASI 0.2 コマンドコンポーネント（--target wasip2）、ABI 3、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
+| [コード生成](crates/shiki-cli/tests/backends.rs) | `supported` | ネイティブ、WASI Preview 1 モジュール、WASI 0.2 コマンドコンポーネント（--target wasip2）、ABI 4、SHA-256 記録 | 純粋なモジュールを3環境で照合 |
 | [データ交換](crates/shiki-interpreter/tests/codecs.rs) | `supported` | JSON・TOML・YAML・CSV 共通の `@serde(...)` 属性（改名・既定値・省略・平坦化・カスタム変換・列挙型タグ表現・物理量単位）、CSV 方言とファイル逐次読み込み（`std.csv`）、JSON 固有の上書きと未知キー読み飛ばし | JSON・TOML・YAML・CSV の往復変換、不正入力の拒否、ターゲット間のレコード一致を検査 |
 | [科学計算](crates/shiki-interpreter/tests/precision.rs) | `supported` | SI・組立単位、接頭辞と温度の換算、物理定数、複素数、形状検査付き CPU テンソル | 16ビット両形式の有限値と丸め境界を検査 |
 | [自動微分](crates/shiki-interpreter/tests/autodiff.rs) | `supported` | 純粋なスカラー損失の逆伝播、入れ子の二階微分、ヘッセ行列とベクトルの積 | 混合偏微分と方向微分を検査 |

@@ -44,7 +44,7 @@ shiki build src/lib.shiki --target component -o dist/api.component.wasm
 shiki build src/lib.shiki --target wit -o dist/api.wit
 ```
 
-Serve the browser loader beside its generated `shiki-….wasm` file. Use a browser with Wasm GC, function references and exceptions, or Node.js 24+. For a component host such as Wasmtime 51, use the `library` world in `api.wit`. Call the host's post-return API after copying each result if the host exposes that step.
+Serve the browser loader beside its generated `shiki-….wasm` file. Use a browser with Wasm GC, function references and exceptions, or Node.js 24.2+. For a component host such as Wasmtime 51, use the `library` world in `api.wit`. Call the host's post-return API after copying each result if the host exposes that step.
 
 ## Native FFI Bindings (Python, Rust, C#)
 

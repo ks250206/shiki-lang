@@ -5,7 +5,7 @@
   "features": [
     ["Frontend", "supported", "Lossless UTF-8 CST, Unicode names, byte spans and diagnostic recovery"],
     ["Types", "supported", "Local inference, Int (I64), signed and unsigned widths from 8 to 128 bits, F16, BF16, F32 and F64"],
-    ["Edition 2026", "supported", "Core grammar, prelude signatures, CLI and ABI 3 compatibility, lock and artifact migration from v0.9 and v1.0 dev"],
+    ["Edition 2026", "supported", "Core grammar, prelude signatures, CLI and ABI 4 compatibility, lock and artifact migration from v0.9 and v1.0 dev"],
     ["Text and checked arithmetic", "supported", "Unicode search and padding, string and numeric formatting, checked Int math, finite F64 conversion, trigonometric functions and powers"],
     ["Expressions", "supported", "Blocks, if let, while let, for, loop with break values, assignment, return, pipes, recursion and Option/Result combinators"],
     ["Data", "supported", "Structs with default field values, field assignment, update and omitted-field (..) syntax, positional enums, guarded and nested match, Option, Result, ?"],
@@ -28,7 +28,7 @@
     ["Packages", "supported", "Local and directory packages, explicit Ed25519-verified imports from HTTPS, SemVer, offline locks and SBOM"],
     ["Profiling", "supported", "Interpreter timing, calls, successful Rust heap allocations and bytes requested by phase and function"],
     ["User-defined generic data types", "supported", "Parameterized structs, enums, uniform generic impls, tuples, projections and pattern bindings"],
-    ["Backends", "supported", "Native host, WASI Preview 1 modules and WASI 0.2 command components (--target wasip2), ABI 3 and SHA-256 records"],
+    ["Backends", "supported", "Native host, WASI Preview 1 modules and WASI 0.2 command components (--target wasip2), ABI 4 and SHA-256 records"],
     ["Data exchange", "supported", "Unified @serde attributes across JSON, TOML, YAML and CSV (renames, defaults, skip, flatten, custom codecs, enum tagging, Quantity units), CSV dialects and file streaming (`std.csv`), and JSON wire overrides"],
     ["Science", "supported", "SI and derived units, scale and temperature conversion, physical constants, complex numbers and shape-checked CPU tensors"],
     ["Automatic differentiation", "supported", "Reverse gradients, nested second derivatives and Hessian-vector products for pure scalar losses"],

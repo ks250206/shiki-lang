@@ -5,7 +5,7 @@ description: Install Shiki, scaffold apps and libraries with shiki new, configur
 
 import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
-Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. You can also build WIT, Component Model and browser libraries offline. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
+Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. You can also build WIT, Component Model and browser libraries offline. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24.2+ for JS and WasmGC.
 
 This guide walks through installing Shiki, creating a project, managing dependencies and module visibility, using the full developer toolchain, and compiling to every supported target.
 
@@ -252,7 +252,7 @@ File paths map directly to dot-separated module paths (`src/core/math.shiki` →
 See the [Target & Environment Support Matrix](../../reference/targets/) for per-module compatibility across all 116 stdlib modules.
 
 <Aside type="note" title="Note on Wasm-GC">
-  Alongside **linear-memory WASI Preview 1 (`--target wasm`)**, **Wasm Component Model (`--target component`)**, and **Browser Wasm (`--target browser`)**, Shiki provides an **experimental Core WasmGC target (`--target wasm-gc`)** supporting `Int`, `Bool`, `Unit`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup and `Console` on Node.js 24+ (`shiki:host`), with no `legacy` route.
+  Alongside **linear-memory WASI Preview 1 (`--target wasm`)**, **Wasm Component Model (`--target component`)**, and **Browser Wasm (`--target browser`)**, Shiki provides an **experimental Core WasmGC target (`--target wasm-gc`)** supporting `Int`, `Bool`, `Unit`, ADTs, arrays, strings, views, closures, `dyn` calls, contracts, cleanup and `Console` on Node.js 24.2+ (`shiki:host`), with no `legacy` route.
 </Aside>
 
 <Tabs>

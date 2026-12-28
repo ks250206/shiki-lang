@@ -3,7 +3,7 @@ title: ビルドと実行
 description: 同じ Shiki プログラムをインタプリタ、WebAssembly、ネイティブ、JavaScript で実行します。
 ---
 
-配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。 配布 CLI には計算系プロバイダー v1 のネイティブ用アーカイブ、WASI リアクターと実行系を埋め込みます。CI はリポジトリ外に ZIP を展開し、生成した実行ファイルの出力を期待値と照合します。
+配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24.2 以上を用意してください。 配布 CLI には計算系プロバイダー v1 のネイティブ用アーカイブ、WASI リアクターと実行系を埋め込みます。CI はリポジトリ外に ZIP を展開し、生成した実行ファイルの出力を期待値と照合します。
 
 [CLI をインストール](../start/)したら、次のコードを `square.shiki` に保存します。
 
@@ -145,7 +145,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 - `Map.from`・`Set.from`・`EnumMap`・`Deque`・`BinaryHeap`・`SortedMap`・`SortedSet`。
 - `{:>8.2f}` のような書式指定、`panic`・`todo`・`unreachable`。
 
-`I128`・`U128`、`Simd`、`Tensor` の線形代数、自動微分、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
+`I128`・`U128`、`Simd`、`Tensor` の線形代数、`second_derivative`、`F64.stop_gradient`、`Tensor` の自動微分（`F64` スカラーおよび `Array[F64]` 入力に対する 1 階の `grad`・`value_and_grad` と 2 階の `hvp` は対応、`Tensor.stop_gradient()` は微分コールバック外で利用可）、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
 
 ネイティブ AOT では、配列・構造体・列挙型・`Map` の比較を含む `assert` が失敗すると、比較式の位置に左右の値を表示します。各値は先頭 80 文字までで、続きがあるときは `...` が付きます。左右の式は左から順に 1 回ずつ評価し、失敗時だけ表示用の文字列を作ります。
 
@@ -410,7 +410,7 @@ shiki build scalar.shiki --target wasm-gc -o scalar.wasm
 shiki run scalar.shiki --target wasm-gc --pipeline core
 ```
 
-この例は `42` を出力します。コンパイラが検証済み Core から直接バイナリを生成し、WebAssembly エンジンが読み込み時にモジュールを検証します。実行には Node.js 24+ やブラウザ・エッジ環境（Cloudflare Workers・Deno・Bun）向けのポータブルな ES モジュールホスト（`shiki:host` と機能別 `shiki:json`・`shiki:regex`・`shiki:crypto`、Node 固有 API なし）を使います。どちらのコマンドにも rustc と WASI は不要です。生成物は `main` を公開し、`main() -> Result[T, E]` や `Option[T]` が `Err` / `None` を返した場合はインタプリタと同じ `SHK-R011`（終了コード `1`）を報告します。
+この例は `42` を出力します。コンパイラが検証済み Core から直接バイナリを生成し、WebAssembly エンジンが読み込み時にモジュールを検証します。実行には Node.js 24.2+ やブラウザ・エッジ環境（Cloudflare Workers・Deno・Bun）向けのポータブルな ES モジュールホスト（`shiki:host` と機能別 `shiki:json`・`shiki:regex`・`shiki:crypto`、Node 固有 API なし）を使います。どちらのコマンドにも rustc と WASI は不要です。生成物は `main` を公開し、`main() -> Result[T, E]` や `Option[T]` が `Err` / `None` を返した場合はインタプリタと同じ `SHK-R011`（終了コード `1`）を報告します。
 
 検証済み Core の検査付き整数演算（ビット演算を含む）、`F64`、`Char`、Bool、Unit、ループ、再帰、契約、構造体、タプル、列挙型（Option・Result を含む）、ガード付き match、配列、UTF-8 文字列、ビュー、クロージャ、`dyn` 呼び出し、後始末ハンドラ、Console に対応します。配列を更新しても、既存の別名やビューからは元の値を読めます。文字列の範囲は Unicode スカラー値単位です。3 つの Wasm ターゲットの `run` と `build` では、`Map`・`Set`・`Deque`・`BinaryHeap`・イテレータ・範囲・単位付き数量と、文字列・数値・コレクション・`Bytes.utf8`/`from_utf8`・ホスト境界メソッドを実装した組み込みプレリュードをリンクします。このため `std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、`std.schema`・`std.serde`（動的 `Value`）・`std.regex`・`std.crypto` を使うプログラムも書き換えなしでインタプリタと同じ出力・診断で動きます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。
 
