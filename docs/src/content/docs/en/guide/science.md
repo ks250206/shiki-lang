@@ -5,6 +5,8 @@ description: Static dimensional analysis with Quantity, reverse-mode automatic d
 
 ## Static Physical Units (`Quantity`)
 
+<!-- shiki-guide science: Check physical dimensions at compile time with Quantity -->
+
 Units are verified at compile time with zero runtime overhead on the native direct path:
 
 ```shiki

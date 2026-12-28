@@ -153,17 +153,29 @@ fn emit_guide() {
 
     let mut data = String::from("&[\n");
     for (name, related, english, japanese) in [
+        ("values", "text", "guide/values", "guide/values"),
+        ("text", "views", "guide/text", "guide/text"),
+        ("errors", "contracts", "guide/errors", "guide/errors"),
         ("generics", "traits", "guide/values", "next/functions"),
         ("traits", "generics", "next/traits", "next/traits"),
         ("effects", "testing", "guide/effects", "guide/effects"),
         ("contracts", "testing", "guide/errors", "guide/contracts"),
         ("testing", "contracts", "guide/tools", "guide/contracts"),
+        ("async", "files", "guide/async", "guide/async"),
+        ("files", "async", "guide/files", "guide/files"),
+        (
+            "views",
+            "performance",
+            "guide/local-views",
+            "guide/local-views",
+        ),
         (
             "performance",
             "contracts",
             "guide/no-alloc",
             "guide/no-alloc",
         ),
+        ("science", "values", "guide/science", "guide/science"),
     ] {
         let en = page(&format!("en/{english}"), name);
         let ja = page(japanese, name);

@@ -388,7 +388,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
                    [--check-budget] (Native @bench only)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
-       shiki guide [list|TOPIC] [--lang en|ja]
+       shiki guide [list|TOPIC] [--lang en|ja] [--json]
        shiki explain CODE [--format json]
        shiki update [directory] [--registry DIR]
        shiki new <directory> [--lib] [--name NAME]
@@ -634,7 +634,9 @@ fn command() -> ExitCode {
         .position(|s| s == "--frontend")
     {
         if argv.get(i + 1).map(String::as_str) != Some("stage0") {
-            return usage_error("expected --frontend stage0");
+            let guide_json =
+                argv.first().map(String::as_str) == Some("guide") && guide::wants_json(&argv[1..]);
+            return guide::usage_error("expected --frontend stage0", guide_json);
         }
         argv.drain(i..i + 2);
     }

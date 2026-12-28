@@ -17,6 +17,8 @@ Shiki supports `async fn`, `async fn(...)` closures, async trait/impl methods, w
 
 ## Flat Async HTTP Routing & Fallible Middleware (`std.http`)
 
+<!-- shiki-guide async: Compose async functions and HTTP routing with await -->
+
 Use `http.try_route_async`, `http.try_route_params_async`, and `http.try_wrap_async` with `http.Middleware` (`Continue` / `Respond`) to write flat routers and middleware that propagate errors with `?`:
 
 ```shiki

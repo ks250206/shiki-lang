@@ -7,6 +7,8 @@ description: async 関数を並行実行し、期限を設定します。必要�
 
 ## 実行先を変えて同じ計算を試す
 
+<!-- shiki-guide async: async 関数を並行実行し期限を設ける -->
+
 `async fn` は `await` で待つと宣言した型の値を返します。次の例では、2 個のタスクを開始してから、両方の結果を受け取ります。2 番目のタスクの待ち時間を短くしても、`Task.join` は出力と結果を引数の順に並べます。最後の行では 100 ミリ秒の待機に 5 ミリ秒の期限を設けます。
 
 ```shiki title="examples/portable_async.shiki"

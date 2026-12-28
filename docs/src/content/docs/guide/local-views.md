@@ -7,6 +7,8 @@ description: 配列や文字列の一部を複写せずに読む Slice[T]・StrV
 
 ## ビューを作って読む
 
+<!-- shiki-guide views: 複写せずに配列や文字列を読む Slice と StrView -->
+
 `as_view()`・`as_slice()` は全体の、`view(lo, hi)` は位置 `lo..<hi` のビューを作ります。狭める・切り詰める・分割する操作の結果もビューで、要素も文字も複写しません。
 
 ```shiki

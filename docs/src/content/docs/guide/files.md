@@ -280,6 +280,8 @@ async fn main() effects { Async, FileSystem, Console } {
 | `Stdout`、`Stderr` | `Io.stdout()`、`Io.stderr()` | | ○ | `Console` |
 | `ByteBuffer` | `Io.buffer()`、`io.from_text(text)` | ○ | ○ | なし |
 
+<!-- shiki-guide files: Reader トレイトで入力の種類によらず読む -->
+
 次の関数は `Reader` なら何でも受け取ります。ここではメモリ上のバッファで試しています。
 
 ```shiki title="longest.shiki"

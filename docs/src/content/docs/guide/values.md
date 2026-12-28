@@ -5,6 +5,8 @@ description: let と let mut、型注釈、数値・文字列リテラル、コ�
 
 ## 名前に値を束縛する
 
+<!-- shiki-guide values: let 束縛・型注釈・再代入の基本 -->
+
 `let 名前 = 式` と書くと、右辺から型を推論します。型を指定する場合は名前の後ろに `: 型` を加えます。`let mut` を付けた変数だけが再代入できます。
 
 ```shiki title="temperature.shiki"

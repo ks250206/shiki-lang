@@ -19,6 +19,8 @@ description: Primitive types, fixed-width integers and floats, immutability, con
 
 ## Bindings, Expressions, Functions & Pipelines
 
+<!-- shiki-guide values: Bindings, expressions, functions, and pipelines -->
+
 Everything is an expression. `let` bindings are immutable by default; opt into local rebinding with `let mut`.
 
 ```shiki

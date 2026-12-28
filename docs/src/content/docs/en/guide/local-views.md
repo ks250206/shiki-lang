@@ -7,6 +7,8 @@ Lexers, CSV splitters and search loops read small parts of their input again and
 
 ## Creating and Reading Views
 
+<!-- shiki-guide views: Read arrays and strings without copying via Slice and StrView -->
+
 `as_view()` and `as_slice()` view the whole value, `view(lo, hi)` the positions `lo..<hi`. Narrowing, trimming and splitting a view return views too, so no element or character is copied.
 
 ```shiki
