@@ -1,11 +1,15 @@
 // Automated CLI reference sync gate (Issue #879).
 // Verifies that crates/shiki-cli/src/main.rs (HELP, COMMANDS, OPTIONS, parsed flags)
 // and crates/shiki-cli/src/development.rs (explain()) stay synchronized with both
-// Japanese and English CLI reference documentation.
+// Japanese and English CLI reference documentation using strict token boundaries.
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const readRepoFile = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 function extractRustConstString(source, name) {
   const re = new RegExp(`const\\s+${name}:\\s*&str\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)";`, 's')
@@ -30,9 +34,40 @@ function extractMainParsedFlags(mainRs) {
 }
 
 function extractHelpFlags(helpText) {
-  const longFlags = [...new Set([...helpText.matchAll(/(?<![a-zA-Z0-9_-])(--[a-z][a-z0-9-]*)/g)].map(m => m[1]))].sort()
-  const shortFlags = [...new Set([...helpText.matchAll(/(?<![a-zA-Z0-9_-])(-[a-zA-Z])(?![a-zA-Z0-9-])/g)].map(m => m[1]))].sort()
+  const longFlags = [
+    ...new Set([...helpText.matchAll(/(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]*)(?![A-Za-z0-9_-])/g)].map(m => m[1])),
+  ].sort()
+  const shortFlags = [
+    ...new Set([...helpText.matchAll(/(?<![A-Za-z0-9_-])(-[a-zA-Z])(?![A-Za-z0-9_-])/g)].map(m => m[1])),
+  ].sort()
   return { longFlags, shortFlags }
+}
+
+function extractHelpCommandsAndSubcommands(helpText) {
+  const helpCommands = new Set()
+  const helpSubcommands = new Set()
+  for (const rawLine of helpText.split('\n')) {
+    const body = rawLine.trim().replace(/^Usage:\s+/, '')
+    if (!body.startsWith('shiki ')) continue
+    const parts = body.slice('shiki '.length).split(/\s+/)
+    const head = parts[0]
+    if (!head) continue
+    if (head.startsWith('<') && head.endsWith('>')) {
+      for (const item of head.slice(1, -1).split('|')) {
+        if (/^[a-z][a-z0-9-]*$/.test(item)) helpCommands.add(item)
+      }
+    } else if (/^[a-z][a-z0-9-]*$/.test(head)) {
+      helpCommands.add(head)
+      const second = parts[1]
+      if (second && /^[a-z][a-z0-9-]*$/.test(second)) {
+        helpSubcommands.add(`${head} ${second}`)
+      }
+    }
+  }
+  return {
+    helpCommands: [...helpCommands].sort(),
+    helpSubcommands: [...helpSubcommands].sort(),
+  }
 }
 
 function extractExplainCodes(developmentRs) {
@@ -41,20 +76,30 @@ function extractExplainCodes(developmentRs) {
   return [...new Set([...match[1].matchAll(/"(SHK-[A-Z]\d{3})"/g)].map(m => m[1]))].sort()
 }
 
-function hasFlagMention(doc, flag) {
-  const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?<![a-zA-Z0-9_-])${escaped}(?![a-zA-Z0-9-])`).test(doc)
+export function hasFlagMention(doc, flag) {
+  const escaped = escapeRegex(flag)
+  return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(doc)
 }
 
-function hasCommandMention(doc, cmd) {
-  const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  // Match either `shiki <cmd>` or `shiki <...|cmd|...>` (grouped command synopsis).
-  return new RegExp(`\\bshiki\\s+(?:<[^>]*\\b${escaped}\\b[^>]*>|${escaped}\\b)`).test(doc)
+export function hasCommandMention(doc, cmd) {
+  const escaped = escapeRegex(cmd)
+  // Match `shiki <cmd>` or grouped `shiki <...|cmd|...>` with strict whole-token boundaries
+  // (never matching `shiki fuzz-extra` or `shiki fuzz_extra`).
+  return new RegExp(
+    `(?<![A-Za-z0-9_-])shiki\\s+(?:<[^>]*?(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])[^>]*>|${escaped}(?![A-Za-z0-9_-]))`,
+  ).test(doc)
 }
 
-function hasCodeMention(doc, code) {
-  const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?<![A-Z0-9-])${escaped}(?![0-9])`).test(doc)
+export function hasSubcommandMention(doc, subcommand) {
+  const [cmd, sub] = subcommand.split(' ')
+  return new RegExp(
+    `(?<![A-Za-z0-9_-])shiki\\s+${escapeRegex(cmd)}\\s+${escapeRegex(sub)}(?![A-Za-z0-9_-])`,
+  ).test(doc)
+}
+
+export function hasCodeMention(doc, code) {
+  const escaped = escapeRegex(code)
+  return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(doc)
 }
 
 export function checkCliReference({ read = readRepoFile } = {}) {
@@ -66,9 +111,12 @@ export function checkCliReference({ read = readRepoFile } = {}) {
 
   const helpText = extractRustConstString(mainRs, 'HELP')
   const commands = extractRustConstList(mainRs, 'COMMANDS')
-  const options = new Set(extractRustConstList(mainRs, 'OPTIONS'))
+  const commandSet = new Set(commands)
+  const optionsList = extractRustConstList(mainRs, 'OPTIONS')
+  const options = new Set(optionsList)
   const parsedFlags = extractMainParsedFlags(mainRs)
   const { longFlags, shortFlags } = extractHelpFlags(helpText)
+  const { helpCommands, helpSubcommands } = extractHelpCommandsAndSubcommands(helpText)
   const explainCodes = extractExplainCodes(developmentRs)
 
   for (const flag of parsedFlags) {
@@ -77,11 +125,25 @@ export function checkCliReference({ read = readRepoFile } = {}) {
     }
   }
 
+  for (const flag of longFlags) {
+    if (!options.has(flag)) {
+      errors.push(`crates/shiki-cli/src/main.rs: HELP flag ${flag} is missing from OPTIONS`)
+    }
+  }
+
   for (const cmd of commands) {
     if (!hasCommandMention(helpText, cmd)) {
       errors.push(`crates/shiki-cli/src/main.rs: COMMANDS entry '${cmd}' is missing from HELP`)
     }
   }
+
+  for (const cmd of helpCommands) {
+    if (!commandSet.has(cmd)) {
+      errors.push(`crates/shiki-cli/src/main.rs: HELP command '${cmd}' is missing from COMMANDS`)
+    }
+  }
+
+  const allDocumentedFlags = [...new Set([...longFlags, ...shortFlags, ...optionsList])].sort()
 
   const docs = [
     ['docs/src/content/docs/reference/cli.md', jaCli],
@@ -94,9 +156,14 @@ export function checkCliReference({ read = readRepoFile } = {}) {
         errors.push(`${label}: missing command 'shiki ${cmd}'`)
       }
     }
-    for (const flag of [...longFlags, ...shortFlags]) {
+    for (const sub of helpSubcommands) {
+      if (!hasSubcommandMention(doc, sub)) {
+        errors.push(`${label}: missing subcommand 'shiki ${sub}'`)
+      }
+    }
+    for (const flag of allDocumentedFlags) {
       if (!hasFlagMention(doc, flag)) {
-        errors.push(`${label}: missing CLI flag '${flag}' from HELP`)
+        errors.push(`${label}: missing CLI flag '${flag}'`)
       }
     }
     for (const code of explainCodes) {

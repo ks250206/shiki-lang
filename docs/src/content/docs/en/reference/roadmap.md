@@ -46,7 +46,7 @@ In the [scientific computing & linear regression](../../guide/science/) example,
 
 | Domain | Current Foundation | Next Goals |
 | :--- | :--- | :--- |
-| SciPy-style numerics | Dense linear algebra, FFT, splines, adaptive Gauss–Kronrod quadrature, RK4 / Rosenbrock ODEs, CSR sparse solvers | Adaptive vector RK45 (dense output & event detection), symplectic integrators (Velocity Verlet / leapfrog), natural cubic splines, and autodiff-backed multivariate minimization |
+| SciPy-style numerics | Dense linear algebra, FFT, natural cubic splines (`spline`), Simpson & adaptive Gauss–Kronrod quadrature, RK4, adaptive vector RK45 with dense output & event detection (`rk45_solve` / `rk45_path`), stiff Rosenbrock ODEs, symplectic integrators (Velocity Verlet & leapfrog: `verlet` / `leapfrog`), and CSR sparse solvers | Autodiff-backed multivariate minimization and higher-order stiff ODE / DAE extensions |
 | scikit-learn-style ML | Train/test splits, standardization, linear & logistic regression, multi-class metrics, cross-validation, trees/forests/k-NN | QR-based multiple regression with cross-validation, stratified multi-class CV, and gradient-based early stopping |
 | Image processing | PNG/JPEG/TIFF I/O, cropping, resizing, grayscale, convolution, tensor conversion | Color profiles, large-image streaming, and extended resampling filters |
 

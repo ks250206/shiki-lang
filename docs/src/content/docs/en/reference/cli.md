@@ -12,13 +12,13 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki new NAME [--lib] [--name NAME]` / `shiki init [DIR] [--lib] [--name NAME]` | Create or initialize a Shiki package |
 | `shiki check [PATH] [--all] [--policy FILE] [--profile typed\|checked\|verified\|strict] [--watch] [--format json]` | Static type, effect, contract, and SQL policy checking |
 | `shiki build app.shiki --target wasip2` | Emit a WASI 0.2 command or HTTP handler |
-| `shiki run app.shiki --target wasip2 --timeout-ms 5000` | Run a command with Wasmtime 51+ and a five-second timeout |
+| `shiki run app.shiki --target wasip2 --timeout-ms 5000` | Run a command with Wasmtime 51+ and a five-second timeout (`--timeout-ms N` with `N >= 1` on `shiki run` is only supported with `--target wasip2`) |
 | `shiki build model.shiki --target gpu` | Link a standalone executable with the packaged GPU provider |
 | `shiki build model.shiki --target js --webgpu` | Generate a WebGPU program for JS or use `--target wasm-gc --webgpu` for WasmGC |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
 | `shiki wasm-gc-bundle app.wasm -o bundle` | Package the emitted command in a new directory with `main.wasm`, portable `host.mjs`, `fetch.mjs` and `manifest.json`. Review required permissions and JSPI support before deployment. See the [browser and Worker template](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc). |
 | `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
-| `shiki run [PATH] [--no-dbg] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--stdin \| --watch] [--timeout-ms N] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution); `--no-dbg` (or `SHIKI_NO_DBG=1`) suppresses `dbg(...)` output across `run`, `test`, `build`, and `bench` |
+| `shiki run [PATH] [--no-dbg] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--stdin \| --watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution); `--no-dbg` (or `SHIKI_NO_DBG=1`) suppresses `dbg(...)` output across `run`, `test`, `build`, and `bench` (`--timeout-ms` on `run` requires `--target wasip2`) |
 | `shiki build PATH [--no-dbg] --target TARGET [--release] [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |
 | `shiki build app.shiki --target component --wit FILE.wit\|directory [--world NAME] [--policy FILE] [-o OUT]` | [Build a component for an existing WIT](../../guide/wit/#build-a-component-for-an-existing-wit). Use `--world` if there are several worlds. Imported functions can be called if they only use numbers, `bool` and `char` |
 | `shiki plot FILE.shiki\|- -o FILE.svg\|pdf\|eps\|png\|tiff [--dpi N] [--force]` | Export a plot scene to SVG, PDF, EPS, PNG, or TIFF (`--dpi N` sets raster resolution; `--force` overwrites an existing output file) |
@@ -35,9 +35,9 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki notebook FILE [--html \| --ipynb] [-o FILE] [--modules FILE.json] [--policy FILE] [--approve NAME ...] [--timeout-ms N]` | Reactive notebook execution & self-contained HTML / Jupyter `.ipynb` export (`shiki notebook --stdio` starts JSON-RPC stdio mode) |
 | `shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME ...] [--modules FILE.json] [--timeout-ms N]` | Serve a token-authenticated interactive notebook bound to `127.0.0.1` (`--app` hides source cells for dashboard mode) |
 | `shiki prove [PATH] [--timeout-ms N] [--format json]` | Generate verification conditions from contracts and verify with Z3/cvc5 |
-| `shiki <check\|prove> FILE --profile verified\|strict [--proof-terms] [--emit-certificate \| --certificate FILE]` | Check or prove with proof terms, emitting (`--emit-certificate`) or independently replaying (`--certificate FILE`) certificates |
-| `shiki prove FILE --proof-terms [--certificate FILE] --emit-lean` | Export verification conditions and proof terms for Lean 4 checking |
-| `shiki <check\|prove> FILE --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | Select proof-term trust level (`--trust`) and SMT solver(s) (`--solver`) |
+| `shiki <check\|prove> FILE --profile verified\|strict [--proof-terms] [--emit-certificate \| --certificate FILE]` | Check or prove with proof terms, emitting (`--emit-certificate`) or independently replaying (`--certificate FILE`) certificates (`shiki check` requires `--profile verified\|strict` for proof-term/certificate flags; `shiki prove` accepts them directly) |
+| `shiki prove FILE --proof-terms [--certificate FILE] --emit-lean` | Export verification conditions and proof terms for Lean 4 checking (cannot be combined with `--emit-certificate` or `--format json`) |
+| `shiki prove FILE --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | Select proof-term trust level (`--trust`) and SMT solver(s) (`--solver`). For `shiki check`, add `--profile verified\|strict`. The default `--trust kernel` cannot be combined with `--solver` or `--timeout-ms` (use `--trust checked\|solver`) |
 | `shiki kernel FILE [--emit-certificate \| --certificate JSON]` / `shiki model MACHINE.json` | Dependent equality proof kernel (with certificate emission/replay) and finite-state model checker |
 | `shiki debug [PATH] [--break LINE] [--steps N] [--interactive] [--format json]` | Step debugger (`--steps N` caps execution steps; `--break LINE` beyond EOF reports `SHK-D002`) |
 | `shiki fuzz [PATH] [--seed N] [--iterations N] [--format json]` | Parser recovery and source-span fuzzer |
@@ -50,7 +50,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p\|--package NAME]` | Batch-execute `[workspace]` members in deterministic topological order with independent per-member `shiki.lock` and cross-member version-drift reporting |
 | `shiki doctor [--format json]` | List enabled features, Stage 2 embedding status (warns on Stage 0 builds), and external toolchain availability (including Wasmtime 51+ and Node.js 24.2+) |
 | `shiki --version [--verbose] [--format json\|--json]` | Print version (`--verbose` / `--json` also report commit SHA, `stage2Embedded`, and effective `primaryPipeline`) |
-| `shiki compat [--against FILE] [--format json]` / `shiki abi [ARTIFACT --metadata FILE [--compatible]]` | Edition 2026 compatibility snapshot/diff and ABI/hash verification (`--compatible` accepts historical ABI 3 records) |
+| `shiki compat [--against FILE] [--format json]` / `shiki abi [ARTIFACT --metadata FILE [--compatible]]` | Edition 2026 compatibility snapshot/diff and ABI 4/hash verification (`--compatible` accepts earlier stable same-major ABI 4 records such as `0.12.0`; historical ABI 3 records are rejected with `SHK-B002`) |
 | `shiki cache info [--format json]` | Inspect build, legacy-generation, dependency (global & workspace), and failed-test cache paths, entry counts, and byte sizes |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
 | `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
@@ -452,7 +452,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-T003` | Ambiguous type inference; add an explicit type annotation (e.g. `let x: Option[Int] = None`) |
 | `SHK-T004` | Reassignment to an immutable binding; declare the variable `let mut` |
 | `SHK-T005` | Early exit (`return` / `?`) incompatible with enclosing return type or contract context |
-| `SHK-T006` | Closures capture `let mut` variables by value; return new values instead of mutating captured locals |
+| `SHK-T006` | Registered in `shiki explain` (closures capture `let mut` variables by value; return new values instead); assigning to a captured `let mut` variable currently emits `SHK-T004` in the checker |
 | `SHK-T007` | Trait bound not satisfied, missing trait method, or mismatched impl signature |
 | `SHK-T008` | Invalid `Map` key or `Set` element type |
 | `SHK-T009` / `SHK-T010` | Tensor shape/precision mismatch (`SHK-T009`) or physical unit dimension mismatch (`SHK-T010`) |
@@ -471,7 +471,8 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-E001` | Undeclared effect: caller `effects { ... }` does not cover callee effects |
 | `SHK-E002` | Invalid `await` or async context |
 | `SHK-R001` / `SHK-R002` | Runtime integer overflow, narrowing conversion, or invalid shift count (`SHK-R001`), or integer division/remainder by zero (`SHK-R002`) |
-| `SHK-R003` / `SHK-R004` | Failed runtime `assert` or `requires`/`ensures`/`invariant` check (`SHK-R003`), or loop invariant / `decreases` measure failure (`SHK-R004`) |
+| `SHK-R003` | Failed runtime `assert` or explicit unwrap/expect/clamp trap |
+| `SHK-R004` | Failed runtime contract (`requires`, `ensures`, `invariant`, or `decreases`) |
 | `SHK-R005` | Call recursion depth or value nesting depth limit exceeded |
 | `SHK-R006` | Runtime I/O failure (console, files, sockets, processes); check message, paths, and permissions |
 | `SHK-R007` / `SHK-R008` | Out-of-bounds index, negative capacity, or missing `Map` key in update (`SHK-R007`); array/tensor length or shape mismatch (`SHK-R008`) |

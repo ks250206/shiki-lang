@@ -50,13 +50,13 @@ shiki test --offline
 shiki run --offline
 ```
 
-`edition = "2026"` and lockfile format version 1 carry forward unchanged. To verify an existing ABI 3 artifact against a historical build metadata record, pass `--compatible`:
+`edition = "2026"` and lockfile format version 1 carry forward unchanged. Current builds emit **ABI 4** (introduced in `0.12.0`). To verify an ABI 4 artifact against a trusted build metadata record from an earlier compatible compiler release, pass `--compatible`:
 
 ```sh
 shiki abi app.wasm --metadata app.json --compatible
 ```
 
-Without `--compatible`, `shiki abi` requires an exact compiler version match. With `--compatible`, it also accepts ABI 3 metadata from `0.9.0-dev`, `1.0.0-rc.1`, `1.0.0-dev` through `1.18.0-dev`, `1.21.0-dev`, `1.32.0-dev`, `1.36.0-dev`, and `1.40.0-dev`, while still verifying target, ABI version, enabled features, and SHA-256 hash.
+Without `--compatible`, `shiki abi` requires an exact compiler version match. With `--compatible`, it also accepts ABI 4 metadata emitted by earlier stable releases in the same major series (for example, `0.12.0` metadata verified with `0.13.0`), while still checking target, ABI version, enabled features, and SHA-256 hash. Historical ABI 3 records (such as `0.9.0-dev` or `1.0.0-dev`) only matched under ABI 3 and are rejected under ABI 4 with `SHK-B002`; rebuild the artifact under ABI 4 to produce current metadata.
 
 ## Saving and Checking a Project Baseline
 

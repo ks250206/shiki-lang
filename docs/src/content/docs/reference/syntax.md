@@ -32,8 +32,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `enum Shape { Rect { w: F64, h: F64 }, Empty }` | [フィールドに名前を付けた列挙子](../../guide/match/#フィールドに名前を付けた列挙子) |
 | `@derive(Eq, Hash, Ord, Default, Display)` | [標準トレイトの実装を生成する](../../next/traits/#標準トレイトと-derive) |
 | `pub derive Label for T { ... }` | [独自の `derive` テンプレートを定義する](../../next/traits/#宣言からトレイトの実装を作る) |
-| `@command(name = "app") struct Args { @arg(short = "n") n: Int }` | [構造体・列挙型から CLI 引数パーサーを宣言する](../../guide/cli-tools/)（`cli.parse[Args]()`） |
-| `generator fn squares() -> Iterator[Int] { yield x }` | [値を 1 つずつ生成するジェネレーターと `yield`](../../guide/generator/) |
+| `@command(name = "app") struct Args { @arg(short = "n") n: Int }` | [構造体・列挙型から CLI 引数パーサーを宣言する](../../guide/cli-tools/)（`import std.cli as cli` して `await cli.parse[Args]()?`） |
+| `generator fn squares(n: Int) -> Iterator[Int] { for i in 1..=n { yield i * i } }` | [値を 1 つずつ生成するジェネレーターと `yield`](../../guide/generator/) |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
 | `@test(cases = [(1, 2), (3, 4)], timeout_ms = 500, snapshot)` | [パラメーター化・タイムアウト・スナップショット](../../guide/contracts/#パラメーター化テスト) |
 | `@describe("name") { ... }` | [テストのグループ](../../guide/contracts/#グループと前後処理) |
@@ -47,7 +47,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | --- | --- |
 | `async fn f() effects { Async } {}` | [非同期関数を定義する](../../guide/async/) |
 | `await Task.join(f(), g())` | 2つの処理の完了を待つ |
-| `await Task.select(f(), g())` | [2つの非同期処理のうち先に完了した方を選ぶ](../../guide/concurrency/#複数の入力から1つ選ぶ)（決定的な選択順） |
+| `await Task.select(f(), g())` | [2つの非同期処理のうち先に完了した方を選ぶ](../../guide/concurrency/#複数の入力から1つ選ぶ)（即座に完了する枝が複数あれば引数順の先頭を選び、待機に入った枝どうしは先に完了した方が勝つ・[ADR 0462](https://github.com/ks250206/shiki-lang/blob/main/specification/0462-select-order.md)） |
 | `let (a, b) = await Task.zip(f(), g())` | 型の異なる2つの処理の結果をタプルで受け取る |
 | `await Task.all(xs, 4, fn(x) { f(x, k) })` | [配列の要素ごとの処理を最大4件ずつ並べて待つ](../../guide/concurrency/#件数が実行時に決まるタスクをまとめて待つ) |
 | `theorem same(n: Nat): n == n by { rfl }` | [論理宣言と証明](../../guide/kernel/) |

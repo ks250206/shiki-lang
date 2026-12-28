@@ -223,6 +223,77 @@ fn diagnostics_show_an_excerpt_on_request_and_positions_in_json() {
     );
 }
 
+fn is_cli_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn contains_exact_token(doc: &str, token: &str) -> bool {
+    let bytes = doc.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = doc[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let before_ok = idx == 0 || !is_cli_token_byte(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_cli_token_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_command_mention(doc: &str, cmd: &str) -> bool {
+    let bytes = doc.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = doc[start..].find("shiki") {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_cli_token_byte(bytes[idx - 1]);
+        let after_shiki = idx + "shiki".len();
+        if before_ok && after_shiki < bytes.len() && bytes[after_shiki].is_ascii_whitespace() {
+            let rest = doc[after_shiki..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(after_cmd) = rest.strip_prefix(cmd) {
+                if after_cmd.is_empty() || !is_cli_token_byte(after_cmd.as_bytes()[0]) {
+                    return true;
+                }
+            } else if let Some(group) = rest.strip_prefix('<')
+                && let Some(close) = group.find('>')
+                && contains_exact_token(&group[..close], cmd)
+            {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+#[test]
+fn token_boundary_matcher_rejects_prefix_and_suffix_substrings() {
+    assert!(!contains_command_mention(
+        "Run `shiki fuzz-extra file.shiki`",
+        "fuzz"
+    ));
+    assert!(contains_command_mention(
+        "Run `shiki fuzz file.shiki`",
+        "fuzz"
+    ));
+    assert!(contains_command_mention(
+        "Run `shiki <fmt|check|lint>`",
+        "check"
+    ));
+    assert!(!contains_exact_token(
+        "Error `SHK-T006x` happened",
+        "SHK-T006"
+    ));
+    assert!(contains_exact_token(
+        "Error `SHK-T006` happened",
+        "SHK-T006"
+    ));
+    assert!(!contains_exact_token("Pass `--webgpu_extra`", "--webgpu"));
+    assert!(contains_exact_token("Pass `--webgpu`", "--webgpu"));
+}
+
 #[test]
 fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
     let dir = tempfile::tempdir().unwrap();
@@ -230,22 +301,21 @@ fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
     assert_eq!(help_out.status.code(), Some(0));
     let help_text = text(&help_out.stdout);
 
-    // Collect every long flag (`--foo`) mentioned in `shiki --help`.
+    // Collect every long flag (`--foo`) and command/subcommand mentioned in `shiki --help`.
     let mut help_flags = std::collections::BTreeSet::new();
     let bytes = help_text.as_bytes();
     let mut i = 0;
     while i + 2 < bytes.len() {
-        let prev_ok = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric()
-                || bytes[i - 1] == b'-'
-                || bytes[i - 1] == b'_');
+        let prev_ok = i == 0 || !is_cli_token_byte(bytes[i - 1]);
         if prev_ok && bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2].is_ascii_lowercase()
         {
             let mut j = i + 2;
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
                 j += 1;
             }
-            help_flags.insert(help_text[i..j].to_owned());
+            if j == bytes.len() || !is_cli_token_byte(bytes[j]) {
+                help_flags.insert(help_text[i..j].to_owned());
+            }
             i = j;
             continue;
         }
@@ -256,6 +326,32 @@ fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
         "unexpectedly few HELP flags: {}",
         help_flags.len()
     );
+    help_flags.insert("--frontend".to_owned());
+
+    let mut help_commands = std::collections::BTreeSet::new();
+    let mut help_subcommands = std::collections::BTreeSet::new();
+    for raw_line in help_text.lines() {
+        let body = raw_line.trim().trim_start_matches("Usage: ");
+        let Some(rest) = body.strip_prefix("shiki ") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(head) = parts.next() else { continue };
+        if let Some(group) = head.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            for item in group.split('|') {
+                if item.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                    help_commands.insert(item.to_owned());
+                }
+            }
+        } else if head.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+            help_commands.insert(head.to_owned());
+            if let Some(sub) = parts.next()
+                && sub.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            {
+                help_subcommands.insert(format!("{head} {sub}"));
+            }
+        }
+    }
 
     // Collect every SHK-* code registered in development.rs `explain()`.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -294,15 +390,27 @@ fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
         "docs/src/content/docs/en/reference/cli.md",
     ] {
         let doc = fs::read_to_string(root.join(rel)).unwrap();
+        for cmd in &help_commands {
+            assert!(
+                contains_command_mention(&doc, cmd),
+                "{rel} is missing command `shiki {cmd}` from `shiki --help`"
+            );
+        }
+        for sub in &help_subcommands {
+            assert!(
+                contains_exact_token(&doc, &format!("shiki {sub}")),
+                "{rel} is missing subcommand `shiki {sub}` from `shiki --help`"
+            );
+        }
         for flag in &help_flags {
             assert!(
-                doc.contains(flag.as_str()),
+                contains_exact_token(&doc, flag),
                 "{rel} is missing CLI flag {flag} from `shiki --help`"
             );
         }
         for code in &explain_codes {
             assert!(
-                doc.contains(code.as_str()),
+                contains_exact_token(&doc, code),
                 "{rel} is missing diagnostic code {code} from `shiki explain`"
             );
         }

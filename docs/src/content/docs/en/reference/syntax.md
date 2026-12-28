@@ -31,8 +31,8 @@ description: Concise reference for declarations, types, collections, generics, t
 | `enum Shape { Rect { w: F64, h: F64 }, Empty }` | Enum with named-field and unit variants |
 | `@derive(Eq, Hash, Ord, Default, Display)` | [Auto-derive standard traits](../../next/traits/#standard-traits--derive) |
 | `pub derive Label for T { ... }` | [Define a custom `derive` template](../../next/traits/#deriving-a-trait-from-a-declaration) |
-| `@command(name = "app") struct Args { @arg(short = "n", long = "times") n: Int }` | Declarative typed CLI schema parsed with `std.cli.parse[Args]()` (`@arg(positional)`, `@arg(subcommand)`, `@arg(count)`) |
-| `generator fn squares() -> Iterator[Int] { yield x }` | Generator function producing a lazy `Iterator[T]` via `yield` |
+| `@command(name = "app") struct Args { @arg(short = "n", long = "times") n: Int }` | Declarative typed CLI schema (`import std.cli as cli` and `await cli.parse[Args]()?`; supports `@arg(positional)`, `@arg(subcommand)`, `@arg(count)`) |
+| `generator fn squares(n: Int) -> Iterator[Int] { for i in 1..=n { yield i * i } }` | Generator function producing a lazy `Iterator[T]` via `yield` |
 | `effect Log(msg: String)` | Custom algebraic effect operation |
 | `@test`, `@test(cases = [...], timeout_ms = 500, snapshot)` | Unit, parameterized, timed, and snapshot tests |
 | `@describe("group") { ... }`, `@before_each`, `@after_each` | Test suites and lifecycle hooks |
@@ -45,7 +45,7 @@ description: Concise reference for declarations, types, collections, generics, t
 | :--- | :--- |
 | `async fn f() effects { Async } { ... }`, `await task` | [Asynchronous functions and awaiting tasks](../../guide/async/) |
 | `await Task.join(f(), g())` | Wait for two same-typed tasks concurrently |
-| `await Task.select(f(), g())` | Race two tasks with deterministic selection order (`(branch_index, result)`) |
+| `await Task.select(f(), g())` | Race two tasks: prefers the earliest immediately completing branch by argument order, while waiting branches race to completion ([ADR 0462](https://github.com/ks250206/shiki-lang/blob/main/specification/0462-select-order.md)) |
 | `let (a, b) = await Task.zip(f(), g())` | Wait for two differently typed tasks as a tuple |
 | `await Task.all(xs, 4, fn(x) { f(x) })` | [Bounded-concurrency fan-out over an array](../../guide/concurrency/#waiting-for-a-dynamic-number-of-tasks) |
 | `await Fs.read_text(path)?` | [Policy-gated I/O with `?` propagation](../../guide/files/) (equivalent to `(await f())?`) |

@@ -2653,8 +2653,30 @@ const COMMANDS: &[&str] = &[
 ];
 const OPTIONS: &[&str] = &[
     "--against",
+    "--app",
+    "--approve",
+    "--break",
+    "--build",
+    "--check",
+    "--check-budget",
+    "--deps",
+    "--dpi",
+    "--dry-run",
+    "--failed-tests",
+    "--fix",
+    "--force",
+    "--html",
+    "--interactive",
+    "--ipynb",
+    "--legacy",
+    "--modules",
+    "--no-cache",
+    "--port",
     "--stdin",
     "--stdio",
+    "--stdout",
+    "--steps",
+    "--suite",
     "--impls",
     "--cache-report",
     "--compatible",
@@ -4915,7 +4937,33 @@ mod tests {
     }
 
     #[test]
-    fn options_includes_every_parsed_long_flag_in_main() {
+    fn options_includes_every_help_and_parsed_long_flag() {
+        let bytes = HELP.as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_');
+            if prev_ok
+                && bytes[i] == b'-'
+                && bytes[i + 1] == b'-'
+                && bytes[i + 2].is_ascii_lowercase()
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                    j += 1;
+                }
+                let flag = &HELP[i..j];
+                assert!(
+                    OPTIONS.contains(&flag),
+                    "OPTIONS is missing HELP flag {flag}"
+                );
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
         for flag in [
             "--against",
             "--compatible",

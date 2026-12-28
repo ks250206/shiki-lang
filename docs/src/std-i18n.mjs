@@ -388,7 +388,10 @@ const SHARED_METHOD_DOCS = {
   pop_back: { ja: '末尾要素を取り出します。', en: 'Removes and returns the back element.' },
   peek: { ja: '優先度最高の要素を削除せずに Option で返します。', en: 'Peeks at the top priority element without removing it.' },
   new: { ja: '新しいインスタンスを作成します。', en: 'Constructs a new instance.' },
-  with_capacity: { ja: '最初の push で n 行分の領域を確保する空の Soa[T] を作成します（上限 65,536 行、負値は SHK-R007）。', en: 'Constructs an empty Soa[T] that reserves capacity for n rows on first push (clamped at 65,536; negative n traps with SHK-R007).' },
+  with_capacity: {
+    ja: '非負の整数 n を検証して空の Soa[T] を作成します（負値は SHK-R007）。インタープリタでは最初の push 時の容量ヒント（上限 65,536 行）として使い、Core 変換では非負を検証して空の列を構築します。',
+    en: 'Validates non-negative n (negative values trap with SHK-R007) and returns an empty Soa[T]. Serves as a capped reservation hint (up to 65,536 rows) on first push in the interpreter; Core lowering validates n and constructs empty columns.',
+  },
   from_array: { ja: '行の配列 Array[T] をフィールドごとの列に分解して Soa[T] を構築します。', en: 'Builds a Soa[T] by splitting an Array[T] of struct rows into per-field columns.' },
   from_columns: { ja: '各フィールドに列配列 Array[F] を並べた構造体リテラルから Soa[T] を構築します（列長不一致は SHK-R007、不変条件付き構造体は SHK-T012）。', en: 'Builds a Soa[T] from a struct literal whose fields are column arrays Array[F] (mismatched lengths trap with SHK-R007; invariant-guarded structs report SHK-T012).' },
   replace: { ja: '値を置き換えて旧値（String では置換後文字列）を返します。', en: 'Replaces the value (or all substring matches for String).' },
@@ -564,8 +567,17 @@ const SHARED_METHOD_DOCS = {
   relu: { ja: '要素ごとの ReLU 活性化 max(0, x) を適用します。', en: 'Applies elementwise ReLU activation max(0, x).' },
 }
 
+const PER_TYPE_METHOD_DOCS = {
+  Soa: {
+    iter: {
+      ja: '行を先頭から順に返すイテレータを返します（コンパイル済み Core 経路では反復前に行配列を実体化します）。',
+      en: 'Returns an iterator yielding rows in index order (compiled Core lowering materializes rows into an array before iterating).',
+    },
+  },
+}
+
 export function builtinMethodDoc(typeName, shortName, lang = 'ja') {
-  const entry = SHARED_METHOD_DOCS[shortName]
+  const entry = PER_TYPE_METHOD_DOCS[typeName]?.[shortName] || SHARED_METHOD_DOCS[shortName]
   if (!entry) return ''
   return entry[lang] || entry.ja || ''
 }
