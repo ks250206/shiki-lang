@@ -176,6 +176,7 @@ fn check(stage: &Path, host: &Path, program: &Path, wasmtime: bool) {
             .args(["build", "main.shiki", "--target", target, "-o", "out.wasm"])
             .env_remove("SHIKI_STAGE2_HANDOFF")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env_remove("SHIKI_FRONTEND")
             .env("RUSTC", "/nonexistent/rustc")
             .env("CARGO", "/nonexistent/cargo")

@@ -59,6 +59,7 @@ fn command(source: &Path, action: &str, target: &str, disabled: &str) -> Command
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE_TRACE")
         .env_remove("SHIKI_OPT_DISABLE")
         .arg(action)

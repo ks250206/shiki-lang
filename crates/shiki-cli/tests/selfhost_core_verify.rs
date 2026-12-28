@@ -51,6 +51,7 @@ fn interpret(dir: &Path, file: &str) -> Output {
         .current_dir(dir)
         .args(["run", file])
         .env("SHIKI_FRONTEND", "stage0")
+        .env_remove("SHIKI_TEST_EMITTER")
         .output()
         .unwrap()
 }
@@ -1130,12 +1131,13 @@ fn wasm_verifier_failures_are_loud() {
         let args = ["bench", "--target", target];
         loud(seed, "main-result", false, "sync", &args);
     }
-    // A failure of the interpreted emitter is as loud, for one file and for a
-    // package.
+    // A failure of the interpreted emitter is as loud, for one file and for
+    // the two kinds of package. `lowered-main-result` would not reach it: that
+    // is a fault of the Rust emitter.
     interpret.set(true);
-    loud(seed, "main-result", false, "sync", &build("wasm"));
-    let package = "lowered-main-result";
-    loud(seed, package, false, "sync", &build("wasm-gc"));
+    for (name, target) in [("sync", "wasm"), ("sync", "wasip2"), ("lanes", "wasm-gc")] {
+        loud(seed, "main-result", false, name, &build(target));
+    }
     interpret.set(false);
     // Each of these programs is fine without a fault. Channels now run on
     // direct Core rather than the legacy state machine, so `machine-result`

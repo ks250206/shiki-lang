@@ -89,6 +89,7 @@ fn command(target: Target, dir: &Path, limit: Option<u32>, json: bool) -> Comman
             let mut c = Command::new(env!("CARGO_BIN_EXE_shiki"));
             c.env("SHIKI_FRONTEND", "stage0")
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .args(["run", "main.shiki"]);
             c
         }

@@ -37,6 +37,7 @@ fn cli(dir: &Path, seed: bool) -> Command {
     cmd.current_dir(dir).env("SHIKI_NO_CACHE", "1");
     for name in [
         "SHIKI_STAGE2_BIN",
+        "SHIKI_TEST_EMITTER",
         "SHIKI_PIPELINE",
         "SHIKI_PIPELINE_TRACE",
         "SHIKI_FRONTEND",

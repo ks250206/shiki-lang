@@ -217,6 +217,7 @@ fn real_worker_reuses_stdlib_and_matches_cold_results() {
     let mut child = Command::new(&binary)
         .args(["analysis", "--worker"])
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

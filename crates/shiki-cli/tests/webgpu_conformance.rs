@@ -71,6 +71,7 @@ fn build(compiler: &Path, target: &str, file: &Path) -> Command {
     let mut cmd = Command::new(SHIKI);
     cmd.env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE_TRACE")
         .env_remove("NODE_OPTIONS");
     if !cfg!(shiki_embedded_stage2) {

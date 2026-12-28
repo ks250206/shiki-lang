@@ -51,7 +51,8 @@ impl Guest {
             .env_remove("SHIKI_PIPELINE_TRACE");
         if self.seed {
             cmd.env("SHIKI_FRONTEND", "stage0")
-                .env_remove("SHIKI_STAGE2_BIN");
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER");
         }
         cmd
     }

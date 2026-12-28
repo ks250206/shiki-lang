@@ -41,6 +41,7 @@ fn all_five_features() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
         cmd.current_dir(root)
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_NO_DBG")
             .env("RUSTC", "/nonexistent/rustc")

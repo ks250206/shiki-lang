@@ -194,6 +194,7 @@ fn stage2_native_self_tail_loops() {
         ok(Command::new(shiki)
             .current_dir(dir)
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .args([
                 "build",
                 "main.shiki",

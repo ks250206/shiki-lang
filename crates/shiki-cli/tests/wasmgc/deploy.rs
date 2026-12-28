@@ -112,6 +112,7 @@ fn portable_fetch_and_browser() {
     let nested = Command::new(CLI)
         .current_dir(dir)
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE")
         .arg("run")
         .arg(root.join("../../compiler/main.shiki"))

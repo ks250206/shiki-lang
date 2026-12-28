@@ -207,6 +207,7 @@ fn main() effects {{ Console }} {{
         let reference = run(Command::new(env!("CARGO_BIN_EXE_shiki"))
             .env("SHIKI_FRONTEND", "stage0")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .args([
                 "run",
                 "sroa.shiki",

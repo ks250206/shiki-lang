@@ -60,7 +60,9 @@ fn available() -> bool {
 /// `the_interpreted_emitter_agrees` covers the other emitter.
 fn run(dir: &Path, target: &str, stage2: Option<&Path>, flags: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
-    if target != "interpreter" {
+    if target == "interpreter" {
+        command.env_remove("SHIKI_TEST_EMITTER");
+    } else {
         emitter::compiled(&mut command);
     }
     command
@@ -111,6 +113,7 @@ fn assert_small(dir: &Path, target: &str, stage2: &Path) {
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_PIPELINE_TRACE")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_STAGE2_BIN", stage2)
         .args(["build", "main.shiki", "--target", target, "-o", &artifact])
         .output()
@@ -785,7 +788,9 @@ fn backtraces_name_the_imported_callers() {
     }
     let trap = |target: &str, flags: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
-        if target != "interpreter" {
+        if target == "interpreter" {
+            command.env_remove("SHIKI_TEST_EMITTER");
+        } else {
             emitter::compiled(&mut command);
         }
         let out = command

@@ -42,6 +42,7 @@ fn run_stage0(dir: &Path, args: &[&str]) -> Output {
     let mut cmd = shiki_cmd(dir);
     cmd.env("SHIKI_FRONTEND", "stage0")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .args(args);
     cmd.output().unwrap()
 }

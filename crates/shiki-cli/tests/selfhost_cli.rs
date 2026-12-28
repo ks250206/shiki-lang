@@ -154,6 +154,7 @@ impl<'a> RouteLab<'a> {
         let mut c = Command::new(RUST);
         c.current_dir(&self.dir)
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env("SHIKI_CACHE_DIR", self.dir.join("cache"))
@@ -654,6 +655,7 @@ async fn main() effects { Async, Console } {
                 .env_remove("SHIKI_FRONTEND")
                 .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .env("SHIKI_PIPELINE_TRACE", &trace)
                 .args([
                     "build",

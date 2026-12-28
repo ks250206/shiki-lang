@@ -488,7 +488,8 @@ fn builds(dir: &Path, alias: &str, files: &[(&str, &str)]) -> Vec<Result<Vec<u8>
             .args(["-o", "out.wasm"])
             .args(&flags)
             .env("SHIKI_CACHE_DIR", dir.join("cache"))
-            .env_remove("SHIKI_STAGE2_BIN");
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
         if let Some(stage) = &stage {
             command.env("SHIKI_STAGE2_BIN", stage);
         }
@@ -680,7 +681,8 @@ pub fn run(x: U8) -> U8 effects { Unsafe } {
             .args(["-o", "out.wasm"])
             .args(flags)
             .env("SHIKI_CACHE_DIR", dir.path().join("cache"))
-            .env_remove("SHIKI_STAGE2_BIN");
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
         if let Some(stage) = stage {
             command.env("SHIKI_STAGE2_BIN", stage);
         }

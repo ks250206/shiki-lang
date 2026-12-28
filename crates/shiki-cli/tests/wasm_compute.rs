@@ -43,6 +43,7 @@ fn command(source: &Path, target: &str) -> Command {
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE_TRACE")
         .arg("run")
         .arg(source)
@@ -235,6 +236,7 @@ fn main() { assert false }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
     cmd.current_dir(dir.path())
         .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_STAGE2_BIN", stage2())
         .env("SHIKI_OPT_DISABLE", "inline")
         .args([
@@ -936,6 +938,7 @@ fn gc_build_command(source: &Path, artifact: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
     command
         .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env("SHIKI_STAGE2_BIN", stage2())
         .arg("build")
         .arg(source)

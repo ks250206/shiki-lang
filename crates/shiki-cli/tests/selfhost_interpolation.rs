@@ -50,7 +50,8 @@ fn interpolation() {
     stage1::build(&stage);
     let cli = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
-        cmd.env_remove("SHIKI_STAGE2_BIN");
+        cmd.env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
         #[cfg(not(shiki_embedded_stage2))]
         cmd.env("SHIKI_STAGE2_BIN", &stage);
         cmd.current_dir(dir.path())

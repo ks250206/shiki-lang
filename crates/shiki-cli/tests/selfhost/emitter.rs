@@ -10,10 +10,15 @@ pub fn stage2() -> Option<OsString> {
     std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
 }
 
-/// Emit with Stage 2 when it is available. The front end stays Stage 0. Not
-/// for a run on the interpreter: a reference must not depend on Stage 2.
+/// Emit with Stage 2 when it is available. The front end stays Stage 0. A
+/// failure of this emitter is final: the CLI tries no other one.
+///
+/// Every other run removes the variable, on the interpreter too. An f-string
+/// of an imported module goes through the emitter, and a reference must not
+/// depend on Stage 2.
 pub fn compiled(command: &mut Command) {
-    if let Some(stage) = stage2() {
-        command.env("SHIKI_TEST_EMITTER", stage);
-    }
+    match stage2() {
+        Some(stage) => command.env("SHIKI_TEST_EMITTER", stage),
+        None => command.env_remove("SHIKI_TEST_EMITTER"),
+    };
 }

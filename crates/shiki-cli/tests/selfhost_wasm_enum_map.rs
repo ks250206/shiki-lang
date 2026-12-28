@@ -284,6 +284,7 @@ fn literal_diagnostics() {
             .current_dir(dir.path())
             .env_remove("SHIKI_STAGE2_HANDOFF")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env("SHIKI_NO_CACHE", "1")
             .args(args)
             .output()

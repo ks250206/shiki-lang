@@ -54,6 +54,7 @@ impl Host {
         cmd.current_dir(self.path())
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env("SHIKI_PIPELINE_TRACE", self.path().join("trace.jsonl"))
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
             .env("SHIKI_TEST_CACHE", self.path().join("cache"));

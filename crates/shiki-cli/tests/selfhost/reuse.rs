@@ -189,6 +189,7 @@ pub fn compare(dir: &Path, seed: &Path) {
         let reference = run(Command::new(env!("CARGO_BIN_EXE_shiki"))
             .env("SHIKI_FRONTEND", "stage0")
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .args(["run", "reuse.shiki", "--target", "interpreter"])
             .args(["--pipeline", "legacy"]));
         assert_eq!(

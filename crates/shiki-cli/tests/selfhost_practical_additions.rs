@@ -28,6 +28,7 @@ impl Cli {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
         cmd.current_dir(self.dir.path())
             .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER")
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_PIPELINE_TRACE")
             .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
@@ -111,6 +112,7 @@ impl Cli {
         let mut cmd = self.command(&["check", "main.shiki", "--format=json"]);
         if host {
             cmd.env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_EMITTER")
                 .env("SHIKI_FRONTEND", "stage0");
         }
         let out = cmd.output().unwrap();

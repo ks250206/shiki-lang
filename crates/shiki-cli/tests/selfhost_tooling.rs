@@ -22,7 +22,8 @@ fn differential_command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     if exe == Path::new(RUST) {
         cmd.env("SHIKI_FRONTEND", "stage0")
-            .env_remove("SHIKI_STAGE2_BIN");
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
     }
     cmd
 }
