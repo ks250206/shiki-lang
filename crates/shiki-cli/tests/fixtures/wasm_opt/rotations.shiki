@@ -70,6 +70,10 @@ fn rot(x: Int, k: Int) -> Int {
 fn odd(x: Int, k: Int) -> Int { if k & 1 == 1 { x ^ k } else { x & k } }
 fn sign(x: Int, k: Int) -> Int { if x < 0 { k } else { 0 - k } }
 fn plus(x: Int, k: Int) -> Int { if k > 3 { x + k } else { x - k } }
+// These counts end the recursion at once, but neither function is a leaf.
+fn rec(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { rec(x, k - 1) } }
+fn ping(x: Int, k: Int) -> Int { if k == 0 { x ^ 17 } else { pong(x, k - 1) } }
+fn pong(x: Int, k: Int) -> Int { if k == 0 { x ^ 29 } else { ping(x, k - 1) } }
 fn loops(x: Int, k: Int) -> Int {
   let mut n = k;
   while n > 3 { n -= 1 };
@@ -81,6 +85,7 @@ fn show(x: Int) effects { Console } {
   println([signed(x), short(x), long(x), narrow(x), wide(x), half(x), other(x, x + 1), exclusive(x), zero(x), full(x)])
   println([rot(x, 0), rot(x, 1), rot(x, 31), rot(x, 32), rot(x, x & 31), rot(305419896, 8)])
   println([odd(x, 6), odd(x, 7), sign(x, 5), plus(x, 3), plus(x, 4), loops(x, 9)])
+  println([rec(x, 0), ping(x, 0), pong(x, 0)])
 }
 
 fn main() effects { Console } {

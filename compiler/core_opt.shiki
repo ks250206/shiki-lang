@@ -395,12 +395,21 @@ fn evaluate(defs: Ops, op: Op) -> Option[Literal] {
 // #901. The one block that a guarded scalar function runs for the literals
 // among `args`, as `specialize` in ir/opt/inline.rs does for Native. Every
 // branch on the way must be decided and what remains must be total, so only
-// the call itself could have failed. Blocks are visited in ascending order,
-// hence at most once. The emitter knows some library functions by name.
+// the call itself could have failed. A call in any block, even one that these
+// literals never reach, is refused: the function is no leaf and may recurse.
+// Blocks are visited in ascending order, hence at most once. The emitter
+// knows some library functions by name.
 fn specialized(f: Function, args: Array[Int], known: Ops) -> Option[Function] {
   let name = f.signature.item.name
   if !plain(f) || f.blocks.len() < 2 || f.blocks.len() > 8 || f.signature.row != ir.pure() || f.signature.result != ir.Ty.Int || barrier(name) || name.starts_with("<") || name.starts_with("std::") || name.starts_with("std.") {
     return None
+  }
+  for b in f.blocks {
+    for i in b.instructions {
+      if let Op.Call(_, _, _) = i.op {
+        return None
+      }
+    }
   }
   let mut defs: Ops = Map.new()
   for (k, p) in f.blocks[0].params.iter().enumerate() {
@@ -463,13 +472,15 @@ fn size(f: Function) -> Int {
   n
 }
 
-// `room` is what a Wasm program may still grow by. It is negative for the
-// other backends, which copy only what is one block already. Without room
-// single blocks keep the smaller budget.
+// `room` is what a Wasm program may still grow by, and no copy may exceed
+// it. It is negative for the other backends, which have no such limit and copy
+// only what is one block already. So does the pass over promoted closures.
 fn inline_leaves(p: Program, f: Function, only: Set[Int], room: Int) -> Function {
   let mut left = room
-  let mut budget = if room > 0 { CALLER } else { 64 }
-  let known = if room > 0 { definitions(f) } else { Map.new() }
+  let wasm = room >= 0
+  let wide = wasm && only.is_empty()
+  let mut budget = if wide { CALLER } else { 64 }
+  let known = if wide { definitions(f) } else { Map.new() }
   let mut next = size(f)
   let mut aliases: Ids = Map.new()
   let mut blocks: Array[Block] = []
@@ -481,13 +492,11 @@ fn inline_leaves(p: Program, f: Function, only: Set[Int], room: Int) -> Function
         if let Op.Call(Callee.Direct(g), args, row) = i.op {
           let mut callee = p.functions[g]
           let open = row == ir.pure() && b.unwind.is_none() && (only.is_empty() || only.contains(g))
-          if open && left > 0 && budget > 0 {
-            if let Some(short) = specialized(callee, args, known) { if size(short) <= left { callee = short } }
-          }
+          if open && wide && left > 0 && budget > 0 { callee = specialized(callee, args, known).unwrap_or(callee) }
           if let Some(result) = if open { leaf(callee) } else { None } {
             let body = callee.blocks[0]
-            let price = if room < 0 { body.instructions.len() } else { work(body) + 1 }
-            if price > budget {
+            let price = if wide { work(body) + 1 } else { body.instructions.len() }
+            if price > budget || wasm && size(callee) > left {
               instructions = instructions.push(i)
               continue
             }
@@ -1237,7 +1246,7 @@ fn specialize(f: Function, at: Int, g: Int, lambda: Function) -> Option[Function
   Some(compact(Function { blocks, signature: ir.Signature { params: ps, ..f.signature }, ..f }, Map.new(), Map.new()))
 }
 
-fn escape(p: Program, exports: Set[String], inline: Bool) -> Program {
+fn escape(p: Program, exports: Set[String], inline: Bool, room: Int) -> Program {
   let mut references: Ids = Map.new()
   let mut constructors: Ids = Map.new()
   for f in p.functions {
@@ -1317,9 +1326,11 @@ fn escape(p: Program, exports: Set[String], inline: Bool) -> Program {
   if inline && !promoted.is_empty() {
     let direct = Program { functions, ..p }
     let deep = referenced(direct)
+    let mut room = room
     for (id, f) in direct.functions.iter().enumerate() {
       if plain(f) && !f.blocks.is_empty() && !deep.contains(id) {
-        functions[id] = inline_leaves(direct, f, promoted, -1)
+        functions[id] = inline_leaves(direct, f, promoted, room)
+        if p.wasm { room += size(f) - size(functions[id]) }
       }
     }
   }
@@ -1692,21 +1703,21 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
   let skip = disabled(spec)?
   certify(input)?
   let mut p = input
+  let mut room = if p.wasm { MODULE } else { -1 }
   for pass in PASSES {
     if skip.contains(pass) { continue }
     if pass == "tail-rec" {
       p = tail_rec(p, referenced(p), exports)
     } else if pass == "escape-analysis" {
-      p = escape(p, exports, !skip.contains("inline"))
+      p = escape(p, exports, !skip.contains("inline"), room)
     } else {
       let used = if pass == "inline" { referenced(p) } else { Set.new() }
-      let mut room = if p.wasm { MODULE } else { -1 }
       let mut functions: Array[Function] = []
       for (id, f) in p.functions.iter().enumerate() {
         let next = if f.blocks.is_empty() { f } else { match pass {
           "inline" if plain(f) && !used.contains(id) => {
             let grown = inline_leaves(p, f, Set.new(), room)
-            if p.wasm { room = (room + size(f) - size(grown)).max(0) }
+            if p.wasm { room += size(f) - size(grown) }
             grown
           },
           "iterator-fusion" => fusion(p, f),

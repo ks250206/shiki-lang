@@ -6372,6 +6372,60 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
   }
 }
 
+// The instructions and the calls of a source for Wasm before and after
+// `inline` alone. The program has `copies` of the function after `main`.
+fn inlined(src: String, copies: Int) -> Array[(Int, Int)] {
+  let once = lower.core(hir.portable_wasm(infer.check(resolve.globals(resolve.load([("@", src)]).unwrap()).unwrap()).unwrap(), false, features.wasm()).unwrap()).unwrap()
+  let mut functions = once.functions
+  for _ in 1..<copies { functions = functions.push(once.functions[1]) }
+  let p = ir.Program { functions, ..once }
+  let mut out: Array[(Int, Int)] = []
+  for program in [p, core_opt.optimize(p, "tail-rec,fusion,bce,const-fold,dce,escape").unwrap()] {
+    let mut n = 0
+    let mut calls = 0
+    for f in program.functions {
+      for b in f.blocks {
+        n += b.instructions.len()
+        for i in b.instructions { if let ir.Op.Call(ir.Callee.Direct(_), _, _) = i.op { calls += 1 } }
+      }
+    }
+    out = out.push((n, calls))
+  }
+  out
+}
+
+// #901. Every copy counts, whether its source has one block or several.
+fn bounded_growth(leaf: String, args: String, calls: Int, copies: Int) {
+  let src = "fn main() effects { Console } { println(w(1)) }\nfn w(a: Int) -> Int { let mut x = a; " + ("x = leaf(" + args + "); ").repeat(calls) + "x }\nfn leaf(" + leaf + " }"
+  let counts = inlined(src, copies)
+  let growth = counts[1].0 - counts[0].0
+  assert growth <= 8192
+  // Only this limit stopped it.
+  assert growth > 8192 - 40
+  assert counts[1].1 > copies
+}
+
+@test fn inlining_limits_the_copies_of_single_blocks() {
+  bounded_growth("x: Int, y: Int) -> Int { x" + " ^ y".repeat(15), "x, x", 20, 35)
+}
+
+@test fn inlining_limits_the_copies_of_guarded_leaves() {
+  bounded_growth("x: Int, k: Int) -> Int { if k > 0 { x" + " ^ x".repeat(6) + " } else { 0 }", "x, 1", 40, 45)
+}
+
+@test fn inlining_refuses_guarded_functions_with_calls() {
+  let main = "fn main() effects { Console } { println(f(7, 0)) }"
+  for (src, left) in [
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { x } }", 0),
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { f(x, k - 1) } }", 2),
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { g(x, k - 1) } }\nfn g(x: Int, k: Int) -> Int { if k == 0 { x } else { f(x, k - 1) } }", 3),
+    ("fn f(x: Int, k: Int) -> Int { if k == 0 { x ^ 91 } else { g(x, k) } }\nfn g(x: Int, k: Int) -> Int { if k == x { x } else { k } }", 2),
+  ] {
+    let counts = inlined(main + "\n" + src, 1)
+    assert counts[1].1 == left
+  }
+}
+
 @test fn encodes_leb128_like_wasm_encoder() {
   assert uleb(0) == [0]
   assert uleb(624485) == [0xe5, 0x8e, 0x26]

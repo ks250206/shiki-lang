@@ -805,13 +805,14 @@ fn guarded_rotations() {
         assert!(shifts.iter().all(|b| *b == (0, 0)), "{target}: {shifts:?}");
         // Only the first group of the fixture. `show` then takes four of
         // them, `rot(x, 1)` and `rot(x, 31)`. `rot(305419896, 8)` becomes a
-        // constant. An unknown count, an unknown branch, a loop and two
-        // residuals that can trap leave their five calls.
+        // constant. An unknown count, an unknown branch, a loop, two
+        // residuals that can trap and three functions that could recurse
+        // leave their eight calls.
         let found = build(&looks, target, "inline");
         let sum = |bodies: &[(usize, usize)]| bodies.iter().map(|b| b.0).sum::<usize>();
         assert_eq!(sum(&found), 5, "{target}: {found:?}");
         let found = build(&looks, target, "");
-        assert!(found.contains(&(6, 5)), "{target}: {found:?}");
+        assert!(found.contains(&(6, 8)), "{target}: {found:?}");
     }
 }
 
@@ -877,4 +878,20 @@ fn guarded_leaves_keep_traps_and_the_call_depth() {
             }
         }
     }
+}
+
+/// #901. The Core that `inline` makes: a module grows by at most 8,192
+/// instructions, and a function with a call in any block is never copied.
+#[test]
+fn inlining_limits() {
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(root())
+        .env_remove("SHIKI_STAGE2_BIN")
+        .args(["test", "compiler/wasmgc.shiki", "--filter", "inlining_"])
+        .args(["--timeout-ms", "120000"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(report.contains("3 test(s) passed"), "{report}");
 }
