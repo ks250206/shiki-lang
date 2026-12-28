@@ -1,0 +1,9 @@
+fn add(xs: Array[Int], base: Int, j: Int) -> Array[Int] {
+  let mut ys = xs
+  ys[base + j] = ys[base + j] + 1
+  ys
+}
+fn main() effects { Console } {
+  println(add([1, 2], 0, 1))
+  println(add([1, 2], 1, -2))
+}

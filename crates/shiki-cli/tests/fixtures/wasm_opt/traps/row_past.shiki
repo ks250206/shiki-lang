@@ -1,0 +1,7 @@
+fn main() effects { Console } {
+  let mut m = [[1, 2, 3], [4, 5]]
+  for i in 0..<2 {
+    println(i)
+    m[i][2] = m[i][2] + m[0][2]
+  }
+}

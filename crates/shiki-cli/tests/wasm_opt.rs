@@ -224,7 +224,7 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 38);
+    assert_eq!(count, 53);
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -579,6 +579,88 @@ fn main() effects { Console } {
             .any(|s| s == "realloc_count=0"),
         "{run:?}"
     );
+}
+
+/// #903. Facts that a check or an update leaves for what it dominates, with
+/// snapshots, joins, views, cleanups and inclusive bounds between them.
+#[test]
+fn dominated_checks() {
+    for name in ["dominated", "dominated_matmul", "dominated_sieve"] {
+        fixture(name);
+    }
+}
+
+/// How often the function that returns the marked number compares an index
+/// with a length, and how often it tests an ownership flag before a write.
+fn checks(module: &[u8]) -> [usize; 2] {
+    use wasmparser::{Operator, Parser, Payload};
+    let mut found = vec![];
+    for payload in Parser::new(0).parse_all(module) {
+        let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+            continue;
+        };
+        let ops: Vec<_> = body
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let marked = ops.iter().any(|op| match op {
+            Operator::I64Const { value } => *value == 987_654_321,
+            Operator::F64Const { value } => value.bits() == 987_654_321_f64.to_bits(),
+            _ => false,
+        });
+        if marked {
+            let bounds = ops.iter().filter(|op| matches!(op, Operator::I64GeU));
+            let flags = ops.windows(3).filter(|w| {
+                matches!(
+                    w,
+                    [
+                        Operator::LocalGet { .. },
+                        Operator::I32Eqz,
+                        Operator::If { .. }
+                    ]
+                )
+            });
+            found.push([bounds.count(), flags.count()]);
+        }
+    }
+    assert_eq!(found.len(), 1);
+    found[0]
+}
+
+/// #903. The bounds checks and ownership tests that stay in the two loops.
+/// An array from another function may have other holders. Then the first
+/// update tests the flag, and only those that it dominates do not.
+#[test]
+fn dominated_checks_leave_the_module() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("app.shiki");
+    let path = tmp.path().join("app.wasm");
+    for (name, on, off, borrowed) in [
+        ("matmul", [6, 0], [10, 0], [6, 2]),
+        ("sieve", [3, 0], [8, 0], [5, 1]),
+    ] {
+        let program =
+            fs::read_to_string(fixtures().join(format!("dominated_{name}.shiki"))).unwrap();
+        let (head, main) = program.split_once("fn main()").unwrap();
+        let other = format!(
+            "{}fn made[T](n: Int, x: T) -> Array[T] {{ Array.filled(n, x) }}\nfn main(){main}",
+            head.replace("Array.filled(", "made(")
+        );
+        for (text, disabled, expected) in [
+            (&program, "", on),
+            (&program, "range-facts", off),
+            (&other, "", borrowed),
+        ] {
+            fs::write(&source, text).unwrap();
+            let mut cmd = command(&source, "build", "wasm-gc", disabled);
+            let out = direct(cmd.arg("-o").arg(&path), name);
+            assert!(out.status.success(), "{out:?}");
+            let found = checks(&fs::read(&path).unwrap());
+            assert_eq!(found, expected, "{name} [{disabled}]");
+        }
+    }
 }
 
 #[test]

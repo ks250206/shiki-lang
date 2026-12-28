@@ -1,0 +1,9 @@
+fn get(xs: Array[Int], check: Bool, i: Int) -> Int {
+  let mut t = 0
+  if check { t = xs[i] }
+  t + xs[i]
+}
+fn main() effects { Console } {
+  println(get([1, 2], true, 1))
+  println(get([1, 2], false, 2))
+}
