@@ -28,6 +28,9 @@ use crate::{array, bytes, value::Value};
 #[path = "../../../shiki-providers/src/science/codec.rs"]
 mod codec;
 
+// An error packet prefixes the original operands with the failed operation.
+const PATTERN_ARGS: usize = 4;
+
 /// The JIT slot runtime adds the status byte itself. Only pure codecs
 /// are available here, with the same envelope and limits as Native.
 #[cfg(not(target_family = "wasm"))]
@@ -43,6 +46,7 @@ pub(crate) fn jit_packet(mut input: &[u8]) -> Option<Vec<u8>> {
     }
     match domain {
         b"binary" => binary::run(op, &args),
+        b"pattern" if args.len() <= PATTERN_ARGS => pattern::run(op, &args),
         b"exact" => exact::run(op, &args),
         b"compress" => compress::run(op, &args),
         b"raster" => codec::answer(op, codec::raster_types(op)?, &args, super::raster::call),
@@ -73,14 +77,13 @@ fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 fn exchange(input: &[u8]) -> Option<Vec<u8>> {
     let mut rest = input;
     // WebFormat.form uses the binary provider for strict Latin-1.
-    // Pattern errors prefix the original arguments with the failed op.
     let run: fn(&str, &[&[u8]]) -> abi::Output;
     let limit;
     match field(&mut rest)? {
         b"unicode" => return Some(super::unicode::packet(input)),
         b"formats" => (run, limit) = (formats::run, 2),
         b"binary" => (run, limit) = (binary::run, 2),
-        b"pattern" => (run, limit) = (pattern::run, 4),
+        b"pattern" => (run, limit) = (pattern::run, PATTERN_ARGS),
         _ => return None,
     }
     let op = abi::text(field(&mut rest)?)?;
@@ -98,6 +101,30 @@ fn exchange(input: &[u8]) -> Option<Vec<u8>> {
 
 pub(crate) fn packet(input: &[u8]) -> Vec<u8> {
     exchange(input).unwrap_or_else(|| vec![1])
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn pattern_packets_share_the_vm_payload_without_the_status_byte() {
+    let mut input = Vec::new();
+    for field in [
+        b"pattern".as_slice(),
+        b"error",
+        b"replace_all",
+        b"[",
+        b"abc",
+        b"x",
+    ] {
+        input.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        input.extend_from_slice(field);
+    }
+    let reply = packet(&input);
+    assert_eq!(reply[0], 0);
+    assert!(reply[1..].starts_with(b"invalid or oversized regex"));
+    assert_eq!(jit_packet(&input).unwrap(), reply[1..]);
+    input.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(packet(&input), [1]);
+    assert_eq!(jit_packet(&input), None);
 }
 
 #[test]

@@ -250,6 +250,13 @@ fn main() effects { Console } {
         ("stored", FIELD, "42\n43\n"),
         ("sync", SYNC, "42\n"),
         ("router", ROUTER, "Ada\n42\non\nbad body\n"),
+        // The stored handler requires dynamic dispatch and the path matcher
+        // exchanges a pattern packet through std.wire (#873).
+        (
+            "http router",
+            include_str!("typed_handlers/http_router.shiki"),
+            "200\nHello Ada\n404\nmissing\n",
+        ),
     ] {
         fs::write(dir.path().join("main.shiki"), src).unwrap();
         for args in [
@@ -832,6 +839,245 @@ async fn main() effects { Async, Clock, Console } {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stdout, b"42\n43\n");
+}
+
+#[test]
+fn regex_jit_fallback_checks_main_results_before_releasing_slots() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (ty, value, error) in [
+        ("Result[Unit, String]", "Err(text)", Some("boom")),
+        ("Option[Unit]", "None", Some("main returned None")),
+        ("Result[Unit, String]", "Ok(())", None),
+        ("Option[Unit]", "Some(())", None),
+    ] {
+        // A Codec-bound method keeps this on Stage 2. A trait object
+        // containing a string requires its in-process JIT fallback.
+        let src = format!(
+            r#"import std.regex
+trait Handler {{ fn call(self: Self) -> String }}
+struct Route {{ name: String }}
+impl Route {{ fn typed[T: Codec](self: Self) -> String {{ self.name }} }}
+impl Handler for Route {{ fn call(self: Self) -> String {{ self.typed[Int]() }} }}
+fn main() -> {ty} effects {{ Console }} {{
+  let h: dyn Handler = Route {{ name: "boom" }}
+  let text = h.call()
+  println(regex.is_match("^b", text).unwrap())
+  {value}
+}}
+"#
+        );
+        fs::write(dir.path().join("main.shiki"), &src).unwrap();
+        let run = |native| {
+            let mut cmd = command(dir.path(), false);
+            cmd.args(["run", "main.shiki", "--format=json"]);
+            if native {
+                cmd.args(["--target", "native"]);
+            } else {
+                cmd.env("SHIKI_NATIVE_COUNTS", "1");
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(error.is_some())),
+                "{value}: {out:?}"
+            );
+            assert_eq!(out.stdout, b"true\n", "{value}: {out:?}");
+            String::from_utf8(out.stderr).unwrap()
+        };
+        let log = run(false);
+        let count = |key: &str| {
+            log.split_whitespace()
+                .find_map(|s| s.strip_prefix(key))
+                .unwrap_or_else(|| panic!("missing {key} in {log}"))
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert!(count("alloc_count=") > 0, "{log}");
+        assert_eq!(count("alloc_count="), count("free_count="), "{log}");
+        assert_eq!(
+            count("alloc_count=") + count("retain_count="),
+            count("release_count="),
+            "{log}"
+        );
+        let native = run(true);
+        let diagnostic = log.lines().find(|s| s.starts_with('{'));
+        if let Some(message) = error {
+            let d: serde_json::Value = serde_json::from_str(diagnostic.unwrap()).unwrap();
+            assert_eq!(
+                d,
+                serde_json::from_str::<serde_json::Value>(&native).unwrap()
+            );
+            assert_eq!(d["code"], "SHK-R011");
+            assert_eq!(d["message"], message);
+            assert_eq!(d["span"]["startByte"], src.find("main").unwrap());
+        } else {
+            assert!(diagnostic.is_none() && native.is_empty(), "{log} {native}");
+        }
+    }
+}
+
+#[test]
+fn explicit_jit_checks_a_stage2_main_result() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"struct Route { name: String }
+impl Route { fn typed[T: Codec](self: Self) -> String { self.name } }
+fn main() -> Result[Unit, String] {
+  let route = Route { name: "boom" }
+  Err(route.typed[Int]())
+}
+"#,
+    )
+    .unwrap();
+    let out = command(dir.path(), false)
+        .args(["run", "main.shiki", "--target", "jit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stderr, b"main.shiki:3:4: error[SHK-R011]: boom\n");
+}
+
+#[test]
+fn refused_file_read_names_the_operation_and_native_target() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"struct Body { raw: String }
+impl Body {
+  fn decode[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.raw) }
+}
+async fn main() effects { Async, FileSystem } {
+  let raw = await Fs.read_text("input.txt")
+  let body = Body { raw: raw.unwrap() }
+  let _ = body.decode[Int]()
+}
+"#,
+    )
+    .unwrap();
+    let out = command(dir.path(), false)
+        .args(["run", "main.shiki"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.starts_with("main.shiki:6:13: error[SHK-B001]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Fs.read_text") && text.contains("--target native"),
+        "{text}"
+    );
+}
+
+#[test]
+fn interpreter_refusal_keeps_the_vm_location_and_reason() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    // The VM reaches Task.sleep. The JIT rejects std.text's unicode packet
+    // at the std.wire exchange before it considers any host operation.
+    let src = r#"import std.text
+struct Route { handle: async fn(Int) -> Int effects { Async, Clock } }
+async fn plus(x: Int) -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(1)
+  x + 1
+}
+async fn main() effects { Async, Clock, Console } {
+  println(text.is_nfc("x"))
+  let r = Route { handle: plus }
+  println(await r.handle(41))
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), src).unwrap();
+    for json in [false, true] {
+        let trace = dir.path().join(format!("trace-{json}.jsonl"));
+        let mut cmd = command(dir.path(), false);
+        cmd.env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["run", "main.shiki"]);
+        if json {
+            cmd.arg("--format=json");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let message = if json {
+            let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-B001");
+            assert_eq!(d["span"]["file"], "main.shiki");
+            let start = src.find("await Task.sleep(1)").unwrap();
+            assert_eq!(d["span"]["startByte"], start);
+            assert_eq!(d["span"]["endByte"], start + "await Task.sleep(1)".len());
+            assert_eq!(d["line"], 4);
+            assert_eq!(d["column"], 11);
+            d["message"].as_str().unwrap().to_owned()
+        } else {
+            let text = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                text.starts_with("main.shiki:4:11: error[SHK-B001]: "),
+                "{text}"
+            );
+            text
+        };
+        assert!(
+            message.contains("core_unsupported: host operation"),
+            "{message}"
+        );
+        assert!(message.contains("Task.sleep"), "{message}");
+        assert!(message.contains("JIT fallback: provider call"), "{message}");
+        let row: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(row["actualRoute"], "unsupported", "{row}");
+        assert_eq!(row["feature"], "host operation", "{row}");
+        assert_eq!(row["events"].as_array().unwrap().len(), 1, "{row}");
+    }
+}
+
+#[test]
+fn async_driver_names_the_task_operation_before_the_wire_exchange() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    // Task.spawn, Task.run and Task.take share the generated driver's span.
+    let src = r#"import std.regex
+struct Body { raw: String }
+impl Body {
+  fn decode[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.raw) }
+}
+async fn work() -> Int effects { Async } { 42 }
+async fn main() effects { Async, Clock, Console } {
+  let body = Body { raw: "42" }
+  println(body.decode[Int]())
+  println(regex.is_match("x", "x"))
+  println(await Task.timeout(1000, work()))
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), src).unwrap();
+    let out = command(dir.path(), false)
+        .args(["run", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.starts_with("main.shiki:7:10: error[SHK-B001]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Task.spawn") && text.contains("--target native"),
+        "{text}"
+    );
 }
 
 #[test]

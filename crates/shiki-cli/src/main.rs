@@ -4085,12 +4085,12 @@ fn execute(
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|n| *n != 0)
             .map(shiki_interpreter::native_codegen::jit::Deadline::after);
-        let result = compiled.call(main, deadline);
+        let result = compiled.run_entry(main, deadline);
         timings.execution = began.elapsed();
         if result.is_ok() {
             for _ in 0..pipeline::iterations() {
                 let began = std::time::Instant::now();
-                let _ = compiled.call(main, deadline);
+                let _ = compiled.run_entry(main, deadline);
                 timings.iterations.push(began.elapsed());
             }
         }
