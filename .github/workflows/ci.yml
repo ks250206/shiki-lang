@@ -216,7 +216,7 @@ jobs:
           mapfile -t test_args < <(python3 -c '
           import re, tomllib
           data = tomllib.load(open("crates/shiki-cli/Cargo.toml", "rb"))
-          pat = re.compile(r"^(selfhost_|backends$|numeric_targets$|portable_standard$|portable_simd$|parallel_array$|wasm_compute$|wasm_opt$|suite$)")
+          pat = re.compile(r"^(selfhost_|backends$|numeric_targets$|enum_collections$|portable_standard$|portable_simd$|parallel_array$|wasm_compute$|wasm_opt$|suite$)")
           for t in data.get("test", []):
               if pat.match(t["name"]):
                   print("--test")
@@ -962,7 +962,7 @@ jobs:
             --workspace-remap . \
             --extract-to . \
             --extract-overwrite \
-            -E 'binary(/^(backends$|numeric_targets$)/)'
+            -E 'binary(/^(backends$|numeric_targets$|enum_collections$)/)'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

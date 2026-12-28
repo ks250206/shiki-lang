@@ -56,5 +56,5 @@ cargo check -p shiki-interpreter --target wasm32-unknown-unknown
 cargo test -p shiki-interpreter --lib ir::
 cargo test -p shiki-interpreter --test ir --test ir_lower --test ir_verify_dump --test ir_vm --test ir_mono --test ir_match --test ir_closure --test ir_seq --test ir_cleanup --test ir_phase1c --test ir_opt --test guide
 cargo test -p shiki-cli --test selfhost_ir
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 ```

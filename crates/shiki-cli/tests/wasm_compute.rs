@@ -350,29 +350,35 @@ fn gc_svd_on_default_node_stack() {
     assert_eq!(text(&out.stdout), "ok\n");
 }
 
-/// Every method, operator and format of each fixed-width integer.
+/// Every method, operator and format of each fixed-width integer. The
+/// interpreted emitter of Stage 0 prepares each reference, so that Stage 2 is
+/// not compared with itself. This is slow, hence two tests (#878).
 #[test]
-fn fixed_width_integers() {
+fn fixed_width_signed_integers() {
+    // I64 is Int, which integers.shiki covers.
+    fixed_width_integers("I", &["8", "16", "32", "128"]);
+}
+
+#[test]
+fn fixed_width_unsigned_integers() {
+    fixed_width_integers("U", &["8", "16", "32", "64", "128"]);
+}
+
+fn fixed_width_integers(sign: &str, widths: &[&str]) {
     if !available() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
     let template = include_str!("fixtures/wasm_compute/fixed.shiki.in");
-    for bits in ["8", "16", "32", "64", "128"] {
-        for sign in ["I", "U"] {
-            let name = format!("{sign}{bits}");
-            // I64 is Int, which integers.shiki covers.
-            if name == "I64" {
-                continue;
-            }
-            let source = template
-                .replace("@W", &name)
-                .replace("@w", &name.to_lowercase())
-                .replace("@B", bits);
-            let path = tmp.path().join(format!("{name}.shiki"));
-            fs::write(&path, source).unwrap();
-            parity(&path, 0);
-        }
+    for bits in widths {
+        let name = format!("{sign}{bits}");
+        let source = template
+            .replace("@W", &name)
+            .replace("@w", &name.to_lowercase())
+            .replace("@B", bits);
+        let path = tmp.path().join(format!("{name}.shiki"));
+        fs::write(&path, source).unwrap();
+        parity(&path, 0);
     }
 }
 

@@ -555,8 +555,12 @@ fn is_compiled_stage2_binary(path: &Path) -> bool {
 // Pass resolved source snapshots on stdin, without granting filesystem access.
 pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     let mut command = {
+        // Only a test sets this path of a compiled compiler/main.shiki. It
+        // takes the place of the interpreted one, also under Stage 0 (#878).
         #[cfg(not(shiki_embedded_stage2))]
-        if !crate::frontend::stage0_selected()
+        if let Some(emitter) = std::env::var_os("SHIKI_TEST_EMITTER") {
+            Command::new(emitter)
+        } else if !crate::frontend::stage0_selected()
             && let Some(binary) = std::env::var_os("SHIKI_STAGE2_BIN")
             && is_compiled_stage2_binary(Path::new(&binary))
         {
@@ -584,6 +588,7 @@ pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     command
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_STAGE2_HANDOFF")
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_PIPELINE_TRACE");

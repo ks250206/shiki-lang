@@ -4,6 +4,8 @@
 #![cfg(not(target_family = "wasm"))]
 #[path = "selfhost_link/capture.rs"]
 mod capture;
+#[path = "selfhost/emitter.rs"]
+mod emitter;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use serde_json::Value;
@@ -54,8 +56,13 @@ fn available() -> bool {
     found
 }
 
+/// Without `stage2` the front end is Stage 0 and the emitter a compiled one.
+/// `the_interpreted_emitter_agrees` covers the other emitter.
 fn run(dir: &Path, target: &str, stage2: Option<&Path>, flags: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    if target != "interpreter" {
+        emitter::compiled(&mut command);
+    }
     command
         .current_dir(dir)
         .env_remove("SHIKI_PIPELINE")
@@ -203,6 +210,68 @@ fn operations_match_for_every_element_type() {
         let source = format!("{BITS}{OPERATIONS}").replace("DTYPE", dtype);
         let (out, _) = parity(&source, 0);
         assert_eq!(out.lines().count(), 39, "{out}");
+    }
+}
+
+/// The other tests emit with a compiled compiler/main.shiki when one is
+/// available. Stage 0 interprets the same source and must agree with it: the
+/// same modules, and the same place in a refusal.
+#[test]
+fn the_interpreted_emitter_agrees() {
+    if !available() {
+        return;
+    }
+    let cases = [
+        (
+            0,
+            "fn main() effects { Console } {\n  let a = Tensor[BF16, 2, 2]([1.1, -2.7, 0.0, 3.5])\n  println(a.matmul(a.transpose()).softmax())\n  println((a * 0.1).tanh().sum())\n}\n",
+        ),
+        (
+            1,
+            "fn main() effects { Console } {\n  println(Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 5.0]).inverse())\n}\n",
+        ),
+    ];
+    for (status, source) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        each_target(|target| {
+            let build = |stage: Option<&std::ffi::OsStr>| {
+                let app = format!("{target}.wasm");
+                let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+                command
+                    .current_dir(dir)
+                    .env_remove("SHIKI_STAGE2_BIN")
+                    .env_remove("SHIKI_TEST_EMITTER")
+                    .env("SHIKI_FRONTEND", "stage0")
+                    .args(["build", "main.shiki", "--no-cache", "--target", target])
+                    .args(["--pipeline", "core", "-o", &app]);
+                if let Some(stage) = stage {
+                    command.env("SHIKI_TEST_EMITTER", stage);
+                }
+                let out = command.output().unwrap();
+                let module = fs::read(dir.join(&app)).ok();
+                let _ = fs::remove_file(dir.join(&app));
+                (out.status.code(), text(&out.stderr), module)
+            };
+            let interpreted = build(None);
+            assert_eq!(interpreted.0, Some(status), "{target}: {}", interpreted.1);
+            assert_eq!(interpreted.2.is_some(), status == 0, "{target}");
+            if status != 0 {
+                assert!(
+                    interpreted.1.starts_with("main.shiki:2:")
+                        && interpreted.1.contains("error[SHK-B001]"),
+                    "{target}: {}",
+                    interpreted.1
+                );
+            }
+            if let Some(stage) = emitter::stage2() {
+                let compiled = build(Some(&stage));
+                assert_eq!(compiled.0, interpreted.0, "{target}");
+                assert_eq!(compiled.1, interpreted.1, "{target}");
+                assert!(compiled.2 == interpreted.2, "{target}: the emitters differ");
+            }
+        });
     }
 }
 
@@ -675,6 +744,7 @@ fn runtime_failures_name_the_imported_file() {
     }
     // The call frames move with the site.
     let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    emitter::compiled(&mut command);
     let out = command
         .current_dir(dir)
         .env("SHIKI_BACKTRACE", "full")
@@ -715,6 +785,9 @@ fn backtraces_name_the_imported_callers() {
     }
     let trap = |target: &str, flags: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        if target != "interpreter" {
+            emitter::compiled(&mut command);
+        }
         let out = command
             .current_dir(dir)
             .env("SHIKI_BACKTRACE", "full")
@@ -824,7 +897,9 @@ fn nan_bits_survive_storage() {
             ),
         )
         .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        emitter::compiled(&mut command);
+        let out = command
             .current_dir(dir)
             .env_remove("SHIKI_STAGE2_BIN")
             .args(["build", "main.shiki", "--no-cache", "--target", "wasm-gc"])
@@ -882,7 +957,9 @@ fn integer_modules_omit_the_decimal_printer() {
         fs::write(dir.join("main.shiki"), source).unwrap();
         let out = run(dir, target, None, &[]);
         assert_eq!(text(&out.stdout), printed, "{target}: {out:?}");
-        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        emitter::compiled(&mut command);
+        let out = command
             .current_dir(dir)
             .env_remove("SHIKI_STAGE2_BIN")
             .args(["build", "main.shiki", "--no-cache", "--target", target])

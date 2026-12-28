@@ -2,6 +2,9 @@
 //! against the interpreter. Stage 0 always runs. Stage 2 runs when
 //! `SHIKI_TEST_STAGE2`, `SHIKI_STAGE2_BIN` or an embedded Stage 2 is available.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/emitter.rs"]
+mod emitter;
+use emitter::stage2;
 use std::{
     fs,
     path::Path,
@@ -44,10 +47,6 @@ fn tools() -> bool {
     wasmtime && node
 }
 
-fn stage2() -> Option<std::ffi::OsString> {
-    std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
-}
-
 fn stages() -> Vec<bool> {
     let stage2 = cfg!(shiki_embedded_stage2) || stage2().is_some();
     if stage2 {
@@ -64,6 +63,9 @@ fn shiki(dir: &Path, seed: bool, args: &[&str]) -> Output {
         command
             .env("SHIKI_FRONTEND", "stage0")
             .env_remove("SHIKI_STAGE2_BIN");
+        if !args.contains(&"interpreter") {
+            emitter::compiled(&mut command);
+        }
     } else if let Some(stage) = stage2() {
         command.env("SHIKI_STAGE2_BIN", stage);
     }
@@ -82,6 +84,88 @@ fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
             });
         }
     });
+}
+
+/// Every other test of this file emits with a compiled compiler/main.shiki
+/// when one is available. Stage 0 interprets the same source. It must write
+/// the same modules, so that those tests hold for it too.
+#[test]
+fn the_interpreted_emitter_writes_the_same_modules() {
+    if !tools() {
+        return;
+    }
+    let shiki = |dir: &Path, emitter: Option<&std::ffi::OsStr>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command
+            .current_dir(dir)
+            .args(args)
+            .env("SHIKI_FRONTEND", "stage0")
+            .env("SHIKI_NO_CACHE", "1")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_EMITTER");
+        if let Some(emitter) = emitter {
+            command.env("SHIKI_TEST_EMITTER", emitter);
+        }
+        command.output().unwrap()
+    };
+    let build = |target| {
+        [
+            "build",
+            "main.shiki",
+            "--target",
+            target,
+            "-o",
+            "guest.wasm",
+        ]
+    };
+    let cases = [
+        case("arithmetic", "", "  println(say(7) / say(0))"),
+        case(
+            "recursion and a cleanup",
+            "fn f(n: Int) -> Int effects { Console } {\n  defer { if n < 3 { println(n) } }\n  1 + f(n + 1)\n}",
+            "  println(f(0))",
+        ),
+        case(
+            "tail call",
+            "fn go(n: Int, a: Int) -> Int { if n == 0 { a } else { go(n - 1, a + n) } }",
+            "  println(go(9998, 0))\n  println(go(9999, 0))",
+        ),
+        case(
+            "panic in a cleanup",
+            "",
+            "  defer { panic(\"cleanup\") }\n  println([1, 2, 3][say(3)])",
+        ),
+    ];
+    each(&cases, |(name, source)| {
+        let engine = Engine::new(source);
+        let dir = engine.dir.path();
+        let expected = shiki(dir, None, &["run", "main.shiki", "--target", "interpreter"]);
+        assert_eq!(expected.status.code(), Some(1), "{name}: {expected:?}");
+        for target in ["wasm", "wasip2"] {
+            let out = shiki(dir, None, &build(target));
+            assert!(out.status.success(), "{name} {target}: {out:?}");
+            let module = fs::read(dir.join("guest.wasm")).unwrap();
+            let actual = engine.run(target, Some(8 << 20));
+            assert_eq!(
+                (actual.status.code(), &actual.stdout, &actual.stderr),
+                (Some(1), &expected.stdout, &expected.stderr),
+                "{name} {target}"
+            );
+            if let Some(stage) = stage2() {
+                let out = shiki(dir, Some(&stage), &build(target));
+                assert!(out.status.success(), "{name} {target}: {out:?}");
+                let compiled = fs::read(dir.join("guest.wasm")).unwrap();
+                assert!(module == compiled, "{name} {target}: the emitters differ");
+            }
+        }
+    });
+    // The selection is no silent fallback to the interpreted emitter.
+    if !cfg!(shiki_embedded_stage2) {
+        let engine = Engine::new(&cases[0].1);
+        let dir = engine.dir.path();
+        let out = shiki(dir, Some(dir.join("missing").as_os_str()), &build("wasm"));
+        assert!(!out.status.success(), "{out:?}");
+    }
 }
 
 /// The status, both streams and the JSON diagnostic equal the interpreter's.

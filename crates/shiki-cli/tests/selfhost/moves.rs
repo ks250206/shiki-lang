@@ -743,12 +743,15 @@ pub fn compare_core_and_diagnostics(dir: &Path, seed: &Path) {
     run_jobs(dir, jobs);
 }
 
-pub fn compare_order(dir: &Path, seed: &Path) {
+/// Part 0, 1 or 2 of the programs. Each takes about seven builds.
+pub fn compare_order(dir: &Path, seed: &Path, part: usize) {
     let stage = resolve_stage(seed);
     let stage = stage.as_path();
     let every: &'static [&str] = &["interpreter", "js", "wasm-gc"];
     let jobs: Vec<Job> = ORDER
         .iter()
+        .skip(part)
+        .step_by(3)
         .map(|&(source, stdout, trap)| {
             Box::new(move |dir: &Path| agree(dir, stage, source, stdout, trap, every)) as Job
         })

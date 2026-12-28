@@ -2,9 +2,12 @@
 //! verification and print what the reference interpreter prints, and every
 //! command must name the line and column that the user wrote.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/emitter.rs"]
+mod emitter;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -1025,6 +1028,8 @@ fn wasm_verifier_failures_are_loud() {
     let seed = Path::new(env!("CARGO_BIN_EXE_shiki"));
     let marker = dir.join("handoff");
     let trace = dir.join("trace");
+    // Whether the seed interprets its emitter instead of a compiled one (#878).
+    let interpret = Cell::new(false);
     let invoke = |exe: &Path, fault: &str, handoff: bool, args: &[&str]| {
         let mut run = Command::new(exe);
         run.current_dir(dir)
@@ -1035,6 +1040,11 @@ fn wasm_verifier_failures_are_loud() {
             .env("SHIKI_PIPELINE_TRACE", &trace);
         if exe == seed {
             run.env("SHIKI_FRONTEND", "stage0");
+            if interpret.get() {
+                run.env_remove("SHIKI_TEST_EMITTER");
+            } else {
+                emitter::compiled(&mut run);
+            }
         }
         if !fault.is_empty() {
             run.env("SHIKI_TEST_CORE_FAULT", fault);
@@ -1120,6 +1130,13 @@ fn wasm_verifier_failures_are_loud() {
         let args = ["bench", "--target", target];
         loud(seed, "main-result", false, "sync", &args);
     }
+    // A failure of the interpreted emitter is as loud, for one file and for a
+    // package.
+    interpret.set(true);
+    loud(seed, "main-result", false, "sync", &build("wasm"));
+    let package = "lowered-main-result";
+    loud(seed, package, false, "sync", &build("wasm-gc"));
+    interpret.set(false);
     // Each of these programs is fine without a fault. Channels now run on
     // direct Core rather than the legacy state machine, so `machine-result`
     // leaves them unaffected.

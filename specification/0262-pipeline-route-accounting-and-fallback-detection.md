@@ -41,7 +41,7 @@ Epic #455 moves the Interpreter VM, Native, WASM and JavaScript backends onto a 
 6. **Negative tests.** The completion criterion is: *意図的に旧経路を通すと新経路指定のテストが失敗し、最小入力が残る。* Three checks cover it:
    - `fallback_detection_self_test`, inside every `check_backends` run, forces a Phase 1b-shaped case (`if`, checked `+`, direct call) onto the legacy backend on all four targets. Each run must raise `CoreRouteFailure` with `fallback detected` and leave a non-empty reproduction identical to the input. The result is reported as `pipelineAccounting.fallbackDetection`.
    - `scripts/test_conformance_fallback.py` (unittest) asserts the same, plus three more behaviours: an unwired Core case fails as `unsupported` and is not counted as a success; the unsupported probe is clean on every target; `auto` and `legacy` are counted. CI runs it on every PR before the conformance step.
-   - `crates/shiki-cli/tests/pipeline_fallback.rs` (in the `suite` test binary) checks the CLI contract directly: the routes recorded for `auto`, `legacy` and `core`; refusal before side effects on all four targets and on `build`; the forced hook; flag-over-environment precedence; usage errors; and no side channel without a trace path.
+   - `crates/shiki-cli/tests/pipeline_fallback.rs` (a test binary of its own) checks the CLI contract directly: the routes recorded for `auto`, `legacy` and `core`; refusal before side effects on all four targets and on `build`; the forced hook; flag-over-environment precedence; usage errors; and no side channel without a trace path.
 
 7. **Events before the final route.** A build can pass through Stage 2, its validator, the host compiler and the bundler. One route name cannot say why it ended where it did. Every record except a native one therefore has these additional fields:
 
@@ -92,7 +92,7 @@ Epic #455 moves the Interpreter VM, Native, WASM and JavaScript backends onto a 
 cargo build -p shiki-cli --bin shiki
 python3 -B scripts/conformance.py --cli target/debug/shiki --backends-only
 python3 -B scripts/test_conformance_fallback.py --cli target/debug/shiki
-cargo test -p shiki-cli --test suite pipeline_fallback
+cargo test -p shiki-cli --test pipeline_fallback
 python3 scripts/selfhost_bootstrap.py --release --keep-stage2 target/stage2 --keep-stage2-standalone target/standalone
 SHIKI_TEST_STAGE2=target/standalone/stage2 cargo test --release -p shiki-cli --test selfhost_routes
 SHIKI_STAGE2_DIR=target/stage2 SHIKI_PROVIDERS_DIR=target cargo test --release -p shiki-cli --test selfhost_routes
