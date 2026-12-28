@@ -1,4 +1,5 @@
-//! Promote the dense array buffers of a general natural loop (Issue #898).
+//! Promote the dense array buffers of a general natural loop (Issues #898
+//! and #900).
 //!
 //! [`version`] covers counted loops, where the header proves the index. A scan
 //! such as `while a[i] < pivot { i += 1 }` has no such proof. Its array still
@@ -10,6 +11,14 @@
 //!
 //! The facts live in the [`version::Promotion`] of the copy. They never enter
 //! [`Proofs`], and a failed guard continues in the original loop.
+//!
+//! A loop may also update its arrays. The guard then asks for the only
+//! reference to each of them. Two kinds of facts follow, and they end in
+//! different ways. The ownership holds because the loop can only pass the
+//! array along: anything that retains, captures, calls or resizes is refused
+//! by [`candidate`]. An index which passed its check stays valid across
+//! updates, because they keep the length, but only while it is the same SSA
+//! value (see [`dominated`]).
 use super::*;
 use crate::ir::{opt::bounds, seq};
 use version::Lane;
@@ -25,9 +34,14 @@ pub(super) struct Region {
     /// Every edge from outside the loop arrives here. It holds the guards.
     pub entry: Block,
     pub blocks: BTreeMap<usize, Block>,
-    /// The arrays which the loop reads, by root. A root is a header parameter
+    /// The arrays which the loop accesses, by root. A root is a header parameter
     /// or a value from outside the loop.
     pub lanes: BTreeMap<ValueId, Lane>,
+    /// The roots which some block updates in place. An original iteration may
+    /// have copied a shared array, so its latch tries the guards again.
+    pub writes: BTreeSet<ValueId>,
+    /// Accesses whose index already passed the check against the same array.
+    pub guarded: BTreeSet<ValueId>,
     /// Every name of a root inside the loop, including the root itself. The
     /// copy leaves the array in the Slot of the root under all of them.
     pub names: BTreeMap<ValueId, ValueId>,
@@ -57,7 +71,7 @@ pub(super) fn analyze(
     taken: impl Fn(usize) -> bool,
 ) -> BTreeMap<usize, Region> {
     let mut found = BTreeMap::new();
-    let indexed = |i: &Instruction| matches!(i.op, Op::Index(..));
+    let indexed = |i: &Instruction| matches!(i.op, Op::Index(..) | Op::Update { .. });
     if !x
         .f
         .blocks
@@ -97,8 +111,14 @@ pub(super) fn analyze(
         if ops > budget.min(MAX_OPS) || body.iter().any(|&b| taken(b) || covered.contains(&b)) {
             continue;
         }
-        let Some((lanes, names, displaced)) = candidate(x, header, &body) else {
+        let Some(arrays) = candidate(x, header, &body) else {
             continue;
+        };
+        // A read-only copy repeats all checks of the original.
+        let guarded = if arrays.writes.is_empty() {
+            BTreeSet::new()
+        } else {
+            dominated(x, header, &body, &arrays.names)
         };
         budget -= ops;
         covered.extend(body.iter().copied());
@@ -108,9 +128,11 @@ pub(super) fn analyze(
                 header,
                 entry: b.create_block(),
                 blocks: body.into_iter().map(|i| (i, b.create_block())).collect(),
-                lanes,
-                names,
-                displaced,
+                lanes: arrays.lanes,
+                writes: arrays.writes,
+                guarded,
+                names: arrays.names,
+                displaced: arrays.displaced,
             },
         );
     }
@@ -140,11 +162,14 @@ fn natural_loop(
 
 /// The name of each root at one point of the loop.
 type Names = BTreeMap<ValueId, ValueId>;
-type Arrays = (
-    BTreeMap<ValueId, Lane>,
-    Names,
-    BTreeMap<usize, Vec<(ValueId, ValueId)>>,
-);
+
+/// The fields of [`Region`] with the same names.
+struct Arrays {
+    lanes: BTreeMap<ValueId, Lane>,
+    writes: BTreeSet<ValueId>,
+    names: Names,
+    displaced: BTreeMap<usize, Vec<(ValueId, ValueId)>>,
+}
 
 fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<Arrays> {
     let (f, plan) = (x.f, x.plan);
@@ -169,6 +194,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
         })
         .collect();
     let mut lanes = BTreeMap::new();
+    let mut writes = BTreeSet::new();
     let mut displaced = BTreeMap::new();
     let mut states = BTreeMap::from([(header, start)]);
     let path = f.inline_path(header);
@@ -177,7 +203,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
     for &bi in x.order.iter().filter(|b| body.contains(b)) {
         let block = &f.blocks[bi];
         let bp = &plan.blocks[bi];
-        let state = states.get(&bi)?.clone();
+        let mut state = states.get(&bi)?.clone();
         if block.unwind.is_some()
             || f.inline_path(bi) != path
             || !bp.tokens.is_empty()
@@ -201,8 +227,36 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 || x.early
                     .get(bi)
                     .is_some_and(|e| e[at].record || !e[at].arrays.is_empty())
-                || !scalar::inlined(i, plan, x.regs)
             {
+                return None;
+            }
+            if let Op::Update {
+                source,
+                index,
+                value,
+            } = i.op
+            {
+                // The one current name of a root moves on to the result. An
+                // array from outside the loop cannot be consumed in it.
+                let (&root, _) = state.iter().find(|&(_, &name)| name == source)?;
+                let IrTy::Array(item) = &i.result.ty else {
+                    return None;
+                };
+                let lane = version::lane(x.p, item)?;
+                if step.args.first() != Some(&Action::Move(source))
+                    || !x.regs.contains_key(&index)
+                    || !x.regs.contains_key(&value)
+                    || matches!(lane, Lane::Row(_))
+                {
+                    return None;
+                }
+                lanes.insert(root, lane);
+                writes.insert(root);
+                names.insert(i.result.id, root);
+                state.insert(root, i.result.id);
+                continue;
+            }
+            if !scalar::inlined(i, plan, x.regs) {
                 return None;
             }
             let root = |v: ValueId| {
@@ -281,5 +335,83 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
     if lanes.is_empty() || lanes.len() > MAX_BUFFERS || lanes.keys().any(|v| !inputs.contains(v)) {
         return None;
     }
-    Some((lanes, names, displaced))
+    Some(Arrays {
+        lanes,
+        writes,
+        names,
+        displaced,
+    })
+}
+
+/// The accesses in the loop with an index that was already checked on every
+/// path from the header, against the array with the same root.
+///
+/// A fact is a pair of an index value and a root. Within one run of the copy
+/// a root has one length. The value is immutable until its definition runs
+/// again, which ends the fact. An edge gives the facts of an argument to the
+/// block parameter. The header starts without any, so nothing survives an
+/// iteration of the whole loop, and the check of a scan is never dropped: its
+/// index is new on every iteration.
+fn dominated(
+    x: &Context<'_>,
+    header: usize,
+    body: &BTreeSet<usize>,
+    names: &Names,
+) -> BTreeSet<ValueId> {
+    type Checked = BTreeSet<(ValueId, ValueId)>;
+    let run = |b: usize, mut facts: Checked, out: &mut dyn FnMut(ValueId)| {
+        for i in &x.f.blocks[b].instructions {
+            let id = i.result.id;
+            let access = match i.op {
+                Op::Index(a, k) => Some((k, names[&a])),
+                Op::Update { source, index, .. } => Some((index, names[&source])),
+                _ => None,
+            };
+            if access.is_some_and(|fact| facts.contains(&fact)) {
+                out(id);
+            }
+            facts.extend(access);
+            facts.retain(|(v, _)| *v != id);
+        }
+        facts
+    };
+    // Start above the solution and only ever remove facts at a join.
+    let mut entry = BTreeMap::from([(header, Checked::new())]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in x.order.iter().filter(|b| body.contains(b)) {
+            let Some(facts) = entry.get(&b) else { continue };
+            let facts = run(b, facts.clone(), &mut |_| {});
+            let exit = &x.f.blocks[b].terminator.as_ref().unwrap().kind;
+            for (e, _) in map::edges(exit) {
+                let target = e.target.0;
+                if target == header || !body.contains(&target) {
+                    continue;
+                }
+                let params = &x.f.blocks[target].params;
+                let mut next = facts.clone();
+                next.retain(|(v, _)| params.iter().all(|d| d.id != *v));
+                for (arg, d) in e.args.iter().zip(params) {
+                    let known = facts.iter().filter(|(v, _)| v == arg);
+                    next.extend(known.map(|&(_, root)| (d.id, root)));
+                }
+                if let Some(old) = entry.get(&target) {
+                    next.retain(|fact| old.contains(fact));
+                    if next.len() == old.len() {
+                        continue;
+                    }
+                }
+                entry.insert(target, next);
+                changed = true;
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (b, facts) in entry {
+        run(b, facts, &mut |id| {
+            out.insert(id);
+        });
+    }
+    out
 }

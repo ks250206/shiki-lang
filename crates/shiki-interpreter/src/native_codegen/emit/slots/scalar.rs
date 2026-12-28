@@ -771,9 +771,15 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn promoted_update(&mut self, source: ValueId, index: ValueId, item: ValueId) {
-        let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         self.elided.0 += 1;
         let at = self.read(index);
+        self.promoted_store(source, at, item);
+    }
+
+    /// Write an element of a buffer that the guards of this copy found to be
+    /// dense and unshared. The caller has checked `at`.
+    pub(super) fn promoted_store(&mut self, source: ValueId, at: Value, item: ValueId) {
+        let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         if matches!(lane, version::Lane::Row(_)) {
             let ptr = self.row_address(self.promoted.buffers[&source], at);
             self.store_row(item, ptr);
@@ -809,30 +815,51 @@ impl<M: Module> Slots<'_, '_, M> {
     /// the untouched header. Nothing in here writes, so a failed guard leaves
     /// no trace.
     ///
-    /// A shared array and an argument which the caller pins are fine: every
-    /// write to a shared buffer copies it first, and the pin outlives the
-    /// frame. A view needs the ordinary address computation. It shows in the
-    /// data pointer, or it is a prefix, which only differs in the length. The
-    /// length is that of the Slot. A packed buffer records no other.
+    /// An array which the loop only reads may be shared, or pinned by the
+    /// caller: every write to a shared buffer copies it first, and the pin
+    /// outlives the frame. An array which the loop updates must hold the only
+    /// reference. If it does not, the original loop copies it at the first
+    /// update, if there is one. A borrowed view does not count as a reference,
+    /// so no other array of the loop may have the same owner.
+    ///
+    /// A view needs the ordinary address computation. It shows in the data
+    /// pointer, or it is a prefix, which only differs in the length. The length
+    /// is that of the Slot. A packed buffer records no other.
     pub(super) fn promote(&mut self, r: &general::Region, original: Block) -> version::Promotion {
         self.body.b.switch_to_block(r.entry);
         let mut promotion = version::Promotion {
             names: r.names.clone(),
+            guarded: r.guarded.clone(),
             ..Default::default()
         };
+        let mut owners = Vec::<(ValueId, Value)>::new();
         for (&root, &lane) in &r.lanes {
             let owner = self.load(root, OWNER, I64);
             // The loop may start with an empty array, which has no Header.
             self.require(owner, original);
             let data = self.load(root, PTR, I64);
             let len = self.load(root, LEN, I64);
-            let b = &mut self.body.b;
             let flags = MemFlagsData::trusted();
-            let base = b.ins().load(I64, flags, owner, FIELDS);
-            let full = b.ins().icmp(IntCC::Equal, data, base);
+            let write = r.writes.contains(&root);
+            let mut ok = if write {
+                let borrowed = self.load(root, BORROWED, I32);
+                self.unique_buffer(owner, data, borrowed)
+            } else {
+                let b = &mut self.body.b;
+                let base = b.ins().load(I64, flags, owner, FIELDS);
+                b.ins().icmp(IntCC::Equal, data, base)
+            };
+            let b = &mut self.body.b;
             let width = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
             let dense = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
-            let ok = b.ins().band(full, dense);
+            ok = b.ins().band(ok, dense);
+            for &(other, base) in &owners {
+                if write || r.writes.contains(&other) {
+                    let distinct = b.ins().icmp(IntCC::NotEqual, owner, base);
+                    ok = b.ins().band(ok, distinct);
+                }
+            }
+            owners.push((root, owner));
             self.require(ok, original);
             let buffer = version::Buffer {
                 lane,
@@ -917,8 +944,13 @@ impl<M: Module> Slots<'_, '_, M> {
             } else {
                 self.spill(index);
                 // The failed check never writes a result. Its scalar destination
-                // may not even have a Slot, so name the index instead.
-                let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
+                // may not even have a Slot, so name the index instead. Do so
+                // for an update too: its Slot is not in use in a loop copy.
+                let dst = match i.op {
+                    Op::Update { .. } => None,
+                    _ => self.map.get(i.result.id),
+                };
+                let dst = dst.unwrap_or(self.map.slot(index));
                 let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
                 self.operation(site, if bytes { 41 } else { 15 });
             }

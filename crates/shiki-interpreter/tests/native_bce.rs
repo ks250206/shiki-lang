@@ -427,9 +427,11 @@ fn main() { assert mark(0, 4, 2) }
     // The assignment lowers to an Index and an Update at the same index.
     assert_eq!(checks, (2, 1));
     assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
-    // An increment depending on the current counter cannot be hoisted.
+    // An increment depending on the current counter cannot be hoisted. The
+    // general copy keeps the check of the Index, and the Update at the same
+    // index does not repeat it (#900).
     let varying = src.replace("i += step", "i += i + step");
-    assert_eq!(jit_of(&varying, "none").elided_checks(), (0, 0));
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (1, 0));
 
     // A zero stride at a valid index never exits. The ordinary loop must
     // remain interruptible, even though it keeps writing the same byte.

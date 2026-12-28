@@ -1,4 +1,4 @@
-//! Issue #898: loops without a counted header keep the buffer of a dense
+//! Issues #898 and #900: loops without a counted header keep the buffer of a dense
 //! array in registers. Compare them with the evaluator and with the original
 //! loops, and look for the promoted copy in the CLIF.
 #![cfg(not(target_family = "wasm"))]
@@ -148,7 +148,7 @@ fn check_scans(clif: &str) {
         // and the cancellation poll.
         assert_eq!(all.len(), 2, "{clif}");
         for cycle in &all {
-            assert_eq!(cycle.matches("icmp uge").count(), 1, "{cycle}");
+            assert_eq!(cycle.matches(" uge ").count(), 1, "{cycle}");
             assert!(cycle.contains("iconst.i32 -1"), "poll countdown: {cycle}");
             assert!(cycle.contains("call "), "poll: {cycle}");
         }
@@ -488,4 +488,559 @@ fn an_endless_scan_observes_the_deadline() {
     deadline(src, 20);
     // Already expired: the first poll of the promoted latch reports it.
     deadline(src, 0);
+}
+
+const QUICKSORT: &str = r#"
+fn qsort(mut arr: Array[Int], low: Int, high: Int) -> Array[Int] {
+    if low >= high { return arr }
+    let pivot = arr[(low + high) / 2]
+    let mut i = low
+    let mut j = high
+    while i <= j {
+        while arr[i] < pivot { i += 1 }
+        while arr[j] > pivot { j -= 1 }
+        if i <= j {
+            let t = arr[i]
+            arr[i] = arr[j]
+            arr[j] = t
+            i += 1
+            j -= 1
+        }
+    }
+    arr = qsort(arr, low, j)
+    qsort(arr, i, high)
+}
+"#;
+
+#[test]
+fn partition_keeps_the_scan_checks_and_reuses_them_for_the_swap() {
+    let clif = parity(&format!(
+        "{QUICKSORT}fn main() {{ assert qsort([3, 1, 2], 0, 2) == [1, 2, 3] }}"
+    ));
+    let all = cycles(&clif, 0);
+    let fast = promoted(&all);
+    assert_eq!((all.len(), fast.len()), (2, 1), "{clif}");
+    let fast = fast[0];
+    // One check per scan. The four reads and two writes of the swap use an
+    // index that a scan has already checked.
+    assert_eq!(fast.matches(" uge ").count(), 2, "{fast}");
+    assert_eq!(fast.matches("load.i64").count(), 6, "{fast}");
+    let stores = |text: &str| text.lines().filter(|l| l.starts_with("store ")).count();
+    assert_eq!(stores(fast), 2, "{fast}");
+    // Both scans and the partition poll. There is no other call, so neither
+    // the recursion nor the runtime takes part.
+    assert_eq!(fast.matches("call ").count(), 3, "{fast}");
+    assert_eq!(fast.matches("_overflow").count(), 4, "{fast}");
+    // The original loop keeps its own checks, and the calls to copy.
+    let slow = all.iter().find(|c| *c != fast).unwrap();
+    assert_eq!(slow.matches(" uge ").count(), 6, "{slow}");
+    assert!(stride_loads(slow) > 6 && slot_loads(slow) > 6, "{slow}");
+}
+
+/// Sort `xs` and check it against the standard library of the host.
+fn sorting(xs: &[i64], shared: bool) -> String {
+    let mut sorted = xs.to_vec();
+    sorted.sort();
+    let last = xs.len() as i64 - 1;
+    let old = if shared {
+        format!("let old = a\n let b = qsort(a, 0, {last})\n assert old == {xs:?}")
+    } else {
+        format!("let b = qsort(a, 0, {last})")
+    };
+    format!("{{ let a: Array[Int] = {xs:?}\n {old}\n assert b == {sorted:?} }}\n")
+}
+
+#[test]
+fn quicksort_orders_every_kind_of_input() {
+    let mut cases = vec![
+        vec![],
+        vec![7],
+        vec![2, 1],
+        vec![5; 9],
+        vec![2, 1, 2, 1, 2, 1, 1],
+        (0..40).collect(),
+        (0..40).rev().collect(),
+        vec![i64::MAX, -1, i64::MIN + 1, 0, i64::MAX],
+    ];
+    let mut seed = 1u64;
+    let mut next = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for n in 2..24 {
+        cases.push((0..n).map(|_| next(9) as i64 - 4).collect());
+    }
+    let body: String = cases
+        .iter()
+        .flat_map(|xs| [sorting(xs, false), sorting(xs, true)])
+        .collect();
+    parity(&format!("{QUICKSORT}fn main() {{\n{body}}}"));
+}
+
+fn counts(src: &str) -> jit::Counts {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    let mut counts = jit::Counts::default();
+    jit.call_counted(jit.function("main").unwrap(), None, &mut counts)
+        .unwrap();
+    counts
+}
+
+#[test]
+fn a_shared_array_is_copied_once_and_only_by_a_write() {
+    let main = |body: &str| format!("{QUICKSORT}fn main() {{ let a = [4, 3, 2, 1, 0]\n {body} }}");
+    let unique = counts(&main("assert qsort(a, 0, 4)[0] == 0"));
+    assert_eq!(unique.cow_count, 0);
+    let shared = counts(&main(
+        "assert qsort(a, 0, 4)[0] == 0\n assert a == [4, 3, 2, 1, 0]",
+    ));
+    assert_eq!(shared.cow_count, 1);
+    // The guard fails, the loop runs and nothing asks for a copy.
+    let src = r#"
+fn cap(mut a: Array[Int], max: Int) -> Array[Int] {
+    let mut i = 0
+    while a[i] != 0 {
+        if a[i] > max { a[i] = max }
+        i += 1
+    }
+    a
+}
+fn main() {
+    let a = [3, 9, 4, 0]
+    assert cap(a, 9) == a
+    CALL
+}
+"#;
+    parity(&src.replace("CALL", "assert cap(a, 5) == [3, 5, 4, 0]"));
+    assert_eq!(counts(&src.replace("CALL", "")).cow_count, 0);
+    assert_eq!(
+        counts(&src.replace(
+            "CALL",
+            "assert cap(a, 1) == [1, 1, 1, 0]\n assert a == [3, 9, 4, 0]"
+        ))
+        .cow_count,
+        1
+    );
+}
+
+#[test]
+fn checks_only_carry_over_for_the_same_index_and_array() {
+    let run = |body: &str, call: &str, trap: Option<&str>| {
+        let src = format!(
+            "fn run(mut a: Array[Int], mut b: Array[Int], c: Bool) -> Int {{
+                let mut i = 0
+                let mut s = 0
+                loop {{
+                    if s > 100 {{ break }}
+                    {body}
+                }}
+                s + a.len() + b.len()
+            }}
+            fn main() {{ let _ = run({call}) }}"
+        );
+        let clif = compare(&src, trap.map(|text| ("SHK-R007", text)));
+        let all = cycles(&clif, 0);
+        let fast = promoted(&all);
+        assert_eq!(fast.len(), 1, "{src}\n{clif}");
+        fast[0].matches(" uge ").count()
+    };
+    // The read proves the write.
+    let checks = run("s += a[i]\n a[i] = s\n i += 1", "[60, 60], [1], true", None);
+    assert_eq!(checks, 1);
+    // A write proves a later read, also after another write.
+    let body = "a[i] = s\n a[i / 2] = 1\n s += a[i] + 60\n i += 1";
+    assert_eq!(run(body, "[60, 1], [1], true", None), 2);
+    // Another index, although it has the same name in the source.
+    let body = "s += a[i]\n i += 1\n a[i] = s";
+    assert_eq!(run(body, "[1, 1], [1], true", Some("i")), 2);
+    // Another array, although the index is the same.
+    let body = "s += a[i]\n b[i] = s\n i += 1";
+    assert_eq!(run(body, "[1, 1, 1], [1, 1], true", Some("i")), 2);
+    // Only one side of the branch has checked.
+    let body = "if c { s += a[i] }\n a[i] = 1\n i += 1";
+    assert_eq!(run(body, "[1, 1], [1], false", Some("i")), 2);
+    // Both sides have.
+    let body = "if c { s += a[i] } else { s += 60 + a[i] }\n a[i] = 1\n i += 1";
+    assert_eq!(run(body, "[1, 1, 1], [1], false", None), 2);
+    // An inner scan ends at a new index on every turn.
+    let body = "while a[i] < 5 { i += 1 }\n a[i] = 0";
+    assert_eq!(run(body, "[1, 5, 1, 5, 1], [1], true", Some("i")), 1);
+}
+
+#[test]
+fn several_arrays_need_distinct_owners() {
+    let src = r#"
+fn exchange(mut a: Array[Int], mut b: Array[Int]) -> (Array[Int], Array[Int]) {
+    let mut i = 0
+    while a[i] != 0 {
+        let t = a[i]
+        a[i] = b[i]
+        b[i] = t * 10
+        i += 1
+    }
+    (a, b)
+}
+fn fill(mut a: Array[Int], s: Slice[Int]) -> Array[Int] {
+    let mut i = 0
+    while s[i] != 0 {
+        a[i + 1] = s[i]
+        i += 1
+    }
+    a
+}
+// The loop does not mention the view, which is read after it.
+fn after(mut a: Array[Int]) -> Int {
+    let s = a.view(0, 3)
+    let mut i = 0
+    while a[i] != 0 {
+        a[i] = 0
+        i += 1
+    }
+    s[0] * 1000 + s[1] * 100 + a[0] * 10 + a[1] + a.len()
+}
+fn main() {
+    assert exchange([1, 2, 0], [3, 4, 5]) == ([3, 4, 0], [10, 20, 5])
+    let a = [1, 2, 0]
+    assert exchange(a, a) == ([1, 2, 0], [10, 20, 0])
+    assert a == [1, 2, 0]
+    assert fill([9, 9, 9], a.view(0, 3)) == [9, 1, 2]
+    // The view must keep the old elements while its source changes.
+    assert fill(a, a.view(0, 3)) == [1, 1, 2]
+    let mut b = [5, 6, 7, 0]
+    b = fill(b, b.view(1, 4))
+    assert b == [5, 6, 7, 0]
+    assert after([1, 2, 0]) == 1203
+}
+"#;
+    let clif = parity(src);
+    for n in 0..3 {
+        assert_eq!(promoted(&cycles(&clif, n)).len(), 1, "{n}: {clif}");
+    }
+}
+
+#[test]
+fn an_owned_range_is_partitioned_in_its_own_buffer() {
+    parity(&format!(
+        "{QUICKSORT}{}",
+        r#"
+fn main() {
+    let a = [9, 5, 3, 4, 1, 0]
+    let b = qsort(a.view(1, 5).to_array(), 0, 3)
+    assert b == [1, 3, 4, 5]
+    assert a == [9, 5, 3, 4, 1, 0]
+    let mut c = qsort([3, 2, 1, 0], 0, 3).view(1, 4).to_array()
+    c = qsort(c, 0, 2)
+    assert c == [1, 2, 3]
+}
+"#
+    ));
+    compare(
+        &format!(
+            "{QUICKSORT}fn main() {{ let _ = qsort([4, 3, 2, 1].view(0, 3).to_array(), 0, 3) }}"
+        ),
+        Some(("SHK-R007", "j")),
+    );
+}
+
+#[test]
+fn an_exit_after_a_write_finds_every_array_in_its_slot() {
+    let clif = parity(
+        r#"
+fn both(mut a: Array[Int], mut b: Array[Int], stop: Int) -> (Array[Int], Array[Int], Int) {
+    let mut i = 0
+    loop {
+        a[i] = b[i]
+        b[i] = i
+        if i == stop { break }
+        a[0] = 7
+        if a[i] == 40 { return (b, a, i) }
+        i += 1
+    }
+    (a, b, 0 - i)
+}
+fn main() {
+    let x = [1, 2, 3]
+    assert both([1, 2, 3], [4, 5, 6], 1) == ([7, 5, 3], [0, 1, 6], -1)
+    assert both(x, [4, 40, 6], 2) == ([0, 1, 6], [7, 40, 3], 1)
+    assert both([1, 2, 3], x, 0) == ([1, 2, 3], [0, 2, 3], 0)
+    assert x == [1, 2, 3]
+}
+"#,
+    );
+    assert_eq!(promoted(&cycles(&clif, 0)).len(), 1, "{clif}");
+}
+
+#[test]
+fn real_and_bool_lanes_are_written_in_place() {
+    let clif = parity(
+        r#"
+fn reals(mut a: Array[F64], x: F64) -> Array[F64] {
+    let mut i = 0
+    while a[i] >= 0.0 { a[i] = (a[i] - x) / (a[i] - x); i += 1 }
+    a
+}
+fn single(mut a: Array[F32], x: F32) -> Array[F32] {
+    let mut i = 0
+    while a[i] > x { a[i] = x; i += 1 }
+    a
+}
+fn flags(mut a: Array[Bool]) -> Array[Bool] {
+    let mut i = 0
+    while a[i] { a[i] = false; i += 2 }
+    a
+}
+fn main() {
+    let r = reals([1.0, 0.5, 2.0, -1.0], 0.5)
+    assert r[0] == 1.0
+    assert r[1].is_nan()
+    let one = 1.0.to_f32()
+    assert single([2.5.to_f32(), 3.0.to_f32(), one], one) == [one, one, one]
+    assert flags([true, true, true, true, false]) == [false, true, false, true, false]
+}
+"#,
+    );
+    for (n, store) in ["store ", "store ", "istore8 "].iter().enumerate() {
+        let all = cycles(&clif, n);
+        let fast = promoted(&all);
+        assert_eq!(fast.len(), 1, "{n}: {clif}");
+        assert_eq!(fast[0].matches(" uge ").count(), 1, "{}", fast[0]);
+        assert!(fast[0].contains(store), "{}", fast[0]);
+    }
+}
+
+#[test]
+fn a_trap_after_a_write_unwinds_and_leaves_the_snapshot() {
+    let src = r#"
+fn wipe(mut a: Array[Int]) -> Array[Int] {
+    let mut i = 0
+    while a[i] > 0 { a[i] = 100 / (a[i] - 4); i += 1 }
+    a
+}
+fn main() effects { Console } {
+    let a = [1, 2, 3]
+    let old = a
+    defer { println(old[0] * 100 + old[1] * 10 + old[2]) }
+    let b = wipe(CALL)
+    println(b.len())
+}
+"#;
+    // The first call copies the shared array and runs off its end after three
+    // writes. The second divides by zero after one write in place.
+    for (call, code, out) in [
+        ("a", Some("SHK-R007"), "123\n"),
+        ("[5, 4]", Some("SHK-R002"), "123\n"),
+        ("[5, 0]", None, "2\n123\n"),
+    ] {
+        let src = src.replace("CALL", call);
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut expected = vec![];
+        let error = checked.run(&mut expected).err();
+        assert_eq!(error.as_ref().map(|d| d.code), code, "{src}");
+        assert_eq!(String::from_utf8(expected).unwrap(), out);
+        let jit = jit::compile(&checked).unwrap();
+        assert_eq!(promoted(&cycles(jit.clif(), 0)).len(), 1);
+        let mut actual = vec![];
+        let main = jit.function("main").unwrap();
+        let mut counts = jit::Counts::default();
+        let native = jit
+            .call_with_output(main, None, &mut counts, Some(&mut actual))
+            .err();
+        assert_eq!(
+            native.map(|d| (d.code, d.span, d.message)),
+            error.map(|d| (d.code, d.span, d.message))
+        );
+        assert_eq!(String::from_utf8(actual).unwrap(), out);
+    }
+    // The same traps free the array, whether it is unique or was copied.
+    let loops = r#"
+fn wipe(mut a: Array[Int]) -> Array[Int] {
+    let mut i = 0
+    while a[i] > 0 { a[i] = 100 / (a[i] - 3); i += 1 }
+    a
+}
+"#;
+    for keep in ["", "assert a[0] == 5"] {
+        let main =
+            |xs: &str| format!("{loops}fn main() {{ let a = {xs}\n let _ = wipe(a)\n {keep} }}");
+        compare(&main("[5, 3]"), Some(("SHK-R002", "100 / (a[i] - 3)")));
+        compare(&main("[5, 5, 6]"), Some(("SHK-R007", "i")));
+    }
+}
+
+#[test]
+fn an_endless_partition_observes_the_deadline() {
+    // The array is unique, shared until the first write, or never written.
+    for (body, keep) in [
+        ("a[i] = a[1 - i]", ""),
+        ("a[i] = a[1 - i]", "assert a[0] == 1"),
+        ("if a[i] > 9 { a[i] = 0 }", "assert a[0] == 1"),
+    ] {
+        let src = format!(
+            "fn spin(mut a: Array[Int]) -> Array[Int] {{
+                let mut i = 0
+                while a[i] < 5 {{ {body}\n i = 1 - i }}
+                a
+            }}
+            fn main() {{ let a = [1, 2]\n let _ = spin(a)\n {keep} }}"
+        );
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let clif = jit::compile(&checked).unwrap().clif().to_owned();
+        assert_eq!(promoted(&cycles(&clif, 0)).len(), 1, "{clif}");
+        let counts = deadline(&src, 20);
+        assert!(counts.cow_count <= 1);
+        deadline(&src, 0);
+    }
+}
+
+#[test]
+fn the_guard_reads_the_count_atomically_with_workers() {
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    let src = format!("{QUICKSORT}fn main() {{ assert qsort([2, 1], 0, 1) == [1, 2] }}");
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = ir::opt::verify_native(&mut core, &Default::default()).unwrap();
+    for import in [None, Some("shiki_rt_task"), Some("shiki_rt_parallel")] {
+        let isa = native_codegen::object_isa().unwrap();
+        let mut m =
+            ObjectModule::new(ObjectBuilder::new(isa, "rc", default_libcall_names()).unwrap());
+        if let Some(name) = import {
+            m.declare_function(name, Linkage::Import, &m.make_signature())
+                .unwrap();
+        }
+        let clif =
+            native_codegen::generate_with_config(&mut m, &verified, NativeOptConfig::default())
+                .unwrap()
+                .clif;
+        let all = cycles(&clif, 0);
+        let fast = promoted(&all);
+        assert_eq!((all.len(), fast.len()), (2, 1), "{clif}");
+        // The guard, and each of the two updates of the original loop.
+        let slow = all.iter().find(|c| *c != fast[0]).unwrap();
+        let atomic = if import.is_some() { 3 } else { 0 };
+        assert_eq!(slow.matches("atomic_load.i64").count(), atomic, "{slow}");
+        assert!(!fast[0].contains("atomic"), "{}", fast[0]);
+    }
+}
+
+/// Random loops over two arrays. Traps, exits and aliases all occur, and
+/// every program reports a digest of its final state in the last assertion.
+#[test]
+fn random_loops_agree_with_the_evaluator() {
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+        fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+            xs[self.below(xs.len())]
+        }
+        fn index(&mut self) -> &'static str {
+            self.pick(&["i", "i", "j", "j", "i + 1", "j - 1", "0", "k"])
+        }
+        fn value(&mut self) -> String {
+            let k = self.index();
+            match self.below(5) {
+                0 => "s".into(),
+                1 => "k".into(),
+                2 => format!("b[{k}]"),
+                _ => format!("a[{k}]"),
+            }
+        }
+        fn block(&mut self, depth: usize) -> String {
+            let n = 1 + self.below(3);
+            (0..n).map(|_| self.statement(depth) + "\n").collect()
+        }
+        fn statement(&mut self, depth: usize) -> String {
+            let array = self.pick(&["a", "a", "b"]);
+            let (x, y, k) = (self.value(), self.value(), self.index());
+            match self.below(if depth == 0 { 7 } else { 11 }) {
+                0 => "i = (i + 1) % 6".into(),
+                1 => "j = (j + 5) % 6".into(),
+                2 => "i = j".into(),
+                3 => format!("s = (s * 3 + {x}) % 97"),
+                4 | 5 => format!("{array}[{k}] = {x}"),
+                6 => "let t = a[i]\n a[i] = a[j]\n a[j] = t".into(),
+                7 => {
+                    let (yes, no) = (self.block(depth - 1), self.block(depth - 1));
+                    format!("if {x} < {y} {{ {yes} }} else {{ {no} }}")
+                }
+                8 => {
+                    let body = self.block(depth - 1);
+                    format!("while k < 40 && {x} < {y} {{ k += 1\n {body} }}")
+                }
+                9 => format!("if {x} == {y} {{ break }}"),
+                _ => format!("if {x} > {y} && k > 5 {{ return s + a[0] * 100 }}"),
+            }
+        }
+    }
+    let shard = |shard: u64| {
+        let mut hits = 0;
+        let mut traps = 0;
+        for seed in 0..24 {
+            let mut r = Random((seed * 4 + shard) * 7919 + 1);
+            let body = r.block(3);
+            let call = r.pick(&[
+                "x, y",
+                "x, x",
+                "[3, 1, 2, 5, 4, 0], y",
+                "x, [1, 2]",
+                "y, []",
+            ]);
+            let src = format!(
+                "fn run(mut a: Array[Int], mut b: Array[Int]) -> Int {{
+                let mut i = 0
+                let mut j = 5
+                let mut k = 0
+                let mut s = 1
+                while k < 40 {{
+                    k += 1
+                    {body}
+                }}
+                for n in 0..<a.len() {{ s = (s * 31 + a[n]) % 1000003 }}
+                for n in 0..<b.len() {{ s = (s * 31 + b[n]) % 1000003 }}
+                s * 100 + i * 10 + j
+            }}
+            fn main() {{
+                let x = [5, 3, 1, 4, 2, 6]
+                let y = [2, 2, 9, 0, 7, 1, 8]
+                let r = run({call})
+                assert x == [5, 3, 1, 4, 2, 6]
+                assert y == [2, 2, 9, 0, 7, 1, 8]
+                assert r == -1
+            }}"
+            );
+            let ast = parse(&src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let error = checked.run(&mut vec![]).unwrap_err();
+            let text = &src[error.span.start..error.span.end];
+            traps += usize::from(error.code == "SHK-R007");
+            let clif = compare(&src, Some((error.code, text)));
+            hits += usize::from(
+                promoted(&cycles(&clif, 0))
+                    .iter()
+                    .any(|c| c.contains("store ")),
+            );
+        }
+        (hits, traps)
+    };
+    let (hits, traps) = std::thread::scope(|scope| {
+        let shards: Vec<_> = (0..4).map(|n| scope.spawn(move || shard(n))).collect();
+        shards.into_iter().fold((0, 0), |sum, handle| {
+            let (hits, traps) = handle.join().unwrap();
+            (sum.0 + hits, sum.1 + traps)
+        })
+    });
+    // The generator must keep reaching the interesting cases.
+    assert!(hits > 30 && traps > 15, "{hits} promoted, {traps} trapped");
 }

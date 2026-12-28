@@ -2094,7 +2094,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
-    // Other loops that read a dense array through one unchanged buffer. The
+    // Other loops that access a dense array through one unchanged buffer. The
     // `bce` switch disables them together with every other range fact.
     let regions = if !frameless
         && !tracking
@@ -2286,12 +2286,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 index,
                 value,
             } = inst.op
-                && active
-                    .and_then(version::Version::counted)
-                    .is_some_and(|v| v.arrays.write.contains(&source))
+                && let Some(version) = active
             {
-                s.promoted_update(source, index, value);
-                continue;
+                match version {
+                    version::Version::General(_) => {
+                        let at = s.checked_index(inst, source, index, false, failure)?;
+                        s.promoted_store(source, at, value);
+                        continue;
+                    }
+                    version::Version::Counted(v) if v.arrays.write.contains(&source) => {
+                        s.promoted_update(source, index, value);
+                        continue;
+                    }
+                    version::Version::Counted(_) => {}
+                }
             }
             if let Op::Field(v, k) = inst.op
                 && let Some(values) = s.fields.get(&v)
@@ -3057,8 +3065,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.define(id, value);
             }
             let target = e.target.0;
-            // Inside a copy, `continue` above has taken every inner edge.
-            let dest = if let Some(r) = regions.get(&target).filter(|r| !r.blocks.contains_key(&bi))
+            // Inside a copy, `continue` above has taken every inner edge. The
+            // latch of an original loop that writes also asks again: a shared
+            // array has its own buffer after the first update.
+            let dest = if let Some(r) = regions
+                .get(&target)
+                .filter(|r| !r.blocks.contains_key(&bi) || !r.writes.is_empty())
             {
                 r.entry
             } else if active.is_some() {
