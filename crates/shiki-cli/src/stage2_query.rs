@@ -740,12 +740,12 @@ pub fn query_views(
     let raw = invoke_query("analysis", input)?;
     let response =
         parse_analysis_response(&raw, request.document_version, request.graph_generation)?;
-    if !response.views.is_empty()
-        && !response
-            .views
-            .iter()
-            .map(|v| v.file)
-            .eq(files.iter().copied())
+    // A module whose result would differ on its own has no view (ADR 0465).
+    let mut rest = files.iter();
+    if !response
+        .views
+        .iter()
+        .all(|view| rest.any(|file| *file == view.file))
     {
         return Err(QueryError::Transport(
             "Stage 2 analysis answered for other modules than requested".into(),

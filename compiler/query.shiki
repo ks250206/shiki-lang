@@ -3250,6 +3250,48 @@ fn seen_from(sources: Array[(String, String)], mapper: SpanMapper, file: Int) ->
   (from, SpanMapper { limits, synthetics, file_map })
 }
 
+// Whether checking `m` as the entry of its own request gives the same result
+// as checking it with every other module of `g`. An entry must handle its
+// effects, and methods are found on a type wherever their `impl` is.
+fn stands_alone(g: resolve.Globals, m: Int) -> Bool {
+  if m == 0 {
+    return true
+  }
+  for f in g.modules[m].program.functions {
+    if f.signature.name.text == "main" && f.signature.effect_row.labels.iter().any(fn(l: Name) { !parser.builtin_effect(l.text) }) {
+      return false
+    }
+  }
+  let mut reached = Set.from([m])
+  let mut next = [m]
+  while let Some(at) = next.last() {
+    next = next.slice(0, next.len() - 1).unwrap()
+    for imp in g.modules[at].program.imports {
+      if let Some(dep) = resolve.module_by_path(g, imp.path) {
+        if !reached.contains(dep) {
+          reached = reached.insert(dep)
+          next = next.push(dep)
+        }
+      }
+    }
+  }
+  for md in g.modules {
+    if reached.contains(md.file) { continue }
+    let own = Set.from(md.program.structs.iter().map(fn(r: ast.Struct) { r.name.text }).collect().concat(md.program.enums.iter().map(fn(e: ast.Enum) { e.name.text }).collect()))
+    if md.program.impls.iter().any(fn(i: ast.Impl) { !own.contains(resolve.head(i.target)) }) {
+      return false
+    }
+    for f in md.program.functions {
+      if let Some((owner, _)) = f.signature.name.text.split_once("@") {
+        if !own.contains(owner) {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
 // The warnings of the checker for every file and the lints of the first file.
 fn file_warnings(sources: Array[(String, String)], checked: infer.Checked, mapper: SpanMapper, lint: Bool) -> Array[AnalysisDiag] {
   let mut diagnostics: Array[AnalysisDiag] = []
@@ -3398,7 +3440,10 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                     let mut items: Array[String] = []
                     for file in views {
                       let (from, seen) = seen_from(sources, mapper, file)
-                      let prefix = checked.g.modules.iter().find(fn(md: Module) { map_file(seen, md.file) == 0 }).map(fn(md: Module) { md.prefix }).unwrap_or("")
+                      let Some(md) = checked.g.modules.iter().find(fn(md: Module) { map_file(seen, md.file) == 0 }) else { continue }
+                      // The caller analyzes a module without a view on its own.
+                      if !stands_alone(checked.g, md.file) { continue }
+                      let prefix = md.prefix
                       let found = file_warnings(from, checked, seen, true).iter().map(fn(d: AnalysisDiag) { if d.code == "SHK-W011" { AnalysisDiag { message: own_names(d.message, prefix), ..d } } else { d } }).filter(fn(d: AnalysisDiag) { d.span.map(fn(l: Loc) { l.file == 0 }).unwrap_or(false) }).map(diag_json).collect()
                       items = items.push("{\"file\":" + file.to_string() + ",\"diagnostics\":" + list(found) + ",\"docs\":" + extract_docs_json(from, checked, seen, true).unwrap_or("null") + "}")
                     }

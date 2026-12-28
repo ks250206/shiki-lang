@@ -2007,3 +2007,65 @@ fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
         assert_eq!(failed, sees, "{file}");
     }
 }
+
+/// A module that only checks because of another module that it does not
+/// import, or only when it is not the entry, keeps its own error (ADR 0465).
+#[test]
+fn stage2_package_lint_and_doc_keep_the_errors_of_a_module_on_its_own() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path();
+    write_pkg(
+        pkg,
+        "[package]\nname = \"alone\"\nversion = \"0.1.0\"\n",
+        &[
+            ("lib.shiki", "pub fn one() -> Int { 1 }\n"),
+            (
+                "asks.shiki",
+                "effect Ask { fn ask() -> Int }\nfn main() effects { Ask } { let _ = Ask.ask() }\n",
+            ),
+            (
+                "inherent.shiki",
+                "pub struct S { pub n: Int }\npub fn f(s: S) -> Int { s.extra() }\n",
+            ),
+            (
+                "extends.shiki",
+                "import inherent.{S}\nimpl S { pub fn extra(self: Self) -> Int { self.n } }\npub fn g(s: S) -> Int { s.extra() }\n",
+            ),
+            (
+                "shown.shiki",
+                "pub struct P { pub n: Int }\npub fn h(p: P) -> Int { p.size() }\n",
+            ),
+            (
+                "sized.shiki",
+                "import shown.{P}\ntrait Sized2 { fn size(self: Self) -> Int }\nimpl Sized2 for P { fn size(self: Self) -> Int { self.n } }\npub fn k(p: P) -> Int { p.size() }\n",
+            ),
+        ],
+    );
+    for command in ["lint", "doc"] {
+        let whole = run_stage2(pkg, &stage, &[command, "."]);
+        assert_eq!(whole.status.code(), Some(1), "{command}: {whole:?}");
+        let whole = String::from_utf8_lossy(&whole.stderr).into_owned()
+            + &String::from_utf8_lossy(&whole.stdout);
+        for name in ["asks", "inherent", "extends", "shown", "sized", "lib"] {
+            let own = run_stage2(pkg, &stage, &[command, &format!("src/{name}.shiki")]);
+            let failed = ["asks", "inherent", "shown"].contains(&name);
+            let error = String::from_utf8_lossy(&own.stderr);
+            assert_eq!(
+                error.contains("error["),
+                failed,
+                "{command} {name}: {error}"
+            );
+            for line in error.lines().filter(|l| l.contains("error[")) {
+                let message = line.split_once("error[").unwrap().1;
+                assert!(
+                    whole.contains(message),
+                    "{command} {name}: {message}\n{whole}"
+                );
+            }
+        }
+    }
+}

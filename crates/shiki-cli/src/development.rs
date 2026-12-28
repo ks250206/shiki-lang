@@ -2179,14 +2179,12 @@ impl PackageViews {
         if let Some(root) = Self::importer(projects) {
             graphs = out.analyze(root, graphs);
         }
-        graphs.sort_by_key(|g| std::cmp::Reverse(g.len()));
         while graphs.len() > 1 {
-            let before = graphs.len();
+            graphs.sort_by_key(|g| std::cmp::Reverse(g.len()));
             let root = graphs[0].clone();
+            let path = root[0].path.clone();
             graphs = out.analyze(root, graphs);
-            if graphs.len() == before {
-                graphs.remove(0);
-            }
+            graphs.retain(|g| g[0].path != path);
         }
         out
     }
@@ -2220,7 +2218,7 @@ impl PackageViews {
             .enumerate()
             .map(|(i, m)| (m.path.as_str(), i))
             .collect();
-        let (covered, rest): (Vec<_>, Vec<_>) = graphs.into_iter().partition(|g| {
+        let (covered, mut rest): (Vec<_>, Vec<_>) = graphs.into_iter().partition(|g| {
             g.iter().all(|m| {
                 at.get(m.path.as_str())
                     .is_some_and(|&i| root[i].source == m.source)
@@ -2239,11 +2237,15 @@ impl PackageViews {
             Ok(response) => response.views,
             _ => vec![],
         };
-        if views.is_empty() {
-            return [covered, rest].concat();
-        }
-        for (graph, view) in covered.into_iter().zip(views) {
-            self.0.insert(graph[0].path.clone(), (graph, view));
+        let mut views: std::collections::HashMap<usize, _> =
+            views.into_iter().map(|view| (view.file, view)).collect();
+        for (graph, file) in covered.into_iter().zip(files) {
+            match views.remove(&file) {
+                Some(view) => {
+                    self.0.insert(graph[0].path.clone(), (graph, view));
+                }
+                None => rest.push(graph),
+            }
         }
         rest
     }
