@@ -353,8 +353,8 @@ stay open. The Stage 2 request holds 6,691 functions before and after them
   parse sites of a file by authored `at.start` before it assigns IDs and
   rewrites text. The arena holds impl methods after functions. A method that
   parsed before `main` therefore garbled the source and failed with
-  `SHK-P001`. The [method fixture](../crates/shiki-cli/tests/cli_tools.rs)
-  covers Native, JS and both WASI targets.
+  `SHK-P001`. The [method test](../crates/shiki-cli/tests/selfhost_cli.rs)
+  covers Native, JS and both WASI targets in the `selfhost` CI job.
 - **Wave 3, BigInt keys.** [derived_fields](../compiler/infer.shiki#L8255)
   applies the BigInt exemption of `@derive(Hash)` to record fields and to
   positional and named enum payloads. BigInt itself, a tuple that holds one
@@ -386,7 +386,9 @@ was in the preludes that the Rust host links. The frozen checker read a type
 of a prelude function. A program with `enum K` and `Bytes`, or `enum T` and
 `par_map`, failed with `SHK-T002` in `<std.wasmgc_prelude>` even under the
 default `shiki run`. [prelude::beside](../crates/shiki-interpreter/src/ir/prelude.rs)
-gives such a parameter an unused letter of the same length.
+renames the parameters that the entry declares as types, and nothing else. It
+takes a letter that is no type of the entry, which keeps the byte offsets of
+trap sites. An entry with a type for every letter gets `ShikiPreludeT0` and so on.
 
 ### Open
 

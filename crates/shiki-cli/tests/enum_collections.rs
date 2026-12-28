@@ -182,6 +182,13 @@ fn main() effects { Console } {
 /// `<std.wasmgc_prelude>` or `<complex>`.
 #[test]
 fn entry_types_named_like_prelude_type_parameters() {
+    // A type for every letter, so that the replacements need longer names.
+    let letters = ('A'..='Z').fold(String::new(), |s, c| {
+        format!("{s}struct {c} {{ x: Int }}\n")
+    }) + r#"fn main() effects { Console } {
+  let b: Bytes = Bytes.from_array([1, 2]).unwrap()
+  println((Z { x: 1 }, b.len(), [1, 2].par_map(fn(x: Int) { x * 2 })))
+}"#;
     let programs = [
         // The byte container links the whole prelude on every target.
         (
@@ -227,6 +234,29 @@ fn main() effects { Console } {
 }"#,
             "(Map{B: 2}, [C])\n",
             &["interpreter", "native", "js", "wasm-gc"],
+        ),
+        // The prelude has locals named `x`, which are not type parameters.
+        (
+            r#"struct x { value: Int }
+fn main() effects { Console } {
+  println((x { value: 3 }, Bytes.from_array([1, 2]).unwrap().len()))
+}"#,
+            "(x { value: 3 }, 2)\n",
+            &["interpreter", "native", "wasm-gc"],
+        ),
+        // The variants leave no other letter, but they shadow no type.
+        (
+            r#"enum K { D,F,G,H,I,J,L,M,N,O,P,Q,R,S,W,X,Y,Z }
+fn main() effects { Console } {
+  println((K.D, K.Z, Bytes.from_array([1, 2]).unwrap().len()))
+}"#,
+            "(D, Z, 2)\n",
+            &["interpreter", "native", "wasm-gc"],
+        ),
+        (
+            &letters,
+            "(Z { x: 1 }, 2, [2, 4])\n",
+            &["interpreter", "native", "wasm-gc"],
         ),
     ];
     let dir = tempdir().unwrap();

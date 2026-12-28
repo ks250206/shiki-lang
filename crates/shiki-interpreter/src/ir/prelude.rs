@@ -3,7 +3,10 @@
 //! kernel subset independently for the Stage 0 Core backends.
 
 use shiki_syntax::Kind;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// The module path the CLI links the prelude as.
 pub const MODULE: &str = "std.wasmgc_prelude";
@@ -51,38 +54,93 @@ pub fn stage0_wasm() -> String {
 /// `text`, a prelude linked beside `entry`, with fresh names for the type
 /// parameters that `entry` declares as types. The entry module has no prefix,
 /// so the frozen checker reads `enum K` as shadowing the `K` of `WgMap[K, V]`.
-/// One letter replaces another, so no trap site moves.
+/// A free letter keeps the byte offsets of trap sites. An entry with a type for
+/// every letter gets longer names, which only moves sites inside this text.
 pub fn beside<'a>(text: &'a str, entry: &str) -> Cow<'a, str> {
-    let names = |source: &str| {
-        let tokens = shiki_syntax::lex_recovering(source).0;
-        let mut out = vec![];
-        let mut declares = false;
-        for t in tokens.iter().filter(|t| t.kind != Kind::Trivia) {
-            let word = t.text(source);
-            if t.kind == Kind::Ident && word.len() == 1 {
-                out.push((t.span.start, word.as_bytes()[0], declares));
-            }
-            declares = matches!(word, "struct" | "enum" | "newtype" | "type");
-        }
-        out
-    };
-    let user = names(entry);
-    if !user.iter().any(|&(_, _, declares)| declares) {
+    let user = identifiers(entry);
+    let types: BTreeSet<&str> = user
+        .windows(2)
+        .filter(|w| matches!(w[0].1, "struct" | "enum" | "newtype" | "type"))
+        .map(|w| w[1].1)
+        .collect();
+    let clashes: BTreeSet<&str> = type_parameters(text)
+        .into_iter()
+        .filter(|p| types.contains(p))
+        .collect();
+    if clashes.is_empty() {
         return text.into();
     }
-    let own = names(text);
-    let mut bytes = text.as_bytes().to_vec();
-    let mut free = (b'A'..=b'Z').filter(|c| !user.iter().chain(&own).any(|(_, n, _)| n == c));
-    let mut renamed = BTreeMap::new();
-    for &(at, name, _) in &own {
-        if user.iter().any(|&(_, n, declares)| declares && n == name) {
-            let to = renamed.entry(name).or_insert_with(|| free.next());
-            bytes[at] = to.unwrap_or(name);
+    let own = identifiers(text);
+    let taken = |name: &str, names: &[(usize, &str)]| names.iter().any(|&(_, n)| n == name);
+    // Only a type shadows a parameter, so a variant or a local of the entry
+    // leaves its letter free.
+    let letters = ('A'..='Z')
+        .map(String::from)
+        .filter(|n| !types.contains(n.as_str()));
+    let longer = (0..)
+        .map(|n| format!("ShikiPreludeT{n}"))
+        .filter(|n| !taken(n, &user));
+    let fresh = letters.chain(longer).filter(|n| !taken(n, &own));
+    let renamed: BTreeMap<&str, String> = clashes.into_iter().zip(fresh).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    for (at, name) in own {
+        if let Some(to) = renamed.get(name) {
+            out.push_str(&text[end..at]);
+            out.push_str(to);
+            end = at + name.len();
         }
     }
-    String::from_utf8(bytes)
-        .expect("a letter replaces a letter")
-        .into()
+    out.push_str(&text[end..]);
+    out.into()
+}
+
+fn tokens(source: &str) -> impl Iterator<Item = (Kind, usize, &str)> {
+    shiki_syntax::lex_recovering(source)
+        .0
+        .into_iter()
+        .filter(|t| t.kind != Kind::Trivia)
+        .map(move |t| (t.kind, t.span.start, t.text(source)))
+}
+
+/// The identifiers and keywords of `source` with their positions.
+fn identifiers(source: &str) -> Vec<(usize, &str)> {
+    tokens(source)
+        .filter(|t| t.0 == Kind::Ident)
+        .map(|(_, at, name)| (at, name))
+        .collect()
+}
+
+/// The names that the brackets after a declared name or `impl` introduce.
+fn type_parameters(source: &str) -> BTreeSet<&str> {
+    let tokens: Vec<_> = tokens(source).collect();
+    let word = |i: usize| tokens.get(i).map_or("", |t| t.2);
+    let mut out = BTreeSet::new();
+    for i in 0..tokens.len() {
+        let open = match word(i) {
+            "fn" | "struct" | "enum" | "newtype" | "type" | "trait" => i + 2,
+            "impl" => i + 1,
+            _ => continue,
+        };
+        if word(open) != "[" {
+            continue;
+        }
+        let mut depth = 0;
+        for (k, &(kind, _, name)) in tokens.iter().enumerate().skip(open) {
+            match name {
+                "[" => depth += 1,
+                "]" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            if depth == 1 && kind == Kind::Ident && matches!(word(k - 1), "[" | ",") {
+                out.insert(name);
+            }
+        }
+    }
+    out
 }
 
 /// The host needs only the parallel functions for ordinary Core programs.
@@ -119,33 +177,69 @@ mod tests {
         for entry in ["", "fn g[K](k: K) {}", "// enum K\nenum Key { K }"] {
             assert!(matches!(beside(text, entry), Cow::Borrowed(t) if t == text));
         }
+        // A variant or a parameter of the entry does not shadow anything.
         assert_eq!(
             beside(text, "enum K { A, B } struct C { x: Int }"),
-            "fn f[D, V](k: D, m: M[D, V]) -> D { \"K\" } // K"
+            "fn f[A, V](k: A, m: M[A, V]) -> A { \"K\" } // K"
         );
         assert_eq!(
-            beside(text, "newtype V = Int\nenum K { A }"),
-            "fn f[B, C](k: B, m: M[B, C]) -> B { \"K\" } // K"
+            beside(text, "newtype V = Int\nenum K { A } struct B { x: Int }"),
+            "fn f[A, C](k: A, m: M[A, C]) -> A { \"K\" } // K"
         );
-        // Every letter is taken: keep the names and the diagnostic.
-        let all = ('A'..='Z').fold(String::new(), |s, c| format!("{s}enum {c} {{ X{c} }}\n"));
-        assert_eq!(beside(text, &all), text);
     }
 
     #[test]
-    fn every_prelude_checks_beside_types_of_its_parameters() {
-        let entry = "enum K { X } enum V { X } struct T { x: Int } newtype U = Int type E = Int";
+    fn only_type_parameters_are_renamed() {
+        let text =
+            "fn f[T: Ord, E](o: Option[T], e: E) -> T { match o { Some(x) => x, _ => T.e() } }";
+        for entry in [
+            "struct x { value: Int }",
+            "enum e { o } struct f { x: Int }",
+        ] {
+            assert!(matches!(beside(text, entry), Cow::Borrowed(t) if t == text));
+        }
+        assert_eq!(
+            beside(
+                text,
+                "struct x { value: Int } enum T { x } struct Ord { x: Int }"
+            ),
+            "fn f[A: Ord, E](o: Option[A], e: E) -> A { match o { Some(x) => x, _ => A.e() } }"
+        );
+        // Every parameter is a letter, and a capital letter is a parameter.
         for text in [stage0(), &stage0_wasm(), PARALLEL, COMPLEX] {
-            let fresh = beside(text, entry);
-            assert_eq!(fresh.len(), text.len());
-            for line in fresh.lines() {
-                let Some((_, rest)) = line.split_once('[').filter(|_| line.starts_with("pub fn "))
-                else {
-                    continue;
-                };
-                let params = rest.split(']').next().unwrap();
-                assert!(!params.split(", ").any(|p| "KVTUE".contains(p)), "{line}");
+            let params = type_parameters(text);
+            for (_, name) in identifiers(text) {
+                let letter = name.len() == 1 && name.as_bytes()[0].is_ascii_uppercase();
+                assert_eq!(params.contains(name), letter, "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn replacements_never_run_out() {
+        let text = "fn f[K, V](k: K) -> V { ShikiPreludeT1(k) }";
+        let all = ('A'..='Z').fold(String::new(), |s, c| format!("{s}enum {c} {{ X{c} }}\n"));
+        assert_eq!(
+            beside(text, &all),
+            "fn f[ShikiPreludeT0, ShikiPreludeT2](k: ShikiPreludeT0) -> ShikiPreludeT2 { ShikiPreludeT1(k) }"
+        );
+        assert_eq!(
+            beside(text, &format!("{all}fn g(ShikiPreludeT0: Int) {{}}")),
+            "fn f[ShikiPreludeT2, ShikiPreludeT3](k: ShikiPreludeT2) -> ShikiPreludeT3 { ShikiPreludeT1(k) }"
+        );
+    }
+
+    #[test]
+    fn no_prelude_keeps_a_type_of_the_entry() {
+        let some = "enum K { X } enum V { X } struct T { x: Int } newtype U = Int type E = Int";
+        let all = ('A'..='Z').fold(String::new(), |s, c| format!("{s}enum {c} {{ X{c} }}\n"));
+        for text in [stage0(), &stage0_wasm(), PARALLEL, COMPLEX] {
+            let fresh = beside(text, some);
+            assert_eq!(fresh.len(), text.len());
+            assert!(type_parameters(&fresh).is_disjoint(&["K", "V", "T", "U", "E"].into()));
+            let fresh = beside(text, &all);
+            assert!(type_parameters(&fresh).iter().all(|p| p.len() > 1));
+            assert_eq!(identifiers(&fresh).len(), identifiers(text).len());
         }
     }
 }

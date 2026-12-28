@@ -504,38 +504,6 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
   Ok(())
 }
 "#;
-    // The parser keeps impl methods apart from functions, so the calls of this
-    // file are not in its order. The text before them is not ASCII either.
-    const METHOD: &str = r#"import std.cli as cli
-struct Args {
-  verbose: Bool,
-  @arg(positional) name: String,
-}
-struct Other {
-  @arg(positional) name: String,
-  verbose: Bool,
-}
-trait Loader {
-  async fn load(self: Self) -> Result[Args, String] effects { Async, Console }
-}
-struct App { tag: String }
-impl Loader for App {
-  async fn load(self: Self) -> Result[Args, String] effects { Async, Console } {
-    println("雪 " + self.tag)
-    let args: Args = (await cli.parse())?
-    Ok(args)
-  }
-}
-async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let other: Other = (await cli.parse())?
-  println(other)
-  let loader: dyn Loader = App { tag: "é" }
-  println((await loader.load())?)
-  let last: Args = (await cli.parse())?
-  println(last.name)
-  Ok(())
-}
-"#;
     const PROXY: &str = r#"import std.http
 import std.cli as cli
 struct Args { verbose: Bool }
@@ -635,28 +603,6 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
 
         fn launch(&self) -> Command {
             driver(self.dir.path(), "run", self.target)
-        }
-    }
-
-    /// ADR 0464 §4. Each generated schema replaces the call that asked for it.
-    #[test]
-    fn a_method_before_main_keeps_the_order_of_the_calls() {
-        if !stage2() {
-            return;
-        }
-        let mut targets = vec!["native", "js"];
-        if Command::new("wasmtime").arg("--version").output().is_ok() {
-            targets.extend(["wasm", "wasip2"]);
-        } else {
-            assert!(std::env::var_os("SHIKI_REQUIRE_WASI").is_none());
-        }
-        for target in targets {
-            let tool = Artifact::build(target, METHOD);
-            assert_eq!(
-                success(tool.run(&["--verbose", "x"])),
-                "Other { name: \"x\", verbose: true }\n雪 é\nArgs { name: \"x\", verbose: true }\nx\n",
-                "{target}"
-            );
         }
     }
 
