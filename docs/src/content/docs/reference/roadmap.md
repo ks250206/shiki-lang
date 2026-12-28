@@ -1,53 +1,37 @@
 ---
-title: AI・科学計算と標準ライブラリの開発計画
-description: 0.13.0 開発版で動く機能と、機械学習、可視化、画像、データ変換、日時、国際化の今後の課題を整理します。
+title: ロードマップと開発計画
+description: 0.13.0 開発版から v0.14.0 までに完了したマイルストーン、v0.15.0（ADR 0464）の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
 ---
 
-## 今どこまで動くか
+## 現在の到達点と v0.15.0 の計画
 
-ADR 0317 で SemVer 0.x に移行し、`0.10.0`（Phase 12〜16）・`0.11.0`（配布・LSP・VS Code・キャッシュ）・`0.12.0`（Native/Wasm 最適化・Runtime ABI v4）・`0.13.0`（WasmGC/WASI 高速化・BigInt 連携・Native 静的借用 RC 除去・`Array[Struct]` ループ特殊化・Stage 2 Core 運用ゲート）まで完了しています。次の `0.14.0` では全ターゲット標準ライブラリの信頼性・実用性完成（Epic #818）を進めます。
+ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了しています。
 
-[対応表](../status/)には各項目の範囲、検査コード、今後の設計候補を掲載しています。関連する機能をまとめて開発版として公開しています。[Notebook](../../guide/notebook/) でセルごとの再計算も試せます。
+- **`0.10.0`**: Phase 12〜16 の言語・標準ライブラリ拡張
+- **`0.11.0`**: 公式インストーラー、LSP、VS Code 拡張、ワークスペースキャッシュ
+- **`0.12.0`**: Native / Wasm 最適化と Runtime ABI v4
+- **`0.13.0`**: WasmGC / WASI 高速化、BigInt 連携、Native 静的借用（RC 除去）、`Array[Struct]` ループ特殊化、Stage 2 Core 運用ゲート
+- **`0.14.0`（完了 — Epic #818）**: 全ターゲット標準ライブラリの信頼性・実用性を完成。Wasm マトリクス必須 57/57 件合格（フォールバック 0・退行 0）、Linux x86-64 の Stage 2 / Stage 3 バイト一致セルフビルド（Core 関数数 6,678 / 7,000、16/16 適合性試験一致）、Native / Wasm 性能予算ゲートを通過しました（実測記録は [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) §1 を参照）。
 
-表の 1.x は移行前の開発項目番号です。
+### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 
-| 開発項目 | 試せること |
+1. **Stage 2 Core 関数予算の削減（`< 6,200`）**: JS 統合の前提条件として、現在の 6,678 関数から正味 479 関数以上削減し、`< 6,200`（上限 8,192 は維持）を達成します。単相化前の単純な長さ・バリアント判定の直接変換、空 Map 構築と `map_put` / `map_get` の融合、深さ検査・木メタデータ射影の共通化、`native_formats` / `codec` / `wasmgc` の共通化を段階的に検証します。
+2. **JavaScript バックエンドの Core IR 一本化と `lower.rs` の廃止**: Stage 2 Core 予算 `< 6,200` を満たした後、コマンド・ES Modules・TypeScript パッケージ・ベンチマークの JS コード生成を単一の検証済み Core IR 経路へ統合します。同期側の `EnumSet`・コーデック・ホストサービス差分を埋め、非同期中断・ハンドラー・`Task.select`・型付き CLI を Core 経由へ移行したうえで、JS 向け `--pipeline legacy` と旧 AST 変換器 `lower.rs` を廃止します。
+3. **v0.14.0 レビューで整理した非ブロッキング改善**: `cli_schema.shiki` の構文位置順の決定性、`@derive(Hash)` における BigInt フィールド規則の列挙型ペイロードとの整合、AXPY オーバーラップ判定のループ外移動、ジェネレーター融合コピー上限の調整、JS 辺移動の所有権最適化、`Repr::EnumTag` のコンパクト表現拡張を順次進めます。
+
+[対応表](../status/) には各項目の範囲、検査コード、今後の設計候補を掲載しています。[Notebook](../../guide/notebook/) でセルごとの再計算も試せます。
+
+## 実装済みの主な領域
+
+| 分野 | 試せること |
 | --- | --- |
-| 1.19・1.20 | [JavaScript へのコンパイル、型宣言、Promise、npm](../../guide/javascript/) |
-| 1.21・1.29 | [WIT・コンポーネント・ブラウザ・Python・Rust・DLPack](../../guide/interop/) |
-| 1.22 | [型別名、関連型、行列の定数ジェネリクス](../../guide/type-system/) |
-| 1.23・1.24 | [チャネル、同期、HTTP、TLS、DNS、ストリーム](../../guide/concurrency/) |
-| 1.25・1.26 | [バイト列、正規表現、UUID、ハッシュ、高精度演算](../../guide/standard/) |
-| 1.27・1.28・1.30 | [動的形状の配列、DataFrame、Arrow・Parquet、小規模モデルの推論](../../guide/data-science/) |
-| 1.31 | [strict、証明書、行列の添字、浮動小数点検証](../../guide/strict/) |
-| 1.32 | [CLI の検査とデバッグ](../../guide/development/)・[エディター連携](../../guide/lsp/) |
-| 1.33 | [Send と Sync による並行処理の型検査](../../guide/transfer/) |
-| 1.34 | [ジェネレーター、yield、defer](../../guide/generator/) |
-| 1.35 | [コンパイル時評価と型付きマクロ](../../guide/comptime/) |
-| 1.36 | [多相エフェクトと Console ハンドラー](../../guide/effects/) |
-| 1.37 | [管理ヒープ、弱参照、FFI と循環参照の回収](../../guide/gc/) |
-| 1.38 | [再帰データ型の検証と証明項の独立検査、Lean 4](../../guide/proof-terms/) |
-| 1.39 | [BigFloat の任意精度演算と丸め](../../guide/bigfloat/) |
-| 1.40 | [時系列の校正・整列と HDF5 への保存](../../guide/timeseries/) |
-| 1.41 | [SQLite への一括保存と取り消し](../../guide/database/) |
-| 1.42 | [ローカル AI サービスの利用](../../guide/ai-services/) |
-| 1.43 | [INT8 量子化と GPU 推論](../../guide/gpu-inference/) |
-| 1.44 | [C# と .NET 8 からの呼び出し](../../guide/csharp/) |
-| 標準ライブラリ | [HTTP サーバーとクライアント、TLS、HTTP/2](../../guide/http-server/)・[WebSocket](../../guide/websocket/)・[乱数と暗号](../../guide/crypto/) |
-| エフェクト | [独自の操作、同期と非同期のハンドラー、ホスト操作の差し替え](../../guide/host-effects/) |
-| 個別に有効化する試作 | [HTTP/3 クライアント](../../guide/http3/)・[WebRTC のデータチャネル](../../guide/webrtc/) |
+| 言語基盤・型システム | [固定幅整数・狭幅浮動小数点](../../guide/values/)、[型別名・関連型・定数ジェネリクス](../../guide/type-system/)、[トレイト・ブランケット実装・`@derive`](../../next/traits/)、[ジェネレーター・`yield`・`defer`](../../guide/generator/)、[コンパイル時評価と型付きマクロ](../../guide/comptime/)、[多相エフェクトとハンドラー](../../guide/effects/)・[独自エフェクトとホスト差し替え](../../guide/host-effects/) |
+| 静的検証・証明 | [契約と代数データ型の検証](../../guide/proof/)、[等式証明カーネルと有限状態機械](../../guide/kernel/)、[`strict` と証明書](../../guide/strict/)、[証明項の独立検査と Lean 4 出力](../../guide/proof-terms/) |
+| 並行・ネットワーク・入出力 | [タスクグループと非同期処理](../../guide/async/)、[チャネル・Mutex・Semaphore・Atomic・Once](../../guide/concurrency/)、[Send / Sync 型検査](../../guide/transfer/)、[HTTP サーバー・TLS・HTTP/2](../../guide/http-server/)、[WebSocket](../../guide/websocket/)、[SQLite とトランザクション](../../guide/database/)、[HTTP/3 試作](../../guide/http3/)・[WebRTC 試作](../../guide/webrtc/) |
+| 連携・配布・開発支援 | [JavaScript / TypeScript / npm](../../guide/javascript/)、[WIT・コンポーネント・ブラウザ・Python・Rust・DLPack](../../guide/interop/)、[C# / .NET 8](../../guide/csharp/)、[管理ヒープと弱参照](../../guide/gc/)、[署名付き配布とロック](../../guide/distribution/)、[プロファイルと割り当て計測](../../guide/profile/)、[CLI 開発ツール](../../guide/development/)・[LSP](../../guide/lsp/)・[型付き Hole と AI 支援](../../guide/assist/) |
+| 標準・科学計算・ML | [バイト列・正規表現・UUID・ハッシュ・高精度演算](../../guide/standard/)・[乱数と暗号](../../guide/crypto/)・[BigFloat](../../guide/bigfloat/)、[Tensor・物理単位](../../guide/science/)、[線形代数](../../guide/linear/)、[FFT](../../guide/fft/)、[自動微分・2 階微分・HVP](../../guide/autodiff/)、[DataFrame・Arrow・Parquet・時系列・HDF5](../../guide/data-science/)・[時系列校正](../../guide/timeseries/)、[回帰・多クラス分類](../../guide/classification/)、[ニューラルネット](../../guide/neural/)、[ローカル AI](../../guide/ai-services/)・[INT8 量子化・GPU 推論](../../guide/gpu-inference/) |
 
-v1.18 では、[固定幅整数と小さい浮動小数点型](../../guide/values/)、[複数の制約を持つ総称実装](../../next/traits/)、[代数的データ型の静的検証](../../guide/proof/)、[長さ付きベクトルの証明と時相条件](../../guide/kernel/) が使えます。
-
-[型付きの AI 応答と複数ファイルの変更検査](../../guide/assist/)、[タスクグループと型付きの外部応答](../../guide/async/)、[署名付きの配布物の取得](../../guide/distribution/)、[メモリ割り当ての計測](../../guide/profile/) も追加しました。
-
-v1.17 では [2 階微分とヘッセ行列ベクトル積](../../guide/autodiff/)、[重回帰と多クラス分類](../../guide/classification/)、[画像・日時・型付き変換を使った単体ビルド](../../guide/build/) を追加しました。[対応表](https://github.com/ks250206/shiki-lang/blob/main/README.ja.md#対応状況)から対応範囲と検査コードを確認できます。
-
-Shiki には [Tensor と行列積](../../guide/science/)、[連立方程式と最小二乗法](../../guide/linear/)、[FFT](../../guide/fft/) があります。[逆モード自動微分](../../guide/autodiff/) で純粋な関数の勾配を計算できます。[2 層のニューラルネットワーク](../../guide/neural/) を学習し、重みを保存して再利用できます。
-
-[ローカル AI と開発支援](../../guide/assist/) では、既存のモデルへの問い合わせ、型付き Hole の検査、コード変更案の確認ができます。
-
-以下の未実装の項目は開発の候補です。例に挙げるライブラリは設計上の参考です。リリース時期や API 名は未確定です。
+以下の未実装の項目は今後の開発候補です。例に挙げるライブラリは設計上の参考であり、リリース時期や API 名は未確定です。
 
 ## 6 点の測定からの学習と次の目標
 
@@ -62,7 +46,7 @@ Shiki には [Tensor と行列積](../../guide/science/)、[連立方程式と�
 
 | 分野 | 現在の土台 | 次に確かめたいこと |
 | --- | --- | --- |
-| SciPy に相当する数値計算 | 密行列、FFT、[インピーダンス解析](../../guide/eis/)、[線形補間・Simpson 積分・黄金分割探索・RK4・CSR 行列積](../../guide/numerics/) | 適応刻みのベクトル RK45（軌道・連続出力・イベント検出）、シンプレクティック積分（速度 Verlet・leapfrog）、自然 3 次スプライン、自動微分による多変数最小化に対応 |
+| SciPy に相当する数値計算 | 密行列、FFT、[インピーダンス解析](../../guide/eis/)、[自然 3 次スプライン（`spline`）・Simpson 積分・適応型 Gauss–Kronrod 積分・黄金分割探索・RK4・適応刻みベクトル RK45（連続出力・イベント検出：`rk45_solve` / `rk45_path`）・硬い ODE（Rosenbrock）・シンプレクティック積分（速度 Verlet・leapfrog：`verlet` / `leapfrog`）・CSR 行列積](../../guide/numerics/) | 自動微分による多変数最小化、高次硬い ODE・イベント付き DAE への拡張 |
 | scikit-learn に相当する機械学習 | [分割・標準化・線形回帰とロジスティック回帰・分類指標・交差検証](../../guide/classification/) | 重回帰の QR 解法と交差検証、多クラス分類の層化交差検証、勾配に基づく早期終了に対応 |
 | 画像処理 | [PNG・JPEG、切り抜き、リサイズ、グレースケール、畳み込み、学習用テンソルへの変換](../../guide/images/) | 色プロファイル、大きな画像、補間法の拡張 |
 
@@ -70,7 +54,7 @@ Shiki には [Tensor と行列積](../../guide/science/)、[連立方程式と�
 
 [測定結果をグラフにする](../../guide/plot/) では、上段に電流と電圧の散布図と推定直線、下段に残差の棒グラフを並べます。
 
-- **静的な図**。Matplotlib の pyplot を参考に、折れ線、散布図、棒、ヒストグラム、複数の描画領域、軸と凡例を実装しました。CLI から SVG、ブラウザから PNG に保存できます。
+- **静的な図**。Matplotlib の pyplot を参考に、折れ線、散布図、棒、ヒストグラム、複数の描画領域、軸と凡例を実装しました。CLI から SVG・PDF・EPS・PNG・TIFF へ保存できます。
 - **対話型の図**。Plotly を参考に、Playground とオフラインの Notebook で値の確認、拡大・移動、系列の表示切り替えを共通化しました。
 - **単位と副作用**。物理量から軸の単位を取得し、異なる次元の混在や座標の個数が合わない場合に診断します。図の組み立ては純粋です。ファイルの作成には書き込み権限を使います。
 

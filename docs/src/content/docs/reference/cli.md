@@ -19,26 +19,31 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | ADT、配列、文字列、ビュー、クロージャ、`dyn` 呼び出しを含む Core から WebAssembly を直接生成・検証 |
 | `shiki wasm-gc-bundle app.wasm -o bundle` | 生成したコマンドを新規ディレクトリにまとめ、`main.wasm`、移植可能な `host.mjs`、`fetch.mjs`、`manifest.json` を出力。配布前に必要な権限と JSPI 対応を確認する。[ブラウザ・Worker 用テンプレート](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc)を参照。 |
 | `shiki run file.shiki --target wasm-gc` | Node.js 24+ で実行。`auto` と `core` に対応し、未対応のプログラムと `legacy` は `SHK-B001` |
-| `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
+| `shiki run file.shiki [--no-dbg]` | 検査後に引数なしの `main` を実行。`--no-dbg`（または `SHIKI_NO_DBG=1`）は `dbg(...)` 出力を抑止（`run`・`test`・`build`・`bench` 共通） |
 | `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |
-| `shiki kernel file.shiki` | [自然数・添字付きベクトルの等式と公理への依存を検査](../../guide/kernel/) |
+| `shiki plot FILE.shiki\|- -o FILE.svg\|pdf\|eps\|png\|tiff [--dpi N] [--force]` | [図をファイルに書き出す](../../guide/plot/)。ラスター出力は `--dpi` で解像度を指定し、`--force` で既存ファイルを上書き |
+| `shiki kernel file.shiki [--emit-certificate \| --certificate JSON]` | [自然数・添字付きベクトルの等式と公理への依存を検査](../../guide/kernel/)。証明書の出力・再検査に対応 |
 | `shiki model file.json` | [有限状態機械の禁止状態・行き止まり・時相条件を検査](../../guide/kernel/) |
 | `shiki inspect file.shiki` | [型付き Hole とリビジョンを確認](../../guide/assist/) |
 | `shiki patch file.shiki edit.json` | 1つ以上のファイルの Hole を補い、全体を再検査して変更案を表示 |
 | `shiki notebook file.shiki [--modules modules.json]` | 指定したモジュールを読み、関数をセルとして依存順に計算 |
 | `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
 | `shiki notebook file.shiki --ipynb [-o out.ipynb]` | 実行結果を含む Jupyter nbformat 4.5 に一方向で書き出す |
+| `shiki notebook --stdio` | 標準入出力の JSON-RPC モードで Notebook セッションを起動 |
 | `shiki notebook serve file.shiki [--port N] [--app] [--policy FILE] [--approve NAME]` | `127.0.0.1` だけで待ち受けるトークン付きのローカル Notebook を起動する（[ADR 0101](https://github.com/ks250206/shiki-lang/blob/main/specification/0101-interactive-notebook.md)） |
-| `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
+| `shiki mcp [--stdio]` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
-| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
+| `shiki <check\|prove> file.shiki --profile verified\|strict [--proof-terms] [--emit-certificate \| --certificate FILE]` | [証明項の生成・証明書の書き出し（`--emit-certificate`）と独立再検査（`--certificate`）](../../guide/proof-terms/)。`shiki check` で使うには `--profile verified\|strict` が必須（`shiki prove` は単独で指定可） |
+| `shiki prove file.shiki --proof-terms [--certificate FILE] --emit-lean` | [検証条件と証明項を Lean 4 形式で出力](../../guide/proof-terms/)（`--emit-certificate`・`--format json` とは併用不可） |
+| `shiki prove file.shiki --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | [証明項の信頼境界（`--trust`）と使用ソルバー（`--solver`）を指定して検証](../../guide/proof-terms/)。`shiki check` で使う場合は `--profile verified\|strict` が必須。既定の `--trust kernel` は `--solver`・`--timeout-ms` と併用不可（`--trust checked\|solver` を指定） |
+| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`SHK-W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki show NAME [--impls] [--json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
-| `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
+| `shiki bench file.shiki --iterations 30 [--check-budget]` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Native `@bench` では `--check-budget` で `@budget` 上限を検証。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
-| `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
+| `shiki debug file.shiki [--break LINE] [--steps N] [--interactive]` | 式ごとに停止してローカル変数を表示。`--steps N` で最大ステップ数を指定し、`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
 | `shiki guide [list\|TOPIC] [--lang en\|ja]` | 内蔵の言語ガイドを日本語または英語で表示 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
@@ -76,7 +81,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止。`shiki.lock` がなければ `shiki lock` を案内して失敗 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
 | `shiki profile file.shiki` | [実行時間とヒープの割り当てを計測](../../guide/profile/) |
-| `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合。v0.9・v1.0 開発版からの移行には `--compatible` を追加 |
+| `shiki abi app.wasm --metadata app.json` | ABI 4 とハッシュを照合。同じメジャー系列の古い安定版（例: `0.12.0`）の ABI 4 記録を受け入れるには `--compatible` を追加（旧 ABI 3 記録は `SHK-B002`） |
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki cache info [--format json]` | ビルド・旧世代・依存（グローバルとワークスペース）・失敗テスト記録の各キャッシュのパス・件数・サイズを表示 |
@@ -470,7 +475,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
 | `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
-| `SHK-W001`〜`SHK-W011` | `shiki lint` の警告: 未使用の引数・ローカル変数（`W003`）・`import`（`W005`、`import a.{X, Y}` は選んだ名前ごと）、整形の差（`W002`）、再代入されない `let mut`（`W004`）、使われない非公開の関数（`W006`）、到達しないコード（`W007`）、無効な `// shiki-allow`（`W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`W011` / `unused_result`） |
+| `SHK-W001`〜`SHK-W011` | `shiki lint` の警告: 未使用の引数（`SHK-W001`）、整形の差（`SHK-W002`）、未使用のローカル変数（`SHK-W003`）、再代入されない `let mut`（`SHK-W004`）、未使用の `import`（`SHK-W005`、`import a.{X, Y}` は選んだ名前ごと）、使われない非公開の関数（`SHK-W006`）、到達しないコード（`SHK-W007`）、無効な `// shiki-allow`（`SHK-W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`SHK-W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`SHK-W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`SHK-W011` / `unused_result`） |
 | `SHK-D001` / `SHK-D002` | `shiki debug` のステップ上限、ファイルの範囲外の `--break` |
 | `SHK-P001` | 括弧、区切り、対応している構文 |
 | `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
@@ -484,6 +489,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-T003` | 型推論に必要な注釈。例えば `let x: Option[Int] = None` |
 | `SHK-T004` | 再代入先の `mut`、クロージャーの中での捕捉した変数への代入 |
 | `SHK-T005` | `?` の内側と外側の型、契約内の制御移動 |
+| `SHK-T006` | `shiki explain` に登録されたコード（クロージャーは `let mut` 変数を値で捕捉するため新しい値を返して更新する）。なお、捕捉した `let mut` 変数への代入は現行の型検査器では `SHK-T004` を報告する |
 | `SHK-T007` | トレイトの制約、メソッドの不足や型の違い |
 | `SHK-C001` / `SHK-C002` / `SHK-C003` | [コンパイル時の計算](../../guide/comptime/)と `const` の初期化式の純粋性、式や展開の上限、算術エラー |
 | `SHK-C004` | `const` どうしの循環参照 |
@@ -513,7 +519,8 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-R011` | main（同期・非同期とも）が `Err(e)` または `None` を返した。メッセージは `e` を `println` と同じ形で表示したもの。入力や権限を確認 |
 | `SHK-R012` | `panic(msg)`・`todo()`・`unreachable()` を呼び出した。メッセージは `msg`、`not yet implemented`、`entered unreachable code` |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
-| `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件、構造体リテラルと更新構文の不変条件 |
+| `SHK-R003` | `assert` の失敗、`unwrap` / `expect` / `clamp` などの明示的トラップ |
+| `SHK-R004` | 契約（`requires`・`ensures`・`invariant`・`decreases`）の実行時失敗 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |
 
 `SHK-R005` の上限は、インタプリタとネイティブでは呼び出しの深さ 10,000・値の入れ子の深さ 100,000、JavaScript でも呼び出しの深さ 10,000・値の入れ子の深さ 100,000、WASM（`--target wasm`）では呼び出しの深さ 10,000・値の入れ子の深さ 10,000 です。`shiki run --target js` とビルドしたモジュールをプログラムとして動かす `node` は 256 MiB のスタックを持つワーカーで `main` を動かします。モジュールを `import` して呼ぶときはエンジンのスタックが先に尽きることがあり（`node` の既定ではおよそ 4,000 段）、そのときも実行中の関数か式の位置で `SHK-R005` になります。`shiki run` は `wasm`、`wasip2`、`wasm-gc` のモジュールを 256 MiB のスタックで動かします。ビルドしたモジュールを自分で動かすときの設定は [Wasm エンジンとスタック](../targets/#wasm-エンジンとスタック) を参照してください。`shiki` コマンドは深い再帰と値のために 1 GiB のスタックを予約したスレッドで動きます。インタプリタは、深い再帰の底で深い値を比較・ハッシュ・表示・解放しても止まりません。ネイティブの生成プログラムも 1 GiB のスタックで動き、局所変数の多い関数を深く再帰してスタックの残りが 128 MiB を切ると、上限より浅いところでも最後に入った関数の定義の位置で `SHK-R005` になります（[ADR 0159](https://github.com/ks250206/shiki-lang/blob/main/specification/0159-stack-headroom-for-values.md)）。

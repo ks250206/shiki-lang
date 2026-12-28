@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import edition from '../../specification/edition-2026.json' with { type: 'json' }
+import { EXTRA_BUILTIN_METHODS } from './extra-builtins.mjs'
 import { BUILTIN_CATEGORIES, BUILTIN_META, MODULE_EXAMPLES } from './std-examples.mjs'
 import {
   BUILTIN_CATEGORIES_EN,
@@ -455,13 +456,14 @@ export function catalog() {
   })
 
   // Keep the compatibility baseline frozen. Complex signatures are additions
-  // in ADR 0343, sourced from the compiler's public prelude.
+  // in ADR 0343 (compiler prelude), and EXTRA_BUILTIN_METHODS supplies
+  // prelude-external built-in types such as Soa[T] (ADR 0109).
   const signatures = readFileSync(join(DOCS_CONTENT_ROOT, '../../../../compiler/signatures.shiki'), 'utf8')
   const complex = Object.fromEntries(
     [...signatures.matchAll(/"((?:Complex|Complex\[F64\])\.\w+) => (fn[^"]+)"/g)].map(([, name, type]) => [name, type]),
   )
   const receivers = new Map()
-  for (const [fullName, type] of Object.entries({ ...edition.methods, ...complex })) {
+  for (const [fullName, type] of Object.entries({ ...edition.methods, ...complex, ...EXTRA_BUILTIN_METHODS })) {
     const receiver = fullName.match(/^\w+/)[0]
     if (!receivers.has(receiver)) receivers.set(receiver, [])
     receivers.get(receiver).push({

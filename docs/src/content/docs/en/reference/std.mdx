@@ -1,12 +1,12 @@
 ---
 title: Standard Library
-description: Complete API reference for all 116 std modules and 30 built-in types (1,034 methods), with category & target filters, structured field/variant tables, verified code examples, and Playground links.
+description: Complete API reference for all 116 std modules and 31 built-in types (1,045 methods), with category & target filters, structured field/variant tables, verified code examples, and Playground links.
 tableOfContents: false
 ---
 
 import StandardLibrary from '../../../../StandardLibrary.astro'
 
-Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iterator`, `String`, `Map`, `Option`, `Result`, `Tensor`, `Int`, `F64`, fixed-width integers, etc.), **typed codecs (`Json`, `Yaml`, `Toml`, `Csv`)**, and host/concurrency namespaces (`Console`, `Clock`, `Env`, `Random`, `Uuid`, `Task`, `Channel`, `Mutex`) are in the prelude and require no `import` (use `import std.serde` for dynamic `serde.Value` trees and `import std.csv` for low-level CSV helpers). Click any module or built-in type to open its dedicated reference page with **target support tables, executable examples, API index, traits, field/variant tables, and method signatures**.
+Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iterator`, `String`, `Map`, `Option`, `Result`, `Tensor`, `Soa`, `EnumSet`, `EnumMap`, `Int`, `F64`, fixed-width integers, etc.), **typed codecs (`Json`, `Yaml`, `Toml`, `Csv`)**, and host/concurrency namespaces (`Console`, `Clock`, `Env`, `Random`, `Uuid`, `Task`, `Channel`, `Mutex`) require no `import` (use `import std.serde` for dynamic `serde.Value` trees and `import std.csv` for low-level CSV helpers). Click any module or built-in type to open its dedicated reference page with **target support tables, executable examples, API index, traits, field/variant tables, and method signatures**.
 
 [Built-in Types & Methods](#methods) · [Target & Environment Matrix](../targets/) · [HTTP & Networking](../http/) · [Effects & Policies](../effects/)
 
@@ -14,12 +14,67 @@ Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iter
 
 ## Reading Signatures
 
-- Use aliases for long module names: `import std.numpy as np`.
-- `Self` refers to the implementing type; methods starting with `self: Self` are called with dot syntax (`x.method(...)`), while constructors/associated functions without `self` are called on the type (`Type.try_from(...)`).
-- `…` inside a struct signature indicates private fields; construct the value using the module's factory function or `Type.try_from(...)`.
-- `async fn` requires `await`, and `effects { ... }` declares every observable side effect required by the caller.
-- All runnable code examples are verified against the Shiki interpreter during CI.
+`std.bytes.utf8` takes a `String` and returns `Result[Bytes, String]`, so `?` propagates failures directly to the caller.
+
+```shiki
+import std.bytes
+
+fn encode(text: String) -> Result[String, String] {
+  bytes.hex(bytes.utf8(text)?)
+}
+
+fn main() effects { Console } {
+  println(encode("式"))
+}
+```
+
+```text title="Output"
+Ok("e5bc8f")
+```
+
+- Use aliases for long module names: `import std.numpy as np` and call `np.array(...)`. Aliased imports and their targets are shown on each module page.
+- `Self` refers to the implementing type: if `a` has type `BigInt`, a method with `self: Self` is called as `a.add(b)`. `…` inside a struct signature indicates private fields; construct the value via the module's factory function or `Type.try_from(...)`.
+- `async fn` requires `await`, and `effects { ... }` declares every observable side effect required by the caller. Try examples that access host resources in the CLI interpreter.
+- Every signature is extracted from the bundled standard modules and verified against [Edition 2026 compatibility](../compatibility/) (with `Soa[T]` documented from its ADR 0109 metadata outside the frozen prelude snapshot). Tensor dimensions in signatures are representative examples; any valid shape works.
+
+## Distinguishing Functions and Methods
+
+Following the [Standard API Design Guidelines (ADR 0067)](https://github.com/ks250206/shiki-lang/blob/main/specification/0067-stdlib-api.md), constructors and decoders are module functions, value-specific operations are `impl` methods, and multi-parameter option bags use named-field structs (such as `CropRect`, `PeakOptions`, `OdeOptions`, `SolveOptions`, and `CorsOptions`).
+
+Methods starting with `self: Self` are called with dot syntax (`value.method(...)`). Existing module functions (such as `image.resize(img, 4, 2)` or piped `img |> image.resize(4, 2)`) remain available for compatibility. Because `|>` passes the left-hand value as the first argument, functions whose seed comes first (like `random.shuffle(seed, values)`) take the array as the second argument.
+
+The example below chains methods with the named-field options struct `image.CropRect`, propagating failures with `?`, and verifies that a zero width returns `Err`:
+
+```shiki
+import std.image
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let img = image.rgb(2, 2, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])?
+  let rect = image.CropRect { x: 0, y: 0, width: 2, height: 1 }
+  let small = img.to_gray()?.crop_rect(rect)?.resize(4, 2)?
+  println((small.width, small.height))
+  assert img.resize(0, 2).is_err()
+  Ok(())
+}
+```
+
+```text title="Output"
+(4, 2)
+```
+
+See [Traits & Methods](../../next/traits/) to define methods on your own types, and [ADR 0067](https://github.com/ks250206/shiki-lang/blob/main/specification/0067-stdlib-api.md) when adding standard library APIs.
 
 ## Built-ins Written in Shiki
 
 `WebFormat.encode`, `decode`, `query`, `form` and `cookie` are implemented in Shiki by `std.webformat`, and `Ident.ulid_encode`, `ulid_decode`, `ulid_new`, `ulid_next`, `uuid_stamp`, `uuid_name`, `nanoid_step` and `nanoid` by `std.ident`. A file that writes `WebFormat.encode(s)` imports that module implicitly, so no `import` is needed. The interpreter, native, WASI and JavaScript targets run the same implementation, so results and error messages are identical on every target. Both modules build offline for native and WASI. Byte limits follow `Bytes.utf8`: 1 MiB on WASI and 16 MiB elsewhere. The REPL behaves the same way. There is no implicit import in a file that declares a type, function or constant of the same name or selects it with `import a.{WebFormat}`, nor in a REPL session where an earlier input defined it. A local variable named `WebFormat` is that variable, and when every use is the variable the module is not linked at all. `shiki prove` and `--profile strict` do not verify the functions of these modules. [ADR 0291](https://github.com/ks250206/shiki-lang/blob/main/specification/0291-pure-stdlib-and-higher-order-methods-in-shiki.md) records which built-ins stay in Rust and why.
+
+## I/O, Collections & Runtime Guides
+
+| Area | Where to look |
+| :--- | :--- |
+| Strings & collections | [Strings & Text](../../guide/text/) · [Map, Set, EnumSet, EnumMap, Soa & Queues](../../next/collections/) · [Zero-copy Views & `local`](../../guide/local-views/) |
+| Files, CLI & codecs | [Files & CLI I/O](../../guide/files/) · [Structs, Checked Records & Codecs](../../guide/data/) |
+| Networking | [HTTP Server](../../guide/http-server/) · [HTTP Streaming](../../guide/http-streaming/) · [WebSocket](../../guide/websocket/) · [HTTP & Networking Reference](../http/) |
+| Async & concurrency | [Async & Task](../../guide/async/) · [Channels, Mutex, Semaphore, Atomic & Once](../../guide/concurrency/) · [Processes](../../guide/process/) |
+| Scientific computing & plotting | [Units, Tensors, Autodiff & Linear Algebra](../../guide/science/) · [Plots](../../guide/plot/) |
+| Effects, policies & host ops | [Effects & Handlers](../../guide/effects/) · [Effects & Policy Reference](../effects/) · [Target Matrix](../targets/) |

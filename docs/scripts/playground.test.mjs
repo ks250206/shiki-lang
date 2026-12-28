@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import { chromium } from 'playwright-core'
+import { EXTRA_BUILTIN_METHODS } from '../src/extra-builtins.mjs'
 
 const types = {'.js':'text/javascript', '.css':'text/css', '.html':'text/html', '.svg':'image/svg+xml', '.wasm':'application/wasm'}
 const path = process.env.SHIKI_BASE || '/'
@@ -233,8 +234,9 @@ test('standard library search, public declarations and deep links', async t => {
     assert.equal(await page.locator('#modules details').count(), modules.length)
     const api = JSON.parse(readFileSync('../specification/edition-2026.json'))
     const methods = page.locator('#methods [data-api]')
-    assert.equal(await methods.count(), Object.keys(api.methods).length)
+    assert.equal(await methods.count(), Object.keys(api.methods).length + Object.keys(EXTRA_BUILTIN_METHODS).length)
     assert.equal(await page.locator('[data-api="Complex[F64].sqrt"]').count(), 1)
+    assert.equal(await page.locator('[data-api="Soa.from_array"]').count(), 1)
     assert.equal(await page.locator('[data-api="std.plot.export.encode"]').count(), 1)
     assert.equal(await page.locator('[data-api^="std.plot.export.bitmap."]').count(), 0)
     assert.equal(await page.locator('[data-api="std.data.field"]').count(),0)

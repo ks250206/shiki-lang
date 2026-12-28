@@ -1,12 +1,70 @@
 ---
-title: Edition 2026 compatibility
-description: Distinguish the language edition from the compiler version and historical reviews.
+title: Edition 2026 Compatibility & Conformance
+description: Distinguish the language edition from compiler versions, inspect conformance test results, migrate from v0.9/v1.0 dev builds, and check project baselines.
 ---
 
-The edition selects the language rules for your source. The current [CLI](../../guide/rc/) reports `shiki 0.13.0` with `--version`.
+import Conformance from '../../../../Conformance.astro'
 
-ADR 0317 adopted SemVer 0.x (`0.5.0 → … → 0.10.0 → 0.11.0 → 0.12.0 → 0.13.0`). Version 0.11.0 added official installers, LSP, VS Code, and workspace caching; 0.12.0 delivered Native/Wasm optimizations and Runtime ABI v4; 0.13.0 adds WasmGC/WASI speedups, BigInt interop, Native static borrow RC elimination, `Array[Struct]` loop specialization, and the Stage 2 Core operational gate.
+ADR 0317 adopted SemVer 0.x (`0.5.0 → … → 0.10.0 → 0.11.0 → 0.12.0 → 0.13.0`). Version 0.11.0 added official installers, LSP, VS Code, and workspace caching; 0.12.0 delivered Native/Wasm optimizations and Runtime ABI v4; 0.13.0 completed WasmGC/WASI speedups, BigInt interop, Native static borrow RC elimination, `Array[Struct]` loop specialization, and the Stage 2 Core operational gate.
 
-Edition 2026 retains five deprecated modules. For new work, use [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib). Replace the `std.` prefix on `crystal`, `xps`, `eis`, `battery` and `spectroscopy` with `matlib.`, then check units and model options. See [ADR 0347](https://github.com/ks250206/shiki-lang/blob/main/specification/0347-materials-deprecation-and-shiki-ext-boundary.md) for migration examples.
+The edition selects the language rules applied to your source code, while the compiler version is reported by `shiki --version`. The current [CLI](../../guide/rc/) reports `shiki 0.13.0`.
 
-The [independent review](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.44.0-dev.md) and [JSON results](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.44.0-dev.json) retain the pre-normalization label `1.44.0-dev`. Their findings apply to the binaries identified by the recorded hashes.
+Edition 2026 retains five deprecated materials modules for backwards compatibility. For new work, use [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib). Replace the `std.` prefix on `crystal`, `xps`, `eis`, `battery`, and `spectroscopy` with `matlib.`, then verify units and model options. See [ADR 0347](https://github.com/ks250206/shiki-lang/blob/main/specification/0347-materials-deprecation-and-shiki-ext-boundary.md) for migration examples.
+
+## Published Build Conformance Results
+
+<Conformance lang="en" />
+
+An independent Python oracle computes expected values for checked integer arithmetic, Unicode strings, and iterator search/aggregation, then compares outputs across Interpreter, Native, Wasm, and JavaScript. For integer overflow and division by zero, the suite checks both preceding stdout and the exact UTF-8 byte span of the runtime trap. It also verifies lockfiles and build artifacts produced by historical `v0.9` and `v1.0` development CLIs.
+
+- **Reverse-mode autodiff** ([Scientific Computing](../../guide/science/)): verifies primal values, 3 partial derivatives, and 3 Hessian-vector products across 12 inputs against analytical formulas and central finite differences.
+- **Linear systems & least squares**: compares direct linear solves and linear regression slope/intercept coefficients against independent reference values across targets.
+- **FFT & inverse FFT**: compares forward and inverse transforms on 32-point complex signals directly against the definition in Python, measuring maximum complex absolute error.
+
+These are automated project conformance checks that exercise only public CLI surfaces; they do not represent a third-party certification or warranty.
+
+## Historical Independent Reviews
+
+### `1.44.0-dev` Independent Review
+
+`1.44.0-dev` retains the pre-normalization label from before ADR 0317. An independent AI reviewer (not involved in implementation) ran the Edition 2026 compatibility suite on Linux x86-64: **all 122 checks passed**, covering 274 standard methods, 42 reserved words, diagnostic source spans, Native and WASI execution, and migration from older dev builds.
+
+Additional checks exercised legacy identifiers, task cancellation, notebook recomputation, HDF5 precision, SQLite rollback, local AI streaming, quantized inference, and .NET 8 interop; findings around identifier compatibility, cleanup timeouts, and HDF5 type checking were fixed and re-verified. See the [independent review](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.44.0-dev.md) and [JSON results](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.44.0-dev.json).
+
+### `1.32.0-dev` Independent Review
+
+An independent review on Linux x86-64 verified 274 standard methods, evaluation order, diagnostics, Native and WASI execution, and legacy migration (**122/122 passed**). Follow-up comparisons found and fixed issues in built-in vs. user identifier shadowing, JavaScript evaluation order and async errors, and floating-point loop conditions. See [1.32.0-dev.md](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.32.0-dev.md) and [1.32.0-dev.json](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.32.0-dev.json).
+
+### `1.18.0-dev` Independent Review
+
+An independent reviewer authored fresh test programs directly from the normative grammar and compatibility policy on Linux x86-64 and WASI (**122 checks passed**, preserving all 121 prior standard methods within the 274-method snapshot). The review caught and fixed a bug where a variable named `I8` accessing a field `MIN` collided with the integer constant `I8.MIN`. See [1.18.0-dev.md](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.18.0-dev.md), [scripts/edition_review.py](https://github.com/ks250206/shiki-lang/blob/main/scripts/edition_review.py), and [1.18.0-dev.json](https://github.com/ks250206/shiki-lang/blob/main/specification/reviews/1.18.0-dev.json).
+
+## Migrating from `v0.9` and `v1.0` Dev Builds
+
+Keep your trusted `shiki.lock` and restore the local dependency cache (for example in `../store` beside the project):
+
+```sh
+shiki --version
+shiki check --locked --registry ../store
+shiki test --offline
+shiki run --offline
+```
+
+`edition = "2026"` and lockfile format version 1 carry forward unchanged. Current builds emit **ABI 4** (introduced in `0.12.0`). To verify an ABI 4 artifact against a trusted build metadata record from an earlier compatible compiler release, pass `--compatible`:
+
+```sh
+shiki abi app.wasm --metadata app.json --compatible
+```
+
+Without `--compatible`, `shiki abi` requires an exact compiler version match. With `--compatible`, it also accepts ABI 4 metadata emitted by earlier stable releases in the same major series (for example, `0.12.0` metadata verified with `0.13.0`), while still checking target, ABI version, enabled features, and SHA-256 hash. Historical ABI 3 records (such as `0.9.0-dev` or `1.0.0-dev`) only matched under ABI 3 and are rejected under ABI 4 with `SHK-B002`; rebuild the artifact under ABI 4 to produce current metadata.
+
+## Saving and Checking a Project Baseline
+
+```sh
+shiki compat > edition.json
+shiki compat --against edition.json
+```
+
+Capture `edition.json` before upgrading, then run `shiki compat --against edition.json` with the newer CLI. Removing an existing method, changing a method signature, or changing reserved words or operator precedence fails with `SHK-B003` and exit code `1`, reporting every changed category separated by `;` (for example `reserved (added async)`, `operators (** precedence 14 -> 13)`, or `methods.Int.abs (fn() -> Int -> removed)`). Adding new methods is permitted. Verify runtime behavior separately with `shiki test`.
+
+See the [normative Edition 2026 specification](https://github.com/ks250206/shiki-lang/blob/main/specification/edition-2026.md) and [compatibility policy (ADR 0013)](https://github.com/ks250206/shiki-lang/blob/main/specification/0013-compatibility.md).
