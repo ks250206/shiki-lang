@@ -195,6 +195,33 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
   Ok(())
 }
 
+// The packet handler of the runtime has only the `unicode` provider. Refuse a
+// call to any other, so `--pipeline auto` takes the backend that has them all.
+// The domain is still an argument of `std.wire` before the optimizer inlines.
+fn foreign_provider(p: ir.Program) -> Option[Unsupported] {
+  for f in p.functions {
+    if display_name(f.signature.item.name).starts_with("std.wire.") { continue }
+    for b in f.blocks {
+      for i in b.instructions {
+        let (callee, domain) = match i.op {
+          ir.Op.Call(ir.Callee.Direct(callee), args, _) if !args.is_empty() => (callee, args[0]),
+          _ => continue,
+        }
+        let name = display_name(p.functions[callee].signature.item.name)
+        if !["std.wire.call", "std.wire.call_bytes", "std.wire.text"].contains(name) { continue }
+        let mut shown = ""
+        for x in f.blocks {
+          for d in x.instructions { if let ir.Op.Text(text) = d.op { if d.result.id == domain { shown = text } } }
+        }
+        if shown != "unicode" {
+          return Some(unsupported(i.result.span, if shown == "" { "provider call" } else { "provider " + shown }))
+        }
+      }
+    }
+  }
+  None
+}
+
 struct Emitter {
   webgpu: Bool,
   p: ir.Program,
@@ -933,6 +960,27 @@ fn is_async(c: infer.Checked) -> Option[ir.Span] {
   first
 }
 
+// The lowering drops the measure of a recursive function, which runs at each
+// call. Refuse such a program: another backend checks it, and a package that
+// only Stage 2 accepts must not run without the check. The measure of an enum
+// value, or in a ghost function, is a proof.
+fn measured(c: infer.Checked) -> Option[resolve.Problem] {
+  for md in c.g.modules {
+    for f in md.program.functions.concat(md.program.impls.iter().flat_map(fn(i: ast.Impl) { i.methods }).collect()) {
+      let id = match f.measure {
+        Some(id) if !hir.is_ghost(f) => id,
+        _ => continue,
+      }
+      let span = md.program.arena[id].span
+      let at = resolve.Loc { file: md.file, start: span.start, end: span.end }
+      if c.types.contains((at, types.Ty.TyInt)) {
+        return Some(reject(unsupported(ir.Span { file: at.file, start: at.start, end: at.end }, "decreases of a function")))
+      }
+    }
+  }
+  None
+}
+
 // Core JS rejects assertions at the condition, before checking intrinsics.
 fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
   for f in p.functions {
@@ -1022,6 +1070,9 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }
+  if let Some(d) = measured(checked) {
+    return Err(d)
+  }
   let pkg = hir.selected(checked, features.js())?
   // A public JS entry may receive a larger argument than any local caller.
   let mut exports: Set[String] = Set.new()
@@ -1031,7 +1082,11 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
       exports = exports.insert(f.name).insert("@::" + f.name)
     }
   }
-  let p = core_opt.optimize_with_exports(refine.apply(lower.core(hir.Package { trace_files, ..pkg })?, disabled)?.program, disabled, exports)?
+  let core = refine.apply(lower.core(hir.Package { trace_files, ..pkg })?, disabled)?.program
+  if let Some(u) = foreign_provider(core) {
+    return Err(reject(u))
+  }
+  let p = core_opt.optimize_with_exports(core, disabled, exports)?
   let m = match emit(pkg, p, wasm_opt.tuning(disabled)) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),
@@ -1128,6 +1183,18 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   let fast = generate(sources, sources, "main.mjs", 0, "").unwrap()
   assert fast.0 != plain.0
   assert fast.0.contains("42n")
+}
+
+@test fn refuses_what_only_another_backend_has() {
+  let wire = ("std.wire", "pub fn call(domain: String, op: String, fields: Array[String]) -> String { domain }\n")
+  for (domain, wanted) in [("\"unicode\"", ""), ("\"pattern\"", "provider pattern"), ("fields()", "provider call")] {
+    let src = "import std.wire\nfn fields() -> String { \"unicode\" }\nfn main() effects { Console } { println(wire.call(" + domain + ", \"op\", [])) }"
+    let sources = [("@", src), wire]
+    assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
+  }
+  let down = "fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n) } }\n"
+  assert measured(check.check_package([("@", down)]).unwrap()).unwrap().message.ends_with("decreases of a function")
+  assert measured(check.check_package([("@", "ghost " + down)]).unwrap()) == None
 }
 
 // ADR 0340. Only a verified, reachable user main is a WebGPU entry point.

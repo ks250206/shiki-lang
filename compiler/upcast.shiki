@@ -35,6 +35,9 @@ fn declares(c: infer.Checked, m: Int, raw: String) -> Bool { c.g.modules[m].type
 // How module `s.m` writes the declaration the checker calls `q`.
 fn spell(c: infer.Checked, s: Scope, q: String) -> (Scope, String) {
   let here = c.g.modules[s.m]
+  if q == resolve.standard_error(c.g) {
+    return (s, if declares(c, s.m, "Error") || here.selected.contains_key("Error") { resolve.SHADOWED_ERROR } else { "Error" })
+  }
   for h in 0..<c.g.modules.len() {
     let md = c.g.modules[h]
     if !q.starts_with(md.prefix) { continue }
@@ -206,9 +209,9 @@ fn family(c: infer.Checked, r: TraitRef) -> Array[Table] {
 }
 
 // A type in the signature of a method. That of a generic trait depends on the
-// instance; any other keeps its text.
+// instance, and the standard trait `Error` has no text; any other keeps its own.
 fn slot_type(c: infer.Checked, s: Scope, owner: Table, src: lexer.Source, t: TypeExpr) -> (Scope, String) {
-  if owner.args.is_empty() {
+  if owner.args.is_empty() && t.span.end > 0 {
     return retype(c, s, owner.home, src, t)
   }
   let names = resolve.generic_names(owner.declared.generics)

@@ -496,16 +496,13 @@ function aggregate(value, parts, span, levels = 1) {
 }
 // Keep the normal JS Array protocol (including slice, map and iteration)
 // but store numeric elements in typed lanes. No complex objects are retained.
-// The Core prelude reads a text byte by byte. Keep the bytes of the last long
-// one: encoding it for every byte made a search in 1 MB of text take minutes.
-let utf8Text = "", utf8Cache = new Uint8Array();
+// The Core prelude reads a text byte by byte, in turn with the pattern of a
+// search. Keep the bytes of the last long ones: encoding a text for every byte
+// made a search in 1 MB take minutes.
+const utf8Texts = [];
 function utf8Bytes(s) {
   if (s.length < 256) return new TextEncoder().encode(s);
-  if (s !== utf8Text) {
-    utf8Cache = new TextEncoder().encode(s);
-    utf8Text = s;
-  }
-  return utf8Cache;
+  return recall(utf8Texts, s)?.value ?? remember(utf8Texts, s, new TextEncoder().encode(s));
 }
 // Synchronous scalar operations for the numeric Core prelude.
 function numericOp(ctx, name, args, span) {
@@ -1130,9 +1127,10 @@ function denseBytes(op, [a, b, c], span) {
       const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
       return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
     }
-    case "str.bytes": return new TextDecoder().decode(utf8Bytes(a).subarray(Number(b), Number(c)));
+    // A leading U+FEFF is part of the text, not a byte order mark.
+    case "str.bytes": return new TextDecoder("utf-8", { ignoreBOM: true }).decode(utf8Bytes(a).subarray(Number(b), Number(c)));
     case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
-    case "str.from_bytes": return new TextDecoder().decode(Uint8Array.from(a, Number));
+    case "str.from_bytes": return new TextDecoder("utf-8", { ignoreBOM: true }).decode(Uint8Array.from(a, Number));
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
     case "int.bit_and": return a & b;

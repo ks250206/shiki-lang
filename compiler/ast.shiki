@@ -508,6 +508,9 @@ fn signature_lines(s: Prototype) -> Array[String] {
   lines
 }
 
+// The methods in the text of an impl, without the defaults it inherits.
+fn written_methods(item: Impl) -> Array[Function] { item.methods.iter().filter(fn(m: Function) { !item.inherited.contains(m.signature.name.text) }).collect() }
+
 // Normalized syntax before trait expansion, macro evaluation and comptime.
 pub fn describe_program(program: Program) -> Array[String] {
   let mut lines: Array[String] = []
@@ -629,10 +632,10 @@ pub fn describe_program(program: Program) -> Array[String] {
     match item.interface { Some(t) => { match t.kind { TypeKind.Named(_, ts) => { args = ts }, _ => () } }, None => () }
     lines = lines.push("interface-args " + type_list(args)).concat(bound_lines(item.generics, item.bounds))
     for (key, t) in item.associated { lines = lines.push(named("associated " + type_text(t), key)) }
-    for m in item.methods { lines = lines.push(named("method", m.signature.name)).concat(signature_lines(m.signature)) }
+    for m in written_methods(item) { lines = lines.push(named("method", m.signature.name)).concat(signature_lines(m.signature)) }
   }
   let mut functions = program.functions
-  for item in program.impls { functions = functions.concat(item.methods) }
+  for item in program.impls { functions = functions.concat(written_methods(item)) }
   for item in program.traits { functions = functions.concat(item.defaults) }
   for f in functions {
     lines = lines.push(format("flags {} {} {} {} {}", f.visibility == Visibility.Package, f.no_alloc, f.is_lemma, f.extern_c, f.test))

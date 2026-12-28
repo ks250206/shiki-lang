@@ -4458,7 +4458,7 @@ pub fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
   }
 }
 
-const STANDARD: Array[String] = ["Error", "Iterator", "IntoIterator", "Index"]
+const STANDARD: Array[String] = ["Error", resolve.SHADOWED_ERROR, "Iterator", "IntoIterator", "Index"]
 
 // An inherent method, or the method of a standard trait, which no module
 // declares.
@@ -7862,7 +7862,7 @@ fn consumes_affine(st: St, id: Int) -> Bool {
 }
 
 fn is_standard_trait(name: String) -> Bool {
-  ["Eq", "Hash", "Ord", "Display", "Default", "From", "TryFrom", "Parse", "Iterator", "IntoIterator", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Index", "Error", "Codec"].contains(name)
+  ["Eq", "Hash", "Ord", "Display", "Default", "From", "TryFrom", "Parse", "Iterator", "IntoIterator", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Index", "Error", resolve.SHADOWED_ERROR, "Codec"].contains(name)
 }
 
 fn discarded(st: St, id: Int, ty: Ty) -> St {

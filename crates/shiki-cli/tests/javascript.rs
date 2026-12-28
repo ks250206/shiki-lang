@@ -467,13 +467,7 @@ fn built_module_runs_with_the_interpreter_depth_limits() {
 
 /// Updates of a `let mut` collection are in place once the local owns it,
 /// so loops that grow or overwrite it take linear time on Node.js too.
-#[test]
-fn owned_local_updates_lower_to_in_place_helpers() {
-    let temp = tempdir().unwrap();
-    let dir = temp.path();
-    fs::write(
-        dir.join("grow.shiki"),
-        "fn main() effects { Console } {
+const OWNED_UPDATES: &str = "fn main() effects { Console } {
   let mut xs: Array[Int] = []
   for i in 0..<4 { xs = xs.push(i) }
   for i in 0..<xs.len() { xs[i] = xs[i] * 3 }
@@ -487,14 +481,32 @@ fn owned_local_updates_lower_to_in_place_helpers() {
   println(grid)
   println(m)
 }
-",
-    )
-    .unwrap();
+";
+
+/// The generated module of `source` through one of the pipelines.
+fn emitted(dir: &Path, source: &str, pipeline: &str) -> String {
+    fs::write(dir.join("program.shiki"), source).unwrap();
     success(cli(
         dir,
-        &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"],
+        &[
+            "build",
+            "program.shiki",
+            "--target",
+            "js",
+            "--pipeline",
+            pipeline,
+            "-o",
+            "program.mjs",
+        ],
     ));
-    let js = fs::read_to_string(dir.join("grow.mjs")).unwrap();
+    fs::read_to_string(dir.join("program.mjs")).unwrap()
+}
+
+#[test]
+fn owned_local_updates_lower_to_in_place_helpers() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let js = emitted(dir, OWNED_UPDATES, "legacy");
     let main = &js[js.rfind("function f0(").unwrap()..];
     assert!(main.contains("ownedMethod($ctx, "), "{main}");
     assert!(main.contains("= replaceOwned("), "{main}");
@@ -503,6 +515,227 @@ fn owned_local_updates_lower_to_in_place_helpers() {
     assert!(main.contains("share("), "{main}");
     // An immutable local is never updated in place.
     assert!(main.contains(", \"push\", ["), "{main}");
+    // The Core emitter passes the owner's flag to the same kind of helpers. It
+    // is the default route once the CLI embeds Stage 2.
+    let js = emitted(dir, OWNED_UPDATES, "auto");
+    let core = js.find("function $f0(");
+    assert!(
+        core.is_some() || !cfg!(shiki_embedded_stage2),
+        "the default route left Core"
+    );
+    if let Some(start) = core {
+        let main = &js[start..];
+        let main = &main[..main.find("\n} catch (e)").unwrap()];
+        let updates = |helper: &str| {
+            main.lines()
+                .filter(|l| l.contains(helper) && l.contains(",$owned["))
+                .count()
+        };
+        assert_eq!(updates("=corePush("), 1, "{main}");
+        assert_eq!(updates("=coreUpdate("), 3, "{main}");
+        // A read that lets the container escape drops ownership first.
+        assert!(main.contains("]=false,$r"), "{main}");
+    }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn owned_local_updates_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let expected = "[1, 2]\n[0, 3, 6, 9]\n[[1]]\nMap{1: 2}\n";
+    for pipeline in ["legacy", "auto"] {
+        emitted(dir, OWNED_UPDATES, pipeline);
+        assert_eq!(node(dir, "await import('./program.mjs')"), "", "{pipeline}");
+        let run = Command::new("node")
+            .current_dir(dir)
+            .arg("program.mjs")
+            .output()
+            .unwrap();
+        assert_eq!(success(run), expected, "{pipeline}");
+    }
+    let interpreted = cli(dir, &["run", "program.shiki", "--target", "interpreter"]);
+    assert_eq!(success(interpreted), expected);
+}
+
+/// The packet handler of Core JavaScript has only the Unicode provider, and
+/// the older backend has them all. Core refuses the others when it compiles,
+/// so the default route takes the older backend (#876).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn providers_match_the_interpreter_on_the_default_route() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (module, body, expected) in [
+        (
+            "regex",
+            r#"println(regex.is_match("a+", "caat"))"#,
+            "Ok(true)\n",
+        ),
+        (
+            "hash",
+            r#"println(hash.sha256_text("abc")); println(hash.crc32([97, 98, 99]))"#,
+            "Ok(\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\")\nOk(891568578)\n",
+        ),
+        (
+            "bytes",
+            r#"println(bytes.base64([1, 2, 3, 255])); println(bytes.f64_to_be(1.5))"#,
+            "Ok(\"AQID/w==\")\nOk([63, 248, 0, 0, 0, 0, 0, 0])\n",
+        ),
+        (
+            "compress",
+            r#"println(compress.gzip_decompress(compress.gzip_compress([1, 2, 3, 4]).unwrap()))"#,
+            "Ok([1, 2, 3, 4])\n",
+        ),
+        ("text", r#"println(text.nfc("e\u{301}"))"#, "Ok(\"é\")\n"),
+    ] {
+        fs::write(
+            dir.join("provider.shiki"),
+            format!("import std.{module}\nfn main() effects {{ Console }} {{ {body} }}\n"),
+        )
+        .unwrap();
+        for target in ["interpreter", "js"] {
+            let out = cli(dir, &["run", "provider.shiki", "--target", target]);
+            assert_eq!(success(out), expected, "{module} on {target}");
+        }
+        if !["regex", "hash"].contains(&module) {
+            continue;
+        }
+        let core = cli(
+            dir,
+            &[
+                "build",
+                "provider.shiki",
+                "--target",
+                "js",
+                "--pipeline",
+                "core",
+                "-o",
+                "core.mjs",
+                "--format=json",
+            ],
+        );
+        assert!(!core.status.success(), "{module}");
+        let diagnostic: Value = serde_json::from_slice(&core.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
+        assert!(!dir.join("core.mjs").exists(), "{module}");
+    }
+}
+
+/// `Error` is a standard trait that no module declares. Its objects and
+/// bounds have `message`, and `source` with a default (#876).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn error_objects_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("errors.shiki"),
+        r#"struct Plain { m: String }
+struct Caused { m: String, cause: String }
+impl Error for Plain { fn message(self: Plain) -> String { self.m } }
+impl Error for Caused {
+  fn message(self: Caused) -> String { self.m }
+  fn source(self: Caused) -> Option[String] { Some(self.cause) }
+}
+fn show(e: dyn Error) -> String { e.message() + "/" + e.source().unwrap_or("-") }
+fn bound[E: Error](e: E) -> String { e.message() }
+fn main() effects { Console } {
+  let all: Array[dyn Error] = [Plain { m: "a" }, Caused { m: "b", cause: "c" }]
+  for e in all { println((e.message(), e.source())) }
+  println(show(Plain { m: "d" }))
+  println(bound(Caused { m: "e", cause: "f" }))
+}
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "js"] {
+        let out = cli(dir, &["run", "errors.shiki", "--target", target]);
+        assert_eq!(
+            success(out),
+            "(\"a\", None)\n(\"b\", Some(\"c\"))\nd/-\ne\n",
+            "{target}"
+        );
+    }
+}
+
+/// A search measures its text and pattern at every match, and reads them in
+/// turn byte by byte. Measuring or encoding a text each time took minutes for
+/// 1 MB (#876). Counts what the program encodes, which no machine changes.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn searches_in_a_long_text_take_linear_time() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let counter = dir.join("count.mjs");
+    fs::write(
+        &counter,
+        r#"import { appendFileSync } from "node:fs";
+const encode = TextEncoder.prototype.encode;
+let units = 0;
+TextEncoder.prototype.encode = function (text) {
+  units += text?.length ?? 0;
+  return encode.call(this, text);
+};
+process.on("exit", () => appendFileSync("encoded", units + "\n"));
+"#,
+    )
+    .unwrap();
+    // The shipped CLI gives an ordinary file to the host without Stage 2. A
+    // trait object needs Stage 2, so `core` below is its Core JavaScript.
+    let source = r#"fn shown(x: dyn Display) -> String { x.to_string() }
+fn main() effects { Console } {
+  println(shown(7))
+  println("a".repeat(1048575).replacen("a", "bb", 1).byte_len())
+  println("a".repeat(1048575).replace("a", "").len())
+  println("a".repeat(65536).contains("a".repeat(255) + "b"))
+  println(("a".repeat(1048000) + "c".repeat(300)).find("c".repeat(300)))
+  println("\u{FEFF}a-\u{FEFF}b".split("-").iter().map(fn(x: String) { x.byte_len() }).collect())
+}
+"#;
+    let mut routes = vec!["auto", "legacy"];
+    if cfg!(shiki_embedded_stage2) {
+        routes.push("core");
+    }
+    fs::write(dir.join("program.shiki"), source).unwrap();
+    for pipeline in routes {
+        let trace = dir.join("trace.jsonl");
+        let _ = fs::remove_file(&trace);
+        let build = "build program.shiki --target js -o program.mjs --pipeline";
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .args(build.split(' ').chain([pipeline]))
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .output()
+            .unwrap();
+        success(out);
+        if cfg!(shiki_embedded_stage2) && pipeline != "legacy" {
+            let route: Value =
+                serde_json::from_str(fs::read_to_string(&trace).unwrap().trim()).unwrap();
+            assert_eq!(route["frontend"], "stage2", "{route}");
+            assert_eq!(route["actualRoute"], "core", "{route}");
+        }
+        let _ = fs::remove_file(dir.join("encoded"));
+        let start = std::time::Instant::now();
+        let out = Command::new("node")
+            .current_dir(dir)
+            .arg("program.mjs")
+            .env(
+                "NODE_OPTIONS",
+                format!("--import=file://{}", counter.display()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            success(out),
+            "7\n1048576\n0\nfalse\nSome(1048000)\n[4, 4]\n",
+            "{pipeline}"
+        );
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        let encoded = fs::read_to_string(dir.join("encoded")).unwrap();
+        let units: usize = encoded.lines().map(|n| n.parse::<usize>().unwrap()).sum();
+        assert!(units < 16 << 20, "{pipeline} encoded {units} units");
+    }
 }
 
 /// A closure literal passed to a builtin `fold` or to `Cell.update` that
@@ -746,33 +979,35 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
     }
 }
 
+/// Output, status and diagnostics of the default route are the interpreter's.
+fn compare(dir: &Path, source: &str, ok: bool) {
+    let run = |target| cli(dir, &["run", source, "--target", target, "--format=json"]);
+    let expected = run("interpreter");
+    assert_eq!(
+        expected.status.success(),
+        ok,
+        "{source}: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    let actual = run("js");
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "{source}: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(actual.stdout, expected.stdout, "{source}");
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stderr),
+        String::from_utf8_lossy(&expected.stderr),
+        "{source}"
+    );
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
-fn compare_execution_and_trap_spans() {
+fn conformance_programs_match_the_interpreter() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let compare = |dir: &Path, source: &str, ok: bool| {
-        let run = |target| cli(dir, &["run", source, "--target", target, "--format=json"]);
-        let expected = run("interpreter");
-        assert_eq!(
-            expected.status.success(),
-            ok,
-            "{source}: {}",
-            String::from_utf8_lossy(&expected.stderr)
-        );
-        let actual = run("js");
-        assert_eq!(
-            actual.status.code(),
-            expected.status.code(),
-            "{source}: {}",
-            String::from_utf8_lossy(&actual.stderr)
-        );
-        assert_eq!(actual.stdout, expected.stdout, "{source}");
-        assert_eq!(
-            String::from_utf8_lossy(&actual.stderr),
-            String::from_utf8_lossy(&expected.stderr),
-            "{source}"
-        );
-    };
     for fixture in [
         "contracts",
         "branching",
@@ -919,6 +1154,12 @@ fn compare_execution_and_trap_spans() {
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn examples_match_the_interpreter() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for fixture in [
         "hello",
         "factorial",
@@ -965,6 +1206,12 @@ fn compare_execution_and_trap_spans() {
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn compare_execution_and_trap_spans() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Also compared on native and WASI by `backends.rs` (ADR 0181).
     compare(
         &root,
@@ -1068,6 +1315,9 @@ fn main() effects { Console } {
         "Some(\"日本\".repeat(50)) == None",
         "['a', '\\''] == ['a', 'b']",
         "(\"x\", 'y', [Some('z')]) == (\"x\", 'y', [None])",
+        // The program needs the Core prelude for more than the assertion.
+        "\"ab\".repeat(3) == \"x\"",
+        "\"ab\".repeat(3).is_empty()",
     ] {
         fs::write(
             dir.join("assertion.shiki"),
@@ -1331,12 +1581,7 @@ fn main() effects { Console } {
 fn trait_object_dispatch_lists_only_implementations() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    fs::write(dir.join("sized.shiki"), DYN_LEN).unwrap();
-    success(cli(
-        dir,
-        &["build", "sized.shiki", "--target", "js", "-o", "sized.mjs"],
-    ));
-    let code = fs::read_to_string(dir.join("sized.mjs")).unwrap();
+    let code = emitted(dir, DYN_LEN, "legacy");
     // Owner names are module-qualified, e.g. "record:@::Bag".
     let table = code
         .lines()
@@ -1350,6 +1595,27 @@ fn trait_object_dispatch_lists_only_implementations() {
         !table.contains("Hasher") && !table.contains("Digest"),
         "{table}"
     );
+    // A Core object carries the methods of its own type: one table entry for
+    // each of the three objects, and only for the two impls of `Sized`.
+    let code = emitted(dir, DYN_LEN, "auto");
+    let core = code.contains("function $f0(");
+    assert!(
+        core || !cfg!(shiki_embedded_stage2),
+        "the default route left Core"
+    );
+    if core {
+        let tables: Vec<&str> = code
+            .split("[dynValue]:true,")
+            .skip(1)
+            .map(|x| x.split_once("methods:[").unwrap().1)
+            .map(|x| x.split_once(']').unwrap().0)
+            .collect();
+        assert_eq!(tables.len(), 3, "{tables:?}");
+        assert!(tables.iter().all(|t| t.starts_with("$f")), "{tables:?}");
+        assert!(tables.iter().all(|t| !t.contains(',')), "{tables:?}");
+        assert_ne!(tables[0], tables[1]);
+        assert_eq!(tables[1], tables[2]);
+    }
 }
 
 #[test]
