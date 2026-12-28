@@ -254,6 +254,8 @@ fn convention(
                 | Op::CheckedDiv(..)
                 | Op::CheckedRem(..)
                 | Op::CheckedNeg(_)
+                // Touches only the context and a Unit register (#897).
+                | Op::NativeCallCheck(_)
                 | Op::Call {
                     target: Callee::Direct(_),
                     ..

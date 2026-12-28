@@ -6,7 +6,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use shiki_interpreter::{
-    check, ir,
+    CALL_DEPTH_LIMIT, check, ir,
     ir::opt::{OptConfig, verify_aot, verify_native},
     native_abi::NativeOptConfig,
     native_codegen::{
@@ -567,6 +567,140 @@ fn main() effects { Console } {
     assert_eq!((d.code, new.output.as_str()), ("SHK-R005", "kept\n"));
     assert!(new.of("down").composite);
     assert_eq!(new.counts.frame_count, 1);
+}
+
+/// One entry check per call of `leaf` stays in its caller (#897).
+const LEAF: &str = r#"
+fn leaf(x: Int, k: Int) -> Int {
+  if k == 1 { return x ^ 17 } else { return x + k }
+}
+"#;
+
+/// The evaluator, and native code where `mix` is a direct callee or, without
+/// inlining, calls every `leaf`. The first run is the direct one.
+fn checked_leaves(src: &str) -> Run {
+    on_big_stack(|| {
+        let ast = parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let mut out = vec![];
+        let expected = checked.run(&mut out).map(|_| ());
+        let [new, old] =
+            ["none", "inline"].map(|d| native(&checked, d, NativeOptConfig::all(), true, None));
+        for run in [&new, &old] {
+            assert_eq!(run.output, String::from_utf8_lossy(&out), "{src}");
+            assert_eq!(failure(&run.result), failure(&expected), "{src}");
+            assert_eq!(run.counts.alloc_count, run.counts.free_count, "{src}");
+            partition(src, &run.frames);
+        }
+        new
+    })
+}
+
+#[test]
+fn entry_checks_need_no_slot_frame() {
+    let body = "  x = leaf(x, 1)\n".repeat(48);
+    // `main`, `relay` down to zero, `mix`, then `leaf`.
+    for (deepest, code) in [
+        (CALL_DEPTH_LIMIT - 1, None),
+        (CALL_DEPTH_LIMIT, None),
+        (CALL_DEPTH_LIMIT + 1, Some("leaf")),
+        (CALL_DEPTH_LIMIT + 2, Some("mix")),
+    ] {
+        let run = checked_leaves(&format!(
+            r#"{LEAF}
+fn mix(seed: Int) -> Int {{
+  let mut x = seed
+{body}  x
+}}
+fn relay(n: Int) -> Int {{ if n == 0 {{ mix(n) }} else {{ relay(n - 1) + 1 }} }}
+fn main() effects {{ Console }} {{
+  let kept = "kept" + ""
+  defer {{ println(kept) }}
+  println(relay({}))
+}}
+"#,
+            deepest - 4
+        ));
+        // `relay` no longer inherits an exclusion from `mix`.
+        for name in ["mix", "relay"] {
+            let f = run.of(name);
+            assert!(f.frameless && f.physical == 0, "{f:?}");
+        }
+        assert_eq!(run.counts.frame_count, 1, "only main");
+        assert_eq!(run.result.is_ok(), code.is_none(), "{deepest}");
+        if let Some(callee) = code {
+            let d = run.result.unwrap_err();
+            assert_eq!(d.code, "SHK-R005");
+            assert_eq!(d.backtrace.unwrap().frames[0].function, callee);
+        }
+    }
+}
+
+/// An entry check removes one obstacle only.
+#[test]
+fn entry_checks_do_not_admit_other_operations() {
+    let body = "  x = leaf(x, 1)\n".repeat(48);
+    let run = checked_leaves(&format!(
+        r#"{LEAF}
+fn talk(seed: Int) -> Int effects {{ Console }} {{
+  let mut x = seed
+{body}  println(x)
+  x
+}}
+fn strict(seed: Int) -> Int {{
+  let mut x = seed
+{body}  assert x >= 0
+  x
+}}
+fn above(n: Int) -> Int {{
+  let mut x = strict(n)
+{body}  x
+}}
+fn looped(xs: Array[Int]) -> Int {{
+  let mut x = 0
+  for y in xs {{ x += y }}
+{body}  x
+}}
+fn main() effects {{ Console }} {{
+  println(talk(3) + above(4) + looped([1, 2]))
+}}
+"#
+    ));
+    for name in ["talk", "strict", "looped"] {
+        let f = run.of(name);
+        assert!(!f.frameless, "{f:?}");
+        assert!(matches!(f.exclusion, Some(Exclusion::Root(..))), "{f:?}");
+    }
+    let above = run.of("above").exclusion.clone();
+    assert!(matches!(above, Some(Exclusion::Callee(f)) if f.ends_with("strict")));
+}
+
+/// A trap between two checks, in a direct callee of a caller with owners.
+#[test]
+fn a_trap_after_an_entry_check_unwinds_like_a_slot_frame() {
+    let body = "  x = leaf(x, 1)\n".repeat(24);
+    for (d, code) in [(3, None), (0, Some("SHK-R002"))] {
+        let run = checked_leaves(&format!(
+            r#"{LEAF}
+fn mix(seed: Int, d: Int) -> Int {{
+  let mut x = seed
+{body}  x = x / d
+{body}  x
+}}
+fn work(xs: Array[String], d: Int) -> Int effects {{ Console }} {{
+  let own = xs[0] + "!"
+  defer {{ println(own) }}
+  mix(xs.len(), d)
+}}
+fn main() effects {{ Console }} {{
+  defer {{ println("end") }}
+  println(work(["a" + "b"], {d}))
+}}
+"#
+        ));
+        assert!(run.of("mix").frameless);
+        assert_eq!(run.result.err().map(|d| d.code), code);
+    }
 }
 
 /// `calls` sequential option calls in the base case of a deep recursion, and
