@@ -2133,6 +2133,7 @@ fn first_stage2_error(
 /// detection logic (ADR 0401, ADR 0407, #727 / #733).
 #[cfg(not(target_family = "wasm"))]
 fn stage2_warnings_from_modules(
+    project: &Project,
     modules: Vec<crate::stage2_query::AnalysisModuleInput>,
     original: &str,
     sources: &mut Vec<(String, String)>,
@@ -2156,7 +2157,10 @@ fn stage2_warnings_from_modules(
             format!("Stage 2 analysis query failed during `shiki lint`: {err}"),
         )
     })?;
-    let first_error = first_stage2_error(&resp.diagnostics, sources);
+    let mut first_error = first_stage2_error(&resp.diagnostics, sources);
+    if let Some(e) = &mut first_error {
+        e.message = project.user_names(&e.message);
+    }
     let ranges = line_ranges(original);
     let list = suppressions(original);
     let mut out = Vec::new();
@@ -2209,7 +2213,7 @@ fn stage2_warnings_from_modules(
             anchor,
             span,
             code,
-            message: diag.message,
+            message: project.user_names(&diag.message),
             fix,
             suppressed,
             fix_refused,
@@ -2845,7 +2849,7 @@ fn recheck_stage2_candidate(
     let step_modules = super::gather_analysis_modules(project, entry_path, candidate.to_owned());
     let mut step_sources = Vec::new();
     let (mut next_found, step_err) =
-        stage2_warnings_from_modules(step_modules, candidate, &mut step_sources)?;
+        stage2_warnings_from_modules(project, step_modules, candidate, &mut step_sources)?;
     if let Some(err) = step_err {
         return Ok(Err(err));
     }
@@ -2874,7 +2878,7 @@ fn lint_stage2(
     let path = &project.entry;
     let entry_path = path.display().to_string();
     let modules = super::gather_analysis_modules(project, &entry_path, original.to_owned());
-    let (mut found, first_err) = stage2_warnings_from_modules(modules, original, sources)?;
+    let (mut found, first_err) = stage2_warnings_from_modules(project, modules, original, sources)?;
     if let Some(err) = first_err {
         return Err(err);
     }
@@ -3219,6 +3223,21 @@ fn doc_stage2(
             merge_std_bytes_octets_docs(&mut stage2_docs)?;
         }
         align_std_docs_with_canonical(&entry_path, &mut stage2_docs, original)?;
+    }
+    // The analysis names each module once. Write it as this package does.
+    for ty in stage2_docs
+        .functions
+        .iter_mut()
+        .filter_map(|f| f.ty.as_mut())
+    {
+        *ty = project.user_names(ty);
+    }
+    for r in &mut stage2_docs.reexports {
+        r.declared_in = if project.resolve(0, &r.from) == project.resolve(0, &r.declared_in) {
+            r.from.clone()
+        } else {
+            project.user_names(&r.declared_in)
+        };
     }
     docs.add_stage2(stage2_docs, module);
     Ok(true)

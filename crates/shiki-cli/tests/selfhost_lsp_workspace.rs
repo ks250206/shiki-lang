@@ -786,3 +786,131 @@ fn registers_manifest_and_source_watchers_when_supported() {
     c.send(json!({"id":req["id"],"result":null}));
     c.finish();
 }
+
+/// #909. The editor must resolve both names of a file of a dependency.
+#[test]
+fn dependency_submodules_resolve_in_any_import_order() {
+    let manifest =
+        |name: &str| format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2026'\n");
+    for imports in [
+        "import a.plate as p\nimport a.journal as k\n",
+        "import a.journal as k\nimport a.plate as p\n",
+    ] {
+        let Some(mut c) = client(false) else { return };
+        c.write("a/shiki.toml", &manifest("a"));
+        c.write("a/src/lib.shiki", "pub import plate.{two}\n");
+        c.write("a/src/journal.shiki", "pub fn one() -> Int { 1 }\n");
+        c.write(
+            "a/src/plate.shiki",
+            "import journal as j\npub fn two() -> Int { j.one() + 1 }\n",
+        );
+        c.write(
+            "b/shiki.toml",
+            &format!("{}[dependencies]\na = {{ path = '../a' }}\n", manifest("b")),
+        );
+        // The root package also has a module with the local name.
+        c.write("b/src/journal.shiki", "pub fn other() -> Int { 3 }\n");
+        let src = format!(
+            "{imports}import journal\npub fn three() -> Int {{ p.two() + k.one() + journal.other() }}\n"
+        );
+        c.write("b/src/plot.shiki", &src);
+        c.write("b/src/lib.shiki", "pub import plot.{three}\n");
+        c.uri = c.url("b/src/plot.shiki");
+        c.open(&src);
+        assert_eq!(c.report(1)["diagnostics"], json!([]), "{imports}");
+        for (name, file) in [
+            ("two()", "a/src/plate.shiki"),
+            ("one()", "a/src/journal.shiki"),
+            ("other()", "b/src/journal.shiki"),
+        ] {
+            let found = c.ask("definition", &src, name, "");
+            assert_eq!(found["result"]["uri"], c.url(file), "{imports}: {found}");
+        }
+        c.finish();
+    }
+}
+
+/// Hovers and errors name a type as the root package does, whichever spelling
+/// of its module comes first.
+#[test]
+fn dependency_types_have_user_names_in_any_import_order() {
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2026'\n[dependencies]\n{dependencies}"
+        )
+    };
+    let count = "pub fn n(c: k.Count) -> Int { c.n }\n";
+    for (imports, rest) in [
+        ("import a.plate as p\nimport a.util as k\n", count),
+        ("import a.util as k\nimport a.plate as p\n", count),
+        // Nothing but the dependency itself imports `a.util`.
+        ("import a.plate as p\n", ""),
+    ] {
+        let Some(mut c) = client(false) else { return };
+        c.write(
+            "a/shiki.toml",
+            &manifest(
+                "a",
+                "base = { path = '../base' }\nutil2 = { path = '../two' }\n",
+            ),
+        );
+        c.write("a/src/lib.shiki", "pub import plate.{two}\n");
+        c.write("a/src/util.shiki", "pub struct Count { pub n: Int }\n");
+        c.write(
+            "a/src/plate.shiki",
+            "import util\nimport base.lib.util as below\nimport side\npub fn two() -> util.Count { util.Count { n: 2 } }\npub fn far() -> below.Count { below.far() }\npub fn near() -> Int { side.near() }\n",
+        );
+        c.write(
+            "a/src/side.shiki",
+            "import util2\npub fn near() -> Int { util2.near() }\n",
+        );
+        // Packages that `b` cannot name, with modules of the same names.
+        c.write("base/shiki.toml", &manifest("base", ""));
+        c.write("base/src/lib.shiki", "pub fn top() -> Int { 1 }\n");
+        c.write(
+            "base/src/lib/util.shiki",
+            "pub struct Count { pub n: Int }\npub fn far() -> Count { Count { n: 3 } }\n",
+        );
+        c.write("two/shiki.toml", &manifest("two", ""));
+        c.write("two/src/util.shiki", "pub fn near() -> Int { 4 }\n");
+        c.write(
+            "two/src/lib.shiki",
+            "import util\npub fn near() -> Int { util.near() }\n",
+        );
+        c.write("b/shiki.toml", &manifest("b", "a = { path = '../a' }\n"));
+        c.write("b/src/util.shiki", "pub fn other() -> Int { 3 }\n");
+        let src = format!(
+            "{imports}import util\npub fn f() -> Int {{ p.two().n + util.other() + p.near() }}\npub fn g() -> Int {{ p.far().n }}\n{rest}"
+        );
+        c.write("b/src/lib.shiki", &src);
+        c.uri = c.url("b/src/lib.shiki");
+        c.open(&src);
+        assert_eq!(c.report(1)["diagnostics"], json!([]), "{imports}");
+        for (needle, ty) in [
+            ("two()", "two: fn() -> a.util.Count"),
+            ("far()", "far: fn() -> base.lib.util.Count"),
+        ] {
+            let hover = c.ask("hover", &src, needle, "")["result"].to_string();
+            assert!(hover.contains(ty), "{imports}: {hover}");
+        }
+        for (version, text, message) in [
+            (
+                2,
+                "pub fn h() -> Int { p.two() }\n",
+                "expected Int, found a.util.Count",
+            ),
+            (
+                3,
+                "pub fn h() -> Int { p.far() }\n",
+                "expected Int, found base.lib.util.Count",
+            ),
+        ] {
+            c.change(version, &format!("{src}{text}"));
+            let report = c.report(version);
+            let list = report["diagnostics"].as_array().unwrap();
+            assert_eq!(list.len(), 1, "{imports}: {report}");
+            assert_eq!(list[0]["message"], message, "{imports}");
+        }
+        c.finish();
+    }
+}

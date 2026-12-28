@@ -140,14 +140,7 @@ impl Server {
                 };
                 let (id, module) = project.resolve(from, &name);
                 if let Some(&index) = seen.get(&(id, module.clone())) {
-                    let key = &mut modules[index].key;
-                    if key.split('\0').next() != Some(&name)
-                        && !key
-                            .split('\0')
-                            .any(|s| s.strip_prefix("alias=") == Some(&name))
-                    {
-                        key.push_str(&format!("\0alias={name}"));
-                    }
+                    scoped_imports::spell(&mut modules[index].key, from, &name);
                     continue;
                 }
                 let path = project.module_file(id, &module);
@@ -174,10 +167,16 @@ impl Server {
                 } else {
                     self.client_uri(&path)
                 };
-                let key = if id == 0 || name.starts_with("std.") {
+                // As `gather_analysis_modules`, but the text of the entry has
+                // to stay the key `@`: each import carries its own spelling
+                // instead of the edges between packages.
+                let key = if name.starts_with("std.") {
                     name
                 } else {
-                    format!("{name}\0{module}#{id}")
+                    let mut key = project.module_key(id, &module);
+                    scoped_imports::show(&mut key, |path| project.user_names(path));
+                    scoped_imports::spell(&mut key, from, &name);
+                    key
                 };
                 current = modules.len();
                 seen.insert((id, module), current);

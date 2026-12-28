@@ -224,18 +224,19 @@ impl Project {
             let tail = &rest[at + 1..];
             let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
             let linked = digits > 0 && tail[digits..].starts_with('.');
-            match tail[..digits]
-                .parse()
-                .ok()
-                .filter(|_| linked)
-                .and_then(alias)
-            {
-                Some(name) => {
+            let id = tail[..digits].parse().ok().filter(|_| linked);
+            match id.and_then(|id| Some((id, alias(id)?))) {
+                Some((id, name)) => {
                     out.push_str(name);
                     let module = &tail[digits..];
-                    // `import plib` names the dependency's lib module.
+                    // `import plib` names the dependency's lib module, but
+                    // `import plib.lib.sub` one below the directory `lib`.
                     rest = match module.strip_prefix(".lib") {
-                        Some(after) if after.is_empty() || after.starts_with(['.', ':', '\'']) => {
+                        Some(after)
+                            if after.is_empty()
+                                || after.starts_with([':', '\''])
+                                || after.starts_with('.') && !self.below_lib(id, after) =>
+                        {
                             after
                         }
                         _ => module,
@@ -249,6 +250,39 @@ impl Project {
         }
         out.push_str(rest);
         out
+    }
+
+    /// Whether `.a.b.C` after a linked `lib` starts with the rest of a module
+    /// path, `lib.a` or `lib.a.b`. Otherwise it is an item of the lib module.
+    fn below_lib(&self, package: usize, after: &str) -> bool {
+        let package = &self.packages[package];
+        // Read the directories, as some file systems ignore the case of a
+        // name: `lib/count.shiki` is not a module `lib.Count`.
+        let listed = |dir: &Path, name: &str| {
+            fs::read_dir(dir).is_ok_and(|mut entries| {
+                entries.any(|e| e.is_ok_and(|e| e.file_name().to_str() == Some(name)))
+            })
+        };
+        let mut key = "lib".to_owned();
+        let mut dir = package.src.join("lib");
+        for part in after[1..].split('.') {
+            let end = part.find(|c: char| c != '_' && !c.is_alphanumeric());
+            let name = &part[..end.unwrap_or(part.len())];
+            let file = format!("{name}.shiki");
+            let found = match &package.snapshot {
+                Some(files) => files.contains_key(&format!("{key}/{file}")),
+                None => listed(&dir, &file),
+            };
+            if found {
+                return true;
+            }
+            if end.is_some() || package.snapshot.is_none() && !listed(&dir, name) {
+                return false;
+            }
+            key = format!("{key}/{name}");
+            dir.push(name);
+        }
+        false
     }
 
     /// The generated modules, if `module` of `package` can only be one of them.
@@ -353,6 +387,45 @@ impl Project {
             }
             None => (from, import.into()),
         }
+    }
+
+    /// The key of the entry for `resolve.load_with`. It carries the
+    /// dependency edges of every package, without which the resolver compares
+    /// imports with keys as text. The root package has the empty id, including
+    /// for back edges.
+    fn entry_key(&self) -> String {
+        let owner = |id: usize| match id {
+            0 => String::new(),
+            _ => id.to_string(),
+        };
+        let mut edges = Vec::new();
+        for (from, package) in self.packages.iter().enumerate() {
+            for (alias, &to) in &package.deps {
+                edges.push(format!("{}:{alias}={}", owner(from), owner(to)));
+            }
+        }
+        if edges.is_empty() {
+            "@".into()
+        } else {
+            format!("@\0{}", edges.join(","))
+        }
+    }
+
+    /// The one key of `module` of package `id`, however its importers spell
+    /// it. A direct dependency goes by its alias in the root package. No
+    /// source can write the `#id` of any other package, which `user_names`
+    /// turns into an alias.
+    #[cfg(not(target_family = "wasm"))]
+    fn module_key(&self, id: usize, module: &str) -> String {
+        if id == 0 {
+            return module.to_owned();
+        }
+        let path = match self.packages[0].deps.iter().rfind(|(_, to)| **to == id) {
+            Some((alias, _)) if module == "lib" => alias.clone(),
+            Some((alias, _)) => format!("{alias}.{module}"),
+            None => format!("#{id}.{module}"),
+        };
+        format!("{path}\0{module}#{id}")
     }
 }
 
@@ -2906,11 +2979,11 @@ fn gather_analysis_modules(
     let entry_key = if project.source.is_some() && entry_path.starts_with("std.") {
         entry_path.to_owned()
     } else {
-        "@".to_owned()
+        project.entry_key()
     };
     let mut inputs = vec![(entry_key.clone(), entry_path.to_owned(), entry_source)];
     let mut modules = BTreeMap::new();
-    if entry_key != "@" {
+    if !entry_key.starts_with('@') {
         modules.insert((0usize, entry_key), 0usize);
     }
     let mut pending: Vec<_> = project
@@ -2994,10 +3067,10 @@ fn gather_analysis_modules(
             (display, content)
         };
         let Ok(content) = content else { continue };
-        let key = if id == 0 || name.starts_with("std.") {
+        let key = if name.starts_with("std.") {
             name
         } else {
-            format!("{name}\0{module}#{id}")
+            project.module_key(id, &module)
         };
         modules.insert((id, module), inputs.len());
         inputs.push((key, path_display, content));
@@ -3079,26 +3152,7 @@ fn load_snapshot(
         package = id;
     }
     if let Some(r) = report.as_deref_mut() {
-        // resolve.load_with reads dependency edges from the entry key.
-        // The root package has the empty id, including for back edges.
-        let owner = |id: usize| {
-            if id == 0 {
-                String::new()
-            } else {
-                id.to_string()
-            }
-        };
-        let mut edges = Vec::new();
-        for (from, package) in project.packages.iter().enumerate() {
-            for (alias, &to) in &package.deps {
-                edges.push(format!("{}:{alias}={}", owner(from), owner(to)));
-            }
-        }
-        r.modules.push(if edges.is_empty() {
-            "@".into()
-        } else {
-            format!("@\0{}", edges.join(","))
-        });
+        r.modules.push(project.entry_key());
         r.original.push((sources[0].0.clone(), source.clone()));
     }
     #[cfg(not(target_family = "wasm"))]

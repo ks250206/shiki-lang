@@ -27,7 +27,6 @@ pub(super) struct Analysis {
 pub(super) struct Packet {
     request: AnalysisRequest,
     body: Vec<u8>,
-    prefixes: super::scoped_imports::Prefixes,
 }
 
 impl Packet {
@@ -35,14 +34,9 @@ impl Packet {
         Self::encode(id, request, None)
     }
 
-    pub fn encode(
-        id: i64,
-        mut request: AnalysisRequest,
-        lookup: Option<&str>,
-    ) -> Result<Self, String> {
+    pub fn encode(id: i64, request: AnalysisRequest, lookup: Option<&str>) -> Result<Self, String> {
         // The host frame reader caps the encoded payload, including JSON
         // escapes. Reject it locally before starting or touching a child.
-        let prefixes = super::scoped_imports::qualify(&mut request.modules);
         let mut names = std::collections::BTreeSet::new();
         for m in &request.modules {
             let name = m.key.split('\0').next().unwrap();
@@ -62,11 +56,7 @@ impl Packet {
         if body.len() > 16 << 20 {
             return Err("analysis snapshot exceeds 16 MiB".into());
         }
-        Ok(Self {
-            request,
-            body,
-            prefixes,
-        })
+        Ok(Self { request, body })
     }
 }
 
@@ -119,11 +109,7 @@ impl Worker {
                             if bytes.len() > 128 << 20 {
                                 return Err(io::Error::other("oversized lookup reply"));
                             }
-                            checked(
-                                packet.request,
-                                packet.prefixes,
-                                serde_json::from_slice(&bytes)?,
-                            )
+                            checked(packet.request, serde_json::from_slice(&bytes)?)
                         })();
                         let _ = events.send(Event::Reply(id, result));
                     }
@@ -205,11 +191,7 @@ fn exchange(
 
 fn exchange_once(
     id: i64,
-    Packet {
-        request,
-        body,
-        prefixes,
-    }: Packet,
+    Packet { request, body }: Packet,
     input: &mut impl Write,
     output: &mut impl io::BufRead,
 ) -> io::Result<Box<Analysis>> {
@@ -228,14 +210,10 @@ fn exchange_once(
     if envelope.request_id != id {
         return Err(io::Error::other("analysis requestId mismatch"));
     }
-    checked(request, prefixes, envelope.result)
+    checked(request, envelope.result)
 }
 
-fn checked(
-    mut request: AnalysisRequest,
-    prefixes: scoped_imports::Prefixes,
-    response: AnalysisResponse,
-) -> io::Result<Box<Analysis>> {
+fn checked(request: AnalysisRequest, response: AnalysisResponse) -> io::Result<Box<Analysis>> {
     let mut response = stage2_query::validate_analysis_response(
         response,
         request.document_version,
@@ -249,7 +227,7 @@ fn checked(
     {
         return Err(io::Error::other("analysis file map mismatch"));
     }
-    prefixes.restore(&mut request.modules, &mut response);
+    scoped_imports::restore(&request.modules, &mut response);
     let mut analysis = Analysis {
         request,
         response,
