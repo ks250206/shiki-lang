@@ -120,8 +120,12 @@ static U ad_error(Context *ctx, Frame *f, const Site *s, const char *message) {
 // Core has verified a finite tree of records, tuples and numeric leaves.
 // Read through logical_field so packed arrays and compact rows work too.
 static int ad_dense(Slot v) { return v.kind == ARRAY || v.kind == TENSOR; }
-static int ad_narrow(Slot v) {
-  return v.kind == TENSOR && ((const char *)(intptr_t)v.word)[8] == '3';
+// Half tensors store rounded values in wide lanes. Keep tape indices intact.
+static void ad_round_lane(Slot *lane, int format) {
+  if (format == REAL_F32)
+    lane->word = (int64_t)fmBits((double)dense_single(ad_float(*lane)));
+  else if (format == REAL_F16 || format == REAL_BF16)
+    lane->word = (int64_t)fmBits(round_half(ad_float(*lane), format));
 }
 static const char *ad_check(Slot v, const Slot *dir, size_t *count) {
   if (v.kind == FLOAT64) {
@@ -159,7 +163,8 @@ static int ad_rebuild(Frame *f, struct AdTape *t, Slot shape, Slot dir,
   }
   size_t n = shape.u.len;
   int dense = ad_dense(shape), packed = dense && gradient && !t->parent;
-  int narrow = ad_narrow(shape);
+  int format = shape.kind == TENSOR ? tensor_format((const char *)(intptr_t)shape.word) : REAL_F64;
+  int narrow = format == REAL_F32;
   Header *h = dense ? allocate(f, n, packed ? (narrow ? 4 : 8) : sizeof(Slot))
                     : allocate_fixed(f, n);
   if (!h) return 0;
@@ -176,8 +181,8 @@ static int ad_rebuild(Frame *f, struct AdTape *t, Slot shape, Slot dir,
       release(f, out);
       return 0;
     }
-    if (narrow && gradient) {
-      v.word = (int64_t)fmBits((double)dense_single(ad_float(v)));
+    if (gradient && format != REAL_F64) {
+      ad_round_lane(&v, format);
       if (!isfinite(ad_float(v))) t->error = ad_nonfinite;
     }
     if (packed) write_real(h, i, v.word);
@@ -1097,9 +1102,7 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
       }
       if (op && ad_math(ctx, f, s, op, x, y, &z)) goto failed;
     }
-    if (narrow) z.word = (int64_t)fmBits((double)dense_single(ad_float(z)));
-    else if (format == REAL_F16 || format == REAL_BF16)
-      z.word = (int64_t)fmBits(round_half(ad_float(z), format));
+    ad_round_lane(&z, format);
     if (packed) write_real(h, i, z.word);
     else {
       h->fields[i] = z;

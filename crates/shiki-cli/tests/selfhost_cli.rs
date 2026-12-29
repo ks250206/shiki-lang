@@ -983,6 +983,43 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
     let event = |requested: &str, actual: &str| lab.event(requested, actual);
     let explain = ["--explain", "--format", "json"];
 
+    // A finite wide derivative can round to infinity in the result tensor.
+    // Zero primals isolate that conversion from overflow in the forward pass.
+    for (dtype, expected) in [
+        ("F16", "[0.0999755859375]\n[65.375]\ntrue\ntrue\n"),
+        ("BF16", "[0.10009765625]\n[65]\ntrue\ntrue\n"),
+    ] {
+        let program = r#"fn main() effects { Console } {
+  let t = Tensor[DTYPE, 1]([3.3])
+  let z = Tensor[DTYPE, 1]([0.0])
+  println(t.grad(fn(x: Tensor[DTYPE, 1]) { (x * 0.1).sum() }).unwrap().data())
+  println(t.hvp(fn(x: Tensor[DTYPE, 1]) { (x*x*x).sum() }, t).unwrap().data())
+  println(z.grad(fn(x: Tensor[DTYPE, 1]) { (x * 1.0e40).sum() }).is_err())
+  println(z.hvp(fn(x: Tensor[DTYPE, 1]) { (x*x * 1.0e40).sum() }, t).is_err())
+}
+"#;
+        fs::write(&src, program.replace("DTYPE", dtype)).unwrap();
+        for target in ["interpreter", "js", "native", "jit"] {
+            let mut cmd = Command::new(RUST);
+            cmd.current_dir(&dir).env_remove("SHIKI_STAGE2_BIN");
+            if target == "interpreter" {
+                cmd.args(["--frontend", "stage0"]);
+            } else if let Some(stage) = stage {
+                cmd.env("SHIKI_STAGE2_BIN", stage);
+            }
+            cmd.args(["run", "plain.shiki", "--target", target]);
+            if matches!(target, "native" | "jit") {
+                cmd.args(["--pipeline", "core"]);
+            }
+            let out = success(cmd.output().unwrap());
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n"),
+                expected,
+                "{dtype} {target}"
+            );
+        }
+    }
+
     // Both calls are unsupported. The first call must determine the diagnostic.
     let source = format!(
         "// 式\r\nfn main() effects {{ Console }} {{\r\n  println({UNSUPPORTED_CSV})\r\n  println(Tensor[F64, 1, 1]([2.0]).to_csv())\r\n}}\r\n"
