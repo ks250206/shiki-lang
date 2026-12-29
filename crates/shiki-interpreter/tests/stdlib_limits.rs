@@ -184,6 +184,9 @@ fn main() {
   let upper = xml.ParseOptions { max_bytes: 67108864, max_depth: 256 }
   assert xml.parse_with(nested(256), upper).is_ok()
   assert xml.parse_with(nested(257), upper) == Err("XML nesting depth exceeded")
+  assert xml.parse_lossless(full + " ") == Err("XML input exceeds 256 KiB")
+  assert xml.parse_lossless_with(nested(256), upper).unwrap().to_string().unwrap() == nested(256)
+  assert xml.parse_lossless_with(nested(257), upper) == Err("XML nesting depth exceeded")
 }
 "#)
     .unwrap();

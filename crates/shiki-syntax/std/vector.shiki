@@ -574,58 +574,120 @@ fn neighbors(g: Graph, node: Int, layer: Int) -> Array[Int] {
   g.links[g.base[node] + layer]
 }
 
+// Both heaps index the same append-only distance and node arrays. The
+// index doubles as insertion order: equal keys leave either heap FIFO.
+// Only the live prefix is sifted, so popping never copies or shrinks it.
+fn heap_before(dists: Array[F64], a: Int, b: Int, nearest: Bool) -> Bool {
+  let x = dists[a]
+  let y = dists[b]
+  if x == y { a < b } else if nearest { x < y } else { x > y }
+}
+
+fn heap_insert(heap: Array[Int], n: Int, item: Int, dists: Array[F64], nearest: Bool) -> Array[Int] {
+  let mut h = heap
+  if n == h.len() { h = h.push(item) }
+  let mut i = n
+  while i > 0 {
+    let parent = (i - 1) / 2
+    if !heap_before(dists, item, h[parent], nearest) { break }
+    h[i] = h[parent]
+    i = parent
+  }
+  h[i] = item
+  h
+}
+
+fn heap_replace(heap: Array[Int], n: Int, item: Int, dists: Array[F64], nearest: Bool) -> Array[Int] {
+  let mut h = heap
+  let mut i = 0
+  while 2 * i + 1 < n {
+    let mut child = 2 * i + 1
+    if child + 1 < n && heap_before(dists, h[child + 1], h[child], nearest) { child += 1 }
+    if !heap_before(dists, h[child], item, nearest) { break }
+    h[i] = h[child]
+    i = child
+  }
+  h[i] = item
+  h
+}
+
+// Large layers typically visit only a small fraction of the graph. Keep a
+// power-of-two table at most half full, with -1 marking an unused slot.
+fn grow_visits(table: Array[Int]) -> Array[Int] {
+  let mut larger = Array.filled(table.len() * 2, -1)
+  for id in table {
+    if id >= 0 {
+      let mut slot = id % larger.len()
+      while larger[slot] >= 0 { slot = (slot + 1) % larger.len() }
+      larger[slot] = id
+    }
+  }
+  larger
+}
+
 // Best-first search on one layer. Returns up to `ef` (distance, node) pairs,
 // closest first.
 fn search_layer(g: Graph, q: Array[F64], entries: Array[Int], ef: Int, layer: Int) -> Array[(F64, Int)] {
-  let infinity = 1.0 / 0.0
-  let empty: Array[(F64, Int)] = []
-  let mut visited: Set[Int] = Set.new()
-  let mut candidates = empty.iter().to_min_heap_by_key(fn(x: (F64, Int)) { x.0 })
-  let mut found = empty.iter().to_max_heap_by_key(fn(x: (F64, Int)) { x.0 })
-  for e in entries {
-    if !visited.contains(e) {
-      visited = visited.insert(e)
+  let dense = g.levels.len() <= 1024
+  let mut visited = Array.filled(if dense { g.levels.len() } else { 128 }, -1)
+  let mut count = 0
+  let mut dists: Array[F64] = []
+  let mut ids: Array[Int] = []
+  let mut candidates: Array[Int] = []
+  let mut found: Array[Int] = []
+  let mut pending = 0
+  // The first pass seeds both heaps with at most ef entry points. Each
+  // subsequent pass examines the neighbors of the closest candidate.
+  let mut batch = entries
+  loop {
+    for e in batch {
+      let mut slot = e
+      if !dense {
+        // Keep probing local so JS retains unique ownership of the table.
+        slot = e % visited.len()
+        while visited[slot] >= 0 && visited[slot] != e { slot = (slot + 1) % visited.len() }
+      }
+      if visited[slot] == e { continue }
+      visited[slot] = e
+      if !dense {
+        count += 1
+        if count * 2 == visited.len() { visited = grow_visits(visited) }
+      }
       let d = dist_to(g, e, q)
-      candidates = candidates.push((d, e))
-      found = found.push((d, e))
-    }
-  }
-  while found.len() > ef {
-    match found.pop() {
-      Some((_, rest)) => { found = rest },
-      None => (),
-    }
-  }
-  let mut far = match found.peek() {
-    Some(p) => p.0,
-    None => infinity,
-  }
-  while let Some((current, rest)) = candidates.pop() {
-    candidates = rest
-    if current.0 > far && found.len() >= ef { break }
-    for e in neighbors(g, current.1, layer) {
-      if !visited.contains(e) {
-        visited = visited.insert(e)
-        let d = dist_to(g, e, q)
-        if found.len() < ef || d < far {
-          candidates = candidates.push((d, e))
-          found = found.push((d, e))
-          if found.len() > ef {
-            match found.pop() {
-              Some((_, rest)) => { found = rest },
-              None => (),
-            }
-          }
-          far = match found.peek() {
-            Some(p) => p.0,
-            None => infinity,
-          }
-        }
+      if found.len() == ef && d >= dists[found[0]] { continue }
+      let item = ids.len()
+      dists = dists.push(d)
+      ids = ids.push(e)
+      candidates = heap_insert(candidates, pending, item, dists, true)
+      pending += 1
+      if found.len() < ef {
+        found = heap_insert(found, found.len(), item, dists, false)
+      } else {
+        found = heap_replace(found, ef, item, dists, false)
       }
     }
+    if pending == 0 { break }
+    let next = candidates[0]
+    if found.len() == ef && dists[next] > dists[found[0]] { break }
+    pending -= 1
+    if pending > 0 {
+      let last = candidates[pending]
+      candidates = heap_replace(candidates, pending, last, dists, true)
+    }
+    batch = neighbors(g, ids[next], layer)
   }
-  // A max-heap iterates farthest first.
-  found.iter().collect().reverse()
+  let mut out: Array[(F64, Int)] = []
+  let mut n = found.len()
+  while n > 0 {
+    let item = found[0]
+    out = out.push((dists[item], ids[item]))
+    n -= 1
+    if n > 0 {
+      let last = found[n]
+      found = heap_replace(found, n, last, dists, false)
+    }
+  }
+  out.reverse()
 }
 
 // Malkov & Yashunin's heuristic (keeping pruned connections): prefer
@@ -680,8 +742,10 @@ fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) ->
   }
   let l2 = is_l2(h.metric)
   let dim = h.dim
-  let m = h.config.m
-  let ef_c = h.config.ef_construction
+  let metric = h.metric
+  let config = h.config
+  let m = config.m
+  let ef_c = config.ef_construction
   let mut labels = h.labels
   let mut flat_vecs = h.vectors
   let mut levels = h.levels
@@ -692,19 +756,25 @@ fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) ->
   let mut top = h.top
   let mut state = h.state
   let mut live = h.live
+  let empty: Array[Int] = []
+  // Fill immutable row storage before exposing it to the graph. Otherwise
+  // each new row can copy every earlier vector after a shared graph read.
+  // Only linked nodes are reachable from the entry during construction.
   for i in 0..<ids.len() {
-    let id = ids[i]
-    let v = prepared[i]
-    let node = labels.len()
     state = pm_next(state)
     let level = draw_level(state, m)
     base = base.push(links.len())
     for _ in 0..=level { links = links.push([]) }
     levels = levels.push(level)
-    for x in v { flat_vecs = flat_vecs.push(x) }
-    labels = labels.push(id)
+    for x in prepared[i] { flat_vecs = flat_vecs.push(x) }
+    labels = labels.push(ids[i])
     deleted = deleted.push(false)
     live += 1
+  }
+  for i in 0..<ids.len() {
+    let v = prepared[i]
+    let node = base_count + i
+    let level = levels[node]
     if entry < 0 {
       entry = node
       top = level
@@ -733,7 +803,11 @@ fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) ->
       links[base[node] + l] = chosen
       for e in chosen {
         let slot = base[e] + l
-        let mut list = links[slot].push(node)
+        // Drop the slot's reference before growing the list. A shared
+        // index still keeps its own snapshot through the outer array.
+        let mut list = links[slot]
+        links[slot] = empty
+        list = list.push(node)
         if list.len() > limit {
           // Overflowing lists keep their closest links: the full heuristic
           // here would cost O(limit^2) distances per neighbour.
@@ -752,9 +826,9 @@ fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) ->
     }
   }
   Ok(HnswIndex {
-    dim: h.dim,
-    metric: h.metric,
-    config: h.config,
+    dim: dim,
+    metric: metric,
+    config: config,
     labels: labels,
     vectors: flat_vecs,
     levels: levels,
@@ -792,20 +866,29 @@ fn hnsw_search(h: HnswIndex, query: Array[F64], k: Int, ef_min: Int) -> Result[A
   let mut ef = if ef_min > k { ef_min } else { k }
   while true {
     let found = search_layer(g, q, entries, ef, 0)
-    let mut hits = empty_hit_heap()
-    let mut count = 0
+    // Layer distances are already best-first. Keep the prefix including
+    // ties across the cutoff, then order equal scores by label. Still
+    // validate every live score, even those outside the result prefix.
+    let mut hits: Array[SearchHit] = []
+    let mut tied = false
     for p in found {
       if !h.deleted[p.1] {
         let s = row_score(h.metric, h.vectors, h.dim, p.1, q)
         if !s.is_finite() {
           return Err("non-finite similarity score")
         }
-        hits = offer_heap(hits, want, h.labels[p.1], s)
-        count += 1
+        if hits.len() < want || s == hits[want - 1].score {
+          if !hits.is_empty() && s == hits[hits.len() - 1].score { tied = true }
+          hits = hits.push(SearchHit { id: h.labels[p.1], score: s })
+        }
       }
     }
-    if count >= want {
-      return Ok(finish_hits(hits))
+    if hits.len() >= want {
+      if !tied {
+        return Ok(hits)
+      }
+      let sorted = hits.sort_by_key(fn(hit: SearchHit) { (0.0 - hit.score, hit.id) })
+      return Ok(sorted.slice(0, want).unwrap())
     }
     if ef >= total { break }
     ef = if ef * 2 < total { ef * 2 } else { total }
@@ -1111,34 +1194,93 @@ fn check_window(size: Int, overlap: Int) -> Result[Unit, String] {
   Ok(())
 }
 
-fn char_strings(text: String) -> Array[String] {
-  text.chars().map(fn(c: Char) { c.to_string() }).collect()
+// Bytes conversions are portable up to 1 MiB. Split larger inputs on
+// scalar boundaries. A chunk can also exceed that limit (one long word).
+fn utf8_data(text: String) -> Array[Int] {
+  if text.byte_len() <= 1048576 {
+    return Bytes.utf8(text).unwrap()
+  }
+  let n = text.len()
+  let mid = n / 2
+  utf8_data(text.substring(0, mid).unwrap()).concat(utf8_data(text.substring(mid, n).unwrap()))
 }
 
-fn make_chunk(strs: Array[String], start: Int, end: Int) -> Chunk {
-  Chunk { text: strs.slice(start, end).unwrap_or([]).join(""), start: start, end: end }
+fn utf8_span(data: Array[Int], start: Int, end: Int) -> String {
+  if end - start <= 1048576 {
+    return Bytes.from_utf8(data.slice(start, end).unwrap()).unwrap()
+  }
+  let mut mid = start + (end - start) / 2
+  while data[mid] >= 128 && data[mid] < 192 { mid -= 1 }
+  utf8_span(data, start, mid) + utf8_span(data, mid, end)
 }
 
-fn is_space(c: Char) -> Bool {
-  c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\u{3000}' || c == '\u{000B}' ||
-    c == '\u{000C}' || c == '\u{00A0}'
+// Map public scalar indices to UTF-8 boundaries once, even when chunks overlap.
+struct ChunkSource {
+  data: Array[Int],
+  offsets: Array[Int],
+}
+
+fn scalar_width(b: Int) -> Int {
+  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+}
+
+// The bytes come from a String and start always points at a lead byte.
+// Avoid a capturing iterator for each scalar on Stage 0 WasmGC.
+fn scalar_at(data: Array[Int], start: Int, width: Int) -> Int {
+  let lead = data[start]
+  if width == 1 {
+    return lead
+  }
+  let mut code = lead - (if width == 2 { 192 } else if width == 3 { 224 } else { 240 })
+  for i in (start + 1)..<(start + width) { code = code * 64 + data[i] - 128 }
+  code
+}
+
+fn codepoints(src: ChunkSource) -> Array[Int] {
+  let mut cs: Array[Int] = []
+  for i in 1..<src.offsets.len() {
+    let start = src.offsets[i - 1]
+    cs = cs.push(scalar_at(src.data, start, src.offsets[i] - start))
+  }
+  cs
+}
+
+fn chunk_source(text: String) -> ChunkSource {
+  let data = utf8_data(text)
+  let mut offsets: Array[Int] = []
+  let mut i = 0
+  while i < data.len() {
+    offsets = offsets.push(i)
+    i += scalar_width(data[i])
+  }
+  ChunkSource { data: data, offsets: offsets.push(i) }
+}
+
+fn make_chunk(src: ChunkSource, start: Int, end: Int) -> Chunk {
+  let body = utf8_span(src.data, src.offsets[start], src.offsets[end])
+  Chunk { text: body, start: start, end: end }
+}
+
+fn is_space(c: Int) -> Bool {
+  c == ' '.to_int() || c == '\n'.to_int() || c == '\t'.to_int() || c == '\r'.to_int() || c == 0x3000 || c == 0x000B ||
+    c == 0x000C || c == 0x00A0
 }
 
 // Fixed windows of `size` characters; consecutive chunks share `overlap`.
 pub fn chunk_chars(text: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
   check_text(text)?
   check_window(size, overlap)?
-  let strs = char_strings(text)
-  let n = strs.len()
+  let n = text.len()
   let step = size - overlap
   if n > 0 && (n - 1) / step + 1 > max_chunks() {
     return Err("text yields more than 65536 chunks")
   }
   let mut out: Array[Chunk] = []
+  let src = chunk_source(text)
   let mut start = 0
   while start < n {
     let end = if start + size < n { start + size } else { n }
-    out = out.push(make_chunk(strs, start, end))
+    out = out.push(make_chunk(src, start, end))
     if end == n { break }
     start += step
   }
@@ -1147,7 +1289,7 @@ pub fn chunk_chars(text: String, size: Int, overlap: Int) -> Result[Array[Chunk]
 
 // Pack consecutive spans while the chunk stays within `size` characters.
 // `overlap` spans of each chunk start the next one, and every chunk advances.
-fn pack(strs: Array[String], spans: Array[(Int, Int)], size: Int, overlap: Int) -> Result[Array[Chunk], String] {
+fn pack(src: ChunkSource, spans: Array[(Int, Int)], size: Int, overlap: Int) -> Result[Array[Chunk], String] {
   let mut pieces: Array[(Int, Int)] = []
   for s in spans {
     let mut a = s.0
@@ -1173,7 +1315,7 @@ fn pack(strs: Array[String], spans: Array[(Int, Int)], size: Int, overlap: Int) 
       if out.len() >= max_chunks() {
         return Err("text yields more than 65536 chunks")
       }
-      out = out.push(make_chunk(strs, start, pieces[j - 1].1))
+      out = out.push(make_chunk(src, start, pieces[j - 1].1))
       covered = j
       if j >= n { break }
       let back = j - overlap
@@ -1183,8 +1325,7 @@ fn pack(strs: Array[String], spans: Array[(Int, Int)], size: Int, overlap: Int) 
   Ok(out)
 }
 
-fn word_spans(text: String) -> Array[(Int, Int)] {
-  let cs = text.chars().collect()
+fn word_spans(cs: Array[Int]) -> Array[(Int, Int)] {
   let mut spans: Array[(Int, Int)] = []
   let mut start = -1
   for i in 0..<cs.len() {
@@ -1205,8 +1346,8 @@ fn word_spans(text: String) -> Array[(Int, Int)] {
 pub fn chunk_words(text: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
   check_text(text)?
   check_window(size, overlap)?
-  let strs = char_strings(text)
-  let spans = word_spans(text)
+  let src = chunk_source(text)
+  let spans = word_spans(codepoints(src))
   let n = spans.len()
   let step = size - overlap
   if n > 0 && (n - 1) / step + 1 > max_chunks() {
@@ -1216,14 +1357,14 @@ pub fn chunk_words(text: String, size: Int, overlap: Int) -> Result[Array[Chunk]
   let mut i = 0
   while i < n {
     let j = if i + size < n { i + size } else { n }
-    out = out.push(make_chunk(strs, spans[i].0, spans[j - 1].1))
+    out = out.push(make_chunk(src, spans[i].0, spans[j - 1].1))
     if j == n { break }
     i += step
   }
   Ok(out)
 }
 
-fn trimmed(cs: Array[Char], start: Int, end: Int) -> Option[(Int, Int)] {
+fn trimmed(cs: Array[Int], start: Int, end: Int) -> Option[(Int, Int)] {
   let mut a = start
   let mut b = end
   while a < b && is_space(cs[a]) { a += 1 }
@@ -1239,9 +1380,9 @@ pub fn chunk_separator(text: String, separator: String, size: Int, overlap: Int)
   if separator.is_empty() {
     return Err("separator must not be empty")
   }
-  let strs = char_strings(text)
-  let cs = text.chars().collect()
-  let sep = separator.chars().collect()
+  let src = chunk_source(text)
+  let cs = codepoints(src)
+  let sep = codepoints(chunk_source(separator))
   let n = cs.len()
   let w = sep.len()
   let mut spans: Array[(Int, Int)] = []
@@ -1270,24 +1411,27 @@ pub fn chunk_separator(text: String, separator: String, size: Int, overlap: Int)
     Some(s) => { spans = spans.push(s) },
     None => (),
   }
-  pack(strs, spans, size, overlap)
+  pack(src, spans, size, overlap)
 }
 
-fn is_terminal(c: Char) -> Bool {
-  c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '．' || c == '\n'
+fn is_terminal(c: Int) -> Bool {
+  c == '。'.to_int() || c == '！'.to_int() || c == '？'.to_int() || c == '!'.to_int() || c == '?'.to_int() || c == '．'.to_int() || c == '\n'.to_int()
 }
 
-fn is_opener(c: Char) -> Bool {
-  c == '「' || c == '『' || c == '（' || c == '(' || c == '【' || c == '〔' || c == '['
+fn is_opener(c: Int) -> Bool {
+  c == '「'.to_int() || c == '『'.to_int() || c == '（'.to_int() || c == '('.to_int() || c == '【'.to_int() || c == '〔'.to_int() || c == '['.to_int()
 }
 
-fn is_closer(c: Char) -> Bool {
-  c == '」' || c == '』' || c == '）' || c == ')' || c == '"' || c == '\'' || c == '”' ||
-    c == '’' || c == '】' || c == '〕' || c == ']'
+fn is_closer(c: Int) -> Bool {
+  c == '」'.to_int() || c == '』'.to_int() || c == '）'.to_int() || c == ')'.to_int() || c == '"'.to_int() || c == '\''.to_int() || c == '”'.to_int() ||
+    c == '’'.to_int() || c == '】'.to_int() || c == '〕'.to_int() || c == ']'.to_int()
 }
 
-fn sentence_spans(cs: Array[Char]) -> Array[(Int, Int)] {
+fn sentence_spans(cs: Array[Int]) -> Array[(Int, Int)] {
   let n = cs.len()
+  // A conditional push through the match below can copy the live array
+  // on Wasm. Bound the copy even for thousands of short sentences.
+  let mut blocks: Array[Array[(Int, Int)]] = []
   let mut spans: Array[(Int, Int)] = []
   let mut start = 0
   let mut depth = 0
@@ -1295,20 +1439,24 @@ fn sentence_spans(cs: Array[Char]) -> Array[(Int, Int)] {
   while i < n {
     let c = cs[i]
     if is_opener(c) { depth += 1 }
-    if is_closer(c) && c != '"' && c != '\'' && depth > 0 { depth -= 1 }
-    if c == '\n' { depth = 0 }
+    if is_closer(c) && c != '"'.to_int() && c != '\''.to_int() && depth > 0 { depth -= 1 }
+    if c == '\n'.to_int() { depth = 0 }
     // A period ends a sentence only before space, a closer or the end, so
     // "3.14" and "example.com" stay whole. Terminators inside 「」 or ()
     // belong to the quoted text, but a newline always ends a sentence.
-    let period = c == '.' && (i + 1 >= n || is_space(cs[i + 1]) || is_closer(cs[i + 1]))
-    let ends = c == '\n' || (depth == 0 && (is_terminal(c) || period))
+    let period = c == '.'.to_int() && (i + 1 >= n || is_space(cs[i + 1]) || is_closer(cs[i + 1]))
+    let ends = c == '\n'.to_int() || (depth == 0 && (is_terminal(c) || period))
     if ends {
       let mut j = i + 1
-      if c != '\n' {
-        while j < n && (is_terminal(cs[j]) && cs[j] != '\n' || cs[j] == '.' || is_closer(cs[j])) {
+      if c != '\n'.to_int() {
+        while j < n && (is_terminal(cs[j]) && cs[j] != '\n'.to_int() || cs[j] == '.'.to_int() || is_closer(cs[j])) {
           if is_closer(cs[j]) && depth > 0 { depth -= 1 }
           j += 1
         }
+      }
+      if spans.len() == 256 {
+        blocks = blocks.push(spans)
+        spans = []
       }
       match trimmed(cs, start, j) {
         Some(s) => { spans = spans.push(s) },
@@ -1324,19 +1472,21 @@ fn sentence_spans(cs: Array[Char]) -> Array[(Int, Int)] {
     Some(s) => { spans = spans.push(s) },
     None => (),
   }
-  spans
+  if blocks.is_empty() { spans } else { blocks.push(spans).flatten() }
 }
 
 // Sentences end at 。！？!?． and newlines, and at "." before whitespace.
 // Closing quotes and brackets stay with their sentence.
 pub fn sentences(text: String) -> Result[Array[Chunk], String] {
   check_text(text)?
-  let strs = char_strings(text)
-  let spans = sentence_spans(text.chars().collect())
+  let src = chunk_source(text)
+  let spans = sentence_spans(codepoints(src))
   if spans.len() > max_chunks() {
     return Err("text yields more than 65536 chunks")
   }
-  Ok(spans.iter().map(fn(s: (Int, Int)) { make_chunk(strs, s.0, s.1) }).collect())
+  let mut out: Array[Chunk] = []
+  for s in spans { out = out.push(make_chunk(src, s.0, s.1)) }
+  Ok(out)
 }
 
 // Pack whole sentences into chunks of at most `size` characters. `overlap`
@@ -1344,8 +1494,8 @@ pub fn sentences(text: String) -> Result[Array[Chunk], String] {
 pub fn chunk_sentences(text: String, size: Int, overlap: Int) -> Result[Array[Chunk], String] {
   check_text(text)?
   check_window(size, overlap)?
-  let strs = char_strings(text)
-  pack(strs, sentence_spans(text.chars().collect()), size, overlap)
+  let src = chunk_source(text)
+  pack(src, sentence_spans(codepoints(src)), size, overlap)
 }
 
 // --- Tokenization ---------------------------------------------------------------------
@@ -1357,39 +1507,30 @@ pub fn chunk_sentences(text: String, size: Int, overlap: Int) -> Result[Array[Ch
 // only the characters.
 pub enum Analyzer { Whitespace, Bigram, Unigram }
 
-fn is_cjk(c: Char) -> Bool {
-  (c >= '\u{3040}' && c <= '\u{30FF}' && c != '\u{30FB}') ||
-    (c >= '\u{3400}' && c <= '\u{4DBF}') ||
-    (c >= '\u{4E00}' && c <= '\u{9FFF}') ||
-    (c >= '\u{F900}' && c <= '\u{FAFF}') ||
-    (c >= '\u{AC00}' && c <= '\u{D7AF}') ||
-    (c >= '\u{1100}' && c <= '\u{11FF}') ||
-    (c >= '\u{FF66}' && c <= '\u{FF9F}') ||
-    (c >= '\u{20000}' && c <= '\u{3FFFF}')
+fn is_cjk(c: Int) -> Bool {
+  (c >= 0x3040 && c <= 0x30FF && c != 0x30FB) ||
+    (c >= 0x3400 && c <= 0x4DBF) ||
+    (c >= 0x4E00 && c <= 0x9FFF) ||
+    (c >= 0xF900 && c <= 0xFAFF) ||
+    (c >= 0xAC00 && c <= 0xD7AF) ||
+    (c >= 0x1100 && c <= 0x11FF) ||
+    (c >= 0xFF66 && c <= 0xFF9F) ||
+    (c >= 0x20000 && c <= 0x3FFFF)
 }
 
-fn is_separator(c: Char) -> Bool {
-  c <= ' ' ||
-    (c >= '!' && c <= '/') ||
-    (c >= ':' && c <= '@') ||
-    (c >= '[' && c <= '`') ||
-    (c >= '{' && c <= '\u{BF}') ||
-    (c >= '\u{2000}' && c <= '\u{206F}') ||
-    (c >= '\u{3000}' && c <= '\u{303F}') ||
-    c == '\u{30FB}' ||
-    (c >= '\u{FF01}' && c <= '\u{FF0F}') ||
-    (c >= '\u{FF1A}' && c <= '\u{FF20}') ||
-    (c >= '\u{FF3B}' && c <= '\u{FF40}') ||
-    (c >= '\u{FF5B}' && c <= '\u{FF65}')
-}
-
-fn emit_cjk(out: Array[String], run: Array[String], bigram: Bool) -> Array[String] {
-  let mut acc = out
-  for i in 0..<run.len() {
-    acc = acc.push(run[i])
-    if bigram && i + 1 < run.len() { acc = acc.push(run[i] + run[i + 1]) }
-  }
-  acc
+fn is_separator(c: Int) -> Bool {
+  c <= ' '.to_int() ||
+    (c >= '!'.to_int() && c <= '/'.to_int()) ||
+    (c >= ':'.to_int() && c <= '@'.to_int()) ||
+    (c >= '['.to_int() && c <= '`'.to_int()) ||
+    (c >= '{'.to_int() && c <= 0xBF) ||
+    (c >= 0x2000 && c <= 0x206F) ||
+    (c >= 0x3000 && c <= 0x303F) ||
+    c == 0x30FB ||
+    (c >= 0xFF01 && c <= 0xFF0F) ||
+    (c >= 0xFF1A && c <= 0xFF20) ||
+    (c >= 0xFF3B && c <= 0xFF40) ||
+    (c >= 0xFF5B && c <= 0xFF65)
 }
 
 pub fn tokenize(text: String, analyzer: Analyzer) -> Array[String] {
@@ -1398,12 +1539,12 @@ pub fn tokenize(text: String, analyzer: Analyzer) -> Array[String] {
     Whitespace => {
       let mut out: Array[String] = []
       for w in lower.split_whitespace() {
-        let cs = w.chars().collect()
+        let cs = codepoints(chunk_source(w))
         let mut a = 0
         let mut b = cs.len()
         while a < b && is_separator(cs[a]) { a += 1 }
         while b > a && is_separator(cs[b - 1]) { b -= 1 }
-        if a < b { out = out.push(cs.slice(a, b).unwrap_or([]).iter().map(fn(c: Char) { c.to_string() }).collect().join("")) }
+        if a < b { out = out.push(w.substring(a, b).unwrap()) }
       }
       return out
     },
@@ -1411,40 +1552,36 @@ pub fn tokenize(text: String, analyzer: Analyzer) -> Array[String] {
     Unigram => false,
   }
   let mut out: Array[String] = []
-  let mut word: Array[String] = []
-  let mut run: Array[String] = []
-  for c in lower.chars() {
-    if is_cjk(c) {
-      if !word.is_empty() {
-        out = out.push(word.join(""))
-        word = []
+  // Track byte boundaries in the lowercased string. Reuse the preceding
+  // unigram so a CJK pair is emitted just before its second character.
+  let data = utf8_data(lower)
+  let mut word = -1
+  let mut prev = ""
+  let mut i = 0
+  while i < data.len() {
+    let width = scalar_width(data[i])
+    let c = scalar_at(data, i, width)
+    let cjk = is_cjk(c)
+    if cjk || is_separator(c) {
+      if word >= 0 {
+        out = out.push(utf8_span(data, word, i))
+        word = -1
       }
-      run = run.push(c.to_string())
-    } else {
-      if !run.is_empty() {
-        for i in 0..<run.len() {
-          out = out.push(run[i])
-          if bigram && i + 1 < run.len() { out = out.push(run[i] + run[i + 1]) }
-        }
-        run = []
-      }
-      if is_separator(c) {
-        if !word.is_empty() {
-          out = out.push(word.join(""))
-          word = []
-        }
+      if cjk {
+        let current = c.to_char().unwrap().to_string()
+        if bigram && !prev.is_empty() { out = out.push(prev + current) }
+        out = out.push(current)
+        prev = current
       } else {
-        word = word.push(c.to_string())
+        prev = ""
       }
+    } else if word < 0 {
+      word = i
+      prev = ""
     }
+    i += width
   }
-  if !word.is_empty() { out = out.push(word.join("")) }
-  if !run.is_empty() {
-    for i in 0..<run.len() {
-      out = out.push(run[i])
-      if bigram && i + 1 < run.len() { out = out.push(run[i] + run[i + 1]) }
-    }
-  }
+  if word >= 0 { out = out.push(utf8_span(data, word, i)) }
   out
 }
 

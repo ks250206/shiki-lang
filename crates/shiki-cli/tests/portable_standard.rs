@@ -331,6 +331,33 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
+fn portable_cron_vector_cache_template_and_lossless_xml_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        include_str!("fixtures/stdlib_roundtrip.shiki"),
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm-gc", "wasm", "js"] {
+        // The generic TtlCache impl needs Stage 2 on WasmGC.
+        if !stage2_available() && target != "interpreter" {
+            continue;
+        }
+        let output = shiki_command()
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"ok\n", "{target}");
+    }
+}
+
+#[test]
 fn portable_xml_parse_options_agree() {
     let dir = tempdir().unwrap();
     fs::write(

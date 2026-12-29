@@ -790,13 +790,20 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         ),
         // Keep the dependency-free Bytes namespace in the interpreter.
         // Native Core needs the byte provider for these two primitives.
-        "std.xml" | "std.ini" | "std.expr" | "std.markdown" => {
+        "std.xml" | "std.ini" | "std.expr" | "std.markdown" | "std.vector" | "std.template" => {
             type Slot = std::sync::OnceLock<String>;
-            static SOURCES: [Slot; 4] = [const { Slot::new() }; 4];
-            let slot = ["std.xml", "std.ini", "std.expr", "std.markdown"]
-                .iter()
-                .position(|name| *name == key)
-                .unwrap();
+            static SOURCES: [Slot; 6] = [const { Slot::new() }; 6];
+            let slot = [
+                "std.xml",
+                "std.ini",
+                "std.expr",
+                "std.markdown",
+                "std.vector",
+                "std.template",
+            ]
+            .iter()
+            .position(|name| *name == key)
+            .unwrap();
             SOURCES[slot].get_or_init(|| {
                 patched(
                     key,
@@ -3065,6 +3072,7 @@ mod tests {
         "std.serde",
         "std.sparse",
         "std.sync",
+        "std.template",
         "std.text",
         "std.tiff",
         "std.time",
@@ -3072,6 +3080,7 @@ mod tests {
         "std.ulid",
         "std.url",
         "std.uuid",
+        "std.vector",
         "std.web",
         "std.webformat",
         "std.xml",
