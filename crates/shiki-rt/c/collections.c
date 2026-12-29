@@ -23,6 +23,8 @@ typedef struct {
   double x, y;
   int64_t b;
 } AdReplay;
+#if !defined(SHIKI_NO_AD_PRODUCT) && !defined(SHIKI_COMPILER_NUMBERS)
+#define SHIKI_AD_PRODUCT
 // First-order matrix products keep one adjoint per output. Copy the
 // primals and parent indices together so the operands can go out of scope.
 typedef struct {
@@ -34,8 +36,11 @@ typedef struct AdProduct {
   size_t end, rows, inner, cols;
   AdLane lanes[];
 } AdProduct;
+#endif
 struct AdTape {
+#ifdef SHIKI_AD_PRODUCT
   AdProduct *products;
+#endif
   Frame *owner;
   void *nodes;
   size_t n, inputs, capacity;
@@ -53,11 +58,13 @@ static const char ad_unsupported[] =
     "unsupported operation on a differentiated F64; use stop_gradient() to detach";
 
 static void ad_free(Frame *f, struct AdTape *t) {
+#ifdef SHIKI_AD_PRODUCT
   while (t->products) {
     AdProduct *product = t->products;
     t->products = product->next;
     free(product);
   }
+#endif
   while (t->children) {
     struct AdTape *child = t->children;
     t->children = child->next;
@@ -556,33 +563,52 @@ static const char *ad_pullback(struct AdTape *t) {
   return NULL;
 }
 
-// Match the scalar tape's traversal exactly: increasing output index,
-// decreasing inner index, left parent before right (including A == B).
+#ifdef SHIKI_AD_PRODUCT
+// Match Product::pullback: finish each F64 dot before accumulating it into
+// a possibly shared parent. A reachable zero still propagates singularities.
 static const char *ad_product_reverse(struct AdTape *t, const AdProduct *p) {
   const AdLane *right = p->lanes + p->rows * p->inner;
-  for (size_t i = 0; i < p->rows * p->cols; ++i) {
-    const AdNode *g = ad_node(t, p->end - i);
-    if (!g->reachable) continue;
-    const AdLane *row = p->lanes + (i / p->cols) * p->inner;
-    const AdLane *col = right + (i % p->cols) * p->inner;
-    for (size_t k = p->inner; k-- > 0;) {
-      AdLane a = row[k], b = col[k];
-      if (a.parent) {
-        AdNode *x = ad_node(t, a.parent);
-        x->reachable = 1;
-        x->adjoint += g->adjoint * b.value;
-        if (!isfinite(x->adjoint)) return ad_nonfinite;
+  const AdNode *g = ad_node(t, p->end + 1 - p->rows * p->cols);
+  for (size_t i = 0; i < p->rows; ++i) {
+    const AdNode *row = g + i * p->cols;
+    size_t j = 0;
+    while (j < p->cols && !row[j].reachable) ++j;
+    if (j == p->cols) continue;
+    for (size_t k = 0; k < p->inner; ++k) {
+      U id = p->lanes[i * p->inner + k].parent;
+      if (!id) continue;
+      double delta = 0;
+      for (size_t col = j; col < p->cols; ++col)
+        if (row[col].reachable)
+          delta += row[col].adjoint * right[col * p->inner + k].value;
+      AdNode *a = ad_node(t, id);
+      a->reachable = 1;
+      a->adjoint += delta;
+      if (!isfinite(a->adjoint)) return ad_nonfinite;
+    }
+  }
+  for (size_t j = 0; j < p->cols; ++j) {
+    size_t i = 0;
+    while (i < p->rows && !g[i * p->cols + j].reachable) ++i;
+    if (i == p->rows) continue;
+    for (size_t k = 0; k < p->inner; ++k) {
+      U id = right[j * p->inner + k].parent;
+      if (!id) continue;
+      double delta = 0;
+      for (size_t row = i; row < p->rows; ++row) {
+        const AdNode *x = g + row * p->cols + j;
+        if (x->reachable)
+          delta += p->lanes[row * p->inner + k].value * x->adjoint;
       }
-      if (b.parent) {
-        AdNode *x = ad_node(t, b.parent);
-        x->reachable = 1;
-        x->adjoint += g->adjoint * a.value;
-        if (!isfinite(x->adjoint)) return ad_nonfinite;
-      }
+      AdNode *b = ad_node(t, id);
+      b->reachable = 1;
+      b->adjoint += delta;
+      if (!isfinite(b->adjoint)) return ad_nonfinite;
     }
   }
   return NULL;
 }
+#endif
 
 static const char *ad_reverse(struct AdTape *t, int second, double seed) {
   AdHvpNode *hvp = second ? t->nodes : NULL;
@@ -591,8 +617,11 @@ static const char *ad_reverse(struct AdTape *t, int second, double seed) {
   ad_node(t, t->root)->adjoint = 1;
   if (hvp) hvp[t->root].second = seed;
   struct AdTape *child = t->children;
+#ifdef SHIKI_AD_PRODUCT
   AdProduct *product = t->products;
+#endif
   for (size_t k = t->n; k > t->inputs; k--) {
+#ifdef SHIKI_AD_PRODUCT
     if (product && k == product->end) {
       const char *bad = ad_product_reverse(t, product);
       if (bad) return bad;
@@ -600,6 +629,7 @@ static const char *ad_reverse(struct AdTape *t, int second, double seed) {
       product = product->next;
       continue;
     }
+#endif
     if (child && k == child->offset + ad_outputs(child)) {
       const char *bad = ad_pullback(child);
       if (bad) return bad;
@@ -1103,6 +1133,7 @@ static U ad_reduce(Context *ctx, Frame *f, const Site *s, U kind, Slot a,
   return 0;
 }
 
+#ifdef SHIKI_AD_PRODUCT
 // A fully tracked operand makes every output active. Leave partially
 // tracked products, nested differentiation and HVP on the scalar path.
 static int ad_all_tracked(Slot a) {
@@ -1131,7 +1162,7 @@ static U ad_product(Context *ctx, Frame *f, const Site *s, const char *name,
   *p = (AdProduct){t->products, t->n, rows, inner, cols};
   t->products = p;
   int format = tensor_format(name);
-  // Pack B transposed once so both passes walk two contiguous vectors.
+  // Pack B transposed so forward dots walk two contiguous vectors.
   AdLane *right = p->lanes + a.u.len;
   for (size_t i = 0; i < a.u.len; ++i) {
     Slot x = logical_field(a, i);
@@ -1150,7 +1181,7 @@ static U ad_product(Context *ctx, Frame *f, const Site *s, const char *name,
     Slot z = ad_real(value);
     ad_round_lane(&z, format);
     if (!isfinite(ad_float(z))) t->error = ad_nonfinite;
-    z.inner = (U)(p->end - i);
+    z.inner = (U)(p->end - count + 1 + i);
     h->fields[i] = z;
   }
   h->depth = 1;
@@ -1160,6 +1191,8 @@ static U ad_product(Context *ctx, Frame *f, const Site *s, const char *name,
   return 0;
 }
 
+#endif
+
 static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
                    const char *name, size_t count, size_t cols,
                    Slot a, Slot b, Slot *out) {
@@ -1167,15 +1200,18 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
   if (kind == TENSOR_MATMUL || kind == TENSOR_TRANSPOSE)
     tensor_axes((const char *)(intptr_t)a.word, axes);
   int format = tensor_format(name);
+#ifdef SHIKI_AD_PRODUCT
   struct AdTape *t = f->chunk->tape;
-  // Budget output IDs and saved operands separately, as in the interpreter.
-  // Fall back for skinny products that can still fit on the scalar tape.
   if (kind == TENSOR_MATMUL && t && !t->parent && t->mode != 3 && !t->error &&
-      count && axes[1] && t->n - t->inputs + count <= 262144 &&
-      t->saved + a.u.len + b.u.len <= 1048576 &&
-      (ad_all_tracked(a) || ad_all_tracked(b)))
-    return ad_product(ctx, f, s, name, axes[0], axes[1], cols, a, b, out);
-  int narrow = format == REAL_F32, packed = !t;
+      count && axes[1] && (ad_all_tracked(a) || ad_all_tracked(b))) {
+    if (t->n - t->inputs + count <= 262144 &&
+        t->saved + a.u.len + b.u.len <= 1048576)
+      return ad_product(ctx, f, s, name, axes[0], axes[1], cols, a, b, out);
+    // Still compute the primal, but never resume recording on this tape.
+    t->error = ad_limit;
+  }
+#endif
+  int narrow = format == REAL_F32, packed = !f->chunk->tape;
   int tracked = 0, nonfinite = 0;
   Header *h = allocate(f, count, packed ? (narrow ? 4 : 8) : sizeof(Slot));
   if (!h) return report(ctx, s, 7, "allocation failed");
