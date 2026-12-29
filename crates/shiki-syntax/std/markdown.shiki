@@ -17,13 +17,13 @@ fn is_ordered_item(line: String) -> Option[String] {
     Some(c) if c >= '0' && c <= '9' => (),
     _ => return None,
   }
-  let cs = line.chars().collect()
+  let cs = Bytes.utf8(line).unwrap()
   let mut i = 1
-  while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' { i += 1 }
+  while i < cs.len() && cs[i] >= 48 && cs[i] <= 57 { i += 1 }
   if i + 1 >= cs.len() {
     return None
   }
-  if cs[i] == '.' && cs[i + 1] == ' ' {
+  if cs[i] == 46 && cs[i + 1] == 32 {
     Some(line.substring(i + 2, line.len()).unwrap_or("").trim())
   } else {
     None
@@ -106,7 +106,8 @@ pub fn parse(source: String) -> Result[Array[Block], String] {
       }
       blocks = blocks.push(OrderedList(items))
     } else {
-      let mut p_lines: Array[String] = []
+      let mut p_lines: Array[String] = [trimmed]
+      i += 1
       while i < lines.len() {
         let t = lines[i].trim()
         if t.is_empty() || t.starts_with("```") || t.starts_with("#") || t.starts_with(">") || t.starts_with("- ") || t.starts_with("* ") || t == "---" || t == "***" || t == "___" || is_ordered_item(t).is_some() {
@@ -123,8 +124,7 @@ pub fn parse(source: String) -> Result[Array[Block], String] {
 
 fn safe_url(raw: String) -> Bool {
   let u = raw.trim()
-  for c in u.chars().collect() {
-    let code = c.to_int()
+  for code in Bytes.utf8(u).unwrap() {
     if code < 32 || code == 127 {
       return false
     }
@@ -132,16 +132,33 @@ fn safe_url(raw: String) -> Bool {
   u.starts_with("https://") || u.starts_with("http://") || (u.starts_with("/") && !u.starts_with("//") && !u.contains("\\"))
 }
 
-fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end {
+// Only bounded ASCII inputs use scalar-indexed substring. Otherwise
+// decode just this range, whose ASCII delimiters ensure UTF-8 boundaries.
+fn span(s: String, data: Array[Int], short: Bool, start: Int, end: Int) -> String {
+  if start == end {
     return ""
   }
-  if is_ascii {
-    return src.substring(start, end).unwrap_or("")
+  if short {
+    return s.substring(start, end).unwrap()
   }
-  let mut out = ""
-  for k in start..<end { out = out + cs[k].to_string() }
-  out
+  Bytes.from_utf8(data.slice(start, end).unwrap()).unwrap()
+}
+
+fn escaped(text: String, plain: Bool) -> String {
+  if plain { text } else { html.escape(text) }
+}
+
+// Every inline marker is ASCII. Only the text actually emitted and the
+// scalar immediately adjacent to an emphasis delimiter need decoding.
+fn neighbor(cs: Array[Int], i: Int) -> Char {
+  if cs[i] < 128 {
+    return cs[i].to_char().unwrap()
+  }
+  let mut start = i
+  while cs[start] < 192 { start -= 1 }
+  let mut end = i + 1
+  while end < cs.len() && cs[end] >= 128 && cs[end] < 192 { end += 1 }
+  Bytes.from_utf8(cs.slice(start, end).unwrap()).unwrap().get(0).unwrap()
 }
 
 // Render inline Markdown (`code`, **bold**, *italic*, __bold__, _italic_,
@@ -164,47 +181,47 @@ fn wrap(tag: String, body: String, plain: Bool, depth: Int) -> String {
 
 // A `*` or `**` run opens emphasis only before a non-space character and
 // closes it only after one, so `a * b * c` stays literal.
-fn star_closes(cs: Array[Char], close: Int) -> Bool { close > 0 && !cs[close - 1].is_whitespace() }
+fn star_closes(cs: Array[Int], close: Int) -> Bool { close > 0 && !neighbor(cs, close - 1).is_whitespace() }
 
-fn star_opens(cs: Array[Char], i: Int, width: Int) -> Bool {
-  i + width < cs.len() && !cs[i + width].is_whitespace()
+fn star_opens(cs: Array[Int], i: Int, width: Int) -> Bool {
+  i + width < cs.len() && !neighbor(cs, i + width).is_whitespace()
 }
 
-fn is_ascii_punctuation(c: Char) -> Bool {
-  (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+fn is_ascii_punctuation(c: Int) -> Bool {
+  (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
 }
 
 // An underscore delimits emphasis only at a word boundary, so snake_case
 // words stay as written (CommonMark's intraword rule).
-fn underscore_opens(cs: Array[Char], i: Int, width: Int) -> Bool {
-  (i == 0 || !cs[i - 1].is_alphanumeric()) && i + width < cs.len() && !cs[i + width].is_whitespace()
+fn underscore_opens(cs: Array[Int], i: Int, width: Int) -> Bool {
+  (i == 0 || !neighbor(cs, i - 1).is_alphanumeric()) && i + width < cs.len() && !neighbor(cs, i + width).is_whitespace()
 }
 
-fn underscore_run(cs: Array[Char], i: Int, width: Int) -> Bool {
+fn underscore_run(cs: Array[Int], i: Int, width: Int) -> Bool {
   if width == 2 {
-    i + 1 < cs.len() && cs[i] == '_' && cs[i + 1] == '_'
+    i + 1 < cs.len() && cs[i] == 95 && cs[i + 1] == 95
   } else {
-    cs[i] == '_' && (i + 1 >= cs.len() || cs[i + 1] != '_')
+    cs[i] == 95 && (i + 1 >= cs.len() || cs[i + 1] != 95)
   }
 }
 
 // Pairs each closing `_` or `__` run with the nearest open run before it, as
 // CommonMark's delimiter stack does, in one pass: `_a _b_` emphasizes only
 // `b`. The entry of an opening run is the index of its closing run, or -1.
-fn underscore_pairs(cs: Array[Char], width: Int) -> Array[Int] {
+fn underscore_pairs(cs: Array[Int], width: Int) -> Array[Int] {
   let n = cs.len()
   let mut pairs = Array.filled(n, -1)
   let mut stack = Array.filled(n, 0)
   let mut depth = 0
   let mut i = 0
   while i < n {
-    if cs[i] == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
+    if cs[i] == 92 && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
       i += 2
-    } else if cs[i] == '`' {
-      let close = find_char(cs, i + 1, '`')
+    } else if cs[i] == 96 {
+      let close = find_char(cs, i + 1, 96)
       if close >= 0 { i = close + 1 } else { i += 1 }
-    } else if underscore_run(cs, i, width) {
-      let closes = i > 0 && !cs[i - 1].is_whitespace() && (i + width == n || !cs[i + width].is_alphanumeric())
+    } else if cs[i] == 95 && underscore_run(cs, i, width) {
+      let closes = i > 0 && !neighbor(cs, i - 1).is_whitespace() && (i + width == n || !neighbor(cs, i + width).is_alphanumeric())
       if closes && depth > 0 && i > stack[depth - 1] + width {
         depth -= 1
         pairs[stack[depth]] = i
@@ -222,25 +239,25 @@ fn underscore_pairs(cs: Array[Char], width: Int) -> Array[Int] {
 
 // Find the next valid closing `*`, `**`, or `***` run while skipping backslash
 // escapes and inline code spans.
-fn find_star_close(cs: Array[Char], from: Int, width: Int) -> Int {
+fn find_star_close(cs: Array[Int], from: Int, width: Int) -> Int {
   let n = cs.len()
   let mut i = from
   while i + width <= n {
-    if cs[i] == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
+    if cs[i] == 92 && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
       i += 2
       continue
     }
-    if cs[i] == '`' {
-      let close = find_char(cs, i + 1, '`')
+    if cs[i] == 96 {
+      let close = find_char(cs, i + 1, 96)
       if close >= 0 {
         i = close + 1
         continue
       }
     }
-    if cs[i] == '*' && star_closes(cs, i) {
+    if cs[i] == 42 && star_closes(cs, i) {
       let mut ok = true
       for k in 1..<width {
-        if cs[i + k] != '*' {
+        if cs[i + k] != 42 {
           ok = false
           break
         }
@@ -256,27 +273,27 @@ fn find_star_close(cs: Array[Char], from: Int, width: Int) -> Int {
 
 // Find the closing `]` of `[label](...)` without crossing nested `[` or a `]`
 // that is not immediately followed by `(`.
-fn find_link_label_end(cs: Array[Char], from: Int, last_tick: Int) -> Int {
+fn find_link_label_end(cs: Array[Int], from: Int, last_tick: Int) -> Int {
   let n = cs.len()
   let mut i = from
   while i < n {
     let c = cs[i]
-    if c == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
+    if c == 92 && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
       i += 2
       continue
     }
-    if c == '`' && i < last_tick {
-      let close = find_char(cs, i + 1, '`')
+    if c == 96 && i < last_tick {
+      let close = find_char(cs, i + 1, 96)
       if close >= 0 {
         i = close + 1
         continue
       }
     }
-    if c == '[' {
+    if c == 91 {
       return -1
     }
-    if c == ']' {
-      return if i + 1 < n && cs[i + 1] == '(' { i } else { -1 }
+    if c == 93 {
+      return if i + 1 < n && cs[i + 1] == 40 { i } else { -1 }
     }
     i += 1
   }
@@ -285,7 +302,7 @@ fn find_link_label_end(cs: Array[Char], from: Int, last_tick: Int) -> Int {
 
 // Match each `(` with its balanced closing `)` on the same line in one O(n) pass,
 // so link/image destinations resolve in O(1) even for unclosed `[a](` repeats (#334).
-fn match_parens(cs: Array[Char]) -> Array[Int] {
+fn match_parens(cs: Array[Int]) -> Array[Int] {
   let n = cs.len()
   let mut pairs = Array.filled(n, -1)
   let mut stack = Array.filled(n, 0)
@@ -293,19 +310,19 @@ fn match_parens(cs: Array[Char]) -> Array[Int] {
   let mut i = 0
   while i < n {
     let c = cs[i]
-    if c == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
+    if c == 92 && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
       i += 2
-    } else if c == '(' {
+    } else if c == 40 {
       stack[depth] = i
       depth += 1
       i += 1
-    } else if c == ')' {
+    } else if c == 41 {
       if depth > 0 {
         depth -= 1
         pairs[stack[depth]] = i
       }
       i += 1
-    } else if c == '\n' || c == '\r' {
+    } else if c == 10 || c == 13 {
       depth = 0
       i += 1
     } else {
@@ -320,26 +337,28 @@ fn inline(text: String, plain: Bool, depth: Int) -> String {
   if !text.contains("`") && !text.contains("*") && !text.contains("[") && !text.contains("_") && !text.contains("\\") {
     return if plain { text } else { html.escape(text) }
   }
-  let esc = fn(t: String) { if plain { t } else { html.escape(t) } }
-  let is_ascii = text.len() == text.byte_len()
-  let cs = text.chars().collect()
+  let cs = Bytes.utf8(text).unwrap()
+  let short = cs.len() <= 96 && text.is_ascii()
   let n = cs.len()
   let mut i = 0
   let mut out: Array[String] = []
+  // Only long runs spill. A deque keeps appending full blocks cheap
+  // even when the backend cannot reuse the array across branches.
+  let mut chunks: Deque[String] = Deque.new()
   let mut no_tick = false
   let mut no_bold_em = false
   let mut no_strong = false
   let mut no_em = false
   let has_under = text.contains("_")
   let under = if has_under { underscore_pairs(cs, 1) } else { [] }
-  let double_under = if has_under { underscore_pairs(cs, 2) } else { [] }
-  let has_link_dest = text.contains("](") && text.contains(")")
+  let double_under = if has_under && text.contains("__") { underscore_pairs(cs, 2) } else { [] }
+  let has_link_dest = text.contains("[") && text.contains("](") && text.contains(")")
   let paren_match = if has_link_dest { match_parens(cs) } else { [] }
   let mut last_tick = -1
   if text.contains("`") {
     let mut k = n - 1
     while k >= 0 {
-      if cs[k] == '`' {
+      if cs[k] == 96 {
         last_tick = k
         break
       }
@@ -348,102 +367,113 @@ fn inline(text: String, plain: Bool, depth: Int) -> String {
   }
   while i < n {
     let c = cs[i]
-    if c == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
+    if c == 92 && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
       // A backslash escape keeps the next character literal.
-      out = out.push(esc(cs[i + 1].to_string()))
+      out = out.push(escaped(cs[i + 1].to_char().unwrap().to_string(), plain))
       i += 2
-    } else if c == '`' && !no_tick {
-      let close = find_char(cs, i + 1, '`')
+    } else if c == 96 && !no_tick {
+      let close = find_char(cs, i + 1, 96)
       if close < 0 {
         no_tick = true
         out = out.push("`")
         i += 1
       } else {
-        out = out.push(wrap("code", slice_text(text, is_ascii, cs, i + 1, close), plain, depth))
+        out = out.push(wrap("code", span(text, cs, short, i + 1, close), plain, depth))
         i = close + 1
       }
-    } else if c == '*' && i + 2 < n && cs[i + 1] == '*' && cs[i + 2] == '*' && !no_bold_em && star_opens(cs, i, 3) && find_star_close(cs, i + 3, 3) > i + 3 {
+    } else if c == 42 && i + 2 < n && cs[i + 1] == 42 && cs[i + 2] == 42 && !no_bold_em && star_opens(cs, i, 3) && find_star_close(cs, i + 3, 3) > i + 3 {
       let close = find_star_close(cs, i + 3, 3)
-      let body = slice_text(text, is_ascii, cs, i + 3, close)
-      let inner = if depth < 2 { inline(body, plain, depth + 2) } else { esc(body) }
+      let body = span(text, cs, short, i + 3, close)
+      let inner = if depth < 2 { inline(body, plain, depth + 2) } else { escaped(body, plain) }
       out = out.push(if plain { inner } else { "<strong><em>" + inner + "</em></strong>" })
       i = close + 3
-    } else if c == '*' && i + 1 < n && cs[i + 1] == '*' {
-      if c == '*' && i + 2 < n && cs[i + 2] == '*' && !no_bold_em && star_opens(cs, i, 3) { no_bold_em = true }
+    } else if c == 42 && i + 1 < n && cs[i + 1] == 42 {
+      if c == 42 && i + 2 < n && cs[i + 2] == 42 && !no_bold_em && star_opens(cs, i, 3) { no_bold_em = true }
       let close = if no_strong || !star_opens(cs, i, 2) { -1 } else { find_star_close(cs, i + 2, 2) }
       if close < 0 && !no_strong && star_opens(cs, i, 2) { no_strong = true }
       if close <= i + 2 {
         out = out.push("**")
         i += 2
       } else {
-        out = out.push(wrap("strong", slice_text(text, is_ascii, cs, i + 2, close), plain, depth))
+        out = out.push(wrap("strong", span(text, cs, short, i + 2, close), plain, depth))
         i = close + 2
       }
-    } else if c == '*' {
+    } else if c == 42 {
       let close = if no_em || !star_opens(cs, i, 1) { -1 } else { find_star_close(cs, i + 1, 1) }
       if close < 0 && !no_em && star_opens(cs, i, 1) { no_em = true }
       if close <= i + 1 {
         out = out.push("*")
         i += 1
       } else {
-        out = out.push(wrap("em", slice_text(text, is_ascii, cs, i + 1, close), plain, depth))
+        out = out.push(wrap("em", span(text, cs, short, i + 1, close), plain, depth))
         i = close + 1
       }
-    } else if c == '_' {
-      let width = if i + 1 < n && cs[i + 1] == '_' { 2 } else { 1 }
+    } else if c == 95 {
+      let width = if i + 1 < n && cs[i + 1] == 95 { 2 } else { 1 }
       let close = if width == 2 { double_under[i] } else { under[i] }
       if close < 0 {
         out = out.push(if width == 2 { "__" } else { "_" })
         i += width
       } else {
-        out = out.push(wrap(if width == 2 { "strong" } else { "em" }, slice_text(text, is_ascii, cs, i + width, close), plain, depth))
+        out = out.push(wrap(if width == 2 { "strong" } else { "em" }, span(text, cs, short, i + width, close), plain, depth))
         i = close + width
       }
-    } else if c == '!' && i + 1 < n && cs[i + 1] == '[' && has_link_dest {
+    } else if c == 33 && i + 1 < n && cs[i + 1] == 91 && has_link_dest {
       let mid = find_link_label_end(cs, i + 2, last_tick)
       let close = if mid < 0 { -1 } else { paren_match[mid + 1] }
       if close < 0 {
         out = out.push("!")
         i += 1
       } else {
-        let label = slice_text(text, is_ascii, cs, i + 2, mid)
-        let href = slice_text(text, is_ascii, cs, mid + 2, close).trim()
+        let label = span(text, cs, short, i + 2, mid)
+        let href = if plain { "" } else { span(text, cs, short, mid + 2, close).trim() }
         if !plain && safe_url(href) {
           out = out.push("<img src=\"" + html.escape(href) + "\" alt=\"" + html.escape(label) + "\">")
         } else {
-          out = out.push(esc(label))
+          out = out.push(escaped(label, plain))
         }
         i = close + 1
       }
-    } else if c == '[' && has_link_dest {
+    } else if c == 91 && has_link_dest {
       let mid = find_link_label_end(cs, i + 1, last_tick)
       let close = if mid < 0 { -1 } else { paren_match[mid + 1] }
       if close < 0 {
         out = out.push("[")
         i += 1
       } else {
-        let label = slice_text(text, is_ascii, cs, i + 1, mid)
-        let href = slice_text(text, is_ascii, cs, mid + 2, close).trim()
+        let label = span(text, cs, short, i + 1, mid)
+        let href = if plain { "" } else { span(text, cs, short, mid + 2, close).trim() }
         if !plain && safe_url(href) {
           out = out.push("<a href=\"" + html.escape(href) + "\">" + html.escape(label) + "</a>")
         } else {
-          out = out.push(esc(label))
+          out = out.push(escaped(label, plain))
         }
         i = close + 1
       }
     } else {
       let start = i
       i += 1
-      while i < n && cs[i] != '`' && cs[i] != '*' && cs[i] != '[' && cs[i] != '_' && cs[i] != '\\' && !(cs[i] == '!' && i + 1 < n && cs[i + 1] == '[') {
+      while i < n {
+        let b = cs[i]
+        if b == 96 || b == 42 || b == 91 || b == 95 || b == 92 || (b == 33 && i + 1 < n && cs[i + 1] == 91) { break }
         i += 1
       }
-      out = out.push(esc(slice_text(text, is_ascii, cs, start, i)))
+      out = out.push(escaped(span(text, cs, short, start, i), plain))
+    }
+    // Bound the active array on backends that copy across branches.
+    if out.len() >= 128 {
+      chunks = chunks.push_back(out.join(""))
+      out = []
     }
   }
-  out.join("")
+  if chunks.is_empty() {
+    return out.join("")
+  }
+  chunks = chunks.push_back(out.join(""))
+  chunks.iter().collect().join("")
 }
 
-fn find_char(cs: Array[Char], from: Int, c: Char) -> Int {
+fn find_char(cs: Array[Int], from: Int, c: Int) -> Int {
   let n = cs.len()
   let mut i = from
   while i < n {
@@ -485,21 +515,21 @@ pub fn to_html(source: String) -> Result[String, String] {
 
 pub fn to_plain_text(source: String) -> Result[String, String] {
   let blocks = parse(source)?
-  let mut parts: Deque[String] = Deque.new()
+  let mut parts: Array[String] = []
   for b in blocks {
     match b {
-      Heading(_, t) => { parts = parts.push_back(plain_inline(t)) },
-      Paragraph(t) => { parts = parts.push_back(plain_inline(t)) },
-      CodeBlock(_, c) => { parts = parts.push_back(c) },
-      Quote(t) => { parts = parts.push_back(plain_inline(t)) },
+      Heading(_, t) => { parts = parts.push(plain_inline(t)) },
+      Paragraph(t) => { parts = parts.push(plain_inline(t)) },
+      CodeBlock(_, c) => { parts = parts.push(c) },
+      Quote(t) => { parts = parts.push(plain_inline(t)) },
       BulletList(items) => {
-        for x in items { parts = parts.push_back(plain_inline(x)) }
+        for x in items { parts = parts.push(plain_inline(x)) }
       },
       OrderedList(items) => {
-        for x in items { parts = parts.push_back(plain_inline(x)) }
+        for x in items { parts = parts.push(plain_inline(x)) }
       },
       ThematicBreak => (),
     }
   }
-  Ok(parts.iter().collect().join("\n"))
+  Ok(parts.join("\n"))
 }

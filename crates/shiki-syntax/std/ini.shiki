@@ -35,89 +35,90 @@ fn valid_ini_key(key: String) -> Bool {
   true
 }
 
-// Single-pass left-to-right escape decoder for quoted INI values (#352).
-fn unquote_value(raw: String) -> Result[String, String] {
-  let s = raw.trim()
-  if s.starts_with("\"") {
-    let cs = s.chars().collect()
-    let mut out = ""
-    let mut i = 1
-    while i < cs.len() {
-      let c = cs[i]
-      if c == '"' {
-        if i == cs.len() - 1 {
-          return Ok(out)
-        }
-        return Err("unexpected characters after closing quote in INI value")
-      }
-      if c == '\\' {
-        if i + 1 >= cs.len() {
-          return Err("unterminated escape sequence in INI value")
-        }
-        let esc = cs[i + 1]
-        if esc == '\\' { out = out + "\\" }
-        else if esc == '"' { out = out + "\"" }
-        else if esc == 'n' { out = out + "\n" }
-        else if esc == 'r' { out = out + "\r" }
-        else if esc == 't' { out = out + "\t" }
-        else { out = out + "\\" + esc.to_string() }
-        i += 2
-      } else {
-        out = out + c.to_string()
-        i += 1
-      }
-    }
-    return Err("unterminated double-quoted INI value")
+// Only bounded ASCII inputs use scalar-indexed substring. Otherwise
+// decode just this range, whose ASCII delimiters ensure UTF-8 boundaries.
+fn span(s: String, data: Array[Int], short: Bool, start: Int, end: Int) -> String {
+  if start == end {
+    return ""
   }
-  if s.starts_with("'") {
-    let cs = s.chars().collect()
-    let mut out = ""
-    let mut i = 1
-    while i < cs.len() {
-      let c = cs[i]
-      if c == '\'' {
-        if i == cs.len() - 1 {
-          return Ok(out)
-        }
-        return Err("unexpected characters after closing quote in INI value")
-      }
-      out = out + c.to_string()
-      i += 1
-    }
-    return Err("unterminated single-quoted INI value")
+  if short {
+    return s.substring(start, end).unwrap()
   }
-  Ok(s)
+  Bytes.from_utf8(data.slice(start, end).unwrap()).unwrap()
 }
 
-fn strip_inline_comment(raw: String) -> String {
-  let cs = raw.chars().collect()
-  let mut in_single = false
-  let mut in_double = false
-  let mut i = 0
-  while i < cs.len() {
-    let c = cs[i]
-    if in_double {
-      if c == '\\' {
+// A comment marker needs a preceding blank (or the start of the
+// value). Quoted spans inside unquoted values also shield markers.
+fn value_span(s: String, data: Array[Int], short: Bool, start: Int) -> String {
+  let mut quote = 0
+  let mut i = start
+  while i < data.len() {
+    let c = data[i]
+    if quote != 0 {
+      if quote == 34 && c == 92 {
         i += 2
         continue
       }
-      if c == '"' { in_double = false }
-    } else if in_single {
-      if c == '\'' { in_single = false }
-    } else {
-      if c == '"' {
-        in_double = true
-      } else if c == '\'' {
-        in_single = true
-      } else if c == ';' || c == '#' {
-        if i == 0 || cs[i - 1] == ' ' || cs[i - 1] == '\t' {
-          return raw.substring(0, i).unwrap_or("").trim()
-        }
-      }
+      if c == quote { quote = 0 }
+    } else if c == 34 || c == 39 {
+      quote = c
+    } else if (c == 59 || c == 35) && (i == start || data[i - 1] == 32 || data[i - 1] == 9) {
+      return span(s, data, short, start, i).trim()
     }
     i += 1
   }
-  raw.trim()
+  span(s, data, short, start, i.min(data.len())).trim()
+}
+
+fn unquote_value(s: String) -> Result[String, String] {
+  if !s.starts_with("\"") && !s.starts_with("'") {
+    return Ok(s)
+  }
+  let data = Bytes.utf8(s)?
+  let short = data.len() <= 96 && s.is_ascii()
+  let quote = data[0]
+  let mut start = 1
+  let mut i = 1
+  let mut parts: Array[String] = []
+  while i < data.len() {
+    if data[i] == quote {
+      if i != data.len() - 1 {
+        return Err("unexpected characters after closing quote in INI value")
+      }
+      if start == 1 {
+        return Ok(span(s, data, short, start, i))
+      }
+      if start < i { parts = parts.push(span(s, data, short, start, i)) }
+      return Ok(parts.join(""))
+    }
+    if quote == 34 && data[i] == 92 {
+      if i + 1 == data.len() {
+        return Err("unterminated escape sequence in INI value")
+      }
+      let escaped = match data[i + 1] {
+        92 => "\\",
+        34 => "\"",
+        110 => "\n",
+        114 => "\r",
+        116 => "\t",
+        _ => "",
+      }
+      // Preserve unknown escapes verbatim in the current span.
+      if !escaped.is_empty() {
+        if start < i { parts = parts.push(span(s, data, short, start, i)) }
+        parts = parts.push(escaped)
+        start = i + 2
+      }
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  if quote == 34 {
+    Err("unterminated double-quoted INI value")
+  } else {
+    Err("unterminated single-quoted INI value")
+  }
 }
 
 fn upsert_kv(kvs: Array[(String, String)], key: String, val: String) -> Array[(String, String)] {
@@ -148,22 +149,41 @@ fn dedup_kvs(combined: Array[(String, String)]) -> Array[(String, String)] {
   if n <= 1 {
     return combined
   }
-  let final_vals = combined.iter().to_sorted_map()
+  // Avoid constructing a map for small sections.
+  if n <= 8 {
+    let mut out: Array[(String, String)] = []
+    for pair in combined {
+      let mut i = 0
+      while i < out.len() && out[i].0 != pair.0 { i += 1 }
+      if i == out.len() { out = out.push(pair) } else { out[i] = pair }
+    }
+    return out
+  }
+  let mut final_vals: Map[String, String] = Map.new()
+  for pair in combined {
+    final_vals = final_vals.insert(pair.0, pair.1)
+  }
   if final_vals.len() == n {
     return combined
   }
-  let first_pos = (0..<n).map(fn(i: Int) {
-    let idx = n - 1 - i
-    (combined[idx].0, idx)
-  }).to_sorted_map()
-  let ordered = first_pos.iter().collect().sort_by_key(fn(p: (String, Int)) { p.1 })
-  ordered.iter().map(fn(p: (String, Int)) { (p.0, final_vals.get(p.0).unwrap()) }).collect()
+  // Emit each key once, at its first position, with its last value.
+  let mut out: Array[(String, String)] = []
+  for pair in combined {
+    if let Some(value) = final_vals.get(pair.0) {
+      out = out.push((pair.0, value))
+      final_vals = final_vals.remove(pair.0)
+    }
+  }
+  out
 }
 
-fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, batch: Array[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
-  if batch.is_empty() && !create_if_empty {
+fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, pending: Deque[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
+  if pending.is_empty() && !create_if_empty {
     return entries
   }
+  // Direct traversal avoids allocating an iterator closure per entry.
+  let mut batch: Array[(String, String)] = []
+  for pair in pending { batch = batch.push(pair) }
   for i in 0..<entries.len() {
     if entries[i].0 == section {
       let mut out = entries
@@ -182,6 +202,7 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
   let mut entries: Array[(String, Array[(String, String)])] = []
   let mut current_section = ""
   let mut current_explicit = false
+  // The early exits below can prevent reuse of an appended array on WasmGC.
   let mut current_kvs: Deque[(String, String)] = Deque.new()
   let mut line_no = 0
   for raw_line in src.lines() {
@@ -190,39 +211,41 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
     if line.is_empty() || line.starts_with(";") || line.starts_with("#") {
       continue
     }
-    if line.starts_with("[") {
-      let close = line.find("]").ok_or("unterminated section header at line " + line_no.to_string())?
-      let name = line.substring(1, close).unwrap_or("").trim()
+    let data = Bytes.utf8(line)?
+    let short = data.len() <= 96 && line.is_ascii()
+    if data[0] == 91 {
+      let mut close = 1
+      while close < data.len() && data[close] != 93 { close += 1 }
+      if close == data.len() {
+        return Err("unterminated section header at line " + line_no.to_string())
+      }
+      let name = span(line, data, short, 1, close).trim()
       if name.is_empty() {
         return Err("empty section name at line " + line_no.to_string())
       }
-      let tail = strip_inline_comment(line.substring(close + 1, line.len()).unwrap_or(""))
-      if !tail.is_empty() {
+      if close + 1 < data.len() && !value_span(line, data, short, close + 1).is_empty() {
         return Err("unexpected trailing text after section header at line " + line_no.to_string())
       }
-      entries = merge_section_batch(entries, current_section, current_kvs.iter().collect(), current_explicit)
+      entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
       current_section = name
       current_explicit = true
       current_kvs = Deque.new()
       continue
     }
-    let eq_opt = line.find("=")
-    let colon_opt = line.find(":")
-    let sep = match (eq_opt, colon_opt) {
-      (Some(a), Some(b)) => if a < b { a } else { b },
-      (Some(a), None) => a,
-      (None, Some(b)) => b,
-      (None, None) => return Err("expected key=value at line " + line_no.to_string()),
+    let mut sep = 0
+    while sep < data.len() && data[sep] != 61 && data[sep] != 58 { sep += 1 }
+    if sep == data.len() {
+      return Err("expected key=value at line " + line_no.to_string())
     }
-    let key = line.substring(0, sep).unwrap_or("").trim()
+    let key = span(line, data, short, 0, sep).trim()
     if key.is_empty() {
       return Err("empty key at line " + line_no.to_string())
     }
-    let raw_val = strip_inline_comment(line.substring(sep + 1, line.len()).unwrap_or(""))
+    let raw_val = value_span(line, data, short, sep + 1)
     let val = unquote_value(raw_val)?
     current_kvs = current_kvs.push_back((key, val))
   }
-  entries = merge_section_batch(entries, current_section, current_kvs.iter().collect(), current_explicit)
+  entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
   Ok(IniDoc { entries: entries })
 }
 
@@ -298,25 +321,23 @@ impl IniDoc {
 
   // Always emits the root ("") section first so root keys round-trip reliably.
   pub fn to_string(self: Self) -> String {
-    let mut blocks: Array[String] = []
+    let mut lines: Array[String] = []
     for sec in self.entries {
-      if sec.0.is_empty() && !sec.1.is_empty() {
-        let mut lines: Array[String] = []
+      if sec.0.is_empty() {
         for pair in sec.1 {
           lines = lines.push(pair.0 + " = " + format_ini_value(pair.1))
         }
-        blocks = blocks.push(lines.join("\n"))
       }
     }
     for sec in self.entries {
       if !sec.0.is_empty() {
-        let mut lines: Array[String] = ["[" + sec.0 + "]"]
+        if !lines.is_empty() { lines = lines.push("") }
+        lines = lines.push("[" + sec.0 + "]")
         for pair in sec.1 {
           lines = lines.push(pair.0 + " = " + format_ini_value(pair.1))
         }
-        blocks = blocks.push(lines.join("\n"))
       }
     }
-    blocks.join("\n\n")
+    lines.join("\n")
   }
 }

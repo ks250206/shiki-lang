@@ -388,6 +388,12 @@ fn emoji_symbol_width(c: Char) -> Int {
 // two-column emoji presentation (`❤\u{FE0F}`).
 pub fn display_width(s: String) -> Int {
   let mut width = 0
+  if s.is_ascii() {
+    for c in s.chars() {
+      if c >= ' ' && c < '\u{7F}' { width += 1 }
+    }
+    return width
+  }
   let mut previous = ' '
   let mut previous_width = 0
   let mut joined = false
@@ -460,53 +466,58 @@ pub fn wrap_lines(s: String, max_width: Int) -> Result[Array[String], String] {
   if words.is_empty() {
     return Ok([])
   }
-  let mut lines: Deque[String] = Deque.new()
-  let mut cur_words = Deque.new().push_back(words[0])
-  let mut cur_w = display_width(words[0])
-  for i in 1..<words.len() {
-    let w = words[i]
-    let ww = display_width(w)
-    if cur_w + 1 + ww <= max_width {
-      cur_words = cur_words.push_back(w)
-      cur_w = cur_w + 1 + ww
+  let mut lines: Array[String] = []
+  let mut start = 0
+  let mut width = display_width(words[0])
+  for i in 1..=words.len() {
+    let w = if i == words.len() { 0 } else { display_width(words[i]) }
+    if i == words.len() || width + 1 + w > max_width {
+      let line = if i == start + 1 { words[start] } else { words.slice(start, i).unwrap().join(" ") }
+      lines = lines.push(line)
+      start = i
+      width = w
     } else {
-      lines = lines.push_back(cur_words.iter().collect().join(" "))
-      cur_words = Deque.new().push_back(w)
-      cur_w = ww
+      width += 1 + w
     }
   }
-  lines = lines.push_back(cur_words.iter().collect().join(" "))
-  Ok(lines.iter().collect())
+  Ok(lines)
 }
 
-// Levenshtein edit distance (bounded to prevent quadratic blowup).
+// Stream the longer input. Only the shorter side needs random access.
+// On ASCII input the byte length is the exact number of edit units.
 pub fn levenshtein(a: String, b: String) -> Result[Int, String] {
-  let ac0 = a.chars().collect()
-  let bc0 = b.chars().collect()
-  if ac0.len() * bc0.len() > 262144 {
+  let m = if a.is_ascii() { a.byte_len() } else { a.len() }
+  let n = if b.is_ascii() { b.byte_len() } else { b.len() }
+  if m * n > 262144 {
     return Err("levenshtein input too large")
   }
-  let (ac, bc) = if ac0.len() >= bc0.len() { (ac0, bc0) } else { (bc0, ac0) }
-  let m = ac.len()
-  let n = bc.len()
-  // Reuse two pre-allocated row buffers of length min(m, n) + 1.
-  let mut prev: Array[Int] = (0..=n).collect()
-  let mut cur: Array[Int] = (0..=n).map(fn(idx: Int) { 0 }).collect()
-  for i in 1..=m {
-    cur[0] = i
-    let ai = ac[i - 1]
-    for j in 1..=n {
-      let cost = if ai == bc[j - 1] { 0 } else { 1 }
-      let del = prev[j] + 1
-      let ins = cur[j - 1] + 1
-      let sub = prev[j - 1] + cost
-      cur[j] = del.min(ins).min(sub)
-    }
-    let tmp = prev
-    prev = cur
-    cur = tmp
+  if m == 0 || n == 0 {
+    return Ok(m + n)
   }
-  Ok(prev[n])
+  let longer = if m >= n { a } else { b }
+  let shorter = if m >= n { b } else { a }
+  let mut bc = Array.filled(m.min(n), ' ')
+  let mut i = 0
+  for c in shorter.chars() {
+    bc[i] = c
+    i += 1
+  }
+  // Overwrite the short row in place, saving the previous diagonal
+  // before replacing each cell. The left cell is already in this row.
+  let mut row: Array[Int] = (0..=bc.len()).collect()
+  i = 0
+  for ai in longer.chars() {
+    let mut diagonal = i
+    i += 1
+    row[0] = i
+    for j in 1..=bc.len() {
+      let above = row[j]
+      let cost = if ai == bc[j - 1] { 0 } else { 1 }
+      row[j] = (above.min(row[j - 1]) + 1).min(diagonal + cost)
+      diagonal = above
+    }
+  }
+  Ok(row[bc.len()])
 }
 
 pub fn similarity(a: String, b: String) -> Result[F64, String] {

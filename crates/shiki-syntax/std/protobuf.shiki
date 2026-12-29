@@ -142,7 +142,8 @@ pub fn decode_fields(data: Array[Int]) -> Result[Array[Field], String] {
     if out.len() >= max_fields() {
       return Err("too many protobuf fields")
     }
-    let (key, after) = read_varint(data, p)?
+    let first = data[p]
+    let (key, after) = if first >= 0 && first < 128 { (first, p + 1) } else { read_varint(data, p)? }
     if key < 0 || key > 4294967295 {
       return Err("invalid protobuf field key")
     }
@@ -177,27 +178,94 @@ pub fn decode_fields(data: Array[Int]) -> Result[Array[Field], String] {
   Ok(out)
 }
 
+fn varint_size(n: Int) -> Int {
+  if n < 0 {
+    return 10
+  }
+  let mut size = 1
+  let mut v = n
+  while v >= 128 {
+    size += 1
+    v = v >> 7
+  }
+  size
+}
+
 pub fn encode_fields(fields: Array[Field]) -> Result[Array[Int], String] {
-  let mut out: Array[Int] = []
+  // Size and validate in wire order before allocating the flat buffer.
+  // Appending payloads inside the field loop can copy the prefix on Wasm.
+  let mut size = 0
   for f in fields {
     if f.number < 1 || f.number > max_number() {
       return Err("invalid protobuf field number")
     }
-    match f.wire {
-      Varint(v) => { out = out.extend(varint_bytes(f.number << 3)).extend(varint_bytes(v)) },
-      Fixed64(v) => { out = out.extend(varint_bytes((f.number << 3) | 1)).extend(le(v, 8)) },
+    size += varint_size(f.number << 3)
+    size += match f.wire {
+      Varint(v) => varint_size(v),
+      Fixed64(_) => 8,
+      Fixed32(_) => 4,
       Len(b) => {
         for byte in b {
           if byte < 0 || byte > 255 {
             return Err("byte outside 0..255")
           }
         }
-        out = out.extend(varint_bytes((f.number << 3) | 2)).extend(varint_bytes(b.len())).extend(b)
+        varint_size(b.len()) + b.len()
       },
-      Fixed32(v) => { out = out.extend(varint_bytes((f.number << 3) | 5)).extend(le(v, 4)) },
     }
-    if out.len() > 524288 {
+    if size > 524288 {
       return Err("protobuf message exceeds 512 KiB")
+    }
+  }
+  let mut out = Array.filled(size, 0)
+  let mut pos = 0
+  for f in fields {
+    let tag = match f.wire { Varint(_) => 0, Fixed64(_) => 1, Len(_) => 2, Fixed32(_) => 5 }
+    let mut key = (f.number << 3) | tag
+    while key >= 128 {
+      out[pos] = (key & 127) | 128
+      pos += 1
+      key = key >> 7
+    }
+    out[pos] = key
+    pos += 1
+    match f.wire {
+      Varint(v) => {
+        let mut x = v
+        while x < 0 || x >= 128 {
+          out[pos] = (x & 127) | 128
+          pos += 1
+          x = (x >> 7) & 144115188075855871
+        }
+        out[pos] = x
+        pos += 1
+      },
+      Fixed64(v) => {
+        for i in 0..<8 {
+          out[pos] = (v >> (8 * i)) & 255
+          pos += 1
+        }
+      },
+      Len(b) => {
+        let mut len = b.len()
+        while len >= 128 {
+          out[pos] = (len & 127) | 128
+          pos += 1
+          len = len >> 7
+        }
+        out[pos] = len
+        pos += 1
+        for byte in b {
+          out[pos] = byte
+          pos += 1
+        }
+      },
+      Fixed32(v) => {
+        for i in 0..<4 {
+          out[pos] = (v >> (8 * i)) & 255
+          pos += 1
+        }
+      },
     }
   }
   Ok(out)
@@ -226,7 +294,14 @@ pub fn message(number: Int, fields: Array[Field]) -> Result[Field, String] {
 
 pub fn packed_varints(number: Int, values: Array[Int]) -> Field {
   let mut out: Array[Int] = []
-  for v in values { out = out.extend(varint_bytes(v)) }
+  for value in values {
+    let mut v = value
+    while v < 0 || v >= 128 {
+      out = out.push((v & 127) | 128)
+      v = (v >> 7) & 144115188075855871
+    }
+    out = out.push(v)
+  }
   Field { number: number, wire: Len(out) }
 }
 
