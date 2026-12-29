@@ -2814,42 +2814,62 @@ fn adapt_module(
     rewrite: &mut Rewrite,
     iterator_only: bool,
     effect: impl Fn(&str, &str) -> bool,
+    vectors: &mut host_source::VectorInputs,
 ) -> Fallible<()> {
     let written = source.clone();
+    let path = path.display().to_string();
+    #[cfg(not(target_family = "wasm"))]
+    let mut place = {
+        let (text, passes) = shiki_compiler::compiler_host::host_origin(source);
+        let first =
+            Origin::parse(&passes, &text, source).unwrap_or_else(|| Origin::between(&text, source));
+        rewrite.trace(source, &text, &first);
+        *source = text;
+        first
+    };
+    #[cfg(target_family = "wasm")]
     let mut place = Origin::same(source);
-    let result = adapt_text(path, source, &mut place, rewrite, iterator_only, effect);
-    host_source::record(&path.display().to_string(), source, written, place);
+
+    // Native SIMD needs the argument-bound text, before seed-only passes
+    // such as dbg! expansion. The AST spans refer to the end of both passes.
+    let prepared = (vectors.is_some() && *source != written).then(|| {
+        let bound = std::mem::replace(&mut place, Origin::same(source));
+        (source.clone(), bound)
+    });
+    let result = adapt_text(
+        &path,
+        source,
+        &mut place,
+        rewrite,
+        iterator_only,
+        effect,
+        &written,
+    );
+    if let (Some(inputs), Some((text, bound))) = (vectors, prepared) {
+        let seed = place;
+        place = seed.after(&bound);
+        inputs.insert(path.clone(), host_source::VectorInput { text, bound, seed });
+    }
+    host_source::record(&path, source, written, place);
     result
 }
 
 // `place` follows the text for diagnostics, and `rewrite` for the names in an
 // editor. Both also do so when a later pass fails.
 fn adapt_text(
-    path: &Path,
+    path: &str,
     source: &mut String,
     place: &mut Origin,
     rewrite: &mut Rewrite,
     iterator_only: bool,
     effect: impl Fn(&str, &str) -> bool,
+    written: &str,
 ) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
-    let original = (trace && source.contains("dbg")).then(|| source.clone());
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let (text, passes) = shiki_compiler::compiler_host::host_origin(source);
-        *place =
-            Origin::parse(&passes, &text, source).unwrap_or_else(|| Origin::between(&text, source));
-        rewrite.trace(source, &text, place);
-        *source = text;
-    }
+    let original = (trace && written.contains("dbg")).then_some(written);
     *place = bindings::adapt(source, rewrite, effect).after(place);
     *place = builtin_args::translate(source, rewrite)?.after(place);
-    let (text, pass) = host_source::prepare_translated(
-        &path.display().to_string(),
-        source.clone(),
-        trace,
-        original.as_deref(),
-    );
+    let (text, pass) = host_source::prepare_translated(path, source.clone(), trace, original);
     rewrite.trace(source, &text, &pass);
     *source = text;
     *place = pass.after(place);
@@ -3243,12 +3263,17 @@ fn load_snapshot(
     };
     let mut rewrite = Rewrite::default();
     let iterator_only = report.as_ref().is_some_and(|r| r.iterator_only);
+    let mut vectors = report
+        .as_ref()
+        .filter(|r| r.native && inputs.iter().any(|(_, text)| text.contains("Simd")))
+        .map(|_| Default::default());
     let adapted = adapt_module(
         &project.entry,
         &mut source,
         &mut rewrite,
         iterator_only,
         effect(0),
+        &mut vectors,
     );
     if let Some(r) = report.as_deref_mut() {
         r.rewrites.push(rewrite);
@@ -3356,6 +3381,7 @@ fn load_snapshot(
                 &mut rewrite,
                 iterator_only,
                 effect(package),
+                &mut vectors,
             ) {
                 d.span.file = id;
                 translation_error.get_or_insert(d);
@@ -3426,6 +3452,9 @@ fn load_snapshot(
                         file,
                         &sources[file],
                         report.original.get(file),
+                        vectors
+                            .as_ref()
+                            .and_then(|inputs| inputs.get(&sources[file].0)),
                         edits,
                     )
                 })?;

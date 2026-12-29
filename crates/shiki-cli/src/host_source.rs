@@ -358,21 +358,37 @@ pub fn record(path: &str, generated: &str, original: String, origin: Origin) {
     });
 }
 
-/// Apply vector edits to written source, preserving dbg! calls for the
-/// direct emitter. Its own diagnostics and traces use the same origin.
+pub type VectorInputs = Option<std::collections::HashMap<String, VectorInput>>;
+
+/// Keep both sides of the text the native emitter can reparse. Its Core
+/// snapshot consumes the supplied origin but drops a later argument rewrite.
+pub struct VectorInput {
+    pub text: String,
+    pub bound: Origin,
+    pub seed: Origin,
+}
+
+/// Apply vector edits before seed-only rewrites, preserving dbg! calls.
+/// Native consumes already-bound arguments so all spans share one origin.
 pub fn vector_source(
     file: usize,
     (path, generated): &(String, String),
     original: Option<&(String, String)>,
+    prepared: Option<&VectorInput>,
     edits: Vec<(usize, usize, String)>,
 ) -> shiki_syntax::Fallible<String> {
     use shiki_syntax::{Diagnostic, Span};
     let written = original.map_or(generated, |(_, text)| text);
-    let mut out = Rewrite::new(written);
+    let input = prepared.map_or(written, |p| &p.text);
+    let mut out = Rewrite::new(input);
     let mut cursor = 0;
     for (start, end, value) in edits {
-        let at = original_span(generated, written, Span { file, start, end });
-        if at.start < cursor || written.get(at.start..at.end).is_none() {
+        let span = Span { file, start, end };
+        let at = match prepared {
+            Some(p) => p.seed.span(generated, input, span),
+            None => original_span(generated, written, span),
+        };
+        if at.start < cursor || input.get(at.start..at.end).is_none() {
             return Err(Diagnostic::new(
                 "SHK-B001",
                 at,
@@ -383,8 +399,12 @@ pub fn vector_source(
         out.replace(at.start..at.end, &value);
         cursor = at.end;
     }
-    out.copy(cursor..written.len());
+    out.copy(cursor..input.len());
     let (text, origin) = out.finish();
+    let origin = match prepared {
+        Some(p) => origin.after(&p.bound),
+        None => origin,
+    };
     record(path, &text, written.clone(), origin);
     Ok(text)
 }
