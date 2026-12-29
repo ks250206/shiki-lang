@@ -192,17 +192,25 @@ pub fn char_hash(c: Char) -> Int { text_hash(char_hash_text(c)) }
 // and hashing must see the same digits for +001, 1 and bigint_from_int(1).
 pub fn bigint_parse_text(text: String) -> Result[String, String] {
   let n = text.byte_len()
-  if n > 1048576 { return Err("exact number exceeds 1048576 bytes") }
+  if n > 1048576 {
+    return Err("exact number exceeds 1048576 bytes")
+  }
   let negative = n > 0 && intrinsic_str_byte(text, 0) == 45
   let start = if negative || n > 0 && intrinsic_str_byte(text, 0) == 43 { 1 } else { 0 }
-  if n <= start { return Err("invalid integer") }
+  if n <= start {
+    return Err("invalid integer")
+  }
   let mut first = start
   for i in start..<n {
     let b = intrinsic_str_byte(text, i)
-    if b < 48 || b > 57 { return Err("invalid integer") }
+    if b < 48 || b > 57 {
+      return Err("invalid integer")
+    }
     if i == first && b == 48 { first += 1 }
   }
-  if first == n { return Ok("0") }
+  if first == n {
+    return Ok("0")
+  }
   let digits = intrinsic_str_bytes(text, first, n)
   Ok(if negative { "-" + digits } else { digits })
 }
@@ -911,35 +919,45 @@ fn length_error[T](a: Int, b: Int) -> WgOr[T] {
 }
 
 pub fn array_add(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(a[i] + b[i]) }
   WgOk(out)
 }
 
 pub fn array_sub(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(a[i] - b[i]) }
   WgOk(out)
 }
 
 pub fn array_mul(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(a[i] * b[i]) }
   WgOk(out)
 }
 
 pub fn array_div(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(a[i] / b[i]) }
   WgOk(out)
 }
 
 pub fn array_add_scaled(a: Array[F64], k: F64, b: Array[F64]) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(a[i] + k * b[i]) }
   WgOk(out)
@@ -1789,9 +1807,13 @@ fn view_decode(local v: StrView, i: Int) -> Char {
 }
 
 fn view_match(local v: StrView, p: String, at: Int) -> Bool {
-  if at < 0 || p.byte_len() > v.byte_len() - at { return false }
+  if at < 0 || p.byte_len() > v.byte_len() - at {
+    return false
+  }
   for j in 0..<p.byte_len() {
-    if view_byte(v, at + j) != intrinsic_str_byte(p, j) { return false }
+    if view_byte(v, at + j) != intrinsic_str_byte(p, j) {
+      return false
+    }
   }
   true
 }
@@ -1804,11 +1826,15 @@ pub fn strview_at(local v: StrView, i: Int) -> WgOr[Char] {
   }
 }
 pub fn strview_get(local v: StrView, i: Int) -> Option[Char] {
-  if i < 0 { return None }
+  if i < 0 {
+    return None
+  }
   let mut at = 0
   let mut k = 0
   while at < v.byte_len() {
-    if i == k { return Some(view_decode(v, at)) }
+    if i == k {
+      return Some(view_decode(v, at))
+    }
     at += width(view_byte(v, at))
     k += 1
   }
@@ -1856,7 +1882,9 @@ fn view_search(local v: StrView, p: String, last: Bool) -> Int {
   let mut hit = -1
   while at <= v.byte_len() - p.byte_len() {
     if view_match(v, p, at) {
-      if !last { return k }
+      if !last {
+        return k
+      }
       hit = k
     }
     if at == v.byte_len() { break }

@@ -57,6 +57,36 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+#[test]
+fn legacy_tuple_and_quantity_order_signed_zeros() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("zeros.shiki"),
+        r#"fn main() effects { Console } {
+  let a = Quantity[F64, Meter](-0.0)
+  let b = Quantity[F64, Meter](0.0)
+  println(((-0.0, 1) < (0.0, 1), a < b, a >= b))
+}
+"#,
+    )
+    .unwrap();
+    let expected = success(cli(dir, &["run", "--target", "interpreter", "zeros.shiki"]));
+    assert_eq!(expected, "(true, false, true)\n");
+    let js = cli(
+        dir,
+        &[
+            "run",
+            "--target",
+            "js",
+            "--pipeline",
+            "legacy",
+            "zeros.shiki",
+        ],
+    );
+    assert_eq!(success(js), expected);
+}
+
 // BigInt multiplication selects the fallback JS emitter even with Stage 2.
 // Its record keys must agree with the interpreter, including their sort order.
 #[test]

@@ -2327,9 +2327,13 @@ function partialCompare(a, b) {
     }
     return 0;
   }
-  if (a?.unit !== undefined) return partialCompare(a.value, b.value);
+  if (a?.unit !== undefined) {
+    // Quantity comparisons use IEEE equality, including the two zeros.
+    a = a.value;
+    b = b.value;
+    if (a === b) return 0;
+  }
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
-  if (a === b) return 0;
   return compare(a, b);
 }
 // Canonicalize arithmetic NaN to positive quiet NaN (0x7ff8_0000_0000_0000)

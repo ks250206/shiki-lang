@@ -1870,6 +1870,34 @@ fn failed_host_constants_never_run() {
 }
 
 #[test]
+fn bigint_hash_keys_check_invariants_on_literals_and_updates() {
+    let source = r#"import std.exact
+@derive(Hash)
+struct BigKey { a: Int, n: exact.BigInt, invariant a > 0 }
+fn main() effects { Console } {
+  let key = BigKey { n: exact.bigint_from_int(7), a: 1 }
+  let next = BigKey { a: 2, ..key }
+  println((key.n, next.a, next.n, key.hash() == next.hash()))
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.shiki");
+    let args = &["run", "--target", "interpreter", "main.shiki"];
+    fs::write(&file, source).unwrap();
+    let out = run_stage0(dir.path(), args);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"(7, 2, 7, false)\n");
+
+    fs::write(file, source.replace("a: 2", "a: key.a - 1")).unwrap();
+    let out = run_stage0(dir.path(), args);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("SHK-R004"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn bigint_keys_keep_exact_arithmetic_and_interpreter_options() {
     let source = r#"import std.exact as ex
 type B = ex.BigInt

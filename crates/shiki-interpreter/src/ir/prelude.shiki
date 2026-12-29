@@ -3218,7 +3218,9 @@ pub fn array_group_by[T, K](xs: Array[T], f: fn(T) -> K effects { | e }) -> WgOr
       group = std_write(group, n, xs[i])
       i = prev[i]
     }
-    if !intrinsic_value_nests(group) { return nested(group, out) }
+    if !intrinsic_value_nests(group) {
+      return nested(group, out)
+    }
     out = map_put(out, key, group)
   }
   WgOk(out)
