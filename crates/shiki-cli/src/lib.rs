@@ -319,6 +319,34 @@ fn emit_input_at(
     write(dir, "program.o", &bytes)?;
     let providers = input.core.provider_call().is_some();
     let mut prefix = String::new();
+    // Keep optional prelude kernels out of unrelated executables. The
+    // shared JIT runtime accepts every program and includes all kernels.
+    let uses = |name: &str| {
+        input
+            .core
+            .functions
+            .iter()
+            .any(|f| f.signature.item.name == name)
+    };
+    if !input.core.adts.iter().any(|a| {
+        matches!(
+            a.item.name.as_str(),
+            "<prelude>::WgDeque" | "std::wasmgc_prelude::WgDeque"
+        )
+    }) {
+        prefix.push_str("#define SHIKI_NO_DEQUE 1\n");
+    }
+    if !uses("std.bytes::hex") && !uses("std.bytes::from_hex") {
+        prefix.push_str("#define SHIKI_NO_HEX 1\n");
+    }
+    if !input
+        .core
+        .functions
+        .iter()
+        .any(|f| f.signature.item.name.contains("::view_"))
+    {
+        prefix.push_str("#define SHIKI_NO_VIEW 1\n");
+    }
     let adapter = user_c::stage(dir, &input.core, policy).map_err(|(span, message)| {
         location(span);
         (7, message)

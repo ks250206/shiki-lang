@@ -145,6 +145,9 @@ static int is_deque(Slot v) {
   return v.kind == RECORD && v.u.len == 1 && !strcmp(display_name(v.owner), "@WgDeque");
 }
 static Slot deque_at(Slot t, size_t i) {
+#ifndef SHIKI_NO_DEQUE
+  if (t.kind == ARRAY) return t.owner->fields[((size_t)t.word + i) & (t.owner->len - 1)];
+#endif
   while (i) {
     t = project(t, i % 2 ? 2 : 3);
     i = (i - 1) / 2;
@@ -162,6 +165,9 @@ static size_t tree_size(Slot t) {
 static size_t logical_len(Slot v) {
   if (is_deque(v)) {
     Slot t = project(v, 0);
+#ifndef SHIKI_NO_DEQUE
+    if (t.kind == ARRAY) return t.u.len;
+#endif
     return t.word ? (size_t)project(t, 1).word : 0;
   }
   int width = tree_width(v);

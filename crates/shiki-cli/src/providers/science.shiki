@@ -94,14 +94,8 @@ fn ints(data: Bytes, at: Int) -> (Array[Int], Int) {
 }
 
 fn floats(data: Bytes, at: Int) -> (Array[F64], Int) {
-  let mut out: Array[F64] = []
   let end = at + 8 + 8 * int(data, at)
-  let mut next = at + 8
-  while next < end {
-    out = out.push(float(data, next))
-    next += 8
-  }
-  (out, end)
+  (wire.read_floats(data.to_array(), at + 8, end), end)
 }
 
 fn bools(data: Bytes, at: Int) -> (Array[Bool], Int) {

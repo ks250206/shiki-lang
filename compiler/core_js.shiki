@@ -593,6 +593,29 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if !e.webgpu {
         if let ir.Callee.Direct(id) = target {
           let name = e.p.functions[id].signature.item.name
+          if !e.raw {
+            // std_write only writes the private, not-yet-published scratch
+            // buffer allocated by std_filled, as in the Wasm prelude.
+            if name == "<prelude>::std_write" && e.f.signature.item.name.starts_with("<prelude>::") {
+              return Ok("coreUpdate(" + list(e, args) + "," + s + ",true)")
+            }
+            if name.starts_with("<prelude>::strview_") {
+              let op = name["<prelude>::strview_".len()..<name.len()]
+              if ["trim", "trim_start", "trim_end", "starts_with", "ends_with", "contains", "find", "rfind", "strip_prefix", "strip_suffix", "split", "split_once", "rsplit_once", "split_whitespace", "lines"].contains(op) {
+                return Ok("method(ctx," + v(e, args[0]) + "," + quote(op) + ",[" + list(e, args[1..<args.len()]) + "],0," + s + ")")
+              }
+            }
+            if (name == "<prelude>::tree_put" || name == "<prelude>::tree_get") && type_of(e, args[1]) == ir.Ty.Int {
+              let helper = if name.ends_with("_put") { "intTreePut" } else { "intTreeGet" }
+              return Ok(helper + "(" + list(e, args) + "," + s + ")")
+            }
+            if name == "<prelude>::array_add_scaled" {
+              return Ok("coreAxpy(" + list(e, args) + "," + s + ")")
+            }
+            if name == "std.bytes::hex" || name == "std.bytes::from_hex" {
+              return Ok("coreHex(" + v(e, args[0]) + "," + s + ")")
+            }
+          }
           if name == "<prelude>::complex_fft" || name == "<prelude>::complex_ifft" {
             let op = if name.ends_with("_ifft") { "ifft" } else { "fft" }
             return Ok("fourierOp(" + v(e, args[0]) + "," + quote(op) + "," + s + ")")

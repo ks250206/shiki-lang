@@ -1281,6 +1281,165 @@ static int build_text(Frame *f, const Site *s, Slot *out) {
   return 1;
 }
 
+// Keep the scalar opcode inline even in programs with no view scanners.
+// The macro takes a local variable, never a decoding expression.
+#define SHIKI_WHITE_SPACE(x) (((x) >= 9 && (x) <= 13) || (x) == 32 || (x) == 0x85 || \
+    (x) == 0xa0 || (x) == 0x1680 || ((x) >= 0x2000 && (x) <= 0x200a) || \
+    (x) == 0x2028 || (x) == 0x2029 || (x) == 0x202f || (x) == 0x205f || (x) == 0x3000)
+
+#ifndef SHIKI_NO_VIEW
+static int white_space(int64_t x) { return SHIKI_WHITE_SPACE(x); }
+#endif
+
+#ifndef SHIKI_NO_DEQUE
+// The wrapper still owns one root. A Braun root (including Deque.from)
+// converts on the first edit. In a ring, word is the head and u.len the
+// logical length. The RC walker sees all capacity slots, unused ones zero.
+static int deque_option(Frame *f, int repr, int found, Slot value, Slot *out) {
+  if (found && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
+  const char *name = found ? "Some" : "None";
+  if (repr == 33) {
+    *out = found ? retain(f, value) : (Slot){0};
+    out->inner = found ? value.kind : 0;
+    out->kind = NICHE_OPT;
+  } else if (repr == 32) {
+    *out = (Slot){.kind = found ? INLINE : TAG, .word = found,
+                  .ptr = name, .inner = value.kind, .u.payload = value.word};
+  } else {
+    Header *h = allocate_fixed(f, found);
+    if (!h) return 0;
+    h->desc->name = name;
+    h->tag = h->len = found;
+    h->depth = found ? depth(value) + 1 : 1;
+    if (found) h->fields[0] = retain(f, value);
+    *out = (Slot){.kind = VARIANT, .word = found, .owner = h, .ptr = h->fields, .u.len = found};
+  }
+  return 1;
+}
+
+static int deque_edit(Frame *f, Slot *src, int move, Slot x, int op, Slot *out) {
+  int pop = op >= 22, front = op & 1;
+  int repr = op >= 24 ? 6 : 33;
+  size_t n = logical_len(*src);
+  if (pop && !n) return deque_option(f, repr, 0, (Slot){0}, out);
+  if (!pop && depth(x) >= SHIKI_VALUE_DEPTH) return -1;
+  Slot old = project(*src, 0), removed = {0};
+  int reuse = move && sole(src) && fixed_slots(src);
+  size_t cap = old.kind == ARRAY ? old.owner->len : 0;
+  size_t next = pop ? n - 1 : n + 1;
+  size_t room = cap ? cap : 8;
+  while (room < n || room < next) {
+    if (room > SIZE_MAX / 2) return 0;
+    room *= 2;
+  }
+  if (room > 8 && next <= room / 4) room /= 2;
+  // A moved wrapper alone does not prove that the storage is private.
+  int inplace = reuse && cap == room && sole(&old);
+  Header *h = inplace ? old.owner : allocate(f, room, sizeof(Slot));
+  if (!h) return 0;
+  size_t head = inplace ? (size_t)old.word : 0;
+  if (!inplace) {
+    h->len = room;
+    for (size_t i = 0; i < n; ++i) {
+      Slot item = deque_at(old, i);
+      h->fields[i] = retain(f, item);
+      if (depth(item) > h->depth) h->depth = depth(item);
+    }
+  }
+  if (pop) {
+    size_t at = front ? head : (head + n - 1) & (room - 1);
+    removed = take(&h->fields[at]);
+    if (front) head = (head + 1) & (room - 1);
+    if (h->depth && depth(removed) == h->depth) {
+      U max = 0;
+      for (size_t i = 0; i < next && max < h->depth; ++i) {
+        U d = depth(h->fields[(head + i) & (room - 1)]);
+        if (d > max) max = d;
+      }
+      h->depth = max;
+    }
+  } else {
+    if (front) head = (head - 1) & (room - 1);
+    h->fields[front ? head : (head + n) & (room - 1)] = retain(f, x);
+    if (depth(x) > h->depth) h->depth = depth(x);
+  }
+  Slot root = {.kind = ARRAY, .owner = h, .ptr = h->fields, .word = (int64_t)head, .u.len = next};
+  Header *box = reuse ? src->owner : allocate_fixed(f, 1);
+  if (!box) { release(f, &root); release(f, &removed); return 0; }
+  if (!reuse) {
+    box->desc->name = display_name(src->owner);
+    box->len = 1;
+  } else if (!inplace) release(f, &box->fields[0]);
+  box->fields[0] = root;
+  box->depth = h->depth + 1;
+  Slot result = reuse ? take(src) :
+      (Slot){.kind = RECORD, .owner = box, .ptr = box->fields, .u.len = 1};
+  if (!pop) {
+    *out = result;
+    out->kind = NICHE_OK;
+    out->inner = RECORD;
+    return 1;
+  }
+  Header *pair = allocate_fixed(f, 2);
+  if (!pair) { release(f, &removed); release(f, &result); return 0; }
+  pair->desc->name = "";
+  pair->len = 2;
+  pair->fields[0] = removed;
+  pair->fields[1] = result;
+  pair->depth = 1 + (depth(removed) > box->depth ? depth(removed) : box->depth);
+  Slot tuple = {.kind = VARIANT, .owner = pair, .ptr = pair->fields, .u.len = 2};
+  int ok = deque_option(f, repr, 1, tuple, out);
+  release(f, &tuple);
+  return ok;
+}
+#endif
+
+#ifndef SHIKI_NO_HEX
+static int hex_digit(unsigned b) {
+  if (b >= '0' && b <= '9') return (int)b - '0';
+  b |= 32;
+  return b >= 'a' && b <= 'f' ? (int)b - 'a' + 10 : -1;
+}
+static int hex_result(Frame *f, Slot a, int decode, Slot *out) {
+  size_t n = a.u.len;
+  const char *error = NULL;
+  if (n > (decode ? 33554432 : 16777216)) error = "byte limit exceeded";
+  else if (decode && n % 2) error = "invalid hex";
+  else if (decode) {
+    const unsigned char *src = a.ptr;
+    Header *h = allocate_lanes(f, n / 2, sizeof(int64_t));
+    if (!h) return 0;
+    h->desc->storage = int_lanes;
+    h->depth = 1;
+    int64_t *dst = (int64_t *)h->fields;
+    *out = (Slot){.kind = NICHE_OK, .inner = ARRAY, .owner = h, .ptr = dst, .u.len = n / 2};
+    for (size_t i = 0; i < n; i += 2) {
+      int hi = hex_digit(src[i]), lo = hex_digit(src[i + 1]);
+      if (hi < 0 || lo < 0) { error = "invalid hex"; break; }
+      dst[i / 2] = hi * 16 + lo;
+    }
+    if (!error) return 1;
+    release(f, out);
+  } else {
+    static const char digits[] = "0123456789abcdef";
+    Header *h = allocate_text(f, n * 2);
+    if (!h) return 0;
+    char *dst = (char *)h->fields;
+    *out = (Slot){.kind = NICHE_OK, .inner = TEXT, .owner = h, .ptr = dst, .u.len = n * 2};
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t b = (uint64_t)array_item(a, i).word;
+      if (b > 255) { error = "byte outside 0..255"; break; }
+      dst[2 * i] = digits[b >> 4];
+      dst[2 * i + 1] = digits[b & 15];
+    }
+    if (!error) return 1;
+    release(f, out);
+  }
+  *out = (Slot){.kind = NICHE_ERR, .inner = TEXT, .word = 1, .ptr = error, .u.len = strlen(error)};
+  return 1;
+}
+#endif
+
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // Static traps have no operands or result and also serve frameless calls.
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
@@ -1605,6 +1764,76 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       ok = edit_tree(f, a, transfer[0] == 1, b, c, kernel == 2, out);
       break;
     case 3: *out = (Slot){.kind = INTEGER, .word = (int64_t)tree_size(a)}; break;
+#ifndef SHIKI_NO_DEQUE
+    case 20: case 21: case 22: case 23: case 24: case 25:
+      ok = deque_edit(f, &r[s->ids[0]], transfer[0] == 1, b, kernel, out);
+      break;
+    case 26: *out = (Slot){.kind = INTEGER, .word = (int64_t)logical_len(a)}; break;
+    case 27: case 28: case 29: {
+      int found = y >= 0 && (uint64_t)y < logical_len(a);
+      ok = deque_option(f, kernel == 27 ? 6 : kernel + 4, found,
+                        found ? logical_field(a, (size_t)y) : zero, out);
+      break;
+    }
+    case 30: {
+      size_t count = (size_t)c.word;
+      if ((uint64_t)y > logical_len(a) || count > logical_len(a) - (size_t)y) goto bounds;
+      h = allocate(f, count, sizeof(Slot));
+      if (!h) { ok = 0; break; }
+      h->depth = 1;
+      for (size_t j = 0; j < count; ++j) {
+        Slot item = logical_field(a, (size_t)y + j);
+        h->fields[h->len++] = retain(f, item);
+        if (depth(item) >= h->depth) h->depth = depth(item) + 1;
+      }
+      *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = count};
+      break;
+    }
+#endif
+#ifndef SHIKI_NO_HEX
+    case 40: case 41: ok = hex_result(f, a, kernel == 41, out); break;
+#endif
+#ifndef SHIKI_NO_VIEW
+    case 42:
+      if ((uint64_t)y >= a.u.len) goto bounds;
+      *out = (Slot){.kind = INTEGER, .word = ((const unsigned char *)a.ptr)[y]};
+      break;
+    case 43:
+      *out = (Slot){.kind = BOOLEAN, .word = (uint64_t)c.word <= a.u.len &&
+          b.u.len <= a.u.len - (size_t)c.word &&
+          (!b.u.len || !memcmp((const char *)a.ptr + c.word, b.ptr, b.u.len))};
+      break;
+    case 46: *out = retain(f, a); break;
+    case 45: {
+      const unsigned char *p = a.ptr;
+      size_t lo = 0, hi = a.u.len;
+      while (b.word && lo < hi && white_space(decoded(p + lo))) {
+        do ++lo; while (lo < hi && (p[lo] & 0xc0) == 0x80);
+      }
+      while (c.word && hi > lo) {
+        size_t j = hi - 1;
+        while (j > lo && (p[j] & 0xc0) == 0x80) --j;
+        if (!white_space(decoded(p + j))) break;
+        hi = j;
+      }
+      *out = retain(f, a);
+      if (lo) out->ptr = p + lo;
+      out->u.len = hi - lo;
+      break;
+    }
+    case 44: {
+      const unsigned char *bytes = a.ptr;
+      int64_t hit = -1;
+      for (size_t j = 0; j <= a.u.len && b.u.len <= a.u.len - j; ++j) {
+        if (!b.u.len || !memcmp(bytes + j, b.ptr, b.u.len)) {
+          hit = (int64_t)j;
+          if (!c.word) break;
+        }
+      }
+      *out = (Slot){.kind = INTEGER, .word = hit < 0 ? -1 : (int64_t)scalars(bytes, (size_t)hit)};
+      break;
+    }
+#endif
     case 18: ok = extreme_entry(f, a, y != 0, out); break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
     case 5: case 7: case 8: case 9:
@@ -2401,10 +2630,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 38: // Unicode White_Space
     *out = zero;
     out->kind = BOOLEAN;
-    out->word = (x >= 9 && x <= 13) || x == 32 || x == 0x85 || x == 0xa0 ||
-                x == 0x1680 || (x >= 0x2000 && x <= 0x200a) ||
-                x == 0x2028 || x == 0x2029 || x == 0x202f ||
-                x == 0x205f || x == 0x3000;
+    out->word = SHIKI_WHITE_SPACE(x);
     return 0;
   case 39:
     z = (int64_t)((uint64_t)x << ((uint64_t)y & 63));

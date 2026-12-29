@@ -186,7 +186,13 @@ pub(super) fn emit(
             })
             .map(|d| (d.id, &d.ty))
             .collect();
-        Emitter { p, f, types }.function(&mut m, id)?;
+        Emitter {
+            p,
+            f,
+            types,
+            private: ir::seq::private_float_pushes(f),
+        }
+        .function(&mut m, id)?;
     }
     for f in &ast.functions {
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
@@ -240,6 +246,7 @@ struct Emitter<'a> {
     p: &'a ir::Program<Function>,
     f: &'a Function,
     types: HashMap<ValueId, &'a IrTy>,
+    private: std::collections::BTreeSet<ValueId>,
 }
 fn v(id: ValueId) -> String {
     format!("r[{}]", id.0)
@@ -662,6 +669,9 @@ impl Emitter<'_> {
                     ) =>
             {
                 format!("ownedMethod(ctx,{},'push',[{}],{s})", v(*x), v(*y))
+            }
+            Op::Push(x, y) if self.private.contains(x) => {
+                format!("corePush({},{},{s},true)", v(*x), v(*y))
             }
             Op::Push(x, y) => format!("array([...{},{}],{s})", v(*x), v(*y)),
             Op::Concat(x, y) => format!("{}+{}", v(*x), v(*y)),

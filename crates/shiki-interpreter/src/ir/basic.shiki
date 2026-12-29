@@ -776,22 +776,44 @@ fn length_error[T](a: Int, b: Int) -> WgOr[T] {
   WgFail("SHK-R007 array lengths differ: " + int_to_string(a) + " and " + int_to_string(b))
 }
 
-fn bulk_zip(a: Array[F64], b: Array[F64], f: fn(F64, F64) -> F64) -> WgOr[Array[F64]] {
+pub fn array_add(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
   if a.len() != b.len() { return length_error(a.len(), b.len()) }
   let mut out: Array[F64] = []
-  for i in 0..<a.len() { out = out.push(f(a[i], b[i])) }
+  for i in 0..<a.len() { out = out.push(a[i] + b[i]) }
   WgOk(out)
 }
 
-pub fn array_add(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] { bulk_zip(a, b, fn(x: F64, y: F64) { x + y }) }
-pub fn array_sub(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] { bulk_zip(a, b, fn(x: F64, y: F64) { x - y }) }
-pub fn array_mul(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] { bulk_zip(a, b, fn(x: F64, y: F64) { x * y }) }
-pub fn array_div(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] { bulk_zip(a, b, fn(x: F64, y: F64) { x / y }) }
-pub fn array_add_scaled(a: Array[F64], k: F64, b: Array[F64]) -> WgOr[Array[F64]] { bulk_zip(a, b, fn(x: F64, y: F64) { x + k * y }) }
+pub fn array_sub(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
+  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  let mut out: Array[F64] = []
+  for i in 0..<a.len() { out = out.push(a[i] - b[i]) }
+  WgOk(out)
+}
+
+pub fn array_mul(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
+  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  let mut out: Array[F64] = []
+  for i in 0..<a.len() { out = out.push(a[i] * b[i]) }
+  WgOk(out)
+}
+
+pub fn array_div(a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
+  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  let mut out: Array[F64] = []
+  for i in 0..<a.len() { out = out.push(a[i] / b[i]) }
+  WgOk(out)
+}
+
+pub fn array_add_scaled(a: Array[F64], k: F64, b: Array[F64]) -> WgOr[Array[F64]] {
+  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  let mut out: Array[F64] = []
+  for i in 0..<a.len() { out = out.push(a[i] + k * b[i]) }
+  WgOk(out)
+}
 
 pub fn array_scale(a: Array[F64], k: F64) -> Array[F64] {
   let mut out: Array[F64] = []
-  for x in a { out = out.push(x * k) }
+  for i in 0..<a.len() { out = out.push(a[i] * k) }
   out
 }
 
@@ -1507,53 +1529,175 @@ pub fn int_to_f64_round(n: Int, mode: String) -> WgOr[F64] {
 }
 
 // ---- Local views (ADR 0252) ----
-// A search in a text view reads a copy of its text. The results view that
-// copy, which has the same characters.
+// Byte cursors are relative to the view. The sealed byte reader has a
+// direct load on both Wasm targets and Native. Its portable body is also
+// valid on JS where owning a string is an identity operation.
+fn view_byte(local v: StrView, i: Int) -> Int { intrinsic_str_byte(v.to_string(), i) }
 
-fn views(parts: Array[String]) -> Array[StrView] {
-  let mut out: Array[StrView] = []
-  for p in parts { out = out.push(p.as_view()) }
-  out
-}
-fn view_pair(p: Option[(String, String)]) -> Option[(StrView, StrView)] {
-  match p {
-    Some((a, b)) => Some((a.as_view(), b.as_view())),
-    None => None,
-  }
-}
-fn view_some(p: Option[String]) -> Option[StrView] {
-  match p {
-    Some(a) => Some(a.as_view()),
-    None => None,
-  }
+fn view_decode(local v: StrView, i: Int) -> Char {
+  let b = view_byte(v, i)
+  let w = width(b)
+  let mut n = if w == 1 { b } else if w == 2 { b % 32 } else if w == 3 { b % 16 } else { b % 8 }
+  for k in 1..<w { n = n * 64 + view_byte(v, i + k) % 64 }
+  intrinsic_char_from(n)
 }
 
-pub fn strview_is_empty(local v: StrView) -> Bool { v.len() == 0 }
-pub fn strview_byte_len(local v: StrView) -> Int { v.to_string().byte_len() }
+fn view_match(local v: StrView, p: String, at: Int) -> Bool {
+  if at < 0 || p.byte_len() > v.byte_len() - at { return false }
+  for j in 0..<p.byte_len() {
+    if view_byte(v, at + j) != intrinsic_str_byte(p, j) { return false }
+  }
+  true
+}
+
+pub fn strview_is_empty(local v: StrView) -> Bool { v.byte_len() == 0 }
 pub fn strview_at(local v: StrView, i: Int) -> WgOr[Char] {
   match strview_get(v, i) {
     Some(c) => WgOk(c),
     None => WgFail("SHK-R007 index " + int_to_string(i) + " out of bounds for length " + int_to_string(v.len())),
   }
 }
+pub fn strview_get(local v: StrView, i: Int) -> Option[Char] {
+  if i < 0 { return None }
+  let mut at = 0
+  let mut k = 0
+  while at < v.byte_len() {
+    if i == k { return Some(view_decode(v, at)) }
+    at += width(view_byte(v, at))
+    k += 1
+  }
+  None
+}
+pub fn strview_chars(local v: StrView) -> WgIter[Char] {
+  let mut xs: Array[Char] = []
+  let mut at = 0
+  while at < v.byte_len() {
+    xs = xs.push(view_decode(v, at))
+    at += width(view_byte(v, at))
+  }
+  WgIter { bound: -1, ..array_iter(xs) }
+}
 
-pub fn strview_get(local v: StrView, i: Int) -> Option[Char] { string_get(v.to_string(), i) }
-pub fn strview_chars(local v: StrView) -> WgIter[Char] { string_chars(v.to_string()) }
-pub fn strview_trim(local v: StrView) -> StrView { string_trim(v.to_string()).as_view() }
-pub fn strview_trim_start(local v: StrView) -> StrView { string_trim_start(v.to_string()).as_view() }
-pub fn strview_trim_end(local v: StrView) -> StrView { string_trim_end(v.to_string()).as_view() }
-pub fn strview_starts_with(local v: StrView, p: String) -> Bool { string_starts_with(v.to_string(), p) }
-pub fn strview_ends_with(local v: StrView, p: String) -> Bool { string_ends_with(v.to_string(), p) }
-pub fn strview_contains(local v: StrView, p: String) -> Bool { string_contains(v.to_string(), p) }
-pub fn strview_find(local v: StrView, p: String) -> Option[Int] { string_find(v.to_string(), p) }
-pub fn strview_rfind(local v: StrView, p: String) -> Option[Int] { string_rfind(v.to_string(), p) }
-pub fn strview_strip_prefix(local v: StrView, p: String) -> Option[StrView] { view_some(string_strip_prefix(v.to_string(), p)) }
-pub fn strview_strip_suffix(local v: StrView, p: String) -> Option[StrView] { view_some(string_strip_suffix(v.to_string(), p)) }
-pub fn strview_split_once(local v: StrView, p: String) -> Option[(StrView, StrView)] { view_pair(string_split_once(v.to_string(), p)) }
-pub fn strview_rsplit_once(local v: StrView, p: String) -> Option[(StrView, StrView)] { view_pair(string_rsplit_once(v.to_string(), p)) }
-pub fn strview_split(local v: StrView, p: String) -> Array[StrView] { views(string_split(v.to_string(), p)) }
-pub fn strview_split_whitespace(local v: StrView) -> Array[StrView] { views(string_split_whitespace(v.to_string())) }
-pub fn strview_lines(local v: StrView) -> Array[StrView] { views(string_lines(v.to_string())) }
+// Returned slices can outlive a local parameter. The runtime takes a
+// reference to its immutable storage, and WasmGC keeps the view itself.
+fn view_share(local v: StrView) -> StrView { v.to_string().as_view() }
+
+fn view_trim(local v: StrView, left: Bool, right: Bool) -> StrView {
+  let mut lo = 0
+  let mut hi = v.len()
+  let mut start = 0
+  let mut end = v.byte_len()
+  while left && start < end && intrinsic_char_is_whitespace(view_decode(v, start)) {
+    start += width(view_byte(v, start))
+    lo += 1
+  }
+  while right && end > start {
+    end -= 1
+    while continuation(view_byte(v, end)) { end -= 1 }
+    if !intrinsic_char_is_whitespace(view_decode(v, end)) { break }
+    hi -= 1
+  }
+  view_share(v).view(lo, hi)
+}
+pub fn strview_trim(local v: StrView) -> StrView { view_trim(v, true, true) }
+pub fn strview_trim_start(local v: StrView) -> StrView { view_trim(v, true, false) }
+pub fn strview_trim_end(local v: StrView) -> StrView { view_trim(v, false, true) }
+pub fn strview_starts_with(local v: StrView, p: String) -> Bool { view_match(v, p, 0) }
+pub fn strview_ends_with(local v: StrView, p: String) -> Bool { view_match(v, p, v.byte_len() - p.byte_len()) }
+fn view_search(local v: StrView, p: String, last: Bool) -> Int {
+  let mut at = 0
+  let mut k = 0
+  let mut hit = -1
+  while at <= v.byte_len() - p.byte_len() {
+    if view_match(v, p, at) {
+      if !last { return k }
+      hit = k
+    }
+    if at == v.byte_len() { break }
+    at += width(view_byte(v, at))
+    k += 1
+  }
+  hit
+}
+pub fn strview_contains(local v: StrView, p: String) -> Bool { view_search(v, p, false) >= 0 }
+pub fn strview_find(local v: StrView, p: String) -> Option[Int] {
+  let i = view_search(v, p, false)
+  if i < 0 { None } else { Some(i) }
+}
+pub fn strview_rfind(local v: StrView, p: String) -> Option[Int] {
+  let i = view_search(v, p, true)
+  if i < 0 { None } else { Some(i) }
+}
+pub fn strview_strip_prefix(local v: StrView, p: String) -> Option[StrView] {
+  if strview_starts_with(v, p) { Some(view_share(v).view(p.len(), v.len())) } else { None }
+}
+pub fn strview_strip_suffix(local v: StrView, p: String) -> Option[StrView] {
+  if strview_ends_with(v, p) { Some(view_share(v).view(0, v.len() - p.len())) } else { None }
+}
+fn view_pair(local source: StrView, p: String, last: Bool) -> Option[(StrView, StrView)] {
+  let v = view_share(source)
+  let i = view_search(v, p, last)
+  if i < 0 { None } else { Some((v.view(0, i), v.view(i + p.len(), v.len()))) }
+}
+pub fn strview_split_once(local v: StrView, p: String) -> Option[(StrView, StrView)] { view_pair(v, p, false) }
+pub fn strview_rsplit_once(local v: StrView, p: String) -> Option[(StrView, StrView)] { view_pair(v, p, true) }
+pub fn strview_split(local source: StrView, p: String) -> Array[StrView] {
+  let v = view_share(source)
+  let mut out: Array[StrView] = []
+  let mut at = 0
+  let mut k = 0
+  let mut start = 0
+  let m = p.len()
+  while at < v.byte_len() {
+    if view_match(v, p, at) {
+      out = out.push(v.view(start, k))
+      start = k + m
+      if m > 0 {
+        k = start
+        at += p.byte_len()
+        continue
+      }
+    }
+    at += width(view_byte(v, at))
+    k += 1
+  }
+  out = out.push(v.view(start, k))
+  if m == 0 { out.push(v.view(k, k)) } else { out }
+}
+pub fn strview_split_whitespace(local source: StrView) -> Array[StrView] {
+  let v = view_share(source)
+  let mut out: Array[StrView] = []
+  let mut start = -1
+  let mut k = 0
+  let mut at = 0
+  while at < v.byte_len() {
+    if intrinsic_char_is_whitespace(view_decode(v, at)) {
+      if start >= 0 { out = out.push(v.view(start, k)) }
+      start = -1
+    } else if start < 0 { start = k }
+    at += width(view_byte(v, at))
+    k += 1
+  }
+  if start < 0 { out } else { out.push(v.view(start, k)) }
+}
+pub fn strview_lines(local source: StrView) -> Array[StrView] {
+  let v = view_share(source)
+  let mut out: Array[StrView] = []
+  let mut start = 0
+  let mut k = 0
+  let mut at = 0
+  while at < v.byte_len() {
+    let b = view_byte(v, at)
+    if b == 10 {
+      let end = if k > start && view_byte(v, at - 1) == 13 { k - 1 } else { k }
+      out = out.push(v.view(start, end))
+      start = k + 1
+    }
+    at += width(b)
+    k += 1
+  }
+  if start == k { out } else { out.push(v.view(start, k)) }
+}
 pub fn strview_to_int(local v: StrView) -> Option[Int] { string_to_int(v.to_string()) }
 pub fn strview_to_f64(local v: StrView) -> Option[F64] { string_to_f64(v.to_string()) }
 

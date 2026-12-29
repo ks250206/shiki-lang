@@ -16,20 +16,16 @@ function utf8(bytes) {
   catch { throw new Error("invalid UTF-8"); }
 }
 function byteMethod(op, value, span) {
+  if (op === "Bytes.hex" || op === "Bytes.from_hex") return coreHex(value, span);
   const ok = x => variant("Ok", [x], span);
   const err = s => variant("Err", [s], span);
   try {
     if (typeof value === "string") {
-      const limit = op === "Bytes.from_hex" ? byteLimit * 2 :
+      const limit =
         op === "Bytes.from_base64" || op === "Bytes.from_base64url" ? Math.ceil(byteLimit / 3) * 4 : byteLimit;
       if (value.length > limit || new TextEncoder().encode(value).length > limit)
         return err("byte limit exceeded");
       if (op === "Bytes.utf8") return ok(byteArray(new TextEncoder().encode(value), span));
-      if (op === "Bytes.from_hex") {
-        if (value.length % 2 || /[^0-9a-f]/iu.test(value)) return err("invalid hex");
-        return ok(array(Array.from({length: value.length / 2}, (_, i) =>
-          BigInt("0x" + value.slice(2 * i, 2 * i + 2))), span));
-      }
       if (op === "Bytes.to_latin1") {
         const out = [];
         for (const ch of value) {
@@ -76,7 +72,6 @@ function byteMethod(op, value, span) {
         return ok(result + decoder.decode(bytes.subarray(start)));
       } catch { return err("invalid " + encoding); }
     }
-    if (op === "Bytes.hex") return ok(Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""));
     let raw = "";
     for (let i = 0; i < bytes.length; i += 8192)
       raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
