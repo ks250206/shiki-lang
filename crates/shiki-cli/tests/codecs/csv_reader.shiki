@@ -1,0 +1,57 @@
+// Read through EOF, retaining earlier rows across advances and reader drops.
+import std.csv as csv
+
+fn read(text: String, opts: csv.Options) -> Result[(Array[String], Array[Array[Option[String]]]), String] {
+  let mut reader = csv.open_text(text, opts)?
+  let mut rows: Array[Array[Option[String]]] = []
+  loop {
+    match csv.next_text(reader)? {
+      None => return Ok((reader.header, rows)),
+      Some((row, next)) => {
+        rows = rows.push(row)
+        reader = next
+      },
+    }
+  }
+}
+
+// Advance two copies of the same reader independently.
+fn reread() -> Result[Unit, String] effects { Console } {
+  let start = csv.open_text("key,val\n0,\"\"\n1,\n2,🦀", csv.options())?
+  let (first, next) = csv.next_text(start)?.unwrap()
+  let (second, last) = csv.next_text(next)?.unwrap()
+  let (again, rest) = csv.next_text(start)?.unwrap()
+  println((first, second, again, rest.header, csv.next_text(last)?.unwrap().0))
+  Ok(())
+}
+
+fn main() effects { Console } {
+  println(reread())
+  let opts = csv.options().with_header(false)
+  for text in [
+    "", "\u{feff}", "\n\r\n\r", "\r\n\nx\n\n", ",", ",\"\",, ",
+    "a,b,c,d,e,f,g,h,i,j,\r\n,2,3,4,5,6,7,8,9,10,11",
+    "\u{feff}α,😀,\"雪,雨\",\"a\r\nb\nc\"\r\n\"\"\"\",\"x\"\"y\"\"z\",,尾",
+    "x,\"a\0b\",c\0d\n\nx,\u{feff}y", "a,b\nc,d\r\n\r\n",
+    "1,2\n3,4\r5", "a,b\r", "a,\"b\"\r", "x,\"y\" ,z", "a, \"b\"",
+    "a,b,c,d,e,f,g,h,i,\"unterminated", "a,b\"c", "x,\"y\"z", "\"\"\"",
+  ] {
+    println(read(text, opts))
+  }
+  let other = opts.with_delimiter('→').with_quote('\'')
+  println(read("α←β→'γ→δ'→'a''b'→''→\r\n→雪→'x\ny'", other))
+  println(read("a→'b→c'\n→'x''", other))
+  println(read("a😀b😀\"😀\"😀", opts.with_delimiter('😀')))
+  println(read("a;b\r\n1,5;'it''s'", csv.options().with_delimiter(';').with_quote('\'').with_decimal(',')))
+  println(read("a,b\n1,2\n3,\"bad\"z", csv.options()))
+  println(read("a,a\n1,2", csv.options()))
+  println(read("a,b", opts.with_quote('a')))
+  println(read("", opts.with_delimiter('.')))
+  let text = "\u{feff}😀,\"é\"\r\n雪,,"
+  for pos in [-1, 0, 1, 8, 11, 12] {
+    println(Csv.record_at(text, pos, opts))
+  }
+  println(Csv.columns("a,b\n1,2\n3,4,5", ','))
+  println(Csv.columns("a,b\n1", ','))
+  println(Csv.columns("a→b\n雪→\"\"\"\"", '→'))
+}

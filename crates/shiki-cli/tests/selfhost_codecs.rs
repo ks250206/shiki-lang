@@ -1755,6 +1755,100 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn csv_reader_matches_the_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "csv_reader",
+        include_str!("codecs/csv_reader.shiki"),
+    );
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "csv_limits",
+        r#"
+import std.csv as csv
+
+fn width(text: String) -> Result[Int, String] {
+  let reader = csv.open_text(text, csv.options().with_header(false))?
+  let (cells, _) = csv.next_text(reader)?.unwrap()
+  Ok(cells.len())
+}
+
+fn main() effects { Console } {
+  let opts = csv.options().with_header(false)
+  let wide = ",".repeat(65535)
+  println(width(wide))
+  println(width(wide + ","))
+  println(Csv.columns("x,".repeat(64) + "x", ','))
+  let mut large = "a".repeat(65536)
+  for _ in 0..<8 { large += large }
+  println(width(large + ",b"))
+  println(Csv.records(large + ",b", opts).is_err())
+  let row = wide + "\n"
+  println(Csv.records(row.repeat(16) + "x", opts).map(fn(rows: Array[Array[Option[String]]]) { rows.len() }))
+}
+"#,
+    );
+}
+
+#[test]
+fn csv_reader_streams_without_per_cell_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    let exe = verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "csv_many",
+        r#"
+import std.csv
+
+fn main() effects { Console } {
+  let text = "id,name,score,city\n" + "1,\"雪\"\"山\",3.5,\r\n".repeat(1600)
+  let mut r = csv.open_text(text, csv.options()).unwrap()
+  let mut count = 0
+  loop {
+    match csv.next_text(r).unwrap() {
+      Some((cells, next)) => {
+        count += cells.len()
+        r = next
+      },
+      None => break,
+    }
+  }
+  println(count)
+}
+"#,
+    );
+    let run = success(
+        Command::new(exe)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(run.stdout, b"6400\n");
+    let counts = String::from_utf8(run.stderr).unwrap();
+    let count = |name: &str| -> usize {
+        counts
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(name))
+            .unwrap_or_else(|| panic!("missing {name} in {counts}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(count("alloc_count="), count("free_count="));
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count=")
+    );
+    // Allow the header, EOF, input construction and some variation in inlining.
+    assert!(count("frame_count=") < 1600 * 5, "{counts}");
+    assert!(count("retain_count=") < 1600 * 20, "{counts}");
+}
+
+#[test]
 fn csv_record_cells_match_the_interpreter() {
     let dir = tempfile::tempdir().unwrap();
     let stage = resolve_stage2(dir.path());

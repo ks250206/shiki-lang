@@ -86,7 +86,7 @@ static size_t data_online(void) {
 enum { DF_INT = 1, DF_FLOAT, DF_BOOL, DF_TEXT };
 enum { DF_ALL = 1, DF_ANY, DF_MISSING, DF_FINITE, DF_PRESENT, DF_TAKE,
        DF_OUTER, DF_MASK, DF_FIRST, DF_SPLIT, DF_GROUP, DF_ROWS, DF_COUNT,
-       DF_MEANS, DF_INTS, DF_FLOATS, DF_JOIN, DF_PACK };
+       DF_MEANS, DF_INTS, DF_FLOATS, DF_JOIN, DF_PACK, DF_CSV_RECORD, DF_CSV_STREAM };
 enum { DF_SUM, DF_COUNT_OP, DF_MIN, DF_MAX, DF_MEAN };
 enum { DF_WORKERS = 4, DF_GRAIN = 65536 };
 
@@ -669,7 +669,171 @@ static int df_kernel(Frame *f, Slot *out, U op, U lane, Slot a, Slot b, Slot c, 
   }
 }
 
+#ifndef SHIKI_NO_CSV_READER
+#ifndef SHIKI_COMPILER_NUMBERS
+// Input is a view of valid UTF-8. Keep the ordinary text slice retention
+// bound. Only doubled quotes require a second pass over the field.
+static int csv_text_cell(Frame *f, Slot bytes, size_t start, size_t end,
+                         unsigned char quote, size_t doubles, int quoted, Slot *out) {
+  if (!quoted && start == end) {
+    *out = (Slot){.kind = NICHE_OPT};
+    return 1;
+  }
+  if (!doubles) {
+    if (!text_part(f, bytes, start, end, out)) return 0;
+  } else {
+    size_t n = end - start - doubles;
+    Header *h = allocate_text(f, n);
+    if (!h) return 0;
+    const unsigned char *p = bytes.ptr;
+    unsigned char *dst = (unsigned char *)h->fields;
+    for (size_t i = start; i < end; ++i) {
+      *dst++ = p[i];
+      if (p[i] == quote) ++i;
+    }
+    record_copy(f->counts, n);
+    *out = (Slot){.owner = h, .ptr = h->fields, .u.len = n};
+  }
+  out->kind = NICHE_OPT;
+  out->inner = TEXT;
+  return 1;
+}
+
+// See providers/csv.shiki. Fall back before consuming any arguments on
+// malformed input or exhausted budgets, so the same body owns diagnostics.
+static U csv_text_record(Context *ctx, Frame *f, const Site *s, int stream) {
+  if (s->n != (stream ? 1u : 6u)) return SIMD_FALLBACK;
+  Slot *r = f->slots, input = r[s->ids[0]];
+  Slot source = stream ? project(input, 0) : input;
+  Slot bytes = project(source, 0);
+  size_t i = (size_t)(stream ? project(input, 1) : r[s->ids[1]]).word, n = bytes.u.len;
+  const unsigned char *p = bytes.ptr;
+  if (bytes.kind != OCTETS || i >= n) return SIMD_FALLBACK;
+  unsigned char delimiter, quote;
+  const unsigned char *sep;
+  size_t width, limit;
+  int64_t left;
+  if (stream) {
+    // The wrapper also validates options and skips trailing blank lines.
+    // Other dialects still use the inner kernel after those checks.
+    Slot dialect = project(input, 4);
+    if (project(input, 2).word == INT64_MAX ||
+        project(dialect, 0).word != ',' || project(dialect, 1).word != '"' ||
+        project(dialect, 2).word != '.' || p[i] == '\r' || p[i] == '\n')
+      return SIMD_FALLBACK;
+    delimiter = ',';
+    sep = &delimiter;
+    width = 1;
+    quote = '"';
+    limit = left = 65536;
+  } else {
+    Slot delim = project(r[s->ids[2]], 0);
+    if (delim.kind != OCTETS || !delim.u.len || delim.u.len > 4) return SIMD_FALLBACK;
+    sep = delim.ptr;
+    delimiter = sep[0];
+    width = delim.u.len;
+    quote = (unsigned char)r[s->ids[3]].word;
+    limit = (size_t)r[s->ids[4]].word;
+    left = r[s->ids[5]].word;
+    if (limit > 65536) return SIMD_FALLBACK;
+  }
+
+  Header *h = allocate_fields(f, 4, sizeof(Slot), 0);
+  if (!h) return report(ctx, s, 7, "allocation failed");
+  h->depth = 2;
+  Slot row = {.kind = ARRAY, .owner = h};
+  for (;;) {
+    if (h->len == limit || left <= 0) goto fallback;
+    --left;
+    int quoted = i < n && p[i] == quote;
+    size_t start = i + quoted, doubles = 0;
+    if (quoted) {
+      ++i;
+      for (;;) {
+        const unsigned char *q = memchr(p + i, quote, n - i);
+        if (!q) goto fallback;
+        i = (size_t)(q - p);
+        if (i + 1 == n || p[i + 1] != quote) break;
+        ++doubles;
+        i += 2;
+      }
+    } else {
+      while (i < n && p[i] != quote && p[i] != '\r' && p[i] != '\n' &&
+             !(p[i] == delimiter && (width == 1 || (n - i >= width && !memcmp(p + i, sep, width)))))
+        ++i;
+    }
+    // h->len counts exactly the initialized children, even on failure.
+    if (h->len == buffer(h)->capacity) {
+      size_t cap = h->len * 2; // bounded by the column limit
+      Slot *next = rt_realloc(f->counts, h->fields, cap * sizeof(Slot));
+      if (!next) goto oom;
+      if (f->counts) f->counts->payload_bytes += h->len * sizeof(Slot);
+      h->fields = next;
+      buffer(h)->capacity = cap;
+    }
+    if (!csv_text_cell(f, bytes, start, i, quote, doubles, quoted, &h->fields[h->len])) goto oom;
+    ++h->len;
+    i += quoted;
+    if (i == n) break;
+    if (p[i] == delimiter && n - i >= width && !memcmp(p + i, sep, width)) {
+      i += width;
+      continue;
+    }
+    if (p[i] == '\r') ++i;
+    if (i == n || p[i] != '\n') goto fallback;
+    ++i;
+    break;
+  }
+
+  row.ptr = h->fields;
+  row.u.len = h->len;
+  Slot next = {.kind = INTEGER, .word = (int64_t)i};
+  if (stream) {
+    // The old cursor may be used again. Only the offset and record
+    // number change, so the new reader has the same descriptor and depth.
+    Header *reader = allocate_fixed(f, 5);
+    if (!reader) goto oom;
+    reader->len = 5;
+    reader->depth = depth(input);
+    reader->desc->name = display_name(input.owner);
+    reader->fields[0] = retain(f, source);
+    reader->fields[1] = next;
+    reader->fields[2] = (Slot){.kind = INTEGER, .word = project(input, 2).word + 1};
+    reader->fields[3] = retain(f, project(input, 3));
+    reader->fields[4] = retain(f, project(input, 4));
+    next = (Slot){.kind = RECORD, .owner = reader, .ptr = reader->fields, .u.len = 5};
+  }
+  Header *tuple = allocate_fixed(f, stream ? 2 : 3);
+  if (!tuple) {
+    release(f, &next);
+    goto oom;
+  }
+  tuple->len = stream ? 2 : 3;
+  tuple->depth = 1 + (depth(next) > h->depth ? depth(next) : h->depth);
+  tuple->desc->name = "";
+  tuple->fields[0] = row;
+  tuple->fields[1] = next;
+  if (!stream) tuple->fields[2] = (Slot){.kind = INTEGER, .word = left};
+  Slot result = {.kind = stream ? NICHE_OPT : NICHE_OK, .inner = VARIANT,
+                 .owner = tuple, .ptr = tuple->fields, .u.len = tuple->len};
+  if (stream) return boxed_result(ctx, f, s, result, 0);
+  r[s->dst] = result;
+  return 0;
+fallback:
+  release(f, &row);
+  return SIMD_FALLBACK;
+oom:
+  release(f, &row);
+  return report(ctx, s, 7, "allocation failed");
+}
+#endif
+#endif
+
 static U columnar(Context *ctx, Frame *f, const Site *s, U code) {
+#if !defined(SHIKI_NO_CSV_READER) && !defined(SHIKI_COMPILER_NUMBERS)
+  if (code / 8 == DF_CSV_RECORD || code / 8 == DF_CSV_STREAM)
+    return csv_text_record(ctx, f, s, code / 8 == DF_CSV_STREAM);
+#endif
   Slot args[4] = {0}, *out = &f->slots[s->dst];
   if (!s->n || s->n > 4) return SIMD_FALLBACK;
   for (U i = 0; i < s->n; ++i) args[i] = f->slots[s->ids[i]];
