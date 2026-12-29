@@ -416,7 +416,12 @@ fn ordered_keywords(entries: Array[(String, serde.Value)], is_root: Bool) -> Res
     // Keep the original array when keys are already in order. Only
     // move an entry to close a gap or put it before a higher rank.
     if i != count || seen >= bit {
-      let pos = (seen & (bit - 1)).count_ones()
+      let mut earlier = seen & (bit - 1)
+      let mut pos = 0
+      while earlier != 0 {
+        earlier = earlier & (earlier - 1)
+        pos += 1
+      }
       let mut j = count
       while j > pos {
         ordered[j] = ordered[j - 1]

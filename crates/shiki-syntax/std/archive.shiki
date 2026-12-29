@@ -198,7 +198,9 @@ pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
     return Err("too many archive entries")
   }
   let zero512 = zeros(512)
-  let mut out: Array[Int] = []
+  // Concatenating into a growing prefix copies the entire archive on Wasm.
+  let mut parts: Array[Array[Int]] = []
+  let mut total_size = 0
   for e in entries {
     validate_entry_name(e.name)?
     let name_bytes = bytes.utf8(e.name)?
@@ -212,32 +214,35 @@ pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
       let pax_hdr = tar_header_raw(bytes.utf8("PaxHeader")?, pax_payload.len(), 420, e.mtime, 120)?
       let pax_rem = pax_payload.len() % 512
       let pax_pad = if pax_rem == 0 { 0 } else { 512 - pax_rem }
-      if out.len() + 512 + pax_payload.len() + pax_pad + 512 + e.data.len() + 1024 > 524288 {
+      if total_size + 512 + pax_payload.len() + pax_pad + 512 + e.data.len() + 1024 > 524288 {
         return Err("archive exceeds 512 KiB limit")
       }
-      out = out.concat(pax_hdr)
-      out = out.concat(pax_payload)
+      parts = parts.push(pax_hdr)
+      parts = parts.push(pax_payload)
       if pax_pad > 0 {
-        out = out.concat(zero512.slice(0, pax_pad).unwrap())
+        parts = parts.push(zero512.slice(0, pax_pad).unwrap())
       }
+      total_size += 512 + pax_payload.len() + pax_pad
     }
     let short_name = if name_bytes.len() <= 100 { name_bytes } else { bytes.utf8("pax-entry")? }
     let hdr = tar_header_raw(short_name, e.data.len(), e.mode, e.mtime, 48)?
-    if out.len() + 512 + e.data.len() + 1024 > 524288 {
+    if total_size + 512 + e.data.len() + 1024 > 524288 {
       return Err("archive exceeds 512 KiB limit")
     }
-    out = out.concat(hdr)
+    parts = parts.push(hdr)
     if !e.data.is_empty() {
-      out = out.concat(e.data)
+      parts = parts.push(e.data)
     }
     let rem = e.data.len() % 512
     let padding = if rem == 0 { 0 } else { 512 - rem }
     if padding > 0 {
-      out = out.concat(zero512.slice(0, padding).unwrap())
+      parts = parts.push(zero512.slice(0, padding).unwrap())
     }
+    total_size += 512 + e.data.len() + padding
   }
   // End-of-archive marker: two 512-byte zero blocks.
-  Ok(out.concat(zero512).concat(zero512))
+  parts = parts.push(zero512).push(zero512)
+  Ok(concat_range(parts, 0, parts.len()))
 }
 
 fn field_text(hdr: Array[Int], start: Int, len: Int) -> Result[String, String] {

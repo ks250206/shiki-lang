@@ -475,6 +475,104 @@ fn the_document_host_accepts_only_its_protocol() {
     assert!(node.status.success(), "{node:?}");
 }
 
+/// Compare equal amounts of work in small and large batches. A full-prefix
+/// copy on every write costs about 16x as much per byte in the large batch.
+/// Exclude compilation, warm up each module and use CPU time so concurrently
+/// running compiler tests don't charge this test for being descheduled.
+#[test]
+fn binary_and_tar_writes_scale_on_js_and_wasm_gc() {
+    if !has("node") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let measure = |target: &str, source: &str, size: usize, repeats: usize| {
+        fs::write(
+            dir.join("size.shiki"),
+            source.replace("SIZE", &size.to_string()),
+        )
+        .unwrap();
+        let (cli, file) = if target == "js" {
+            (Path::new(env!("CARGO_BIN_EXE_shiki")), "size.mjs")
+        } else {
+            (compiler(), "size.wasm")
+        };
+        let built = shiki(
+            cli,
+            dir,
+            &["build", "size.shiki", "--target", target, "-o", file],
+        );
+        assert!(built.status.success(), "{target} {size}: {built:?}");
+        let out = Command::new("node")
+            .current_dir(dir)
+            .args([
+                "--input-type=module",
+                "-e",
+                r#"
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const [file, host, repeats] = process.argv.slice(1);
+async function load() {
+  if (file.endsWith('.mjs')) return (await import('./' + file)).main;
+  const { instantiate } = await import(pathToFileURL(host));
+  const module = await WebAssembly.compile(readFileSync(file), { builtins: ['js-string'] });
+  const loaded = await instantiate(module, {});
+  return () => loaded.host.main();
+}
+const run = await load();
+await run();
+const cpu = process.threadCpuUsage ?? process.cpuUsage;
+const times = [];
+for (let i = 0; i < 3; i++) {
+  const start = cpu();
+  for (let j = 0; j < Number(repeats); j++) await run();
+  const { user, system } = cpu(start);
+  times.push(user + system);
+}
+console.log(Math.min(...times));
+"#,
+                file,
+            ])
+            .arg(crate_dir().join("src/backend/wasmgc/host.mjs"))
+            .arg(repeats.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target} {size}: {out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let binary = r#"import std.binary
+import std.serde
+fn main() {
+  let values: Array[serde.Value] = (0..<SIZE).map(fn(i: Int) { serde.Int(i) }).collect()
+  let encoded = binary.to_cbor(serde.List(values)).unwrap()
+  assert encoded.len() == 3 * SIZE - 277 && encoded[encoded.len() - 1] == ((SIZE - 1) & 255)
+  let mut w = binary.writer()
+  for i in 0..<SIZE { w = w.write_u8(i & 255).unwrap() }
+  let snapshot = w
+  w = w.write_bytes(Array.filled(257, 255)).unwrap()
+  assert snapshot.to_bytes().len() == SIZE && w.len() == SIZE + 257
+  assert w.to_bytes()[SIZE - 1] == ((SIZE - 1) & 255)
+}"#;
+    let tar = r#"import std.archive
+fn main() {
+  let entries: Array[archive.Entry] = (0..<SIZE).map(fn(i: Int) { archive.entry("e" + i.to_string(), [1, 2, 3]).unwrap() }).collect()
+  let b = archive.to_tar(entries).unwrap()
+  assert b.len() == (SIZE + 1) * 1024 && b[b.len() - 1534] == 3
+}"#;
+    for (target, source, size) in [("js", binary, 500), ("wasm-gc", tar, 31)] {
+        let small = measure(target, source, size, 16);
+        let large = measure(target, source, size * 16, 1);
+        assert!(
+            large < small * 6,
+            "{target} 16 small batches took {small} µs, one large batch took {large} µs"
+        );
+    }
+}
+
 /// The JavaScript target shares the YAML reader and writer with that host.
 #[test]
 fn long_documents_match_the_interpreter_on_javascript() {
