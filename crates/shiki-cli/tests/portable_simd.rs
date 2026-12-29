@@ -580,3 +580,57 @@ fn main() effects { Console } {
         assert_eq!(out.stdout, b"9221120237041090560\n", "{target}");
     }
 }
+
+#[test]
+fn built_vectors_run_as_native_and_direct_wasi() {
+    let dir = tempdir().unwrap();
+    write(
+        dir.path(),
+        "vectors.shiki",
+        r#"module vectors
+pub fn lanes() -> Simd[Int, 4,] {
+  let mut v = Simd.load[Int, 4]([1, 2, 3, 4], 0)
+  v += Simd.splat(1)
+  v
+}
+"#,
+    );
+    let source = write(
+        dir.path(),
+        "main.shiki",
+        r#"import vectors
+fn main() effects { Console } {
+  let v = vectors.lanes()
+  println((v + v).to_array())
+  let f: Simd[F64, 4] = Simd.splat(1.5)
+  println(f.fma(f, f).reduce_add())
+}
+"#,
+    );
+    let expected = b"[4, 6, 8, 10]\n15\n";
+    for target in ["native", "wasm", "wasip2"] {
+        let artifact = dir.path().join(format!("output-{target}"));
+        let trace = dir.path().join(format!("{target}.json"));
+        let out = shiki_command()
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["build", "--target", target])
+            .arg(&source)
+            .arg("-o")
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        let trace: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(trace["actualRoute"], "core", "{trace}");
+        let out = if target == "native" {
+            Command::new(&artifact).output().unwrap()
+        } else {
+            let run = run(&source, target);
+            assert!(run.status.success(), "{target}: {run:?}");
+            assert_eq!(run.stdout, expected);
+            Command::new("wasmtime").arg(&artifact).output().unwrap()
+        };
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, expected, "{target}");
+    }
+}

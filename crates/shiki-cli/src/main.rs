@@ -2812,11 +2812,12 @@ fn adapt_module(
     path: &Path,
     source: &mut String,
     rewrite: &mut Rewrite,
+    iterator_only: bool,
     effect: impl Fn(&str, &str) -> bool,
 ) -> Fallible<()> {
     let written = source.clone();
     let mut place = Origin::same(source);
-    let result = adapt_text(path, source, &mut place, rewrite, effect);
+    let result = adapt_text(path, source, &mut place, rewrite, iterator_only, effect);
     host_source::record(&path.display().to_string(), source, written, place);
     result
 }
@@ -2828,6 +2829,7 @@ fn adapt_text(
     source: &mut String,
     place: &mut Origin,
     rewrite: &mut Rewrite,
+    iterator_only: bool,
     effect: impl Fn(&str, &str) -> bool,
 ) -> Fallible<()> {
     let trace = NO_DBG.get() != Some(&true);
@@ -2853,7 +2855,7 @@ fn adapt_text(
     *place = pass.after(place);
     // Keep the translated text available for diagnostics if a cursor is invalid.
     let before = source.contains("generator").then(|| source.clone());
-    let lowered = streams::lower(source);
+    let lowered = streams::lower(source, iterator_only);
     if let Some(before) = before {
         match &lowered {
             Ok(origin) => rewrite.trace(&before, source, origin),
@@ -2871,6 +2873,9 @@ struct LoadReport {
     native: bool,
     // Whether to link the prelude with the limits of Wasm.
     wasm: bool,
+    wasi: bool,
+    iterator_only: bool,
+    simd_sources: Option<Vec<(String, String)>>,
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
@@ -3237,7 +3242,14 @@ fn load_snapshot(
         move |module: &str, name: &str| bindings::exports_effect(&open, package, module, name)
     };
     let mut rewrite = Rewrite::default();
-    let adapted = adapt_module(&project.entry, &mut source, &mut rewrite, effect(0));
+    let iterator_only = report.as_ref().is_some_and(|r| r.iterator_only);
+    let adapted = adapt_module(
+        &project.entry,
+        &mut source,
+        &mut rewrite,
+        iterator_only,
+        effect(0),
+    );
     if let Some(r) = report.as_deref_mut() {
         r.rewrites.push(rewrite);
     }
@@ -3333,7 +3345,13 @@ fn load_snapshot(
             }
             debug_assert_eq!(id, sources.len());
             let mut rewrite = Rewrite::default();
-            if let Err(mut d) = adapt_module(&path, &mut content, &mut rewrite, effect(package)) {
+            if let Err(mut d) = adapt_module(
+                &path,
+                &mut content,
+                &mut rewrite,
+                iterator_only,
+                effect(package),
+            ) {
                 d.span.file = id;
                 translation_error.get_or_insert(d);
             }
@@ -3367,7 +3385,7 @@ fn load_snapshot(
         r.library = Some(inputs);
         r.paths = paths;
     }
-    let additional = report.map(|r| &mut r.additional);
+
     let mut program = translation_error.map_or(result, Err)?;
     if dense {
         octets::install(&mut program, sources);
@@ -3378,21 +3396,55 @@ fn load_snapshot(
     // operations must already be direct async calls (ADRs 0323 and 0328).
     let mut program = shiki_interpreter::prepare_host(program);
     numeric_methods::prepare(&mut program, sources)?;
+    shiki_interpreter::comptime_closures::fold(&mut program)?;
     if shiki_interpreter::simd::uses(&program) {
         let file = sources.len();
         sources.push((
             shiki_interpreter::simd::SOURCE_NAME.into(),
             shiki_interpreter::simd::STUB_SOURCE.into(),
         ));
-        if let Some(kernels) =
-            shiki_interpreter::simd::normalize_with_diagnostics(&mut program, file, additional)?
-        {
+        let mut snapshot = report
+            .as_ref()
+            .is_some_and(|r| r.wasi)
+            .then(|| shiki_interpreter::simd::Snapshot::new(&sources[..file]));
+        if let Some(kernels) = shiki_interpreter::simd::normalize_for_emitter(
+            &mut program,
+            file,
+            report.as_deref_mut().map(|r| &mut r.additional),
+            snapshot.as_mut(),
+        )? {
+            if let (Some(snapshot), Some(report)) = (snapshot, report) {
+                report.simd_sources = Some(snapshot.finish(&kernels, &mut report.modules)?);
+            }
             sources[file].1 = kernels;
         }
     }
     // Last, since it needs a program that passes the check (ADR 0377).
     shiki_interpreter::sync_api::resolve_closes(&mut program);
     Ok(program)
+}
+
+/// ADR 0440 permits a BigInt field or enum payload in a structural
+/// key. Match linked declarations, never a user's own type named BigInt.
+/// The package checker still validates every field and direct Map key.
+#[cfg(not(target_family = "wasm"))]
+fn bigint_key(program: &shiki_syntax::Program) -> bool {
+    let bigint = |ty: &shiki_syntax::Type| {
+        matches!(ty, shiki_syntax::Type::Named(n, args)
+            if n.text == "std::exact::BigInt" && args.is_empty())
+    };
+    program.impls.iter().any(|i| {
+        i.derived
+            && i.interface.as_ref().is_some_and(|n| n.text == "Hash")
+            && (program
+                .structs
+                .iter()
+                .any(|s| s.name.text == i.target.text && s.fields.iter().any(|(_, t)| bigint(t)))
+                || program.enums.iter().any(|e| {
+                    e.name.text == i.target.text
+                        && e.variants.iter().any(|(_, ts)| ts.iter().any(bigint))
+                }))
+    })
 }
 
 /// The values of `--wit` and `--world`.
@@ -3443,6 +3495,10 @@ fn execute(
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
         wasm: wasmgc,
+        iterator_only: matches!(target, Some("jit" | "wasm-gc" | "wasip2")),
+        #[cfg(not(target_family = "wasm"))]
+        wasi: (matches!(target, Some("wasm" | "wasip2")) || cmd == "build" && target.is_none())
+            && !pipeline::use_runner(),
         library: library.then(Vec::new),
         ..Default::default()
     };
@@ -3615,6 +3671,27 @@ fn execute(
         );
         pipeline::wasip2_unsupported(cmd, &d);
         return Err(located(d));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if cmd == "run"
+        && matches!(target, None | Some("interpreter"))
+        && policy_file.is_none()
+        && input.args.is_empty()
+        && !input.stdin
+        && !pipeline::use_runner()
+        && bigint_key(&program)
+    {
+        let request = match backend::package_core(&diagnostics.original, &diagnostics.modules) {
+            Ok(request) => request,
+            Err(d) => return emitted(d),
+        };
+        let ok = shiki_compiler::compiler_host::interpret_package(&request, json)
+            .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e.to_string()))?;
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
     let checked = match shiki_interpreter::check(&program) {
         Ok(checked) => checked,
@@ -3821,6 +3898,7 @@ fn execute(
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
         && !(export && target == Some("native"))
         && (export
+            || target == Some("jit") && program.functions.iter().any(|f| f.generator)
             || has_numeric_imports()
                 && (target == Some("jit")
                     || pipeline::requested() == pipeline::Requested::Core
@@ -4201,7 +4279,9 @@ fn execute(
                 // The WASI emitter understands the original syntax. Seed-only
                 // rewrites such as Http.post -> Http.request would change its
                 // operation names and source spans.
-                if package || export {
+                if let Some(files) = &diagnostics.simd_sources {
+                    files
+                } else if package || export {
                     &diagnostics.original
                 } else {
                     core_sources
@@ -4234,6 +4314,7 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         let result = match compile(
             target == Some("wasip2")
+                || diagnostics.simd_sources.is_some()
                 || direct && sources.len() > 1
                 || matches!(target, Some("wasm") | None)
                     && backend::differentiates(&diagnostics.original),

@@ -849,7 +849,7 @@ pub fn numeric_core(
     shiki_compiler::compiler_host::user_core(&request).map_err(io)?
 }
 
-fn package_core(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
+pub(crate) fn package_core(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
@@ -942,6 +942,8 @@ fn package_snapshot(
             shiki_compiler::compiler_host::wasip2_source(&module)
         } else if let Some(wasi) = wasm {
             wasm_source(&module, wasi)
+        } else if module == "std.exact" {
+            Some(shiki_compiler::compiler_host::core_exact())
         } else if portable {
             provider_source(&module)
         } else {

@@ -1599,7 +1599,12 @@ impl Value {
                 Ok(())
             }
             // Exact numbers print as numbers: 12345, 3/4, 12.34.
-            Self::Record(name, fields, _) if exact_kind(name).is_some() => {
+            // Core qualifies the module with dots. Its text facade has
+            // the same canonical field as the seed, unlike packed BigInt.
+            Self::Record(name, fields, _)
+                if exact_kind(name).is_some()
+                    || name.as_ref() == "std.exact::BigInt" && fields.contains_key("canonical") =>
+            {
                 f.write_str(exact_text(fields))
             }
             Self::Record(name, fields, _)

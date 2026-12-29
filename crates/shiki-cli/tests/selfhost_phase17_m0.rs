@@ -1681,3 +1681,168 @@ fn wave4_stage_a_and_b_agree_on_routing() {
         assert_eq!(a, b.as_deref(), "{source}");
     }
 }
+
+// Exercise the actual Stage 2 driver, its host handoffs and the forced seed.
+// In particular a successful check alone does not exercise the run route.
+fn portable_program(source: &str, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let verify = |out: Output, target: &str| {
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{target}");
+    };
+    verify(run_stage0(dir, &["run", "main.shiki"]), "stage0");
+    let Some(stage) = stage2_bin() else { return };
+    let check = run_stage2(dir, &stage, &["check", "main.shiki"]);
+    assert!(check.status.success(), "{check:?}");
+    verify(run_stage2(dir, &stage, &["run", "main.shiki"]), "run");
+    for target in ["jit", "native", "wasm-gc", "wasm", "wasip2", "js"] {
+        verify(
+            run_stage2(dir, &stage, &["run", "--target", target, "main.shiki"]),
+            target,
+        );
+    }
+}
+
+#[test]
+fn bigint_structural_keys_and_hashes_agree() {
+    let src = r#"import std.exact
+@derive(Eq, Hash)
+struct BigKey { n: exact.BigInt }
+fn main() effects { Console } {
+  let k1 = BigKey { n: exact.bigint("999999999999999999999999999").unwrap() }
+  let k2 = BigKey { n: exact.bigint_from_int(-123) }
+  let m: Map[BigKey, String] = Map.new().insert(k1, "big").insert(k2, "neg")
+  println(k1.n)
+  println((m.get(k1), m.get(k2)))
+  println((k1.hash(), k2.hash()))
+}
+"#;
+    let expected = "999999999999999999999999999\n(Some(\"big\"), Some(\"neg\"))\n(-8032425729196319882, -2150511373496663967)\n";
+    portable_program(src, expected);
+    portable_program(
+        &src.replace("import std.exact", "import std.exact as ex")
+            .replace("exact.", "ex.")
+            .replace("999999999999999999999999999", "-000123")
+            .replace(
+                "println((k1.hash()",
+                "println(ex.bigint(\"oops\").is_err()); println((k1.hash()",
+            ),
+        "-123\n(Some(\"neg\"), Some(\"neg\"))\ntrue\n(-2150511373496663967, -2150511373496663967)\n",
+    );
+    let fields = src
+        .replace(
+            "import std.exact",
+            "import std.exact.{BigInt}\nimport std.exact.{bigint, bigint_from_int}",
+        )
+        .replace("exact.bigint", "bigint")
+        .replace("n: exact.BigInt", "tag: Int, n: BigInt")
+        .replace("BigKey { n: bigint", "BigKey { tag: 42, n: bigint")
+        .replace("Eq, Hash", "Hash");
+    portable_program(
+        &fields,
+        "999999999999999999999999999\n(Some(\"big\"), Some(\"neg\"))\n(-8631157985190186315, -6226467194969568478)\n",
+    );
+}
+
+#[test]
+fn comptime_closures_materialize_plain_values() {
+    portable_program(
+        r#"struct Sample { n: Int }
+fn main() effects { Console } {
+  let a = comptime { [1, 2, 3].iter().map(fn(x: Int) { x * x }).collect() }
+  let n = comptime { [4].iter().map(fn(x: Int) -> Int { return x + 1 }).collect()[0] }
+  let s = comptime { [3].iter().map(fn(x: Int) { "v" + x.to_string() }).collect()[0] }
+  let t = comptime { [4].iter().map(fn(x: Int) { (x, x + 1) }).collect()[0] }
+  let r = comptime { [5].iter().map(fn(x: Int) { Sample { n: x } }).collect()[0] }
+  println((a, n, s, t, r))
+}
+"#,
+        "([1, 4, 9], 5, \"v3\", (4, 5), Sample { n: 5 })\n",
+    );
+}
+
+#[test]
+fn synchronous_iterators_lower_on_every_backend() {
+    portable_program(
+        r#"generator fn nums() -> Iterator[Int] { yield 1; yield 2; yield 3 }
+fn main() effects { Console } { println(nums().collect()) }
+"#,
+        "[1, 2, 3]\n",
+    );
+}
+
+fn portable_rejection(source: &str, error: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    let verify = |out: Output| {
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains(error),
+            "{source}: {out:?}"
+        );
+    };
+    verify(run_stage0(dir.path(), &["run", "main.shiki"]));
+    let Some(stage) = stage2_bin() else { return };
+    for command in ["check", "run"] {
+        verify(run_stage2(dir.path(), &stage, &[command, "main.shiki"]));
+    }
+    for target in ["jit", "native", "wasm-gc", "wasm", "wasip2", "js"] {
+        verify(run_stage2(
+            dir.path(),
+            &stage,
+            &["run", "--target", target, "main.shiki"],
+        ));
+    }
+}
+
+#[test]
+fn bigint_does_not_exempt_other_fields_from_hash_checks() {
+    portable_rejection(
+        r#"import std.exact
+@derive(Eq, Hash)
+struct K { n: exact.BigInt, other: F64 }
+fn main() effects { Console } { println(1) }
+"#,
+        "SHK-T007",
+    );
+}
+
+#[test]
+fn invalid_generator_result_suggests_iterator_on_every_backend() {
+    portable_rejection(
+        "generator fn nums() -> Int { yield 1 } fn main() {}",
+        "generator fn must declare an Iterator[T] result",
+    );
+}
+
+#[test]
+fn failed_constants_never_run() {
+    for (body, error) in [
+        (
+            "println(\"side\"); [1].iter().map(fn(x: Int) { x }).collect()",
+            "SHK-C001",
+        ),
+        (
+            "[1].iter().map(fn(x: Int) effects { Console } { println(x); x }).collect()",
+            "SHK-C001",
+        ),
+        (
+            "[1].iter().map(fn(x: Int) { x + local }).collect()",
+            "SHK-C001",
+        ),
+        (
+            "[1].iter().map(fn(x: Int) { 1 / (x - 1) }).collect()",
+            "SHK-C003",
+        ),
+    ] {
+        portable_rejection(
+            &format!(
+                "fn main() effects {{ Console }} {{ let local = 1; println(\"before\"); let a = comptime {{ {body} }}; println(a) }}"
+            ),
+            error,
+        );
+    }
+}

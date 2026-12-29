@@ -19,6 +19,7 @@ pub fn host_operations(name: &str) -> Option<&'static [&'static str]> {
 mod cli;
 mod codec;
 mod columnar;
+pub mod comptime_closures;
 mod coverage;
 mod cursor;
 mod eval;

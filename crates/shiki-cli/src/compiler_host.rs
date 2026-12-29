@@ -597,6 +597,18 @@ macro_rules! patched {
         SOURCE.get_or_init(|| patched($key, $($argument),*))
     }};
 }
+/// The Core VM and JavaScript use the text record. With the collection
+/// prelude, a parse returning Result[String, String] would otherwise take
+/// the ordinary String conversion and preserve unvalidated input verbatim.
+pub fn core_exact() -> &'static str {
+    patched!(
+        "std.exact",
+        "",
+        &[("BigInt.parse(text)", "integer_text(text)")],
+        include_str!("providers/exact_text.shiki")
+    )
+}
+
 const SCIENCE: &str = "import std.science\n";
 
 /// Modules that only `--target native` replaces (Issue #591). Wasm lowers
@@ -1135,6 +1147,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
             vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]
         }
+        "Fs.read_text" if arg(0)? == "\0std:std.exact" => vec![core_exact().into()],
         "Fs.read_text" if arg(0)?.starts_with("\0std:") => {
             vec![extended(&arg(0)?[5..]).unwrap_or_default()]
         }
@@ -2200,6 +2213,16 @@ fn decode_user(request: &str) -> Result<crate::Input, crate::Failure> {
         ));
     }
     Ok(input)
+}
+
+/// Run a source checkout's closed package through the same verified VM
+/// (and pre-execution JIT retry) as the distributed interpreter.
+pub fn interpret_package(request: &str, json: bool) -> io::Result<bool> {
+    let result = execute_core(request, json, false)?;
+    if !result[2].is_empty() {
+        eprint!("{}", result[2]);
+    }
+    Ok(result[0] == "0")
 }
 
 fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {

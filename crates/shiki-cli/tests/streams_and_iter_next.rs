@@ -566,3 +566,22 @@ fn main() effects { Console } { let s = g(); println(s.collect()) }"#,
         "inner\nouter\n[1]\n",
     );
 }
+
+#[test]
+fn synchronous_generator_diagnostics_distinguish_cursors_from_iterators() {
+    let invalid = "generator fn nums() -> Int { yield 1 } fn main() {}";
+    let cursor = r#"generator fn nums() -> Stream[Int] { yield 1 }
+fn main() effects { Console } { let s = nums(); println(s.collect()) }"#;
+    let expected = "generator fn must declare an Iterator[T] result";
+    for command in ["check", "run"] {
+        let err = shiki(invalid, &[command], false);
+        assert!(err.contains(expected), "{err}");
+    }
+    for target in ["jit", "wasm-gc", "wasip2"] {
+        let err = shiki(cursor, &["run", "--target", target], false);
+        assert!(
+            err.contains("SHK-B001") && err.contains("Iterator[T]"),
+            "{err}"
+        );
+    }
+}
