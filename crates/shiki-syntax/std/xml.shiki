@@ -69,6 +69,13 @@ pub fn escape(s: String) -> String {
   if !s.contains("&") && !s.contains("<") && !s.contains(">") && !s.contains("\"") && !s.contains("'") {
     return s
   }
+  // Split at a scalar boundary to bound both the byte conversion and the
+  // number of pieces joined per block, even when every byte needs escaping.
+  if s.byte_len() > 1024 {
+    let n = s.len()
+    let mid = n / 2
+    return escape(s.substring(0, mid).unwrap()) + escape(s.substring(mid, n).unwrap())
+  }
   let src = scan(s)
   let data = src.data
   let mut parts: Array[String] = []
@@ -527,6 +534,8 @@ fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Eleme
   if self_closing {
     return Ok((Element { name: name, attrs: attrs, children: [] }, i))
   }
+  // Keep pushes bounded for wide elements. Small ones return children directly.
+  let mut blocks: Array[Array[Node]] = []
   let mut children: Array[Node] = []
   loop {
     if i >= n {
@@ -540,6 +549,9 @@ fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Eleme
       let end = skip_ws(cs, after_close)
       if end >= n || cs[end] != 62 {
         return Err("expected '>' in closing tag")
+      }
+      if !blocks.is_empty() {
+        children = blocks.push(children).flatten()
       }
       return Ok((Element { name: name, attrs: attrs, children: children }, end + 1))
     }
@@ -569,6 +581,10 @@ fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Eleme
         return Err("']]>' is not allowed in XML character data")
       }
       Text(decode_references(raw, true)?)
+    }
+    if children.len() == 1024 {
+      blocks = blocks.push(children)
+      children = []
     }
     children = children.push(node)
   }

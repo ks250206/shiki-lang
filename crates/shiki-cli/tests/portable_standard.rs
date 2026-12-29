@@ -354,10 +354,20 @@ fn main() -> Result[Unit, String] effects { Console } {
   assert xml.parse_with(doc, xml.ParseOptions.default()) == Err("XML input exceeds 256 KiB")
   println(xml.parse_with(doc, opts)?.children.len())
 
+  // Distinct siblings on either side of a full block and in the final tail.
+  let pad = "<x/>".repeat(1023)
+  let mixed = xml.parse("<d>" + pad + "A<![CDATA[B]]>" + pad + "C</d>")?
+  assert mixed.children.len() == 2049
+  assert mixed.children[1023] == xml.Text("A")
+  assert mixed.children[1024] == xml.Text("B")
+  assert mixed.children[2048] == xml.Text("C")
+
   // String.repeat is capped at 1 MiB. Make a single larger span with the
   // midpoint inside a multibyte scalar, then decode references at its end.
   let half = "abc日本語🌸".repeat(49152)
   let text = half + "🌸" + half
+  assert xml.escape("a<".repeat(20000)) == "a&lt;".repeat(20000)
+  assert xml.escape(text + "<&") == text + "&lt;&amp;"
   let large = "<根 名='日本&amp;🌸'><!-- コメント --><子>" + text + "&amp;&#x1F600;</子><![CDATA[<日本>&🌸]]></根>"
   let root = xml.parse_with(large, opts)?
   assert root.name == "根" && root.children.len() == 2
@@ -369,6 +379,10 @@ fn main() -> Result[Unit, String] effects { Console } {
     )
     .unwrap();
     for target in ["interpreter", "native", "wasm-gc", "wasm", "js"] {
+        // Stage 0 WasmGC cannot lower `..` or `.default()` on structs.
+        if target == "wasm-gc" && !stage2_available() {
+            continue;
+        }
         let output = shiki_command()
             .current_dir(dir.path())
             .args(["run", "main.shiki", "--target", target])
