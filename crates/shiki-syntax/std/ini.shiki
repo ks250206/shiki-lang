@@ -1,7 +1,5 @@
 module std.ini
 
-import std.webformat as byte_text
-
 // Pure INI / .cfg configuration file parser and serializer.
 // Supports [section] headers, root ("" section) keys, key = value or key : value,
 // ';' and '#' comments, quoted values with escapes, UTF-8 BOM, and safe round-trip serialization.
@@ -37,9 +35,21 @@ fn valid_ini_key(key: String) -> Bool {
   true
 }
 
+// Only bounded ASCII inputs use scalar-indexed substring. Otherwise
+// decode just this range, whose ASCII delimiters ensure UTF-8 boundaries.
+fn span(s: String, data: Array[Int], short: Bool, start: Int, end: Int) -> String {
+  if start == end {
+    return ""
+  }
+  if short {
+    return s.substring(start, end).unwrap()
+  }
+  Bytes.from_utf8(data.slice(start, end).unwrap()).unwrap()
+}
+
 // A comment marker needs a preceding blank (or the start of the
 // value). Quoted spans inside unquoted values also shield markers.
-fn value_span(data: Array[Int], slice: fn(Int, Int) -> String, start: Int) -> String {
+fn value_span(s: String, data: Array[Int], short: Bool, start: Int) -> String {
   let mut quote = 0
   let mut i = start
   while i < data.len() {
@@ -53,19 +63,19 @@ fn value_span(data: Array[Int], slice: fn(Int, Int) -> String, start: Int) -> St
     } else if c == 34 || c == 39 {
       quote = c
     } else if (c == 59 || c == 35) && (i == start || data[i - 1] == 32 || data[i - 1] == 9) {
-      return slice(start, i).trim()
+      return span(s, data, short, start, i).trim()
     }
     i += 1
   }
-  slice(start, i.min(data.len())).trim()
+  span(s, data, short, start, i.min(data.len())).trim()
 }
 
 fn unquote_value(s: String) -> Result[String, String] {
   if !s.starts_with("\"") && !s.starts_with("'") {
     return Ok(s)
   }
-  let data = byte_text.utf8(s)?
-  let slice = byte_text.spans(s, data)
+  let data = Bytes.utf8(s)?
+  let short = data.len() <= 96 && s.is_ascii()
   let quote = data[0]
   let mut start = 1
   let mut i = 1
@@ -76,9 +86,9 @@ fn unquote_value(s: String) -> Result[String, String] {
         return Err("unexpected characters after closing quote in INI value")
       }
       if start == 1 {
-        return Ok(slice(start, i))
+        return Ok(span(s, data, short, start, i))
       }
-      if start < i { parts = parts.push(slice(start, i)) }
+      if start < i { parts = parts.push(span(s, data, short, start, i)) }
       return Ok(parts.join(""))
     }
     if quote == 34 && data[i] == 92 {
@@ -95,7 +105,7 @@ fn unquote_value(s: String) -> Result[String, String] {
       }
       // Preserve unknown escapes verbatim in the current span.
       if !escaped.is_empty() {
-        if start < i { parts = parts.push(slice(start, i)) }
+        if start < i { parts = parts.push(span(s, data, short, start, i)) }
         parts = parts.push(escaped)
         start = i + 2
       }
@@ -139,8 +149,7 @@ fn dedup_kvs(combined: Array[(String, String)]) -> Array[(String, String)] {
   if n <= 1 {
     return combined
   }
-  // Small sections seldom repeat a key. Avoid building two maps for
-  // these while keeping the sorted-map path for large sections.
+  // Avoid constructing a map for small sections.
   if n <= 8 {
     let mut out: Array[(String, String)] = []
     for pair in combined {
@@ -150,22 +159,31 @@ fn dedup_kvs(combined: Array[(String, String)]) -> Array[(String, String)] {
     }
     return out
   }
-  let final_vals = combined.iter().to_sorted_map()
+  let mut final_vals: Map[String, String] = Map.new()
+  for pair in combined {
+    final_vals = final_vals.insert(pair.0, pair.1)
+  }
   if final_vals.len() == n {
     return combined
   }
-  let first_pos = (0..<n).map(fn(i: Int) {
-    let idx = n - 1 - i
-    (combined[idx].0, idx)
-  }).to_sorted_map()
-  let ordered = first_pos.iter().collect().sort_by_key(fn(p: (String, Int)) { p.1 })
-  ordered.iter().map(fn(p: (String, Int)) { (p.0, final_vals.get(p.0).unwrap()) }).collect()
+  // Emit each key once, at its first position, with its last value.
+  let mut out: Array[(String, String)] = []
+  for pair in combined {
+    if let Some(value) = final_vals.get(pair.0) {
+      out = out.push((pair.0, value))
+      final_vals = final_vals.remove(pair.0)
+    }
+  }
+  out
 }
 
-fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, batch: Array[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
-  if batch.is_empty() && !create_if_empty {
+fn merge_section_batch(entries: Array[(String, Array[(String, String)])], section: String, pending: Deque[(String, String)], create_if_empty: Bool) -> Array[(String, Array[(String, String)])] {
+  if pending.is_empty() && !create_if_empty {
     return entries
   }
+  // Direct traversal avoids allocating an iterator closure per entry.
+  let mut batch: Array[(String, String)] = []
+  for pair in pending { batch = batch.push(pair) }
   for i in 0..<entries.len() {
     if entries[i].0 == section {
       let mut out = entries
@@ -184,7 +202,8 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
   let mut entries: Array[(String, Array[(String, String)])] = []
   let mut current_section = ""
   let mut current_explicit = false
-  let mut current_kvs: Array[(String, String)] = []
+  // The early exits below can prevent reuse of an appended array on WasmGC.
+  let mut current_kvs: Deque[(String, String)] = Deque.new()
   let mut line_no = 0
   for raw_line in src.lines() {
     line_no += 1
@@ -192,25 +211,25 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
     if line.is_empty() || line.starts_with(";") || line.starts_with("#") {
       continue
     }
-    let data = byte_text.utf8(line)?
-    let slice = byte_text.spans(line, data)
+    let data = Bytes.utf8(line)?
+    let short = data.len() <= 96 && line.is_ascii()
     if data[0] == 91 {
       let mut close = 1
       while close < data.len() && data[close] != 93 { close += 1 }
       if close == data.len() {
         return Err("unterminated section header at line " + line_no.to_string())
       }
-      let name = slice(1, close).trim()
+      let name = span(line, data, short, 1, close).trim()
       if name.is_empty() {
         return Err("empty section name at line " + line_no.to_string())
       }
-      if close + 1 < data.len() && !value_span(data, slice, close + 1).is_empty() {
+      if close + 1 < data.len() && !value_span(line, data, short, close + 1).is_empty() {
         return Err("unexpected trailing text after section header at line " + line_no.to_string())
       }
       entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
       current_section = name
       current_explicit = true
-      current_kvs = []
+      current_kvs = Deque.new()
       continue
     }
     let mut sep = 0
@@ -218,26 +237,20 @@ pub fn parse(text: String) -> Result[IniDoc, String] {
     if sep == data.len() {
       return Err("expected key=value at line " + line_no.to_string())
     }
-    let key = slice(0, sep).trim()
+    let key = span(line, data, short, 0, sep).trim()
     if key.is_empty() {
       return Err("empty key at line " + line_no.to_string())
     }
-    let raw_val = value_span(data, slice, sep + 1)
+    let raw_val = value_span(line, data, short, sep + 1)
     let val = unquote_value(raw_val)?
-    current_kvs = current_kvs.push((key, val))
+    current_kvs = current_kvs.push_back((key, val))
   }
   entries = merge_section_batch(entries, current_section, current_kvs, current_explicit)
   Ok(IniDoc { entries: entries })
 }
 
 fn format_ini_value(v: String) -> String {
-  let mut needs_quote = v.starts_with(" ") || v.ends_with(" ")
-  for c in v.chars() {
-    if c == '\\' || c == '"' || c == '\'' || c == '\n' || c == '\r' || c == '\t' || c == ';' || c == '#' {
-      needs_quote = true
-      break
-    }
-  }
+  let needs_quote = v.contains("\\") || v.contains("\"") || v.contains("'") || v.contains("\n") || v.contains("\r") || v.contains("\t") || v.contains(";") || v.contains("#") || v.starts_with(" ") || v.ends_with(" ")
   if needs_quote {
     let esc = v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     return "\"" + esc + "\""

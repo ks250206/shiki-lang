@@ -1,7 +1,5 @@
 module std.url
 
-import std.webformat as byte_text
-
 // A hierarchical URL (scheme://[userinfo@]host[:port]/path) or, with an
 // empty host and a path that does not start with "/", an opaque one such as
 // mailto:a@b.c. A file: URL may have an empty host (file:///etc/hosts).
@@ -72,7 +70,8 @@ fn valid_ipv4_tail(s: String) -> Bool {
     if part.len() > 1 && part.starts_with("0") {
       return false
     }
-    for c in part.chars() {
+    for i in 0..<part.len() {
+      let c = part.get(i).unwrap()
       if !(c >= '0' && c <= '9') {
         return false
       }
@@ -89,7 +88,8 @@ fn valid_ipv6_group(g: String) -> Bool {
   if g.is_empty() || g.len() > 4 {
     return false
   }
-  for c in g.chars() {
+  for i in 0..<g.len() {
+    let c = g.get(i).unwrap()
     let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
     if !hex {
       return false
@@ -145,8 +145,8 @@ fn parse_port_str(port_str: String) -> Result[Option[Int], String] {
   if port_str.is_empty() {
     return Ok(None)
   }
-  for c in port_str.chars() {
-    if c < '0' || c > '9' {
+  for c in Bytes.utf8(port_str)? {
+    if c < 48 || c > 57 {
       return Err("invalid port")
     }
   }
@@ -196,9 +196,21 @@ fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
   }
 }
 
+// Only bounded ASCII inputs use scalar-indexed substring. Otherwise
+// decode just this range, whose ASCII delimiters ensure UTF-8 boundaries.
+fn span(s: String, data: Array[Int], short: Bool, start: Int, end: Int) -> String {
+  if start == end {
+    return ""
+  }
+  if short {
+    return s.substring(start, end).unwrap()
+  }
+  Bytes.from_utf8(data.slice(start, end).unwrap()).unwrap()
+}
+
 // Split fragment and query together, preserving missing vs empty values.
 // The first # ends the query, including when a later ? is present.
-fn suffix(data: Array[Int], slice: fn(Int, Int) -> String, start: Int) -> (Int, Option[String], Option[String]) {
+fn suffix(s: String, data: Array[Int], short: Bool, start: Int) -> (Int, Option[String], Option[String]) {
   let n = data.len()
   let mut q = n
   let mut f = n
@@ -209,8 +221,8 @@ fn suffix(data: Array[Int], slice: fn(Int, Int) -> String, start: Int) -> (Int, 
     }
     if data[i] == 63 && q == n { q = i }
   }
-  let query = if q < f { Some(slice(q + 1, f)) } else { None }
-  let fragment = if f < n { Some(slice(f + 1, n)) } else { None }
+  let query = if q < f { Some(span(s, data, short, q + 1, f)) } else { None }
+  let fragment = if f < n { Some(span(s, data, short, f + 1, n)) } else { None }
   (q.min(f), query, fragment)
 }
 
@@ -218,8 +230,8 @@ pub fn parse(raw: String) -> Result[Url, String] {
   if raw.byte_len() > 8192 {
     return Err("URL too large")
   }
-  let data = byte_text.utf8(raw)?
-  let slice = byte_text.spans(raw, data)
+  let data = Bytes.utf8(raw)?
+  let short = data.len() <= 96 && raw.is_ascii()
   for c in data {
     if c < 32 || c == 127 {
       return Err("URL contains control character")
@@ -231,9 +243,9 @@ pub fn parse(raw: String) -> Result[Url, String] {
   }
   let scheme = raw.substring(0, colon).unwrap().to_lower()
   let start = colon + 1
-  let (end, query, fragment) = suffix(data, slice, start)
+  let (end, query, fragment) = suffix(raw, data, short, start)
   if start + 1 >= end || data[start] != 47 || data[start + 1] != 47 {
-    let body = slice(start, end)
+    let body = span(raw, data, short, start, end)
     if body.is_empty() || body.starts_with("/") || body.contains(" ") {
       return Err("invalid URL path")
     }
@@ -249,7 +261,7 @@ pub fn parse(raw: String) -> Result[Url, String] {
       if space || userinfo.is_some() {
         return Err("invalid URL userinfo")
       }
-      userinfo = Some(slice(host_start, i))
+      userinfo = Some(span(raw, data, short, host_start, i))
       host_start = i + 1
     }
     i += 1
@@ -260,9 +272,9 @@ pub fn parse(raw: String) -> Result[Url, String] {
     if host_start == i || space {
       return Err("invalid URL authority")
     }
-    parse_host_port(slice(host_start, i))?
+    parse_host_port(span(raw, data, short, host_start, i))?
   }
-  let path = if i == end { "/" } else { slice(i, end) }
+  let path = if i == end { "/" } else { span(raw, data, short, i, end) }
   Ok(Url {
     scheme: scheme,
     userinfo: userinfo,
@@ -362,8 +374,8 @@ fn resolve_path(base: String, reference: String) -> String {
 
   // Scan backwards so a parent cancels a segment before we materialize
   // it. Prepend only uninterrupted runs of surviving segments.
-  let data = byte_text.utf8(reference).unwrap()
-  let slice = byte_text.spans(reference, data)
+  let data = Bytes.utf8(reference).unwrap()
+  let short = data.len() <= 96 && reference.is_ascii()
   let first = if absolute { 1 } else { 0 }
   // Reverse a bounded array at a time. Only fragmented paths need a
   // deque, with one entry per block rather than one per segment.
@@ -382,7 +394,7 @@ fn resolve_path(base: String, reference: String) -> String {
     let remove = parent || (dot && end == start + 1)
     if remove || skip > 0 {
       if run_end > end {
-        runs = runs.push(slice(end + 1, run_end))
+        runs = runs.push(span(reference, data, short, end + 1, run_end))
       } else if end == data.len() {
         runs = runs.push("")
       }
@@ -396,7 +408,7 @@ fn resolve_path(base: String, reference: String) -> String {
     end = i
   }
   if run_end >= first {
-    runs = runs.push(slice(first, run_end))
+    runs = runs.push(span(reference, data, short, first, run_end))
   }
   // A single leading .. only needs the final slash in the base.
   // For longer climbs, split once to avoid copying a shrinking prefix.
@@ -423,8 +435,8 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
   if relative.starts_with("//") {
     return parse(base.scheme + ":" + relative)
   }
-  let data = byte_text.utf8(relative)?
-  let slice = byte_text.spans(relative, data)
+  let data = Bytes.utf8(relative)?
+  let short = data.len() <= 96 && relative.is_ascii()
   if scheme_end(data) >= 0 {
     return parse(relative)
   }
@@ -432,13 +444,13 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
     return Ok(with_parts(base, base.path, base.query, None))
   }
   if relative.starts_with("#") {
-    return Ok(with_parts(base, base.path, base.query, Some(slice(1, data.len()))))
+    return Ok(with_parts(base, base.path, base.query, Some(span(relative, data, short, 1, data.len()))))
   }
   if is_opaque(base) {
     return Err("cannot resolve a relative reference against an opaque URL")
   }
-  let (end, query, fragment) = suffix(data, slice, 0)
-  let rest = if end == data.len() { relative } else { slice(0, end) }
+  let (end, query, fragment) = suffix(relative, data, short, 0)
+  let rest = if end == data.len() { relative } else { span(relative, data, short, 0, end) }
   let next_path = if rest.is_empty() {
     base.path
   } else {

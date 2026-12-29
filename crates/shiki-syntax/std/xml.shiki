@@ -1,7 +1,5 @@
 module std.xml
 
-import std.webformat as byte_text
-
 pub struct Element {
   pub name: String,
   pub attrs: Array[(String, String)],
@@ -13,25 +11,50 @@ pub enum Node {
   Text(String),
 }
 
-fn spans(s: String, data: Array[Int]) -> fn(Int, Int) -> String {
-  // Standalone escaping has no document size limit. Above the portable
-  // byte limit the input is stored as scalar values instead.
-  if s.byte_len() > 1048576 {
-    return fn(a: Int, b: Int) { data.slice(a, b).unwrap().iter().map(fn(x: Int) { x.to_char().unwrap() }).collect_string() }
-  }
-  byte_text.spans(s, data)
+// Only short ASCII spans use scalar-indexed substring. The parser and
+// the entity decoder otherwise slice UTF-8 at ASCII delimiters.
+struct Source {
+  text: String,
+  data: Array[Int],
+  short: Bool,
+  scalar: Bool,
 }
 
-fn units(s: String) -> Array[Int] {
+fn scan(s: String) -> Source {
+  // Standalone escaping has no document limit. Above the portable byte
+  // limit keep scalar values so decoding never splits a UTF-8 sequence.
   if s.byte_len() > 1048576 {
-    return s.chars().map(fn(c: Char) { c.to_int() }).collect()
+    let mut data: Array[Int] = []
+    for part in s.split("") {
+      if !part.is_empty() { data = data.push(part.get(0).unwrap().to_int()) }
+    }
+    return Source { text: s, data: data, short: false, scalar: true }
   }
-  byte_text.utf8(s).unwrap()
+  let data = Bytes.utf8(s).unwrap()
+  Source { text: s, data: data, short: data.len() <= 96 && s.is_ascii(), scalar: false }
+}
+
+fn span(src: Source, start: Int, end: Int) -> String {
+  if start == end {
+    return ""
+  }
+  if src.short {
+    return src.text.substring(start, end).unwrap()
+  }
+  if src.scalar {
+    let mut parts: Array[String] = []
+    for i in start..<end { parts = parts.push(src.data[i].to_char().unwrap().to_string()) }
+    return parts.join("")
+  }
+  Bytes.from_utf8(src.data.slice(start, end).unwrap()).unwrap()
 }
 
 pub fn escape(s: String) -> String {
-  let data = units(s)
-  let slice = spans(s, data)
+  if !s.contains("&") && !s.contains("<") && !s.contains(">") && !s.contains("\"") && !s.contains("'") {
+    return s
+  }
+  let src = scan(s)
+  let data = src.data
   let mut parts: Array[String] = []
   let mut start = 0
   for i in 0..<data.len() {
@@ -43,14 +66,14 @@ pub fn escape(s: String) -> String {
       39 => "&apos;",
       _ => continue,
     }
-    if i > start { parts = parts.push(slice(start, i)) }
+    if i > start { parts = parts.push(span(src, start, i)) }
     parts = parts.push(entity)
     start = i + 1
   }
   if start == 0 {
     return s
   }
-  if start < data.len() { parts = parts.push(slice(start, data.len())) }
+  if start < data.len() { parts = parts.push(span(src, start, data.len())) }
   parts.join("")
 }
 
@@ -98,10 +121,9 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
   if !s.contains("&") {
     return Ok(s)
   }
-  let data = units(s)
-  let slice = spans(s, data)
+  let src = scan(s)
+  let data = src.data
   let n = data.len()
-  let scalar_input = s.byte_len() > 1048576
   let mut parts: Array[String] = []
   let mut blocks: Array[String] = []
   let mut start = 0
@@ -116,8 +138,8 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
       let c = data[j]
       if c == 59 || c == 38 || c == 60 || c == 32 || (c >= 9 && c <= 13) { break }
       if c >= 128 {
-        let next = if scalar_input { j + 1 } else { next_scalar(data, j) }
-        if slice(j, next).get(0).unwrap().is_whitespace() { break }
+        let next = if src.scalar { j + 1 } else { next_scalar(data, j) }
+        if span(src, j, next).get(0).unwrap().is_whitespace() { break }
         j = next
       } else {
         j += 1
@@ -134,7 +156,7 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
     let value = if numeric {
       match char_reference(data, i + 2, j) { Some(ch) => ch.to_string(), None => "" }
     } else {
-      match slice(i + 1, j) {
+      match span(src, i + 1, j) {
         "amp" => "&",
         "lt" => "<",
         "gt" => ">",
@@ -146,10 +168,10 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
     if value.is_empty() {
       if strict {
         let prefix = if numeric { "invalid XML character reference: " } else { "unknown XML entity: " }
-        return Err(prefix + slice(i, j + 1))
+        return Err(prefix + span(src, i, j + 1))
       }
     } else {
-      if start < i { parts = parts.push(slice(start, i)) }
+      if start < i { parts = parts.push(span(src, start, i)) }
       parts = parts.push(value)
       start = j + 1
       if parts.len() >= 128 {
@@ -162,7 +184,7 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
   if start == 0 {
     return Ok(s)
   }
-  if start < n { parts = parts.push(slice(start, n)) }
+  if start < n { parts = parts.push(span(src, start, n)) }
   if blocks.is_empty() {
     return Ok(parts.join(""))
   }
@@ -382,13 +404,14 @@ fn next_scalar(data: Array[Int], i: Int) -> Int {
   if c < 128 { i + 1 } else if c < 224 { i + 2 } else if c < 240 { i + 3 } else { i + 4 }
 }
 
-fn parse_name(slice: fn(Int, Int) -> String, cs: Array[Int], pos: Int) -> Result[(String, Int), String] {
+fn parse_name(src: Source, pos: Int) -> Result[(String, Int), String] {
+  let cs = src.data
   let mut end = pos
   while end < cs.len() {
     let c = cs[end]
     if c >= 128 {
       let next = next_scalar(cs, end)
-      let ch = slice(end, next).get(0).unwrap()
+      let ch = span(src, end, next).get(0).unwrap()
       if !(if end == pos { is_name_start_char(ch) } else { is_name_char(ch) }) { break }
       end = next
     } else if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 58 ||
@@ -401,18 +424,19 @@ fn parse_name(slice: fn(Int, Int) -> String, cs: Array[Int], pos: Int) -> Result
   if end == pos {
     return Err("expected XML identifier")
   }
-  Ok((slice(pos, end), end))
+  Ok((span(src, pos, end), end))
 }
 
-fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Int], start: Int, depth: Int) -> Result[(Element, Int), String] {
+fn parse_element(src: Source, start: Int, depth: Int) -> Result[(Element, Int), String] {
   if depth > 64 {
     return Err("XML nesting depth exceeded")
   }
+  let cs = src.data
   let n = cs.len()
   if start >= n || cs[start] != 60 {
     return Err("expected '<'")
   }
-  let (name, i0) = parse_name(slice, cs, start + 1)?
+  let (name, i0) = parse_name(src, start + 1)?
   let mut i = i0
   let mut attrs: Array[(String, String)] = []
   let mut self_closing = false
@@ -438,7 +462,7 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Int], start: Int, dept
     if !had_ws {
       return Err("expected whitespace before XML attribute")
     }
-    let (aname, after_name) = parse_name(slice, cs, i)?
+    let (aname, after_name) = parse_name(src, i)?
     i = skip_ws(cs, after_name)
     if i >= n || cs[i] != 61 {
       return Err("expected '=' after XML attribute")
@@ -459,7 +483,7 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Int], start: Int, dept
     if i >= n {
       return Err("unterminated XML attribute value")
     }
-    let val = decode_references(slice(val_start, i), true)?
+    let val = decode_references(span(src, val_start, i), true)?
     attrs = attrs.push((aname, val))
     i += 1
   }
@@ -493,7 +517,7 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Int], start: Int, dept
       return Err("unclosed XML element: " + name)
     }
     if is_close_tag(cs, i) {
-      let (close_name, after_close) = parse_name(slice, cs, i + 2)?
+      let (close_name, after_close) = parse_name(src, i + 2)?
       if close_name != name {
         return Err("mismatched XML closing tag: expected </" + name + ">")
       }
@@ -516,15 +540,15 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Int], start: Int, dept
       }
       // CDATA content is literal: no entity decoding.
       i = j + 3
-      Text(slice(body, j))
+      Text(span(src, body, j))
     } else if cs[i] == 60 {
-      let (child, next) = parse_element(slice, cs, i, depth + 1)?
+      let (child, next) = parse_element(src, i, depth + 1)?
       i = next
       El(child)
     } else {
       let text_start = i
       while i < n && cs[i] != 60 { i += 1 }
-      let raw = slice(text_start, i)
+      let raw = span(src, text_start, i)
       if raw.contains("]]>") {
         return Err("']]>' is not allowed in XML character data")
       }
@@ -538,10 +562,10 @@ pub fn parse(text: String) -> Result[Element, String] {
   if text.byte_len() > 262144 {
     return Err("XML input exceeds 256 KiB")
   }
-  let cs = byte_text.utf8(text)?
-  let slice = spans(text, cs)
+  let src = scan(text)
+  let cs = src.data
   let start = skip_misc(cs, 0)?
-  let (root, after) = parse_element(slice, cs, start, 0)?
+  let (root, after) = parse_element(src, start, 0)?
   let end = skip_misc(cs, after)?
   if end != cs.len() {
     return Err("trailing content after root XML element")

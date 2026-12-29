@@ -1571,6 +1571,8 @@ fn main() {
   let doc = ini.parse("\u{FEFF}根:前\n[設定] #尾\n名=\"日\\n\\語;#\" ;尾\nx='a; b'\n[設定]\nx=後\n").unwrap()
   assert doc.get("設定", "名") == Some("日\n\\語;#")
   assert doc.section("設定").unwrap() == [("名", "日\n\\語;#"), ("x", "後")]
+  let repeated = ini.parse("c=1\nb=2\na=3\nd=4\ne=5\nf=6\ng=7\nh=8\ni=9\na=last\nc=final").unwrap()
+  assert repeated.to_string() == "c = final\nb = 2\na = last\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\ni = 9"
   let updated = doc.set("設定", "x", " a;#\t").unwrap()
   assert ini.parse(updated.to_string()).unwrap().get("設定", "x") == Some(" a;#\t")
   assert doc.get("設定", "x") == Some("後")
