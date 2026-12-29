@@ -1339,3 +1339,38 @@ fn inlining_limits() {
     let report = format!("{}{}", text(&out.stdout), text(&out.stderr));
     assert!(report.contains("3 test(s) passed"), "{report}");
 }
+
+#[test]
+fn fixed_width_limits_conversions_and_membership() {
+    if !available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.shiki");
+    // Compile each conversion alone. A collection would mask a missing prelude.
+    let check = |src: &str| {
+        fs::write(&file, src).unwrap();
+        let out = parity(&file, &[""]);
+        assert!(out.status.success(), "{out:?}");
+    };
+    for ty in ["U64", "U32", "U8"] {
+        check(&format!(
+            "fn main() effects {{ Console }} {{ println({ty}.try_from(42).unwrap()) }}"
+        ));
+    }
+    check(
+        r#"fn main() effects { Console } {
+  println((F32.NAN.is_nan(), F32.INFINITY.is_infinite(), F32.MAX.is_finite(), F32.MIN == -F32.MAX))
+}"#,
+    );
+    check(
+        r#"enum St { Idle, Busy(Int) }
+fn main() effects { Console } {
+  let m = Map.new().insert("a", 1)
+  let s = Set.new().insert(7)
+  let st = St.Busy(3)
+  println((2 in [1, 2, 3], st in [.Idle, .Busy(3)], 5 in 0..<10, 10 in 0..<10,
+           10 in 0..=10, 'm' in 'a'..='z', "bc" in "abcd", "a" in m, 7 in s))
+}"#,
+    );
+}

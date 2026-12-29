@@ -6005,8 +6005,8 @@ fn prelude_apply(cx: Context, initial: State, at: ir.Span, name: String, args: A
 }
 
 fn prelude_target(cx: Context, s: State, at: ir.Span, name: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty) -> Out {
-  let ty = mono.close(cx.p, result, at)?
   if let Some(i) = cx.p.by_name.get("<prelude>." + name) {
+    let ty = mono.close(cx.p, result, at)?
     let f = cx.p.functions[i]
     let fallible = match f.result {
       types.Ty.TyNamed("<prelude>.WgOr", _) => true,
@@ -6165,6 +6165,194 @@ pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
 pub const QUANTITY_PRELUDE: String = r"""
   pub trait WgQuantityDisplay { fn to_string(self: Self) -> String }
   pub fn quantity_display[T](x: T) -> String { intrinsic_value_text(x) }
+  """
+
+// The Wasm compute hosts have no impedance or CNN setup operations.
+// Use the same prelude names as compute_std.member, with no provider ABI.
+// Circuit opcodes and the bounded postfix stack follow standard/eis.rs.
+pub const EIS_PRELUDE: String = r"""
+  pub fn std_eis_impedance(ops: Array[Int], values: Array[F64], frequency: F64) -> Result[(F64, F64), String] {
+    if ops.len() > 31 || values.len() > 16 { return Err("impedance input limit exceeded") }
+    let finite = "expected finite, untracked impedance data"
+    for x in values { if !x.is_finite() { return Err(finite) } }
+    let invalid = "expected 1..16 finite positive circuit parameters and CPE exponent <= 1"
+    let mut depth = 0
+    let mut n = 0
+    for op in ops {
+      if op >= 0 && op <= 4 {
+        depth += 1
+        n += if op == 3 { 2 } else { 1 }
+      } else if (op == 5 || op == 6) && depth >= 2 { depth -= 1 }
+      else { return Err("invalid impedance circuit") }
+    }
+    if depth != 1 || n != values.len() { return Err(invalid) }
+    let mut i = 0
+    for op in ops {
+      if op <= 4 {
+        if values[i] <= 0.0 { return Err(invalid) }
+        i += 1
+        if op == 3 {
+          if values[i] <= 0.0 || values[i] > 1.0 { return Err(invalid) }
+          i += 1
+        }
+      }
+    }
+    if !frequency.is_finite() { return Err(finite) }
+    let omega = 2.0 * F64.PI * frequency
+    if !omega.is_finite() || omega <= 0.0 { return Err("expected positive finite frequency") }
+    i = 0
+    depth = 0
+    let mut stack: Array[(F64, F64)] = []
+    for op in ops {
+      let z = if op <= 4 {
+        let x = values[i]
+        i += 1
+        if op == 0 { (x, 0.0) }
+        else if op == 1 { (0.0, -1.0 / (omega * x)) }
+        else if op == 2 { (0.0, omega * x) }
+        else if op == 3 {
+          let alpha = values[i]
+          i += 1
+          let scale = 1.0 / (x * omega.pow(alpha))
+          let phase = alpha * (F64.PI / 2.0)
+          (scale * phase.cos(), -scale * phase.sin())
+        } else { let r = x / omega.sqrt(); (r, -r) }
+      } else {
+        depth -= 2
+        let (ar, ai) = stack[depth]
+        let (br, bi) = stack[depth + 1]
+        let re = ar + br
+        let im = ai + bi
+        if op == 5 { (re, im) } else {
+          let norm = re.hypot(im)
+          let real = (br * (re / norm) + bi * (im / norm)) / norm
+          let imag = (bi * (re / norm) - br * (im / norm)) / norm
+          (ar * real - ai * imag, ar * imag + ai * real)
+        }
+      }
+      if !z.0.is_finite() || !z.1.is_finite() { return Err("singular or non-finite impedance") }
+      if depth == stack.len() { stack = stack.push(z) } else { stack[depth] = z }
+      depth += 1
+    }
+    Ok(stack[0])
+  }
+  """
+
+// Only planning, initialization and validation are needed for checkpoints.
+// Mirror standard/cnn.rs, including the element and work limits and the
+// Park-Miller sequence. Training and inference still require their provider.
+pub const CNN_PRELUDE: String = r"""
+  // Each block records its input width, output channels and weight count.
+  // A zero width denotes batch normalization (scale, bias, mean, variance).
+  fn std_cnn_plan(limit: Int, shape: Array[Int], codes: Array[Int]) -> Result[Array[(Int, Int, Int)], String] {
+    if limit < 1 || limit > 1048576 { return Err("expected CNN limit 1..1048576") }
+    let size_error = "invalid dimensions or CNN element limit exceeded"
+    if shape.len() > 4 || codes.len() > 160 { return Err("CNN element limit exceeded") }
+    let mut len = 1
+    for d in shape {
+      if d < 0 { return Err("invalid CNN index") }
+      if d == 0 || d > limit / len { return Err(size_error) }
+      len *= d
+    }
+    if shape.len() != 1 && shape.len() != 3 { return Err("expected CHW image or feature vector") }
+    let bad = "invalid CNN layer specification"
+    if codes.len() == 0 || codes.len() % 5 != 0 { return Err(bad) }
+    for v in codes {
+      if v < 0 { return Err("invalid CNN index") }
+      if v > 1048576 { return Err(bad) }
+    }
+    let mut image = shape.len() == 3
+    let mut channels = shape[0]
+    let mut h = if image { shape[1] } else { 1 }
+    let mut w = if image { shape[2] } else { 1 }
+    let mut total = 0
+    let mut work = 0
+    let mut blocks: Array[(Int, Int, Int)] = []
+    for i in 0..<(codes.len() / 5) {
+      let j = i * 5
+      let op = codes[j]
+      let c = codes[j + 1]
+      let k = codes[j + 2]
+      let stride = codes[j + 3]
+      let pad = codes[j + 4]
+      let mut factor = 1
+      let mut count = 0
+      if op <= 2 && image && k > 0 && stride > 0 && pad < k {
+        if h + 2 * pad < k || w + 2 * pad < k { return Err("kernel exceeds input") }
+        h = (h + 2 * pad - k) / stride + 1
+        w = (w + 2 * pad - k) / stride + 1
+        factor = k * k
+        if op == 0 {
+          factor *= channels
+          channels = c
+        } else if c != 0 || pad != 0 { return Err("unexpected pool parameters") }
+        if factor > limit { return Err(size_error) }
+      } else if op == 3 && image {
+        channels = len
+        h = 1
+        w = 1
+        image = false
+      } else if op == 4 && !image {
+        factor = channels
+        channels = c
+      } else if op == 9 && image {
+        count = 4 * channels
+      } else if !(op >= 5 && op <= 7 || op == 8 && !image) {
+        return Err("invalid layer for input shape; flatten before dense or softmax")
+      }
+      if op == 0 || op == 4 {
+        count = (factor + 1) * channels
+        if count > limit { return Err(size_error) }
+      }
+      if channels == 0 || h * w > limit / channels { return Err(size_error) }
+      len = channels * h * w
+      total += count
+      if total > limit { return Err("CNN weights exceed element limit") }
+      if factor * len > 268435456 { return Err(size_error) }
+      work += factor * len
+      if work > 268435456 { return Err("CNN work limit exceeded") }
+      if count > 0 { blocks = blocks.push((if op == 9 { 0 } else { factor }, channels, count)) }
+    }
+    Ok(blocks)
+  }
+
+  pub fn std_cnn_initialize(limit: Int, shape: Array[Int], codes: Array[Int], seed: Int) -> Result[Array[F64], String] {
+    let blocks = std_cnn_plan(limit, shape, codes)?
+    if seed <= 0 || seed >= 2147483647 { return Err("invalid CNN random seed") }
+    let mut state = seed
+    let mut out: Array[F64] = []
+    for (fan, c, count) in blocks {
+      let amplitude = (6.0 / (fan + c).to_f64()).sqrt()
+      for i in 0..<count {
+        if fan == 0 {
+          out = out.push(if i < c || i >= 3 * c { 1.0 } else { 0.0 })
+        } else if i < fan * c {
+          state = state * 48271 % 2147483647
+          out = out.push((2.0 * state.to_f64() / 2147483647.0 - 1.0) * amplitude)
+        } else { out = out.push(0.0) }
+      }
+    }
+    Ok(out)
+  }
+
+  pub fn std_cnn_validate(limit: Int, shape: Array[Int], codes: Array[Int], weights: Array[F64]) -> Result[Unit, String] {
+    let blocks = std_cnn_plan(limit, shape, codes)?
+    if weights.len() > limit { return Err("CNN element limit exceeded") }
+    for x in weights {
+      if !x.is_finite() { return Err("expected finite untracked data; use nn.backward for gradients") }
+    }
+    let mut end = 0
+    for (_, _, count) in blocks { end += count }
+    if end != weights.len() { return Err("CNN weight count mismatch") }
+    end = 0
+    for (fan, c, count) in blocks {
+      end += count
+      if fan == 0 {
+        for i in (end - c)..<end { if weights[i] < 0.0 { return Err("negative running variance") } }
+      }
+    }
+    Ok(())
+  }
   """
 
 // ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
@@ -11037,7 +11225,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         if let Some(limit) = comptime.float_limit(n.text) {
           return literal(initial, at, lexer.Literal.Float(limit))
         }
-        if cx.p.table.native.numbers {
+        if cx.p.table.native.numbers || cx.p.table.fixed {
           if let Some(limit) = narrow_limit(n.text) {
             let (s, wide) = literal(initial, at, lexer.Literal.Float(limit))?
             return emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Intrinsic("f64.to_f32", [wide]))
@@ -11185,7 +11373,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(_) if pushes_scalar(cx, id) && pushes_scalar(cx, c[0]) => return push_chain(cx, initial, id),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
-    ExprKind.Binary("in") if cx.p.table.language.collections => return membership(cx, initial, id, c[0], c[1]),
+    ExprKind.Binary("in") if cx.p.table.language.collections || cx.p.table.wasm => return membership(cx, initial, id, c[0], c[1]),
     ExprKind.Binary(op) if op == "&&" || op == "||" || op == "??" => return branch(cx, initial, id, c, op),
     ExprKind.For(spec) if c.len() >= 3 => {
       // The clauses stand between the head and the body.
