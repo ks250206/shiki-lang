@@ -1040,7 +1040,7 @@ pub fn array_zip[T, U](xs: Array[T], ys: Array[U]) -> Array[(T, U)] {
 }
 
 pub fn array_unique[T](xs: Array[T]) -> Array[T] {
-  // Value equality merges signed zeros and keeps each NaN distinct.
+  // Value equality merges signed zeros and keeps each NaN distinct, even in composite keys.
   let mut out: Array[T] = []
   for x in xs {
     if !array_contains(out, x) { out = out.push(x) }
