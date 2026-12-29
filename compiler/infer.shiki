@@ -1263,8 +1263,22 @@ fn host_fields(record: String) -> Array[String] {
   }
 }
 
-fn hidden_member(st: St, home: Int, visibility: ast.Visibility) -> Bool {
-  home != st.m && resolve.hidden_name(st.g.modules[home], visibility, st.g.modules[st.m].package).is_some()
+fn hidden_member(st: St, site: Span, home: Int, visibility: ast.Visibility) -> Bool {
+  // The derived type owns its fields. References to helpers in the
+  // template use the defining module and package (ADR 0400).
+  if home == st.m || visibility == Visibility.Public {
+    return false
+  }
+  let mut caller = st.m
+  if site.start >= derive.BASE {
+    for x in st.g.modules[st.m].program.expansions {
+      if x.home >= 0 && site.start >= x.range.start && site.start < x.range.end {
+        caller = x.home
+        break
+      }
+    }
+  }
+  home != caller && resolve.hidden_name(st.g.modules[home], visibility, st.g.modules[caller].package).is_some()
 }
 
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
@@ -1288,7 +1302,7 @@ fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
       }
       match field_decl(st, record, field.text) {
         // @inner is the synthetic field of a positional newtype pattern.
-        Some(f) if f.name != "@inner" && hidden_member(st, st.g.records.get(record).unwrap().home, f.visibility) => Err(fail(st, field.span, "SHK-N004", "field '" + field.text + "' is private")),
+        Some(f) if f.name != "@inner" && hidden_member(st, field.span, st.g.records.get(record).unwrap().home, f.visibility) => Err(fail(st, field.span, "SHK-N004", "field '" + field.text + "' is private")),
         Some(f) => Ok(specialize(st, owner, f.ty)),
         None => {
           let kind = if st.g.records.contains_key(record) || !fields.is_empty() { "struct" } else { "type" }
@@ -4841,7 +4855,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
             if sig.asynchronous && st.awaited != Some(n.span) {
               return Err(fail(st, n.span, "SHK-E002", "async method requires await"))
             }
-            if table.contains_key(n.text) && hidden_member(st, sig.home, sig.visibility) {
+            if table.contains_key(n.text) && hidden_member(st, n.span, sig.home, sig.visibility) {
               return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
             }
             let mut st = define(st, loc(st, n.span), sig.decl)
@@ -6682,7 +6696,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   }
   if form == ast.RecordKind.Update || form == ast.RecordKind.DefaultStruct {
     for f in rec.fields {
-      if !seen.contains(f.name) && hidden_member(st, rec.home, f.visibility) {
+      if !seen.contains(f.name) && hidden_member(st, n.span, rec.home, f.visibility) {
         return Err(fail(st, n.span, "SHK-N004", "cannot construct " + q + " with '..' because field '" + f.name + "' is private"))
       }
     }
@@ -7250,7 +7264,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
                 return Err(fail(st, f.span, "SHK-N004", "only the defining module can construct an affine record"))
               }
               let mut hidden: Array[String] = []
-              for field in r.fields { if hidden_member(st, r.home, field.visibility) { hidden = hidden.push(field.name) } }
+              for field in r.fields { if hidden_member(st, f.span, r.home, field.visibility) { hidden = hidden.push(field.name) } }
               if !hidden.is_empty() {
                 return Err(fail(st, f.span, "SHK-N004", format("only the module of {} can assign its fields, because '{}' is private", q.replace("::", "."), hidden.sorted()[0])))
               }
@@ -8622,6 +8636,9 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int], tables: Array[Tables]
   let g = Globals { nats: Some([]), ..g }
   let mut st = blank(g, lenient, rules)
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
+  // A cyclic @serde(flatten) has a more specific diagnostic than an
+  // unconstructible field. Check the schema first, as Stage 0 does.
+  resolve.constructible(g)?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
     if hits.contains(r.home) { continue }

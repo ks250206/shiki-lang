@@ -4087,7 +4087,7 @@ fn field_built(g: Globals, built: Set[String], ty: Ty) -> Bool {
   true
 }
 
-fn constructible(g: Globals) -> Result[Unit, Problem] {
+pub fn constructible(g: Globals) -> Result[Unit, Problem] {
   let mut built: Set[String] = Set.new()
   loop {
     let before = built.len()
@@ -4232,7 +4232,6 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.enums = g.enums.insert(name, EnumInfo { source: e, name, generics, tags, home: m })
     }
   }
-  constructible(g)?
   supertrait_instances(g)?
   g = impl_table(g)?
   for m in 0..<count {
