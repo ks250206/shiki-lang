@@ -562,3 +562,180 @@ fn standalone_runners_keep_imports_without_the_project_or_toolchain() {
         assert!(out.stderr.is_empty(), "{out:?}");
     }
 }
+
+#[test]
+fn profile_loops_is_opt_in_and_attributes_nested_kernels() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"fn kernels(n: Int) -> Int effects { Console } {
+  let mut sum = 0
+  for i in 0..<n { sum += i }; for y in 0..<n {
+    for x in 0..<n { sum += x * y }
+  }
+  let mut k = 0
+  while k < 4 {
+    println("private " + k.to_string())
+    k += 1
+  }
+  sum
+}
+fn main() effects { Console } { println(kernels(16)) }
+"#;
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    for args in [
+        &["profile", "main.shiki"][..],
+        &["profile", "--format=json", "main.shiki"],
+    ] {
+        let plain = json_out(run(dir, args));
+        assert_eq!(plain["schemaVersion"], 1);
+        assert_eq!(plain.as_object().unwrap().len(), 8);
+        assert_eq!(plain["functions"][0].as_object().unwrap().len(), 6);
+        assert!(plain.get("loops").is_none() && plain.get("loopProfile").is_none());
+    }
+    let report = json_out(run(
+        dir,
+        &["profile", "main.shiki", "--loops", "--format=json"],
+    ));
+    assert_eq!(
+        report["stdoutBytes"],
+        run(dir, &["run", "main.shiki"]).stdout.len()
+    );
+    assert!(!report.to_string().contains("private"));
+    assert!(
+        report["loopProfile"]["allocations"]
+            .as_str()
+            .unwrap()
+            .contains("process-wide")
+    );
+    let rows = report["loops"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, (snippet, entries, iterations, route)) in rows.iter().zip([
+        ("for i in 0..<n { sum += i }", 1, 16, "packed"),
+        (
+            "for y in 0..<n {\n    for x in 0..<n { sum += x * y }\n  }",
+            1,
+            16,
+            "packed",
+        ),
+        ("for x in 0..<n { sum += x * y }", 16, 256, "packed"),
+        (
+            "while k < 4 {\n    println(\"private \" + k.to_string())\n    k += 1\n  }",
+            1,
+            4,
+            "tree_walk",
+        ),
+    ]) {
+        let start = source.find(snippet).unwrap();
+        let end = start + snippet.len();
+        assert_eq!(row["function"], "kernels");
+        assert_eq!(row["file"], "main.shiki");
+        assert_eq!(row["startByte"], start);
+        assert_eq!(row["endByte"], end);
+        for (pos, line, column) in [(start, "line", "column"), (end, "endLine", "endColumn")] {
+            assert_eq!(row[line], source[..pos].lines().count());
+            assert_eq!(
+                row[column],
+                source[..pos].rsplit('\n').next().unwrap().chars().count() + 1
+            );
+        }
+        assert_eq!(row["entries"], entries);
+        assert_eq!(row["iterations"], iterations);
+        assert_eq!(row["route"], route);
+        assert_eq!(row["routeChangedByProfiling"], false);
+        assert_eq!(row["kind"], snippet.split_whitespace().next().unwrap());
+        let child_ns: u64 = rows
+            .iter()
+            .filter(|child| child["parentId"] == row["id"])
+            .map(|child| child["inclusiveNs"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            row["inclusiveNs"],
+            row["selfNs"].as_u64().unwrap() + child_ns
+        );
+    }
+    assert!(rows[1]["parentId"].is_null());
+    assert_eq!(rows[2]["parentId"], rows[1]["id"]);
+    assert_eq!(rows[2]["depth"], 1);
+    assert_eq!(
+        rows[0]["intervalAllocations"],
+        json!({"count": 0, "bytes": 0})
+    );
+    for field in ["count", "bytes"] {
+        assert!(rows[3]["intervalAllocations"][field].as_u64().unwrap() > 0);
+    }
+    let text = String::from_utf8(run(dir, &["profile", "--loops", "main.shiki"]).stdout).unwrap();
+    for token in [
+        "kernels for packed",
+        "kernels while tree_walk",
+        "selfNs",
+        "main.shiki:3:3",
+    ] {
+        assert!(text.contains(token), "{text}");
+    }
+    assert!(!text.contains("private"));
+    invoke(dir, &["run", "main.shiki", "--loops"], false);
+    invoke(dir, &["profile", "main.shiki", "--loops", "--loops"], false);
+}
+
+#[test]
+fn profile_loop_trap_reports_the_program_error() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("main.shiki"),
+        "fn main() { let mut s = 0\n for i in 0..<3 { s += 1 / i } }",
+    )
+    .unwrap();
+    let plain = invoke(
+        temp.path(),
+        &["profile", "main.shiki", "--format=json"],
+        false,
+    );
+    let loops = invoke(
+        temp.path(),
+        &["profile", "main.shiki", "--loops", "--format=json"],
+        false,
+    );
+    assert_eq!(plain.status.code(), loops.status.code());
+    assert_eq!(plain.stderr, loops.stderr);
+    assert_eq!(plain.stdout, loops.stdout);
+    assert!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&loops.stderr),
+            String::from_utf8_lossy(&loops.stdout)
+        )
+        .contains("zero")
+    );
+}
+
+#[test]
+fn profile_packed_loop_table_growth_does_not_count_as_user_allocation() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("main.shiki"),
+        r#"
+fn main() effects { Console } {
+  let mut n = 0
+  for x in 0..<8 {
+    for i in 0..<2 { n += i }
+    for i in 0..<2 { n += i }
+    for i in 0..<2 { n += i }
+    for i in 0..<2 { n += i }
+    for i in 0..<2 { n += i }
+  }
+  println(n)
+}
+"#,
+    )
+    .unwrap();
+    let report = json_out(run(
+        temp.path(),
+        &["profile", "main.shiki", "--loops", "--format=json"],
+    ));
+    let rows = report["loops"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        assert_eq!(row["route"], "packed");
+        assert_eq!(row["intervalAllocations"], json!({"count":0,"bytes":0}));
+    }
+}

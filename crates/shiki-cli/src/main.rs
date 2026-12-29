@@ -37,6 +37,8 @@ mod plot_export;
 #[cfg(not(target_family = "wasm"))]
 mod policy_cli;
 #[cfg(not(target_family = "wasm"))]
+mod profile;
+#[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
@@ -434,6 +436,8 @@ const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
 #[derive(Clone, Default)]
 struct RunInput {
+    #[cfg(not(target_family = "wasm"))]
+    profile_loops: bool,
     #[cfg(not(target_family = "wasm"))]
     release: bool,
     #[cfg(not(target_family = "wasm"))]
@@ -990,6 +994,13 @@ fn command() -> ExitCode {
                 value => return invalid_value("--format", value.as_deref(), &["json"]),
             },
             "--format=json" => json = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--loops"
+                if positional.first().is_some_and(|cmd| cmd == "profile")
+                    && !input.profile_loops =>
+            {
+                input.profile_loops = true;
+            }
             "-V" | "--version" if !show_version => show_version = true,
             "-v" | "--verbose" if !verbose => verbose = true,
             "--json" if !version_json => version_json = true,
@@ -4525,8 +4536,20 @@ fn execute(
             if cmd == "profile" {
                 let mut output = ByteCount::default();
                 let began = allocations::Sample::now();
-                let stats =
-                    checked.profile_with_allocations(&mut output, &policy, allocations::totals)?;
+                let (stats, loops) = if input.profile_loops {
+                    let profile =
+                        checked.profile_with_loops(&mut output, &policy, allocations::totals)?;
+                    (profile.functions, Some(profile.loops))
+                } else {
+                    (
+                        checked.profile_with_allocations(
+                            &mut output,
+                            &policy,
+                            allocations::totals,
+                        )?,
+                        None,
+                    )
+                };
                 let done = allocations::Sample::now();
                 let functions = stats
                     .iter()
@@ -4539,13 +4562,15 @@ fn execute(
                         })
                     })
                     .collect::<Vec<_>>();
-                println!(
-                    "{}",
-                    json!({"schemaVersion":1,"backend":"interpreter",
+                let report = json!({"schemaVersion":1,"backend":"interpreter",
                     "loadNs":(loaded.time-start.time).as_nanos(),"checkNs":(checked_at.time-loaded.time).as_nanos(),
                     "runNs":(done.time-began.time).as_nanos(),"stdoutBytes":output.0,"functions":functions,
-                    "allocations":{"load":loaded.since(&start),"check":checked_at.since(&loaded),"run":done.since(&began)}})
-                );
+                    "allocations":{"load":loaded.since(&start),"check":checked_at.since(&loaded),"run":done.since(&began)}});
+                if let Some(loops) = loops {
+                    profile::print(report, &loops, &program, sources, json);
+                } else {
+                    println!("{report}");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             #[cfg(not(target_family = "wasm"))]

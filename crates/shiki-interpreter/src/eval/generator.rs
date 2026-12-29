@@ -32,6 +32,10 @@ pub(super) struct Machine<'a> {
 enum Frame<'a> {
     Expr(&'a Expr),
     Block(&'a [Statement], Option<&'a Expr>),
+    // Sits below a loop continuation, so both completion and unwinding
+    // close the interval after cursor cleanup.
+    #[cfg(not(target_family = "wasm"))]
+    Profile(&'a Expr),
     While(&'a Expr, Option<i64>),
     For(&'a Expr, Box<Cursor<'a>>, Option<i64>),
     Scope(usize),
@@ -46,15 +50,42 @@ impl<'a> Machine<'a> {
         }
     }
 
+    // Suspended generators have no active recorder frames. Reopen only
+    // their own intervals, outermost first, including on early close.
+    #[cfg(not(target_family = "wasm"))]
+    fn resume_loops(&self, vm: &mut Vm<'a>) {
+        if let Some(loops) = vm.loop_recorder() {
+            for frame in &self.frames {
+                if let Frame::Profile(expr) = frame {
+                    loops.enter_tree(expr, true);
+                }
+            }
+        }
+    }
+
     pub(super) fn close(mut self, vm: &mut Vm<'a>) -> Result<(), Exit> {
+        #[cfg(not(target_family = "wasm"))]
+        self.resume_loops(vm);
         crate::reserve_stack(|| self.unwind(vm, Exit::Return(UNIT)))
     }
 
     pub(super) fn resume(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {
+        #[cfg(not(target_family = "wasm"))]
+        self.resume_loops(vm);
         while let Some(frame) = self.frames.pop() {
             match self.step(vm, frame) {
                 Ok(None) => {}
-                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(Some(value)) => {
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some(loops) = vm.loop_recorder() {
+                        for frame in self.frames.iter().rev() {
+                            if matches!(frame, Frame::Profile(_)) {
+                                loops.exit();
+                            }
+                        }
+                    }
+                    return Ok(Some(value));
+                }
                 Err(exit) => self.unwind(vm, exit)?,
             }
         }
@@ -75,6 +106,8 @@ impl<'a> Machine<'a> {
                     vm.cleanup(body, &mut self.env)?;
                 }
             }
+            #[cfg(not(target_family = "wasm"))]
+            Frame::Profile(_) => vm.loop_recorder().unwrap().exit(),
             Frame::For(_, cursor, _) => cursor.close(vm)?,
             _ => {}
         }
@@ -121,6 +154,8 @@ impl<'a> Machine<'a> {
     fn step(&mut self, vm: &mut Vm<'a>, frame: Frame<'a>) -> Result<Option<Value>, Exit> {
         use ExprKind::*;
         match frame {
+            #[cfg(not(target_family = "wasm"))]
+            Frame::Profile(_) => self.release(vm, frame, false)?,
             Frame::Scope(_) | Frame::Defer(..) => self.release(vm, frame, false)?,
             Frame::Block(stmts, tail) => {
                 for (i, stmt) in stmts.iter().enumerate() {
@@ -151,6 +186,13 @@ impl<'a> Machine<'a> {
                 vm.visit(e, &self.env)?;
                 #[cfg(target_family = "wasm")]
                 crate::portable::check(e.span)?;
+                #[cfg(not(target_family = "wasm"))]
+                if matches!(e.kind, While(..) | For(..))
+                    && let Some(loops) = vm.loop_recorder()
+                {
+                    loops.enter_tree(e, false);
+                    self.frames.push(Frame::Profile(e));
+                }
                 match &e.kind {
                     Unary(op, value) if op == "yield" => {
                         return vm.expr(value, &mut self.env).map(Some);
@@ -210,6 +252,10 @@ impl<'a> Machine<'a> {
                         .as_ref()
                         .map(|m| vm.measure(m, &mut self.env, None))
                         .transpose()?;
+                    #[cfg(not(target_family = "wasm"))]
+                    if let Some(loops) = vm.loop_recorder() {
+                        loops.iteration();
+                    }
                     self.frames.push(Frame::While(e, before));
                     self.frames.push(Frame::Expr(body));
                 }
@@ -243,6 +289,10 @@ impl<'a> Machine<'a> {
                 ));
                 self.frames.push(Frame::Scope(base));
                 contract?;
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(loops) = vm.loop_recorder() {
+                    loops.iteration();
+                }
                 self.frames.push(Frame::Expr(body));
             }
         }
