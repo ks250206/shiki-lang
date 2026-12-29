@@ -703,19 +703,6 @@ fn emit_package(
     emit_snapshot(command, snapshot).map_err(|d| relocate(d, snapshot, sources))
 }
 
-/// The index in `sources` of the snapshot's file `file`. A bundled facade
-/// has no source to show.
-fn source_file(snapshot: &str, sources: &[(String, String)], file: usize) -> Option<usize> {
-    let parts: Vec<_> = snapshot.split('\0').collect();
-    let path = parts
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|record| record[0] != "<origin>")
-        .nth(file)?[2];
-    sources.iter().position(|(p, _)| p == path)
-}
-
 #[test]
 fn emitter_failures_keep_their_position() {
     let d = emitter_error("2:10:14: error[SHK-B006]: no tensor\n").unwrap();
@@ -768,9 +755,29 @@ pub fn wasmgc_package(
             .arg(std::env::var_os("SHIKI_OPT_DISABLE").unwrap_or_default());
     }
     let snapshot = numeric_snapshot(sources, keys, Some(false))?;
-    let hex = emit_package(command, &snapshot, sources)?;
+    // Unlike WASI and --core, --gc reports offsets in the normalized
+    // modules. Apply their origins to diagnostics and to the artifact itself.
+    let written = |span: Span| {
+        let (path, text) = sources.get(span.file)?;
+        // Generated kernels have no user source. Blame their caller.
+        (path != shiki_interpreter::simd::SOURCE_NAME)
+            .then(|| crate::host_source::written_span(path, text, span))
+    };
+    let hex = emit_package(command, &snapshot, sources).map_err(|mut d| {
+        d.span = written(d.span).unwrap_or_default();
+        d
+    })?;
     let bytes = shiki_compiler::compiler_host::decode_guest(&hex).map_err(io)?;
-    wasmgc::renumber_sites(&bytes, |file| source_file(&snapshot, sources, file))
+    let fields: Vec<_> = snapshot.split('\0').collect();
+    let files: Vec<_> = fields
+        .chunks_exact(4)
+        .filter(|record| record[0] != "<origin>")
+        .map(|record| sources.iter().position(|(path, _)| path == record[2]))
+        .collect();
+    wasmgc::remap_sites(&bytes, |span| {
+        let file = (*files.get(span.file)?)?;
+        written(Span { file, ..span })
+    })
 }
 
 /// Whether a source may take a derivative: a call `.grad(f)` or one of its

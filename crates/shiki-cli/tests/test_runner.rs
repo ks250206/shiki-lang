@@ -818,3 +818,197 @@ fn output_of_passing_tests_is_captured() {
     let out = shiki(dir.path(), &["run", "t.shiki", "--no-capture"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+#[test]
+fn explicit_package_tests_resolve_imports_and_only_run_selected_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for sub in ["src", "tests/nested", "dep/src"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    fs::write(
+        root.join("shiki.toml"),
+        r#"[package]
+name = "req"
+version = "0.1.0"
+[dependencies]
+dep = { path = "dep" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("dep/shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("dep/src/lib.shiki"),
+        "pub fn two() -> Int { 2 }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/main.shiki"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join("src/m.shiki"),
+        "import dep\npub fn outer() -> Int { dep.two() }\n@test fn unrelated() { assert false }\n",
+    )
+    .unwrap();
+    let file = root.join("tests/a.shiki");
+    fs::write(
+        &file,
+        "import req.m\nimport dep\n@test fn outer() { assert m.outer() == dep.two() }\n@test fn second() { assert true }\n",
+    ).unwrap();
+    fs::write(
+        root.join("tests/nested/b.shiki"),
+        "import req.m\n@test fn nested() { assert m.outer() == 2 }\n",
+    )
+    .unwrap();
+
+    let tests = root.join("tests");
+    fs::write(
+        tests.join("req.shiki"),
+        "import req.m\n@test fn same_name() { assert m.outer() == 2 }\n",
+    )
+    .unwrap();
+    for (cwd, arg, count) in [
+        (root, "tests/a.shiki", 2),
+        (root, "tests", 4),
+        (root, file.to_str().unwrap(), 2),
+        (&tests, "a.shiki", 2),
+        (&tests, "nested", 1),
+        (&tests, "../tests/a.shiki", 2),
+    ] {
+        let out = shiki(cwd, &["test", arg]);
+        assert!(out.status.success(), "{arg}: {out:?}");
+        assert_eq!(stderr(&out), format!("{count} test(s) passed\n"), "{arg}");
+    }
+    let filtered = shiki(root, &["test", "tests/a.shiki", "--filter", "outer"]);
+    assert_eq!(stderr(&filtered), "1 test(s) passed; 1 skipped\n");
+    let excluded = shiki(root, &["test", "tests", "--filter", "unrelated"]);
+    assert!(
+        stderr(&excluded).contains("no test name contains"),
+        "{excluded:?}"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&file, root.join("linked.shiki")).unwrap();
+        let out = shiki(root, &["test", "linked.shiki"]);
+        assert_eq!(stderr(&out), "2 test(s) passed\n");
+        // A module imported via a link can supply helpers, but its tests
+        // live outside the requested subtree.
+        std::os::unix::fs::symlink(root.join("src/m.shiki"), tests.join("helper.shiki")).unwrap();
+        fs::write(
+            tests.join("linked_helper.shiki"),
+            "import helper\n@test fn uses_helper() { assert helper.outer() == 2 }\n",
+        )
+        .unwrap();
+        let out = shiki(root, &["test", "tests"]);
+        assert_eq!(stderr(&out), "5 test(s) passed\n");
+    }
+}
+
+#[test]
+fn standalone_test_file_still_resolves_sibling_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("m.shiki"), "pub fn two() -> Int { 2 }\n").unwrap();
+    fs::write(
+        dir.path().join("a.shiki"),
+        "import m\n@test fn outer() { assert m.two() == 2 }\n",
+    )
+    .unwrap();
+    let out = shiki(dir.path(), &["test", "a.shiki"]);
+    assert_eq!(stderr(&out), "1 test(s) passed\n");
+}
+
+#[test]
+fn source_tests_import_a_sibling_named_after_the_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("shiki.toml"),
+        "[package]\nname = \"geo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/geo.shiki"), "pub fn value() -> Int { 42 }\n").unwrap();
+    fs::write(
+        root.join("src/u.shiki"),
+        "import geo\n@test fn sibling() { assert geo.value() == 42 }\n",
+    )
+    .unwrap();
+    for with_lib in [false, true] {
+        if with_lib {
+            fs::write(root.join("src/lib.shiki"), "pub fn value() -> Int { 21 }\n").unwrap();
+        }
+        let out = shiki(root, &["test", "src/u.shiki"]);
+        assert!(out.status.success(), "{with_lib}: {out:?}");
+        assert_eq!(stderr(&out), "1 test(s) passed\n");
+    }
+}
+
+#[test]
+fn explicit_manifest_runs_the_whole_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("geo");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::create_dir(pkg.join("tests")).unwrap();
+    fs::write(
+        pkg.join("shiki.toml"),
+        "[package]\nname = \"geo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("src/lib.shiki"),
+        "pub fn value() -> Int { 42 }\n@test fn unit() { assert value() == 42 }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("tests/a.shiki"),
+        "import geo\n@test fn integration() { assert geo.value() == 42 }\n",
+    )
+    .unwrap();
+    for (cwd, arg) in [(dir.path(), "geo/shiki.toml"), (&pkg, "shiki.toml")] {
+        let out = shiki(cwd, &["test", arg]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stderr(&out), "2 test(s) passed\n");
+    }
+}
+
+#[test]
+fn broken_ancestor_only_allows_import_free_standalone_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("examples")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.shiki"), "pub fn value() -> Int { 42 }\n").unwrap();
+    fs::write(
+        root.join("examples/solo.shiki"),
+        "// import in a comment\n@test fn solo() { assert true }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("examples/uses.shiki"),
+        "import geo\n@test fn uses() { assert geo.value() == 42 }\n",
+    )
+    .unwrap();
+    for broken in [
+        "[broken",
+        "[dependencies]\nmissing = { path = \"absent\" }",
+        "[dependencies]\nmissing = { git = \"https://example.invalid/dep.git\", tag = \"v1.0.0\" }",
+    ] {
+        fs::write(
+            root.join("shiki.toml"),
+            format!("[package]\nname = \"geo\"\nversion = \"0.1.0\"\n{broken}\n"),
+        )
+        .unwrap();
+        let out = shiki(root, &["test", "examples/solo.shiki"]);
+        assert!(out.status.success(), "{broken}: {out:?}");
+        assert_eq!(stderr(&out), "1 test(s) passed\n");
+        for arg in [".", "examples/uses.shiki"] {
+            let out = shiki(root, &["test", arg]);
+            assert!(
+                !out.status.success() && stderr(&out).contains("SHK-I004"),
+                "{broken} {arg}: {out:?}"
+            );
+        }
+    }
+}

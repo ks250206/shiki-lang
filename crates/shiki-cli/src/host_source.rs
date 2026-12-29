@@ -424,6 +424,17 @@ pub fn emitter_origin(path: &str, source: &str) -> Option<[String; 4]> {
     })
 }
 
+/// Map a whole table of emitter sites without copying source text per site.
+#[cfg(not(target_family = "wasm"))]
+pub fn written_span(path: &str, source: &str, span: shiki_syntax::Span) -> shiki_syntax::Span {
+    WRITTEN.with_borrow(|files| {
+        files
+            .get(path)
+            .filter(|w| w.generated == source && !span.is_synthetic())
+            .map_or(span, |w| w.origin.span(source, &w.original, span))
+    })
+}
+
 /// The source text a user wrote and the location in it of a span of the
 /// rewritten `source`. Text that no pass changed has no entry.
 pub fn written(

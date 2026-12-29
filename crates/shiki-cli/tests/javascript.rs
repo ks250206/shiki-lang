@@ -4109,3 +4109,37 @@ fn js_nullable_policy_fields_use_defaults() {
         "{err}"
     );
 }
+
+#[test]
+fn parquet_round_trip_matches_interpreter() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("table.shiki"), r#"import std.parquet as pq
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let df = data.frame([
+    data.Ints(data.nullable("id", [Some(9223372036854775807), None, Some(-3), Some(-3)])),
+    data.Floats(data.series("x", [-0.0, 1.25, -2.0, 1.25])),
+    data.Strings(data.nullable("s", [Some("日本"), Some(""), None, Some("日本")])),
+    data.Bools(data.nullable("b", [Some(false), Some(true), None, Some(true)])),
+  ])?
+  for codec in [pq.Uncompressed, pq.Gzip] {
+    for dict in [false, true] {
+      let options = pq.WriteOptions { compression: codec, dictionary: dict, metadata: [("units", "m")] }
+      let t = pq.decode(pq.encode_frame(df, options)?)?
+      assert t.rows == 4 && t.metadata_value("units") == Some("m")
+      assert t.schema[0].nullable && !t.schema[1].nullable
+      assert pq.to_frame(t)? == df
+      println(data.to_csv(pq.to_frame(t)?)?)
+    }
+  }
+  println(pq.decode([256]))
+  println(pq.decode([80, 65, 82, 49]))
+  Ok(())
+}
+"#).unwrap();
+    let run = |target| success(cli(dir.path(), &["run", "table.shiki", "--target", target]));
+    let reference = run("interpreter");
+    assert!(reference.contains("9223372036854775807"));
+    assert_eq!(run("js"), reference);
+}
