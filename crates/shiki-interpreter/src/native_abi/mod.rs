@@ -410,7 +410,9 @@ impl Repr {
                     _ => Self::BoxedAdt,
                 }
             }
-            IrTy::Tensor(dtype, _) if matches!(dtype.as_str(), "F32" | "F64") => Self::Array,
+            IrTy::Tensor(dtype, _) if matches!(dtype.as_str(), "F16" | "BF16" | "F32" | "F64") => {
+                Self::Array
+            }
             IrTy::Tensor(..) | IrTy::Never | IrTy::Param(_) => return None,
         })
     }

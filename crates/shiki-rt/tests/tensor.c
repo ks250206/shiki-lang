@@ -459,6 +459,22 @@ static void sharing_and_errors(Context *ctx, Counts *counts) {
   release(f, &ft);
   release(f, &f->slots[0]);
 
+  // A noncanonical NaN is observable through data(). Check the bits and
+  // ensure conversion leaves the original wide array untouched.
+  const char *halves[] = {"Tensor[F16, 4]", "Tensor[BF16, 4]"};
+  for (int i = 0; i < 2; ++i) {
+    double step = i ? 0x1p-133 : 0x1p-24;
+    double input[] = {from_bits(INT64_C(0x7ff8000000000123)), -step / 2, step, step * 1.5};
+    double expected[] = {from_bits(INT64_C(0x7ff8000000000000)), -0.0, step, step * 2};
+    f->slots[0] = make_array(f, input, 4);
+    assert(!tense(ctx, f, "from_array", halves[i], 1));
+    Slot half = take_result(f);
+    expect_values(half, expected, 4, 0);
+    expect_values(f->slots[0], input, 4, 0);
+    release(f, &half);
+    release(f, &f->slots[0]);
+  }
+
   // Wrong element count keeps the exact SHK-R008 message and source span.
   const double one[1] = {1.0};
   f->slots[0] = make_array(f, one, 1);

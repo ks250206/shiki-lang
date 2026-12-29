@@ -186,6 +186,44 @@ fn control() {
     fixture("control");
 }
 
+/// #931. Each join adds a block parameter live only through the next
+/// diamond. The saved value crosses all of them, including the loop edge.
+#[test]
+fn many_short_live_ranges_share_wasm_locals() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("diamonds.shiki");
+    let steps = "    x = if x > 2 { x - 1 } else { x + 1 }\n".repeat(1024);
+    fs::write(
+        &path,
+        format!(
+            "fn walk(seed: Int) -> Int {{\n  let saved = seed + 7\n  let mut x = seed\n  \
+             for _ in 0..<2 {{\n{steps}  }}\n  saved + x\n}}\n\
+             fn main() effects {{ Console }} {{ println(walk(5)) }}\n"
+        ),
+    )
+    .unwrap();
+    let out = direct(
+        command(&path, "run", "wasm-gc", "").env("SHIKI_NATIVE_COUNTS", "full"),
+        "many joins",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"15\n");
+    // Count compiler work independently of machine speed. Rebuilding the
+    // dense live-in/out rows took over a million reallocations here, versus
+    // about 412k for the entire compile with sparse ranges.
+    let log = text(&out.stderr);
+    let reallocs = log
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("realloc_count="))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(reallocs < 800_000, "{log}");
+}
+
 #[test]
 fn iterators() {
     fixture("iterators");
@@ -956,7 +994,10 @@ fn a_repeated_switch_shares_its_array() {
             fs::copy(&path, tmp.path().join(path.file_name().unwrap())).unwrap();
         }
     }
-    let outside = fs::read_to_string(fixtures().join("repeated_switch.core")).unwrap();
+    // The Core reader and the instruction splice below expect LF on Windows too.
+    let outside = fs::read_to_string(fixtures().join("repeated_switch.core"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let call = outside
         .split_inclusive('\n')
         .find(|line| line.contains("call f1"))

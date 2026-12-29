@@ -390,13 +390,13 @@ static int show(Sink *file, Slot root) {
         break;
       case TENSOR: {
         const char *name = (const char *)(intptr_t)v.word;
+        int format = tensor_format(name);
         put_string(name, file);
         put_string(" [", file);
         for (size_t i = 0; i < v.u.len; ++i) {
           if (i) put_string(", ", file);
           unsigned char text[384];
-          size_t n = decimal_text(logical_field(v, i).word, text, sizeof text,
-                                  name[8] == '3', 1);
+          size_t n = decimal_text(logical_field(v, i).word, text, sizeof text, format, 1);
           write_bytes(file, text, n);
         }
         put_byte(']', file);

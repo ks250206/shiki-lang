@@ -1419,6 +1419,8 @@ fn carried_within(cx: Context, t: types.Ty, carried: Array[types.Ty], seen: Arra
   }
   match t {
     types.Ty.TyIter(_) | types.Ty.TyFn(_, _, _) => return (false, seen),
+    // Native tensor descriptors retain the dtype even for F16 and BF16.
+    types.Ty.TyNamed("Tensor", _) if cx.p.table.native.numbers => return (false, seen),
     // A generic function converted its parameter to a trait object.
     types.Ty.TyParam(_) => return (cx.p.types.values().any(fn(u: types.Ty) { carried.contains(u) }), seen),
     types.Ty.TyDyn(_) if !seen.contains(t) => (),
