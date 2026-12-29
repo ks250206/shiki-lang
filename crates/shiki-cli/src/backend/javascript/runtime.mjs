@@ -584,16 +584,42 @@ function aggregate(value, parts, span, levels = 1) {
   value[depth] = max + levels;
   return value;
 }
-// Keep the normal JS Array protocol (including slice, map and iteration)
-// but store numeric elements in typed lanes. No complex objects are retained.
-// The Core prelude reads a text byte by byte, in turn with the pattern of a
-// search. Keep the bytes of the last long ones: encoding a text for every byte
-// made a search in 1 MB take minutes.
+// Search alternates between a haystack and a needle, often both short.
+// Cache the ASCII test as well as the encoding. Never expose cached bytes
+// to a mutable dense buffer.
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder("utf-8", { ignoreBOM: true });
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const utf8Texts = [];
-function utf8Bytes(s) {
-  if (s.length < 256) return new TextEncoder().encode(s);
-  return recall(utf8Texts, s)?.value ?? remember(utf8Texts, s, new TextEncoder().encode(s));
+function utf8Info(s) {
+  const hit = recall(utf8Texts, s);
+  if (hit) return hit.value;
+  return remember(utf8Texts, s, { ascii: !/[^\x00-\x7f]/u.test(s), bytes: null });
 }
+function utf8Bytes(s) {
+  const info = utf8Info(s);
+  return info.bytes ??= UTF8_ENC.encode(s);
+}
+function strByte(s, index) {
+  const i = Number(index), info = utf8Info(s);
+  const byte = info.ascii
+    ? (Number.isInteger(i) && i >= 0 && i < s.length ? s.charCodeAt(i) : undefined)
+    : (info.bytes ??= UTF8_ENC.encode(s))[i];
+  // The original BigInt conversion traps on an out-of-bounds byte.
+  return byte === undefined ? BigInt(byte) : byte;
+}
+// Bound the result before allocating it. Empty patterns split on Unicode
+// scalar boundaries in Shiki, and replacement dollars are always literal.
+function shortReplace(s, from, to) {
+  if (from.length && 3 * (s.length + Math.floor(s.length / from.length) * to.length) <= mappedLimit)
+    return s.replaceAll(from, () => to);
+}
+function roundAway(x) {
+  const integral = Math.trunc(x);
+  return Math.abs(x - integral) >= 0.5 ? integral + Math.sign(x) : integral;
+}
+function floatMin(x, y) { return Number.isNaN(x) || y < x ? y : x; }
+function floatMax(x, y) { return Number.isNaN(x) || y > x ? y : x; }
 // Synchronous scalar operations for the numeric Core prelude.
 function numericOp(ctx, name, args, span) {
   const [a, b] = args;
@@ -608,10 +634,10 @@ function numericOp(ctx, name, args, span) {
       const m = /^(SHK-R[0-9]{3}) (.*)$/s.exec(a);
       return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
     }
-    case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
-    case "str.bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+    case "str.byte": return BigInt(strByte(a, b));
+    case "str.bytes": return UTF8_FATAL
       .decode(utf8Bytes(a).subarray(Number(b), Number(args[2])));
-    case "str.from_bytes": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+    case "str.from_bytes": return UTF8_FATAL
       .decode(Uint8Array.from(a, Number));
     case "str.upper": return mapCase(a, "to_upper", span);
     case "str.lower": return mapCase(a, "to_lower", span);
@@ -699,6 +725,8 @@ function laneArray(lanes, width, size) {
 function fitsBinary32(x) { return typeof x === "number" && Object.is(x, Math.fround(x)); }
 function f32Array(xs) { return laneArray(Float32Array.from(xs), 1, xs.length); }
 function array(values, span) {
+  // Tensor.data(), views and linear algebra cross into a mutable array.
+  if (values instanceof Float64Array) return laneArray(values.slice(), 1, values.length);
   if (values[numericLanes]) return values;
   if (typeof values[0] === "number" && values.every(x => typeof x === "number")) {
     return values.every(fitsBinary32) ? f32Array(values) : laneArray(Float64Array.from(values), 1, values.length);
@@ -836,6 +864,7 @@ function own(v, copy, span) {
 }
 function ownedMethod(ctx, v, op, args, span) {
   const [a, b] = args;
+  if (v.soa && op === "push") return soaPush(v, a, span, true);
   if (plainArray(v) && (op === "push" || op === "concat" || op === "extend")) {
     v = own(v, x => x.slice(), span);
     if (op === "push" && !v.length && typeof a === "number") {
@@ -883,6 +912,8 @@ function ownedMethod(ctx, v, op, args, span) {
 // the lowering proves that nothing else reads `rest` or the old `xs`, so an
 // owned array gives up its last element in place.
 function popOwned(v, span) {
+  if (v.soa) return v.len ? variant("Some", [variant("@tuple", soaPop(v, span, true), span)], span)
+    : variant("None", [], span);
   if (!plainArray(v)) return method(hookRoot, v, "pop", [], 0, span);
   if (!v.length) return variant("None", [], span);
   v = own(v, x => x.slice(), span);
@@ -930,6 +961,7 @@ function forgetKey(v, key) {
   }
 }
 function replaceOwned(values, index, value, span) {
+  if (values.soa) return soaSetRow(values, index, value, span, true);
   if (!plainArray(values)) return replace(values, index, value, span);
   at(values, index, span);
   values = own(values, x => x.slice(), span);
@@ -938,6 +970,8 @@ function replaceOwned(values, index, value, span) {
 }
 function assignPlaceOwned(value, path, item, span) {
   if (path.length === 0) return item;
+  if (value.soa && path.length === 1 && typeof path[0] !== "string")
+    return soaSetRow(value, path[0][0], item, path[0][1], true);
   if (value.soa) return assignPlace(value, path, item, span);
   if (typeof path[0] === "string") {
     const [step, rest] = [path[0], path.slice(1)];
@@ -1218,9 +1252,10 @@ function denseBytes(op, [a, b, c], span) {
       return fail(span, m?.[1] ?? "SHK-R001", m?.[2] ?? a);
     }
     // A leading U+FEFF is part of the text, not a byte order mark.
-    case "str.bytes": return new TextDecoder("utf-8", { ignoreBOM: true }).decode(utf8Bytes(a).subarray(Number(b), Number(c)));
-    case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
-    case "str.from_bytes": return new TextDecoder("utf-8", { ignoreBOM: true }).decode(Uint8Array.from(a, Number));
+    case "str.bytes": return utf8Info(a).ascii ? a.slice(Number(b), Number(c))
+      : UTF8_DEC.decode(utf8Bytes(a).subarray(Number(b), Number(c)));
+    case "str.byte": return BigInt(strByte(a, b));
+    case "str.from_bytes": return UTF8_DEC.decode(Uint8Array.from(a, Number));
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
     case "int.bit_and": return a & b;
@@ -1247,16 +1282,16 @@ function denseBytes(op, [a, b, c], span) {
       a.end = end;
       return a;
     }
-    case "dense.utf8": return new TextEncoder().encode(a);
+    case "dense.utf8": return UTF8_ENC.encode(a);
     case "dense.valid_utf8": {
       try {
-        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
+        UTF8_FATAL.decode(a);
         return true;
       } catch {
         return false;
       }
     }
-    case "dense.text": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
+    case "dense.text": return UTF8_FATAL.decode(a);
     case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);
     case "dense.exchange": return exchangePacket(a);
@@ -1337,7 +1372,8 @@ function equal(a, b) {
   if (a.enumMap !== undefined) return b.enumMap === a.enumMap && equal(a.values, b.values);
   if (a.queue === "Deque") return b.queue === "Deque" && equal(queueItems(a), queueItems(b));
   if (a.soa) return soaEqual(a, b);
-  if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) && equal(a.data, b.data);
+  if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) &&
+    a.data.length === b.data.length && a.data.every((x, i) => x === b.data[i]);
   if (a instanceof Map || a instanceof Set) {
     if (a.size !== b.size) return false;
     for (const key of a.keys()) {
@@ -1495,7 +1531,7 @@ function canonical(v) {
 // Hash.hash: 64-bit FNV-1a of the canonical text, as a signed Int.
 function hashValue(v) {
   let h = 0xcbf29ce484222325n;
-  for (const byte of new TextEncoder().encode(canonical(v))) h = ((h ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  for (const byte of UTF8_ENC.encode(canonical(v))) h = ((h ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
   return BigInt.asIntN(64, h);
 }
 // Map and Set compare keys by identity: intern each nominal key by its
@@ -1701,9 +1737,7 @@ function shortest(x) {
   const candidate = up[0] + (up.length > 1 ? "." + up.slice(1) : "") + "e" + e;
   if (Number(candidate) !== x) return text;
   // x = mant * 2^exp exactly; the tie is x = (2 * digits + 1) * 10^k / 2.
-  const view = new DataView(new ArrayBuffer(8));
-  view.setFloat64(0, x);
-  const bits = view.getBigUint64(0);
+  const bits = floatBits(x);
   const biased = Number((bits >> 52n) & 0x7ffn);
   const fraction = bits & 0xfffffffffffffn;
   const mant = biased ? fraction | (1n << 52n) : fraction;
@@ -2210,6 +2244,7 @@ function partialCompare(a, b) {
   }
   if (a?.unit !== undefined) return partialCompare(a.value, b.value);
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
+  if (a === b) return 0;
   return compare(a, b);
 }
 // Canonicalize arithmetic NaN to positive quiet NaN (0x7ff8_0000_0000_0000)
@@ -2219,6 +2254,18 @@ function canonF64(x) {
 }
 
 function binary(a, op, b, bits, span, unit, dtype) {
+  // IEEE comparisons are partial. The total order for sorting distinguishes
+  // the two zeros and orders NaNs, neither of which applies here.
+  if (typeof a === "number" && typeof b === "number") {
+    switch (op) {
+      case "<": return a < b;
+      case "<=": return a <= b;
+      case ">": return a > b;
+      case ">=": return a >= b;
+      case "==": return a === b;
+      case "!=": return a !== b;
+    }
+  }
   if (op === "==" || op === "!=") {
     try { return equal(a, b) === (op === "=="); }
     catch (e) { throw overflow(e, span); }
@@ -2321,9 +2368,8 @@ function sizedMethod(v, op, [a], bits, span, unit, dtype) {
 // Use the binary64 significand for ties-to-even decimal rounding. The
 // built-in toFixed rounds halfway cases differently and can print exponents.
 function floatBits(value) {
-  const view = new DataView(new ArrayBuffer(8));
-  view.setFloat64(0, value);
-  return view.getBigUint64(0);
+  totalBits.setFloat64(0, value);
+  return totalBits.getBigUint64(0);
 }
 function roundedConversion(v, mode, span) {
   if (!["RNE", "RNA", "RTP", "RTN", "RTZ"].includes(mode))
@@ -2332,9 +2378,7 @@ function roundedConversion(v, mode, span) {
     const magnitude = v < 0n ? -v : v;
     const nearest = Number(magnitude), n = BigInt(nearest);
     if (n === magnitude || mode === "RNE") return Number(v);
-    const view = new DataView(new ArrayBuffer(8));
-    view.setBigUint64(0, floatBits(nearest) + (n < magnitude ? 1n : -1n));
-    const other = view.getFloat64(0);
+    const other = floatFromBits(floatBits(nearest) + (n < magnitude ? 1n : -1n));
     const move = mode === "RNA" ? n < magnitude && n + BigInt(other) === 2n * magnitude
       : (mode === (v < 0n ? "RTN" : "RTP")) === (n < magnitude);
     const result = move ? other : nearest;
@@ -2925,8 +2969,8 @@ function method(ctx, v, op, args, bits, span) {
     }
   }
   if (typeof v === "bigint" || typeof v === "number") {
-    if (op === "min") return Number.isNaN(v) || a < v ? a : v;
-    if (op === "max") return Number.isNaN(v) || a > v ? a : v;
+    if (op === "min") return floatMin(v, a);
+    if (op === "max") return floatMax(v, a);
   }
   if (typeof v === "string") {
     // ADR 0143. Patterns of trim_*_matches are character sets.
@@ -3028,10 +3072,7 @@ function method(ctx, v, op, args, bits, span) {
     case "atan2": return fmAtan2(v, a);
     case "hypot": return fmHypot(v, a);
     case "total_cmp": return totalCmp(v, a);
-    case "round": {
-      const integral = Math.trunc(v);
-      return Math.abs(v - integral) >= 0.5 ? integral + Math.sign(v) : integral;
-    }
+    case "round": return roundAway(v);
     case "signum": return Number.isNaN(v) ? NaN : (v < 0 || Object.is(v, -0) ? -1 : 1);
     case "pow": case "powi": return scalarPower(v, a, span);
     case "clamp":
@@ -3642,7 +3683,7 @@ function toJS(type, value) {
       return value.unit !== undefined
         ? { unit: value.unit, re: value.re, im: value.im }
         : { re: value.re, im: value.im };
-    case "tensor": return { dtype: value.dtype, shape: value.shape.slice(), data: value.data.slice() };
+    case "tensor": return { dtype: value.dtype, shape: value.shape.slice(), data: Array.from(value.data) };
     case "iterator": return { *[Symbol.iterator]() {
       for (const item of iterable(value, root())) yield toJS(type[1], item);
     }};

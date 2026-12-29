@@ -963,7 +963,8 @@ fn statement_exits(st: &Statement) -> bool {
 fn in_place(ty: &Ty, method: &str, args: usize) -> bool {
     matches!(
         (ty, method, args),
-        (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
+        (Ty::Soa(_), "push", 1)
+            | (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
             | (Ty::Array(_), "insert" | "swap" | "set", 2)
             | (Ty::Map(..), "insert" | "update", 2)
             | (Ty::Map(..), "upsert", 3)
@@ -1035,6 +1036,9 @@ fn primitive(ty: Option<&Ty>) -> bool {
 
 /// Builtin queries that return no reference to their receiver.
 fn query(ty: Option<&Ty>, method: &str) -> bool {
+    if matches!(ty, Some(Ty::Soa(_))) {
+        return matches!(method, "len" | "is_empty");
+    }
     matches!(
         method,
         "len"
@@ -1350,6 +1354,22 @@ impl Lower<'_> {
         format!("v{}", self.counter)
     }
 
+    fn only_soa_query(&self, arg: &Expr, name: &str) -> bool {
+        let Some(read) = sole_read(arg, name) else {
+            return false;
+        };
+        arg.any(&mut |e| {
+            let ExprKind::Method(base, method, args) = &e.kind else {
+                return false;
+            };
+            args.is_empty()
+                && matches!(&base.kind, ExprKind::Var(v) if v.span == read && v.text == name)
+                && matches!(self.checked.type_at(base.span), Some(Ty::Soa(_)))
+                && query(self.checked.type_at(base.span), &method.text)
+                && self.checked.rewrite(e).is_none()
+        })
+    }
+
     /// `x = x.push(e)` and the other consuming updates of a builtin
     /// collection held by a `let mut` local, which `ownedMethod` performs in
     /// place when the local owns its container.
@@ -1360,12 +1380,15 @@ impl Lower<'_> {
         let ExprKind::Var(v) = &base.kind else {
             return None;
         };
-        // An argument that reads or assigns `x` must see the old value,
-        // which the in-place update would already have changed.
+        // Arguments run before the consuming update. A sole Soa size
+        // query, as in ps = ps.push(p(ps.len())), cannot retain the old
+        // container. Keep rejecting other reads, captures and assignments.
         if v.text != n.text
             || self.checked.rewrite(e).is_some()
             || !self.owned.contains(self.locals.get(&n.text)?)
-            || args.iter().any(|a| mentions(a, &n.text) > 0)
+            || args
+                .iter()
+                .any(|a| mentions(a, &n.text) > 0 && !self.only_soa_query(a, &n.text))
         {
             return None;
         }
@@ -1476,7 +1499,7 @@ impl Lower<'_> {
     }
 
     /// `let (x, rest) = xs.pop().unwrap()` (or `.expect(m)`) at `stmts[i]`
-    /// on an owned array local, followed in the same block by `xs = rest`
+    /// on an owned array or Soa local, followed in the same block by `xs = rest`
     /// (ADR 0127). Between the two nothing mentions `xs` or leaves the
     /// block early, `rest` is read only there, and no `defer` of the
     /// function could see `xs` after a trap, so the array may lose its last
@@ -1515,7 +1538,10 @@ impl Lower<'_> {
             || unwrap_args.iter().any(|a| mentions(a, &xs.text) > 0)
             || self.checked.rewrite(value).is_some()
             || self.checked.rewrite(popped).is_some()
-            || !matches!(self.checked.type_at(base.span), Some(Ty::Array(_)))
+            || !matches!(
+                self.checked.type_at(base.span),
+                Some(Ty::Array(_) | Ty::Soa(_))
+            )
             || !self.owned.contains(self.locals.get(&xs.text)?)
         {
             return None;

@@ -403,6 +403,24 @@ impl Emitter<'_> {
         let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
         Ok(match &i.op {
             Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
+            Op::Intrinsic(op, args)
+                if matches!(
+                    op.name(),
+                    "f64.add" | "f64.sub" | "f64.mul" | "f64.div" | "f64.rem"
+                ) =>
+            {
+                let symbol = match op.name() {
+                    "f64.add" => "+",
+                    "f64.sub" => "-",
+                    "f64.mul" => "*",
+                    "f64.div" => "/",
+                    _ => "%",
+                };
+                format!("canonF64({}{symbol}{})", v(args[0]), v(args[1]))
+            }
+            Op::Intrinsic(op, args) if op.name() == "str.byte" => {
+                format!("BigInt(strByte({}))", list(args))
+            }
             Op::Intrinsic(op, args) if op.js_byte_helper() && op.name() != "value.text" => {
                 format!("denseBytes({},[{}],{s})", quote(op.name()), list(args))
             }
@@ -411,7 +429,11 @@ impl Emitter<'_> {
                 v(args[0]),
                 op.xid_bit().unwrap()
             ),
-            Op::Literal(Literal::F64(bits)) => format!("floatFromBits({}n)", *bits as i64),
+            Op::Literal(Literal::F64(bits)) => match f64::from_bits(*bits) {
+                f64::INFINITY => "Infinity".into(),
+                f64::NEG_INFINITY => "-Infinity".into(),
+                x => x.to_string(),
+            },
             Op::Intrinsic(op, args)
                 if op.name().starts_with("f64.")
                     || op.name().starts_with("char.")

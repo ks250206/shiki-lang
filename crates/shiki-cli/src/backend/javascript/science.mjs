@@ -58,7 +58,11 @@ function elementCount(shape) {
   return shape.reduce((a, b) => a * b, 1);
 }
 function tensor(dtype, shape, values) {
-  return { dtype, shape, data: dtype === "F64" ? values : values.map(x => rounded(dtype, x)) };
+  // Keep immutable kernel results in their native buffer. Quantize from
+  // binary64 exactly once, including F16 and BF16 halfway cases.
+  const data = dtype !== "F64" ? Float64Array.from(values, x => rounded(dtype, x))
+    : values instanceof Float64Array ? values : new Float64Array(values);
+  return { dtype, shape, data };
 }
 function construct([kind, dtype, shape], input, csv, span) {
   if (kind === "quantity") return { unit: dtype, value: input };
@@ -113,7 +117,7 @@ function displayTensor({dtype, shape, data}) {
       return x.toExponential().replace("e+", "e");
     return numberText(x) + (Number.isInteger(x) ? ".0" : "");
   };
-  return "Tensor[" + [dtype, ...shape].join(", ") + "] [" + data.map(x => debug(dtypeShortest(dtype, x))).join(", ") + "]";
+  return "Tensor[" + [dtype, ...shape].join(", ") + "] [" + Array.from(data, x => debug(dtypeShortest(dtype, x))).join(", ") + "]";
 }
 
 function quantityMethod(v, op, [a, offset, symbol, digits], span, unit) {
@@ -319,7 +323,8 @@ function scientificMethod(v, op, [a], span) {
       return tensor(dtype, shape, a);
     case "stop_gradient": return v;
     case "sum": case "mean": {
-      const sum = data.reduce((x, y) => x + y, -0);
+      let sum = -0;
+      for (let i = 0; i < data.length; i++) sum += data[i];
       return op === "sum" ? sum : sum / data.length;
     }
     case "relu": return tensor(dtype, shape, data.map(x => x <= 0 ? 0 : x));
@@ -330,7 +335,7 @@ function scientificMethod(v, op, [a], span) {
     case "to_csv": {
       const rows = [];
       for (let i = 0; i < data.length; i += k)
-        rows.push(data.slice(i, i + k).map(numberText).join(","));
+        rows.push(Array.from(data.subarray(i, i + k), numberText).join(","));
       return rows.join("\n");
     }
     case "transpose":
@@ -338,7 +343,7 @@ function scientificMethod(v, op, [a], span) {
     case "matmul": {
       const n = a.shape[1];
       if (m * n > 1048576) fail(span, "SHK-T009", "expected 1–8 positive dimensions and at most 1048576 elements");
-      return tensor(dtype, [m, n], floatArray(matrixProduct(new Float64Array(data), new Float64Array(a.data), m, k, n)));
+      return tensor(dtype, [m, n], matrixProduct(data, a.data, m, k, n));
     }
     case "solve": case "least_squares": return solve(v, a, span);
     default: throw new Error("invalid scientific method");
