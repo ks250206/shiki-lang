@@ -242,6 +242,11 @@ pub struct Fields {
 
 pub(crate) const BIGINT_SLOT: &str = "@bigint:";
 
+/// The source spelling of a record field, without the seed's BigInt storage marker.
+pub fn written_field(name: &str) -> &str {
+    name.strip_prefix(BIGINT_SLOT).unwrap_or(name)
+}
+
 impl Fields {
     /// Fields from names in ascending order and their values.
     pub fn from_parts(names: Arc<[String]>, values: Vec<Value>) -> Self {
@@ -330,10 +335,7 @@ impl Fields {
         // Ordinary records keep their allocation-free, sorted iterator.
         let mut entries = Vec::new();
         if self.names.first().is_some_and(|n| n.starts_with('@')) {
-            entries.extend(
-                self.iter()
-                    .map(|(n, v)| (n.strip_prefix(BIGINT_SLOT).unwrap_or(n), v)),
-            );
+            entries.extend(self.iter().map(|(n, v)| (written_field(n), v)));
             entries.sort_unstable_by_key(|(n, _)| *n);
         }
         self.iter()

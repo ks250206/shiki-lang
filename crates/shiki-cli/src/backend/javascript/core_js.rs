@@ -97,7 +97,11 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
         }
         Shape::Record(fs) => {
             for f in fs {
-                parts.push(format!("[{}]:{}", quote(&f.item.name), debug_shape(&f.ty)));
+                parts.push(format!(
+                    "[{}]:{}",
+                    quote_field(&f.item.name),
+                    debug_shape(&f.ty)
+                ));
             }
             "f"
         }
@@ -390,7 +394,7 @@ impl Emitter<'_> {
         let Shape::Record(fields) = &self.adt(t).shape else {
             unreachable!("verified record")
         };
-        quote(&fields[id.0].item.name)
+        quote_field(&fields[id.0].item.name)
     }
     fn expr(&self, i: &Instruction) -> Result<String, Unsupported> {
         let span = i.result.span;

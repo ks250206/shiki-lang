@@ -8,6 +8,7 @@ use shiki_syntax::{ExprKind as E, Impl, Name, PatKind, Pattern, Place, Program, 
 use std::collections::{HashMap, HashSet};
 
 use crate::value::BIGINT_SLOT as SLOT;
+pub use crate::value::written_field;
 
 fn bigint(ty: &Type, aliases: &[shiki_syntax::TypeAlias]) -> bool {
     let mut current = ty;

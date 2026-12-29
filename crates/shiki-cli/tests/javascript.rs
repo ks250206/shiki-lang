@@ -57,6 +57,59 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+// BigInt multiplication selects the fallback JS emitter even with Stage 2.
+// Its record keys must agree with the interpreter, including their sort order.
+#[test]
+fn bigint_key_display_and_hash_use_written_fields() {
+    let source = r#"import std.exact
+@derive(Eq, Hash)
+struct Order { a: Int, id: exact.BigInt }
+fn main() effects { Console } {
+  let o = Order { a: 1, id: exact.bigint("10").unwrap() }
+  println(o.id * exact.bigint_from_int(3))
+  println(o)
+  println((o.hash(), Map.new().insert(o, "v").get(o)))
+  let p = Order { id: exact.bigint_from_int(10), ..o }
+  let Order { a, id } = p
+  println((o == p, a, id, Map.new().insert(o, "v").get(p)))
+  println("@bigint:id")
+}
+"#;
+    for stage0 in [true, false] {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("order.shiki"), source).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+            cmd.current_dir(dir).env_remove("SHIKI_FRONTEND");
+            if stage0 {
+                cmd.args(["--frontend", "stage0"])
+                    .env_remove("SHIKI_STAGE2_BIN");
+            } else if let Some(bin) = std::env::var_os("SHIKI_TEST_STAGE2") {
+                cmd.env("SHIKI_STAGE2_BIN", fs::canonicalize(bin).unwrap());
+            }
+            success(cmd.args(args).output().unwrap())
+        };
+        let expected = run(&["run", "order.shiki"]);
+        assert_eq!(
+            expected,
+            r#"30
+Order { a: 1, id: 10 }
+(-7400530698487643998, Some("v"))
+(true, 1, 10, Some("v"))
+@bigint:id
+"#
+        );
+        assert_eq!(run(&["run", "--target", "js", "order.shiki"]), expected);
+        run(&["build", "--target", "js", "order.shiki", "-o", "order.mjs"]);
+        let script = dir.join("order.mjs");
+        assert_eq!(
+            success(Command::new("node").arg(script).output().unwrap()),
+            expected
+        );
+    }
+}
+
 /// The older JavaScript backend, which a `Cell` selects, has one shape
 /// function for each declaration. The instances of a polymorphically recursive
 /// type have no end, and a Char keeps its quotes at every depth (ADR 0359).
