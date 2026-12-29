@@ -103,6 +103,34 @@ fn main() { let r = shadow(count(true, half(9))) }
 ";
 
 #[test]
+fn jit_tests_check_result_and_lower_unwrap() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("results.shiki"),
+        r#"import std.test
+@test fn ok() -> Result[Unit, String] { Ok(()) }
+@test fn equality() -> Result[Unit, String] { test.assert_eq_int(1 + 1, 2) }
+@test fn unit() { test.assert_eq_int(1 + 1, 2).unwrap() }
+@test fn failure() -> Result[Unit, String] { Err("msg") }
+"#,
+    )
+    .unwrap();
+    let pass = agree(dir.path(), &["test", "results.shiki", "--filter", "unit"]);
+    assert_eq!(pass.status, 0, "{}", pass.stderr);
+    let run = agree(dir.path(), &["test", "results.shiki", "--format=json"]);
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    let rows: Vec<Value> = run
+        .stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["code"], "SHK-R011");
+    assert_eq!(rows[0]["message"], r#"the test returned Err("msg")"#);
+    assert_eq!(rows[1]["passed"], 3);
+    assert_eq!(rows[1]["failed"], 1);
+}
+
+#[test]
 fn fallible_main_matches_the_interpreter() {
     let dir = tempdir().unwrap();
     for (body, status) in [
@@ -723,7 +751,7 @@ fn unsupported_programs_are_refused_before_anything_runs() {
         );
     }
 
-    // Test attributes and non-Unit test results are refused and recorded as unsupported.
+    // Test attributes and Option test results are refused and recorded as unsupported.
     for (name, src) in [
         (
             "attrs.shiki",

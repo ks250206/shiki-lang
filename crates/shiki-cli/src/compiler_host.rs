@@ -1846,12 +1846,21 @@ fn verify(args: &[&str]) -> io::Result<Vec<String>> {
         Some(((), written[id].1.as_str()))
     };
     for (&key, (path, source)) in keys.iter().zip(&mut sources) {
-        // Stage 2 checks std.text through its octets/wire provider (also
-        // imported by std.cli). VC generation uses the interpreter's Bytes
-        // intrinsics. Only substitute the exact bundled provider snapshot,
-        // after validating the original vc1 offsets and Stage 2 requirements.
-        if key == "std.text" && provider_source(key) == Some(source.as_str()) {
-            *source = shiki_interpreter::standard_module(key).unwrap().to_owned();
+        // VC generation uses interpreter intrinsics, without the provider
+        // facades or extended async wrappers. Only normalize exact bundled
+        // snapshots after checking the written vc1 offsets and requirements.
+        // The linker below follows the restored imports, so provider-only
+        // helpers (std.octets, std.wire, etc.) need no index remapping.
+        // Keep std.retry's self-contained implementation. Restoring it
+        // would introduce std.random, absent from the checked snapshot.
+        if key != "std.retry"
+            && let Some(standard) = shiki_interpreter::standard_module(key)
+            && (native_source(key) == Some(source.as_str())
+                || provider_source(key) == Some(source.as_str())
+                || shiki_interpreter::standard_extension(key)
+                    .is_some_and(|suffix| source.strip_prefix(standard) == Some(suffix)))
+        {
+            *source = standard.to_owned();
         }
         *source = host_source(std::mem::take(source));
         let mut rewrite = rewrite::Rewrite::default();
@@ -2730,6 +2739,81 @@ fn verify_resolves_bundled_stdlib_imported_by_dependency() {
     ];
     let out = verify(&args).expect("verify should resolve std.math imported by dependency");
     assert_eq!(out[0], "0", "verify failed: {out:?}");
+}
+
+#[test]
+fn verify_restores_bundled_proof_modules() {
+    let fs = extended("std.fs").unwrap();
+    let entry = "import std.bytes\nimport std.fs\nimport std.text\nimport std.retry\n\ntheorem trivial_ok(n: Nat): n == n by { simp }\n";
+    let args = [
+        "1000",
+        "false",
+        "trivial_ok",
+        "",
+        "@",
+        "main.shiki",
+        entry,
+        "std.bytes",
+        "std/bytes.shiki",
+        native_source("std.bytes").unwrap(),
+        "std.octets",
+        "std/octets.shiki",
+        provider_source("std.octets").unwrap(),
+        "std.fs",
+        "std/fs.shiki",
+        &fs,
+        "std.path",
+        "std/path.shiki",
+        shiki_interpreter::standard_module("std.path").unwrap(),
+        "std.text",
+        "std/text.shiki",
+        provider_source("std.text").unwrap(),
+        "std.wire",
+        "std/wire.shiki",
+        provider_source("std.wire").unwrap(),
+        "std.retry",
+        "std/retry.shiki",
+        provider_source("std.retry").unwrap(),
+    ];
+    let out = verify(&args).unwrap();
+    assert_eq!(out[0], "0", "{out:?}");
+}
+
+#[test]
+fn verify_checks_written_offsets_and_preserves_modified_stdlib() {
+    let entry = "import std.fs\n\ntheorem trivial_ok(n: Nat): n == n by { simp }\n";
+    let fs = extended("std.fs").unwrap();
+    let end = fs.len();
+    let vc = format!("vc1 1 {end} assert 0 {end} {end}");
+    let check = |vc: &str, source: &str| {
+        verify(&[
+            "1000",
+            "false",
+            "trivial_ok",
+            vc,
+            "@",
+            "main.shiki",
+            entry,
+            "std.fs",
+            "std/fs.shiki",
+            source,
+            "std.path",
+            "std/path.shiki",
+            shiki_interpreter::standard_module("std.path").unwrap(),
+        ])
+    };
+    assert_eq!(check(&vc, &fs).unwrap()[0], "0");
+    assert_eq!(
+        check("vc1 1 0 assert 0 0 99999999", &fs)
+            .unwrap_err()
+            .to_string(),
+        "invalid vc1 source reference"
+    );
+    let modified = format!("{fs}\nfn broken(");
+    assert!(
+        check("", &modified).is_err(),
+        "modified std.fs must not be replaced"
+    );
 }
 
 #[test]

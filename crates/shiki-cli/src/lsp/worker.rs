@@ -605,6 +605,7 @@ impl Queue {
                                     &result.request.modules[0].source,
                                     at,
                                     state.snippets,
+                                    Some(result),
                                 ),
                             )
                         }
