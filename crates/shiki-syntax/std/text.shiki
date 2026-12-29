@@ -155,30 +155,78 @@ pub fn to_title_case(s: String) -> String {
   words_of(s, true).iter().map(fn(w: String) { capitalize(w) }).collect().join(" ")
 }
 
-// Latin letters with diacritics and their base letters, position by
-// position (precomposed forms of Latin-1, Latin Extended-A/B and Vietnamese).
-const ACCENTED: String = "ÀÁÂÃÄÅĀĂĄǍǞǠǺȀȂȦẠẢẤẦẨẪẬẮẰẲẴẶàáâãäåāăąǎǟǡǻȁȃȧạảấầẩẫậắằẳẵặÇĆĈĊČçćĉċčĎĐďđÈÉÊËĒĔĖĘĚȄȆȨẸẺẼẾỀỂỄỆèéêëēĕėęěȅȇȩẹẻẽếềểễệĜĞĠĢǦǴĝğġģǧǵĤĦȞĥħȟÌÍÎÏĨĪĬĮİǏȈȊỈỊìíîïĩīĭįıǐȉȋỉịĴĵǰĶǨķǩĹĻĽĿŁĺļľŀłÑŃŅŇǸñńņňǹÒÓÔÕÖØŌŎŐƠǑǪǬȌȎȪȬȮȰỌỎỐỒỔỖỘỚỜỞỠỢòóôõöøōŏőơǒǫǭȍȏȫȭȯȱọỏốồổỗộớờởỡợŔŖŘȐȒŕŗřȑȓŚŜŞŠȘśŝşšșŢŤŦȚţťŧțÙÚÛÜŨŪŬŮŰŲƯǓǕǗǙǛȔȖỤỦỨỪỬỮỰùúûüũūŭůűųưǔǖǘǚǜȕȗụủứừửữựŴŵÝŸŶȲỲỴỶỸýÿŷȳỳỵỷỹŹŻŽźżž"
-const UNACCENTED: String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaCCCCCcccccDDddEEEEEEEEEEEEEEEEEEEEeeeeeeeeeeeeeeeeeeeeGGGGGGggggggHHHhhhIIIIIIIIIIIIIIiiiiiiiiiiiiiiJjjKKkkLLLLLlllllNNNNNnnnnnOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOoooooooooooooooooooooooooooooooRRRRRrrrrrSSSSSsssssTTTTttttUUUUUUUUUUUUUUUUUUUUUUUUUuuuuuuuuuuuuuuuuuuuuuuuuuWwYYYYYYYYyyyyyyyyZZZzzz"
-
-fn fold_accent(c: Char, accented: Array[Char], plain: Array[Char]) -> String {
-  if c < '\u{C0}' {
+// Preserve case until words_of has recognized camel-case boundaries.
+fn fold_accent(c: Char) -> String {
+  if c <= '\u{7F}' {
     return c.to_string()
   }
   match c {
-    'ß' => return "ss",
-    'Æ' => return "Ae",
-    'æ' => return "ae",
-    'Œ' => return "Oe",
-    'œ' => return "oe",
-    'Þ' => return "Th",
-    'þ' => return "th",
-    'Ð' => return "D",
-    'ð' => return "d",
-    _ => (),
-  }
-  match accented.index_of(c) {
-    Some(i) => plain[i].to_string(),
-    None => c.to_string(),
+    'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' | 'Ǎ' => "A",
+    'Ǟ' | 'Ǡ' | 'Ǻ' | 'Ȁ' | 'Ȃ' | 'Ȧ' | 'Ạ' | 'Ả' | 'Ấ' | 'Ầ' => "A",
+    'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => "A",
+    'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' => "a",
+    'ǟ' | 'ǡ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ' | 'ạ' | 'ả' | 'ấ' | 'ầ' => "a",
+    'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => "a",
+    'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
+    'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+    'Ď' | 'Đ' => "D",
+    'ď' | 'đ' => "d",
+    'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' | 'Ȅ' => "E",
+    'Ȇ' | 'Ȩ' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => "E",
+    'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' => "e",
+    'ȇ' | 'ȩ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => "e",
+    'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' | 'Ǧ' | 'Ǵ' => "G",
+    'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' => "g",
+    'Ĥ' | 'Ħ' | 'Ȟ' => "H",
+    'ĥ' | 'ħ' | 'ȟ' => "h",
+    'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' | 'Ǐ' => "I",
+    'Ȉ' | 'Ȋ' | 'Ỉ' | 'Ị' => "I",
+    'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' => "i",
+    'ȉ' | 'ȋ' | 'ỉ' | 'ị' => "i",
+    'Ĵ' => "J",
+    'ĵ' | 'ǰ' => "j",
+    'Ķ' | 'Ǩ' => "K",
+    'ķ' | 'ǩ' => "k",
+    'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
+    'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+    'Ñ' | 'Ń' | 'Ņ' | 'Ň' | 'Ǹ' => "N",
+    'ñ' | 'ń' | 'ņ' | 'ň' | 'ǹ' => "n",
+    'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' | 'Ơ' => "O",
+    'Ǒ' | 'Ǫ' | 'Ǭ' | 'Ȍ' | 'Ȏ' | 'Ȫ' | 'Ȭ' | 'Ȯ' | 'Ȱ' | 'Ọ' => "O",
+    'Ỏ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' => "O",
+    'Ợ' => "O",
+    'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' => "o",
+    'ǒ' | 'ǫ' | 'ǭ' | 'ȍ' | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' | 'ọ' => "o",
+    'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' => "o",
+    'ợ' => "o",
+    'Ŕ' | 'Ŗ' | 'Ř' | 'Ȑ' | 'Ȓ' => "R",
+    'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => "r",
+    'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' => "S",
+    'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+    'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => "T",
+    'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+    'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
+    'Ư' | 'Ǔ' | 'Ǖ' | 'Ǘ' | 'Ǚ' | 'Ǜ' | 'Ȕ' | 'Ȗ' | 'Ụ' | 'Ủ' => "U",
+    'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => "U",
+    'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+    'ư' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ȕ' | 'ȗ' | 'ụ' | 'ủ' => "u",
+    'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => "u",
+    'Ŵ' => "W",
+    'ŵ' => "w",
+    'Ý' | 'Ÿ' | 'Ŷ' | 'Ȳ' | 'Ỳ' | 'Ỵ' | 'Ỷ' | 'Ỹ' => "Y",
+    'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => "y",
+    'Ź' | 'Ż' | 'Ž' => "Z",
+    'ź' | 'ż' | 'ž' => "z",
+    'ß' => "ss",
+    'Æ' => "Ae",
+    'æ' => "ae",
+    'Œ' => "Oe",
+    'œ' => "oe",
+    'Þ' => "Th",
+    'þ' => "th",
+    'Ð' => "D",
+    'ð' => "d",
+    _ => c.to_string(),
   }
 }
 
@@ -187,11 +235,12 @@ fn fold_accent(c: Char, accented: Array[Char], plain: Array[Char]) -> String {
 // combining accent marks are dropped. Other letters, such as kana and kanji,
 // are kept.
 pub fn slugify(s: String) -> String {
-  let accented = ACCENTED.chars().collect()
-  let plain = UNACCENTED.chars().collect()
+  if s.byte_len() == s.len() {
+    return to_kebab_case(s)
+  }
   let mut kept: Array[String] = []
   for c in s.chars() {
-    if !is_accent(c) { kept = kept.push(fold_accent(c, accented, plain)) }
+    if !is_accent(c) { kept = kept.push(fold_accent(c)) }
   }
   to_kebab_case(kept.join(""))
 }

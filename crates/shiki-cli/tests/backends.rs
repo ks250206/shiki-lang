@@ -2633,6 +2633,63 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn native_prefix_set_narrow_queries_do_not_copy_the_range() {
+    let dir = tempdir().unwrap();
+    let retains = |size: &str| {
+        let source = dir.path().join("prefix.shiki");
+        let app = dir.path().join("prefix.exe");
+        // Both runs build the same snapshots. Only the queried set changes.
+        let program = r#"import std.collections as col
+
+fn main() effects { Console } {
+  let mut small = col.prefix_set()
+  let mut large = col.prefix_set()
+  for i in 0..<8000 {
+    large = large.insert("word" + i.to_string().pad_start(4, "0"))
+    if i == 999 { small = large }
+  }
+  let words = SELECTED
+  let mut total = 0
+  for i in 0..<512 {
+    assert words.has_prefix("word0001") && !words.has_prefix("word0001x")
+    total += words.with_prefix("word0001").len()
+  }
+  for i in 0..<4 { total += words.with_prefix("").len() }
+  println(total)
+}
+"#;
+        fs::write(&source, program.replace("SELECTED", size)).unwrap();
+        let build = shiki_command()
+            .arg("build")
+            .arg(&source)
+            .args(["--target", "native", "--release", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        let out = Command::new(app)
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let n = if size == "small" { 1000 } else { 8000 };
+        assert_eq!(out.stdout, format!("{}\n", 512 + 4 * n).as_bytes());
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("retain_count="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // Allow for full enumeration and an extra level of branching. Eager
+    // materialization of the suffix for every lookup grows about eightfold.
+    let small = retains("small");
+    let large = retains("large");
+    assert!(large < 4 * small, "retains at 1k and 8k: {small}, {large}");
+}
+
+#[test]
 fn native_parallel_workers_preserve_the_shared_update_input() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("shared.shiki");

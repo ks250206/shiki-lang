@@ -12,7 +12,7 @@ fn valid_token(s: String) -> Bool {
   if s.is_empty() || s.len() > 128 {
     return false
   }
-  for c in s.chars().collect() {
+  for c in s.chars() {
     if !is_tchar(c) {
       return false
     }
@@ -28,41 +28,47 @@ pub struct MediaType {
 }
 
 fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
-  let cs = s.chars().collect()
+  let delimiter = sep.to_string()
+  let pieces = s.split(delimiter)
+  if !s.contains("\"") {
+    return Ok(pieces)
+  }
+
+  // Split once, then rejoin only the runs separated inside a quoted
+  // string. Repeated substrings of s would rescan its entire UTF-8 prefix.
   let mut parts: Array[String] = []
-  let mut cur = ""
-  let mut in_quotes = false
-  let mut i = 0
-  while i < cs.len() {
-    let c = cs[i]
-    if in_quotes {
-      if c == '\\' {
-        if i + 1 >= cs.len() {
-          return Err("unterminated escape in quoted string")
+  let mut start = 0
+  let mut quoted = false
+  let mut escaped = false
+  for i in 0..<pieces.len() {
+    let piece = pieces[i]
+    if quoted || piece.contains("\"") {
+      for c in piece.chars() {
+        if escaped {
+          escaped = false
+        } else if quoted && c == '\\' {
+          escaped = true
+        } else if c == '"' {
+          quoted = !quoted
         }
-        cur = cur + c.to_string() + cs[i + 1].to_string()
-        i += 2
-        continue
-      }
-      if c == '"' { in_quotes = false }
-      cur = cur + c.to_string()
-    } else {
-      if c == '"' {
-        in_quotes = true
-        cur = cur + c.to_string()
-      } else if c == sep {
-        parts = parts.push(cur)
-        cur = ""
-      } else {
-        cur = cur + c.to_string()
       }
     }
-    i += 1
+    if !quoted {
+      let part = if start == i { piece } else { pieces.slice(start, i + 1).unwrap().join(delimiter) }
+      parts = parts.push(part)
+      start = i + 1
+    } else if i + 1 < pieces.len() {
+      // A trailing backslash escapes the delimiter, not the next piece.
+      escaped = false
+    }
   }
-  if in_quotes {
+  if escaped {
+    return Err("unterminated escape in quoted string")
+  }
+  if quoted {
     return Err("unterminated quoted string in media type")
   }
-  Ok(parts.push(cur))
+  Ok(parts)
 }
 
 fn unquote_param(raw: String) -> Result[String, String] {
@@ -73,27 +79,35 @@ fn unquote_param(raw: String) -> Result[String, String] {
     }
     return Ok(t)
   }
-  let cs = t.chars().collect()
-  let mut out = ""
-  let mut i = 1
-  while i < cs.len() {
-    let c = cs[i]
-    if c == '"' {
-      if i == cs.len() - 1 {
-        return Ok(out)
-      }
-      return Err("unexpected characters after closing quote in media type parameter")
+  let n = t.len()
+  if n >= 2 && t.ends_with("\"") && !t.contains("\\") {
+    let body = t.substring(1, n - 1).unwrap()
+    if !body.contains("\"") {
+      return Ok(body)
     }
-    if c == '\\' {
-      if i + 1 >= cs.len() {
-        return Err("unterminated escape in quoted parameter")
+  }
+  // Scan once, including the closing quote. A malformed parameter name
+  // can leave the value unbalanced even when the whole header is balanced.
+  let mut chunks: Array[String] = []
+  let mut escaped = false
+  let mut i = 0
+  for c in t.chars() {
+    i += 1
+    if i == 1 { continue }
+    if !escaped && c == '\\' {
+      escaped = true
+    } else if !escaped && c == '"' {
+      if i != n {
+        return Err("unexpected characters after closing quote in media type parameter")
       }
-      out = out + cs[i + 1].to_string()
-      i += 2
+      return Ok(chunks.join(""))
     } else {
-      out = out + c.to_string()
-      i += 1
+      chunks = chunks.push(c.to_string())
+      escaped = false
     }
+  }
+  if escaped {
+    return Err("unterminated escape in quoted parameter")
   }
   Err("unterminated quoted parameter value")
 }
@@ -114,12 +128,23 @@ pub fn parse(header: String) -> Result[MediaType, String] {
   let slash = main.find("/").ok_or("expected type/subtype in media type")?
   let kind = main.substring(0, slash).unwrap_or("").trim().to_lower()
   let subtype = main.substring(slash + 1, main.len()).unwrap_or("").trim().to_lower()
-  if !valid_token(kind) || !valid_token(subtype) {
-    return Err("invalid media type: " + main)
+  // Check the essence once via the invariant. Its errors take precedence
+  // over malformed parameters, even when both parts are invalid.
+  let params = parse_params(parts)
+  let media = match MediaType.try_from(kind, subtype, params.unwrap_or([])) {
+    Ok(mt) => mt,
+    Err(_) => {
+      if kind == "*" && valid_token(subtype) && subtype != "*" {
+        return Err("wildcard kind '*' requires wildcard subtype '*'")
+      }
+      return Err("invalid media type: " + main)
+    }
   }
-  if kind == "*" && subtype != "*" {
-    return Err("wildcard kind '*' requires wildcard subtype '*'")
-  }
+  params?
+  Ok(media)
+}
+
+fn parse_params(parts: Array[String]) -> Result[Array[(String, String)], String] {
   let mut params: Array[(String, String)] = []
   for i in 1..<parts.len() {
     let seg = parts[i].trim()
@@ -132,7 +157,7 @@ pub fn parse(header: String) -> Result[MediaType, String] {
     }
     params = params.push((k, v))
   }
-  MediaType.try_from(kind, subtype, params)
+  Ok(params)
 }
 
 impl MediaType {
@@ -294,15 +319,6 @@ pub fn from_path(p: String) -> Option[String] {
 
 // RFC 9110 §12.5.1: parameters before `q` are media-type parameters; `q` and
 // any subsequent `accept-ext` parameters are excluded from range matching (#351).
-fn range_params(pattern: MediaType) -> Array[(String, String)] {
-  let mut out: Array[(String, String)] = []
-  for pair in pattern.params {
-    if pair.0 == "q" { break }
-    out = out.push(pair)
-  }
-  out
-}
-
 fn param_values_equal(name: String, a: String, b: String) -> Bool {
   if name == "charset" { a.to_lower() == b.to_lower() } else { a == b }
 }
@@ -311,7 +327,8 @@ fn range_matches(cand: MediaType, pattern: MediaType) -> Bool {
   if !cand.matches(pattern) {
     return false
   }
-  for pair in range_params(pattern) {
+  for pair in pattern.params {
+    if pair.0 == "q" { break }
     match cand.param(pair.0) {
       Some(v) => { if !param_values_equal(pair.0, v, pair.1) {
         return false
@@ -330,7 +347,7 @@ fn specificity(pattern: MediaType) -> Int {
   if pattern.subtype == "*" {
     return 1
   }
-  if range_params(pattern).is_empty() { 2 } else { 3 }
+  if pattern.params.is_empty() || pattern.params[0].0 == "q" { 2 } else { 3 }
 }
 
 fn parse_q_value(qs: String) -> Option[F64] {

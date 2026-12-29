@@ -76,7 +76,8 @@ pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
     return Err("Base32 input exceeds 64 KiB")
   }
   let alpha = b32_byte_alphabet()
-  let mut out: Array[Int] = []
+  let mut out = Array.filled((data.len() * 8 + 4) / 5, 0)
+  let mut pos = 0
   let mut buf = 0
   let mut bits = 0
   for b in data {
@@ -87,11 +88,12 @@ pub fn to_base32_unpadded(data: Array[Int]) -> Result[String, String] {
     bits += 8
     while bits >= 5 {
       bits -= 5
-      out = out.push(alpha[(buf >> bits) & 31])
+      out[pos] = alpha[(buf >> bits) & 31]
+      pos += 1
     }
   }
   if bits > 0 {
-    out = out.push(alpha[(buf << (5 - bits)) & 31])
+    out[pos] = alpha[(buf << (5 - bits)) & 31]
   }
   Bytes.from_utf8(out)
 }
@@ -111,7 +113,8 @@ pub fn from_base32(text: String) -> Result[Array[Int], String] {
     return Err("Base32 input too large")
   }
   let bs = Bytes.utf8(text)?
-  let mut vals: Array[Int] = []
+  let mut vals = Array.filled(bs.len(), 0)
+  let mut data_len = 0
   let mut pad_count = 0
   let mut has_bad = false
   for b in bs {
@@ -129,9 +132,9 @@ pub fn from_base32(text: String) -> Result[Array[Int], String] {
     if v < 0 {
       has_bad = true
     }
-    vals = vals.push(v)
+    vals[data_len] = v
+    data_len += 1
   }
-  let mut data_len = vals.len()
   if has_bad {
     data_len = 0
     for c in text.chars() {
@@ -160,15 +163,18 @@ pub fn from_base32(text: String) -> Result[Array[Int], String] {
       }
     }
   }
-  let mut out: Array[Int] = []
+  let mut out = Array.filled(data_len * 5 / 8, 0)
+  let mut pos = 0
   let mut buf = 0
   let mut bits = 0
-  for v in vals {
+  for i in 0..<data_len {
+    let v = vals[i]
     buf = ((buf << 5) | v) & 65535
     bits += 5
     if bits >= 8 {
       bits -= 8
-      out = out.push((buf >> bits) & 255)
+      out[pos] = (buf >> bits) & 255
+      pos += 1
     }
   }
   if bits > 0 {
@@ -187,41 +193,30 @@ fn rotl32(x: Int, n: Int) -> Int {
   ((u << n) | (u >> (32 - n))) & 4294967295
 }
 
-fn sha1_bytes(msg: Array[Int]) -> Result[Array[Int], String] {
-  let mut padded: Array[Int] = []
-  for b in msg {
-    if b < 0 || b > 255 {
-      return Err("byte outside 0..255")
-    }
-    padded = padded.push(b)
-  }
-  let bit_len = msg.len() * 8
-  padded = padded.push(128)
-  while (padded.len() % 64) != 56 {
-    padded = padded.push(0)
-  }
-  for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
-    padded = padded.push((bit_len >> shift) & 255)
-  }
+fn sha1_initial() -> Array[Int] {
+  [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
+}
 
-  let mut h0 = 1732584193
-  let mut h1 = 4023233417
-  let mut h2 = 2562383102
-  let mut h3 = 271733878
-  let mut h4 = 3285377520
-
+// Compress complete blocks. HMAC can reuse the states after the two key
+// blocks for every counter in a verification window.
+fn sha1_blocks(state: Array[Int], padded: Array[Int]) -> Array[Int] {
+  let mut h0 = state[0]
+  let mut h1 = state[1]
+  let mut h2 = state[2]
+  let mut h3 = state[3]
+  let mut h4 = state[4]
   let blocks = padded.len() / 64
+  let mut w = Array.filled(80, 0)
   for bi in 0..<blocks {
     let base = bi * 64
-    let mut w: Array[Int] = []
     for i in 0..<16 {
       let idx = base + i * 4
       let word = (padded[idx] << 24) | (padded[idx + 1] << 16) | (padded[idx + 2] << 8) | padded[idx + 3]
-      w = w.push(word & 4294967295)
+      w[i] = word & 4294967295
     }
     for i in 16..<80 {
       let x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
-      w = w.push(rotl32(x, 1))
+      w[i] = rotl32(x, 1)
     }
     let mut a = h0
     let mut b = h1
@@ -252,25 +247,42 @@ fn sha1_bytes(msg: Array[Int]) -> Result[Array[Int], String] {
     h4 = (h4 + e) & 4294967295
   }
 
-  let mut digest: Array[Int] = []
-  for word in [h0, h1, h2, h3, h4] {
-    digest = digest.push((word >> 24) & 255)
-    digest = digest.push((word >> 16) & 255)
-    digest = digest.push((word >> 8) & 255)
-    digest = digest.push(word & 255)
+  [h0, h1, h2, h3, h4]
+}
+
+fn sha1_finish(state: Array[Int], prefix_len: Int, msg: Array[Int]) -> Array[Int] {
+  let size = (msg.len() + 72) / 64 * 64
+  let mut padded = Array.filled(size, 0)
+  for i in 0..<msg.len() { padded[i] = msg[i] }
+  padded[msg.len()] = 128
+  let bit_len = (prefix_len + msg.len()) * 8
+  for i in 0..<8 { padded[size - 1 - i] = (bit_len >> (8 * i)) & 255 }
+  let mut digest = Array.filled(20, 0)
+  let mut pos = 0
+  for word in sha1_blocks(state, padded) {
+    digest[pos] = (word >> 24) & 255
+    digest[pos + 1] = (word >> 16) & 255
+    digest[pos + 2] = (word >> 8) & 255
+    digest[pos + 3] = word & 255
+    pos += 4
   }
-  Ok(digest)
+  digest
+}
+
+enum HmacKey {
+  Sha1States(Array[Int], Array[Int]),
+  Sha2Pads(Algorithm, Array[Int], Array[Int]),
 }
 
 fn digest_with(alg: Algorithm, msg: Array[Int]) -> Result[Array[Int], String] {
   match alg {
-    Sha1 => sha1_bytes(msg),
+    Sha1 => Ok(sha1_finish(sha1_initial(), 0, msg)),
     Sha256 => hash.sha256_bytes(msg),
     Sha512 => hash.sha512_bytes(msg),
   }
 }
 
-fn hmac_bytes(alg: Algorithm, key: Array[Int], msg: Array[Int]) -> Result[Array[Int], String] {
+fn prepare_key(alg: Algorithm, key: Array[Int]) -> Result[HmacKey, String] {
   for b in key { if b < 0 || b > 255 {
     return Err("key byte outside 0..255")
   }
@@ -279,18 +291,27 @@ fn hmac_bytes(alg: Algorithm, key: Array[Int], msg: Array[Int]) -> Result[Array[
     Sha512 => 128,
     _ => 64,
   }
-  let mut k = if key.len() > block_size { digest_with(alg, key)? } else { key }
-  while k.len() < block_size { k = k.push(0) }
-  let mut inner: Array[Int] = []
-  let mut outer: Array[Int] = []
-  for b in k {
-    inner = inner.push(b ^ 54)
-    outer = outer.push(b ^ 92)
+  let k = if key.len() > block_size { digest_with(alg, key)? } else { key }
+  let mut inner = Array.filled(block_size, 54)
+  let mut outer = Array.filled(block_size, 92)
+  for i in 0..<k.len() {
+    inner[i] = k[i] ^ 54
+    outer[i] = k[i] ^ 92
   }
-  for b in msg { inner = inner.push(b) }
-  let inner_hash = digest_with(alg, inner)?
-  for b in inner_hash { outer = outer.push(b) }
-  digest_with(alg, outer)
+  match alg {
+    Sha1 => Ok(Sha1States(sha1_blocks(sha1_initial(), inner), sha1_blocks(sha1_initial(), outer))),
+    _ => Ok(Sha2Pads(alg, inner, outer)),
+  }
+}
+
+fn hmac_bytes(key: HmacKey, msg: Array[Int]) -> Result[Array[Int], String] {
+  match key {
+    Sha1States(inner, outer) => Ok(sha1_finish(outer, 64, sha1_finish(inner, 64, msg))),
+    Sha2Pads(alg, inner, outer) => {
+      let inner_hash = digest_with(alg, inner.concat(msg))?
+      digest_with(alg, outer.concat(inner_hash))
+    }
+  }
 }
 
 fn pow10(n: Int) -> Int {
@@ -310,11 +331,13 @@ pub fn hotp(secret: Array[Int], counter: Int, digits: Int, algorithm: Algorithm)
   if digits < 6 || digits > 8 {
     return Err("OTP digits must be in 6..=8")
   }
-  let mut msg: Array[Int] = []
-  for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
-    msg = msg.push((counter >> shift) & 255)
-  }
-  let mac = hmac_bytes(algorithm, secret, msg)?
+  hotp_with_key(prepare_key(algorithm, secret)?, counter, digits)
+}
+
+fn hotp_with_key(key: HmacKey, counter: Int, digits: Int) -> Result[String, String] {
+  let mut msg = Array.filled(8, 0)
+  for i in 0..<8 { msg[7 - i] = (counter >> (8 * i)) & 255 }
+  let mac = hmac_bytes(key, msg)?
   let offset = mac[mac.len() - 1] & 15
   let bin_code = ((mac[offset] & 127) << 24) | (mac[offset + 1] << 16) | (mac[offset + 2] << 8) | mac[offset + 3]
   let code = bin_code % pow10(digits)
@@ -343,13 +366,14 @@ pub fn verify_totp(secret: Array[Int], code: String, unix_secs: Int, opts: TotpO
     return Ok(None)
   }
   let code_bytes = bytes.utf8(code)?
+  let key = prepare_key(opts.algorithm, secret)?
   let base_step = unix_secs / opts.period_secs
   let mut matched_step: Option[Int] = None
   let mut delta = -opts.skew_steps
   while delta <= opts.skew_steps {
     let step = base_step + delta
     if step >= 0 {
-      let expected = hotp(secret, step, opts.digits, opts.algorithm)?
+      let expected = hotp_with_key(key, step, opts.digits)?
       if bytes.equal_constant_time(code_bytes, bytes.utf8(expected)?) {
         matched_step = Some(step)
       }

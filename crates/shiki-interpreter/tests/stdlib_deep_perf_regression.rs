@@ -1177,3 +1177,307 @@ fn main() {
         start.elapsed()
     );
 }
+
+#[test]
+fn cron_calendar_jumps_keep_instant_and_limit_semantics() {
+    verify(
+        r#"
+import std.cron
+import std.time
+
+fn check_next(expr: String, start: String, zone: String, days: Int, expected: String) {
+  let at = time.parse(start).unwrap()
+  let next = cron.parse(expr).unwrap().next_after(at, zone, days).unwrap().unwrap()
+  assert next.millis == time.parse(expected).unwrap().millis
+}
+
+fn main() {
+  let ny = "America/New_York"
+  check_next("@yearly", "2026-01-02T00:05:00Z", "UTC", 366, "2027-01-01T00:00:00Z")
+  check_next("0 0 29 2 *", "2023-03-01T00:00:00Z", "UTC", 365, "2024-02-29T00:00:00Z")
+  check_next("0 0 31 * *", "2026-04-01T00:00:00Z", "UTC", 61, "2026-05-31T00:00:00Z")
+  check_next("0 0 13 * 1", "2026-03-08T00:00:00Z", "UTC", 1, "2026-03-09T00:00:00Z")
+  check_next("0 0 13 * 1", "2026-03-09T00:00:00Z", "UTC", 4, "2026-03-13T00:00:00Z")
+  check_next("0 0 * * *", "1969-12-31T23:59:59.999Z", "UTC", 1, "1970-01-01T00:00:00Z")
+  check_next("0 0 * * *", "2026-01-01T00:00:00Z", "UTC", 1, "2026-01-02T00:00:00Z")
+  check_next("1 0 * * *", "2026-01-01T00:00:00Z", "UTC", 1, "2026-01-01T00:01:00Z")
+  let at = time.parse("2026-03-08T00:00:00Z").unwrap()
+  assert cron.parse("1 0 * * 1").unwrap().next_after(at, "UTC", 1).unwrap() == None
+  assert cron.parse("0 0 29 2 *").unwrap().next_after(at, "UTC", 366).unwrap() == None
+  // 02:30 is missing in March. November has two different instants at 01:30.
+  check_next("30 2 * * *", "2026-03-08T05:01:00Z", ny, 2, "2026-03-09T06:30:00Z")
+  check_next("0 3 * * *", "2026-03-08T05:01:00Z", ny, 1, "2026-03-08T07:00:00Z")
+  check_next("0 0 9 3 *", "2026-01-01T00:00:00Z", ny, 80, "2026-03-09T04:00:00Z")
+  check_next("30 1 * * *", "2026-11-01T04:01:00Z", ny, 1, "2026-11-01T05:30:00Z")
+  check_next("30 1 * * *", "2026-11-01T05:30:00Z", ny, 1, "2026-11-01T06:30:00Z")
+  check_next("0 0 2 11 *", "2026-10-01T00:00:00Z", ny, 35, "2026-11-02T05:00:00Z")
+}
+"#,
+    );
+}
+
+#[test]
+fn prefix_set_order_and_snapshots() {
+    verify(
+        r#"
+import std.collections as col
+
+fn main() {
+  let empty = col.prefix_set()
+  assert empty.is_empty() && !empty.has_prefix("")
+  let mut words = empty
+  for word in ["app", "猫咪", "ape", "", "ap", "猫", "apple", "app", "z"] {
+    words = words.insert(word)
+  }
+  assert empty.is_empty() && words.len() == 8
+  assert words.contains("") && words.contains("apple") && !words.contains("appl")
+  assert words.has_prefix("appl") && !words.has_prefix("apx")
+  assert words.with_prefix("ap") == ["ap", "ape", "app", "apple"]
+  assert words.with_prefix("猫") == ["猫", "猫咪"]
+  assert words.with_prefix("") == ["", "ap", "ape", "app", "apple", "z", "猫", "猫咪"]
+  let snapshot = words
+  for i in 0..<256 {
+    let word = "k" + i.to_string().pad_start(3, "0")
+    words = words.insert(word).insert(word)
+  }
+  assert !snapshot.has_prefix("k") && words.len() == 264
+  let keys = words.with_prefix("k")
+  for i in 0..<256 { assert keys[i] == "k" + i.to_string().pad_start(3, "0") }
+}
+"#,
+    );
+}
+
+#[test]
+fn prefix_set_equality_is_independent_of_insertion_order() {
+    verify(
+        r#"
+import std.collections as col
+
+@derive(Eq)
+struct Wrapper { words: col.PrefixSet }
+
+fn main() {
+  let empty = col.prefix_set()
+  let ab = empty.insert("a").insert("b")
+  let ba = empty.insert("b").insert("a")
+  assert ab == ba
+  assert Wrapper { words: ab } == Wrapper { words: ba }
+  let keys = ["", "a", "猫", "猫咪"]
+  let expected = ab.insert("猫").insert("猫咪")
+  let all = empty.insert("").insert("a").insert("猫").insert("猫咪")
+  assert all != expected
+  for a in keys {
+    for b in keys {
+      if a == b { continue }
+      for c in keys {
+        if c == a || c == b { continue }
+        for d in keys {
+          if d == a || d == b || d == c { continue }
+          let words = empty.insert(a).insert(b).insert(c).insert(d).insert(a)
+          assert words == all
+          assert Wrapper { words: words } == Wrapper { words: all }
+          assert words.with_prefix("") == keys
+          assert words.with_prefix("猫") == ["猫", "猫咪"]
+        }
+      }
+    }
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn prefix_set_splits_unicode_edges_and_preserves_snapshots() {
+    verify(
+        r#"
+import std.collections as col
+
+@derive(Eq)
+struct Wrapped { keys: col.PrefixSet }
+
+fn main() {
+  let sorted = ["", "a", "app", "apple", "apply", "apr", "あ", "あい", "あう", "い", "🌈", "🌈あ", "😀", "😀a", "😀b"]
+  let mixed = ["apple", "い", "😀b", "🌈あ", "apply", "apr", "😀a", "あう", "app", "あい", "😀", "", "🌈", "a", "あ", "apple", "😀"]
+  let mut a = col.prefix_set()
+  let mut b = col.prefix_set()
+  for key in sorted { a = a.insert(key) }
+  for key in mixed { b = b.insert(key) }
+  assert a == b
+  assert Wrapped { keys: a } == Wrapped { keys: b }
+  assert b.with_prefix("") == sorted
+  assert b.with_prefix("ap") == ["app", "apple", "apply", "apr"]
+  assert b.has_prefix("appl") && !b.contains("appl")
+  assert b.with_prefix("appl") == ["apple", "apply"]
+  assert b.with_prefix("😀") == ["😀", "😀a", "😀b"]
+  assert !b.has_prefix("aopl") && b.with_prefix("apq") == []
+  let snapshot = b
+  b = b.insert("ap").insert("ああ")
+  assert !snapshot.contains("ap") && snapshot == a
+  assert b.len() == a.len() + 2
+  assert b.with_prefix("あ") == ["あ", "ああ", "あい", "あう"]
+  let stem = "😀".repeat(8)
+  let ab = a.insert(stem + "あ").insert(stem + "い").insert(stem)
+  let ba = a.insert(stem).insert(stem + "い").insert(stem + "あ")
+  assert ab == ba && ab.contains(stem + "あ")
+  assert ab.with_prefix(stem) == [stem, stem + "あ", stem + "い"]
+  assert ab.with_prefix(stem + "い") == [stem + "い"]
+}
+"#,
+    );
+}
+
+#[test]
+fn prefix_set_enumerates_large_sorted_inputs() {
+    verify(
+        r#"
+import std.collections as col
+
+fn main() {
+  let mut words = col.prefix_set()
+  assert words.with_prefix("absent") == []
+  for i in 0..<8000 {
+    words = words.insert("key" + i.to_string().pad_start(4, "0"))
+    if i == 999 || i == 3999 || i == 7999 {
+      let all = words.with_prefix("")
+      assert all.len() == i + 1
+      assert all[0] == "key0000" && all[i] == "key" + i.to_string().pad_start(4, "0")
+      assert words.has_prefix("key0001") && words.with_prefix("key0001") == ["key0001"]
+      assert words.with_prefix("key000").len() == 10
+      assert !words.has_prefix("z") && words.with_prefix("z") == []
+    }
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn slugify_preserves_every_accent_mapping() {
+    verify(
+        r#"
+import std.text
+
+const ACCENTED: String = "ÀÁÂÃÄÅĀĂĄǍǞǠǺȀȂȦẠẢẤẦẨẪẬẮẰẲẴẶàáâãäåāăąǎǟǡǻȁȃȧạảấầẩẫậắằẳẵặÇĆĈĊČçćĉċčĎĐďđÈÉÊËĒĔĖĘĚȄȆȨẸẺẼẾỀỂỄỆèéêëēĕėęěȅȇȩẹẻẽếềểễệĜĞĠĢǦǴĝğġģǧǵĤĦȞĥħȟÌÍÎÏĨĪĬĮİǏȈȊỈỊìíîïĩīĭįıǐȉȋỉịĴĵǰĶǨķǩĹĻĽĿŁĺļľŀłÑŃŅŇǸñńņňǹÒÓÔÕÖØŌŎŐƠǑǪǬȌȎȪȬȮȰỌỎỐỒỔỖỘỚỜỞỠỢòóôõöøōŏőơǒǫǭȍȏȫȭȯȱọỏốồổỗộớờởỡợŔŖŘȐȒŕŗřȑȓŚŜŞŠȘśŝşšșŢŤŦȚţťŧțÙÚÛÜŨŪŬŮŰŲƯǓǕǗǙǛȔȖỤỦỨỪỬỮỰùúûüũūŭůűųưǔǖǘǚǜȕȗụủứừửữựŴŵÝŸŶȲỲỴỶỸýÿŷȳỳỵỷỹŹŻŽźżž"
+const UNACCENTED: String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaCCCCCcccccDDddEEEEEEEEEEEEEEEEEEEEeeeeeeeeeeeeeeeeeeeeGGGGGGggggggHHHhhhIIIIIIIIIIIIIIiiiiiiiiiiiiiiJjjKKkkLLLLLlllllNNNNNnnnnnOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOoooooooooooooooooooooooooooooooRRRRRrrrrrSSSSSsssssTTTTttttUUUUUUUUUUUUUUUUUUUUUUUUUuuuuuuuuuuuuuuuuuuuuuuuuuWwYYYYYYYYyyyyyyyyZZZzzz"
+
+fn main() {
+  let input = ACCENTED.chars().collect()
+  let expected = UNACCENTED.chars().collect()
+  assert input.len() == expected.len()
+  for i in 0..<input.len() {
+    // A lowercase prefix makes case differences visible as word boundaries.
+    assert text.slugify("ab" + input[i].to_string()) == text.to_kebab_case("ab" + expected[i].to_string())
+  }
+  assert text.slugify("Crème Brûlée ガイド 2026!") == "creme-brulee-ガイド-2026"
+  assert text.slugify("HTTPResponseCode 温度センサー") == "http-response-code-温度センサー"
+  assert text.slugify("A...simple_HTTPServer!!") == "a-simple-http-server"
+  assert text.slugify("Straße Cafe\u{301} Æsir") == "strasse-cafe-aesir"
+}
+"#,
+    );
+}
+
+#[test]
+fn mime_large_quoted_ranges_and_escaped_delimiters() {
+    verify(
+        r#"
+import std.mime
+
+fn main() {
+  // The backslash escapes the separator that split the two pieces.
+  let m = mime.parse("a/b;x=\"猫\\;a;b\\\"c\\\\d\";y=\"e\"").unwrap()
+  assert m.param("x") == Some("猫;a;b\"c\\d")
+  assert m.param("y") == Some("e")
+  let candidate = "a/b;x=\"猫,a,b\""
+  assert mime.negotiate("a/b;x=\"猫\\,a,b\", text/*;q=.5", ["text/plain", candidate]).unwrap() == Some(candidate)
+  assert mime.parse("a/b;x=\"a\\;").unwrap_err() == "unterminated quoted string in media type"
+  assert mime.parse("a/b;x=\"a;\\").unwrap_err() == "unterminated escape in quoted string"
+  assert mime.parse("text/plain;x=\"\";\"=\";z=v").unwrap_err() == "unterminated quoted parameter value"
+  let escaped = "a/b;x=\"" + "\\x".repeat(2000) + "\""
+  assert mime.parse(escaped).unwrap().param("x") == Some("x".repeat(2000))
+  let accept = "text/plain;x=\"e\"" + ",a/b".repeat(16384)
+  assert mime.negotiate(accept, ["a/b"]).unwrap() == Some("a/b")
+}
+"#,
+    );
+}
+
+#[test]
+fn mime_quotes_unicode_and_range_precedence() {
+    verify(
+        r#"
+import std.mime
+
+fn main() {
+  let media = mime.parse("Text/Plain; title=\"猫;🌍,é\\\"a\\\\b\"; other=\"\"; charset=UTF-8").unwrap()
+  assert media.param("title") == Some("猫;🌍,é\"a\\b")
+  assert media.param("other") == Some("") && media.charset() == Some("UTF-8")
+  assert mime.parse(media.to_string()).unwrap().param("title") == media.param("title")
+  let long = "x".repeat(4000)
+  assert mime.parse("text/plain;x=\"" + long + "\"").unwrap().param("x") == Some(long)
+  assert mime.parse("text/plain;x=\"oops\\").unwrap_err() == "unterminated escape in quoted string"
+  assert mime.parse("text/plain;x=\"oops").unwrap_err() == "unterminated quoted string in media type"
+  assert mime.parse("text/plain;x=\"a\"b").is_err()
+  assert mime.parse("bad kind/text;bad").unwrap_err() == "invalid media type: bad kind/text"
+  assert mime.parse("*/json").unwrap_err() == "wildcard kind '*' requires wildcard subtype '*'"
+  let supported = ["text/plain", "application/json"]
+  assert mime.negotiate("*/*", supported).unwrap() == Some("text/plain")
+  assert mime.negotiate("text/*;q=0, */*;q=.3", supported).unwrap() == Some("application/json")
+  assert mime.negotiate("text/*;q=.7, application/json;q=.7", supported).unwrap() == Some("application/json")
+  assert mime.negotiate("text/plain;q=bad, */*;q=0", supported).unwrap() == None
+  let quoted = "text/plain;name=\"a,b;c\""
+  assert mime.negotiate(quoted + ";q=.8;ext=1, */*;q=.2", ["text/plain", quoted]).unwrap() == Some(quoted)
+  assert mime.negotiate("", ["text/plain", "bad"]).is_err()
+}
+"#,
+    );
+}
+
+#[test]
+fn otp_rfc_vectors_padding_and_skew() {
+    verify(
+        r#"
+import std.bytes
+import std.otp
+
+fn main() {
+  let sec = bytes.utf8("12345678901234567890").unwrap()
+  let hotp = ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"]
+  for i in 0..<hotp.len() {
+    assert otp.hotp(sec, i, 6, otp.Sha1).unwrap() == hotp[i]
+  }
+  // Keys longer than a block are hashed first. Exercise both sides of
+  // the SHA-1 length-field boundary and a counter wider than 32 bits.
+  assert otp.hotp(Array.filled(119, 170), 0x123456789ABCDEF, 8, otp.Sha1).unwrap() == "35044293"
+  assert otp.hotp(Array.filled(120, 170), 0x123456789ABCDEF, 8, otp.Sha1).unwrap() == "09798722"
+  assert otp.hotp(Array.filled(20, 256), 0, 6, otp.Sha1).unwrap_err() == "key byte outside 0..255"
+  let times = [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000]
+  let secrets = [sec, bytes.utf8("12345678901234567890123456789012").unwrap(), bytes.utf8("1234567890123456789012345678901234567890123456789012345678901234").unwrap()]
+  let algorithms = [otp.Sha1, otp.Sha256, otp.Sha512]
+  let codes = [
+    ["94287082", "07081804", "14050471", "89005924", "69279037", "65353130"],
+    ["46119246", "68084774", "67062674", "91819424", "90698825", "77737706"],
+    ["90693936", "25091201", "99943326", "93441116", "38618901", "47863826"],
+  ]
+  for i in 0..<3 {
+    let opts = otp.TotpOptions.try_from(8, 30, 1, algorithms[i]).unwrap()
+    for j in 0..<times.len() {
+      assert otp.totp(secrets[i], times[j], opts).unwrap() == codes[i][j]
+    }
+    assert otp.verify_totp(secrets[i], codes[i][0], 29, opts).unwrap() == Some(1)
+    assert otp.verify_totp(secrets[i], codes[i][0], 89, opts).unwrap() == Some(1)
+    assert otp.verify_totp(secrets[i], codes[i][0], 90, opts).unwrap() == None
+  }
+  for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+    let data = bytes.utf8(s).unwrap()
+    assert otp.from_base32(otp.to_base32(data).unwrap()).unwrap() == data
+    assert otp.from_base32(otp.to_base32_unpadded(data).unwrap()).unwrap() == data
+  }
+  assert otp.from_base32("  MZ-XW6\tYTBOI======").unwrap() == bytes.utf8("foobar").unwrap()
+  assert otp.from_base32("MZ======").is_err()
+}
+"#,
+    );
+}
