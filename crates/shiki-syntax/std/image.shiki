@@ -1,6 +1,6 @@
 module std.image
-import std.nn
 
+import std.nn
 import std.bytes
 
 // Little-endian Gray16 and IEEE binary32. Channels are interleaved in
@@ -10,7 +10,7 @@ pub enum PixelFormat { Gray8, Gray16, Rgb8, Rgba8, F32 }
 pub struct Image {
   pub width: Int,
   pub height: Int,
-  pub pixels: Array[Int],
+  pub pixels: Array[Int], // Mirrors data bytes.
   pub format: PixelFormat,
   pub data: bytes.Bytes,
   pub dpi_x: F64,
@@ -45,10 +45,7 @@ pub fn bytes_per_pixel(format: PixelFormat) -> Int {
 }
 
 pub fn from_bytes(width: Int, height: Int, format: PixelFormat, data: bytes.Bytes) -> Result[Image, String] {
-  let stride = bytes_per_pixel(format)
-  if width <= 0 || height <= 0 || width > 2147483647 / stride / height || width * height * stride != data.len() {
-    return Err("image dimensions do not match byte length")
-  }
+  checked_stride(width, height, format, data)?
   Ok(Image { width, height, format, data, pixels: data.to_array(), dpi_x: 0.0, dpi_y: 0.0 })
 }
 
@@ -57,7 +54,7 @@ impl Image {
     if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
       return Err("expected positive finite DPI")
     }
-    Ok(Image { dpi_x: x, dpi_y: y, ..self })
+    Ok(resolution(self, x, y))
   }
 
   pub fn size_mm(self: Self) -> Option[(F64, F64)] {
@@ -68,8 +65,12 @@ impl Image {
   }
 }
 
+fn resolution(im: Image, x: F64, y: F64) -> Image {
+  Image { width: im.width, height: im.height, pixels: im.pixels, format: im.format, data: im.data, dpi_x: x, dpi_y: y }
+}
+
 fn scaled(source: Image, result: Image) -> Result[Image, String] {
-  Ok(Image { dpi_x: source.dpi_x, dpi_y: source.dpi_y, ..result })
+  Ok(resolution(result, source.dpi_x, source.dpi_y))
 }
 
 pub fn decode_bytes(data: bytes.Bytes) -> Result[Image, String] { decode(data.to_array()) }
@@ -85,20 +86,223 @@ pub fn rgb(width: Int, height: Int, pixels: Array[Int]) -> Result[Image, String]
   unpack(Raster.rgb(width, height, pixels))
 }
 
+fn checked_stride(width: Int, height: Int, format: PixelFormat, data: bytes.Bytes) -> Result[Int, String] {
+  let stride = bytes_per_pixel(format)
+  if width <= 0 || height <= 0 || width > 2147483647 / stride / height || width * height * stride != data.len() {
+    return Err("image dimensions do not match byte length")
+  }
+  Ok(stride)
+}
+
+// RGB callers can edit the legacy array independently of the packed mirror.
+// Validate it once per input, including a whole grid of tile reads.
+fn pixel_data(im: Image) -> Result[bytes.Bytes, String] {
+  let data = if im.format == Rgb8 { bytes.from_array(im.pixels)? } else { im.data }
+  checked_stride(im.width, im.height, im.format, data)?
+  Ok(data)
+}
+
 pub fn decode(bytes: Array[Int]) -> Result[Image, String] {
   unpack(Raster.decode(bytes))
 }
 
 pub fn png(im: Image) -> Result[Array[Int], String] {
-  Raster.png(im.width, im.height, im.pixels)
+  if im.format == Rgb8 { Raster.png(im.width, im.height, im.pixels) } else { png_exact(im) }
 }
+
+// The legacy Raster codec flattens alpha and returns RGB8. Keep exact PNG
+// samples on the portable byte path instead, sharing zlib and CRC32.
+fn png_chunk(tag: Array[Int], body: Array[Int]) -> Result[Array[Int], String] {
+  let chunk = tag.concat(body)
+  Ok(bytes.u32_to_be(body.len())?.concat(chunk).concat(bytes.u32_to_be(Hash.crc32(chunk)?)?))
+}
+
+fn raster_size(w: Int, h: Int) -> Result[Unit, String] {
+  if w <= 0 || h <= 0 || w > 4096 || h > 4096 || w * h > 65536 {
+    return Err("expected positive dimensions up to 4096, at most 65536 pixels")
+  }
+  Ok(())
+}
+
+pub fn png_exact(im: Image) -> Result[Array[Int], String] {
+  raster_size(im.width, im.height)?
+  let data = pixel_data(im)?
+  let stride = bytes_per_pixel(im.format)
+  let (depth, color) = match im.format {
+    Gray8 => (8, 0),
+    Gray16 => (16, 0),
+    Rgb8 => (8, 2),
+    Rgba8 => (8, 6),
+    F32 => return Err("PNG cannot represent F32"),
+  }
+  let header = bytes.u32_to_be(im.width)?.concat(bytes.u32_to_be(im.height)?).concat([depth, color, 0, 0, 0])
+  let mut raw: Array[Int] = []
+  let row = im.width * stride
+  for y in 0..<im.height {
+    raw = raw.push(0)
+    for j in 0..<row {
+      let k = if depth == 16 { j ^ 1 } else { j }
+      raw = raw.push(data.at(y * row + k))
+    }
+  }
+  let ihdr = png_chunk([73, 72, 68, 82], header)?
+  let idat = png_chunk([73, 68, 65, 84], Compress.zlib_compress(raw)?)?
+  let iend = png_chunk([73, 69, 78, 68], [])?
+  Ok([137, 80, 78, 71, 13, 10, 26, 10].concat(ihdr).concat(idat).concat(iend))
+}
+
+fn paeth(a: Int, b: Int, c: Int) -> Int {
+  let p = a + b - c
+  let da = (p - a).abs()
+  let db = (p - b).abs()
+  let dc = (p - c).abs()
+  if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+// A non-interlaced image is a single pass. Undo filters in wire byte
+// order, independently for each Adam7 pass, before scattering samples.
+fn png_samples(w: Int, h: Int, format: PixelFormat, interlace: Int, packed: Array[Int]) -> Result[Image, String] {
+  let stride = bytes_per_pixel(format)
+  let passes = if interlace == 0 {
+    [(0, 0, 1, 1)]
+  } else {
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+  }
+  // At most one filter byte per pixel, including one-column passes.
+  let mut raw = Compress.zlib_decompress(packed, w * h * (stride + 1))?
+  let mut out = Array.filled(w * h * stride, 0)
+  let mut pos = 0
+  for (x0, y0, dx, dy) in passes {
+    if x0 >= w || y0 >= h { continue }
+    let row = ((w - x0 + dx - 1) / dx) * stride
+    let mut y = y0
+    while y < h {
+      if pos + row >= raw.len() {
+        return Err("truncated PNG scanline")
+      }
+      let filter = raw[pos]
+      if filter > 4 {
+        return Err("invalid PNG filter")
+      }
+      pos += 1
+      for j in 0..<row {
+        let i = pos + j
+        let a = if j < stride { 0 } else { raw[i - stride] }
+        let b = if y == y0 { 0 } else { raw[i - row - 1] }
+        let c = if y == y0 || j < stride { 0 } else { raw[i - row - 1 - stride] }
+        let prediction = match filter {
+          0 => 0,
+          1 => a,
+          2 => b,
+          3 => (a + b) / 2,
+          _ => paeth(a, b, c),
+        }
+        raw[i] = (raw[i] + prediction) % 256
+        let x = x0 + (j / stride) * dx
+        let channel = if format == Gray16 { (j % stride) ^ 1 } else { j % stride }
+        out[(y * w + x) * stride + channel] = raw[i]
+      }
+      pos += row
+      y += dy
+    }
+  }
+  if pos != raw.len() {
+    return Err("unexpected PNG scanline data")
+  }
+  from_bytes(w, h, format, bytes.from_array(out)?)
+}
+
+// Only accept PNG layouts with an exact Image representation. No implicit
+// compositing, palette expansion or truncation of high bits.
+pub fn decode_exact(data: Array[Int]) -> Result[Image, String] {
+  if data.len() < 33 || data.len() > 16777216 || !bytes.starts_with(data, [137, 80, 78, 71, 13, 10, 26, 10]) {
+    return Err("invalid PNG input")
+  }
+  let mut pos = 8
+  let mut w = 0
+  let mut h = 0
+  let mut format = Gray8
+  let mut interlace = 0
+  let mut seen_idat = false
+  let mut ended_idat = false
+  let mut palette = false
+  let mut packed = bytes.ByteBuf.new()
+  while pos + 12 <= data.len() {
+    let n = bytes.u32_from_be(data[pos..<(pos + 4)])?
+    let end = pos + 8 + n
+    if end + 4 > data.len() {
+      return Err("truncated PNG chunk")
+    }
+    let tag = bytes.u32_from_be(data[(pos + 4)..<(pos + 8)])?
+    for i in 4..<8 {
+      let c = data[pos + i]
+      if (c < 65 || c > 90) && (c < 97 || c > 122) {
+        return Err("invalid PNG chunk type")
+      }
+    }
+    if Hash.crc32(data[(pos + 4)..<end])? != bytes.u32_from_be(data[end..<(end + 4)])? {
+      return Err("invalid PNG CRC")
+    }
+    if pos == 8 {
+      if tag != 0x49484452 || n != 13 {
+        return Err("expected PNG IHDR")
+      }
+      w = bytes.u32_from_be(data[16..<20])?
+      h = bytes.u32_from_be(data[20..<24])?
+      raster_size(w, h)?
+      interlace = data[28]
+      if data[26] != 0 || data[27] != 0 || interlace > 1 {
+        return Err("invalid PNG encoding")
+      }
+      format = match (data[24], data[25]) {
+        (8, 0) => Gray8,
+        (16, 0) => Gray16,
+        (8, 2) => Rgb8,
+        (8, 6) => Rgba8,
+        _ => return Err("unsupported exact PNG format"),
+      }
+    } else if tag == 0x49444154 {
+      if ended_idat {
+        return Err("non-contiguous PNG IDAT")
+      }
+      seen_idat = true
+      packed = packed.extend_array(data[(pos + 8)..<end])?
+    } else if tag == 0x49454e44 {
+      if !seen_idat || n != 0 || end + 4 != data.len() {
+        return Err("invalid PNG IEND")
+      }
+      return png_samples(w, h, format, interlace, packed.to_bytes().to_array())
+    } else {
+      if seen_idat { ended_idat = true }
+      if tag == 0x504c5445 {
+        if palette || seen_idat || n == 0 || n > 768 || n % 3 != 0 || format == Gray8 || format == Gray16 {
+          return Err("invalid PNG PLTE")
+        }
+        palette = true
+      } else if tag == 0x74524e53 || (data[pos + 4] & 32) == 0 {
+        return Err("unsupported PNG transparency or critical chunk")
+      }
+    }
+    pos = end + 4
+  }
+  Err("missing PNG IEND")
+}
+
+pub fn decode_exact_bytes(data: bytes.Bytes) -> Result[Image, String] { decode_exact(data.to_array()) }
 
 pub fn jpeg(im: Image) -> Result[Array[Int], String] {
   Raster.jpeg(im.width, im.height, im.pixels)
 }
 
 pub fn crop(im: Image, x: Int, y: Int, width: Int, height: Int) -> Result[Image, String] {
-  scaled(im, unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))?)
+  if x < 0 || y < 0 || width < 0 || height < 0 {
+    return Err("invalid pixel coordinate")
+  }
+  if im.format == Rgb8 { raster_size(width, height)? }
+  if width <= 0 || height <= 0 || x >= im.width || y >= im.height || width > im.width - x || height > im.height - y {
+    return Err("crop outside image")
+  }
+  region(im, width, height, y * im.width + x, 1, im.width, false)
 }
 
 pub fn resize(im: Image, width: Int, height: Int) -> Result[Image, String] {
@@ -143,54 +347,224 @@ pub fn gray1(im: Image) -> Result[GrayImage, String] {
   Ok(GrayImage { width: g.width, height: g.height, pixels: pixels })
 }
 
-pub fn flip_horizontal(im: Image) -> Result[Image, String] {
-  let w = im.width
-  let h = im.height
-  let checked = rgb(w, h, im.pixels)?
-  let src = checked.pixels
-  let mut pixels: Array[Int] = []
-  for y in 0..<h {
-    let row = y * w
-    for x in 0..<w {
-      let base = (row + (w - 1 - x)) * 3
-      pixels = pixels.push(src[base])
-      pixels = pixels.push(src[base + 1])
-      pixels = pixels.push(src[base + 2])
+// Pixel indices, including the signed steps, are independent of byte order.
+// Keep the original RGB validation (including legacy literals and budgets).
+fn region(im: Image, w: Int, h: Int, start: Int, dx: Int, dy: Int, rotate: Bool) -> Result[Image, String] {
+  if im.format == Rgb8 {
+    raster_size(im.width, im.height)?
+    let n = im.width * im.height * 3
+    if im.pixels.len() < n {
+      return Err("incomplete RGB data")
+    }
+    if im.pixels.len() > n {
+      return Err("unexpected RGB length")
     }
   }
-  scaled(im, rgb(w, h, pixels)?)
+  let data = pixel_data(im)?
+  let stride = bytes_per_pixel(im.format)
+  let pixels = if dx == 1 {
+    let mut rows = bytes.ByteBuf.with_capacity(w * h * stride)
+    for y in 0..<h {
+      let row = (start + y * dy) * stride
+      rows = rows.extend(data.slice(row, row + w * stride)?)
+    }
+    rows.to_bytes()
+  } else {
+    // Append channels without constructing a slice for each pixel. The
+    // interpreter can reuse the validated RGB array for indexed reads.
+    let src = if im.format == Rgb8 { im.pixels } else { data.to_array() }
+    let mut reordered: Array[Int] = []
+    for y in 0..<h {
+      let row = start + y * dy
+      for x in 0..<w {
+        let base = (row + x * dx) * stride
+        for c in 0..<stride { reordered = reordered.push(src[base + c]) }
+      }
+    }
+    bytes.from_array(reordered)?
+  }
+  let result = from_bytes(w, h, im.format, pixels)?
+  if rotate { Ok(resolution(result, im.dpi_y, im.dpi_x)) } else { scaled(im, result) }
+}
+
+pub fn flip_horizontal(im: Image) -> Result[Image, String] {
+  region(im, im.width, im.height, im.width - 1, -1, im.width, false)
 }
 
 pub fn flip_vertical(im: Image) -> Result[Image, String] {
-  let w = im.width
-  let h = im.height
-  let checked = rgb(w, h, im.pixels)?
-  let src = checked.pixels
-  let row = w * 3
-  let mut pixels: Array[Int] = []
-  for y in 0..<h {
-    let base = (h - 1 - y) * row
-    for j in 0..<row { pixels = pixels.push(src[base + j]) }
-  }
-  scaled(im, rgb(w, h, pixels)?)
+  region(im, im.width, im.height, (im.height - 1) * im.width, 1, -im.width, false)
 }
 
 pub fn rotate90(im: Image) -> Result[Image, String] {
-  let w = im.width
-  let h = im.height
-  let checked = rgb(w, h, im.pixels)?
-  let src = checked.pixels
-  let mut pixels: Array[Int] = []
-  for r in 0..<w {
-    for c in 0..<h {
-      let base = ((h - 1 - c) * w + r) * 3
-      pixels = pixels.push(src[base])
-      pixels = pixels.push(src[base + 1])
-      pixels = pixels.push(src[base + 2])
+  region(im, im.height, im.width, (im.height - 1) * im.width, -im.width, 1, true)
+}
+
+// A lazy row-major grid. Dimensions alone suffice to plan reads from a
+// file or another backing store, even when a full Image would be too large.
+pub struct TileGrid {
+  width: Int, height: Int, tile_w: Int, tile_h: Int, radius: Int,
+  pub cols: Int, pub rows: Int,
+}
+
+pub struct TileWindow {
+  pub out_x: Int, pub out_y: Int, pub out_w: Int, pub out_h: Int,
+  pub in_x: Int, pub in_y: Int, pub in_w: Int, pub in_h: Int,
+  pub out_offset_x: Int, pub out_offset_y: Int,
+  pub oob_left: Int, pub oob_right: Int, pub oob_top: Int, pub oob_bottom: Int,
+  width: Int, height: Int,
+}
+
+pub fn tiles(width: Int, height: Int, tile_w: Int, tile_h: Int, radius: Int) -> Result[TileGrid, String] {
+  if width <= 0 || height <= 0 || tile_w <= 0 || tile_h <= 0 || width > 2147483647 || height > 2147483647 {
+    return Err("invalid tile dimensions")
+  }
+  let longest = width.min(tile_w).max(height.min(tile_h))
+  if radius < 0 || radius > (2147483647 - longest) / 2 {
+    return Err("invalid tile dimensions or halo")
+  }
+  Ok(TileGrid {
+    width, height, tile_w, tile_h, radius,
+    cols: 1 + (width - 1) / tile_w, rows: 1 + (height - 1) / tile_h,
+  })
+}
+
+impl TileGrid {
+  pub fn len(self: Self) -> Int { self.cols * self.rows }
+
+  pub fn window(self: Self, index: Int) -> Result[TileWindow, String] {
+    if index < 0 || index >= self.len() {
+      return Err("tile index out of bounds")
+    }
+    let x = (index % self.cols) * self.tile_w
+    let y = (index / self.cols) * self.tile_h
+    let w = self.tile_w.min(self.width - x)
+    let h = self.tile_h.min(self.height - y)
+    let r = self.radius
+    let left = x.min(r)
+    let top = y.min(r)
+    let right = (self.width - x - w).min(r)
+    let bottom = (self.height - y - h).min(r)
+    Ok(TileWindow {
+      out_x: x, out_y: y, out_w: w, out_h: h,
+      in_x: x - left, in_y: y - top, in_w: left + w + right, in_h: top + h + bottom,
+      out_offset_x: left, out_offset_y: top,
+      oob_left: r - left, oob_right: r - right, oob_top: r - top, oob_bottom: r - bottom,
+      width: self.width, height: self.height,
+    })
+  }
+}
+
+// Reflect excludes the edge sample (… 2 1 | 0 1 2 | 1 0 …).
+// Constant takes one pixel in the source format, including byte order.
+pub enum BorderMode { Replicate, Reflect, Constant(Array[Int]) }
+
+fn border_index(i: Int, n: Int, reflect: Bool) -> Int {
+  if !reflect || n == 1 {
+    return i.max(0).min(n - 1)
+  }
+  let period = 2 * (n - 1)
+  let j = i.abs() % period
+  j.min(period - j)
+}
+
+pub fn extract_tile(im: Image, t: TileWindow, mode: BorderMode) -> Result[Image, String] {
+  extract(im, pixel_data(im)?, t, mode)
+}
+
+fn extract(im: Image, data: bytes.Bytes, t: TileWindow, mode: BorderMode) -> Result[Image, String] {
+  let stride = bytes_per_pixel(im.format)
+  let w = t.in_w + t.oob_left + t.oob_right
+  let h = t.in_h + t.oob_top + t.oob_bottom
+  if im.width != t.width || im.height != t.height || w > 2147483647 / stride / h {
+    return Err("tile does not fit image or byte limit")
+  }
+  let fill = match mode {
+    Constant(pixel) => {
+      if pixel.len() != stride {
+        return Err("expected one border pixel")
+      }
+      bytes.from_array(pixel)?
+    },
+    _ => bytes.Bytes.empty(),
+  }
+  let reflect = mode == Reflect
+  let mut out = bytes.ByteBuf.with_capacity(w * h * stride)
+  for y in 0..<h {
+    let sy = t.in_y + y - t.oob_top
+    let row = border_index(sy, im.height, reflect) * im.width
+    let mut x = 0
+    while x < w {
+      let sx = t.in_x + x - t.oob_left
+      if !fill.is_empty() && (sx < 0 || sx >= im.width || sy < 0 || sy >= im.height) {
+        out = out.extend(fill)
+        x += 1
+      } else {
+        // Only the two overhangs need individual border lookups.
+        let count = if x == t.oob_left { t.in_w } else { 1 }
+        let base = (row + border_index(sx, im.width, reflect)) * stride
+        out = out.extend(data.slice(base, base + count * stride)?)
+        x += count
+      }
     }
   }
-  let result = rgb(h, w, pixels)?
-  Ok(Image { dpi_x: im.dpi_y, dpi_y: im.dpi_x, ..result })
+  scaled(im, from_bytes(w, h, im.format, out.to_bytes())?)
+}
+
+impl TileWindow {
+  fn output_data(self: Self, filtered: Image) -> Result[bytes.Bytes, String] {
+    if filtered.width != self.in_w + self.oob_left + self.oob_right || filtered.height != self.in_h + self.oob_top + self.oob_bottom {
+      return Err("invalid filtered tile shape")
+    }
+    pixel_data(filtered)
+  }
+
+  fn scanline(self: Self, data: bytes.Bytes, stride: Int, y: Int) -> Result[bytes.Bytes, String] {
+    let width = self.in_w + self.oob_left + self.oob_right
+    let x0 = self.oob_left + self.out_offset_x
+    let y0 = self.oob_top + self.out_offset_y
+    let src = ((y0 + y) * width + x0) * stride
+    data.slice(src, src + self.out_w * stride)
+  }
+
+  // One row of a filtered, padded tile as (destination byte offset, bytes).
+  // A streaming writer can consume it without materializing the whole image.
+  pub fn writeback_row(self: Self, filtered: Image, y: Int) -> Result[(Int, bytes.Bytes), String] {
+    if y < 0 || y >= self.out_h {
+      return Err("invalid filtered tile row")
+    }
+    let data = self.output_data(filtered)?
+    let stride = bytes_per_pixel(filtered.format)
+    let dest = ((self.out_y + y) * self.width + self.out_x) * stride
+    Ok((dest, self.scanline(data, stride, y)?))
+  }
+}
+
+// Keep one horizontal band of filtered tiles, then append its scanlines
+// in order. Indexed array writes copy the entire destination on Core JS.
+pub fn map_tiles(im: Image, grid: TileGrid, mode: BorderMode, filter: fn(Image) -> Result[Image, String]) -> Result[Image, String] {
+  if grid.width != im.width || grid.height != im.height {
+    return Err("tile grid does not match image")
+  }
+  let data = pixel_data(im)?
+  let stride = bytes_per_pixel(im.format)
+  let mut dst = bytes.ByteBuf.with_capacity(data.len())
+  for r in 0..<grid.rows {
+    let mut band: Array[(TileWindow, bytes.Bytes)] = []
+    for c in 0..<grid.cols {
+      let t = grid.window(r * grid.cols + c)?
+      let filtered = filter(extract(im, data, t, mode)?)?
+      if filtered.format != im.format {
+        return Err("filter changed tile format")
+      }
+      band = band.push((t, t.output_data(filtered)?))
+    }
+    for y in 0..<band[0].0.out_h {
+      for (t, pixels) in band {
+        dst = dst.extend(t.scanline(pixels, stride, y)?)
+      }
+    }
+  }
+  scaled(im, from_bytes(im.width, im.height, im.format, dst.to_bytes())?)
 }
 
 pub struct NHWC {

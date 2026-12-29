@@ -94,3 +94,65 @@ echo '{"files":{"root":".","allow":["read","create"]}}' > images-policy.json
 | Playground・Wasm | 4,096 | 1 MiB |
 
 各辺は 1〜4096 です。Playground ではメモリ上の画像で試せます。メモリ上の画像処理は [単体の native・Wasm](../build/) にも対応します。ファイルを読み書きする非同期の例には CLI のインタプリタを使います。
+
+## PNG の画素値をそのまま読み書きする
+
+`decode` と `decode_bytes` は従来どおり PNG と JPEG を白背景の `Rgb8` に変換します。
+階調やアルファを保持するには、PNG の整数配列を `decode_exact` に、`Bytes` を
+`decode_exact_bytes` に渡します。対応する形式は次のとおりです。
+
+| PNG の色タイプ | ビット深度 | `PixelFormat` | `Image.data` の画素順序 |
+| --- | --- | --- | --- |
+| 0（グレースケール） | 8 | `Gray8` | 濃度 |
+| 0（グレースケール） | 16 | `Gray16` | 下位バイト、上位バイト |
+| 2（RGB） | 8 | `Rgb8` | R、G、B |
+| 6（RGBA） | 8 | `Rgba8` | R、G、B、A（アルファ乗算前） |
+
+`png`、`png_bytes`、`to_png` はこの表の形式を書き出します。`Rgb8` では従来のエンコーダーを使います。
+`png_exact` は全形式で同じ処理を使い、JS でも利用できます。`Gray16` は PNG 内では上位バイトが先です。
+入出力は各辺 4096 以下、合計 65536 画素以下です。精度を保てない形式（パレット、`tRNS`、`F32` など）は
+`Err` になります。画素以外のメタデータは保存されません。
+
+```shiki
+import std.image as img
+import std.bytes
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let data = bytes.from_array([0, 128, 1, 128])?
+  let src = img.from_bytes(2, 1, img.Gray16, data)?
+  let restored = img.decode_exact(img.png_exact(src)?)?
+  assert restored.format == img.Gray16
+  println(restored.data.to_array())
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[0, 128, 1, 128]
+```
+
+## 画像をタイルに分けて処理する
+
+`crop`、`flip_horizontal`、`flip_vertical`、時計回りの `rotate90` とタイル処理は
+上の 4 形式と `F32` の画素をバイト単位で扱います。90 度回転では縦横の DPI も入れ替わります。
+`Rgb8` の画像では、これらの処理と PNG 出力は編集後の `pixels` を読みます。
+ほかの形式では `data` を読みます。変換結果では両方の内容が一致します。
+
+`tiles(width, height, tile_w, tile_h, radius)` は画像を読み込まずにグリッドを作ります。
+`grid.window(i)` は左上から行優先で数えた 0 始まりのタイルです。
+出力領域は `[out_x, out_x + out_w) × [out_y, out_y + out_h)`、
+入力領域はその周囲を半径分広げて画像内に収めた `in_x, in_y, in_w, in_h` です。
+`out_offset_x, out_offset_y` はこの入力領域内での出力の左上を示します。
+画像外にはみ出す幅は `oob_left, oob_right, oob_top, oob_bottom` です。
+
+`extract_tile(src, window, mode)` は隣のタイルからも画素を読み、画像外だけを補います。
+`Replicate` は端の画素を繰り返し、`Reflect` は端の画素を重複させずに折り返します。
+幅または高さが 1 の方向では同じ画素を繰り返します。`Constant([0, 128])` のように
+元の形式の 1 画素を指定すると、その値で埋めます。
+
+`map_tiles` は各タイルを余白込みでフィルターに渡します。横一列分の処理結果を保持し、
+各タイルの中心部分だけを画像の左上から 1 行ずつ出力に追加します。
+たとえば `img.map_tiles(src, img.tiles(src.width, src.height, 4, 3, 1)?, img.Constant([0, 0, 0]), fn(t: img.Image) { t.convolve(kernel) })?`
+で RGB 画像に 3×3 のカーネルを適用できます。フィルターは入力と同じ寸法・形式を返します。
+出力を逐次保存する場合は、`window.writeback_row(filtered, y)?` で
+出力画像の先頭からのバイト位置と、余白を除いた 1 行分の `Bytes` を取得できます（`0 <= y < out_h`）。
