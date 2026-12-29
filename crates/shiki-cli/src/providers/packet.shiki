@@ -59,3 +59,51 @@ pub fn array_text(data: Array[Int]) -> Result[String, String] {
   let raw = dense_pack(data)
   if ascii { Ok(dense_text(raw)) } else { decode(Bytes { raw: raw }) }
 }
+
+// Science packets contain signed little-endian words, including the raw
+// bits of floating point values. Each mask proves the byte is in range.
+pub fn push_word(data: ByteBuf, value: Int) -> ByteBuf {
+  let pos = data.used
+  let raw = dense_push(data.raw, pos, value & 255)
+  let raw = dense_push(raw, pos + 1, (value >> 8) & 255)
+  let raw = dense_push(raw, pos + 2, (value >> 16) & 255)
+  let raw = dense_push(raw, pos + 3, (value >> 24) & 255)
+  let raw = dense_push(raw, pos + 4, (value >> 32) & 255)
+  let raw = dense_push(raw, pos + 5, (value >> 40) & 255)
+  let raw = dense_push(raw, pos + 6, (value >> 48) & 255)
+  ByteBuf { raw: dense_push(raw, pos + 7, (value >> 56) & 255), used: pos + 8 }
+}
+
+pub fn push_words(data: ByteBuf, values: Array[Int]) -> ByteBuf {
+  let mut raw = data.raw
+  let mut pos = data.used
+  for value in values {
+    for i in 0..<8 {
+      raw = dense_push(raw, pos, (value >> (8 * i)) & 255)
+      pos += 1
+    }
+  }
+  ByteBuf { raw, used: pos }
+}
+
+pub fn packet_word(data: Bytes, pos: Int) -> Int {
+  let raw = data.raw
+  let high = dense_at(raw, pos + 7)
+  let mut n = if high < 128 { high } else { high - 256 }
+  for i in 1..<8 { n = n * 256 + dense_at(raw, pos + 7 - i) }
+  n
+}
+
+// Scan a CSV span directly in dense storage. A quoted span ends only at
+// the quote, so embedded delimiters and CR/LF stay in the field.
+pub fn csv_span_end(data: Bytes, start: Int, delimiter: Int, quote: Int, quoted: Bool) -> Int {
+  let raw = data.raw
+  let len = dense_len(raw)
+  let mut i = start
+  while i < len {
+    let b = dense_at(raw, i)
+    if b == quote || (!quoted && (b == delimiter || b == 13 || b == 10)) { break }
+    i += 1
+  }
+  i
+}

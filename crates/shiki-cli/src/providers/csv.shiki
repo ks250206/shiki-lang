@@ -91,46 +91,24 @@ fn csv_scan_record[T](b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: 
       let body_start = i
       let mut has_double = false
       loop {
+        i = octets.csv_span_end(b, i, d0, q_byte, true)
         if i >= len {
           return Err("unexpected end of input")
         }
-        if b.at(i) == q_byte {
-          if i + 1 < len && b.at(i + 1) == q_byte {
-            has_double = true
-            i += 2
-            continue
-          }
-          if !has_double {
-            value = b.slice(body_start, i).unwrap().to_utf8().unwrap()
-          } else {
-            let mut buf = octets.ByteBuf.with_capacity(i - body_start)
-            let mut j = body_start
-            let mut seg = body_start
-            while j < i {
-              if b.at(j) == q_byte {
-                buf = buf.extend(b.slice(seg, j + 1).unwrap())
-                j += 2
-                seg = j
-              } else {
-                j += 1
-              }
-            }
-            if seg < i { buf = buf.extend(b.slice(seg, i).unwrap()) }
-            value = buf.to_bytes().to_utf8().unwrap()
-          }
-          i += 1
-          break
-        }
-        i += 1
+        if i + 1 >= len || b.at(i + 1) != q_byte { break }
+        has_double = true
+        i += 2
       }
+      value = octets.span_text(b, body_start, i)
+      if has_double {
+        let q = Char.from_int(q_byte).unwrap().to_string()
+        value = value.replace(q + q, q)
+      }
+      i += 1
     } else {
       let seg_start = i
       if dlen == 1 {
-        while i < len {
-          let c = b.at(i)
-          if c == d0 || c == q_byte || c == 13 || c == 10 { break }
-          i += 1
-        }
+        i = octets.csv_span_end(b, i, d0, q_byte, false)
       } else {
         while i < len {
           let c = b.at(i)
@@ -139,7 +117,7 @@ fn csv_scan_record[T](b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: 
         }
       }
       if i > seg_start {
-        value = b.slice(seg_start, i).unwrap().to_utf8().unwrap()
+        value = octets.span_text(b, seg_start, i)
       }
     }
     row = row.push(cell(value, quoted))
@@ -274,24 +252,25 @@ pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Ar
     names = names.push(name)
   }
   let width = names.len()
-  let mut cols: Array[Array[Option[String]]] = []
-  for _ in 0..<width { cols = cols.push([]) }
-  let mut row_idx = 0
+  // Grow each column under one owner. Updating cols[j] for each cell
+  // would copy all the values already in that column on every row.
+  let mut rows: Array[Array[Option[String]]] = []
   while csv_more_records(b, pos) {
-    let rec_num = row_idx + 2
+    let rec_num = rows.len() + 2
     let (cells, next, left) = csv_read_record(b, pos, delim, 34, width, rem).map_err(fn(e: String) { "CSV record " + rec_num.to_string() + ": " + e })?
     if cells.len() != width {
       return Err("CSV record " + rec_num.to_string() + ": expected " + width.to_string() + " columns, found " + cells.len().to_string())
     }
-    for j in 0..<width {
-      cols[j] = cols[j].push(cells[j])
-    }
+    rows = rows.push(cells)
     pos = next
     rem = left
-    row_idx += 1
   }
   let mut out: Array[(String, Array[Option[String]])] = []
-  for j in 0..<width { out = out.push((names[j], cols[j])) }
+  for j in 0..<width {
+    let mut col: Array[Option[String]] = []
+    for row in rows { col = col.push(row[j]) }
+    out = out.push((names[j], col))
+  }
   Ok(out)
 }
 

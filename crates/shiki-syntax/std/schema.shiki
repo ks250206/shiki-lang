@@ -362,6 +362,79 @@ fn is_schema_value(v: serde.Value) -> Bool {
   }
 }
 
+// Visit only the first occurrence of each assertion, in diagnostic order.
+// The bitset counts earlier keywords so insertion is bounded by 29 even
+// for a schema with many annotations or repeated keys.
+fn ordered_keywords(entries: Array[(String, serde.Value)], is_root: Bool) -> Result[Array[(String, serde.Value)], String] {
+  let mut seen = 0
+  let mut count = 0
+  let mut ordered = entries
+  for i in 0..<entries.len() {
+    let key = entries[i].0
+    let rank = match key {
+      "$ref" => 0,
+      "type" => 1,
+      "const" => 2,
+      "enum" => 3,
+      "minLength" => 4,
+      "maxLength" => 5,
+      "pattern" => 6,
+      "minimum" => 7,
+      "maximum" => 8,
+      "exclusiveMinimum" => 9,
+      "exclusiveMaximum" => 10,
+      "multipleOf" => 11,
+      "minItems" => 12,
+      "maxItems" => 13,
+      "uniqueItems" => 14,
+      "prefixItems" => 15,
+      "items" => 16,
+      "if" => 17,
+      "then" => 18,
+      "else" => 19,
+      "minProperties" => 20,
+      "maxProperties" => 21,
+      "required" => 22,
+      "properties" => 23,
+      "additionalProperties" => 24,
+      "allOf" => 25,
+      "anyOf" => 26,
+      "oneOf" => 27,
+      "not" => 28,
+      _ => {
+        if key == "$id" && !is_root {
+          return Err("unsupported nested $id in subschema")
+        }
+        if !is_annotation_keyword(key) {
+          return Err("unsupported JSON Schema keyword: " + key)
+        }
+        continue
+      },
+    }
+    let bit = 1 << rank
+    if (seen & bit) != 0 { continue }
+    // Keep the original array when keys are already in order. Only
+    // move an entry to close a gap or put it before a higher rank.
+    if i != count || seen >= bit {
+      let mut earlier = seen & (bit - 1)
+      let mut pos = 0
+      while earlier != 0 {
+        earlier = earlier & (earlier - 1)
+        pos += 1
+      }
+      let mut j = count
+      while j > pos {
+        ordered[j] = ordered[j - 1]
+        j -= 1
+      }
+      ordered[pos] = entries[i]
+    }
+    seen = seen | bit
+    count += 1
+  }
+  if count == entries.len() { Ok(ordered) } else { Ok(ordered.slice(0, count).unwrap()) }
+}
+
 fn validate_at(
   root: serde.Value,
   schema: serde.Value,
@@ -389,360 +462,119 @@ fn validate_at(
     _ => return Err("JSON Schema must be an object or boolean"),
   }
 
-  // Single-pass keyword validation and extraction.
-  let mut kw_ref: Option[serde.Value] = None
-  let mut kw_type: Option[serde.Value] = None
-  let mut kw_const: Option[serde.Value] = None
-  let mut kw_enum: Option[serde.Value] = None
-  let mut kw_min_length: Option[serde.Value] = None
-  let mut kw_max_length: Option[serde.Value] = None
-  let mut kw_pattern: Option[serde.Value] = None
-  let mut kw_minimum: Option[serde.Value] = None
-  let mut kw_maximum: Option[serde.Value] = None
-  let mut kw_excl_min: Option[serde.Value] = None
-  let mut kw_excl_max: Option[serde.Value] = None
-  let mut kw_multiple_of: Option[serde.Value] = None
-  let mut kw_min_items: Option[serde.Value] = None
-  let mut kw_max_items: Option[serde.Value] = None
-  let mut kw_unique_items: Option[serde.Value] = None
-  let mut kw_prefix_items: Option[serde.Value] = None
-  let mut kw_items: Option[serde.Value] = None
-  let mut kw_min_props: Option[serde.Value] = None
-  let mut kw_max_props: Option[serde.Value] = None
-  let mut kw_required: Option[serde.Value] = None
-  let mut kw_properties: Option[serde.Value] = None
-  let mut kw_add_props: Option[serde.Value] = None
-  let mut kw_if: Option[serde.Value] = None
-  let mut kw_then: Option[serde.Value] = None
-  let mut kw_else: Option[serde.Value] = None
-  let mut kw_all_of: Option[serde.Value] = None
-  let mut kw_any_of: Option[serde.Value] = None
-  let mut kw_one_of: Option[serde.Value] = None
-  let mut kw_not: Option[serde.Value] = None
-
-  for pair in schema_entries {
-    let k = pair.0
-    let v = pair.1
-    match k {
-      "$ref" => { if kw_ref.is_none() { kw_ref = Some(v) } },
-      "type" => { if kw_type.is_none() { kw_type = Some(v) } },
-      "const" => { if kw_const.is_none() { kw_const = Some(v) } },
-      "enum" => { if kw_enum.is_none() { kw_enum = Some(v) } },
-      "minLength" => { if kw_min_length.is_none() { kw_min_length = Some(v) } },
-      "maxLength" => { if kw_max_length.is_none() { kw_max_length = Some(v) } },
-      "pattern" => { if kw_pattern.is_none() { kw_pattern = Some(v) } },
-      "minimum" => { if kw_minimum.is_none() { kw_minimum = Some(v) } },
-      "maximum" => { if kw_maximum.is_none() { kw_maximum = Some(v) } },
-      "exclusiveMinimum" => { if kw_excl_min.is_none() { kw_excl_min = Some(v) } },
-      "exclusiveMaximum" => { if kw_excl_max.is_none() { kw_excl_max = Some(v) } },
-      "multipleOf" => { if kw_multiple_of.is_none() { kw_multiple_of = Some(v) } },
-      "minItems" => { if kw_min_items.is_none() { kw_min_items = Some(v) } },
-      "maxItems" => { if kw_max_items.is_none() { kw_max_items = Some(v) } },
-      "uniqueItems" => { if kw_unique_items.is_none() { kw_unique_items = Some(v) } },
-      "prefixItems" => { if kw_prefix_items.is_none() { kw_prefix_items = Some(v) } },
-      "items" => { if kw_items.is_none() { kw_items = Some(v) } },
-      "minProperties" => { if kw_min_props.is_none() { kw_min_props = Some(v) } },
-      "maxProperties" => { if kw_max_props.is_none() { kw_max_props = Some(v) } },
-      "required" => { if kw_required.is_none() { kw_required = Some(v) } },
-      "properties" => { if kw_properties.is_none() { kw_properties = Some(v) } },
-      "additionalProperties" => { if kw_add_props.is_none() { kw_add_props = Some(v) } },
-      "if" => { if kw_if.is_none() { kw_if = Some(v) } },
-      "then" => { if kw_then.is_none() { kw_then = Some(v) } },
-      "else" => { if kw_else.is_none() { kw_else = Some(v) } },
-      "allOf" => { if kw_all_of.is_none() { kw_all_of = Some(v) } },
-      "anyOf" => { if kw_any_of.is_none() { kw_any_of = Some(v) } },
-      "oneOf" => { if kw_one_of.is_none() { kw_one_of = Some(v) } },
-      "not" => { if kw_not.is_none() { kw_not = Some(v) } },
-      _ => {
-        if k == "$id" && !is_root {
-          return Err("unsupported nested $id in subschema")
+  let keywords = ordered_keywords(schema_entries, is_root)?
+  let mut errs: Array[ValidationError] = []
+  let mut array_rules = false
+  let mut object_rules = false
+  let mut applicators = false
+  // Check keyword types even for unrelated instances. Apply scalar bounds
+  // here, before any recursive items or properties can consume the budget.
+  for (key, value) in keywords {
+    match key {
+      "$ref" => match value {
+        serde.Text(ref_str) => {
+          let target = resolve_ref(root, ref_str)?
+          let sub = validate_at(root, target, instance, path, inst_depth, ref_hops + 1, ref_str == "#", rem)?
+          rem = sub.1
+          errs = merge_errs(errs, sub.0)
         }
-        if !is_annotation_keyword(k) {
-          return Err("unsupported JSON Schema keyword: " + k)
+        _ => return Err("$ref must be a string"),
+      },
+      "type" => match value {
+        serde.Text(expected) => {
+          if !matches_type(instance, expected)? {
+            errs = push_err(errs, path, "expected type " + expected + ", got " + value_type_name(instance))
+          }
+        }
+        serde.List(types) => {
+          let mut any_match = false
+          let mut names: Array[String] = []
+          for t in types {
+            match t {
+              serde.Text(name) => {
+                names = names.push(name)
+                if matches_type(instance, name)? { any_match = true }
+              }
+              _ => return Err("type array elements must be strings"),
+            }
+          }
+          if !any_match {
+            errs = push_err(errs, path, "expected one of [" + names.join(", ") + "], got " + value_type_name(instance))
+          }
+        }
+        _ => return Err("type must be a string or array of strings"),
+      },
+      "const" => {
+        if !values_equal(instance, value, 0)? {
+          errs = push_err(errs, path, "value does not match const")
         }
       },
-    }
-  }
-
-  let mut errs: Array[ValidationError] = []
-
-  // $ref (Draft 2020-12: evaluated alongside sibling keywords)
-  match kw_ref {
-    Some(serde.Text(ref_str)) => {
-      let target = resolve_ref(root, ref_str)?
-      let sub = validate_at(root, target, instance, path, inst_depth, ref_hops + 1, ref_str == "#", rem)?
-      rem = sub.1
-      errs = merge_errs(errs, sub.0)
-    }
-    Some(_) => return Err("$ref must be a string"),
-    None => (),
-  }
-
-  // type
-  match kw_type {
-    Some(serde.Text(expected)) => {
-      if !matches_type(instance, expected)? {
-        errs = push_err(errs, path, "expected type " + expected + ", got " + value_type_name(instance))
-      }
-    }
-    Some(serde.List(types)) => {
-      let mut any_match = false
-      let mut names: Array[String] = []
-      for t in types {
-        match t {
-          serde.Text(name) => {
-            names = names.push(name)
-            if matches_type(instance, name)? { any_match = true }
+      "enum" => match value {
+        serde.List(variants) => {
+          let mut ok = false
+          for v in variants {
+            if values_equal(instance, v, 0)? {
+              ok = true
+              break
+            }
           }
-          _ => return Err("type array elements must be strings"),
-        }
-      }
-      if !any_match {
-        errs = push_err(errs, path, "expected one of [" + names.join(", ") + "], got " + value_type_name(instance))
-      }
-    }
-    Some(_) => return Err("type must be a string or array of strings"),
-    None => (),
-  }
-
-  // const
-  match kw_const {
-    Some(expected) => {
-      if !values_equal(instance, expected, 0)? {
-        errs = push_err(errs, path, "value does not match const")
-      }
-    }
-    None => (),
-  }
-
-  // enum
-  match kw_enum {
-    Some(serde.List(variants)) => {
-      let mut ok = false
-      for v in variants {
-        if values_equal(instance, v, 0)? {
-          ok = true
-          break
-        }
-      }
-      if !ok {
-        errs = push_err(errs, path, "value is not one of the allowed enum variants")
-      }
-    }
-    Some(_) => return Err("enum must be an array"),
-    None => (),
-  }
-
-  // Validate schema keyword types upfront regardless of instance type (#340).
-  match kw_min_length { Some(v) => {
-    let _ = as_nonneg_int(v, "minLength")?
-  }, None => ()
-  }
-  match kw_max_length { Some(v) => {
-    let _ = as_nonneg_int(v, "maxLength")?
-  }, None => ()
-  }
-  match kw_pattern {
-    Some(serde.Text(pat)) => {
-      let _ = regex.is_match(pat, "")?
-    },
-    Some(_) => return Err("pattern must be a string"),
-    None => (),
-  }
-  match kw_minimum {
-    Some(v) => {
-      let n = as_number(v).ok_or("minimum must be a number")?
-      if n.is_nan() {
-        return Err("minimum must be a finite number")
-      }
-    }
-    None => (),
-  }
-  match kw_maximum {
-    Some(v) => {
-      let n = as_number(v).ok_or("maximum must be a number")?
-      if n.is_nan() {
-        return Err("maximum must be a finite number")
-      }
-    }
-    None => (),
-  }
-  match kw_excl_min {
-    Some(v) => {
-      let n = as_number(v).ok_or("exclusiveMinimum must be a number")?
-      if n.is_nan() {
-        return Err("exclusiveMinimum must be a finite number")
-      }
-    }
-    None => (),
-  }
-  match kw_excl_max {
-    Some(v) => {
-      let n = as_number(v).ok_or("exclusiveMaximum must be a number")?
-      if n.is_nan() {
-        return Err("exclusiveMaximum must be a finite number")
-      }
-    }
-    None => (),
-  }
-  match kw_multiple_of {
-    Some(v) => {
-      let d = as_number(v).ok_or("multipleOf must be a number")?
-      if !(d > 0.0 && d.is_finite()) {
-        return Err("multipleOf must be a finite positive number")
-      }
-    }
-    None => (),
-  }
-  match kw_min_items { Some(v) => {
-    let _ = as_nonneg_int(v, "minItems")?
-  }, None => ()
-  }
-  match kw_max_items { Some(v) => {
-    let _ = as_nonneg_int(v, "maxItems")?
-  }, None => ()
-  }
-  match kw_unique_items {
-    Some(serde.Bool(_)) => (),
-    Some(_) => return Err("uniqueItems must be a boolean"),
-    None => (),
-  }
-  match kw_prefix_items {
-    Some(serde.List(ps)) => {
-      for p in ps {
-        if !is_schema_value(p) {
-          return Err("prefixItems entries must be JSON Schema objects or booleans")
-        }
-      }
-    }
-    Some(_) => return Err("prefixItems must be an array of JSON Schemas"),
-    None => (),
-  }
-  match kw_items {
-    Some(serde.Bool(_)) => (),
-    Some(serde.Object(_)) => (),
-    Some(_) => return Err("items must be a JSON Schema object or boolean"),
-    None => (),
-  }
-  match kw_if {
-    Some(v) if !is_schema_value(v) => return Err("if must be a JSON Schema object or boolean"),
-    _ => (),
-  }
-  match kw_then {
-    Some(v) if !is_schema_value(v) => return Err("then must be a JSON Schema object or boolean"),
-    _ => (),
-  }
-  match kw_else {
-    Some(v) if !is_schema_value(v) => return Err("else must be a JSON Schema object or boolean"),
-    _ => (),
-  }
-  match kw_min_props { Some(v) => {
-    let _ = as_nonneg_int(v, "minProperties")?
-  }, None => ()
-  }
-  match kw_max_props { Some(v) => {
-    let _ = as_nonneg_int(v, "maxProperties")?
-  }, None => ()
-  }
-  match kw_required {
-    Some(serde.List(reqs)) => {
-      for r in reqs {
-        match r { serde.Text(_) => (), _ => return Err("required entries must be strings") }
-      }
-    }
-    Some(_) => return Err("required must be an array of strings"),
-    None => (),
-  }
-  match kw_properties {
-    Some(serde.Object(props)) => {
-      for p in props {
-        match p.1 {
-          serde.Bool(_) => (),
-          serde.Object(_) => (),
-          _ => return Err("properties values must be JSON Schema objects or booleans"),
-        }
-      }
-    }
-    Some(_) => return Err("properties must be an object"),
-    None => (),
-  }
-  match kw_add_props {
-    Some(serde.Bool(_)) => (),
-    Some(serde.Object(_)) => (),
-    Some(_) => return Err("additionalProperties must be a JSON Schema object or boolean"),
-    None => (),
-  }
-
-  // String keywords (Unicode scalar value length per JSON Schema spec)
-  match instance {
-    serde.Text(s) => {
-      if kw_min_length.is_some() || kw_max_length.is_some() {
-        let slen = s.len()
-        match kw_min_length {
-          Some(v) => {
-            let m = as_nonneg_int(v, "minLength")?
-            if slen < m { errs = push_err(errs, path, "string length " + slen.to_string() + " < minLength " + m.to_string()) }
-          }
-          None => (),
-        }
-        match kw_max_length {
-          Some(v) => {
-            let m = as_nonneg_int(v, "maxLength")?
-            if slen > m { errs = push_err(errs, path, "string length " + slen.to_string() + " > maxLength " + m.to_string()) }
-          }
-          None => (),
-        }
-      }
-      match kw_pattern {
-        Some(serde.Text(pat)) => {
-          if !regex.is_match(pat, s)? {
-            errs = push_err(errs, path, "string does not match pattern " + pat)
+          if !ok {
+            errs = push_err(errs, path, "value is not one of the allowed enum variants")
           }
         }
-        _ => (),
-      }
-    }
-    _ => (),
-  }
-
-  // Numeric keywords
-  match as_number(instance) {
-    Some(num) => {
-      match kw_minimum {
-        Some(v) => {
-          let m = as_number(v).ok_or("minimum must be a number")?
-          if compare_numbers(instance, v).unwrap_or(0) < 0 { errs = push_err(errs, path, "number " + num.to_string() + " < minimum " + m.to_string()) }
-        }
-        None => (),
-      }
-      match kw_maximum {
-        Some(v) => {
-          let m = as_number(v).ok_or("maximum must be a number")?
-          if compare_numbers(instance, v).unwrap_or(0) > 0 { errs = push_err(errs, path, "number " + num.to_string() + " > maximum " + m.to_string()) }
-        }
-        None => (),
-      }
-      match kw_excl_min {
-        Some(v) => {
-          let m = as_number(v).ok_or("exclusiveMinimum must be a number")?
-          if compare_numbers(instance, v).unwrap_or(0) <= 0 { errs = push_err(errs, path, "number " + num.to_string() + " <= exclusiveMinimum " + m.to_string()) }
-        }
-        None => (),
-      }
-      match kw_excl_max {
-        Some(v) => {
-          let m = as_number(v).ok_or("exclusiveMaximum must be a number")?
-          if compare_numbers(instance, v).unwrap_or(0) >= 0 { errs = push_err(errs, path, "number " + num.to_string() + " >= exclusiveMaximum " + m.to_string()) }
-        }
-        None => (),
-      }
-      match kw_multiple_of {
-        Some(v) => {
-          let d = as_number(v).ok_or("multipleOf must be a number")?
-          if !(d > 0.0 && d.is_finite()) {
-            return Err("multipleOf must be a finite positive number")
+        _ => return Err("enum must be an array"),
+      },
+      "minLength" | "maxLength" => {
+        let m = as_nonneg_int(value, key)?
+        if let serde.Text(s) = instance {
+          let n = s.len()
+          if key == "minLength" && n < m {
+            errs = push_err(errs, path, "string length " + n.to_string() + " < minLength " + m.to_string())
           }
-          let is_mult = match (instance, v) {
+          if key == "maxLength" && n > m {
+            errs = push_err(errs, path, "string length " + n.to_string() + " > maxLength " + m.to_string())
+          }
+        }
+      },
+      "pattern" => match value {
+        serde.Text(pat) => {
+          let _ = regex.is_match(pat, "")?
+          if let serde.Text(s) = instance {
+            if !regex.is_match(pat, s)? {
+              errs = push_err(errs, path, "string does not match pattern " + pat)
+            }
+          }
+        },
+        _ => return Err("pattern must be a string"),
+      },
+      "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+        let m = match as_number(value) {
+          Some(n) => n,
+          None => return Err(key + " must be a number"),
+        }
+        if m.is_nan() {
+          return Err(key + " must be a finite number")
+        }
+        if let Some(cmp) = compare_numbers(instance, value) {
+          let op = match key {
+            "minimum" if cmp < 0 => " < ",
+            "maximum" if cmp > 0 => " > ",
+            "exclusiveMinimum" if cmp <= 0 => " <= ",
+            "exclusiveMaximum" if cmp >= 0 => " >= ",
+            _ => "",
+          }
+          if op != "" {
+            errs = push_err(errs, path, "number " + as_number(instance).unwrap().to_string() + op + key + " " + m.to_string())
+          }
+        }
+      },
+      "multipleOf" => {
+        let d = as_number(value).ok_or("multipleOf must be a number")?
+        if !(d > 0.0 && d.is_finite()) {
+          return Err("multipleOf must be a finite positive number")
+        }
+        if let Some(num) = as_number(instance) {
+          let is_mult = match (instance, value) {
             (serde.Int(ni), serde.Int(di)) => (ni % di) == 0,
             _ => {
               let q = num / d
@@ -759,30 +591,100 @@ fn validate_at(
             errs = push_err(errs, path, "number " + num.to_string() + " is not a multipleOf " + d.to_string())
           }
         }
-        None => (),
-      }
+      },
+      "minItems" | "maxItems" => {
+        let m = as_nonneg_int(value, key)?
+        if let serde.List(items) = instance {
+          if key == "minItems" && items.len() < m {
+            errs = push_err(errs, path, "array length " + items.len().to_string() + " < minItems " + m.to_string())
+          }
+          if key == "maxItems" && items.len() > m {
+            errs = push_err(errs, path, "array length " + items.len().to_string() + " > maxItems " + m.to_string())
+          }
+        }
+      },
+      "minProperties" | "maxProperties" => {
+        let m = as_nonneg_int(value, key)?
+        if let serde.Object(entries) = instance {
+          if key == "minProperties" && entries.len() < m { errs = push_err(errs, path, "object property count < minProperties") }
+          if key == "maxProperties" && entries.len() > m { errs = push_err(errs, path, "object property count > maxProperties") }
+        }
+      },
+      "uniqueItems" => {
+        array_rules = true
+        match value {
+          serde.Bool(_) => (),
+          _ => return Err("uniqueItems must be a boolean"),
+        }
+      },
+      "prefixItems" => {
+        array_rules = true
+        match value {
+          serde.List(ps) => {
+            for p in ps {
+              if !is_schema_value(p) {
+                return Err("prefixItems entries must be JSON Schema objects or booleans")
+              }
+            }
+          }
+          _ => return Err("prefixItems must be an array of JSON Schemas"),
+        }
+      },
+      "items" => {
+        array_rules = true
+        match value {
+          serde.Bool(_) => (),
+          serde.Object(_) => (),
+          _ => return Err("items must be a JSON Schema object or boolean"),
+        }
+      },
+      "required" => {
+        object_rules = true
+        match value {
+          serde.List(reqs) => {
+            for r in reqs {
+              match r { serde.Text(_) => (), _ => return Err("required entries must be strings") }
+            }
+          }
+          _ => return Err("required must be an array of strings"),
+        }
+      },
+      "properties" => {
+        object_rules = true
+        match value {
+          serde.Object(props) => {
+            for p in props {
+              match p.1 {
+                serde.Bool(_) => (),
+                serde.Object(_) => (),
+                _ => return Err("properties values must be JSON Schema objects or booleans"),
+              }
+            }
+          }
+          _ => return Err("properties must be an object"),
+        }
+      },
+      "additionalProperties" => {
+        object_rules = true
+        match value {
+          serde.Bool(_) => (),
+          serde.Object(_) => (),
+          _ => return Err("additionalProperties must be a JSON Schema object or boolean"),
+        }
+      },
+      "if" | "then" | "else" => {
+        if !is_schema_value(value) {
+          return Err(key + " must be a JSON Schema object or boolean")
+        }
+        if key == "if" { applicators = true }
+      },
+      _ => { applicators = true },
     }
-    None => (),
   }
 
-  // Array keywords
-  match instance {
-    serde.List(items) => {
-      match kw_min_items {
-        Some(v) => {
-          let m = as_nonneg_int(v, "minItems")?
-          if items.len() < m { errs = push_err(errs, path, "array length " + items.len().to_string() + " < minItems " + m.to_string()) }
-        }
-        None => (),
-      }
-      match kw_max_items {
-        Some(v) => {
-          let m = as_nonneg_int(v, "maxItems")?
-          if items.len() > m { errs = push_err(errs, path, "array length " + items.len().to_string() + " > maxItems " + m.to_string()) }
-        }
-        None => (),
-      }
-      match kw_unique_items {
+  if array_rules {
+    if let serde.List(items) = instance {
+      match serde.get_field(schema, "uniqueItems") {
         Some(serde.Bool(true)) => {
           if items.len() > 2048 {
             return Err("uniqueItems array exceeds max 2048 items")
@@ -796,7 +698,7 @@ fn validate_at(
         None => (),
       }
       let mut prefix_count = 0
-      match kw_prefix_items {
+      match serde.get_field(schema, "prefixItems") {
         Some(serde.List(prefix_schemas)) => {
           prefix_count = prefix_schemas.len()
           let limit = if items.len() < prefix_count { items.len() } else { prefix_count }
@@ -808,7 +710,7 @@ fn validate_at(
         }
         _ => (),
       }
-      match kw_items {
+      match serde.get_field(schema, "items") {
         Some(item_schema) => {
           for i in prefix_count..<items.len() {
             let sub = validate_at(root, item_schema, items[i], join_path(path, i.to_string()), inst_depth + 1, 0, false, rem)?
@@ -819,26 +721,13 @@ fn validate_at(
         None => (),
       }
     }
-    _ => (),
   }
 
-  // Object keywords
-  match instance {
-    serde.Object(entries) => {
-      match kw_min_props {
-        Some(v) => {
-          let m = as_nonneg_int(v, "minProperties")?
-          if entries.len() < m { errs = push_err(errs, path, "object property count < minProperties") }
-        }
-        None => (),
-      }
-      match kw_max_props {
-        Some(v) => {
-          let m = as_nonneg_int(v, "maxProperties")?
-          if entries.len() > m { errs = push_err(errs, path, "object property count > maxProperties") }
-        }
-        None => (),
-      }
+  if object_rules {
+    if let serde.Object(entries) = instance {
+      let kw_required = serde.get_field(schema, "required")
+      let kw_properties = serde.get_field(schema, "properties")
+      let kw_add_props = serde.get_field(schema, "additionalProperties")
       let use_map = entries.len() > 8 && (kw_required.is_some() || kw_properties.is_some())
       let mut entry_map: Map[String, serde.Value] = Map.new()
       if use_map {
@@ -916,88 +805,89 @@ fn validate_at(
         None => (),
       }
     }
-    _ => (),
   }
 
-  // Conditional applicator: if / then / else (Draft 2020-12)
-  match kw_if {
-    Some(if_schema) => {
-      let cond_res = validate_at(root, if_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
-      rem = cond_res.1
-      if cond_res.0.is_empty() {
-        match kw_then {
-          Some(then_schema) => {
-            let sub = validate_at(root, then_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
-            rem = sub.1
-            errs = merge_errs(errs, sub.0)
+  if applicators {
+    // Conditional applicator: if / then / else (Draft 2020-12)
+    match serde.get_field(schema, "if") {
+      Some(if_schema) => {
+        let cond_res = validate_at(root, if_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+        rem = cond_res.1
+        if cond_res.0.is_empty() {
+          match serde.get_field(schema, "then") {
+            Some(then_schema) => {
+              let sub = validate_at(root, then_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+              rem = sub.1
+              errs = merge_errs(errs, sub.0)
+            }
+            None => (),
           }
-          None => (),
-        }
-      } else {
-        match kw_else {
-          Some(else_schema) => {
-            let sub = validate_at(root, else_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
-            rem = sub.1
-            errs = merge_errs(errs, sub.0)
+        } else {
+          match serde.get_field(schema, "else") {
+            Some(else_schema) => {
+              let sub = validate_at(root, else_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+              rem = sub.1
+              errs = merge_errs(errs, sub.0)
+            }
+            None => (),
           }
-          None => (),
         }
       }
+      None => (),
     }
-    None => (),
-  }
 
-  // Combinators: allOf, anyOf, oneOf, not
-  match kw_all_of {
-    Some(serde.List(subs)) => {
-      for sub_schema in subs {
-        let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+    // Combinators: allOf, anyOf, oneOf, not
+    match serde.get_field(schema, "allOf") {
+      Some(serde.List(subs)) => {
+        for sub_schema in subs {
+          let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+          rem = sub.1
+          errs = merge_errs(errs, sub.0)
+        }
+      }
+      Some(_) => return Err("allOf must be an array"),
+      None => (),
+    }
+    match serde.get_field(schema, "anyOf") {
+      Some(serde.List(subs)) => {
+        let mut matched = false
+        for sub_schema in subs {
+          let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+          rem = sub.1
+          if sub.0.is_empty() { matched = true }
+        }
+        if !matched {
+          errs = push_err(errs, path, "value did not satisfy any schema in anyOf")
+        }
+      }
+      Some(_) => return Err("anyOf must be an array"),
+      None => (),
+    }
+    match serde.get_field(schema, "oneOf") {
+      Some(serde.List(subs)) => {
+        let mut count = 0
+        for sub_schema in subs {
+          let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+          rem = sub.1
+          if sub.0.is_empty() { count += 1 }
+        }
+        if count != 1 {
+          errs = push_err(errs, path, "value matched " + count.to_string() + " schemas in oneOf (expected 1)")
+        }
+      }
+      Some(_) => return Err("oneOf must be an array"),
+      None => (),
+    }
+    match serde.get_field(schema, "not") {
+      Some(not_schema) => {
+        let sub = validate_at(root, not_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
         rem = sub.1
-        errs = merge_errs(errs, sub.0)
+        if sub.0.is_empty() {
+          errs = push_err(errs, path, "value matched disallowed 'not' schema")
+        }
       }
+      None => (),
     }
-    Some(_) => return Err("allOf must be an array"),
-    None => (),
-  }
-  match kw_any_of {
-    Some(serde.List(subs)) => {
-      let mut matched = false
-      for sub_schema in subs {
-        let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
-        rem = sub.1
-        if sub.0.is_empty() { matched = true }
-      }
-      if !matched {
-        errs = push_err(errs, path, "value did not satisfy any schema in anyOf")
-      }
-    }
-    Some(_) => return Err("anyOf must be an array"),
-    None => (),
-  }
-  match kw_one_of {
-    Some(serde.List(subs)) => {
-      let mut count = 0
-      for sub_schema in subs {
-        let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
-        rem = sub.1
-        if sub.0.is_empty() { count += 1 }
-      }
-      if count != 1 {
-        errs = push_err(errs, path, "value matched " + count.to_string() + " schemas in oneOf (expected 1)")
-      }
-    }
-    Some(_) => return Err("oneOf must be an array"),
-    None => (),
-  }
-  match kw_not {
-    Some(not_schema) => {
-      let sub = validate_at(root, not_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
-      rem = sub.1
-      if sub.0.is_empty() {
-        errs = push_err(errs, path, "value matched disallowed 'not' schema")
-      }
-    }
-    None => (),
   }
 
   Ok((errs, rem))

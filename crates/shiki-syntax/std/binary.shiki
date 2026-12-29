@@ -10,9 +10,11 @@ pub struct Reader {
   invariant offset >= 0 && offset <= data.len()
 }
 
-// Immutable bounded binary writer buffer (chunked Deque avoids O(n^2) copies).
+// Keep small writes in a bounded tail. Completed blocks decrease by more
+// than a factor of two, so snapshots share all but a logarithmic prefix list.
 pub struct Writer {
-  chunks: Deque[Array[Int]],
+  blocks: Array[Array[Int]],
+  tail: Array[Int],
   total_len: Int,
 }
 
@@ -21,7 +23,7 @@ pub fn reader(data: Array[Int]) -> Result[Reader, String] {
 }
 
 pub fn writer() -> Writer {
-  Writer { chunks: Deque.new(), total_len: 0 }
+  Writer { blocks: [], tail: [], total_len: 0 }
 }
 
 fn check_byte_at(data: Array[Int], idx: Int) -> Result[Int, String] {
@@ -154,15 +156,41 @@ impl Reader {
   }
 }
 
+// Merge comparably sized neighbours when sealing a block. A single large
+// write can absorb several smaller blocks without copying the older prefix.
+fn seal(blocks: Array[Array[Int]], data: Array[Int], total_len: Int) -> Writer {
+  let mut end = blocks.len()
+  let mut block = data
+  while end > 0 && blocks[end - 1].len() <= 2 * block.len() {
+    end -= 1
+    block = blocks[end].concat(block)
+  }
+  let prefix = if end == blocks.len() { blocks } else { blocks.slice(0, end).unwrap() }
+  Writer { blocks: prefix.push(block), tail: [], total_len }
+}
+
+// The caller has checked that every element is a byte.
+fn append(w: Writer, chunk: Array[Int]) -> Result[Writer, String] {
+  let total_len = w.total_len + chunk.len()
+  if total_len > 524288 {
+    return Err("binary buffer limit exceeded")
+  }
+  let tail = w.tail.concat(chunk)
+  if tail.len() >= 64 {
+    return Ok(seal(w.blocks, tail, total_len))
+  }
+  Ok(Writer { blocks: w.blocks, tail, total_len })
+}
+
 impl Writer {
   pub fn len(self: Self) -> Int { self.total_len }
   pub fn to_bytes(self: Self) -> Array[Int] {
-    if self.total_len == 0 {
-      return []
-    }
-    let mut out: Array[Int] = []
-    for chunk in self.chunks.iter() {
-      out = out.concat(chunk)
+    // Smallest first keeps the total size of intermediate arrays linear.
+    let mut out = self.tail
+    let mut i = self.blocks.len()
+    while i > 0 {
+      i -= 1
+      out = self.blocks[i].concat(out)
     }
     out
   }
@@ -176,14 +204,21 @@ impl Writer {
         return Err("byte outside 0..255")
       }
     }
-    if chunk.is_empty() {
-      return Ok(self)
-    }
-    Ok(Writer { chunks: self.chunks.push_back(chunk), total_len: self.total_len + chunk.len() })
+    append(self, chunk)
   }
 
   pub fn write_u8(self: Self, v: Int) -> Result[Self, String] {
-    self.write_bytes([v])
+    if self.total_len == 524288 {
+      return Err("binary buffer limit exceeded")
+    }
+    if v < 0 || v > 255 {
+      return Err("byte outside 0..255")
+    }
+    let tail = self.tail.push(v)
+    if tail.len() == 64 {
+      return Ok(seal(self.blocks, tail, self.total_len + 1))
+    }
+    Ok(Writer { blocks: self.blocks, tail, total_len: self.total_len + 1 })
   }
 
   pub fn write_u16_be(self: Self, v: Int) -> Result[Self, String] {
@@ -249,14 +284,21 @@ fn write_cbor_head(w: Writer, major: Int, n: Int) -> Result[Writer, String] {
   if n < 24 {
     w.write_u8(prefix | n)
   } else if n < 256 {
-    w.write_u8(prefix | 24)?.write_u8(n)
+    append(w, [prefix | 24, n])
   } else if n < 65536 {
-    w.write_u8(prefix | 25)?.write_u16_be(n)
+    append(w, [prefix | 25, n >> 8, n & 255])
   } else if n <= 4294967295 {
     w.write_u8(prefix | 26)?.write_u32_be(n)
   } else {
     w.write_u8(prefix | 27)?.write_i64_be(n)
   }
+}
+
+// UTF-8 is already a validated byte sequence.
+fn write_cbor_text(w: Writer, s: String) -> Result[Writer, String] {
+  let raw = bytes.utf8(s)?
+  let head = write_cbor_head(w, 3, raw.len())?
+  append(head, raw)
 }
 
 fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, String] {
@@ -274,10 +316,7 @@ fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, St
       }
     }
     serde.Float(x) => w.write_u8(251)?.write_f64_be(x),
-    serde.Text(s) => {
-      let raw = bytes.utf8(s)?
-      write_cbor_head(w, 3, raw.len())?.write_bytes(raw)
-    }
+    serde.Text(s) => write_cbor_text(w, s),
     serde.List(items) => {
       let mut out = write_cbor_head(w, 4, items.len())?
       for item in items {
@@ -288,8 +327,7 @@ fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, St
     serde.Object(entries) => {
       let mut out = write_cbor_head(w, 5, entries.len())?
       for pair in entries {
-        let key_bytes = bytes.utf8(pair.0)?
-        out = write_cbor_head(out, 3, key_bytes.len())?.write_bytes(key_bytes)?
+        out = write_cbor_text(out, pair.0)?
         out = encode_cbor_value(out, pair.1, depth + 1)?
       }
       Ok(out)
@@ -348,13 +386,13 @@ fn decode_cbor_value(r: Reader, depth: Int) -> Result[(serde.Value, Reader), Str
     if len > 4096 {
       return Err("CBOR array exceeds 4096 items")
     }
-    let mut items: Deque[serde.Value] = Deque.new()
+    let mut items: Array[serde.Value] = []
     for _ in 0..<len {
       let (item, next) = decode_cbor_value(cur, depth + 1)?
-      items = items.push_back(item)
+      items = items.push(item)
       cur = next
     }
-    return Ok((serde.List(items.iter().collect()), cur))
+    return Ok((serde.List(items), cur))
   }
   if major == 5 {
     let (len, cur0) = read_cbor_arg(r1, info)?
@@ -362,7 +400,10 @@ fn decode_cbor_value(r: Reader, depth: Int) -> Result[(serde.Value, Reader), Str
     if len > 1024 {
       return Err("CBOR map exceeds 1024 entries")
     }
-    let mut entries_q: Deque[(String, serde.Value)] = Deque.new()
+    let mut entries: Array[(String, serde.Value)] = []
+    // Keep the large-map builder until the Core host no longer requires
+    // its Deque-to-Array rewrite when loading this module.
+    let mut large: Deque[(String, serde.Value)] = Deque.new()
     for _ in 0..<len {
       let (k_val, r_after_k) = decode_cbor_value(cur, depth + 1)?
       let key = match k_val {
@@ -370,18 +411,32 @@ fn decode_cbor_value(r: Reader, depth: Int) -> Result[(serde.Value, Reader), Str
         _ => return Err("CBOR map keys must be text strings"),
       }
       let (val, next) = decode_cbor_value(r_after_k, depth + 1)?
-      entries_q = entries_q.push_back((key, val))
+      if len <= 8 {
+        entries = entries.push((key, val))
+      } else {
+        large = large.push_back((key, val))
+      }
       cur = next
     }
-    let entries = entries_q.iter().collect()
-    let unique_count = entries.iter().map(fn(p: (String, serde.Value)) { p.0 }).to_sorted_set().len()
-    if unique_count != entries.len() {
-      let mut seen: Set[String] = Set.new()
-      for p in entries {
-        if seen.contains(p.0) {
-          return Err("duplicate CBOR map key: " + p.0)
+    // Check only after decoding the map, preserving syntax error precedence.
+    if len <= 8 {
+      for j in 1..<len {
+        for i in 0..<j {
+          if entries[i].0 == entries[j].0 {
+            return Err("duplicate CBOR map key: " + entries[j].0)
+          }
         }
-        seen = seen.insert(p.0)
+      }
+    } else {
+      entries = large.iter().collect()
+      if entries.iter().map(fn(p: (String, serde.Value)) { p.0 }).to_sorted_set().len() != len {
+        let mut seen: Set[String] = Set.new()
+        for p in entries {
+          if seen.contains(p.0) {
+            return Err("duplicate CBOR map key: " + p.0)
+          }
+          seen = seen.insert(p.0)
+        }
       }
     }
     return Ok((serde.Object(entries), cur))

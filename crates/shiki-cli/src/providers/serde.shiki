@@ -7,213 +7,76 @@ fn slice(a: Array[Char], start: Int, end: Int) -> String {
   s
 }
 
-fn utf8_width(c: Char) -> Int {
-  let n = c.to_int()
-  if n < 128 { 1 } else if n < 2048 { 2 } else if n < 65536 { 3 } else { 4 }
-}
-
-fn byte_offset(a: Array[Char], idx: Int) -> Int {
-  let mut b = 0
-  for i in 0..<idx { b += utf8_width(a[i]) }
-  b
-}
-
-fn space(a: Array[Char], start: Int) -> Int {
-  let mut i = start
-  while i < a.len() && [' ', '\r', '\n', '\t'].contains(a[i]) { i += 1 }
-  i
-}
-
 fn is_digit(c: Char) -> Bool { c >= '0' && c <= '9' }
 
-fn digits(a: Array[Char], start: Int) -> Int {
-  let mut i = start
-  while i < a.len() && is_digit(a[i]) { i += 1 }
-  i
-}
-
-fn hex_digit(c: Char) -> Option[Int] {
-  let n = c.to_int()
-  if n >= 48 && n <= 57 {
-    Some(n - 48)
-  } else if n >= 65 && n <= 70 {
-    Some(n - 55)
-  } else if n >= 97 && n <= 102 {
-    Some(n - 87)
-  } else {
-    None
+// Offsets throughout the Value parser are UTF-8 byte positions. Share the
+// typed reader's scanners, but keep the Value parser's diagnostic order.
+fn quoted(text: String, start: Int) -> Result[(String, Int), String] {
+  let end = text.byte_len()
+  if start >= end || raw_byte(text, start) != 34 {
+    return Err("expected opening quote")
   }
-}
-
-fn json_byte_err(end_byte: Int, message: String) -> String {
-  "JSON byte " + end_byte.to_string() + ": " + message
-}
-
-fn read_hex4(a: Array[Char], pos: Int, limit: Int, cur_byte: Int) -> Result[(Int, Int, Int), String] {
-  let mut n = 0
-  let mut i = pos
-  let mut b = cur_byte
-  for _ in 0..<4 {
-    if i >= limit {
-      return Err(json_byte_err(b + 1, "invalid unicode escape"))
-    }
-    let c = a[i]
-    let next_b = b + utf8_width(c)
-    match hex_digit(c) {
-      Some(d) => {
-        n = n * 16 + d
-        i += 1
-        b = next_b
-      },
-      None => return Err(json_byte_err(next_b, "invalid unicode escape")),
-    }
+  let first = plain_run(text, start + 1, end)
+  if first < end && raw_byte(text, first) == 34 {
+    return Ok((raw_text(text, start + 1, first), first + 1))
   }
-  Ok((n, i, b))
-}
-
-fn unescape(a: Array[Char], body_start: Int, body_end: Int, base_byte: Int) -> Result[String, String] {
-  let mut out = ""
-  let mut i = body_start
-  let mut b = base_byte
-  while i < body_end {
-    let c = a[i]
-    i += 1
-    b += utf8_width(c)
-    if c == '\\' {
-      if i >= body_end {
-        return Err(json_byte_err(b + 1, "invalid string escape"))
+  // An unterminated string takes precedence over malformed escapes.
+  let mut i = first
+  while i < end {
+    let b = raw_byte(text, i)
+    if b == 34 {
+      if raw_byte(text, first) != 92 {
+        return Err("JSON byte " + (first + 1).to_string() + ": unescaped control character")
       }
-      let e = a[i]
-      i += 1
-      b += utf8_width(e)
-      if e == 'u' {
-        let (raw_code, next_i, next_b) = read_hex4(a, i, body_end, b)?
-        let mut code = raw_code
-        i = next_i
-        b = next_b
-        if code >= 55296 && code <= 56319 {
-          if i >= body_end || a[i] != '\\' {
-            return Err(json_byte_err(b, "missing low surrogate"))
-          }
-          i += 1
-          b += 1
-          if i >= body_end || a[i] != 'u' {
-            return Err(json_byte_err(b, "missing low surrogate"))
-          }
-          i += 1
-          b += 1
-          let (low, low_i, low_b) = read_hex4(a, i, body_end, b)?
-          i = low_i
-          b = low_b
-          if low < 56320 || low > 57343 {
-            return Err(json_byte_err(b, "invalid low surrogate"))
-          }
-          code = 65536 + (code - 55296) * 1024 + (low - 56320)
-        }
-        match Char.from_int(code) {
-          Some(ch) => { out += ch.to_string() },
-          None => return Err(json_byte_err(b, "invalid unicode scalar")),
-        }
-      } else {
-        out += match e {
-          '"' | '\\' | '/' => e.to_string(),
-          'b' => Char.from_int(8).unwrap().to_string(),
-          'f' => Char.from_int(12).unwrap().to_string(),
-          'n' => "\n",
-          'r' => "\r",
-          't' => "\t",
-          _ => return Err(json_byte_err(b, "invalid string escape")),
-        }
-      }
-    } else if c.to_int() < 32 {
-      return Err(json_byte_err(b, "unescaped control character"))
-    } else {
-      out += c.to_string()
+      let cursor = JsonCursor { text, pos: start, end: i + 1, remaining: 0, lenient: false }
+      let (next, value) = j_escaped(cursor, 0, start + 1, first).map_err(j_err)?
+      return Ok((value, next))
     }
-  }
-  Ok(out)
-}
-
-fn quoted(a: Array[Char], start: Int) -> Result[(String, Int), String] {
-  match a.get(start) {
-    Some('"') => (),
-    _ => return Err("expected opening quote"),
-  }
-  let mut i = start + 1
-  let mut plain = true
-  while i < a.len() {
-    let c = a[i]
-    if c == '"' {
-      let s = if plain {
-        slice(a, start + 1, i)
-      } else {
-        unescape(a, start + 1, i, byte_offset(a, start + 1))?
-      }
-      return Ok((s, i + 1))
-    }
-    if c == '\\' {
-      plain = false
-      i += 2
-      continue
-    }
-    if c.to_int() < 32 {
-      plain = false
-    }
-    i += 1
+    i += if b == 92 { 2 } else { 1 }
   }
   Err("unterminated JSON string")
 }
 
-fn literal(a: Array[Char], start: Int, word: String, value: Value, budget: Int) -> Result[(Value, Int, Int), String] {
-  let end = start + word.len()
-  if end <= a.len() && slice(a, start, end) == word {
-    Ok((value, end, budget))
+fn literal(a: String, start: Int, word: String, value: Value, budget: Int) -> Result[(Value, Int, Int), String] {
+  if at_word(a, start, a.byte_len(), word) {
+    Ok((value, start + word.byte_len(), budget))
   } else {
     Err("invalid literal")
   }
 }
 
-fn number(a: Array[Char], start: Int, budget: Int) -> Result[(Value, Int, Int), String] {
+fn number(a: String, start: Int, budget: Int) -> Result[(Value, Int, Int), String] {
+  let len = a.byte_len()
   let mut end = start
-  if a.get(end) == Some('-') {
-    end += 1
-    match a.get(end) {
-      Some(d) if is_digit(d) => (),
-      _ => return Err("invalid JSON number"),
-    }
+  if raw_byte(a, end) == 45 { end += 1 }
+  let first = end
+  end = digit_run(a, end, len)
+  if first == end {
+    return Err("invalid JSON number")
   }
-  if a.get(end) == Some('0') {
-    end += 1
-    match a.get(end) {
-      Some(d) if is_digit(d) => return Err("leading zero in JSON number"),
-      _ => (),
-    }
-  } else {
-    end = digits(a, end)
+  if end > first + 1 && raw_byte(a, first) == 48 {
+    return Err("leading zero in JSON number")
   }
   let mut is_float = false
-  if a.get(end) == Some('.') {
+  if end < len && raw_byte(a, end) == 46 {
+    is_float = true
+    let fraction = end + 1
+    end = digit_run(a, fraction, len)
+    if end == fraction {
+      return Err("invalid fractional JSON number")
+    }
+  }
+  if end < len && (raw_byte(a, end) | 32) == 101 {
     is_float = true
     end += 1
-    match a.get(end) {
-      Some(d) if is_digit(d) => (),
-      _ => return Err("invalid fractional JSON number"),
+    if end < len && (raw_byte(a, end) == 43 || raw_byte(a, end) == 45) { end += 1 }
+    let exponent = end
+    end = digit_run(a, exponent, len)
+    if end == exponent {
+      return Err("invalid exponent in JSON number")
     }
-    end = digits(a, end)
   }
-  if a.get(end) == Some('e') || a.get(end) == Some('E') {
-    is_float = true
-    end += 1
-    if a.get(end) == Some('+') || a.get(end) == Some('-') {
-      end += 1
-    }
-    match a.get(end) {
-      Some(d) if is_digit(d) => (),
-      _ => return Err("invalid exponent in JSON number"),
-    }
-    end = digits(a, end)
-  }
-  let token = slice(a, start, end)
+  let token = raw_text(a, start, end)
   if !is_float {
     if let Some(n) = token.to_int() {
       return Ok((Value.Int(n), end, budget))
@@ -225,83 +88,99 @@ fn number(a: Array[Char], start: Int, budget: Int) -> Result[(Value, Int, Int), 
   }
 }
 
-fn read(a: Array[Char], start: Int, depth: Int, remaining: Int) -> Result[(Value, Int, Int), String] {
+fn read(a: String, start: Int, depth: Int, remaining: Int) -> Result[(Value, Int, Int), String] {
   if depth > 64 {
     return Err("JSON nesting limit exceeded")
   }
-  let first = space(a, start)
-  let c = match a.get(first) {
-    Some(ch) => ch,
-    None => return Err("unexpected end of JSON input"),
+  let len = a.byte_len()
+  let first = skip_ws(a, start, len)
+  if first == len {
+    return Err("unexpected end of JSON input")
   }
+  let c = raw_byte(a, first)
   if remaining == 0 {
     return Err("too many values")
   }
   let mut budget = remaining - 1
-  if c == 'n' {
+  if c == 110 {
     return literal(a, first, "null", Value.Null, budget)
   }
-  if c == 't' {
+  if c == 116 {
     return literal(a, first, "true", Value.Bool(true), budget)
   }
-  if c == 'f' {
+  if c == 102 {
     return literal(a, first, "false", Value.Bool(false), budget)
   }
-  if c == '"' {
+  if c == 34 {
     let (s, end) = quoted(a, first)?
     return Ok((Value.Text(s), end, budget))
   }
-  if c == '[' {
+  if c == 91 {
     let mut items: Array[Value] = []
-    let mut i = space(a, first + 1)
-    if a.get(i) != Some(']') {
+    let mut i = skip_ws(a, first + 1, len)
+    if i == len || raw_byte(a, i) != 93 {
       loop {
         let (v, next, left) = read(a, i, depth + 1, budget)?
         budget = left
         items = items.push(v)
-        i = space(a, next)
-        match a.get(i) {
-          None => return Err("unterminated JSON array"),
-          Some(']') => break,
-          Some(',') => { i += 1 },
-          Some(_) => return Err("expected ',' or ']' in JSON array"),
+        i = skip_ws(a, next, len)
+        if i == len {
+          return Err("unterminated JSON array")
+        }
+        match raw_byte(a, i) {
+          93 => break,
+          44 => { i += 1 },
+          _ => return Err("expected ',' or ']' in JSON array"),
         }
       }
     }
     return Ok((Value.List(items), i + 1, budget))
   }
-  if c == '{' {
+  if c == 123 {
     let mut fields: Array[(String, Value)] = []
-    let mut i = space(a, first + 1)
-    if a.get(i) != Some('}') {
+    let mut i = skip_ws(a, first + 1, len)
+    if i == len || raw_byte(a, i) != 125 {
       loop {
-        let (k, after_key) = quoted(a, space(a, i))?
-        i = space(a, after_key)
-        if a.get(i) != Some(':') {
+        let (k, after_key) = quoted(a, skip_ws(a, i, len))?
+        i = skip_ws(a, after_key, len)
+        if i == len || raw_byte(a, i) != 58 {
           return Err("expected ':' after object key")
         }
         let (v, next, left) = read(a, i + 1, depth + 1, budget)?
         budget = left
         fields = fields.push((k, v))
-        i = space(a, next)
-        match a.get(i) {
-          None => return Err("unterminated JSON object"),
-          Some('}') => break,
-          Some(',') => { i += 1 },
-          Some(_) => return Err("expected ',' or '}' in JSON object"),
+        i = skip_ws(a, next, len)
+        if i == len {
+          return Err("unterminated JSON object")
+        }
+        match raw_byte(a, i) {
+          125 => break,
+          44 => { i += 1 },
+          _ => return Err("expected ',' or '}' in JSON object"),
         }
       }
-      let mut seen: Set[String] = Set.new()
-      for pair in fields {
-        if seen.contains(pair.0) {
-          return Err("duplicate JSON object key: " + pair.0)
+      // Check only after the closing brace so syntax errors still win.
+      if fields.len() <= 8 {
+        for j in 1..<fields.len() {
+          for k in 0..<j {
+            if fields[k].0 == fields[j].0 {
+              return Err("duplicate JSON object key: " + fields[j].0)
+            }
+          }
         }
-        seen = seen.insert(pair.0)
+      } else {
+        let mut seen: Set[String] = Set.new()
+        for pair in fields {
+          if seen.contains(pair.0) {
+            return Err("duplicate JSON object key: " + pair.0)
+          }
+          seen = seen.insert(pair.0)
+        }
       }
     }
     return Ok((Value.Object(fields), i + 1, budget))
   }
-  if c == '-' || is_digit(c) {
+  if c == 45 || (c >= 48 && c <= 57) {
     return number(a, first, budget)
   }
   Err("unexpected character in JSON input")
@@ -311,9 +190,8 @@ pub fn native_parse(text: String) -> Result[Value, String] {
   if text.byte_len() > 16777216 {
     return Err("JSON input exceeds 16 MiB")
   }
-  let a: Array[Char] = text.chars().collect()
-  let (v, end, _) = read(a, 0, 0, 1048576)?
-  if space(a, end) != a.len() {
+  let (v, end, _) = read(text, 0, 0, 1048576)?
+  if skip_ws(text, end, text.byte_len()) != text.byte_len() {
     return Err("trailing characters after JSON value")
   }
   Ok(v)
@@ -661,12 +539,17 @@ fn escape_error(text: String, p: Int, end: Int, rem: Int) -> (Int, Int, String) 
   }
 }
 
-// The byte after a string with escapes, and its value: `start` is after the
-// quote and `first` at a backslash.
+// Return the packed reader state after the closing quote and the decoded
+// value. With rem = 0 the state is just the byte offset for the Value parser.
+// `start` is after the opening quote and `first` at a backslash.
 fn j_escaped(c: JsonCursor, rem: Int, start: Int, first: Int) -> Result[(Int, String), (Int, Int, String)] {
   let text = c.text
   let end = c.end
   let mut out = raw_text(text, start, first)
+  // Accumulate at most four escapes per piece. Only longer strings need
+  // an array, and each piece is copied a bounded number of times.
+  let mut pieces: Option[Array[String]] = None
+  let mut left = 4
   let mut p = first
   loop {
     p += 1
@@ -696,10 +579,17 @@ fn j_escaped(c: JsonCursor, rem: Int, start: Int, first: Int) -> Result[(Int, St
     }
     let b = raw_byte(text, p)
     if b == 34 {
-      return Ok((p + 1, out))
+      if let Some(xs) = pieces { out = xs.push(out).join("") }
+      return Ok((rem * ONE + p + 1, out))
     }
     if b != 92 {
       return Err((p + 1, rem, "unescaped control character"))
+    }
+    left -= 1
+    if left == 0 {
+      pieces = Some(match pieces { None => [out], Some(xs) => xs.push(out) })
+      out = ""
+      left = 4
     }
   }
 }
@@ -716,7 +606,7 @@ fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String
   }
   if b == 92 {
     let (after, s) = j_escaped(c, c.remaining, c.pos, stop)?
-    return Ok((JsonCursor { pos: after, ..c }, s))
+    return Ok((JsonCursor { pos: after & POS, ..c }, s))
   }
   Err((stop + 1, c.remaining, "unescaped control character"))
 }
@@ -1196,8 +1086,7 @@ fn jx_string(c: JsonCursor, st: Int) -> Result[(Int, String), (Int, Int, String)
   if start < c.end && raw_byte(c.text, start) == 34 {
     let stop = plain_run(c.text, start + 1, c.end)
     if stop < c.end && raw_byte(c.text, stop) == 92 {
-      let (after, s) = j_escaped(c, next >> 25, start + 1, stop)?
-      return Ok((next - start + after, s))
+      return j_escaped(c, next >> 25, start + 1, stop)
     }
   }
   jx_quoted(c, next)
