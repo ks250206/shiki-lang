@@ -4,7 +4,8 @@
 enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64, SEQ_SPLIT, SEQ_REPLACE,
        SEQ_FFT, SEQ_IFFT, SEQ_RFFT, SEQ_IRFFT, SEQ_SORT_BY, SEQ_PAR_MAP, SEQ_PAR_PARTIALS,
-       SEQ_PACK_INT, SEQ_PACK_REAL, SEQ_UNPACK_INT, SEQ_UNPACK_REAL };
+       SEQ_PACK_INT, SEQ_PACK_REAL, SEQ_UNPACK_INT, SEQ_UNPACK_REAL,
+       SEQ_IS_MATCH, SEQ_FIND, SEQ_FIND_ALL, SEQ_REPLACE_ALL };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -706,20 +707,22 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
     SeqKey *block = rt_malloc(f->counts, 2*n*sizeof(SeqKey));
     if (!block) goto oom;
     SeqKey *src = block, *tmp = block + n;
-    // Only a proven, pure subtraction (native_codegen/sequence.rs) can
-    // skip calls. A zero limit requires polling at each logical entry.
-    size_t column = (size_t)r[1].word;
-    if (column && ctx->depth < ctx->limit) {
+    // See native_codegen/sequence.rs. A zero limit requires polling at
+    // every logical entry. Complementing keys reverses order, not ties.
+    uint64_t spec = ctx->depth < ctx->limit ? (uint64_t)r[1].word : 0;
+    size_t column = (uint32_t)spec;
+    int descending = (spec >> 32) & 1, checked = (spec >> 33) & 1, text = (spec >> 34) & 1;
+    if (column && !text) {
       uint64_t lo = UINT64_MAX, hi = 0;
       for (size_t i = 0; i < n; ++i) {
         Slot item = logical_field(xs, i);
         Slot value = column == 1 ? item : logical_field(item, column - 2);
         uint64_t key = seq_key(value.word, 0);
-        src[i] = (SeqKey){key, i};
+        src[i] = (SeqKey){descending ? ~key : key, i};
         if (key < lo) lo = key;
         if (key > hi) hi = key;
       }
-      if (hi - lo <= INT64_MAX) {
+      if (!checked || hi - lo <= INT64_MAX) {
         SeqKey *order = seq_radix(f->counts, src, tmp, n);
         if (seq_permute(f, s, xs, order, block) < 0) goto oom;
         return 0;
@@ -736,8 +739,18 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
         while (l < mid && j < end) {
           r[1] = borrow_slot(logical_field(xs, src[l].at));
           r[2] = borrow_slot(logical_field(xs, src[j].at));
-          U status = callback(ctx, f, (const Site *)&call, NULL, f->counts);
-          if (status) { free(block); return status; }
+          if (text) {
+            Slot a = r[1], b = r[2];
+            if (column != 1) {
+              a = logical_field(a, column - 2);
+              b = logical_field(b, column - 2);
+            }
+            if (!value_compare(f->counts, a, b, 1, &r->word)) { free(block); goto oom; }
+            if (descending) r->word = -r->word;
+          } else {
+            U status = callback(ctx, f, (const Site *)&call, NULL, f->counts);
+            if (status) { free(block); return status; }
+          }
           tmp[k++].at = r->word <= 0 ? src[l++].at : src[j++].at;
         }
         while (l < mid) tmp[k++].at = src[l++].at;
@@ -799,12 +812,93 @@ oom:
 }
 #endif
 
+#ifdef SHIKI_REGEX_NATIVE
+// Only AOT objects using std.regex and a matching provider archive include
+// this entry. No pointers into the reply may survive shiki_provider_v1_free.
+static U seq_regex(Context *ctx, Frame *f, const Site *s, U op) {
+#ifdef SHIKI_STREAMS
+  typedef ShikiProviderInput Input;
+#else
+  typedef struct { const void *data; size_t len; } Input;
+#endif
+  extern U shiki_regex_native(const Input *, size_t, ProviderBuffer *);
+  static const char *const names[] = {"is_match", "find", "find_all", "replace_all"};
+  const char *name = names[op - SEQ_IS_MATCH];
+  if (s->n != (op == SEQ_REPLACE_ALL ? 3u : 2u)) return SIMD_FALLBACK;
+  Input args[4] = {{(const void *)name, strlen(name)}};
+  for (U i = 0; i < s->n; ++i) {
+    Slot v = f->slots[s->ids[i]];
+    if (v.kind != TEXT) return SIMD_FALLBACK;
+    args[i + 1] = (Input){v.ptr, v.u.len};
+  }
+  ProviderBuffer reply = {0};
+  // Let the original facade retrieve exact diagnostics on the cold path.
+  if (shiki_regex_native(args, s->n + 1, &reply)) return SIMD_FALLBACK;
+  Slot text = f->slots[s->ids[1]], result = {0};
+  U status = 0;
+  if (op == SEQ_IS_MATCH) {
+    result = (Slot){.kind = INLINE, .inner = BOOLEAN, .ptr = "Ok", .u.payload = reply.data[0]};
+  } else if (op == SEQ_REPLACE_ALL) {
+    Slot raw = {.kind = TEXT, .ptr = reply.data, .u.len = reply.len};
+    if (!copy_text_part(f, raw, &result)) goto oom;
+    result.inner = TEXT;
+    result.kind = NICHE_OK;
+  } else {
+    // Native-endian u32 pairs from pattern.rs, already on UTF-8 boundaries.
+    size_t count = reply.len / 8;
+    Header *h = NULL;
+    if (op == SEQ_FIND_ALL) {
+      Desc d;
+      if (!element_desc(text, &d)) { status = SIMD_FALLBACK; goto done; }
+      h = new_elements(f, d, count);
+      if (!h) goto oom;
+    } else {
+      result.kind = NICHE_OPT;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      uint32_t span[2];
+      memcpy(span, reply.data + 8*i, 8);
+      Slot part;
+      if (!text_part(f, text, span[0], span[1], &part)) {
+        if (h) { Slot partial = array_view(h); release(f, &partial); }
+        goto oom;
+      }
+      if (h) {
+        ((View *)h->fields)[h->len++] = (View){part.owner, part.ptr, part.u.len};
+      } else {
+        result = part;
+        result.kind = NICHE_OPT;
+        result.inner = TEXT;
+      }
+    }
+    if (!h) {
+      // Nested Option payloads require a boxed outer Result.
+      status = boxed_result(ctx, f, s, result, 0);
+      goto done;
+    }
+    result = array_view(h);
+    result.inner = ARRAY;
+    result.kind = NICHE_OK;
+  }
+  f->slots[s->dst] = result;
+  goto done;
+oom:
+  status = report(ctx, s, 7, "allocation failed");
+done:
+  shiki_provider_v1_free(&reply);
+  return status;
+}
+#endif
+
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   if (!s->n) return SIMD_FALLBACK;
   Slot a = f->slots[s->ids[0]];
   size_t n;
   int ok = 0;
 #ifdef SHIKI_PROVIDERS
+#ifdef SHIKI_REGEX_NATIVE
+  if (op >= SEQ_IS_MATCH && op <= SEQ_REPLACE_ALL) return seq_regex(ctx, f, s, op);
+#endif
   // The wire is always little endian. Read logical lanes (including
   // sliced and narrow arrays), never the representation of a Slot.
   if (op == SEQ_PACK_INT || op == SEQ_PACK_REAL) {

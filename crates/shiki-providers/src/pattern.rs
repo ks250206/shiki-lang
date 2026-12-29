@@ -372,6 +372,10 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
 }
 
 fn run_result(op: &str, args: &[&[u8]]) -> Result<Vec<u8>, String> {
+    execute(op, args, false)
+}
+
+pub(super) fn execute(op: &str, args: &[&[u8]], native: bool) -> Result<Vec<u8>, String> {
     let [pattern, rest @ ..] = args else {
         return Err(format!("pattern.{op} failed"));
     };
@@ -424,6 +428,21 @@ fn run_result(op: &str, args: &[&[u8]]) -> Result<Vec<u8>, String> {
             let s = text(subject).ok_or_else(|| "invalid UTF-8".to_string())?;
             match op {
                 "is_match" => Ok(vec![re.is_match(s) as u8]),
+                "find" | "find_all" if native => {
+                    // The 16 MiB input limit bounds both offsets. No match
+                    // returns zero pairs, distinct from one empty match.
+                    let mut out = Vec::new();
+                    let limit = if op == "find" { 1 } else { MATCHES + 1 };
+                    for (i, m) in re.find_iter(s).take(limit).enumerate() {
+                        if i >= MATCHES {
+                            return Err("regex match limit exceeded".into());
+                        }
+                        for offset in span(m) {
+                            out.extend_from_slice(&(offset as u32).to_ne_bytes());
+                        }
+                    }
+                    Ok(out)
+                }
                 "find" => serde_json::to_vec(&re.find(s).map(span)).map_err(|e| e.to_string()),
                 "find_all" => {
                     let mut out = vec![b'['];

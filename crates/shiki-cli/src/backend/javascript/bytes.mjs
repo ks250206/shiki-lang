@@ -135,7 +135,7 @@ function encodeLegacy(windows, text) {
   return out;
 }
 // IEEE 754 encodings for std.bytes, std.msgpack and std.protobuf. The
-// checks and messages match the Rust runtime: only finite values cross.
+// checks and messages match the Rust runtime, including finite overflow.
 function floatBytes(op, value, span) {
   const ok = x => variant("Ok", [x], span);
   const err = s => variant("Err", [s], span);
@@ -145,15 +145,20 @@ function floatBytes(op, value, span) {
   try {
     if (op.includes("_to_")) {
       if (typeof value !== "number") return err("expected F64");
-      const view = new DataView(new ArrayBuffer(size));
+      // Reuse the bit-cast scratch space. Only copied integers escape.
+      const view = totalBits;
       // NaN is written as the canonical quiet NaN, as on the other targets.
-      if (Number.isNaN(value)) view.setUint32(little ? size - 4 : 0, wide ? 0x7ff80000 : 0x7fc00000, little);
-      else if (wide) view.setFloat64(0, value, little);
+      if (Number.isNaN(value)) {
+        if (wide) view.setBigUint64(0, 0x7ff8000000000000n, little);
+        else view.setUint32(0, 0x7fc00000, little);
+      } else if (wide) view.setFloat64(0, value, little);
       else {
         if (Number.isFinite(value) && !Number.isFinite(Math.fround(value))) return err("float overflows F32");
         view.setFloat32(0, value, little);
       }
-      return ok(byteArray(new Uint8Array(view.buffer), span));
+      const result = new Array(size);
+      for (let i = 0; i < size; i++) result[i] = BigInt(view.getUint8(i));
+      return ok(array(result, span));
     }
     const bytes = checkedBytes(value);
     if (bytes.length !== size) return err(wide ? "expected 8 bytes for F64" : "expected 4 bytes for F32");

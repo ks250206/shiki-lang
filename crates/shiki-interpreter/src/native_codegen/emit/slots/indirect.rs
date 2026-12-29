@@ -21,8 +21,6 @@ pub(super) fn leaf(
     // escape, including through an edge, return, or an unwind handler.
     let pinned = |v: ValueId| {
         f.lifted == Some(LiftedKind::Lambda)
-            && f.blocks.len() == 1
-            && f.blocks[0].unwind.is_none()
             && f.blocks[0].params.iter().skip(1).any(|d| d.id == v)
             && matches!(plan.values[&v], Repr::BoxedAdt | Repr::Array | Repr::String)
     };
@@ -40,7 +38,8 @@ pub(super) fn leaf(
     }
     f.blocks.iter().zip(&plan.blocks).all(|(b, bp)| {
         let exit = &b.terminator.as_ref().unwrap().kind;
-        matches!(exit, Exit::Jump(_) | Exit::Branch { .. } | Exit::Return(_))
+        b.unwind.is_none()
+            && matches!(exit, Exit::Jump(_) | Exit::Branch { .. } | Exit::Return(_))
             && ir::seq::exit_uses(exit)
                 .iter()
                 .all(|v| *v != env && !pinned(*v))

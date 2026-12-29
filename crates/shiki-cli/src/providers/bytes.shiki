@@ -32,15 +32,6 @@ pub fn to_windows1252(text: String) -> Result[Array[Int], String] { wire.call("b
 // outside 0..255 already has its own message.
 fn named(message: String, cause: String) -> String { if message.starts_with("binary.") { cause } else { message } }
 
-fn real(text: String) -> Result[F64, String] {
-  match text {
-    "NaN" => Ok(0.0 / 0.0),
-    "inf" => Ok(1.0 / 0.0),
-    "-inf" => Ok(-1.0 / 0.0),
-    _ => text.to_f64().ok_or("invalid float"),
-  }
-}
-
 pub fn from_hex(text: String) -> Result[Array[Int], String] {
   let data = wire.utf8(text)
   if data.len() % 2 != 0 {
@@ -370,41 +361,7 @@ pub fn i64_from_le(data: Array[Int]) -> Result[Int, String] {
   Ok(acc)
 }
 
-pub fn f32_to_be(value: F64) -> Result[Array[Int], String] {
-  wire.call("binary", "encode", [wire.utf8("f32be"), wire.utf8(value.to_string())]).map_err(fn(m: String) { named(m, "float overflows F32") })
-}
-
-pub fn f32_from_be(data: Array[Int]) -> Result[F64, String] {
-  let value = wire.text("binary", "decode", [wire.utf8("f32be"), data])?
-  real(value)
-}
-
-pub fn f32_to_le(value: F64) -> Result[Array[Int], String] {
-  wire.call("binary", "encode", [wire.utf8("f32le"), wire.utf8(value.to_string())]).map_err(fn(m: String) { named(m, "float overflows F32") })
-}
-
-pub fn f32_from_le(data: Array[Int]) -> Result[F64, String] {
-  let value = wire.text("binary", "decode", [wire.utf8("f32le"), data])?
-  real(value)
-}
-
-pub fn f64_to_be(value: F64) -> Result[Array[Int], String] {
-  wire.call("binary", "encode", [wire.utf8("f64be"), wire.utf8(value.to_string())])
-}
-
-pub fn f64_from_be(data: Array[Int]) -> Result[F64, String] {
-  let value = wire.text("binary", "decode", [wire.utf8("f64be"), data])?
-  real(value)
-}
-
-pub fn f64_to_le(value: F64) -> Result[Array[Int], String] {
-  wire.call("binary", "encode", [wire.utf8("f64le"), wire.utf8(value.to_string())])
-}
-
-pub fn f64_from_le(data: Array[Int]) -> Result[F64, String] {
-  let value = wire.text("binary", "decode", [wire.utf8("f64le"), data])?
-  real(value)
-}
+// Float conversions are shared with the Stage 0 WasmGC prelude (float_bytes.shiki).
 
 // Byte arrays move between the Array[Int] of std.bytes, std.fs and HTTP
 // bodies and the Array[U8] of @packet and @bitfield code (ADR 0207).
