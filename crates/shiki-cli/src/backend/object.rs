@@ -207,7 +207,7 @@ pub(super) fn publish(
         let mut archives = vec![];
         let rt = if let Some(mut prefix) = seed {
             if parallel {
-                prefix.push_str("#define SHIKI_PARALLEL 1\n");
+                prefix.insert_str(0, "#define SHIKI_PARALLEL 1\n");
             }
             runtime(dir.path(), &cc, &prefix, bench)?
         } else {
