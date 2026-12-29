@@ -1489,6 +1489,15 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
   if unsigned(cx, source) {
     return unsigned_binary(cx, s, at, t, op, a, b)
   }
+  if cx.p.table.wasm && !cx.p.table.library {
+    if let types.Ty.TyFixed(w) = source && shapes.limits(w).is_some() {
+      match op {
+        "+" | "-" | "*" | ">>" | "<<" => return narrow_binary(cx, s, at, w, op, a, b),
+        "&" | "|" | "^" => return binary(cx, s, at, t, op, a, b),
+        _ => {},
+      }
+    }
+  }
   if let Some(w) = carried_width(cx, source) {
     // Comparisons and bitwise operators already have the right meaning on
     // zero- or sign-extended operands. In particular &, | and ^ preserve
@@ -10880,7 +10889,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // whose storage and field have different widths. The generated
     // from_bits function has already shifted and masked to a field whose
     // declared size fits its unsigned type. All three widths share Int.
-    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && cx.p.table.native.numbers && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
+    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && (cx.p.table.native.numbers || cx.p.table.wasm) && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
       let conversion = cx.arena[c[0]]
       if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
         let input = conversion.children[0]
@@ -10892,6 +10901,61 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         } else if ["to_u8", "to_u16", "to_u32"].contains(m.text) {
           return expr(cx, initial, input)
+        }
+      }
+    },
+    // A conversion whose Option escapes must still return None outside
+    // the representable range. Only the method on Int has this carrier.
+    ExprKind.Method(n) if c.len() == 1 && n.text.starts_with("to_") && (cx.p.table.native.numbers || cx.p.table.wasm) && !cx.p.table.library && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      if let types.Ty.TyOption(types.Ty.TyFixed(w)) = inferred(cx, id)? && n.text == "to_" + w.to_lower() && inferred(cx, c[0])? == types.Ty.TyInt {
+        if let Some((lo, hi, _)) = shapes.limits(w) {
+          let (s, x) = expr(cx, initial, c[0])?
+          if s.current < 0 {
+            return Ok((s, x))
+          }
+          let ty = mono.close(cx.p, inferred(cx, id)?, at)?
+          let (s, m) = merge(s, at, ty)
+          let (s, min) = number(s, at, lo)
+          let (s, max) = number(s, at, hi)
+          let bad = s.blocks.len()
+          let mut state = cfg.block(s, at, [])
+          for test in [Op.Compare("le", min, x), Op.Compare("le", x, max)] {
+            let (next, ok) = cfg.emit(state, at, Ty.Bool, test)
+            let yes = next.blocks.len()
+            let end = cfg.finish(cfg.block(next, at, []), at, Exit.Branch(ok, cfg.plain(yes), cfg.plain(bad)))
+            state = State { current: yes, ..end }
+          }
+          let (s, some) = emit(cx, state, at, ty, Op.Variant(1, [x]))?
+          let (s, none) = emit(cx, State { current: bad, ..supply(s, at, m, some) }, at, ty, Op.Variant(0, []))?
+          return Ok(merged(supply(s, at, m, none), m))
+        }
+      }
+    },
+    // Fuse only the builtin conversion immediately consumed by unwrap.
+    // Keep its original trap site and evaluate the receiver exactly once.
+    ExprKind.Method(n) if n.text == "unwrap" && c.len() == 1 && (cx.p.table.native.numbers || cx.p.table.wasm) && !cx.p.table.library => {
+      let conversion = cx.arena[c[0]]
+      if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind && conversion.children.len() == 1 && m.text.starts_with("to_") && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, m.span))) {
+        let input = conversion.children[0]
+        let source = inferred(cx, input)?
+        if let types.Ty.TyFixed(w) = source && shapes.limits(w).is_some() && m.text == "to_int" {
+          return expr(cx, initial, input)
+        }
+        if source == types.Ty.TyInt {
+          if let types.Ty.TyFixed(w) = inferred(cx, id)? && m.text == "to_" + w.to_lower() {
+            if let Some((lo, hi, _)) = shapes.limits(w) {
+              let (s, x) = expr(cx, initial, input)?
+              if s.current < 0 {
+                return Ok((s, x))
+              }
+              let (s, min) = number(s, at, lo)
+              let (s, max) = number(s, at, hi)
+              let (s, low) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", x, min))
+              let s = trap_if(cx, s, at, low, "SHK-R003", "called unwrap on None")?
+              let (s, high) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", x, max))
+              return Ok((trap_if(cx, s, at, high, "SHK-R003", "called unwrap on None")?, x))
+            }
+          }
         }
       }
     },

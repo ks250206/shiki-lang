@@ -2,7 +2,8 @@
    (ADR 0282). `native_codegen/sequence.rs` selects them at function entry
    by name; SIMD_FALLBACK runs the verified Core body instead. */
 enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
-       SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64 };
+       SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64, SEQ_PACK_INT, SEQ_PACK_REAL,
+       SEQ_UNPACK_INT, SEQ_UNPACK_REAL };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -447,6 +448,53 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   Slot a = f->slots[s->ids[0]];
   size_t n;
   int ok = 0;
+#ifdef SHIKI_PROVIDERS
+  // The wire is always little endian. Read logical lanes (including
+  // sliced and narrow arrays), never the representation of a Slot.
+  if (op == SEQ_PACK_INT || op == SEQ_PACK_REAL) {
+    if (s->n != 1 || (a.kind != ARRAY && a.kind != BYTE_ARRAY) ||
+        a.u.len > INT32_MAX / 8 || f->chunk->tape) return SIMD_FALLBACK;
+    size_t bytes = a.u.len * 8;
+    Header *h = allocate_text(f, bytes);
+    if (!h) return report(ctx, s, 7, "allocation failed");
+    unsigned char *dst = (unsigned char *)h->fields;
+    for (size_t i = 0; i < a.u.len; ++i) {
+      Slot value = op == SEQ_PACK_REAL && real_storage(a) ? real_at(a, i) : array_item(a, i);
+      uint64_t v = (uint64_t)value.word;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      memcpy(dst, &v, sizeof v);
+      dst += sizeof v;
+#else
+      for (unsigned j = 0; j < 8; ++j) *dst++ = (unsigned char)(v >> (8 * j));
+#endif
+    }
+    f->slots[s->dst] = (Slot){.kind = BYTE_ARRAY, .owner = h, .ptr = h->fields, .u.len = bytes};
+    return 0;
+  }
+  if (op == SEQ_UNPACK_INT || op == SEQ_UNPACK_REAL) {
+    if (s->n != 3 || a.kind != BYTE_ARRAY || f->chunk->tape) return SIMD_FALLBACK;
+    uint64_t start = (uint64_t)f->slots[s->ids[1]].word;
+    uint64_t end = (uint64_t)f->slots[s->ids[2]].word;
+    if (end > a.u.len || start >= end || (end - start) % 8) return SIMD_FALLBACK;
+    n = (end - start) / 8;
+    Header *h = simd_packed(f, n, 8, op == SEQ_UNPACK_REAL ? wide_lanes : int_lanes);
+    if (!h) return report(ctx, s, 7, "allocation failed");
+    const unsigned char *src = (const unsigned char *)a.ptr + start;
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t bits = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      memcpy(&bits, src, sizeof bits);
+      src += sizeof bits;
+#else
+      for (unsigned j = 0; j < 8; ++j) bits |= (uint64_t)*src++ << (8 * j);
+#endif
+      if (op == SEQ_UNPACK_REAL) put_wide_word(h->fields, i, (int64_t)bits);
+      else ((int64_t *)h->fields)[i] = (int64_t)bits;
+    }
+    simd_array(f, s, h, n);
+    return 0;
+  }
+#endif
   if (op == SEQ_PARSE_F64 && a.kind == TEXT) {
 #ifdef SHIKI_COMPILER_NUMBERS
     // The bootstrap host owns numeric conversions. Use its portable hooks.

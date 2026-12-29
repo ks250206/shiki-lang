@@ -732,7 +732,11 @@ pub fn result_err[T, E](r: Result[T, E]) -> Option[E] { match r { Ok(_) => None,
 pub fn result_unwrap[T, E](r: Result[T, E]) -> WgOr[T] {
   match r {
     Ok(x) => WgOk(x),
-    Err(_) => WgFail("SHK-R003 called unwrap on " + preview(intrinsic_value_text(r))),
+    // Keep formatting on the cold arm so successful calls need only the payload.
+    Err(e) => {
+      let failed: Result[T, E] = Err(e)
+      WgFail("SHK-R003 called unwrap on " + preview(intrinsic_value_text(failed)))
+    },
   }
 }
 

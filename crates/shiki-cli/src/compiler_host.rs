@@ -810,7 +810,20 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             })
         }
         "std.crypto" => include_str!("providers/crypto.shiki"),
-        "std.exact" => include_str!("providers/exact.shiki"),
+        "std.exact" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let common = shiki_interpreter::standard_module(key)
+                    .unwrap()
+                    .split_once("// Begin shared binary64 interval arithmetic.\n")
+                    .unwrap()
+                    .1
+                    .split_once("// End shared binary64 interval arithmetic.")
+                    .unwrap()
+                    .0;
+                format!("{}\n{common}", include_str!("providers/exact.shiki"))
+            })
+        }
         "std.hash" => patched!(
             key,
             "import std.science\nimport std.wire\n",

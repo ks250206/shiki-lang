@@ -300,6 +300,11 @@ fn put_text(start: Out, t: String) -> Out {
     let e = inner(t)
     o = put_text(o, e)
     let k = mangled(e)
+    if e == "i" || e == "f" {
+      let bits = if e == "i" { "v[i]" } else { "intrinsic_compute_bits(v[i])" }
+      let text = "\nfn std_size_" + m + "(v: " + ty + ") -> Int { 8 + 8 * v.len() }\nfn std_put_" + m + "(out: Array[Int], at: Int, v: " + ty + ") -> Array[Int] {\n  let mut p = std_put_i(out, at, v.len())\n  for i in 0..<v.len() { p = std_put_i(p, at + 8 + 8 * i, " + bits + ") }\n  p\n}\n"
+      return Out { text: o.text + text, ..o }
+    }
     let text = "\nfn std_size_" + m + "(v: " + ty + ") -> Int {\n  let mut n = 8\n  for i in 0..<v.len() { n += std_size_" + k + "(v[i]) }\n  n\n}\nfn std_put_" + m + "(out: Array[Int], at: Int, v: " + ty + ") -> Array[Int] {\n  let mut p = std_put_i(out, at, v.len())\n  let mut n = at + 8\n  for i in 0..<v.len() {\n    p = std_put_" + k + "(p, n, v[i])\n    n += std_size_" + k + "(v[i])\n  }\n  p\n}\n"
     return Out { text: o.text + text, ..o }
   }
@@ -326,6 +331,12 @@ fn get_text(start: Out, t: String) -> Out {
     let e = inner(t)
     o = get_text(o, e)
     let k = mangled(e)
+    if e == "i" || e == "f" {
+      let zero = if e == "i" { "0" } else { "0.0" }
+      let item = if e == "i" { "bits" } else { "intrinsic_compute_from_bits(bits)" }
+      let text = head + "  let n = std_read_word(r, at)\n  let mut out = std_filled(n, " + zero + ")\n  for i in 0..<n {\n    let bits = std_read_word(r, at + 8 + 8 * i)\n    out = std_write(out, i, " + item + ")\n  }\n  (out, at + 8 + 8 * n)\n}\n"
+      return Out { text: o.text + text, ..o }
+    }
     let text = head + "  let n = std_get_i(r, at).0\n  if n == 0 { return ([], at + 8) }\n  let (first, start) = std_get_" + k + "(r, at + 8)\n  let mut out = std_filled(n, first)\n  let mut next = start\n  for i in 1..<n {\n    let (v, end) = std_get_" + k + "(r, next)\n    out = std_write(out, i, v)\n    next = end\n  }\n  (out, next)\n}\n"
     return Out { text: o.text + text, ..o }
   }
@@ -445,12 +456,13 @@ fn std_put_y(out: Array[Int], at: Int, v: Array[Int]) -> Array[Int] {
   p
 }
 
-fn std_get_i(r: Array[Int], at: Int) -> (Int, Int) {
+fn std_read_word(r: Array[Int], at: Int) -> Int {
   let mut n = 0
   for k in 0..<8 { n = n << 8 | r[at + 7 - k] }
-  (n, at + 8)
+  n
 }
-fn std_get_f(r: Array[Int], at: Int) -> (F64, Int) { (intrinsic_compute_from_bits(std_get_i(r, at).0), at + 8) }
+fn std_get_i(r: Array[Int], at: Int) -> (Int, Int) { (std_read_word(r, at), at + 8) }
+fn std_get_f(r: Array[Int], at: Int) -> (F64, Int) { (intrinsic_compute_from_bits(std_read_word(r, at)), at + 8) }
 fn std_get_b(r: Array[Int], at: Int) -> (Bool, Int) { (r[at] != 0, at + 1) }
 fn std_get_y(r: Array[Int], at: Int) -> (Array[Int], Int) {
   let n = std_get_i(r, at).0

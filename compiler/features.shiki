@@ -111,7 +111,8 @@ pub fn wasm() -> Features {
 // Synchronous JS Core: user effect handlers, effect-polymorphic callbacks,
 // and trait/generic member calls.
 pub fn js() -> Features {
-  portable(Language { effect_rows: true, members: true, ..language(false) })
+  let base = portable(Language { effect_rows: true, members: true, records: true, ..language(false) })
+  Features { native: Native { numbers: true, ..base.native }, ..base }
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
