@@ -276,7 +276,9 @@ fn find_from(s: String, p: String, from: Int) -> Int {
     while j < m && intrinsic_str_byte(s, i + j) == intrinsic_str_byte(p, j) {
       j += 1
     }
-    if j == m { return i }
+    if j == m {
+      return i
+    }
     i += 1
   }
   -1
@@ -320,7 +322,9 @@ fn char_offset(s: String, k: Int) -> Int {
   let mut i = 0
   let mut c = 0
   while i < n {
-    if c == k { return i }
+    if c == k {
+      return i
+    }
     i = next_boundary(s, i)
     c += 1
   }
@@ -506,7 +510,9 @@ fn trimmed_end(s: String, floor: Int) -> Int {
   while end > floor {
     let mut i = end - 1
     while continuation(intrinsic_str_byte(s, i)) { i -= 1 }
-    if !space_at(s, i) { return end }
+    if !space_at(s, i) {
+      return end
+    }
     end = i
   }
   end
@@ -550,13 +556,21 @@ pub fn string_get(s: String, k: Int) -> Option[Char] {
 }
 
 pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {
-  if start < 0 || end < start {
-    None
-  } else {
-    let a = char_offset(s, start)
-    let b = char_offset(s, end)
-    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }
+  if start < 0 || end < start || end > s.byte_len() {
+    return None
   }
+  let a = char_offset(s, start)
+  if a < 0 {
+    return None
+  }
+  let mut b = a
+  for _ in start..<end {
+    if b == s.byte_len() {
+      return None
+    }
+    b = next_boundary(s, b)
+  }
+  Some(slice(s, a, b))
 }
 
 pub fn string_repeat(s: String, n: Int) -> WgOr[String] {
@@ -582,7 +596,9 @@ pub fn string_reverse(s: String) -> String {
 
 pub fn string_is_ascii(s: String) -> Bool {
   for i in 0..<s.byte_len() {
-    if intrinsic_str_byte(s, i) >= 128 { return false }
+    if intrinsic_str_byte(s, i) >= 128 {
+      return false
+    }
   }
   true
 }
@@ -591,7 +607,9 @@ pub fn string_is_ascii(s: String) -> Bool {
 pub fn string_to_int(s: String) -> Option[Int] { int_parse_radix(s, 10) }
 
 pub fn int_to_string_radix(n: Int, radix: Int) -> WgOr[String] {
-  if radix < 2 || radix > 36 { return WgFail("SHK-R007 invalid radix: expected 2..=36") }
+  if radix < 2 || radix > 36 {
+    return WgFail("SHK-R007 invalid radix: expected 2..=36")
+  }
   let mut rest = if n > 0 { 0 - n } else { n }
   let mut out = ""
   loop {
@@ -604,19 +622,29 @@ pub fn int_to_string_radix(n: Int, radix: Int) -> WgOr[String] {
 }
 
 pub fn int_parse_radix(s: String, radix: Int) -> Option[Int] {
-  if radix < 2 || radix > 36 { return None }
+  if radix < 2 || radix > 36 {
+    return None
+  }
   let n = s.byte_len()
-  if n == 0 { return None }
+  if n == 0 {
+    return None
+  }
   let first = intrinsic_str_byte(s, 0)
   let negative = first == 45
   let start = if first == 45 || first == 43 { 1 } else { 0 }
-  if start == n { return None }
+  if start == n {
+    return None
+  }
   let mut value = 0
   for i in start..<n {
     let d = radix_digit(intrinsic_char_from(intrinsic_str_byte(s, i)))
-    if d >= radix { return None }
+    if d >= radix {
+      return None
+    }
     // Accumulate negatively so that Int.MIN fits.
-    if value < (-9223372036854775807 - 1 + d) / radix { return None }
+    if value < (-9223372036854775807 - 1 + d) / radix {
+      return None
+    }
     value = value * radix - d
   }
   if negative {
@@ -640,9 +668,13 @@ pub fn string_to_f64(s: String) -> Option[F64] {
 // The fill repeats from its start and stops at the width. A Char fill is
 // passed as its text. The limit covers a string which needs no fill.
 fn padding(s: String, width: Int, fill: String) -> WgOr[String] {
-  if width < 0 || width > 1048576 || s.byte_len() > 1048576 { return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB") }
+  if width < 0 || width > 1048576 || s.byte_len() > 1048576 {
+    return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
+  }
   let missing = width - s.len()
-  if missing <= 0 || fill.byte_len() == 0 { return WgOk("") }
+  if missing <= 0 || fill.byte_len() == 0 {
+    return WgOk("")
+  }
   let n = fill.len()
   let mut count = missing / n
   // The part of the fill which completes the width. Check the limit before
@@ -834,14 +866,18 @@ pub fn array_is_empty[T](xs: Array[T]) -> Bool { xs.len() == 0 }
 
 pub fn array_contains[T](xs: Array[T], x: T) -> Bool {
   for y in xs {
-    if intrinsic_value_eq(x, y) { return true }
+    if intrinsic_value_eq(x, y) {
+      return true
+    }
   }
   false
 }
 
 pub fn array_index_of[T](xs: Array[T], x: T) -> Option[Int] {
   for i in 0..<xs.len() {
-    if intrinsic_value_eq(xs[i], x) { return Some(i) }
+    if intrinsic_value_eq(xs[i], x) {
+      return Some(i)
+    }
   }
   None
 }
@@ -1125,7 +1161,9 @@ fn tree_put[K, V](t: WgTree[K, V], k: K, v: V) -> WgTree[K, V] {
     WgEmpty => node(k, v, t, t),
     WgNode(h, n, x, y, l, r) => {
       let d = intrinsic_value_key(k, x)
-      if d == 0 { return WgNode(h, n, x, v, l, r) }
+      if d == 0 {
+        return WgNode(h, n, x, v, l, r)
+      }
       // Replacing the value of an existing key leaves the shape alone.
       if d < 0 {
         let next = tree_put(l, k, v)
@@ -1163,9 +1201,15 @@ fn tree_remove[K, V](t: WgTree[K, V], k: K) -> WgTree[K, V] {
     WgEmpty => t,
     WgNode(_, _, x, y, l, r) => {
       let d = intrinsic_value_key(k, x)
-      if d < 0 { return balance(x, y, tree_remove(l, k), r) }
-      if d > 0 { return balance(x, y, l, tree_remove(r, k)) }
-      if size(l) == 0 { return r }
+      if d < 0 {
+        return balance(x, y, tree_remove(l, k), r)
+      }
+      if d > 0 {
+        return balance(x, y, l, tree_remove(r, k))
+      }
+      if size(l) == 0 {
+        return r
+      }
       match extreme(r, true) {
         WgEmpty => l,
         WgNode(_, _, p, q, _, _) => balance(p, q, l, tree_remove(r, p)),
@@ -1277,7 +1321,10 @@ pub fn map_keys[K, V](m: WgMap[K, V]) -> WgIter[K] { keyed(map_for_items(m)) }
 pub fn map_values[K, V](m: WgMap[K, V]) -> WgIter[V] { keyed(map_value_items(m)) }
 
 pub fn map_contains_value[K, V](m: WgMap[K, V], v: V) -> Bool {
-  for (_, x) in map_items(m) { if intrinsic_value_eq(x, v) { return true } }
+  for (_, x) in map_items(m) { if intrinsic_value_eq(x, v) {
+    return true
+  }
+  }
   false
 }
 
@@ -1360,14 +1407,20 @@ pub fn set_difference[T](s: WgSet[T], t: WgSet[T]) -> WgSet[T] {
 }
 
 pub fn set_is_subset[T](s: WgSet[T], t: WgSet[T]) -> Bool {
-  for x in set_items(s) { if !set_contains(t, x) { return false } }
+  for x in set_items(s) { if !set_contains(t, x) {
+    return false
+  }
+  }
   true
 }
 
 pub fn set_is_superset[T](s: WgSet[T], t: WgSet[T]) -> Bool { set_is_subset(t, s) }
 
 pub fn set_is_disjoint[T](s: WgSet[T], t: WgSet[T]) -> Bool {
-  for x in set_items(s) { if set_contains(t, x) { return false } }
+  for x in set_items(s) { if set_contains(t, x) {
+    return false
+  }
+  }
   true
 }
 
@@ -1413,7 +1466,9 @@ fn braun_drop[T](t: WgBraun[T], front: Bool) -> WgBraun[T] {
   match t {
     WgTip => t,
     WgBranch(x, n, l, r) => {
-      if n == 1 { return l }
+      if n == 1 {
+        return l
+      }
       if front {
         match l {
           WgTip => l,
@@ -1450,7 +1505,9 @@ pub fn deque_get[T](d: WgDeque[T], i: Int) -> Option[T] {
     match t {
       WgTip => return None,
       WgBranch(x, _, l, r) => {
-        if k == 0 { return Some(x) }
+        if k == 0 {
+          return Some(x)
+        }
         t = if k % 2 == 1 { l } else { r }
         k = (k - 1) / 2
       },
@@ -1476,11 +1533,15 @@ fn std_write[T](xs: Array[T], i: Int, x: T) -> Array[T] {
 // The subtree occupies i, i + step, ... relative to the requested window.
 // Skip disjoint subtrees, including those before a reverse cursor's window.
 fn braun_fill[T](t: WgBraun[T], out: Array[T], i: Int, step: Int) -> Array[T] {
-  if i >= out.len() { return out }
+  if i >= out.len() {
+    return out
+  }
   match t {
     WgTip => out,
     WgBranch(x, n, l, r) => {
-      if i + (n - 1) * step < 0 { return out }
+      if i + (n - 1) * step < 0 {
+        return out
+      }
       let next = if i < 0 { out } else { std_write(out, i, x) }
       let left = braun_fill(l, next, i + step, step * 2)
       braun_fill(r, left, i + step * 2, step * 2)
@@ -1512,8 +1573,12 @@ fn deque_refill[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, used: Int) -> Wg
 fn deque_cursor[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, xs: Array[T], i: Int) -> WgIter[T] {
   WgIter {
     next: fn() -> Option[(T, WgIter[T])] {
-      if i >= hi - lo { return None }
-      if i == xs.len() { return iter_pull(deque_refill(d, lo, hi, down, i)) }
+      if i >= hi - lo {
+        return None
+      }
+      if i == xs.len() {
+        return iter_pull(deque_refill(d, lo, hi, down, i))
+      }
       let x = xs[if down { xs.len() - 1 - i } else { i }]
       Some((x, deque_cursor(d, lo, hi, down, xs, i + 1)))
     },
@@ -1568,7 +1633,9 @@ pub fn iter_collect[T](it: WgIter[T]) -> Array[T] {
         out = out.push(x)
         cur = rest
       },
-      None => { return out },
+      None => {
+        return out
+      },
     }
   }
   out
@@ -1583,7 +1650,9 @@ pub fn iter_count[T](it: WgIter[T]) -> Int {
         n += 1
         cur = rest
       },
-      None => { return n },
+      None => {
+        return n
+      },
     }
   }
   n
@@ -1610,10 +1679,14 @@ fn filter_next[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[(T, WgIter[T])] {
   while true {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        if f(x) { return Some((x, iter_filter(rest, f))) }
+        if f(x) {
+          return Some((x, iter_filter(rest, f)))
+        }
         cur = rest
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1636,12 +1709,16 @@ fn filter_map_next[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> Option[(U, WgI
     match iter_pull(cur) {
       Some((x, rest)) => {
         match f(x) {
-          Some(y) => { return Some((y, iter_filter_map(rest, f))) },
+          Some(y) => {
+            return Some((y, iter_filter_map(rest, f)))
+          },
           None => {},
         }
         cur = rest
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1675,7 +1752,9 @@ fn flat_next[T, U](inner: WgIter[U], outer: WgIter[T], f: fn(T) -> WgIter[U]) ->
         items = f(x)
         cur = rest
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1701,10 +1780,14 @@ pub fn iter_any[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Bool effe
   while true {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        if f(x) { return true }
+        if f(x) {
+          return true
+        }
         cur = rest
       },
-      None => { return false },
+      None => {
+        return false
+      },
     }
   }
   false
@@ -1715,10 +1798,14 @@ pub fn iter_all[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Bool effe
   while true {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        if !f(x) { return false }
+        if !f(x) {
+          return false
+        }
         cur = rest
       },
-      None => { return true },
+      None => {
+        return true
+      },
     }
   }
   true
@@ -1731,10 +1818,14 @@ pub fn iter_find[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[T
   while true {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        if f(x) { return Some(x) }
+        if f(x) {
+          return Some(x)
+        }
         cur = rest
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1746,11 +1837,15 @@ pub fn iter_find_map[T, U](it: WgIter[T], f: fn(T) -> Option[U] effects { | e })
     match iter_pull(cur) {
       Some((x, rest)) => {
         match f(x) {
-          Some(y) => { return Some(y) },
+          Some(y) => {
+            return Some(y)
+          },
           None => { cur = rest },
         }
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1762,11 +1857,15 @@ pub fn iter_position[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Opti
   while true {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        if f(x) { return Some(i) }
+        if f(x) {
+          return Some(i)
+        }
         i += 1
         cur = rest
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1781,7 +1880,9 @@ pub fn iter_fold[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U effects { | e })
         acc = f(acc, x)
         cur = rest
       },
-      None => { return acc },
+      None => {
+        return acc
+      },
     }
   }
   acc
@@ -1802,7 +1903,9 @@ pub fn iter_for_each[T](it: WgIter[T], f: fn(T) -> Unit effects { | e }) -> Unit
         f(x)
         cur = rest
       },
-      None => { return },
+      None => {
+        return
+      },
     }
   }
 }
@@ -1823,7 +1926,9 @@ pub fn iter_last[T](it: WgIter[T]) -> Option[T] {
         last = Some(x)
         cur = rest
       },
-      None => { return last },
+      None => {
+        return last
+      },
     }
   }
   last
@@ -1839,7 +1944,9 @@ fn skip_next[T](it: WgIter[T], n: Int) -> Option[(T, WgIter[T])] {
         cur = rest
         left -= 1
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   iter_pull(cur)
@@ -1911,10 +2018,14 @@ fn skip_while_next[T](it: WgIter[T], f: fn(T) -> Bool) -> Option[(T, WgIter[T])]
   while true {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        if !f(x) { return Some((x, rest)) }
+        if !f(x) {
+          return Some((x, rest))
+        }
         cur = rest
       },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   None
@@ -1938,7 +2049,9 @@ pub fn iter_chain[T](it: WgIter[T], other: WgIter[T]) -> WgIter[T] {
 // At most `left` pairs when the right side has an upper bound: the left
 // side is never pulled past it (`cursor::upper_bound`).
 fn zip_next[T, U](it: WgIter[T], other: WgIter[U], left: Int) -> Option[((T, U), WgIter[(T, U)])] {
-  if left == 0 { return None }
+  if left == 0 {
+    return None
+  }
   match iter_pull(it) {
     Some((x, rest)) => match iter_pull(other) {
       Some((y, more)) => {
@@ -1972,7 +2085,9 @@ pub fn iter_min_by_key[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> Op
             }
             cur = more
           },
-          None => { return Some(best) },
+          None => {
+            return Some(best)
+          },
         }
       }
       Some(best)
@@ -1997,7 +2112,9 @@ pub fn iter_max_by_key[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> Op
             }
             cur = more
           },
-          None => { return Some(best) },
+          None => {
+            return Some(best)
+          },
         }
       }
       Some(best)
@@ -2029,7 +2146,9 @@ pub fn iter_partition[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> (Ar
         if f(x) { yes = yes.push(x) } else { no = no.push(x) }
         cur = rest
       },
-      None => { return (yes, no) },
+      None => {
+        return (yes, no)
+      },
     }
   }
   (yes, no)
@@ -2041,40 +2160,70 @@ pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {
   "SHK-R003 assertion failed: left " + op + " right; left: " + preview(intrinsic_value_text(left)) + ", right: " + preview(intrinsic_value_text(right))
 }
 
-// ---- BinaryHeap: a sorted array, best first --------------------------------
+// ---- BinaryHeap ------------------------------------------------------------
 
-pub struct WgHeap[T] {
-  min: Bool,
-  items: Array[T],
+// As in queue.rs, only insertion may call a user comparison. A sift
+// during pop could trap on a pair never compared before. Use the same
+// persistent AVL nodes as Map, with one node per occurrence. In-order
+// traversal is the public priority order, including for nested display.
+// Inserting after ties preserves FIFO order through every rotation.
+// Only the search path is rebuilt, even with live snapshots.
+fn priority_insert[T](t: WgTree[Bool, T], x: T, order: fn(T, T) -> Int) -> WgTree[Bool, T] {
+  match t {
+    WgEmpty => node(true, x, t, t),
+    WgNode(_, _, _, y, l, r) => {
+      if order(y, x) > 0 { balance(true, y, priority_insert(l, x, order), r) }
+      else { balance(true, y, l, priority_insert(r, x, order)) }
+    },
+  }
 }
 
-pub fn heap_min[T]() -> WgHeap[T] { WgHeap { min: true, items: [] } }
-
-pub fn heap_max[T]() -> WgHeap[T] { WgHeap { min: false, items: [] } }
-
-pub fn heap_len[T](h: WgHeap[T]) -> Int { h.items.len() }
-
-pub fn heap_is_empty[T](h: WgHeap[T]) -> Bool { h.items.len() == 0 }
-
-// Insert after every element that is at least as good.
-pub fn heap_push[T](h: WgHeap[T], x: T) -> WgOr[WgHeap[T]] {
-  if !intrinsic_value_nests(x) { return nested(x, h) }
-  let sign = if h.min { 1 } else { -1 }
-  let mut lo = 0
-  let mut hi = h.items.len()
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    if sign * intrinsic_value_cmp(h.items[mid], x) <= 0 { lo = mid + 1 } else { hi = mid }
+fn priority_drop[T](t: WgTree[Bool, T]) -> WgTree[Bool, T] {
+  match t {
+    WgEmpty => t,
+    WgNode(_, _, _, y, l, r) => if size(l) == 0 { r } else { balance(true, y, priority_drop(l), r) },
   }
-  WgOk(WgHeap { min: h.min, items: insert_at(h.items, lo, x) })
+}
+
+fn priority_first[T](t: WgTree[Bool, T]) -> Option[T] {
+  match extreme(t, true) { WgEmpty => None, WgNode(_, _, _, x, _, _) => Some(x) }
+}
+
+pub struct WgHeap[T] {
+  root: WgTree[Bool, T],
+  min: Bool,
+}
+
+pub fn heap_min[T]() -> WgHeap[T] { WgHeap { min: true, root: WgEmpty } }
+
+pub fn heap_max[T]() -> WgHeap[T] { WgHeap { min: false, root: WgEmpty } }
+
+pub fn heap_len[T](h: WgHeap[T]) -> Int { size(h.root) }
+
+pub fn heap_is_empty[T](h: WgHeap[T]) -> Bool { size(h.root) == 0 }
+
+fn heap_order[T](min: Bool) -> fn(T, T) -> Int {
+  fn(a: T, b: T) { if min { intrinsic_value_cmp(a, b) } else { intrinsic_value_cmp(b, a) } }
+}
+
+pub fn heap_push[T](h: WgHeap[T], x: T) -> WgOr[WgHeap[T]] {
+  if !intrinsic_value_nests(x) {
+    return nested(x, h)
+  }
+  let order = heap_order(h.min)
+  WgOk(WgHeap { min: h.min, root: priority_insert(h.root, x, order) })
 }
 
 pub fn heap_pop[T](h: WgHeap[T]) -> Option[(T, WgHeap[T])] {
-  let n = h.items.len()
-  if n == 0 { None } else { Some((h.items[0], WgHeap { min: h.min, items: range_of(h.items, 1, n) })) }
+  match priority_first(h.root) {
+    None => None,
+    Some(x) => Some((x, WgHeap { min: h.min, root: priority_drop(h.root) })),
+  }
 }
 
-pub fn heap_peek[T](h: WgHeap[T]) -> Option[T] { array_first(h.items) }
+pub fn heap_peek[T](h: WgHeap[T]) -> Option[T] {
+  priority_first(h.root)
+}
 
 // ---- Quantity --------------------------------------------------------------
 
@@ -2117,7 +2266,9 @@ fn range_walk(i: Int, hi: Int, down: Bool) -> WgIter[Int] {
 
 // `lo..=hi`: empty when `lo > hi`; the count is unbounded past `Int.MAX`.
 fn range_of_ints(lo: Int, hi: Int) -> WgIter[Int] {
-  if lo > hi { return iter_empty() }
+  if lo > hi {
+    return iter_empty()
+  }
   let up = range_walk(lo, hi, false)
   let fits = if lo >= 0 { hi - lo < 9223372036854775807 } else { hi < lo + 9223372036854775807 }
   let bound = if fits { hi - lo + 1 } else { -1 }
@@ -2207,7 +2358,9 @@ pub fn closed_end(hi: Int) -> Int { if hi == 9223372036854775807 { hi } else { h
 
 pub fn bytes_utf8(text: String) -> Result[Array[Int], String] {
   let n = text.byte_len()
-  if n > 16777216 { return Err("byte limit exceeded") }
+  if n > 16777216 {
+    return Err("byte limit exceeded")
+  }
   let mut out: Array[Int] = []
   let mut i = 0
   while i < n {
@@ -2241,11 +2394,15 @@ fn is_cont(b: Int) -> Bool { b >= 128 && b <= 191 }
 
 pub fn bytes_from_utf8(data: Array[Int]) -> Result[String, String] {
   let n = data.len()
-  if n > 16777216 { return Err("byte limit exceeded") }
+  if n > 16777216 {
+    return Err("byte limit exceeded")
+  }
   let mut i = 0
   while i < n {
     let b = data[i]
-    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
     i += 1
   }
   i = 0
@@ -2254,24 +2411,42 @@ pub fn bytes_from_utf8(data: Array[Int]) -> Result[String, String] {
     if b0 < 128 {
       i += 1
     } else if b0 >= 194 && b0 <= 223 {
-      if i + 1 >= n || !is_cont(data[i + 1]) { return Err("invalid UTF-8") }
+      if i + 1 >= n || !is_cont(data[i + 1]) {
+        return Err("invalid UTF-8")
+      }
       i += 2
     } else if b0 >= 224 && b0 <= 239 {
-      if i + 2 >= n { return Err("invalid UTF-8") }
+      if i + 2 >= n {
+        return Err("invalid UTF-8")
+      }
       let b1 = data[i + 1]
       let b2 = data[i + 2]
-      if !is_cont(b1) || !is_cont(b2) { return Err("invalid UTF-8") }
-      if b0 == 224 && b1 < 160 { return Err("invalid UTF-8") }
-      if b0 == 237 && b1 >= 160 { return Err("invalid UTF-8") }
+      if !is_cont(b1) || !is_cont(b2) {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 224 && b1 < 160 {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 237 && b1 >= 160 {
+        return Err("invalid UTF-8")
+      }
       i += 3
     } else if b0 >= 240 && b0 <= 244 {
-      if i + 3 >= n { return Err("invalid UTF-8") }
+      if i + 3 >= n {
+        return Err("invalid UTF-8")
+      }
       let b1 = data[i + 1]
       let b2 = data[i + 2]
       let b3 = data[i + 3]
-      if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) { return Err("invalid UTF-8") }
-      if b0 == 240 && b1 < 144 { return Err("invalid UTF-8") }
-      if b0 == 244 && b1 >= 144 { return Err("invalid UTF-8") }
+      if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 240 && b1 < 144 {
+        return Err("invalid UTF-8")
+      }
+      if b0 == 244 && b1 >= 144 {
+        return Err("invalid UTF-8")
+      }
       i += 4
     } else {
       return Err("invalid UTF-8")
@@ -2285,7 +2460,9 @@ pub fn bytes_from_utf8(data: Array[Int]) -> Result[String, String] {
 pub fn intrinsic_json_quote_string(s: String) -> String { "" }
 
 pub fn json_encode_string(s: String) -> Result[String, String] {
-  if s.byte_len() > 16777216 { return Err("output exceeds 16 MiB") }
+  if s.byte_len() > 16777216 {
+    return Err("output exceeds 16 MiB")
+  }
   let quoted = intrinsic_json_quote_string(s)
   if quoted.byte_len() == 0 { Err("output exceeds 16 MiB") } else { Ok(quoted) }
 }
@@ -2711,8 +2888,12 @@ pub fn iter_collect_option[T](it: WgIter[Option[T]]) -> Option[Array[T]] {
         out = out.push(x)
         cur = rest
       },
-      Some((None, _)) => { return None },
-      None => { return Some(out) },
+      Some((None, _)) => {
+        return None
+      },
+      None => {
+        return Some(out)
+      },
     }
   }
   Some(out)
@@ -2727,8 +2908,12 @@ pub fn iter_collect_result[T, E](it: WgIter[Result[T, E]]) -> Result[Array[T], E
         out = out.push(x)
         cur = rest
       },
-      Some((Err(e), _)) => { return Err(e) },
-      None => { return Ok(out) },
+      Some((Err(e), _)) => {
+        return Err(e)
+      },
+      None => {
+        return Ok(out)
+      },
     }
   }
   Ok(out)
@@ -2755,61 +2940,98 @@ pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
   array_binary_search_by_key(xs, x, fn(v: T) { v })
 }
 
-// A heap keeps its items sorted, best last, so a pop removes the end and a
-// push shifts only better items. `order` compares two items (by key, reversed
-// for a maximum heap), so the key type stays hidden. Equal items remain in
-// FIFO order, also when the original heap is reused.
-// The constructors are in basic.shiki.
+// The constructors are in basic.shiki. Native unkeyed Int heaps have
+// indistinguishable ties and a total, non-trapping comparison. Their array
+// can reuse its buffer on the last use. Other heaps keep the priority tree.
 pub struct WgKeyHeap[T] {
+  root: WgTree[Bool, T],
   order: fn(T, T) -> Int,
-  // Compute the key of an item, which can trap, without comparing it.
   enter: fn(T) -> Unit,
+  direction: Int,
   items: Array[T],
 }
 
-pub fn binaryheap_len[T](h: WgKeyHeap[T]) -> Int { h.items.len() }
+pub fn binaryheap_len[T](h: WgKeyHeap[T]) -> Int { if h.direction == 0 { size(h.root) } else { h.items.len() } }
 
-pub fn binaryheap_is_empty[T](h: WgKeyHeap[T]) -> Bool { h.items.len() == 0 }
+pub fn binaryheap_is_empty[T](h: WgKeyHeap[T]) -> Bool { binaryheap_len(h) == 0 }
+
+fn sift_up[T](xs: Array[T], x: T, order: fn(T, T) -> Int) -> Array[T] {
+  let mut i = xs.len()
+  let mut items = xs.push(x)
+  while i > 0 {
+    let parent = (i - 1) / 2
+    if order(items[parent], x) <= 0 { break }
+    items[i] = items[parent]
+    i = parent
+  }
+  items[i] = x
+  items
+}
+
+fn sift_down[T](xs: Array[T], order: fn(T, T) -> Int) -> Array[T] {
+  let n = xs.len() - 1
+  if n == 0 {
+    return []
+  }
+  let last = xs[n]
+  let mut items = range_of(xs, 0, n)
+  let mut i = 0
+  while i < n / 2 {
+    let mut child = 2 * i + 1
+    if child + 1 < n && order(items[child + 1], items[child]) < 0 { child += 1 }
+    if order(last, items[child]) <= 0 { break }
+    items[i] = items[child]
+    i = child
+  }
+  items[i] = last
+  items
+}
+
+fn binaryheap_add[T](h: WgKeyHeap[T], x: T) -> WgKeyHeap[T] {
+  let enter = h.enter
+  let order = h.order
+  let direction = h.direction
+  if direction != 0 {
+    return WgKeyHeap { root: WgEmpty, order, enter, direction, items: sift_up(h.items, x, order) }
+  }
+  enter(x)
+  WgKeyHeap { root: priority_insert(h.root, x, order), order, enter, direction, items: [] }
+}
 
 pub fn binaryheap_push[T](h: WgKeyHeap[T], x: T) -> WgOr[WgKeyHeap[T]] {
-  if !intrinsic_value_nests(x) { return nested(x, h) }
-  let order = h.order
-  let enter = h.enter
-  enter(x)
-  let mut items = h.items
-  let n = items.len()
-  let mut lo = 0
-  let mut hi = n
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    if order(items[mid], x) > 0 { lo = mid + 1 } else { hi = mid }
+  if !intrinsic_value_nests(x) {
+    return nested(x, h)
   }
-  items = items.push(x)
-  let mut i = n
-  while i > lo {
-    items[i] = items[i - 1]
-    i = i - 1
-  }
-  if lo < n { items[lo] = x }
-  WgOk(WgKeyHeap { order, enter, items })
+  WgOk(binaryheap_add(h, x))
 }
 
 pub fn binaryheap_pop[T](h: WgKeyHeap[T]) -> Option[(T, WgKeyHeap[T])] {
   let order = h.order
   let enter = h.enter
-  let items = h.items
-  let n = items.len()
-  if n == 0 { None } else { Some((items[n - 1], WgKeyHeap { order, enter, items: range_of(items, 0, n - 1) })) }
+  let direction = h.direction
+  if direction != 0 {
+    let items = h.items
+    if items.len() == 0 {
+      return None
+    }
+    let top = items[0]
+    return Some((top, WgKeyHeap { root: WgEmpty, order, enter, direction, items: sift_down(items, order) }))
+  }
+  match priority_first(h.root) {
+    None => None,
+    Some(x) => Some((x, WgKeyHeap { root: priority_drop(h.root), order, enter, direction, items: [] })),
+  }
 }
 
 pub fn binaryheap_peek[T](h: WgKeyHeap[T]) -> Option[T] {
-  let n = h.items.len()
-  if n == 0 { None } else { Some(h.items[n - 1]) }
+  if h.direction == 0 { priority_first(h.root) } else { array_first(h.items) }
 }
 
-pub fn binaryheap_iter[T](h: WgKeyHeap[T]) -> WgIter[T] { array_iter(array_reverse(h.items)) }
+pub fn binaryheap_iter[T](h: WgKeyHeap[T]) -> WgIter[T] { array_iter(binaryheap_for_items(h)) }
 
-pub fn binaryheap_for_items[T](h: WgKeyHeap[T]) -> Array[T] { array_reverse(h.items) }
+pub fn binaryheap_for_items[T](h: WgKeyHeap[T]) -> Array[T] {
+  if h.direction == 0 { sorted_values(h.root) } else { merge_sort(h.items, h.order) }
+}
 
 // Ordered Task.all for sequential workers. A trap unwinds the partially
 // collected array and no subsequent worker starts.
@@ -2826,7 +3048,9 @@ fn char_in_set(c: Char, set: String) -> Bool {
   let n = set.byte_len()
   let mut i = 0
   while i < n {
-    if decode(set, i) == c { return true }
+    if decode(set, i) == c {
+      return true
+    }
     i = next_boundary(set, i)
   }
   false
@@ -2844,7 +3068,9 @@ pub fn string_trim_end_matches(s: String, set: String) -> String {
   while end > 0 {
     let mut i = end - 1
     while continuation(intrinsic_str_byte(s, i)) { i -= 1 }
-    if !char_in_set(decode(s, i), set) { return slice(s, 0, end) }
+    if !char_in_set(decode(s, i), set) {
+      return slice(s, 0, end)
+    }
     end = i
   }
   ""
@@ -2869,7 +3095,9 @@ fn array_order[T](a: Array[T], b: Array[T]) -> Int {
   let n = int_min(a.len(), b.len())
   for i in 0..<n {
     let d = intrinsic_value_cmp(a[i], b[i])
-    if d != 0 { return d }
+    if d != 0 {
+      return d
+    }
   }
   intrinsic_value_cmp(a.len(), b.len())
 }
@@ -2896,13 +3124,17 @@ fn array_key_order[T](a: Array[T], b: Array[T]) -> Int {
   let n = int_min(a.len(), b.len())
   for i in 0..<n {
     let d = intrinsic_value_key(a[i], b[i])
-    if d != 0 { return d }
+    if d != 0 {
+      return d
+    }
   }
   intrinsic_value_cmp(a.len(), b.len())
 }
 
 fn braun_from[T](xs: Array[T], i: Int, step: Int, n: Int) -> WgBraun[T] {
-  if n == 0 { return WgTip }
+  if n == 0 {
+    return WgTip
+  }
   let l = braun_from(xs, i + step, step * 2, n / 2)
   let r = braun_from(xs, i + step * 2, step * 2, (n - 1) / 2)
   WgBranch(xs[i], n, l, r)
@@ -2920,7 +3152,9 @@ pub fn set_from[T](xs: Array[T]) -> WgSet[T] {
 pub fn map_from[K, V](pairs: Array[(K, V)]) -> WgOr[WgMap[K, V]] {
   let mut out: WgMap[K, V] = WgMap { root: WgEmpty }
   for (k, v) in pairs {
-    if !intrinsic_value_nests(v) { return nested(v, out) }
+    if !intrinsic_value_nests(v) {
+      return nested(v, out)
+    }
     out = map_put(out, k, v)
   }
   WgOk(out)
@@ -2944,7 +3178,9 @@ fn group_pairs[K, T](pairs: Array[(K, T)]) -> WgOr[WgMap[K, Array[T]]] {
       group = group.push(sorted[i].1)
       i += 1
     }
-    if !intrinsic_value_nests(group) { return nested(group, out) }
+    if !intrinsic_value_nests(group) {
+      return nested(group, out)
+    }
     out = map_put(out, key, group)
   }
   WgOk(out)
@@ -2965,7 +3201,9 @@ pub fn iter_group_by[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> WgOr
         pairs = pairs.push((f(x), x))
         cur = rest
       },
-      None => { return group_pairs(pairs) },
+      None => {
+        return group_pairs(pairs)
+      },
     }
   }
   group_pairs(pairs)
@@ -2983,12 +3221,16 @@ fn unsigned_less(a: Int, b: Int) -> Bool { (a ^ -9223372036854775808) < (b ^ -92
 pub fn unsigned_add(a: Int, b: Int) -> WgOr[Int] {
   let low = unsigned_low(a) + unsigned_low(b)
   let high = unsigned_high(a) + unsigned_high(b) + unsigned_high(low)
-  if high > 4294967295 { return WgFail("SHK-R001 integer overflow") }
+  if high > 4294967295 {
+    return WgFail("SHK-R001 integer overflow")
+  }
   WgOk(intrinsic_int_shl(high, 32) | unsigned_low(low))
 }
 
 pub fn unsigned_sub(a: Int, b: Int) -> WgOr[Int] {
-  if unsigned_less(a, b) { return WgFail("SHK-R001 integer overflow") }
+  if unsigned_less(a, b) {
+    return WgFail("SHK-R001 integer overflow")
+  }
   let low = unsigned_low(a) - unsigned_low(b)
   let borrow = if low < 0 { 1 } else { 0 }
   WgOk(intrinsic_int_shl(unsigned_high(a) - unsigned_high(b) - borrow, 32) | unsigned_low(low))
@@ -2997,24 +3239,36 @@ pub fn unsigned_sub(a: Int, b: Int) -> WgOr[Int] {
 pub fn unsigned_mul(a: Int, b: Int) -> WgOr[Int] {
   let (small, large) = if unsigned_less(a, b) { (a, b) } else { (b, a) }
   // The product of two high halves is at least 2^64.
-  if unsigned_high(small) != 0 { return WgFail("SHK-R001 integer overflow") }
-  if small == 0 { return WgOk(0) }
+  if unsigned_high(small) != 0 {
+    return WgFail("SHK-R001 integer overflow")
+  }
+  if small == 0 {
+    return WgOk(0)
+  }
   let outer = unsigned_high(large)
-  if outer > 4294967295 / small { return WgFail("SHK-R001 integer overflow") }
+  if outer > 4294967295 / small {
+    return WgFail("SHK-R001 integer overflow")
+  }
   // Split the other low half, since the product of two reaches 2^64.
   let low = unsigned_low(large)
   let first = small * (low & 65535)
   let second = small * intrinsic_int_shr(low, 16)
   let sum = first + intrinsic_int_shl(second & 65535, 16)
   let high = outer * small + intrinsic_int_shr(second, 16) + intrinsic_int_shr(sum, 32)
-  if high > 4294967295 { return WgFail("SHK-R001 integer overflow") }
+  if high > 4294967295 {
+    return WgFail("SHK-R001 integer overflow")
+  }
   WgOk(intrinsic_int_shl(high, 32) | unsigned_low(sum))
 }
 
 // The quotient and the remainder of a divisor which is not zero.
 fn unsigned_divide(a: Int, b: Int) -> (Int, Int) {
-  if b < 0 { return if unsigned_less(a, b) { (0, a) } else { (1, a - b) } }
-  if a >= 0 { return (a / b, a % b) }
+  if b < 0 {
+    return if unsigned_less(a, b) { (0, a) } else { (1, a - b) }
+  }
+  if a >= 0 {
+    return (a / b, a % b)
+  }
   let half = intrinsic_int_shr(a, 1) & 9223372036854775807
   let rest = half % b
   let twice = intrinsic_int_shl(half / b, 1)
@@ -3038,7 +3292,9 @@ pub fn unsigned_shifted(shifted: Int, n: Int) -> Int {
 
 // The halved value keeps its lowest bit, so it rounds as the whole does.
 pub fn unsigned_to_f64(a: Int) -> F64 {
-  if a >= 0 { return intrinsic_int_to_f64(a) }
+  if a >= 0 {
+    return intrinsic_int_to_f64(a)
+  }
   intrinsic_int_to_f64((intrinsic_int_shr(a, 1) & 9223372036854775807) | (a & 1)) * 2.0
 }
 

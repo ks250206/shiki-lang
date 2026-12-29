@@ -16,12 +16,16 @@ pub fn order_min[T](a: T, b: T) -> T { if order_of(b, a) < 0 { b } else { a } }
 pub fn order_max[T](a: T, b: T) -> T { if order_of(b, a) < 0 { a } else { b } }
 
 pub fn order_clamp[T](x: T, lo: T, hi: T) -> WgOr[T] {
-  if order_of(lo, hi) > 0 { return WgFail("SHK-R003 clamp bounds out of order") }
+  if order_of(lo, hi) > 0 {
+    return WgFail("SHK-R003 clamp bounds out of order")
+  }
   WgOk(if order_of(x, lo) < 0 { lo } else if order_of(x, hi) > 0 { hi } else { x })
 }
 
 pub fn f64_clamp_checked(x: F64, lo: F64, hi: F64) -> WgOr[F64] {
-  if lo.is_nan() || hi.is_nan() || lo > hi { return WgFail("SHK-R007 invalid clamp bounds") }
+  if lo.is_nan() || hi.is_nan() || lo > hi {
+    return WgFail("SHK-R007 invalid clamp bounds")
+  }
   WgOk(if x < lo { lo } else if x > hi { hi } else { x })
 }
 
@@ -56,24 +60,38 @@ pub fn array_swap_checked[T](xs: Array[T], i: Int, j: Int) -> WgOr[Array[T]] {
 fn overflowed[T]() -> WgOr[T] { WgFail("SHK-R001 integer overflow") }
 
 pub fn int_checked_pow(base: Int, exponent: Int) -> Option[Int] {
-  if exponent < 0 { return None }
-  if exponent == 0 || base == 1 { return Some(1) }
-  if base == 0 { return Some(0) }
-  if base == -1 { return Some(if exponent % 2 == 0 { 1 } else { -1 }) }
+  if exponent < 0 {
+    return None
+  }
+  if exponent == 0 || base == 1 {
+    return Some(1)
+  }
+  if base == 0 {
+    return Some(0)
+  }
+  if base == -1 {
+    return Some(if exponent % 2 == 0 { 1 } else { -1 })
+  }
   // |base| >= 2, so a result in range has an exponent below 64.
-  if exponent > 63 { return None }
+  if exponent > 63 {
+    return None
+  }
   let mut out = 1
   for _ in 0..<exponent {
     match int_checked_mul(out, base) {
       Some(next) => { out = next },
-      None => { return None },
+      None => {
+        return None
+      },
     }
   }
   Some(out)
 }
 
 pub fn int_pow(base: Int, exponent: Int) -> WgOr[Int] {
-  if exponent < 0 { return WgFail("SHK-R007 negative integer exponent") }
+  if exponent < 0 {
+    return WgFail("SHK-R007 negative integer exponent")
+  }
   match int_checked_pow(base, exponent) { Some(n) => WgOk(n), None => overflowed() }
 }
 
@@ -107,18 +125,24 @@ pub fn int_gcd(a: Int, b: Int) -> Option[Int] { int_checked_neg(negative_gcd(a, 
 
 pub fn int_lcm(a: Int, b: Int) -> Option[Int] {
   let g = negative_gcd(a, b)
-  if g == 0 || a == 0 || b == 0 { return Some(0) }
+  if g == 0 || a == 0 || b == 0 {
+    return Some(0)
+  }
   // |a| / g on non-positive operands is a non-negative quotient.
   let x = if a > 0 { 0 - a } else { a }
   let y = if b > 0 { 0 - b } else { b }
-  if g == -1 && x == Int.MIN { return None }
+  if g == -1 && x == Int.MIN {
+    return None
+  }
   match int_checked_mul(x / g, y) { Some(n) => int_checked_neg(n), None => None }
 }
 
 pub fn int_is_power_of_two(n: Int) -> Bool { n > 0 && (n & (n - 1)) == 0 }
 
 pub fn int_isqrt(n: Int) -> Option[Int] {
-  if n < 0 { return None }
+  if n < 0 {
+    return None
+  }
   let mut lo = 0
   let mut hi = 3037000499
   while lo < hi {
@@ -133,7 +157,9 @@ pub fn int_ilog2(n: Int) -> Option[Int] {
 }
 
 pub fn int_ilog10(n: Int) -> Option[Int] {
-  if n <= 0 { return None }
+  if n <= 0 {
+    return None
+  }
   let mut left = n
   let mut out = 0
   while left >= 10 {
@@ -175,8 +201,12 @@ fn low_bits(n: Int, bits: Int) -> Int {
 
 // Reduce `n` modulo 2^bits into the range that starts at `lo`.
 fn wrap_bits(n: Int, lo: Int, bits: Int) -> Int {
-  if bits == 64 { return n }
-  if lo == 0 { return low_bits(n, bits) }
+  if bits == 64 {
+    return n
+  }
+  if lo == 0 {
+    return low_bits(n, bits)
+  }
   intrinsic_int_shr(intrinsic_int_shl(n, 64 - bits), 64 - bits)
 }
 
@@ -214,7 +244,9 @@ pub fn fixed_trailing_zeros(n: Int, lo: Int, hi: Int, bits: Int) -> Int {
 
 pub fn fixed_rotate_left(n: Int, count: Int, lo: Int, hi: Int, bits: Int) -> Int {
   let k = int_rem_euclid(count, bits)
-  if k == 0 { return n }
+  if k == 0 {
+    return n
+  }
   let word = low_bits(n, bits)
   wrap_bits(intrinsic_int_shl(word, k) | shift_right(word, bits - k), lo, bits)
 }
@@ -234,12 +266,16 @@ pub fn fixed_swap_bytes(n: Int, lo: Int, hi: Int, bits: Int) -> Int {
 }
 
 pub fn fixed_bit(n: Int, i: Int, lo: Int, hi: Int, bits: Int) -> WgOr[Bool] {
-  if i < 0 || i >= bits { return WgFail("SHK-R001 bit index out of range") }
+  if i < 0 || i >= bits {
+    return WgFail("SHK-R001 bit index out of range")
+  }
   WgOk((shift_right(n, i) & 1) == 1)
 }
 
 pub fn fixed_with_bit(n: Int, i: Int, on: Bool, lo: Int, hi: Int, bits: Int) -> WgOr[Int] {
-  if i < 0 || i >= bits { return WgFail("SHK-R001 bit index out of range") }
+  if i < 0 || i >= bits {
+    return WgFail("SHK-R001 bit index out of range")
+  }
   let mask = intrinsic_int_shl(1, i)
   WgOk(wrap_bits(if on { n | mask } else { n & (mask ^ -1) }, lo, bits))
 }
@@ -260,7 +296,9 @@ pub fn fixed_from_int(n: Int, lo: Int, hi: Int, bits: Int) -> Option[Int] { with
 
 pub fn fixed_from_string(s: String, lo: Int, hi: Int, bits: Int) -> Option[Int] {
   // Rust rejects a minus sign for an unsigned width, even in "-0".
-  if lo == 0 && string_starts_with(s, "-") { return None }
+  if lo == 0 && string_starts_with(s, "-") {
+    return None
+  }
   fitted(string_to_int(s), lo, hi)
 }
 
@@ -332,10 +370,15 @@ pub fn iter_sum_int(it: WgIter[Int], lo: Int, hi: Int) -> WgOr[Int] {
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        match fitted(int_checked_add(acc, x), lo, hi) { Some(n) => { acc = n }, None => { return overflowed() } }
+        match fitted(int_checked_add(acc, x), lo, hi) { Some(n) => { acc = n }, None => {
+          return overflowed()
+        }
+        }
         cur = rest
       },
-      None => { return WgOk(acc) },
+      None => {
+        return WgOk(acc)
+      },
     }
   }
 }
@@ -346,10 +389,15 @@ pub fn iter_product_int(it: WgIter[Int], lo: Int, hi: Int) -> WgOr[Int] {
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        match fitted(int_checked_mul(acc, x), lo, hi) { Some(n) => { acc = n }, None => { return overflowed() } }
+        match fitted(int_checked_mul(acc, x), lo, hi) { Some(n) => { acc = n }, None => {
+          return overflowed()
+        }
+        }
         cur = rest
       },
-      None => { return WgOk(acc) },
+      None => {
+        return WgOk(acc)
+      },
     }
   }
 }
@@ -377,7 +425,9 @@ fn first_by[T](it: WgIter[T], f: fn(T, T) -> Int effects { | e }, top: Bool) -> 
             if top && c > 0 || !top && c < 0 { best = x }
             cur = more
           },
-          None => { return Some(best) },
+          None => {
+            return Some(best)
+          },
         }
       }
       None
@@ -411,8 +461,10 @@ fn step_from[T](it: WgIter[T], skip: Int, step: Int) -> WgIter[T] {
     next: fn() {
       match skip_next(it, skip) { Some((x, rest)) => Some((x, step_from(rest, step - 1, step))), None => None }
     },
-    bound: if it.bound < 0 { -1 } else { let left = int_max(it.bound - skip, 0)
-      left / step + (if left % step == 0 { 0 } else { 1 }) },
+    bound: if it.bound < 0 { -1 } else {
+      let left = int_max(it.bound - skip, 0)
+      left / step + (if left % step == 0 { 0 } else { 1 })
+    },
     back: None,
   }
 }
@@ -462,10 +514,15 @@ pub fn iter_try_fold[T, U, E](it: WgIter[T], init: U, f: fn(U, T) -> Result[U, E
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        match f(acc, x) { Ok(next) => { acc = next }, Err(e) => { return Err(e) } }
+        match f(acc, x) { Ok(next) => { acc = next }, Err(e) => {
+          return Err(e)
+        }
+        }
         cur = rest
       },
-      None => { return Ok(acc) },
+      None => {
+        return Ok(acc)
+      },
     }
   }
 }
@@ -475,10 +532,15 @@ pub fn iter_try_for_each[T, E](it: WgIter[T], f: fn(T) -> Result[Unit, E] effect
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        match f(x) { Ok(_) => (), Err(e) => { return Err(e) } }
+        match f(x) { Ok(_) => (), Err(e) => {
+          return Err(e)
+        }
+        }
         cur = rest
       },
-      None => { return Ok(()) },
+      None => {
+        return Ok(())
+      },
     }
   }
 }
@@ -499,7 +561,9 @@ pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Opt
   let xs = iter_collect(it)
   let mut i = xs.len() - 1
   while i >= 0 {
-    if f(xs[i]) { return Some(i) }
+    if f(xs[i]) {
+      return Some(i)
+    }
     i -= 1
   }
   None
@@ -514,7 +578,9 @@ pub fn iter_group_by_key[T, G](it: WgIter[T], f: fn(T) -> G effects { | e }) -> 
         groups = grouped_with(groups, f(x), x)
         cur = rest
       },
-      None => { return groups_done(groups) },
+      None => {
+        return groups_done(groups)
+      },
     }
   }
 }
@@ -546,14 +612,20 @@ fn best_iter[T, K](it: WgIter[T], k: Int, f: fn(T) -> K effects { | e }, top: Bo
 // The k best elements, best first; equal keys keep their input order.
 fn best_of[T, K](xs: Array[T], k: Int, f: fn(T) -> K effects { | e }, top: Bool, op: String) -> WgOr[Array[T]] effects { | e } {
   let mut pairs: Array[(K, T)] = []
-  if k > 0 { for x in xs { pairs = pairs.push((f(x), x)) } }
+  if k > 0 {
+    for x in xs { pairs = pairs.push((f(x), x)) }
+  }
   best_pairs(pairs, k, top, op)
 }
 
 fn best_pairs[T, K](pairs: Array[(K, T)], k: Int, top: Bool, op: String) -> WgOr[Array[T]] {
-  if k < 0 { return count_error(op) }
+  if k < 0 {
+    return count_error(op)
+  }
   let mut kept: Array[(K, T)] = []
-  if k == 0 { return WgOk([]) }
+  if k == 0 {
+    return WgOk([])
+  }
   for (key, x) in pairs {
     let mut lo = 0
     let mut hi = kept.len()
@@ -591,8 +663,12 @@ pub fn array_partition[T](xs: Array[T], f: fn(T) -> Bool effects { | e }) -> (Ar
 struct WgGroups[T, G] { done: Array[(G, Array[T])], key: Array[G], run: Array[T] }
 
 fn grouped_with[T, G](g: WgGroups[T, G], key: G, x: T) -> WgGroups[T, G] {
-  if g.key.len() == 0 { return WgGroups { done: g.done, key: [key], run: [x] } }
-  if intrinsic_value_eq(g.key[0], key) { return WgGroups { done: g.done, key: g.key, run: g.run.push(x) } }
+  if g.key.len() == 0 {
+    return WgGroups { done: g.done, key: [key], run: [x] }
+  }
+  if intrinsic_value_eq(g.key[0], key) {
+    return WgGroups { done: g.done, key: g.key, run: g.run.push(x) }
+  }
   WgGroups { done: g.done.push((g.key[0], g.run)), key: [key], run: [x] }
 }
 
@@ -605,9 +681,13 @@ pub fn array_group_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> 
 }
 
 pub fn array_windows[T](xs: Array[T], width: Int) -> WgOr[Array[Array[T]]] {
-  if width <= 0 { return count_error("windows") }
+  if width <= 0 {
+    return count_error("windows")
+  }
   let count = if width > xs.len() { 0 } else { xs.len() - width + 1 }
-  if count > 0 && count > 1048576 / width { return WgFail("SHK-R005 window output exceeds element limit") }
+  if count > 0 && count > 1048576 / width {
+    return WgFail("SHK-R005 window output exceeds element limit")
+  }
   let mut out: Array[Array[T]] = []
   for i in 0..<count { out = out.push(range_of(xs, i, i + width)) }
   WgOk(out)
@@ -619,7 +699,9 @@ fn chunked[T](xs: Array[T], width: Int, exact: Bool) -> Array[Array[T]] {
   while left > 0 {
     let start = xs.len() - left
     let size = int_min(width, left)
-    if exact && size < width { return out }
+    if exact && size < width {
+      return out
+    }
     out = out.push(range_of(xs, start, start + size))
     left -= size
   }
@@ -639,7 +721,9 @@ pub fn array_split_at[T](xs: Array[T], i: Int) -> WgOr[(Array[T], Array[T])] {
 }
 
 pub fn array_set_checked[T](xs: Array[T], i: Int, x: T) -> WgOr[Array[T]] {
-  if i < 0 || i >= xs.len() { return index_error(i, xs.len()) }
+  if i < 0 || i >= xs.len() {
+    return index_error(i, xs.len())
+  }
   let mut out = xs
   out[i] = x
   WgOk(out)
@@ -652,7 +736,9 @@ pub fn array_fill[T](xs: Array[T], x: T) -> Array[T] {
 }
 
 pub fn array_rotate_left[T](xs: Array[T], n: Int) -> Array[T] {
-  if xs.len() == 0 { return xs }
+  if xs.len() == 0 {
+    return xs
+  }
   let k = int_rem_euclid(n, xs.len())
   array_concat(range_of(xs, k, xs.len()), range_of(xs, 0, k))
 }
@@ -662,18 +748,26 @@ pub fn array_rotate_right[T](xs: Array[T], n: Int) -> Array[T] {
 }
 
 pub fn array_starts_with[T](xs: Array[T], ys: Array[T]) -> Bool {
-  if ys.len() > xs.len() { return false }
+  if ys.len() > xs.len() {
+    return false
+  }
   for i in 0..<ys.len() {
-    if !intrinsic_value_eq(xs[i], ys[i]) { return false }
+    if !intrinsic_value_eq(xs[i], ys[i]) {
+      return false
+    }
   }
   true
 }
 
 pub fn array_ends_with[T](xs: Array[T], ys: Array[T]) -> Bool {
   let skip = xs.len() - ys.len()
-  if skip < 0 { return false }
+  if skip < 0 {
+    return false
+  }
   for i in 0..<ys.len() {
-    if !intrinsic_value_eq(xs[skip + i], ys[i]) { return false }
+    if !intrinsic_value_eq(xs[skip + i], ys[i]) {
+      return false
+    }
   }
   true
 }
@@ -681,7 +775,9 @@ pub fn array_ends_with[T](xs: Array[T], ys: Array[T]) -> Bool {
 pub fn array_last_index_of[T](xs: Array[T], x: T) -> Option[Int] {
   let mut i = xs.len() - 1
   while i >= 0 {
-    if intrinsic_value_eq(xs[i], x) { return Some(i) }
+    if intrinsic_value_eq(xs[i], x) {
+      return Some(i)
+    }
     i -= 1
   }
   None
@@ -689,7 +785,9 @@ pub fn array_last_index_of[T](xs: Array[T], x: T) -> Option[Int] {
 
 pub fn array_is_sorted[T](xs: Array[T]) -> Bool {
   for i in 1..<xs.len() {
-    if order_of(xs[i - 1], xs[i]) > 0 { return false }
+    if order_of(xs[i - 1], xs[i]) > 0 {
+      return false
+    }
   }
   true
 }
@@ -723,12 +821,16 @@ pub fn array_unique_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) ->
 }
 
 pub fn array_is_permutation_of[T](xs: Array[T], ys: Array[T]) -> Bool {
-  if xs.len() != ys.len() { return false }
+  if xs.len() != ys.len() {
+    return false
+  }
   let mut unused = ys
   for x in xs {
     match array_index_of(unused, x) {
       Some(j) => { unused = array_concat(range_of(unused, 0, j), range_of(unused, j + 1, unused.len())) },
-      None => { return false },
+      None => {
+        return false
+      },
     }
   }
   true
@@ -736,20 +838,33 @@ pub fn array_is_permutation_of[T](xs: Array[T], ys: Array[T]) -> Bool {
 
 pub fn array_reachable[T](xs: Array[T], edges: Array[Array[Int]], roots: Array[Int]) -> Result[Array[T], String] {
   let n = xs.len()
-  if n != edges.len() { return Err("expected one adjacency list per value") }
-  if n > 65536 { return Err("graph node limit exceeded") }
+  if n != edges.len() {
+    return Err("expected one adjacency list per value")
+  }
+  if n > 65536 {
+    return Err("graph node limit exceeded")
+  }
   let mut remaining = 262144
   for row in edges {
     remaining -= row.len()
-    if remaining < 0 { return Err("graph edge limit exceeded") }
-    for i in row { if i < 0 || i >= n { return Err("graph index out of range") } }
+    if remaining < 0 {
+      return Err("graph edge limit exceeded")
+    }
+    for i in row { if i < 0 || i >= n {
+      return Err("graph index out of range")
+    }
+    }
   }
-  if roots.len() > 65536 { return Err("graph root limit exceeded") }
+  if roots.len() > 65536 {
+    return Err("graph root limit exceeded")
+  }
   let mut live: Array[Bool] = []
   for _ in 0..<n { live = live.push(false) }
   let mut work: Array[Int] = []
   for i in roots {
-    if i < 0 || i >= n { return Err("graph index out of range") }
+    if i < 0 || i >= n {
+      return Err("graph index out of range")
+    }
     if !live[i] {
       live[i] = true
       work = work.push(i)
@@ -777,7 +892,9 @@ fn length_error[T](a: Int, b: Int) -> WgOr[T] {
 }
 
 fn bulk_zip(a: Array[F64], b: Array[F64], f: fn(F64, F64) -> F64) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(f(a[i], b[i])) }
   WgOk(out)
@@ -796,8 +913,12 @@ pub fn array_scale(a: Array[F64], k: F64) -> Array[F64] {
 }
 
 pub fn array_select(mask: Array[Bool], a: Array[F64], b: Array[F64]) -> WgOr[Array[F64]] {
-  if a.len() != b.len() { return length_error(a.len(), b.len()) }
-  if mask.len() != a.len() { return length_error(mask.len(), a.len()) }
+  if a.len() != b.len() {
+    return length_error(a.len(), b.len())
+  }
+  if mask.len() != a.len() {
+    return length_error(mask.len(), a.len())
+  }
   let mut out: Array[F64] = []
   for i in 0..<a.len() { out = out.push(if mask[i] { a[i] } else { b[i] }) }
   WgOk(out)
@@ -857,7 +978,9 @@ pub fn array_stencil2d(a: Array[F64], nx: Int, weights: Array[F64], edge: F64) -
   match grid_rows(nx, a.len()) {
     WgFail(e) => WgFail(e),
     WgOk(ny) => {
-      if weights.len() != 9 { return WgFail("SHK-R007 expected 9 stencil weights, got " + int_to_string(weights.len())) }
+      if weights.len() != 9 {
+        return WgFail("SHK-R007 expected 9 stencil weights, got " + int_to_string(weights.len()))
+      }
       let mut out: Array[F64] = []
       for y in 0..<ny {
         for x in 0..<nx {
@@ -906,13 +1029,21 @@ pub fn set_range_inclusive[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] {
 // ---- Deque and BinaryHeap --------------------------------------------------
 
 pub fn binaryheap_new[T]() -> WgKeyHeap[T] { binaryheap_max() }
-pub fn binaryheap_min[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(a, b) }, enter: fn(_: T) { () }, items: [] } }
-pub fn binaryheap_max[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(b, a) }, enter: fn(_: T) { () }, items: [] } }
+pub fn binaryheap_min[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(a, b) }, enter: fn(_: T) { () }, root: WgEmpty, direction: 0, items: [] } }
+pub fn binaryheap_max[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(b, a) }, enter: fn(_: T) { () }, root: WgEmpty, direction: 0, items: [] } }
 pub fn binaryheap_min_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
-  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, enter: fn(x: T) { compute(key(x)) }, items: [] }
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: 0, items: [] }
 }
 pub fn binaryheap_max_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
-  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(b), key(a)) }, enter: fn(x: T) { compute(key(x)) }, items: [] }
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(b), key(a)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: 0, items: [] }
+}
+
+pub fn binaryheap_new_int[T]() -> WgKeyHeap[T] { binaryheap_max_int() }
+pub fn binaryheap_min_int[T]() -> WgKeyHeap[T] {
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(a, b) }, enter: fn(_: T) { () }, root: WgEmpty, direction: 1, items: [] }
+}
+pub fn binaryheap_max_int[T]() -> WgKeyHeap[T] {
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(b, a) }, enter: fn(_: T) { () }, root: WgEmpty, direction: -1, items: [] }
 }
 
 fn compute[K](_: K) -> Unit { () }
@@ -920,25 +1051,18 @@ fn compute[K](_: K) -> Unit { () }
 // Each item enters before the next pull, so a key or a `cmp` that traps
 // does so where the evaluator's insertions would.
 fn heap_of[T](heap: WgKeyHeap[T], it: WgIter[T]) -> WgKeyHeap[T] {
-  let order = heap.order
-  let enter = heap.enter
-  let mut items: Array[T] = []
-  let mut kept = 0
+  let mut h = heap
   let mut cur = it
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        enter(x)
-        if items.len() > 0 && order(items[items.len() - 1], x) <= 0 { kept += 1 }
-        items = items.push(x)
+        h = binaryheap_add(h, x)
         cur = rest
       },
       None => { break },
     }
   }
-  // Items that arrive in order need no sort.
-  if kept + 1 < items.len() { items = merge_sort(items, order) }
-  WgKeyHeap { order, enter, items: array_reverse(items) }
+  h
 }
 pub fn iter_to_min_heap[T](it: WgIter[T]) -> WgKeyHeap[T] { heap_of(binaryheap_min(), it) }
 pub fn iter_to_max_heap[T](it: WgIter[T]) -> WgKeyHeap[T] { heap_of(binaryheap_max(), it) }
@@ -981,17 +1105,25 @@ pub fn string_eq_ignore_case(a: String, b: String) -> Bool { intrinsic_str_lower
 pub fn string_rsplit(s: String, sep: String) -> Array[String] { array_reverse(string_split(s, sep)) }
 
 pub fn string_splitn(s: String, n: Int, sep: String) -> WgOr[Array[String]] {
-  if n < 0 { return count_error("splitn") }
-  if n == 0 { return WgOk([]) }
+  if n < 0 {
+    return count_error("splitn")
+  }
+  if n == 0 {
+    return WgOk([])
+  }
   let parts = string_split(s, sep)
-  if parts.len() <= n { return WgOk(parts) }
+  if parts.len() <= n {
+    return WgOk(parts)
+  }
   let mut start = 0
   for i in 0..<n - 1 { start += parts[i].byte_len() + sep.byte_len() }
   WgOk(range_of(parts, 0, n - 1).push(slice(s, start, s.byte_len())))
 }
 
 pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[String] {
-  if n < 0 { return count_error("replacen") }
+  if n < 0 {
+    return count_error("replacen")
+  }
   let at = matches(s, from)
   let count = if at.len() < n { at.len() } else { n }
   let len = s.byte_len()
@@ -1015,9 +1147,13 @@ pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[Stri
 }
 
 fn relative_path(s: String) -> Bool {
-  if string_contains(s, "\\") || string_contains(s, ":") || string_contains(s, "\0") { return false }
+  if string_contains(s, "\\") || string_contains(s, ":") || string_contains(s, "\0") {
+    return false
+  }
   for part in string_split(s, "/") {
-    if part == "" || part == "." || part == ".." { return false }
+    if part == "" || part == "." || part == ".." {
+      return false
+    }
   }
   true
 }
@@ -1025,7 +1161,9 @@ fn relative_path(s: String) -> Bool {
 pub fn string_file_name(s: String) -> Option[String] { if relative_path(s) { array_last(string_split(s, "/")) } else { None } }
 
 pub fn string_parent(s: String) -> Option[String] {
-  if !relative_path(s) { return None }
+  if !relative_path(s) {
+    return None
+  }
   match string_rsplit_once(s, "/") { Some((parent, _)) => Some(parent), None => None }
 }
 
@@ -1061,7 +1199,9 @@ fn spec_number(cs: Array[Char], start: Int, end: Int, limit: Int) -> Int {
   let mut n = 0
   for i in start..<end {
     n = n * 10 + intrinsic_char_code(cs[i]) - 48
-    if n > limit { return -1 }
+    if n > limit {
+      return -1
+    }
   }
   n
 }
@@ -1097,7 +1237,9 @@ fn format_spec(spec: String, w: Int, p: Int) -> Option[WgSpec] {
       width = w
       end += 1
     } else { width = spec_number(cs, i, end, 1048576) }
-    if width < 0 || width > 1048576 { return None }
+    if width < 0 || width > 1048576 {
+      return None
+    }
     i = end
   }
   let mut group = ""
@@ -1109,23 +1251,37 @@ fn format_spec(spec: String, w: Int, p: Int) -> Option[WgSpec] {
   if spec_at(cs, i, '.') {
     i += 1
     end = spec_digits(cs, i)
-    if end == i { return None }
+    if end == i {
+      return None
+    }
     if spec_at(cs, end, '$') {
       precision = p
       end += 1
     } else { precision = spec_number(cs, i, end, 18) }
-    if precision < 0 || precision > 18 { return None }
+    if precision < 0 || precision > 18 {
+      return None
+    }
     i = end
   }
-  if n - i > 1 { return None }
+  if n - i > 1 {
+    return None
+  }
   let mut kind = if i < n { char_to_string(cs[i]) } else { "" }
   if kind == "" && precision >= 0 { kind = "f" }
   let radix = kind == "x" || kind == "X" || kind == "b" || kind == "o"
   let real = kind == "f" || kind == "e" || kind == "E" || kind == "g" || kind == "G"
-  if !(kind == "" || kind == "?" || radix || real) { return None }
-  if radix && precision >= 0 { return None }
-  if kind == "?" && (precision >= 0 || plus || alternate || zero || group != "") { return None }
-  if group != "" && (zero || kind == "e" || kind == "E" || radix && group == ",") { return None }
+  if !(kind == "" || kind == "?" || radix || real) {
+    return None
+  }
+  if radix && precision >= 0 {
+    return None
+  }
+  if kind == "?" && (precision >= 0 || plus || alternate || zero || group != "") {
+    return None
+  }
+  if group != "" && (zero || kind == "e" || kind == "E" || radix && group == ",") {
+    return None
+  }
   Some(WgSpec { fill, align, plus, alternate, zero, width, group, precision, kind })
 }
 
@@ -1171,7 +1327,9 @@ fn format_padded(text: String, s: WgSpec, prefix: Int) -> WgOr[String] {
 
 fn format_filled(sign: String, digits: String, s: WgSpec, prefix: Int) -> WgOr[String] {
   let pad = int_max(0, s.width - sign.len() - digits.len())
-  if pad * char_to_string(s.fill).byte_len() + digits.byte_len() + sign.byte_len() > 1048576 { return format_error() }
+  if pad * char_to_string(s.fill).byte_len() + digits.byte_len() + sign.byte_len() > 1048576 {
+    return format_error()
+  }
   if s.zero {
     return WgOk(sign + slice(digits, 0, prefix) + filled('0', pad) + slice(digits, prefix, digits.byte_len()))
   }
@@ -1184,7 +1342,9 @@ pub fn format_text(text: String, spec: String, w: Int, p: Int) -> WgOr[String] {
   match format_spec(spec, w, p) {
     None => format_error(),
     Some(s) => {
-      if s.kind != "" && s.kind != "?" || s.plus || s.alternate || s.zero || s.group != "" { return format_error() }
+      if s.kind != "" && s.kind != "?" || s.plus || s.alternate || s.zero || s.group != "" {
+        return format_error()
+      }
       format_filled("", text, s, 0)
     },
   }
@@ -1202,12 +1362,16 @@ pub fn format_int(n: Int, spec: String, w: Int, p: Int) -> WgOr[String] {
     Some(s) => {
       match s.kind {
         "" | "?" => {
-          if s.alternate { return format_error() }
+          if s.alternate {
+            return format_error()
+          }
           format_padded(int_to_string(n), s, 0)
         },
         "x" | "X" | "b" | "o" => {
           let text = magnitude(n, s)
-          if !s.alternate { return format_padded(text, s, 0) }
+          if !s.alternate {
+            return format_padded(text, s, 0)
+          }
           let digits = if n < 0 { slice(text, 1, text.byte_len()) } else { text }
           let prefix = "0" + intrinsic_str_lower(s.kind)
           format_padded((if n < 0 { "-" } else { "" }) + prefix + digits, s, 2)
@@ -1237,14 +1401,18 @@ pub fn half_text(x: F64, brain: Bool) -> String {
   if x.is_finite() && x != 0.0 {
     for n in 0..<17 {
       let y = intrinsic_f64_parse(intrinsic_f64_exp_fixed(x, n))
-      if (if brain { intrinsic_f64_to_bf16(y) } else { intrinsic_f64_to_f16(y) }) == x { return intrinsic_value_text(y) }
+      if (if brain { intrinsic_f64_to_bf16(y) } else { intrinsic_f64_to_f16(y) }) == x {
+        return intrinsic_value_text(y)
+      }
     }
   }
   intrinsic_value_text(x)
 }
 
 fn trimmed_number(s: String, keep: Bool) -> String {
-  if keep || !string_contains(s, ".") { return s }
+  if keep || !string_contains(s, ".") {
+    return s
+  }
   let mut end = s.byte_len()
   while intrinsic_str_byte(s, end - 1) == 48 { end -= 1 }
   if intrinsic_str_byte(s, end - 1) == 46 { end -= 1 }
@@ -1256,10 +1424,14 @@ pub fn format_f64(x: F64, spec: String, w: Int, p: Int) -> WgOr[String] {
     None => format_error(),
     Some(s) => {
       if s.kind == "" {
-        if s.alternate { return format_error() }
+        if s.alternate {
+          return format_error()
+        }
         return format_padded(intrinsic_f64_text(x), s, 0)
       }
-      if !x.is_finite() { return format_error() }
+      if !x.is_finite() {
+        return format_error()
+      }
       let digits = if s.precision < 0 { 6 } else { s.precision }
       match s.kind {
         "f" => format_padded(intrinsic_f64_fixed(x, digits), s, 0),
@@ -1276,7 +1448,9 @@ pub fn int_format(n: Int, spec: String) -> Option[String] {
   match format_int(n, spec, -1, -1) { WgOk(s) => Some(s), WgFail(_) => None }
 }
 pub fn f64_format(x: F64, spec: String) -> Option[String] {
-  if !x.is_finite() { return None }
+  if !x.is_finite() {
+    return None
+  }
   match format_f64(x, spec, -1, -1) { WgOk(s) => Some(s), WgFail(_) => None }
 }
 
@@ -1307,8 +1481,12 @@ pub fn f64_exp2(x: F64) -> F64 { (2.0).pow(x) }
 
 // x * 2 ** k, rounded once: only the last step can leave the normal range.
 fn scaled(x: F64, k: Int) -> F64 {
-  if k > 1023 { return x * power_of_two(1000) * power_of_two(int_min(k - 1000, 1023)) }
-  if k < -1022 { return x * power_of_two(-900) * power_of_two(int_max(k + 900, -1022)) }
+  if k > 1023 {
+    return x * power_of_two(1000) * power_of_two(int_min(k - 1000, 1023))
+  }
+  if k < -1022 {
+    return x * power_of_two(-900) * power_of_two(int_max(k + 900, -1022))
+  }
   x * power_of_two(k)
 }
 
@@ -1336,14 +1514,22 @@ fn nudged(hi: F64, lo: F64) -> F64 {
 // x * y + z rounded once. The parts are summed exactly and the last error is
 // rounded to odd, so that the final rounding sees on which side it lies.
 pub fn f64_mul_add(x: F64, y: F64, z: F64) -> F64 {
-  if x == 0.0 || y == 0.0 || !x.is_finite() || !y.is_finite() { return x * y + z }
-  if !z.is_finite() { return z }
-  if z == 0.0 { return x * y }
+  if x == 0.0 || y == 0.0 || !x.is_finite() || !y.is_finite() {
+    return x * y + z
+  }
+  if !z.is_finite() {
+    return z
+  }
+  if z == 0.0 {
+    return x * y
+  }
   let ex = binary_exponent(x)
   let ey = binary_exponent(y)
   let ez = binary_exponent(z)
   let scale = ex + ey
-  if scale - ez < -106 { return z }
+  if scale - ez < -106 {
+    return z
+  }
   let xs = scaled(x, -ex)
   let ys = scaled(y, -ey)
   let zs = if scale - ez > 106 { f64_copysign(power_of_two(-1022), z) } else { scaled(scaled(z, -ez), ez - scale) }
@@ -1359,13 +1545,17 @@ pub fn f64_mul_add(x: F64, y: F64, z: F64) -> F64 {
   let product = main + cross
   let rest = main - product + cross + xl * yl
   let (hi, lo) = exact_sum(product, zs)
-  if hi == 0.0 { return product + zs + scaled(rest, scale) }
+  if hi == 0.0 {
+    return product + zs + scaled(rest, scale)
+  }
   let (sum, error) = exact_sum(lo, rest)
   let odd = if error != 0.0 && intrinsic_f64_bits(sum) & 1 == 0 { nudged(sum, error) } else { sum }
   let (near, off) = exact_sum(hi, odd)
   // The bits a subnormal result has no room for.
   let lost = 1 - exponent_bits(near) - scale
-  if lost <= 0 { return scaled(near, scale) }
+  if lost <= 0 {
+    return scaled(near, scale)
+  }
   // `scaled` rounds, so this sum is rounded to odd too.
   let even = intrinsic_f64_bits(near) & 1 == 0
   scaled(if off != 0.0 && (lost != 1) == even { nudged(near, off) } else { near }, scale)
@@ -1373,7 +1563,10 @@ pub fn f64_mul_add(x: F64, y: F64, z: F64) -> F64 {
 
 // IEEE 754 totalOrder: the magnitude bits of a negative number run backwards.
 pub fn f64_total_cmp(x: F64, y: F64) -> Int {
-  let key = fn(v: F64) { let bits = intrinsic_f64_bits(v); if bits < 0 { bits ^ Int.MAX } else { bits } }
+  let key = fn(v: F64) {
+    let bits = intrinsic_f64_bits(v);
+    if bits < 0 { bits ^ Int.MAX } else { bits }
+  }
   intrinsic_value_cmp(key(x), key(y))
 }
 
@@ -1390,12 +1583,22 @@ fn log_series(f: F64) -> F64 {
 
 pub fn f64_ln_1p(x: F64) -> F64 {
   let hx = high_word(x)
-  if x.is_nan() || x == F64.INFINITY { return x }
-  if x < -1.0 { return F64.NAN }
-  if x == -1.0 { return -F64.INFINITY }
-  if (hx & 2147483647) < 1017118720 { return x }
+  if x.is_nan() || x == F64.INFINITY {
+    return x
+  }
+  if x < -1.0 {
+    return F64.NAN
+  }
+  if x == -1.0 {
+    return -F64.INFINITY
+  }
+  if (hx & 2147483647) < 1017118720 {
+    return x
+  }
   // 1 + x lies in [sqrt(2)/2, sqrt(2)].
-  if hx < 1071284858 || hx >= 2147483648 && hx <= 3218259652 { return log_series(x) + 0.0 - 0.5 * x * x + x }
+  if hx < 1071284858 || hx >= 2147483648 && hx <= 3218259652 {
+    return log_series(x) + 0.0 - 0.5 * x * x + x
+  }
   let u = 1.0 + x
   let hu = high_word(u) + 1072693248 - 1072079006
   let k = intrinsic_int_shr(hu, 20) - 1023
@@ -1408,12 +1611,20 @@ pub fn f64_ln_1p(x: F64) -> F64 {
 pub fn f64_exp_m1(input: F64) -> F64 {
   let hx = high_word(input) & 2147483647
   let below = negative(input)
-  if input.is_nan() { return input }
-  if hx >= 1078159482 {
-    if below { return -1.0 }
-    if input > 709.782712893384 { return input * power_of_two(1023) }
+  if input.is_nan() {
+    return input
   }
-  if hx < 1016070144 { return input }
+  if hx >= 1078159482 {
+    if below {
+      return -1.0
+    }
+    if input > 709.782712893384 {
+      return input * power_of_two(1023)
+    }
+  }
+  if hx < 1016070144 {
+    return input
+  }
   let (hi, lo, k) = if hx <= 1071001154 {
     (input, 0.0, 0)
   } else if hx < 1072734898 {
@@ -1430,10 +1641,16 @@ pub fn f64_exp_m1(input: F64) -> F64 {
   let r1 = 1.0 + hxs * (-0.03333333333333313 + hxs * (0.0015873015872548146 + hxs * (-0.0000793650757867488 + hxs * (0.000004008217827329362 + hxs * -0.00000020109921818362437))))
   let t = 3.0 - r1 * hfx
   let e0 = hxs * ((r1 - t) / (6.0 - x * t))
-  if k == 0 { return x - (x * e0 - hxs) }
+  if k == 0 {
+    return x - (x * e0 - hxs)
+  }
   let e = x * (e0 - c) - c - hxs
-  if k == -1 { return 0.5 * (x - e) - 0.5 }
-  if k == 1 { return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) } }
+  if k == -1 {
+    return 0.5 * (x - e) - 0.5
+  }
+  if k == 1 {
+    return if x < -0.25 { -2.0 * (e - (x + 0.5)) } else { 1.0 + 2.0 * (x - e) }
+  }
   if k < 0 || k > 56 {
     let y = x - e + 1.0
     return (if k == 1024 { y * 2.0 * power_of_two(1023) } else { y * power_of_two(k) }) - 1.0
@@ -1453,9 +1670,15 @@ pub fn f64_asinh(input: F64) -> F64 {
 
 pub fn f64_acosh(x: F64) -> F64 {
   let e = exponent(x)
-  if x < 1.0 { return F64.NAN }
-  if e < 1024 { return f64_ln_1p(x - 1.0 + ((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)).sqrt()) }
-  if e < 1049 { return (2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())).ln() }
+  if x < 1.0 {
+    return F64.NAN
+  }
+  if e < 1024 {
+    return f64_ln_1p(x - 1.0 + ((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)).sqrt())
+  }
+  if e < 1049 {
+    return (2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())).ln()
+  }
   x.ln() + 0.6931471805599453
 }
 
@@ -1486,13 +1709,17 @@ pub fn f64_to_int_round(x: F64, mode: String) -> WgOr[Int] {
 }
 
 pub fn int_to_f64_round(n: Int, mode: String) -> WgOr[F64] {
-  if !array_contains(["RNE", "RNA", "RTP", "RTN", "RTZ"], mode) { return direction_error() }
+  if !array_contains(["RNE", "RNA", "RTP", "RTN", "RTZ"], mode) {
+    return direction_error()
+  }
   let nearest = intrinsic_int_to_f64(n)
   // 2 ** 63 is the one conversion that an Int cannot hold: compare below it.
   let past = nearest >= 9223372036854775808.0
   let back = if past { Int.MAX } else { intrinsic_f64_to_int(nearest) }
   let gap = if past { n - Int.MAX - 1 } else { n - back }
-  if gap == 0 || mode == "RNE" { return WgOk(nearest) }
+  if gap == 0 || mode == "RNE" {
+    return WgOk(nearest)
+  }
   let bits = intrinsic_f64_bits(nearest)
   let outward = intrinsic_f64_from_bits(bits + 1)
   let inward = intrinsic_f64_from_bits(bits - 1)
@@ -1565,14 +1792,20 @@ pub fn slice_split_at_checked[T](v: Slice[T], i: Int) -> WgOr[(Slice[T], Slice[T
   if i < 0 || i > v.len() { WgFail("SHK-R007 index " + int_to_string(i) + " out of bounds for length " + int_to_string(v.len())) } else { WgOk((v.view(0, i), v.view(i, v.len()))) }
 }
 pub fn slice_index_of[T](local v: Slice[T], x: T) -> Option[Int] {
-  for i in 0..<v.len() { if intrinsic_value_eq(v[i], x) { return Some(i) } }
+  for i in 0..<v.len() { if intrinsic_value_eq(v[i], x) {
+    return Some(i)
+  }
+  }
   None
 }
 pub fn slice_contains[T](local v: Slice[T], x: T) -> Bool {
   match slice_index_of(v, x) { Some(_) => true, None => false }
 }
 fn slice_at[T](local v: Slice[T], local p: Slice[T], start: Int) -> Bool {
-  for i in 0..<p.len() { if !intrinsic_value_eq(v[start + i], p[i]) { return false } }
+  for i in 0..<p.len() { if !intrinsic_value_eq(v[start + i], p[i]) {
+    return false
+  }
+  }
   true
 }
 pub fn slice_starts_with[T](local v: Slice[T], local p: Slice[T]) -> Bool { p.len() <= v.len() && slice_at(v, p, 0) }
@@ -1604,11 +1837,15 @@ pub fn u64_from_int(n: Int) -> Option[WgU64] { if n < 0 { None } else { Some(uns
 pub fn u64_widen(n: Int) -> WgOr[WgU64] { unsigned_checked(u64_from_int(n)) }
 pub fn u64_from_string(s: String) -> Option[WgU64] {
   let start = if string_starts_with(s, "+") { 1 } else { 0 }
-  if start == s.byte_len() { return None }
+  if start == s.byte_len() {
+    return None
+  }
   let mut value = Some(unsigned_of(0))
   for i in start..<s.byte_len() {
     let digit = intrinsic_str_byte(s, i) - 48
-    if digit < 0 || digit > 9 { return None }
+    if digit < 0 || digit > 9 {
+      return None
+    }
     value = match value {
       Some(x) => match u64_checked_mul(x, unsigned_of(10)) { Some(y) => u64_checked_add(y, unsigned_of(digit)), None => None },
       None => None,
@@ -1636,9 +1873,13 @@ pub fn u64_checked_rem(a: WgU64, b: WgU64) -> Option[WgU64] { if word_of(b) == 0
 pub fn u64_checked_neg(n: WgU64) -> Option[WgU64] { if word_of(n) == 0 { Some(n) } else { None } }
 pub fn u64_checked_abs(n: WgU64) -> Option[WgU64] { Some(n) }
 pub fn u64_checked_pow(n: WgU64, k: Int) -> Option[WgU64] {
-  if k < 0 { return None }
+  if k < 0 {
+    return None
+  }
   // Any larger exponent overflows unless the base is 0 or 1.
-  if k > 64 && below(1, word_of(n)) { return None }
+  if k > 64 && below(1, word_of(n)) {
+    return None
+  }
   let mut out = Some(unsigned_of(1))
   let mut left = int_min(k, 65)
   while left > 0 {
@@ -1694,8 +1935,10 @@ pub fn u64_with_bit(n: WgU64, i: Int, on: Bool) -> WgOr[WgU64] {
   match fixed_with_bit(word_of(n), i, on, Int.MIN, Int.MAX, 64) { WgOk(bits) => WgOk(unsigned_of(bits)), WgFail(m) => WgFail(m) }
 }
 
-pub fn u64_to_int(n: WgU64) -> Option[Int] { let bits = word_of(n)
-  if bits < 0 { None } else { Some(bits) } }
+pub fn u64_to_int(n: WgU64) -> Option[Int] {
+  let bits = word_of(n)
+  if bits < 0 { None } else { Some(bits) }
+}
 // A shift count or an exponent; a larger one fails like 2 ** 32 does.
 pub fn u64_count(n: WgU64) -> Int { option_unwrap_or(u64_to_int(n), Int.MAX) }
 pub fn string_to_char(s: String) -> Option[Char] {
@@ -1739,7 +1982,9 @@ pub fn u64_format(n: WgU64, spec: String, w: Int, p: Int) -> WgOr[String] {
         return if s.alternate { format_error() } else { format_padded(u64_to_string(n), s, 0) }
       }
       let radix = match s.kind { "x" | "X" => 16, "b" => 2, "o" => 8, _ => 0 }
-      if radix == 0 { return format_error() }
+      if radix == 0 {
+        return format_error()
+      }
       let digits = unsigned_radix(n, radix)
       let text = if s.kind == "X" { intrinsic_str_upper(digits) } else { digits }
       if s.alternate { format_padded("0" + intrinsic_str_lower(s.kind) + text, s, 2) } else { format_padded(text, s, 0) }
@@ -1753,10 +1998,15 @@ pub fn u64_sum(it: WgIter[WgU64]) -> WgOr[WgU64] {
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        match u64_checked_add(acc, x) { Some(n) => { acc = n }, None => { return overflowed() } }
+        match u64_checked_add(acc, x) { Some(n) => { acc = n }, None => {
+          return overflowed()
+        }
+        }
         cur = rest
       },
-      None => { return WgOk(acc) },
+      None => {
+        return WgOk(acc)
+      },
     }
   }
 }
@@ -1766,10 +2016,15 @@ pub fn u64_product(it: WgIter[WgU64]) -> WgOr[WgU64] {
   loop {
     match iter_pull(cur) {
       Some((x, rest)) => {
-        match u64_checked_mul(acc, x) { Some(n) => { acc = n }, None => { return overflowed() } }
+        match u64_checked_mul(acc, x) { Some(n) => { acc = n }, None => {
+          return overflowed()
+        }
+        }
         cur = rest
       },
-      None => { return WgOk(acc) },
+      None => {
+        return WgOk(acc)
+      },
     }
   }
 }
@@ -1783,8 +2038,10 @@ pub fn number_parse[T](n: Option[T], text: String, label: String) -> Result[T, S
 }
 
 // A range of a type other than Int. Characters skip the surrogates.
-fn scalar_index(c: Char) -> Int { let n = c.to_int()
-  if n > 55295 { n - 2048 } else { n } }
+fn scalar_index(c: Char) -> Int {
+  let n = c.to_int()
+  if n > 55295 { n - 2048 } else { n }
+}
 pub fn char_range(lo: Char, hi: Char, closed: Bool) -> WgIter[Char] {
   let end = scalar_index(hi) + (if closed { 1 } else { 0 })
   iter_map(range_exclusive(scalar_index(lo), end), fn(i: Int) { intrinsic_char_from(if i > 55295 { i + 2048 } else { i }) })

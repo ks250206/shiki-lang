@@ -7470,6 +7470,12 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         }
       }
       let owner = if owner == "SortedMap" { "Map" } else if owner == "SortedSet" { "Set" } else { owner }
+      if cx.p.table.native.slot_assertions && owner == "BinaryHeap" && vs.is_empty() && result == types.Ty.TyHeap(types.Ty.TyInt) {
+        let heap = "binaryheap_" + member + "_int"
+        if cx.p.by_name.contains_key("<prelude>." + heap) {
+          return prelude_call(cx, s, id, cx.arena[id].children, heap, vs)
+        }
+      }
       if cx.p.table.fixed && owner == "BinaryHeap" {
         return prelude_call(cx, s, id, cx.arena[id].children, heap_method(cx, member), vs)
       }

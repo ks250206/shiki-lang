@@ -105,6 +105,28 @@ fn resolve(copies: Map[Int, Int], v: Int) -> Int {
   x
 }
 
+// A function argument, handler or switch payload has no SSA source.
+fn arguments(f: Function, flow: Flow, n: Int, k: Int) -> Array[Int] {
+  if n == 0 {
+    return []
+  }
+  let mut args: Array[Int] = []
+  for from in flow.preds[n] {
+    if f.blocks[from].unwind == Some(n) {
+      return []
+    }
+    for e in core_opt.edges(f.blocks[from].terminator.unwrap().kind) {
+      if e.target != n { continue }
+      let skip = f.blocks[n].params.len() - e.args.len()
+      if k < skip {
+        return []
+      }
+      args = args.push(e.args[k - skip])
+    }
+  }
+  args
+}
+
 // Link each block parameter to the only value that every edge passes. A loop
 // may also pass the parameter itself back. That value dominates the block.
 fn settle(incoming: Map[Int, Array[Int]], params: Array[Int], start: Map[Int, Int]) -> Map[Int, Int] {
@@ -269,17 +291,10 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
     for (k, d) in b.params.iter().enumerate() {
       params = params.push(d.id)
       if d.id >= count { count = d.id + 1 }
-      let mut args: Array[Int] = []
-      let mut known = n != 0
-      for from in flow.preds[n] {
-        if f.blocks[from].unwind == Some(n) { known = false }
-        for e in core_opt.edges(f.blocks[from].terminator.unwrap().kind) {
-          if e.target != n { continue }
-          // A switch passes payload fields before the arguments.
-          if e.args.len() == b.params.len() { args = args.push(e.args[k]) } else { known = false }
-        }
-      }
-      if known { incoming = incoming.insert(d.id, args) }
+      // An unknown source may be negative. Only record parameters for
+      // which the sign analysis below can examine actual incoming values.
+      let args = arguments(f, flow, n, k)
+      if !args.is_empty() { incoming = incoming.insert(d.id, args) }
     }
     for i in b.instructions {
       ops = ops.insert(i.result.id, i.op)
@@ -480,7 +495,7 @@ fn owns(t: ir.Ty) -> Bool { match t { ir.Ty.Array(_) => true, ir.Ty.String => tr
 
 struct Live { live_in: Array[Array[Bool]], live_out: Array[Array[Bool]], last: Array[Map[Int, Int]] }
 
-fn liveness(f: Function, flow: Flow, values: Array[Value], index: Map[Int, Int]) -> Live {
+fn liveness(f: Function, flow: Flow, values: Array[Value], index: Map[Int, Int], copies: Map[Int, Int]) -> Live {
   let n = f.blocks.len()
   let mut live_in: Array[Array[Bool]] = []
   let mut live_out: Array[Array[Bool]] = []
@@ -496,7 +511,19 @@ fn liveness(f: Function, flow: Flow, values: Array[Value], index: Map[Int, Int])
     for (at, i) in block.instructions.iter().enumerate() {
       for v in verify.operands(i.op) { if let Some(k) = index.get(v) { uses = uses.push((k, at)) } }
     }
-    for v in core_opt.exit_operands(block.terminator.unwrap().kind) {
+    // Forwarding to another name of the same value does not read it.
+    // Count every actual use under the original definition, including
+    // escapes, other arguments and uses after the growing instruction.
+    let exit = block.terminator.unwrap().kind
+    let mut vs = match exit { Exit.Return(v) | Exit.Switch(v, _, _) | Exit.Branch(v, _, _) => [v], _ => [] }
+    for e in core_opt.edges(exit) {
+      let ps = f.blocks[e.target].params
+      let skip = ps.len() - e.args.len()
+      for (i, x) in e.args.iter().enumerate() {
+        if !copies.contains_key(ps[i + skip].id) { vs = vs.push(x) }
+      }
+    }
+    for v in vs {
       if let Some(k) = index.get(v) { uses = uses.push((k, block.instructions.len())) }
     }
     for (k, at) in uses {
@@ -587,6 +614,20 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
   if !grows {
     return none
   }
+  // Collapse trivial joins before computing interference. The receiver
+  // may still be named directly across the join or a read-only inner loop.
+  let mut incoming: Map[Int, Array[Int]] = Map.new()
+  let mut params: Array[Int] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    if flow.number[n] < 0 { continue }
+    for (k, p) in b.params.iter().enumerate() {
+      if owns(p.ty) {
+        params = params.push(p.id)
+        incoming = incoming.insert(p.id, arguments(f, flow, n, k))
+      }
+    }
+  }
+  let copies = settle(incoming, params, Map.new())
   let mut values: Array[Value] = []
   let mut index: Map[Int, Int] = Map.new()
   let mut sources: Array[Int] = []
@@ -594,7 +635,7 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
   for (n, b) in f.blocks.iter().enumerate() {
     if flow.number[n] < 0 { continue }
     for p in b.params {
-      if owns(p.ty) {
+      if owns(p.ty) && !copies.contains_key(p.id) {
         index = index.insert(p.id, values.len())
         values = values.push(Value { id: p.id, ty: p.ty, block: n, at: -1 })
         sources = sources.push(-1)
@@ -626,13 +667,16 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
   if m == 0 || m * f.blocks.len() > 4000000 {
     return none
   }
+  for p in copies {
+    if let Some(k) = index.get(resolve(copies, p)) { index = index.insert(p, k) }
+  }
   let mut operands: Array[Array[Int]] = []
   for xs in others {
     let mut ks: Array[Int] = []
     for x in xs { if let Some(k) = index.get(x) { ks = ks.push(k) } }
     operands = operands.push(ks)
   }
-  let live = liveness(f, flow, values, index)
+  let live = liveness(f, flow, values, index, copies)
   // Join the source of each operation first, then each argument with its
   // parameter.
   let mut pairs: Array[(Int, Int)] = []
@@ -692,6 +736,9 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
       for k in ks { webs = webs.insert(values[k].id, types.len()) }
       types = types.push(values[ks[0]].ty)
     }
+  }
+  for p in copies {
+    if let Some(w) = webs.get(resolve(copies, p)) { webs = webs.insert(p, w) }
   }
   Growth { webs, types, owned: owners(f, flow, webs, types.len(), sizes) }
 }

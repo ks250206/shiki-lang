@@ -1194,7 +1194,11 @@ pub fn iter_bottom_k[T](it: WgIter[T], k: Int) -> WgOr[Array[T]] { iter_best("bo
 pub fn iter_top_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { iter_best("top_k_by_key", it, k, fn(xs: Array[T]) { array_top_k_by_key(xs, k, f) }) }
 pub fn iter_bottom_k_by_key[T, K](it: WgIter[T], k: Int, f: fn(T) -> K) -> WgOr[Array[T]] { iter_best("bottom_k_by_key", it, k, fn(xs: Array[T]) { array_bottom_k_by_key(xs, k, f) }) }
 
-fn orderheap_of[T](h: WgOrderHeap[T], it: WgIter[T]) -> WgOrderHeap[T] { WgOrderHeap { order: h.order, items: merge_sort(iter_collect(it), h.order) } }
+fn orderheap_of[T](h: WgOrderHeap[T], it: WgIter[T]) -> WgOrderHeap[T] {
+  let mut out = h
+  for x in iter_collect(it) { out = orderheap_add(out, x) }
+  out
+}
 pub fn iter_to_min_heap[T](it: WgIter[T]) -> WgOrderHeap[T] { orderheap_of(orderheap_min(), it) }
 pub fn iter_to_max_heap[T](it: WgIter[T]) -> WgOrderHeap[T] { orderheap_of(orderheap_max(), it) }
 pub fn iter_to_min_heap_by_key[T, K](it: WgIter[T], key: fn(T) -> K) -> WgOrderHeap[T] { orderheap_of(orderheap_min_by_key(key), it) }

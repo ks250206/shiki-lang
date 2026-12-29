@@ -1,0 +1,14 @@
+fn run(n: Int) effects { Console } {
+  let mut xs = [1, 2, 3]
+  let mut saved = xs
+  for i in 0..<n {
+    let mut j = 0
+    while j < i {
+      if j == 1 { saved = xs }
+      j += 1
+    }
+    println((xs, saved))
+    xs[i] = if i % 2 == 0 { i + 5 } else { i + 7 }
+  }
+}
+fn main() effects { Console } { run(4) }
