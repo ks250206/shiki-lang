@@ -769,6 +769,71 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 }
 
 #[test]
+fn core_cell_push_grows_linearly_and_preserves_snapshots() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"
+pub fn grow(n: Int) -> (Int, Int, Int) effects { State } {
+  let c = Cell.new([])
+  for i in 0..<n { c.update(fn(xs: Array[Int]) { xs.push(i) }) }
+  let alias = c.get()
+  c.update(fn(xs: Array[Int]) { xs.push(99) })
+  (alias.len(), c.get().len(), c.get()[n])
+}
+
+pub fn snapshots() -> (Array[Int], Array[Int], Array[Int]) effects { State } {
+  let initial = [1]
+  let c = Cell.new(initial)
+  c.update(fn(xs: Array[Int]) { xs.push(2) })
+  let saved = c.replace(initial)
+  c.update(fn(xs: Array[Int]) { xs.push(3) })
+  c.set(saved)
+  c.update(fn(xs: Array[Int]) { xs.push(4) })
+  (initial, saved, c.get())
+}
+"#,
+    )
+    .unwrap();
+    build_js_core(dir, stage2_bin().as_deref(), "core", "grow.mjs");
+    let output = Command::new("node")
+        .current_dir(dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+import { grow, snapshots } from './grow.mjs';
+assert.deepEqual(snapshots(), [[1n], [1n, 2n], [1n, 2n, 4n]]);
+// Bound the work of both spread and slice copies independently of CPU speed.
+// The snapshot at the end should cost at most one additional full copy.
+const n = 80000;
+let copied = 0;
+const iter = Array.prototype[Symbol.iterator], slice = Array.prototype.slice;
+function count(xs) {
+  if (xs.length >= 64 && (copied += xs.length) > 4 * n)
+    throw new Error('repeated full array copies in Cell.update');
+}
+Array.prototype[Symbol.iterator] = function() { count(this); return iter.call(this); };
+Array.prototype.slice = function(...args) { count(this); return slice.apply(this, args); };
+try {
+  assert.deepEqual(grow(n), [BigInt(n), BigInt(n + 1), 99n]);
+} finally {
+  Array.prototype[Symbol.iterator] = iter;
+  Array.prototype.slice = slice;
+}
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn async_exports_drive_independent_core_frames() {
     if !has_stage2() {
         return;
@@ -778,6 +843,9 @@ fn async_exports_drive_independent_core_frames() {
     fs::write(
         dir.join("main.shiki"),
         r#"
+pub async fn nap(ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)
+}
 pub async fn next(x: Int) -> Int effects { Async, Clock } {
   let _ = await Task.sleep(1)
   x + 1
@@ -802,7 +870,12 @@ pub async fn tasks() -> Array[Int] effects { Async, Clock } {
             "-e",
             r#"
 import assert from 'node:assert/strict';
-import { next, plain, tasks } from './jobs.mjs';
+import { nap, next, plain, tasks } from './jobs.mjs';
+assert.deepEqual(await nap(1n, {timeout_ms: 20000}), {tag: 'Ok', value: undefined});
+assert.match((await nap(20001n, {timeout_ms: 20000})).error, /20 seconds/);
+assert.match((await nap(20001n)).error, /10 seconds/);
+await assert.rejects(nap(1n, {timeout_ms: 0}), TypeError);
+await assert.rejects(plain(3n, {timeout_ms: 20000}), TypeError);
 assert(plain(3n) instanceof Promise);
 assert.deepEqual(await tasks(), [42n, 9n, 1n, 42n, 43n, 10n]);
 assert.deepEqual(await Promise.all([next(5n), next(7n)]), [6n, 8n]);

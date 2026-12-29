@@ -1645,6 +1645,9 @@ class ShikiCell { constructor(value) { this.value = share(value); this.full = tr
 function cellOp(ctx, span, op, cell, arg) {
   if (op === "new") return new ShikiCell(cell);
   // Core lowers replace/update to take followed by a refilling set.
+  // Only a proved consuming push can publish an owned result. The first
+  // push after construction, get or ordinary set always copies.
+  if (op === "setOwned") { arg[OWNED] = true; cell.value = arg; cell.full = true; return; }
   if (op === "set") { cell.value = share(arg); cell.full = true; return; }
   if (!cell.full) fail(span, "SHK-R003", "the Cell lost its value when an earlier update callback failed");
   const old = cell.value;
@@ -1654,6 +1657,7 @@ function cellOp(ctx, span, op, cell, arg) {
   }
   cell.full = false;
   cell.value = undefined;
+  if (op === "takeOwned") return old;
   if (op === "take") return share(old);
   const next = invoke(ctx, arg, span, arg[CONSUMES] ? old : share(old));
   cell.value = arg[CONSUMES] ? next : share(next);
@@ -3654,6 +3658,9 @@ function toJS(type, value) {
     case "function": return expose(value, type.slice(1), false);
   }
 }
+// Core exports only need validated per-call options. The filesystem
+// adapter in host.mjs also opens and closes the granted directories.
+let withHost = (options, run) => run(root(validateHost(options).host));
 function expose(fn, [params, result], asynchronous, host = false, typed = false) {
   function call(args, ctx = root()) {
     if (args.length !== params.length) throw new TypeError("expected " + params.length + " arguments");

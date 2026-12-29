@@ -1,6 +1,4 @@
-async function withHost(options, run) {
-  return runHost(validateHost(options), run);
-}
+withHost = (options, run) => runHost(validateHost(options), run);
 
 const fileSystemRequirement = "FileSystem requires Node.js on Linux with /proc/self/fd";
 
