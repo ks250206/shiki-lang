@@ -73,7 +73,7 @@ emitter だけが知る補助命令は `ad.buffer`（ゼロの配列）、`ad.se
 | `ad.grad`、`ad.value_and_grad` | 対応。入力は F64、`Array[F64]`、F64 と F32 の Tensor、それらのタプルと構造体 |
 | `ad.hvp`、`ad.second_derivative` | 対応。記録の後に方向の微分を記録の順に求め、逆伝播で使う |
 | 微分の中の `ad.grad`、`ad.value_and_grad` | 対応。2 階まで。3 階はエラーの値 |
-| `ad.stop_gradient`、`tensor.stop_gradient` | 対応。F64 の `stop_gradient` は本 ADR で Core の命令にした。使うのは Wasm だけで、Native の lowering は従来どおり拒否する |
+| `ad.stop_gradient`、`tensor.stop_gradient` | 対応。F64 の `stop_gradient` は本 ADR で Core の命令にした。その後、Native と JIT でも同じ命令を使うようになった（#988） |
 
 コールバックはエフェクトを持てない。例外は `dbg!` で、[ADR 0321](0321-reassignment-method-sugar-and-effect-transparent-dbg.md) のとおりエフェクトの行に現れない。微分の中の `dbg!(e)` は値だけを 1 度表示し、`e` の微分には影響しない。逆伝播は記録を読むだけでコールバックを再び実行しないので、`hvp` でも表示は 1 度である。
 
@@ -130,7 +130,7 @@ F32 の Tensor を作るときに 1 度だけ丸める。
 - `pow` の指数が負の整数で、正の冪が F64 の範囲を超えるときは、先に底の逆数を取る。`1e155.pow(-2.0)` は 0 にならない。
 - 微分の中の微分で、極端に大きさの違う対数や商を微分するときの曲率は、インタプリタより正確である。インタプリタの評価器は傾きの 2 乗を保存するため、`(y * 1e200).ln()` の入れ子の微分が -1 でなく 0 になる。
 - 微分の外で `tanh` `asin` `log10` などを使うと、同じプログラムに微分があるときに限り `ad_runtime` の値の関数で計算する。損失の値を微分の外でも求められるようにするためで、微分のないプログラムでの対応は変えない。
-- Native の Core 経路の対象は F64 と `Array[F64]` だけで、Tensor、入れ子、`second_derivative`、`stop_gradient` を拒否し、`signum` はエラーの値にする。Wasm はこれらをインタプリタに合わせる。Native が扱う残りの微分則では、`wasm` と Native の値が一致することを手元で確かめた。
+- 本 ADR の採用時点では、Native の Core 経路の対象は F64 と `Array[F64]` だけで、Tensor、入れ子、`second_derivative`、`stop_gradient` を拒否し、`signum` はエラーの値にする。Wasm はこれらをインタプリタに合わせる。Native が扱う残りの微分則では、`wasm` と Native の値が一致することを手元で確かめた。
 - 微分できない演算は、`SHK-B001` とその演算の位置で知らせる。emitter は拒否の理由を標準出力の 1 行 `! コード ファイル:始点:終点 文言` で CLI に返し、CLI が元のファイルの行と桁に直す。単体の Stage 2 も同じ位置を報告する。
 - 微分の**外**の Tensor の演算は emitter の対応に従う。[#645](https://github.com/ks250206/shiki-lang/issues/645) の実装を含まない版では、`p - g * 0.1` のような更新を Wasm でビルドできない。
 

@@ -16,33 +16,58 @@ typedef struct {
   AdNode node;
   double change[2], tangent, second;
 } AdHvpNode;
+// Only inner derivatives need replay data. The outer adjoint of each
+// returned gradient supplies the direction for the child's HVP.
+typedef struct {
+  U op;
+  double x, y;
+  int64_t b;
+} AdReplay;
 struct AdTape {
   Frame *owner;
   void *nodes;
   size_t n, inputs, capacity;
-  int array, mode;
+  int mode;
   const char *error;
+  Slot shape;
+  struct AdTape *parent, *children, *next;
+  size_t offset, saved;
+  U *base, root;
+  AdReplay *replay;
 };
+static const char ad_limit[] = "gradient tape limit exceeded";
 static const char ad_nonfinite[] = "non-finite value or derivative";
 static const char ad_unsupported[] =
     "unsupported operation on a differentiated F64; use stop_gradient() to detach";
 
+static void ad_free(Frame *f, struct AdTape *t) {
+  while (t->children) {
+    struct AdTape *child = t->children;
+    t->children = child->next;
+    ad_free(f, child);
+  }
+  if (t->shape.owner) release(f, &t->shape);
+  free(t->base);
+  free(t->replay);
+  free(t->nodes);
+  free(t);
+}
+
 static void ad_leave(Frame *f) {
   struct AdTape *t = f->chunk->tape;
   if (t && t->owner == f) {
-    free(t->nodes);
-    free(t);
-    f->chunk->tape = NULL;
+    f->chunk->tape = t->parent;
+    ad_free(f, t);
   }
 }
 
 #ifndef SHIKI_COMPILER_NUMBERS
 static size_t ad_stride(const struct AdTape *t) {
-  return t->mode == 3 ? sizeof(AdHvpNode) : sizeof(AdNode);
+  return t->mode == 3 || t->parent ? sizeof(AdHvpNode) : sizeof(AdNode);
 }
 static AdNode *ad_node(struct AdTape *t, size_t k) {
-  return t->mode == 3 ? &((AdHvpNode *)t->nodes)[k].node
-                      : &((AdNode *)t->nodes)[k];
+  return t->mode == 3 || t->parent ? &((AdHvpNode *)t->nodes)[k].node
+                                  : &((AdNode *)t->nodes)[k];
 }
 static double ad_float(Slot x) {
   double y;
@@ -92,86 +117,160 @@ static U ad_error(Context *ctx, Frame *f, const Site *s, const char *message) {
       ctx, f, s, (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n},
       1);
 }
+// Core has verified a finite tree of records, tuples and numeric leaves.
+// Read through logical_field so packed arrays and compact rows work too.
+static int ad_dense(Slot v) { return v.kind == ARRAY || v.kind == TENSOR; }
+static int ad_narrow(Slot v) {
+  return v.kind == TENSOR && ((const char *)(intptr_t)v.word)[8] == '3';
+}
+static const char *ad_check(Slot v, const Slot *dir, size_t *count) {
+  if (v.kind == FLOAT64) {
+    if (++*count > 65536) return "gradient input exceeds 65536 elements";
+    return isfinite(ad_float(v)) ? NULL : ad_nonfinite;
+  }
+  if (dir && v.u.len != dir->u.len) return "direction length mismatch";
+  if (ad_dense(v) && v.u.len > 65536 - *count)
+    return "gradient input exceeds 65536 elements";
+  for (size_t i = 0; i < v.u.len; ++i) {
+    Slot d = dir ? logical_field(*dir, i) : (Slot){0};
+    const char *bad = ad_check(logical_field(v, i), dir ? &d : NULL, count);
+    if (bad) return bad;
+  }
+  return NULL;
+}
+
+// Use fresh Slots for tracked inputs and inner gradients. Only the final
+// gradient can be packed, since a packed lane has no tape index.
+static int ad_rebuild(Frame *f, struct AdTape *t, Slot shape, Slot dir,
+                      size_t *at, int gradient, Slot *out) {
+  if (shape.kind == FLOAT64) {
+    size_t k = ++*at;
+    if (gradient) {
+      *out = ad_real(t->mode == 3 ? ((AdHvpNode *)t->nodes)[k].second
+                                  : ad_node(t, k)->adjoint);
+      if (t->parent) out->inner = (U)k;
+    } else {
+      if (t->parent) t->base[k - t->offset - 1] = shape.inner;
+      if (t->mode == 3) ((AdHvpNode *)t->nodes)[k].tangent = ad_float(dir);
+      *out = ad_real(ad_float(shape));
+      out->inner = (U)k;
+    }
+    return 1;
+  }
+  size_t n = shape.u.len;
+  int dense = ad_dense(shape), packed = dense && gradient && !t->parent;
+  int narrow = ad_narrow(shape);
+  Header *h = dense ? allocate(f, n, packed ? (narrow ? 4 : 8) : sizeof(Slot))
+                    : allocate_fixed(f, n);
+  if (!h) return 0;
+  h->depth = 1;
+  if (!dense) h->desc->name = display_name(shape.owner);
+  if (packed) h->desc->storage = narrow ? narrow_lanes : wide_lanes;
+  *out = (Slot){.kind = shape.kind, .owner = h, .ptr = h->fields,
+                .word = shape.word, .u.len = n};
+  for (size_t i = 0; i < n; ++i) {
+    Slot item = dense && gradient ? (Slot){.kind = FLOAT64} : logical_field(shape, i);
+    Slot direction = !gradient && t->mode == 3 ? logical_field(dir, i) : (Slot){0};
+    Slot v;
+    if (!ad_rebuild(f, t, item, direction, at, gradient, &v)) {
+      release(f, out);
+      return 0;
+    }
+    if (narrow && gradient) {
+      v.word = (int64_t)fmBits((double)dense_single(ad_float(v)));
+      if (!isfinite(ad_float(v))) t->error = ad_nonfinite;
+    }
+    if (packed) write_real(h, i, v.word);
+    else h->fields[i] = v;
+    if (!dense && depth(v) >= h->depth) h->depth = depth(v) + 1;
+    if (!packed) ++h->len;
+  }
+  return 1;
+}
+
 static U ad_begin(Context *ctx, Frame *f, const Site *s) {
   Slot *base = &f->slots[s->ids[0]];
   int mode = (int)s->imm & 3;
-  int array = base->kind == ARRAY;
-  size_t n = array ? base->u.len : 1;
-  struct AdTape *t = f->chunk->tape;
-  const char *bad = NULL;
-  if (t) {
-    bad = "differentiation is limited to second order";
-    if (!t->error)
-      t->error = bad;
-  } else if (n > 65536)
-    bad = "gradient input exceeds 65536 elements";
-  for (size_t i = 0; !bad && i < n; i++)
-    if (!isfinite(ad_float(array ? logical_field(*base, i) : *base)))
-      bad = ad_nonfinite;
+  struct AdTape *parent = f->chunk->tape;
+  size_t n = 0;
+  const char *bad = parent && (parent->parent || parent->mode == 3 || mode == 3)
+                        ? "differentiation is limited to second order"
+                        : ad_check(*base, NULL, &n);
   Slot dir = {0};
   if (!bad && mode == 3) {
-    dir = f->slots[s->ids[2]];
-    if (array && dir.u.len != n)
-      bad = "direction length mismatch";
-    for (size_t i = 0; !bad && i < n; i++)
-      if (!isfinite(ad_float(array ? logical_field(dir, i) : dir)))
-        bad = ad_nonfinite;
+    // second_derivative is the scalar Hessian applied to the unit vector.
+    dir = s->n == 2 ? ad_real(1) : f->slots[s->ids[2]];
+    size_t length = 0;
+    bad = ad_check(dir, base, &length);
   }
-  if (bad)
+  if (bad) {
+    if (parent && !parent->error) parent->error = bad;
     return ad_error(ctx, f, s, bad) ? 1 : 2;
-  t = rt_calloc(f->counts, 1, sizeof(*t));
-  if (!t)
-    goto oom;
+  }
+  struct AdTape *t = rt_calloc(f->counts, 1, sizeof(*t));
+  if (!t) goto oom;
   f->chunk->tape = t;
   t->owner = f;
-  t->inputs = t->n = n;
+  t->parent = parent;
+  // Captures keep their outer indices. Fresh leaves follow this prefix,
+  // even when a capture aliases the inner parameter.
+  t->offset = parent ? parent->n : 0;
+  t->inputs = t->n = t->offset + n;
   t->mode = mode;
-  t->array = array;
-  t->capacity = n + 16;
+  t->capacity = t->n + 16;
   t->nodes = rt_calloc(f->counts, t->capacity, ad_stride(t));
-  if (!t->nodes)
-    goto oom;
-  Header *h = array ? allocate(f, n, sizeof(Slot)) : NULL;
-  if (array && !h)
-    goto oom;
-  for (size_t i = 0; i < n; i++) {
-    Slot v = array ? logical_field(*base, i) : *base;
-    v.inner = (U)i + 1;
-    if (array)
-      h->fields[i] = v;
-    else
-      *base = v;
-    if (t->mode == 3)
-      ((AdHvpNode *)t->nodes)[i + 1].tangent =
-          ad_float(array ? logical_field(dir, i) : dir);
+  if (!t->nodes) goto oom;
+  if (parent) {
+    t->base = rt_calloc(f->counts, n + 1, sizeof(U));
+    t->replay = rt_calloc(f->counts, 16, sizeof(AdReplay));
+    if (!t->base || !t->replay) goto oom;
   }
-  if (array) {
-    h->len = n;
-    h->depth = 1;
-    release(f, base);
-    *base = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+  size_t at = t->offset;
+  Slot point;
+  if (!ad_rebuild(f, t, *base, dir, &at, 0, &point)) goto oom;
+  if (base->kind == RECORD || base->kind == VARIANT) {
+    t->shape = retain(f, *base);
+  } else {
+    t->shape = (Slot){.kind = base->kind, .word = base->word, .u.len = base->u.len};
   }
+  release(f, base);
+  *base = point;
   return 0;
 oom:
   return report(ctx, s, 7, "allocation failed");
 }
 
+static int ad_reserve(Frame *f, struct AdTape *t, size_t count) {
+  if (t->n + count < t->capacity) return 1;
+  size_t cap = 2 * t->capacity + count;
+  void *next = rt_realloc(f->counts, t->nodes, cap * ad_stride(t));
+  if (!next) return 0;
+  t->nodes = next;
+  if (t->parent) {
+    next = rt_realloc(f->counts, t->replay, (cap - t->inputs) * sizeof(AdReplay));
+    if (!next) return 0;
+    t->replay = next;
+  }
+  t->capacity = cap;
+  return 1;
+}
+
+enum AdOrder { AD_FIRST, AD_HVP, AD_REPLAY };
+
+// A captured input has no direction in a nested pullback. Skip its term
+// even when the other input moves and the inactive partial is singular.
+static double ad_term(double partial, double direction, enum AdOrder order) {
+  return order == AD_REPLAY && direction == 0 ? 0 : partial * direction;
+}
+
 // Mirror autodiff.rs: first partials and their directional changes. A dead
 // singular derivative is inspected only if the reverse pass reaches it.
-static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
-                   Slot *out) {
-  struct AdTape *t = f->chunk->tape;
+static int ad_rule(U op, Slot a, Slot b, Slot *out, enum AdOrder order, double u,
+                   double v, AdHvpNode *step) {
+  // Direct HVP is strict, including when the supplied direction is zero.
+  int hvp = order == AD_HVP || (order == AD_REPLAY && (u != 0 || v != 0));
   U i = a.kind == FLOAT64 ? a.inner : 0, j = b.kind == FLOAT64 ? b.inner : 0;
-  if (!t || t->error || (!i && !j))
-    return 0;
   double x = ad_float(a), z = ad_float(b), y = ad_float(*out);
-  const int hvp = t->mode == 3;
-  double u = 0, v = 0;
-  if (hvp) {
-    const AdHvpNode *nodes = t->nodes;
-    u = nodes[i].tangent;
-    v = nodes[j].tangent;
-  }
   double p = 0, q = 0, dp = 0, dq = 0;
   switch (op) {
   // Predicates select a branch without creating a differentiable value.
@@ -223,9 +322,9 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     if (hvp) {
       double mixed = i && j ? fmPow(x, z - 1) * (1 + z * l) : 0;
       if (i)
-        dp = z * (z - 1) * fmPow(x, z - 2) * u + mixed * v;
+        dp = ad_term(z * (z - 1) * fmPow(x, z - 2), u, order) + ad_term(mixed, v, order);
       if (j)
-        dq = mixed * u + y * l * l * v;
+        dq = ad_term(mixed, u, order) + ad_term(y * l * l, v, order);
     }
     break;
   }
@@ -271,8 +370,8 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     q = -r / d / scale;
     if (hvp) {
       double mixed = i && j ? (r * r - w * w) / (d * d) / scale / scale : 0;
-      dp = 2 * p * q * u + mixed * v;
-      dq = mixed * u - 2 * p * q * v;
+      dp = ad_term(2 * p * q, u, order) + ad_term(mixed, v, order);
+      dq = ad_term(mixed, u, order) - ad_term(2 * p * q, v, order);
     }
     break;
   }
@@ -281,8 +380,8 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     q = z / y;
     if (hvp) {
       double mixed = i && j ? -p * q / y : 0;
-      dp = q * q / y * u + mixed * v;
-      dq = mixed * u + p * p / y * v;
+      dp = ad_term(q * q / y, u, order) + ad_term(mixed, v, order);
+      dq = ad_term(mixed, u, order) + ad_term(p * p / y, v, order);
     }
     break;
   }
@@ -346,7 +445,35 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     break;
   }
   default:
-    t->error = ad_unsupported;
+    return -1;
+  }
+  step->node = (AdNode){.first = i, .other = j, .slope = {p, q}};
+  if (order != AD_FIRST) {
+    step->change[0] = dp;
+    step->change[1] = dq;
+    step->tangent = (i ? p : 0) * u + (j ? q : 0) * v;
+    step->second = 0;
+  }
+  return 1;
+}
+static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
+                   Slot *out) {
+  struct AdTape *t = f->chunk->tape;
+  U i = a.kind == FLOAT64 ? a.inner : 0, j = b.kind == FLOAT64 ? b.inner : 0;
+  if (!t || t->error || (!i && !j))
+    return 0;
+  double y = ad_float(*out);
+  const int hvp = t->mode == 3;
+  double u = 0, v = 0;
+  if (hvp) {
+    const AdHvpNode *nodes = t->nodes;
+    u = nodes[i].tangent;
+    v = nodes[j].tangent;
+  }
+  AdHvpNode step = {0};
+  int recorded = ad_rule(op, a, b, out, hvp ? AD_HVP : AD_FIRST, u, v, &step);
+  if (recorded <= 0) {
+    if (recorded < 0) t->error = ad_unsupported;
     return 0;
   }
   if (!isfinite(y)) {
@@ -354,40 +481,74 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     return 0;
   }
   if (t->n - t->inputs >= 262144) {
-    t->error = "gradient tape limit exceeded";
+    t->error = ad_limit;
     return 0;
   }
-  if (t->n + 1 == t->capacity) {
-    void *next = rt_realloc(f->counts, t->nodes, 2 * t->capacity * ad_stride(t));
-    if (!next)
-      return report(ctx, s, 7, "allocation failed");
-    t->capacity *= 2;
-    t->nodes = next;
-  }
+  if (!ad_reserve(f, t, 1)) return report(ctx, s, 7, "allocation failed");
   out->inner = (U)++t->n;
-  AdNode node = {.first = i, .other = j, .slope = {p, q}};
-  if (hvp) {
-    AdHvpNode *nodes = t->nodes;
-    nodes[t->n] = (AdHvpNode){.node = node,
-                              .change = {dp, dq},
-                              .tangent = (i ? p : 0) * u + (j ? q : 0) * v};
-  } else {
-    ((AdNode *)t->nodes)[t->n] = node;
-  }
+  if (t->parent)
+    t->replay[t->n - t->inputs] = (AdReplay){op, ad_float(a), y, b.word};
+  if (hvp || t->parent) ((AdHvpNode *)t->nodes)[t->n] = step;
+  else ((AdNode *)t->nodes)[t->n] = step.node;
   return 0;
 }
-static U ad_end(Context *ctx, Frame *f, const Site *s) {
-  struct AdTape *t = f->chunk->tape;
-  Slot root = f->slots[s->ids[0]];
-  if (!isfinite(ad_float(root)))
-    return ad_error(ctx, f, s, ad_nonfinite);
-  if (t->error)
-    return ad_error(ctx, f, s, t->error);
-  AdHvpNode *hvp = t->mode == 3 ? t->nodes : NULL;
-  AdNode *seed = ad_node(t, root.inner);
-  seed->reachable = 1;
-  seed->adjoint = 1;
+
+static const char *ad_reverse(struct AdTape *t, int second, double seed);
+
+static size_t ad_outputs(const struct AdTape *t) {
+  return t->inputs - t->offset + (t->mode == 2);
+}
+
+// Replay numerical rules, never user code. The child's parameter and the
+// captured prefix have distinct tangents but may contribute to the same
+// parent. The optional value result seeds the ordinary gradient term.
+static const char *ad_pullback(struct AdTape *t) {
+  struct AdTape *parent = t->parent;
+  AdHvpNode *nodes = t->nodes;
+  int live = 0;
+  for (size_t i = t->offset + 1; i <= t->offset + ad_outputs(t); ++i)
+    live |= ad_node(parent, i)->reachable;
+  if (!live) return NULL;
+  memset(nodes, 0, (t->inputs + 1) * sizeof(*nodes));
+  for (size_t i = t->offset + 1; i <= t->inputs; ++i)
+    nodes[i].tangent = ad_node(parent, i)->adjoint;
+  for (size_t i = t->inputs + 1; i <= t->n; ++i) {
+    AdReplay r = t->replay[i - t->inputs];
+    Slot a = ad_real(r.x), b = {.kind = FLOAT64, .word = r.b}, y = ad_real(r.y);
+    a.inner = nodes[i].node.first;
+    b.inner = nodes[i].node.other;
+    ad_rule(r.op, a, b, &y, AD_REPLAY, nodes[a.inner].tangent,
+            nodes[b.inner].tangent, &nodes[i]);
+  }
+  double seed = t->mode == 2 ? ad_node(parent, t->inputs + 1)->adjoint : 0;
+  const char *bad = ad_reverse(t, 1, seed);
+  if (bad) return bad;
+  for (size_t i = 1; i <= t->inputs; ++i) {
+    size_t k = i <= t->offset ? i : t->base[i - t->offset - 1];
+    if (!k || !nodes[i].node.reachable) continue;
+    AdNode *n = ad_node(parent, k);
+    n->reachable = 1;
+    n->adjoint += nodes[i].second;
+    if (!isfinite(n->adjoint)) return ad_nonfinite;
+  }
+  return NULL;
+}
+
+static const char *ad_reverse(struct AdTape *t, int second, double seed) {
+  AdHvpNode *hvp = second ? t->nodes : NULL;
+  if (!t->root) return NULL;
+  ad_node(t, t->root)->reachable = 1;
+  ad_node(t, t->root)->adjoint = 1;
+  if (hvp) hvp[t->root].second = seed;
+  struct AdTape *child = t->children;
   for (size_t k = t->n; k > t->inputs; k--) {
+    if (child && k == child->offset + ad_outputs(child)) {
+      const char *bad = ad_pullback(child);
+      if (bad) return bad;
+      k = child->offset + 1;
+      child = child->next;
+      continue;
+    }
     AdNode *n = ad_node(t, k);
     if (!n->reachable)
       continue;
@@ -397,32 +558,39 @@ static U ad_end(Context *ctx, Frame *f, const Site *s) {
         continue;
       AdNode *a = ad_node(t, parent);
       if (!isfinite(n->slope[e]))
-        return ad_error(ctx, f, s, "undefined or non-finite local derivative");
+        return "undefined or non-finite local derivative";
       a->reachable = 1;
       if (hvp)
         hvp[parent].second +=
             hvp[k].second * n->slope[e] + n->adjoint * hvp[k].change[e];
       a->adjoint += n->adjoint * n->slope[e];
       if (!isfinite(a->adjoint) || (hvp && !isfinite(hvp[parent].second)))
-        return ad_error(ctx, f, s, ad_nonfinite);
+        return ad_nonfinite;
     }
   }
-  Slot grad = {0};
-  if (t->array) {
-    Header *h = allocate(f, t->inputs, 8);
-    if (!h)
-      goto oom;
-    h->depth = 1;
-    h->desc->storage = wide_lanes;
-    grad =
-        (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = t->inputs};
+  return NULL;
+}
+
+static U ad_end(Context *ctx, Frame *f, const Site *s) {
+  struct AdTape *t = f->chunk->tape, *parent = t->parent;
+  Slot root = f->slots[s->ids[0]];
+  t->root = root.inner;
+  const char *bad = !isfinite(ad_float(root)) ? ad_nonfinite : t->error;
+  if (!bad) bad = ad_reverse(t, t->mode == 3, 0);
+  size_t count = ad_outputs(t);
+  if (!bad && parent && count) {
+    if (parent->n - parent->inputs + count > 262144 ||
+        parent->saved + t->n > 1048576) bad = ad_limit;
+    else if (!ad_reserve(f, parent, count)) goto oom;
   }
-  for (size_t k = 1; k <= t->inputs; k++) {
-    Slot v = ad_real(hvp ? hvp[k].second : ad_node(t, k)->adjoint);
-    if (t->array)
-      write_real(grad.owner, k - 1, v.word);
-    else
-      grad = v;
+  if (bad) goto error;
+  Slot grad;
+  size_t at = t->offset;
+  if (!ad_rebuild(f, t, t->shape, (Slot){0}, &at, 1, &grad)) goto oom;
+  if (t->error) {
+    release(f, &grad);
+    bad = t->error;
+    goto error;
   }
   if (t->mode == 2) {
     Header *h = allocate_fixed(f, 2);
@@ -433,12 +601,26 @@ static U ad_end(Context *ctx, Frame *f, const Site *s) {
     h->depth = 1 + depth(grad);
     h->len = 2;
     h->desc->name = "";
-    root.inner = 0;
+    root.inner = parent ? (U)t->inputs + 1 : 0;
     h->fields[0] = root;
     h->fields[1] = grad;
     grad = (Slot){.kind = VARIANT, .owner = h, .ptr = h->fields, .u.len = 2};
   }
+  if (parent && count) {
+    // The outer frame now owns the child, including on a later trap.
+    memset(ad_node(parent, parent->n + 1), 0, count * sizeof(AdNode));
+    parent->n += count;
+    parent->saved += t->n;
+    t->next = parent->children;
+    parent->children = t;
+    f->chunk->tape = parent;
+    if (t->shape.owner) release(f, &t->shape);
+    t->owner = NULL;
+  }
   return ad_result(ctx, f, s, grad, 0);
+error:
+  if (parent && !parent->error) parent->error = bad;
+  return ad_error(ctx, f, s, bad);
 oom:
   return report(ctx, s, 7, "allocation failed");
 }
@@ -741,7 +923,7 @@ enum {
   TENSOR_FROM_ARRAY, TENSOR_RESHAPE, TENSOR_STOP_GRADIENT, TENSOR_ZEROS,
   TENSOR_ONES, TENSOR_FILLED, TENSOR_TRANSPOSE, TENSOR_MATMUL, TENSOR_ADD,
   TENSOR_SUB, TENSOR_MUL, TENSOR_DIV, TENSOR_NEG, TENSOR_RELU, TENSOR_SQRT,
-  TENSOR_OTHER
+  TENSOR_BIAS, TENSOR_EXP, TENSOR_LOG, TENSOR_TANH, TENSOR_OTHER
 };
 static int tensor_trace_enabled(void) {
   static int enabled = -1;
@@ -761,7 +943,10 @@ static int tensor_trace_enabled(void) {
 // loop so the inner loops contain no string comparisons.
 static U tensor_opcode(const char *op) {
   switch (op[0]) {
-  case 'a': return !strcmp(op, "add") ? TENSOR_ADD : TENSOR_OTHER;
+  case 'a': return !strcmp(op, "add") ? TENSOR_ADD :
+                   !strcmp(op, "add_bias") ? TENSOR_BIAS : TENSOR_OTHER;
+  case 'e': return !strcmp(op, "exp") ? TENSOR_EXP : TENSOR_OTHER;
+  case 'l': return !strcmp(op, "log") ? TENSOR_LOG : TENSOR_OTHER;
   case 'd': return !strcmp(op, "data") ? TENSOR_DATA :
                    !strcmp(op, "div") ? TENSOR_DIV : TENSOR_OTHER;
   case 'f': return !strcmp(op, "filled") ? TENSOR_FILLED :
@@ -780,7 +965,8 @@ static U tensor_opcode(const char *op) {
                    !strcmp(op, "sqrt") ? TENSOR_SQRT :
                    !strcmp(op, "shape") ? TENSOR_SHAPE :
                    !strcmp(op, "stop_gradient") ? TENSOR_STOP_GRADIENT : TENSOR_OTHER;
-  case 't': return !strcmp(op, "transpose") ? TENSOR_TRANSPOSE : TENSOR_OTHER;
+  case 't': return !strcmp(op, "transpose") ? TENSOR_TRANSPOSE :
+                   !strcmp(op, "tanh") ? TENSOR_TANH : TENSOR_OTHER;
   case 'z': return !strcmp(op, "zeros") ? TENSOR_ZEROS : TENSOR_OTHER;
   default: return TENSOR_OTHER;
   }
@@ -801,6 +987,120 @@ static void tensor_lanes(Counts *counts, U kind, double *DENSE_RESTRICT out, con
   default: rt_copy(counts, out, x, n * sizeof *out); break;
   }
 }
+#ifndef SHIKI_COMPILER_NUMBERS
+// Tensor elements are ordinary F64 Slots while recording. Views preserve
+// their indices, and all arithmetic shares the scalar reverse and HVP rules.
+static U ad_math(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
+                 Slot *out) {
+  *out = (Slot){.kind = FLOAT64,
+                .word = rt_number(f->counts, op, a.word, b.word, 0, NULL, 0)};
+  return ad_record(ctx, f, s, op, a, b, out);
+}
+
+static U ad_reduce(Context *ctx, Frame *f, const Site *s, U kind, Slot a,
+                   Slot *out) {
+  Slot sum = ad_real(-0.0);
+  size_t count = a.u.len;
+  if (kind == TENSOR_MAX) {
+    double peak = -INFINITY;
+    size_t ties = 0;
+    for (size_t i = 0; i < count; ++i) {
+      double x = ad_float(logical_field(a, i));
+      if (x > peak) ties = 0;
+      if (x >= peak) { peak = x; ++ties; } // Last equal lane sets the zero sign.
+    }
+    // Average the derivative of tied maxima without summing their primals.
+    sum = ad_real(peak);
+    for (size_t i = 0; i < count; ++i) {
+      Slot x = logical_field(a, i);
+      if (ad_float(x) != peak) continue;
+      Slot weight = ad_real(peak), next = sum;
+      if (ad_record(ctx, f, s, 69, x, ad_real((double)ties), &weight) ||
+          ad_record(ctx, f, s, 66, sum, weight, &next)) return 1;
+      sum = next;
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i)
+      if (ad_math(ctx, f, s, 66, sum, logical_field(a, i), &sum)) return 1;
+    if (kind == TENSOR_MEAN &&
+        ad_math(ctx, f, s, 69, sum, ad_real((double)count), &sum)) return 1;
+  }
+  *out = sum;
+  return 0;
+}
+
+static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
+                   const char *name, size_t count, size_t cols,
+                   Slot a, Slot b, Slot *out) {
+  size_t axes[8] = {0};
+  if (kind == TENSOR_MATMUL || kind == TENSOR_TRANSPOSE)
+    tensor_axes((const char *)(intptr_t)a.word, axes);
+  int narrow = name[8] == '3', packed = !f->chunk->tape;
+  int tracked = 0, nonfinite = 0;
+  Header *h = allocate(f, count, packed ? (narrow ? 4 : 8) : sizeof(Slot));
+  if (!h) return report(ctx, s, 7, "allocation failed");
+  h->depth = 1;
+  if (packed) h->desc->storage = narrow ? narrow_lanes : wide_lanes;
+  // The reverse pass visits lanes in ascending order. This matters for
+  // repeated inputs and broadcasts, where contributions can cancel.
+  for (size_t i = count; i-- > 0;) {
+    Slot x = a, y = b, z;
+    if (kind == TENSOR_MATMUL) {
+      z = ad_real(0);
+      for (size_t j = 0; j < axes[1]; ++j) {
+        Slot l = logical_field(a, i / cols * axes[1] + j);
+        Slot r = logical_field(b, j * cols + i % cols);
+        tracked |= l.inner || r.inner;
+        Slot product;
+        if (ad_math(ctx, f, s, 68, l, r, &product) ||
+            ad_math(ctx, f, s, 66, z, product, &z)) goto failed;
+      }
+    } else if (kind == TENSOR_TRANSPOSE) {
+      z = logical_field(a, (i % axes[0]) * axes[1] + i / axes[0]);
+      tracked |= z.inner != 0;
+    } else {
+      if (ad_dense(a)) x = logical_field(a, i);
+      if (ad_dense(b)) y = logical_field(b, kind == TENSOR_BIAS ? i % cols : i);
+      tracked |= x.inner || y.inner;
+      U op = 0;
+      z = x;
+      switch (kind) {
+      case TENSOR_ADD: case TENSOR_BIAS: op = 66; break;
+      case TENSOR_SUB: op = 67; break;
+      case TENSOR_MUL: op = 68; break;
+      case TENSOR_DIV: op = 69; break;
+      case TENSOR_NEG: op = 71; break;
+      case TENSOR_SQRT: op = 83; break;
+      case TENSOR_EXP: op = 99; break;
+      case TENSOR_LOG: op = 100; break;
+      case TENSOR_TANH: op = 105; break;
+      case TENSOR_RELU: if (ad_float(x) <= 0) z = ad_real(0); break;
+      case TENSOR_STOP_GRADIENT: z.inner = 0; break;
+      default: break; // filled or from_array
+      }
+      if (op && ad_math(ctx, f, s, op, x, y, &z)) goto failed;
+    }
+    if (narrow) z.word = (int64_t)fmBits((double)dense_single(ad_float(z)));
+    if (packed) write_real(h, i, z.word);
+    else {
+      h->fields[i] = z;
+      nonfinite |= !isfinite(ad_float(z));
+    }
+  }
+  // Tracking applies to the whole tensor. A different lane can overflow,
+  // including during the final conversion to F32.
+  if (!packed && tracked && nonfinite && !f->chunk->tape->error)
+    f->chunk->tape->error = ad_nonfinite;
+  if (!packed) h->len = count;
+  *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
+                .ptr = h->fields, .u.len = count};
+  return 0;
+failed:
+  release(f, &(Slot){.owner = h});
+  return 1;
+}
+#endif
+
 static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
                        Slot *out, Slot a, Slot b) {
   U kind = tensor_opcode(op);
@@ -825,6 +1125,9 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
   }
   if (kind == TENSOR_SUM || kind == TENSOR_MEAN || kind == TENSOR_MAX ||
       kind == TENSOR_ITEM) {
+#ifndef SHIKI_COMPILER_NUMBERS
+    if (f->chunk->tape) return ad_reduce(ctx, f, s, kind, a, out);
+#endif
     int maximum = kind == TENSOR_MAX;
     double x = maximum ? -INFINITY : -0.0;
     // One chain in index order: the rounding of a sum and the zero kept by
@@ -842,7 +1145,7 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
   }
   const char *name = op + strlen(op) + 1;
   int narrow = name[8] == '3';
-  if (kind == TENSOR_RESHAPE || kind == TENSOR_STOP_GRADIENT) {
+  if (kind == TENSOR_RESHAPE || (kind == TENSOR_STOP_GRADIENT && !f->chunk->tape)) {
     *out = retain(f, a);
     out->kind = TENSOR;
     out->word = (intptr_t)name;
@@ -855,12 +1158,30 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     if (a.u.len != count)
       return report(ctx, s, 9, "SHK-R008 tensor element count mismatch");
     if (!narrow) {
+#ifndef SHIKI_COMPILER_NUMBERS
+      // The zero-copy path bypasses ad_tensor. Packed lanes have no nodes.
+      struct AdTape *t = f->chunk->tape;
+      if (t && !t->error && !real_storage(a)) {
+        int tracked = 0, nonfinite = 0;
+        for (size_t i = 0; i < count; ++i) {
+          Slot x = logical_field(a, i);
+          tracked |= x.inner != 0;
+          nonfinite |= !isfinite(ad_float(x));
+        }
+        if (tracked && nonfinite) t->error = ad_nonfinite;
+      }
+#endif
       *out = retain(f, a);
       out->kind = TENSOR;
       out->word = (intptr_t)name;
       return 0;
     }
   }
+#ifndef SHIKI_COMPILER_NUMBERS
+  if ((f->chunk->tape && kind != TENSOR_ONES && kind != TENSOR_ZEROS) ||
+      kind == TENSOR_BIAS || kind == TENSOR_EXP || kind == TENSOR_LOG || kind == TENSOR_TANH)
+    return ad_tensor(ctx, f, s, kind, name, count, dims[1], a, b, out);
+#endif
   size_t axes[8] = {0};
   if (kind == TENSOR_TRANSPOSE || kind == TENSOR_MATMUL)
     if (a.kind == TENSOR)
@@ -1402,6 +1723,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       f->chunk->tape && !f->chunk->tape->error)
     f->chunk->tape->error = ad_unsupported;
 #endif
+  if (op == 265) { // ad.stop_gradient preserves the primal bits only.
+    *out = (Slot){.kind = FLOAT64, .word = a.word};
+    return 0;
+  }
   if (op == 79) {
     *out = (Slot){.kind = FLOAT64, .word = s->imm};
     return 0;
@@ -1678,18 +2003,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (!prepare_order(f->counts, a)) goto oom;
     return 0;
   case TENSOR:
-    // Packed tensor kernels cannot propagate scalar tape indices.
-    if (f->chunk->tape && !f->chunk->tape->error) {
-      for (U j = 0; j < s->n; j++) {
-        Slot v = r[s->ids[j]];
-        int tracked = v.kind == FLOAT64 && v.inner;
-        if (v.kind == ARRAY && lane_width(v) == sizeof(Slot))
-          for (size_t k = 0; k < v.u.len && !tracked; k++)
-            tracked = logical_field(v, k).inner != 0;
-        if (tracked)
-          f->chunk->tape->error = ad_unsupported;
-      }
-    }
     return tensor_kernel(ctx, f, s, data, out, a, b);
 #ifdef SHIKI_PROVIDERS
   case 107: {

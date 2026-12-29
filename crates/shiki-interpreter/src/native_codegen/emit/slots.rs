@@ -984,6 +984,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = *bits as i64;
                 79
             }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::AdStopGradient, _) => 265,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Add, _) => 66,
@@ -2323,7 +2324,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let mode = match op {
                 AdGrad => 1,
                 AdValueAndGrad => 2,
-                AdHvp => 3,
+                AdHvp | AdSecondDerivative => 3,
                 _ => unreachable!(),
             };
             let start = s.raw_site(block.span, size, mode | result_flag, &params, &[])?;

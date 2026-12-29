@@ -21,7 +21,7 @@ use std::{
 };
 
 const RUST: &str = env!("CARGO_BIN_EXE_shiki");
-const SECOND_DERIVATIVE: &str = "0.5.second_derivative(fn(x: F64) { x * x })";
+const UNSUPPORTED_CODEC: &str = "Json.encode(EnumSet.single(Color.Red))";
 
 fn success(output: Output) -> Output {
     assert!(output.status.success(), "{output:?}");
@@ -985,9 +985,9 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
 
     // Both calls are unsupported. The first call must determine the diagnostic.
     let source = format!(
-        "// 式\r\nfn main() effects {{ Console }} {{\r\n  println({SECOND_DERIVATIVE})\r\n  println(1.0.second_derivative(fn(x: F64) {{ x * x * x }}))\r\n}}\r\n"
+        "// 式\r\nenum Color {{ Red, Green }} fn main() effects {{ Console }} {{\r\n  println({UNSUPPORTED_CODEC})\r\n  println(Json.encode(EnumSet.single(Color.Green)))\r\n}}\r\n"
     );
-    let start = source.find(SECOND_DERIVATIVE).unwrap();
+    let start = source.find(UNSUPPORTED_CODEC).unwrap();
     fs::write(&src, source).unwrap();
     // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
     let _ = fs::remove_file(&exe);
@@ -997,10 +997,10 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let row = event(pipeline, "unsupported");
         assert_eq!(row["reason"], "core_unsupported");
-        assert_eq!(row["feature"], "native intrinsic ad.second_derivative");
+        assert_eq!(row["feature"], "native intrinsic Json.encode");
         assert_eq!(
             row["span"],
-            json!({"file":"plain.shiki", "startByte":start, "endByte":start+SECOND_DERIVATIVE.len()})
+            json!({"file":"plain.shiki", "startByte":start, "endByte":start+UNSUPPORTED_CODEC.len()})
         );
         assert_eq!(row["line"], 3);
         assert_eq!(row["column"], 11);
@@ -1035,15 +1035,17 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
     assert!(String::from_utf8_lossy(&text.stderr).contains("plain.shiki:3:11: error[SHK-B001]"));
     event("core", "unsupported");
 
-    // AD callback restrictions must trigger handoff before linking. The
-    // tensor case calls a function item through a captured function value.
-    for (source, at, feature, expected) in [
+    // The tensor case calls a function item through a captured function value.
+    // Repeated builds must use the same route and produce the same output.
+    for (source, expected) in [
+        (
+            "fn main() effects { Console } { println(0.5.second_derivative(fn(x: F64) { x * x })) }",
+            "Ok(2)\n",
+        ),
         (
             "fn main() effects { Console } {
               println(2.0.grad(fn(x: F64) { x.grad(fn(y: F64) { y*y*y }).unwrap() }))
             }",
-            "x.grad",
-            "nested differentiation",
             "Ok(12)\n",
         ),
         (
@@ -1056,8 +1058,6 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
              fn main() effects { Console } {
                println(2.0.grad(fn(x: F64) { via(A { a: 1.0 }, x) }))
              }",
-            "x.grad",
-            "nested differentiation",
             "Ok(12)\n",
         ),
         (
@@ -1067,38 +1067,25 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
                2.0.grad(fn(x: F64) { objective(x, f) })
              }
              fn main() effects { Console } { println(run(loss)) }",
-            "Tensor[F64",
-            "tensor operation in AD callback",
             "Ok(8)\n",
         ),
     ] {
         fs::write(&src, source).unwrap();
-        // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
-        let _ = fs::remove_file(&exe);
-        fs::write(&exe, "untouched").unwrap();
-        let refused = build(&explain, "core", true);
-        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-        let d: Value = serde_json::from_slice(&refused.stderr).unwrap();
-        assert_eq!(d["code"], "SHK-B001");
-        let row = event("core", "unsupported");
-        assert!(row["feature"].as_str().unwrap().ends_with(feature), "{row}");
-        assert_eq!(row["span"]["startByte"], source.find(at).unwrap());
-        // Rejections can reuse cached imports, but never populate the graph cache.
-        let retry = build(&explain, "core", true);
-        assert_eq!(retry.status.code(), Some(1));
-        assert_eq!(retry.stderr, refused.stderr);
-        assert_eq!(event("core", "unsupported"), row);
-        assert_eq!(fs::read(&exe).unwrap(), b"untouched");
-        let default = build(&explain, "auto", true);
-        assert_eq!(default.status.code(), Some(1), "{default:?}");
-        assert_eq!(event("auto", "unsupported")["span"], row["span"]);
-        assert_eq!(fs::read(&exe).unwrap(), b"untouched");
-        success(build(&[], "legacy", true));
-        event("legacy", "legacy");
-        assert_eq!(
-            success(Command::new(&exe).output().unwrap()).stdout,
-            expected.as_bytes()
-        );
+        for pipeline in ["core", "auto", "legacy"] {
+            success(build(&explain, pipeline, true));
+            event(
+                pipeline,
+                if pipeline == "legacy" {
+                    "legacy"
+                } else {
+                    "core"
+                },
+            );
+            assert_eq!(
+                success(Command::new(&exe).output().unwrap()).stdout,
+                expected.as_bytes()
+            );
+        }
     }
 
     // A user string that happens to name a provider must not pull it in.
@@ -1803,15 +1790,17 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
         }
         cmd.output().unwrap()
     };
-    let source = format!("fn main() effects {{ Console }} {{ println({SECOND_DERIVATIVE}) }}");
-    let start = source.find(SECOND_DERIVATIVE).unwrap();
+    let source = format!(
+        "enum Color {{ Red, Green }} fn main() effects {{ Console }} {{ println({UNSUPPORTED_CODEC}) }}"
+    );
+    let start = source.find(UNSUPPORTED_CODEC).unwrap();
     fs::write(&src, source).unwrap();
     let failed = build(false, "clif");
     assert_eq!(failed.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(failed.stderr).unwrap().trim_end(),
         format!(
-            "plan.shiki:1:{}: error[SHK-B001]: native intrinsic ad.second_derivative",
+            "plan.shiki:1:{}: error[SHK-B001]: native intrinsic Json.encode",
             start + 1
         )
     );

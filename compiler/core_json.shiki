@@ -205,6 +205,7 @@ fn intrinsic(name: String) -> String {
     "tensor.neg" => "TensorNeg",
     "tensor.least_squares" => "TensorLeastSquares",
     "tensor.solve" => "TensorSolve",
+    "ad.stop_gradient" => "AdStopGradient",
     "ad.grad" => "AdGrad",
     "ad.value_and_grad" => "AdValueAndGrad",
     "ad.hvp" => "AdHvp",

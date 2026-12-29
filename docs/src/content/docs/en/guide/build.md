@@ -215,7 +215,9 @@ In native builds, Stage 2 also compiles these basic operations. Results, the ord
 - `Map.from`, `Set.from`, `EnumMap`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
 - Format specifiers such as `{:>8.2f}`, and `panic`, `todo` and `unreachable`.
 
-`I128`, `U128`, `Simd`, linear algebra on `Tensor`, `second_derivative`, `F64.stop_gradient`, `Tensor` automatic differentiation (first-order `grad` / `value_and_grad` and second-order `hvp` work on scalar `F64` and `Array[F64]` inputs; `Tensor.stop_gradient()` works outside differentiated callbacks), and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+Native and JIT support `grad`, `value_and_grad` and `hvp` on `F64`, `Array[F64]`, F64 and F32 tensors, and tuples and records of these types. You can nest first derivatives up to second order, call `F64.second_derivative`, and use `stop_gradient()` on scalars and tensors. Tensor operations such as elementwise arithmetic, `sum` and `matmul` record individual scalar operations. Large matrix products can reach the gradient tape limit.
+
+`I128`, `U128`, `Simd`, tensor decompositions, linear solves, row reductions, `softmax` and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 

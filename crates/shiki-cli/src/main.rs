@@ -3267,6 +3267,11 @@ fn load_snapshot(
     // retain the interpreter's built-in iterators and original type scope.
     #[cfg(not(target_family = "wasm"))]
     let prelude = prelude
+        // Derivatives return Result. Stage 0 native/JIT needs its ordinary
+        // prelude methods even when there are no collection operations.
+        || report.as_ref().is_some_and(|r| r.native)
+            && backend::differentiates(&inputs)
+            && ["unwrap", "unwrap_or", "unwrap_err", "unwrap_or_else", "is_ok", "is_err", "ok", "err", "expect"].iter().any(|name| mentions(name))
         || pipeline::native_core()
             && matches!(current_command(), "run" | "build")
             && mentions("flat_map");

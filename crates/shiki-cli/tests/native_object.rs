@@ -1384,6 +1384,29 @@ fn check_ad_backends(src: &str, expected: &[u8]) {
 }
 
 #[test]
+fn ad_tensors_structs_and_higher_derivatives() {
+    // Stage 0 Core only lowers the method spelling of F64 exponentiation.
+    // The self-hosted native test runs the original ** expression.
+    let source =
+        include_str!("selfhost/native_ad_parity.shiki").replace("(x ** 1.2)", "x.pow(1.2)");
+    check_ad_backends(
+        &source,
+        br#"[2, 4, 6]
+Ok(Params { a: 20, b: 4 })
+Ok((20, 4))
+Ok(18)
+Ok(3)
+Ok(24)
+[3, 6, 9]
+[2, 4, 6]
+(Params { a: 1, b: 14 }, [2, 0], [10, 20, 30])
+Err("non-finite value or derivative")
+[0, 0, 0]
+"#,
+    );
+}
+
+#[test]
 fn ad_unique_uses_the_same_keys_across_the_tape_boundary() {
     // A Map assertion links the full Stage 0 collection prelude, including
     // array_unique. Exercise both insertion orders and a live tape index.
