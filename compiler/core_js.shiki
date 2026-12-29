@@ -1549,17 +1549,20 @@ fn cell_moves(p: ir.Program) -> Map[Int, Set[Int]] {
         if k + 2 >= xs.len() { continue }
         let call = xs[k + 1]
         let store = xs[k + 2]
-        let (target, args) = match call.op {
-          ir.Op.Call(ir.Callee.Direct(g), vs, _) => (g, vs),
-          _ => continue,
-        }
         match store.op {
           ir.Op.Perform(op, vs) if p.operations[op].item.name == "$cell.set" && vs == [cell, call.result.id] => {},
           _ => continue,
         }
         if uses.is_empty() { uses = core_opt.uses(f) }
         if uses.get(take.result.id) != Some(1) || uses.get(call.result.id) != Some(1) { continue }
-        if let Some(result) = returned_push(p.functions[target], args, take.result.id) {
+        // Leaf inlining can put the consuming push between take and set.
+        // Keep the same single-use checks for the buffer and the result.
+        let (target, result) = match call.op {
+          ir.Op.Call(ir.Callee.Direct(g), vs, _) => (g, returned_push(p.functions[g], vs, take.result.id)),
+          ir.Op.Push(x, _) if x == take.result.id => (id, Some(call.result.id)),
+          _ => continue,
+        }
+        if let Some(result) = result {
           moves = moves.insert(id, moves.get(id).unwrap_or(Set.new()).insert(take.result.id).insert(store.result.id))
           moves = moves.insert(target, moves.get(target).unwrap_or(Set.new()).insert(result))
         }

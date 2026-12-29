@@ -546,6 +546,13 @@ fn inline_results(p: Program, f: Function, room: Int, used: Set[Int]) -> Functio
           _ => false,
         }
         if !producer && name != "<prelude>::result_unwrap_or" && name != "<prelude>::result_unwrap" { continue }
+        // Wasm field_moves follows direct factories, updates and unwraps
+        // to prove these buffers have no surviving aliases. Inlining a
+        // link in that chain forces a full array copy on each update.
+        let result = if producer { i.result.ty } else { callee.signature.params[0].ty }
+        if let ir.Ty.Adt(_, [ir.Ty.Adt(a, _), _]) = result {
+          if ["std.collections::UnionFind", "std.collections::BitSet"].contains(p.adts[a].item.name) { continue }
+        }
         if used.contains(g) { continue }
         if row != ir.pure() || !plain(callee) || callee.signature.row != ir.pure() || barrier(name) || callee.blocks.is_empty() || callee.blocks.len() > 12 || size(callee) > left || size(callee) > 48 { continue }
         let mut ok = true
