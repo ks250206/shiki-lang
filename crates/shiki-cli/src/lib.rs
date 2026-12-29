@@ -370,6 +370,15 @@ fn emit_input_at(
             _ => None,
         }
     });
+    // Keep FFT butterflies and their scratch allocator out of unrelated binaries.
+    if !input.core.functions.iter().any(|f| {
+        matches!(
+            f.signature.item.name.rsplit("::").next(),
+            Some("complex_fft" | "complex_ifft" | "complex_real_fft" | "irfft")
+        )
+    }) {
+        prefix.push_str("#define SHIKI_NO_FFT 1\n");
+    }
     let mut source = std::borrow::Cow::Borrowed(shiki_rt::c_runtime_source());
     // ADR 0349. A network operation may suspend its task, also in a program
     // that starts none itself. A database operation needs no executor.

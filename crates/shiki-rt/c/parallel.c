@@ -150,13 +150,14 @@ static int range_input(Worker *w, size_t start, size_t end) {
 // Compiled failure edges release frames and return a nonzero status. Never
 // unwind through generated code (it has no Windows unwind tables).
 static int range_run(Worker *w, size_t start, size_t end) {
-    // Pass both arguments by retain. The worker keeps its own pins.
+    // The root pins the range and callback through both continuations.
+    // Only compiled parameters with a verified entry borrow accept this.
     static const struct {
         int64_t imm;
         Span span;
         U dst, n, ids[2];
         unsigned char moves[4];
-    } call = {0, {0, 0, 0}, 2, 2, {0, 1}, {0, 0, 0, 0}};
+    } call = {0, {0, 0, 0}, 2, 2, {0, 1}, {2, 2, 0, 0}};
     if (!range_input(w, start, end)) return !report(&w->ctx, w->section->call, 7, "allocation failed");
     return !w->section->kernel(&w->ctx, w->root, (const Site *)&call, NULL, w->root->counts);
 }
@@ -420,6 +421,11 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
             double items = width > 1 ? (double)left / 8 / (double)width : 8 * (double)workers->taken;
             double most = 1e6 / each, least = 2 * SAMPLE_NS / each;
             if (width == 1 && items > most) items = most;
+            // Repeatedly dividing the remaining tail can create hundreds
+            // of tiny claims. Bound scheduling and concatenation costs for
+            // light callbacks, without giving slow ones millisecond tails.
+            double floor = (double)n / 4 / (double)width;
+            if (width > 1 && floor < most && items < floor) items = floor;
             if (items < least) items = least;
             data_store(&s.grain, round_up(items, &s, left ? left : 1));
         } else if (cost && workers->taken) {

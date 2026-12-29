@@ -2542,24 +2542,10 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     .stdin(std::process::Stdio::inherit());
             } else if run {
                 fs::create_dir(root.join("wasmgc"))?;
-                fs::create_dir(root.join("javascript"))?;
-                macro_rules! asset {
-                    ($path:literal) => {
-                        fs::write(root.join($path), include_str!(concat!("backend/", $path)))?
-                    };
-                }
-                asset!("javascript/fmath.mjs");
-                asset!("javascript/normalization.mjs");
-                asset!("javascript/regex.mjs");
-                asset!("javascript/documents.mjs");
-                asset!("javascript/yamlread.mjs");
-                asset!("wasmgc/host.mjs");
-                asset!("wasmgc/crypto.mjs");
-                asset!("wasmgc/formats.mjs");
-                asset!("wasmgc/formatvalues.mjs");
-                asset!("wasmgc/json.mjs");
-                asset!("wasmgc/regex.mjs");
-                fs::write(root.join("wasmgc/compute.mjs"), compute::module())?;
+                fs::write(
+                    root.join("wasmgc/host.mjs"),
+                    portable_host(&bytes).map_err(io::Error::other)?,
+                )?;
                 let runner = root.join("wasmgc/run.mjs");
                 fs::write(&runner, include_str!("backend/wasmgc.js"))?;
                 let grants = wasmgc_grants(policy).map_err(io::Error::other)?;
@@ -2616,6 +2602,9 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
 
 #[path = "backend/wasmgc/compute.rs"]
 pub mod compute;
+#[path = "backend/wasmgc/portable.rs"]
+mod portable;
+pub use portable::portable_host;
 #[path = "backend/wasmgc/sites.rs"]
 pub mod sites;
 

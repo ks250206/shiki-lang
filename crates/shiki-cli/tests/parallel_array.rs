@@ -884,7 +884,9 @@ fn stage2_direct_builds() {
         .unwrap()
         .strip_prefix(shiki_interpreter::ir::prelude::SOURCE)
         .expect("full collection and parallel prelude");
-    assert!(format.starts_with("\n  pub fn exact_unwrap["));
+    assert!(format.starts_with("\n  pub fn recursive_text["));
+    assert!(format.contains("\n  pub fn collect_buffer["));
+    assert!(format.contains("\n  pub fn exact_unwrap["));
     assert!(format.contains("\n  pub fn format_zero("));
     let core = String::from_utf8(success(
         command(false)
