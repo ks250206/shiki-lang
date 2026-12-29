@@ -578,6 +578,7 @@ pub struct Extra {
   pub next: Int,
   pub fn_base: Int,
   pub transfer: Map[Int, Int],
+  pub fields: Set[Int],
   pub reserve: Set[Int],
   // The instances of `Array.filled`.
   pub filled: Set[Int],
@@ -1073,7 +1074,7 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     return -1
   }
   let rest = a.item.name.substring(prefix.len(), a.item.name.len()).unwrap_or("")
-  if rest == "Heap" || rest == "EnumMap" {
+  if rest == "EnumMap" {
     find("items")
   } else if rest == "Set" || rest == "EnumSet" {
     -2
@@ -1167,7 +1168,7 @@ fn console_kind(name: String) -> Option[Int] {
 }
 
 // ADR 0427. Only modules that index text reserve a private little-endian
-// ascii_prefix + 1 after the payload. Zero means unmeasured. Array copies
+// ASCII prefix + 1 (zero means unmeasured), then a scalar/byte cursor. Copies
 // move payload bytes only, so slices, joins and fresh buffers start clean.
 fn text_len(x: Extra) -> Array[Int] {
   if x.trailer == 0 { ARRAY_LEN } else { flat([ARRAY_LEN, i32c(x.trailer), I32_SUB]) }
@@ -1184,7 +1185,7 @@ fn text_data(x: Extra, s: String) -> Array[Int] {
   }
   let mut prefix = 0
   while prefix < raw.len() && raw[prefix] < 128 { prefix += 1 }
-  raw.concat(le64(prefix + 1)[0..<4])
+  raw.concat(le64(prefix + 1)).concat([0, 0, 0, 0])
 }
 
 // Shared UTF-8 helpers from emit/intrinsic.rs. The capture buffer is
@@ -1923,6 +1924,22 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         }
       }
       if let ir.Callee.Direct(id) = target {
+        if in_prelude(b) && b.p.functions[id].signature.item.name == "<prelude>::view_share" {
+          return Ok(get(b, args[0]))
+        }
+        // The split scanners already found both UTF-8 boundaries. Keep
+        // the original byte array and add the parent offset exactly once.
+        if in_prelude(b) && b.p.functions[id].signature.item.name == "<prelude>::view_piece" {
+          b = start_of(data_of(b, args[0]), args[0])
+          b = put(get(b, args[1]), [I32_WRAP, I32_ADD])
+          return Ok(put(get(get(b, args[2]), args[1]), [I64_SUB, I32_WRAP, struct_new(index_of(b.t, ty))]))
+        }
+        // Only the sealed view scanners call this reader, after checking
+        // the relative byte offset. Keep the original view's storage.
+        if in_prelude(b) && b.p.functions[id].signature.item.name == "<prelude>::view_byte" {
+          b = start_of(data_of(b, args[0]), args[0])
+          return Ok(put(get(b, args[1]), [I32_WRAP, I32_ADD, array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U]))
+        }
         // One allocation of the final length, for the packets of compute_std.
         if b.p.functions[id].signature.item.name.starts_with("<prelude>::std_filled") {
           let array = index_of(b.t, ty)
@@ -1963,6 +1980,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
             b = if moving && k == moved { exact_buffer(b, a, web.unwrap()) } else { get(b, a) }
           }
           if transfer { b = put(b, [if moving { raw_get(web.unwrap() + 2) } else { i32c(0) }]) }
+          if b.x.fields.contains(id) { b = put(b, [i32c(if b.notes.owned.contains(d.id) { 1 } else { 0 })]) }
           let mut entry = b.x.fn_base + id
           if b.x.hosted && callee.starts_with(wasi_host.PATH + "::") && !b.f.signature.item.name.starts_with(wasi_host.PATH + "::") {
             let sig = b.p.functions[id].signature
@@ -2217,14 +2235,6 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let printed = put(get(mode, xs[0]), [I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
         let (ready, take) = string_helper(printed, "take")
         return Ok(put(ready, [call(take)]))
-      }
-      if !b.x.wasi && (name == "f64.parse" || name == "f64.parses") {
-        // The WasmGC host parses the captured string (PARSE / PARSES).
-        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
-        let (next, show) = printer(capture, ir.Ty.String, span)?
-        let op = if name == "f64.parse" { 32 } else { 33 }
-        let parsed = put(get(next, xs[0]), [i32c(0), call(show), i32c(op), double(0), double(0), imported(b.x, "math")])
-        return Ok(if op == 33 { put(parsed, [double(0), compare_op("ne", true)]) } else { parsed })
       }
       if name == "value.text" && local_ty(b, xs[0]) == ir.Ty.Int {
         let (ready, convert) = string_helper(b, "int_to_string")
@@ -3800,24 +3810,33 @@ fn char_offset(t: Table, x: Extra) -> Array[Int] {
   let i = raw_get(2)
   let byte = flat([raw_get(0), i, array_get_u(text)])
   let advance = flat([i, i32c(1), I32_ADD, lset(2)])
-  let mut load = i32c(0)
-  let mut save: Array[Int] = []
-  for k in 0..<4 {
-    let address = flat([raw_get(0), n, i32c(k), I32_ADD])
-    load = load.concat(flat([address, array_get_u(text), i32c(k * 8), [0x74], I32_OR]))
-    save = save.concat(flat([address, i, i32c(1), I32_ADD, i32c(k * 8), I32_SHR_U, array_set(text)]))
+  // Cache the start, not the end of a substring. Sliding windows overlap.
+  // Each string owns its cursor, including when callers alternate strings.
+  let mut load = [i32c(0), i32c(0), i32c(0)]
+  let mut save: Array[Array[Int]] = [[], [], []]
+  for j in 0..<3 {
+    let value = if j == 0 { i.concat(i32c(1)).concat(I32_ADD) } else if j == 1 { raw_get(3) } else { i }
+    for k in 0..<4 {
+      let address = flat([raw_get(0), n, i32c(j * 4 + k), I32_ADD])
+      load[j] = load[j].concat(flat([address, array_get_u(text), i32c(k * 8), [0x74], I32_OR]))
+      save[j] = save[j].concat(flat([address, value, i32c(k * 8), I32_SHR_U, array_set(text)]))
+    }
   }
+  let target = raw_get(1).concat(I32_WRAP)
   let code = flat([
     raw_get(1), n, I64_EXTEND_U, I64_GT_U, IF, i64c(-1), RETURN, END,
-    load, ltee(2), IF, i, i32c(1), I32_SUB, lset(2), ELSE,
+    load[0], ltee(2), IF, i, i32c(1), I32_SUB, lset(2), ELSE,
     BLOCK, LOOP, i, n, I32_GE_U, br_if(1), byte, i32c(128), I32_GE_U, br_if(1), advance, br(0), END, END,
-    save, END,
-    i, I64_EXTEND_U, raw_get(1), I64_GE_U, IF, raw_get(1), RETURN, END,
-    i, lset(3), BLOCK, LOOP, i, n, I32_GE_U, br_if(1),
+    save[0], END,
+    i, target, I32_GE_U, IF, raw_get(1), RETURN, END,
+    load[1], ltee(3), i, I32_GT_U, target, raw_get(3), I32_GE_U, I32_AND, IF,
+    load[2], lset(2), ELSE, i, lset(3), END,
+    BLOCK, LOOP, i, n, I32_GE_U, br_if(1),
     byte, i32c(192), I32_AND, i32c(128), I32_NE, IF,
-    raw_get(3), raw_get(1), I32_WRAP, I32_EQ, IF, i, I64_EXTEND_U, RETURN, END,
+    raw_get(3), target, I32_EQ, br_if(2),
     raw_get(3), i32c(1), I32_ADD, lset(3), END, advance, br(0), END, END,
-    raw_get(3), raw_get(1), I32_WRAP, I32_EQ, IF, n, I64_EXTEND_U, RETURN, END, i64c(-1), END,
+    raw_get(3), target, I32_NE, IF, i64c(-1), RETURN, END,
+    save[1], save[2], i, I64_EXTEND_U, END,
   ])
   body_bytes([(2, Val.I32)], code)
 }
@@ -4108,7 +4127,7 @@ fn tree_label(p: ir.Program, t: ir.Ty) -> String {
   match t {
     ir.Ty.Adt(a, _) => {
       let name = p.adts[a].item.name
-      if [PRELUDE + "::WgDeque", "<prelude>::WgDeque"].contains(name) { "Deque" } else if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
+      if [PRELUDE + "::WgDeque", "<prelude>::WgDeque"].contains(name) { "Deque" } else if [PRELUDE + "::WgMap", "<prelude>::WgMap"].contains(name) { "Map" } else if [PRELUDE + "::WgSet", "<prelude>::WgSet"].contains(name) { "Set" } else if ["<prelude>::WgOrderHeap", PRELUDE + "::WgHeap"].contains(name) { "BinaryHeap" } else if name == "<prelude>::WgEnumSet" { "EnumSet" } else { "" }
     },
     _ => "",
   }
@@ -4266,7 +4285,7 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       if eq { o = o.concat(flat([raw_get(3), raw_get(4), I32_NE, IF, i32c(0), RETURN, END])) }
       o = o.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), raw_get(4), I32_GE_U, br_if(1)]))
       for (j, part) in args.iter().enumerate() {
-        for i in 0..<2 { o = o.concat(tree_part(base, node, at, i, if tree_label(b.p, t) == "Deque" { 2 } else { 4 + j })) }
+        for i in 0..<2 { o = o.concat(tree_part(base, node, at, i, if tree_label(b.p, t) == "Deque" { 2 } else if tree_label(b.p, t) == "BinaryHeap" { 5 } else { 4 + j })) }
         let (next, compare) = compare_part(b, part, eq, span)?
         b = next
         o = o.concat(compare)
@@ -4405,14 +4424,14 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         let (ready, node, size, at) = tree_access(b, a, args)
         b = ready
         let deque = label == "Deque"
-        o = flat([text(b.x, label), text(b.x, if deque { "[" } else { "{" }), raw_get(0), read(base, 1), call(size), lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END])
+        o = flat([text(b.x, label), text(b.x, if deque || label == "BinaryHeap" { "[" } else { "{" }), raw_get(0), read(base, 1), call(size), lset(3), BLOCK, LOOP, raw_get(2), raw_get(3), I32_GE_U, br_if(1), raw_get(2), IF, text(b.x, ", "), END])
         for (j, part) in args.iter().enumerate() {
           if j == 1 { o = o.concat(text(b.x, ": ")) }
           let (next, show) = printer(b, part, span)?
           b = next
-          o = o.concat(flat([tree_part(base, node, at, 0, if deque { 2 } else { 4 + j }), i32c(1), nested_call(b, part, show)]))
+          o = o.concat(flat([tree_part(base, node, at, 0, if deque { 2 } else if label == "BinaryHeap" { 5 } else { 4 + j }), i32c(1), nested_call(b, part, show)]))
         }
-        o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, if deque { "]" } else { "}" })]))
+        o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, if deque || label == "BinaryHeap" { "]" } else { "}" })]))
         let h = Helper { code: enter.concat(o).concat(END), ..b.x.helpers[slot_at] }
         return Ok((Body { x: Extra { helpers: ir.updated(b.x.helpers, slot_at, h), ..b.x }, ..b }, id))
       }
@@ -4431,14 +4450,6 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
             o = o.concat(code)
           }
           o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, text(b.x, "}")]))
-        }
-        if name == "OrderHeap" {
-          if let ir.Shape.Record(fs) = adt.shape {
-            let k = fs.iter().position(fn(f: ir.Field) { f.item.name == "items" }).unwrap()
-            let (ready, show) = printer(b, verify.subst(fs[k].ty, args), span)?
-            b = ready
-            o = flat([text(b.x, "BinaryHeap"), raw_get(0), read(base, k + 1), i32c(1), call(show)])
-          }
         }
         if !o.is_empty() {
           let h = Helper { code: o.concat(END), ..b.x.helpers[slot_at] }
@@ -4874,6 +4885,18 @@ fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
   if let Some(w) = b.notes.webs.get(i.result.id) {
     let ty = i.result.ty
     match i.op {
+      ir.Op.Intrinsic("array.flatten", xs) => {
+        // A two-part spread can reserve the entire suffix in one grow.
+        // Keep flatten's length check before touching the destination.
+        let size = put(len_of(put(len_of(b, xs[0]), [I64_EXTEND_U]), xs[1]), [I64_EXTEND_U, I64_ADD, i64c(ARRAY_LIMIT), I64_GT_U, IF])
+        let next = put(trap(size, i.result.span, "SHK-R005", "array length limit exceeded"), [END])
+        return Ok(grow_op(next, ir.Op.Concat(xs[0], xs[1]), i.result, w))
+      },
+      ir.Op.Field(_, _) => {
+        // A consuming call supplies one flag for the disjoint fields.
+        let next = adopt(op(b, i.op, i.result)?, w, ty)
+        return Ok(put(next, [raw_get(b.f.signature.params.len()), lset(w + 2)]))
+      },
       ir.Op.Array(_) => {
         let next = adopt(op(b, i.op, i.result)?, w, ty)
         return Ok(put(next, [i32c(1), lset(w + 2)]))
@@ -5095,8 +5118,9 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
   let f = if x.tune.scalars { rotations(f) } else { f }
   let transfer = x.transfer.contains_key(me)
-  let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
-  let c = color(f, t, transfer)
+  let fields = x.fields.contains(me)
+  let arity = f.signature.params.len() + if transfer || fields { 1 } else { 0 }
+  let c = color(f, t, transfer || fields)
   let pc = c.types.len()
   let mut refs: Array[Bool] = []
   for v in c.types {
@@ -5120,7 +5144,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes, fields) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
     frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
@@ -5130,12 +5154,14 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       all = all.concat([nullable(value_of(t, ty)), Val.I32, Val.I32, Val.I32])
       refs = refs.concat([true, false, false, false])
     }
+    let mut owned = grown.owned
+    for v in wasm_opt.field_moves(p, f, g, x.fields) { owned = owned.insert(v) }
     b = Body { refs, notes: Notes { transfer,
       literals: if tune.scalars { wasm_opt.literals(f) } else { Map.new() },
       constants: if tune.scalars { facts.constants } else { Map.new() },
       proven: if tune.facts { facts.proven } else { Set.new() },
       webs,
-      owned: grown.owned,
+      owned,
     }, ..b
     }
   }
@@ -5615,7 +5641,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
         }
         if let ir.Op.Intrinsic(name, operands) = inst.op {
           if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
-          if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue", "f64.parse", "f64.parses"].contains(name) { math = true }
+          if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue"].contains(name) { math = true }
           if name == "f64.fixed" || name == "f64.text" { take = true }
           if !take && name == "value.text" {
             // Integer conversion does not capture the console.
@@ -5673,17 +5699,22 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let fn_base = symbols.len() + runtime_count
   // Component lifting and lowering use the physical array length as the
   // UTF-8 byte count, even if library tuning changes (ADR 0427).
-  let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
-  let mut transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Map.new() }
+  let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 12 } else { 0 }
+  let (arrays, records) = if tune.growth && !library { wasm_opt.transfers(p) } else { (Map.new(), Set.new()) }
+  let mut transfer = arrays
+  let mut fields = records
   let mut reserve: Set[Int] = Set.new()
   let mut filled: Set[Int] = Set.new()
   for (i, f) in p.functions.iter().enumerate() {
     // An indirect adapter can tail-call the item without its wrapper.
-    if let Some(target) = core_js.item_target(f) { transfer = transfer.remove(target) }
+    if let Some(target) = core_js.item_target(f) {
+      transfer = transfer.remove(target)
+      fields = fields.remove(target)
+    }
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
     if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -5815,10 +5846,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       params = params.push(value_of(t, a.ty))
     }
     let mut results = [value_of(t, sig.result)]
-    if transfer.contains_key(me) {
-      params = params.push(Val.I32)
-      results = results.push(Val.I32)
-    }
+    if transfer.contains_key(me) || fields.contains(me) { params = params.push(Val.I32) }
+    if transfer.contains_key(me) { results = results.push(Val.I32) }
     let (x5, ty) = add_type(x, func_type(params, results))
     funcs = funcs.concat(uleb(ty))
     nfuncs += 1
@@ -6090,10 +6119,10 @@ fn assertion_prelude() -> String {
   source += " ".repeat(3127 - source.byte_len()) + "fn preview(text: String) -> String {\n  if text.len() > 80 {\n    match string_substring(text, 0, 80) {\n      Some(head) => head + \"...\",\n      None => text,\n    }\n  } else {\n    text\n  }\n}\n"
   source += " ".repeat(8029 - source.byte_len()) + "fn width(b: Int) -> Int {\n  if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }\n}\n"
   source += " ".repeat(8536 - source.byte_len()) + "fn slice(s: String, start: Int, end: Int) -> String { intrinsic_str_bytes(s, start, end) }\n"
-  source += " ".repeat(9053 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
-  source += " ".repeat(9882 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k { return i }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
-  source += " ".repeat(16634 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start {\n    None\n  } else {\n    let a = char_offset(s, start)\n    let b = char_offset(s, end)\n    if a < 0 || b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n}\n"
-  source += " ".repeat(61368 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
+  source += " ".repeat(9063 - source.byte_len()) + "fn next_boundary(s: String, i: Int) -> Int { i + width(intrinsic_str_byte(s, i)) }\n"
+  source += " ".repeat(9892 - source.byte_len()) + "fn char_offset(s: String, k: Int) -> Int {\n  let n = s.byte_len()\n  let mut i = 0\n  let mut c = 0\n  while i < n {\n    if c == k {\n      return i\n    }\n    i = next_boundary(s, i)\n    c += 1\n  }\n  if c == k { n } else { -1 }\n}\n"
+  source += " ".repeat(16664 - source.byte_len()) + "pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {\n  if start < 0 || end < start || end > s.byte_len() {\n    return None\n  }\n  let a = char_offset(s, start)\n  if a < 0 {\n    return None\n  }\n  // char_offset uses the ASCII prefix and the native UTF-8 index. Only\n  // walk short windows past that prefix, keeping the Wasm cursor at start.\n  if a == start || end - start > 16 {\n    let b = char_offset(s, end)\n    return if b < 0 { None } else { Some(slice(s, a, b)) }\n  }\n  let mut b = a\n  for _ in start..<end {\n    if b == s.byte_len() {\n      return None\n    }\n    b = next_boundary(s, b)\n  }\n  Some(slice(s, a, b))\n}\n"
+  source += " ".repeat(62684 - source.byte_len()) + "pub fn assertion_message[A, B](op: String, left: A, right: B) -> String {\n  \"SHK-R003 assertion failed: left \" + op + \" right; left: \" + preview(intrinsic_value_text(left)) + \", right: \" + preview(intrinsic_value_text(right))\n}\n"
   source
 }
 

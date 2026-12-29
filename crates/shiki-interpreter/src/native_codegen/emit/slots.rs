@@ -1530,7 +1530,7 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     if (matches!(name, "WgMap" | "WgSet" | "WgEnumSet" | "WgU64") && fields.len() == 1
         || matches!(name, "WgEnumMap" | "WgI128" | "WgU128") && fields.len() == 2
         || name == "WgDeque" && matches!(fields.as_slice(), [root] if root.item.name == "root")
-        || name == "WgKeyHeap" && fields.len() == 3
+        || name == "WgKeyHeap" && fields.len() == 5
         || name == "WgIter")
         && (full.starts_with("std::wasmgc_prelude::") || full.starts_with("<prelude>::"))
     {
@@ -1605,6 +1605,23 @@ fn prelude_call<'a>(p: &'a Program<Function>, f: &Function, name: &str) -> Optio
 
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
+    if repr == Repr::UnboxedResult
+        && sig.effects == ir::Effects::default()
+        && let [input] = sig.params.as_slice()
+        && let IrTy::Adt(id, types) = &sig.result
+        && abi::is_builtin_result_adt(&p.adts[id.0])
+        && let [output, IrTy::String] = types.as_slice()
+    {
+        match (sig.item.name.as_str(), &input.ty, output) {
+            ("std.bytes::hex", IrTy::Array(t), IrTy::String) if **t == IrTy::Int => {
+                return Some(40);
+            }
+            ("std.bytes::from_hex", IrTy::String, IrTy::Array(t)) if **t == IrTy::Int => {
+                return Some(41);
+            }
+            _ => {}
+        }
+    }
     let (_, name) = callee.prelude_item()?;
     let args = sig.params.as_slice();
     if name == "collect_buffer"
@@ -1632,6 +1649,61 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         _ => None,
     };
     let primitive = |f: &Function, op| prelude_call(p, f, op).is_some();
+    if *root == IrTy::StrView {
+        return match (name, args.len()) {
+            ("view_piece", 3)
+                if args[1].ty == IrTy::Int
+                    && args[2].ty == IrTy::Int
+                    && sig.result == IrTy::StrView =>
+            {
+                Some(47)
+            }
+            ("view_share", 1) if sig.result == IrTy::StrView => Some(46),
+            ("view_byte", 2) if args[1].ty == IrTy::Int && sig.result == IrTy::Int => Some(42),
+            ("view_trim", 3)
+                if args[1].ty == IrTy::Bool
+                    && args[2].ty == IrTy::Bool
+                    && sig.result == IrTy::StrView =>
+            {
+                Some(45)
+            }
+            ("view_match", 3)
+                if args[1].ty == IrTy::String
+                    && args[2].ty == IrTy::Int
+                    && sig.result == IrTy::Bool =>
+            {
+                Some(43)
+            }
+            ("view_search", 3)
+                if args[1].ty == IrTy::String
+                    && args[2].ty == IrTy::Bool
+                    && sig.result == IrTy::Int =>
+            {
+                Some(44)
+            }
+            _ => None,
+        };
+    }
+    if matches!(root, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgDeque" | "std::wasmgc_prelude::WgDeque"))
+    {
+        return Some(match (name, args.len()) {
+            ("deque_push_back", 2) => 20,
+            ("deque_push_front", 2) => 21,
+            ("deque_pop_back" | "deque_pop_front", 1) => {
+                let base = if repr == Repr::NicheOption { 22 } else { 24 };
+                base + i64::from(name.ends_with("_front"))
+            }
+            ("deque_len", 1) => 26,
+            ("deque_get", 2) => match get()? {
+                6 => 27,
+                32 => 28,
+                _ => 29,
+            },
+            ("deque_window", 3) => 30,
+            _ => return None,
+        });
+    }
     if is_map(p, root) {
         let ordinary_get =
             || prelude_call(p, callee, "map_get").is_some_and(|get| primitive(get, "tree_get"));
@@ -3119,6 +3191,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         0,
                         match code.as_str() {
                             "SHK-R001" => abi::TrapCode::Overflow,
+                            "SHK-R002" => abi::TrapCode::DivideByZero,
                             EXPLICIT_TRAP => abi::TrapCode::Explicit,
                             _ => abi::TrapCode::Contract,
                         } as i64,

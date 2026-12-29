@@ -682,7 +682,9 @@ fn relocate(mut d: Diagnostic, snapshot: &str, sources: &[(String, String)]) -> 
     let found = parts
         .as_chunks::<4>()
         .0
-        .get(d.span.file)
+        .iter()
+        .filter(|record| record[0] != "<origin>")
+        .nth(d.span.file)
         .and_then(|[_, _, path, text]| sources.iter().position(|(p, s)| p == path && s == text));
     match found {
         Some(file) => d.span.file = file,
@@ -704,9 +706,13 @@ fn emit_package(
 /// The index in `sources` of the snapshot's file `file`. A bundled facade
 /// has no source to show.
 fn source_file(snapshot: &str, sources: &[(String, String)], file: usize) -> Option<usize> {
-    let path = snapshot
-        .split('\0')
-        .nth(file.checked_mul(4)?.checked_add(2)?)?;
+    let parts: Vec<_> = snapshot.split('\0').collect();
+    let path = parts
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|record| record[0] != "<origin>")
+        .nth(file)?[2];
     sources.iter().position(|(p, _)| p == path)
 }
 
@@ -983,7 +989,11 @@ fn package_snapshot(
                 format!("#{id}.{path}")
             });
         }
+        let origin = crate::host_source::emitter_origin(&path, text);
         fields.extend([module, local.to_owned(), path, text.to_owned()]);
+        if let Some(record) = origin {
+            fields.extend(record);
+        }
     }
     Ok(fields.join("\0"))
 }

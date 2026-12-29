@@ -834,7 +834,7 @@ fn environment_and_flag_select_the_same_route() {
     }
 }
 
-// Simd belongs to the host, which falls back to the bundled runner on WASI.
+// The host lowers Simd to a direct WASI module after the Stage 2 handoff.
 const HANDOFF: &str =
     "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
 
@@ -844,39 +844,33 @@ const ASYNC_HANDOFF: &str = "async generator fn count() -> AsyncStream[Int] effe
 #[test]
 fn a_handoff_keeps_the_first_reason_and_the_final_route() {
     let Some(lab) = Lab::new(HANDOFF) else { return };
-    let (auto, row) = lab.build("wasm", &[]);
-    assert_eq!((auto.status, &auto.artifact), (Some(1), &None));
-    assert!(auto.stderr.contains("SHK-B001"), "{}", auto.stderr);
-    assert_eq!(
-        events(&row),
-        ["stage2_rejected", "handoff", "host_rejected"],
-        "{row}"
-    );
-    let first = event(&row, "stage2_rejected");
-    assert_eq!(first["phase"], "requirement");
-    assert_eq!(first["code"], "SHK-B001");
-    assert_eq!(first["feature"], "Simd");
-    assert_eq!(
-        first["span"],
-        json!({"file": "main.shiki", "startByte": 42, "endByte": 46})
-    );
-    assert_eq!((&first["line"], &first["column"]), (&json!(2), &json!(11)));
-    assert_eq!(event(&row, "handoff")["to"], "host");
-    assert_eq!(row["frontend"], "stage2");
-    assert_eq!(row["actualRoute"], "unsupported");
-    assert_eq!(row["reason"], "core_unsupported");
-
-    let (core, row) = lab.build("wasm", &["--pipeline", "core"]);
-    assert_eq!(core.status, Some(1));
-    assert!(core.stderr.contains("--pipeline core"), "{}", core.stderr);
-    assert_eq!(
-        events(&row),
-        ["stage2_rejected", "handoff", "host_rejected"],
-        "{row}"
-    );
-    assert_eq!(row["feature"], "Simd");
-    assert_eq!(row["actualRoute"], "unsupported");
-    assert_eq!(row["frontend"], "stage2");
+    for extra in [&[][..], &["--pipeline", "core"][..]] {
+        let (build, row) = lab.build("wasm", extra);
+        assert_eq!(build.status, Some(0), "{}", build.stderr);
+        assert!(build.artifact.as_deref().unwrap().starts_with(b"\0asm"));
+        assert!(build.size() < BUNDLE);
+        assert_eq!(
+            events(&row),
+            ["stage2_rejected", "handoff", "output"],
+            "{row}"
+        );
+        let first = event(&row, "stage2_rejected");
+        assert_eq!(first["phase"], "requirement");
+        assert_eq!(first["code"], "SHK-B001");
+        assert_eq!(first["feature"], "Simd");
+        assert_eq!(
+            first["span"],
+            json!({"file": "main.shiki", "startByte": 42, "endByte": 46})
+        );
+        assert_eq!((&first["line"], &first["column"]), (&json!(2), &json!(11)));
+        assert_eq!(event(&row, "handoff")["to"], "host");
+        assert_eq!(event(&row, "output")["by"], "host");
+        assert_eq!(event(&row, "output")["artifact"], "direct");
+        assert_eq!(row["feature"], "Simd");
+        assert_eq!(row["frontend"], "stage2");
+        assert_eq!(row["actualRoute"], "core");
+        assert!(row["reason"].is_null());
+    }
 
     // Explicit `--pipeline legacy` still bundles with a deprecation warning.
     let (legacy, row) = lab.build("wasm", &["--pipeline", "legacy"]);

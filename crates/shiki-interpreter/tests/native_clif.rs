@@ -329,7 +329,8 @@ fn unsupported_before_declaration() {
     let mut core = ir::lower_checked_to_core(&check(&ast).unwrap()).unwrap();
     let t = core.functions[1].blocks[0].terminator.as_mut().unwrap();
     t.kind = Exit::Trap {
-        code: "SHK-R002".into(),
+        // R002 is a supported explicit exit for unsigned division.
+        code: "SHK-R007".into(),
         message: "explicit".into(),
     };
     let span = t.span;

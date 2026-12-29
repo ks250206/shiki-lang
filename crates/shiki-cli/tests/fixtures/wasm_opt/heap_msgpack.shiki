@@ -1,0 +1,18 @@
+import std.msgpack
+
+// Rebuilding the priority sequence or encoded prefix at each step would
+// copy tens of billions of elements. Retain a heap snapshot during draining.
+fn main() effects { Console } {
+  let mut h: BinaryHeap[Int] = BinaryHeap.new()
+  for i in 0..<100000 { h = h.push(i) }
+  let saved = h
+  let mut expected = h.len()
+  while let Some((v, next)) = h.pop() {
+    expected -= 1
+    assert v == expected
+    h = next
+  }
+  let pair = msgpack.Dict([(msgpack.Str("a"), msgpack.List([msgpack.Int(7)]))])
+  let bytes = msgpack.encode(msgpack.List(Array.filled(40000, pair))).unwrap()
+  println((saved.peek(), expected, bytes.len(), bytes[0], bytes[bytes.len() - 1]))
+}

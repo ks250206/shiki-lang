@@ -15,11 +15,13 @@
 //!    replace them with packed fixed-lane loops of identical results.
 //!
 //! A program that declares its own `Simd` keeps it, like `Vector`.
+mod source;
 use crate::Ty;
 use shiki_syntax::{
     Callee, Diagnostic, Expr, ExprKind, Fallible, Literal, Name, Place, Program, Span, Statement,
     Type,
 };
+pub use source::Snapshot;
 use std::collections::{BTreeSet, HashMap};
 
 /// The typing view of the first pass, shown for its diagnostics.
@@ -85,7 +87,7 @@ pub fn uses(program: &Program) -> bool {
     false
 }
 
-fn all_functions(program: &Program) -> impl Iterator<Item = &shiki_syntax::Function> {
+pub(crate) fn all_functions(program: &Program) -> impl Iterator<Item = &shiki_syntax::Function> {
     program
         .functions
         .iter()
@@ -107,12 +109,27 @@ pub fn normalize_with_diagnostics(
     file: usize,
     additional: Option<&mut Vec<Diagnostic>>,
 ) -> Fallible<Option<String>> {
+    normalize_for_emitter(program, file, additional, None)
+}
+
+/// When a backend consumes source instead of the checked AST, record the
+/// very same lowering decisions in its package snapshot.
+pub fn normalize_for_emitter(
+    program: &mut Program,
+    file: usize,
+    additional: Option<&mut Vec<Diagnostic>>,
+    mut snapshot: Option<&mut Snapshot<'_>>,
+) -> Fallible<Option<String>> {
     if !uses(program) {
         return Ok(None);
     }
     resolve_static_calls(program);
     let sites = typing_pass(program, file, additional)?;
+    if let Some(snapshot) = &mut snapshot {
+        snapshot.types(program);
+    }
     let mut lowering = Lowering {
+        snapshot,
         sites,
         file,
         next: 0,
@@ -399,7 +416,7 @@ fn typing_pass(
     program.functions.append(&mut stub.functions);
     let result = (|| {
         written?;
-        let checked = crate::check(program)?;
+        let checked = crate::parallel_check::check_types(program)?;
         let mut sites = HashMap::new();
         let user = program.functions[..functions].iter().chain(
             program.impls[..impls]
@@ -500,7 +517,8 @@ fn record(checked: &crate::Checked<'_>, e: &Expr) -> Option<Fallible<Site>> {
 // ---------------------------------------------------------------------------
 // Pass 2: lowering to portable kernels.
 
-struct Lowering {
+struct Lowering<'a, 's> {
+    snapshot: Option<&'a mut Snapshot<'s>>,
     sites: HashMap<Span, Site>,
     file: usize,
     next: usize,
@@ -508,7 +526,7 @@ struct Lowering {
     error: Option<Diagnostic>,
 }
 
-impl Lowering {
+impl Lowering<'_, '_> {
     fn program(&mut self, program: &mut Program) {
         for f in all_functions_mut(program) {
             self.function(f);
@@ -597,6 +615,7 @@ impl Lowering {
                             let place = self.place(target, path);
                             let value = std::mem::replace(v, unit_expr());
                             *v = self.call(value.span, kernel, vec![place, value]);
+                            self.record(v, Some(target.span));
                             *op = "=".into();
                         }
                     }
@@ -748,10 +767,42 @@ impl Lowering {
                     self.call(span, kernel, vec![*a]).kind
                 }
             }
+            Method(recv, m, _) if m.text == "to_array" => {
+                if let Some(snapshot) = &mut self.snapshot
+                    && snapshot.array(span, recv.span).is_none()
+                {
+                    self.error.get_or_insert_with(|| {
+                        Diagnostic::new("SHK-B001", span, "unsupported SIMD array span")
+                    });
+                }
+                e.kind = recv.kind;
+                return;
+            }
             Method(recv, m, args) => self.method(span, &site, *recv, m, args),
             Call(n, args) => self.constructor(span, &site, n, args),
             other => other,
         };
+        self.record(e, None);
+    }
+
+    fn record(&mut self, e: &Expr, assignment: Option<Span>) {
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        let (call, negated) = match &e.kind {
+            ExprKind::Unary(op, inner) if op == "!" => (inner.as_ref(), true),
+            _ => (e, false),
+        };
+        if let ExprKind::Call(n, args) = &call.kind
+            && n.text.starts_with(KERNEL_PREFIX)
+            && snapshot
+                .call(e.span, &n.text, args, negated, assignment)
+                .is_none()
+        {
+            self.error.get_or_insert_with(|| {
+                Diagnostic::new("SHK-B001", e.span, "unsupported SIMD operand spans")
+            });
+        }
     }
 
     fn method(
@@ -770,7 +821,6 @@ impl Lowering {
                 let recv = all.remove(0);
                 return ExprKind::Method(Box::new(recv), m, all);
             }
-            "to_array" => return all.remove(0).kind,
             "replace" => ("replace", false),
             "store" => ("store", false),
             "fma" | "min" | "max" | "reduce_add" | "reduce_mul" | "reduce_min" | "reduce_max" => {
@@ -1292,12 +1342,6 @@ fn narrow(lane: &str, x: String) -> String {
     }
 }
 
-/// `Int` lanes: Core IR has no `Int` methods `min`, `max` and `abs`, so
-/// their kernels compare, with the same results and traps.
-fn core_int(lane: &str) -> bool {
-    lane == "Int"
-}
-
 fn map2(name: &str, lane: &str, out: &str, body: &str) -> String {
     format!(
         "fn {name}(a: Array[{lane}], b: Array[{lane}]) -> Array[{out}] {{\n  let mut r: Array[{out}] = []\n  for i in 0..<a.len() {{\n    r = r.push({body})\n  }}\n  r\n}}\n"
@@ -1338,15 +1382,13 @@ fn kernel_text(op: &str, lane: &str) -> String {
                     t,
                     format!("{}.{op}({})", widen(t, "a[i]"), widen(t, "b[i]")),
                 )
-            } else if core_int(t) {
+            } else {
                 let pick = if op == "min" {
                     "b[i] < a[i]"
                 } else {
                     "a[i] < b[i]"
                 };
                 format!("if {pick} {{ b[i] }} else {{ a[i] }}")
-            } else {
-                format!("a[i].{op}(b[i])")
             };
             map2(&name, t, t, &body)
         }
@@ -1354,7 +1396,7 @@ fn kernel_text(op: &str, lane: &str) -> String {
             let body = match op {
                 "neg" => "-a[i]".to_owned(),
                 _ if float(t) => narrow(t, format!("{}.{op}()", widen(t, "a[i]"))),
-                "abs" if core_int(t) => "if a[i] < 0 { -a[i] } else { a[i] }".to_owned(),
+                "abs" => "if a[i] < 0 { -a[i] } else { a[i] }".to_owned(),
                 _ => format!("a[i].{op}()"),
             };
             format!(
@@ -1372,15 +1414,13 @@ fn kernel_text(op: &str, lane: &str) -> String {
                     let m = &op[7..];
                     if float(t) {
                         narrow(t, format!("{}.{m}({})", widen(t, "acc"), widen(t, "a[i]")))
-                    } else if core_int(t) {
+                    } else {
                         let pick = if m == "min" {
                             "a[i] < acc"
                         } else {
                             "acc < a[i]"
                         };
                         format!("if {pick} {{ a[i] }} else {{ acc }}")
-                    } else {
-                        format!("acc.{m}(a[i])")
                     }
                 }
             };

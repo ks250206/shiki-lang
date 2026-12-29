@@ -240,7 +240,7 @@ fn canonical_text(v: &Value, out: &mut String) {
         Value::Lit(Literal::Unit) => out.push_str("u;"),
         Value::Record(name, fields, _) => {
             write!(out, "r{}{{", short(name)).unwrap();
-            for (k, x) in fields.iter() {
+            for (k, x) in fields.written() {
                 write!(out, "{k}=").unwrap();
                 canonical(x, out);
             }

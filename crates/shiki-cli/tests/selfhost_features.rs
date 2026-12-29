@@ -54,6 +54,7 @@ const CASES: &[Case] = &[
     case("conversions", "", Some("5\n")),
     case("formatting", "", Some("<1,2>\n   +42| ab  \n")),
     case("collections", "", Some("true\n30\na\nb\nc\n12\n")),
+    case("narrow_integers", "", Some("42\n")),
     case("records", "", Some("20\n8\n")),
     case("matching", "", Some("negative zero positive\n")),
     // `panic` itself needs no feature (#641). The Err payload needs `Never`.

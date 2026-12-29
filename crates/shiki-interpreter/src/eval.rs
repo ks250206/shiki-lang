@@ -1583,7 +1583,15 @@ impl<'a> Vm<'a> {
         let args = ctor
             .params
             .iter()
-            .map(|(p, _)| fields[&p.text].clone())
+            .map(|(p, _)| {
+                // Hash-derived BigInt slots carry a storage prefix, while
+                // the invariant constructor uses the source parameter name.
+                fields
+                    .get(&p.text)
+                    .or_else(|| fields.get(&format!("{}{}", crate::value::BIGINT_SLOT, p.text)))
+                    .expect("checked constructor field")
+                    .clone()
+            })
             .collect();
         drop(value);
         let result = self.invoke_at(ctor, args, span)?;

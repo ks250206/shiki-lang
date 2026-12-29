@@ -1,0 +1,33 @@
+// Equal priorities straddle rotations and a pop followed by another push.
+fn check(first: BinaryHeap[(Int, String)]) effects { Console } {
+  let h = first.push((2, "a")).push((1, "b")).push((2, "c")).push((1, "d")).push((3, "e"))
+  let (top, rest) = h.pop().unwrap()
+  let next = rest.push((2, "f")).push((1, "g"))
+  println((first.is_empty(), h.len(), h.peek(), top, h, rest, next))
+  let mut cur = next
+  while let Some((v, tail)) = cur.pop() {
+    println((v, cur.peek()))
+    cur = tail
+  }
+  println((h.iter().collect(), rest.iter().rev().collect(), next.iter().collect()))
+  for item in next { println(item) }
+}
+
+fn main() effects { Console } {
+  let old = BinaryHeap.min().push(7).push(3).push(5).push(9)
+  let more = old.push(1)
+  let (top, rest) = old.pop().unwrap()
+  println((old, more, top, rest, more.iter().collect(), old.peek()))
+  let mut high = BinaryHeap.max().push(Int.MIN).push(0).push(Int.MAX).push(0)
+  println(Some(high))
+  while let Some((x, tail)) = high.pop() {
+    println((x, tail))
+    high = tail
+  }
+  let key = fn(p: (Int, String)) { p.0 }
+  check(BinaryHeap.min_by_key(key))
+  check(BinaryHeap.max_by_key(key))
+  let items = [(2, "a"), (1, "b"), (2, "c"), (1, "d"), (3, "e")]
+  println((items.iter().to_min_heap_by_key(key), items.iter().to_max_heap_by_key(key)))
+  println((BinaryHeap.min().push(9).push(2), BinaryHeap.new().push(2).push(9)))
+}

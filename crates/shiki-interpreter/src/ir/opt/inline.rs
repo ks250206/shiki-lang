@@ -149,6 +149,22 @@ const CALLER: usize = 320;
 const MODULE: usize = 8192;
 const DEPTH: usize = 6;
 
+// Bounded scalar control kernels have validation branches and return
+// nested aggregates. Inline the checks with their original logical frames.
+fn control(f: &Function) -> bool {
+    matches!(
+        f.signature.item.name.as_str(),
+        "std.control::pid_config"
+            | "std.control::pid"
+            | "std.control::kalman_1d"
+            | "std.control::PidState.step"
+            | "std.control::Kalman1D.predict"
+            | "std.control::Kalman1D.update"
+            | "std.control::PidConfig@try_from"
+            | "std.control::Kalman1D@try_from"
+    )
+}
+
 // Do not split a live reuse token across the new blocks, or replicate
 // already versionable array loops that benefit from caller-pinned inputs.
 fn cost(f: &Function, config: &OptConfig) -> usize {
@@ -211,7 +227,7 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
     let mut size = 2;
     for b in &f.blocks {
         size += 2 + b.params.len() + b.instructions.len();
-        if size > SITE {
+        if size > SITE && !control(f) {
             break;
         }
         for i in &b.instructions {
@@ -316,6 +332,7 @@ fn reserved(f: &Function) -> bool {
         || f.lifted == Some(LiftedKind::FunctionItem)
         || f.signature.params.iter().any(|p| p.local)
         || (!unwrap
+            && !control(f)
             && (name.starts_with("<prelude>::")
                 || name.starts_with("std::")
                 || name.starts_with("std.")))
@@ -589,8 +606,19 @@ fn splice(
     }
     let path = f.inline_paths[bi].clone();
     let b = &mut f.blocks[bi];
-    let rest = b.instructions.split_off(at + 1);
+    let mut rest = b.instructions.split_off(at + 1);
     let call = b.instructions.pop().unwrap();
+    // Literal defaults cannot trap or observe the producer. Keep them
+    // outside a Result return join so it can forward each payload.
+    if matches!(call.result.ty, IrTy::Adt(..))
+        && matches!(rest.first().map(|i| &i.op), Some(Op::Literal(_)))
+    {
+        let n = rest
+            .iter()
+            .take_while(|i| matches!(i.op, Op::Literal(_)))
+            .count();
+        b.instructions.extend(rest.drain(..n));
+    }
     let (args, binding) = match call.op {
         Op::Call { args, .. } => (args, None),
         Op::Handle(effect, _, handler) => (vec![], Some((effect, handler))),
@@ -759,7 +787,16 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             .iter()
             .map(|b| b.params.len() + b.instructions.len())
             .sum();
-        let mut budget = if recursive[caller] { 64 } else { CALLER };
+        let controls = original.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            matches!(i.op, Op::Call { target: Callee::Direct(g), .. } if control(&p.functions[g.0]))
+        });
+        let mut budget = if recursive[caller] {
+            64
+        } else if controls {
+            1600
+        } else {
+            CALLER
+        };
         let mut attempts = if !recursive[caller]
             && config.const_fold
             && config.unreachable_blocks
@@ -781,7 +818,14 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                         continue;
                     };
                     let price = costs[id.0];
-                    if id.0 == caller || price > SITE {
+                    if id.0 == caller
+                        || price
+                            > if control(&p.functions[id.0]) {
+                                640
+                            } else {
+                                SITE
+                            }
+                    {
                         continue;
                     }
                     let body = &p.functions[id.0];

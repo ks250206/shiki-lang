@@ -255,6 +255,49 @@ fn success(output: Output) -> String {
 }
 
 #[test]
+fn native_simd_traps_keep_written_positions_after_argument_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(not(shiki_embedded_stage2))]
+    let stage = std::env::var_os("SHIKI_TEST_STAGE2").unwrap_or_else(|| {
+        let seed = dir.path().join("stage.exe");
+        stage1::build(&seed);
+        seed.into()
+    });
+    let source = r#"import std.math as math
+fn sum4(n: Int = 2) -> Int { Simd.splat[Int, 4](n).reduce_add() }
+fn quot(a: Int, b: Int) -> Int {
+  let k = 100
+  a / b
+}
+fn main() effects { Console } {
+  println((sum4(), math.pi))
+  println(quot(4, 0))
+}
+"#;
+    for (body, code, column) in [
+        ("a / b", "SHK-R002", 3),
+        ("assert(b != 0)\n  a / b", "SHK-R003", 9),
+    ] {
+        fs::write(dir.path().join("main.shiki"), source.replace("a / b", body)).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        #[cfg(not(shiki_embedded_stage2))]
+        cmd.env("SHIKI_STAGE2_BIN", &stage);
+        let out = cmd
+            .current_dir(dir.path())
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_EMITTER")
+            .args(["run", "main.shiki", "--target", "native", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let trap: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(trap["code"], code, "{trap}");
+        assert_eq!(trap["line"], 5, "{trap}");
+        assert_eq!(trap["column"], column, "{trap}");
+    }
+}
+
+#[test]
 fn named_and_default_arguments() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(not(shiki_embedded_stage2))]

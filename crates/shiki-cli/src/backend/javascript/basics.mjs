@@ -344,9 +344,8 @@ function parseRadix(s, r, span) {
   return BigInt.asIntN(64, n) === n ? variant("Some", [n], span) : variant("None", [], span);
 }
 function floatFromBits(bits) {
-  const view = new DataView(new ArrayBuffer(8));
-  view.setBigUint64(0, bits);
-  return view.getFloat64(0);
+  totalBits.setBigUint64(0, bits);
+  return totalBits.getFloat64(0);
 }
 function charFromInt(n, span) {
   const ok = n >= 0n && n <= 0x10ffffn && !(n >= 0xd800n && n <= 0xdfffn);

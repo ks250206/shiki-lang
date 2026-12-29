@@ -91,7 +91,7 @@ pub(crate) fn edges(exit: &Exit) -> Vec<&Edge> {
     }
 }
 
-fn edges_mut(exit: &mut Exit) -> Vec<&mut Edge> {
+pub(super) fn edges_mut(exit: &mut Exit) -> Vec<&mut Edge> {
     match exit {
         Exit::Jump(e) | Exit::TailJump(e) => vec![e],
         Exit::Branch { then_, else_, .. } => vec![then_, else_],

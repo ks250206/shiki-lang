@@ -785,6 +785,12 @@ fn wasmtime_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+// Direct WASI rejects the Database effect. No query or runtime grant is needed.
+#[cfg(not(target_family = "wasm"))]
+const WASI_UNSUPPORTED: &str = r#"const VALUE: Int = 4
+fn main() effects { Console, Database } { println(VALUE) }
+"#;
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn wasip1_default_build_never_bundles_and_structurally_verifies_direct_output() {
@@ -830,10 +836,8 @@ fn wasip1_default_build_never_bundles_and_structurally_verifies_direct_output() 
         }
     }
 
-    // Unsupported program (Simd): omitted --target and explicit --target wasm never bundle.
-    let simd_src =
-        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
-    fs::write(&src, simd_src).unwrap();
+    // Omitted --target and explicit --target wasm never bundle.
+    fs::write(&src, WASI_UNSUPPORTED).unwrap();
     for (extra, env) in [
         (&[][..], &[][..]),
         (&["--no-cache"][..], &[][..]),
@@ -870,7 +874,7 @@ fn wasip1_default_build_never_bundles_and_structurally_verifies_direct_output() 
         assert!(!out.exists(), "{extra:?} must not publish a file");
     }
 
-    // `shiki run` (default interpreter) is unchanged and still executes Simd.
+    // `shiki run` (default interpreter) can still run the same source.
     let interp = shiki(root, &["run", "@"], &[]);
     assert_eq!(
         (
@@ -999,8 +1003,7 @@ fn wasip1_failed_build_removes_stale_previous_artifact_and_protects_sources() {
     let default_out = root.join("main.wasm");
 
     let good = "fn main() effects { Console } { println(\"ok\") }\n";
-    let unsupported =
-        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
+    let unsupported = WASI_UNSUPPORTED;
     let type_error = "fn main() { let x: Int = \"oops\" }\n";
 
     // Explicit -o: build succeeds, then unsupported feature removes stale output.
@@ -1057,11 +1060,7 @@ fn wasip1_forced_legacy_env_cannot_bypass_explicit_legacy_on_build() {
     let out = root.join("forced.wasm");
 
     // Unsupported program: SHIKI_TEST_FORCE_LEGACY_FALLBACK=1 with --pipeline core must NOT publish a bundle (B3).
-    fs::write(
-        &src,
-        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n",
-    )
-    .unwrap();
+    fs::write(&src, WASI_UNSUPPORTED).unwrap();
     let run = shiki(
         root,
         &[
@@ -1200,11 +1199,7 @@ fn wasip1_package_manifest_and_resolution_failure_clean_target_main_wasm() {
 
     // Failing build invoked via `shiki build <dir>/shiki.toml` removes stale target/main.wasm
     // and leaves shiki.toml untouched (B6).
-    fs::write(
-        &main_src,
-        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n",
-    )
-    .unwrap();
+    fs::write(&main_src, WASI_UNSUPPORTED).unwrap();
     let fail_manifest = shiki(root, &["build", manifest.to_str().unwrap()], &[]);
     assert_eq!(fail_manifest.status, 1, "{}", fail_manifest.stderr);
     assert!(

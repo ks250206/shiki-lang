@@ -810,6 +810,29 @@ fn unit_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: Ty, 
   }
   let (s, x) = plain_complex(cx, s, at, left, vs[0])?
   let (s, y) = plain_complex(cx, s, at, right, vs[1])?
+  // Preserve the order of the four products in complex.shiki. Division
+  // still uses its scaled algorithm for subnormal and very large inputs.
+  if cx.p.table.native.numbers && op != "/" {
+    let (s, ar) = cfg.emit(s, at, Ty.F64, Op.Field(x, 0))
+    let (s, ai) = cfg.emit(s, at, Ty.F64, Op.Field(x, 1))
+    let (s, br) = cfg.emit(s, at, Ty.F64, Op.Field(y, 0))
+    let (s, bi) = cfg.emit(s, at, Ty.F64, Op.Field(y, 1))
+    let (s, re, im) = if op == "*" {
+      let (s, rr) = binary(cx, s, at, Ty.F64, "*", ar, br)?
+      let (s, ii) = binary(cx, s, at, Ty.F64, "*", ai, bi)?
+      let (s, re) = binary(cx, s, at, Ty.F64, "-", rr, ii)?
+      let (s, ri) = binary(cx, s, at, Ty.F64, "*", ar, bi)?
+      let (s, ir_part) = binary(cx, s, at, Ty.F64, "*", ai, br)?
+      let (s, im) = binary(cx, s, at, Ty.F64, "+", ri, ir_part)?
+      (s, re, im)
+    } else {
+      let (s, re) = binary(cx, s, at, Ty.F64, op, ar, br)?
+      let (s, im) = binary(cx, s, at, Ty.F64, op, ai, bi)?
+      (s, re, im)
+    }
+    let (s, value) = emit(cx, s, at, mono.close(cx.p, complex, at)?, Op.Record([(0, re), (1, im)]))?
+    return Ok(Some(complex_with_unit(cx, s, at, t, value)?))
+  }
   let (s, value) = prelude_apply(cx, s, at, name, [complex, complex], [x, y], complex)?
   Ok(Some(complex_with_unit(cx, s, at, t, value)?))
 }
@@ -823,6 +846,14 @@ fn unit_negate(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
   }
   let complex = units.complex(types.Ty.TyF64)
   let (s, z) = plain_complex(cx, s, at, t, value)?
+  if cx.p.table.native.numbers {
+    let (s, re) = cfg.emit(s, at, Ty.F64, Op.Field(z, 0))
+    let (s, im) = cfg.emit(s, at, Ty.F64, Op.Field(z, 1))
+    let (s, re) = cfg.emit(s, at, Ty.F64, Op.Intrinsic("f64.neg", [re]))
+    let (s, im) = cfg.emit(s, at, Ty.F64, Op.Intrinsic("f64.neg", [im]))
+    let (s, value) = emit(cx, s, at, mono.close(cx.p, complex, at)?, Op.Record([(0, re), (1, im)]))?
+    return complex_with_unit(cx, s, at, t, value)
+  }
   let (s, z) = prelude_apply(cx, s, at, "complex_neg", [complex], [z], complex)?
   complex_with_unit(cx, s, at, t, z)
 }
@@ -1666,6 +1697,15 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
   if unsigned(cx, source) {
     return unsigned_binary(cx, s, at, t, op, a, b)
   }
+  if cx.p.table.wasm && !cx.p.table.library {
+    if let types.Ty.TyFixed(w) = source && shapes.limits(w).is_some() {
+      match op {
+        "+" | "-" | "*" | ">>" | "<<" => return narrow_binary(cx, s, at, w, op, a, b),
+        "&" | "|" | "^" => return binary(cx, s, at, t, op, a, b),
+        _ => {},
+      }
+    }
+  }
   if let Some(w) = carried_width(cx, source) {
     // Comparisons and bitwise operators already have the right meaning on
     // zero- or sign-extended operands. In particular &, | and ^ preserve
@@ -1706,10 +1746,10 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
 
 fn has_basic(cx: Context) -> Bool { cx.p.by_name.contains_key("<prelude>.order_of") }
 
-// The width of a type that an Int carries in a native program (#657).
+// The width of an integer carried by Int on Native and Core JS (#657).
 fn carried_width(cx: Context, t: types.Ty) -> Option[String] {
   match t {
-    types.Ty.TyFixed(w) if cx.p.table.native.numbers && shapes.limits(w).is_some() => Some(w),
+    types.Ty.TyFixed(w) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => Some(w),
     _ => None,
   }
 }
@@ -1724,7 +1764,66 @@ fn u64_literal(cx: Context, s: State, at: ir.Span, text: String) -> Out {
   emit(cx, s, at, mono.close(cx.p, types.Ty.TyFixed("U64"), at)?, Op.Record([(0, biased)]))
 }
 
+// Keep the sign-biased representation at aggregate boundaries. Local
+// records and their projections disappear together in scalar replacement.
+fn u64_bits(s: State, at: ir.Span, value: Int) -> (State, Int) {
+  let (s, field) = cfg.emit(s, at, Ty.Int, Op.Field(value, 0))
+  let (s, words) = biased(s, at, [field])
+  (s, words[0])
+}
+
+fn u64_record(cx: Context, s: State, at: ir.Span, bits: Int) -> Out {
+  let (s, words) = biased(s, at, [bits])
+  emit(cx, s, at, mono.close(cx.p, types.Ty.TyFixed("U64"), at)?, Op.Record([(0, words[0])]))
+}
+
+fn u64_arithmetic(cx: Context, s: State, at: ir.Span, op: String, x: Int, y: Int) -> Out {
+  let (s, zero) = number(s, at, 0)
+  if op == "div" || op == "rem" {
+    let (s, bad) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", y, zero))
+    let s = trap_if(cx, s, at, bad, "SHK-R002", "division by zero")?
+    let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.u" + op, [x, y]))
+    return u64_record(cx, s, at, bits)
+  }
+  if op == "shl" || op == "shr" {
+    let (s, mask) = number(s, at, -64)
+    let (s, high) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_and", [y, mask]))
+    let (s, bad) = cfg.emit(s, at, Ty.Bool, Op.Compare("ne", high, zero))
+    let s = trap_if(cx, s, at, bad, "SHK-R001", "integer overflow")?
+    let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic(if op == "shl" { "int.shl" } else { "int.ushr" }, [x, y]))
+    return u64_record(cx, s, at, bits)
+  }
+  let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.wrapping_" + op, [x, y]))
+  let (s, bad) = if op == "mul" {
+    let (s, high) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.umulhi", [x, y]))
+    cfg.emit(s, at, Ty.Bool, Op.Compare("ne", high, zero))
+  } else {
+    // Unsigned carry and borrow, respectively.
+    let (s, pair) = biased(s, at, if op == "add" { [bits, x] } else { [x, y] })
+    cfg.emit(s, at, Ty.Bool, Op.Compare("lt", pair[0], pair[1]))
+  }
+  u64_record(cx, trap_if(cx, s, at, bad, "SHK-R001", "integer overflow")?, at, bits)
+}
+
 fn u64_call(cx: Context, s: State, at: ir.Span, member: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty) -> Out {
+  if member == "from_bits" {
+    let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("f64.bits", vs))
+    return u64_record(cx, s, at, bits)
+  }
+  if member == "count_ones" || member == "f64_bits" {
+    let (s, bits) = u64_bits(s, at, vs[0])
+    return if member == "count_ones" { emit(cx, s, at, Ty.Int, Op.Intrinsic("int.popcnt", [bits])) } else { emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.from_bits", [bits])) }
+  }
+  if ["add", "sub", "mul", "div", "rem", "shl", "shr", "and", "or", "xor", "wrapping_add", "wrapping_sub", "wrapping_mul"].contains(member) {
+    let (s, x) = u64_bits(s, at, vs[0])
+    let (s, y) = if is_u64(cx, args[1]) { u64_bits(s, at, vs[1]) } else { (s, vs[1]) }
+    if ["and", "or", "xor"].contains(member) || member.starts_with("wrapping_") {
+      let prefix = if member.starts_with("wrapping_") { "int." } else { "int.bit_" }
+      let (s, bits) = cfg.emit(s, at, Ty.Int, Op.Intrinsic(prefix + member, [x, y]))
+      return u64_record(cx, s, at, bits)
+    }
+    return u64_arithmetic(cx, s, at, member, x, y)
+  }
   prelude_apply(cx, s, at, "u64_" + member, args.iter().map(shapes.erase).collect(), vs, shapes.erase(result))
 }
 
@@ -1735,12 +1834,21 @@ fn wide(cx: Context, t: types.Ty) -> Bool {
 // A shift count can itself be wider than Int. Test both words before
 // narrowing, even when the low word alone would be a valid count.
 fn record_binary(cx: Context, s: State, at: ir.Span, op: String, left: types.Ty, right: types.Ty, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
+  if is_u64(cx, left) && ["==", "!=", "<", "<=", ">", ">="].contains(op) {
+    let (s, x) = cfg.emit(s, at, Ty.Int, Op.Field(vs[0], 0))
+    let (s, y) = cfg.emit(s, at, Ty.Int, Op.Field(vs[1], 0))
+    return Ok(Some(binary(cx, s, at, Ty.Bool, op, x, y)?))
+  }
   let member = match op {
     "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "**" => "pow", "&" => "and", "|" => "or", "^" => "xor", "<<" => "shl", ">>" => "shr",
     _ => return Ok(None),
   }
   let counted = op == "**" || op == "<<" || op == ">>"
-  let (s, rhs) = if counted && is_u64(cx, right) {
+  // Native U64 shifts check the full word against 63 in u64_arithmetic.
+  // Avoid materializing an Option and saturating the count in the prelude.
+  let (s, rhs) = if (op == "<<" || op == ">>") && is_u64(cx, left) && is_u64(cx, right) {
+    u64_bits(s, at, vs[1])
+  } else if counted && is_u64(cx, right) {
     u64_call(cx, s, at, "count", [right], [vs[1]], types.Ty.TyInt)?
   } else if counted && wide(cx, right) {
     prelude_apply(cx, s, at, prelude_method(right, "count"), [right], [vs[1]], types.Ty.TyInt)?
@@ -5930,6 +6038,33 @@ fn wide_conversion(cx: Context, s: State, at: ir.Span, source: types.Ty, target:
   prelude_apply(cx, s, at, name, [shapes.erase(source)], [value], result)
 }
 
+// Build the diagnostic only on the negative arm. A directly unwrapped
+// conversion needs neither a successful Result nor a prelude call.
+fn u64_try(cx: Context, s: State, at: ir.Span, value: Int, unwrap: Bool) -> Out {
+  let u = types.Ty.TyFixed("U64")
+  let result = types.Ty.TyResult(u, types.Ty.TyString)
+  let ty = mono.close(cx.p, result, at)?
+  let (s, zero) = number(s, at, 0)
+  let (s, neg) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", value, zero))
+  let fail = s.blocks.len()
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(neg, cfg.plain(fail), cfg.plain(fail + 1)))
+  let (f, text) = emit(cx, State { current: fail, ..s }, at, Ty.String, Op.Intrinsic("value.text", [value]))?
+  let (f, suffix) = cfg.emit(f, at, Ty.String, Op.Text(" is out of range for U64"))
+  let (f, msg) = emit(cx, f, at, Ty.String, Op.Concat(text, suffix))?
+  let (f, err) = emit(cx, f, at, ty, Op.Variant(1, [msg]))?
+  if unwrap {
+    let (f, _) = prelude_apply(cx, f, at, "result_unwrap", [result], [err], u)?
+    let end = cfg.finish(f, at, Exit.Trap("SHK-R003", "prelude failure"))
+    return u64_record(cx, State { current: fail + 1, locals: s.locals, cleanups: s.cleanups, ..end }, at, value)
+  }
+  let join = f.blocks.len()
+  let f = cfg.finish(cfg.join(f, at, Some(ty), []), at, Exit.Jump(ir.Edge { target: join, args: [err] }))
+  let (f, x) = u64_record(cx, State { current: fail + 1, locals: s.locals, cleanups: s.cleanups, ..f }, at, value)?
+  let (f, ok) = emit(cx, f, at, ty, Op.Variant(0, [x]))?
+  let end = cfg.finish(f, at, Exit.Jump(ir.Edge { target: join, args: [ok] }))
+  Ok((State { current: join, ..end }, end.blocks[join].params[0].id))
+}
+
 // `text.parse[U8]()` and `U8.try_from(n)`, and `Int.try_from(n)`.
 fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, value: Int, result: types.Ty) -> Result[Option[(State, Int)], Problem] {
   let at = site(cx, id)
@@ -5938,6 +6073,9 @@ fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, val
   let whole = source == types.Ty.TyInt || wide(cx, source) || is_u64(cx, source) || carried_width(cx, source).is_some()
   if parse != (source == types.Ty.TyString) || !parse && !whole {
     return Ok(None)
+  }
+  if is_u64(cx, inner) && source == types.Ty.TyInt {
+    return Ok(Some(u64_try(cx, s, at, value, false)?))
   }
   let option = types.Ty.TyOption(inner)
   let (s, found) = if wide(cx, inner) || wide(cx, source) && (inner == types.Ty.TyInt || is_u64(cx, inner) || carried_width(cx, inner).is_some()) {
@@ -6026,6 +6164,9 @@ fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
 }
 
 fn wasm_method(cx: Context, t: types.Ty, member: String) -> String {
+  if cx.p.table.native.slot_assertions && (member == "to_min_heap" || member == "to_max_heap") && t == types.Ty.TyIter(types.Ty.TyInt) {
+    return "iter_" + member + "_int"
+  }
   match t { types.Ty.TyHeap(_) => heap_method(cx, member), _ => prelude_method(t, member) }
 }
 
@@ -6072,9 +6213,9 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
       }
     }
   }
-  // Hashing a derived enum uses the same canonical text on every target.
+  // Hashing a derived record or enum uses the same canonical text on every target.
   if !cx.p.table.language.collections && !(member == "hash" && match t {
-    types.Ty.TyNamed(q, _) => cx.p.g.enums.contains_key(q),
+    types.Ty.TyNamed(q, _) => cx.p.g.enums.contains_key(q) || cx.p.g.records.contains_key(q),
     _ => false,
   }) {
     return Ok(None)
@@ -6206,6 +6347,22 @@ fn iter_op(cx: Context, s: State, at: ir.Span, name: String, args: Array[Int], t
 // A call that consumes an iterator is one traversal: the frames it leaves
 // suspended are closed when it returns or fails.
 fn prelude_apply(cx: Context, initial: State, at: ir.Span, name: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty) -> Out {
+  // Project keys before the last use of the wrapper. Ownership of the
+  // backing array can then move into Update, with ordinary COW on aliases.
+  if cx.p.table.native.numbers && ["enummap_get", "enummap_set", "enummap_with"].contains(name) {
+    if let types.Ty.TyEnumMap(key, item) = args[0] {
+      let ty = mono.close(cx.p, item, at)?
+      let (s, ord) = cfg.emit(initial, at, Ty.Int, Op.Intrinsic("enum.ordinal", [vs[1]]))
+      if name == "enummap_get" {
+        let (s, items) = cfg.emit(s, at, Ty.Array(ty), Op.Field(vs[0], 1))
+        return emit(cx, s, at, ty, Op.Index(items, ord))
+      }
+      let (s, keys) = cfg.emit(s, at, Ty.Array(mono.close(cx.p, key, at)?), Op.Field(vs[0], 0))
+      let (s, items) = cfg.emit(s, at, Ty.Array(ty), Op.Field(vs[0], 1))
+      let (s, items) = emit(cx, s, at, Ty.Array(ty), Op.Update(items, ord, vs[2]))?
+      return emit(cx, s, at, mono.close(cx.p, result, at)?, Op.Record([(0, keys), (1, items)]))
+    }
+  }
   if !cx.plan.closing || name == "iter_pull" || !args.iter().any(iterates) || cx.p.g.modules[cx.file].path == hir.PRELUDE {
     return prelude_target(cx, initial, at, name, args, vs, result)
   }
@@ -6926,6 +7083,15 @@ fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Ou
 // value quotes strings.
 fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, how: Style) -> Out {
   if how.canonical {
+    // ADR 0440. A BigInt field hashes as the canonical decimal record
+    // even when the target's exact-number facade stores packed bytes.
+    if t == types.Ty.TyNamed("std.exact.BigInt", []) && has_field(cx, t, "encoded") {
+      let (s, number) = dispatch(cx, s, t, "format", [value], Ty.String, at)?
+      let (s, text) = prelude_apply(cx, s, at, "string_hash_text", [types.Ty.TyString], [number], types.Ty.TyString)?
+      let (s, head) = cfg.emit(s, at, Ty.String, Op.Text("rBigInt{canonical="))
+      let (s, body) = emit(cx, s, at, Ty.String, Op.Concat(head, text))?
+      return append(cx, s, at, body, "}")
+    }
     let whole = t == types.Ty.TyInt || carried_width(cx, t).is_some()
     let scalar = if whole { "int" } else if wide(cx, t) { types.show(t).to_lower() } else if is_u64(cx, t) { "u64" } else { match t { types.Ty.TyBool => "bool", types.Ty.TyChar => "char", types.Ty.TyString => "string", types.Ty.TyUnit => "unit", _ => "" } }
     if scalar == "unit" {
@@ -7768,6 +7934,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         emit(cx, st, at, ty, Op.Variant(1, [msg]))
       }
       if inner == types.Ty.TyString {
+        // The text facade returns canonical digits, not String.parse's
+        // identity. Packed providers and host exact primitives bypass it.
+        if n.text == "BigInt@parse" && cx.p.g.modules[cx.file].path == "std.exact" {
+          return prelude_apply(cx, s, at, "bigint_parse_text", [types.Ty.TyString], vs, result)
+        }
         return emit(cx, s, at, ty, Op.Variant(0, [s_val]))
       }
       if inner == types.Ty.TyInt || inner == types.Ty.TyF64 {
@@ -7861,6 +8032,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let arg = if vs.len() == 1 { inferred(cx, cx.arena[id].children[0])? } else { types.Ty.TyString }
       let (s, vs) = match if vs.len() == 1 { displayed(cx, s, at, arg, vs[0])? } else { None } {
         Some((s, text)) => (s, [text]),
+        None if vs.len() == 1 && is_u64(cx, arg) => {
+          let (s, word) = cfg.emit(s, at, Ty.Int, Op.Field(vs[0], 0))
+          let (s, text) = unsigned_text(cx, s, at, word)?
+          (s, [text])
+        },
         None if vs.len() == 1 && (hides_carrier(cx, arg) || coded(cx, arg)) => {
           let (s, text) = value_text(cx, s, at, arg, vs[0])?
           (s, [text])
@@ -7869,6 +8045,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       }
       return emit(cx, s, at, ty, Op.Perform(i, vs))
     }
+  }
+  // Core JS reaches the pure Bytes calls of std.ident without a native
+  // provider. Only the unqualified builtin uses the shared byte prelude.
+  if target.is_none() && cx.p.table.language.collections && !cx.p.table.native.numbers && ["Bytes.utf8", "Bytes.from_utf8", "Bytes.from_latin1"].contains(n.text) {
+    return prelude_call(cx, s, id, cx.arena[id].children, "bytes_" + n.text.strip_prefix("Bytes.").unwrap(), vs)
   }
   if cx.p.table.ids.contains_key("<prelude>.WgOr") && target.is_none() {
     if let Some((owner, member)) = n.text.split_once(".") {
@@ -7880,10 +8061,26 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         if owner == "EnumMap" {
           let (ready, all) = every_case(cx, s, at, result)?
           let arg = inferred(cx, cx.arena[id].children.last().unwrap())?
+          if cx.p.table.native.numbers && member == "filled" {
+            if let types.Ty.TyNamed(q, _) = key {
+              if let Some(e) = cx.p.g.enums.get(q) {
+                if e.tags.len() <= 64 {
+                  let (s, items) = emit(cx, ready, at, Ty.Array(mono.close(cx.p, arg, at)?), Op.Array(Array.filled(e.tags.len(), vs[0])))?
+                  return emit(cx, s, at, ty, Op.Record([(0, all), (1, items)]))
+                }
+              }
+            }
+          }
           return prelude_apply(cx, ready, at, "enummap_" + member, [types.Ty.TyArray(key), arg], [all, vs[0]], result)
         }
       }
       let owner = if owner == "SortedMap" { "Map" } else if owner == "SortedSet" { "Set" } else { owner }
+      if cx.p.table.native.slot_assertions && owner == "BinaryHeap" && vs.is_empty() && result == types.Ty.TyHeap(types.Ty.TyInt) {
+        let heap = "binaryheap_" + member + "_int"
+        if cx.p.by_name.contains_key("<prelude>." + heap) {
+          return prelude_call(cx, s, id, cx.arena[id].children, heap, vs)
+        }
+      }
       if cx.p.table.fixed && owner == "BinaryHeap" {
         return prelude_call(cx, s, id, cx.arena[id].children, heap_method(cx, member), vs)
       }
@@ -8076,7 +8273,7 @@ fn range_case(cx: Context, initial: State, tree: Tree, pending: Array[Row], d: i
       _ if wide.is_some() => u64_bound(s, at, l)?,
       lexer.Literal.Fixed(_, x) if width != "" => library_number(cx, s, at, width, x)?,
       lexer.Literal.Int(x) if width != "" => library_number(cx, s, at, width, x.to_string())?,
-      lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+      lexer.Literal.Fixed(w, text) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
       _ => literal(s, at, l)?,
     }
     let (end, inside) = if width != "" {
@@ -8323,7 +8520,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       cond = eq
     } else if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String || width != "" {
       let (next, v) = match l {
-        lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
         lexer.Literal.Int(n) if width != "" => library_number(cx, s, at, width, n.to_string())?,
         lexer.Literal.Fixed(w, text) if cx.p.table.fixed || width.ends_with("128") => library_number(cx, s, at, w, text)?,
         _ => literal(s, at, l)?,
@@ -11306,19 +11503,92 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // layout.Gen.convert emits two checked conversions for a bitfield
     // whose storage and field have different widths. The generated
     // from_bits function has already shifted and masked to a field whose
-    // declared size fits its unsigned type. All three widths share Int.
-    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && cx.p.table.native.numbers && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
+    // declared size fits its unsigned type. Packet readers have validated
+    // every byte before packing, and writers mask each extracted byte.
+    // Restrict this to synthetic sites and widths carried by Int.
+    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && (cx.p.table.language.narrow_integers || cx.p.table.wasm) => {
+      let member = cx.p.functions[cx.source].function.signature.name.text
+      if member.ends_with("@from_bits") || cx.p.table.native.numbers && (member.ends_with("@from_bytes") || member.ends_with("to_bytes")) {
+        let conversion = cx.arena[c[0]]
+        if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
+          let input = conversion.children[0]
+          if m.text == "to_int" {
+            if let types.Ty.TyFixed(w) = inferred(cx, input)? {
+              if shapes.limits(w).is_some() {
+                return expr(cx, initial, input)
+              }
+            }
+          } else if ["to_u8", "to_u16", "to_u32"].contains(m.text) {
+            return expr(cx, initial, input)
+          }
+        }
+      }
+    },
+    ExprKind.Method(n) if cx.p.table.native.numbers && n.text == "unwrap" && c.len() == 1 && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
       let conversion = cx.arena[c[0]]
-      if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
+      if let Syntax.Expr(ExprKind.Call(m)) = conversion.kind {
+        if m.text == "U64@try_from" && callee(cx, m).is_none() && conversion.children.len() == 1 && inferred(cx, conversion.children[0])? == types.Ty.TyInt && inferred(cx, c[0])? == types.Ty.TyResult(types.Ty.TyFixed("U64"), types.Ty.TyString) {
+          let (s, value) = expr(cx, initial, conversion.children[0])?
+          if s.current < 0 {
+            return Ok((s, -1))
+          }
+          return u64_try(cx, s, at, value, true)
+        }
+      }
+    },
+    // A conversion whose Option escapes must still return None outside
+    // the representable range. Only the method on Int has this carrier.
+    ExprKind.Method(n) if c.len() == 1 && n.text.starts_with("to_") && (cx.p.table.language.narrow_integers || cx.p.table.wasm) && !cx.p.table.library && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+      let int = types.Ty.TyInt
+      if let types.Ty.TyOption(types.Ty.TyFixed(w)) = inferred(cx, id)? && n.text == "to_" + w.to_lower() && inferred(cx, c[0])? == int {
+        if let Some((lo, hi, _)) = shapes.limits(w) {
+          let (s, x) = expr(cx, initial, c[0])?
+          if s.current < 0 {
+            return Ok((s, x))
+          }
+          let ty = mono.close(cx.p, inferred(cx, id)?, at)?
+          let (s, m) = merge(s, at, ty)
+          let (s, min) = number(s, at, lo)
+          let (s, max) = number(s, at, hi)
+          let bad = s.blocks.len()
+          let mut state = cfg.block(s, at, [])
+          for test in [Op.Compare("le", min, x), Op.Compare("le", x, max)] {
+            let (next, ok) = cfg.emit(state, at, Ty.Bool, test)
+            let yes = next.blocks.len()
+            let end = cfg.finish(cfg.block(next, at, []), at, Exit.Branch(ok, cfg.plain(yes), cfg.plain(bad)))
+            state = State { current: yes, ..end }
+          }
+          let (s, some) = emit(cx, state, at, ty, Op.Variant(1, [x]))?
+          let (s, none) = emit(cx, State { current: bad, ..supply(s, at, m, some) }, at, ty, Op.Variant(0, []))?
+          return Ok(merged(supply(s, at, m, none), m))
+        }
+      }
+    },
+    // Fuse only the builtin conversion immediately consumed by unwrap.
+    // Keep its original trap site and evaluate the receiver exactly once.
+    ExprKind.Method(n) if n.text == "unwrap" && c.len() == 1 && (cx.p.table.language.narrow_integers || cx.p.table.wasm) && !cx.p.table.library => {
+      let conversion = cx.arena[c[0]]
+      if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind && conversion.children.len() == 1 && m.text.starts_with("to_") && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, m.span))) {
         let input = conversion.children[0]
-        if m.text == "to_int" {
-          if let types.Ty.TyFixed(w) = inferred(cx, input)? {
-            if shapes.limits(w).is_some() {
-              return expr(cx, initial, input)
+        let source = inferred(cx, input)?
+        if let types.Ty.TyFixed(w) = source && shapes.limits(w).is_some() && m.text == "to_int" {
+          return expr(cx, initial, input)
+        }
+        if source == types.Ty.TyInt {
+          if let types.Ty.TyFixed(w) = inferred(cx, id)? && m.text == "to_" + w.to_lower() {
+            if let Some((lo, hi, _)) = shapes.limits(w) {
+              let (s, x) = expr(cx, initial, input)?
+              if s.current < 0 {
+                return Ok((s, x))
+              }
+              let (s, min) = number(s, at, lo)
+              let (s, max) = number(s, at, hi)
+              let (s, low) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", x, min))
+              let s = trap_if(cx, s, at, low, "SHK-R003", "called unwrap on None")?
+              let (s, high) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", x, max))
+              return Ok((trap_if(cx, s, at, high, "SHK-R003", "called unwrap on None")?, x))
             }
           }
-        } else if ["to_u8", "to_u16", "to_u32"].contains(m.text) {
-          return expr(cx, initial, input)
         }
       }
     },
@@ -11373,7 +11643,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return literal(initial, at, lexer.Literal.Int(x))
     },
-    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.native.numbers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
     ExprKind.Lit(lexer.Literal.Fixed("U64", x)) if cx.p.table.native.numbers => return u64_literal(cx, initial, at, x),
     ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.native.numbers && is_u64(cx, inferred(cx, id)?) => return u64_literal(cx, initial, at, x.to_string()),
     ExprKind.Lit(l) => return literal(initial, at, l),
@@ -11450,7 +11720,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
         if let Some((name, member)) = n.text.split_once(".") {
-          if cx.p.table.native.numbers {
+          if cx.p.table.language.narrow_integers {
             if let Some((lo, hi, _)) = shapes.limits(name) {
               if member == "MIN" || member == "MAX" {
                 return literal(initial, at, lexer.Literal.Int(if member == "MIN" { lo } else { hi }))
@@ -11848,8 +12118,25 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Unary("..") => return Ok((s, vs[0])),
     ExprKind.Array if c.iter().any(fn(i: Int) { is_spread(cx, i) }) => {
-      // Group the single elements, then allocate the result once.
+      // All operands, including the suffix, have already run left to
+      // right. Only now may a push consume the prefix's last reference.
       let mut state = s
+      let mut prefix = is_spread(cx, c[0])
+      for k in 1..<c.len() { if is_spread(cx, c[k]) { prefix = false } }
+      // A straight-line chain can copy a borrowed prefix at every push.
+      // Keep the suffix together for one allocation. In loops Native can
+      // reuse the intermediate arrays by reference count, while JS and
+      // Wasm grow two-part flattens only in a coalesced buffer.
+      if prefix && !s.loops.is_empty() && (vs.len() == 2 || cx.p.table.native == features.native().native) {
+        let mut xs = vs[0]
+        for k in 1..<vs.len() {
+          let (next, grown) = emit(cx, state, at, t, Op.Push(xs, vs[k]))?
+          state = next
+          xs = grown
+        }
+        return Ok((state, xs))
+      }
+      // Group the single elements, then allocate the result once.
       let mut parts: Array[Int] = []
       let mut run: Array[Int] = []
       for i in 0..<vs.len() {
@@ -12006,6 +12293,13 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     ExprKind.Method(n) if n.text == "to_string" && units.is_complex(inferred(cx, c[0])?) && coded(cx, inferred(cx, c[0])?) => return wasm_text(cx, s, at, vs[0], inferred(cx, c[0])?),
     ExprKind.Method(n) if units.is_complex(inferred(cx, c[0])?) && inferred(cx, c[0])? != units.complex(types.Ty.TyF64) => return complex_quantity_method(cx, s, at, t, n.text, mono.close(cx.p, inferred(cx, c[0])?, at)?, vs),
     ExprKind.Method(n) if inferred(cx, c[0])? == units.complex(types.Ty.TyF64) => match n.text {
+      "norm_sq" if cx.p.table.native.numbers => {
+        let (s, re) = cfg.emit(s, at, Ty.F64, Op.Field(vs[0], 0))
+        let (s, im) = cfg.emit(s, at, Ty.F64, Op.Field(vs[0], 1))
+        let (s, rr) = binary(cx, s, at, Ty.F64, "*", re, re)?
+        let (s, ii) = binary(cx, s, at, Ty.F64, "*", im, im)?
+        return binary(cx, s, at, Ty.F64, "+", rr, ii)
+      },
       "abs" => return complex_length(cx, s, at, vs[0]),
       "real" => Op.Field(vs[0], 0),
       "imag" => Op.Field(vs[0], 1),
@@ -12473,7 +12767,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
 
 fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem] {
   for m in p.g.modules {
-    if !p.table.native.numbers && !p.table.wasm && !m.program.bitfields.is_empty() {
+    if !p.table.language.narrow_integers && !p.table.wasm && !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
     }
   }

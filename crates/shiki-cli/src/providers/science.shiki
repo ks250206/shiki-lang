@@ -27,12 +27,11 @@ impl Packet {
   }
   fn ints(self: Self, values: Array[Int]) -> Packet {
     let out = packed.push_word(self.data, values.len())
-    Packet { data: packed.push_words(out, values) }
+    Packet { data: out.extend_array(pack_ints(values)).unwrap() }
   }
   fn floats(self: Self, values: Array[F64]) -> Packet {
-    let mut words: Array[Int] = []
-    for x in values { words = words.push(wire.to_word(x)) }
-    self.ints(words)
+    let out = packed.push_word(self.data, values.len())
+    Packet { data: out.extend_array(pack_floats(values)).unwrap() }
   }
   fn bools(self: Self, values: Array[Bool]) -> Packet {
     let mut out = packed.push_word(self.data, values.len())
@@ -74,26 +73,48 @@ fn octets(data: Bytes, at: Int) -> (Array[Int], Int) {
   (data.slice(at + 8, end).unwrap().to_array(), end)
 }
 
-fn ints(data: Bytes, at: Int) -> (Array[Int], Int) {
+fn pack_ints(values: Array[Int]) -> Array[Int] {
   let mut out: Array[Int] = []
-  let end = at + 8 + 8 * int(data, at)
-  let mut next = at + 8
+  for x in values {
+    let bits = x
+    for i in 0..<8 { out = out.push((bits >> (8 * i)) & 255) }
+  }
+  out
+}
+
+fn unpack_ints(data: Array[Int], at: Int, end: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut next = at
   while next < end {
-    out = out.push(int(data, next))
+    let mut n = 0
+    for i in 0..<8 { n = (n << 8) | data[next + 7 - i] }
+    out = out.push(n)
     next += 8
   }
-  (out, end)
+  out
+}
+
+fn ints(data: Bytes, at: Int) -> (Array[Int], Int) {
+  let end = at + 8 + 8 * int(data, at)
+  (unpack_ints(data.to_array(), at + 8, end), end)
+}
+
+fn pack_floats(values: Array[F64]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for x in values {
+    let bits = wire.to_word(x)
+    for i in 0..<8 { out = out.push((bits >> (8 * i)) & 255) }
+  }
+  out
+}
+
+fn unpack_floats(data: Array[Int], at: Int, end: Int) -> Array[F64] {
+  wire.read_floats(data, at, end)
 }
 
 fn floats(data: Bytes, at: Int) -> (Array[F64], Int) {
-  let mut out: Array[F64] = []
   let end = at + 8 + 8 * int(data, at)
-  let mut next = at + 8
-  while next < end {
-    out = out.push(float(data, next))
-    next += 8
-  }
-  (out, end)
+  (unpack_floats(data.to_array(), at + 8, end), end)
 }
 
 fn bools(data: Bytes, at: Int) -> (Array[Bool], Int) {

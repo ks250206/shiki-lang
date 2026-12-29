@@ -9,6 +9,8 @@ pub mod bounds;
 pub mod const_fold;
 pub(crate) mod cse;
 pub mod dce;
+mod dispatch;
+mod enum_mask;
 mod escape;
 pub mod fusion;
 mod inline;
@@ -508,10 +510,17 @@ pub(crate) fn verify_with_inline_frames<'p>(
     config: &OptConfig,
 ) -> Result<(Verified<'p>, usize), Vec<Violation>> {
     let mut remaining = *config;
-    if config.is_enabled(OptPass::Inline) {
+    // Enum masks and rows also index verified definitions when inlining is off.
+    if config.is_enabled(OptPass::Inline) || config.escape_analysis {
         verify(program)?;
+    }
+    if config.is_enabled(OptPass::Inline) {
         // Fuse eager iterator pairs before expanding their closure calls.
         if config.iterator_fusion && fusion::run(program) {
+            verify(program)?;
+        }
+        if config.escape_analysis {
+            dispatch::run(program);
             verify(program)?;
         }
         if inline::expand(program, config) {
@@ -538,6 +547,9 @@ pub(crate) fn verify_with_inline_frames<'p>(
     }
     if !config.escape_analysis {
         return verify_native_counted(program, &remaining);
+    }
+    if enum_mask::run(program) {
+        verify(program)?;
     }
     if rows::flatten(program) {
         verify(program)?;
@@ -576,10 +588,15 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
             let unwraps: Vec<_> = program
                 .functions
                 .iter()
-                .map(|f| f.signature.item.name == "<prelude>::result_unwrap")
+                .map(|f| {
+                    matches!(
+                        f.prelude_item(),
+                        Some((_, "result_unwrap" | "result_unwrap_or"))
+                    )
+                })
                 .collect();
             for f in &mut program.functions {
-                changed |= sroa::run(f, &unwraps);
+                changed |= sroa::run(f, &unwraps, &program.adts);
             }
             changed
         }

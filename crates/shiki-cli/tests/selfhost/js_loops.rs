@@ -4,9 +4,19 @@ use super::{build_js_core, has_stage2, observed, run_node_module, shiki_cmd, sta
 use std::{fs, path::Path, process::Command};
 
 fn compare(dir: &Path, source: &str, trap: Option<&str>) -> String {
+    compare_pipeline(dir, source, trap, "core")
+}
+
+fn compare_pipeline(dir: &Path, source: &str, trap: Option<&str>, pipeline: &str) -> String {
     fs::write(dir.join("main.shiki"), source).unwrap();
     let stage = stage2_bin();
-    let reference = shiki_cmd(dir, None)
+    // Spread is Stage 2 syntax, including on the interpreter route.
+    let frontend = if source.contains("[..") {
+        stage.as_deref()
+    } else {
+        None
+    };
+    let reference = shiki_cmd(dir, frontend)
         .args([
             "run",
             "main.shiki",
@@ -18,7 +28,7 @@ fn compare(dir: &Path, source: &str, trap: Option<&str>) -> String {
         .unwrap();
     let expected = observed(&reference, "interpreter");
     assert_eq!(expected.2.as_ref().map(|x| x.0.as_str()), trap, "{source}");
-    let module = build_js_core(dir, stage.as_deref(), "core", "loops.mjs");
+    let module = build_js_core(dir, stage.as_deref(), pipeline, "loops.mjs");
     assert_eq!(
         run_node_module(dir, &module, "optimized JS"),
         expected,
@@ -367,4 +377,287 @@ assert.equal(await recurse(1500n), 60n * 1500n * 1501n / 2n);
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn non_loop_scalar_calls_preserve_precision_overflow_and_return_abi() {
+    if !has_stage2() {
+        return;
+    }
+    for (arg, trap) in [
+        ("9007199254740993", None),
+        ("Int.MAX", Some("SHK-R001")),
+        ("Int.MIN", Some("SHK-R001")),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = format!(
+            r#"pub fn step(x: Int) -> Int {{
+  if x < 0 {{ -x }} else {{ x * 3 + 1 }}
+}}
+fn recurse(n: Int, x: Int) -> Int {{
+  if n == 0 {{ step(x) }} else {{ recurse(n - 1, x) + 1 }}
+}}
+fn main() effects {{ Console }} {{ println(recurse(2, {arg})) }}"#
+        );
+        let code = compare(temp.path(), &source, trap);
+        assert!(code.contains("=imul($r"));
+        assert!(code.contains("return leave(parent,$local?"));
+    }
+}
+
+#[test]
+fn prelude_search_and_scalar_float_intrinsics_match_interpreter() {
+    if !has_stage2() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let code = compare(
+        temp.path(),
+        r#"pub fn check(x: F64, y: F64) effects { Console } {
+  println((x.round(), x.min(y), x.max(y), x / y, x % y, x.is_finite(), x.is_nan()))
+}
+fn main() effects { Console } {
+  for x in [-1.5, -0.5, -0.0, 0.0, 0.5, 1.5, 0.0 / 0.0] {
+    check(x, 0.0)
+    check(x, -0.0)
+    check(x, 0.0 / 0.0)
+  }
+  let s = "a😀日本😀"
+  println((s.contains("日"), s.split_once("😀"), s.replace("😀", "$&"), s.replace("", ".")))
+  println(("abc".split_once(""), "abc".split_once("z"), s.find("本"), s.chars().collect()))
+  println([5e-324, -5e-324, 2.2250738585072014e-308, -2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308])
+}"#,
+        None,
+    );
+    let functions = code.split_once("function $f0(").unwrap().1;
+    for op in [
+        "strByte(",
+        "floatMin(",
+        "floatMax(",
+        "roundAway(",
+        "canonF64(",
+    ] {
+        assert!(functions.contains(op), "{op}");
+    }
+    assert!(!functions.contains("floatFromBits("));
+}
+
+#[test]
+fn default_js_compares_floats_with_ieee_partial_order() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = r#"fn check(n: Int) effects { Console } {
+  let x = -(n.to_f64())
+  println((x < 0.0, x >= 0.0, 0.0 * -3.0 >= 0.0))
+  let values = [0.0, -0.0, 1.0, 0.0 / 0.0]
+  for a in values {
+    for b in values {
+      println((a < b, a <= b, a > b, a >= b, a == b, a != b))
+    }
+  }
+}
+fn main() effects { Console } { check(0) }
+"#;
+    let code = compare_pipeline(tmp.path(), source, None, "auto");
+    let functions = code.split_once("function $f0(").unwrap().1;
+    assert!(!functions.contains("=binary("));
+}
+
+#[test]
+fn default_js_soa_edits_are_linear_and_preserve_snapshots() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = include_str!("../fixtures/soa-consuming.shiki");
+    let code = compare_pipeline(dir, source, None, "auto");
+    // Count scanned elements, including persistent tree paths. The upper
+    // bound allows eight nodes of 16 slots per column per edit, plus rows.
+    let checks = r#"
+import assert from 'node:assert/strict';
+let scanned = 0;
+const agg = aggregate, make = array, buffer = coreBuffer;
+aggregate = (v, parts, ...args) => { scanned += parts.length; return agg(v, parts, ...args); };
+array = (xs, span) => { scanned += xs.length; return make(xs, span); };
+coreBuffer = xs => { scanned += xs.length; return buffer(xs); };
+export function checkWork(edit) {
+  for (const n of [2000n, 4000n, 8000n]) {
+    scanned = 0;
+    assert.equal(edit(n), n*(n+1n)/2n);
+    assert.ok(scanned < 800 * Number(n), String(scanned));
+  }
+}
+// Changing the only deepest element must lower the depth of the new
+// column. The original column and projected array remain unchanged.
+const shallow = variant("None", []);
+const deep = variant("Some", [shallow]);
+const base = array(Array(256).fill(shallow));
+const full = columnPush(base, deep);
+const snap = full.array();
+const changed = columnSet(full, 256n, shallow);
+const shorter = columnOwn(columnView(full, 0n, 256n));
+assert.equal(full[depth], base[depth] + 1);
+assert.equal(changed[depth], base[depth]);
+assert.equal(shorter[depth], base[depth]);
+assert.equal(snap[256], deep);
+assert.equal(columnAt(changed, 256n), shallow);
+assert.throws(() => columnAt(shorter, 256n), {code: "SHK-R007"});
+"#;
+    fs::write(dir.join("instrumented.mjs"), code + checks).unwrap();
+    let out = Command::new("node")
+        .current_dir(dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            "import { edit, checkWork } from './instrumented.mjs'; checkWork(edit)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn field_wrapper_and_prefix_spread_keep_snapshots() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let code = compare(
+        tmp.path(),
+        r#"struct Buf { xs: Array[Int] }
+struct Log { lines: Array[Int], total: Int }
+fn add(log: Log, n: Int) -> Log {
+  let Log { lines, total } = log
+  let mut lines = lines
+  lines = lines.push(n)
+  Log { lines, total: total + n }
+}
+pub fn logged(n: Int) -> Int {
+  let mut log = Log { lines: [], total: 0 }
+  for i in 0..<n { log = add(log, i) }
+  log.lines.len() + log.total
+}
+fn append(xs: Array[Int], x: Int) -> Array[Int] { xs.push(x) }
+fn four(xs: Array[Int], i: Int) -> Array[Int] { [..xs, i, i, i, i] }
+fn sixteen(xs: Array[Int], i: Int) -> Array[Int] { [..xs, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i] }
+pub fn shared(n: Int) -> Int {
+  let mut xs: Array[Int] = []
+  for i in 0..<n { xs = xs.push(i) }
+  let a = four(xs, 4)
+  let b = sixteen(xs, 16)
+  xs.len() + a.len() + b.len() + a[n + 3] + b[n + 15]
+}
+pub fn work(n: Int) -> Int {
+  let mut b = Buf { xs: [] }
+  let mut a: Array[Int] = []
+  let mut c: Array[Int] = []
+  for i in 0..<n {
+    b = Buf { xs: b.xs.push(i) }
+    a = append(a, i)
+    c = [..c, i, i + 1]
+  }
+  a.len() + b.xs.len() + c.len()
+}
+fn main() effects { Console } {
+  let mut b = Buf { xs: [1] }
+  let mut a: Array[Int] = []
+  let mut saved: Array[Buf] = []
+  let mut fields: Array[Array[Int]] = []
+  let mut copies: Array[Array[Int]] = []
+  for i in 0..<5 {
+    saved = saved.push(b)
+    fields = fields.push(b.xs)
+    copies = copies.push(a)
+    b = Buf { xs: b.xs.push(i) }
+    a = append(a, i)
+  }
+  let mut log = Log { lines: [9], total: 9 }
+  let mut logs: Array[Log] = []
+  for i in 0..<5 {
+    logs = logs.push(log)
+    log = add(log, i)
+  }
+  println((saved, fields, copies, work(10), logs, log, logged(10)))
+}"#,
+        None,
+    );
+    // Count full-size copies, excluding the small literal suffix buffers.
+    let counted = r#"
+const sizes = [], buffer = coreBuffer, make = array;
+coreBuffer = a => { if (a.length >= 128) sizes.push(a.length); return buffer(a); };
+array = (a,s) => { if (a.length >= 128) sizes.push(a.length); return make(a,s); };
+export { sizes };
+"#;
+    fs::write(tmp.path().join("checked.mjs"), code + counted).unwrap();
+    let out = Command::new("node")
+        .current_dir(tmp.path())
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"import assert from 'node:assert/strict';
+import {work,shared,logged,sizes} from './checked.mjs';
+assert.equal(work(8000n),32000n);
+assert.equal(logged(8000n),32004000n);
+assert.deepEqual(sizes, []);
+assert.equal(shared(20000n),60040n);
+assert.deepEqual(sizes, [20004, 20016]);"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn synchronous_imports_are_emitted_by_stage_two() {
+    if !has_stage2() {
+        return;
+    }
+    for (source, answer) in [
+        (
+            "import std.nanoid\nfn main() effects { Console } { println(nanoid.url_alphabet().len()); println(Ident.nanoid_step(\"abc\", 7)) }",
+            "64\nOk(12)\n",
+        ),
+        (
+            "import std.scpi\nfn main() effects { Console } { println(scpi.parse_identity(\"A,B,C,D\").unwrap().model); println(scpi.parse_array(\"1,2.5\").unwrap().len()); println(scpi.encode_binary_block([65]).unwrap()) }",
+            "B\n2\n[35, 49, 49, 65]\n",
+        ),
+        (
+            "import std.crystal\nfn main() effects { Console } { println(crystal.from_cif(\"data_test\").is_err()) }",
+            "true\n",
+        ),
+        (
+            "import std.nn\nfn main() effects { Console } { let xs = (0..<128).map(fn(i: Int) { i.to_f64() }).collect(); println(nn.step(nn.adam(xs), xs, 0.01).unwrap().weights.len()) }",
+            "128\n",
+        ),
+        (
+            "async fn unused() effects { Async } {}\nfn main() effects { Console } { println((1..=4).map(fn(i: Int) { i + 1 }).collect()) }",
+            "[2, 3, 4, 5]\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let module = build_js_core(dir, stage2_bin().as_deref(), "auto", "stdlib.mjs");
+        let result = run_node_module(dir, &module, source);
+        assert_eq!(result, (Some(0), answer.to_owned(), None), "{source}");
+    }
+}
+
+#[test]
+fn prefix_spread_runs_the_suffix_in_order_before_a_trap() {
+    if has_stage2() {
+        let tmp = tempfile::tempdir().unwrap();
+        compare(
+            tmp.path(),
+            include_str!("../fixtures/wasm_opt/spread_trap.shiki"),
+            Some("SHK-R002"),
+        );
+    }
 }

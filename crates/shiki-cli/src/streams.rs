@@ -579,7 +579,7 @@ fn zzclose{n}(zzframe: ZzFrame{n}){effects} {{ {load} {restore} {cleanup} }}
     }
 }
 
-pub fn lower(src: &mut String) -> Fallible<Origin> {
+pub fn lower(src: &mut String, iterator_only: bool) -> Fallible<Origin> {
     if !src.contains("generator") {
         return Ok(Origin::same(src));
     }
@@ -619,7 +619,7 @@ pub fn lower(src: &mut String) -> Fallible<Origin> {
         let Some(Type::Named(result, args)) = &f.result else {
             continue;
         };
-        if !asynchronous && result.text == "Iterator" {
+        if !asynchronous && result.text == "Iterator" && args.len() == 1 {
             continue;
         }
         let expected = if asynchronous {
@@ -633,8 +633,15 @@ pub fn lower(src: &mut String) -> Fallible<Origin> {
                 if asynchronous {
                     "async generator fn must declare an AsyncStream[T] result"
                 } else {
-                    "generator must declare a Stream[T] result"
+                    "generator fn must declare an Iterator[T] result"
                 },
+            ));
+        }
+        if !asynchronous && iterator_only {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                result.span,
+                "this target does not support Stream[T] cursors; use Iterator[T] for a portable synchronous generator",
             ));
         }
         if asynchronous && !f.effects.labels.contains("Async") {

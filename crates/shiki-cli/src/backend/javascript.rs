@@ -8,7 +8,7 @@ mod tzdata;
 use super::{err, io, run_program};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use shiki_interpreter::Checked;
+use shiki_interpreter::{Checked, bigint_keys::written_field};
 use shiki_syntax::{Diagnostic, Fallible, Program, Span};
 use std::{fs, path::Path, process::Command, sync::LazyLock};
 
@@ -44,6 +44,12 @@ fn quote(text: &str) -> String {
         .to_string()
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+}
+
+// The runtime sorts the emitted keys for display, comparison and hashing.
+// Use the same spelling as Fields::written for both definitions and accesses.
+fn quote_field(name: &str) -> String {
+    quote(written_field(name))
 }
 
 fn site(s: Span) -> String {

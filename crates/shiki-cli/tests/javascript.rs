@@ -57,6 +57,97 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+#[test]
+fn legacy_tuple_and_quantity_order_signed_zeros() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("zeros.shiki"),
+        r#"fn main() effects { Console } {
+  let a = Quantity[F64, Meter](-0.0)
+  let b = Quantity[F64, Meter](0.0)
+  println(((a, 1) < (b, 1), (a, 2) < (b, 1), a < b))
+  println(((-0.0, 1) < (0.0, 1), a < b, a >= b))
+  let n = Quantity[F64, Meter](0.0 / 0.0)
+  println((n <= n, n > a, (n, 1) < (b, 1)))
+}
+"#,
+    )
+    .unwrap();
+    let expected = success(cli(dir, &["run", "--target", "interpreter", "zeros.shiki"]));
+    assert_eq!(
+        expected,
+        "(true, true, false)\n(true, false, true)\n(false, false, false)\n"
+    );
+    for pipeline in ["auto", "legacy"] {
+        let js = cli(
+            dir,
+            &[
+                "run",
+                "--target",
+                "js",
+                "--pipeline",
+                pipeline,
+                "zeros.shiki",
+            ],
+        );
+        assert_eq!(success(js), expected, "{pipeline}");
+    }
+}
+
+// BigInt multiplication selects the fallback JS emitter even with Stage 2.
+// Its record keys must agree with the interpreter, including their sort order.
+#[test]
+fn bigint_key_display_and_hash_use_written_fields() {
+    let source = r#"import std.exact
+@derive(Eq, Hash)
+struct Order { a: Int, id: exact.BigInt }
+fn main() effects { Console } {
+  let o = Order { a: 1, id: exact.bigint("10").unwrap() }
+  println(o.id * exact.bigint_from_int(3))
+  println(o)
+  println((o.hash(), Map.new().insert(o, "v").get(o)))
+  let p = Order { id: exact.bigint_from_int(10), ..o }
+  let Order { a, id } = p
+  println((o == p, a, id, Map.new().insert(o, "v").get(p)))
+  println("@bigint:id")
+}
+"#;
+    for stage0 in [true, false] {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join("order.shiki"), source).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+            cmd.current_dir(dir).env_remove("SHIKI_FRONTEND");
+            if stage0 {
+                cmd.args(["--frontend", "stage0"])
+                    .env_remove("SHIKI_STAGE2_BIN");
+            } else if let Some(bin) = std::env::var_os("SHIKI_TEST_STAGE2") {
+                cmd.env("SHIKI_STAGE2_BIN", fs::canonicalize(bin).unwrap());
+            }
+            success(cmd.args(args).output().unwrap())
+        };
+        let expected = run(&["run", "order.shiki"]);
+        assert_eq!(
+            expected,
+            r#"30
+Order { a: 1, id: 10 }
+(-7400530698487643998, Some("v"))
+(true, 1, 10, Some("v"))
+@bigint:id
+"#
+        );
+        assert_eq!(run(&["run", "--target", "js", "order.shiki"]), expected);
+        run(&["build", "--target", "js", "order.shiki", "-o", "order.mjs"]);
+        let script = dir.join("order.mjs");
+        assert_eq!(
+            success(Command::new("node").arg(script).output().unwrap()),
+            expected
+        );
+    }
+}
+
 /// The legacy JavaScript backend has one shape
 /// function for each declaration. The instances of a polymorphically recursive
 /// type have no end, and a Char keeps its quotes at every depth (ADR 0359).
@@ -560,6 +651,127 @@ fn owned_local_updates_match_the_interpreter() {
     assert_eq!(success(interpreted), expected);
 }
 
+#[test]
+#[ignore = "requires Node.js 24"]
+fn cached_utf8_bytes_and_exact_float_conversions() {
+    let dir = tempdir().unwrap();
+    let code = emitted(dir.path(), "fn main() {}", "legacy");
+    let tests = r#"
+import assert from 'node:assert/strict';
+for (const s of ["", "abc", "a".repeat(256), "\ufeff日本😀", "\ud800", "\udc00", "x😀".repeat(100)]) {
+  const bytes = new TextEncoder().encode(s);
+  for (const i of [-1, 0.5, bytes.length, 9007199254740993n])
+    assert.throws(() => strByte(s, i), TypeError);
+  for (let i = 0; i < bytes.length; ++i) {
+    assert.equal(strByte(s, BigInt(i)), bytes[i]);
+    assert.equal(strByte("!", 0), 33);
+  }
+  if (bytes.length === s.length) assert.equal(utf8Info(s).bytes, null);
+  assert.deepEqual(utf8Bytes(s), bytes);
+  assert.equal(utf8Bytes(s), utf8Bytes(s));
+}
+assert.equal(denseBytes("str.bytes", ["\ufeff日", 0n, 3n]), "\ufeff");
+assert.throws(() => numericOp(null, "str.bytes", ["日", 0n, 1n]), TypeError);
+assert.equal(numericOp(null, "str.bytes", ["日", 0n, 3n]), "日");
+for (const x of [0, -0, Number.MIN_VALUE, -Number.MIN_VALUE, 2**-1022,
+                 Number.MAX_VALUE, -Number.MAX_VALUE, Infinity, -Infinity, NaN]) {
+  assert.equal(floatFromBits(floatBits(x)), x);
+}
+assert.equal(floatBits(canonF64(0/0)), 0x7ff8000000000000n);
+for (const op of [floatMin, floatMax]) {
+  assert.equal(op(-0, 0), -0);
+  assert.equal(op(0, -0), 0);
+  assert.equal(op(NaN, -0), -0);
+  assert.equal(op(-0, NaN), -0);
+  assert.equal(op(NaN, NaN), NaN);
+}
+assert.equal(roundAway(-0.49999999999999994), -0);
+assert.equal(roundAway(-0.5), -1);
+assert.equal(roundAway(-1.5), -2);
+assert.equal(roundAway(1.5), 2);
+for (const x of [0, -0, 1, NaN]) {
+  for (const y of [0, -0, 1, NaN]) {
+    for (const [op, expected] of [["<", x < y], ["<=", x <= y], [">", x > y],
+                                  [">=", x >= y], ["==", x === y], ["!=", x !== y]])
+      assert.equal(binary(x, op, y, 0), expected);
+  }
+}
+assert.equal(compare(-0, 0), -1);
+"#;
+    fs::write(dir.path().join("program.mjs"), code + tests).unwrap();
+    node(dir.path(), "import './program.mjs'");
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn soa_consuming_edits_are_linear_and_snapshots_are_persistent() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = include_str!("fixtures/soa-consuming.shiki");
+    let code = emitted(dir, source, "legacy");
+    let expected = success(cli(
+        dir,
+        &["run", "program.shiki", "--target", "interpreter"],
+    ));
+    // Count actual column copies and depth scans instead of timing the host.
+    let checks = r#"
+let work = 0;
+const buffer = coreBuffer, make = array, agg = aggregate, count = countDepths;
+coreBuffer = a => { work += a.length; return buffer(a); };
+array = (a,s) => { work += a.length; return make(a,s); };
+aggregate = (v,a,...xs) => { work += a.length; return agg(v,a,...xs); };
+countDepths = a => { work += a.length; return count(a); };
+export const cost = () => work;
+// Removing the last deepest child must also lower the enclosing Soa's depth.
+const shallow = variant("None", []);
+const deep = variant("Some", [shallow]);
+const row = value => record("Nested", { value });
+let rows = soaPush(soaConstruct("Soa.new"), row(shallow), null, true);
+const initialDepth = rows[depth];
+rows = soaPush(rows, row(deep), null, true);
+if (rows[depth] !== initialDepth + 1) throw Error("push depth");
+const [, shorter] = soaPop(rows, null, true);
+if (shorter[depth] !== initialDepth) throw Error("pop depth");
+"#;
+    fs::write(dir.join("program.mjs"), code + checks).unwrap();
+    assert_eq!(
+        node(
+            dir,
+            r#"
+import assert from 'node:assert/strict';
+import { main, edit, cost } from './program.mjs';
+assert.equal(edit(25000n), 312512500n);
+assert.ok(cost() < 30 * 25000, String(cost()));
+main();
+"#
+        ),
+        expected
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn tensor_buffers_preserve_display_gradients_and_array_snapshots() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"fn loss(t: Tensor[F64, 2, 2]) -> F64 { t.matmul(t).data()[1] }
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, -2.0, 3.0, 4.0])
+  let z = t.matmul(t.transpose())
+  println((z, z.sum(), z.mean(), z.relu(), (t + t).data(), z == z, z == t, z.determinant()))
+  let mut snapshot = z.data()
+  snapshot[0] = 91.0
+  println((z.data(), snapshot, z.as_slice()[0], z.to_csv()))
+  println(t.grad(loss))
+  println(Tensor[F16, 2]([1.0022, -0.0]).data())
+  println(Tensor[BF16, 2]([1.0022, -0.0]).data())
+  println(Tensor[F32, 2]([1.0022, -0.0]).data())
+}
+"#;
+    fs::write(dir.join("tensor.shiki"), source).unwrap();
+    compare(dir, "tensor.shiki", true);
+}
+
 /// The packet handler of Core JavaScript has only the Unicode provider, and
 /// the older backend has them all. Core refuses the others when it compiles,
 /// so the default route takes the older backend (#876).
@@ -1003,6 +1215,63 @@ fn compare(dir: &Path, source: &str, ok: bool) {
         String::from_utf8_lossy(&actual.stderr),
         String::from_utf8_lossy(&expected.stderr),
         "{source}"
+    );
+}
+
+// Keep these programs separate. A fallback triggered by an import or a
+// container must not mask a representation leak in a simpler program.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn u64_values_bits_and_diagnostics_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let check = |file: &str, source: &str, ok| {
+        fs::write(dir.join(file), source).unwrap();
+        compare(dir, file, ok);
+    };
+    check(
+        "max.shiki",
+        "fn main() effects { Console } { println(U64.MAX) }",
+        true,
+    );
+    check(
+        "nested.shiki",
+        r#"struct Wrap { n: U64 }
+enum Value { Wide(U64), Other }
+fn identity[T](x: T) -> T { x }
+fn main() effects { Console } {
+  let x = U64.MAX
+  let read = fn() { identity(x) }
+  let m: Map[String, U64] = Map.new().insert("hi", x)
+  println(Wrap { n: x })
+  println([0u64, x])
+  println((Some(x), 5u64))
+  println(m)
+  println(Value.Wide(x))
+  println(read())
+}"#,
+        true,
+    );
+    check(
+        "bits.shiki",
+        "fn main() effects { Console } { println((0.5).to_bits() == 4602678819172646912u64) }",
+        true,
+    );
+    check(
+        "interval.shiki",
+        "import std.exact
+fn main() effects { Console } { println(exact.interval(-0.5, 1.0).unwrap().lower().to_bits()) }",
+        true,
+    );
+    check(
+        "assertion.shiki",
+        "fn main() { let x = 5u64; assert (x == 6u64) }",
+        false,
+    );
+    check(
+        "unwrap.shiki",
+        "fn main() effects { Console } { let x: Result[Int, U64] = Err(5u64); println(x.unwrap()) }",
+        false,
     );
 }
 

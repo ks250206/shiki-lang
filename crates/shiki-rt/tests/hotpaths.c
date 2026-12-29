@@ -549,6 +549,39 @@ static void map_views(Frame *f) {
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
 #include <pthread.h>
 
+// Readers racing to branch from a wrapped ring must see the same tree.
+static void *deque_worker(void *arg) {
+  Frame f = {0};
+  Slot ring = *(Slot *)arg, tree;
+  assert(braun_snapshot(&f, ring, &tree));
+  for (int i = 0; i < 1024; ++i) assert(deque_at(tree, i).word == i);
+  release(&f, &ring);
+  return tree.owner; // The parent still pins the ring.
+}
+
+static void parallel_deques(void) {
+  Frame f = {0};
+  Header *h = allocate(&f, 1025, sizeof(Slot));
+  assert(h);
+  h->len = 1025;
+  Slot ring = {.kind = ARRAY, .owner = h, .ptr = h->fields, .word = 91, .u.len = 1024};
+  for (int i = 0; i < 1024; ++i) h->fields[(91 + i) % 1024] = number(i);
+  Slot pins[4];
+  pthread_t threads[4];
+  start_workers();
+  for (int i = 0; i < 4; ++i) {
+    pins[i] = retain(&f, ring);
+    assert(!pthread_create(&threads[i], NULL, deque_worker, &pins[i]));
+  }
+  for (int i = 0; i < 4; ++i) {
+    void *root;
+    assert(!pthread_join(threads[i], &root));
+    assert(root == h->fields[1024].owner);
+  }
+  assert(unique(h) && unique(h->fields[1024].owner));
+  release(&f, &ring);
+}
+
 static void *map_worker(void *arg) {
   Frame local = {0};
   Slot root = *(Slot *)arg;
@@ -1617,6 +1650,7 @@ int main(void) {
   map_views(root);
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
   parallel_maps();
+  parallel_deques();
 #endif
   text_views(&ctx, root);
   dedicated_projections(&ctx, root);

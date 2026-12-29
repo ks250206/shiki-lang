@@ -916,9 +916,9 @@ class Live(unittest.TestCase):
 
     def test_real_native_refusal(self):
         # ADR 0368. Unsupported native builds must leave no executable on either route.
-        source = """fn main() effects { Console } {
-  let v: Simd[Int, 4] = Simd.splat(2)
-  println(v.reduce_add() == 8)
+        source = """async fn main() effects { Async, Console } {
+  let heap = (await Gc.heap()).unwrap()
+  println((await Gc.collect(heap)).unwrap() == 0)
 }
 """
         row, kinds = self.probe(source)

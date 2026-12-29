@@ -318,7 +318,8 @@ fn named(
         let mut inputs = String::new();
         let mut outputs = String::new();
         for (field, t) in fields {
-            let key = if field == "@inner" { "value" } else { &field };
+            let field = written_field(&field);
+            let key = if field == "@inner" { "value" } else { field };
             let b = binding(module, checked, &t, span)?;
             writeln!(inputs, "  readonly {key}: {};", b.input).unwrap();
             writeln!(outputs, "  readonly {key}: {};", b.output).unwrap();

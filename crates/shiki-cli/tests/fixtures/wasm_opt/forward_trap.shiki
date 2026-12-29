@@ -1,0 +1,14 @@
+fn change(mut a: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  if n == 0 { a[9] = 0 }
+  a[0] += 1
+  println(n)
+  change(a, n - 1)
+}
+
+fn forward(a: Array[Int]) -> Array[Int] effects { Console } { change(a, 2) }
+
+fn main() effects { Console } {
+  let original = [10, 20]
+  defer { println(original) }
+  println(forward(original))
+}

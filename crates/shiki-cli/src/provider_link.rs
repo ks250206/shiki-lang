@@ -37,10 +37,12 @@ impl Domain {
 }
 
 // ADR 0427. Optimized guests that index strings append the leading ASCII
-// byte count plus one to literals. Provider identifiers are entirely ASCII.
-// Leave raw segments alone unless the complete trailer matches the payload.
+// byte count plus one to literals. The newer substring index adds two
+// zero-initialized cursor words. Accept both layouts only for ASCII payloads
+// whose full trailer matches wasmgc.text_data.
 fn provider_literal(data: &[u8]) -> &[u8] {
-    if let Some((payload, trailer)) = data.split_last_chunk::<4>()
+    let indexed = data.strip_suffix(&[0; 8]).unwrap_or(data);
+    if let Some((payload, trailer)) = indexed.split_last_chunk::<4>()
         && u32::from_le_bytes(*trailer) as usize == payload.len() + 1
         && payload.is_ascii()
     {
@@ -609,6 +611,27 @@ fn provider_selection_understands_indexed_string_literals() {
         select_domain(&module_with_data(&[b"exact\x05\0\0\0"])).unwrap(),
         None
     );
+}
+
+#[test]
+fn provider_selection_checks_the_entire_substring_cursor() {
+    let exact = b"exact\x06\0\0\0\0\0\0\0\0\0\0\0";
+    let pattern = b"pattern\x08\0\0\0\0\0\0\0\0\0\0\0";
+    assert_eq!(
+        select_domain(&module_with_data(&[exact])).unwrap(),
+        Some(Domain::Exact)
+    );
+    for other in [pattern.as_slice(), b"binary\x07\0\0\0\0\0\0\0\0\0\0\0"] {
+        assert_eq!(
+            select_domain(&module_with_data(&[exact, other])).unwrap(),
+            None
+        );
+    }
+    for at in [5, 9, 13] {
+        let mut bad = *exact;
+        bad[at] = 1;
+        assert_eq!(provider_literal(&bad), bad);
+    }
 }
 
 #[test]

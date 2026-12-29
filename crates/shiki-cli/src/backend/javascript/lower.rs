@@ -772,7 +772,7 @@ impl Shapes<'_> {
         for (f, t) in fields.iter().flatten() {
             let shape = self.build(t);
             if shape != "0" {
-                parts.push(format!("{}:{shape}", quote(f)));
+                parts.push(format!("{}:{shape}", quote_field(f)));
             }
         }
         for (tag, payload) in variants.iter().flatten() {
@@ -963,7 +963,8 @@ fn statement_exits(st: &Statement) -> bool {
 fn in_place(ty: &Ty, method: &str, args: usize) -> bool {
     matches!(
         (ty, method, args),
-        (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
+        (Ty::Soa(_), "push", 1)
+            | (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
             | (Ty::Array(_), "insert" | "swap" | "set", 2)
             | (Ty::Map(..), "insert" | "update", 2)
             | (Ty::Map(..), "upsert", 3)
@@ -1035,6 +1036,9 @@ fn primitive(ty: Option<&Ty>) -> bool {
 
 /// Builtin queries that return no reference to their receiver.
 fn query(ty: Option<&Ty>, method: &str) -> bool {
+    if matches!(ty, Some(Ty::Soa(_))) {
+        return matches!(method, "len" | "is_empty");
+    }
     matches!(
         method,
         "len"
@@ -1350,6 +1354,22 @@ impl Lower<'_> {
         format!("v{}", self.counter)
     }
 
+    fn only_soa_query(&self, arg: &Expr, name: &str) -> bool {
+        let Some(read) = sole_read(arg, name) else {
+            return false;
+        };
+        arg.any(&mut |e| {
+            let ExprKind::Method(base, method, args) = &e.kind else {
+                return false;
+            };
+            args.is_empty()
+                && matches!(&base.kind, ExprKind::Var(v) if v.span == read && v.text == name)
+                && matches!(self.checked.type_at(base.span), Some(Ty::Soa(_)))
+                && query(self.checked.type_at(base.span), &method.text)
+                && self.checked.rewrite(e).is_none()
+        })
+    }
+
     /// `x = x.push(e)` and the other consuming updates of a builtin
     /// collection held by a `let mut` local, which `ownedMethod` performs in
     /// place when the local owns its container.
@@ -1360,12 +1380,15 @@ impl Lower<'_> {
         let ExprKind::Var(v) = &base.kind else {
             return None;
         };
-        // An argument that reads or assigns `x` must see the old value,
-        // which the in-place update would already have changed.
+        // Arguments run before the consuming update. A sole Soa size
+        // query, as in ps = ps.push(p(ps.len())), cannot retain the old
+        // container. Keep rejecting other reads, captures and assignments.
         if v.text != n.text
             || self.checked.rewrite(e).is_some()
             || !self.owned.contains(self.locals.get(&n.text)?)
-            || args.iter().any(|a| mentions(a, &n.text) > 0)
+            || args
+                .iter()
+                .any(|a| mentions(a, &n.text) > 0 && !self.only_soa_query(a, &n.text))
         {
             return None;
         }
@@ -1476,7 +1499,7 @@ impl Lower<'_> {
     }
 
     /// `let (x, rest) = xs.pop().unwrap()` (or `.expect(m)`) at `stmts[i]`
-    /// on an owned array local, followed in the same block by `xs = rest`
+    /// on an owned array or Soa local, followed in the same block by `xs = rest`
     /// (ADR 0127). Between the two nothing mentions `xs` or leaves the
     /// block early, `rest` is read only there, and no `defer` of the
     /// function could see `xs` after a trap, so the array may lose its last
@@ -1515,7 +1538,10 @@ impl Lower<'_> {
             || unwrap_args.iter().any(|a| mentions(a, &xs.text) > 0)
             || self.checked.rewrite(value).is_some()
             || self.checked.rewrite(popped).is_some()
-            || !matches!(self.checked.type_at(base.span), Some(Ty::Array(_)))
+            || !matches!(
+                self.checked.type_at(base.span),
+                Some(Ty::Array(_) | Ty::Soa(_))
+            )
             || !self.owned.contains(self.locals.get(&xs.text)?)
         {
             return None;
@@ -1789,7 +1815,7 @@ impl Lower<'_> {
         let r = self.temp(span, value);
         let args = names
             .iter()
-            .map(|p| format!("{r}.fields[{}]", quote(p)))
+            .map(|p| format!("{r}.fields[{}]", quote_field(p)))
             .collect::<Vec<_>>()
             .join(", ");
         format!("invariantResult({id}($ctx, {args}), {pos})")
@@ -2070,7 +2096,7 @@ impl Lower<'_> {
             PatKind::Struct(_, fields, _) => {
                 let mut tests = vec!["true".to_string()];
                 for (name, part) in fields {
-                    let at = format!("{value}.fields[{}]", quote(&name.text));
+                    let at = format!("{value}.fields[{}]", quote_field(&name.text));
                     tests.push(self.pattern(part, &at)?);
                 }
                 tests.join(" && ")
@@ -2183,7 +2209,7 @@ impl Lower<'_> {
             {
                 let id = self.locals[&n.text].clone();
                 let args = self.args(args)?;
-                let steps: Vec<String> = fields.into_iter().map(quote).collect();
+                let steps: Vec<String> = fields.into_iter().map(quote_field).collect();
                 self.module.line(
                     n.span,
                     format!(
@@ -2299,7 +2325,7 @@ impl Lower<'_> {
                 let mut steps: Vec<String> = vec![];
                 for place in path {
                     match place {
-                        Place::Field(field) => steps.push(quote(&field.text)),
+                        Place::Field(field) => steps.push(quote_field(&field.text)),
                         Place::Index(i) => {
                             let idx = self.expr(i)?;
                             self.module.line(
@@ -3347,7 +3373,7 @@ impl Lower<'_> {
             // A checked call without a nominal method invokes a function field.
             return Ok(format!(
                 "invoke($ctx, {v}.fields[{}], {}, {args})",
-                quote(op),
+                quote_field(op),
                 site(span)
             ));
         }
@@ -4333,7 +4359,11 @@ impl Lower<'_> {
                     }
                     let mut parts = vec![];
                     for (field, expr) in fields {
-                        parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
+                        parts.push(format!(
+                            "[{}]: {}",
+                            quote_field(&field.text),
+                            self.expr(expr)?
+                        ));
                     }
                     let record = format!(
                         "record({}, {{{}}}, {pos})",
@@ -4355,7 +4385,7 @@ impl Lower<'_> {
                 for (field, expr) in fields {
                     let value = self.expr(expr)?;
                     let temp = self.temp(expr.span, value);
-                    parts.push(format!("[{}]: {temp}", quote(&field.text)));
+                    parts.push(format!("[{}]: {temp}", quote_field(&field.text)));
                 }
                 let base = self.expr(base)?;
                 let update = format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "));
@@ -4369,13 +4399,13 @@ impl Lower<'_> {
             }
             // A field of a struct of arrays is its column (ADR 0109).
             Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {
-                format!("soaColumn({}, {})", self.expr(v)?, quote(&n.text))
+                format!("soaColumn({}, {})", self.expr(v)?, quote_field(&n.text))
             }
             // Taking a field out of a value keeps the value's marks; the
             // field itself is another reference to the part (ADR 0171).
             Field(v, n) => {
                 self.exempt.insert(v.span);
-                let code = format!("{}.fields[{}]", self.expr(v)?, quote(&n.text));
+                let code = format!("{}.fields[{}]", self.expr(v)?, quote_field(&n.text));
                 if self.exempt.contains(&s) || primitive(self.checked.type_at(s)) {
                     code
                 } else {

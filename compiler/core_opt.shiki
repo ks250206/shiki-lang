@@ -365,6 +365,8 @@ fn leaf(f: Function) -> Option[Int] {
     if !deletable(i.op) {
       match i.op {
         Op.CheckedAdd(_, _) | Op.CheckedSub(_, _) | Op.CheckedMul(_, _) | Op.CheckedNeg(_) => {},
+        // Expose a push wrapper to the caller's array liveness analysis.
+        Op.Push(_, _) if b.instructions.len() == 1 => {},
         _ => return None,
       }
     }
@@ -520,6 +522,181 @@ fn inline_leaves(p: Program, f: Function, only: Set[Int], room: Int) -> Function
     blocks = blocks.push(Block { instructions, ..b })
   }
   if aliases.is_empty() { f } else { compact(Function { blocks, ..f }, aliases, Map.new()) }
+}
+
+// Expose small record builders to loop_records and the JS array growth
+// analysis. In particular, destructuring can introduce a forwarding block
+// between the field read and the push. Inlining transfers no ownership:
+// aliases and snapshots still participate in the ordinary web analysis.
+pub fn js_record_builders(p: Program, spec: String) -> Program {
+  let skip = disabled(spec).unwrap_or(Set.new())
+  if skip.contains("inline") || skip.contains("escape-analysis") || skip.contains("array-growth") {
+    return p
+  }
+  let mut builders: Set[Int] = Set.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.signature.params.is_empty() || f.signature.params[0].ty != f.signature.result || !matches_adt(f.signature.result) || size(f) > 24 { continue }
+    let mut push = false
+    let mut record = false
+    let mut simple = true
+    for b in f.blocks {
+      for i in b.instructions {
+        match i.op {
+          Op.Push(_, _) => { push = true },
+          Op.Record(_) => { if i.result.ty == f.signature.result { record = true } },
+          Op.Field(_, _) | Op.Literal(_) | Op.CheckedAdd(_, _) | Op.CheckedSub(_, _) | Op.CheckedMul(_, _) => {},
+          _ => { simple = false },
+        }
+      }
+      match b.terminator.unwrap().kind { Exit.Jump(_) | Exit.Return(_) => {}, _ => { simple = false }, }
+    }
+    if push && record && simple { builders = builders.insert(id) }
+  }
+  if builders.is_empty() {
+    return p
+  }
+  let used = referenced(p)
+  let mut room = MODULE
+  let mut functions = p.functions
+  for (id, f) in p.functions.iter().enumerate() {
+    if room <= 0 { break }
+    if !plain(f) || used.contains(id) { continue }
+    let expanded = inline_small(p, f, room, used, builders)
+    room -= size(expanded) - size(f)
+    functions[id] = expanded
+  }
+  Program { functions, ..p }
+}
+
+// A small direct Result producer and its consumer can be separated by
+// several return joins. Clone only pure, unwind-free bodies. The existing
+// root analysis excludes recursive call paths and the module budget caps
+// total growth. Keep the original definitions and trap positions.
+fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Set[Int]) -> Function {
+  let mut blocks = f.blocks
+  let mut next = size(f)
+  let mut left = room.min(96)
+  let mut n = 0
+  while n < blocks.len() && left > 0 {
+    let b = blocks[n]
+    n += 1
+    if b.unwind.is_some() { continue }
+    for (k, i) in b.instructions.iter().enumerate() {
+      if let Op.Call(Callee.Direct(g), args, row) = i.op {
+        let callee = p.functions[g]
+        let name = callee.signature.item.name
+        if !builders.is_empty() {
+          if !builders.contains(g) { continue }
+        } else {
+          let producer = match i.result.ty {
+            ir.Ty.Adt(a, _) => p.adts[a].item.name == "Result",
+            _ => false,
+          }
+          if !producer && name != "<prelude>::result_unwrap_or" && name != "<prelude>::result_unwrap" { continue }
+          // Wasm field_moves follows direct factories, updates and unwraps
+          // to prove these buffers have no surviving aliases. Inlining a
+          // link in that chain forces a full array copy on each update.
+          let result = if producer { i.result.ty } else { callee.signature.params[0].ty }
+          if let ir.Ty.Adt(_, [ir.Ty.Adt(a, _), _]) = result {
+            if ["std.collections::UnionFind", "std.collections::BitSet"].contains(p.adts[a].item.name) { continue }
+          }
+        }
+        if used.contains(g) { continue }
+        if row != ir.pure() || !plain(callee) || callee.signature.row != ir.pure() || barrier(name) || callee.blocks.is_empty() || callee.blocks.len() > 12 || size(callee) > left || size(callee) > 48 { continue }
+        let mut ok = true
+        for block in callee.blocks {
+          if block.unwind.is_some() { ok = false }
+          if let Exit.TailJump(_) = block.terminator.unwrap().kind { ok = false }
+        }
+        if !ok { continue }
+        let base = blocks.len()
+        let join = base + callee.blocks.len()
+        let mut targets: Ids = Map.new()
+        let mut ids: Ids = Map.new()
+        for j in 0..<callee.blocks.len() { targets = targets.insert(j, base + j) }
+        for j in 0..<size(callee) { ids = ids.insert(j, next + j) }
+        for (j, d) in callee.blocks[0].params.iter().enumerate() { ids = ids.insert(d.id, args[j]) }
+        next += size(callee)
+        left -= size(callee) + 1
+        // Literal defaults of unwrap_or can precede the producer.
+        let mut end = k + 1
+        while end < b.instructions.len() {
+          if let Op.Literal(_) = b.instructions[end].op { end += 1 } else { break }
+        }
+        let start = b.instructions[0..<k].concat(b.instructions[k + 1..<end])
+        let jump = ir.Terminator { span: i.result.span, kind: Exit.Jump(Edge { target: base, args: [] }) }
+        blocks[n - 1] = Block { instructions: start, terminator: Some(jump), ..b }
+        for (j, block) in callee.blocks.iter().enumerate() {
+          let mut params: Array[Definition] = []
+          if j != 0 {
+            for d in block.params { params = params.push(Definition { id: value(ids, d.id), ..d }) }
+          }
+          let mut instructions: Array[Instruction] = []
+          for inst in block.instructions {
+            let result = Definition { id: value(ids, inst.result.id), ..inst.result }
+            instructions = instructions.push(Instruction { result, op: operands(ids, inst.op) })
+          }
+          let t = block.terminator.unwrap()
+          let kind = match exit(ids, targets, t.kind) {
+            Exit.Return(v) => Exit.Jump(Edge { target: join, args: [v] }),
+            other => other,
+          }
+          blocks = blocks.push(Block { params, instructions, terminator: Some(ir.Terminator { kind, ..t }), ..block })
+        }
+        blocks = blocks.push(Block { params: [i.result], instructions: b.instructions[end..<b.instructions.len()], ..b })
+        break
+      }
+    }
+  }
+  if blocks.len() == f.blocks.len() {
+    return f
+  }
+  let out = unreachable_blocks(compact(Function { blocks, ..f }, Map.new(), Map.new()))
+  if !builders.is_empty() {
+    return out
+  }
+  // Strip dead Result and WgOr shells now. The normal escape pass
+  // can then split records previously referenced by those shells.
+  scalarize(thread_results(out), p.adts, true)
+}
+
+// Bypass only single-use, empty forwarding blocks. Pass the selected
+// payload explicitly. Ordinary scalar replacement still proves depth and
+// absence of escapes before removing any constructor.
+fn thread_results(f: Function) -> Function {
+  let counts = uses(f)
+  let defs = definitions(f)
+  let mut blocks = f.blocks
+  for (n, b) in f.blocks.iter().enumerate() {
+    let t = b.terminator.unwrap()
+    if let Exit.Jump(first) = t.kind && first.args.len() == 1 {
+      let source = first.args[0]
+      if let Some(Op.Variant(tag, fields)) = defs.get(source) {
+        let mut edge = first
+        let mut selector = source
+        for _ in 0..<8 {
+          let target = f.blocks[edge.target]
+          if !target.instructions.is_empty() || target.unwind.is_some() || target.params.len() != edge.args.len() { break }
+          if !edge.args.is_empty() {
+            if edge.args != [selector] { break }
+            selector = target.params[0].id
+            if counts.get(selector) != Some(1) { break }
+          }
+          let last = target.terminator.unwrap().kind
+          if let Exit.Jump(e) = last { edge = e;
+            continue
+          }
+          if let Exit.Switch(v, _, _) = last && v == selector {
+            let split: Parts = Map.new()
+            let kind = scalar_exit(last, split.insert(v, (tag, fields)))
+            blocks[n] = Block { terminator: Some(ir.Terminator { kind, ..t }), ..b }
+          }
+          break
+        }
+      }
+    }
+  }
+  unreachable_blocks(Function { blocks, ..f })
 }
 
 // Promote only a unique, directly called lambda. Its environment must
@@ -897,6 +1074,21 @@ fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
   replace_parts(f, blocks, split, adts, false)
 }
 
+// A record forwarded through a join may have lost its local constructor.
+// Its monomorphic scalar fields still give a static depth bound.
+fn flat_payload(t: ir.Ty, adts: Array[ir.Adt]) -> Bool {
+  if let ir.Ty.Adt(id, []) = t && !host_record(adts, t) && !adts[id].affine {
+    if let ir.Shape.Record(fields) = adts[id].shape {
+      for field in fields { if !depth_leaf(field.ty) {
+        return false
+      }
+      }
+      return true
+    }
+  }
+  shallow(t)
+}
+
 fn scalarize(f: Function, adts: Array[ir.Adt], retry: Bool) -> Function {
   if f.blocks.is_empty() || verify.reach(f.blocks, [0], true).contains(false) {
     return f
@@ -970,7 +1162,7 @@ fn scalarize(f: Function, adts: Array[ir.Adt], retry: Bool) -> Function {
       if let Some(pair) = constructors.get(v) {
         if pair.0 != first.0 { ok = false }
         // One level of known constructors also covers Ok(record).
-        for x in pair.1 { if !shallow(ts.get(x).unwrap()) && !leaves.contains(x) { ok = false } }
+        for x in pair.1 { if !leaves.contains(x) && !flat_payload(ts.get(x).unwrap(), adts) { ok = false } }
       }
       for x in links.get(v).unwrap_or([]) {
         if !seen.contains(x) {
@@ -1056,7 +1248,9 @@ fn reserved_record(name: String) -> Bool {
 fn carrier(p: Program, t: ir.Ty) -> ir.Ty {
   if let ir.Ty.Adt(id, args) = t {
     let adt = p.adts[id]
-    if adt.affine || reserved_record(adt.item.name) {
+    // Ownership has already been checked. A scalar field cannot carry a
+    // drop action. Keep the nominal wrapper at all escaping uses.
+    if reserved_record(adt.item.name) && !adt.item.name.starts_with("@quantity:") {
       return t
     }
     if let ir.Shape.Record([field]) = adt.shape {
@@ -1182,6 +1376,15 @@ pub fn scalar_calls(p: Program, spec: String, fixed: fn(String) -> Bool) -> Resu
     }
     let signature = ir.Signature { params: ps, result, ..f.signature }
     functions[id] = compact(Function { signature, blocks, ..f }, Map.new(), Map.new())
+  }
+  // Expose scalar leaf bodies before ordinary caller inlining. This also
+  // removes the constructor/value method pair of a scalar newtype.
+  for id in change { functions[id] = scalarize(functions[id], p.adts, true) }
+  if !disabled(spec).unwrap_or(Set.new()).contains("inline") {
+    let direct = Program { functions, ..p }
+    for id in change {
+      functions[id] = inline_leaves(direct, functions[id], change, -1)
+    }
   }
   let out = Program { functions, ..p }
   certify(out)?
@@ -1716,7 +1919,8 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
       for (id, f) in p.functions.iter().enumerate() {
         let next = if f.blocks.is_empty() { f } else { match pass {
           "inline" if plain(f) && !used.contains(id) => {
-            let grown = inline_leaves(p, f, Set.new(), room)
+            let expanded = if p.wasm && !skip.contains("escape-analysis") { inline_small(p, f, room, used, Set.new()) } else { f }
+            let grown = inline_leaves(p, expanded, Set.new(), room - (size(expanded) - size(f)))
             if p.wasm { room += size(f) - size(grown) }
             grown
           },

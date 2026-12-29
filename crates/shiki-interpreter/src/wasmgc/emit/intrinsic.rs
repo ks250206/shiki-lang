@@ -2345,11 +2345,15 @@ impl Body<'_> {
                 }
             }
             IrTy::Adt(id, args)
-                if matches!(self.collection(*id), Some(("Map" | "Set" | "Deque", _))) =>
+                if matches!(
+                    self.collection(*id),
+                    Some(("Map" | "Set" | "Deque" | "Heap", _))
+                ) =>
             {
                 let base = self.table.index(t).unwrap();
                 let (node, size, at) = self.tree_access(*id, args);
                 let deque = matches!(self.collection(*id), Some(("Deque", _)));
+                let heap = matches!(self.collection(*id), Some(("Heap", _)));
                 for i in 0..2 {
                     o.extend([LocalGet(i), read(base, 1), Call(size), LocalSet(3 + i)]);
                 }
@@ -2384,7 +2388,16 @@ impl Body<'_> {
                             LocalGet(2),
                             Call(at),
                             cast(node),
-                            read(node, if deque { 2 } else { 4 + j }),
+                            read(
+                                node,
+                                if deque {
+                                    2
+                                } else if heap {
+                                    5
+                                } else {
+                                    4 + j
+                                },
+                            ),
                         ]);
                     }
                     if eq {

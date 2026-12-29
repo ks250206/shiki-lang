@@ -543,6 +543,8 @@ pub fn native_handoff(flags: &[String]) {
             Rejection::new("Stage 2 requested host compilation", file, "", 0, 0)
         })
     });
+    // A request for host normalization still emits a real Core object.
+    let rejection = rejection.filter(|r| !r.normalize);
     let object = flags.windows(2).any(|a| a == ["--emit", "obj"]);
     let _ = NATIVE_HANDOFF.set(NativeHandoff { rejection, object });
 }
@@ -573,7 +575,7 @@ pub fn validate_native_options() -> Result<(), Diagnostic> {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn native_runner() -> bool {
-    native_stage2_handoff() || use_runner()
+    NATIVE_HANDOFF.get().is_some_and(|h| h.rejection.is_some()) || use_runner()
 }
 
 /// Only the final publisher knows whether the host produced an object

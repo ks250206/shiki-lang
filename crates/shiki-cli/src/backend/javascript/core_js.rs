@@ -97,7 +97,11 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
         }
         Shape::Record(fs) => {
             for f in fs {
-                parts.push(format!("[{}]:{}", quote(&f.item.name), debug_shape(&f.ty)));
+                parts.push(format!(
+                    "[{}]:{}",
+                    quote_field(&f.item.name),
+                    debug_shape(&f.ty)
+                ));
             }
             "f"
         }
@@ -186,7 +190,13 @@ pub(super) fn emit(
             })
             .map(|d| (d.id, &d.ty))
             .collect();
-        Emitter { p, f, types }.function(&mut m, id)?;
+        Emitter {
+            p,
+            f,
+            types,
+            private: ir::seq::private_float_pushes(f),
+        }
+        .function(&mut m, id)?;
     }
     for f in &ast.functions {
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
@@ -240,6 +250,7 @@ struct Emitter<'a> {
     p: &'a ir::Program<Function>,
     f: &'a Function,
     types: HashMap<ValueId, &'a IrTy>,
+    private: std::collections::BTreeSet<ValueId>,
 }
 fn v(id: ValueId) -> String {
     format!("r[{}]", id.0)
@@ -390,7 +401,7 @@ impl Emitter<'_> {
         let Shape::Record(fields) = &self.adt(t).shape else {
             unreachable!("verified record")
         };
-        quote(&fields[id.0].item.name)
+        quote_field(&fields[id.0].item.name)
     }
     fn expr(&self, i: &Instruction) -> Result<String, Unsupported> {
         let span = i.result.span;
@@ -399,6 +410,24 @@ impl Emitter<'_> {
         let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
         Ok(match &i.op {
             Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
+            Op::Intrinsic(op, args)
+                if matches!(
+                    op.name(),
+                    "f64.add" | "f64.sub" | "f64.mul" | "f64.div" | "f64.rem"
+                ) =>
+            {
+                let symbol = match op.name() {
+                    "f64.add" => "+",
+                    "f64.sub" => "-",
+                    "f64.mul" => "*",
+                    "f64.div" => "/",
+                    _ => "%",
+                };
+                format!("canonF64({}{symbol}{})", v(args[0]), v(args[1]))
+            }
+            Op::Intrinsic(op, args) if op.name() == "str.byte" => {
+                format!("BigInt(strByte({}))", list(args))
+            }
             Op::Intrinsic(op, args) if op.js_byte_helper() && op.name() != "value.text" => {
                 format!("denseBytes({},[{}],{s})", quote(op.name()), list(args))
             }
@@ -407,7 +436,11 @@ impl Emitter<'_> {
                 v(args[0]),
                 op.xid_bit().unwrap()
             ),
-            Op::Literal(Literal::F64(bits)) => format!("floatFromBits({}n)", *bits as i64),
+            Op::Literal(Literal::F64(bits)) => match f64::from_bits(*bits) {
+                f64::INFINITY => "Infinity".into(),
+                f64::NEG_INFINITY => "-Infinity".into(),
+                x => x.to_string(),
+            },
             Op::Intrinsic(op, args)
                 if op.name().starts_with("f64.")
                     || op.name().starts_with("char.")
@@ -662,6 +695,9 @@ impl Emitter<'_> {
                     ) =>
             {
                 format!("ownedMethod(ctx,{},'push',[{}],{s})", v(*x), v(*y))
+            }
+            Op::Push(x, y) if self.private.contains(x) => {
+                format!("corePush({},{},{s},true)", v(*x), v(*y))
             }
             Op::Push(x, y) => format!("array([...{},{}],{s})", v(*x), v(*y)),
             Op::Concat(x, y) => format!("{}+{}", v(*x), v(*y)),

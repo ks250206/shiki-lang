@@ -96,7 +96,7 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
 
 // `contract` has the generated modules of a WIT contract (ADR 0364). They
 // have no file, and nothing else can supply a module below `wit`.
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: String, wasm: Bool, keep_paths: Bool, caching: Bool, report: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: String, implicit_modules: Bool, keep_paths: Bool, caching: Bool, report: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
   if report { await incremental.phase("") }
   let cache = caching && await incremental.request(["enabled"]) == "yes"
   if report { await incremental.phase("load") }
@@ -186,7 +186,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       seen_files = seen_files.insert(file_key)
       seen_paths = seen_paths.insert(path, sources.len())
     }
-    let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
+    let implicit = if implicit_modules && (!bundled || providers == "") { resolve.implicit_imports(source) } else { [] }
     let qualified = if !bundled && !generated && dir != root { canonical + "\0" + local + "#" + owner_id.to_string() } else { canonical }
     sources = sources.push((qualified, source))
     trace_files = trace_files.push((path, source))
@@ -1621,7 +1621,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let source = await testing.directory_with_tests(root, entry.replace("\\", "/").split("/").last().unwrap(), tests_dir, packages.tests_mount(graph.roots))?
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true, report)?
-  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
+  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc || backend == "js") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
   // Typed CLI calls are a backend requirement only. Keep the original source
   // for the interpreter (including host preflight for --policy).
   let cli_target = if webgpu { "webgpu" } else if action == "check" { for_host_meta.split(":").last().unwrap_or("") } else { backend }
@@ -1753,14 +1753,22 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if let Some(d) = host_requirement(pkg, true, false) {
       let _ = await translate_host(pkg.sources)?
+      // These host passes precede Core lowering. This is not a request
+      // to recheck a refused build or to bundle the legacy runner.
+      if d.message == "Simd" {
+        let detail = sourcemap.diagnostic(d, pkg.trace_files, entry, true)
+        return await service("\0native", [pipeline, json.to_string(), "false", out, emit, detail, "normalize"])
+      }
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
   }
+  // JIT consumes the same synchronous iterator frames as Native.
+  let coroutines = wasi || backend == "wasm-gc" || backend == "jit"
   if !native && !device && !bootstrap {
-    if let Some(msg) = await host_conflict(pkg, wasi || backend == "wasm-gc", false, entry, json) {
+    if let Some(msg) = await host_conflict(pkg, coroutines, false, entry, json) {
       return Err(msg)
     }
-    if await extended_host(pkg, wasi || backend == "wasm-gc", false) {
+    if await extended_host(pkg, coroutines, false) {
       return Ok(())
     }
   }
@@ -1850,7 +1858,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
     }
     if !device && !bootstrap {
-      if let Some(msg) = await host_conflict(pkg, native || wasi || backend == "wasm-gc", false, entry, json) {
+      if let Some(msg) = await host_conflict(pkg, native || coroutines, false, entry, json) {
         return Err(msg)
       }
     }
@@ -1971,7 +1979,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           let (shared, basic) = await prelude_parts()?
           let prelude = (shared + enum_collection_prelude(pkg.sources, false), basic)
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
-          match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.configured(sources, files, file, lines, trace_files, disabled) }) {
+          match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.generate_checked(check.prepare_with(sources, pkg.parsed)?.0, files, file, lines, trace_files, disabled) }) {
             Ok(value) => value,
             Err(e) => {
               if await handoff("generate", e, original_pkg) {

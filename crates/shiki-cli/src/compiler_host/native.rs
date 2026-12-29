@@ -27,6 +27,8 @@ pub struct Rejection {
     span: Location,
     line: usize,
     column: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normalize: bool,
 }
 
 impl Rejection {
@@ -42,6 +44,7 @@ impl Rejection {
             },
             line,
             column,
+            normalize: false,
         }
     }
 
@@ -188,7 +191,8 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
     let explain = *explain == "true";
     let mut reply = status(true);
     if !problem.is_empty() {
-        let rejection: Rejection = serde_json::from_str(problem)?;
+        let mut rejection: Rejection = serde_json::from_str(problem)?;
+        rejection.normalize = *files == ["normalize"];
         // The bootstrap checker can miss valid host declarations. Even Core
         // and object builds need a full check before classifying these errors.
         // A default build also rechecks an unsupported program if the host can
@@ -199,14 +203,14 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
         let internal = rejection.code == INTERNAL;
         // The host only checks. It never compiles or bundles a refused program
         // in place of Stage 2 (ADR 0368).
-        if recheck {
+        if recheck || rejection.normalize {
             if STAGE2_ARGS.with_borrow(Option::is_some) {
                 REJECTION.set(Some(rejection));
                 HOST_REQUIRED.set(true);
                 return Ok(reply);
             }
             if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF") {
-                fs::File::create_new(marker)?.write_all(problem.as_bytes())?;
+                serde_json::to_writer(fs::File::create_new(marker)?, &rejection)?;
                 return Ok(reply);
             }
         }

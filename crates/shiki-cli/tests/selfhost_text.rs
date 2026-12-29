@@ -392,6 +392,36 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn native_long_substrings_use_indexed_endpoints() {
+    // Walking every suffix one scalar at a time would take over six
+    // billion steps. Both strings cross the native text index blocks.
+    let cli = Cli::new();
+    let exe = cli.native(
+        r#"
+fn strip(s: String) -> Int {
+  let mut rest = s
+  let mut count = 0
+  while !rest.is_empty() {
+    rest = rest.substring(1, rest.len()).unwrap()
+    count += 1
+  }
+  count
+}
+fn main() effects { Console } {
+  println(strip("abcdef".repeat(14000)))
+  println(strip("aé雪🦀".repeat(21000)))
+}
+"#,
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        success(Command::new(exe).output().unwrap()),
+        "84000\n84000\n"
+    );
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
+#[test]
 fn fused_interpolation_has_one_owner_and_no_temporary_copies() {
     let cli = Cli::new();
     let source = r#"fn show(i: Int, x: F64, tail: String) -> String {

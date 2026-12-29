@@ -1051,7 +1051,7 @@ fn check_with(
                     matches!(i.op, Op::Intrinsic(ir::intrinsic::Intrinsic::TrapText, _))
                 });
             if !computed
-                && matches!(&t.kind, Exit::Trap{code,..} if code!="SHK-R001" && code!=EXPLICIT_TRAP && code!="SHK-R004")
+                && matches!(&t.kind, Exit::Trap{code,..} if code!="SHK-R001" && code!="SHK-R002" && code!=EXPLICIT_TRAP && code!="SHK-R004")
             {
                 return Err(reject(t.span, "native exit"));
             }

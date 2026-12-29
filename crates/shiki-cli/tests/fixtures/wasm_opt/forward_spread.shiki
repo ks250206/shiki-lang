@@ -1,0 +1,41 @@
+fn change(mut xs: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  if n == 0 {
+    return xs
+  }
+  println(n)
+  xs[n - 1] += n
+  forward(xs, n - 1)
+}
+
+fn forward(xs: Array[Int], n: Int) -> Array[Int] effects { Console } { change(xs, n) }
+
+fn mark(x: Int) -> Int effects { Console } {
+  println(x)
+  x
+}
+
+fn extend(xs: Array[Int], i: Int) -> Array[Int] {
+  [..xs, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i]
+}
+
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let ys = forward(xs, 3)
+  println((xs, ys))
+  let mut zs = ys
+  for i in 0..<4 {
+    zs = [..zs, mark(i), mark(zs.len())]
+  }
+  println((ys, zs))
+  println([..[mark(10)], mark(11), mark(12)])
+  println([..xs, mark(13), ..ys])
+
+  let mut prefix = xs
+  for i in 0..<3 { prefix = [..prefix, i, i, i, i] }
+  let other = extend(xs, 9)
+  println((xs, prefix.len(), other.len(), prefix[0] + prefix[1] + prefix[2] + prefix[7], other[18]))
+  let mut doubles = [1, 2]
+  let saved = doubles
+  for i in 0..<2 { doubles = [..doubles, ..doubles] }
+  println((saved, doubles))
+}

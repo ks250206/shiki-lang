@@ -1,7 +1,8 @@
 // Struct of arrays (ADR 0109), as soa.rs: one array per field of the row
-// struct, every one of length len. Values are never changed: an operation
-// returns a new Soa that shares each column it does not write, and a write
-// copies only its own column. An empty Soa learns its row from the first push.
+// struct, every one of length len. Only consuming row edits produce an
+// owned handle. Its columns are private until share() clears the handle's
+// mark. A projected column, a column replacement or a persistent update
+// never transfers that permission to the result.
 function soaMap(src) {
   return src ? Object.assign(Object.create(null), src) : Object.create(null);
 }
@@ -45,26 +46,43 @@ function soaBounds(v, index, span) {
     fail(span, "SHK-R007", "index " + index + " out of bounds for length " + v.len);
   return Number(index);
 }
-function soaPush(v, row, span) {
-  const fields = soaMap();
-  const keys = v.len || v.row ? Object.keys(v.fields) : Object.keys(row.fields);
-  for (const key of keys) fields[key] = array([...(Object.hasOwn(v.fields, key) ? v.fields[key] : []), row.fields[key]], span);
-  return soaValue(v.len || v.row ? v.row : row.name, v.len + 1, fields, span);
-}
-function soaPop(v, span) {
-  const fields = soaMap();
-  for (const key of Object.keys(v.fields)) fields[key] = array(v.fields[key].slice(0, -1), span);
-  return [soaRow(v, v.len - 1, span), soaValue(v.row, v.len - 1, fields, span)];
-}
-function soaSetRow(v, index, row, span) {
-  const i = soaBounds(v, index, span);
-  const fields = soaMap();
-  for (const key of Object.keys(v.fields)) {
-    const copy = v.fields[key].slice();
-    copy[i] = row.fields[key];
-    fields[key] = array(copy, span);
+// corePush/coreUpdate maintain typed lanes and exact child depth counts.
+// On the first removal of a deepest child, build the same lazy histogram.
+function soaDropLast(column, owned) {
+  const a = owned ? column : coreBuffer(column);
+  const d = a[a.length - 1]?.[depth] ?? 0;
+  let counts = depthCounts.get(a);
+  if (!counts && d && d + 1 === a[depth]) counts = countDepths(a);
+  a.pop();
+  if (counts) {
+    counts.set(d, counts.get(d) - 1);
+    while (a[depth] > 1 && !counts.get(a[depth] - 1)) a[depth]--;
   }
-  return soaValue(v.row, v.len, fields, span);
+  return a;
+}
+function soaEdit(v, row, i, span, consume) {
+  const owned = consume && v[OWNED];
+  const fields = soaMap();
+  const first = !v.len && !v.row;
+  for (const key of Object.keys(first ? row.fields : v.fields)) {
+    const column = first ? [] : v.fields[key];
+    fields[key] = !row ? soaDropLast(column, owned)
+      : i === v.len ? corePush(column, row.fields[key], span, owned)
+      : coreUpdate(column, i, row.fields[key], span, owned);
+  }
+  const len = !row ? v.len - 1 : i === v.len ? v.len + 1 : v.len;
+  const result = soaValue(first ? row.name : v.row, len, fields, span);
+  if (consume) result[OWNED] = true;
+  return result;
+}
+function soaPush(v, row, span, consume = false) {
+  return soaEdit(v, row, v.len, span, consume);
+}
+function soaPop(v, span, consume = false) {
+  return [soaRow(v, v.len - 1, span), soaEdit(v, null, v.len - 1, span, consume)];
+}
+function soaSetRow(v, index, row, span, consume = false) {
+  return soaEdit(v, row, soaBounds(v, index, span), span, consume);
 }
 function soaSetColumn(v, key, column, span) {
   if (column.length !== v.len)
@@ -106,4 +124,111 @@ function soaMethod(v, op, a, span, some, none) {
 function soaEqual(a, b) {
   return b.soa === true && a.len === b.len &&
     (a.len === 0 || Object.keys(a.fields).every(k => equal(a.fields[k], b.fields[k])));
+}
+
+// Core lowers Soa to an ordinary record of arrays. A pop can carry the
+// next record through a tuple, an Option and a call, so the array growth
+// analysis cannot assume that its columns have unique owners. Share
+// immutable 16-way trees instead. A 32-bit array index selects at most
+// eight nodes. Only the leaf adds a level to the Shiki value depth.
+class CoreColumn {
+  constructor(root, shift, length) {
+    this.root = root;
+    this.shift = shift;
+    this.length = length;
+    this[depth] = root[depth];
+  }
+  // Projecting a column as a Shiki array materializes one snapshot.
+  array() {
+    if (!this.snapshot) {
+      const values = [];
+      function visit(node, shift) {
+        if (!shift) values.push(...node);
+        else for (const child of node) visit(child, shift - 4);
+      }
+      visit(this.root, this.shift);
+      this.snapshot = array(values);
+    }
+    return this.snapshot;
+  }
+}
+function coreSoaRecord(name, columns, span) {
+  const result = record(name, columns, span);
+  for (const [key, value] of Object.entries(columns)) {
+    if (!(value instanceof CoreColumn)) continue;
+    if (!result.columns) {
+      result.columns = columns;
+      result.fields = { ...columns };
+    }
+    Object.defineProperty(result.fields, key, { enumerable: true, get: () => value.array() });
+  }
+  return result;
+}
+function coreColumn(soa, key) { return (soa.columns ?? soa.fields)[key]; }
+function columnAt(col, index, span) {
+  if (!(col instanceof CoreColumn)) return at(col, index, span);
+  const i = checkedSlot(col, index, span);
+  let node = col.root;
+  for (let shift = col.shift; shift; shift -= 4) node = node[(i >>> shift) & 15];
+  return node[i & 15];
+}
+// A column supplied by from_columns, or rebuilt as a normal array by
+// scalar replacement, enters the tree on its first persistent edit.
+function columnTree(col, span) {
+  if (col instanceof CoreColumn) return col;
+  let nodes = [];
+  for (let i = 0; i < col.length; i += 16) {
+    const leaf = [];
+    for (let j = i; j < Math.min(i + 16, col.length); j++) leaf.push(col[j]);
+    nodes.push(aggregate(leaf, leaf, span));
+  }
+  let shift = 0;
+  while (nodes.length > 1) {
+    const parents = [];
+    for (let i = 0; i < nodes.length; i += 16) {
+      const parent = nodes.slice(i, i + 16);
+      parents.push(aggregate(parent, parent, span, 0));
+    }
+    nodes = parents;
+    shift += 4;
+  }
+  return new CoreColumn(nodes[0] ?? array([], span), shift, col.length);
+}
+function columnEdit(col, i, value, delta, span) {
+  let { root, shift, length } = columnTree(col, span);
+  if (delta > 0 && length === 2 ** (shift + 4)) {
+    root = [root];
+    shift += 4;
+  }
+  function edit(node, bits) {
+    const copy = node ? node.slice() : [];
+    const slot = (i >>> bits) & 15;
+    if (bits) {
+      const child = edit(copy[slot], bits - 4);
+      if (child.length) copy[slot] = child;
+      else copy.pop();
+    } else if (delta < 0) copy.pop();
+    else copy[slot] = value;
+    return aggregate(copy, copy, span, bits ? 0 : 1);
+  }
+  root = edit(root, shift);
+  if (shift && root.length === 1) {
+    root = root[0];
+    shift -= 4;
+  }
+  return new CoreColumn(root, shift, length + delta);
+}
+function columnPush(col, value, span) { return columnEdit(col, col.length, value, 1, span); }
+function columnSet(col, index, value, span) {
+  return columnEdit(col, checkedSlot(col, index, span), value, 0, span);
+}
+function columnView(col, lo, hi, span) {
+  const range = viewRange(lo, hi, col.length);
+  if (!range) return badView(lo, hi, col.length, span);
+  return new ShikiSlice(col, ...range);
+}
+function columnOwn({ base, lo, hi }, span) {
+  if (!lo && hi === base.length - 1) return columnEdit(base, hi, undefined, -1, span);
+  const values = base instanceof CoreColumn ? base.array() : base;
+  return array(values.slice(lo, hi), span);
 }

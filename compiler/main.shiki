@@ -73,7 +73,7 @@ fn traced(args: Array[String], files: Array[(String, String)]) -> Array[(String,
   if args.last() == Some("--no-dbg") { [] } else { files }
 }
 
-fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)], preview1: Bool, fault: String) -> Result[Array[Int], resolve.Problem] {
+fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)], mapping: origins.Origins, preview1: Bool, fault: String) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
     if args.get(2) == Some("--gc") {
       if args.get(3) == Some("--bench") && args.len() >= 6 {
@@ -81,7 +81,7 @@ fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: A
       }
       return wasmgc.generate_mode(sources, false, wasmgc.Written { files: [], trace_files: traced(args, files), origins: origins.none() }, "", false, fault)
     }
-    return wasmgc.generate_mode(sources, true, wasmgc.Written { files, trace_files: traced(args, files), origins: origins.none() }, "", preview1, fault)
+    return wasmgc.generate_mode(sources, true, wasmgc.Written { files, trace_files: traced(args, files), origins: mapping }, "", preview1, fault)
   }
   testing.wasm_bench(check.check_package(wasmgc.limited(sources))?, files, args[2], [args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0)], "", fault)
 }
@@ -234,6 +234,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     }
     let mut sources: Array[(String, String)] = []
     let mut files: Array[(String, String)] = []
+    let mut records: Array[String] = []
     let mut prelude = ""
     for i in 0..<(parts.len() / 4) {
       let key = parts[4 * i]
@@ -243,23 +244,43 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
         prelude = text
         continue
       }
+      // A generated module can be followed by its written text and the
+      // same origin record that argument binding supplies (ADR 0371).
+      if key == "<origin>" && !files.is_empty() {
+        files[files.len() - 1] = (parts[4 * i + 2], text)
+        records[records.len() - 1] = local
+        continue
+      }
+      records = records.push("")
       sources = sources.push((if local == "" { key } else { key + "\0" + local }, text))
       files = files.push((parts[4 * i + 2], text))
+    }
+    let mut mapping = origins.from_adapted(records)
+    for (i, record) in records.iter().enumerate() {
+      if record != "" && files[i].1.contains("dbg") {
+        if let Ok(program) = parser.parse_syntax(files[i].1) {
+          mapping = origins.written_traces(mapping, i, program)
+        }
+      }
     }
     if args.get(2) == Some("--core") {
       // Without a prelude, only the errors of the modules themselves show.
       let lib = ("<prelude>", if prelude == "" { "" } else { prelude + "\n" + lower.FORMAT_PRELUDE })
-      match core_opt.faulty(lower.native_user(sources.push(lib), traced(args, files)), fault == "main-result") {
-        Ok(program) => print(core_bin.request(program, files.push(lib), false)),
-        Err(d) => return await refuse(d),
+      let checked = match check.check_package(sources.push(lib)) {
+        Ok(c) => origins.checked(mapping, c),
+        Err(d) => return await refuse(origins.problem(mapping, d)),
+      }
+      match core_opt.faulty(lower.native_checked(checked, traced(args, files)), fault == "main-result") {
+        Ok(program) => print(core_bin.request(origins.program(mapping, program), files.push(lib), false)),
+        Err(d) => return await refuse(origins.problem(mapping, d)),
       }
       return Ok(())
     }
-    let mut result = emit_snapshot(args, sources, files, preview1, fault)
+    let mut result = emit_snapshot(args, sources, files, mapping, preview1, fault)
     if let Err(d) = result {
       if prelude != "" && cli.needs_wasm_prelude(d) {
         let lib = cli.wasm_library((prelude + "\n" + lower.FORMAT_PRELUDE, ""), sources, args.get(2) != Some("--gc"), true)
-        result = emit_snapshot(args, sources.push(lib), files.push(lib), preview1, fault)
+        result = emit_snapshot(args, sources.push(lib), files.push(lib), mapping, preview1, fault)
       }
     }
     match result {

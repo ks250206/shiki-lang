@@ -1,6 +1,28 @@
 // A copy of every prefix or a scan from zero per window would visit
 // tens of billions of elements. Rotate through different source strings.
+// #999. The inner loop reads the index array and forwards both arrays.
+// Sharing either one on entry would copy its entire buffer per outer step.
+fn previous(n: Int) -> Array[Int] {
+  let mut out = Array.filled(n, -1)
+  let mut stack = Array.filled(n, 0)
+  for i in 0..<n {
+    if i % 2 == 0 {
+      let mut lo = 0
+      let mut hi = i
+      while lo < hi {
+        let mid = (lo + hi) / 2
+        if stack[mid] < i { lo = mid + 1 } else { hi = mid }
+      }
+      if lo > 0 { out[i] = stack[lo - 1] }
+    } else { out[i] = i }
+    stack[i] = i
+  }
+  out
+}
+
 fn main() effects { Console } {
+  let positions = previous(200000)
+  assert positions[199998] == 199997
   let mut xs: Array[Int] = []
   let mut words: Array[String] = []
   for i in 0..<100000 {
@@ -8,6 +30,10 @@ fn main() effects { Console } {
     xs = xs.concat([i + 2])
     words = words.push("AC")
   }
+  let utf = "あいうえおabc".repeat(25001)
+  let mut count = 0
+  for i in 0..<200000 { count += utf.substring(i, i + 4).unwrap().len() }
+  assert count == 800000
   let dna = words.join("")
   let mixed = dna + "雪🍙"
   let seqs = [dna, mixed, mixed.substring(0, dna.byte_len()).unwrap()]

@@ -1222,10 +1222,12 @@ fn main() effects { Console } {
     );
     assert_eq!(output.stdout, b"(8, 107, -1, 100, 100)\n");
     let counts = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        counts.split_whitespace().any(|x| x == "cow_count=1"),
-        "{counts}"
-    );
+    // The snapshot borrows the projected buffer, so no second owner is
+    // retained. Check the physical copy of exactly one 100-element Int
+    // buffer as well as the absence of shared-owner copies in the loop.
+    for expected in ["copy_bytes=800", "cow_count=0", "cow_bytes=0"] {
+        assert!(counts.split_whitespace().any(|x| x == expected), "{counts}");
+    }
 
     // #580: text decoding stays inside Core and reports the interpreter's
     // errors. Replacing a value must not disturb the order, size or older maps.

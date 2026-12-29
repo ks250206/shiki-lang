@@ -133,7 +133,32 @@ static void print_text(Sink *file, Slot v, int nested) {
 }
 // Public sequence of a prelude collection, independent of AVL shape.
 // Map compares alternating keys and values, Set only keys.
+static int is_heap(Slot v) {
+  return v.kind == RECORD && v.u.len == 5 && display_name(v.owner) && !strcmp(display_name(v.owner), "@WgKeyHeap");
+}
+// Native integer heaps expose the sorted sequence only on demand.
+// Copy the lanes before sorting so every live snapshot stays unchanged.
+static int heap_int_order(const void *a, const void *b) {
+  int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+  return (x > y) - (x < y);
+}
+static int show_int_heap(Sink *file, Slot items, int64_t direction) {
+  size_t n = items.u.len;
+  int64_t *xs = n ? rt_calloc(file->counts, n, sizeof *xs) : NULL;
+  if (n && !xs) return 0;
+  for (size_t i = 0; i < n; ++i) xs[i] = array_item(items, i).word;
+  if (n > 1) qsort(xs, n, sizeof *xs, heap_int_order);
+  put_string("BinaryHeap[", file);
+  for (size_t i = 0; i < n; ++i) {
+    if (i) put_string(", ", file);
+    put_int(file, xs[direction > 0 ? i : n - 1 - i]);
+  }
+  put_byte(']', file);
+  free(xs);
+  return 1;
+}
 static int tree_width(Slot v) {
+  if (is_heap(v)) return 1;
   if (v.kind != RECORD || v.u.len != 1) return 0;
   const char *name = display_name(v.owner);
   if (!strcmp(name, "@WgMap")) return 2;
@@ -145,6 +170,9 @@ static int is_deque(Slot v) {
   return v.kind == RECORD && v.u.len == 1 && !strcmp(display_name(v.owner), "@WgDeque");
 }
 static Slot deque_at(Slot t, size_t i) {
+#ifndef SHIKI_NO_DEQUE
+  if (t.kind == ARRAY) return t.owner->fields[((size_t)t.word + i) & (t.owner->len - 2)];
+#endif
   while (i) {
     t = project(t, i % 2 ? 2 : 3);
     i = (i - 1) / 2;
@@ -162,6 +190,9 @@ static size_t tree_size(Slot t) {
 static size_t logical_len(Slot v) {
   if (is_deque(v)) {
     Slot t = project(v, 0);
+#ifndef SHIKI_NO_DEQUE
+    if (t.kind == ARRAY) return t.u.len;
+#endif
     return t.word ? (size_t)project(t, 1).word : 0;
   }
   int width = tree_width(v);
@@ -181,7 +212,7 @@ static Slot logical_field(Slot v, size_t i) {
     if (hashed(t)) return ordered_field(t, tree_order(t)[rank], i % width);
     Slot *fields = t.owner->fields;
     size_t left = tree_size(fields[4]);
-    if (rank == left) return fields[2 + i % width];
+    if (rank == left) return fields[is_heap(v) ? 3 : 2 + i % width];
     t = fields[rank < left ? 4 : 5];
     if (rank > left) rank -= left + 1;
   }
@@ -263,7 +294,6 @@ static int show(Sink *file, Slot root) {
     Slot v;
     size_t i;
     const char *name;
-    int back; // from the last item to the first
   } Cursor;
   size_t cap = (size_t)depth(root) + 2;
   Cursor *stack = rt_calloc(file->counts, cap, sizeof(Cursor));
@@ -313,13 +343,6 @@ static int show(Sink *file, Slot root) {
       continue;
     }
     if (v.kind == RECORD && display_name(v.owner)) {
-      if (!strcmp(display_name(v.owner), "@WgKeyHeap")) {
-        put_string("BinaryHeap", file);
-        // A heap keeps its best item last, and displays it first.
-        c->back = 1;
-        c->v = logical_field(v, v.u.len - 1);
-        continue;
-      }
       const char *name = display_name(v.owner);
       if (v.u.len == 2 && (!strcmp(name, "@WgU128") || !strcmp(name, "@WgI128"))) {
         put_wide(v, !strcmp(name, "@WgI128"), file);
@@ -346,10 +369,16 @@ static int show(Sink *file, Slot root) {
         if (c->i) put_string(c->i % 2 ? ": " : ", ", file);
         Slot item = logical_field(project(v, c->i % 2), c->i / 2);
         ++c->i;
-        stack[++top] = (Cursor){item, 0, NULL, 0};
+        stack[++top] = (Cursor){item, 0, NULL};
         continue;
       }
       put_byte('}', file);
+      if (!top) break;
+      --top;
+      continue;
+    }
+    if (is_heap(v) && project(v, 3).word) {
+      if (!show_int_heap(file, project(v, 4), project(v, 3).word)) { free(stack); return 0; }
       if (!top) break;
       --top;
       continue;
@@ -358,15 +387,15 @@ static int show(Sink *file, Slot root) {
     int width = deque ? 1 : tree_width(v);
     if (width) {
       if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
-      if (!c->i) put_string(deque ? "Deque[" : width == 2 ? "Map{" :
+      if (!c->i) put_string(deque ? "Deque[" : is_heap(v) ? "BinaryHeap[" : width == 2 ? "Map{" :
           !strcmp(display_name(v.owner), "@WgEnumSet") ? "EnumSet{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);
-        Cursor child = {logical_field(v, c->i++), 0, NULL, 0};
+        Cursor child = {logical_field(v, c->i++), 0, NULL};
         stack[++top] = child;
         continue;
       }
-      put_byte(deque ? ']' : '}', file);
+      put_byte(deque || is_heap(v) ? ']' : '}', file);
       if (!top) break;
       --top;
       continue;
@@ -512,7 +541,7 @@ static int show(Sink *file, Slot root) {
     }
     if ((v.kind == INLINE || is_niche(v.kind) || niche_some(v)) && !c->i) {
       c->i = 1;
-      Cursor child = {project(v, 0), 0, NULL, 0};
+      Cursor child = {project(v, 0), 0, NULL};
       stack[++top] = child;
       continue;
     }
@@ -528,7 +557,7 @@ static int show(Sink *file, Slot root) {
         put_string(": ", file);
         c->name += strlen(c->name) + 1;
       }
-      Cursor child = {logical_field(v, c->back ? v.u.len - 1 - k : k), 0, NULL, 0};
+      Cursor child = {logical_field(v, k), 0, NULL};
       stack[++top] = child;
       continue;
     }

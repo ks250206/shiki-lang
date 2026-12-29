@@ -875,7 +875,6 @@ fn cast(ty: u32) -> Instruction<'static> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Nest {
     Fields,
-    Field(usize),
     Tree(usize),
     One,
 }
@@ -1901,17 +1900,7 @@ impl<'a> Body<'a> {
             return Nest::Fields;
         };
         let adt = &self.p.adts[id.0];
-        let ir::Shape::Record(fields) = &adt.shape else {
-            return Nest::Fields;
-        };
-        let field = |name: &str| {
-            fields
-                .iter()
-                .position(|f| f.item.name == name)
-                .map_or(Nest::Fields, Nest::Field)
-        };
         match adt.item.name.strip_prefix(&ir::prelude::name("")) {
-            Some("Heap") => field("items"),
             Some("Set") => Nest::One,
             _ => Nest::Fields,
         }
@@ -1937,9 +1926,8 @@ impl<'a> Body<'a> {
         self.put([I32Const(0), LocalSet(max)]);
         for (i, x) in xs.clone().enumerate() {
             let ty = self.locals[&x].1;
-            if (self.has_depth(ty)
-                && (nest == Nest::Fields || matches!(nest, Nest::Tree(first) if i >= first)))
-                || nest == Nest::Field(i)
+            if self.has_depth(ty)
+                && (nest == Nest::Fields || matches!(nest, Nest::Tree(first) if i >= first))
             {
                 let depth = self.depth_fn(ty);
                 self.put([
@@ -1957,7 +1945,7 @@ impl<'a> Body<'a> {
         }
         match nest {
             Nest::Fields => self.put([LocalGet(max), I32Const(1), I32Add, LocalSet(max)]),
-            Nest::Field(_) | Nest::Tree(_) => {}
+            Nest::Tree(_) => {}
             Nest::One => self.put([I32Const(1), LocalSet(max)]),
         }
         if !self.in_prelude() {
