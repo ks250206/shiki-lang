@@ -3420,7 +3420,8 @@ fn load_snapshot(
             snapshot.as_mut(),
         )? {
             if let (Some(snapshot), Some(report)) = (snapshot, report) {
-                let files = snapshot.finish(&kernels, &mut report.modules, |file, edits| {
+                let linked = report.modules.len();
+                let mut files = snapshot.finish(&kernels, &mut report.modules, |file, edits| {
                     host_source::vector_source(
                         file,
                         &sources[file],
@@ -3428,6 +3429,10 @@ fn load_snapshot(
                         edits,
                     )
                 })?;
+                // The AST may have extra helper files (e.g. Parallel) after
+                // the linked modules. Keep their span IDs through lowering,
+                // then align the generated SIMD file with its module key.
+                files.drain(linked..file);
                 report.simd_sources = Some(files);
             }
             sources[file].1 = kernels;

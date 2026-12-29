@@ -247,6 +247,16 @@ fn cross_target() {
     }
 }
 
+#[test]
+fn wasi_simd_callback_keeps_its_generated_module() {
+    for target in ["wasm", "wasip2"] {
+        assert_eq!(
+            success(invoke(SIMD_CALLBACK, &["run", "--target", target])),
+            b"28\n"
+        );
+    }
+}
+
 const SIMD_CALLBACK: &str = r#"fn main() effects { Console } {
   let xs = Parallel.map([2, 3, 4], fn(x) { Simd.splat[Int, 4](x).reduce_add() })
   println(xs.par_filter(fn(x) { x > 8 }).par_reduce(0, fn(a, b) { a + b }))
