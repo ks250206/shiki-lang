@@ -153,3 +153,60 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+fn xml_options_check_byte_and_nesting_limits() {
+    let out = run(r#"
+import std.xml
+
+fn nested(depth: Int) -> String {
+  "<r>".repeat(depth) + "<leaf/>" + "</r>".repeat(depth)
+}
+
+fn main() {
+  let defaults = xml.default_parse_options()
+  assert defaults == xml.ParseOptions.default()
+  assert defaults.max_bytes == 262144 && defaults.max_depth == 64
+  let exact = xml.ParseOptions { max_bytes: 6, .. }
+  assert xml.parse_with("<根/>", exact).is_ok()
+  assert xml.parse_with("<根/> ", exact) == Err("XML input exceeds 6 bytes")
+  let full = "<r/>" + " ".repeat(262140)
+  assert xml.parse(full).is_ok()
+  assert xml.parse(full + " ") == Err("XML input exceeds 256 KiB")
+  assert xml.parse_with(full + " ", defaults) == Err("XML input exceeds 256 KiB")
+
+  // Depth counts edges from the root, including a self-closing leaf.
+  let shallow = xml.ParseOptions { max_depth: 1, .. }
+  assert xml.parse_with(nested(1), shallow).is_ok()
+  assert xml.parse_with(nested(2), shallow) == Err("XML nesting depth exceeded")
+  assert xml.parse(nested(64)).is_ok()
+  assert xml.parse(nested(65)) == Err("XML nesting depth exceeded")
+  let upper = xml.ParseOptions { max_bytes: 67108864, max_depth: 256 }
+  assert xml.parse_with(nested(256), upper).is_ok()
+  assert xml.parse_with(nested(257), upper) == Err("XML nesting depth exceeded")
+}
+"#)
+    .unwrap();
+    assert_eq!(out, "");
+}
+
+#[test]
+fn xml_parse_options_reject_out_of_range_limits() {
+    for (field, upper) in [("max_bytes", 67108864), ("max_depth", 256)] {
+        for value in [-1, 0, upper + 1] {
+            let err = run(&format!(
+                r#"import std.xml
+fn make(n: Int) -> xml.ParseOptions {{
+  xml.ParseOptions {{ {field}: n, .. }}
+}}
+fn main() {{ let _ = make({value}) }}"#
+            ))
+            .unwrap_err();
+            assert_eq!(err.code, "SHK-R004", "{field} = {value}: {err:?}");
+            assert!(
+                err.message.contains("ParseOptions invariant failed"),
+                "{err:?}"
+            );
+        }
+    }
+}
