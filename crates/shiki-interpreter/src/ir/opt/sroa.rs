@@ -84,6 +84,7 @@ pub(super) fn run(f: &mut Function, unwraps: &[bool], adts: &[Adt]) -> bool {
 // normal escape and depth analysis proves it removable.
 fn specialize_switches(f: &mut Function, unwraps: &[bool]) -> bool {
     use crate::ir::BlockId;
+    let uses = dce::compute_use_counts(&f.blocks);
     let mut variants = BTreeMap::new();
     for i in f.blocks.iter().flat_map(|b| &b.instructions) {
         if let Op::Variant(tag, fields) = &i.op {
@@ -100,16 +101,22 @@ fn specialize_switches(f: &mut Function, unwraps: &[bool]) -> bool {
             continue;
         };
         let join = edge.target;
-        let selector = f.blocks[join.0].params[0].id;
+        let mut selector = f.blocks[join.0].params[0].id;
+        let mut last_join = join;
         let mut chain = vec![join];
         // Bound growth even in a long cascade of matches.
-        for _ in 0..4 {
+        for _ in 0..8 {
             let block = &f.blocks[chain.last().unwrap().0];
             if !block.instructions.is_empty() || block.unwind.is_some() {
                 break;
             }
             match &block.terminator.as_ref().unwrap().kind {
                 Exit::Jump(e) if e.args.is_empty() => chain.push(e.target),
+                Exit::Jump(e) if e.args == [selector] && uses[selector.0] == 1 => {
+                    last_join = e.target;
+                    selector = f.blocks[last_join.0].params[0].id;
+                    chain.push(last_join);
+                }
                 Exit::Switch { value, cases, .. } if *value == selector => {
                     // Limit code duplication to entering or returning from
                     // the prelude unwrap. Ordinary mixed-tag joins stay boxed.
@@ -130,7 +137,7 @@ fn specialize_switches(f: &mut Function, unwraps: &[bool]) -> bool {
                     let target = case.edge.target;
                     // E.g. result_unwrap formats its input on Err only. A use
                     // on the selected path must still be dominated by the join.
-                    if !reads_before_join(f, selector, target, join) {
+                    if !reads_before_join(f, selector, target, last_join) {
                         edits.push((
                             bi,
                             chain,
@@ -195,6 +202,33 @@ fn reads_before_join(
         work.extend(dce::block_successors(b));
     }
     false
+}
+
+// A fixed, shallow product has a statically bounded value depth even
+// across a loop phi. Restrict substitution to monomorphic records and
+// tuple/Option arguments. Never follow an arbitrary recursive type.
+fn bounded(ty: &IrTy, adts: &[crate::ir::Adt], fuel: usize) -> bool {
+    if shallow(ty) {
+        return true;
+    }
+    let IrTy::Adt(id, args) = ty else {
+        return false;
+    };
+    let adt = &adts[id.0];
+    if fuel == 0 || adt.affine {
+        return false;
+    }
+    let tuple = adt.item.name == shiki_syntax::TUPLE
+        && matches!(&adt.shape, crate::ir::Shape::Record(fields)
+            if fields.len() == args.len() && fields.iter().enumerate()
+                .all(|(k, d)| d.ty == IrTy::Param(crate::ir::TypeParamId(k))));
+    if tuple || crate::native_abi::is_builtin_option_adt(adt) {
+        return args.len() <= 6 && args.iter().all(|t| bounded(t, adts, fuel - 1));
+    }
+    !adt.has_reserved_name()
+        && args.is_empty()
+        && matches!(&adt.shape, crate::ir::Shape::Record(fields)
+        if fields.len() <= 6 && fields.iter().all(|d| bounded(&d.ty, adts, fuel - 1)))
 }
 
 pub(super) fn unit_enum_len(ty: &IrTy, adts: &[Adt]) -> Option<usize> {
@@ -308,7 +342,11 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     // Only look through one proven shallow constructor, never an arbitrary
     // ADT. The inner allocation remains until the outer switch is gone.
     for (v, parts) in &candidates {
-        if !parts.fields.iter().all(|x| flat(types[x.0]) || leaves[x.0]) {
+        if !parts
+            .fields
+            .iter()
+            .all(|x| leaves[x.0] || flat(types[x.0]) || bounded(types[x.0], adts, 3))
+        {
             blocked[v.0] = true;
         }
     }

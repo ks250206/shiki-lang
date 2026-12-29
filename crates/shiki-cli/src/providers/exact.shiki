@@ -368,8 +368,8 @@ fn bounds(op: String, values: Array[F64]) -> Result[Interval, String] {
   Ok(Interval { low: wire.from_word(low.to_int().unwrap()), high: wire.from_word(high.to_int().unwrap()) })
 }
 
-pub fn interval(low: F64, high: F64) -> Result[Interval, String] {
-  bounds("new", [low, high])
+fn slow_bounds(x: F64, y: F64, u: F64, v: F64, op: Int) -> Result[Interval, String] {
+  bounds(["add", "sub", "mul", "div"][op], [x, y, u, v])
 }
 
 impl Interval {
@@ -398,19 +398,19 @@ impl Interval {
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    bounds("add", [self.low, self.high, other.low, other.high])
+    interval_binary(self, other, 0)
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    bounds("sub", [self.low, self.high, other.low, other.high])
+    interval_binary(self, other, 1)
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    bounds("mul", [self.low, self.high, other.low, other.high])
+    interval_binary(self, other, 2)
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
-    bounds("div", [self.low, self.high, other.low, other.high])
+    interval_binary(self, other, 3)
   }
 
   pub fn neg(self: Self) -> Self {

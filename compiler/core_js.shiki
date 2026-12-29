@@ -23,7 +23,6 @@ import check
 import refine
 import resolve
 import types
-import verify
 import ast
 import sourcemap
 
@@ -669,6 +668,15 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Intrinsic(name, xs) if !e.webgpu && !e.raw && name.starts_with("f64.") && float_helper(name) != "" => float_helper(name) + "(" + list(e, xs) + ")",
     ir.Op.Intrinsic("array.flatten", xs) if e.webs.contains_key(i.result.id) && e.webs.get(xs[0]) == e.webs.get(i.result.id) => {
       "flattenArrays([" + reg(e, xs[0]) + "," + v(e, xs[1]) + "]," + s + "," + owned(e.webs.get(xs[0]).unwrap()) + ")"
+    },
+    // JS bitwise operators sign-extend 32-bit operands. Check both
+    // registers before coercing them. Wider Int operations stay exact.
+    ir.Op.Intrinsic(name, [a, b]) if e.scalars && ["int.bit_and", "int.bit_or", "int.bit_xor", "int.shr"].contains(name) => {
+      let x = reg(e, a)
+      let y = reg(e, b)
+      let op = match name { "int.bit_and" => "&", "int.bit_or" => "|", "int.bit_xor" => "^", _ => ">>" }
+      let check = if op == ">>" { y + ">=0&&" + y + "<32" } else { "(" + y + "|0)===" + y }
+      "typeof " + x + "==='number'&&(" + x + "|0)===" + x + "&&typeof " + y + "==='number'&&" + check + "?(" + x + op + y + "):(" + v(e, a) + op + v(e, b) + ")"
     },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
@@ -1335,7 +1343,10 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   if let Some(u) = foreign_provider(core) {
     return Err(reject(u))
   }
-  let p = core_opt.optimize_with_exports(core, disabled, exports)?
+  let private = core_opt.scalar_calls(core, disabled, fn(name: String) {
+    exports.contains(name) || name.starts_with("<prelude>::") || core_opt.barrier(name)
+  })?
+  let p = core_opt.optimize_with_exports(private, disabled, exports)?
   let m = match emit(pkg, p, wasm_opt.tuning(disabled)) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),

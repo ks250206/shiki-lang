@@ -9,6 +9,7 @@ pub mod bounds;
 pub mod const_fold;
 pub(crate) mod cse;
 pub mod dce;
+mod dispatch;
 mod enum_mask;
 mod escape;
 pub mod fusion;
@@ -518,6 +519,10 @@ pub(crate) fn verify_with_inline_frames<'p>(
         if config.iterator_fusion && fusion::run(program) {
             verify(program)?;
         }
+        if config.escape_analysis {
+            dispatch::run(program);
+            verify(program)?;
+        }
         if inline::expand(program, config) {
             verify(program)?;
             // Run SROA before CSE forwards the continuation parameters.
@@ -583,7 +588,12 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
             let unwraps: Vec<_> = program
                 .functions
                 .iter()
-                .map(|f| f.signature.item.name == "<prelude>::result_unwrap")
+                .map(|f| {
+                    matches!(
+                        f.prelude_item(),
+                        Some((_, "result_unwrap" | "result_unwrap_or"))
+                    )
+                })
                 .collect();
             for f in &mut program.functions {
                 changed |= sroa::run(f, &unwraps, &program.adts);

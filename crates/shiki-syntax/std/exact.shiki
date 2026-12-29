@@ -308,9 +308,118 @@ fn unpack(pair: Result[(F64, F64), String]) -> Result[Interval, String] {
   Ok(Interval { low: low, high: high })
 }
 
-pub fn interval(low: F64, high: F64) -> Result[Interval, String] {
-  unpack(Interval.new(low, high))
+fn slow_bounds(x: F64, y: F64, u: F64, v: F64, op: Int) -> Result[Interval, String] {
+  unpack(match op {
+    0 => Interval.add(x, y, u, v),
+    1 => Interval.sub(x, y, u, v),
+    2 => Interval.mul(x, y, u, v),
+    _ => Interval.div(x, y, u, v),
+  })
 }
+
+// The provider facade includes the source between these markers.
+// Begin shared binary64 interval arithmetic.
+pub fn interval(low: F64, high: F64) -> Result[Interval, String] {
+  if !low.is_finite() || !high.is_finite() {
+    return Err("non-finite interval endpoint")
+  }
+  if low > high {
+    return Err("reversed interval")
+  }
+  Ok(Interval { low: if low == 0.0 { 0.0 } else { low }, high: if high == 0.0 { 0.0 } else { high } })
+}
+
+// residual has the sign of exact - nearest. Move just the bound on
+// the wrong side by one representable value. In the fast domain a
+// rounded zero is exact, including cancellation of opposite operands.
+fn directed(nearest: F64, residual: F64, upper: Bool) -> F64 {
+  if nearest == 0.0 {
+    return 0.0
+  }
+  if (if upper { residual > 0.0 } else { residual < 0.0 }) {
+    let bits = nearest.to_bits()
+    return F64.from_bits(if upper == (nearest > 0.0) { bits + 1u64 } else { bits - 1u64 })
+  }
+  nearest
+}
+
+// Knuth TwoSum. No intermediate overflows in the bounded domain.
+fn directed_sum(a: F64, b: F64, upper: Bool) -> F64 {
+  let s = a + b
+  let v = s - a
+  directed(s, (a - (s - v)) + (b - v), upper)
+}
+
+// Dekker's split at 27 bits. Inputs to multiplication lie in
+// [1e-60, 1e60] in magnitude or are zero. A rounded quotient used
+// here lies in [1e-120, 1e120] or is zero. Even the product of the
+// least significant bits is normal, and multiplying by 2^27+1 is safe.
+fn product_error(a: F64, b: F64, p: F64) -> F64 {
+  let x = a * 134217729.0
+  let y = b * 134217729.0
+  let ah = x - (x - a)
+  let bh = y - (y - b)
+  let al = a - ah
+  let bl = b - bh
+  (al * bl) - (((p - ah * bh) - al * bh) - ah * bl)
+}
+
+fn directed_product(a: F64, b: F64, divide: Bool, upper: Bool) -> F64 {
+  if divide {
+    let q = a / b
+    let p = q * b
+    // If rounded q*b differs from a, monotonic rounding determines
+    // the sign. At equality the exact residual resolves the tie.
+    let r = if p == a { -product_error(q, b, p) } else { a - p }
+    return directed(q, if b < 0.0 { -r } else { r }, upper)
+  }
+  let p = a * b
+  directed(p, product_error(a, b, p), upper)
+}
+
+fn fast_endpoint(x: F64) -> Bool {
+  x == 0.0 || (x.abs() >= 1e-60 && x.abs() <= 1e60)
+}
+
+fn interval_binary(a: Interval, b: Interval, op: Int) -> Result[Interval, String] {
+  let x = a.low
+  let y = a.high
+  let u = b.low
+  let v = b.high
+  if !fast_endpoint(x) || !fast_endpoint(y) || !fast_endpoint(u) || !fast_endpoint(v) {
+    return slow_bounds(x, y, u, v, op)
+  }
+  if op == 0 {
+    return Ok(Interval { low: directed_sum(x, u, false), high: directed_sum(y, v, true) })
+  }
+  if op == 1 {
+    return Ok(Interval { low: directed_sum(x, -v, false), high: directed_sum(y, -u, true) })
+  }
+  let div = op == 3
+  if div && u <= 0.0 && v >= 0.0 {
+    return Err("divisor interval contains zero")
+  }
+  // The reciprocal has the same sign and reversed endpoint order.
+  let l = if div { v } else { u }
+  let h = if div { u } else { v }
+  if u >= 0.0 {
+    return Ok(Interval {
+      low: directed_product(x, if x < 0.0 { h } else { l }, div, false),
+      high: directed_product(y, if y < 0.0 { l } else { h }, div, true),
+    })
+  }
+  if v <= 0.0 {
+    return Ok(Interval {
+      low: directed_product(y, if y < 0.0 { h } else { l }, div, false),
+      high: directed_product(x, if x < 0.0 { l } else { h }, div, true),
+    })
+  }
+  Ok(Interval {
+    low: directed_product(x, v, false, false).min(directed_product(y, u, false, false)),
+    high: directed_product(x, u, false, true).max(directed_product(y, v, false, true)),
+  })
+}
+// End shared binary64 interval arithmetic.
 
 impl Interval {
   pub fn lower(self: Self) -> F64 {
@@ -338,19 +447,19 @@ impl Interval {
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    unpack(Interval.add(self.low, self.high, other.low, other.high))
+    interval_binary(self, other, 0)
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    unpack(Interval.sub(self.low, self.high, other.low, other.high))
+    interval_binary(self, other, 1)
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    unpack(Interval.mul(self.low, self.high, other.low, other.high))
+    interval_binary(self, other, 2)
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
-    unpack(Interval.div(self.low, self.high, other.low, other.high))
+    interval_binary(self, other, 3)
   }
 
   /// Negate the interval: `[-upper, -lower]`.

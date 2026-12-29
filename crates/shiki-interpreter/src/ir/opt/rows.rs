@@ -106,7 +106,7 @@ impl Emit<'_> {
 // Require the complete use set of this array type to be private. Unknown
 // producers (including parameters), views and captures stay on ABI v4's
 // ordinary materialized path. Edges may only pass arrays to like parameters.
-fn private(f: &Function, ty: &IrTy) -> Option<BTreeSet<ValueId>> {
+pub(super) fn private(f: &Function, ty: &IrTy) -> Option<BTreeSet<ValueId>> {
     let array = IrTy::Array(Box::new(ty.clone()));
     if f.blocks[0].params.iter().any(|d| d.ty == array) {
         return None;
