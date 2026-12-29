@@ -1694,6 +1694,20 @@ import std.data
 fn main() effects { Console } {
   let escaped = "\"雪\\n\\t\\\"\\uD83D\\uDE00\""
   assert serde.parse_json(escaped).unwrap() == serde.Text("雪\n\t\"😀")
+  // Check both sides of the fourth-escape boundary and errors after a spill.
+  for count in [0, 1, 3, 4, 5, 2048] {
+    let prefix = "\"雪" + "\\n".repeat(count)
+    let text = prefix + "\\uD83D\\uDE00\\\"z\""
+    let expected = "雪" + "\n".repeat(count) + "😀\"z"
+    assert Json.decode[String](text) == Ok(expected)
+    assert serde.parse_json(text) == Ok(serde.Text(expected))
+    if count < 10 {
+      for suffix in ["\\q\"", "\\uD800\"", "\\u12雪\"", "\\t\n\"", "\\", "\\n"] {
+        println(Json.decode[String](prefix + suffix))
+        println(serde.parse_json(prefix + suffix))
+      }
+    }
+  }
   assert serde.parse_json("[0,1.0,2e0]").unwrap() == serde.List([serde.Int(0), serde.Float(1.0), serde.Float(2.0)])
   for text in ["\"é\\u12雪\"", "\"\\uD800\"", "\"\\uD800\\u0041\"", "\"\\uDC00\"", "\"\\q", "1e+", "{\"a\":0,\"\\u0061\":1}", "[".repeat(65) + "0" + "]".repeat(65)] {
     println(serde.parse_json(text))

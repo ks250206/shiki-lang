@@ -544,7 +544,53 @@ fn escape_error(text: String, p: Int, end: Int, rem: Int) -> (Int, Int, String) 
 fn j_escaped(c: JsonCursor, rem: Int, start: Int, first: Int) -> Result[(Int, String), (Int, Int, String)] {
   let text = c.text
   let end = c.end
-  let mut parts = [raw_text(text, start, first)]
+  let mut out = raw_text(text, start, first)
+  let mut left = 4
+  let mut p = first
+  loop {
+    p += 1
+    if p >= end {
+      return Err((p, rem, "unexpected end of input"))
+    }
+    // The next piece may start with the escaped character itself.
+    let mut from = p
+    let mut scan = p + 1
+    let k = escape_index(raw_byte(text, p))
+    if k < 0 {
+      let found = unicode_value(text, p, end)
+      match Char.from_int(found >> 25) {
+        Some(ch) if found >= 0 => { out += ch.to_string() },
+        _ => return Err(escape_error(text, p, end, rem)),
+      }
+      from = found & POS
+      scan = from
+    } else if k < 5 {
+      out += raw_text(CONTROLS, k, k + 1)
+      from = scan
+    }
+    p = plain_run(text, scan, end)
+    if p > from { out += raw_text(text, from, p) }
+    if p >= end {
+      return Err((p, rem, "unexpected end of input"))
+    }
+    let b = raw_byte(text, p)
+    if b == 34 {
+      return Ok((p + 1, out))
+    }
+    if b != 92 {
+      return Err((p + 1, rem, "unescaped control character"))
+    }
+    left -= 1
+    if left == 0 {
+      return j_escaped_parts(text, p, end, rem, out)
+    }
+  }
+}
+
+// Only a fifth escape needs a parts array. From here on, copy each
+// remaining span once and join the pieces in a single pass.
+fn j_escaped_parts(text: String, first: Int, end: Int, rem: Int, prefix: String) -> Result[(Int, String), (Int, Int, String)] {
+  let mut parts = [prefix]
   let mut p = first
   loop {
     p += 1
