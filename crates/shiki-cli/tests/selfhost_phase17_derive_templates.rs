@@ -238,11 +238,11 @@ fn type_annotations_are_resolved_at_the_definition_site() {
 pub trait Label { fn label(self: Self) -> String }
 struct Token { x: Int }
 fn token() -> Token { Token { x: 7 } }
-fn code(t: Token) -> String { t.x.to_string() }
+impl Token { fn code(self: Self) -> String { self.x.to_string() } }
 pub derive Label for T {
   fn label(self: T) -> String {
     let t: Token = token()
-    code(t) + T.name
+    t.code() + t.x.to_string() + T.name
   }
 }
 "#,
@@ -257,7 +257,7 @@ fn main() effects { Console } {
   println(S { t }.label())
 }
 "#,
-        "7S\n",
+        "77S\n",
     );
 }
 

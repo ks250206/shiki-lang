@@ -231,7 +231,7 @@ fn the_interpreted_emitter_agrees() {
         ),
         (
             1,
-            "fn main() effects { Console } {\n  println(Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 5.0]).inverse())\n}\n",
+            "fn main() effects { Console } {\n  println(Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 5.0]).to_csv())\n}\n",
         ),
     ];
     for (status, source) in cases {
@@ -478,6 +478,29 @@ fn f64_values_print_their_shortest_decimal() {
 }
 
 #[test]
+fn tensor_linear_algebra_matches() {
+    if !available() {
+        return;
+    }
+    parity(include_str!("fixtures/tensor_linear.shiki"), 0);
+    parity(
+        include_str!("../../../tests/conformance/tensor-factorizations.shiki"),
+        0,
+    );
+}
+
+#[test]
+fn tensor_factorizations_reject_only_tracked_inputs() {
+    if !available() {
+        return;
+    }
+    let (out, _) = parity(include_str!("fixtures/tensor_linear_ad.shiki"), 0);
+    let error =
+        "Err(\"unsupported operation on a differentiated F64; use stop_gradient() to detach\")\n";
+    assert_eq!(out, error.repeat(8) + "Ok(6)\nOk(0.5)\n");
+}
+
+#[test]
 fn linear_systems_match() {
     if !available() {
         return;
@@ -663,12 +686,6 @@ fn unsupported_operations_are_positioned() {
         )
     };
     for body in [
-        "println(a.determinant())",
-        "println(a.inverse())",
-        "println(a.lu())",
-        "println(a.cholesky())",
-        "println(a.eigh())",
-        "println(a.svd())",
         "println(a.to_csv())",
         "println(Tensor[F64, 2, 2].from_csv(\"1,2\\n3,5\"))",
     ] {
@@ -693,12 +710,12 @@ fn unsupported_operations_are_positioned() {
     // a second file).
     fs::write(
         dir.join("lib.shiki"),
-        "// padding\n\npub fn det(a: Tensor[F64, 1, 1]) -> Bool { a.inverse().is_ok() }\n",
+        "// padding\n\npub fn csv(a: Tensor[F64, 1, 1]) -> String { a.to_csv() }\n",
     )
     .unwrap();
     fs::write(
         dir.join("main.shiki"),
-        "import lib\nfn main() effects { Console } { println(lib.det(Tensor[F64, 1, 1]([2.0]))) }\n",
+        "import lib\nfn main() effects { Console } { println(lib.csv(Tensor[F64, 1, 1]([2.0]))) }\n",
     )
     .unwrap();
     for target in ["wasm-gc", "wasip2"] {
@@ -706,7 +723,7 @@ fn unsupported_operations_are_positioned() {
         let err = text(&out.stderr);
         assert!(err.contains("lib.shiki:3:"), "{target}: {err}");
         assert!(
-            err.contains("error[SHK-B001]: unsupported Core method inverse"),
+            err.contains("error[SHK-B001]: unsupported Core method to_csv"),
             "{target}: {err}"
         );
     }

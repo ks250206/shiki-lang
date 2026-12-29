@@ -432,22 +432,13 @@ fn an_inline_interface_owns_its_short_name() {
     assert_eq!(names, ["kv", "a:one/kv@1.0.0", "a:one/kv@2.0.0"]);
 }
 
-/// The checker of a source checkout rejects the declaration. The one of Stage 2
-/// accepts it, so the matcher has to stop.
+/// Both frontends must reject nominal newtype bases before WIT matching.
 #[test]
 fn recursive_newtypes_are_an_error() {
     let direct = "pub newtype Loop = Loop\npub fn f(x: Loop) -> Loop { x }\n";
     let mutual =
         "pub newtype Ping = Pong\npub newtype Pong = Ping\npub fn f(x: Ping) -> Ping { x }\n";
-    let one = |line: usize, part: &str, path: &str, name: &str| {
-        format!(
-            "app.shiki:{line}:8: error[SHK-B001]: Shiki function 'f', WIT export f, {part}{path}: Shiki type {name} contains itself, and WIT has no recursive types\n"
-        )
-    };
-    for (source, line, path, name) in [
-        (direct, 2, ", value of Loop", "Loop"),
-        (mutual, 3, ", value of Ping, value of Pong", "Ping"),
-    ] {
+    for source in [direct, mutual] {
         let dir = tempdir().unwrap();
         let dir = dir.path();
         let wit = "package a:b; world w { export f: func(x: u8) -> u8; }";
@@ -456,14 +447,11 @@ fn recursive_newtypes_are_an_error() {
             let out = command(dir, &route, &["--wit", "a.wit"]).output().unwrap();
             let text = String::from_utf8(out.stderr).unwrap();
             assert_eq!(out.status.code(), Some(1), "{route:?}: {text}");
-            if route.0.is_empty() {
-                let expected =
-                    one(line, "parameter 'x'", path, name) + &one(line, "result", path, name);
-                assert_eq!(text, expected);
-            } else {
-                assert!(text.starts_with("app.shiki:1:"), "{text}");
-                assert!(text.contains("error[SHK-T002]: newtype requires"), "{text}");
-            }
+            assert!(text.starts_with("app.shiki:1:"), "{text}");
+            assert!(
+                text.contains("error[SHK-T002]: newtype requires a scalar or built-in base type"),
+                "{route:?}: {text}"
+            );
         }
     }
 }

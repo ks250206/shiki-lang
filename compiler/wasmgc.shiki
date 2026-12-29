@@ -4647,54 +4647,6 @@ fn exit_uses(e: ir.Exit) -> Array[Int] {
   }
 }
 
-fn exit_succs(e: ir.Exit, unwind: Option[Int]) -> Array[Int] {
-  let mut out: Array[Int] = match e {
-    ir.Exit.TailJump(to) => [to.target],
-    ir.Exit.Jump(to) => [to.target],
-    ir.Exit.Branch(_, yes, no) => [yes.target, no.target],
-    ir.Exit.Switch(_, cases, default) => {
-      let mut xs: Array[Int] = []
-      for c in cases {
-        xs = xs.push(c.edge.target)
-      }
-      match default {
-        Some(d) => xs.push(d.target),
-        None => xs,
-      }
-    },
-    _ => [],
-  }
-  match unwind {
-    Some(h) => out.push(h),
-    None => out,
-  }
-}
-
-fn falses(n: Int) -> Array[Bool] {
-  let mut out: Array[Bool] = []
-  for _ in 0..<n {
-    out = out.push(false)
-  }
-  out
-}
-
-fn disjoint(a: Array[Bool], b: Array[Bool]) -> Bool {
-  for i in 0..<a.len() {
-    if a[i] && b[i] {
-      return false
-    }
-  }
-  true
-}
-
-fn merge(a: Array[Bool], b: Array[Bool]) -> Array[Bool] {
-  let mut out: Array[Bool] = []
-  for i in 0..<a.len() {
-    out = out.push(a[i] || b[i])
-  }
-  out
-}
-
 fn pop_free(free: Map[String, Array[Int]], k: String) -> (Map[String, Array[Int]], Option[Int]) {
   match free.get(k) {
     Some(xs) => {
@@ -4732,11 +4684,15 @@ fn color(f: ir.Function, t: Table, transfer: Bool) -> Colored {
       def_block = def_block.insert(i.result.id, bi)
     }
   }
+  let mut preds: Array[Array[Int]] = Array.filled(n_blocks, [])
+  let mut uses: Map[Int, Array[Int]] = Map.new()
   for (bi, b) in f.blocks.iter().enumerate() {
+    for to in verify.successors(b) { preds[to] = preds[to].push(bi) }
     for i in b.instructions {
       for v in op_uses(i.op) {
         if def_block.get(v) != Some(bi) {
           cross = cross.insert(v)
+          uses = uses.insert(v, uses.get(v).unwrap_or([]).push(bi))
         }
       }
     }
@@ -4744,6 +4700,7 @@ fn color(f: ir.Function, t: Table, transfer: Bool) -> Colored {
       for v in exit_uses(term.kind) {
         if def_block.get(v) != Some(bi) {
           cross = cross.insert(v)
+          uses = uses.insert(v, uses.get(v).unwrap_or([]).push(bi))
         }
       }
     }
@@ -4760,119 +4717,63 @@ fn color(f: ir.Function, t: Table, transfer: Bool) -> Colored {
   if transfer { types = types.push(Val.I32) }
   // Index the non-parameter cross-block values for liveness and coloring.
   let mut cb: Array[(Int, ir.Ty, Int)] = []
-  let mut cb_index: Map[Int, Int] = Map.new()
   for (bi, b) in f.blocks.iter().enumerate() {
     if bi > 0 {
       for d in b.params {
-        cb_index = cb_index.insert(d.id, cb.len())
         cb = cb.push((d.id, d.ty, bi))
       }
     }
     for i in b.instructions {
       if cross.contains(i.result.id) {
-        cb_index = cb_index.insert(i.result.id, cb.len())
         cb = cb.push((i.result.id, i.result.ty, bi))
       }
     }
   }
-  let m = cb.len()
-  if m > 0 {
-    let mut b_use: Array[Array[Bool]] = []
-    let mut b_def: Array[Array[Bool]] = []
-    let mut succs: Array[Array[Int]] = []
-    for b in f.blocks {
-      let mut u = falses(m)
-      let mut df = falses(m)
-      for d in b.params {
-        if let Some(k) = cb_index.get(d.id) {
-          df = ir.updated(df, k, true)
-        }
+  // In SSA the definition kills liveness on entry to its block. Walk back
+  // from each use to that block, including unwind edges. The home block
+  // always interferes, even for an unused parameter. Stamp by value id to
+  // avoid scanning a block-by-value matrix for each dataflow iteration.
+  let mut seen = Array.filled(n_blocks, -1)
+  let mut occupied: Array[Array[Int]] = Array.filled(n_blocks, [])
+  let mut busy = Array.filled(types.len(), -1)
+  let mut colors: Map[String, Array[Int]] = Map.new()
+  for (vid, ty, home) in cb {
+    let mut blocks = [home]
+    seen[home] = vid
+    // The first entry is the definition. Only uses and their predecessors
+    // extend the range backwards.
+    let mut next = 0
+    while next < blocks.len() {
+      let more = if next == 0 { uses.get(vid).unwrap_or([]) } else { preds[blocks[next]] }
+      for at in more {
+        if seen[at] == vid { continue }
+        seen[at] = vid
+        blocks = blocks.push(at)
       }
-      for i in b.instructions {
-        for v in op_uses(i.op) {
-          if let Some(k) = cb_index.get(v) {
-            if !df[k] {
-              u = ir.updated(u, k, true)
-            }
-          }
-        }
-        if let Some(k) = cb_index.get(i.result.id) {
-          df = ir.updated(df, k, true)
-        }
-      }
-      let mut ss: Array[Int] = []
-      if let Some(term) = b.terminator {
-        for v in exit_uses(term.kind) {
-          if let Some(k) = cb_index.get(v) {
-            if !df[k] {
-              u = ir.updated(u, k, true)
-            }
-          }
-        }
-        ss = exit_succs(term.kind, b.unwind)
-      }
-      b_use = b_use.push(u)
-      b_def = b_def.push(df)
-      succs = succs.push(ss)
+      next += 1
     }
-    let mut live_in: Array[Array[Bool]] = []
-    let mut live_out: Array[Array[Bool]] = []
-    for _ in 0..<n_blocks {
-      live_in = live_in.push(falses(m))
-      live_out = live_out.push(falses(m))
+    for b in blocks {
+      for s in occupied[b] { busy[s] = vid }
     }
-    let mut changed = true
-    while changed {
-      changed = false
-      let mut bi = n_blocks
-      while bi > 0 {
-        bi -= 1
-        let mut out = live_out[bi]
-        for s in succs[bi] {
-          out = merge(out, live_in[s])
-        }
-        if out != live_out[bi] {
-          live_out = ir.updated(live_out, bi, out)
-          changed = true
-        }
-        let mut inn: Array[Bool] = []
-        for k in 0..<m {
-          inn = inn.push(b_use[bi][k] || out[k] && !b_def[bi][k])
-        }
-        if inn != live_in[bi] {
-          live_in = ir.updated(live_in, bi, inn)
-          changed = true
-        }
+    // Preserve first-fit order within each Wasm value type.
+    let vt = nullable(value_of(t, ty))
+    let vk = val_key(vt)
+    let entry = colors.get(vk).unwrap_or([])
+    let mut chosen = -1
+    for s in entry {
+      if busy[s] != vid {
+        chosen = s
+        break
       }
     }
-    // Greedy coloring per value type over disjoint block sets.
-    let mut colors: Map[String, Array[(Int, Array[Bool])]] = Map.new()
-    for (k, (vid, ty, home)) in cb.iter().enumerate() {
-      let mut blocks = ir.updated(falses(n_blocks), home, true)
-      for bi in 0..<n_blocks {
-        if live_in[bi][k] || live_out[bi][k] {
-          blocks = ir.updated(blocks, bi, true)
-        }
-      }
-      let vt = nullable(value_of(t, ty))
-      let vk = val_key(vt)
-      let entry = colors.get(vk).unwrap_or([])
-      let mut chosen = -1
-      let mut next_entry = entry
-      for (j, (s, used)) in entry.iter().enumerate() {
-        if chosen < 0 && disjoint(used, blocks) {
-          chosen = s
-          next_entry = ir.updated(entry, j, (s, merge(used, blocks)))
-        }
-      }
-      if chosen < 0 {
-        chosen = types.len()
-        types = types.push(vt)
-        next_entry = entry.push((chosen, blocks))
-      }
-      colors = colors.insert(vk, next_entry)
-      locals = locals.insert(vid, (chosen, ty))
+    if chosen < 0 {
+      chosen = types.len()
+      types = types.push(vt)
+      busy = busy.push(-1)
+      colors = colors.insert(vk, entry.push(chosen))
     }
+    for b in blocks { occupied[b] = occupied[b].push(chosen) }
+    locals = locals.insert(vid, (chosen, ty))
   }
   let shared = types.len()
   // Reusable scratch slots per value type for block-local temporaries.
@@ -6217,23 +6118,12 @@ fn reserved(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
   Ok(())
 }
 
-// Check the program again with more modules at its end.
-fn appended(c: infer.Checked, added: Array[(String, String)]) -> Result[infer.Checked, resolve.Problem] {
-  let mut modules = c.g.modules
-  for (path, text) in added {
-    let file = modules.len()
-    let source = resolve.load([("@", text)])?[0]
-    modules = modules.push(resolve.Module { file, path, prefix: path + ".", ..source })
-  }
-  infer.check(resolve.globals(modules)?)
-}
-
 // ADR 0364. The package of a component library whose world imports the WASI
 // `interfaces`.
 pub fn library_package(c: infer.Checked, interfaces: Array[String], limit: Int, unified: Bool) -> Result[hir.Package, resolve.Problem] {
   reserved(c.g)?
   if calls_host(c.g) {
-    return hir.hosted(appended(c, [(wasi_host.PATH, wasi_host.library(limit, unified))])?, interfaces)
+    return hir.hosted(hir.appended(c, [(wasi_host.PATH, wasi_host.library(limit, unified))])?, interfaces)
   }
   hir.hosted(c, interfaces)
 }
@@ -6250,7 +6140,7 @@ fn portable(c: infer.Checked, wasi: Bool, host: Bool, chosen: features.Features)
   if added.is_empty() {
     return hir.portable_wasm(c, wasi, chosen)
   }
-  hir.portable_wasm(appended(c, added)?, wasi, chosen)
+  hir.portable_wasm(hir.appended(c, added)?, wasi, chosen)
 }
 
 // The files as the user wrote them. Generated codecs are not part of them, and

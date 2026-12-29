@@ -353,8 +353,7 @@ fn named_and_default_arguments() {
                 // Pin the backend diagnostic, so parser errors cannot pass.
                 let error = String::from_utf8(output.stderr).unwrap();
                 assert!(
-                    error.contains("SHK-B001")
-                        && error.contains("core_unsupported: builtin method"),
+                    error.contains("SHK-B001") && error.contains("core_unsupported: provider call"),
                     "{error}"
                 );
                 let positional = CRYPTO
@@ -364,10 +363,10 @@ fn named_and_default_arguments() {
                 fs::write(&src, positional).unwrap();
                 let baseline = cli(&["run", "main.shiki", "--target", target]);
                 let baseline = String::from_utf8(baseline.stderr).unwrap();
-                // The same refusal, at the `unwrap` that each program wrote.
-                let named = error.strip_prefix("main.shiki:8:70: ");
+                // Both spellings must identify the user call, not std.wire.
+                let named = error.strip_prefix("main.shiki:8:12: ");
                 assert!(named.is_some(), "{error}");
-                assert_eq!(baseline.strip_prefix("main.shiki:8:56: "), named);
+                assert_eq!(baseline.strip_prefix("main.shiki:8:12: "), named);
                 fs::write(&src, program).unwrap();
                 continue;
             }

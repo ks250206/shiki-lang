@@ -57,7 +57,7 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
-/// The older JavaScript backend, which a `Cell` selects, has one shape
+/// The legacy JavaScript backend has one shape
 /// function for each declaration. The instances of a polymorphically recursive
 /// type have no end, and a Char keeps its quotes at every depth (ADR 0359).
 #[test]
@@ -119,6 +119,8 @@ fn show[T](x: T) -> Unit effects { Console } { println((x, Cons(x, Cons(x, Nil))
                 "shapes.shiki",
                 "--target",
                 "js",
+                "--pipeline",
+                "legacy",
                 "-o",
                 "shapes.mjs",
             ],

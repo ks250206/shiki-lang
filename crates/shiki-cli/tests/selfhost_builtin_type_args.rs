@@ -213,6 +213,18 @@ fn placeholders_are_rejected_by_the_host_test_runner() {
 
 #[test]
 fn bound_and_argument_errors() {
+    // The frozen frontend requires both arguments. Stage 2 can infer the
+    // value from the initializer (see selfhost_wasm_enum_map::generic_key_and_value).
+    let partial = program("enum E { A } fn f() { let x = EnumMap.filled[E](0) }");
+    let out = cli(partial.path(), "check", &["--frontend", "stage0"]);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SHK-T002"),
+        "{out:?}"
+    );
+    if cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some() {
+        success(cli(partial.path(), "check", &[]));
+    }
+
     for (source, code) in [
         (
             r#"fn f() { let x = Json.decode[Array[_]]("[]") }"#,
@@ -231,7 +243,7 @@ fn bound_and_argument_errors() {
             "SHK-T002",
         ),
         (
-            "enum E { A } fn f() { let x = EnumMap.filled[E](0) }",
+            "enum E { A } fn f() { let x = EnumMap.filled[E, Int, Int](0) }",
             "SHK-T002",
         ),
         (

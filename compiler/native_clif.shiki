@@ -229,6 +229,7 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Intrinsic("str.from_bytes", _) => 47,
     ir.Op.Intrinsic("value.text", _) | ir.Op.Intrinsic("f64.text", _) => 48,
     ir.Op.Intrinsic("f64.fixed", _) | ir.Op.Intrinsic("f64.exp_fixed", _) => 123,
+    ir.Op.Intrinsic("ad.stop_gradient", _) => 265,
     ir.Op.Intrinsic(name, _) if name.starts_with("ad.") => 126,
     ir.Op.Intrinsic("str.upper", _) => 49,
     ir.Op.Intrinsic("str.lower", _) => 50,
@@ -272,7 +273,7 @@ fn discriminant(kind: String) -> String {
   if kind == "NicheOption" { "load.owner != null" } else if abi.register(kind) { "ssa" } else { "load.word" }
 }
 
-fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
+fn inline_op(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> String {
   if !abi.register(kinds.get(inst.result.id).unwrap()) {
     return ""
   }
@@ -293,6 +294,8 @@ fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
     ir.Op.Length(x) => if ["Array", "Slice"].contains(kinds.get(x).unwrap()) { "load.len" } else { "" },
     ir.Op.Field(_, _) | ir.Op.Capture(_, _) => "load.field",
     ir.Op.Index(_, _) => "load.index cold bounds",
+    ir.Op.Perform(id, _) if p.operations[id].item.name == "$cell.get" => "load.cell cold empty/shared",
+    ir.Op.Perform(id, xs) if p.operations[id].item.name == "$cell.set" && abi.register(kinds.get(xs[1]).unwrap()) => "store.cell cold empty/shared",
     ir.Op.Intrinsic(name, _) => match name {
       "str.byte" => "uload8 cold bounds",
       "int.shl" => "ishl",
@@ -311,6 +314,14 @@ fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
       "f64.sqrt" => "sqrt",
       "f64.to_f32" => "fdemote f32, fpromote f64",
       "f64.is_nan" => "fcmp uno",
+      "f64.is_finite" => "bitcast band icmp ne",
+      "f64.is_infinite" => "bitcast band icmp eq",
+      "f64.floor" => "floor",
+      "f64.ceil" => "ceil",
+      "f64.trunc" => "trunc",
+      "f64.round" => "trunc fsub fabs fcmp ge fcopysign fadd select",
+      "f64.min" => "fcmp uno fcmp lt bor select",
+      "f64.max" => "fcmp uno fcmp gt bor select",
       "int.to_f64" => "fcvt_from_sint",
       "f64.to_int" => "fcvt_to_sint_sat",
       _ => "",
@@ -330,7 +341,7 @@ fn registers(ids: Array[Int], kinds: Map[Int, String]) -> String {
 fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> String {
   let n = inst.result.id.to_string()
   let kind = kinds.get(inst.result.id).unwrap()
-  let op = inline_op(inst, kinds)
+  let op = inline_op(p, inst, kinds)
   if op != "" {
     return "; ssa." + kind + " v" + n + " = " + op + "\n"
   }
@@ -497,7 +508,7 @@ pub fn describe(p: ir.Program, bootstrap: Bool, display: Bool) -> Result[String,
       }
       for inst in b.instructions {
         match inst.op {
-          ir.Op.Intrinsic(name, _) if ["ad.grad", "ad.value_and_grad", "ad.hvp"].contains(name) => (),
+          ir.Op.Intrinsic(name, _) if ["ad.grad", "ad.value_and_grad", "ad.hvp", "ad.second_derivative", "ad.stop_gradient"].contains(name) => (),
           ir.Op.Intrinsic(name, _) if name.starts_with("dense.") => (),
           ir.Op.Intrinsic(name, _) if ["array.flatten", "char.code", "char.from", "char.is_whitespace", "int.shl", "int.shr", "str.byte", "value.eq", "enum.ordinal", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.from_bytes", "value.text", "str.upper", "str.lower", "int.bit_and", "int.bit_or", "int.bit_xor", "char.is_xid_start", "char.is_xid_continue", "char.is_alphabetic", "char.is_numeric", "char.is_alphanumeric", "char.is_uppercase", "char.is_lowercase", "int.unsigned_text", "f64.bits", "f64.from_bits", "f64.to_f32", "f64.to_f16", "f64.to_bf16", "f64.is_infinite", "f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem", "f64.neg", "f64.pow", "f64.is_finite", "f64.parse", "f64.parses", "int.to_f64", "f64.to_int", "f64.is_nan", "f64.abs", "f64.sqrt", "f64.floor", "f64.ceil", "f64.round", "f64.trunc", "f64.min", "f64.max", "f64.powi", "f64.atan2", "f64.hypot", "f64.sin", "f64.cos", "f64.tan", "f64.asin", "f64.acos", "f64.atan", "f64.exp", "f64.ln", "f64.log10", "f64.log2", "f64.sinh", "f64.cosh", "f64.tanh", "f64.cbrt", "f64.text", "f64.fixed", "provider.call", "exact.binary", "f64.exp_fixed"].contains(name) => (),
           ir.Op.Intrinsic(name, _) if name.starts_with("tensor.") => (),
@@ -564,7 +575,7 @@ fn native_checks_without_a_listing() {
   let handled = ir.read(header + main + tail.replace("const () [total]", "handle e0(v0, v0) [effect]")).unwrap()
   assert describe(handled, false, false) == Ok("")
   assert describe(handled, false, true).is_ok()
-  check(main + tail.replace("const () [total]", "intrinsic ad.second_derivative(v0, v0) [effect]"), 8, 10, "native intrinsic ad.second_derivative")
+  check(main + tail.replace("const () [total]", "intrinsic Json.encode(v0) [effect]"), 8, 10, "native intrinsic Json.encode")
   check(main + tail.replace("const () [total]", "perform e0() [effect]"), 8, 10, "native perform")
   check(main + tail.replace("8..10", "8..4294967296"), 8, 4294967296, "native span width")
 }

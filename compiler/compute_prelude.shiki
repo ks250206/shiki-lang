@@ -3,11 +3,11 @@ module compute_prelude
 import compute_collections
 import compute_std
 
-// Prelude functions that only the Wasm targets append (#643). They cover the
-// builtin methods without a Core operation: `lower.has_prelude_method` finds
-// `<type>_<method>` here as it does in the shared prelude. Native and
-// JavaScript never see this text. An `intrinsic_compute_*` stub is a
-// function of compute_host.shiki or one instruction.
+// Prelude functions for Wasm (#643). Native shares only the wide integer
+// templates (native_wide). For builtins without a Core operation,
+// `lower.has_prelude_method` finds `<type>_<method>` here as it does in the
+// shared prelude. An `intrinsic_compute_*` stub is a function of
+// compute_host.shiki or one instruction.
 
 const WIDTHS: Array[String] = ["I8", "I16", "I32", "U8", "U16", "U32", "U64", "I128", "U128"]
 
@@ -18,7 +18,7 @@ pub fn source(files: Array[(String, String)], wasi: Bool) -> String {
       f.0 != "<prelude>" && (f.1.contains(w) || f.1.contains("to_" + w.to_lower()) || f.1.contains(w.to_lower()) || w == "U64" && f.1.contains("to_bits"))
     })
   }
-  let mut out = compute_collections.ITERATORS + compute_collections.SOURCE + "\n" + METHODS
+  let mut out = compute_collections.ITERATORS + compute_collections.SOURCE + "\n" + METHODS + FIXED_WORDS + WORD_HELPERS
   for w in WIDTHS {
     if named(w) { out += width_source(w) }
   }
@@ -35,8 +35,8 @@ pub fn source(files: Array[(String, String)], wasi: Bool) -> String {
 fn width_source(w: String) -> String {
   let signed = w.starts_with("I")
   let bits = w.substring(1, w.len()).unwrap()
-  let body = COMMON + (if bits == "128" { WIDE } else { WORD }) + (if signed { SIGNED } else { UNSIGNED })
-  body.replace("@S", signed.to_string()).replace("@B", bits).replace("@w", w.to_lower()).replace("@W", w)
+  let body = COMMON + WASM_FORMAT + (if bits == "128" { WIDE } else { WORD }) + (if signed { SIGNED } else { UNSIGNED })
+  body.replace("@product", "a * b").replace("@S", signed.to_string()).replace("@B", bits).replace("@w", w.to_lower()).replace("@W", w)
 }
 
 fn conversion(a: String, b: String) -> String {
@@ -113,12 +113,6 @@ pub fn intrinsic_compute_exp2(x: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_log(x: F64, y: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_fma(x: F64, y: F64, z: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_eq_ignore_case(a: String, b: String) -> Bool { false }
-// The carrier of a fixed-width value from its two's-complement words, and
-// back. The high word of a type of at most 64 bits repeats the sign.
-pub fn intrinsic_fixed_join[T](high: Int, low: Int, witness: T) -> T { witness }
-pub fn intrinsic_fixed_low[T](x: T) -> Int { 0 }
-pub fn intrinsic_fixed_high[T](x: T) -> Int { 0 }
-
 // The text of a value inside a collection, with quotes.
 pub fn intrinsic_fixed_nested[T](x: T) -> String { "" }
 
@@ -694,9 +688,11 @@ pub fn f64_format(x: F64, spec: String) -> Option[String] {
 }
 pub fn int_format(n: Int, spec: String) -> Option[String] { wasm_format_int(n, spec, -1, -1) }
 
-// ---- Wasm: fixed-width words ------------------------------------------------
+"""
 
-fn std_below(a: Int, b: Int) -> Bool { (a ^ F64_SIGN) < (b ^ F64_SIGN) }
+const WORD_HELPERS: String = r"""
+
+fn std_below(a: Int, b: Int) -> Bool { (a ^ Int.MIN) < (b ^ Int.MIN) }
 
 // The full 128-bit product of two unsigned words.
 fn word_product(a: Int, b: Int) -> (Int, Int) {
@@ -765,7 +761,7 @@ pub fn @w_checked_mul(a: @W, b: @W) -> Option[@W] {
   } else {
     if b > 0@w { a < @W.MIN / b } else { a < @W.MAX / b }
   }
-  if overflow { None } else { Some(a * b) }
+  if overflow { None } else { Some(@product) }
 }
 pub fn @w_checked_div(a: @W, b: @W) -> Option[@W] {
   if b == 0@w || @w_edge(a, b) { None } else { Some(a / b) }
@@ -814,9 +810,6 @@ pub fn @w_to_string(x: @W) -> String { @w_radix(x, 10) }
 pub fn @w_to_string_radix(x: @W, radix: Int) -> WgOr[String] {
   if radix < 2 || radix > 36 { return WgFail("SHK-R007 invalid radix: expected 2..=36") }
   WgOk(@w_radix(x, radix))
-}
-pub fn @w_format_field(x: @W, text: String, width: Int, precision: Int) -> Option[String] {
-  format_integer(text, @w_to_string(x), width, precision, fn(base: Int) { @w_radix(x, base) })
 }
 pub fn @w_count_zeros(x: @W) -> Int { @B - @w_count_ones(x) }
 pub fn @w_rotate_right(x: @W, k: Int) -> @W { @w_rotate_left(x, @B - (k & (@B - 1))) }
@@ -970,5 +963,151 @@ pub fn @w_with_bit(x: @W, i: Int, on: Bool) -> WgOr[@W] {
   let word = if i < 64 { @w_low(x) } else { @w_high(x) }
   let next = if on { word | mask } else { word & (mask ^ -1) }
   WgOk(if i < 64 { @w_join(@w_high(x), next) } else { @w_join(next, @w_low(x)) })
+}
+"""
+
+const FIXED_WORDS: String = r"""
+// The carrier of a fixed-width value from its two's-complement words, and
+// back. The high word of a type of at most 64 bits repeats the sign.
+pub fn intrinsic_fixed_join[T](high: Int, low: Int, witness: T) -> T { witness }
+pub fn intrinsic_fixed_low[T](x: T) -> Int { 0 }
+pub fn intrinsic_fixed_high[T](x: T) -> Int { 0 }
+
+"""
+
+const WASM_FORMAT: String = r"""
+pub fn @w_format_field(x: @W, text: String, width: Int, precision: Int) -> Option[String] {
+  format_integer(text, @w_to_string(x), width, precision, fn(base: Int) { @w_radix(x, base) })
+}
+"""
+
+// Native and JIT share the Wasm fixed-width method bodies and the ordered
+// two-word representation. Only native needs nominal records for value.text,
+// and implementations of the operators that Wasm emits as instructions.
+pub fn native_wide(files: Array[(String, String)]) -> String {
+  let mut out = ""
+  for w in ["U128", "I128"] {
+    if !files.iter().any(fn(f: (String, String)) { f.0 != "<prelude>" && (f.1.contains(w) || f.1.contains(w.to_lower())) }) { continue }
+    if out == "" { out = NATIVE_WORDS + FIXED_WORDS + WORD_HELPERS } else {
+      out += conversion("U128", "I128") + conversion("I128", "U128")
+    }
+    let body = COMMON + WIDE + NATIVE_WIDE + (if w == "I128" { SIGNED } else { UNSIGNED })
+    out += body.replace("@S", (w == "I128").to_string()).replace("@B", "128").replace("@w", w.to_lower()).replace("@W", w).replace("@product", w.to_lower() + "_wrapping_mul(a, b)")
+  }
+  if out == "" {
+    return ""
+  }
+  out.replace("intrinsic_compute_ushr", "shift_right").replace("intrinsic_compute_add", "int_wrapping_add").replace("intrinsic_compute_mul", "int_wrapping_mul").replace("intrinsic_compute_from_bits", "intrinsic_f64_from_bits").replace("intrinsic_compute_clz", "wide_clz")
+}
+
+const NATIVE_WORDS: String = r"""
+fn wide_clz(x: Int) -> Int { bits_leading(x, 64) }
+fn ones(x: Int) -> Int { fixed_count_ones(x, 0, 0, 64) }
+fn zeros_below(x: Int) -> Int { fixed_trailing_zeros(x, 0, 0, 64) }
+fn swapped(x: Int) -> Int { fixed_swap_bytes(x, Int.MIN, Int.MAX, 64) }
+fn converted[T](x: Option[T]) -> WgOr[T] { match x { Some(v) => WgOk(v), None => overflowed() } }
+
+// Unsigned long division. After each step (rh, rl) is the remainder of
+// the prefix consumed so far, so shifting in the next bit cannot overflow.
+fn wide_divide(ah: Int, al: Int, bh: Int, bl: Int, rem: Bool) -> (Int, Int) {
+  let mut rh = 0
+  let mut rl = 0
+  let mut qh = 0
+  let mut ql = 0
+  let mut i = 128
+  while i > 0 {
+    i -= 1
+    let bit = shift_right(if i >= 64 { ah } else { al }, i & 63) & 1
+    rh = intrinsic_int_shl(rh, 1) | shift_right(rl, 63)
+    rl = intrinsic_int_shl(rl, 1) | bit
+    if below(bh, rh) || rh == bh && !below(rl, bl) {
+      rh = int_wrapping_sub(int_wrapping_sub(rh, bh), if below(rl, bl) { 1 } else { 0 })
+      rl = int_wrapping_sub(rl, bl)
+      let mask = intrinsic_int_shl(1, i & 63)
+      if i >= 64 { qh = qh | mask } else { ql = ql | mask }
+    }
+  }
+  if rem { (rh, rl) } else { (qh, ql) }
+}
+"""
+
+const NATIVE_WIDE: String = r"""
+pub struct Wg@W { high: Int, low: Int }
+// Like range_walk, stop at the last value before stepping past a limit.
+fn @w_walk(i: @W, end: @W, down: Bool) -> WgIter[@W] {
+  iter_rest(fn() {
+    if i == end { Some((i, iter_empty())) } else {
+      Some((i, @w_walk(if down { i - 1@w } else { i + 1@w }, end, down)))
+    }
+  })
+}
+pub fn @w_range(lo: @W, hi: @W, closed: Bool) -> WgIter[@W] {
+  if lo > hi || lo == hi && !closed { return iter_empty() }
+  let end = if closed { hi } else { hi - 1@w }
+  let up = @w_walk(lo, end, false)
+  WgIter { next: up.next, bound: -1, back: Some(fn() { @w_walk(end, lo, true) }) }
+}
+
+pub fn @w_hash_text(x: @W) -> String { "i" + @w_to_string(x) + ";" }
+pub fn @w_to_@w(x: @W) -> Option[@W] { Some(x) }
+pub fn u64_to_@w(x: WgU64) -> Option[@W] { Some(@w_join(0, word_of(x))) }
+pub fn @w_to_u64(x: @W) -> Option[WgU64] { if @w_high(x) == 0 { Some(unsigned_of(@w_low(x))) } else { None } }
+pub fn @w_narrow(x: @W, lo: Int, hi: Int) -> Option[Int] { fitted(@w_to_int(x), lo, hi) }
+pub fn @w_count(x: @W) -> Int { option_unwrap_or(@w_to_int(x), Int.MAX) }
+
+pub fn @w_add(a: @W, b: @W) -> WgOr[@W] {
+  let x = @w_wrapping_add(a, b)
+  if (b < 0@w && x > a) || (b >= 0@w && x < a) { overflowed() } else { WgOk(x) }
+}
+pub fn @w_sub(a: @W, b: @W) -> WgOr[@W] {
+  let x = @w_wrapping_sub(a, b)
+  if (b < 0@w && x < a) || (b >= 0@w && x > a) { overflowed() } else { WgOk(x) }
+}
+pub fn @w_mul(a: @W, b: @W) -> WgOr[@W] { converted(@w_checked_mul(a, b)) }
+pub fn @w_neg(a: @W) -> WgOr[@W] {
+  if @S && a == @W.MIN || !@S && a != 0@w { overflowed() } else { WgOk(@w_wrapping_neg(a)) }
+}
+pub fn @w_div(a: @W, b: @W) -> WgOr[@W] { @w_divide(a, b, false) }
+pub fn @w_rem(a: @W, b: @W) -> WgOr[@W] { @w_divide(a, b, true) }
+fn @w_divide(a: @W, b: @W, rem: Bool) -> WgOr[@W] {
+  if b == 0@w { return WgFail("SHK-R002 division by zero") }
+  if @w_edge(a, b) { return overflowed() }
+  let x = if a < 0@w { @w_wrapping_neg(a) } else { a }
+  let y = if b < 0@w { @w_wrapping_neg(b) } else { b }
+  let (hi, lo) = wide_divide(@w_high(x), @w_low(x), @w_high(y), @w_low(y), rem)
+  let z = @w_join(hi, lo)
+  WgOk(if (a < 0@w) != (!rem && b < 0@w) { @w_wrapping_neg(z) } else { z })
+}
+pub fn @w_not(a: @W) -> @W { @w_join(@w_high(a) ^ -1, @w_low(a) ^ -1) }
+pub fn @w_and(a: @W, b: @W) -> @W { @w_join(@w_high(a) & @w_high(b), @w_low(a) & @w_low(b)) }
+pub fn @w_or(a: @W, b: @W) -> @W { @w_join(@w_high(a) | @w_high(b), @w_low(a) | @w_low(b)) }
+pub fn @w_xor(a: @W, b: @W) -> @W { @w_join(@w_high(a) ^ @w_high(b), @w_low(a) ^ @w_low(b)) }
+pub fn @w_shl(a: @W, k: Int) -> WgOr[@W] {
+  if k < 0 || k >= 128 { return overflowed() }
+  if k == 0 { return WgOk(a) }
+  let low = @w_low(a)
+  if k >= 64 { return WgOk(@w_join(intrinsic_int_shl(low, k - 64), 0)) }
+  WgOk(@w_join(intrinsic_int_shl(@w_high(a), k) | shift_right(low, 64 - k), intrinsic_int_shl(low, k)))
+}
+pub fn @w_shr(a: @W, k: Int) -> WgOr[@W] {
+  if k < 0 || k >= 128 { return overflowed() }
+  if k == 0 { return WgOk(a) }
+  let high = @w_high(a)
+  let shifted = if @S { intrinsic_int_shr(high, k & 63) } else { shift_right(high, k & 63) }
+  if k >= 64 { return WgOk(@w_join(if @S && high < 0 { -1 } else { 0 }, shifted)) }
+  WgOk(@w_join(shifted, shift_right(@w_low(a), k) | intrinsic_int_shl(high, 64 - k)))
+}
+pub fn @w_format(x: @W, spec: String, w: Int, p: Int) -> WgOr[String] {
+  let s = match format_spec(spec, w, p) { Some(s) => s, None => return format_error() }
+  if s.kind == "" || s.kind == "?" {
+    return if s.alternate { format_error() } else { format_padded(@w_to_string(x), s, 0) }
+  }
+  let radix = match s.kind { "x" | "X" => 16, "b" => 2, "o" => 8, _ => return format_error() }
+  let digits = @w_radix(x, radix)
+  let text = if s.kind == "X" { intrinsic_str_upper(digits) } else { digits }
+  if !s.alternate { return format_padded(text, s, 0) }
+  let prefix = "0" + intrinsic_str_lower(s.kind)
+  let full = if x < 0@w { "-" + prefix + slice(text, 1, text.byte_len()) } else { prefix + text }
+  format_padded(full, s, 2)
 }
 """

@@ -659,6 +659,16 @@ pub fn scientific_signatures() -> Array[(String, String)] {
   ]
 }
 
+// These tensor methods expand into ordinary Core calls before verification.
+// Only Wasm has a dedicated QR intrinsic. No new wire opcodes are needed.
+pub fn tensor_kernel(method: String, wasm: Bool) -> Bool {
+  match method {
+    "determinant" | "inverse" | "cholesky" | "lu" | "eigh" | "svd" => true,
+    "solve" | "least_squares" => !wasm,
+    _ => false,
+  }
+}
+
 // Dependent signatures include dimensions, tuple layouts and callback rows.
 pub fn scientific(name: String) -> Option[Int] {
   match name {

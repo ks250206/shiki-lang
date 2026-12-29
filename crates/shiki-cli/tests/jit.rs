@@ -176,6 +176,18 @@ fn fallible_main_matches_the_interpreter() {
     }
 }
 
+fn balanced(log: &str) {
+    let count = |key: &str| {
+        log.split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {log}"))
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert!(count("alloc_count=") > 0);
+    assert_eq!(count("alloc_count="), count("free_count="));
+}
+
 #[test]
 fn or_patterns_share_bindings_and_skip_the_arm_after_a_failed_guard() {
     let dir = tempdir().unwrap();
@@ -243,17 +255,6 @@ fn main() effects { Console } {
         ],
     );
     assert_eq!(jit.stdout, expected.stdout);
-    let balanced = |log: &str| {
-        let count = |key: &str| {
-            log.split_whitespace()
-                .find_map(|s| s.strip_prefix(key))
-                .unwrap()
-                .parse::<usize>()
-                .unwrap()
-        };
-        assert!(count("alloc_count=") > 0);
-        assert_eq!(count("alloc_count="), count("free_count="));
-    };
     balanced(&jit.stderr);
     let build = [
         "build",
@@ -450,6 +451,46 @@ fn stage2_env() -> Option<Option<String>> {
         std::env::var_os("SHIKI_TEST_STAGE2")
             .or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
             .map(|p| Some(fs::canonicalize(p).unwrap().to_str().unwrap().to_owned()))
+    }
+}
+
+#[test]
+fn tensor_linear_algebra_matches_and_releases_results() {
+    let Some(stage) = stage2_env() else { return };
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        include_str!("fixtures/tensor_linear.shiki"),
+    )
+    .unwrap();
+    let expected = shiki(
+        dir.path(),
+        &["run", "main.shiki", "--pipeline", "legacy"],
+        &[],
+    );
+    assert_eq!(expected.status, 0, "{}", expected.stderr);
+    assert!(expected.stdout.starts_with("11\n1\n"));
+    let mut env = vec![("SHIKI_NATIVE_COUNTS", "full")];
+    if let Some(stage) = stage.as_deref() {
+        env.push(("SHIKI_STAGE2_BIN", stage));
+    }
+    for target in ["native", "jit"] {
+        let out = shiki(
+            dir.path(),
+            &[
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+                "--pipeline",
+                "core",
+            ],
+            &env,
+        );
+        assert_eq!(out.status, 0, "{target}: {}", out.stderr);
+        assert_eq!(out.stdout, expected.stdout, "{target}");
+        assert_eq!(route(&out), ("run", target, "core", None));
+        balanced(&out.stderr);
     }
 }
 

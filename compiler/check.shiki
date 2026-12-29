@@ -581,7 +581,7 @@ fn callbacks_borrow_or_consume_outer_handles_by_contract() {
 
 @test
 fn consumption_counts_only_what_runs() {
-  let extra = "\n}\nenum Status { Good, Err(Int) }\nfn late(local once f: fn() -> Int, n: Int) -> Int { f() + n }\nlemma fn note(n: Int) ensures true {}\n@ghost fn positive(n: Int) -> Bool { n > 0 }\n"
+  let extra = "\n}\nenum Status { Good, Err(Int) }\nfn late(local once f: fn() -> Int, n: Int) -> Int { f() + n }\nlemma fn note(n: Int) ensures true {}\nghost fn positive(n: Int) -> Bool { n > 0 }\n"
   for (body, expected) in [
     // A callback runs after the later arguments.
     ("Ok(late(fn() { close(t) }, step(0)?))", "not consumed before `?`"),

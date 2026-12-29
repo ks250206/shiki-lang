@@ -289,6 +289,7 @@ impl Body<'_> {
             s.put([arg(s, 0), arg(s, 1), op]);
         };
         match i {
+            N::AdStopGradient => self.put([arg(self, 0)]),
             N::F64Bits => self.put([arg(self, 0), I64ReinterpretF64]),
             N::F64FromBits => self.put([arg(self, 0), F64ReinterpretI64]),
             N::F64Add => binary(self, F64Add),

@@ -1,0 +1,44 @@
+// Both words take part in arithmetic, order and hashing (#956).
+@derive(Eq, Hash, Ord)
+struct Pair { unsigned: U128, signed: I128 }
+const TOP: U128 = 340282366920938463463374607431768211455u128
+
+fn main() effects { Console } {
+  let a: U128 = U128.MAX
+  let b: U128 = a - 1u128
+  let c: U128 = a / 1000000007u128
+  let d: U128 = a % 1000000007u128
+  let e: U128 = 1u128 << 127u128
+  let si: I128 = I128.MIN
+  let sj: I128 = si + 10i128
+  println((a > b, c.to_string(), d.to_string(), e > 0u128, a.count_ones(), si < sj, sj.to_string()))
+  println(a)
+  println(format("{:#x} {:+} {:040}", si, a, sj))
+  println((a.to_f64().to_bits(), si.to_f64().to_bits(), c.to_f64().to_bits()))
+  println((a == TOP, a != b, b <= a, sj >= si, si.cmp(sj), a.cmp(b)))
+  println((c * 1000000007u128 + d, -sj, si / 3i128, si % 3i128, sj.div_euclid(-3i128), sj.rem_euclid(-3i128)))
+  println((~e, e | 1u128, a ^ e, b & 3u128, sj >> 63i128, si >> 127i128))
+  for n in [0u128, 1u128, 63u128, 64u128, 65u128, 127u128] {
+    println((c << n, a >> n, (1u128 << n).leading_zeros(), (1u128 << n).trailing_zeros()))
+  }
+  println((e.count_zeros(), e.bit(127), e.with_bit(127, false), sj.swap_bytes(), sj.rotate_right(63), e.rotate_left(1)))
+  println((a.checked_mul(2u128), si.checked_neg(), si.checked_rem(-1i128), a.wrapping_mul(a), si.saturating_sub(1i128), (-2i128).pow(7)))
+  let x: I128 = U64.MAX.into()
+  println((x, U128.from(2u8), I128.from(-3), x.to_u64(), U128.try_from(si), I128.try_from(a), Int.try_from(sj), U8.try_from(255u128)))
+  println((a.to_string_radix(16), a.to_string().parse[U128](), si.to_string().to_i128(), U128.default(), I128.MAX, U128.MIN))
+  let pair = Pair { unsigned: a, signed: si }
+  println((pair, Some(a), [sj, si], (c, d)))
+  println((pair == pair, pair.hash(), si.hash(), a.hash()))
+  let mut rows = [pair, pair]
+  rows[0].unsigned /= 3u128
+  rows[1].signed += 7i128
+  println((pair, rows))
+  println(([a, e, 0u128, e - 1u128, b].sorted(), [0i128, sj, -1i128, si, I128.MAX].sorted()))
+  println(Map.from([(e, si), (0u128, sj), (a, -1i128)]).insert(e, 1i128))
+  println(Set.new().insert(sj).insert(si).insert(sj))
+  println(([e, 1u128].iter().sum(), [2i128, -3i128].iter().product()))
+  println(match a { 340282366920938463463374607431768211455u128 => true, _ => false })
+  println(match 5u128 { 1u128..=7u128 => true, _ => false })
+  println((-2i128..<2i128).collect())
+  for i in 340282366920938463463374607431768211453u128..=TOP { println(i) }
+}

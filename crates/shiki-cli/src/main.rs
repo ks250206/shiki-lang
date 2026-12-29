@@ -3267,6 +3267,11 @@ fn load_snapshot(
     // retain the interpreter's built-in iterators and original type scope.
     #[cfg(not(target_family = "wasm"))]
     let prelude = prelude
+        // Derivatives return Result. Stage 0 native/JIT needs its ordinary
+        // prelude methods even when there are no collection operations.
+        || report.as_ref().is_some_and(|r| r.native)
+            && backend::differentiates(&inputs)
+            && ["unwrap", "unwrap_or", "unwrap_err", "unwrap_or_else", "is_ok", "is_err", "ok", "err", "expect"].iter().any(|name| mentions(name))
         || pipeline::native_core()
             && matches!(current_command(), "run" | "build")
             && mentions("flat_map");
@@ -3822,6 +3827,8 @@ fn execute(
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
         && !(export && target == Some("native"))
         && (export
+            || matches!(target, Some("native" | "jit"))
+                && numeric_methods::tensor_linear(&program, &checked)
             || has_numeric_imports()
                 && (target == Some("jit")
                     || pipeline::requested() == pipeline::Requested::Core
@@ -3833,6 +3840,16 @@ fn execute(
                     }))) {
         match backend::numeric_core(&diagnostics.original, &diagnostics.modules) {
             Ok(package) => Some(package),
+            // Let an automatic Native run try the ordinary runner when
+            // numeric lowering cannot handle another method in the program.
+            Err(d)
+                if cmd == "run"
+                    && target == Some("native")
+                    && pipeline::requested() != pipeline::Requested::Core
+                    && d.code == "SHK-B001" =>
+            {
+                None
+            }
             Err(d) => return emitted(d),
         }
     } else {

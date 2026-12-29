@@ -986,6 +986,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 imm = *bits as i64;
                 79
             }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::AdStopGradient, _) => 265,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Bits, _) => 60,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64FromBits, _) => 61,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Add, _) => 66,
@@ -1339,6 +1340,16 @@ impl<M: Module> Slots<'_, '_, M> {
             let dst = self.map.slot(i.result.id);
             self.site(i.result.span, dst, imm, &args, &data)?
         };
+        if matches!(op, 256 | 257) {
+            let payload = if op == 256 { i.result.id } else { args[1] };
+            if self
+                .regs
+                .get(&payload)
+                .is_some_and(|r| matches!(r.kind, 1 | 2 | 35 | 79))
+            {
+                return Ok(self.scalar_cell(site, op, args[0], payload, i.result.id));
+            }
+        }
         let mut code = op;
         if self.loans.contains(&i.result.id) {
             code |= BORROW;
@@ -1484,7 +1495,7 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     };
     // `show` prints these by kind, not by their private fields.
     if (matches!(name, "WgMap" | "WgSet" | "WgEnumSet" | "WgU64") && fields.len() == 1
-        || name == "WgEnumMap" && fields.len() == 2
+        || matches!(name, "WgEnumMap" | "WgI128" | "WgU128") && fields.len() == 2
         || name == "WgDeque" && matches!(fields.as_slice(), [root] if root.item.name == "root")
         || name == "WgKeyHeap" && fields.len() == 3
         || name == "WgIter")
@@ -2346,7 +2357,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let mode = match op {
                 AdGrad => 1,
                 AdValueAndGrad => 2,
-                AdHvp => 3,
+                AdHvp | AdSecondDerivative => 3,
                 _ => unreachable!(),
             };
             let start = s.raw_site(block.span, size, mode | result_flag, &params, &[])?;

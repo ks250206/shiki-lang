@@ -707,16 +707,16 @@ pub fn array_dedup_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> 
   out
 }
 
-// A key that is not equal to itself (NaN) is always distinct.
+// Total key ordering distinguishes signed zeros, including inside composite
+// keys. Use value equality and evaluate the key function once per item.
 pub fn array_unique_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> Array[T] effects { | e } {
-  let mut seen: WgTree[G, Bool] = WgEmpty
+  let mut keys: Array[G] = []
   let mut out: Array[T] = []
   for x in xs {
     let key = f(x)
-    let known = match tree_get(seen, key) { Some(_) => intrinsic_value_eq(key, key), None => false }
-    if !known {
+    if !array_contains(keys, key) {
+      keys = keys.push(key)
       out = out.push(x)
-      seen = tree_put(seen, key, true)
     }
   }
   out

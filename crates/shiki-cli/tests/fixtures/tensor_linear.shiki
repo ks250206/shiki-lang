@@ -1,0 +1,57 @@
+// Built-in tensor methods on the Core targets. Check factor orientation,
+// permutation, thin shapes and the solver's RHS layout independently.
+fn close(a: Array[F64], b: Array[F64]) {
+  assert a.len() == b.len()
+  for i in 0..<a.len() {
+    assert (a[i] - b[i]).abs() < 1.0e-11
+  }
+}
+
+fn main() effects { Console } {
+  let a = Tensor[F64, 2, 2]([4.0, 1.0, 1.0, 3.0])
+  println(a.determinant().unwrap().round())
+  println(a.solve(Tensor[F64, 2]([1.0, 2.0])).unwrap().sum().round())
+  let b = Tensor[F64, 3, 3]([0.0, 4.0, 1.0, 1.0, 0.0, 2.0, 1.0, 2.0, 0.0])
+  let (p, l, u) = b.lu().unwrap()
+  close(p.matmul(b).data(), l.matmul(u).data())
+  let eye = Tensor[F64, 3, 3]([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+  close(b.matmul(b.inverse().unwrap()).data(), eye.data())
+  close(b.solve(eye).unwrap().data(), b.inverse().unwrap().data())
+  let spd = Tensor[F64, 4, 4]([4.0, 1.0, 0.0, 0.0, 1.0, 3.0, 1.0, 0.0, 0.0, 1.0, 4.0, 1.0, 0.0, 0.0, 1.0, 3.0])
+  let root = spd.cholesky().unwrap()
+  close(root.matmul(root.transpose()).data(), spd.data())
+  let (w, v) = spd.eigh().unwrap()
+  let d = w.data()
+  let diag = Tensor[F64, 4, 4]([d[0], 0.0, 0.0, 0.0, 0.0, d[1], 0.0, 0.0, 0.0, 0.0, d[2], 0.0, 0.0, 0.0, 0.0, d[3]])
+  close(v.matmul(diag).matmul(v.transpose()).data(), spd.data())
+  let tall = Tensor[F64, 3, 2]([1.0, 0.0, 1.0, 1.0, 1.0, 2.0])
+  close(tall.least_squares(Tensor[F64, 3]([1.0, 3.0, 5.0])).unwrap().data(), [1.0, 2.0])
+  let rhs = Tensor[F64, 3, 2]([1.0, 3.0, 3.0, 2.0, 5.0, 1.0])
+  close(tall.least_squares(rhs).unwrap().data(), [1.0, 3.0, 2.0, -1.0])
+  let (left, s, right) = tall.svd().unwrap()
+  let sigma = Tensor[F64, 2, 2]([s.data()[0], 0.0, 0.0, s.data()[1]])
+  close(left.matmul(sigma).matmul(right).data(), tall.data())
+  let (wide_u, wide_s, wide_vt) = tall.transpose().svd().unwrap()
+  close(wide_s.data(), s.data())
+  close(wide_u.matmul(sigma).matmul(wide_vt).data(), tall.transpose().data())
+  let one = Tensor[F64, 1, 1]([4.0])
+  println(one.inverse().unwrap().data()[0])
+  println(one.cholesky().unwrap().data()[0])
+  let singular = Tensor[F64, 2, 2]([1.0, 2.0, 2.0, 4.0])
+  println(singular.determinant())
+  println(singular.lu())
+  println(singular.inverse())
+  println(singular.solve(a))
+  println(singular.least_squares(a))
+  println(singular.cholesky())
+  println(b.eigh())
+  let bad = Tensor[F64, 2, 2]([0.0 / 0.0, 0.0, 0.0, 1.0])
+  println(bad.determinant())
+  println(bad.lu())
+  println(bad.inverse())
+  println(bad.cholesky())
+  println(bad.eigh())
+  println(bad.svd())
+  println(a.solve(bad))
+  println(bad.least_squares(a))
+}

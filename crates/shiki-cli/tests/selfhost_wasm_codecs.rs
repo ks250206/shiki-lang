@@ -117,7 +117,7 @@ fn reference(dir: &Path, file: &str, code: i32) -> Seen {
     expected
 }
 
-/// Run a program on a Wasm target or on `native`.
+/// Run a program on a Wasm target, the JIT or a native executable.
 fn execute(dir: &Path, file: &str, target: &str) -> Seen {
     if target != "native" {
         return seen(&shiki(compiler(), dir, &["run", file, "--target", target]));
@@ -160,27 +160,7 @@ fn arithmetic_nan_bits_and_json() {
     let expected = reference(dir, file, 0);
     assert_eq!(expected.1.matches("9221120237041090560\n").count(), 3);
     assert!(expected.1.contains("expected finite number or boolean"));
-    // The CLI's JIT frontend leaves Json.encode as an unsupported dynamic
-    // intrinsic. Run the same statically expanded codec as the native object.
-    let request = shiki(
-        compiler(),
-        dir,
-        &["build", file, "--target", "native", "--emit", "core-json"],
-    );
-    assert!(request.status.success(), "{request:?}");
-    let mut input: serde_json::Value = serde_json::from_slice(&request.stdout).unwrap();
-    let mut core = serde_json::from_value(input["core"].take()).unwrap();
-    let verified =
-        shiki_interpreter::ir::opt::verify_native(&mut core, &Default::default()).unwrap();
-    let jit = shiki_interpreter::native_codegen::jit::compile_verified(&verified).unwrap();
-    let main = jit
-        .function("main")
-        .or_else(|| jit.function("@::main"))
-        .unwrap();
-    let mut out = vec![];
-    jit.call_uncounted(main, None, Some(&mut out)).unwrap();
-    assert_eq!(out, expected.1.as_bytes());
-    for target in ["native", "wasm", "wasm-gc"] {
+    for target in ["native", "jit", "wasm", "wasm-gc"] {
         if !target.starts_with("wasm") || runs(target) {
             assert_eq!(execute(dir, file, target), expected, "{target}");
         }
@@ -717,5 +697,164 @@ fn direct_wasm_never_binary_layout_and_plot() {
             String::from_utf8_lossy(&out.stderr).contains("SHK-B001"),
             "{target}: {out:?}"
         );
+    }
+}
+
+#[test]
+fn stdlib_codecs_in_science_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["eis", "safetensors"] {
+        let file = format!("{name}.shiki");
+        fs::copy(
+            crate_dir().join("../../tests/native-std").join(&file),
+            dir.path().join(&file),
+        )
+        .unwrap();
+        let expected = reference(dir.path(), &file, 0);
+        each(&["native", "wasm-gc", "wasm", "wasip2"], |target| {
+            if *target != "native" && !runs(target) {
+                return;
+            }
+            if name == "safetensors" && matches!(*target, "wasm" | "wasip2") && !providers() {
+                return;
+            }
+            assert_eq!(
+                execute(dir.path(), &file, target),
+                expected,
+                "{name} on {target}"
+            );
+        });
+    }
+}
+
+// Check the Wasm helpers used by the two modules against the interpreter,
+// including invalid circuits, shape limits, seeded weights and batch norm.
+#[test]
+fn science_prelude_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = "validation.shiki";
+    fs::write(
+        dir.path().join(file),
+        r#"fn main() effects { Console } {
+  let specs = [1,0,2,2,0, 2,0,1,1,0, 9,0,0,0,0, 3,0,0,0,0, 4,2,0,0,0, 8,0,0,0,0]
+  let w = Cnn.initialize(64, [1,4,4], specs, 42).unwrap()
+  println(w)
+  println(Cnn.validate(64, [1,4,4], specs, w))
+  println(Cnn.validate(64, [1,4,4], specs, []))
+  println(Cnn.validate(64, [1,4,4], [9,0,0,0,0], [1.0,0.0,0.0,-1.0]))
+  println(Cnn.initialize(64, [1,4,4], specs, 0))
+  println(Cnn.initialize(64, [1,4,4], [0,1,5,1,0], 42))
+  println(Cnn.initialize(4, [1,4,4], specs, 42))
+  println(Eis.impedance([0,0,6], [2.0,2.0], 1.0))
+  println(Eis.impedance([0,1,5], [2.0,0.001], 100.0))
+  let (re, im) = Eis.impedance([2,3,6,4,5], [0.001,1.0,0.5,1.0], 1.0).unwrap()
+  assert (re - 0.39901382997278195).abs() <= 1e-12
+  assert (im + 0.39258913916882904).abs() <= 1e-12
+  println(Eis.impedance([3], [2.0,1.1], 100.0))
+  println(Eis.impedance([5], [2.0], 100.0))
+}"#,
+    )
+    .unwrap();
+    let expected = reference(dir.path(), file, 0);
+    each(&TARGETS, |target| {
+        if runs(target) {
+            assert_eq!(execute(dir.path(), file, target), expected, "{target}");
+        }
+    });
+}
+
+#[test]
+fn jit_static_codecs_and_facades() {
+    let dir = tempfile::tempdir().unwrap();
+    for source in [
+        r#"import std.template
+import std.serde
+import std.vector as vec
+struct Row { a: Int, b: String }
+fn main() effects { Console } {
+  let r = Row { a: 1, b: "x" }
+  let j: Row = Json.decode(Json.encode(r).unwrap()).unwrap()
+  let c: Array[Row] = Csv.decode(Csv.encode([r]).unwrap()).unwrap()
+  println((j, c))
+  let ctx = serde.Object([("name", serde.Text("<Alice>"))])
+  println(template.render_html("Hi {{name}}", ctx))
+  let idx = vec.index(2, vec.Metric.Cosine).unwrap().add("a", [1.0, 0.0]).unwrap()
+  println(idx.to_json().is_ok())
+}"#,
+        r#"import std.sparse
+import std.learn
+import std.email
+import std.jwt
+import std.otp
+import std.schema
+fn main() effects { Console } {
+  let a = sparse.coo(2, 2, [0, 1], [0, 1], [2.0, 2.0]).unwrap()
+  println(sparse.mul(a, [1.0, 3.0]))
+  println(learn.kmeans([[0.0], [1.0]], learn.kmeans_options(2, 42)).is_ok())
+  println(email.is_valid_address("a@b.com"))
+  println(jwt.decode_header("bad").is_err())
+  println(otp.to_base32([65, 66]))
+  println(schema.ValidationError { path: "$", message: "expected integer" })
+}"#,
+    ] {
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let expected = reference(dir.path(), "main.shiki", 0);
+        assert_eq!(execute(dir.path(), "main.shiki", "jit"), expected);
+    }
+}
+
+// These calls must reach the JIT's provider check. Rejecting an unexpanded
+// codec or an unresolved stdlib intrinsic would hide a frontend regression.
+#[test]
+fn jit_specializes_before_checking_provider_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    for source in [
+        "struct Row { n: Int }\nfn main() effects { Console } { println(Toml.encode(Row { n: 1 })) }",
+        "struct Row { n: Int }\nfn main() effects { Console } { println(Yaml.encode(Row { n: 1 })) }",
+        r#"import std.schema
+fn main() effects { Console } { println(schema.validate_json("{}", "42")) }"#,
+    ] {
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let out = execute(dir.path(), "main.shiki", "jit");
+        if out.0 == Some(0) {
+            assert_eq!(out, reference(dir.path(), "main.shiki", 0));
+        } else {
+            assert!(
+                out.1.is_empty() && out.2.contains("core_unsupported: provider call"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jit_digest_packets_and_ids_match_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = crate_dir().join("../../tests/native-std/ids.shiki");
+    fs::copy(ids, dir.path().join("ids.shiki")).unwrap();
+    fs::write(
+        dir.path().join("digests.shiki"),
+        r#"import std.uuid
+import std.hash
+fn main() effects { Console } {
+  let ns = uuid.namespace_url()
+  let url = "https://example.com/users/42"
+  println(uuid.v3_text(ns, url).unwrap().to_string())
+  println(uuid.v5_text(ns, url).unwrap().to_string())
+  let data = [1, 2, 3]
+  println(hash.md5(data).unwrap())
+  println(hash.sha1(data).unwrap())
+  println(hash.blake3(data).unwrap())
+  let h = hash.hasher(hash.Sha1).update([1]).unwrap().update([2, 3]).unwrap()
+  println((h.len(), h.finish_hex().unwrap()))
+  let key = [0, 128, 255]
+  let tag = hash.hmac(hash.Sha256, key, data).unwrap()
+  println((tag, hash.hmac_verify(hash.Sha256, key, data, tag).unwrap()))
+}"#,
+    )
+    .unwrap();
+    for file in ["digests.shiki", "ids.shiki"] {
+        let expected = reference(dir.path(), file, 0);
+        assert_eq!(execute(dir.path(), file, "jit"), expected, "{file}");
     }
 }

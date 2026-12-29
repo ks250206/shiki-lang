@@ -700,7 +700,194 @@ try {
 }
 
 #[test]
-fn unsupported_async_and_host_handlers_route_cleanly_without_miscompilation() {
+fn stage2_cells_and_tasks_compose_with_effects_and_oneshot() {
+    if !has_stage2() {
+        return;
+    }
+    assert_parity(
+        "cell_group",
+        r#"
+effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+effect group Both[T] = { Store[T], Console }
+fn step(delta: Int) -> Int effects { Both[Int] } {
+  Store[Int].put(Store[Int].get() + delta)
+  Store[Int].get()
+}
+fn main() effects { Console, State } {
+  let c = Cell.new(10)
+  let o = Oneshot(5)
+  let d = o.take()
+  let r = Store[Int].handle(fn() effects { Both[Int] } { step(d) },
+    { get: fn() effects { State } { c.get() }, put: fn(v: Int) effects { State } { c.set(v) } })
+  let prev = c.replace(20)
+  c.update(fn(x: Int) { x + prev })
+  println((r, c.get()))
+}
+"#,
+        false,
+    );
+    assert_parity(
+        "empty_cell",
+        r#"
+fn main() effects { Console, State } {
+  let c = Cell.new(5)
+  defer { println(c.get()) }
+  defer { c.set(7) }
+  defer { println(c.get()); println("unreachable") }
+  defer { println(c.replace(8)); println("unreachable") }
+  c.update(fn(x: Int) { 1 / (x - 5) })
+}
+"#,
+        false,
+    );
+    assert_parity(
+        "nested_async",
+        r#"
+async fn add1(x: Int) -> Int effects { Async } { x + 1 }
+async fn twice(x: Int) -> Int effects { Async } { await add1(await add1(x)) }
+async fn main() effects { Async, Console } {
+  let o = Oneshot(40)
+  println(await twice(o.take()))
+}
+"#,
+        false,
+    );
+    assert_parity(
+        "async_error",
+        r#"
+async fn failure() -> Result[Int, String] effects { Async } { Err("lost") }
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await failure()?)
+  Ok(())
+}
+"#,
+        true,
+    );
+}
+
+#[test]
+fn core_cell_push_grows_linearly_and_preserves_snapshots() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"
+pub fn grow(n: Int) -> (Int, Int, Int) effects { State } {
+  let c = Cell.new([])
+  for i in 0..<n { c.update(fn(xs: Array[Int]) { xs.push(i) }) }
+  let alias = c.get()
+  c.update(fn(xs: Array[Int]) { xs.push(99) })
+  (alias.len(), c.get().len(), c.get()[n])
+}
+
+pub fn snapshots() -> (Array[Int], Array[Int], Array[Int]) effects { State } {
+  let initial = [1]
+  let c = Cell.new(initial)
+  c.update(fn(xs: Array[Int]) { xs.push(2) })
+  let saved = c.replace(initial)
+  c.update(fn(xs: Array[Int]) { xs.push(3) })
+  c.set(saved)
+  c.update(fn(xs: Array[Int]) { xs.push(4) })
+  (initial, saved, c.get())
+}
+"#,
+    )
+    .unwrap();
+    build_js_core(dir, stage2_bin().as_deref(), "core", "grow.mjs");
+    let output = Command::new("node")
+        .current_dir(dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+import { grow, snapshots } from './grow.mjs';
+assert.deepEqual(snapshots(), [[1n], [1n, 2n], [1n, 2n, 4n]]);
+// Bound the work of both spread and slice copies independently of CPU speed.
+// The snapshot at the end should cost at most one additional full copy.
+const n = 80000;
+let copied = 0;
+const iter = Array.prototype[Symbol.iterator], slice = Array.prototype.slice;
+function count(xs) {
+  if (xs.length >= 64 && (copied += xs.length) > 4 * n)
+    throw new Error('repeated full array copies in Cell.update');
+}
+Array.prototype[Symbol.iterator] = function() { count(this); return iter.call(this); };
+Array.prototype.slice = function(...args) { count(this); return slice.apply(this, args); };
+try {
+  assert.deepEqual(grow(n), [BigInt(n), BigInt(n + 1), 99n]);
+} finally {
+  Array.prototype[Symbol.iterator] = iter;
+  Array.prototype.slice = slice;
+}
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn async_exports_drive_independent_core_frames() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"
+pub async fn nap(ms: Int) -> Result[Unit, String] effects { Async, Clock } {
+  await Task.sleep(ms)
+}
+pub async fn next(x: Int) -> Int effects { Async, Clock } {
+  let _ = await Task.sleep(1)
+  x + 1
+}
+pub async fn plain(x: Int) -> Int effects { Async } { x }
+pub async fn tasks() -> Array[Int] effects { Async, Clock } {
+  let o = Oneshot(40)
+  let (a, b) = await Task.zip(next(o.take()), plain(8))
+  let (i, v) = await Task.select(plain(a), next(b))
+  let xs = await Task.all([a, b, i, v], 2, next)
+  let ys = await Task.join(next(xs[0]), next(xs[1]))
+  xs.concat(ys)
+}
+"#,
+    )
+    .unwrap();
+    build_js_core(dir, stage2_bin().as_deref(), "core", "jobs.mjs");
+    let output = Command::new("node")
+        .current_dir(dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+import { nap, next, plain, tasks } from './jobs.mjs';
+assert.deepEqual(await nap(1n, {timeout_ms: 20000}), {tag: 'Ok', value: undefined});
+assert.match((await nap(20001n, {timeout_ms: 20000})).error, /20 seconds/);
+assert.match((await nap(20001n)).error, /10 seconds/);
+await assert.rejects(nap(1n, {timeout_ms: 0}), TypeError);
+await assert.rejects(plain(3n, {timeout_ms: 20000}), TypeError);
+assert(plain(3n) instanceof Promise);
+assert.deepEqual(await tasks(), [42n, 9n, 1n, 42n, 43n, 10n]);
+assert.deepEqual(await Promise.all([next(5n), next(7n)]), [6n, 8n]);
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn async_and_host_handlers_route_cleanly_without_miscompilation() {
     let async_effect = r#"
 effect Ask(x: Int) -> Int
 
@@ -731,11 +918,15 @@ fn main() effects { Console } {
         ("async_with_user_effect", async_effect),
         ("console_capture_with_user_effect", host_console),
     ] {
+        if name == "async_with_user_effect" && has_stage2() {
+            assert_parity(name, source, false);
+            continue;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         fs::write(dir.join("main.shiki"), source).unwrap();
 
-        // `--pipeline core` must refuse with SHK-B001 and publish nothing.
+        // Stage 0 async and host handlers still require the legacy backend.
         let core_out = dir.join("refused.mjs");
         let core_trace = dir.join("core.jsonl");
         let core_build = shiki_cmd(dir, stage.as_deref())

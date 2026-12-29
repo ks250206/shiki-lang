@@ -238,6 +238,55 @@ pub fn compile_verified_with_opt(
     )
 }
 
+/// The exchange lives in std.wire, shared by all domains. Trace only the
+/// rejected facade's callers back to the boundary with user code.
+fn provider_site(program: &ir::Program<ir::core::Function>, domain: &str) -> Option<Span> {
+    use ir::core::{Callee, Op};
+    let mut callers = vec![Vec::new(); program.functions.len()];
+    let mut pending = Vec::new();
+    let mut seen = vec![false; program.functions.len()];
+    let std_files: std::collections::BTreeMap<_, _> = program
+        .modules
+        .iter()
+        .filter(|m| m.name.starts_with("std."))
+        .map(|m| (m.span.file, m.name.as_str()))
+        .collect();
+    for (id, f) in program.functions.iter().enumerate() {
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            let span = i.result.span;
+            match &i.op {
+                Op::Text(text)
+                    if text == domain
+                        && std_files.get(&span.file).is_some_and(|m| {
+                            *m != "std.wire" && (domain != "pattern" || *m == "std.regex")
+                        }) =>
+                {
+                    pending.push(id)
+                }
+                Op::Call {
+                    target: Callee::Direct(callee),
+                    ..
+                } => callers[callee.0].push((id, span)),
+                _ => {}
+            }
+        }
+    }
+    let mut sites = Vec::new();
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut seen[id], true) {
+            continue;
+        }
+        for &(caller, span) in &callers[id] {
+            if std_files.contains_key(&span.file) {
+                pending.push(caller);
+            } else {
+                sites.push(span);
+            }
+        }
+    }
+    sites.into_iter().min_by_key(|s| (s.file, s.start))
+}
+
 fn compile_verified_internal(
     verified: &ir::Verified<'_>,
     config: NativeOptConfig,
@@ -257,21 +306,22 @@ fn compile_verified_internal(
             feature: "extern C requires native AOT",
         }));
     }
-    if let Some(span) = verified.program().provider_call()
-        && {
-            let domains = verified.program().provider_domains();
-            domains.is_empty()
-                || domains.iter().any(|d| match *d {
-                    "binary" | "compress" | "exact" | "raster" | "science" => false,
-                    "pattern" => !matches!(providers, Providers::Interpreter),
-                    _ => true,
-                })
+    let program = verified.program();
+    if let Some(span) = program.provider_call() {
+        let domains = program.provider_domains();
+        let blocked = domains.iter().copied().find(|d| match *d {
+            "binary" | "compress" | "exact" | "raster" | "science" => false,
+            "pattern" => !matches!(providers, Providers::Interpreter),
+            _ => true,
+        });
+        if domains.is_empty() || blocked.is_some() {
+            return Err(Rejection::Unsupported(Unsupported {
+                span: blocked
+                    .and_then(|d| provider_site(program, d))
+                    .unwrap_or(span),
+                feature: "provider call",
+            }));
         }
-    {
-        return Err(Rejection::Unsupported(Unsupported {
-            span,
-            feature: "provider call",
-        }));
     }
     let lowered = Instant::now();
     let mut builder = JITBuilder::with_flags(

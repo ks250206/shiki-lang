@@ -1242,6 +1242,23 @@ static int64_t rt_number(Counts *counts, U op, int64_t x, int64_t y, int64_t cmp
 
 #endif
 
+/* The tensor descriptor starts with "Tensor[<dtype>,". Half formats
+   use the scalar conversion opcodes, including in the bootstrap runtime. */
+enum { REAL_F64 = 0, REAL_F32 = 1, REAL_F16 = 63, REAL_BF16 = 64 };
+static int tensor_format(const char *name) {
+  if (name[7] == 'B') return REAL_BF16;
+  if (name[8] == '1') return REAL_F16;
+  return name[8] == '3' ? REAL_F32 : REAL_F64;
+}
+
+static double round_half(double x, int format) {
+  int64_t bits;
+  memcpy(&bits, &x, sizeof bits);
+  bits = rt_number(NULL, format, bits, 0, 0, NULL, 0);
+  memcpy(&x, &bits, sizeof x);
+  return x;
+}
+
 /* Whether `a` lies halfway between two decimals of `i` + 1 digits and
    printf, which rounds a tie to even, took the smaller one. */
 static int decimal_tie(double a, int i) {
@@ -1255,7 +1272,7 @@ static int decimal_tie(double a, int i) {
 
 /* Find the first precision that round-trips, then expand the exponent.
    The longest finite binary64 spelling fits in the caller's 384 bytes. */
-static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int single, int debug) {
+static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int format, int debug) {
   double a;
   memcpy(&a, &bits, 8);
   if (cap < 384) return 0;
@@ -1267,7 +1284,10 @@ static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int sin
   char text[40];
   for (int i = 0; i <= 16; ++i) {
     snprintf(text, sizeof text, "%.*e", i, a);
-    if (!single) {
+    if (format == REAL_F16 || format == REAL_BF16) {
+      // Dtype::shortest tests successive significant digits on the target grid.
+      if (round_half(strtod(text, NULL), format) == a) break;
+    } else if (format == REAL_F64) {
       int fits = strtod(text, NULL) == a;
       // The gap above a power of two is twice the gap below, so the next
       // decimal up can read back as `a` when the nearest one does not. Rust

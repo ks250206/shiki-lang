@@ -62,7 +62,7 @@ Core では、`local` の関数値を**呼ぶこと**は脱出ではない。`co
 - `linear` 型がトレイトの既定本体のメソッドを `self: Self` で継承して呼ぶときは、`Self` を `linear` として既定本体を検査し直す。既定本体が `self` を消費しなければ、呼び出し側で `SHK-T013` とする。別の既定本体から呼ばれるメソッドは、実装側で上書きされていても既定本体のほうを検査する。
 - **トレイトの実装**: `impl[T] Gone for W[T]` のメソッドは、どの書き方で呼んでも（`w.gone()`、`Gone.gone(w)`、`T: Gone` の境界を通した呼び出し）、固有メソッドと同じく `T` を `linear`・アフィンとして本体を検査し直す。境界を通した呼び出しは、本体が実際に呼ぶメソッドだけを具体型の実装で検査する。メソッド自身の型引数は、実装が分からない場合（抽象型）も含めてコピー可能でなければならない。
 - **`?.`**: 受信側を 1 回だけ評価し、`None` のときは引数を評価しないものとして検査する。受信側が `linear` を含むときは、`None` の経路で消費されないので拒否する。
-- **消去される式**: `lemma` の呼び出しと、量化子か `@ghost` 関数を含む `assert` は Core へ落とさない（[ADR 0089](0089-structural-induction-and-lemmas.md)）。判定は `resolve.erased` と `resolve.is_ghost` を検査と `lower` で共有する。その中では値を読めるが、`linear` の消費と `local once` の呼び出しは拒否し、`return`・`?`・`panic` は起きないものとする。
+- **消去される式**: `lemma` の呼び出しと、量化子か `ghost fn` で宣言した関数を含む `assert` は Core へ落とさない（[ADR 0089](0089-structural-induction-and-lemmas.md)）。判定は `resolve.erased` と `resolve.is_ghost` を検査と `lower` で共有する。その中では値を読めるが、`linear` の消費と `local once` の呼び出しは拒否し、`return`・`?`・`panic` は起きないものとする。
 - `@derive` は、コピーできない型なので `SHK-T007` とする。
 
 ### 4. 脱出の種類ごとの厳密 1 回の追跡

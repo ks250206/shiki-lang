@@ -673,12 +673,63 @@ fn positions_in_bounds(case: &Case, map: &str) {
 fn js(case: &Case, dir: &Path, ours: &str, prefix: &str) -> &'static str {
     let rust = dir.join("rust");
     let entry = case.files[0].0;
-    let built = rust_backend()
-        .args(["build", entry, "--target", "js", "--pipeline", "core", "-o"])
-        .arg("out.mjs")
-        .current_dir(&rust)
-        .output()
-        .unwrap();
+    let build = |pipeline: &str| {
+        rust_backend()
+            .args([
+                "build",
+                entry,
+                "--target",
+                "js",
+                "--pipeline",
+                pipeline,
+                "-o",
+            ])
+            .arg("out.mjs")
+            .current_dir(&rust)
+            .output()
+            .unwrap()
+    };
+    let built = build("core");
+    // Stage 2 Core supports Task.sleep. Stage 0 still needs the legacy
+    // emitter to supply an independent executable and source map.
+    let built = if case.name == "sleep_loop" {
+        assert!(!built.status.success(), "{built:?}");
+        assert!(text(&built.stderr).contains("core_unsupported: async function"));
+        build("legacy")
+    } else {
+        built
+    };
+    // Stage 2 lowers basic F64 arithmetic and async functions. It reaches
+    // the first unsupported intrinsic or channel operation later than Stage 0.
+    let later = match case.name {
+        "floats" => Some(("107:123", "bootstrap numeric intrinsic")),
+        "join" => Some(("212:232", "non-Console operation")),
+        "revoked" => Some(("146:167", "non-Console operation")),
+        "select" => Some(("78:105", "non-Console operation")),
+        "handoff" => Some(("131:152", "non-Console operation")),
+        _ => None,
+    };
+    if let Some((span, feature)) = later {
+        assert_eq!(
+            ours.trim_end(),
+            format!("! SHK-B001 0:{span} unsupported on the js target: {feature}"),
+            "{}",
+            case.name
+        );
+        let (pos, reason) = if case.name == "floats" {
+            ("3:11", "bootstrap numeric intrinsic")
+        } else {
+            ("1:10", "async function")
+        };
+        let error = text(&built.stderr);
+        assert!(
+            !built.status.success()
+                && error.starts_with(&format!("{entry}:{pos}: error[SHK-B001]"))
+                && error.contains(&format!("core_unsupported: {reason}")),
+            "{error}"
+        );
+        return "rejected";
+    }
     if ours.starts_with('!') {
         same_rejection(case, ours, &built, "js");
         return "rejected";
@@ -890,7 +941,7 @@ fn differential() {
         let js = js(case, &root, &js_out, &prefix);
         let wasm = wasm(case, &root, &runner, &wasm_out);
         if case.name == "sleep_loop" {
-            assert_eq!(js, "rejected");
+            assert_eq!(js, "identical");
             assert_eq!(wasm, "identical");
         }
         if case.name == "chain_dyn" {
