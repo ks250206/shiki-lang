@@ -2338,3 +2338,58 @@ fn unified_cli() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn native_driver_precedence() {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    with_native_routes_stage(|dir, stage| {
+        fs::write(dir.join("main.shiki"), "fn main() {}").unwrap();
+        let driver = dir.join("driver");
+        let marker = dir.join("driver.called");
+        fs::write(&driver, "#!/bin/sh\ntouch \"$0.called\"\nexec cc \"$@\"\n").unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        let build = |cc: &std::path::Path, extra: &[&str]| {
+            let mut cmd = Command::new(RUST);
+            cmd.env_remove("SHIKI_STAGE2_BIN");
+            if let Some(stage) = stage {
+                cmd.env("SHIKI_STAGE2_BIN", stage);
+            }
+            cmd.current_dir(dir)
+                .env("SHIKI_CACHE_DIR", dir.join("cache"))
+                .env("CC", cc)
+                .args([
+                    "build",
+                    "main.shiki",
+                    "--target",
+                    "native",
+                    "--pipeline",
+                    "core",
+                    "-o",
+                    "out",
+                ])
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let out = build(Path::new("   "), &[]);
+        assert!(out.status.success(), "{out:?}");
+        let invalid = Path::new(std::ffi::OsStr::from_bytes(b"cc\xff"));
+        let out = build(invalid, &[]);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("CC must be valid UTF-8"),
+            "{out:?}"
+        );
+        let missing = dir.join("missing-driver");
+        assert!(!build(&missing, &[]).status.success());
+        let out = build(&driver, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(marker.exists());
+        fs::remove_file(&marker).unwrap();
+        let out = build(&driver, &["--cc", "cc"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!marker.exists());
+    });
+}

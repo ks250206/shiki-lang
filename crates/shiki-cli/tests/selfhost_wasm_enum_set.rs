@@ -129,3 +129,56 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+fn enum_set_json_round_trip() {
+    assert_eq!(
+        compare(
+            r#"enum Perm { Read, Write, Exec }
+struct Config { flags: EnumSet[Perm] }
+fn main() effects { Console } {
+  let empty: EnumSet[Perm] = EnumSet.empty()
+  println(Json.encode(empty).unwrap())
+  println(Json.encode(EnumSet.single(Perm.Read)).unwrap())
+  let flags = EnumSet.single(Perm.Exec).insert(Perm.Read)
+  let text = Json.encode(Config { flags }).unwrap()
+  println(text)
+  let decoded: Config = Json.decode(text).unwrap()
+  println(decoded.flags == flags)
+  let repeated: EnumSet[Perm] = Json.decode("[\"Read\",\"Read\"]").unwrap()
+  println(repeated.len())
+  let invalid: Result[EnumSet[Perm], String] = Json.decode("[\"Missing\"]")
+  println(invalid.is_err())
+}"#
+        ),
+        "[]\n[\"Read\"]\n{\"flags\":[\"Read\",\"Exec\"]}\ntrue\n1\ntrue\n",
+    );
+}
+
+#[test]
+fn enum_set_document_round_trip() {
+    let target = wasm::root().join("target");
+    let archive = if cfg!(target_env = "msvc") {
+        "shiki_providers.lib"
+    } else {
+        "libshiki_providers.a"
+    };
+    if !target.join("release").join(archive).is_file()
+        || !target
+            .join("wasm32-wasip1/release/shiki_providers.wasm")
+            .is_file()
+    {
+        eprintln!("TOML and YAML require native and WASI providers");
+        return;
+    }
+    compare(
+        r#"enum Perm { Read, Write, Exec }
+struct Config { flags: EnumSet[Perm] }
+fn main() effects { Console } {
+  let c = Config { flags: EnumSet.single(Perm.Exec).insert(Perm.Read) }
+  let t: Config = Toml.decode(Toml.encode(c).unwrap()).unwrap()
+  let y: Config = Yaml.decode(Yaml.encode(c).unwrap()).unwrap()
+  println((t.flags.to_array(), y.flags.to_array()))
+}"#,
+    );
+}

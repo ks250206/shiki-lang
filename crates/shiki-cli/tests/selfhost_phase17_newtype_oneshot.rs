@@ -1044,3 +1044,66 @@ fn pub_pkg_affine_newtype_visibility_across_packages() {
     assert!(!bad.status.success(), "expected pub(pkg) SHK-N004");
     assert!(stderr(&bad).contains("SHK-N004"), "{}", stderr(&bad));
 }
+
+#[test]
+fn js_exports_ignore_synthetic_ownership_constructors() {
+    let Some(stage) = stage2_bin() else { return };
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path();
+    for (decl, name) in [
+        ("affine newtype Tok = Int", "Tok"),
+        ("linear newtype Tok = Int", "Tok"),
+        ("linear newtype Token[T] = T", "Token"),
+    ] {
+        fs::write(
+            dir.join("main.shiki"),
+            format!(
+                "pub {decl}\nfn main() effects {{ Console }} {{ println({name}(42).value()) }}"
+            ),
+        )
+        .unwrap();
+        let out = run_stage2(
+            dir,
+            &stage,
+            &[
+                "build",
+                "main.shiki",
+                "--target",
+                "js",
+                "--pipeline",
+                "core",
+                "-o",
+                "out.mjs",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let run = Command::new("node")
+            .current_dir(dir)
+            .arg("out.mjs")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(run.stdout, b"42\n");
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        "pub fn identity[T](x: T) -> T { x }\nfn main() {}",
+    )
+    .unwrap();
+    let out = run_stage2(
+        dir,
+        &stage,
+        &[
+            "build",
+            "main.shiki",
+            "--target",
+            "js",
+            "--bindings",
+            "typescript",
+            "-o",
+            "typed.mjs",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("generic export"), "{out:?}");
+}

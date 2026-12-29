@@ -259,6 +259,8 @@ fn main() effects { Console } {
 
 ペイロードを持たない列挙型の全列挙子をキーにする全列挙子マップ `EnumMap[E, T]` やビットセット集合 `EnumSet[E]`、および構造体の配列をフィールドごとの列配列で保持する `Soa[T]` については、[Map・Set、優先度付きキューと両端キュー](../../next/collections/) を参照してください。
 
+`--target native --pipeline core` でも、JSON・TOML・YAML では `EnumSet[E]` 型のフィールドを列挙子名の配列に変換します。配列の要素は列挙子の宣言順に並びます。
+
 ## 外部パッケージで双方向コーデックを作る
 
 Stage 2 を使い、ライブラリの同じモジュールに公開トレイトとテンプレートを定義します。基本型とコンテナには通常の実装を書きます。[小さな CBOR ライブラリ](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/derive_cbor/lib.shiki) は `Int`、`Option[A]`、`Array[A]` に対応します。[利用側](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/derive_cbor/main.shiki) はトレイトと総称関数を取り込みます。

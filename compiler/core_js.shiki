@@ -1066,6 +1066,11 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
     if hir.is_ghost(f.function) || (f.decl.file != 0 && name != "main") || !(name == "main" || public && !name.contains("@")) {
       continue
     }
+    // A newtype and its generated constructor share the declaration span.
+    // An affine constructor is not an authored public JS function.
+    if let Some(r) = pkg.g.records.get(full) {
+      if r.source.affine && r.source.name.span == f.function.signature.name.span { continue }
+    }
     let span = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
     let mut found = -1
     for (i, g) in p.functions.iter().enumerate() {

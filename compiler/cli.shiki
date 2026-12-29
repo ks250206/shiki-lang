@@ -170,8 +170,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     }
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
-    let jit_exact = providers == "jit" && key == "std.exact"
-    let facade = if providers != "" && providers != "jit" { providers } else if jit_exact || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
     if bundled && source == "" { continue }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
@@ -712,7 +711,7 @@ fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> Stri
 // WebGPU uses native lowering but keeps the destination's text limit,
 // both for numeric programs and when a missing helper triggers a retry.
 fn command_prelude(shared: String, sources: Array[(String, String)], backend: String) -> String {
-  if backend == "native" || backend == "js" { shared + enum_collection_prelude(sources, backend != "js") } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+  if backend == "native" || backend == "jit" || backend == "js" { shared + enum_collection_prelude(sources, backend != "js") } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
 }
 
 pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
@@ -868,7 +867,9 @@ fn without(text: String, own: String) -> String {
 // then the functions of these targets, which replace those of the same name.
 pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)], wasi: Bool, whole: Bool) -> (String, String) {
   let enums = enum_collection_prelude(sources, true)
-  let own = compute_prelude.source(sources, wasi) + enums + if enums.contains("WgEnumMap") { compute_collections.ENUM_MAP_TEXT } else { "" }
+  let mut own = compute_prelude.source(sources, wasi) + enums + if enums.contains("WgEnumMap") { compute_collections.ENUM_MAP_TEXT } else { "" }
+  if sources.iter().any(fn(f: (String, String)) { f.1.contains("Eis.impedance") }) { own += "\n" + lower.EIS_PRELUDE }
+  if sources.iter().any(fn(f: (String, String)) { f.1.contains("Cnn.initialize") || f.1.contains("Cnn.validate") }) { own += "\n" + lower.CNN_PRELUDE }
   let basic = without(prelude.1, own)
   ("<prelude>", wasmgc.limited_prelude(without(prelude.0, own)) + (if whole { basic } else { reachable(basic, sources, own) }) + "\n" + own)
 }
@@ -1089,8 +1090,7 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
 // The shelf is also the cache namespace for bundled standard modules.
 fn provider_shelf(backend: String, wasi: Bool, gc: Bool) -> String {
   match backend {
-    "jit" => "jit",
-    "native" => "\0native:",
+    "native" | "jit" => "\0native:",
     "wasip2" => "\0wasip2:",
     _ if wasi => "\0wasi:",
     _ if gc => "\0wasm:",
@@ -1432,7 +1432,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut pattern = ""
   let mut entry = ""
   let mut out = ""
-  let mut cc = "cc"
+  let mut cc = ""
   let mut target = "host"
   let mut prefix = ""
   let mut save = ""
@@ -1531,6 +1531,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if save != "" && (action != "build" || emit != "exe" || save == out) {
     return Err("error: --save-temps requires build and a separate new directory")
   }
+  if cc == "" { cc = if backend == "native" { await Fs.read_text("\0cc")? } else { "cc" } }
   let bootstrap = profile == "compiler-bootstrap"
   if (!bootstrap && (profile != "user" || host != "")) || (bootstrap && (action != "build" || host == "")) {
     return Err("error: SHK-B001 compiler-bootstrap requires build --profile compiler-bootstrap --compiler-host LIB")
@@ -1891,7 +1892,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // The way from the text of `pkg.sources`, which later passes check again.
   let mut before = cli_origins
   let mut codec_entries: Map[String, String] = Map.new()
-  let direct_codecs = !bootstrap && (backend == "native" || backend == "interpreter")
+  let direct_codecs = !bootstrap && (backend == "native" || backend == "jit" || backend == "interpreter")
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
   let js_maps = backend == "js" && bound.iter().any(fn(src: (String, String)) { src.1.contains("EnumMap") })
   if (chosen.language.codecs || js_maps) && checked.is_some() && native_formats.needs_specialize(bound) {
