@@ -16,6 +16,7 @@ struct Input {
   // Concrete mode records grammar productions. Lowering also needs the
   // intermediate operands of desugared operators (pipes and let chains).
   concrete: Bool,
+  in_generator: Bool,
   deriving: Bool,
   source: lexer.Source,
   ts: Array[Token],
@@ -231,7 +232,7 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, in_generator: false, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
   (p, dim_declarations, declarations)
 }
 
@@ -535,6 +536,19 @@ fn single_pattern(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
   Parsed { nodes: nodes.push(tagged(p, "Pattern", a, i, tag)), pos: i }
 }
 
+// A call to an ordinary function named yield remains a call outside a
+// generator. Both blocks and match arms use the same lookahead.
+fn yield_statement(p: Input, i: Int, end: Int) -> Bool {
+  if i + 1 >= end || p.w[i] != "yield" || sep(p.w[i + 1]) {
+    return false
+  }
+  match p.w[i + 1] {
+    "(" | "[" | "-" | "?" => p.in_generator,
+    "!" | "{" => true,
+    _ => p.ts[i + 1].kind != Kind.Symbol,
+  }
+}
+
 fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
   let mut nodes: Array[Node] = []
   let mut i = a
@@ -556,7 +570,7 @@ fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
       return nodes.push(failure(p, i, "expected '=>'"))
     }
     let head = nl(p, i + 1)
-    let yielding = head + 1 < b && p.w[head] == "yield" && p.w[head + 1] != "(" && !sep(p.w[head + 1])
+    let yielding = yield_statement(p, head, b)
     let body = expr(scope, if yielding { head + 1 } else { head }, b, 1, depth + 1)
     nodes = nodes.concat(body.nodes)
     if yielding { nodes = nodes.push(tagged(p, "Shorthand", head, body.pos, "ArmYield")) }
@@ -2314,7 +2328,7 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
       if i >= b || sep(p.w[i]) {
         if issue == None { issue = Some(error(p.ts[i], "expected expression")) }
       }
-    } else if p.w[i] == "assert" || p.w[i] == "defer" || p.w[i] == "errdefer" || p.w[i] == "yield" && i + 1 < b && !sep(p.w[i + 1]) && p.w[i + 1] != "(" {
+    } else if p.w[i] == "assert" || p.w[i] == "defer" || p.w[i] == "errdefer" || yield_statement(p, i, b) {
       stmt = true
       i += 1
     }
@@ -2377,7 +2391,10 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
         p = scope
         if stmt || nl(p, i) < b {
           if !stmt { i = nl(p, i) }
-          nodes = nodes.push(node(p, "Statement", start, i))
+          // Preserve the decision through lowering. A discarded call
+          // to yield(...) starts with the same token as a yield statement.
+          let tag = if !p.concrete && yield_statement(p, start, b) { "Yield" } else { "" }
+          nodes = nodes.push(tagged(p, "Statement", start, i, tag))
         }
       },
     }
@@ -3097,7 +3114,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     aliases = aliases.remove(p.w[j])
     j = until(p, j, stop, [","]) + 1
   }
-  let body = block(Input { aliases, locals, ..p }, i, p.close[i], depth)
+  let body = block(Input { aliases, locals, in_generator: h.attrs.iter().any(fn(a: Attribute) { a.name.text == "generator" }), ..p }, i, p.close[i], depth)
   if h.asynchronous && !asynchronous {
     let d = Diagnostic { code: "SHK-E001", ..error(p.ts[key], "async fn requires the Async effect") }
     return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", key, body.pos) }], pos: body.pos }
@@ -4220,7 +4237,7 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
           issue = wrong
           break
         }
-      } else if !valid.concat(["ghost", "generator", "lemma"]).contains(attr.name.text) {
+      } else if attr.span != attr.name.span && !valid.contains(attr.name.text) {
         issue = Some(error(p.ts[at], "unknown attribute '@" + attr.name.text + "'" + did_you_mean(attr.name.text, valid) + "; valid attributes: @test, @bench, @budget, @before_each, @after_each, @describe, @derive, @serde, @command, @no_alloc, @bitfield, @packet"))
         break
       }
@@ -4758,7 +4775,7 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
   if n.kind == "Statement" {
     let k = match w {
       "assert" => Statement.Assert,
-      "yield" => Statement.Yield,
+      "yield" if n.tag == "Yield" => Statement.Yield,
       "defer" | "errdefer" => Statement.Defer(w == "errdefer"),
       "let" => {
         let borrowed = p.w[a + 1] == "local" && p.w[a + 2] != "=" && p.w[a + 2] != ":"
@@ -5502,18 +5519,29 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         Syntax.Expr(ExprKind.Call(_)) => {
           kind = rhs.kind
           let lhs = children[0]
-          children = [lhs].concat(rhs.children)
-          for arg in rhs.children {
+          let mut slot = -1
+          for child in rhs.children {
+            let arg = match arena[child].kind {
+              Syntax.Expr(ExprKind.Call(label)) if label.text.starts_with("@argument:") => arena[child].children[0],
+              _ => child,
+            }
             if !match arena[arg].kind { Syntax.Expr(ExprKind.Var(n)) => n.text == "_", _ => false } { continue }
+            if slot >= 0 {
+              return Err(Diagnostic { code: "SHK-P001", start: arena[arg].span.start, end: arena[arg].span.end, message: "pipeline placeholder '_' can appear at most once in a pipe target" })
+            }
+            slot = arg
+          }
+          if slot < 0 {
+            children = [lhs].concat(rhs.children)
+          } else {
             let at = arena[lhs].span.end
             let key = Name { text: "@pipe", span: Span { start: at, end: at } }
             let extent = Span { start: n.start, end: n.span_end }
-            arena[arg] = Expr { kind: Syntax.Expr(ExprKind.Var(key)), ..arena[arg] }
+            arena[slot] = Expr { kind: Syntax.Expr(ExprKind.Var(key)), ..arena[slot] }
             children = [arena.len(), arena.len() + 1]
             arena = arena.push(Expr { kind: Syntax.Stmt(Statement.Let(key, false, false)), span: key.span, children: [lhs] })
             arena = arena.push(Expr { kind, span: extent, children: rhs.children })
             kind = Syntax.Expr(ExprKind.Block)
-            break
           }
         },
         _ => (),
@@ -5789,7 +5817,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         arms = arms.push(ast.Arm { pattern: pat, guard, body: children[j - 1], implicit: false, let_else: false })
       }
       kind = Syntax.Expr(ExprKind.Match(arms))
-    } else if n.kind == "Statement" && children.len() == 1 && (p.w[a] == "defer" || p.w[a] == "errdefer" || p.w[a] == "yield") {
+    } else if n.kind == "Statement" && children.len() == 1 && (p.w[a] == "defer" || p.w[a] == "errdefer" || n.tag == "Yield") {
       arena = arena.push(Expr { span: Span { start: n.start, end: n.span_end }, kind: Syntax.Expr(ExprKind.Unary(p.w[a])), children })
       children = [arena.len() - 1]
       kind = Syntax.Stmt(Statement.Discard)
@@ -6053,7 +6081,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
   if i < b && p.w[i] == "{" {
     let mut aliases = p.aliases
     for param in params { aliases = aliases.remove(param.name.text) }
-    let scoped = Input { aliases, locals, ..p }
+    let scoped = Input { aliases, locals, in_generator: head.attrs.iter().any(fn(a: Attribute) { a.name.text == "generator" }), ..p }
     let body = block(scoped, i, p.close[i], 0)
     arena = lower(l, scoped, body.nodes, arena)?
     if !bindings.is_empty() {

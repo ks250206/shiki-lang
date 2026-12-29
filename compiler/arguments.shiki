@@ -275,7 +275,31 @@ fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int
   let reorder = reordered(call)
   let pinned = reorder && (call.values.iter().any(fn(v: Span) { assigns(ts, input.source, v) }) || match call.receiver { Some(base) => assigns(ts, input.source, base), None => false })
   let mut before = ""
-  let mut callee = render(input, start, open)
+  // A pipe spans the entire expression, but the plan already contains
+  // its left operand. Keep only the path to the right of the last |> as
+  // the callee. An explicit placeholder must evaluate the operand first,
+  // even when a named argument precedes it.
+  let mut callee_start = start
+  let mut placeholder = -1
+  if call.receiver == None {
+    let mut k = token_at(ts, call.name_end)
+    while k > 0 && ts[k - 1].start >= start {
+      k -= 1
+      if !significant(ts[k]) || ts[k].kind == lexer.Kind.Ident || lexer.text(input.source, ts[k]) == "." { continue }
+      if lexer.text(input.source, ts[k]) == "|>" {
+        callee_start = ts[k].end
+        for (j, v) in call.values.iter().enumerate() {
+          if v.start > open && lexer.text(input.source, ts[token_at(ts, v.start)]) == "_" {
+            placeholder = j
+            before = "let " + prefix + "pipe = " + render(input, start, ts[k].start) + "; "
+            break
+          }
+        }
+      }
+      break
+    }
+  }
+  let mut callee = render(input, callee_start, open)
   let mut at = start
   let mut end = close
   let mut args: Array[String] = []
@@ -302,6 +326,10 @@ fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int
   let mut values: Array[String] = []
   for i in 0..<call.values.len() {
     let v = call.values[i]
+    if i == placeholder {
+      values = values.push(prefix + "pipe")
+      continue
+    }
     let value = render(input, v.start, v.end)
     let borrow_inline = i < call.local_values.len() && call.local_values[i] && !pinned && (is_simple_ident(ts, v) || is_closure(ts, input.source, v))
     if reorder && !borrow_inline {
@@ -335,6 +363,23 @@ fn owner_of(owners: Map[String, Int], name: String, held: Int) -> Int {
   owner
 }
 
+// The parser keeps the prototype of every trait method, including
+// those with default bodies. Edit their shared receiver span only once.
+fn trait_receivers(program: ast.Program) -> Array[Edit] {
+  let mut edits: Array[Edit] = []
+  for tr in program.traits {
+    for method in tr.methods {
+      for p in method.params {
+        if p.name.text == "self" && p.annotation.is_some_and(fn(t: ast.TypeExpr) { t.span.start == p.name.span.end }) {
+          let at = p.annotation.unwrap().span
+          edits = edits.push(Edit { at, text: ": Self" })
+        }
+      }
+    }
+  }
+  edits
+}
+
 fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], prefix: String, by: origin.Marks) -> String {
   // Every function with the impl that holds it, and the first impl of every
   // type name, which owns the functions hoisted out of its impls.
@@ -355,7 +400,8 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
       }
     }
   }
-  let mut changed = !calls.is_empty() || !labels.is_empty()
+  let mut parameters = trait_receivers(md.program)
+  let mut changed = !calls.is_empty() || !labels.is_empty() || !parameters.is_empty()
   for (f, _) in functions {
     for p in f.signature.params {
       if p.default_value != None || p.name.text == "self" && p.annotation != None && p.annotation.unwrap().span.start == p.name.span.end { changed = true }
@@ -393,7 +439,10 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
     // The last closing pair after the name belongs to the call, even
     // when explicit type arguments contain tuple or function types.
-    let (open, close) = call_pair(pairs, call.name_end, call.site.end)
+    let pair = call_pair(pairs, call.name_end, call.site.end)
+    // A bare pipe to a function with defaults has an empty argument
+    // list immediately after its name, with no delimiters in the source.
+    let (open, close) = if pair.0 < 0 && !call.values.is_empty() && call.values[0].end <= call.name_end { (call.name_end, call.name_end) } else { pair }
     if open < 0 { continue }
     // Group nodes widen the AST span. Keep enclosing parentheses outside
     // the edit, including when the receiver itself is parenthesized.
@@ -429,7 +478,6 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     input = replace(input, Span { start: at, end: at }, "\n" + imports)
   }
   let mut helpers = ""
-  let mut parameters: Array[Edit] = []
   for (f, held) in functions {
     for p in f.signature.params {
       let ty = match p.annotation { Some(t) => t.span, None => continue }
@@ -479,7 +527,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
 }
 
 fn module_needs(md: resolve.Module, has_calls: Bool) -> Bool {
-  if has_calls {
+  if has_calls || !trait_receivers(md.program).is_empty() {
     return true
   }
   for e in md.program.arena {

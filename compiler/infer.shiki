@@ -1263,6 +1263,10 @@ fn host_fields(record: String) -> Array[String] {
   }
 }
 
+fn hidden_member(st: St, home: Int, visibility: ast.Visibility) -> Bool {
+  home != st.m && resolve.hidden_name(st.g.modules[home], visibility, st.g.modules[st.m].package).is_some()
+}
+
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
   match owner {
     Ty.TyNamed(record, args) => {
@@ -1283,6 +1287,8 @@ fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
         }
       }
       match field_decl(st, record, field.text) {
+        // @inner is the synthetic field of a positional newtype pattern.
+        Some(f) if f.name != "@inner" && hidden_member(st, st.g.records.get(record).unwrap().home, f.visibility) => Err(fail(st, field.span, "SHK-N004", "field '" + field.text + "' is private")),
         Some(f) => Ok(specialize(st, owner, f.ty)),
         None => {
           let kind = if st.g.records.contains_key(record) || !fields.is_empty() { "struct" } else { "type" }
@@ -2731,23 +2737,25 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       Some(Ty.TyNamed(q, xs)) | Some(Ty.TyResult(Ty.TyNamed(q, xs), _)) if types.constructor(target) == q && types.parts(target).is_empty() => (st, Ty.TyNamed(q, xs)),
       _ => (st, target),
     }
-    if args.len() == 1 && provides(st, target, if fallible { "TryFrom" } else { "From" }) {
-      let (next, source) = expr(st, args[0])?
-      if let Some(c) = conversion(next, target, source, fallible) {
-        return Ok((owed(next, n.span, c, target), if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
-      }
-    }
-    if target == Ty.TyString && !fallible && args.len() == 1 {
-      let (next, source) = expr(st, args[0])?
-      if res(next, source) == Ty.TyChar {
-        return Ok((next, target))
-      }
-    }
-    let scalar = types.is_numeric(target) || target == Ty.TyBool || target == Ty.TyChar
-    if scalar {
+    let interface = if fallible { "TryFrom" } else { "From" }
+    let builtin = types.is_numeric(target) || target == Ty.TyBool || target == Ty.TyChar || target == Ty.TyString
+    if builtin || args.len() == 1 && provides(st, target, interface) {
       arity(st, n, 1, args.len())?
-      let (st, _) = expr(st, args[0])?
-      return Ok((st, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
+      let (next, source) = expr(st, args[0])?
+      let source = res(next, source)
+      if types.has_var(source) {
+        return Err(fail(next, n.span, "SHK-T003", "cannot infer the type converted by " + interface + "; add a type annotation"))
+      }
+      let result = if fallible { Ty.TyResult(target, Ty.TyString) } else { target }
+      if resolve.builtin_conversion(source, target, fallible) {
+        return Ok((next, result))
+      }
+      if let Some(c) = conversion(next, target, source, fallible) {
+        return Ok((owed(next, n.span, c, target), result))
+      }
+      if builtin {
+        return Err(fail(next, n.span, "SHK-T007", format("{} does not implement {}[{}]", types.show(target), interface, types.show(source))))
+      }
     }
   }
   if sig == None && (n.text == "format" || n.text == "#format" || n.text == "@interpolate") {
@@ -3340,7 +3348,13 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   }
   let st = define(st, loc(st, n.span), sig.decl)
   let (st, ty, actuals) = explicit_call(st, Name { text: key, ..n }, sig, written)?
-  let st = match provider { Some(c) => promised(st, n.span, c, target, n.text, actuals), None => st }
+  let st = match provider {
+    Some(c) => {
+      let st = uses_trait(st, n.span, Some(c.info), c.info.interface, resolve.trait_arguments(c), target)
+      promised(st, n.span, c, target, n.text, actuals)
+    },
+    None => st,
+  }
   let (st, result) = declared_call(adopted(st, ty, hint), e, n, sig, None, ty, args, actuals)?
   let proto = sig.function.signature
   for b in bounds_of(proto) {
@@ -3532,6 +3546,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
                 if let Some(info) = resolve.implementers(st.g, q, name).iter().find(fn(info: resolve.ImplInfo) { resolve.method_of(st.g, info, n.text) == Some(sig) }) {
                   let c = resolve.Choice { info, values: actuals[0..<info.generics.len()], open: false }
                   let target = types.substitute(info.receiver, info.generics, c.values)
+                  next = uses_trait(next, n.span, Some(info), name, resolve.trait_arguments(c), target)
                   next = promised(owed(next, n.span, c, target), n.span, c, target, n.text, actuals)
                 }
                 return apply(next, n, ty, args, true)
@@ -4826,13 +4841,13 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
             if sig.asynchronous && st.awaited != Some(n.span) {
               return Err(fail(st, n.span, "SHK-E002", "async method requires await"))
             }
-            if sig.visibility == ast.Visibility.Package && st.g.modules[sig.home].package != st.g.modules[st.m].package {
+            if table.contains_key(n.text) && hidden_member(st, sig.home, sig.visibility) {
               return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
             }
             let mut st = define(st, loc(st, n.span), sig.decl)
             for interface in STANDARD {
               for c in resolve.choices(st.g, t, interface) {
-                if resolve.method_of(st.g, c.info, n.text) == Some(sig) { st = owed(st, n.span, c, t) }
+                if resolve.method_of(st.g, c.info, n.text) == Some(sig) { st = owed(uses_trait(st, n.span, Some(c.info), interface, resolve.trait_arguments(c), t), n.span, c, t) }
               }
             }
             let (next, values) = match explicit {
@@ -5053,7 +5068,7 @@ fn index(st: St, base: Int, at: Int) -> Out {
       if !operator_impls(st, "[]", other)?.is_empty() {
         let (st, i) = expr(st, at)?
         return match trait_operand(st, "[]", other, i)? {
-          Some((rhs, output, c)) => Ok((unify_at(owed(st, st.arena[base].span, c, other), rhs, i, st.arena[at].span)?, output)),
+          Some((rhs, output, c)) => Ok((unify_at(operator_use(st, st.arena[base].span, c, other), rhs, i, st.arena[at].span)?, output)),
           None => Err(fail(st, st.arena[at].span, "SHK-T007", types.show(other) + " does not implement Index[" + types.show(res(st, i)) + "]")),
         }
       }
@@ -5187,7 +5202,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   }
   if !negatable && provides(st, t, "Neg") {
     let result = projection(st, t, "Neg", [], "Output")?
-    let st = if matches_generic(t) { st } else { match applicable(st, t, "Neg").get(0) { Some(c) => owed(st, e.span, c, t), None => st } }
+    let st = if matches_generic(t) { st } else { match applicable(st, t, "Neg").get(0) { Some(c) => operator_use(st, e.span, c, t), None => st } }
     let derived = !matches_generic(t) && result == Ty.TyProj(types.show(t), "Output")
     return Ok((witness(st, t, e.span.end), if derived { t } else { result }))
   }
@@ -5849,6 +5864,13 @@ fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
   Err(fail(st, site, if scientific(x) || scientific(y) { "SHK-T010" } else { "SHK-T001" }, format("operator '{}' is not defined for elements {} and {}", op, types.show(x), types.show(y))))
 }
 
+// Keep operator selections for lint just as for method calls. Use the
+// operator boundary so a call in the operand keeps its own selection.
+fn operator_use(st: St, operand: Span, c: resolve.Choice, receiver: Ty) -> St {
+  let site = Span { start: operand.end, end: operand.end }
+  owed(uses_trait(st, site, Some(c.info), c.info.interface, resolve.trait_arguments(c), receiver), operand, c, receiver)
+}
+
 // The operand and result types of every impl of the operator `op` for `lhs`.
 fn operator_impls(st: St, op: String, lhs: Ty) -> Result[Array[(Ty, Ty, resolve.Choice)], Problem] {
   let interface = operator_name(op)
@@ -6033,7 +6055,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
   }
   let interface = operator_name(op)
   if let Some((rhs, output, c)) = trait_operand(st, op, a, b)? {
-    return Ok((unify_at(owed(st, st.arena[left].span, c, a), rhs, b, st.arena[right].span)?, output))
+    return Ok((unify_at(operator_use(st, st.arena[left].span, c, a), rhs, b, st.arena[right].span)?, output))
   }
   let x = res(st, a)
   let y = res(st, b)
@@ -6658,6 +6680,13 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
     st = next
     diverges = diverges || t == Ty.TyNever
   }
+  if form == ast.RecordKind.Update || form == ast.RecordKind.DefaultStruct {
+    for f in rec.fields {
+      if !seen.contains(f.name) && hidden_member(st, rec.home, f.visibility) {
+        return Err(fail(st, n.span, "SHK-N004", "cannot construct " + q + " with '..' because field '" + f.name + "' is private"))
+      }
+    }
+  }
   if form == ast.RecordKind.Update {
     let (next, t) = expect(st, c[c.len() - 1], owner)?
     st = next
@@ -7221,7 +7250,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
                 return Err(fail(st, f.span, "SHK-N004", "only the defining module can construct an affine record"))
               }
               let mut hidden: Array[String] = []
-              for field in r.fields { if field.visibility == ast.Visibility.Private { hidden = hidden.push(field.name) } }
+              for field in r.fields { if hidden_member(st, r.home, field.visibility) { hidden = hidden.push(field.name) } }
               if !hidden.is_empty() {
                 return Err(fail(st, f.span, "SHK-N004", format("only the module of {} can assign its fields, because '{}' is private", q.replace("::", "."), hidden.sorted()[0])))
               }
@@ -7259,7 +7288,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
     }
     return match trait_operand(st, op.replace("=", ""), resolved, b)? {
       Some((rhs, result, c)) => {
-        let st = unify_at(owed(st, target.span, c, resolved), rhs, b, st.arena[id].span)?
+        let st = unify_at(operator_use(st, target.span, c, resolved), rhs, b, st.arena[id].span)?
         let st = unify_at(st, resolved, result, st.arena[id].span)?
         Ok((witness(st, resolved, st.arena[id].span.end), if diverges { Ty.TyNever } else { res(st, b) }))
       },
@@ -8490,6 +8519,9 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
     let item = match sig.result {
       Ty.TyIter(item) => item,
       _ => return Err(fail(st, f.signature.name.span, "SHK-T001", "generator fn must declare an Iterator[T] result")),
+    }
+    if sig.row != types.pure() {
+      return Err(fail(st, f.signature.name.span, "SHK-E001", "reusable generators must be pure"))
     }
     let (st, _) = expect(St { result: Ty.TyUnit, item: Some(item), ..st }, f.body, Ty.TyUnit)?
     return finish(st, sig)

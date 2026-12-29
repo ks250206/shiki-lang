@@ -12,6 +12,9 @@
 //!   covered in `tests/selfhost_phase17_subcommands.rs`).
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "selfhost/frontend.rs"]
+mod frontend;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -394,7 +397,7 @@ fn requires_stage2_conflict_and_fail_closed_routing() {
     // 1. `requires_stage2 && requires_host` conflict (`dyn Generic[Int]` + `generator fn`)
     fs::write(
         dir.path().join("conflict.shiki"),
-        "import dynlib\n@generator\nfn nums() -> Iterator[Int] { yield dynlib.compute(1) }\nfn main() {}\n",
+        "import dynlib\ngenerator fn nums() -> Iterator[Int] { yield dynlib.compute(1) }\nfn main() {}\n",
     )
     .unwrap();
     for args in [
