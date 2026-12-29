@@ -55,8 +55,8 @@ pub struct Native {
   pub c_calls: Bool,
   // The trap of a failed `assert` renders its scalar operands from Slots.
   pub slot_assertions: Bool,
-  // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16. The
-  // Wasm targets have carriers of their own for every fixed width (#643).
+  // Integers below 64 bits as Int, U64 and 128-bit integers as prelude
+  // records, F16 and BF16. The Wasm targets have carriers of their own for every fixed width (#643).
   pub numbers: Bool,
 }
 

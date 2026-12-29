@@ -797,8 +797,8 @@ fn mixed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: typ
       return Ok(value)
     }
   }
-  if is_u64(cx, left) {
-    if let Some(value) = u64_binary(cx, s, at, op, right, vs)? {
+  if is_u64(cx, left) || wide(cx, left) {
+    if let Some(value) = record_binary(cx, s, at, op, left, right, vs)? {
       return Ok(value)
     }
   }
@@ -971,7 +971,11 @@ fn place_type(cx: Context, t: Ty, operand: types.Ty, at: ir.Span) -> Result[type
           if i != k { continue }
           let mut parts: Array[types.Ty] = []
           for a in args { parts = parts.push(place_type(cx, a, types.Ty.TyNever, at)?) }
-          found = types.Ty.TyNamed(q, parts)
+          found = match q {
+            "<prelude>.WgU128" => types.Ty.TyFixed("U128"),
+            "<prelude>.WgI128" => types.Ty.TyFixed("I128"),
+            _ => types.Ty.TyNamed(q, parts),
+          }
         }
         found
       }
@@ -1553,18 +1557,28 @@ fn u64_call(cx: Context, s: State, at: ir.Span, member: String, args: Array[type
   prelude_apply(cx, s, at, "u64_" + member, args.iter().map(shapes.erase).collect(), vs, shapes.erase(result))
 }
 
-// An operator with a U64 on the left. A shift count may have any width.
-fn u64_binary(cx: Context, s: State, at: ir.Span, op: String, right: types.Ty, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
+fn wide(cx: Context, t: types.Ty) -> Bool {
+  cx.p.table.native.numbers && (t == types.Ty.TyFixed("U128") || t == types.Ty.TyFixed("I128"))
+}
+
+// A shift count can itself be wider than Int. Test both words before
+// narrowing, even when the low word alone would be a valid count.
+fn record_binary(cx: Context, s: State, at: ir.Span, op: String, left: types.Ty, right: types.Ty, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
   let member = match op {
     "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "**" => "pow", "&" => "and", "|" => "or", "^" => "xor", "<<" => "shl", ">>" => "shr",
     _ => return Ok(None),
   }
-  let u64 = types.Ty.TyFixed("U64")
-  if (op == "**" || op == "<<" || op == ">>") && is_u64(cx, right) {
-    let (s, count) = u64_call(cx, s, at, "count", [u64], [vs[1]], types.Ty.TyInt)?
-    return Ok(Some(u64_call(cx, s, at, member, [u64, types.Ty.TyInt], [vs[0], count], u64)?))
+  let counted = op == "**" || op == "<<" || op == ">>"
+  let (s, rhs) = if counted && is_u64(cx, right) {
+    u64_call(cx, s, at, "count", [right], [vs[1]], types.Ty.TyInt)?
+  } else if counted && wide(cx, right) {
+    prelude_apply(cx, s, at, prelude_method(right, "count"), [right], [vs[1]], types.Ty.TyInt)?
+  } else { (s, vs[1]) }
+  let args = [left, if counted { types.Ty.TyInt } else { right }]
+  if is_u64(cx, left) {
+    return Ok(Some(u64_call(cx, s, at, member, args, [vs[0], rhs], left)?))
   }
-  Ok(Some(u64_call(cx, s, at, member, [u64, right], vs, u64)?))
+  Ok(Some(prelude_apply(cx, s, at, prelude_method(left, member), args, [vs[0], rhs], left)?))
 }
 
 // The operands of a carried width have already been extended to Int.
@@ -3009,7 +3023,7 @@ fn numeric_fusible(cx: Context, item: types.Ty) -> Bool {
   match item {
     types.Ty.TyInt | types.Ty.TyF64 => true,
     types.Ty.TyNarrow(w) => w == "F32" || cx.p.table.fixed || cx.p.table.native.numbers,
-    types.Ty.TyFixed(_) => cx.p.table.fixed || carried_width(cx, item).is_some() || is_u64(cx, item) && has_basic(cx),
+    types.Ty.TyFixed(_) => cx.p.table.fixed || wide(cx, item) || carried_width(cx, item).is_some() || is_u64(cx, item) && has_basic(cx),
     _ => false,
   }
 }
@@ -3044,7 +3058,7 @@ fn numeric_init(cx: Context, s: State, at: ir.Span, item: types.Ty, sum: Bool) -
     types.Ty.TyF64 => literal(s, at, lexer.Literal.Float(if sum { 0.0 } else { 1.0 })),
     types.Ty.TyNarrow("F32") => literal(s, at, lexer.Literal.Narrow("F32", if sum { 0.0 } else { 1.0 })),
     types.Ty.TyNarrow(_) => literal(s, at, lexer.Literal.Float(if sum { 0.0 } else { 1.0 })),
-    types.Ty.TyFixed(w) if cx.p.table.fixed => library_number(cx, s, at, w, if sum { "0" } else { "1" }),
+    types.Ty.TyFixed(w) if cx.p.table.fixed || wide(cx, item) => library_number(cx, s, at, w, if sum { "0" } else { "1" }),
     types.Ty.TyFixed(_) if carried_width(cx, item).is_some() => Ok(number(s, at, if sum { 0 } else { 1 })),
     _ if is_u64(cx, item) => u64_literal(cx, s, at, if sum { "0" } else { "1" }),
     _ => Err(hir.reject(at, if sum { "sum" } else { "product" })),
@@ -3066,6 +3080,7 @@ fn numeric_step(cx: Context, s: State, at: ir.Span, item: types.Ty, ty: Ty, sum:
       emit(cx, s, at, ty, Op.Intrinsic("component." + w + "." + (if sum { "+" } else { "*" }), [acc, x]))
     },
     types.Ty.TyFixed(w) if carried_width(cx, item).is_some() => narrow_binary(cx, s, at, w, if sum { "+" } else { "*" }, acc, x),
+    _ if wide(cx, item) => prelude_apply(cx, s, at, prelude_method(item, if sum { "add" } else { "mul" }), [item, item], [acc, x], item),
     _ if is_u64(cx, item) => u64_call(cx, s, at, if sum { "add" } else { "mul" }, [item, item], [acc, x], item),
     _ => Err(hir.reject(at, if sum { "sum" } else { "product" })),
   }
@@ -4134,7 +4149,7 @@ fn stepped(cx: Context, bounds: Array[Int]) -> String {
   }
   match inferred(cx, bounds[0]) {
     Ok(types.Ty.TyChar) => "char_range",
-    Ok(t) => if is_u64(cx, t) { "u64_range" } else { "" },
+    Ok(t) => if is_u64(cx, t) { "u64_range" } else if wide(cx, t) { prelude_method(t, "range") } else { "" },
     _ => "",
   }
 }
@@ -5712,6 +5727,13 @@ pub fn prelude_arguments(name: String, args: Array[types.Ty]) -> Array[types.Ty]
 fn lossless(cx: Context, s: State, at: ir.Span, source: types.Ty, result: types.Ty, value: Int) -> Result[Option[(State, Int)], Problem] {
   let whole = fn(t: types.Ty) { t == types.Ty.TyInt || carried_width(cx, t).is_some() }
   let float = fn(t: types.Ty) { match t { types.Ty.TyF64 | types.Ty.TyNarrow(_) => true, _ => false } }
+  if wide(cx, result) && (whole(source) || is_u64(cx, source)) {
+    let (s, x) = wide_conversion(cx, s, at, source, result, value)?
+    return Ok(Some(prelude_apply(cx, s, at, "converted", [types.Ty.TyOption(result)], [x], result)?))
+  }
+  if wide(cx, source) && result == types.Ty.TyF64 {
+    return Ok(Some(prelude_apply(cx, s, at, prelude_method(source, "to_f64"), [source], [value], result)?))
+  }
   if is_u64(cx, result) && whole(source) {
     return Ok(Some(u64_call(cx, s, at, "widen", [source], [value], result)?))
   }
@@ -5724,17 +5746,32 @@ fn lossless(cx: Context, s: State, at: ir.Span, source: types.Ty, result: types.
   Ok(None)
 }
 
+// Smaller widths use Int, while U64 retains the record of basic.shiki.
+fn wide_conversion(cx: Context, s: State, at: ir.Span, source: types.Ty, target: types.Ty, value: Int) -> Out {
+  let result = types.Ty.TyOption(shapes.erase(target))
+  if let Some(w) = carried_width(cx, target) {
+    let (lo, hi, _) = shapes.limits(w).unwrap()
+    let (s, lo) = number(s, at, lo)
+    let (s, hi) = number(s, at, hi)
+    return prelude_apply(cx, s, at, prelude_method(source, "narrow"), [source, types.Ty.TyInt, types.Ty.TyInt], [value, lo, hi], result)
+  }
+  let name = prelude_method(if carried_width(cx, source).is_some() { types.Ty.TyInt } else { source }, "to_" + types.show(target).to_lower())
+  prelude_apply(cx, s, at, name, [shapes.erase(source)], [value], result)
+}
+
 // `text.parse[U8]()` and `U8.try_from(n)`, and `Int.try_from(n)`.
 fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, value: Int, result: types.Ty) -> Result[Option[(State, Int)], Problem] {
   let at = site(cx, id)
   // A written type argument comes before the text.
   let source = inferred(cx, cx.arena[id].children.last().unwrap())?
-  let whole = source == types.Ty.TyInt || is_u64(cx, source) || carried_width(cx, source).is_some()
+  let whole = source == types.Ty.TyInt || wide(cx, source) || is_u64(cx, source) || carried_width(cx, source).is_some()
   if parse != (source == types.Ty.TyString) || !parse && !whole {
     return Ok(None)
   }
   let option = types.Ty.TyOption(inner)
-  let (s, found) = if let Some(w) = carried_width(cx, inner) {
+  let (s, found) = if wide(cx, inner) || wide(cx, source) && (inner == types.Ty.TyInt || is_u64(cx, inner) || carried_width(cx, inner).is_some()) {
+    wide_conversion(cx, s, at, source, inner, value)?
+  } else if let Some(w) = carried_width(cx, inner) {
     if is_u64(cx, source) {
       let (lo, hi, _) = shapes.limits(w).unwrap()
       let (s, lo) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(lo)))
@@ -5871,6 +5908,13 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
   }) {
     return Ok(None)
   }
+  if member.starts_with("to_") && vs.len() == 1 {
+    if let types.Ty.TyOption(inner) = result {
+      if wide(cx, t) || wide(cx, inner) {
+        return Ok(Some(wide_conversion(cx, s, at, t, inner, vs[0])?))
+      }
+    }
+  }
   if member == "to_u64" && t != types.Ty.TyFixed("U64") {
     if t == types.Ty.TyString || t == types.Ty.TyInt || carried_width(cx, t).is_some() {
       return Ok(Some(u64_call(cx, s, at, if t == types.Ty.TyString { "from_string" } else { "from_int" }, args, vs, result)?))
@@ -5911,6 +5955,9 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
     if member == "sum" || member == "product" {
       if item == types.Ty.TyF64 {
         return Ok(Some(prelude_apply(cx, s, at, "iter_" + member + "_f64", args, vs, result)?))
+      }
+      if wide(cx, item) {
+        return Ok(Some(prelude_apply(cx, s, at, typed_method(cx, c, member)?, args, vs, result)?))
       }
       if is_u64(cx, item) {
         return Ok(Some(u64_call(cx, s, at, member, args, vs, result)?))
@@ -6709,7 +6756,7 @@ fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Ou
 fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, how: Style) -> Out {
   if how.canonical {
     let whole = t == types.Ty.TyInt || carried_width(cx, t).is_some()
-    let scalar = if whole { "int" } else if is_u64(cx, t) { "u64" } else { match t { types.Ty.TyBool => "bool", types.Ty.TyChar => "char", types.Ty.TyString => "string", types.Ty.TyUnit => "unit", _ => "" } }
+    let scalar = if whole { "int" } else if wide(cx, t) { types.show(t).to_lower() } else if is_u64(cx, t) { "u64" } else { match t { types.Ty.TyBool => "bool", types.Ty.TyChar => "char", types.Ty.TyString => "string", types.Ty.TyUnit => "unit", _ => "" } }
     if scalar == "unit" {
       return Ok(cfg.emit(s, at, Ty.String, Op.Text("u;")))
     }
@@ -6979,6 +7026,9 @@ fn spec_argument(cx: Context, s: State, at: ir.Span, call: Int, index: Int, vs: 
     return Ok(cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(-1))))
   }
   let t = inferred(cx, cx.arena[call].children[index + 1])?
+  if wide(cx, t) {
+    return prelude_apply(cx, s, at, prelude_method(t, "count"), [t], [vs[index + 1]], types.Ty.TyInt)
+  }
   if !is_u64(cx, t) {
     return Ok((s, vs[index + 1]))
   }
@@ -7015,6 +7065,9 @@ fn render_spec(cx: Context, s: State, at: ir.Span, call: Int, t: types.Ty, value
   if !debug && (t == types.Ty.TyInt || carried_width(cx, t).is_some()) {
     return prelude_apply(cx, s, at, "format_int", [types.Ty.TyInt].concat(rest), [value, text].concat(limits), types.Ty.TyString)
   }
+  if !debug && wide(cx, t) {
+    return prelude_apply(cx, s, at, prelude_method(t, "format"), [t].concat(rest), [value, text].concat(limits), types.Ty.TyString)
+  }
   if !debug && is_u64(cx, t) {
     return u64_call(cx, s, at, "format", [t].concat(rest), [value, text].concat(limits), types.Ty.TyString)
   }
@@ -7041,7 +7094,7 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
   match result {
     types.Ty.TyInt => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     types.Ty.TyF64 => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
-    types.Ty.TyFixed(_) if cx.p.table.fixed => Ok(Some(numeric_init(cx, s, at, result, true)?)),
+    types.Ty.TyFixed(_) if cx.p.table.fixed || wide(cx, result) => Ok(Some(numeric_init(cx, s, at, result, true)?)),
     types.Ty.TyNarrow(_) if cx.p.table.fixed || cx.p.table.native.numbers => Ok(Some(numeric_init(cx, s, at, result, true)?)),
     _ if carried_width(cx, result).is_some() => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     _ if is_u64(cx, result) => Ok(Some(u64_literal(cx, s, at, "0")?)),
@@ -7193,7 +7246,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
           prelude_apply(cx, s, at, "format_debug", [t], [vs[index]], types.Ty.TyString)?
         } else if let Some(found) = if spec == "" { displayed(cx, s, at, t, vs[index])? } else { None } {
           found
-        } else if spec != "" && (cx.p.table.language.formatting || cx.p.table.wasm) && !((if interpolated { lexer.valid_spec(spec) } else { plain_spec(spec, parsed, t) }) && !named(t) && !is_u64(cx, t)) {
+        } else if spec != "" && (cx.p.table.language.formatting || cx.p.table.wasm) && !((if interpolated { lexer.valid_spec(spec) } else { plain_spec(spec, parsed, t) }) && !named(t) && !is_u64(cx, t) && !wide(cx, t)) {
           if cx.p.table.wasm {
             if !cx.p.table.ids.contains_key("<prelude>.WgOr") {
               return Err(hir.reject(at, "method format"))
@@ -7474,7 +7527,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       if cx.p.table.fixed && raw == "intrinsic_fixed_named" {
         return named_text(cx, s, at, vs[0], inferred(cx, cx.arena[id].children[0])?)
       }
-      if cx.p.table.fixed && raw.starts_with("intrinsic_fixed_") {
+      if (cx.p.table.fixed || cx.p.table.native.numbers) && raw.starts_with("intrinsic_fixed_") {
         return fixed_words(cx, s, at, raw.substring(16, raw.len()).unwrap(), if raw == "intrinsic_fixed_join" { result } else { inferred(cx, cx.arena[id].children[0])? }, ty, vs)
       }
       if raw == "intrinsic_value_text" {
@@ -7830,7 +7883,12 @@ fn range_case(cx: Context, initial: State, tree: Tree, pending: Array[Row], d: i
   let at = site(cx, id)
   let wide = u64_word(cx, initial, at, d)?
   let (initial, word) = wide.unwrap_or((initial, d.id))
-  if wide.is_none() && d.ty != Ty.Int && d.ty != Ty.Char && d.ty != Ty.F64 {
+  let width = match d.ty {
+    Ty.Adt(i, _) if cx.p.table.native.numbers && cx.p.table.ids.get("<prelude>.WgU128") == Some(i) => "U128",
+    Ty.Adt(i, _) if cx.p.table.native.numbers && cx.p.table.ids.get("<prelude>.WgI128") == Some(i) => "I128",
+    _ => "",
+  }
+  if width == "" && wide.is_none() && d.ty != Ty.Int && d.ty != Ty.Char && d.ty != Ty.F64 {
     return Err(hir.reject(at, "range pattern"))
   }
   let yes = initial.blocks.len()
@@ -7842,13 +7900,20 @@ fn range_case(cx: Context, initial: State, tree: Tree, pending: Array[Row], d: i
   for (i, child) in cx.arena[id].children.iter().enumerate() {
     let l = match pattern(cx, child) { ast.Pattern.Lit(l) => l, _ => return Err(hir.reject(at, "range pattern")) }
     known = pattern_domain(cx, known, d, child, l)
-    if let Some(n) = pattern_number(l) { ends = ends.push(match l { lexer.Literal.Int(_) if wide.is_some() => n ^ Int.MIN, _ => n }) }
+    if width == "" && let Some(n) = pattern_number(l) { ends = ends.push(match l { lexer.Literal.Int(_) if wide.is_some() => n ^ Int.MIN, _ => n }) }
     let (next, bound) = match l {
       _ if wide.is_some() => u64_bound(s, at, l)?,
+      lexer.Literal.Fixed(_, x) if width != "" => library_number(cx, s, at, width, x)?,
+      lexer.Literal.Int(x) if width != "" => library_number(cx, s, at, width, x.to_string())?,
       lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
       _ => literal(s, at, l)?,
     }
-    let (end, inside) = cfg.emit(next, at, Ty.Bool, if i == 0 { Op.Compare("le", bound, word) } else { Op.Compare(if inclusive { "le" } else { "lt" }, word, bound) })
+    let (end, inside) = if width != "" {
+      let t = types.Ty.TyFixed(width)
+      scalar_binary(cx, next, at, Ty.Bool, if i == 0 { ">=" } else if inclusive { "<=" } else { "<" }, t, t, [word, bound])?
+    } else {
+      cfg.emit(next, at, Ty.Bool, if i == 0 { Op.Compare("le", bound, word) } else { Op.Compare(if inclusive { "le" } else { "lt" }, word, bound) })
+    }
     s = State { current: high, ..cfg.finish(end, at, Exit.Branch(inside, cfg.plain(if i == 0 { high } else { yes }), cfg.plain(no))) }
   }
   let mut inside: Array[Row] = []
@@ -8076,9 +8141,10 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
   if let ast.Pattern.Lit(l) = head {
     let wide = u64_word(cx, s, at, d)?
     let mut cond = d.id
-    let width = if cx.p.table.fixed {
-      match cx.p.types.get(hir.key(at)) { Some(types.Ty.TyFixed(w)) => w, _ => "" }
-    } else { "" }
+    let width = match cx.p.types.get(hir.key(at)) {
+      Some(types.Ty.TyFixed(w)) if cx.p.table.fixed || cx.p.table.native.numbers && w.ends_with("128") => w,
+      _ => "",
+    }
     if let Some((next, word)) = wide {
       let (next, v) = u64_bound(next, at, l)?
       let (end, eq) = emit(cx, next, at, Ty.Bool, Op.Compare("eq", word, v))?
@@ -8088,7 +8154,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       let (next, v) = match l {
         lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
         lexer.Literal.Int(n) if width != "" => library_number(cx, s, at, width, n.to_string())?,
-        lexer.Literal.Fixed(w, text) if cx.p.table.fixed => library_number(cx, s, at, w, text)?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.fixed || width.ends_with("128") => library_number(cx, s, at, w, text)?,
         _ => literal(s, at, l)?,
       }
       let op = if d.ty == Ty.String || width.ends_with("128") { Op.Intrinsic("value.eq", [d.id, v]) } else { Op.Compare("eq", d.id, v) }
@@ -11128,9 +11194,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Unary(op) if (op == "defer" || op == "errdefer") && suspends_in(cx, initial, id) => return Err(coro_reject(at, "await in a cleanup")),
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push(registration(cx, c[0], op == "errdefer", initial.locals.len())), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
-    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.fixed => return library_number(cx, initial, at, w, x),
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.fixed || cx.p.table.native.numbers && w.ends_with("128") => return library_number(cx, initial, at, w, x),
     ExprKind.Lit(lexer.Literal.Narrow(w, x)) if w != "F32" && cx.p.table.fixed => return literal(initial, at, lexer.Literal.Float(x)),
-    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.fixed => {
+    ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.fixed || cx.p.table.native.numbers && wide(cx, inferred(cx, id)?) => {
       if let types.Ty.TyFixed(w) = inferred(cx, id)? {
         return library_number(cx, initial, at, w, x.to_string())
       }
@@ -11205,7 +11271,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         }
       }
       if target.is_none() {
-        if cx.p.table.fixed {
+        if cx.p.table.fixed || cx.p.table.native.numbers && (n.text.starts_with("U128.") || n.text.starts_with("I128.")) {
           if let Some((name, member)) = n.text.split_once(".") {
             if let Some(lexer.Literal.Fixed(w, x)) = lexer.fixed_bound(name, member) {
               return library_number(cx, initial, at, w, x)
@@ -11245,10 +11311,12 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
             for con in m.program.consts {
               if m.prefix + con.name.text != q { continue }
               if let Syntax.Expr(ExprKind.Lit(l)) = m.program.arena[con.value].kind {
-                if cx.p.table.fixed {
-                  if let lexer.Literal.Fixed(w, x) = l {
+                if let lexer.Literal.Fixed(w, x) = l {
+                  if cx.p.table.fixed || cx.p.table.native.numbers && w.ends_with("128") {
                     return library_number(cx, initial, at, w, x)
                   }
+                }
+                if cx.p.table.fixed {
                   if let lexer.Literal.Narrow(w, x) = l {
                     if w == "F32" {
                       return literal(initial, at, l)
@@ -11507,6 +11575,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
   }
   if let ExprKind.Unary(u) = k {
     if u == "~" || u == "-" {
+      if wide(cx, inferred(cx, id)?) {
+        let ty = inferred(cx, id)?
+        return prelude_apply(cx, s, at, prelude_method(ty, if u == "~" { "not" } else { "neg" }), [ty], vs, ty)
+      }
       if is_u64(cx, inferred(cx, id)?) {
         return u64_call(cx, s, at, if u == "~" { "not" } else { "neg" }, [inferred(cx, id)?], vs, inferred(cx, id)?)
       }

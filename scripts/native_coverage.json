@@ -7,19 +7,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method to_csv"
   },
-  "conformance/bits.shiki#6f64a31206": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
-  },
   "conformance/fixed-width-operator-bounds.shiki#c44e9f1231": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
+   "reason": "missing type for the generic function total used as a value",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
+   "diagnostic": "SHK-B001 unsupported Core missing type"
   },
   "conformance/format-extensions.shiki#78394b1b8a": {
    "status": "assigned_issue",
@@ -52,9 +45,9 @@
   "conformance/lossless-conversions.shiki#60aa8d575e": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
+   "reason": "lossless conversion from F32 to F64 with F64.from",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
+   "diagnostic": "SHK-B001 unsupported Core call F64@from"
   },
   "conformance/phase0-ergonomics.shiki#8cb2f30847": {
    "status": "assigned_issue",
@@ -66,9 +59,14 @@
   "conformance/std-api-additions.shiki#b877e4d363": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
+   "reason": "unique_by_key treats -0.0 and 0.0 as distinct F64 keys",
+   "outcome": "mismatch",
+   "diagnostic": "stdout",
+   "native": {
+    "exit": 0,
+    "stdout": "(Some(2), Some(9), None)\n([2], 0)\nOk(3)\nOk(1)\nErr(\"inner\")\n[10, 20]\n(Map{'i': 4, 'm': 1, 'p': 2, 's': 4}, Map{1: 2, 2: 1, 3: 3})\n[2, 4, 6]\n(true, true, false, true)\n(Some(2), None, None)\n(false, true)\n([[1, 2], [3, 4]], [])\n[1, 20, 3]\n[\"apple\", \"banana\", \"cherry\", \"apricot\"]\n[\"apple\", \"banana\", \"cherry\"]\n[1, -0, 0, NaN, NaN, 2]\n[1, -0, NaN, NaN, 2]\n(\"1, 2, 3\", \"1.5|-0|2\", \"ab\", \"true false\")\nNaN inf 0.30000000000000004\n(\"\", [], [], true, None)\n(true, false)\nMap{(1, \"x\"): 2, (1, \"y\"): 1}\n[0, 1, 4, 9]\n[(0, 'h'), (1, 'é'), (2, 'l'), (3, 'l'), (4, 'o')]\n([\"c\", \"\", \"b\", \"a\"], 2, 2, 4)\n(1, 3, [\"\"], 0)\n([\"a\", \"\"], [\"\", \"\", \"\"], [\"\", \"c\", \"b\", \"a\", \"\"])\n(\"hixx\", \"xxhi\", \"a=--\")\n(\"a🍎\", \"e\")\n(None, Some(-5), None, Some(300), Some(255))\n(Some(170141183460469231731687303715884105727), None, None)\n(Some(340282366920938463463374607431768211455), None, Some(127))\n[\"1.0.0-alpha\", \"1.0.0-alpha.2\", \"1.0.0-rc.1\", \"1.0.0\", \"1.0.0+build\", \"2.0.0\"]\n(true, true, false, 0, -1)\nSome(\"2.0.0\")\n",
+    "stderr": ""
+   }
   },
   "conformance/std-linalg-dense.shiki#86fc8f604e": {
    "status": "assigned_issue",
@@ -209,13 +207,6 @@
    "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method inverse"
-  },
-  "guide/numerics.md#b09cb1d8b9": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
   },
   "guide/plot.mdx#122b832fd0": {
    "status": "assigned_issue",

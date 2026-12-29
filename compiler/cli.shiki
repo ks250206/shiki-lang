@@ -710,8 +710,17 @@ fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> Stri
 
 // WebGPU uses native lowering but keeps the destination's text limit,
 // both for numeric programs and when a missing helper triggers a retry.
-fn command_prelude(shared: String, sources: Array[(String, String)], backend: String) -> String {
-  if backend == "native" || backend == "jit" || backend == "js" { shared + enum_collection_prelude(sources, backend != "js") } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+fn command_prelude(shared: String, basic: String, sources: Array[(String, String)], backend: String) -> (String, String) {
+  let shared = if backend == "native" || backend == "jit" || backend == "js" { shared + enum_collection_prelude(sources, backend != "js") } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+  if backend == "native" || backend == "jit" || backend == "interpreter" {
+    let wide = compute_prelude.native_wide(sources)
+    // The generated methods use private helpers from basic.shiki that the
+    // user's sources never mention. Keep them together on this path.
+    if wide != "" {
+      return (shared + basic + wide, "")
+    }
+  }
+  (shared, basic)
 }
 
 pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
@@ -998,7 +1007,7 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let found = match lower.codec_requests(cur_checked, action, tests) {
       Err(d) if (needs_prelude(d) || d.code == "SHK-B001") && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => {
         let (shared, basic) = await prelude_parts()?
-        linked((shared + enum_collection_prelude(cur_sources, true), basic), cur_sources, fn(sources: Array[(String, String)]) {
+        linked(command_prelude(shared, basic, cur_sources, "native"), cur_sources, fn(sources: Array[(String, String)]) {
           lower.codec_requests(check.check_package(sources)?, action, tests)
         })
       },
@@ -1320,7 +1329,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     // The benchmark harness has no retry when generated codecs need them.
     let with_prelude = package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) || action == "bench" && targets == "native" && native_formats.needs_specialize(package.sources)
     let package = if with_prelude {
-      let lib = ("<prelude>", await full_prelude()?)
+      let lib = ("<prelude>", await full_prelude()? + compute_prelude.native_wide(package.sources))
       Package { sources: package.sources.push(lib), files: package.files.push(lib), trace_files: package.trace_files.push(lib), ..package }
     } else { package }
     let (checked, normalized) = match await incremental.prepare_reported(package.sources, package.parsed, if package.cache { action } else { "" }, report) {
@@ -1378,7 +1387,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         let traces = if trace { package.trace_files } else { [] }
         let lowered = match testing.dispatcher(suite.checked, package.files, traces, names, suite.entries, suite.rewritten) {
           Err(d) if d.code == "SHK-B001" && d.message.contains("unsupported Core ") && !with_prelude => {
-            let lib = ("<prelude>", await full_prelude()?)
+            let lib = ("<prelude>", await full_prelude()? + compute_prelude.native_wide(package.sources))
             let files = package.files.push(lib)
             let (c2, _) = match await incremental.prepare_reported(package.sources.push(lib), package.parsed, "prelude_retry", report) {
               Ok(pair) => pair,
@@ -1927,7 +1936,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
-      let shared = command_prelude(shared, pkg.sources, backend)
+      let (shared, basic) = command_prelude(shared, basic, pkg.sources, backend)
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -2039,7 +2048,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let (shared, basic) = await prelude_parts()?
-        let prelude = (command_prelude(shared, pkg.sources, backend), basic)
+        let prelude = command_prelude(shared, basic, pkg.sources, backend)
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)
