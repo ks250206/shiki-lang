@@ -122,6 +122,16 @@ intrinsics! {
     IntBitXor = "int.bit_xor"(Int, Int) -> Int;
     IntShl = "int.shl"(Int, Int) -> Int;
     IntShr = "int.shr"(Int, Int) -> Int;
+    // Total word operations. The source-level guards in Native lowering
+    // own the trap spans. Even unguarded Core uses divisor 1 for zero.
+    IntWrappingAdd = "int.wrapping_add"(Int, Int) -> Int;
+    IntWrappingSub = "int.wrapping_sub"(Int, Int) -> Int;
+    IntWrappingMul = "int.wrapping_mul"(Int, Int) -> Int;
+    IntUmulhi = "int.umulhi"(Int, Int) -> Int;
+    IntUdiv = "int.udiv"(Int, Int) -> Int;
+    IntUrem = "int.urem"(Int, Int) -> Int;
+    IntUshr = "int.ushr"(Int, Int) -> Int;
+    IntPopcnt = "int.popcnt"(Int) -> Int;
     // Decimal text: `{}`, `{:e}`, `{:.n}` and `{:.ne}` of Rust, the evaluator's forms.
     F64Text = "f64.text"(F64) -> String, alloc;
     F64ExpText = "f64.exp_text"(F64) -> String, alloc;

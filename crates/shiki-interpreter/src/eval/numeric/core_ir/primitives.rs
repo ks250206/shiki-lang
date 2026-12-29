@@ -331,6 +331,16 @@ pub(super) fn run(
         IntBitXor => int(a.integer() ^ args[1].integer()),
         IntShl => int(a.integer().wrapping_shl(args[1].integer() as u32)),
         IntShr => int(a.integer().wrapping_shr(args[1].integer() as u32)),
+        IntWrappingAdd => int(a.integer().wrapping_add(args[1].integer())),
+        IntWrappingSub => int(a.integer().wrapping_sub(args[1].integer())),
+        IntWrappingMul => int(a.integer().wrapping_mul(args[1].integer())),
+        IntUmulhi => {
+            int(((a.integer() as u64 as u128 * args[1].integer() as u64 as u128) >> 64) as i64)
+        }
+        IntUdiv => int((a.integer() as u64 / (args[1].integer() as u64).max(1)) as i64),
+        IntUrem => int((a.integer() as u64 % (args[1].integer() as u64).max(1)) as i64),
+        IntUshr => int((a.integer() as u64).wrapping_shr(args[1].integer() as u32) as i64),
+        IntPopcnt => int(i64::from(a.integer().count_ones())),
         CharFrom => V::Lit(L::Char(
             u32::try_from(a.integer())
                 .ok()

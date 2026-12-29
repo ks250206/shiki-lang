@@ -6,7 +6,7 @@ use super::{
     visit_op_values_mut,
 };
 use crate::ir::{
-    IrTy, Literal, ValueId, VariantId,
+    Adt, IrTy, Literal, Shape, ValueId, VariantId,
     core::{Definition, Edge, Exit, Function, Op, SwitchCase},
 };
 use std::collections::BTreeMap;
@@ -45,7 +45,7 @@ struct Plan {
     params: BTreeMap<ValueId, Vec<Definition>>,
 }
 
-pub(super) fn run(f: &mut Function, unwraps: &[bool]) -> bool {
+pub(super) fn run(f: &mut Function, unwraps: &[bool], adts: &[Adt]) -> bool {
     if !f
         .blocks
         .iter()
@@ -62,7 +62,7 @@ pub(super) fn run(f: &mut Function, unwraps: &[bool]) -> bool {
     // A known switch can expose the inner record of e.g. Ok(record).
     let mut changed = !f.inline_paths.is_empty() && specialize_switches(f, unwraps);
     for _ in 0..3 {
-        let plan = analyze(f);
+        let plan = analyze(f, adts);
         if plan.split.is_empty() && plan.known.is_empty() {
             break;
         }
@@ -197,7 +197,22 @@ fn reads_before_join(
     false
 }
 
-fn analyze(f: &Function) -> Plan {
+pub(super) fn unit_enum_len(ty: &IrTy, adts: &[Adt]) -> Option<usize> {
+    let IrTy::Adt(id, _) = ty else { return None };
+    let adt = &adts[id.0];
+    let Shape::Enum(tags) = &adt.shape else {
+        return None;
+    };
+    (!adt.has_reserved_name() && !adt.affine && tags.iter().all(|(_, fields)| fields.is_empty()))
+        .then_some(tags.len())
+}
+
+fn analyze(f: &Function, adts: &[Adt]) -> Plan {
+    // EnumMap keys are an array of unit tags. Like an Int array, this
+    // cannot hide an arbitrarily deep payload behind an aggregate field.
+    let flat = |ty: &IrTy| {
+        shallow(ty) || matches!(ty, IrTy::Array(key) if unit_enum_len(key, adts).is_some())
+    };
     let size = f
         .blocks
         .iter()
@@ -252,7 +267,7 @@ fn analyze(f: &Function) -> Plan {
                     continue;
                 }
             };
-            leaves[i.result.id.0] = parts.fields.iter().all(|v| shallow(types[v.0]));
+            leaves[i.result.id.0] = parts.fields.iter().all(|v| flat(types[v.0]));
             candidates.insert(i.result.id, parts);
         }
         let exit = &b.terminator.as_ref().unwrap().kind;
@@ -293,11 +308,7 @@ fn analyze(f: &Function) -> Plan {
     // Only look through one proven shallow constructor, never an arbitrary
     // ADT. The inner allocation remains until the outer switch is gone.
     for (v, parts) in &candidates {
-        if !parts
-            .fields
-            .iter()
-            .all(|x| shallow(types[x.0]) || leaves[x.0])
-        {
+        if !parts.fields.iter().all(|x| flat(types[x.0]) || leaves[x.0]) {
             blocked[v.0] = true;
         }
     }
