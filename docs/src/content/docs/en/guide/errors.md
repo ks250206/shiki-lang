@@ -219,7 +219,7 @@ In `transaction`, only `commit` consumes `tx` on success and only `rollback` on 
 - consuming only in `errdefer` when the function can return `Ok`
 - consuming twice: in `defer` and again in the body, or in both `defer` and `errdefer`
 - leaving a `defer` or `errdefer` block with `return` or `?`, which would replace the exit that runs it
-- consuming inside a `lemma` call or an `assert` that uses a `@ghost` function, because those are erased and never run
+- consuming inside a `lemma` call or an `assert` that uses a function declared with `ghost fn`, because those are erased and never run
 - consuming through `?.`, as in `Some(tx)?.close()`, because `None` skips the call; use `match`
 
 Some details to know:
