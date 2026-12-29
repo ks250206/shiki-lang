@@ -1498,6 +1498,32 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 f"{os_job} must install Wasmtime via SHA-256-pinned composite action",
             )
 
+    def test_restored_caches_come_from_the_same_runner_image(self):
+        """An archive with objects of another image can break on the oldest supported system (#1064)."""
+        def cached(jobs):
+            for name, job in jobs.items():
+                for step in job["steps"]:
+                    if step.get("uses", "").startswith("Swatinem/rust-cache@"):
+                        yield name, job["runs-on"], step["with"]
+
+        writers = {}
+        for _, image, options in cached(_load_yaml(WORKFLOWS_DIR / "ci.yml")["jobs"]):
+            if options["save-if"] is not False:
+                writers.setdefault(options["shared-key"], set()).add(image)
+        restored = {options["shared-key"] for _, _, options in cached(self.jobs)}
+        self.assertLessEqual({"mac-release", "win-release"}, restored)
+        for name, image, options in cached(self.jobs):
+            self.assertIs(options["save-if"], False, name)
+            self.assertLessEqual(writers.get(options["shared-key"], set()), {image}, name)
+
+    def test_linux_verification_runs_the_sqlite_provider(self):
+        for name in ("verify-linux-glibc", "verify-linux-arm64-glibc"):
+            job = self.jobs[name]
+            self.assertEqual(job["container"], {"image": "ubuntu:24.04"}, name)
+            runs = "\n".join(s.get("run", "") for s in job["steps"])
+            self.assertIn("Sql.transaction(", runs, name)
+            self.assertIn('"$work/sqlite-bin" --policy "$work/policy.json"', runs, name)
+
     def test_publish_requires_protected_tag_all_four_targets_and_remote_tag_match(self):
         pub = self.jobs["publish"]
         self.assertEqual(

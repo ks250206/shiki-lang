@@ -18,6 +18,8 @@ concurrency:
 permissions:
   contents: read
 
+# No Linux job restores the caches that ci.yml saves. ci.yml follows `ubuntu-latest`, and an archive with
+# objects from a newer GCC can miscompile when the linker of the oldest supported system reads it (#1064).
 jobs:
   verify-tag:
     runs-on: ubuntu-24.04
@@ -61,11 +63,6 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-wasi
-          cache-bin: false
-          save-if: false
       - run: python3 scripts/candidate.py --export-wasi-dir dist/wasi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -87,11 +84,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
@@ -147,11 +139,6 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-release
-          cache-bin: false
-          save-if: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-wasi-artifacts
@@ -254,6 +241,24 @@ jobs:
           "$cli" build "$work/smoke.shiki" --target native -o "$work/smoke-bin"
           out="$("$work/smoke-bin")"
           test "$out" = "glibc-aot-ok"
+
+          # Links the C objects of the provider archive with the linker of this system (#1064).
+          cat <<'EOF' > "$work/sqlite.shiki"
+          struct Row { id: Int }
+          async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+            let found: Result[Array[Row], String] = await Sql.transaction("echo", [[7]])
+            let rows = found?
+            println("glibc-sqlite-" + rows[0].id.to_string())
+            Ok(())
+          }
+          EOF
+          cat <<'EOF' > "$work/policy.json"
+          {"database": {"path": "smoke.sqlite3", "transactions": {"echo": ["SELECT ?1 AS id"]}}}
+          EOF
+          : > "$work/smoke.sqlite3"
+          "$cli" build "$work/sqlite.shiki" --target native -o "$work/sqlite-bin"
+          out="$("$work/sqlite-bin" --policy "$work/policy.json")"
+          test "$out" = "glibc-sqlite-7"
 
   build-linux-arm64:
     needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
@@ -375,6 +380,24 @@ jobs:
           "$cli" build "$work/smoke.shiki" --target native -o "$work/smoke-bin"
           out="$("$work/smoke-bin")"
           test "$out" = "glibc-arm64-aot-ok"
+
+          # Links the C objects of the provider archive with the linker of this system (#1064).
+          cat <<'EOF' > "$work/sqlite.shiki"
+          struct Row { id: Int }
+          async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+            let found: Result[Array[Row], String] = await Sql.transaction("echo", [[7]])
+            let rows = found?
+            println("glibc-arm64-sqlite-" + rows[0].id.to_string())
+            Ok(())
+          }
+          EOF
+          cat <<'EOF' > "$work/policy.json"
+          {"database": {"path": "smoke.sqlite3", "transactions": {"echo": ["SELECT ?1 AS id"]}}}
+          EOF
+          : > "$work/smoke.sqlite3"
+          "$cli" build "$work/sqlite.shiki" --target native -o "$work/sqlite-bin"
+          out="$("$work/sqlite-bin" --policy "$work/policy.json")"
+          test "$out" = "glibc-arm64-sqlite-7"
 
   build-macos:
     needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
