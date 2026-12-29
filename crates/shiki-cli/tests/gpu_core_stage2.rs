@@ -171,13 +171,17 @@ fn examples_and_science_run_only_on_core() {
                 expected
             )
         }
-        // The linear solver is unsupported even on F64-capable adapters.
+        // Only Stage 2 lowers the autodiff example’s linear solver.
         // The neural example reaches a supported matmul on a masked device.
         for (name, code, reason) in [
             ("autodiff", "SHK-B001", "least_squares"),
             ("neural", "SHK-B002", "SHADER_F64"),
         ] {
             let out = gpu(stage0, &["run", &format!("examples/{name}/main.shiki")]);
+            if name == "autodiff" && !stage0 && cfg!(shiki_embedded_stage2) {
+                assert_eq!(success(out), "Ok((38, [37, 24]))\n50.00 Ohm\n0.100 V\n");
+                continue;
+            }
             assert!(!out.status.success(), "{out:?}");
             let d: Value = serde_json::from_slice(&out.stderr).unwrap();
             assert_eq!(d["code"], code, "{d}");

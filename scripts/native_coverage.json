@@ -42,18 +42,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core call Console.capture"
   },
-  "conformance/std-api-additions.shiki#b877e4d363": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "unique_by_key treats -0.0 and 0.0 as distinct F64 keys",
-   "outcome": "mismatch",
-   "diagnostic": "stdout",
-   "native": {
-    "exit": 0,
-    "stdout": "(Some(2), Some(9), None)\n([2], 0)\nOk(3)\nOk(1)\nErr(\"inner\")\n[10, 20]\n(Map{'i': 4, 'm': 1, 'p': 2, 's': 4}, Map{1: 2, 2: 1, 3: 3})\n[2, 4, 6]\n(true, true, false, true)\n(Some(2), None, None)\n(false, true)\n([[1, 2], [3, 4]], [])\n[1, 20, 3]\n[\"apple\", \"banana\", \"cherry\", \"apricot\"]\n[\"apple\", \"banana\", \"cherry\"]\n[1, -0, 0, NaN, NaN, 2]\n[1, -0, NaN, NaN, 2]\n(\"1, 2, 3\", \"1.5|-0|2\", \"ab\", \"true false\")\nNaN inf 0.30000000000000004\n(\"\", [], [], true, None)\n(true, false)\nMap{(1, \"x\"): 2, (1, \"y\"): 1}\n[0, 1, 4, 9]\n[(0, 'h'), (1, 'é'), (2, 'l'), (3, 'l'), (4, 'o')]\n([\"c\", \"\", \"b\", \"a\"], 2, 2, 4)\n(1, 3, [\"\"], 0)\n([\"a\", \"\"], [\"\", \"\", \"\"], [\"\", \"c\", \"b\", \"a\", \"\"])\n(\"hixx\", \"xxhi\", \"a=--\")\n(\"a🍎\", \"e\")\n(None, Some(-5), None, Some(300), Some(255))\n(Some(170141183460469231731687303715884105727), None, None)\n(Some(340282366920938463463374607431768211455), None, Some(127))\n[\"1.0.0-alpha\", \"1.0.0-alpha.2\", \"1.0.0-rc.1\", \"1.0.0\", \"1.0.0+build\", \"2.0.0\"]\n(true, true, false, 0, -1)\nSome(\"2.0.0\")\n",
-    "stderr": ""
-   }
-  },
   "conformance/std-linalg-dense.shiki#86fc8f604e": {
    "status": "assigned_issue",
    "issue": "#882",

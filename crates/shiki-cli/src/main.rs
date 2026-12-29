@@ -3840,6 +3840,16 @@ fn execute(
                     }))) {
         match backend::numeric_core(&diagnostics.original, &diagnostics.modules) {
             Ok(package) => Some(package),
+            // Let an automatic Native run try the ordinary runner when
+            // numeric lowering cannot handle another method in the program.
+            Err(d)
+                if cmd == "run"
+                    && target == Some("native")
+                    && pipeline::requested() != pipeline::Requested::Core
+                    && d.code == "SHK-B001" =>
+            {
+                None
+            }
             Err(d) => return emitted(d),
         }
     } else {

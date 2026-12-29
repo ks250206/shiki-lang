@@ -294,13 +294,13 @@ class Classification(unittest.TestCase):
         # The combined backends also handle EnumSet fields and F16 factorizations.
         for name in ("guide/linear.mdx", "conformance/tensor-factorizations.shiki",
                      "conformance/generic-codecs.shiki", "conformance/json-serde.shiki",
-                     "conformance/bits.shiki"):
+                     "conformance/bits.shiki", "conformance/std-api-additions.shiki"):
             self.assertFalse(any(k.startswith(name + "#") for k in entries), name)
 
     def test_the_reviewed_number_of_gaps(self):
         """ADR 0368 lists them. Another number is a decision."""
         outcomes = Counter(e["outcome"] for e in nc.load_manifest(nc.MANIFEST)["examples"].values())
-        self.assertEqual(outcomes, {"rejected": 27, "mismatch": 1})
+        self.assertEqual(outcomes, {"rejected": 27})
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]
