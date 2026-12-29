@@ -278,6 +278,31 @@ impl Ord for Tag { fn cmp(self: Tag, other: Tag) -> Int { self.key.cmp(other.key
 }
 
 #[test]
+fn strview_scanners_keep_byte_offsets_across_many_pieces() {
+    Cli::new().agree(
+        "",
+        r#"  let local v = "xx日🍎　é\r\n雪🍎z".view(1, 10).view(1, 9)
+  let parts = v.split("🍎")
+  assert parts.len() == 3 && parts[0].to_string() == "日" && parts[2].is_empty()
+  assert parts[1].lines()[0].to_string() == "　é"
+  assert parts[1].split_whitespace()[1].to_string() == "雪"
+  assert v.split("")[2].to_string() == "🍎"
+  for k in 1..=2 {
+    let n = 20000 * k
+    let chunks = "a,".repeat(n).as_view().split(",")
+    assert chunks.len() == n + 1 && chunks[n - 1].to_string() == "a" && chunks[n].is_empty()
+    let m = 8000 * k
+    let words = "é　".repeat(m).as_view().split_whitespace()
+    let rows = "雪\r\n".repeat(m).as_view().lines()
+    assert words.len() == m && words[m - 1].to_string() == "é"
+    assert rows.len() == m && rows[m - 1].to_string() == "雪"
+    println((chunks.len(), words.len(), rows.len()))
+  }"#,
+        "(20001, 8000, 8000)\n(40001, 16000, 16000)\n",
+    );
+}
+
+#[test]
 fn collection_snapshots_and_utf8_windows() {
     let cli = Cli::new();
     cli.agree(

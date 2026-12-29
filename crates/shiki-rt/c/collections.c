@@ -1292,9 +1292,8 @@ static int white_space(int64_t x) { return SHIKI_WHITE_SPACE(x); }
 #endif
 
 #ifndef SHIKI_NO_DEQUE
-// The wrapper still owns one root. A Braun root (including Deque.from)
-// converts on the first edit. In a ring, word is the head and u.len the
-// logical length. The RC walker sees all capacity slots, unused ones zero.
+// A Deque owns one root, either a persistent Braun tree or a private
+// ring with its head in word and its logical length in u.len.
 static int deque_option(Frame *f, int repr, int found, Slot value, Slot *out) {
   if (found && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   const char *name = found ? "Some" : "None";
@@ -1317,53 +1316,149 @@ static int deque_option(Frame *f, int repr, int found, Slot value, Slot *out) {
   return 1;
 }
 
+// WgTip and WgBranch have no logical depth of their own. The two
+// recursive builders borrow inputs and return one owned root. Their
+// stack depth is bounded by the number of bits in a size_t.
+static Slot braun_tip(void) { return (Slot){.kind = TAG, .ptr = "@braun"}; }
+
+static int braun_node(Frame *f, Slot item, size_t n, Slot left, Slot right, Slot *out) {
+  Header *h = allocate_fixed(f, 4);
+  if (!h) return 0;
+  h->desc->name = "@braun";
+  h->tag = 1;
+  h->len = 4;
+  h->fields[0] = retain(f, item);
+  h->fields[1] = (Slot){.kind = INTEGER, .word = (int64_t)n};
+  h->fields[2] = retain(f, left);
+  h->fields[3] = retain(f, right);
+  h->depth = depth(item);
+  if (left.word && depth(left) > h->depth) h->depth = depth(left);
+  if (right.word && depth(right) > h->depth) h->depth = depth(right);
+  *out = (Slot){.kind = VARIANT, .word = 1, .owner = h, .ptr = h->fields, .u.len = 4};
+  return 1;
+}
+
+static int braun_build(Frame *f, Slot ring, size_t i, size_t step, size_t n, Slot *out) {
+  if (!n) { *out = braun_tip(); return 1; }
+  Slot left, right;
+  if (!braun_build(f, ring, i + step, step * 2, n / 2, &left)) return 0;
+  int ok = braun_build(f, ring, i + step * 2, step * 2, (n - 1) / 2, &right);
+  if (ok) {
+    ok = braun_node(f, deque_at(ring, i), n, left, right, out);
+    release(f, &right);
+  }
+  release(f, &left);
+  return ok;
+}
+
+// The last slot is outside the power-of-two ring. It owns the cached
+// immutable root and is dropped by the normal iterative Slot walker.
+// Only promotion needs synchronization. Ring reads never touch the cache.
+static int braun_snapshot(Frame *f, Slot ring, Slot *out) {
+  Slot *cache = &ring.owner->fields[ring.owner->len - 1];
+#ifdef SHIKI_PARALLEL
+#ifdef _MSC_VER
+  while (_InterlockedExchange((volatile long *)&ring.owner->tag, 1)) {}
+#else
+  while (__atomic_exchange_n(&ring.owner->tag, 1, __ATOMIC_ACQUIRE)) {}
+#endif
+#endif
+  int ok = cache->owner || braun_build(f, ring, 0, 1, ring.u.len, cache);
+  if (ok) *out = *cache;
+#ifdef SHIKI_PARALLEL
+#ifdef _MSC_VER
+  _InterlockedExchange((volatile long *)&ring.owner->tag, 0);
+#else
+  __atomic_store_n(&ring.owner->tag, 0, __ATOMIC_RELEASE);
+#endif
+#endif
+  return ok;
+}
+
+// ADR 0452. Front edits exchange the two halves. Back edits follow the
+// parity of the last index. All off-path branches remain shared.
+static int braun_edit(Frame *f, Slot tree, size_t n, Slot x, int pop, int front, Slot *out) {
+  if (!n) return braun_node(f, x, 1, tree, tree, out);
+  if (pop && n == 1) { *out = braun_tip(); return 1; }
+  Slot item = project(tree, 0), l = project(tree, 2), r = project(tree, 3);
+  int left = front ? pop : (int)((n - pop) & 1);
+  Slot changed;
+  if (!braun_edit(f, left ? l : r, left ? n / 2 : (n - 1) / 2,
+                  front ? item : x, pop, front, &changed)) return 0;
+  if (front) item = pop ? project(l, 0) : x;
+  if (left) l = changed;
+  else r = changed;
+  int ok = braun_node(f, item, pop ? n - 1 : n + 1, front ? r : l, front ? l : r, out);
+  release(f, &changed);
+  return ok;
+}
+
+// A ring has no text index. Its auxiliary allocation holds the same
+// depth histogram as a flat map and is reclaimed by drop_index.
+static int ring_insert(Frame *f, Header *h, size_t at, Slot value) {
+  U d = depth(value);
+  if (d) {
+    Depths *counts = (Depths *)buffer(h)->index;
+    if (!counts || d >= counts->capacity) {
+      Depths *grown = grow_depths(f->counts, counts, d);
+      if (!grown) return 0;
+      free(counts);
+      buffer(h)->index = (Header *)grown;
+      counts = grown;
+    }
+    flat_depth(h, counts, 0, d);
+  }
+  h->fields[at] = retain(f, value);
+  return 1;
+}
+
 static int deque_edit(Frame *f, Slot *src, int move, Slot x, int op, Slot *out) {
   int pop = op >= 22, front = op & 1;
   int repr = op >= 24 ? 6 : 33;
   size_t n = logical_len(*src);
   if (pop && !n) return deque_option(f, repr, 0, (Slot){0}, out);
   if (!pop && depth(x) >= SHIKI_VALUE_DEPTH) return -1;
-  Slot old = project(*src, 0), removed = {0};
+  Slot old = project(*src, 0), removed = {0}, root;
   int reuse = move && sole(src) && fixed_slots(src);
-  size_t cap = old.kind == ARRAY ? old.owner->len : 0;
+  size_t cap = old.kind == ARRAY ? old.owner->len - 1 : 0;
   size_t next = pop ? n - 1 : n + 1;
-  size_t room = cap ? cap : 8;
-  while (room < n || room < next) {
-    if (room > SIZE_MAX / 2) return 0;
-    room *= 2;
-  }
-  if (room > 8 && next <= room / 4) room /= 2;
-  // A moved wrapper alone does not prove that the storage is private.
-  int inplace = reuse && cap == room && sole(&old);
-  Header *h = inplace ? old.owner : allocate(f, room, sizeof(Slot));
-  if (!h) return 0;
-  size_t head = inplace ? (size_t)old.word : 0;
-  if (!inplace) {
-    h->len = room;
-    for (size_t i = 0; i < n; ++i) {
-      Slot item = deque_at(old, i);
-      h->fields[i] = retain(f, item);
-      if (depth(item) > h->depth) h->depth = depth(item);
-    }
-  }
-  if (pop) {
-    size_t at = front ? head : (head + n - 1) & (room - 1);
-    removed = take(&h->fields[at]);
-    if (front) head = (head + 1) & (room - 1);
-    if (h->depth && depth(removed) == h->depth) {
-      U max = 0;
-      for (size_t i = 0; i < next && max < h->depth; ++i) {
-        U d = depth(h->fields[(head + i) & (room - 1)]);
-        if (d > max) max = d;
-      }
-      h->depth = max;
-    }
+  int inplace = 0;
+  // Never flatten a nonempty Braun tree. A promoted ring stays frozen,
+  // even if its last alias subsequently becomes the sole reference.
+  if (n && (!cap || !reuse || !sole(&old) || old.owner->fields[cap].owner)) {
+    Slot tree = old;
+    if (cap && !braun_snapshot(f, old, &tree)) return 0;
+    if (!braun_edit(f, tree, n, x, pop, front, &root)) return 0;
+    if (pop) removed = retain(f, deque_at(tree, front ? 0 : n - 1));
   } else {
-    if (front) head = (head - 1) & (room - 1);
-    h->fields[front ? head : (head + n) & (room - 1)] = retain(f, x);
-    if (depth(x) > h->depth) h->depth = depth(x);
+    size_t room = cap ? cap : 8;
+    if (next > room) room *= 2;
+    if (room > 8 && next <= room / 4) room /= 2;
+    inplace = reuse && cap == room && sole(&old);
+    Header *h = inplace ? old.owner : allocate(f, room + 1, sizeof(Slot));
+    if (!h) return 0;
+    size_t head = inplace ? (size_t)old.word : 0;
+    root = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = next};
+    if (!inplace) {
+      h->len = room + 1;
+      for (size_t i = 0; i < n; ++i) {
+        if (!ring_insert(f, h, i, deque_at(old, i))) { release(f, &root); return 0; }
+      }
+    }
+    if (pop) {
+      size_t at = front ? head : (head + n - 1) & (room - 1);
+      removed = take(&h->fields[at]);
+      if (front) head = (head + 1) & (room - 1);
+      if (depth(removed)) flat_depth(h, (Depths *)buffer(h)->index, depth(removed), 0);
+    } else {
+      if (front) head = (head - 1) & (room - 1);
+      if (!ring_insert(f, h, front ? head : (head + n) & (room - 1), x)) {
+        if (!inplace) release(f, &root);
+        return 0;
+      }
+    }
+    root.word = (int64_t)head;
   }
-  Slot root = {.kind = ARRAY, .owner = h, .ptr = h->fields, .word = (int64_t)head, .u.len = next};
   Header *box = reuse ? src->owner : allocate_fixed(f, 1);
   if (!box) { release(f, &root); release(f, &removed); return 0; }
   if (!reuse) {
@@ -1371,7 +1466,7 @@ static int deque_edit(Frame *f, Slot *src, int move, Slot x, int op, Slot *out) 
     box->len = 1;
   } else if (!inplace) release(f, &box->fields[0]);
   box->fields[0] = root;
-  box->depth = h->depth + 1;
+  box->depth = root.owner ? root.owner->depth + 1 : 1;
   Slot result = reuse ? take(src) :
       (Slot){.kind = RECORD, .owner = box, .ptr = box->fields, .u.len = 1};
   if (!pop) {
@@ -1804,6 +1899,12 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           (!b.u.len || !memcmp((const char *)a.ptr + c.word, b.ptr, b.u.len))};
       break;
     case 46: *out = retain(f, a); break;
+    case 47:
+      if (y < 0 || c.word < y || (uint64_t)c.word > a.u.len) goto bounds;
+      *out = retain(f, a);
+      if (y) out->ptr = (const unsigned char *)a.ptr + y;
+      out->u.len = (size_t)(c.word - y);
+      break;
     case 45: {
       const unsigned char *p = a.ptr;
       size_t lo = 0, hi = a.u.len;

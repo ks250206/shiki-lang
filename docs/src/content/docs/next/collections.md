@@ -219,6 +219,8 @@ Some(3)
 
 `Deque[T]` は先頭と末尾の両方から要素を出し入れできます。`push_front(x)` と `push_back(x)` は更新後のキューを返します。`pop_front()` と `pop_back()` は取り出した要素と残りのキューを `Some((要素, 残り))` で返し、空なら `None` を返します。配列からは `Deque.from([1, 2, 3])` で作れます。先頭の要素がキューの前になります。
 
+Native では空のキューから作るとリングバッファを使い、単独所有の間は両端の更新が償却 O(1) です。元の値を残して初めて分岐するときに O(n) で永続木を作ります。同じ値からの以後の分岐は木を共有するため、1 回あたり O(log n) です。`Deque.from` は初めから木を作ります。
+
 ```shiki
 fn main() effects { Console } {
   let q = Deque.new().push_back(2).push_front(1).push_back(3)

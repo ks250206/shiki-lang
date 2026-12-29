@@ -146,7 +146,7 @@ static int is_deque(Slot v) {
 }
 static Slot deque_at(Slot t, size_t i) {
 #ifndef SHIKI_NO_DEQUE
-  if (t.kind == ARRAY) return t.owner->fields[((size_t)t.word + i) & (t.owner->len - 1)];
+  if (t.kind == ARRAY) return t.owner->fields[((size_t)t.word + i) & (t.owner->len - 2)];
 #endif
   while (i) {
     t = project(t, i % 2 ? 2 : 3);

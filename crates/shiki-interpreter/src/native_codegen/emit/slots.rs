@@ -1607,6 +1607,13 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     let primitive = |f: &Function, op| prelude_call(p, f, op).is_some();
     if *root == IrTy::StrView {
         return match (name, args.len()) {
+            ("view_piece", 3)
+                if args[1].ty == IrTy::Int
+                    && args[2].ty == IrTy::Int
+                    && sig.result == IrTy::StrView =>
+            {
+                Some(47)
+            }
             ("view_share", 1) if sig.result == IrTy::StrView => Some(46),
             ("view_byte", 2) if args[1].ty == IrTy::Int && sig.result == IrTy::Int => Some(42),
             ("view_trim", 3)

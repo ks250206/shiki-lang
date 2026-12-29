@@ -1641,62 +1641,58 @@ fn view_pair(local source: StrView, p: String, last: Bool) -> Option[(StrView, S
 }
 pub fn strview_split_once(local v: StrView, p: String) -> Option[(StrView, StrView)] { view_pair(v, p, false) }
 pub fn strview_rsplit_once(local v: StrView, p: String) -> Option[(StrView, StrView)] { view_pair(v, p, true) }
-pub fn strview_split(local source: StrView, p: String) -> Array[StrView] {
-  let v = view_share(source)
+// Both offsets are UTF-8 boundaries relative to this view. Native and
+// Wasm lower this sealed reader to a subview of the same backing bytes.
+fn view_piece(local v: StrView, start: Int, end: Int) -> StrView {
+  intrinsic_str_bytes(v.to_string(), start, end).as_view()
+}
+
+pub fn strview_split(local v: StrView, p: String) -> Array[StrView] {
   let mut out: Array[StrView] = []
   let mut at = 0
-  let mut k = 0
   let mut start = 0
-  let m = p.len()
+  let m = p.byte_len()
   while at < v.byte_len() {
     if view_match(v, p, at) {
-      out = out.push(v.view(start, k))
-      start = k + m
+      out = out.push(view_piece(v, start, at))
+      start = at + m
       if m > 0 {
-        k = start
-        at += p.byte_len()
+        at = start
         continue
       }
     }
     at += width(view_byte(v, at))
-    k += 1
   }
-  out = out.push(v.view(start, k))
-  if m == 0 { out.push(v.view(k, k)) } else { out }
+  out = out.push(view_piece(v, start, at))
+  if m == 0 { out.push(view_piece(v, at, at)) } else { out }
 }
-pub fn strview_split_whitespace(local source: StrView) -> Array[StrView] {
-  let v = view_share(source)
+pub fn strview_split_whitespace(local v: StrView) -> Array[StrView] {
   let mut out: Array[StrView] = []
   let mut start = -1
-  let mut k = 0
   let mut at = 0
   while at < v.byte_len() {
     if intrinsic_char_is_whitespace(view_decode(v, at)) {
-      if start >= 0 { out = out.push(v.view(start, k)) }
+      if start >= 0 { out = out.push(view_piece(v, start, at)) }
       start = -1
-    } else if start < 0 { start = k }
+    } else if start < 0 { start = at }
     at += width(view_byte(v, at))
-    k += 1
   }
-  if start < 0 { out } else { out.push(v.view(start, k)) }
+  if start < 0 { out } else { out.push(view_piece(v, start, at)) }
 }
-pub fn strview_lines(local source: StrView) -> Array[StrView] {
-  let v = view_share(source)
+pub fn strview_lines(local v: StrView) -> Array[StrView] {
   let mut out: Array[StrView] = []
   let mut start = 0
-  let mut k = 0
   let mut at = 0
   while at < v.byte_len() {
     let b = view_byte(v, at)
     if b == 10 {
-      let end = if k > start && view_byte(v, at - 1) == 13 { k - 1 } else { k }
-      out = out.push(v.view(start, end))
-      start = k + 1
+      let end = if at > start && view_byte(v, at - 1) == 13 { at - 1 } else { at }
+      out = out.push(view_piece(v, start, end))
+      start = at + 1
     }
     at += width(b)
-    k += 1
   }
-  if start == k { out } else { out.push(v.view(start, k)) }
+  if start == at { out } else { out.push(view_piece(v, start, at)) }
 }
 pub fn strview_to_int(local v: StrView) -> Option[Int] { string_to_int(v.to_string()) }
 pub fn strview_to_f64(local v: StrView) -> Option[F64] { string_to_f64(v.to_string()) }
