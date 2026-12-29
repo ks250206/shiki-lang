@@ -47,6 +47,7 @@ mod emit;
 mod gpu;
 pub mod net;
 mod sequence;
+pub use sequence::sequence_defines;
 mod text;
 #[cfg(feature = "gpu")]
 pub use gpu::gpu_object;
@@ -1547,9 +1548,17 @@ pub fn object(
     checked: &crate::Checked<'_>,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
+    object_with_runtime(checked, metadata).map(|(bytes, _)| bytes)
+}
+
+/// Emit the seed frontend's object and the C preprocessor flags for it.
+pub fn object_with_runtime(
+    checked: &crate::Checked<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<(Vec<u8>, String), Error> {
     let config = NativeOptConfig::from_env()
         .map_err(|_| reject(Span::default(), "invalid SHIKI_NATIVE_OPT_DISABLE"))?;
-    object_with_config(checked, config, metadata)
+    object_and_runtime(checked, config, metadata)
 }
 
 /// [`object`] with an explicit [`NativeOptConfig`].
@@ -1558,6 +1567,14 @@ pub fn object_with_config(
     config: NativeOptConfig,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
+    object_and_runtime(checked, config, metadata).map(|(bytes, _)| bytes)
+}
+
+fn object_and_runtime(
+    checked: &crate::Checked<'_>,
+    config: NativeOptConfig,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<(Vec<u8>, String), Error> {
     object_internal(
         checked,
         config,
@@ -1590,6 +1607,7 @@ pub fn object_with_scalar_clif_loop(
         emit::slots::LoopMode::ScalarClif,
         metadata,
     )
+    .map(|(bytes, _)| bytes)
 }
 
 fn object_internal(
@@ -1598,11 +1616,11 @@ fn object_internal(
     policy: Policy,
     loop_mode: emit::slots::LoopMode,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, String), Error> {
     let mut core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
         .map_err(Error::Unsupported)?;
     let verified = optimize_native(&mut core).map_err(Error::Unsupported)?;
-    emit_verified_object(
+    let bytes = emit_verified_object(
         &verified,
         ObjectOptions {
             config,
@@ -1613,7 +1631,8 @@ fn object_internal(
         metadata,
         None,
         object_isa().map_err(Error::Verification)?,
-    )
+    )?;
+    Ok((bytes, sequence_defines(&core)))
 }
 
 /// Emit an already verified Core module, including both ABI markers.

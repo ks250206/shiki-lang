@@ -15,6 +15,11 @@ elapsed nanoseconds after a five millisecond sleep. Serve `.mjs` files as
 JavaScript. Deploy `index.html`, `app.mjs`, `worker.mjs` and the complete
 `bundle/` directory together. Move the previous bundle aside before rebuilding.
 
+Keep `host.mjs` paired with the `main.wasm` from the same bundle. The CLI
+selects host code from the guest's imports. If you change the guest, run
+`shiki wasm-gc-bundle` again and deploy the new directory as a unit.
+Granting a permission cannot restore a helper omitted from an older bundle.
+
 Review `bundle/manifest.json` before deploying. The application explicitly grants
 `clock` and `async` in [app.mjs](app.mjs). For direct execution, use
 `await run(module, { permissions, stdout })` from `./bundle/host.mjs`.

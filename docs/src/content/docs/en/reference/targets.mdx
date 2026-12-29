@@ -314,6 +314,8 @@ The following differences apply on Wasm.
 
 In Shiki, use `await Clock.now_millis()?` for Unix milliseconds and `await Clock.monotonic_nanos()?` for elapsed time. Declare both `Async` and `Clock`. The CLI allows reads by default. With `--policy FILE`, reads require `{"clock":true}`. Check a policy with `shiki policy check main.shiki --target wasm-gc --policy FILE`.
 
+Run `shiki wasm-gc-bundle app.wasm -o bundle` to package a guest for a browser or Worker. The CLI selects helpers for `host.mjs` from the imports in `app.wasm`. Keep `host.mjs` with its matching `main.wasm`. When you change the guest, regenerate and deploy the entire bundle.
+
 In Node.js or a browser, import `instantiate` from `host.mjs`. Grant `async` for an async entry and `clock` for clock reads. With an optional `AbortController` named `controller`, run the module as follows.
 
 ```js

@@ -137,3 +137,54 @@ fn portable_fetch_and_browser() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn portable_host_tracks_guest_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (name, field, marker) in [
+        ("empty", "", ""),
+        ("calendar", "call", "TZ_DATA_BLOB"),
+        ("regex", "call", "function createRegexHost("),
+        ("crypto", "call", "function createCryptoHost("),
+        ("json", "parse", "function createJsonHost("),
+        ("formats", "call", "function createFormatsHost("),
+        ("exact", "call", "function exactInteger("),
+        ("science", "call", "function scienceOp("),
+        ("unicode", "call", "function exchangePacket("),
+        ("host", "math", "function fmSin("),
+    ] {
+        let import = if field.is_empty() {
+            String::new()
+        } else {
+            format!(r#"(import "shiki:{name}" "{field}" (func))"#)
+        };
+        let guest = wat::parse_str(format!(r#"(module {import} (func (export "main")))"#)).unwrap();
+        fs::write(dir.join("app.wasm"), guest).unwrap();
+        bundle(dir, "app.wasm", name);
+        let host = fs::read_to_string(dir.join(name).join("host.mjs")).unwrap();
+        assert!(host.contains(marker), "{name} missing {marker}");
+        assert_eq!(host.contains("TZ_DATA_BLOB"), name == "calendar");
+        assert_eq!(host.contains("function exactInteger("), name == "exact");
+        if name == "empty" {
+            assert!(host.len() < 40_000);
+            assert!(!host.contains("function fmSin("));
+        }
+        // Exercise initialization of the actual import factories, including
+        // their transitive dependencies, even for this no-op guest.
+        let output = Command::new("node")
+            .current_dir(dir.join(name))
+            .args([
+                "--input-type=module",
+                "-e",
+                r#"
+                import {run} from "./host.mjs";
+                import {readFileSync} from "node:fs";
+                if (!(await run(readFileSync("main.wasm"))).ok) throw Error("run failed");
+            "#,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+    }
+}
