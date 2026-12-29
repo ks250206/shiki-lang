@@ -2327,12 +2327,7 @@ function partialCompare(a, b) {
     }
     return 0;
   }
-  if (a?.unit !== undefined) {
-    // Quantity comparisons use IEEE equality, including the two zeros.
-    a = a.value;
-    b = b.value;
-    if (a === b) return 0;
-  }
+  if (a?.unit !== undefined) return partialCompare(a.value, b.value);
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
   return compare(a, b);
 }
@@ -2365,7 +2360,9 @@ function binary(a, op, b, bits, span, unit, dtype) {
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
   if (["<", ">", "<=", ">="].includes(op) && (a?.tag === "@tuple" || a?.unit !== undefined)) {
-    const c = partialCompare(a, b);
+    // Only a top-level Quantity equates signed zeros. Tuple fields use
+    // the same ordering as the underlying scalar, including its zero sign.
+    const c = a?.unit !== undefined && a.value === b.value ? 0 : partialCompare(a, b);
     if (Number.isNaN(c)) return false;
     return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
   }

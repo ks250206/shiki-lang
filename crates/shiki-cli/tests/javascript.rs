@@ -66,25 +66,33 @@ fn legacy_tuple_and_quantity_order_signed_zeros() {
         r#"fn main() effects { Console } {
   let a = Quantity[F64, Meter](-0.0)
   let b = Quantity[F64, Meter](0.0)
+  println(((a, 1) < (b, 1), (a, 2) < (b, 1), a < b))
   println(((-0.0, 1) < (0.0, 1), a < b, a >= b))
+  let n = Quantity[F64, Meter](0.0 / 0.0)
+  println((n <= n, n > a, (n, 1) < (b, 1)))
 }
 "#,
     )
     .unwrap();
     let expected = success(cli(dir, &["run", "--target", "interpreter", "zeros.shiki"]));
-    assert_eq!(expected, "(true, false, true)\n");
-    let js = cli(
-        dir,
-        &[
-            "run",
-            "--target",
-            "js",
-            "--pipeline",
-            "legacy",
-            "zeros.shiki",
-        ],
+    assert_eq!(
+        expected,
+        "(true, true, false)\n(true, false, true)\n(false, false, false)\n"
     );
-    assert_eq!(success(js), expected);
+    for pipeline in ["auto", "legacy"] {
+        let js = cli(
+            dir,
+            &[
+                "run",
+                "--target",
+                "js",
+                "--pipeline",
+                pipeline,
+                "zeros.shiki",
+            ],
+        );
+        assert_eq!(success(js), expected, "{pipeline}");
+    }
 }
 
 // BigInt multiplication selects the fallback JS emitter even with Stage 2.
