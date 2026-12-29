@@ -691,7 +691,8 @@ fn main() effects { Console } {
 
 /// ADR 0464 §4. The overlap test of AXPY runs once, on entry to the loop. A
 /// store may reach a later load only if the destination starts after the
-/// source. Count the pairs, so that no case passes by falling back.
+/// source. Count the pairs, so that no case passes by falling back. The bits
+/// of a NaN are those of the interpreter, although a loop stores the sum first.
 #[test]
 fn axpy_takes_pairs_unless_a_store_reaches_a_later_load() {
     let kernel = r#"
@@ -705,7 +706,12 @@ fn other(mut a: Array[F64], b: Array[F64], d: Int, s: Int, n: Int, k: F64) -> Ar
 }
 fn main() effects { Console } {
   let a = (0..<2100).map(fn(i: Int) { (i * 7 % 31).to_f64() / 8.0 - 1.5 }).collect()
-  for n in [0, 1, 2, 3, 8, 31, 1022, 1025, 2050] {
+  // Infinities whose sums and differences are not a number.
+  let z = (0..<2100).map(fn(i: Int) {
+    let r = i % 97
+    if r == 5 || r == 10 { F64.INFINITY } else if r == 6 { -F64.INFINITY } else { a[i] }
+  }).collect()
+  for n in [0, 1, 2, 3, 8, 31, 64, 129, 1022, 1025, 2050] {
     println(CALL.iter().map(fn(x: F64) { x.to_bits() }).collect())
   }
 }
@@ -721,6 +727,8 @@ fn main() effects { Console } {
         ("two arrays", "other(a, a, 5, 0, n, 0.3)", true),
         ("late start", "ax(a, 0, 1, 2, n, 0.3)", true),
         ("negative base", "ax(a, 0 - 2, 1, 2, n, 0.3)", false),
+        ("not a number", "ax(z, 0, 1, 0, n, 0.3)", true),
+        ("not a number twice", "other(z, z, 5, 0, n, 0.3)", true),
     ];
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
