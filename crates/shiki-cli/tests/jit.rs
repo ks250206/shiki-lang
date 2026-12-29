@@ -103,6 +103,54 @@ fn main() { let r = shadow(count(true, half(9))) }
 ";
 
 #[test]
+fn jit_tests_check_result_and_lower_unwrap() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("results.shiki"),
+        r#"import std.test
+@test fn ok() -> Result[Unit, String] { Ok(()) }
+@test fn equality() -> Result[Unit, String] { test.assert_eq_int(1 + 1, 2) }
+@test fn unit() { test.assert_eq_int(1 + 1, 2).unwrap() }
+@test fn failure() -> Result[Unit, String] { Err("msg") }
+"#,
+    )
+    .unwrap();
+    let pass = agree(dir.path(), &["test", "results.shiki", "--filter", "unit"]);
+    assert_eq!(pass.status, 0, "{}", pass.stderr);
+    let run = agree(dir.path(), &["test", "results.shiki", "--format=json"]);
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    let rows: Vec<Value> = run
+        .stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["code"], "SHK-R011");
+    assert_eq!(rows[0]["message"], r#"the test returned Err("msg")"#);
+    assert_eq!(rows[1]["passed"], 3);
+    assert_eq!(rows[1]["failed"], 1);
+}
+
+#[test]
+fn jit_tests_link_the_collection_and_result_prelude_without_unwrap() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("prelude.shiki"),
+        r#"@test fn collections() {
+  let m = Map.new().insert(1, 42)
+  assert m.get(1).unwrap_or(0) == 42
+  assert m.get(2).unwrap_or(7) == 7
+  let r: Result[Int, String] = Err("missing")
+  assert r.unwrap_or(3) == 3
+  assert r.unwrap_err() == "missing"
+}
+"#,
+    )
+    .unwrap();
+    let run = agree(dir.path(), &["test", "prelude.shiki"]);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+}
+
+#[test]
 fn fallible_main_matches_the_interpreter() {
     let dir = tempdir().unwrap();
     for (body, status) in [
@@ -641,7 +689,7 @@ fn failures_agree_on_code_message_span_and_backtrace() {
 #[test]
 fn unsupported_programs_are_refused_before_anything_runs() {
     let dir = tempdir().unwrap();
-    let src = "fn noisy() -> Bool { true }\n@test fn first() { assert noisy() }\n@test fn second() { let m = Map.new().insert(1, 1) }\n";
+    let src = "@no_alloc fn limited() -> Int { 1 }\n@test fn first() { assert true }\n@test fn second() { assert limited() == 1 }\n";
     fs::write(dir.path().join("cmp.shiki"), src).unwrap();
     for format in [&[][..], &["--format", "json"]] {
         let run = shiki(
@@ -659,9 +707,9 @@ fn unsupported_programs_are_refused_before_anything_runs() {
         );
         if !format.is_empty() {
             let d: Value = serde_json::from_str(run.stderr.trim()).unwrap();
-            let start = src.find("Map.new()").unwrap();
+            let start = src.find("limited").unwrap();
             assert_eq!(d["span"]["startByte"], start);
-            assert_eq!(d["span"]["endByte"], start + "Map.new()".len());
+            assert_eq!(d["span"]["endByte"], start + "limited".len());
         }
     }
     // The interpreter still runs both tests.
@@ -723,7 +771,7 @@ fn unsupported_programs_are_refused_before_anything_runs() {
         );
     }
 
-    // Test attributes and non-Unit test results are refused and recorded as unsupported.
+    // Test attributes and Option test results are refused and recorded as unsupported.
     for (name, src) in [
         (
             "attrs.shiki",

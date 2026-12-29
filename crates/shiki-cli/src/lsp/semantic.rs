@@ -826,7 +826,7 @@ impl Analysis {
             "textDocument/inlayHint" => self.inlay(&p["range"]),
             "textDocument/semanticTokens/full" => Some(self.semantic_tokens()),
             "textDocument/completion" => {
-                Some(self.completions(&self.request.modules[0].source, at()?, state.snippets))
+                Some(self.completions(&self.request.modules[0].source, at()?, state.snippets, None))
             }
             "textDocument/hover" => self.hover_at(at()?, state.markdown),
             "textDocument/definition" => self.definition(self.resolve(at()?)?.1),
@@ -837,6 +837,16 @@ impl Analysis {
             ),
             _ => None,
         }
+    }
+
+    fn receiver_type(&self, end: usize) -> Option<&str> {
+        self.response
+            .types
+            .iter()
+            .filter(|t| t.span.file == 0 && t.span.end == end)
+            .min_by_key(|t| t.span.start)
+            .map(|t| t.ty.as_str())
+            .filter(|ty| !matches!(*ty, "" | "?"))
     }
 
     // Blank the unfinished selector, preserving receiver offsets. Match
@@ -859,7 +869,16 @@ impl Analysis {
                     .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
                     .len();
             let start = left.strip_suffix('?').unwrap_or(left).len();
-            source.replace_range(start..end, &" ".repeat(end - start));
+            let receiver_end = text[..start].trim_end().len();
+            let selector_error = self.response.diagnostics.iter().any(|d| {
+                d.span
+                    .is_some_and(|s| s.file == 0 && s.start < end && start < s.end)
+            });
+            // Blanking a valid field can change the enclosing expression's
+            // type (e.g. p.x + 1) and erase the receiver from the new query.
+            if end == prefix.len() || selector_error || self.receiver_type(receiver_end).is_none() {
+                source.replace_range(start..end, &" ".repeat(end - start));
+            }
         }
         let mut stack = vec![];
         let mut missing = String::new();
@@ -972,7 +991,24 @@ impl Analysis {
         }
     }
 
-    pub(super) fn completions(&self, text: &str, at: usize, snippets: bool) -> Value {
+    pub(super) fn completions(
+        &self,
+        text: &str,
+        at: usize,
+        snippets: bool,
+        original: Option<&Self>,
+    ) -> Value {
+        let items = self.completion_items(text, at, snippets, original);
+        Value::Array(items.into_values().collect())
+    }
+
+    fn completion_items(
+        &self,
+        text: &str,
+        at: usize,
+        snippets: bool,
+        original: Option<&Self>,
+    ) -> BTreeMap<String, Value> {
         let prefix = text[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
         let mut items = BTreeMap::new();
         let mut add = |label: &str, kind: u8| {
@@ -1020,7 +1056,17 @@ impl Analysis {
             {
                 module(file);
             } else {
-                self.members(end, name, decl, optional, &mut items);
+                let resolved = self.members(end, name, decl, optional, &mut items);
+                // An unknown receiver offers every builtin method, so a
+                // nonempty list alone does not indicate successful repair.
+                if let Some(original) = original
+                    && (!resolved || original.receiver_type(end).is_some())
+                {
+                    let before = original.completion_items(text, at, snippets, None);
+                    if !resolved || before.keys().any(|k| !items.contains_key(k)) {
+                        return before;
+                    }
+                }
             }
         } else {
             module(0);
@@ -1073,7 +1119,7 @@ impl Analysis {
                 }
             }
         }
-        Value::Array(items.into_values().collect())
+        items
     }
 
     // The end of `Store` for a receiver `Store[Int]` that names an effect.
@@ -1101,7 +1147,7 @@ impl Analysis {
         decl: Option<Loc>,
         optional: bool,
         items: &mut BTreeMap<String, Value>,
-    ) {
+    ) -> bool {
         let mut add = |name: &str, kind: u8, detail: Option<&str>| {
             let mut item = json!({"label":name,"kind":kind});
             if let Some(d) = detail {
@@ -1110,12 +1156,7 @@ impl Analysis {
             items.insert(name.to_string(), item);
         };
         let mut ty = self
-            .response
-            .types
-            .iter()
-            .filter(|t| t.span.file == 0 && t.span.end == end)
-            .min_by_key(|t| t.span.start)
-            .map(|t| t.ty.as_str())
+            .receiver_type(end)
             .or_else(|| decl.and_then(|d| self.ty(d)));
         if optional
             && let Some(inner) = ty.and_then(|t| t.strip_prefix("Option[")?.strip_suffix(']'))
@@ -1273,5 +1314,6 @@ impl Analysis {
                 }
             }
         }
+        ty.is_some() || static_access || name.is_empty()
     }
 }

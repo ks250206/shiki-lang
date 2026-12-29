@@ -162,7 +162,7 @@ fn jit_functions(
             } else {
                 None
             };
-            match jit.function_at(case.span) {
+            match jit.test_entry_at(case.span) {
                 Some(f) if why.is_none() && jit.arity(f) == Some(0) && jit.returns_unit(f) => {
                     Ok(Some(f))
                 }

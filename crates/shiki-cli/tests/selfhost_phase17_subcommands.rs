@@ -453,6 +453,49 @@ fn inspect_patch_and_mcp_fail_closed_with_shk_b002_on_stage0_only_builds() {
 }
 
 #[test]
+fn prove_bundled_stdlib_with_stage2() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    // Exercise the extended std.fs and the provider facades even on the
+    // selfhost shards without Z3. Only the kernel theorem needs to run.
+    fs::write(
+        dir.path().join("imports.shiki"),
+        "import std.bytes\nimport std.binary\nimport std.crypto\nimport std.http\n\
+         import std.regex\nimport std.url\nimport std.time\nimport std.uuid\n\
+         import std.fs\nimport std.math\nimport std.text\nimport std.csv\n\
+         theorem trivial_ok(n: Nat): n == n by { simp }\n",
+    )
+    .unwrap();
+    let out = run_stage2(
+        dir.path(),
+        &stage,
+        &["prove", "imports.shiki", "--filter", "trivial_ok"],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    fs::write(
+        dir.path().join("verified-stdlib.shiki"),
+        include_str!("../../../examples/verified-stdlib.shiki"),
+    )
+    .unwrap();
+    if Command::new("z3").arg("-version").output().is_ok() {
+        let out = run_stage2(dir.path(), &stage, &["prove", "verified-stdlib.shiki"]);
+        assert!(out.status.success(), "{out:?}");
+    } else {
+        // With no annotated function selected, prove reports typed and exits 1.
+        let out = run_stage2(
+            dir.path(),
+            &stage,
+            &["prove", "verified-stdlib.shiki", "--filter", "main"],
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("main: typed"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
 fn prove_fails_closed_on_requires_stage2_and_reports_stage2_type_errors() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("const_body.shiki"), CONST_BODY_SRC).unwrap();

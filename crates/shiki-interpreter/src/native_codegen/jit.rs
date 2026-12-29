@@ -47,8 +47,8 @@ pub struct Jit {
     module: Option<JITModule>,
     generated: Generated,
     entries: Vec<*const u8>,
-    // Original main and its private, Unit-returning entry adapter.
-    entry: Option<(FnId, FnId)>,
+    // Fallible main or tests and their private, Unit-returning adapters.
+    adapters: std::collections::BTreeMap<FnId, FnId>,
     params: Vec<usize>,
     results: Vec<IrTy>,
     names: Vec<String>,
@@ -161,7 +161,14 @@ fn compile_checked_internal(
     .map_err(Rejection::Unsupported)?;
     let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
     let lower = started.elapsed();
-    let mut jit = compile_verified_internal(&verified, config, loop_mode, None, Providers::Jit)?;
+    let mut jit = compile_verified_internal(
+        &verified,
+        config,
+        loop_mode,
+        None,
+        Providers::Jit,
+        tests.then_some(checked),
+    )?;
     jit.timings.lower = lower;
     Ok(jit)
 }
@@ -205,6 +212,7 @@ fn compile_with_providers(
         },
         None,
         providers,
+        None,
     )
 }
 
@@ -226,6 +234,7 @@ pub fn compile_verified_with_opt(
         },
         Some(super::Policy::of(opt)),
         Providers::Jit,
+        None,
     )
 }
 
@@ -235,6 +244,7 @@ fn compile_verified_internal(
     loop_mode: emit::slots::LoopMode,
     policy: Option<super::Policy>,
     providers: Providers,
+    tests: Option<&Checked<'_>>,
 ) -> Result<Jit, Rejection> {
     if let Some(op) = verified
         .program()
@@ -342,16 +352,20 @@ fn compile_verified_internal(
     }
     let adapted;
     let checked;
-    let (verified, entry) = if let Some((main, wrapper)) = entry::adapter(verified.program()) {
+    let wrappers = entry::adapters(verified.program(), tests);
+    let mut adapters = std::collections::BTreeMap::new();
+    let verified = if wrappers.is_empty() {
+        verified
+    } else {
         let mut core = ir::opt::clone_program(verified.program());
-        let id = FnId(core.functions.len());
-        core.functions.push(wrapper);
+        for (target, wrapper) in wrappers {
+            adapters.insert(target, FnId(core.functions.len()));
+            core.functions.push(wrapper);
+        }
         adapted = core;
         checked = ir::verify(&adapted)
             .map_err(|errors| Rejection::Backend(ir::internal(&errors).message))?;
-        (&checked, Some((main, id)))
-    } else {
-        (verified, None)
+        &checked
     };
     let mut module = JITModule::new(builder);
     let generated = policy
@@ -378,7 +392,7 @@ fn compile_verified_internal(
         .collect();
     let functions = &verified.program().functions;
     Ok(Jit {
-        entry,
+        adapters,
         entries,
         params: functions.iter().map(|f| f.signature.params.len()).collect(),
         results: functions
@@ -408,6 +422,12 @@ impl Jit {
     /// The function whose name is declared at `span`.
     pub fn function_at(&self, span: Span) -> Option<FnId> {
         self.spans.iter().position(|s| *s == span).map(FnId)
+    }
+
+    /// Entry for a test, including its result check when fallible.
+    pub fn test_entry_at(&self, span: Span) -> Option<FnId> {
+        let f = self.function_at(span)?;
+        Some(self.adapters.get(&f).copied().unwrap_or(f))
     }
 
     /// The parameter count of `f`.
@@ -464,10 +484,7 @@ impl Jit {
     /// Run main with the CLI's Result/Option exit contract (ADR 0114).
     /// Ordinary calls, including calls to main from user code, return normally.
     pub fn run_entry(&self, main: FnId, deadline: Option<Deadline>) -> Fallible<()> {
-        let f = self
-            .entry
-            .filter(|(id, _)| *id == main)
-            .map_or(main, |(_, wrapper)| wrapper);
+        let f = self.adapters.get(&main).copied().unwrap_or(main);
         self.call(f, deadline).map(|_| ())
     }
 
@@ -535,7 +552,7 @@ impl Jit {
         }
         let mut rt = Runtime {
             frames: &self.generated.frames,
-            adapter: self.entry.is_some_and(|(_, wrapper)| wrapper == f),
+            adapter: self.adapters.values().any(|&wrapper| wrapper == f),
             callers: vec![],
             error: None,
             deadline: deadline.map(|d| d.at),

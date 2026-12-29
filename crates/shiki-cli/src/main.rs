@@ -3468,6 +3468,7 @@ fn execute(
         project,
         sources,
         wasmgc
+            || (cmd == "test" && target == Some("jit"))
             || (matches!(target, None | Some("native" | "jit" | "js" | "interpreter"))
                 && matches!(cmd, "run" | "build")
                 && numeric_methods::needs_array_prelude(&entry))

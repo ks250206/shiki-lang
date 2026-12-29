@@ -521,6 +521,11 @@ def smoke(work, version, target, revision=None):
                           cwd=work, capture_output=True, timeout=30)
     require(trap.returncode == 1 and json.loads(trap.stderr)["code"] == "SHK-R002",
             "JIT trap used the wrong runtime")
+    # Exercise the embedded proof host without requiring Z3 in the package.
+    probe.write_text("import std.bytes\nimport std.fs\n"
+                     "theorem imports_ok(n: Nat): n == n by { simp }\n", encoding="utf-8")
+    result = cli("prove", probe.name, "--filter", "imports_ok", "--format=json")
+    require(json.loads(result)["status"] == "kernel_checked", "stdlib proof check failed")
     # Each task owns its subprocess. Join before writing shared fixtures.
     checks = [
         "examples/text.shiki",

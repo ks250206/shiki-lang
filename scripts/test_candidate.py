@@ -124,6 +124,11 @@ class CandidateTest(unittest.TestCase):
                 if args[0] == "examples/text.shiki":
                     raise ValueError("parallel check failed")
                 completed.set()
+            if command == "prove" and args[0] == "probe.shiki":
+                source = (cwd / args[0]).read_text(encoding="utf-8")
+                self.assertIn("import std.bytes", source)
+                self.assertIn("import std.fs", source)
+                return '{"status":"kernel_checked"}'
             if command == "abi":
                 return json.dumps({"primaryPipeline": "stage2",
                                    "targets": {"native": "host"}, "compilerVersion": "1"})
@@ -148,6 +153,8 @@ class CandidateTest(unittest.TestCase):
             call(self.work / EXE, "guide", "generics", "--lang", "en", cwd=self.work),
             call(self.work / EXE, "guide", "generics", "--lang", "ja", cwd=self.work),
         ])
+        run.assert_any_call(self.work / EXE, "prove", "probe.shiki", "--filter", "imports_ok",
+                            "--format=json", cwd=self.work)
         pool.assert_called_once_with(max_workers=8)
         self.assertTrue(completed.is_set())
         self.assertFalse((self.work / "reports").exists())
