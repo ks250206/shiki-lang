@@ -617,9 +617,22 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
-    pub(super) fn promoted_row(&mut self, i: &Instruction) -> bool {
+    /// Emit an instruction on a record which the current loop copy keeps in
+    /// registers. `checked` copies test each index where the loop uses it.
+    pub(super) fn promoted_row(
+        &mut self,
+        i: &Instruction,
+        checked: bool,
+        failure: Block,
+    ) -> Result<bool, Error> {
         let d = i.result.id;
         match &i.op {
+            &Op::Index(a, k) if checked && self.promoted.rows.contains_key(&d) => {
+                let at = self.checked_index(i, a, k, false, failure)?;
+                let ptr = self.row_address(self.promoted.buffers[&a], at);
+                let vars = self.promoted.rows[&d].clone();
+                self.load_row(&vars, ptr);
+            }
             &Op::Index(a, k) if self.promoted.rows.contains_key(&d) => {
                 if self.promoted.indirect.contains(&d) {
                     // No stores, moves or calls precede this indirect read.
@@ -650,8 +663,8 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.body.b.def_var(self.promoted.rows[&d][k.0].0, value);
                 }
             }
-            _ => return false,
+            _ => return Ok(false),
         }
-        true
+        Ok(true)
     }
 }

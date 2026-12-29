@@ -242,8 +242,10 @@ that fill it can be empty.
 - **The rest of the WASI runtime: deferred.** `hello` is still ten times larger
   than on `wasm-gc`, because it contains the writer, the diagnostics and the
   table of modules.
-- **`wasm-opt` from Binaryen: rejected without a
-  measurement.** Builds must not need another tool.
+- **`wasm-opt` from Binaryen: rejected.** Builds must not need another tool.
+  A later measurement (ADR 0466) with version 134 and `-O3` made matrix
+  multiplication on `wasm-gc` 11% faster and the module 23% smaller. The other
+  kernels stayed within 4%.
 
 ## Tests
 

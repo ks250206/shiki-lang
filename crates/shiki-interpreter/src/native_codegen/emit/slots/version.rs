@@ -105,6 +105,8 @@ pub(super) struct Loop {
     pub latch: usize,
     pub generic: Option<Block>,
     pub blocks: BTreeMap<usize, Block>,
+    /// Only for an inclusive loop, see [`chunks`].
+    pub chunk: Option<chunks::Chunk>,
 }
 
 #[derive(Default)]
@@ -198,6 +200,10 @@ pub(super) fn analyze(
         } else {
             None
         };
+        let latch = *chain.last().unwrap();
+        let chunk = arrays
+            .inclusive_stride
+            .and_then(|step| chunks::Chunk::new(f, b, [l.header, latch], l.counter, l.bound, step));
         found.insert(
             l.header,
             Loop {
@@ -207,10 +213,11 @@ pub(super) fn analyze(
                 bound: l.bound,
                 exact: l.array,
                 first: l.body,
-                latch: *chain.last().unwrap(),
+                latch,
                 generic: arrays.write.is_empty().then(|| b.create_block()),
                 blocks: chain.iter().map(|&i| (i, b.create_block())).collect(),
                 arrays,
+                chunk,
             },
         );
         if found.len() == MAX_COPIES {
@@ -435,6 +442,9 @@ fn candidate(
                     }
                     arrays.rows.insert(d, row);
                 }
+                // Only the depth check of an inlined leaf call. A failure
+                // leaves the loop like a failed poll.
+                Op::NativeCallCheck(_) => {}
                 Op::Literal(_)
                 | Op::CheckedAdd(..)
                 | Op::CheckedSub(..)

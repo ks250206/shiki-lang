@@ -28,9 +28,13 @@
 //! by [`candidate`]. An index which passed its check stays valid across
 //! updates, because they keep the length, but only while it is the same SSA
 //! value (see [`dominated`]).
+//!
+//! An element may also be a record of scalars. Its fields then live in SSA
+//! registers for the whole copy, as in [`version`]. Such a record has no owner
+//! and no Slot there, so it must not leave the loop (see [`virtual_rows`]).
 use super::*;
 use crate::ir::{opt::bounds, seq};
-use version::Lane;
+use version::{Lane, Row};
 
 // Every accepted block is emitted twice. The weighted budget and the number
 // of copies are shared with the counted loops (ADR 0445).
@@ -57,6 +61,8 @@ pub(super) struct Region {
     /// (root, name) of the arrays which the original loop keeps in the Slot of
     /// another name at the end of a block. An exit has to move them there.
     pub displaced: BTreeMap<usize, Vec<(ValueId, ValueId)>>,
+    /// The records which the copy keeps in registers.
+    pub rows: BTreeMap<ValueId, Row>,
 }
 
 /// What the analysis reads. None of it changes.
@@ -125,7 +131,8 @@ pub(super) fn analyze(
         let (all, written) = (arrays.lanes.len(), arrays.writes.len());
         let read = all - written;
         let distinct = all * all.saturating_sub(1) / 2 - read * read.saturating_sub(1) / 2;
-        let cost = version::cost(x.f, body.iter().copied(), 0, distinct, all);
+        let fields = arrays.rows.values().map(|r| r.count).sum();
+        let cost = version::cost(x.f, body.iter().copied(), fields, distinct, all);
         if cost > budget {
             continue;
         }
@@ -148,6 +155,7 @@ pub(super) fn analyze(
                 guarded,
                 names: arrays.names,
                 displaced: arrays.displaced,
+                rows: arrays.rows,
             },
         );
     }
@@ -184,6 +192,51 @@ struct Arrays {
     writes: BTreeSet<ValueId>,
     names: Names,
     displaced: BTreeMap<usize, Vec<(ValueId, ValueId)>>,
+    rows: BTreeMap<ValueId, Row>,
+}
+
+/// The records of scalars which the loop reads from an array or builds, by
+/// value. None if one of them is used in any other way than by reading a
+/// field or by storing it into an array of the loop: the copy has no Slot from
+/// which an exit, a handler or a call could take it.
+fn virtual_rows(x: &Context<'_>, body: &BTreeSet<usize>) -> Option<BTreeMap<ValueId, Row>> {
+    let scalar = |v: &ValueId| x.regs.contains_key(v);
+    let mut rows = BTreeMap::new();
+    for i in body.iter().flat_map(|&b| &x.f.blocks[b].instructions) {
+        let built = match &i.op {
+            Op::Index(..) => true,
+            Op::Record(fields) => fields.iter().all(|(_, v)| scalar(v)),
+            _ => false,
+        };
+        if built
+            && !scalar(&i.result.id)
+            && let Some(row) = Row::of(x.p, &i.result.ty)
+            && row.refs == 0
+        {
+            rows.insert(i.result.id, row);
+        }
+    }
+    if rows.is_empty() {
+        return Some(rows);
+    }
+    for (bi, b) in x.f.blocks.iter().enumerate() {
+        let inside = body.contains(&bi);
+        for i in &b.instructions {
+            let used = match i.op {
+                Op::Field(..) if inside && scalar(&i.result.id) => continue,
+                Op::Update { source, index, .. } if inside => vec![source, index],
+                _ => seq::operands(&i.op),
+            };
+            if used.iter().any(|v| rows.contains_key(v)) {
+                return None;
+            }
+        }
+        let exit = &b.terminator.as_ref()?.kind;
+        if seq::exit_uses(exit).iter().any(|v| rows.contains_key(v)) {
+            return None;
+        }
+    }
+    Some(rows)
 }
 
 fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<Arrays> {
@@ -208,6 +261,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
             b.params.iter().chain(results).map(|d| d.id)
         })
         .collect();
+    let rows = virtual_rows(x, body)?;
     let mut lanes = BTreeMap::new();
     let mut writes = BTreeSet::new();
     let mut displaced = BTreeMap::new();
@@ -219,13 +273,12 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
         let block = &f.blocks[bi];
         let bp = &plan.blocks[bi];
         let mut state = states.get(&bi)?.clone();
+        // A record in registers has no storage to reuse, so tokens for it
+        // stay empty in the copy. An exit may abandon one but not take it.
+        let token = |t: &abi::Token| rows.contains_key(&t.slot);
         if block.unwind.is_some()
             || f.inline_path(bi) != path
-            || !bp.tokens.is_empty()
-            || bp
-                .exits
-                .iter()
-                .any(|e| !e.acquire.is_empty() || !e.abandon.is_empty())
+            || !bp.tokens.iter().all(token)
             || block
                 .params
                 .iter()
@@ -234,14 +287,20 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
             return None;
         }
         for (at, (i, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
-            // Nothing may be released, detached or built in place here.
-            if step.acquire.is_some()
-                || step.consume.is_some()
-                || step.last_projection
-                || !step.last_borrows.is_empty()
-                || x.early
-                    .get(bi)
-                    .is_some_and(|e| e[at].record || !e[at].arrays.is_empty())
+            // Nothing may be released, detached or built in place here. Only
+            // the records in registers have no storage to do that with.
+            let held = |v: &ValueId| !rows.contains_key(v);
+            let source = match i.op {
+                Op::Field(source, _) => Some(source),
+                _ => None,
+            };
+            let projected = source.is_none_or(|v| held(&v));
+            let early = x.early.get(bi).map(|e| &e[at]);
+            if step.acquire.is_some_and(|t| held(&t.slot))
+                || step.consume.is_some_and(|v| held(&v))
+                || (step.last_projection && projected)
+                || step.last_borrows.iter().any(held)
+                || early.is_some_and(|e| (e.record && projected) || !e.arrays.is_empty())
             {
                 return None;
             }
@@ -258,10 +317,13 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                     return None;
                 };
                 let lane = version::lane(x.p, item)?;
+                let stored = match lane {
+                    Lane::Row(_) => rows.contains_key(&value),
+                    _ => x.regs.contains_key(&value),
+                };
                 if step.args.first() != Some(&Action::Move(source))
                     || !x.regs.contains_key(&index)
-                    || !x.regs.contains_key(&value)
-                    || matches!(lane, Lane::Row(_))
+                    || !stored
                 {
                     return None;
                 }
@@ -271,7 +333,12 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 state.insert(root, i.result.id);
                 continue;
             }
-            if !scalar::inlined(i, plan, x.regs) {
+            // An inlined leaf call left only its depth check. That reads no
+            // operand, and a failure leaves the loop like a failed poll.
+            if matches!(i.op, Op::NativeCallCheck(_)) {
+                continue;
+            }
+            if !rows.contains_key(&i.result.id) && !scalar::inlined(i, plan, x.regs) {
                 return None;
             }
             let root = |v: ValueId| {
@@ -281,9 +348,12 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                     .or_else(|| (!locals.contains(&v)).then_some(v))
             };
             match i.op {
-                Op::Index(a, _) => {
+                Op::Index(a, k) => {
                     let lane = version::lane(x.p, &i.result.ty)?;
-                    if matches!(lane, Lane::Row(_)) {
+                    // A record with array fields has no registers.
+                    if matches!(lane, Lane::Row(_)) != rows.contains_key(&i.result.id)
+                        || !x.regs.contains_key(&k)
+                    {
                         return None;
                     }
                     let root = root(a)?;
@@ -293,6 +363,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 Op::Length(a) => {
                     names.insert(a, root(a)?);
                 }
+                Op::Field(r, _) if rows.contains_key(&r) => {}
                 _ if seq::operands(&i.op).iter().all(|v| x.regs.contains_key(v)) => {}
                 _ => return None,
             }
@@ -313,7 +384,18 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
         for (e, transfer) in edges.into_iter().zip(&bp.exits) {
             let target = e.target.0;
             if !body.contains(&target) {
+                if !transfer.acquire.is_empty()
+                    || !transfer.abandon.iter().all(|v| rows.contains_key(v))
+                    || plan.blocks[target].tokens.iter().any(token)
+                {
+                    return None;
+                }
                 continue;
+            }
+            if !transfer.acquire.iter().all(token)
+                || !transfer.abandon.iter().all(|v| rows.contains_key(v))
+            {
+                return None;
             }
             let mut next = state.clone();
             let mut moved = BTreeSet::new();
@@ -331,10 +413,11 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 next.insert(root, d.id);
             }
             // The copy skips the releases of an inner edge. There must be
-            // none, apart from stale names in the identity layout.
+            // none, apart from stale names in the identity layout and from
+            // the records in registers.
             let stale = |v: &ValueId| {
                 let current = names.get(v).and_then(|root| next.get(root));
-                current.is_some_and(|name| name != v)
+                current.is_some_and(|name| name != v) || rows.contains_key(v)
             };
             if !x.map.dead(plan, f, bi, e.target, false).iter().all(stale) {
                 return None;
@@ -360,6 +443,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
         writes,
         names,
         displaced,
+        rows,
     })
 }
 

@@ -223,6 +223,8 @@ Development executables link the C99 runtime from `shiki-rt`. Only the compiler 
 
 The first build compiles the bundled C99 runtime. Subsequent builds reuse its object. Neither needs rustc or Cargo. Linux requires cc (GCC or Clang), a linker and libc development files. Install Xcode Command Line Tools on macOS. Windows requires clang.exe, MSVC link.exe, the CRT and Windows SDK. Set `CC` to the driver executable and `SHIKI_CACHE_DIR` to an absolute cache path to override the defaults.
 
+On Linux, a program that works mostly on strings or a `Map` can run faster if you build it with `--cc clang`. With Clang 18 instead of GCC 13, [k_nucleotide and 1brc](https://github.com/ks250206/benchmarks-shiki) took 30 to 40% less time. The results are the same.
+
 Native and JIT use Cranelift’s `speed` setting by default. For comparisons, set `SHIKI_CRANELIFT_OPT_LEVEL` to `none` or `speed_and_size`. Compiler bootstraps and `--save-temps` use the default for reproducibility.
 
 The C runtime is compiled with `-O3`. Changes to the source (including standard library provider definitions), target, C driver or compile flags invalidate the cached object. Builds continue if the cache is unavailable. Even on a runtime cache hit, `--save-temps` saves both `runtime.c` and `runtime.o`.
