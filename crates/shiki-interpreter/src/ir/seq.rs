@@ -515,3 +515,85 @@ pub(crate) fn last_uses(f: &core::Function) -> Vec<Vec<Vec<ValueId>>> {
         })
         .collect()
 }
+
+/// Prove the numeric push loops that the register-based JS emitter can
+/// consume. Only fresh arrays, pushes and exclusive SSA moves produce an
+/// owner. Any retaining use (including a capture) disqualifies that value
+/// and all its subsequent moves. A push itself always produces a fresh owner.
+pub fn private_float_pushes(f: &core::Function) -> BTreeSet<ValueId> {
+    let mut pushes = BTreeSet::new();
+    if f.blocks.iter().any(|b| b.unwind.is_some())
+        || !f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            matches!(i.op, Op::Push(..))
+                && matches!(&i.result.ty, IrTy::Array(t) if **t == IrTy::F64)
+        })
+    {
+        return pushes;
+    }
+    let live = live_in(f, |_| true);
+    let last = last_uses(f);
+    let mut shared: BTreeSet<_> = f.blocks[0].params.iter().map(|p| p.id).collect();
+    let mut moves = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (k, i) in b.instructions.iter().enumerate() {
+            match &i.op {
+                Op::Push(x, _) if matches!(&i.result.ty, IrTy::Array(t) if **t == IrTy::F64) => {
+                    if last[bi][k].contains(x) {
+                        pushes.insert(*x);
+                    } else {
+                        shared.insert(*x);
+                    }
+                }
+                op => {
+                    if !matches!(op, Op::Array(_)) {
+                        shared.insert(i.result.id);
+                    }
+                    if !matches!(op, Op::Length(_) | Op::Index(..)) {
+                        shared.extend(operands(op));
+                    }
+                }
+            }
+        }
+        let mut edge = |e: &core::Edge| {
+            let params = &f.blocks[e.target.0].params;
+            let skip = params.len() - e.args.len();
+            shared.extend(params[..skip].iter().map(|d| d.id));
+            let mut seen = BTreeSet::new();
+            for (&x, d) in e.args.iter().zip(&params[skip..]) {
+                if !seen.insert(x) || live[e.target.0].contains(&x) {
+                    shared.insert(x);
+                }
+                moves.push((x, d.id));
+            }
+        };
+        match &b.terminator.as_ref().unwrap().kind {
+            Exit::Jump(e) | Exit::TailJump(e) => edge(e),
+            Exit::Branch { then_, else_, .. } => {
+                edge(then_);
+                edge(else_);
+            }
+            Exit::Switch { cases, default, .. } => {
+                for c in cases {
+                    edge(&c.edge);
+                }
+                if let Some(e) = default {
+                    edge(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let before = shared.len();
+        for &(x, y) in &moves {
+            if shared.contains(&x) {
+                shared.insert(y);
+            }
+        }
+        if shared.len() == before {
+            break;
+        }
+    }
+    pushes.retain(|x| !shared.contains(x));
+    pushes
+}

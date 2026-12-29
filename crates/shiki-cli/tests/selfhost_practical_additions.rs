@@ -278,6 +278,129 @@ impl Ord for Tag { fn cmp(self: Tag, other: Tag) -> Int { self.key.cmp(other.key
 }
 
 #[test]
+fn strview_scanners_keep_byte_offsets_across_many_pieces() {
+    Cli::new().agree(
+        "",
+        r#"  let local v = "xx日🍎　é\r\n雪🍎z".view(1, 10).view(1, 9)
+  let parts = v.split("🍎")
+  assert parts.len() == 3 && parts[0].to_string() == "日" && parts[2].is_empty()
+  assert parts[1].lines()[0].to_string() == "　é"
+  assert parts[1].split_whitespace()[1].to_string() == "雪"
+  assert v.split("")[2].to_string() == "🍎"
+  for k in 1..=2 {
+    let n = 20000 * k
+    let chunks = "a,".repeat(n).as_view().split(",")
+    assert chunks.len() == n + 1 && chunks[n - 1].to_string() == "a" && chunks[n].is_empty()
+    let m = 8000 * k
+    let words = "é　".repeat(m).as_view().split_whitespace()
+    let rows = "雪\r\n".repeat(m).as_view().lines()
+    assert words.len() == m && words[m - 1].to_string() == "é"
+    assert rows.len() == m && rows[m - 1].to_string() == "雪"
+    println((chunks.len(), words.len(), rows.len()))
+  }"#,
+        "(20001, 8000, 8000)\n(40001, 16000, 16000)\n",
+    );
+}
+
+#[test]
+fn collection_snapshots_and_utf8_windows() {
+    let cli = Cli::new();
+    cli.agree(
+        "",
+        r#"  let q = Deque.from(["a", "b", "c", "d", "e", "f", "g", "h", "i"])
+  let (last, tail) = q.pop_back().unwrap()
+  assert last == "i" && tail.back() == Some("h") && q.back() == Some("i")
+  let mut d: Deque[Array[String]] = Deque.new()
+  assert d.pop_front().is_none() && d.pop_back().is_none()
+  for i in 0..<80 { d = d.push_back([i.to_string()]) }
+  let snap = d
+  let front = d.push_front(["new"])
+  for i in 0..<120 {
+    let (x, rest) = d.pop_front().unwrap()
+    assert x == [i.to_string()]
+    d = rest.push_back([(i + 80).to_string()])
+  }
+  assert snap.front() == Some(["0"]) && snap.back() == Some(["79"])
+  assert front.front() == Some(["new"]) && front.len() == 81
+  assert d.get(-1).is_none() && d.get(80).is_none()
+  assert d.iter().collect()[43] == ["163"]
+  for i in 0..<80 {
+    let (x, rest) = d.pop_back().unwrap()
+    assert x == [(199 - i).to_string()]
+    d = rest
+  }
+  assert d.is_empty() && snap.get(42) == Some(["42"])
+  let m: SortedMap[Int, String] = SortedMap.new()
+  let old = m.insert(4, "d").insert(2, "b").insert(3, "c").insert(1, "a")
+  let changed = old.remove(4).insert(2, "B")
+  assert old.get(2) == Some("b") && old.get(4) == Some("d")
+  assert changed.range(1, 3).collect() == [(1, "a"), (2, "B")]
+  let ss = SortedSet.from([3, 2, 1, 4])
+  assert ss.remove(1).insert(5).range_inclusive(1, 4).collect() == [2, 3, 4]
+  assert ss.min() == Some(1)
+  let words = ["red", "aa", "one", "xx", "two"]
+  let groups = words.group_by(fn(w: String) { w.len() })
+  assert groups.get(3) == Some(["red", "one", "two"])
+  let all = words.group_by(fn(w: String) { "x" })
+  assert all.get("x") == Some(words)
+  let none: Array[Int] = []
+  assert none.group_by(fn(x: Int) { x }).len() == 0
+  let a = Set.from([2, 0, 3])
+  let b = Set.from([0, 2, -1])
+  assert a.union(b) == Set.from([-1, 0, 2, 3])
+  assert a.intersection(b) == Set.from([0, 2])
+  assert a.difference(b) == Set.from([3])
+  assert a.len() == 3 && b.len() == 3
+  println((snap.len(), changed.len(), groups.len()))"#,
+        "(80, 3, 2)\n",
+    );
+    cli.agree(
+        "fn scan(local v: StrView) -> Int { v.trim().len() }",
+        r#"  let local v = "x　🪐é世é　y".view(1, 7)
+  assert scan(v) == 4
+  let t = v.trim()
+  assert t.starts_with("🪐") && t.ends_with("é") && t.contains("é世")
+  assert t.find("é") == Some(1) && t.rfind("é") == Some(3)
+  assert t.strip_prefix("🪐").unwrap().to_string() == "é世é"
+  assert t.strip_suffix("é").unwrap().to_string() == "🪐é世"
+  assert t.view(1, 3).split("é")[1].to_string() == "世"
+  assert t.split("").len() == 6 && t.rfind("") == Some(4)
+  let e = t.view(1, 1)
+  assert e.trim().is_empty() && e.contains("") && e.split("").len() == 2
+  println(t)"#,
+        "🪐é世é\n",
+    );
+}
+
+#[test]
+fn bulk_push_aliases_and_hex_boundaries() {
+    let cli = Cli::new();
+    cli.agree(
+        "",
+        r#"  // Keeping an alias across a push loop must disable buffer reuse.
+  let mut signal: Array[F64] = []
+  for i in 0..<8 { signal = signal.push(i.to_f64()) }
+  let before = signal
+  for i in 8..<16 { signal = signal.push(i.to_f64()) }
+  assert before.len() == 8 && signal.len() == 16
+  assert before.add_scaled(-1.0, before)[7] == 0.0 && before[7] == 7.0
+  assert signal.fft().unwrap().len() == 16
+  println(before.len())"#,
+        "8\n",
+    );
+    cli.agree(
+        "import std.bytes",
+        r#"  assert bytes.hex([0, 10, 171, 255]).unwrap() == "000aabff"
+  assert bytes.from_hex("000aABfF").unwrap() == [0, 10, 171, 255]
+  assert bytes.from_hex("").unwrap().is_empty() && bytes.hex([]).unwrap() == ""
+  assert bytes.from_hex("a").is_err() && bytes.from_hex("0z").is_err()
+  assert bytes.from_hex("🪐").is_err() && bytes.hex([-1]).is_err() && bytes.hex([256]).is_err()
+  println("ok")"#,
+        "ok\n",
+    );
+}
+
+#[test]
 fn deques_from_arrays() {
     let cli = Cli::new();
     cli.agree(

@@ -11485,19 +11485,24 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // layout.Gen.convert emits two checked conversions for a bitfield
     // whose storage and field have different widths. The generated
     // from_bits function has already shifted and masked to a field whose
-    // declared size fits its unsigned type. All three widths share Int.
-    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && cx.p.table.native.numbers && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
-      let conversion = cx.arena[c[0]]
-      if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
-        let input = conversion.children[0]
-        if m.text == "to_int" {
-          if let types.Ty.TyFixed(w) = inferred(cx, input)? {
-            if shapes.limits(w).is_some() {
-              return expr(cx, initial, input)
+    // declared size fits its unsigned type. Packet readers have validated
+    // every byte before packing, and writers mask each extracted byte.
+    // Restrict this to synthetic sites and widths carried by Int.
+    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && cx.p.table.native.numbers => {
+      let member = cx.p.functions[cx.source].function.signature.name.text
+      if member.ends_with("@from_bits") || member.ends_with("@from_bytes") || member.ends_with("to_bytes") {
+        let conversion = cx.arena[c[0]]
+        if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
+          let input = conversion.children[0]
+          if m.text == "to_int" {
+            if let types.Ty.TyFixed(w) = inferred(cx, input)? {
+              if shapes.limits(w).is_some() {
+                return expr(cx, initial, input)
+              }
             }
+          } else if ["to_u8", "to_u16", "to_u32"].contains(m.text) {
+            return expr(cx, initial, input)
           }
-        } else if ["to_u8", "to_u16", "to_u32"].contains(m.text) {
-          return expr(cx, initial, input)
         }
       }
     },

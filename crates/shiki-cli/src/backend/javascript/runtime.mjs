@@ -1148,6 +1148,85 @@ function countDepths(a) {
   depthCounts.set(a, counts);
   return counts;
 }
+// The same persistent AVL nodes as the Core prelude. Only Int keys take
+// this path. All other key orders, including floats, use the Core body.
+function intTreePut(t, key, value, span) {
+  const height = t => t.fields[0] ?? 0n, size = t => t.fields[1] ?? 0n;
+  const node = (k, v, l, r) => variant("<prelude>::WgNode",
+    [(height(l) > height(r) ? height(l) : height(r)) + 1n, size(l) + size(r) + 1n, k, v, l, r], span);
+  function put(t) {
+    if (!t.fields.length) return node(key, value, t, t);
+    let [, , k, v, l, r] = t.fields;
+    if (key === k) return node(k, value, l, r);
+    if (key < k) l = put(l);
+    else r = put(r);
+    if (height(l) > height(r) + 1n) {
+      const [, , x, y, a, b] = l.fields;
+      if (height(a) >= height(b)) return node(x, y, a, node(k, v, b, r));
+      const [, , m, n, c, d] = b.fields;
+      return node(m, n, node(x, y, a, c), node(k, v, d, r));
+    }
+    if (height(r) > height(l) + 1n) {
+      const [, , x, y, a, b] = r.fields;
+      if (height(b) >= height(a)) return node(x, y, node(k, v, l, a), b);
+      const [, , m, n, c, d] = a.fields;
+      return node(m, n, node(k, v, l, c), node(x, y, d, b));
+    }
+    return node(k, v, l, r);
+  }
+  return put(t);
+}
+function intTreeGet(t, key, span) {
+  while (t.fields.length) {
+    const [, , k, v, l, r] = t.fields;
+    if (key === k) return variant("Some", [v], span);
+    t = key < k ? l : r;
+  }
+  return variant("None", [], span);
+}
+
+function coreAxpy(a, k, b, span) {
+  const n = a.length;
+  if (n !== b.length)
+    return variant("<prelude>::WgFail", ["SHK-R007 array lengths differ: " + n + " and " + b.length], span);
+  const x = laneStorage.get(a)?.lanes ?? a, y = laneStorage.get(b)?.lanes ?? b;
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) out[i] = x[i] + k * y[i];
+  return variant("<prelude>::WgOk", [laneArray(out, 1, n)], span);
+}
+
+const hexDigits = "0123456789abcdef";
+const hexPairs = [], hexValues = new Int8Array(128).fill(-1);
+for (let i = 0; i < 256; i++) hexPairs.push(hexDigits[i >> 4] + hexDigits[i & 15]);
+for (let i = 0; i < 16; i++) {
+  hexValues[hexDigits.charCodeAt(i)] = i;
+  hexValues[hexDigits[i].toUpperCase().charCodeAt(0)] = i;
+}
+function coreHex(input, span) {
+  const error = message => variant("Err", [message], span);
+  const limit = 16 << 20;
+  if (typeof input === "string") {
+    if (input.length > 2 * limit || input.length > 2 * limit / 3 && textSize(input) > 2 * limit)
+      return error("byte limit exceeded");
+    if (input.length % 2) return error("invalid hex");
+    const out = new Array(input.length / 2);
+    for (let i = 0; i < out.length; ++i) {
+      const a = hexValues[input.charCodeAt(i * 2)], b = hexValues[input.charCodeAt(i * 2 + 1)];
+      if (!(a >= 0 && b >= 0)) return error("invalid hex");
+      out[i] = BigInt(a * 16 + b);
+    }
+    return variant("Ok", [array(out, span)], span);
+  }
+  if (input.length > limit) return error("byte limit exceeded");
+  let text = "";
+  for (let i = 0; i < input.length; i++) {
+    const x = Number(input[i]);
+    if (x < 0 || x > 255) return error("byte outside 0..255");
+    text += hexPairs[x];
+  }
+  return variant("Ok", [text], span);
+}
+
 function corePush(a, value, span, owned) {
   // The first element selects ordinary storage or typed numeric lanes.
   if (!a.length || !plainArray(a)) return array([...a, value], span);

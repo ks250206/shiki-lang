@@ -244,6 +244,50 @@ fn native_count(stderr: &str, field: &str) -> u64 {
 }
 
 #[test]
+fn deque_branching_copies_only_the_edit_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("branch.shiki"),
+        r#"fn main() effects { Console } {
+  let mut d: Deque[Int] = Deque.new()
+  let mut history: Array[Deque[Int]] = []
+  let mut snap: Deque[Int] = Deque.new()
+  for i in 0..<1024 {
+    history = history.push(d)
+    d = d.push_back(i)
+    snap = snap.push_front(i)
+  }
+  let tree = Deque.from(Array.filled(1024, 7))
+  for i in 0..<512 {
+    assert history[i].len() == i && history[i + 1].back() == Some(i)
+    assert snap.push_front(i).get(1) == Some(1023)
+    assert snap.push_back(i).get(1024) == Some(i)
+    assert tree.push_front(i).get(1) == Some(7)
+    let (x, rest) = tree.pop_front().unwrap()
+    assert x == 7 && rest.len() == 1023
+  }
+  println((d.len(), snap.back(), tree.len()))
+}"#,
+    )
+    .unwrap();
+    let exe = build(dir, "branch");
+    let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(text(&o.stdout).trim(), "(1024, Some(0), 1024)");
+    let stderr = text(&o.stderr);
+    let count = |field| native_count(&stderr, field);
+    // Path copying needs about 7 MiB. Even one full ring per iteration
+    // of the second loop alone would exceed this bound.
+    assert!(count("payload_bytes=") < 16 * 1024 * 1024, "{stderr}");
+    assert_eq!(count("alloc_count="), count("free_count="));
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count=")
+    );
+}
+
+#[test]
 fn deque_short_reads_do_not_materialize_the_queue() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

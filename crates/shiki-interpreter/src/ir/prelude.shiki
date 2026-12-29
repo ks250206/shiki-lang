@@ -3190,9 +3190,34 @@ fn group_pairs[K, T](pairs: Array[(K, T)]) -> WgOr[WgMap[K, Array[T]]] {
 }
 
 pub fn array_group_by[T, K](xs: Array[T], f: fn(T) -> K effects { | e }) -> WgOr[WgMap[K, Array[T]]] effects { | e } {
-  let mut pairs: Array[(K, T)] = []
-  for x in xs { pairs = pairs.push((f(x), x)) }
-  group_pairs(pairs)
+  // Each map entry heads a backwards chain in the source array. No
+  // bucket is shared while growing, even when all keys are equal.
+  let mut heads: WgMap[K, Int] = map_new()
+  let mut prev = std_filled(xs.len(), -1)
+  for i in 0..<xs.len() {
+    let key = f(xs[i])
+    prev = std_write(prev, i, map_get_or(heads, key, -1))
+    heads = map_put(heads, key, i)
+  }
+  let mut out: WgMap[K, Array[T]] = map_new()
+  for (key, last) in map_items(heads) {
+    let mut n = 0
+    let mut i = last
+    while i >= 0 {
+      n += 1
+      i = prev[i]
+    }
+    let mut group = std_filled(n, xs[last])
+    i = last
+    while i >= 0 {
+      n -= 1
+      group = std_write(group, n, xs[i])
+      i = prev[i]
+    }
+    if !intrinsic_value_nests(group) { return nested(group, out) }
+    out = map_put(out, key, group)
+  }
+  WgOk(out)
 }
 
 pub fn iter_group_by[T, K](it: WgIter[T], f: fn(T) -> K effects { | e }) -> WgOr[WgMap[K, Array[T]]] effects { | e } {

@@ -1924,6 +1924,22 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         }
       }
       if let ir.Callee.Direct(id) = target {
+        if in_prelude(b) && b.p.functions[id].signature.item.name == "<prelude>::view_share" {
+          return Ok(get(b, args[0]))
+        }
+        // The split scanners already found both UTF-8 boundaries. Keep
+        // the original byte array and add the parent offset exactly once.
+        if in_prelude(b) && b.p.functions[id].signature.item.name == "<prelude>::view_piece" {
+          b = start_of(data_of(b, args[0]), args[0])
+          b = put(get(b, args[1]), [I32_WRAP, I32_ADD])
+          return Ok(put(get(get(b, args[2]), args[1]), [I64_SUB, I32_WRAP, struct_new(index_of(b.t, ty))]))
+        }
+        // Only the sealed view scanners call this reader, after checking
+        // the relative byte offset. Keep the original view's storage.
+        if in_prelude(b) && b.p.functions[id].signature.item.name == "<prelude>::view_byte" {
+          b = start_of(data_of(b, args[0]), args[0])
+          return Ok(put(get(b, args[1]), [I32_WRAP, I32_ADD, array_get_u(index_of(b.t, ir.Ty.String)), I64_EXTEND_U]))
+        }
         // One allocation of the final length, for the packets of compute_std.
         if b.p.functions[id].signature.item.name.starts_with("<prelude>::std_filled") {
           let array = index_of(b.t, ty)

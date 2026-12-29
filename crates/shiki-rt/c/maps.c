@@ -300,23 +300,23 @@ static U high_bit(uint64_t bits) {
 #endif
 }
 static uint64_t depth_bit(U i) { return UINT64_C(1) << (i % 64); }
-static void flat_depth(Table *t, Depths *d, U prev, U next) {
+static void flat_depth(Header *h, Depths *d, U prev, U next) {
   if (prev == next) return;
   if (next && !d->counts[next]++) {
     depth_blocks(d)[next / 64] |= depth_bit(next);
     depth_groups(d)[next / 4096] |= depth_bit(next / 64);
     d->top |= depth_bit(next / 4096);
   }
-  if (next > t->h.depth) t->h.depth = next;
+  if (next > h->depth) h->depth = next;
   if (!prev || --d->counts[prev]) return;
   if (!(depth_blocks(d)[prev / 64] &= ~depth_bit(prev)) &&
       !(depth_groups(d)[prev / 4096] &= ~depth_bit(prev / 64)))
     d->top &= ~depth_bit(prev / 4096);
-  if (prev != t->h.depth) return;
-  if (!d->top) { t->h.depth = 0; return; }
+  if (prev != h->depth) return;
+  if (!d->top) { h->depth = 0; return; }
   U group = high_bit(d->top);
   U block = 64 * group + high_bit(depth_groups(d)[group]);
-  t->h.depth = 64 * block + high_bit(depth_blocks(d)[block]);
+  h->depth = 64 * block + high_bit(depth_blocks(d)[block]);
 }
 
 // Rehash moves ownership. Preserve bucket numbers when only widening a
@@ -445,7 +445,7 @@ static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
     --t->count;
     refresh_ends(f->counts, t, i);
     invalidate_order(t);
-    if (a->values.kind == FLAT_SLOT) flat_depth(t, a->depths, depth(old), 0);
+    if (a->values.kind == FLAT_SLOT) flat_depth(&t->h, a->depths, depth(old), 0);
     release(f, &stored);
     release(f, &old);
     return 1;
@@ -492,7 +492,7 @@ static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
     ++t->count;
     refresh_ends(f->counts, t, i);
   }
-  if (values == FLAT_SLOT) flat_depth(t, a->depths, depth(old), next);
+  if (values == FLAT_SLOT) flat_depth(&t->h, a->depths, depth(old), next);
   flat_write(a->values, i, retain(f, value));
   if (old.owner) release(f, &old);
   return 1;

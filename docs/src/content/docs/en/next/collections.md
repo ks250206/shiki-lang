@@ -381,13 +381,16 @@ For `n` elements and range size `k` (assuming constant-time key comparison and e
 | :--- | :--- |
 | `len()`, `is_empty()` on any collection | O(1) |
 | `BinaryHeap.peek()`, `Deque.front()` | O(1) |
-| `BinaryHeap` / `Deque` push & pop, `Deque.back()`, `Deque.get(i)` | O(log n) |
+| `BinaryHeap` push & pop, `Deque.back()`, `Deque.get(i)` | O(log n) |
+| `Deque` push & pop | O(log n) on a tree. See below for Native rings. |
 | Iterating the first `k` elements of `BinaryHeap` | O(k log n) |
 | Materializing a `Deque` iterator array | O(n) |
 | `Map` / `Set` lookup, `min`, `max` | O(log n) |
 | `Map` / `Set` range query | O(log n + k) |
 | `Map` / `Set` `insert` & `remove` | O(log n) unshared; O(n) if copying a shared snapshot or checking deep values |
 | Collecting `n` items from an iterator into an ordered collection | O(n log n) |
+
+On Native, a deque built from empty uses a ring buffer. Updates at either end cost amortized O(1) while the ring is uniquely owned. The first update that must preserve the old ring builds a persistent tree in O(n). Further branches from that snapshot share the tree and cost O(log n) each. `Deque.from` builds the tree directly.
 
 Measure queue, map, and set scaling from the repository root:
 

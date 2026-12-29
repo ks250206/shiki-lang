@@ -211,7 +211,16 @@ fn packet(input: Gen, sizes: Map[String, Int]) -> Result[(Gen, Int), lexer.Diagn
     }
     let big = text.ends_with("Be")
     slots = slots.push(Slot { key, ty, count, big, nested })
-    if nested {
+    // Inline bitfield bytes into the current run. from_bits below still
+    // checks unused bits after the packet has validated every byte.
+    if let Some(bits) = g.out.bitfields.get(ty) {
+      let word = base(bits.backing)
+      for k in 0..<count {
+        g = g.field(key, ty).method("to_bits", ty, word, 0)
+        g = unpack(g, word, shift(bits.backing.ends_with("Be"), count, k), count)
+        run += 1
+      }
+    } else if nested {
       if run > 0 {
         g = g.push(ExprKind.Array, BYTES, run)
         run = 0
@@ -249,7 +258,10 @@ fn packet(input: Gen, sizes: Map[String, Int]) -> Result[(Gen, Int), lexer.Diagn
   let mut flags: Array[(String, Int)] = []
   for slot in slots {
     let ty = slot.ty
-    if slot.nested {
+    if let Some(bits) = g.out.bitfields.get(ty) {
+      g = pack(g, base(bits.backing), bits.backing.ends_with("Be"), offset, slot.count)
+      g = g.invoke(ty + "@from_bits", "Result[" + ty + "]").push(ExprKind.Try, ty, 1)
+    } else if slot.nested {
       g = g.var("%bytes", BYTES).num(offset, "Int").num(offset + slot.count, "Int")
       g = g.method("slice", BYTES, "Option[Array]", 2).method("unwrap", "Option[Array]", BYTES, 0)
       g = g.invoke(ty + "@from_bytes", "Result[" + ty + "]").push(ExprKind.Try, ty, 1)
