@@ -1,0 +1,523 @@
+module tensor_linear
+
+import ir
+
+// The Native bridge requires one source per file ID. The kernel module
+// follows all user files and any prelude, including for binary JIT requests.
+pub fn sources(p: ir.Program, files: Array[(String, String)]) -> Array[(String, String)] {
+  if p.source_file_count == files.len() + 1 && p.modules.iter().any(fn(m: ir.Named) { m.name == PATH }) {
+    return files.push((PATH, SOURCE))
+  }
+  files
+}
+
+pub const PATH: String = "<tensor-linear>"
+pub const SOURCE: String = r"""
+// Match linear.rs, including the order of floating-point operations. Work
+// in F64 and check the rounded result before packaging the tensor lanes.
+fn epsilon(dtype: String) -> F64 {
+  match dtype {
+    "F16" => 0.0009765625,
+    "BF16" => 0.0078125,
+    "F32" => 1.1920928955078125e-7,
+    _ => 2.220446049250313e-16,
+  }
+}
+
+fn finite(dtype: String, value: F64) -> Bool {
+  match dtype {
+    "F16" => value.to_f16().is_finite(),
+    "BF16" => value.to_bf16().is_finite(),
+    "F32" => value.to_f32().is_finite(),
+    _ => value.is_finite(),
+  }
+}
+
+fn checked(dtype: String, parts: Array[Array[F64]]) -> Result[Array[Array[F64]], String] {
+  for part in parts {
+    for x in part {
+      if !finite(dtype, x) {
+        return Err("non-finite linear system or solution")
+      }
+    }
+  }
+  Ok(parts)
+}
+
+fn magnitude(a: Array[F64]) -> Result[F64, String] {
+  let mut largest = 0.0
+  for x in a {
+    if !x.is_finite() {
+      return Err("non-finite linear system or solution")
+    }
+    if x.abs() > largest { largest = x.abs() }
+  }
+  Ok(largest)
+}
+
+fn zeros(n: Int) -> Array[F64] {
+  let mut a: Array[F64] = []
+  for _ in 0..<n { a = a.push(0.0) }
+  a
+}
+
+fn indices(n: Int) -> Array[Int] {
+  let mut a: Array[Int] = []
+  for i in 0..<n { a = a.push(i) }
+  a
+}
+
+fn identity(n: Int) -> Array[F64] {
+  let mut a = zeros(n * n)
+  for i in 0..<n { a[i * n + i] = 1.0 }
+  a
+}
+
+fn transpose(a: Array[F64], m: Int, n: Int) -> Array[F64] {
+  let mut out = zeros(a.len())
+  for i in 0..<m {
+    for j in 0..<n { out[j * m + i] = a[i * n + j] }
+  }
+  out
+}
+
+fn norm(a: Array[F64], start: Int, end: Int) -> F64 {
+  let mut scale = 0.0
+  for i in start..<end {
+    if a[i].abs() > scale { scale = a[i].abs() }
+  }
+  if scale == 0.0 {
+    return 0.0
+  }
+  let mut sum = -0.0
+  for i in start..<end {
+    let x = a[i] / scale
+    sum = sum + x * x
+  }
+  scale * sum.sqrt()
+}
+
+fn sign(x: F64) -> F64 { if x < 0.0 || 1.0 / x < 0.0 { -1.0 } else { 1.0 } }
+
+// Pivoted Householder QR. Keep columns contiguous, including every RHS,
+// and store the permutation separately. Never form the normal equations.
+fn solve(a: Array[F64], b: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
+  let largest = magnitude(a)?
+  let _ = magnitude(b)?
+  if largest == 0.0 {
+    return Err("rank-deficient linear system")
+  }
+  let width = b.len() / m
+  let mut r = transpose(a, m, n)
+  let mut rhs = transpose(b, m, width)
+  if largest < 2.0.powi(-768) || largest > 2.0.powi(768) {
+    let scale = if largest < 1.0 { 2.0.powi(256) } else { 2.0.powi(-256) }
+    for i in 0..<r.len() { r[i] = r[i] * scale }
+    for i in 0..<rhs.len() {
+      rhs[i] = rhs[i] * scale
+      if !rhs[i].is_finite() {
+        return Err("non-finite linear system or solution")
+      }
+    }
+  }
+  let mut order = indices(n)
+  let mut leading = 0.0
+  for k in 0..<n {
+    let mut best = k
+    let mut size = 0.0
+    for j in k..<n {
+      let start = order[j] * m
+      let length = norm(r, start + k, start + m)
+      if !length.is_finite() {
+        return Err("non-finite linear system or solution")
+      }
+      if length > size {
+        best = j
+        size = length
+      }
+    }
+    if k == 0 { leading = size }
+    if size == 0.0 || size / leading <= epsilon(dtype) * m.to_f64() {
+      return Err("rank-deficient linear system")
+    }
+    let pivot = order[best]
+    order[best] = order[k]
+    order[k] = pivot
+    let base = pivot * m
+    let s = sign(r[base + k])
+    let c = r[base + k].abs() / size
+    r[base + k] = -s * size
+    for i in (k + 1)..<m { r[base + i] = r[base + i] / size * s / (1.0 + c) }
+    // The split update avoids an overflow in first - next.
+    for j in (k + 1)..<(n + width) {
+      let col = if j < n { order[j] * m } else { (j - n) * m }
+      let first = if j < n { r[col + k] } else { rhs[col + k] }
+      let mut dot = -0.0
+      for i in (k + 1)..<m {
+        let y = if j < n { r[col + i] } else { rhs[col + i] }
+        dot = dot + r[base + i] * y
+      }
+      let next = -c * first - (1.0 + c) * dot
+      for i in (k + 1)..<m {
+        let v = r[base + i]
+        if j < n { r[col + i] = (r[col + i] - v * first) + v * next }
+        else { rhs[col + i] = (rhs[col + i] - v * first) + v * next }
+      }
+      if j < n { r[col + k] = next } else { rhs[col + k] = next }
+    }
+  }
+  let mut out = zeros(n * width)
+  for j in 0..<width {
+    for k in 0..<n {
+      let i = n - 1 - k
+      let mut y = rhs[j * m + i]
+      for t in (i + 1)..<n { y = y - r[order[t] * m + i] * out[order[t] * width + j] }
+      let x = y / r[order[i] * m + i]
+      if !finite(dtype, x) {
+        return Err("non-finite linear system or solution")
+      }
+      out[order[i] * width + j] = x
+    }
+  }
+  Ok([out])
+}
+
+fn inverse(a: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
+  solve(a, identity(n), dtype, m, n)
+}
+
+// A separate exponent for each entry preserves rank when even a single
+// row spans the full exponent range. Scaling by powers of two is exact.
+fn scaled(value: F64, exponent: Int) -> (F64, Int) {
+  if value == 0.0 {
+    return (value, -2147483648)
+  }
+  let mut x = value
+  let mut e = exponent
+  while x.abs() >= 4294967296.0 {
+    x = x / 4294967296.0
+    e += 32
+  }
+  while x.abs() < 0.00000000023283064365386962890625 {
+    x = x * 4294967296.0
+    e -= 32
+  }
+  while x.abs() >= 2.0 {
+    x = x * 0.5
+    e += 1
+  }
+  while x.abs() < 1.0 {
+    x = x * 2.0
+    e -= 1
+  }
+  (x, e)
+}
+
+fn subtract(x: (F64, Int), y: (F64, Int)) -> (F64, Int) {
+  if y.0 == 0.0 {
+    return x
+  }
+  if x.0 == 0.0 {
+    return (-y.0, y.1)
+  }
+  let diff = x.1 - y.1
+  if diff >= 0 {
+    return scaled(x.0 - y.0 * 2.0.powi(if diff > 60 { -60 } else { -diff }), x.1)
+  }
+  scaled(x.0 * 2.0.powi(if diff < -60 { -60 } else { diff }) - y.0, y.1)
+}
+
+fn determinant(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[F64, String] {
+  let _ = magnitude(values)?
+  let mut a: Array[(F64, Int)] = []
+  for x in values { a = a.push(scaled(x, 0)) }
+  let mut product = (1.0, 0)
+  for k in 0..<n {
+    let mut pivot = k
+    for i in (k + 1)..<n {
+      let x = a[i * n + k]
+      let best = a[pivot * n + k]
+      if x.1 > best.1 || x.1 == best.1 && x.0.abs() > best.0.abs() { pivot = i }
+    }
+    let d = a[pivot * n + k]
+    if d.0 == 0.0 {
+      return Ok(0.0)
+    }
+    product = scaled(product.0 * d.0, product.1 + d.1)
+    if pivot != k {
+      product = (-product.0, product.1)
+      for j in k..<n {
+        let x = a[k * n + j]
+        a[k * n + j] = a[pivot * n + j]
+        a[pivot * n + j] = x
+      }
+    }
+    for i in (k + 1)..<n {
+      let x = a[i * n + k]
+      if x.0 == 0.0 { continue }
+      let ratio = scaled(x.0 / d.0, x.1 - d.1)
+      for j in (k + 1)..<n {
+        let y = a[k * n + j]
+        if y.0 != 0.0 { a[i * n + j] = subtract(a[i * n + j], scaled(ratio.0 * y.0, ratio.1 + y.1)) }
+      }
+    }
+  }
+  if product.1 < -1075 {
+    return Ok(0.0)
+  }
+  if product.1 > 1023 {
+    return Err("non-finite linear system or solution")
+  }
+  if product.1 < -1022 {
+    return Ok(product.0 * 2.0.powi(product.1 + 1022) * 2.0.powi(-1022))
+  }
+  Ok(product.0 * 2.0.powi(product.1))
+}
+
+// Homogeneous kernels operate at unit scale. Symmetric methods agree
+// on the same tolerance and average the two triangles before factoring.
+fn normalized(values: Array[F64], n: Int, symmetric: Bool, tol: F64) -> Result[(Array[F64], F64), String] {
+  let largest = magnitude(values)?
+  let scale = if largest == 0.0 { 1.0 } else { largest }
+  let mut a: Array[F64] = []
+  for x in values { a = a.push(x / scale) }
+  if symmetric {
+    for i in 0..<n {
+      for j in 0..<i {
+        let x = a[i * n + j]
+        let y = a[j * n + i]
+        if (x - y).abs() > tol {
+          return Err("expected a symmetric matrix")
+        }
+        a[i * n + j] = (x + y) * 0.5
+        a[j * n + i] = a[i * n + j]
+      }
+    }
+  }
+  Ok((a, scale))
+}
+
+fn lu(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
+  let tol = epsilon(dtype) * n.to_f64()
+  let (data, scale) = normalized(values, n, false, tol)?
+  let mut a = data
+  let mut order = indices(n)
+  for k in 0..<n {
+    let mut pivot = k
+    for i in (k + 1)..<n {
+      if a[i * n + k].abs() > a[pivot * n + k].abs() { pivot = i }
+    }
+    let size = a[pivot * n + k].abs()
+    if !size.is_finite() {
+      return Err("non-finite linear system or solution")
+    }
+    if size <= tol {
+      return Err("rank-deficient matrix")
+    }
+    if pivot != k {
+      for j in 0..<n {
+        let tmp = a[k * n + j]
+        a[k * n + j] = a[pivot * n + j]
+        a[pivot * n + j] = tmp
+      }
+      let tmp = order[k]
+      order[k] = order[pivot]
+      order[pivot] = tmp
+    }
+    for i in (k + 1)..<n {
+      a[i * n + k] = a[i * n + k] / a[k * n + k]
+      for j in (k + 1)..<n { a[i * n + j] = a[i * n + j] - a[i * n + k] * a[k * n + j] }
+    }
+  }
+  let mut p = zeros(n * n)
+  let mut l = identity(n)
+  for i in 0..<n {
+    p[i * n + order[i]] = 1.0
+    for j in 0..<n {
+      if j < i {
+        l[i * n + j] = a[i * n + j]
+        a[i * n + j] = 0.0
+      } else { a[i * n + j] = a[i * n + j] * scale }
+    }
+  }
+  checked(dtype, [p, l, a])
+}
+
+fn cholesky(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
+  let tol = epsilon(dtype) * n.to_f64()
+  let (a, scale) = normalized(values, n, true, tol)?
+  let mut l = zeros(m * n)
+  for i in 0..<n {
+    for j in 0..=i {
+      let mut x = a[i * n + j]
+      for k in 0..<j { x = x - l[i * n + k] * l[j * n + k] }
+      if i == j {
+        if x <= tol {
+          return Err("expected a positive definite matrix")
+        }
+        l[i * n + j] = x.sqrt()
+      } else { l[i * n + j] = x / l[j * n + j] }
+    }
+  }
+  let root = scale.sqrt()
+  for i in 0..<l.len() { l[i] = l[i] * root }
+  checked(dtype, [l])
+}
+
+fn rotation(a: F64, d: F64, b: F64) -> (F64, F64, F64) {
+  let tau = (d - a) / (2.0 * b)
+  let t = sign(tau) / (tau.abs() + tau.hypot(1.0))
+  let c = 1.0 / (1.0 + t * t).sqrt()
+  (c, c * t, t)
+}
+
+// Stable index order, breaking equal eigenvalues by the sign of zero.
+fn ordered(values: Array[F64], descending: Bool) -> Array[Int] {
+  let mut order = indices(values.len())
+  for i in 1..<values.len() {
+    let mut j = i
+    let x = values[i]
+    while j > 0 {
+      let y = values[order[j - 1]]
+      let before = if x == y { sign(x) < sign(y) } else if descending { x > y } else { x < y }
+      if !before { break }
+      order[j] = order[j - 1]
+      j -= 1
+    }
+    order[j] = i
+  }
+  order
+}
+
+fn eigh(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
+  let (data, scale) = normalized(values, n, true, epsilon(dtype) * n.to_f64())?
+  let mut a = data
+  let mut v = identity(n)
+  for _ in 0..<64 {
+    let mut changed = false
+    for p in 0..<n {
+      for q in (p + 1)..<n {
+        let b = a[p * n + q]
+        if b.abs() <= 2.220446049250313e-16 { continue }
+        changed = true
+        let (c, s, t) = rotation(a[p * n + p], a[q * n + q], b)
+        a[p * n + p] = a[p * n + p] - t * b
+        a[q * n + q] = a[q * n + q] + t * b
+        a[p * n + q] = 0.0
+        a[q * n + p] = 0.0
+        for i in 0..<n {
+          if i != p && i != q {
+            let x = a[i * n + p]
+            let y = a[i * n + q]
+            a[i * n + p] = c * x - s * y
+            a[i * n + q] = s * x + c * y
+            a[p * n + i] = a[i * n + p]
+            a[q * n + i] = a[i * n + q]
+          }
+          let x = v[p * n + i]
+          let y = v[q * n + i]
+          v[p * n + i] = c * x - s * y
+          v[q * n + i] = s * x + c * y
+        }
+      }
+    }
+    if !changed {
+      let mut w = zeros(n)
+      for i in 0..<n { w[i] = a[i * n + i] }
+      let order = ordered(w, false)
+      for j in 0..<n { w[j] = a[order[j] * n + order[j]] * scale }
+      for i in 0..<n {
+        for j in 0..<n { a[i * n + j] = v[order[j] * n + i] }
+      }
+      return checked(dtype, [w, a])
+    }
+  }
+  Err("Jacobi iteration did not converge")
+}
+
+fn dot(a: Array[F64], p: Int, q: Int, m: Int) -> F64 {
+  let mut sum = -0.0
+  for i in 0..<m { sum = sum + a[p * m + i] * a[q * m + i] }
+  sum
+}
+
+// One-sided Jacobi for A (or its transpose for wide inputs). Accumulate
+// the same rotations on V and restore the original orientation at the end.
+fn svd(values: Array[F64], dtype: String, rows: Int, cols: Int) -> Result[Array[Array[F64]], String] {
+  let wide = cols > rows
+  let m = if wide { cols } else { rows }
+  let n = if wide { rows } else { cols }
+  let tol = 2.220446049250313e-16 * m.to_f64()
+  let (a, scale) = normalized(values, n, false, tol)?
+  let mut b = if wide { a } else { transpose(a, m, n) }
+  let mut vt = identity(n)
+  let mut norms = zeros(n)
+  for i in 0..<n { norms[i] = dot(b, i, i, m) }
+  for _ in 0..<64 {
+    let mut changed = false
+    for p in 0..<n {
+      for q in (p + 1)..<n {
+        let xx = norms[p]
+        let yy = norms[q]
+        if xx <= tol * tol || yy <= tol * tol { continue }
+        let xy = dot(b, p, q, m)
+        if xy.abs() <= tol * (xx * yy).sqrt() { continue }
+        changed = true
+        let (c, s, _) = rotation(xx, yy, xy)
+        for i in 0..<m {
+          let x = b[p * m + i]
+          let y = b[q * m + i]
+          b[p * m + i] = c * x - s * y
+          b[q * m + i] = s * x + c * y
+        }
+        norms[p] = dot(b, p, p, m)
+        norms[q] = dot(b, q, q, m)
+        for i in 0..<n {
+          let x = vt[p * n + i]
+          let y = vt[q * n + i]
+          vt[p * n + i] = c * x - s * y
+          vt[q * n + i] = s * x + c * y
+        }
+      }
+    }
+    if changed { continue }
+    for k in 0..<n { norms[k] = norm(b, k * m, (k + 1) * m) }
+    let order = ordered(norms, true)
+    let mut ut = zeros(n * m)
+    let mut singular = zeros(n)
+    let mut right = zeros(n * n)
+    let mut energy = zeros(m)
+    for j in 0..<n {
+      let k = order[j]
+      for i in 0..<n { right[j * n + i] = vt[k * n + i] }
+      let mut size = norms[k]
+      if size <= tol {
+        // Complete the basis by projecting the least occupied axis twice.
+        let mut axis = 0
+        for i in 1..<m { if energy[i] < energy[axis] { axis = i } }
+        ut[j * m + axis] = 1.0
+        for _ in 0..<2 {
+          for prev in 0..<j {
+            let projection = dot(ut, j, prev, m)
+            for i in 0..<m { ut[j * m + i] = ut[j * m + i] - projection * ut[prev * m + i] }
+          }
+        }
+        size = norm(ut, j * m, (j + 1) * m)
+      } else {
+        singular[j] = size * scale
+        for i in 0..<m { ut[j * m + i] = b[k * m + i] }
+      }
+      for i in 0..<m {
+        let x = ut[j * m + i] / size
+        ut[j * m + i] = x
+        energy[i] = energy[i] + x * x
+      }
+    }
+    if wide {
+      return checked(dtype, [transpose(right, n, n), singular, ut])
+    }
+    return checked(dtype, [transpose(ut, n, m), singular, right])
+  }
+  Err("Jacobi iteration did not converge")
+}
+"""

@@ -124,6 +124,7 @@ SIMD と実行順の最適化は #652、自動微分は #646 で扱う。
 | 要素ごと | `relu`、`tanh`、`exp`、`log`、`sqrt`、`map` | ○ | ○ | ○ | ○ |
 | 集約 | `sum`、`mean`、`max`、`row_sum`、`row_mean`、`row_max`、`softmax` | ○ | ○ | ○ | ○ |
 | 線形代数 | `matmul`、`add_bias`、`solve`、`least_squares` | ○ | ○ | ○ | ○ |
+| 行列分解 | `determinant`、`inverse`、`lu`、`cholesky`、`eigh`、`svd` | ○ | ○ | ○ | ○ |
 | 融合 | `matmul_bias(_relu\|_tanh)`、`add_relu`、`add_tanh`、`mul_add(_relu)` | ○ | ○ | ○ | ○ |
 | 比較と表示 | `==`、`!=`、`println`、レコードや配列の要素 | ○ | ○ | ○ | ○ |
 
@@ -131,12 +132,17 @@ SIMD と実行順の最適化は #652、自動微分は #646 で扱う。
 下降する。テンソルの最小値を求める演算は言語にない。融合した演算は GPU 用の
 最適化だけが作るが、生成器は構成要素に分けて受け付ける。
 
+Issue #1021 では [ADR 0023](0023-linear-systems.md) の行列分解を
+`compiler/tensor_linear.shiki` の関数呼び出しに下降する。Native と JIT は
+`solve` と `least_squares` も同じモジュールで計算する。Wasm では既存の
+QR 分解を使い、`inverse` は単位行列を右辺として解く。結果の形状と
+タプルの順序は呼び出し側の型から決まり、実行時 ABI に変更はない。
+
 | 対象 | 分類 | 診断と理由 |
 | --- | --- | --- |
 | `Int`、`Bool`、固定幅整数などの要素型 | 言語の仕様 | 構文解析で `SHK-P001`。テンソルの要素は浮動小数点 4 種に限る。検証を経ない Core が別の型を渡した場合、生成器は位置付きの `SHK-B001 tensor element type X` を返す |
 | 要素数 0 の軸 | 言語の仕様 | 軸は正整数に限るため、空のテンソルは作れない。`Tensor[F64, 1]([])` は配列リテラルの長さが分かるため静的に `SHK-T009`。実行時に空と分かる配列は `SHK-R008` |
 | 形状の異なる演算 | 言語の仕様 | 静的に `SHK-T009`。長さが実行時に決まる配列は `SHK-R008`。いずれもインタプリタと同じ |
-| `determinant`、`inverse`、`lu`、`cholesky`、`eigh`、`svd` | 未実装 | Core に命令がないため、位置付きの `SHK-B001 unsupported Core method X`。Core を使う他のバックエンドにも共通する |
 | `to_csv`、`from_csv` | 未実装 | CSV の入出力は数値カーネルではない。`to_csv` は同じ `SHK-B001 unsupported Core method to_csv`。`from_csv` はメソッドでなく構築の式なので、未対応の式に共通の分岐を通り、位置付きの `SHK-B001 unsupported Core expression`（`wasm-gc` では `does not support expression`）になる |
 | `grad`、`value_and_grad`、`hvp` | 未実装 | 位置付きの `SHK-B001 intrinsic ad.*`。#646 で扱う |
 | GPU、SIMD | 範囲外 | `--webgpu` は ADR 0340、SIMD は #652 |

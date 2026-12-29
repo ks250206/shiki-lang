@@ -3821,6 +3821,8 @@ fn execute(
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
         && !(export && target == Some("native"))
         && (export
+            || matches!(target, Some("native" | "jit"))
+                && numeric_methods::tensor_linear(&program, &checked)
             || has_numeric_imports()
                 && (target == Some("jit")
                     || pipeline::requested() == pipeline::Requested::Core
