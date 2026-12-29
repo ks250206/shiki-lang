@@ -482,7 +482,9 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
     fn excluded<const NATIVE: bool, const JS: bool>(t: &IrTy, bootstrap: bool) -> bool {
         match t {
             IrTy::Octets => !JS && !NATIVE,
-            IrTy::Tensor(dtype, _) => !NATIVE || !matches!(dtype.as_str(), "F32" | "F64"),
+            IrTy::Tensor(dtype, _) => {
+                !NATIVE || !matches!(dtype.as_str(), "F16" | "BF16" | "F32" | "F64")
+            }
             IrTy::F32 => !NATIVE,
             IrTy::F64 => !NATIVE && !JS && !bootstrap,
             IrTy::Char => false,

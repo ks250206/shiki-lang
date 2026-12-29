@@ -973,7 +973,7 @@ static U tensor_opcode(const char *op) {
 }
 // Elementwise lanes of one chunk. x and y are contiguous (scalars were
 // broadcast), so each case is one loop over independent lanes. Results keep
-// the hardware NaN of the operation. Only F32 storage canonicalizes.
+// the hardware NaN until conversion to the result dtype.
 static void tensor_lanes(Counts *counts, U kind, double *DENSE_RESTRICT out, const double *x,
                          const double *y, size_t n) {
   switch (kind) {
@@ -982,7 +982,10 @@ static void tensor_lanes(Counts *counts, U kind, double *DENSE_RESTRICT out, con
   case TENSOR_MUL: dense_mul(out, x, y, n); break;
   case TENSOR_DIV: for (size_t i = 0; i < n; ++i) out[i] = x[i] / y[i]; break;
   case TENSOR_NEG: for (size_t i = 0; i < n; ++i) out[i] = -x[i]; break;
-  case TENSOR_RELU: for (size_t i = 0; i < n; ++i) out[i] = x[i] <= 0 ? 0 : x[i]; break;
+  case TENSOR_RELU:
+    // Preserve NaN and map both zeros to +0, including under MSVC optimization.
+    for (size_t i = 0; i < n; ++i) out[i] = x[i] > 0 || x[i] != x[i] ? x[i] : 0;
+    break;
   case TENSOR_SQRT: dense_sqrt(out, x, n); break;
   default: rt_copy(counts, out, x, n * sizeof *out); break;
   }
@@ -1144,7 +1147,8 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     return 0;
   }
   const char *name = op + strlen(op) + 1;
-  int narrow = name[8] == '3';
+  int format = tensor_format(name);
+  int narrow = format == REAL_F32;
   if (kind == TENSOR_RESHAPE || (kind == TENSOR_STOP_GRADIENT && !f->chunk->tape)) {
     *out = retain(f, a);
     out->kind = TENSOR;
@@ -1157,7 +1161,7 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
   if (kind == TENSOR_FROM_ARRAY) {
     if (a.u.len != count)
       return report(ctx, s, 9, "SHK-R008 tensor element count mismatch");
-    if (!narrow) {
+    if (format == REAL_F64) {
 #ifndef SHIKI_COMPILER_NUMBERS
       // The zero-copy path bypasses ad_tensor. Packed lanes have no nodes.
       struct AdTape *t = f->chunk->tape;
@@ -1235,6 +1239,12 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     }
     break;
   }
+  }
+  // Half tensors share the wide lane layout with data(). Round once after
+  // construction or arithmetic, including the complete F64 dot product.
+  if (format == REAL_F16 || format == REAL_BF16) {
+    double *lanes = (double *)h->fields;
+    for (size_t i = 0; i < count; ++i) lanes[i] = round_half(lanes[i], format);
   }
   *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
                 .ptr = h->fields, .u.len = count};
