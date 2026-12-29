@@ -4967,6 +4967,13 @@ fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
   if let Some(w) = b.notes.webs.get(i.result.id) {
     let ty = i.result.ty
     match i.op {
+      ir.Op.Intrinsic("array.flatten", xs) => {
+        // A two-part spread can reserve the entire suffix in one grow.
+        // Keep flatten's length check before touching the destination.
+        let size = put(len_of(put(len_of(b, xs[0]), [I64_EXTEND_U]), xs[1]), [I64_EXTEND_U, I64_ADD, i64c(ARRAY_LIMIT), I64_GT_U, IF])
+        let next = put(trap(size, i.result.span, "SHK-R005", "array length limit exceeded"), [END])
+        return Ok(grow_op(next, ir.Op.Concat(xs[0], xs[1]), i.result, w))
+      },
       ir.Op.Field(_, _) => {
         // A consuming call supplies one flag for the disjoint fields.
         let next = adopt(op(b, i.op, i.result)?, w, ty)

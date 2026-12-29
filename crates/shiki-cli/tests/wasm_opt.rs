@@ -368,16 +368,18 @@ fn collection_updates_reuse_their_disjoint_arrays() {
 fn main() effects { Console } {
   let mut uf = collections.union_find(500000).unwrap()
   let mut bits = collections.bit_set(500000).unwrap()
+  let mut components = 0
   for i in 1..<500000 {
+    components += uf.component_count()
     uf = uf.union(i - 1, i).unwrap()
     bits = bits.insert(i).unwrap()
   }
   for i in 1..<500000 { bits = bits.remove(i).unwrap() }
-  println((uf.component_count(), bits.count_ones()))
+  println((components, uf.component_count(), bits.count_ones()))
 }"#,
     )
     .unwrap();
-    assert_eq!(soon(&source, "wasm-gc"), "(1, 0)\n");
+    assert_eq!(soon(&source, "wasm-gc"), "(125000249999, 1, 0)\n");
 }
 
 /// Appending takes linear time. A copy for each item would move terabytes.
@@ -765,7 +767,8 @@ fn spread_order_and_first_trap() {
         (
             "forward_spread",
             "3\n2\n1\n([1, 2, 3], [2, 4, 6])\n0\n3\n1\n5\n2\n7\n3\n9\n\
-             ([2, 4, 6], [2, 4, 6, 0, 3, 1, 5, 2, 7, 3, 9])\n10\n11\n12\n[10, 11, 12]\n13\n[1, 2, 3, 13, 2, 4, 6]\n",
+             ([2, 4, 6], [2, 4, 6, 0, 3, 1, 5, 2, 7, 3, 9])\n10\n11\n12\n[10, 11, 12]\n13\n[1, 2, 3, 13, 2, 4, 6]\n\
+             ([1, 2, 3], 15, 19, 7, 9)\n([1, 2], [1, 2, 1, 2, 1, 2, 1, 2])\n",
             false,
         ),
         ("spread_trap", "1\n0\n[1, 2]\n", true),

@@ -7,11 +7,12 @@ fn main() effects { Console } {
     uf = uf.union(i - 1, i).unwrap()
     bs = bs.insert(i).unwrap()
   }
+  let before = uf.component_count()
   let old = uf
   let read = fn() { bs.count_ones() }
   uf = uf.union(7, 8).unwrap()
   bs = bs.remove(1).unwrap()
-  println((old.component_count(), old.is_connected(0, 8), uf.is_connected(0, 8)))
+  println((before, old.component_count(), old.is_connected(0, 8), uf.is_connected(0, 8)))
   println((read(), bs.count_ones()))
 
   // A second unwrap and a repeated switch must still see the factory value.

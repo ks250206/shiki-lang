@@ -385,6 +385,15 @@ fn field_wrapper_and_prefix_spread_keep_snapshots() {
         tmp.path(),
         r#"struct Buf { xs: Array[Int] }
 fn append(xs: Array[Int], x: Int) -> Array[Int] { xs.push(x) }
+fn four(xs: Array[Int], i: Int) -> Array[Int] { [..xs, i, i, i, i] }
+fn sixteen(xs: Array[Int], i: Int) -> Array[Int] { [..xs, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i] }
+pub fn shared(n: Int) -> Int {
+  let mut xs: Array[Int] = []
+  for i in 0..<n { xs = xs.push(i) }
+  let a = four(xs, 4)
+  let b = sixteen(xs, 16)
+  xs.len() + a.len() + b.len() + a[n + 3] + b[n + 15]
+}
 pub fn work(n: Int) -> Int {
   let mut b = Buf { xs: [] }
   let mut a: Array[Int] = []
@@ -413,14 +422,12 @@ fn main() effects { Console } {
 }"#,
         None,
     );
-    let body = code.split_once("function $f0(").unwrap().1;
-    assert!(!body.contains("flattenArrays("));
+    // Count full-size copies, excluding the small literal suffix buffers.
     let counted = r#"
-let copied = 0;
-const buffer = coreBuffer, make = array;
-coreBuffer = a => { copied += a.length; return buffer(a); };
-array = (a,s) => { copied += a.length; return make(a,s); };
-export const count = () => copied;
+const sizes = [], buffer = coreBuffer, make = array;
+coreBuffer = a => { if (a.length >= 128) sizes.push(a.length); return buffer(a); };
+array = (a,s) => { if (a.length >= 128) sizes.push(a.length); return make(a,s); };
+export { sizes };
 "#;
     fs::write(tmp.path().join("checked.mjs"), code + counted).unwrap();
     let out = Command::new("node")
@@ -429,9 +436,11 @@ export const count = () => copied;
             "--input-type=module",
             "-e",
             r#"import assert from 'node:assert/strict';
-import {work,count} from './checked.mjs';
+import {work,shared,sizes} from './checked.mjs';
 assert.equal(work(8000n),32000n);
-assert.ok(count() < 8000, String(count()));"#,
+assert.deepEqual(sizes, []);
+assert.equal(shared(20000n),60040n);
+assert.deepEqual(sizes, [20004, 20016]);"#,
         ])
         .output()
         .unwrap();

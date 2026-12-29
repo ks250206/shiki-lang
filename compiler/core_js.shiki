@@ -520,6 +520,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       let op = match name { "f64.add" => "+", "f64.sub" => "-", "f64.mul" => "*", "f64.div" => "/", _ => "%" }
       "canonF64(" + reg(e, xs[0]) + op + reg(e, xs[1]) + ")"
     },
+    ir.Op.Intrinsic("array.flatten", xs) if e.webs.contains_key(i.result.id) && e.webs.get(xs[0]) == e.webs.get(i.result.id) => {
+      "flattenArrays([" + reg(e, xs[0]) + "," + v(e, xs[1]) + "]," + s + "," + owned(e.webs.get(xs[0]).unwrap()) + ")"
+    },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",

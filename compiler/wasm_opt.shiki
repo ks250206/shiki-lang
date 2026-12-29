@@ -472,6 +472,7 @@ fn growing(op: Op) -> Option[Int] {
     Op.Push(x, _) => Some(x),
     Op.Update(x, _, _) => Some(x),
     Op.Concat(x, _) => Some(x),
+    Op.Intrinsic("array.flatten", xs) if xs.len() == 2 && xs[0] != xs[1] => Some(xs[0]),
     _ => None,
   }
 }
@@ -693,12 +694,15 @@ pub fn field_moves(p: ir.Program, f: Function, g: Flow, fields: Set[Int]) -> Set
     if g.number[n] < 0 { continue }
     for (at, i) in b.instructions.iter().enumerate() {
       let v = i.result.id
+      // Reading an integer cannot retain a field buffer. The read still
+      // interferes with a consuming call earlier on the same path.
+      if let Op.Field(_, _) = i.op { if i.result.ty == ir.Ty.Int { continue } }
       if let Op.Call(Callee.Direct(h), xs, _) = i.op {
         let name = p.functions[h].signature.item.name
         if name == "std.collections::union_find" || name == "std.collections::bit_set" { continue }
         // Borrowing queries have only scalar payloads. Liveness still
         // counts any query after a consuming use as an observation.
-        if ["std.collections::UnionFind.find", "std.collections::UnionFind.is_connected", "std.collections::BitSet.contains", "std.collections::BitSet.count_ones"].contains(name) {
+        if ["std.collections::UnionFind.find", "std.collections::UnionFind.is_connected", "std.collections::UnionFind.component_count", "std.collections::BitSet.contains", "std.collections::BitSet.count_ones"].contains(name) {
           shared = shared.insert(v)
           continue
         }

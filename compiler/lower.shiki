@@ -11420,7 +11420,11 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       let mut state = s
       let mut prefix = is_spread(cx, c[0])
       for k in 1..<c.len() { if is_spread(cx, c[k]) { prefix = false } }
-      if prefix {
+      // A straight-line chain can copy a borrowed prefix at every push.
+      // Keep the suffix together for one allocation. In loops Native can
+      // reuse the intermediate arrays by reference count, while JS and
+      // Wasm grow two-part flattens only in a coalesced buffer.
+      if prefix && !s.loops.is_empty() && (vs.len() == 2 || cx.p.table.native == features.native().native) {
         let mut xs = vs[0]
         for k in 1..<vs.len() {
           let (next, grown) = emit(cx, state, at, t, Op.Push(xs, vs[k]))?
