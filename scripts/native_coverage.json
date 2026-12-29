@@ -21,26 +21,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core format template"
   },
-  "conformance/generic-codecs.shiki#4ec8ea5e8a": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "generic JSON encoding of an EnumSet",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic Json.encode"
-  },
   "conformance/generic-traits.shiki#67bcca3481": {
    "status": "assigned_issue",
    "issue": "#882",
    "reason": "a method of a trait object with a type parameter of its own",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method fold"
-  },
-  "conformance/json-serde.shiki#f46cd5e487": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "JSON encoding of a record containing an EnumSet",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core EnumSet[Perm]"
   },
   "conformance/lossless-conversions.shiki#60aa8d575e": {
    "status": "assigned_issue",
@@ -81,13 +67,6 @@
    "reason": "await around an effect handler, or below another expression",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core non-sequential await"
-  },
-  "conformance/tensor-factorizations.shiki#41bb544d76": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "the text of a Tensor of F16",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core text of a value which holds a function, U64 or F16"
   },
   "conformance/tensor-map.shiki#1494e7a90a": {
    "status": "assigned_issue",
