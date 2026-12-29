@@ -676,13 +676,12 @@ U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) 
   return 0;
 }
 
-Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
-                      Counts *counts, const Site *params) {
+static Frame *frame_begin(Context *ctx, Frame *parent, const Site *call,
+                          Counts *counts, const Site *params, Chunk *chunk) {
   size_t n = (size_t)params->imm;
   if (n > (SIZE_MAX - sizeof(Chunk) - sizeof(Frame)) / sizeof(Slot))
     goto oom;
   size_t bytes = sizeof(Frame) + n * sizeof(Slot);
-  Chunk *chunk = parent ? parent->chunk : NULL;
   int fresh_chunk = 0;
   if (!chunk || bytes > chunk->capacity - chunk->used) {
     Chunk *next = chunk ? chunk->next : NULL;
@@ -743,11 +742,15 @@ oom:
   report(ctx, params, 7, "allocation failed");
   return NULL;
 }
+Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
+                      Counts *counts, const Site *params) {
+  return frame_begin(ctx, parent, call, counts, params, parent ? parent->chunk : NULL);
+}
 #if defined(SHIKI_MAIN_RESULT) || defined(SHIKI_MAIN_OPTION)
 static void check_main_result(Counts *counts, Slot v);
 #endif
-void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
-                     U id, U move_result) {
+static void frame_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
+                         U id, U move_result, Chunk **cache) {
   ad_leave(f);
   Chunk *chunk = f->chunk;
   size_t bytes = sizeof(Frame) + f->n * sizeof(Slot);
@@ -774,12 +777,22 @@ void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
   }
   if (!parent) {
     cache_end();
+    if (cache) {
+      assert(!chunk->used);
+      *cache = chunk;
+      chunk = chunk->next;
+      (*cache)->next = NULL;
+    }
     while (chunk) {
       Chunk *next = chunk->next;
       free(chunk);
       chunk = next;
     }
   }
+}
+void shiki_rt_finish(Frame *f, Frame *parent, const Site *call, int64_t *out,
+                     U id, U move_result) {
+  frame_finish(f, parent, call, out, id, move_result, NULL);
 }
 // An edge on which the storage of dying owners becomes reuse tokens (#617).
 // ids = [sources..., destinations..., dead..., (slot, fields)..., pairs].

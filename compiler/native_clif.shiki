@@ -273,7 +273,7 @@ fn discriminant(kind: String) -> String {
   if kind == "NicheOption" { "load.owner != null" } else if abi.register(kind) { "ssa" } else { "load.word" }
 }
 
-fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
+fn inline_op(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> String {
   if !abi.register(kinds.get(inst.result.id).unwrap()) {
     return ""
   }
@@ -294,6 +294,8 @@ fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
     ir.Op.Length(x) => if ["Array", "Slice"].contains(kinds.get(x).unwrap()) { "load.len" } else { "" },
     ir.Op.Field(_, _) | ir.Op.Capture(_, _) => "load.field",
     ir.Op.Index(_, _) => "load.index cold bounds",
+    ir.Op.Perform(id, _) if p.operations[id].item.name == "$cell.get" => "load.cell cold empty/shared",
+    ir.Op.Perform(id, xs) if p.operations[id].item.name == "$cell.set" && abi.register(kinds.get(xs[1]).unwrap()) => "store.cell cold empty/shared",
     ir.Op.Intrinsic(name, _) => match name {
       "str.byte" => "uload8 cold bounds",
       "int.shl" => "ishl",
@@ -312,6 +314,14 @@ fn inline_op(inst: ir.Instruction, kinds: Map[Int, String]) -> String {
       "f64.sqrt" => "sqrt",
       "f64.to_f32" => "fdemote f32, fpromote f64",
       "f64.is_nan" => "fcmp uno",
+      "f64.is_finite" => "bitcast band icmp ne",
+      "f64.is_infinite" => "bitcast band icmp eq",
+      "f64.floor" => "floor",
+      "f64.ceil" => "ceil",
+      "f64.trunc" => "trunc",
+      "f64.round" => "trunc fsub fabs fcmp ge fcopysign fadd select",
+      "f64.min" => "fcmp uno fcmp lt bor select",
+      "f64.max" => "fcmp uno fcmp gt bor select",
       "int.to_f64" => "fcvt_from_sint",
       "f64.to_int" => "fcvt_to_sint_sat",
       _ => "",
@@ -331,7 +341,7 @@ fn registers(ids: Array[Int], kinds: Map[Int, String]) -> String {
 fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> String {
   let n = inst.result.id.to_string()
   let kind = kinds.get(inst.result.id).unwrap()
-  let op = inline_op(inst, kinds)
+  let op = inline_op(p, inst, kinds)
   if op != "" {
     return "; ssa." + kind + " v" + n + " = " + op + "\n"
   }

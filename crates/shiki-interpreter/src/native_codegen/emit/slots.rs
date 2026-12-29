@@ -1338,6 +1338,16 @@ impl<M: Module> Slots<'_, '_, M> {
             let dst = self.map.slot(i.result.id);
             self.site(i.result.span, dst, imm, &args, &data)?
         };
+        if matches!(op, 256 | 257) {
+            let payload = if op == 256 { i.result.id } else { args[1] };
+            if self
+                .regs
+                .get(&payload)
+                .is_some_and(|r| matches!(r.kind, 1 | 2 | 35 | 79))
+            {
+                return Ok(self.scalar_cell(site, op, args[0], payload, i.result.id));
+            }
+        }
         let mut code = op;
         if self.loans.contains(&i.result.id) {
             code |= BORROW;
