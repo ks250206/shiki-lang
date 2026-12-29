@@ -125,7 +125,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 `--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は NaN のビット列だけです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
 
-Wasm の 3 ターゲットでは `inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`（薄い特異値分解）も使えます。Native と JIT では `F32`・`F64` のテンソルでこの 6 メソッドと `solve`・`least_squares` を使えます。
+Wasm の 3 ターゲットでは `inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`（薄い特異値分解）も使えます。Native と `shiki run --target jit` では `F32`・`F64` のテンソルでこの 6 メソッドと `solve`・`least_squares` を使えます。`shiki test --target jit` は別のコンパイル経路を使うため、この 8 メソッドには未対応です。これらを呼ぶテストは `shiki test` で実行してください。
 
 `Tensor.to_csv` など未対応の演算は、該当箇所を示す `SHK-B001` になります。`--target wasm` でも自動的なインタプリタ同梱は行いません（移行用に同梱が必要な場合のみ `--pipeline legacy` を明示してください。`SHK-B007` の非推奨警告が出ます）。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
 

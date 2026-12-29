@@ -1,0 +1,17 @@
+// Factorizations reject tracked inputs even at singular or zero pivots.
+fn main() effects { Console } {
+  let a = Tensor[F64, 2, 2]([2.0, 1.0, 0.0, 3.0])
+  let singular = Tensor[F64, 2, 2]([1.0, 2.0, 2.0, 4.0])
+  let diag = Tensor[F64, 2, 2]([1.0, 0.0, 0.0, 3.0])
+  println(a.grad(fn(m: Tensor[F64, 2, 2]) { m.determinant().unwrap() }))
+  println(singular.grad(fn(m: Tensor[F64, 2, 2]) { m.determinant().unwrap() }))
+  println(0.0.grad(fn(x: F64) { Tensor[F64, 1, 1]([x]).determinant().unwrap() }))
+  println(a.grad(fn(m: Tensor[F64, 2, 2]) { m.inverse().unwrap().sum() }))
+  println(diag.grad(fn(m: Tensor[F64, 2, 2]) { m.cholesky().unwrap().sum() }))
+  println(a.grad(fn(m: Tensor[F64, 2, 2]) { m.lu().unwrap().2.sum() }))
+  println(diag.grad(fn(m: Tensor[F64, 2, 2]) { m.eigh().unwrap().0.sum() }))
+  println(a.grad(fn(m: Tensor[F64, 2, 2]) { m.svd().unwrap().1.sum() }))
+  // Captured constants and explicitly detached inputs remain usable.
+  println(2.0.grad(fn(x: F64) { x * a.determinant().unwrap() }))
+  println(2.0.grad(fn(x: F64) { x * Tensor[F64, 1, 1]([x.stop_gradient()]).inverse().unwrap().sum() }))
+}

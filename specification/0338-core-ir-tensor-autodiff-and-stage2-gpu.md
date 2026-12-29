@@ -134,8 +134,8 @@ SIMD と実行順の最適化は #652、自動微分は #646 で扱う。
 
 Issue #1021 では [ADR 0023](0023-linear-systems.md) の行列分解を
 `compiler/tensor_linear.shiki` の関数呼び出しに下降する。Native と JIT は
-`solve` と `least_squares` も同じモジュールで計算する。Wasm では既存の
-QR 分解を使い、`inverse` は単位行列を右辺として解く。結果の形状と
+`solve` と `least_squares` も同じモジュールで計算し、Wasm はこの 2 メソッドに既存の
+QR 分解を使う。`inverse` は全ターゲットで共通の関数が単位行列を右辺として解く。結果の形状と
 タプルの順序は呼び出し側の型から決まり、実行時 ABI に変更はない。
 
 | 対象 | 分類 | 診断と理由 |

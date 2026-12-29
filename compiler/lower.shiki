@@ -436,32 +436,27 @@ fn linear_method(cx: Context, initial: State, at: ir.Span, name: String, matrix:
   let lanes = Ty.Array(Ty.F64)
   let mut s = initial
   let mut args: Array[Int] = []
-  let wasm_inverse = name == "inverse" && (cx.p.table.wasm || cx.p.table.wasi)
-  let entry = if wasm_inverse { "identity" } else if name == "least_squares" { "solve" } else { name }
+  // Keep inverse as a kernel call on Wasm too. The AD pass must see the
+  // factorization boundary before its internal solve against the identity.
+  let entry = if name == "least_squares" { "solve" } else { name }
   let source = cx.p.by_name.get(tensor_linear.PATH + "." + entry).ok_or(hir.reject(at, "tensor." + name))?
   let (jobs, index) = mono.request_instance(s.jobs, source, [], at)?
   s = State { jobs, ..s }
-  if !wasm_inverse {
-    for v in vs {
-      let (next, data) = cfg.emit(s, at, lanes, Op.Intrinsic("tensor.data", [v]))
-      s = next
-      args = args.push(data)
-    }
-    let (next, precision) = cfg.emit(s, at, Ty.String, Op.Text(dtype))
+  for v in vs {
+    let (next, data) = cfg.emit(s, at, lanes, Op.Intrinsic("tensor.data", [v]))
     s = next
-    args = args.push(precision)
+    args = args.push(data)
   }
-  for axis in if wasm_inverse { [axes[1]] } else { axes } {
+  let (next, precision) = cfg.emit(s, at, Ty.String, Op.Text(dtype))
+  s = next
+  args = args.push(precision)
+  for axis in axes {
     let (next, size) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(axis)))
     s = next
     args = args.push(size)
   }
   let raw = mono.close(cx.p, cx.p.functions[source].result, at)?
   let (s, v) = emit(cx, s, at, raw, Op.Call(ir.Callee.Direct(index), args, ir.pure()))?
-  if wasm_inverse {
-    let (s, rhs) = cfg.emit(s, at, matrix, Op.Intrinsic("tensor.from_array", [v]))
-    return emit(cx, s, at, ty, Op.Intrinsic("tensor.solve", [vs[0], rhs]))
-  }
   if name == "determinant" {
     return Ok((s, v))
   }

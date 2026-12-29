@@ -30,6 +30,7 @@ import cfg
 import dump
 import lower
 import mono
+import tensor_linear
 import verify
 
 pub const MODULE: String = "<autodiff>"
@@ -973,9 +974,13 @@ fn intrinsic_op(start: Edit, name: String, xs: Array[Int], ty: Ty) -> Edited {
   plainly(e, Op.Intrinsic(name, xs), ty, !detaches(name))
 }
 
-// The F64 methods that the prelude writes in Shiki. A copy could differentiate
-// most of them, but the interpreter and Native reject all except `clamp`.
+// Keep the same AD boundary as the interpreter for built-ins written in
+// Shiki. A factorization's pivot and convergence branches have no AD rule.
+// The strict walk rejects tracked lanes and still permits constant matrices.
 fn undifferentiated(name: String) -> Bool {
+  if name.starts_with(tensor_linear.PATH + "::") {
+    return true
+  }
   (name.starts_with("<prelude>::f64_") || name.starts_with("std::wasmgc_prelude::f64_")) && !name.contains("::f64_clamp")
 }
 

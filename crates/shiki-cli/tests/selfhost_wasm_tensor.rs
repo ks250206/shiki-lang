@@ -490,6 +490,17 @@ fn tensor_linear_algebra_matches() {
 }
 
 #[test]
+fn tensor_factorizations_reject_only_tracked_inputs() {
+    if !available() {
+        return;
+    }
+    let (out, _) = parity(include_str!("fixtures/tensor_linear_ad.shiki"), 0);
+    let error =
+        "Err(\"unsupported operation on a differentiated F64; use stop_gradient() to detach\")\n";
+    assert_eq!(out, error.repeat(8) + "Ok(6)\nOk(0.5)\n");
+}
+
+#[test]
 fn linear_systems_match() {
     if !available() {
         return;
