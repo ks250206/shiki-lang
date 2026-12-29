@@ -3,6 +3,7 @@ module core_json
 // ADR 0297. Rust serde uses externally tagged variants and positional
 // tuples. Keep the leaf encoders explicit so the compiler needs no reflection.
 import ir
+import tensor_linear
 
 fn list(xs: Array[String]) -> String { "[" + xs.join(",") + "]" }
 pub fn quote(text: String) -> String {
@@ -410,6 +411,7 @@ fn write_program(x: ir.Program) -> String {
   "{" + "\"source_file_count\":" + (x.source_file_count.to_string()) + "," + "\"modules\":" + (names(x.modules)) + "," + "\"traits\":" + (names(x.traits)) + "," + "\"operations\":" + (list(x.operations.iter().map(fn(z: ir.Operation) { write_operation(z) }).collect())) + "," + "\"adts\":" + (list(x.adts.iter().map(fn(z: ir.Adt) { write_adt(z) }).collect())) + "," + "\"functions\":" + (list(x.functions.iter().map(fn(z: ir.Function) { write_function(z) }).collect())) + write_groups(x) + "}"
 }
 pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
+  let sources = tensor_linear.sources(p, sources)
   let policy = if bootstrap { "\"profile\":\"compiler-bootstrap\",\"host_abi\":1," } else { "\"profile\":\"user\",\"host_abi\":null," }
   "{" + policy + "\"optimization\":\"default-v1\",\"abi\":" + ("4") + "," + "\"sources\":" + (source_list(sources)) + "," + "\"core\":" + (write_program(p)) + "}"
 }

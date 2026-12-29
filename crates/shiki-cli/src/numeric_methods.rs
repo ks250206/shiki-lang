@@ -131,3 +131,23 @@ pub fn prepare(program: &mut Program, sources: &mut Vec<(String, String)>) -> Fa
     }
     Ok(())
 }
+
+/// The source-tree Native and JIT drivers also use the Shiki monomorphizer
+/// for tensor linear algebra. An unrelated method of the same name stays
+/// on its original route.
+#[cfg(not(target_family = "wasm"))]
+pub fn tensor_linear(program: &Program, checked: &shiki_interpreter::Checked<'_>) -> bool {
+    program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .chain(program.traits.iter().flat_map(|t| &t.defaults))
+        .any(|f| {
+            f.body.any(&mut |e| {
+                matches!(&e.kind, E::Method(receiver, name, _)
+                if matches!(name.text.as_str(), "solve" | "least_squares" | "determinant"
+                    | "inverse" | "cholesky" | "lu" | "eigh" | "svd")
+                && matches!(checked.type_at(receiver.span), Some(Ty::Numeric(Numeric::Tensor(..)))))
+            })
+        })
+}

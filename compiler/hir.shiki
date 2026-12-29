@@ -6,6 +6,7 @@ import codec
 import features
 import shapes
 import wasi_host
+import tensor_linear
 import infer
 import stage2_req
 import resolve
@@ -326,8 +327,47 @@ fn canonical_bigints(g: resolve.Globals, ts: Map[Int, types.Ty]) -> Bool {
   true
 }
 
+// Check the program again with more modules at its end.
+pub fn appended(c: infer.Checked, added: Array[(String, String)]) -> Result[infer.Checked, resolve.Problem] {
+  let mut modules = c.g.modules
+  for (path, text) in added {
+    let file = modules.len()
+    let source = resolve.load([("@", text)])?[0]
+    modules = modules.push(resolve.Module { file, path, prefix: path + ".", ..source })
+  }
+  infer.check(resolve.globals(modules)?)
+}
+
+// As with the WASI host, keep the private kernels out of programs that
+// don't use them. A method on a user-defined type can have the same name.
+fn with_linear(c: infer.Checked, wasm: Bool) -> Result[infer.Checked, resolve.Problem] {
+  let mut sites: Set[Int] = Set.new()
+  for m in c.g.modules {
+    if m.path == tensor_linear.PATH {
+      return Err(reject(ir.synthetic(), "reserved module " + m.path))
+    }
+    for e in m.program.arena {
+      if let ast.Syntax.Expr(ast.ExprKind.Method(n)) = e.kind {
+        if ir.tensor_kernel(n.text, wasm) {
+          sites = sites.insert(symbol_id(m.file, m.program.arena[e.children[0]].span).value)
+        }
+      }
+    }
+  }
+  if !sites.is_empty() {
+    for (loc, t) in c.types {
+      if sites.contains(resolve.packed(loc)) {
+        if let types.Ty.TyNamed("Tensor", _) = t {
+          return appended(c, [(tensor_linear.PATH, tensor_linear.SOURCE)])
+        }
+      }
+    }
+  }
+  Ok(c)
+}
+
 fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
-  let c = infer.shared(c)?
+  let c = infer.shared(with_linear(c, wasm || wasi)?)?
   // A target can leave the member calls of ordinary programs to its other
   // front end. A program that only Stage 2 accepts has no other (ADR 0393).
   // `let f = fire[Int]` may name the effects of `fire` only by the written
@@ -341,7 +381,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
   // No import names the modules that the compiler appends.
   let mut order = linked(c.g, 0, [0])
   for (i, m) in c.g.modules.iter().enumerate() {
-    if [PRELUDE, "<prelude>", wasi_host.PATH].contains(m.path) && !order.contains(i) { order = order.push(i) }
+    if [PRELUDE, "<prelude>", wasi_host.PATH, tensor_linear.PATH].contains(m.path) && !order.contains(i) { order = order.push(i) }
   }
   for home in order {
     let m = c.g.modules[home]

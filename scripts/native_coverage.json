@@ -85,9 +85,9 @@
   "conformance/tensor-factorizations.shiki#41bb544d76": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
+   "reason": "the text of a Tensor of F16",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method svd"
+   "diagnostic": "SHK-B001 unsupported Core text of a value which holds a function, U64 or F16"
   },
   "conformance/tensor-map.shiki#1494e7a90a": {
    "status": "assigned_issue",
@@ -179,34 +179,6 @@
    "reason": "handlers that replace a host effect: Console.capture, Fs.handle_read, Http.handle, Random.handle",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core async operation Http.handle"
-  },
-  "guide/linear.mdx#5d4b06736e": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method eigh"
-  },
-  "guide/linear.mdx#a584b49953": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: native operation"
-  },
-  "guide/linear.mdx#bfb3fbc4ad": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: native operation"
-  },
-  "guide/linear.mdx#d2c428d469": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method inverse"
   },
   "guide/plot.mdx#122b832fd0": {
    "status": "assigned_issue",

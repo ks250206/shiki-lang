@@ -15,6 +15,7 @@ import mono
 import native_formats
 import types
 import tensor
+import tensor_linear
 import units
 import compute_std
 import comptime
@@ -426,6 +427,62 @@ pub fn yields(name: String, t: Ty) -> Bool {
     Some((_, "String", _)) => t == Ty.String,
     _ => false,
   }
+}
+
+// The numerical functions share flat F64 arrays across all shapes. Only
+// this boundary knows the specialized tensor descriptors and tuple layout.
+fn linear_method(cx: Context, initial: State, at: ir.Span, name: String, matrix: Ty, vs: Array[Int], ty: Ty) -> Out {
+  let (dtype, axes) = match matrix { Ty.Tensor(d, x) => (d, x), _ => return Err(hir.reject(at, name)) }
+  let lanes = Ty.Array(Ty.F64)
+  let mut s = initial
+  let mut args: Array[Int] = []
+  // Keep inverse as a kernel call on Wasm too. The AD pass must see the
+  // factorization boundary before its internal solve against the identity.
+  let entry = if name == "least_squares" { "solve" } else { name }
+  let source = cx.p.by_name.get(tensor_linear.PATH + "." + entry).ok_or(hir.reject(at, "tensor." + name))?
+  let (jobs, index) = mono.request_instance(s.jobs, source, [], at)?
+  s = State { jobs, ..s }
+  for v in vs {
+    let (next, data) = cfg.emit(s, at, lanes, Op.Intrinsic("tensor.data", [v]))
+    s = next
+    args = args.push(data)
+  }
+  let (next, precision) = cfg.emit(s, at, Ty.String, Op.Text(dtype))
+  s = next
+  args = args.push(precision)
+  for axis in axes {
+    let (next, size) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(axis)))
+    s = next
+    args = args.push(size)
+  }
+  let raw = mono.close(cx.p, cx.p.functions[source].result, at)?
+  let (s, v) = emit(cx, s, at, raw, Op.Call(ir.Callee.Direct(index), args, ir.pure()))?
+  if name == "determinant" {
+    return Ok((s, v))
+  }
+  // Match Result, forwarding Err unchanged. tensor.from_array checks the
+  // element count and rounds once to the declared element type.
+  let (s, join) = merge(s, at, ty)
+  let ok = s.blocks.len()
+  let bad = ok + 1
+  let s = cfg.join(cfg.join(s, at, Some(arguments(raw)[0]), []), at, Some(Ty.String), [])
+  let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(ok) }, ir.SwitchCase { variant: 1, edge: cfg.plain(bad) }]
+  let s = cfg.finish(s, at, Exit.Switch(v, cases, None))
+  let (s, err) = cfg.emit(State { current: bad, ..s }, at, ty, Op.Variant(1, [s.blocks[bad].params[0].id]))
+  let mut state = State { current: ok, ..supply(s, at, join, err) }
+  let arrays = state.blocks[ok].params[0].id
+  let payload = arguments(ty)[0]
+  let parts = if is_tensor(payload) { [payload] } else { arguments(payload) }
+  let mut fields: Array[(Int, Int)] = []
+  for (i, part) in parts.iter().enumerate() {
+    let (next, k) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(i)))
+    let (next, data) = emit(cx, next, at, lanes, Op.Index(arrays, k))?
+    let (next, t) = emit(cx, next, at, part, Op.Intrinsic("tensor.from_array", [data]))?
+    fields = fields.push((i, t))
+    state = next
+  }
+  let (state, value) = if is_tensor(payload) { (state, fields[0].1) } else { cfg.emit(state, at, payload, Op.Record(fields)) }
+  succeed(cx, state, at, join, ty, value)
 }
 
 fn is_tensor(t: Ty) -> Bool { match t { Ty.Tensor(_, _) => true, _ => false } }
@@ -11963,6 +12020,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       return emit(cx, s, at, t, Op.View(data, zero, length))
     },
     ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !has_field(cx, inferred(cx, c[0])?, n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
+    ExprKind.Method(n) if ir.tensor_kernel(n.text, cx.p.table.wasm || cx.p.table.wasi) && tensor.is_tensor(inferred(cx, c[0])?) => return linear_method(cx, s, at, n.text, value_ty(cx, c[0])?, vs, t),
     ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
     ExprKind.Method(n) if cx.p.table.library && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
       let item = match inferred(cx, c[0])? {

@@ -85,6 +85,7 @@ emitter だけが知る補助命令は `ad.buffer`（ゼロの配列）、`ad.se
 | 定数として扱う F64 | `floor` `ceil` `round` `trunc` `signum`、比較、`is_nan` などの述語 |
 | 微分する Tensor | 構築（`from_array` `zeros` `ones` `filled`）、`item` `data` `shape` `reshape` `transpose`、四則、スカラーとの四則、`neg` `relu` `tanh` `exp` `log` `sqrt`、`matmul` `add_bias` `map`、`sum` `mean` `max` `row_sum` `row_mean` `row_max` `softmax` |
 | 使うとエラーの値 | 文字列化、`Int` への変換、剰余、`recip` や `copysign` などプレリュードの F64 メソッド |
+| 追跡中の入力で `Err` を返す Tensor 演算 | `determinant`、`inverse`、`cholesky`、`lu`、`eigh`、`svd`。定数や `stop_gradient()` で追跡を外した行列は使える |
 | ビルドで拒否 | `tensor.solve`、`tensor.least_squares`、`tensor.mul_add` などの融合演算、F16・BF16 の Tensor、エフェクトハンドラー、捕捉した trait オブジェクト |
 
 剰余 `%` のために、`f64.rem` の補助関数をライブラリ以外の出力にも生成する。定数だけの剰余は

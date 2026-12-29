@@ -6118,23 +6118,12 @@ fn reserved(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
   Ok(())
 }
 
-// Check the program again with more modules at its end.
-fn appended(c: infer.Checked, added: Array[(String, String)]) -> Result[infer.Checked, resolve.Problem] {
-  let mut modules = c.g.modules
-  for (path, text) in added {
-    let file = modules.len()
-    let source = resolve.load([("@", text)])?[0]
-    modules = modules.push(resolve.Module { file, path, prefix: path + ".", ..source })
-  }
-  infer.check(resolve.globals(modules)?)
-}
-
 // ADR 0364. The package of a component library whose world imports the WASI
 // `interfaces`.
 pub fn library_package(c: infer.Checked, interfaces: Array[String], limit: Int, unified: Bool) -> Result[hir.Package, resolve.Problem] {
   reserved(c.g)?
   if calls_host(c.g) {
-    return hir.hosted(appended(c, [(wasi_host.PATH, wasi_host.library(limit, unified))])?, interfaces)
+    return hir.hosted(hir.appended(c, [(wasi_host.PATH, wasi_host.library(limit, unified))])?, interfaces)
   }
   hir.hosted(c, interfaces)
 }
@@ -6151,7 +6140,7 @@ fn portable(c: infer.Checked, wasi: Bool, host: Bool, chosen: features.Features)
   if added.is_empty() {
     return hir.portable_wasm(c, wasi, chosen)
   }
-  hir.portable_wasm(appended(c, added)?, wasi, chosen)
+  hir.portable_wasm(hir.appended(c, added)?, wasi, chosen)
 }
 
 // The files as the user wrote them. Generated codecs are not part of them, and
