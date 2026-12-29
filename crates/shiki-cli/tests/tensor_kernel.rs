@@ -160,6 +160,46 @@ fn native_core_and_interpreter_match_byte_for_byte() {
 }
 
 #[test]
+fn relu_maps_negative_zero_to_positive_zero_and_preserves_nan() {
+    let source = r#"
+fn main() effects { Console } {
+  let xs = [-0.0, 0.0, -1.0, 1.0, 0.0 / 0.0]
+  let a = Tensor[F16, 5](xs).relu().data()
+  let b = Tensor[BF16, 5](xs).relu().data()
+  let c = Tensor[F32, 5](xs).relu().data()
+  let d = Tensor[F64, 5](xs).relu().data()
+  println((1.0 / a[0], 1.0 / b[0], 1.0 / c[0], 1.0 / d[0]))
+  println((a, b, c, d))
+}
+"#;
+    let reference = interpreter(source);
+    assert!(reference.status.success(), "{reference:?}");
+    assert!(reference.stdout.starts_with(b"(inf, inf, inf, inf)\n"));
+    let native = native_core(source, "relu signed zero");
+    let aot = run_binary(&native.exe, &[]);
+    assert!(aot.status.success(), "{aot:?}");
+    assert_eq!(aot.stdout, reference.stdout);
+
+    // The JIT uses the runtime built by the host C compiler, which can
+    // optimize the zero comparison differently from the AOT compiler.
+    let jit = shiki()
+        .current_dir(native.exe.parent().unwrap())
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "jit",
+            "--pipeline",
+            "core",
+            "--no-cache",
+        ])
+        .output()
+        .unwrap();
+    assert!(jit.status.success(), "{jit:?}");
+    assert_eq!(jit.stdout, reference.stdout);
+}
+
+#[test]
 fn native_half_tensors_round_at_tensor_boundaries() {
     let source = r#"
 fn main() effects { Console } {

@@ -796,7 +796,10 @@ static void tensor_lanes(Counts *counts, U kind, double *DENSE_RESTRICT out, con
   case TENSOR_MUL: dense_mul(out, x, y, n); break;
   case TENSOR_DIV: for (size_t i = 0; i < n; ++i) out[i] = x[i] / y[i]; break;
   case TENSOR_NEG: for (size_t i = 0; i < n; ++i) out[i] = -x[i]; break;
-  case TENSOR_RELU: for (size_t i = 0; i < n; ++i) out[i] = x[i] <= 0 ? 0 : x[i]; break;
+  case TENSOR_RELU:
+    // Preserve NaN and map both zeros to +0, including under MSVC optimization.
+    for (size_t i = 0; i < n; ++i) out[i] = x[i] > 0 || x[i] != x[i] ? x[i] : 0;
+    break;
   case TENSOR_SQRT: dense_sqrt(out, x, n); break;
   default: rt_copy(counts, out, x, n * sizeof *out); break;
   }
