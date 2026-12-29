@@ -506,24 +506,56 @@ fn main() effects { Console } { println(1.0.grad(outer)) }
 }
 
 #[test]
-fn nested_differentiation_stays_outside_the_native_subset() {
-    let ast = parse(
+fn nested_differentiation_preserves_captures_and_releases_both_tapes() {
+    agree(
         r#"
 fn inner(x: F64) -> F64 {
   match x.grad(fn(y: F64) { y * y }) { Ok(g) => g, Err(_) => 0.0 }
 }
-fn main() effects { Console } { println(2.0.grad(inner)) }
+fn main() effects { Console } {
+  println(2.0.grad(inner))
+  println(2.0.grad(fn(x: F64) {
+    match 3.0.grad(fn(y: F64) { x * y * y }) { Ok(g) => x * g, Err(_) => 0.0 }
+  }))
+  println(3.0.grad(fn(x: F64) {
+    match x.value_and_grad(fn(y: F64) { x*y*y + y*x*x }) {
+      Ok(pair) => pair.0 + x * pair.1,
+      Err(_) => 0.0
+    }
+  }))
+  println(3.0.grad(fn(x: F64) {
+    match x.grad(fn(t: F64) { t*t*t }) {
+      Ok(y) => match y.grad(fn(z: F64) { z*z*x }) { Ok(g) => g, Err(_) => 0.0 },
+      Err(_) => 0.0
+    }
+  }))
+  println(2.0.grad(fn(x: F64) {
+    match x.grad(inner) { Ok(g) => g, Err(_) => 0.0 }
+  }))
+  println(2.0.grad(fn(x: F64) {
+    match x.grad(fn(y: F64) { [y][1] }) { Ok(g) => g, Err(_) => 0.0 }
+  }))
+}
 "#,
-    )
-    .unwrap();
-    let checked = check(&ast).unwrap();
-    let mut output = vec![];
-    checked.run(&mut output).unwrap();
-    assert_eq!(output, b"Ok(2)\n");
-    assert!(matches!(
-        jit::compile_with_config(&checked, BOTH),
-        Err(jit::Rejection::Unsupported(reason)) if reason.feature == "nested differentiation"
-    ));
+    );
+}
+
+#[test]
+fn differentiated_aggregates_keep_their_shape_and_aliases() {
+    agree(
+        r#"
+struct P { pair: (F64, Array[F64]), w: Tensor[F64, 2] }
+fn loss(p: P) -> F64 { p.pair.0 * p.pair.1[1] + (p.w * p.w).sum() }
+fn main() effects { Console } {
+  let p = P { pair: (3.0, [4.0, 5.0]), w: Tensor[F64, 2]([1.0, 2.0]) }
+  println(p.value_and_grad(loss))
+  println(p.hvp(loss, p))
+  println(p)
+  println(p.w.grad(fn(x: Tensor[F64, 2]) { (x * x.stop_gradient()).sum() }))
+  println(2.0.second_derivative(fn(x: F64) { x * x * x.stop_gradient() }))
+}
+"#,
+    );
 }
 
 #[test]

@@ -125,6 +125,7 @@ fn numeric_builtins(dir: &Path, stage: &Path) {
         &math_bits::source(),
         include_str!("selfhost/native_order.shiki"),
         include_str!("selfhost/native_ad.shiki"),
+        include_str!("selfhost/native_ad_parity.shiki"),
         // Map lookup and nullable columns must preserve the F64 tape index.
         include_str!("selfhost/native_ad_collections.shiki"),
         include_str!("selfhost/native_dot.shiki"),
@@ -523,7 +524,7 @@ fn main() effects { Console } {
     );
     let original = fs::read(dir.join("stdin.exe")).unwrap();
     let bad = stdin(
-        "fn main() effects { Console } { println(1.5.second_derivative(fn(x: F64) { x * x })) }",
+        "enum Color { Red, Green } fn main() effects { Console } { println(Json.encode(EnumSet.single(Color.Red))) }",
     );
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHK-B001"));
     assert_eq!(fs::read(dir.join("stdin.exe")).unwrap(), original);

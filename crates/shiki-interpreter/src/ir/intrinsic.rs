@@ -288,6 +288,7 @@ intrinsics! {
     DensePack = "dense.pack"(Bytes) -> Octets, alloc;
     DenseExchange = "dense.exchange"(Octets) -> Octets, alloc;
     ExactBinary = "exact.binary"(String,Octets,Octets) -> Octets, alloc;
+    AdStopGradient = "ad.stop_gradient"(F64) -> F64;
 }
 
 impl Intrinsic {

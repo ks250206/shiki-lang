@@ -232,7 +232,7 @@ SHIKI_DATA_THREADS=2 python3 -B scripts/bench_external.py --external PATH/TO/ben
 | 整数 | `I128`・`U128` |
 | データの配置 | `Vector`・`Soa`・`Simd`・`GcHeap`・`EnumSet`・`EnumMap` |
 | テンソル | `Tensor[F16]`・`Tensor[BF16]`、`solve`・`inverse`・`eigh`・`svd`・`softmax`、CSV の読み書き |
-| 自動微分 | テンソル演算を含む関数の微分、`second_derivative`、`stop_gradient`、微分の入れ子 |
+| 自動微分 | テンソル演算を含む関数の微分、`second_derivative`、`stop_gradient`、微分の入れ子（後に #918・#988 で対応） |
 | エフェクト | ホスト操作の差し替え（`Console.capture`・`Console.handle`・`Fs.handle_read`・`Http.handle`・`Db.handle`・`Random.handle`）、`await` を囲むハンドラー |
 | 非同期 | `dyn` を通した非同期メソッドの呼び出し、HTTP サーバー、`Fs.lines` |
 | ライブラリ | `Plot.paper` と `coordinates`、`std.cli.parse`、`Bytes.utf8` の直接の呼び出し |

@@ -1,0 +1,31 @@
+struct Params { a: F64, b: F64 }
+struct Model { layer: Params, weights: (Array[F64], Tensor[F64, 3]) }
+fn sq_sum(v: Tensor[F64, 3]) -> F64 { (v * v).sum() }
+fn main() effects { Console } {
+  let t = Tensor[F64, 3]([1.0, 2.0, 3.0])
+  println(t.grad(sq_sum).unwrap().data())
+  let p = Params { a: 2.0, b: 5.0 }
+  println(p.grad(fn(q: Params) { q.a * q.a * q.b }))
+  println((2.0, 5.0).grad(fn(q: (F64, F64)) { q.0 * q.0 * q.1 }))
+  println(3.0.second_derivative(fn(x: F64) { x * x * x }))
+  println(3.0.grad(fn(x: F64) { x * x.stop_gradient() }))
+  println(2.0.grad(fn(x: F64) { x * 3.0.grad(fn(y: F64) { x * y * y }).unwrap() }))
+  println(t.grad(fn(x: Tensor[F64, 3]) { ((x + x - x.stop_gradient()) * x).relu().sum() }).unwrap().data())
+  let probs = t.grad(fn(x: Tensor[F64, 3]) { x.exp().sum().ln() }).unwrap().data()
+  assert (probs[0] - 0.09003057317038046).abs() < 1.0e-12
+  let cube = fn(x: Tensor[F64, 3]) { x.map(fn(y: F64) { y * y * y }).sum() }
+  assert t.hvp(cube, t).unwrap().data() == [6.0, 24.0, 54.0]
+  let cancel = fn(x: Tensor[F64, 3]) {
+    let c = Tensor[F64, 3]([36028797018963968.0, -36028797018963968.0, 1.0])
+    let s = x.sum()
+    (c * Tensor[F64, 3]([s, s, s])).sum()
+  }
+  assert t.grad(cancel).unwrap().data() == [1.0, 1.0, 1.0]
+  let a = Tensor[F64, 1, 3]([1.0, 2.0, 3.0])
+  println(a.grad(fn(x: Tensor[F64, 1, 3]) { x.matmul(x.transpose()).sum() }).unwrap().data())
+  let m = Model { layer: p, weights: ([1.0, 4.0], t) }
+  let g = m.grad(fn(q: Model) { q.layer.a * q.weights.0[0] + q.layer.b * sq_sum(q.weights.1) }).unwrap()
+  println((g.layer, g.weights.0, g.weights.1.data()))
+  println((1.0, [0.0 / 0.0]).grad(fn(q: (F64, Array[F64])) { q.0 }))
+  println(t.grad(fn(x: Tensor[F64, 3]) { x.stop_gradient().sum() }).unwrap().data())
+}
