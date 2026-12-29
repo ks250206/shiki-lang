@@ -395,7 +395,7 @@ fn canonical_byte_types_and_provider_filtering() {
 import std.time
 import std.csv
 pub fn text() -> Int { 1 }
-pub fn native_record_at_bytes() -> Int { 2 }
+pub fn csv_record_at_bytes() -> Int { 2 }
 "#,
     )
     .unwrap();
@@ -412,7 +412,7 @@ pub fn native_record_at_bytes() -> Int { 2 }
                 .contains("fn len(")
         );
     }
-    for name in ["text", "native_record_at_bytes"] {
+    for name in ["text", "csv_record_at_bytes"] {
         assert_eq!(c.json(&[name], 0)["symbol"]["module"], "main");
     }
     let eq = c.json(&["Eq", "--impls"], 0);
@@ -443,7 +443,7 @@ pub fn native_record_at_bytes() -> Int { 2 }
     }
     assert!(c.text(&["std.bytes.Bytes"], 0).contains("pub struct Bytes"));
     assert_eq!(
-        c.json(&["std.csv.native_record_at_bytes"], 1)["error"]["code"],
+        c.json(&["std.csv.csv_record_at_bytes"], 1)["error"]["code"],
         "private"
     );
 }
