@@ -108,10 +108,9 @@ pub fn wasm() -> Features {
   portable(Language { coroutines: true, closing: true, tasks: true, cells: true, effect_rows: true, console_handlers: true, members: true, diverging: true, codecs: true, ..language(false) })
 }
 
-// Synchronous JS Core: user effect handlers, effect-polymorphic callbacks,
-// and trait/generic member calls.
+// JS uses Core frames for suspending calls and the ESM scheduler for tasks.
 pub fn js() -> Features {
-  portable(Language { effect_rows: true, members: true, ..language(false) })
+  portable(Language { coroutines: true, tasks: true, cells: true, effect_rows: true, members: true, ..language(false) })
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
