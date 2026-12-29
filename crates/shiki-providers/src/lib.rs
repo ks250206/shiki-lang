@@ -179,6 +179,28 @@ mod abi {
     }
 }
 
+/// Optional AOT entry, separate from the v1 packet interface. Keep the
+/// matcher, limits and replacement policy shared with the portable facade.
+/// Only the two range operations need a different representation.
+///
+/// # Safety
+/// Each input borrows readable bytes for the call. The disjoint output
+/// descriptor must be writable and freed with shiki_provider_v1_free.
+#[cfg(all(feature = "pattern", not(target_family = "wasm")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shiki_regex_native(
+    inputs: *const Input,
+    count: usize,
+    out: *mut Buffer,
+) -> u32 {
+    // SAFETY: the caller provides the same descriptors as abi::invoke.
+    unsafe {
+        abi::invoke(inputs, count, out, |op, args| {
+            pattern::execute(op, args, true).ok()
+        })
+    }
+}
+
 macro_rules! provider {
     ($feature:literal,$module:ident,$symbol:ident) => {
         /// # Safety

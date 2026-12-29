@@ -1,0 +1,108 @@
+// ADR 0134 canonicalizes all NaNs, including signaling and negative NaNs.
+fn float_word(value: F64) -> Int {
+  if value != value { 9221120237041090560 } else { intrinsic_f64_bits(value) }
+}
+
+fn double_from_word(bits: Int) -> F64 {
+  if (bits & 9223372036854775807) > 9218868437227405312 {
+    return intrinsic_f64_from_bits(9221120237041090560)
+  }
+  intrinsic_f64_from_bits(bits)
+}
+
+fn single_word(value: F64) -> Result[Int, String] {
+  let bits = float_word(value)
+  let sign = (bits >> 32) & 2147483648
+  let exp = (bits >> 52) & 2047
+  let fraction = bits & 4503599627370495
+  if exp == 2047 {
+    return Ok(if fraction == 0 { sign | 2139095040 } else { 2143289344 })
+  }
+  // The exponent bias difference is 1023 - 127 = 896. Biased F64
+  // exponents 897 and 873 correspond to 2^-126 and 2^-150.
+  // Below half the minimum subnormal even the largest mantissa rounds to zero.
+  if exp < 873 { return Ok(sign) }
+  // Drop 29 bits for normals. Subnormals shift the hidden bit right by
+  // another 1 - (exp - 896) places. Round once, with an even low bit on
+  // ties. Adding the significand carries through the exponent boundary.
+  let shift = if exp < 897 { 926 - exp } else { 29 }
+  let mantissa = 4503599627370496 | fraction
+  let retained = mantissa >> shift
+  let bias = (1 << (shift - 1)) - 1 + (retained & 1)
+  let rounded = (mantissa + bias) >> shift
+  let word = if exp < 897 { rounded } else { ((exp - 897) << 23) + rounded }
+  if word >= 2139095040 { return Err("float overflows F32") }
+  Ok(sign | word)
+}
+
+fn single_from_word(bits: Int) -> F64 {
+  let exp = (bits >> 23) & 255
+  let fraction = bits & 8388607
+  let sign = if bits >= 2147483648 { Int.MIN } else { 0 }
+  if exp == 255 {
+    if fraction != 0 { return intrinsic_f64_from_bits(9221120237041090560) }
+    return intrinsic_f64_from_bits(sign | 9218868437227405312)
+  }
+  if exp == 0 {
+    // Every subnormal is an exact integer multiple of 2^-149 in F64.
+    let magnitude = fraction.to_f64() * intrinsic_f64_from_bits(874 << 52)
+    return intrinsic_f64_from_bits(sign | intrinsic_f64_bits(magnitude))
+  }
+  intrinsic_f64_from_bits(sign | ((exp + 896) << 52) | (fraction << 29))
+}
+
+fn read_float_word(data: Array[Int], width: Int, big: Bool) -> Result[Int, String] {
+  if data.len() > 16777216 { return Err("byte limit exceeded") }
+  let mut word = 0
+  for i in 0..<data.len() {
+    let b = data[if big { i } else { data.len() - 1 - i }]
+    if b < 0 || b > 255 { return Err("byte outside 0..255") }
+    word = (word << 8) | b
+  }
+  if data.len() != width {
+    return Err(if width == 4 { "expected 4 bytes for F32" } else { "expected 8 bytes for F64" })
+  }
+  Ok(word)
+}
+
+pub fn bytes_f32_to_be(value: F64) -> Result[Array[Int], String] {
+  let word = single_word(value)?
+  Ok([(word >> 24) & 255, (word >> 16) & 255, (word >> 8) & 255, word & 255])
+}
+
+pub fn bytes_f32_from_be(data: Array[Int]) -> Result[F64, String] {
+  Ok(single_from_word(read_float_word(data, 4, true)?))
+}
+
+pub fn bytes_f32_to_le(value: F64) -> Result[Array[Int], String] {
+  let word = single_word(value)?
+  Ok([word & 255, (word >> 8) & 255, (word >> 16) & 255, (word >> 24) & 255])
+}
+
+pub fn bytes_f32_from_le(data: Array[Int]) -> Result[F64, String] {
+  Ok(single_from_word(read_float_word(data, 4, false)?))
+}
+
+pub fn bytes_f64_to_be(value: F64) -> Result[Array[Int], String] {
+  let word = float_word(value)
+  Ok([
+    (word >> 56) & 255, (word >> 48) & 255, (word >> 40) & 255, (word >> 32) & 255,
+    (word >> 24) & 255, (word >> 16) & 255, (word >> 8) & 255, word & 255
+  ])
+}
+
+pub fn bytes_f64_from_be(data: Array[Int]) -> Result[F64, String] {
+  Ok(double_from_word(read_float_word(data, 8, true)?))
+}
+
+pub fn bytes_f64_to_le(value: F64) -> Result[Array[Int], String] {
+  let word = float_word(value)
+  Ok([
+    word & 255, (word >> 8) & 255, (word >> 16) & 255, (word >> 24) & 255,
+    (word >> 32) & 255, (word >> 40) & 255, (word >> 48) & 255, (word >> 56) & 255
+  ])
+}
+
+pub fn bytes_f64_from_le(data: Array[Int]) -> Result[F64, String] {
+  Ok(double_from_word(read_float_word(data, 8, false)?))
+}

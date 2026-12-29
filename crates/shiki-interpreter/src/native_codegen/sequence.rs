@@ -42,6 +42,29 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
     }
 
     let params = s.params.iter().map(|v| &v.ty).collect::<Vec<_>>();
+    if option_repr && let Some(name) = s.item.name.strip_prefix("std.regex::") {
+        use IrTy::{Adt, Array, Bool, String};
+        let Adt(id, args) = &s.result else {
+            return None;
+        };
+        let [ok, String] = args.as_slice() else {
+            return None;
+        };
+        if !abi::is_builtin_result_adt(&p.adts[id.0]) || s.effects != Default::default() {
+            return None;
+        }
+        return match (name, params.as_slice(), ok) {
+            ("is_match", [String, String], Bool) => Some(0x1117),
+            ("find", [String, String], Adt(id, args))
+                if abi::is_builtin_option_adt(&p.adts[id.0]) && args.as_slice() == [String] =>
+            {
+                Some(0x1118)
+            }
+            ("find_all", [String, String], Array(e)) if **e == String => Some(0x1119),
+            ("replace_all", [String, String, String], String) => Some(0x111a),
+            _ => None,
+        };
+    }
     let ints = matches!(&s.result, IrTy::Array(e) if **e == IrTy::Int);
     // These private helpers have ordinary portable bodies. Match their
     // full signatures before selecting the provider-only packed kernel.
@@ -163,37 +186,185 @@ pub(super) fn callback(code: u32) -> bool {
     matches!(code, 0x1110..=0x1112)
 }
 
-/// A subtraction comparator may use stable radix order if the runtime can
-/// prove that *all* subtractions fit. 1 is the Int itself, 2+k is field k.
+/// Private descriptor in the first callback scratch word (sequence.c).
+/// The low word selects the argument itself (1) or field k (2+k).
+const DESCENDING: i64 = 1 << 32;
+const CHECKED: i64 = 1 << 33;
+const TEXT: i64 = 1 << 34;
+
+/// Prove the entire comparator by interpreting it over the three possible
+/// orders of a *single* key. Never substitute sample integers for the keys:
+/// only comparisons between them are known. A subtraction is allowed only
+/// as the final operation and needs a runtime range check.
 pub(super) fn sort_key(f: &Function) -> Option<i64> {
-    use ir::core::{Exit, LiftedKind, Op};
-    let [block] = f.blocks.as_slice() else {
+    use ir::core::{Compare, Exit, LiftedKind, Op};
+    use ir::intrinsic::Intrinsic;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Copy)]
+    enum Value {
+        Key(bool), // right argument
+        Known(i64),
+    }
+    use Value::{Key, Known};
+
+    let [_, a, b] = f.blocks.first()?.params.as_slice() else {
         return None;
     };
-    let [_, a, b] = block.params.as_slice() else {
-        return None;
-    };
-    if f.lifted != Some(LiftedKind::Lambda)
-        || block.unwind.is_some()
-        || !f.inline_path(0).is_empty()
-    {
+    if f.lifted != Some(LiftedKind::Lambda) || a.ty != b.ty || f.signature.result != IrTy::Int {
         return None;
     }
-    let (sub, fields) = block.instructions.split_last()?;
-    let Op::CheckedSub(x, y) = sub.op else {
-        return None;
-    };
-    if !matches!(block.terminator.as_ref()?.kind, Exit::Return(id) if id == sub.result.id) {
-        return None;
-    }
-    match fields {
-        [] if (x, y) == (a.id, b.id) => Some(1),
-        [left, right] if (x, y) == (left.result.id, right.result.id) => {
-            let (Op::Field(l, i), Op::Field(r, j)) = (&left.op, &right.op) else {
+    let (column, ty) = match a.ty {
+        IrTy::Int | IrTy::String => (1, &a.ty),
+        _ => {
+            let first = f.blocks[0].instructions.first()?;
+            let Op::Field(_, k) = first.op else {
                 return None;
             };
-            (*l == a.id && *r == b.id && i == j).then_some(i.0 as i64 + 2)
+            (u32::try_from(k.0).ok()?.checked_add(2)?, &first.result.ty)
         }
-        _ => None,
+    };
+    let text = match ty {
+        IrTy::Int => false,
+        IrTy::String => true,
+        _ => return None,
+    };
+    let mut flags = if text { TEXT } else { 0 };
+    let mut evaluate = |order: i64| {
+        let mut values = BTreeMap::new();
+        if column == 1 {
+            values.extend([(a.id, Key(false)), (b.id, Key(true))]);
+        }
+        let mut at = 0;
+        // A repeated block might be a loop. Bound the proof and reject it.
+        let mut seen = vec![false; f.blocks.len()];
+        while !seen[at] {
+            seen[at] = true;
+            let block = &f.blocks[at];
+            if block.unwind.is_some() || !f.inline_path(at).is_empty() {
+                return None;
+            }
+            let exit = &block.terminator.as_ref()?.kind;
+            for i in &block.instructions {
+                let compare = |x, y| match (*values.get(&x)?, *values.get(&y)?) {
+                    (Key(l), Key(r)) => Some(if l == r {
+                        0
+                    } else if l {
+                        -order
+                    } else {
+                        order
+                    }),
+                    (Known(l), Known(r)) => Some(l.cmp(&r) as i64),
+                    _ => None,
+                };
+                let value = match i.op {
+                    Op::Field(v, k) if k.0 + 2 == column as usize && (v == a.id || v == b.id) => {
+                        Key(v == b.id)
+                    }
+                    Op::Literal(ir::Literal::Int(n)) => Known(n),
+                    Op::CheckedSub(x, y)
+                        if !text
+                            && f.blocks.len() == 1
+                            && matches!(exit, Exit::Return(v) if *v == i.result.id)
+                            && matches!(
+                                (values.get(&x), values.get(&y)),
+                                (Some(Key(_)), Some(Key(_)))
+                            ) =>
+                    {
+                        flags |= CHECKED;
+                        Known(compare(x, y)?)
+                    }
+                    Op::Intrinsic(Intrinsic::ValueCmp, ref args) if text => {
+                        let [x, y] = args.as_slice() else { return None };
+                        Known(compare(*x, *y)?)
+                    }
+                    Op::Compare(c, x, y) => {
+                        let n = compare(x, y)?;
+                        Known(i64::from(match c {
+                            Compare::Eq => n == 0,
+                            Compare::Ne => n != 0,
+                            Compare::Lt => n < 0,
+                            Compare::Le => n <= 0,
+                            Compare::Gt => n > 0,
+                            Compare::Ge => n >= 0,
+                        }))
+                    }
+                    _ => return None,
+                };
+                values.insert(i.result.id, value);
+            }
+            let edge = match exit {
+                Exit::Return(v) => {
+                    let Known(n) = values.get(v)? else {
+                        return None;
+                    };
+                    return Some(*n);
+                }
+                Exit::Jump(edge) => edge,
+                Exit::Branch {
+                    condition,
+                    then_,
+                    else_,
+                } => {
+                    let Known(test) = values.get(condition)? else {
+                        return None;
+                    };
+                    if *test != 0 { then_ } else { else_ }
+                }
+                _ => return None,
+            };
+            at = edge.target.0;
+            for (param, arg) in f.blocks[at].params.iter().zip(&edge.args) {
+                let Known(n) = *values.get(arg)? else {
+                    return None;
+                };
+                values.insert(param.id, Known(n));
+            }
+        }
+        None
+    };
+    let direction = match [evaluate(-1)?, evaluate(0)?, evaluate(1)?] {
+        [-1, 0, 1] => 0,
+        [1, 0, -1] => DESCENDING,
+        _ => return None,
+    };
+    Some(i64::from(column) | flags | direction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_key_proves_all_three_orders_and_rejects_other_work() {
+        let descriptor = |body: &str| {
+            let src = format!(
+                "struct Row {{ k: Int, n: Int }}
+                 fn comparator() -> fn(Row, Row) -> Int {{ fn(a: Row, b: Row) {{ {body} }} }}
+                 fn main() {{ let _ = comparator() }}"
+            );
+            let ast = shiki_syntax::parse(&src).unwrap();
+            let checked = crate::check(&ast).unwrap();
+            let p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            sort_key(p.functions.iter().find(|f| f.lifted.is_some()).unwrap())
+        };
+        assert_eq!(descriptor("a.k - b.k"), Some(2 | CHECKED));
+        assert_eq!(descriptor("b.n - a.n"), Some(3 | CHECKED | DESCENDING));
+        assert_eq!(
+            descriptor("if a.k < b.k { -1 } else if a.k > b.k { 1 } else { 0 }"),
+            Some(2)
+        );
+        assert_eq!(
+            descriptor("if b.k <= a.k { if b.k == a.k { 0 } else { -1 } } else { 1 }"),
+            Some(2 | DESCENDING)
+        );
+        for body in [
+            "if a.k <= b.k { -1 } else { 1 }",
+            "if a.k < b.k { -1 } else if a.k > b.k { 1 } else { a.n - b.n }",
+            "if a.k == b.k { 0 } else { a.k - b.k }",
+            "let _ = a.k + 1; if a.k < b.k { -1 } else if a.k > b.k { 1 } else { 0 }",
+        ] {
+            assert_eq!(descriptor(body), None, "{body}");
+        }
     }
 }
