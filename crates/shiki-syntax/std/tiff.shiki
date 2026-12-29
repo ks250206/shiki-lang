@@ -382,3 +382,362 @@ impl Volume {
     np.array(self.data, self.shape())
   }
 }
+
+// A directory retains the source tags, including the original dimensions
+// and offsets. Reuse it only with the same, unchanged source.
+pub struct PageInfo {
+  pub width: Int,
+  pub height: Int,
+  pub samples: Int,
+  pub bits: Int,
+  pub format: SampleFormat,
+  pub photometric: Int,
+  pub compression: Int,
+  pub planar: Int,
+  pub predictor: Int,
+  pub big_endian: Bool,
+  pub tiled: Bool,
+  pub block_width: Int,
+  pub block_height: Int,
+  pub offsets: Array[Int],
+  pub byte_counts: Array[Int],
+  pub tags: Array[Tag],
+  source_size: Int,
+}
+
+pub struct TiffIndex {
+  pub pages: Array[PageInfo],
+  pub metadata_bytes: Int,
+}
+
+impl TiffIndex {
+  pub fn page_count(self: Self) -> Int { self.pages.len() }
+
+  pub fn page(self: Self, index: Int) -> Result[PageInfo, String] {
+    if index < 0 || index >= self.pages.len() { return Err("TIFF page out of range") }
+    Ok(self.pages[index])
+  }
+}
+
+pub struct Region {
+  pub page: Page,
+  pub blocks_decoded: Int,
+  pub compressed_bytes: Int,
+}
+
+fn word(data: Array[Int], at: Int, n: Int, big: Bool) -> Result[Int, String] {
+  let raw = data.slice(at, at + n).ok_or("truncated TIFF directory")?
+  if n == 2 {
+    if big { bytes.u16_from_be(raw) } else { bytes.u16_from_le(raw) }
+  } else {
+    if big { bytes.u32_from_be(raw) } else { bytes.u32_from_le(raw) }
+  }
+}
+
+fn header(data: Array[Int]) -> Result[(Bool, Int), String] {
+  let big = data.take(4) == [77, 77, 0, 42]
+  if !big && data.take(4) != [73, 73, 42, 0] { return Err("expected classic TIFF") }
+  let first = word(data, 4, 4, big)?
+  if first == 0 { return Err("TIFF has no images") }
+  Ok((big, first))
+}
+
+fn ifd_length(data: Array[Int], big: Bool) -> Result[Int, String] {
+  let n = word(data, 0, 2, big)?
+  if n < 1 || n > 1024 { return Err("invalid TIFF IFD entry count") }
+  Ok(n * 12 + 4)
+}
+
+// The only out-of-line reads while indexing are tag values. All counts
+// are bounded before fetching them, even when many tags alias one range.
+struct Entry {
+  id: Int,
+  kind: Int,
+  at: Int,
+  size: Int,
+}
+
+struct Directory {
+  entries: Array[Entry],
+  next: Int,
+  metadata_bytes: Int,
+  budget: Int,
+}
+
+fn directory(data: Array[Int], big: Bool, remaining: Int) -> Result[Directory, String] {
+  let sizes = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
+  let mut entries: Array[Entry] = []
+  let mut metadata = data.len() + 2
+  let mut budget = remaining - metadata
+  for i in 0..<(data.len() / 12) {
+    let p = i * 12
+    let id = word(data, p, 2, big)?
+    let kind = word(data, p + 2, 2, big)?
+    if kind < 1 || kind >= sizes.len() { continue }
+    let count = word(data, p + 4, 4, big)?
+    let size = sizes[kind] * count
+    budget -= size + 8 * count
+    if budget < 0 { return Err("TIFF directory exceeds size limit") }
+    let at = if size <= 4 { p + 8 } else { word(data, p + 8, 4, big)? }
+    if size > 4 {
+      if at < 8 { return Err("invalid TIFF tag offset") }
+      metadata += size
+    }
+    entries = entries.push(Entry { id, kind, at, size })
+  }
+  let next = word(data, data.len() - 4, 4, big)?
+  Ok(Directory { entries, next, metadata_bytes: metadata, budget })
+}
+
+fn parse_tag(e: Entry, raw: Array[Int], big: Bool) -> Result[Tag, String] {
+  if e.kind == 2 {
+    let text = bytes.from_utf8(raw).unwrap_or(bytes.from_latin1(raw).unwrap_or(""))
+    return Ok(Tag { id: e.id, kind: e.kind, numbers: [], text: text.trim_end_matches("\0") })
+  }
+  let types = ["", "u1", "", "u2", "u4", "u4", "i1", "u1", "i2", "i4", "i4", "f4", "f8", "u4"]
+  let prefix = if big { ">" } else { "<" }
+  let values = SciFormat.unpack(raw, prefix + types[e.kind])?
+  let mut numbers = values
+  if e.kind == 5 || e.kind == 10 {
+    numbers = []
+    for i in 0..<(values.len() / 2) {
+      numbers = numbers.push(values[2 * i] / values[2 * i + 1])
+    }
+  }
+  if (e.id == 282 || e.id == 283) && (e.kind != 5 || numbers.len() != 1 || !numbers[0].is_finite()) {
+    return Err("invalid TIFF resolution")
+  }
+  Ok(Tag { id: e.id, kind: e.kind, numbers, text: "" })
+}
+
+fn integers(tags: Array[Tag], id: Int, fallback: Array[Int]) -> Result[Array[Int], String] {
+  for tag in tags {
+    if tag.id != id { continue }
+    if (tag.kind != 3 && tag.kind != 4) || tag.numbers.is_empty() { return Err("invalid TIFF integer field") }
+    let mut out: Array[Int] = []
+    for n in tag.numbers { out = out.push(n.to_int().ok_or("invalid TIFF integer")?) }
+    return Ok(out)
+  }
+  Ok(fallback)
+}
+
+fn scalar(tags: Array[Tag], id: Int, fallback: Int) -> Result[Int, String] {
+  let ns = integers(tags, id, [fallback])?
+  if ns.len() != 1 { return Err("expected one TIFF integer") }
+  Ok(ns[0])
+}
+
+fn shared_sample(tags: Array[Tag], id: Int, samples: Int) -> Result[Int, String] {
+  let ns = integers(tags, id, [1])?
+  if ns.len() != 1 && ns.len() != samples { return Err("TIFF sample count mismatch") }
+  for n in ns {
+    if n != ns[0] { return Err("mixed TIFF samples are unsupported") }
+  }
+  Ok(ns[0])
+}
+
+fn page_info(tags: Array[Tag], big: Bool, length: Int) -> Result[PageInfo, String] {
+  let width = scalar(tags, 256, 0)?
+  let height = scalar(tags, 257, 0)?
+  let samples = scalar(tags, 277, 1)?
+  if width < 1 || width > 65536 || height < 1 || height > 65536 || samples < 1 || samples > 16 {
+    return Err("invalid TIFF dimensions or SamplesPerPixel")
+  }
+  let bits = shared_sample(tags, 258, samples)?
+  let kind = shared_sample(tags, 339, samples)?
+  if kind < 1 || kind > 3 || (bits != 8 && bits != 16 && bits != 32 && bits != 64) || (kind == 3 && bits == 8) {
+    return Err("unsupported TIFF sample type")
+  }
+  let format = if kind == 3 { Float } else if kind == 2 { Signed } else { Unsigned }
+  let planar = scalar(tags, 284, 1)?
+  let predictor = scalar(tags, 317, 1)?
+  if (planar != 1 && planar != 2) || (predictor != 1 && (predictor != 2 || kind == 3)) {
+    return Err("unsupported TIFF layout or predictor")
+  }
+  let tw = scalar(tags, 322, -1)?
+  let tiled = tw != -1
+  let bw = if tiled { tw } else { width }
+  let bh = if tiled { scalar(tags, 323, 0)? } else { scalar(tags, 278, height)?.min(height) }
+  if bw < 1 || bw > 65536 || bh < 1 || bh > 65536 { return Err("invalid TIFF strip or tile dimensions") }
+  let offsets = integers(tags, if tiled { 324 } else { 273 }, [])?
+  let counts = integers(tags, if tiled { 325 } else { 279 }, [])?
+  let planes = if planar == 2 { samples } else { 1 }
+  let blocks = ((width + bw - 1) / bw) * ((height + bh - 1) / bh) * planes
+  if offsets.len() != blocks || counts.len() != blocks { return Err("TIFF strip or tile count mismatch") }
+  for i in 0..<blocks {
+    if offsets[i] < 8 || counts[i] < 1 || offsets[i] + counts[i] > length {
+      return Err("TIFF strip or tile out of bounds")
+    }
+  }
+  Ok(PageInfo {
+    width, height, samples, bits, format, planar, predictor, tiled, tags, offsets,
+    photometric: scalar(tags, 262, 1)?, compression: scalar(tags, 259, 1)?,
+    block_width: bw, block_height: bh, byte_counts: counts, big_endian: big, source_size: length,
+  })
+}
+
+fn range_bytes(data: Array[Int], offset: Int, size: Int) -> Result[Array[Int], String] {
+  data.slice(offset, offset + size).ok_or("truncated TIFF data")
+}
+
+pub fn index(data: Array[Int]) -> Result[TiffIndex, String] {
+  let (big, first) = header(data)?
+  let mut next = first
+  let mut seen: Set[Int] = Set.new()
+  let mut pages: Array[PageInfo] = []
+  let mut metadata = 8
+  let mut budget = 8388608
+  while next != 0 {
+    if next < 8 || seen.contains(next) || pages.len() >= max_pages() { return Err("invalid TIFF IFD chain") }
+    seen = seen.insert(next)
+    let n = ifd_length(range_bytes(data, next, 2)?, big)?
+    let body = range_bytes(data, next + 2, n)?
+    let dir = directory(body, big, budget)?
+    let mut tags: Array[Tag] = []
+    for e in dir.entries {
+      let raw = range_bytes(if e.size <= 4 { body } else { data }, e.at, e.size)?
+      tags = tags.push(parse_tag(e, raw, big)?)
+    }
+    pages = pages.push(page_info(tags, big, data.len())?)
+    metadata += dir.metadata_bytes
+    budget = dir.budget
+    next = dir.next
+  }
+  Ok(TiffIndex { pages, metadata_bytes: metadata })
+}
+
+struct Block {
+  index: Int,
+  x: Int,
+  y: Int,
+  rows: Int,
+  plane: Int,
+}
+
+struct Window {
+  x: Int,
+  y: Int,
+  width: Int,
+  height: Int,
+  blocks: Array[Block],
+  compressed_bytes: Int,
+}
+
+fn window(p: PageInfo, x: Int, y: Int, width: Int, height: Int) -> Result[Window, String] {
+  if x < 0 || y < 0 || width < 1 || height < 1 || width > p.width - x || height > p.height - y {
+    return Err("TIFF region out of bounds")
+  }
+  if width * height * p.samples > 1048576 { return Err("TIFF region exceeds element limit") }
+  let bw = p.block_width
+  let bh = p.block_height
+  let across = (p.width + bw - 1) / bw
+  let down = (p.height + bh - 1) / bh
+  let planes = if p.planar == 2 { p.samples } else { 1 }
+  let mut blocks: Array[Block] = []
+  let mut total = 0
+  let mut decoded = 0
+  for plane in 0..<planes {
+    for row in (y / bh)..<((y + height - 1) / bh + 1) {
+      let rows = if p.tiled { bh } else { bh.min(p.height - row * bh) }
+      for col in (x / bw)..<((x + width - 1) / bw + 1) {
+        let i = (plane * down + row) * across + col
+        total += p.byte_counts[i]
+        let samples = bw * rows * (p.samples / planes)
+        decoded += samples * (p.bits / 8)
+        if samples > 1048576 || decoded > 8388608 || total > 16777216 {
+          return Err("TIFF blocks exceed decode limit")
+        }
+        blocks = blocks.push(Block { index: i, x: col * bw, y: row * bh, rows, plane })
+      }
+    }
+  }
+  Ok(Window { x, y, width, height, blocks, compressed_bytes: total })
+}
+
+fn long_bytes(n: Int, big: Bool) -> Result[Array[Int], String] {
+  if big { bytes.u32_to_be(n) } else { bytes.u32_to_le(n) }
+}
+
+// Present just this block as a one-strip image to the existing bounded
+// decoder. No provider change or duplicate LZW/PackBits/predictor logic.
+// Tile padding is significant, as is the left prefix for differencing.
+fn decode_block(p: PageInfo, rows: Int, channels: Int, raw: Array[Int]) -> Result[Array[F64], String] {
+  let big = p.big_endian
+  let kind = if p.format == Float { 3 } else if p.format == Signed { 2 } else { 1 }
+  let mut data = if big { [77, 77, 0, 42, 0, 0, 0, 8] } else { [73, 73, 42, 0, 8, 0, 0, 0] }
+  let fields = [
+    (256, p.block_width), (257, rows), (258, p.bits), (259, p.compression),
+    (273, 0), (277, channels), (278, rows), (279, raw.len()), (317, p.predictor), (339, kind)
+  ]
+  let start = 14 + 12 * fields.len()
+  data = data.concat(if big { bytes.u16_to_be(fields.len())? } else { bytes.u16_to_le(fields.len())? })
+  for (id, value) in fields {
+    // One LONG per field, in the original byte order.
+    let tag = if big { id * 65536 + 4 } else { 4 * 65536 + id }
+    data = data.concat(long_bytes(tag, big)?).concat(long_bytes(1, big)?)
+    data = data.concat(long_bytes(if id == 273 { start } else { value }, big)?)
+  }
+  let block = data.concat([0, 0, 0, 0]).concat(raw)
+  Ok(SciFormat.tiff_decode(block, 1)?[0].9)
+}
+
+fn assemble(p: PageInfo, w: Window, payloads: Array[Array[Int]]) -> Result[Region, String] {
+  let channels = if p.planar == 2 { 1 } else { p.samples }
+  let mut data = (0..<(w.width * w.height * p.samples)).map(fn(i: Int) { 0.0 }).collect()
+  for i in 0..<w.blocks.len() {
+    let b = w.blocks[i]
+    let values = decode_block(p, b.rows, channels, payloads[i])?
+    let right = (b.x + p.block_width).min(w.x + w.width)
+    let bottom = (b.y + b.rows).min(w.y + w.height)
+    for y in b.y.max(w.y)..<bottom {
+      for x in b.x.max(w.x)..<right {
+        let src = ((y - b.y) * p.block_width + x - b.x) * channels
+        let dst = ((y - w.y) * w.width + x - w.x) * p.samples + b.plane
+        for c in 0..<channels { data[dst + c] = values[src + c] }
+      }
+    }
+  }
+  let page = Page {
+    width: w.width, height: w.height, samples: p.samples, bits: p.bits, format: p.format,
+    photometric: p.photometric, compression: p.compression, planar: p.planar, tags: p.tags, data,
+  }
+  Ok(Region { page, blocks_decoded: w.blocks.len(), compressed_bytes: w.compressed_bytes })
+}
+
+pub fn decode_roi_indexed(data: Array[Int], info: PageInfo, x: Int, y: Int, width: Int, height: Int) -> Result[Region, String] {
+  if info.source_size != data.len() { return Err("TIFF source size changed") }
+  let w = window(info, x, y, width, height)?
+  let mut payloads: Array[Array[Int]] = []
+  for b in w.blocks {
+    payloads = payloads.push(range_bytes(data, info.offsets[b.index], info.byte_counts[b.index])?)
+  }
+  assemble(info, w, payloads)
+}
+
+pub fn decode_roi(data: Array[Int], page: Int, x: Int, y: Int, width: Int, height: Int) -> Result[Region, String] {
+  decode_roi_indexed(data, index(data)?.page(page)?, x, y, width, height)
+}
+
+pub fn decode_page_indexed(data: Array[Int], info: PageInfo) -> Result[Page, String] {
+  Ok(decode_roi_indexed(data, info, 0, 0, info.width, info.height)?.page)
+}
+
+pub fn decode_page(data: Array[Int], page: Int) -> Result[Page, String] {
+  decode_page_indexed(data, index(data)?.page(page)?)
+}
+
+pub fn decode_page_range(data: Array[Int], start: Int, count: Int) -> Result[Array[Page], String] {
+  let dir = index(data)?
+  if start < 0 || count < 0 || start > dir.page_count() || count > dir.page_count() - start {
+    return Err("TIFF page range out of bounds")
+  }
+  let mut pages: Array[Page] = []
+  let mut remaining = 1048576
+  for i in start..<(start + count) {
+    let p = dir.pages[i]
+    remaining -= p.width * p.height * p.samples
+    if remaining < 0 { return Err("TIFF range exceeds element limit") }
+    pages = pages.push(decode_page_indexed(data, p)?)
+  }
+  Ok(pages)
+}

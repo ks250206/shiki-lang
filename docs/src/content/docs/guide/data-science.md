@@ -36,6 +36,14 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 `np.at(y, [1, 0])?` は 12、`np.values(y)` は行優先の `[13, 26, 12, 25, 11, 24]` です。`np.reshape(y, [6])?` で 1 次元にできます。`NDArray` のメソッド形式（`y.at([1, 0])?`、`y.reshape([6])?`、`y.transpose()?`、`y.slice_range(np.SliceRange { axis: 0, start: 2, stop: -1, step: -1 })?`、`y.to_values()`）を推奨します。要素数の変更や範囲外の添字は `Err` になります。`std.numpy` は実行時に形状を検査する CPU 用の F64 配列です。最大 16 軸、1,048,576 要素です。固定形状と微分を使う場合は [Tensor と勾配](../tensor-grad/) も参照してください。
 
+### 画像スタックから平面を選んで FFT をかける
+
+`a.select(axis, index)?`（別名 `index_axis`）は 0 始まりの座標を一つ固定し、対応する軸を除きます。負の値と範囲外の値は `Err` です。`[T, C, Z, Y, X]` の配列なら `a.select(0, t)?.select(0, c)?` で `[Z, Y, X]` が得られます。どちらも形状・ストライド・開始位置だけを更新し、画素の領域を共有します。
+
+`np.from_image(im)?` は単一チャンネルの画像を `[Y, X]` の F64 配列にコピーします。`a.to_image(image.Gray16)?` のように出力形式を指定します。Gray8 と Gray16 は正規化せず、32767、32768、32769 も区別します。整数形式への変換では小数や範囲外の値を拒否します。F32 は負の値や小数を保ち、書き出し時に単精度へ丸めます。Rgb8 と Rgba8 は両方向とも `Err` です。DPI は配列に保存しません。
+
+`fft.fft2_ndarray(plane)?` と `fft.fft3_ndarray(volume)?` は実数の 2 次元・3 次元ビューを受け取ります。`Spectrum.shape` は入力と同じで、`data` は全周波数ビンを行優先に並べた `Array[Complex[F64]]` です。連続した入力は開始位置を含むスライスとして参照し、矩形の切り出しなどで不連続になった入力や転置・逆順のビューは論理順に一度だけ詰め直します。どちらも複素数の作業配列と各軸の 1 列分の一時領域を使います。`fft.ifft2_ndarray(s)?` と `fft.ifft3_ndarray(s)?` は逆変換の実部を連続した配列で返します。スペクトルを編集する場合は共役対称性を保ってください。
+
 ### 行列積と軸ごとの集計
 
 ```shiki

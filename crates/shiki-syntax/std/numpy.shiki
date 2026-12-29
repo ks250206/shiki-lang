@@ -1,5 +1,8 @@
 module std.numpy
 
+import std.image
+import std.bytes
+
 // Elements in one array, and the largest dimension (ADR 0144; 65,536
 // before). Element-wise operations are linear in this count.
 const MAX_ELEMENTS: Int = 1048576
@@ -50,6 +53,31 @@ pub fn array(values: Array[F64], shape: Array[Int]) -> Result[NDArray, String] {
     return Err("shape does not match data")
   }
   Ok(NDArray { storage: values, shape: shape, strides: layout(shape, n), offset: 0, size: n })
+}
+
+fn gray_dtype(format: image.PixelFormat) -> Result[String, String] {
+  match format {
+    image.Gray8 => Ok("|u1"),
+    image.Gray16 => Ok("<u2"),
+    image.F32 => Ok("<f4"),
+    _ => Err("expected a single-channel Gray8, Gray16 or F32 image"),
+  }
+}
+
+// Raw samples, without scaling. The array carries neither DPI nor pixel format.
+pub fn from_image(im: image.Image) -> Result[NDArray, String] {
+  let dtype = gray_dtype(im.format)?
+  let shape = [im.height, im.width]
+  if count(shape)? == 0 { return Err("empty image") }
+  array(SciFormat.unpack(im.data.to_array(), dtype)?, shape)
+}
+
+// Integer formats require integral, in-range samples. F32 rounds to binary32.
+pub fn to_image(a: NDArray, format: image.PixelFormat) -> Result[image.Image, String] {
+  let dtype = gray_dtype(format)?
+  if a.shape.len() != 2 || a.size == 0 { return Err("expected a nonempty [Y, X] array") }
+  let data = bytes.from_array(SciFormat.pack(values(a), dtype)?)?
+  image.from_bytes(a.shape[1], a.shape[0], format, data)
 }
 
 pub fn at(a: NDArray, index: Array[Int]) -> Result[F64, String] {
@@ -148,6 +176,26 @@ pub fn permute(a: NDArray, axes: Array[Int]) -> Result[NDArray, String] {
     strides = strides.push(a.strides[axis])
   }
   Ok(NDArray { storage: a.storage, shape: shape, strides: strides, offset: a.offset, size: a.size })
+}
+
+// Fix one coordinate. Only the two rank-sized metadata arrays are rebuilt.
+pub fn select(a: NDArray, axis: Int, index: Int) -> Result[NDArray, String] {
+  if axis < 0 || axis >= a.shape.len() { return Err("axis out of bounds") }
+  if index < 0 || index >= a.shape[axis] { return Err("index out of bounds") }
+  let mut shape: Array[Int] = []
+  let mut strides: Array[Int] = []
+  for i in 0..<a.shape.len() {
+    if i != axis {
+      shape = shape.push(a.shape[i])
+      strides = strides.push(a.strides[i])
+    }
+  }
+  let offset = a.offset + index * a.strides[axis]
+  Ok(NDArray { storage: a.storage, shape, strides, offset, size: a.size / a.shape[axis] })
+}
+
+pub fn index_axis(a: NDArray, axis: Int, index: Int) -> Result[NDArray, String] {
+  select(a, axis, index)
 }
 
 pub fn transpose(a: NDArray) -> Result[NDArray, String] {
@@ -531,6 +579,9 @@ impl NDArray {
   }
 
   pub fn ndim(self: Self) -> Int { self.shape.len() }
+  pub fn select(self: Self, axis: Int, index: Int) -> Result[Self, String] { select(self, axis, index) }
+  pub fn index_axis(self: Self, axis: Int, index: Int) -> Result[Self, String] { select(self, axis, index) }
+  pub fn to_image(self: Self, format: image.PixelFormat) -> Result[image.Image, String] { to_image(self, format) }
   pub fn is_contiguous(self: Self) -> Bool { contiguous(self) }
   pub fn to_values(self: Self) -> Array[F64] { values(self) }
   pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] { at(self, index) }

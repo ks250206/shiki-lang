@@ -1,0 +1,32 @@
+import std.tiff
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let far = await tiff.read_roi("far.tif", 0, 1, 1, 1, 1)?
+  assert far.page.data == [4.0] && far.compressed_bytes == 4
+  let name = "i16_lzw_tiled.tif"
+  let tiled = await tiff.read_index(name)?
+  let info = tiled.page(0)?
+  assert info.tiled && info.block_width == 16 && info.block_height == 16
+  let edge = await tiff.read_roi_indexed(name, info, 17, 16, 3, 2)?
+  let all = await tiff.read_roi_indexed(name, info, 0, 0, 20, 18)?
+  let reference = (await tiff.read(name)?)[0]
+  assert all.page == reference
+  assert edge.blocks_decoded == 1 && all.blocks_decoded == 4
+  assert edge.compressed_bytes < all.compressed_bytes
+  for y in 0..<2 {
+    for x in 0..<3 { assert edge.page.pixel(x, y, 0)? == reference.pixel(x + 17, y + 16, 0)? }
+  }
+  println([tiled.metadata_bytes, edge.compressed_bytes, all.compressed_bytes])
+  let both = await tiff.read_roi(name, 0, 15, 15, 2, 2)?
+  assert both.blocks_decoded == 4 && both.page.pixel(1, 1, 0)? == reference.pixel(16, 16, 0)?
+  let stack = "stack_u16_le.tif"
+  let last = await tiff.read_page(stack, 2)?
+  assert last == (await tiff.read(stack)?)[2]
+  for file in ["rgb_u8_be_deflate.tif", "f64_planar_rgb.tif"] {
+    let rgb = (await tiff.read(file)?)[0]
+    let roi = await tiff.read_roi(file, 0, 1, 1, 1, 2)?
+    for c in 0..<3 { assert roi.page.pixel(0, 1, c)? == rgb.pixel(1, 2, c)? }
+  }
+  println("ok")
+  Ok(())
+}
