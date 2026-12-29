@@ -1481,3 +1481,116 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn xml_and_markdown_keep_utf8_boundaries_across_many_spans() {
+    verify(
+        r##"
+import std.xml
+import std.markdown
+
+fn main() {
+  let raw = "α<&\"'😀>".repeat(513)
+  assert xml.try_unescape(xml.escape(raw)).unwrap() == raw
+  assert xml.unescape("a&bogus;&#xD800;&amp;&broken&lt;") == "a&bogus;&#xD800;&&broken<"
+  assert xml.try_unescape("&#00000000000065;&#X1F600;") == Ok("A😀")
+  assert xml.try_unescape("&bad\u{2003}name;") == Err("unescaped '&' in XML text; write &amp;")
+  assert xml.try_unescape("&語;") == Err("unknown XML entity: &語;")
+  let doc = xml.parse("<根 名='&#x41;'>" + "<子>値&amp;🌸</子>".repeat(512) + "<![CDATA[&x;]]></根>").unwrap()
+  assert doc.attr("名") == Some("A")
+  assert doc.children.len() == 513
+  assert doc.text_content() == "値&🌸".repeat(512) + "&x;"
+  assert xml.parse("<a\u{B7}/> ").is_ok()
+  assert xml.parse("<\u{B7}a/>").is_err()
+
+  let md = "語_中_語 *花* [🌸](/a(b)) ".repeat(257)
+  assert markdown.to_plain_text(md).unwrap() == "語_中_語 花 🌸 ".repeat(257).trim()
+  let html = "語_中_語 <em>花</em> <a href=\"/a(b)\">🌸</a> ".repeat(257)
+  assert markdown.to_html(md).unwrap() == "<p>" + html.trim() + "</p>"
+  assert markdown.to_plain_text("*\u{3000}x* _😀_ \\*").unwrap() == "*\u{3000}x* 😀 *"
+}
+"##,
+    );
+}
+
+#[test]
+fn flat_protobuf_encoding_and_text_rows_preserve_limits() {
+    verify(
+        r#"
+import std.protobuf
+import std.text
+
+fn main() {
+  let payload = Array.filled(128, 255)
+  let fields = [protobuf.varint(1, -1), protobuf.fixed32(16, 305419896),
+    protobuf.fixed64(17, -2), protobuf.raw_bytes(536870911, payload)]
+  let wire = protobuf.encode_fields(fields).unwrap()
+  assert wire.slice(0, 11).unwrap() == [8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+  assert wire.slice(11, 17).unwrap() == [133, 1, 120, 86, 52, 18]
+  assert wire.slice(27, 34).unwrap() == [250, 255, 255, 255, 15, 128, 1]
+  assert protobuf.decode_fields(wire).unwrap() == fields
+  let many = Array.filled(1024, protobuf.raw_bytes(20, [1, 2, 3, 255]))
+  assert protobuf.decode_fields(protobuf.encode_fields(many).unwrap()).unwrap() == many
+  assert protobuf.encode_fields([protobuf.raw_bytes(0, [-1])]) == Err("invalid protobuf field number")
+  assert protobuf.decode_fields([-1]).is_err()
+
+  assert text.levenshtein("kitten", "sitting") == Ok(3)
+  assert text.levenshtein("é🌸", "e🌸") == Ok(1)
+  assert text.levenshtein("", "🌸語") == Ok(2)
+  assert text.levenshtein("ab".repeat(1024), "ab") == Ok(2046)
+  assert text.levenshtein("a".repeat(513), "b".repeat(512)).is_err()
+  assert text.wrap_lines("\u{3000}a\t b  語\ncafe\u{301}", 3).unwrap() == ["a b", "語", "cafe\u{301}"]
+  assert text.wrap_lines("a b ".repeat(1024), 3).unwrap() == Array.filled(1024, "a b")
+  assert text.display_width("a\tb\u{7F}") == 2
+}
+"#,
+    );
+}
+
+#[test]
+fn url_ini_and_expression_scanners_preserve_structure_and_errors() {
+    verify(
+        r##"
+import std.url
+import std.ini
+import std.expr
+
+fn main() {
+  let u = url.parse("HTTPS://人@Example.COM:443/あ//b/c?x=値&x=1#末?").unwrap()
+  assert u.query_params().unwrap() == [("x", "値"), ("x", "1")]
+  assert u.resolve(".././子?#").unwrap().to_string() == "https://人@example.com:443/あ//子?#"
+  assert u.resolve("../../..").unwrap().path == "/"
+  assert u.resolve("a/../..//b/.").unwrap().path == "/あ///b/"
+  assert u.resolve("a/./".repeat(64) + "z").unwrap().path == "/あ//b/" + "a/".repeat(64) + "z"
+  assert url.parse("mailto:人@例?x#").unwrap().to_string() == "mailto:人@例?x#"
+  assert url.parse("file:///a//b/../").unwrap().path == "/a//"
+  assert url.parse("http://x@a@b/").is_err()
+  assert url.parse("http://x/" + "y/./a/".repeat(512)).unwrap().path == "/" + "y/a/".repeat(512)
+  assert url.build_query([("x", "a b"), ("x", "c")]).unwrap() == "x=a%20b&x=c"
+
+  let doc = ini.parse("\u{FEFF}根:前\n[設定] #尾\n名=\"日\\n\\語;#\" ;尾\nx='a; b'\n[設定]\nx=後\n").unwrap()
+  assert doc.get("設定", "名") == Some("日\n\\語;#")
+  assert doc.section("設定").unwrap() == [("名", "日\n\\語;#"), ("x", "後")]
+  let updated = doc.set("設定", "x", " a;#\t").unwrap()
+  assert ini.parse(updated.to_string()).unwrap().get("設定", "x") == Some(" a;#\t")
+  assert doc.get("設定", "x") == Some("後")
+  assert ini.parse("x=\"abc\\").is_err()
+  assert ini.parse("x='a' b").is_err()
+  assert ini.parse("a=\"語\\n" + "🌸\\t".repeat(512) + "\"").unwrap().get("", "a") == Some("語\n" + "🌸\t".repeat(512))
+
+  let e = expr.parse("x^0 + sin(x - x)").unwrap()
+  let d = e.diff("x").unwrap()
+  assert d.to_string() == "0 + cos(x - x) * (1 - 1)"
+  assert d.simplify().to_string() == "0"
+  let poly = expr.parse("x^3 + 2*x").unwrap().diff("x").unwrap()
+  assert poly.to_string() == "3 * x^2 * 1 + 0 * x + 2 * 1"
+  assert poly.simplify().eval([("x", 2.0)]) == Ok(14.0)
+  assert expr.parse("-x^2^-y").unwrap().to_string() == "-x^2^-y"
+  assert expr.parse("1-2-3*4/2").unwrap().eval([]) == Ok(-7.0)
+  assert expr.parse("x+語") == Err("unexpected character in expression: 語")
+  assert expr.parse("1e+") == Err("invalid number literal: 1e+")
+  assert expr.parse("x+".repeat(100) + "x").is_err()
+}
+"##,
+    );
+}

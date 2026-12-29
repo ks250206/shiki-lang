@@ -1,5 +1,7 @@
 module std.url
 
+import std.webformat as byte_text
+
 // A hierarchical URL (scheme://[userinfo@]host[:port]/path) or, with an
 // empty host and a path that does not start with "/", an opaque one such as
 // mailto:a@b.c. A file: URL may have an empty host (file:///etc/hosts).
@@ -29,7 +31,7 @@ pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
   if fields.len() > 256 {
     return Err("too many query parameters")
   }
-  let mut parts: Deque[String] = Deque.new()
+  let mut parts: Array[String] = []
   let mut size = 0
   for field in fields {
     let part = encode(field.0)? + "=" + encode(field.1)?
@@ -37,50 +39,25 @@ pub fn build_query(fields: Array[(String, String)]) -> Result[String, String] {
     if size + parts.len() > 8192 {
       return Err("query too large")
     }
-    parts = parts.push_back(part)
+    parts = parts.push(part)
   }
-  Ok(parts.iter().collect().join("&"))
+  Ok(parts.join("&"))
 }
 
-fn valid_scheme(s: String) -> Bool {
-  if s.is_empty() || s.len() > 32 {
-    return false
-  }
-  let mut first = true
-  for c in s.chars() {
-    if first {
-      first = false
-      if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-        return false
-      }
-    } else {
-      let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
-      if !ok {
-        return false
-      }
+// The scheme grammar is ASCII, so the byte count is also the scalar
+// offset of the colon. Stop at the first non-scheme byte.
+fn scheme_end(data: Array[Int]) -> Int {
+  for i in 0..<data.len().min(33) {
+    let c = data[i]
+    if c == 58 && i > 0 {
+      return i
+    }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+    if i == 0 || !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
+      return -1
     }
   }
-  true
-}
-
-fn has_control_char(s: String) -> Bool {
-  for c in s.chars() {
-    let code = c.to_int()
-    if code < 32 || code == 127 {
-      return true
-    }
-  }
-  false
-}
-
-fn has_control_or_space(s: String) -> Bool {
-  for c in s.chars() {
-    let code = c.to_int()
-    if code <= 32 || code == 127 {
-      return true
-    }
-  }
-  false
+  -1
 }
 
 fn valid_ipv4_tail(s: String) -> Bool {
@@ -169,7 +146,7 @@ fn parse_port_str(port_str: String) -> Result[Option[Int], String] {
     return Ok(None)
   }
   for c in port_str.chars() {
-    if !(c >= '0' && c <= '9') {
+    if c < '0' || c > '9' {
       return Err("invalid port")
     }
   }
@@ -178,13 +155,6 @@ fn parse_port_str(port_str: String) -> Result[Option[Int], String] {
     return Err("port out of range")
   }
   Ok(Some(p))
-}
-
-fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
-  if authority.is_empty() || authority.contains("@") || has_control_or_space(authority) {
-    return Err("invalid URL authority")
-  }
-  parse_host_port(authority)
 }
 
 fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
@@ -226,105 +196,79 @@ fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
   }
 }
 
-// The scheme of an absolute reference: the text before the first ':' when
-// it comes before any '/', '?' or '#' and is a valid scheme.
-fn scheme_of(raw: String) -> Option[String] {
-  let (head, _) = raw.split_once(":")?
-  if head.contains("/") || head.contains("?") || head.contains("#") || !valid_scheme(head) {
-    return None
-  }
-  Some(head.to_lower())
-}
-
-// RFC 3986 section 5.2.4: "." and ".." segments are removed; empty
-// segments and a final slash are kept.
-fn remove_dot_segments(path: String) -> String {
-  if !path.contains(".") {
-    return path
-  }
-  resolve_path("/", path)
-}
-
-// mailto:a@b.c, urn:isbn:0451450523, tel:+1-201-555-0123.
-fn parse_opaque(scheme: String, rest: String) -> Result[Url, String] {
-  let mut body = rest
-  let mut fragment: Option[String] = None
-  match body.split_once("#") {
-    Some(parts) => {
-      body = parts.0
-      fragment = Some(parts.1)
+// Split fragment and query together, preserving missing vs empty values.
+// The first # ends the query, including when a later ? is present.
+fn suffix(data: Array[Int], slice: fn(Int, Int) -> String, start: Int) -> (Int, Option[String], Option[String]) {
+  let n = data.len()
+  let mut q = n
+  let mut f = n
+  for i in start..<n {
+    if data[i] == 35 {
+      f = i
+      break
     }
-    None => (),
+    if data[i] == 63 && q == n { q = i }
   }
-  let mut query: Option[String] = None
-  match body.split_once("?") {
-    Some(parts) => {
-      body = parts.0
-      query = Some(parts.1)
-    }
-    None => (),
-  }
-  if body.is_empty() || body.starts_with("/") || has_control_or_space(body) {
-    return Err("invalid URL path")
-  }
-  Ok(Url { scheme: scheme, host: "", port: None, path: body, query: query, fragment: fragment, .. })
+  let query = if q < f { Some(slice(q + 1, f)) } else { None }
+  let fragment = if f < n { Some(slice(f + 1, n)) } else { None }
+  (q.min(f), query, fragment)
 }
 
 pub fn parse(raw: String) -> Result[Url, String] {
   if raw.byte_len() > 8192 {
     return Err("URL too large")
   }
-  if has_control_char(raw) {
-    return Err("URL contains control character")
-  }
-  let scheme = scheme_of(raw).ok_or("expected scheme: in URL")?
-  let after_colon = raw.substring(scheme.len() + 1, raw.len()).unwrap_or("")
-  let after_scheme = match after_colon.strip_prefix("//") {
-    Some(r) => r,
-    None => return parse_opaque(scheme, after_colon),
-  }
-  let mut rest = after_scheme
-  let mut fragment: Option[String] = None
-  match rest.split_once("#") {
-    Some(parts) => {
-      rest = parts.0
-      fragment = Some(parts.1)
+  let data = byte_text.utf8(raw)?
+  let slice = byte_text.spans(raw, data)
+  for c in data {
+    if c < 32 || c == 127 {
+      return Err("URL contains control character")
     }
-    None => (),
   }
-  let mut query: Option[String] = None
-  match rest.split_once("?") {
-    Some(parts) => {
-      rest = parts.0
-      query = Some(parts.1)
+  let colon = scheme_end(data)
+  if colon < 0 {
+    return Err("expected scheme: in URL")
+  }
+  let scheme = raw.substring(0, colon).unwrap().to_lower()
+  let start = colon + 1
+  let (end, query, fragment) = suffix(data, slice, start)
+  if start + 1 >= end || data[start] != 47 || data[start + 1] != 47 {
+    let body = slice(start, end)
+    if body.is_empty() || body.starts_with("/") || body.contains(" ") {
+      return Err("invalid URL path")
     }
-    None => (),
+    return Ok(Url { scheme: scheme, host: "", port: None, path: body, query: query, fragment: fragment, userinfo: None })
   }
-  let (authority, path) = match rest.split_once("/") {
-    Some(parts) => (parts.0, "/" + parts.1),
-    None => (rest, "/"),
-  }
-  let (userinfo, hostport) = match authority.split_once("@") {
-    Some(parts) => {
-      if has_control_or_space(parts.0) || parts.1.contains("@") {
+  let mut i = start + 2
+  let mut host_start = i
+  let mut userinfo: Option[String] = None
+  let mut space = false
+  while i < end && data[i] != 47 {
+    if data[i] == 32 { space = true }
+    if data[i] == 64 {
+      if space || userinfo.is_some() {
         return Err("invalid URL userinfo")
       }
-      (Some(parts.0), parts.1)
+      userinfo = Some(slice(host_start, i))
+      host_start = i + 1
     }
-    None => (None, authority),
+    i += 1
   }
-  // file:///path has an empty authority; every other scheme needs a host.
-  let (host, port) = if hostport.is_empty() && scheme == "file" && userinfo.is_none() {
+  let (host, port) = if host_start == i && scheme == "file" && userinfo.is_none() {
     ("", None)
   } else {
-    parse_authority(hostport)?
+    if host_start == i || space {
+      return Err("invalid URL authority")
+    }
+    parse_host_port(slice(host_start, i))?
   }
+  let path = if i == end { "/" } else { slice(i, end) }
   Ok(Url {
     scheme: scheme,
     userinfo: userinfo,
     host: host,
     port: port,
-    path: remove_dot_segments(path),
+    path: if path.contains("/.") { resolve_path("/", path) } else { path },
     query: query,
     fragment: fragment,
   })
@@ -371,7 +315,7 @@ pub fn format(u: Url) -> String {
     None => "",
   }
   if is_opaque(u) {
-    return u.scheme + ":" + u.path + q + f
+    return [u.scheme, ":", u.path, q, f].join("")
   }
   let p = if u.path.is_empty() { "/" } else if u.path.starts_with("/") { u.path } else { "/" + u.path }
   let user = match u.userinfo {
@@ -382,7 +326,7 @@ pub fn format(u: Url) -> String {
     Some(n) => ":" + n.to_string(),
     None => "",
   }
-  u.scheme + "://" + user + u.host + port_part + p + q + f
+  [u.scheme, "://", user, u.host, port_part, p, q, f].join("")
 }
 
 pub fn query_params(u: Url) -> Result[Array[(String, String)], String] {
@@ -392,38 +336,84 @@ pub fn query_params(u: Url) -> Result[Array[(String, String)], String] {
   }
 }
 
+fn with_parts(u: Url, path: String, query: Option[String], fragment: Option[String]) -> Url {
+  Url { scheme: u.scheme, userinfo: u.userinfo, host: u.host, port: u.port, path: path, query: query, fragment: fragment }
+}
+
 pub fn with_query(u: Url, fields: Array[(String, String)]) -> Result[Url, String] {
   let q = if fields.is_empty() { None } else { Some(build_query(fields)?) }
-  Ok(Url { query: q, ..u })
+  Ok(with_parts(u, u.path, q, u.fragment))
 }
 
 // A URL can contain empty segments, and a final slash affects how the
 // next reference resolves. Preserve both while removing literal dot segments.
 fn resolve_path(base: String, reference: String) -> String {
-  let mut segments: Deque[String] = Deque.new()
-  if !reference.starts_with("/") {
-    let parts = base.split("/")
-    if parts.len() > 1 {
-      segments = parts.slice(1, parts.len() - 1).unwrap().iter().to_deque()
+  let absolute = reference.starts_with("/")
+  let mut prefix = ""
+  if !absolute {
+    match base.rsplit_once("/") {
+      Some((dir, _)) => { prefix = dir },
+      None => (),
     }
   }
-  let parts = reference.split("/")
-  let first = if reference.starts_with("/") { 1 } else { 0 }
-  for i in first..<parts.len() {
-    let part = parts[i]
-    if part == ".." || part == "." {
-      if part == ".." {
-        match segments.pop_back() {
-          Some((_, rest)) => { segments = rest },
-          None => (),
-        }
+  if !reference.starts_with(".") && !reference.contains("/.") && base.starts_with("/") {
+    return if absolute { reference } else { prefix + "/" + reference }
+  }
+
+  // Scan backwards so a parent cancels a segment before we materialize
+  // it. Prepend only uninterrupted runs of surviving segments.
+  let data = byte_text.utf8(reference).unwrap()
+  let slice = byte_text.spans(reference, data)
+  let first = if absolute { 1 } else { 0 }
+  // Reverse a bounded array at a time. Only fragmented paths need a
+  // deque, with one entry per block rather than one per segment.
+  let mut runs: Array[String] = []
+  let mut blocks: Deque[String] = Deque.new()
+  let mut skip = 0
+  let mut end = data.len()
+  let mut run_end = end
+  let mut i = end
+  while i >= first {
+    let start = i
+    i -= 1
+    if start > first && data[i] != 47 { continue }
+    let dot = start < end && data[start] == 46
+    let parent = dot && end == start + 2 && data[start + 1] == 46
+    let remove = parent || (dot && end == start + 1)
+    if remove || skip > 0 {
+      if run_end > end {
+        runs = runs.push(slice(end + 1, run_end))
+      } else if end == data.len() {
+        runs = runs.push("")
       }
-      if i == parts.len() - 1 { segments = segments.push_back("") }
+      if runs.len() >= 64 {
+        blocks = blocks.push_front(runs.reverse().join("/"))
+        runs = []
+      }
+      run_end = i
+      if parent { skip += 1 } else if !remove { skip -= 1 }
+    }
+    end = i
+  }
+  if run_end >= first {
+    runs = runs.push(slice(first, run_end))
+  }
+  // A single leading .. only needs the final slash in the base.
+  // For longer climbs, split once to avoid copying a shrinking prefix.
+  if !prefix.is_empty() && (skip > 0 || !base.starts_with("/")) {
+    if skip == 1 && base.starts_with("/") {
+      prefix = prefix.rsplit_once("/").unwrap().0
     } else {
-      segments = segments.push_back(part)
+      let dirs = prefix.split("/")
+      let keep = (dirs.len() - skip).max(1)
+      prefix = if keep == 1 { "" } else { "/" + dirs.slice(1, keep).unwrap().join("/") }
     }
   }
-  "/" + segments.iter().collect().join("/")
+  if blocks.is_empty() {
+    return prefix + "/" + runs.reverse().join("/")
+  }
+  if !runs.is_empty() { blocks = blocks.push_front(runs.reverse().join("/")) }
+  prefix + "/" + blocks.iter().collect().join("/")
 }
 
 pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
@@ -433,41 +423,28 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
   if relative.starts_with("//") {
     return parse(base.scheme + ":" + relative)
   }
-  if scheme_of(relative).is_some() {
+  let data = byte_text.utf8(relative)?
+  let slice = byte_text.spans(relative, data)
+  if scheme_end(data) >= 0 {
     return parse(relative)
   }
   if relative.is_empty() {
-    return Ok(Url { fragment: None, ..base })
+    return Ok(with_parts(base, base.path, base.query, None))
   }
   if relative.starts_with("#") {
-    return Ok(Url { fragment: Some(relative.substring(1, relative.len()).unwrap_or("")), ..base })
+    return Ok(with_parts(base, base.path, base.query, Some(slice(1, data.len()))))
   }
   if is_opaque(base) {
     return Err("cannot resolve a relative reference against an opaque URL")
   }
-  let mut rest = relative
-  let mut fragment: Option[String] = None
-  match rest.find("#") {
-    Some(idx) => {
-      fragment = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
-      rest = rest.substring(0, idx).unwrap_or("")
-    }
-    None => (),
-  }
-  let mut query: Option[String] = None
-  match rest.find("?") {
-    Some(idx) => {
-      query = Some(rest.substring(idx + 1, rest.len()).unwrap_or(""))
-      rest = rest.substring(0, idx).unwrap_or("")
-    }
-    None => (),
-  }
+  let (end, query, fragment) = suffix(data, slice, 0)
+  let rest = if end == data.len() { relative } else { slice(0, end) }
   let next_path = if rest.is_empty() {
     base.path
   } else {
     resolve_path(base.path, rest)
   }
-  Ok(Url { path: next_path, query: query, fragment: fragment, ..base })
+  Ok(with_parts(base, next_path, query, fragment))
 }
 
 impl Url {
