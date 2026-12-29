@@ -1004,6 +1004,63 @@ fn compare(dir: &Path, source: &str, ok: bool) {
     );
 }
 
+// Keep these programs separate. A fallback triggered by an import or a
+// container must not mask a representation leak in a simpler program.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn u64_values_bits_and_diagnostics_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let check = |file: &str, source: &str, ok| {
+        fs::write(dir.join(file), source).unwrap();
+        compare(dir, file, ok);
+    };
+    check(
+        "max.shiki",
+        "fn main() effects { Console } { println(U64.MAX) }",
+        true,
+    );
+    check(
+        "nested.shiki",
+        r#"struct Wrap { n: U64 }
+enum Value { Wide(U64), Other }
+fn identity[T](x: T) -> T { x }
+fn main() effects { Console } {
+  let x = U64.MAX
+  let read = fn() { identity(x) }
+  let m: Map[String, U64] = Map.new().insert("hi", x)
+  println(Wrap { n: x })
+  println([0u64, x])
+  println((Some(x), 5u64))
+  println(m)
+  println(Value.Wide(x))
+  println(read())
+}"#,
+        true,
+    );
+    check(
+        "bits.shiki",
+        "fn main() effects { Console } { println((0.5).to_bits() == 4602678819172646912u64) }",
+        true,
+    );
+    check(
+        "interval.shiki",
+        "import std.exact
+fn main() effects { Console } { println(exact.interval(-0.5, 1.0).unwrap().lower().to_bits()) }",
+        true,
+    );
+    check(
+        "assertion.shiki",
+        "fn main() { let x = 5u64; assert (x == 6u64) }",
+        false,
+    );
+    check(
+        "unwrap.shiki",
+        "fn main() effects { Console } { let x: Result[Int, U64] = Err(5u64); println(x.unwrap()) }",
+        false,
+    );
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
 fn conformance_programs_match_the_interpreter() {

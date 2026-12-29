@@ -38,6 +38,8 @@ pub struct Language {
   pub formatting: Bool,
   // Prelude methods chosen by element type, range values, `in` (#643).
   pub collections: Bool,
+  // Signed and unsigned integers up to 32 bits use checked Int operations.
+  pub narrow_integers: Bool,
   // Refinements, newtypes and field defaults (#643).
   pub records: Bool,
   // Integer matches without a wildcard (#643).
@@ -55,8 +57,7 @@ pub struct Native {
   pub c_calls: Bool,
   // The trap of a failed `assert` renders its scalar operands from Slots.
   pub slot_assertions: Bool,
-  // Integers below 64 bits as Int, U64 as a prelude record, F16 and BF16. The
-  // Wasm targets have carriers of their own for every fixed width (#643).
+  // Native-only representations for U64 (WgU64), F16 and BF16 (#643).
   pub numbers: Bool,
 }
 
@@ -72,7 +73,7 @@ pub struct Features { pub language: Language, pub native: Native, pub host: Host
 fn language(on: Bool) -> Language {
   Language {
     coroutines: on, closing: on, tasks: on, effect_rows: on, console_handlers: on, cells: on, operators: on, members: on,
-    conversions: on, formatting: on, collections: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
+    conversions: on, formatting: on, collections: on, narrow_integers: on, records: on, matching: on, diverging: on, test_functions: on, codecs: on,
   }
 }
 
@@ -111,8 +112,7 @@ pub fn wasm() -> Features {
 // Synchronous JS Core: user effect handlers, effect-polymorphic callbacks,
 // and trait/generic member calls.
 pub fn js() -> Features {
-  let base = portable(Language { effect_rows: true, members: true, records: true, ..language(false) })
-  Features { native: Native { numbers: true, ..base.native }, ..base }
+  portable(Language { effect_rows: true, members: true, records: true, narrow_integers: true, ..language(false) })
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
@@ -134,6 +134,7 @@ pub fn named(names: Array[String]) -> Option[Language] {
       "conversions" => Language { conversions: true, ..out },
       "formatting" => Language { formatting: true, ..out },
       "collections" => Language { collections: true, ..out },
+      "narrow_integers" => Language { narrow_integers: true, ..out },
       "records" => Language { records: true, ..out },
       "matching" => Language { matching: true, ..out },
       "diverging" => Language { diverging: true, ..out },

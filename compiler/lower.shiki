@@ -1538,10 +1538,10 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
 
 fn has_basic(cx: Context) -> Bool { cx.p.by_name.contains_key("<prelude>.order_of") }
 
-// The width of a type that an Int carries in a native program (#657).
+// The width of an integer carried by Int on Native and Core JS (#657).
 fn carried_width(cx: Context, t: types.Ty) -> Option[String] {
   match t {
-    types.Ty.TyFixed(w) if cx.p.table.native.numbers && shapes.limits(w).is_some() => Some(w),
+    types.Ty.TyFixed(w) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => Some(w),
     _ => None,
   }
 }
@@ -7664,7 +7664,7 @@ fn range_case(cx: Context, initial: State, tree: Tree, pending: Array[Row], d: i
     if let Some(n) = pattern_number(l) { ends = ends.push(match l { lexer.Literal.Int(_) if wide.is_some() => n ^ Int.MIN, _ => n }) }
     let (next, bound) = match l {
       _ if wide.is_some() => u64_bound(s, at, l)?,
-      lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+      lexer.Literal.Fixed(w, text) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
       _ => literal(s, at, l)?,
     }
     let (end, inside) = cfg.emit(next, at, Ty.Bool, if i == 0 { Op.Compare("le", bound, word) } else { Op.Compare(if inclusive { "le" } else { "lt" }, word, bound) })
@@ -7905,7 +7905,7 @@ fn decision(cx: Context, initial: State, tree: Tree, rows: Array[Row]) -> Decisi
       cond = eq
     } else if d.ty == Ty.Int || d.ty == Ty.Char || d.ty == Ty.String || width != "" {
       let (next, v) = match l {
-        lexer.Literal.Fixed(w, text) if cx.p.table.native.numbers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
+        lexer.Literal.Fixed(w, text) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => literal(s, at, lexer.Literal.Int(text.to_int().unwrap()))?,
         lexer.Literal.Int(n) if width != "" => library_number(cx, s, at, width, n.to_string())?,
         lexer.Literal.Fixed(w, text) if cx.p.table.fixed => library_number(cx, s, at, w, text)?,
         _ => literal(s, at, l)?,
@@ -10889,7 +10889,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // whose storage and field have different widths. The generated
     // from_bits function has already shifted and masked to a field whose
     // declared size fits its unsigned type. All three widths share Int.
-    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && (cx.p.table.native.numbers || cx.p.table.wasm) && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
+    ExprKind.Method(n) if n.text == "unwrap" && at.start == at.end && (cx.p.table.language.narrow_integers || cx.p.table.wasm) && cx.p.functions[cx.source].function.signature.name.text.ends_with("@from_bits") => {
       let conversion = cx.arena[c[0]]
       if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind {
         let input = conversion.children[0]
@@ -10906,7 +10906,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     // A conversion whose Option escapes must still return None outside
     // the representable range. Only the method on Int has this carrier.
-    ExprKind.Method(n) if c.len() == 1 && n.text.starts_with("to_") && (cx.p.table.native.numbers || cx.p.table.wasm) && !cx.p.table.library && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
+    ExprKind.Method(n) if c.len() == 1 && n.text.starts_with("to_") && (cx.p.table.language.narrow_integers || cx.p.table.wasm) && !cx.p.table.library && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
       if let types.Ty.TyOption(types.Ty.TyFixed(w)) = inferred(cx, id)? && n.text == "to_" + w.to_lower() && inferred(cx, c[0])? == types.Ty.TyInt {
         if let Some((lo, hi, _)) = shapes.limits(w) {
           let (s, x) = expr(cx, initial, c[0])?
@@ -10933,7 +10933,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     // Fuse only the builtin conversion immediately consumed by unwrap.
     // Keep its original trap site and evaluate the receiver exactly once.
-    ExprKind.Method(n) if n.text == "unwrap" && c.len() == 1 && (cx.p.table.native.numbers || cx.p.table.wasm) && !cx.p.table.library => {
+    ExprKind.Method(n) if n.text == "unwrap" && c.len() == 1 && (cx.p.table.language.narrow_integers || cx.p.table.wasm) && !cx.p.table.library => {
       let conversion = cx.arena[c[0]]
       if let Syntax.Expr(ExprKind.Method(m)) = conversion.kind && conversion.children.len() == 1 && m.text.starts_with("to_") && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, m.span))) {
         let input = conversion.children[0]
@@ -11010,7 +11010,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return literal(initial, at, lexer.Literal.Int(x))
     },
-    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.native.numbers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
+    ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.language.narrow_integers && shapes.limits(w).is_some() => return literal(initial, at, lexer.Literal.Int(x.to_int().unwrap())),
     ExprKind.Lit(lexer.Literal.Fixed("U64", x)) if cx.p.table.native.numbers => return u64_literal(cx, initial, at, x),
     ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.native.numbers && is_u64(cx, inferred(cx, id)?) => return u64_literal(cx, initial, at, x.to_string()),
     ExprKind.Lit(l) => return literal(initial, at, l),
@@ -11087,7 +11087,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           }
         }
         if let Some((name, member)) = n.text.split_once(".") {
-          if cx.p.table.native.numbers {
+          if cx.p.table.language.narrow_integers {
             if let Some((lo, hi, _)) = shapes.limits(name) {
               if member == "MIN" || member == "MAX" {
                 return literal(initial, at, lexer.Literal.Int(if member == "MIN" { lo } else { hi }))
@@ -12101,7 +12101,7 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
 
 fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem] {
   for m in p.g.modules {
-    if !p.table.native.numbers && !p.table.wasm && !m.program.bitfields.is_empty() {
+    if !p.table.language.narrow_integers && !p.table.wasm && !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
     }
   }
