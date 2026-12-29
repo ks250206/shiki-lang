@@ -472,12 +472,12 @@
       "sync_count": 1002,
       "reload_count": 0,
       "core_functions": 2,
-      "requested_bytes": 366328,
+      "requested_bytes": 366312,
       "payload_bytes": 8000,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 638176
+      "binary_bytes": 638440
      }
     },
     "native/baseline/arrays": {
@@ -493,23 +493,23 @@
       "sync_count": 19,
       "reload_count": 0,
       "core_functions": 1,
-      "requested_bytes": 296072,
+      "requested_bytes": 296056,
       "payload_bytes": 16696,
       "copy_bytes": 8192,
       "cow_bytes": 8192,
       "frame_init_bytes": 288,
-      "binary_bytes": 638144
+      "binary_bytes": 642496
      }
     },
     "native/baseline/parallel": {
      "inputSha256": "2462a20c2278248d023ad151899301c531ea331cf3cafd56f669e7f73764a406",
      "metrics": {
       "cow_count": 0,
-      "sync_count": 1041,
-      "reload_count": 1024,
+      "sync_count": 17,
+      "reload_count": 0,
       "core_functions": 3,
       "cow_bytes": 0,
-      "binary_bytes": 659704
+      "binary_bytes": 664048
      }
     },
     "native/baseline/slots": {
@@ -525,12 +525,12 @@
       "sync_count": 4,
       "reload_count": 0,
       "core_functions": 2,
-      "requested_bytes": 262440,
+      "requested_bytes": 262424,
       "payload_bytes": 16,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 638176
+      "binary_bytes": 642536
      }
     },
     "native/direct_calls/options": {
@@ -546,12 +546,12 @@
       "sync_count": 3,
       "reload_count": 2245,
       "core_functions": 4,
-      "requested_bytes": 262472,
+      "requested_bytes": 262440,
       "payload_bytes": 0,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 642344
+      "binary_bytes": 646704
      }
     },
     "native/direct_calls/presence": {
@@ -567,12 +567,12 @@
       "sync_count": 4000002,
       "reload_count": 0,
       "core_functions": 3,
-      "requested_bytes": 262944,
+      "requested_bytes": 262928,
       "payload_bytes": 232,
       "copy_bytes": 9,
       "cow_bytes": 6,
       "frame_init_bytes": 384,
-      "binary_bytes": 642312
+      "binary_bytes": 646664
      }
     },
     "native/direct_calls/scalars": {
@@ -588,12 +588,12 @@
       "sync_count": 3,
       "reload_count": 0,
       "core_functions": 2,
-      "requested_bytes": 262648,
+      "requested_bytes": 262608,
       "payload_bytes": 8,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 634040
+      "binary_bytes": 638400
      }
     },
     "native/fixed_adt/trees": {
@@ -601,20 +601,20 @@
      "metrics": {
       "alloc_count": 196608,
       "requests": 36875,
-      "retain_count": 327632,
-      "release_count": 524240,
+      "retain_count": 262096,
+      "release_count": 458704,
       "cow_count": 0,
-      "frame_count": 65537,
+      "frame_count": 1,
       "opcode_count": 196609,
-      "sync_count": 65554,
+      "sync_count": 18,
       "reload_count": 0,
       "core_functions": 4,
-      "requested_bytes": 3245448,
+      "requested_bytes": 3245432,
       "payload_bytes": 3670528,
       "copy_bytes": 0,
       "cow_bytes": 0,
-      "frame_init_bytes": 9437424,
-      "binary_bytes": 642344
+      "frame_init_bytes": 240,
+      "binary_bytes": 646704
      }
     },
     "native/reuse/ast": {
@@ -630,12 +630,12 @@
       "sync_count": 77102,
       "reload_count": 77100,
       "core_functions": 4,
-      "requested_bytes": 609480,
+      "requested_bytes": 609464,
       "payload_bytes": 60368,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 75280992,
-      "binary_bytes": 650536
+      "binary_bytes": 654896
      }
     },
     "native/reuse/red_black": {
@@ -651,12 +651,12 @@
       "sync_count": 1468960,
       "reload_count": 2634134,
       "core_functions": 5,
-      "requested_bytes": 78769848,
+      "requested_bytes": 78769832,
       "payload_bytes": 58880640,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 317638368,
-      "binary_bytes": 658768
+      "binary_bytes": 663120
      }
     },
     "native/reuse/tree_shared": {
@@ -672,12 +672,12 @@
       "sync_count": 819302,
       "reload_count": 1228900,
       "core_functions": 4,
-      "requested_bytes": 983224,
+      "requested_bytes": 983208,
       "payload_bytes": 9928704,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 642344
+      "binary_bytes": 646704
      }
     },
     "native/reuse/tree_unique": {
@@ -693,12 +693,12 @@
       "sync_count": 819302,
       "reload_count": 1228900,
       "core_functions": 4,
-      "requested_bytes": 622776,
+      "requested_bytes": 622760,
       "payload_bytes": 98304,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 642344
+      "binary_bytes": 646704
      }
     },
     "native/sroa/adt": {
@@ -714,12 +714,12 @@
       "sync_count": 2,
       "reload_count": 0,
       "core_functions": 2,
-      "requested_bytes": 262328,
+      "requested_bytes": 262312,
       "payload_bytes": 0,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 634080
+      "binary_bytes": 638440
      }
     },
     "native/sroa/codec": {
@@ -735,12 +735,12 @@
       "sync_count": 2,
       "reload_count": 0,
       "core_functions": 2,
-      "requested_bytes": 262328,
+      "requested_bytes": 262312,
       "payload_bytes": 0,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 634080
+      "binary_bytes": 638440
      }
     },
     "native/value_adt": {
@@ -756,12 +756,12 @@
       "sync_count": 256277,
       "reload_count": 130000,
       "core_functions": 7,
-      "requested_bytes": 28585824,
+      "requested_bytes": 28585792,
       "payload_bytes": 12396688,
       "copy_bytes": 8897408,
       "cow_bytes": 2723904,
       "frame_init_bytes": 384,
-      "binary_bytes": 691600
+      "binary_bytes": 691864
      }
     },
     "native/value_text": {
@@ -777,12 +777,12 @@
       "sync_count": 122413,
       "reload_count": 113600,
       "core_functions": 22,
-      "requested_bytes": 12291720,
+      "requested_bytes": 12291528,
       "payload_bytes": 3726832,
       "copy_bytes": 77819,
       "cow_bytes": 47,
       "frame_init_bytes": 8276448,
-      "binary_bytes": 708568
+      "binary_bytes": 729608
      }
     },
     "regression/containers": {
@@ -798,12 +798,12 @@
       "sync_count": 124713,
       "reload_count": 84131,
       "core_functions": 34,
-      "requested_bytes": 8220408,
+      "requested_bytes": 8220360,
       "payload_bytes": 958536,
       "copy_bytes": 61208,
       "cow_bytes": 20000,
       "frame_init_bytes": 11552112,
-      "binary_bytes": 729480
+      "binary_bytes": 750520
      }
     },
     "regression/iterators": {
@@ -819,12 +819,12 @@
       "sync_count": 400008,
       "reload_count": 400001,
       "core_functions": 10,
-      "requested_bytes": 26249416,
+      "requested_bytes": 26249376,
       "payload_bytes": 6518152,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 1632,
-      "binary_bytes": 675320
+      "binary_bytes": 696368
      }
     },
     "regression/json": {
@@ -832,20 +832,20 @@
      "metrics": {
       "alloc_count": 79343,
       "requests": 102069,
-      "retain_count": 131012,
-      "release_count": 210355,
+      "retain_count": 127012,
+      "release_count": 206355,
       "cow_count": 20001,
       "frame_count": 105344,
-      "opcode_count": 292691,
-      "sync_count": 104354,
+      "opcode_count": 286691,
+      "sync_count": 102354,
       "reload_count": 93674,
-      "core_functions": 126,
-      "requested_bytes": 12472742,
+      "core_functions": 127,
+      "requested_bytes": 12387382,
       "payload_bytes": 4606884,
       "copy_bytes": 892063,
       "cow_bytes": 28001,
-      "frame_init_bytes": 25619136,
-      "binary_bytes": 1158800
+      "frame_init_bytes": 24371136,
+      "binary_bytes": 1188032
      }
     },
     "regression/text": {
@@ -861,12 +861,12 @@
       "sync_count": 53788,
       "reload_count": 45786,
       "core_functions": 3,
-      "requested_bytes": 5647088,
+      "requested_bytes": 5647064,
       "payload_bytes": 1685056,
       "copy_bytes": 53834,
       "cow_bytes": 3,
       "frame_init_bytes": 4395648,
-      "binary_bytes": 650504
+      "binary_bytes": 675640
      }
     },
     "simd/dot_scalar": {
@@ -882,18 +882,18 @@
       "sync_count": 2040,
       "reload_count": 2000,
       "core_functions": 3,
-      "requested_bytes": 520872,
+      "requested_bytes": 520856,
       "payload_bytes": 86272,
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 288240,
-      "binary_bytes": 646408
+      "binary_bytes": 646664
      }
     }
    },
-   "revision": "86e6f1321c1099db882d801f3eddea9faa0319d9",
+   "revision": "8a6dee6c30429cc224c91155e6b168c1b5fd6889",
    "cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
-   "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
+   "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   }
  },
  "tolerance": {

@@ -403,8 +403,8 @@ class RunnerFailures(unittest.TestCase):
     def test_real_native_refusal_and_explicit_legacy_bundle(self):
         source = self.root / "fallback.shiki"
         # ADR 0368 rejects unsupported programs on both auto and core. Only legacy bundles a runner.
-        apps.write_text(source, "fn main() effects { Console } {\n  let x: Simd[Int, 4] = Simd.splat(2)\n"
-                                "  println(x.reduce_add())\n}\n")
+        apps.write_text(source, "fn main() effects { Console } {\n  let template = \"{}\"\n"
+                                "  println(format(template, 8))\n}\n")
         app = replace(self.app, source=source, stdout=b"8\n")
         runner = apps.Runner(CLI, STAGE2)
         for pipeline, status in (("core", "rejected"), ("auto", "rejected"), ("legacy", "route_mismatch")):

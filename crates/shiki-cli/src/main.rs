@@ -3642,6 +3642,24 @@ fn execute(
         }
         return Err(d);
     }
+    // The target each command really routes to without --target: a
+    // build with --bindings goes to interop's native default.
+    let routed = target.unwrap_or(match cmd {
+        "run" => "interpreter",
+        _ if bindings.is_some() => "native",
+        _ => "wasm",
+    });
+    // SIMD snapshot construction can reject a program before it reaches
+    // the ordinary Core gate. Report that refusal on the same route.
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(cmd, "run" | "build")
+        && pipeline::native_core()
+        && let Err(d) = &result
+        && d.code == "SHK-B001"
+    {
+        pipeline::trace_sources(sources);
+        pipeline::enter_runner(cmd, routed, d)?;
+    }
     let mut program = result?;
     // A runtime error in a moved copy of source text (ADR 0161) is
     // reported where the text is.
@@ -3978,13 +3996,6 @@ fn execute(
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
-        // The target each command really routes to without --target: a
-        // build with --bindings goes to interop's native default.
-        let routed = target.unwrap_or(match cmd {
-            "run" => "interpreter",
-            _ if bindings.is_some() => "native",
-            _ => "wasm",
-        });
         let legacy_bindings = bindings
             .is_some_and(|b| !(cmd == "build" && target == Some("js") && b == "typescript"));
         if let Err(d) = pipeline::gate(cmd, routed, legacy_bindings) {
