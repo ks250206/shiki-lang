@@ -500,6 +500,120 @@ fn array_binary(cx: Context, initial: State, at: ir.Span, t: Ty, op: String, a: 
   Ok((State { current: done, locals: initial.locals, ..end }, acc))
 }
 
+// ADR 0107. A counted loop carries either a partial sum or the array
+// constructed so far. Nest these loops without unrolling the const axes.
+struct SizedLoop { head: Int, done: Int, index: Int, acc: Int }
+
+fn sized_loop(s: State, at: ir.Span, len: Int, start: Int, ty: Ty, seed: Int) -> (State, SizedLoop) {
+  let head = s.blocks.len()
+  let index = s.next
+  let acc = index + 1
+  let s = cfg.block(s, at, [ir.Definition { id: index, ty: Ty.Int, span: at }, ir.Definition { id: acc, ty, span: at }])
+  let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: head, args: [start, seed] }))
+  let (s, more) = cfg.emit(State { current: head, ..s }, at, Ty.Bool, Op.Compare("lt", index, len))
+  let (s, done) = when(s, at, more)
+  (s, SizedLoop { head, done, index, acc })
+}
+
+fn sized_end(s: State, at: ir.Span, step: SizedLoop, updated: Int, initial: State) -> (State, Int) {
+  let (s, one) = number(s, at, 1)
+  let (s, next) = cfg.emit(s, at, Ty.Int, Op.CheckedAdd(step.index, one))
+  let end = cfg.finish(s, at, Exit.Jump(ir.Edge { target: step.head, args: [next, updated] }))
+  (State { current: step.done, locals: initial.locals, ..end }, step.acc)
+}
+
+// A right matrix is indexed by (k, column), avoiding a temporary transpose.
+struct Reduction { left: types.Ty, right: types.Ty, total: types.Ty, xs: Int, ys: Int, column: Int, norm: Bool }
+
+fn sized_term(cx: Context, s: State, at: ir.Span, r: Reduction, k: Int, ty: Ty) -> Out {
+  let left = mono.close(cx.p, r.left, at)?
+  let (s, x) = emit(cx, s, at, left, Op.Index(r.xs, k))?
+  if r.norm {
+    let (s, x) = magnitude(cx, s, at, left, x)?
+    return numeric_step(cx, s, at, r.total, ty, false, x, x)
+  }
+  if r.ys < 0 {
+    return Ok((s, x))
+  }
+  let right = mono.close(cx.p, r.right, at)?
+  let (s, y) = if r.column < 0 {
+    emit(cx, s, at, right, Op.Index(r.ys, k))?
+  } else {
+    let (s, row) = emit(cx, s, at, Ty.Array(right), Op.Index(r.ys, k))?
+    emit(cx, s, at, right, Op.Index(row, r.column))?
+  }
+  operator(cx, s, at, ty, "*", r.left, r.right, [x, y])
+}
+
+fn sized_reduce(cx: Context, initial: State, at: ir.Span, r: Reduction) -> Out {
+  // Checked dimensions are positive. Seed with the first term, preserving
+  // signed zero and left-to-right rounding and overflow like the evaluator.
+  let ty = mono.close(cx.p, r.total, at)?
+  let (s, len) = cfg.emit(initial, at, Ty.Int, Op.Length(r.xs))
+  let (s, zero) = number(s, at, 0)
+  let (s, first) = sized_term(cx, s, at, r, zero, ty)?
+  let (s, one) = number(s, at, 1)
+  let (s, step) = sized_loop(s, at, len, one, ty, first)
+  let (s, term) = sized_term(cx, s, at, r, step.index, ty)?
+  let (s, sum) = operator(cx, s, at, ty, "+", r.total, r.total, [step.acc, term])?
+  let (s, value) = sized_end(s, at, step, sum, initial)
+  if !r.norm {
+    return Ok((s, value))
+  }
+  let (s, value) = if ty == Ty.F32 { emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [value]))? } else { (s, value) }
+  let (s, root) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.sqrt", [value]))?
+  let (s, root) = if ty == Ty.F32 { emit(cx, s, at, ty, Op.Intrinsic("f64.to_f32", [root]))? } else { (s, root) }
+  with_unit(cx, s, at, mono.close(cx.p, r.left, at)?, root)
+}
+
+fn sized_method(cx: Context, initial: State, at: ir.Span, name: String, c: Array[Int], vs: Array[Int], result: types.Ty) -> Out {
+  let source = inferred(cx, c[0])?
+  let x = types.parts(source)
+  let a = vs[0]
+  if name == "get" || name == "iter" {
+    let args = [types.Ty.TyArray(tensor.row(source))]
+    return prelude_apply(cx, initial, at, "array_" + name, if name == "get" { args.push(types.Ty.TyInt) } else { args }, vs, result)
+  }
+  if name == "rows" {
+    return emit(cx, initial, at, Ty.Int, Op.Length(a))
+  }
+  if name == "cols" {
+    return Ok(number(initial, at, types.nat_value(x[2]).ok_or(hir.reject(at, "unresolved matrix dimension"))?))
+  }
+  let right = if vs.len() == 2 { types.parts(inferred(cx, c[1])?)[0] } else { x[0] }
+  let total = if name == "norm" { units.scalar(x[0]) } else if x.len() == 2 { result } else { types.parts(result)[0] }
+  let r = Reduction { left: x[0], right, total, xs: a, ys: vs.get(1).unwrap_or(-1), column: -1, norm: name == "norm" }
+  if x.len() == 2 {
+    return sized_reduce(cx, initial, at, r)
+  }
+  let transposed = name == "transpose"
+  let ty = mono.close(cx.p, result, at)?
+  let item = mono.close(cx.p, total, at)?
+  let (s, zero) = number(initial, at, 0)
+  let (s, rows) = number(s, at, types.nat_value(types.parts(result)[1]).ok_or(hir.reject(at, "unresolved matrix dimension"))?)
+  let (s, empty) = emit(cx, s, at, ty, Op.Array([]))?
+  let (s, outer) = sized_loop(s, at, rows, zero, ty, empty)
+  let row_ty = Ty.Array(mono.close(cx.p, x[0], at)?)
+  let (s, row) = if transposed { (s, a) } else { emit(cx, s, at, row_ty, Op.Index(a, outer.index))? }
+  let (s, value) = if name == "mul_vec" {
+    sized_reduce(cx, s, at, Reduction { xs: row, ..r })?
+  } else {
+    let (s, cols) = number(s, at, types.nat_value(types.parts(result)[2]).ok_or(hir.reject(at, "unresolved matrix dimension"))?)
+    let (s, empty) = emit(cx, s, at, Ty.Array(item), Op.Array([]))?
+    let (body, inner) = sized_loop(s, at, cols, zero, Ty.Array(item), empty)
+    let (body, value) = if transposed {
+      let (body, src) = emit(cx, body, at, row_ty, Op.Index(a, inner.index))?
+      emit(cx, body, at, item, Op.Index(src, outer.index))?
+    } else {
+      sized_reduce(cx, body, at, Reduction { xs: row, column: inner.index, ..r })?
+    }
+    let (body, updated) = emit(cx, body, at, Ty.Array(item), Op.Push(inner.acc, value))?
+    sized_end(body, at, inner, updated, s)
+  }
+  let (s, updated) = emit(cx, s, at, ty, Op.Push(outer.acc, value))?
+  Ok(sized_end(s, at, outer, updated, initial))
+}
+
 // coordinates() returns the unit of the first sample and the SI values.
 // Empty arrays carry no label, even when the element type has a dimension.
 fn coordinates(cx: Context, initial: State, at: ir.Span, t: Ty, item: types.Ty, xs: Int) -> Out {
@@ -11554,6 +11668,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         }
       }
       return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
+    },
+    ExprKind.Method(n) if ["get", "iter", "rows", "cols", "sum", "norm", "dot", "mul_vec", "matmul", "transpose"].contains(n.text) && tensor.is_sized(cx.p.g, inferred(cx, c[0])?) => {
+      return sized_method(cx, s, at, n.text, c, vs, inferred(cx, id)?)
     },
     ExprKind.Method(n) if match inferred(cx, c[0]) { Ok(t) => is_soa(cx, t), _ => false } && ["len", "is_empty", "get", "push", "pop", "iter", "to_array"].contains(n.text) => {
       return soa_method(cx, s, at, inferred(cx, c[0])?, n.text, vs, t)

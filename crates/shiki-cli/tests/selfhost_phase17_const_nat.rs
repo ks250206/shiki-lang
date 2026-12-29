@@ -660,6 +660,59 @@ fn const_nat_explicit_method_with_tensor_argument() {
 }
 
 #[test]
+fn built_in_sized_methods_use_core_on_every_target() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+fn flip[const R: Nat, const C: Nat](a: Matrix[Int, R, C]) -> Matrix[Int, C, R] { assert a.rows() == R; a.transpose() }
+fn main() effects { Console } {
+  let a: Matrix[F64, 2, 3] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  let b: Matrix[F64, 3, 2] = [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]
+  let c = a.matmul(b)
+  let v: Vector[F64, 3] = [1.0, 2.0, 3.0]
+  let w: Vector[F64, 3] = [4.0, 5.0, 6.0]
+  let mv = a.mul_vec(v)
+  println((c[0][0].round(), c[1][1].round(), v.dot(w).round(), mv[0].round(), mv[1].round()))
+  let d: Matrix[Int, 1, 2] = [[3, 4]]
+  let x: Vector[F64, 2] = [3.0, 4.0]
+  let y: Vector[F32, 3] = [16777216.0f32, 1.0f32, -16777216.0f32]
+  let z: Vector[F64, 1] = [0.0 / 0.0]
+  println((flip(d).rows(), flip(d).cols(), d.matmul(flip(d))[0][0], d[0].sum(), x.norm(), y.sum().to_f64(), z.dot(z).is_nan()))
+  println((d.get(0), v.get(-1), d.iter().collect()))
+  let lengths: Vector[Quantity[F32, Meter], 2] = [Quantity[F32, Meter](3.0f32), Quantity[F32, Meter](4.0f32)]
+  println(lengths.norm())
+}
+"#;
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    let expected = concat!(
+        "(58, 154, 32, 14, 32)\n",
+        "(2, 1, 25, 7, 5, 0, true)\n",
+        "(Some([3, 4]), None, [[3, 4]])\n",
+        "5 Meter\n",
+    );
+    verify_program_across_all_targets(dir.path(), &stage, "main.shiki", expected);
+    for target in ["jit", "wasip2"] {
+        if target == "wasip2" && !tool_available("wasmtime") {
+            continue;
+        }
+        let out = run_stage2(
+            dir.path(),
+            &stage,
+            &[
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+                "--pipeline",
+                "core",
+            ],
+        );
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, expected.as_bytes(), "{target}");
+    }
+}
+
+#[test]
 fn user_defined_vector_precedence_preserves_core_layout() {
     let Some(stage) = stage2_bin() else {
         eprintln!("skipping Stage 2 user Vector precedence test (no Stage 2 binary)");

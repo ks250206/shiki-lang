@@ -59,11 +59,12 @@ async function asProgram(url, main, mainReadsPolicy = false) {
     }
     // Validate even a pure entry's supplied policy, once in the executing
     // worker. Host entries call cliHost themselves to obtain their grants.
+    let host;
     if (!mainReadsPolicy && globalThis.process?.argv?.[2] === "--policy") {
-      try { await cliHost(); }
+      try { ({ host } = await cliHost()); }
       catch (e) { return reportFailure(e, $sources, $shifted); }
     }
-    return main();
+    return main(host);
   }
   const worker = new threads.Worker(new URL(url), {
     argv: process.argv.slice(2), workerData: { shikiProgram: true }, stdout: true, stderr: true,
@@ -202,7 +203,7 @@ let writeOutput = text => {
 };
 let nextTask = 1;
 function newTask(parent) { return { id: nextTask++, parent, iterations: 0 }; }
-function root() { return { depth: 0, workers: 1, emit: writeOutput, task: newTask(null) }; }
+function root(host) { return { host, depth: 0, workers: 1, emit: writeOutput, task: newTask(null) }; }
 // Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
 // `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
 // or a group that stops at `end`, `{ parent, grace: true }` for a `defer`
@@ -484,6 +485,95 @@ async function taskAll(ctx, items, limit, worker, span) {
     values.push(...await join(ctx, jobs, span));
   }
   return array(values, span);
+}
+
+// Core coroutines return a frame, never a Promise. A blocking operation
+// returns -2 once and consumes its answer on the retry edge (ADR 0351).
+// Keep that answer on the task, shared by nested awaits, private to a job.
+async function corePoll(ctx, poll, frame, mode, span) {
+  // A task boundary is a call site for the Core trap backtrace.
+  ctx = { ...ctx, call: span };
+  const task = ctx.task;
+  for (;;) {
+    frame = await poll(ctx, frame, mode);
+    if (frame.tag === "Done") return frame.fields[0];
+    try {
+      task.answer = await task.pending;
+      check(ctx, span);
+    } catch (e) {
+      // Resume in cancellation mode to unwind the suspended frame.
+      await poll(cleaning(ctx), frame, -1n);
+      throw e;
+    } finally {
+      task.pending = undefined;
+    }
+    mode = 0n;
+  }
+}
+function coreExport(poll, span) {
+  return (ctx, ...args) => corePoll(ctx, poll.$task ?? poll, variant("Start", args, span), 0n, span);
+}
+async function coreGroup(ctx, span, kind, limit) {
+  const task = ctx.task, jobs = task.jobs ?? [];
+  task.jobs = [];
+  if (kind === 1n) {
+    const [index, value] = (await join(ctx, jobs, span, true)).fields;
+    task.results = [];
+    task.results[Number(index)] = value;
+    return index;
+  }
+  if (kind === 2n) {
+    // A deadline creates a scope but does not create a task in timeout().
+    const result = await timeout({ ...ctx, task: newTask(task) }, limit, jobs[0], span);
+    if (result.tag === "Err") { task.error = result.fields[0]; return -1n; }
+    task.results = result.fields;
+    return 0n;
+  }
+  if (task.each) {
+    const [poll, frame, count, width] = task.each;
+    task.each = undefined;
+    task.results = await taskAll(ctx, Array.from({ length: Number(count) }, (_, i) => BigInt(i)),
+      width, i => [corePoll, [poll, frame, i, span]], span);
+  } else {
+    const values = jobs.length ? await join(ctx, jobs, span) : [];
+    if (kind === 3n || task.batch) {
+      const batch = task.batch ??= [];
+      for (const value of values) batch.push(value);
+      if (kind !== 3n) { task.results = array(batch, span); task.batch = undefined; }
+    } else task.results = values;
+  }
+  return 0n;
+}
+function coreTask(ctx, span, op, a, b, count, limit) {
+  const task = ctx.task;
+  switch (op) {
+    case "Task.spawn": (task.jobs ??= []).push([corePoll, [a, b, 0n, span]]); return;
+    case "Task.each": task.each = [a, b, count, limit]; return;
+    case "Task.take": return task.results[Number(b)];
+    case "Task.results": return task.results;
+    case "Task.error": return task.error;
+  }
+  if (task.answer !== undefined) {
+    const status = task.answer;
+    task.answer = undefined;
+    return status;
+  }
+  if (op === "Task.sleep") {
+    const max = Math.max(10000, ctx.host?.timeout_ms ?? 10000);
+    if (a < 0n || a > BigInt(max)) {
+      const duration = max % 1000 === 0 ? max / 1000 + " seconds" : max + " ms";
+      task.error = a < 0n ? "negative duration" : "duration exceeds " + duration + "; raise timeout_ms in the policy";
+      return -1n;
+    }
+    task.pending = wait(ctx, clock() + Number(a)).then(() => 0n);
+  } else {
+    if (a === 3n) {
+      if (b < 1n || b > 32n) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+      if ((task.jobs?.length ?? 0) < Number(b)) return 0n;
+    }
+    task.pending = coreGroup(ctx, span, a, b);
+  }
+  return -2n;
 }
 
 const depth = Symbol("depth");
@@ -1554,15 +1644,17 @@ function staticCall(ctx, span, desc, member, ...args) {
 class ShikiCell { constructor(value) { this.value = share(value); this.full = true; } }
 function cellOp(ctx, span, op, cell, arg) {
   if (op === "new") return new ShikiCell(cell);
+  // Core lowers replace/update to take followed by a refilling set.
+  if (op === "set") { cell.value = share(arg); cell.full = true; return; }
   if (!cell.full) fail(span, "SHK-R003", "the Cell lost its value when an earlier update callback failed");
   const old = cell.value;
   switch (op) {
     case "get": return share(old);
-    case "set": cell.value = share(arg); return undefined;
     case "replace": cell.value = share(arg); return share(old);
   }
   cell.full = false;
   cell.value = undefined;
+  if (op === "take") return share(old);
   const next = invoke(ctx, arg, span, arg[CONSUMES] ? old : share(old));
   cell.value = arg[CONSUMES] ? next : share(next);
   cell.full = true;

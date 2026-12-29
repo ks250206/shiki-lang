@@ -1,6 +1,6 @@
 module core_js
 
-// Verified Core to synchronous ESM (ADR 0271, ADR 0298), a line-by-line
+// Verified Core to ESM (ADR 0271, ADR 0298), a line-by-line
 // port of `crates/shiki-cli/src/backend/javascript/core_js.rs` and the
 // export half of `bindings.rs`. Each emitted line keeps the span it came
 // from, so `sourcemap.render` maps it back to its file, line and UTF-16
@@ -14,6 +14,7 @@ import core_opt
 import wasm_opt
 import features
 import hir
+import shapes as core_shapes
 import infer
 import lower
 import check
@@ -64,6 +65,7 @@ pub struct Module {
   pub positions: Array[ir.Span],
   pub exports: Array[String],
   pub main: Option[String],
+  async_main: Bool,
 }
 
 fn line(m: Module, span: ir.Span, text: String) -> Module {
@@ -160,7 +162,7 @@ fn any_field_excluded(fs: Array[ir.Field]) -> Bool {
 
 const FLOAT_ARITHMETIC: Array[String] = ["f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem"]
 
-pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsupported] {
+pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
   for a in p.adts {
     let bad = match a.shape {
       ir.Shape.Record(fs) => any_field_excluded(fs),
@@ -179,7 +181,7 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
       for i in b.instructions {
         let bad = match i.op {
           ir.Op.Handle(id, _, _) => p.operations[id].signature.is_none(),
-          ir.Op.Intrinsic(name, _) if scalars && FLOAT_ARITHMETIC.contains(name) => false,
+          ir.Op.Intrinsic(name, _) if FLOAT_ARITHMETIC.contains(name) || ["f64.round", "f64.sqrt", "f64.is_nan", "f64.neg"].contains(name) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
           ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
@@ -236,6 +238,7 @@ struct Emitter {
   wide: Set[Int],
   scalars: Bool,
   raw: Bool,
+  cooperative: Set[Int],
 }
 
 pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
@@ -249,7 +252,7 @@ pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
 
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning) -> Emitter {
   let ts = value_types(f)
-  let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { p, f, webgpu, cooperative: Set.new(), types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
@@ -390,6 +393,9 @@ fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: Strin
     }
   }
   let n = ir.index_text(to.target)
+  if !e.cooperative.is_empty() && to.target <= from {
+    copied = line(copied, s, "if (ctx.scope && loopTick(ctx," + site(s) + ")) await pause(ctx," + site(s) + ");")
+  }
   if let Some(g) = e.structured {
     if g.number[to.target] <= g.number[from] {
       return Ok(line(copied, s, "continue L" + n + ";"))
@@ -531,6 +537,14 @@ fn debug_adt(id: Int, a: ir.Adt) -> String {
   "function $debug" + ir.index_text(id) + "(...p){return {get " + key + "(){return {" + parts.join(",") + "}}}}"
 }
 
+// Runtime imports precede user effects in Core. Keep their JS dispatch
+// numbers independent of which target services were enabled (ADR 0298).
+fn operation(p: ir.Program, id: Int) -> String {
+  let mut first = 3
+  while first < id && p.operations[first].signature.is_none() { first += 1 }
+  ir.index_text(id - first + 3)
+}
+
 fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let span = i.result.span
   let s = site(span)
@@ -540,11 +554,11 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if e.p.operations[id].signature.is_none() {
         return Err(unsupported(span, "Core JS operation"))
       }
-      "$handle(ctx," + ir.index_text(id) + "," + s + "," + v(e, body) + "," + v(e, handler) + ")"
+      "$handle(ctx," + operation(e.p, id) + "," + s + "," + v(e, body) + "," + v(e, handler) + ")"
     },
     ir.Op.HandleGroup(g, body, clauses) => {
       let first = e.p.groups[g].first
-      "$handleGroup(ctx," + ir.index_text(first) + "," + s + "," + v(e, body) + "," + list(e, clauses.iter().map(fn(c: (Int, Int)) { c.1 }).collect()) + ")"
+      "$handleGroup(ctx," + operation(e.p, first) + "," + s + "," + v(e, body) + "," + list(e, clauses.iter().map(fn(c: (Int, Int)) { c.1 }).collect()) + ")"
     },
     ir.Op.Intrinsic(name, xs) if e.scalars && FLOAT_ARITHMETIC.contains(name) => {
       let op = match name { "f64.add" => "+", "f64.sub" => "-", "f64.mul" => "*", "f64.div" => "/", _ => "%" }
@@ -603,7 +617,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
         }
       }
       let call = match target {
-        ir.Callee.Direct(f) => "$f" + ir.index_text(f) + "(ctx",
+        ir.Callee.Direct(f) => (if e.cooperative.contains(f) { "await $a" } else { "$f" }) + ir.index_text(f) + "(ctx",
         ir.Callee.Closure(x) => v(e, x) + "(ctx",
         ir.Callee.Dyn(receiver, method) => {
           let slot = match e.p.functions[method].declaration {
@@ -624,9 +638,18 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if op.signature.is_some() {
         let rest = if args.is_empty() { "" } else { "," + list(e, args) }
         if let Some(g) = ir.group_of(e.p, id) {
-          return Ok("$performGroup(ctx," + ir.index_text(e.p.groups[g].first) + "," + ir.index_text(id) + "," + quote(op.item.name) + "," + s + rest + ")")
+          return Ok("$performGroup(ctx," + operation(e.p, e.p.groups[g].first) + "," + operation(e.p, id) + "," + quote(op.item.name) + "," + s + rest + ")")
         }
-        return Ok("$perform(ctx," + ir.index_text(id) + "," + quote(op.item.name) + "," + s + rest + ")")
+        return Ok("$perform(ctx," + operation(e.p, id) + "," + quote(op.item.name) + "," + s + rest + ")")
+      }
+      if !e.webgpu && op.item.name.starts_with("$cell.") {
+        return Ok("cellOp(ctx," + s + "," + quote(op.item.name.strip_prefix("$cell.").unwrap()) + "," + list(e, args) + ")")
+      }
+      if !e.webgpu && op.item.name == "Task.run" && display_name(e.f.signature.item.name) == "main" {
+        return Ok("await coreGroup(ctx," + s + "," + list(e, args) + ")")
+      }
+      if !e.webgpu && ["Task.spawn", "Task.each", "Task.wait", "Task.take", "Task.results", "Task.error", "Task.sleep"].contains(op.item.name) {
+        return Ok("coreTask(ctx," + s + "," + quote(op.item.name) + "," + list(e, args) + ")")
       }
       let k = match console(op.item.name) {
         Some(k) => k,
@@ -638,6 +661,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       let a = adt(e, t)
       let name = quote(a.item.name)
       let sorted = fields.sort_by_key(fn(x: (Int, Int)) { x.0 })
+      if !e.webgpu && a.item.name == "$Cell" {
+        return Ok("new ShikiCell(" + v(e, sorted[0].1) + ")")
+      }
       if a.item.name == "@Complex" {
         "makeComplex(" + v(e, sorted[0].1) + "," + v(e, sorted[1].1) + ",undefined)"
       } else if a.item.name == types.TUPLE {
@@ -713,6 +739,14 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Capture(x, id) => v(e, x) + "[" + ir.index_text(id) + "]",
     // Bind a snapshot, not a register that the loop can overwrite. The
     // environment is internal: count exactly one value layer.
+    ir.Op.Closure(f, x) if !e.webgpu && e.p.functions[f].signature.item.name == "<task>" => {
+      let target = item_target(e.p.functions[f])
+      let fn_id = "$f" + ir.index_text(target.unwrap_or(f))
+      let poll = "(" + fn_id + ".$task??" + fn_id + ")"
+      if target.is_some() { "aggregate(" + poll + ",[]," + s + ")" } else {
+        "((e)=>aggregate((c,...a)=>" + poll + "(c,e,...a),e," + s + "))(" + v(e, x) + ")"
+      }
+    },
     ir.Op.Closure(f, x) => match item_target(e.p.functions[f]) {
       Some(target) => "aggregate($f" + ir.index_text(target) + ",[]," + s + ")",
       None => "((e)=>aggregate((c,...a)=>$f" + ir.index_text(f) + "(c,e,...a),e," + s + "))(" + v(e, x) + ")",
@@ -774,7 +808,7 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
     let mut rhs = expr(e, i)?
     if e.scalars && i.result.ty == ir.Ty.Int {
       match i.op {
-        ir.Op.Call(_, _, _) | ir.Op.Index(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Intrinsic(_, _) | ir.Op.ByteLength(_) | ir.Op.Length(_) => { rhs = "norm(" + rhs + ")" },
+        ir.Op.Perform(_, _) | ir.Op.Call(_, _, _) | ir.Op.Index(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Intrinsic(_, _) | ir.Op.ByteLength(_) | ir.Op.Length(_) => { rhs = "norm(" + rhs + ")" },
         _ => {},
       }
     }
@@ -833,7 +867,13 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let item = e.f.signature.item
   let s = item.span
   let name = quote(display_name(item.name))
-  let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent,...args) {")
+  // The synthetic entry driver waits for the root group. Poll functions
+  // return their suspended frame explicitly.
+  let driver = !e.webgpu && display_name(item.name) == "main" && e.f.blocks.iter().any(fn(b: ir.Block) {
+    b.instructions.iter().any(fn(i: ir.Instruction) { match i.op { ir.Op.Perform(k, _) => e.p.operations[k].item.name == "Task.run", _ => false } })
+  })
+  let prefix = if !e.cooperative.is_empty() { "async function $a" } else if driver { "async function $f" } else { "function $f" }
+  let mut m = line(start, s, prefix + ir.index_text(id) + "(parent,...args) {")
   let state = if e.structured.is_some() { "let ctx" } else { "let ctx, pc=0, handler, pending, trapped=false" }
   if e.scalars {
     let mut locals = [state]
@@ -958,7 +998,8 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
       types.Ty.TyOption(_) => " if (status?.tag === 'None') fail(" + site(span) + ", 'SHK-R011', 'main returned None');",
       _ => "",
     }
-    m = Module { main: Some("const status = " + id + "(root());" + failure), ..m }
+    let call = if f.asynchronous { "await " + id + "(root($host))" } else { id + "(root())" }
+    m = Module { main: Some("const status = " + call + ";" + failure), async_main: f.asynchronous, ..m }
     // A result without a JavaScript view keeps main out of the exports.
     if result.is_none() {
       return Ok(m)
@@ -970,30 +1011,9 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
   }
   let api = "$api" + m.exports.len().to_string()
   let signature = "[[" + shapes.join(",") + "]," + r + "]"
-  m = line(m, span, "const " + api + " = expose(" + id + ", " + signature + ", false, false);")
+  m = line(m, span, "const " + api + " = expose(" + id + ", " + signature + ", " + f.asynchronous.to_string() + ", false);")
   m = line(m, span, "export { " + api + " as " + quote(name) + " };")
   Ok(Module { exports: m.exports.push(name), ..m })
-}
-
-// The first `async fn` in file and source order: checked before Core
-// types, which exclude the async-only `Channel` and `Task` shapes.
-fn is_async(c: infer.Checked) -> Option[ir.Span] {
-  let mut first: Option[ir.Span] = None
-  for name in c.g.functions {
-    let f = match c.g.functions.get(name) {
-      Some(f) => f,
-      None => continue,
-    }
-    let at = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
-    let earlier = match first {
-      Some(s) => at.file < s.file || at.file == s.file && at.start < s.start,
-      None => true,
-    }
-    if f.asynchronous && earlier {
-      first = Some(at)
-    }
-  }
-  first
 }
 
 // The lowering drops the measure of a recursive function, which runs at each
@@ -1052,7 +1072,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
   // when the program contains no other scientific scalar.
   if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") || a.item.name.starts_with("@quantity_f32:") }) {
     check_assertions(p)?
-    check_portable_subset(p, tuning.scalars)?
+    check_portable_subset(p)?
   }
   let mut m = functions(p, false, tuning)?
   for k in 0..<pkg.roots {
@@ -1080,7 +1100,11 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
     if found < 0 {
       return Err(unsupported(span, "JavaScript export"))
     }
-    m = export(m, f, "$f" + found.to_string(), name, span, p.functions[found].signature.result)?
+    let result = p.functions[found].signature.result
+    let id = "$f" + found.to_string()
+    let framed = f.asynchronous && match result { ir.Ty.Adt(k, _) => p.adts[k].item.name.ends_with("$frame"), _ => false }
+    let entry = if framed { "coreExport(" + id + "," + site(span) + ")" } else { id }
+    m = export(m, f, entry, name, span, result)?
   }
   Ok(m)
 }
@@ -1103,9 +1127,6 @@ pub fn configured(sources: Array[(String, String)], files: Array[(String, String
 }
 
 pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
-  if let Some(at) = is_async(checked) {
-    return Err(reject(unsupported(at, "async function")))
-  }
   if let Some(d) = measured(checked) {
     return Err(d)
   }
@@ -1136,7 +1157,8 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   }
   let mut code = m.code
   if let Some(main) = m.main {
-    code += "const $sources = " + sourcemap.table(table) + ";\nconst $shifted = [];\nif (import.meta.main) await asProgram(import.meta.url, async () => { try { " + main + " } catch (e) { reportFailure(e, $sources, $shifted); } });\n"
+    let host = if m.async_main { "$host" } else { "" }
+    code += "const $sources = " + sourcemap.table(table) + ";\nconst $shifted = [];\nif (import.meta.main) await asProgram(import.meta.url, async (" + host + ") => { try { " + main + " } catch (e) { reportFailure(e, $sources, $shifted); } });\n"
   }
   code += "//# sourceMappingURL=" + url_component(file + ".map") + "\n"
   Ok((code, sourcemap.render(table, file, runtime_lines, m.positions)))
@@ -1250,13 +1272,47 @@ pub fn web_program(p: ir.Program) -> Result[String, resolve.Problem] {
   Ok(m.code + "function webEntry(ctx) { return $f" + ir.index_text(entry) + "(ctx); }\n")
 }
 
+// A synchronous helper with a loop can otherwise starve a competing task
+// (#311). Give it and its direct callers a cooperative version. Synchronous
+// exports, callbacks and ordinary calls retain their original ABI.
+fn cooperative(p: ir.Program) -> Set[Int] {
+  let mut ids: Set[Int] = Set.new()
+  if !core_shapes.performs(p, fn(name: String) { name == "Task.wait" }) {
+    return ids
+  }
+  for (k, f) in p.functions.iter().enumerate() {
+    if f.declaration.is_none() && wasm_opt.flow(f).header.contains(true) { ids = ids.insert(k) }
+  }
+  let mut before = -1
+  while before < ids.len() {
+    before = ids.len()
+    for (k, f) in p.functions.iter().enumerate() {
+      if ids.contains(k) { continue }
+      for b in f.blocks {
+        for i in b.instructions {
+          if let ir.Op.Call(ir.Callee.Direct(target), _, _) = i.op {
+            if ids.contains(target) { ids = ids.insert(k) }
+          }
+        }
+      }
+    }
+  }
+  ids
+}
+
 fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
   let mut m = preamble(p)
+  let mirrors = if webgpu { Set.new() } else { cooperative(p) }
   for (id, f) in p.functions.iter().enumerate() {
     if f.declaration.is_some() {
       continue
     }
-    m = function(emitter(p, f, webgpu, tuning), m, id)?
+    let e = emitter(p, f, webgpu, tuning)
+    m = function(e, m, id)?
+    if mirrors.contains(id) {
+      m = function(Emitter { cooperative: mirrors, ..e }, m, id)?
+      m = line(m, f.signature.item.span, "$f" + ir.index_text(id) + ".$task=$a" + ir.index_text(id) + ";")
+    }
   }
   Ok(m)
 }
@@ -1271,7 +1327,7 @@ pub struct WebFrame {
 
 pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Problem] {
   let e = emitter(p, f, true, wasm_opt.raw())
-  let empty = Module { code: "", positions: [], exports: [], main: None }
+  let empty = Module { code: "", positions: [], exports: [], main: None, async_main: false }
   let mut expressions: Array[Array[String]] = []
   let mut exits: Array[Array[String]] = []
   for b in f.blocks {
@@ -1304,7 +1360,7 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
 }
 
 pub fn preamble(p: ir.Program) -> Module {
-  let mut m = Module { code: "", positions: [], exports: [], main: None }
+  let mut m = Module { code: "", positions: [], exports: [], main: None, async_main: false }
   // A single helper shared by all frames. Preserve the original stack even
   // when a cleanup subsequently calls another function.
   for text in TRACE.split("\n") {
