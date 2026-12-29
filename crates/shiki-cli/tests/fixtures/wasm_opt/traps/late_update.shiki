@@ -1,0 +1,10 @@
+fn mark(xs: Array[Bool], n: Int) -> Array[Bool] effects { Console } {
+  let mut ys = xs
+  defer { println(ys) }
+  for i in 0..<n {
+    let row = i * 4611686018427387904
+    ys[row + row] = true
+  }
+  ys
+}
+fn main() effects { Console } { println(mark([false, false, false], 3)) }

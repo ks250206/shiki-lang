@@ -333,7 +333,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
     ir.Ty.Array(e) => {
       let (t2, x) = intern(p, t, e, span)?
       t = t2
-      Composite.CArray(FieldType { storage: Storage.SVal(if pair(p, e) { Val.F64 } else if e == ir.Ty.F32 { Val.F32 } else { nullable(x) }), mutable: true })
+      Composite.CArray(FieldType { storage: if e == ir.Ty.Bool { Storage.S8 } else { Storage.SVal(if pair(p, e) { Val.F64 } else if e == ir.Ty.F32 { Val.F32 } else { nullable(x) }) }, mutable: true })
     },
     ir.Ty.Slice(e) => {
       let (t2, x) = intern(p, t, ir.Ty.Array(e), span)?
@@ -637,9 +637,15 @@ struct Notes {
   webs: Map[Int, Int],
   // Updates and parameters of `wasm_opt.Growth.owned`.
   owned: Set[Int],
+  entries: Map[Int, wasm_opt.Entry],
+  // The first local of the webs, and the type of each.
+  first: Int,
+  types: Array[ir.Ty],
+  // Bounds checks that report the overflow of the index at this span.
+  late: Map[Int, ir.Span],
 }
 
-fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new(), entries: Map.new(), first: 0, types: [], late: Map.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -1264,7 +1270,12 @@ fn byte_view(t: Table, index: Int) -> Bool {
 }
 
 fn read_element(b: Body, index: Int) -> Array[Int] {
-  if byte_view(b.t, index) { call(b.x.named.get("array.read_int").unwrap()) } else { array_get(index) }
+  if byte_view(b.t, index) { call(b.x.named.get("array.read_int").unwrap()) } else { load_element(b.t, index) }
+}
+
+// An array of `Bool` keeps one byte for each element.
+pub fn load_element(t: Table, index: Int) -> Array[Int] {
+  if index == index_of(t, ir.Ty.Array(ir.Ty.Bool)) { array_get_u(index) } else { array_get(index) }
 }
 
 fn copy_elements(b: Body, index: Int) -> Array[Int] {
@@ -1368,7 +1379,7 @@ fn compute_op(b: Body, o: ir.Op, ty: ir.Ty) -> Option[Body] {
     ir.Op.CheckedMul(x, y) => (x, y, I64_MUL),
     ir.Op.CheckedDiv(x, y) => (x, y, I64_DIV_S),
     ir.Op.CheckedRem(x, y) => (x, y, I64_REM_S),
-    ir.Op.Index(x, i) => (x, i, I32_WRAP.concat(array_get(index_of(b.t, ir.Ty.Array(ty))))),
+    ir.Op.Index(x, i) => (x, i, I32_WRAP.concat(load_element(b.t, index_of(b.t, ir.Ty.Array(ty))))),
     ir.Op.Intrinsic(name, xs) => {
       let t = if xs.is_empty() { 0 } else { match local_ty(b, xs[0]) { ir.Ty.String | ir.Ty.Array(_) => idx(b, xs[0]), _ => 0 } }
       match name {
@@ -3232,6 +3243,17 @@ fn data_of(b: Body, x: Int) -> Body {
   if is_view(b, x) { put(got, [read(idx(b, x), 0)]) } else { got }
 }
 
+// The same for an access that tests for null on its own.
+fn array_of(b: Body, x: Int) -> Body {
+  if is_view(b, x) {
+    return data_of(b, x)
+  }
+  if let Some(w) = b.notes.webs.get(x) {
+    return put(b, [raw_get(w)])
+  }
+  put(b, [raw_get(slot(b, x))])
+}
+
 fn start_of(b: Body, x: Int) -> Body {
   if is_view(b, x) { put(get(b, x), [read(idx(b, x), 1)]) } else { put(b, [i32c(0)]) }
 }
@@ -3286,7 +3308,7 @@ fn measure(start: Body, x: Int, range: Option[(Int, Int)]) -> Body {
   put(b, [i32c(1), I32_ADD, lset(pos), br(0), END, END])
 }
 
-fn bounds(start: Body, x: Int, a: Int, upper: Option[Int], span: ir.Span) -> Body {
+fn bounds(start: Body, x: Int, a: Int, upper: Option[Int], late: Option[ir.Span], span: ir.Span) -> Body {
   let range = match upper {
     Some(c) => Some((a, c)),
     None => None,
@@ -3304,7 +3326,9 @@ fn bounds(start: Body, x: Int, a: Int, upper: Option[Int], span: ir.Span) -> Bod
       "index"
     },
   }
-  b = site(put(b, [IF]), span, "SHK-R007", msg)
+  b = put(b, [IF])
+  if let Some(sum) = late { b = guard(put(get(b, a), [i64c(0), I64_LT_S]), sum) }
+  b = site(b, span, "SHK-R007", msg)
   b = get(b, a)
   b = match upper {
     Some(c) => get(b, c),
@@ -3393,8 +3417,8 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       b = put(len_of(b, x), [I64_EXTEND_U])
     },
     ir.Op.Index(x, i) => {
-      if is_text(b, x) || !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, span) }
-      b = start_of(data_of(b, x), x)
+      if is_text(b, x) || !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, b.notes.late.get(d.id), span) }
+      b = start_of(if pair(b.p, d.ty) { data_of(b, x) } else { array_of(b, x) }, x)
       let t = index_of(b.t, ir.Ty.Array(d.ty))
       if pair(b.p, d.ty) {
         let (next, load) = pair_access(b, d.ty, false)
@@ -3410,12 +3434,12 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
       let t = index_of(b.t, d.ty)
       // A view keeps the array, so it must not see later growth.
       if b.notes.webs.contains_key(source) { b = put(get(b, source), [DROP]) }
-      b = data_of(bounds(b, source, lo, Some(hi), span), source)
+      b = data_of(bounds(b, source, lo, Some(hi), None, span), source)
       b = lget(lget(lget(b, b.pc + 3), b.pc + 4), b.pc + 3)
       b = put(b, [I32_SUB, struct_new(t)])
     },
     ir.Op.Update(x, i, v) => {
-      if !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, span) }
+      if !b.notes.proven.contains(d.id) { b = bounds(b, x, i, None, b.notes.late.get(d.id), span) }
       // Only these sealed prelude kernels own all their written buffers.
       // complex_radix begins with a copy, the others allocate fresh
       // scratch space. Never elide a copy in a user function or view.
@@ -3907,16 +3931,38 @@ fn enlarge(b: Body, w: Int, ty: ir.Ty, need: Array[Int]) -> Body {
   put(lget(put(next, [IF]), w), [raw_get(w + 1), need, raw_get(w + 2), call(grow), lset(w), i32c(1), lset(w + 2), END])
 }
 
+// Take the ownership of the webs which the loop at `header` always updates,
+// if its first test lets it run. The edge has already passed the arguments.
+fn enter_loop(start: Body, header: Int, e: wasm_opt.Entry) -> Body {
+  let mut b = start
+  let value = fn(b: Body, v: Int) -> Body {
+    for i in b.f.blocks[header].instructions {
+      if let ir.Op.Literal(l) = i.op && i.result.id == v {
+        return put(b, [literal(l)])
+      }
+    }
+    get(b, v)
+  }
+  for w in e.webs {
+    let first = b.notes.first + 4 * w
+    b = value(value(b, e.left), e.right)
+    b = put(b, [compare_op(e.test, false), if e.holds { [] } else { I32_EQZ }, raw_get(first + 2), I32_EQZ, I32_AND])
+    b = enlarge(b, first, b.notes.types[w], raw_get(first + 1))
+  }
+  b
+}
+
+// `array.get`, `array.set` and `array.len` test for null on their own.
 fn writable(b: Body, w: Int, ty: ir.Ty) -> Body {
   let t = index_of(b.t, ty)
-  if byte_view(b.t, t) { put(lget(b, w), [cast(t)]) } else { lget(b, w) }
+  if byte_view(b.t, t) { put(b, [raw_get(w), cast(t)]) } else if pairs(b.p, ty) { lget(b, w) } else { put(b, [raw_get(w)]) }
 }
 
 fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
   let ty = d.ty
   let need = start.pc + 6
   let x = match o { ir.Op.Push(x, _) => x, ir.Op.Update(x, _, _) => x, ir.Op.Concat(x, _) => x, _ => return start }
-  let mut b = match o { ir.Op.Update(_, i, _) if !start.notes.proven.contains(d.id) => bounds(start, x, i, None, d.span), _ => start }
+  let mut b = match o { ir.Op.Update(_, i, _) if !start.notes.proven.contains(d.id) => bounds(start, x, i, None, start.notes.late.get(d.id), d.span), _ => start }
   if b.notes.webs.get(x) != Some(w) { b = adopt(get(b, x), w, ty) }
   let deep = deep_items(b, ty)
   if deep {
@@ -4993,6 +5039,7 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
     } else if s.kind == TREE {
       if g.header[s.node] {
         l = Labels { loops: ir.updated(l.loops, s.node, s.depth), ..l }
+        if let Some(e) = b.notes.entries.get(s.node) { b = enter_loop(b, s.node, e) }
         b = put(b, [LOOP])
         work = work.push(end).push(Step { kind: WITHIN, depth: s.depth + 1, ..s })
       } else { work = work.push(Step { kind: WITHIN, ..s }) }
@@ -5139,12 +5186,14 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // A declaration has no blocks.
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
+    // Only nested loops have a place before the first pass.
+    let shaped = tune.structured && (unwinds || lifted(f) || in_compute(b) || quiet(p, f) || !f.blocks.iter().any(fn(block: ir.Block) { self_tail(f, me, block).is_some() }))
     let sizes = wasm_opt.sized(f, g, x.filled)
-    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g, sizes) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new() } }
+    let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g, sizes) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new(), late: Map.new() } }
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes, fields) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes, fields, shaped) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new() } }
     frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
@@ -5162,6 +5211,10 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       proven: if tune.facts { facts.proven } else { Set.new() },
       webs,
       owned,
+      entries: grown.entries,
+      first,
+      types: grown.types,
+      late: if tune.facts { facts.late } else { Map.new() },
     }, ..b
     }
   }

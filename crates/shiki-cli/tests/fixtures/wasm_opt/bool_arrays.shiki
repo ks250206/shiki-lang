@@ -1,0 +1,65 @@
+// An array of Bool keeps one byte for each element.
+struct Marks { on: Array[Bool], name: String }
+enum Flags { Off, On(Array[Bool]) }
+
+fn sieve(n: Int, flags: Array[Bool]) -> (Array[Int], Array[Bool]) {
+  let mut composite = flags
+  let mut p = 2
+  while p * p <= n {
+    if !composite[p] {
+      let mut m = p * p
+      while m <= n {
+        composite[m] = true
+        m += p
+      }
+    }
+    p += 1
+  }
+  let mut primes: Array[Int] = []
+  for i in 2..=n { if !composite[i] { primes = primes.push(i) } }
+  (primes, composite)
+}
+
+fn grow(n: Int) -> Array[Bool] {
+  let mut xs: Array[Bool] = []
+  for i in 0..<n { xs = xs.push(i % 3 == 0) }
+  xs
+}
+
+fn count(xs: Array[Bool]) -> Int {
+  let mut n = 0
+  for x in xs { if x { n += 1 } }
+  n
+}
+
+fn generic[T](xs: Array[T], x: T) -> (Option[T], Array[T], Int) {
+  (xs.get(1), xs.push(x), xs.len())
+}
+
+fn main() effects { Console } {
+  let flags = Array.filled(31, false)
+  let (primes, composite) = sieve(30, flags)
+  println((primes, count(composite), count(flags)))
+  println(composite)
+  let xs = grow(300)
+  println((xs.len(), count(xs), xs[0], xs[1], xs[299], xs[297]))
+  let ys = [true, false, true]
+  let zs = ys.concat([false]).concat(ys)
+  println((ys == [true, false, true], ys == zs, zs))
+  println(generic(ys, false))
+  let v = zs[1..<4]
+  println((v[0], v[1], v.len(), v.iter().collect()))
+  println((zs.iter().map(fn(b: Bool) { if b { 1 } else { 0 } }).collect(), [1, 2, 3].iter().map(fn(i: Int) { i != 2 }).collect()))
+  println((zs.iter().filter(fn(b: Bool) { b }).collect(), zs.iter().any(fn(b: Bool) { b }), zs.iter().all(fn(b: Bool) { b })))
+  println((zs.iter().zip([1, 2].iter()).collect(), zs.iter().rev().collect(), zs.iter().enumerate().collect()))
+  let mut grid = Array.filled(2, Array.filled(3, false))
+  grid[1][2] = true
+  let old = grid
+  grid[0][0] = !grid[1][2]
+  grid[1][0] = grid[1][2]
+  println((old, grid))
+  let m = Marks { on: ys, name: "m" }
+  println((m, Flags.On(zs), Flags.Off, Some(ys)))
+  println((Array.from_fn(5, fn(i: Int) { i > 2 }), zs.index_of(false), zs.contains(true)))
+  println(Set.from(zs).len())
+}

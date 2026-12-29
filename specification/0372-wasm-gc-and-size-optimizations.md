@@ -211,8 +211,56 @@ switch and get the same array again.
 | `dominated_sieve`, before → after | 8 → 3 | 3 → 0 |
 
 `dominated_checks_leave_the_module` counts them. If another function made the
-array, one test stays in the sieve and two in the product, because the loops
-that fill it can be empty.
+array, the first update in front of the sieve keeps one test, and each of the
+two loops of the product has one in front of it.
+
+## Loops over arrays
+
+2026-12-29. In v0.14.1 the inner loops of a sieve and of a matrix product still
+tested the ownership flag on each pass, checked each sum of an index twice, and
+read a reference through `ref.as_non_null`.
+
+**`array-growth`** takes the ownership before the first pass. A loop
+qualifies if it takes the array as a parameter of its header, if each pass
+reaches an update of the web, and if the header only reads the array and
+compares two integers that are known before the loop. The emitter repeats that
+comparison in front of the loop: `if test and not owned, copy the array`.
+A loop that does not run copies nothing, so an array that is only passed
+through keeps its buffer. The updates inside need no test. A copy that comes
+before the first bounds check cannot be observed. A function that calls itself
+in tail position keeps the tests, and so does the dispatch loop.
+
+**`range-facts`** has two new facts:
+
+- A value is not negative if a dominating comparison puts it above a value that
+  is not negative. The counter of `while m <= n` in a sieve is one.
+- A sum `a + b` of two values that are not negative can only overflow to a
+  negative number. If the next check of the block is the bounds check of
+  `xs[a + b]`, the addition needs no check of its own: the index is compared
+  without a sign, and a negative one reports SHK-R001 at the addition instead
+  of SHK-R007 at the index. Only literals, lengths and comparisons may stand
+  between the two.
+
+**Storage.** `Array[Bool]` holds an `i8` for each element instead of an `i32`.
+A module that exchanges arrays with a component converts them, so no ABI
+changes. The local variable of an owned buffer is nullable. `array.get` and
+`array.set` accept it and stop on null by themselves, so `ref.as_non_null` is
+left out.
+
+The programs of blood-poc on Linux x86_64, v0.14.1 and this change, best of
+several runs in milliseconds. All results are equal, and the modules are
+slightly smaller:
+
+| Kernel | `wasm-gc`, Node 24 | `wasm`, Wasmtime 51 |
+| --- | ---: | ---: |
+| sieve, 10,000,000 | 132.2 → 71.6 (-46%) | 260.6 → 124.7 (-52%) |
+| matmul, 512 | 374.8 → 185.5 (-51%) | 851.6 → 447.3 (-47%) |
+| quicksort, 1,000,000 | 138.5 → 138.3 | 209.8 → 204.5 (-3%) |
+| nqueens, 13 | 53.0 → 52.9 | 72.6 → 72.8 |
+| chacha20, 1 MiB | 187.4 → 187.4 | 247.7 → 250.0 |
+
+Of what is left in the matrix product on `wasm-gc`, the canonical NaN of
+ADR 0420 takes 18% and the bounds checks 16%. Both stay.
 
 ## Rejected or deferred
 

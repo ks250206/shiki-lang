@@ -1,0 +1,12 @@
+// The overflow stops the program before the text.
+fn total(xs: Array[Int], n: Int) -> Int effects { Console } {
+  let mut t = 0
+  for i in 0..<n {
+    let row = i * 4611686018427387904
+    let at = row + row
+    println("round")
+    t += xs[at]
+  }
+  t
+}
+fn main() effects { Console } { println(total([1, 2, 3], 3)) }

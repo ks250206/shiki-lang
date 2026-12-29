@@ -1,0 +1,8 @@
+// The second pass stops. The caller still has its array.
+fn fill(xs: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut ys = xs
+  defer { println((xs, ys)) }
+  for i in 0..<n { ys[i * 2] = 9 }
+  ys
+}
+fn main() effects { Console } { println(fill([1, 2], 3)) }
