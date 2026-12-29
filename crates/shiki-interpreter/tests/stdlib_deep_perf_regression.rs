@@ -1289,6 +1289,46 @@ fn main() {
 }
 
 #[test]
+fn prefix_set_splits_unicode_edges_and_preserves_snapshots() {
+    verify(
+        r#"
+import std.collections as col
+
+@derive(Eq)
+struct Wrapped { keys: col.PrefixSet }
+
+fn main() {
+  let sorted = ["", "a", "app", "apple", "apply", "apr", "あ", "あい", "あう", "い", "🌈", "🌈あ", "😀", "😀a", "😀b"]
+  let mixed = ["apple", "い", "😀b", "🌈あ", "apply", "apr", "😀a", "あう", "app", "あい", "😀", "", "🌈", "a", "あ", "apple", "😀"]
+  let mut a = col.prefix_set()
+  let mut b = col.prefix_set()
+  for key in sorted { a = a.insert(key) }
+  for key in mixed { b = b.insert(key) }
+  assert a == b
+  assert Wrapped { keys: a } == Wrapped { keys: b }
+  assert b.with_prefix("") == sorted
+  assert b.with_prefix("ap") == ["app", "apple", "apply", "apr"]
+  assert b.has_prefix("appl") && !b.contains("appl")
+  assert b.with_prefix("appl") == ["apple", "apply"]
+  assert b.with_prefix("😀") == ["😀", "😀a", "😀b"]
+  assert !b.has_prefix("aopl") && b.with_prefix("apq") == []
+  let snapshot = b
+  b = b.insert("ap").insert("ああ")
+  assert !snapshot.contains("ap") && snapshot == a
+  assert b.len() == a.len() + 2
+  assert b.with_prefix("あ") == ["あ", "ああ", "あい", "あう"]
+  let stem = "😀".repeat(8)
+  let ab = a.insert(stem + "あ").insert(stem + "い").insert(stem)
+  let ba = a.insert(stem).insert(stem + "い").insert(stem + "あ")
+  assert ab == ba && ab.contains(stem + "あ")
+  assert ab.with_prefix(stem) == [stem, stem + "あ", stem + "い"]
+  assert ab.with_prefix(stem + "い") == [stem + "い"]
+}
+"#,
+    );
+}
+
+#[test]
 fn prefix_set_enumerates_large_sorted_inputs() {
     verify(
         r#"
@@ -1299,10 +1339,12 @@ fn main() {
   assert words.with_prefix("absent") == []
   for i in 0..<8000 {
     words = words.insert("key" + i.to_string().pad_start(4, "0"))
-    if i == 1999 || i == 7999 {
+    if i == 999 || i == 3999 || i == 7999 {
       let all = words.with_prefix("")
       assert all.len() == i + 1
-      assert all[0] == "key0000" && all[i] == "key" + i.to_string()
+      assert all[0] == "key0000" && all[i] == "key" + i.to_string().pad_start(4, "0")
+      assert words.has_prefix("key0001") && words.with_prefix("key0001") == ["key0001"]
+      assert words.with_prefix("key000").len() == 10
       assert !words.has_prefix("z") && words.with_prefix("z") == []
     }
   }
