@@ -5816,6 +5816,9 @@ fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
 }
 
 fn wasm_method(cx: Context, t: types.Ty, member: String) -> String {
+  if cx.p.table.native.slot_assertions && (member == "to_min_heap" || member == "to_max_heap") && t == types.Ty.TyIter(types.Ty.TyInt) {
+    return "iter_" + member + "_int"
+  }
   match t { types.Ty.TyHeap(_) => heap_method(cx, member), _ => prelude_method(t, member) }
 }
 

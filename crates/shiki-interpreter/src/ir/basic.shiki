@@ -1066,6 +1066,8 @@ fn heap_of[T](heap: WgKeyHeap[T], it: WgIter[T]) -> WgKeyHeap[T] {
 }
 pub fn iter_to_min_heap[T](it: WgIter[T]) -> WgKeyHeap[T] { heap_of(binaryheap_min(), it) }
 pub fn iter_to_max_heap[T](it: WgIter[T]) -> WgKeyHeap[T] { heap_of(binaryheap_max(), it) }
+pub fn iter_to_min_heap_int(it: WgIter[Int]) -> WgKeyHeap[Int] { heap_of(binaryheap_min_int(), it) }
+pub fn iter_to_max_heap_int(it: WgIter[Int]) -> WgKeyHeap[Int] { heap_of(binaryheap_max_int(), it) }
 pub fn iter_to_min_heap_by_key[T, K](it: WgIter[T], key: fn(T) -> K) -> WgKeyHeap[T] { heap_of(binaryheap_min_by_key(key), it) }
 pub fn iter_to_max_heap_by_key[T, K](it: WgIter[T], key: fn(T) -> K) -> WgKeyHeap[T] { heap_of(binaryheap_max_by_key(key), it) }
 

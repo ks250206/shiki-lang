@@ -563,6 +563,12 @@ pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {
   if a < 0 {
     return None
   }
+  // char_offset uses the ASCII prefix and the native UTF-8 index. Only
+  // walk short windows past that prefix, keeping the Wasm cursor at start.
+  if a == start || end - start > 16 {
+    let b = char_offset(s, end)
+    return if b < 0 { None } else { Some(slice(s, a, b)) }
+  }
   let mut b = a
   for _ in start..<end {
     if b == s.byte_len() {
