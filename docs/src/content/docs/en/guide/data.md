@@ -98,9 +98,10 @@ the same rule. For CSV, specify the row type. `Csv.decode[Row](text)` returns
 `Result[Array[Row], String]`, and `Csv.encode[Row](rows)` accepts an array.
 Under `--target native --pipeline core`, Stage 2 generates static typed
 serializers and deserializers for each concrete type at compile time, matching
-the interpreter's field attributes and diagnostics across supported types
-(`EnumSet` fields and minor wrapper-depth counting differences remain
-outside the Core subset).
+the interpreter's field attributes and diagnostics across supported types.
+JSON, TOML and YAML encode an `EnumSet[E]` field as an array of variant
+names in declaration order. Core and the interpreter may count nested
+wrappers slightly differently when checking the depth limit.
 
 ## Checked Records (`newtype ... where` & `invariant`)
 

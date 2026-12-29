@@ -2342,7 +2342,7 @@ fn unified_cli() {
 #[cfg(unix)]
 #[test]
 fn native_driver_precedence() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
     with_native_routes_stage(|dir, stage| {
         fs::write(dir.join("main.shiki"), "fn main() {}").unwrap();
@@ -2373,6 +2373,15 @@ fn native_driver_precedence() {
                 .output()
                 .unwrap()
         };
+        let out = build(Path::new("   "), &[]);
+        assert!(out.status.success(), "{out:?}");
+        let invalid = Path::new(std::ffi::OsStr::from_bytes(b"cc\xff"));
+        let out = build(invalid, &[]);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("CC must be valid UTF-8"),
+            "{out:?}"
+        );
         let missing = dir.join("missing-driver");
         assert!(!build(&missing, &[]).status.success());
         let out = build(&driver, &[]);

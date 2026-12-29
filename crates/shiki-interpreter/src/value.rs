@@ -1820,11 +1820,9 @@ impl Value {
     }
 
     pub fn packed_bytes(bytes: &[u8]) -> Self {
-        let data = bytes.iter().map(|&b| u64::from(b)).collect();
-        Self::Array(
-            crate::array::Buffer::packed(crate::array::Kind::Int, data),
-            1,
-        )
+        // The shared science packet codec distinguishes octets from Int
+        // arrays by their storage, including for in-process JIT results.
+        crate::bytes::dense(bytes.to_vec())
     }
 
     #[inline]

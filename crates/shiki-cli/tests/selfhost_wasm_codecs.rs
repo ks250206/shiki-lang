@@ -747,7 +747,9 @@ fn science_prelude_validation() {
   println(Cnn.initialize(4, [1,4,4], specs, 42))
   println(Eis.impedance([0,0,6], [2.0,2.0], 1.0))
   println(Eis.impedance([0,1,5], [2.0,0.001], 100.0))
-  println(Eis.impedance([2,3,6,4,5], [0.001,1.0,0.5,1.0], 1.0).is_ok())
+  let (re, im) = Eis.impedance([2,3,6,4,5], [0.001,1.0,0.5,1.0], 1.0).unwrap()
+  assert (re - 0.39901382997278195).abs() <= 1e-12
+  assert (im + 0.39258913916882904).abs() <= 1e-12
   println(Eis.impedance([3], [2.0,1.1], 100.0))
   println(Eis.impedance([5], [2.0], 100.0))
 }"#,
@@ -822,5 +824,37 @@ fn main() effects { Console } { println(schema.validate_json("{}", "42")) }"#,
                 "{out:?}"
             );
         }
+    }
+}
+
+#[test]
+fn jit_digest_packets_and_ids_match_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = crate_dir().join("../../tests/native-std/ids.shiki");
+    fs::copy(ids, dir.path().join("ids.shiki")).unwrap();
+    fs::write(
+        dir.path().join("digests.shiki"),
+        r#"import std.uuid
+import std.hash
+fn main() effects { Console } {
+  let ns = uuid.namespace_url()
+  let url = "https://example.com/users/42"
+  println(uuid.v3_text(ns, url).unwrap().to_string())
+  println(uuid.v5_text(ns, url).unwrap().to_string())
+  let data = [1, 2, 3]
+  println(hash.md5(data).unwrap())
+  println(hash.sha1(data).unwrap())
+  println(hash.blake3(data).unwrap())
+  let h = hash.hasher(hash.Sha1).update([1]).unwrap().update([2, 3]).unwrap()
+  println((h.len(), h.finish_hex().unwrap()))
+  let key = [0, 128, 255]
+  let tag = hash.hmac(hash.Sha256, key, data).unwrap()
+  println((tag, hash.hmac_verify(hash.Sha256, key, data, tag).unwrap()))
+}"#,
+    )
+    .unwrap();
+    for file in ["digests.shiki", "ids.shiki"] {
+        let expected = reference(dir.path(), file, 0);
+        assert_eq!(execute(dir.path(), file, "jit"), expected, "{file}");
     }
 }

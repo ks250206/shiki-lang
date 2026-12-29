@@ -1213,12 +1213,16 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 String::new(),
             ]
         }
-        "Fs.read_text" if arg(0)? == "\0cc" => vec![
-            std::env::var("CC")
-                .ok()
-                .filter(|cc| !cc.is_empty())
-                .unwrap_or_else(|| "cc".into()),
-        ],
+        "Fs.read_text" if arg(0)? == "\0cc" => vec![match std::env::var("CC") {
+            Ok(cc) if !cc.trim().is_empty() => cc.trim().to_owned(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CC must be valid UTF-8",
+                ));
+            }
+            _ => "cc".into(),
+        }],
         "Fs.read_text" if arg(0)? == "\0pipeline" => {
             vec![std::env::var("SHIKI_PIPELINE").unwrap_or_default()]
         }
