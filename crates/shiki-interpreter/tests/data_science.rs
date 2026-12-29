@@ -260,6 +260,8 @@ fn verify() -> Result[Unit, String] {
   assert np.matmul(a,a).is_err() && np.matmul(a,np.array([1.0],[])?).is_err()
   let tail = np.sum(np.slice(a,0,1,2,1)?,None)?
   assert tail.shape.len() == 0 && np.at(tail,[])? == 15.0
+  assert np.at(np.sum(np.array([3.0],[])?,None)?,[])? == 3.0
+  assert np.at(np.sum(np.array([],[0,5])?,None)?,[])? == 0.0
   assert np.at(np.sum(r,None)?,[])? == 21.0
   assert np.at(np.sum(np.array([1.0e16,1.0,-1.0e16],[3])?,None)?,[])? == 0.0
   assert np.sum(np.array([9999.0.exp()],[])?,None).is_err()
