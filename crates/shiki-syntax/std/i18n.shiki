@@ -37,9 +37,16 @@ pub fn plural_category(loc: Locale, count: Int) -> Result[String, String] {
   let tail = count % 100
   let n = if tail < 0 { -tail } else { tail }
   let index = if n <= 2 && (count > 2 || count < -2) { n + 100 } else { n }
-  let id = data[7].get(index).ok_or("invalid plural rule")?.to_string().to_int().ok_or("invalid category")?
-  let categories = ["zero", "one", "two", "few", "many", "other"]
-  Ok(categories[id])
+  let id = data[7].get(index).ok_or("invalid plural rule")?
+  match id {
+    '0' => Ok("zero"),
+    '1' => Ok("one"),
+    '2' => Ok("two"),
+    '3' => Ok("few"),
+    '4' => Ok("many"),
+    '5' => Ok("other"),
+    _ => Err("invalid category"),
+  }
 }
 
 pub fn translate_plural(resources: Array[PluralMessage], loc: Locale, fallback: Locale, key: String, count: Int) -> Result[String, String] {
@@ -82,21 +89,36 @@ pub fn translate(resources: Array[Message], loc: Locale, fallback: Locale, key: 
 
 pub fn number(loc: Locale, value: F64, decimals: Int) -> Result[String, String] {
   let data = locale_data(loc.tag)?
-  let group = data[0]
-  let decimal = data[1]
-  let parts = value.to_fixed(decimals).ok_or("invalid number or precision")?.split(".")
-  let digits = parts[0]
-  let sign = if digits.starts_with("-") { 1 } else { 0 }
-  let grouped = digits.len() - sign >= data[9].to_int().ok_or("invalid grouping rule")?
-  let mut output = ""
-  for i in 0..<digits.len() {
-    if grouped && i > sign && (digits.len() - i) % 3 == 0 {
-      output = output + group
-    }
-    output = output + digits.get(i).ok_or("digit missing")?.to_string()
+  format_number(data, value, decimals)
+}
+
+fn format_number(data: Array[String], value: F64, decimals: Int) -> Result[String, String] {
+  let fixed = value.to_fixed(decimals).ok_or("invalid number or precision")?
+  let end = fixed.find(".").unwrap_or(fixed.len())
+  let sign = if fixed.starts_with("-") { 1 } else { 0 }
+  let minimum = data[9].to_int().ok_or("invalid grouping rule")?
+  let grouped = end - sign >= minimum
+  if !grouped && (end == fixed.len() || data[1] == ".") {
+    return Ok(fixed)
   }
-  if parts.len() > 1 { output = output + decimal + parts[1] }
-  Ok(output)
+  let mut pieces: Array[String] = []
+  let mut start = 0
+  if grouped {
+    let mut i = sign + 1 + (end - sign - 1) % 3
+    while i < end {
+      pieces = pieces.push(fixed.substring(start, i).unwrap())
+      pieces = pieces.push(data[0])
+      start = i
+      i += 3
+    }
+  }
+  if end < fixed.len() && data[1] != "." {
+    pieces = pieces.push(fixed.substring(start, end).unwrap())
+    pieces = pieces.push(data[1])
+    start = end + 1
+  }
+  pieces = pieces.push(fixed.substring(start, fixed.len()).unwrap())
+  Ok(pieces.join(""))
 }
 
 pub fn unit(loc: Locale, value: F64, decimals: Int, symbol: String) -> Result[String, String] {
@@ -107,8 +129,8 @@ pub fn unit(loc: Locale, value: F64, decimals: Int, symbol: String) -> Result[St
 pub fn currency(loc: Locale, value: F64, code: String) -> Result[String, String] {
   let data = locale_data(loc.tag)?
   let (symbol, digits) = currency_data(code)?
-  let n = number(loc, value.abs(), digits)?
-  let is_zero = n.chars().all(fn(c: Char) { !(c >= '1' && c <= '9') })
+  let n = format_number(data, value.abs(), digits)?
+  let is_zero = value < 0.0 && n.chars().all(fn(c: Char) { !(c >= '1' && c <= '9') })
   let sign = if value < 0.0 && !is_zero { "-" } else { "" }
   if data[2] == "after" {
     return Ok(sign + n + "\u{a0}" + symbol)

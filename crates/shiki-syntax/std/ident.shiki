@@ -218,18 +218,36 @@ pub fn uuid_name(version: Int, namespace: Array[Int], name: Array[Int]) -> Resul
   Ok(stamp(raw, version))
 }
 
-// The alphabet's characters, the smallest 2^k - 1 covering every index (as
-// nanoid's customRandom) and the random bytes per round.
-fn nanoid_params(alphabet: String, size: Int) -> Result[(Array[Char], Int, Int), String] {
-  let chars: Array[Char] = alphabet.chars().collect()
-  let n = chars.len()
+// For ASCII, validate uniqueness in four 32-bit sets. Keep the sorted
+// character check for arbitrary Unicode alphabets (at most 256 scalars).
+fn nanoid_params(alphabet: String, size: Int) -> Result[(Array[Int], Int, Int), String] {
+  let n = alphabet.len()
   if n < 2 || n > 256 {
     return Err("expected a nanoid alphabet of 2..256 characters")
   }
-  let sorted = chars.sorted()
-  for k in 1..<n {
-    if sorted[k] == sorted[k - 1] {
-      return Err("nanoid alphabet characters must be unique")
+  let mut codes: Array[Int] = []
+  if alphabet.byte_len() == n {
+    codes = Bytes.utf8(alphabet)?
+    // The standard URL alphabet is a known permutation. Other ASCII
+    // alphabets, including custom permutations, use the general check.
+    if alphabet != "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict" {
+      let mut seen = Array.filled(4, 0)
+      for i in 0..<n {
+        let slot = codes[i] >> 5
+        let bit = 1 << (codes[i] & 31)
+        if (seen[slot] & bit) != 0 {
+          return Err("nanoid alphabet characters must be unique")
+        }
+        seen[slot] = seen[slot] | bit
+      }
+    }
+  } else {
+    codes = alphabet.chars().map(fn(c: Char) { c.to_int() }).collect()
+    let sorted = codes.sorted()
+    for k in 1..<n {
+      if sorted[k] == sorted[k - 1] {
+        return Err("nanoid alphabet characters must be unique")
+      }
     }
   }
   if size < 1 || size > 1024 {
@@ -242,7 +260,7 @@ fn nanoid_params(alphabet: String, size: Int) -> Result[(Array[Char], Int, Int),
   mask -= 1
   // The IEEE expression `Math.ceil((1.6 * mask * size) / length)`.
   let step = (1.6 * mask.to_f64() * size.to_f64() / n.to_f64()).ceil().to_int().unwrap_or(0)
-  Ok((chars, mask, step))
+  Ok((codes, mask, step))
 }
 
 pub fn nanoid_step(alphabet: String, size: Int) -> Result[Int, String] {
@@ -256,19 +274,24 @@ pub fn nanoid_step(alphabet: String, size: Int) -> Result[Int, String] {
 pub fn nanoid(alphabet: String, size: Int, random: Array[Int]) -> Result[Option[String], String] {
   let params = nanoid_params(alphabet, size)?
   check_bytes(random)?
-  let chars = params.0
+  let codes = params.0
   let mask = params.1
   let step = params.2
-  let mut id: Array[Char] = []
+  let mut id = Array.filled(size, 0)
+  let mut used = 0
   let mut start = 0
   while start + step <= random.len() {
     let mut k = start + step - 1
     while k >= start {
       let index = random[k] & mask
-      if index < chars.len() {
-        id = id.push(chars[index])
-        if id.len() == size {
-          return Ok(Some(id.iter().collect_string()))
+      if index < codes.len() {
+        id[used] = codes[index]
+        used += 1
+        if used == size {
+          if alphabet.byte_len() == codes.len() {
+            return Ok(Some(Bytes.from_utf8(id)?))
+          }
+          return Ok(Some(id.iter().map(fn(c: Int) { c.to_char().unwrap() }).collect_string()))
         }
       }
       k -= 1

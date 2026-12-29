@@ -1,5 +1,7 @@
 module std.ip
 
+import std.bytes
+
 // Pure IPv4 / IPv6 address and CIDR subnet parsing, classification, and membership.
 
 fn ipv4_mask(prefix_len: Int) -> Int {
@@ -96,28 +98,73 @@ fn parse_strict_uint(s: String, max_val: Int, label: String) -> Result[Int, Stri
   if s.len() > 1 && s.starts_with("0") {
     return Err("leading zero in " + label + ": " + s)
   }
-  for c in s.chars().collect() {
+  let mut n = 0
+  for c in s.chars() {
     if !(c >= '0' && c <= '9') {
       return Err("invalid " + label + ": " + s)
     }
+    n = n * 10 + (c.to_int() - 48)
   }
-  let n = s.to_int().ok_or("invalid " + label + ": " + s)?
   if n < 0 || n > max_val {
     return Err(label + " out of range: " + s)
   }
   Ok(n)
 }
 
+// Parse a bounded ASCII candidate directly to its packed value. A negative
+// result asks the caller for a diagnostic in the original character units.
+fn packed_v4(raw: Array[Int], end: Int) -> Int {
+  let mut packed = 0
+  let mut value = 0
+  let mut digits = 0
+  let mut count = 0
+  for i in 0..=end {
+    let c = if i == end { 46 } else { raw[i] }
+    if c == 46 {
+      if digits == 0 || count == 4 {
+        return -1
+      }
+      packed = (packed << 8) | value
+      count += 1
+      value = 0
+      digits = 0
+    } else {
+      if c < 48 || c > 57 || (digits > 0 && value == 0) {
+        return -1
+      }
+      value = value * 10 + (c - 48)
+      if value > 255 {
+        return -1
+      }
+      digits += 1
+    }
+  }
+  if count == 4 { packed } else { -1 }
+}
+
 fn parse_v4_exact(text: String) -> Result[Ipv4, String] {
-  let parts = text.split(".")
-  if parts.len() != 4 {
+  if text.byte_len() <= 15 {
+    let raw = bytes.utf8(text)?
+    let packed = packed_v4(raw, raw.len())
+    if packed >= 0 {
+      return from_u32(packed)
+    }
+  }
+  // The octet count error takes precedence over a malformed first octet.
+  if text.count(".") != 3 {
     return Err("expected 4 octets in IPv4 address")
   }
-  let a = parse_strict_uint(parts[0], 255, "IPv4 octet")?
-  let b = parse_strict_uint(parts[1], 255, "IPv4 octet")?
-  let c = parse_strict_uint(parts[2], 255, "IPv4 octet")?
-  let d = parse_strict_uint(parts[3], 255, "IPv4 octet")?
-  Ipv4.try_from(a, b, c, d)
+  let mut start = 0
+  let mut value = 0
+  for (i, c) in text.char_indices() {
+    if c == '.' {
+      let part = parse_strict_uint(text.substring(start, i).unwrap(), 255, "IPv4 octet")?
+      value = (value << 8) | part
+      start = i + 1
+    }
+  }
+  let last = parse_strict_uint(text.substring(start, text.len()).unwrap(), 255, "IPv4 octet")?
+  from_u32((value << 8) | last)
 }
 
 pub fn parse_v4(text: String) -> Result[Ipv4, String] {
@@ -130,7 +177,16 @@ impl Ipv4 {
   }
 
   pub fn to_string(self: Self) -> String {
-    self.a.to_string() + "." + self.b.to_string() + "." + self.c.to_string() + "." + self.d.to_string()
+    let mut out: Array[Int] = []
+    let packed = self.to_u32()
+    for i in 0..<4 {
+      let octet = (packed >> (24 - 8 * i)) & 255
+      if i != 0 { out = out.push(46) }
+      if octet >= 100 { out = out.push(48 + octet / 100) }
+      if octet >= 10 { out = out.push(48 + (octet / 10) % 10) }
+      out = out.push(48 + octet % 10)
+    }
+    bytes.from_utf8(out).unwrap()
   }
 
   pub fn is_loopback(self: Self) -> Bool { self.a == 127 }
@@ -155,12 +211,31 @@ pub fn cidr4(addr: Ipv4, prefix_len: Int) -> Result[Cidr4, String] {
 }
 
 pub fn parse_cidr4(text: String) -> Result[Cidr4, String] {
-  let parts = text.trim().split("/")
-  if parts.len() != 2 {
+  let raw = text.trim()
+  let slash = raw.find("/").unwrap_or(-1)
+  if slash < 0 || raw.rfind("/").unwrap_or(-1) != slash {
     return Err("expected addr/prefix in IPv4 CIDR")
   }
-  let addr = parse_v4(parts[0])?
-  let p = parse_strict_uint(parts[1], 32, "IPv4 prefix length")?
+  // A canonical suffix is one or two digits. Whitespace, non-ASCII,
+  // and malformed input still use the address-first diagnostics below.
+  if raw.byte_len() <= 18 && raw.is_ascii() {
+    let data = bytes.utf8(raw)?
+    let digits = data.len() - slash - 1
+    if digits == 1 || digits == 2 {
+      let a = data[slash + 1] - 48
+      let b = data[data.len() - 1] - 48
+      if b >= 0 && b <= 9 && (digits == 1 || (a >= 1 && a <= 9)) {
+        let prefix = if digits == 1 { b } else { a * 10 + b }
+        let packed = packed_v4(data, slash)
+        if packed >= 0 && prefix <= 32 {
+          let network = from_u32(packed & ipv4_mask(prefix))?
+          return Cidr4.try_from(network, prefix)
+        }
+      }
+    }
+  }
+  let addr = parse_v4(raw.substring(0, slash).unwrap())?
+  let p = parse_strict_uint(raw.substring(slash + 1, raw.len()).unwrap(), 32, "IPv4 prefix length")?
   cidr4(addr, p)
 }
 

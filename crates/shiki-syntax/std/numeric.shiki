@@ -88,9 +88,17 @@ fn gauss_weights() -> Array[F64] {
 // 0 finite, x = t; 1 [base, +inf), x = base + t / (1 - t);
 // 2 (-inf, base], x = base - t / (1 - t); 3 (-inf, +inf), x = t / (1 - t^2).
 fn mapped(f: fn(F64) -> F64, kind: Int, base: F64, t: F64) -> Result[F64, String] {
-  let (x, jacobian) = if kind == 0 {
-    (t, 1.0)
-  } else if kind == 3 {
+  if kind == 0 {
+    if !t.is_finite() {
+      return Err("quad cannot resolve the integrand near an infinite endpoint")
+    }
+    let value = f(t)
+    if !value.is_finite() {
+      return Err("quad integrand is not finite at x = " + t.to_string())
+    }
+    return Ok(value)
+  }
+  let (x, jacobian) = if kind == 3 {
     let s = 1.0 - t * t
     (t / s, (1.0 + t * t) / (s * s))
   } else {
@@ -169,6 +177,11 @@ pub fn quad_error(f: fn(F64) -> F64, a: F64, b: F64, tol: F64) -> Result[(F64, F
   let wk = kronrod_weights()
   let wg = gauss_weights()
   let (v0, e0) = kronrod(f, kind, base, lo, hi, xs, wk, wg)?
+  // The first panel often suffices. Match the accumulation from +0.0
+  // below (including the sign of zero) before allocating the heap.
+  if e0 <= tol.max(tol * v0.abs()) {
+    return Ok((0.0 + v0, e0))
+  }
   let mut lows = [lo]
   let mut highs = [hi]
   let mut values = [v0]
@@ -447,57 +460,81 @@ pub fn rk45(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array
     return Ok(y)
   }
   let mut h = number(b - a)?
+  let mut k: Array[Array[F64]] = Array.filled(7, [])
+  let mut next = Array.filled(y.len(), 0.0)
+  let mut coarse = Array.filled(y.len(), 0.0)
   for step in 0..<65536 {
     let last = h.abs() >= (b - t).abs()
     if last { h = b - t }
     if t + h == t {
       return Err("RK45 step underflow; the problem may be stiff, try numeric.stiff")
     }
-    let mut k: Array[Array[F64]] = []
-    let mut next = y
-    // A trial step that overshoots into non-finite values is rejected like
-    // one with a large error, so the step shrinks instead of failing.
+    // Stage seven is also the high-order estimate. Do not overwrite y
+    // until the step passes the lower-order error check.
     let mut finite = true
     for j in 0..<7 {
-      if finite {
-        match stage(y, h, k, weights[j]) {
-          Ok(point) => {
-            next = point
-            let slope = f(number(t + times[j] * h)?, next)
-            if slope.len() != y.len() {
-              return Err("derivative dimension mismatch")
-            }
-            for v in slope {
-              if !v.is_finite() {
-                if j == 0 {
-                  return Err("non-finite derivative")
-                }
-                finite = false
-              }
-            }
-            k = k.push(slope)
-          },
-          Err(e) => { finite = false },
+      let w = weights[j]
+      for i in 0..<y.len() {
+        let mut inc = 0.0
+        for r in 0..<j { inc += w[r] * k[r][i] }
+        let x = y[i] + h * inc
+        if !x.is_finite() {
+          finite = false
+          break
         }
+        next[i] = x
+      }
+      if !finite { break }
+      let time = t + times[j] * h
+      if !time.is_finite() {
+        return Err("non-finite value")
+      }
+      let slope = f(time, next)
+      if slope.len() != y.len() {
+        return Err("derivative dimension mismatch")
+      }
+      for i in 0..<slope.len() {
+        if !slope[i].is_finite() {
+          if j == 0 {
+            return Err("non-finite derivative")
+          }
+          finite = false
+          break
+        }
+      }
+      if !finite { break }
+      k[j] = slope
+    }
+    if finite {
+      for i in 0..<y.len() {
+        let mut inc = 0.0
+        for j in 0..<7 { inc += low[j] * k[j][i] }
+        let x = y[i] + h * inc
+        if !x.is_finite() {
+          finite = false
+          break
+        }
+        coarse[i] = x
       }
     }
     let mut error = 1.0e300
     if finite {
-      match stage(y, h, k, low) {
-        Ok(coarse) => {
-          error = 0.0
-          for i in 0..<y.len() {
-            let scale = if y[i].abs() > next[i].abs() { y[i].abs() } else { next[i].abs() }
-            let ratio = (next[i] - coarse[i]).abs() / number(atol + rtol * scale)?
-            if !ratio.is_finite() { error = 1.0e300 } else if ratio > error { error = ratio }
-          }
-        },
-        Err(e) => (),
+      error = 0.0
+      for i in 0..<y.len() {
+        let scale = if y[i].abs() > next[i].abs() { y[i].abs() } else { next[i].abs() }
+        let denom = atol + rtol * scale
+        if !denom.is_finite() {
+          return Err("non-finite value")
+        }
+        let ratio = (next[i] - coarse[i]).abs() / denom
+        if !ratio.is_finite() { error = 1.0e300 } else if ratio > error { error = ratio }
       }
     }
     if error <= 1.0 {
       t += h
+      let old = y
       y = next
+      next = old
       if last || t == b {
         return Ok(y)
       }

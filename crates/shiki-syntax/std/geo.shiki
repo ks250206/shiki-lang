@@ -1,6 +1,7 @@
 module std.geo
 
 import std.math
+import std.bytes
 import std.serde
 
 // Mean spherical Earth model using the WGS84 mean radius (6371.0088 km).
@@ -42,7 +43,7 @@ fn encode_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
   if precision < 1 || precision > 12 {
     return Err("geohash precision must be in 1..=12")
   }
-  let alpha = geohash_alphabet()
+  let alpha = bytes.utf8(geohash_alphabet())?
   let mut lat_lo = -90.0
   let mut lat_hi = 90.0
   let mut lon_lo = -180.0
@@ -50,8 +51,9 @@ fn encode_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
   let mut is_lon = true
   let mut bit = 0
   let mut ch = 0
-  let mut out = ""
-  while out.len() < precision {
+  let mut out = Array.filled(precision, 0)
+  let mut used = 0
+  while used < precision {
     if is_lon {
       let mid = 0.5 * (lon_lo + lon_hi)
       if pos.lon >= mid {
@@ -74,12 +76,13 @@ fn encode_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
     is_lon = !is_lon
     bit += 1
     if bit == 5 {
-      out = out + alpha.substring(ch, ch + 1).unwrap_or("0")
+      out[used] = alpha[ch]
+      used += 1
       bit = 0
       ch = 0
     }
   }
-  Ok(out)
+  bytes.from_utf8(out)
 }
 
 impl LatLon {
@@ -160,29 +163,42 @@ pub fn to_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
   encode_geohash(pos, precision)
 }
 
-fn ascii_lower_char(c: Char) -> Option[String] {
-  if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') {
-    return Some(c.to_string())
+// The geohash alphabet skips a, i, l, and o. Fold ASCII case only.
+fn geohash_digit(byte: Int) -> Int {
+  if byte >= 48 && byte <= 57 {
+    return byte - 48
   }
-  if c >= 'A' && c <= 'Z' {
-    return Some(c.to_string().to_lower())
+  let c = byte | 32
+  if c >= 98 && c <= 104 {
+    return c - 88
   }
-  None
+  if c >= 106 && c <= 107 {
+    return c - 89
+  }
+  if c >= 109 && c <= 110 {
+    return c - 90
+  }
+  if c >= 112 && c <= 122 {
+    return c - 91
+  }
+  -1
 }
 
 pub fn from_geohash(hash: String) -> Result[GeohashBox, String] {
   if hash.is_empty() || hash.len() > 12 {
     return Err("geohash length must be in 1..=12")
   }
-  let alpha = geohash_alphabet()
   let mut lat_lo = -90.0
   let mut lat_hi = 90.0
   let mut lon_lo = -180.0
   let mut lon_hi = 180.0
   let mut is_lon = true
-  for c in hash.chars().collect() {
-    let lc = ascii_lower_char(c).ok_or("invalid geohash character")?
-    let idx = alpha.find(lc).ok_or("invalid geohash character")?
+  let raw = bytes.utf8(hash)?
+  for i in 0..<raw.len() {
+    let idx = geohash_digit(raw[i])
+    if idx < 0 {
+      return Err("invalid geohash character")
+    }
     let mut mask = 16
     while mask > 0 {
       if is_lon {
