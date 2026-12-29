@@ -1,19 +1,24 @@
 use super::abi::{Output, text};
 use regex::{Match, Regex, RegexBuilder};
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
+// Keys include inline flags and are limited to 1024 bytes by run_result.
+// Share the compiled matcher (including its scratch pool) within one thread.
+const CACHE_SIZE: usize = 64;
+type Cache = VecDeque<(String, Rc<Regex>)>;
 thread_local! {
-    static LAST: RefCell<Option<(String, Regex)>> = const { RefCell::new(None) };
+    static PATTERNS: RefCell<Cache> = const { RefCell::new(VecDeque::new()) };
 }
 
-// Keep the last compilation per thread, without exposing Rust handles.
-fn compile_result(pattern: &str) -> Result<Regex, String> {
-    if let Some(re) = LAST.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .filter(|(key, _)| key == pattern)
-            .map(|(_, re)| re.clone())
+fn compile_result(pattern: &str) -> Result<Rc<Regex>, String> {
+    if let Some(re) = PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let i = cache.iter().position(|(key, _)| key == pattern)?;
+        if i != 0 {
+            let entry = cache.remove(i)?;
+            cache.push_front(entry);
+        }
+        Some(Rc::clone(&cache[0].1))
     }) {
         return Ok(re);
     }
@@ -44,7 +49,14 @@ fn compile_result(pattern: &str) -> Result<Regex, String> {
             _ => return Err(error),
         },
     };
-    LAST.with(|cache| *cache.borrow_mut() = Some((pattern.into(), re.clone())));
+    let re = Rc::new(re);
+    PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() == CACHE_SIZE {
+            cache.pop_back();
+        }
+        cache.push_front((pattern.into(), Rc::clone(&re)));
+    });
     Ok(re)
 }
 
@@ -264,24 +276,32 @@ fn replace(
     if expand_groups {
         check_template(re, replacement)?;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().min(4096));
     let mut last = 0;
-    for (i, caps) in re.captures_iter(s).enumerate() {
+    let mut append = |i, m: Match<'_>, caps: Option<&regex::Captures<'_>>| {
         if i >= MATCHES {
-            return Err("regex match limit exceeded".into());
+            return Err("regex match limit exceeded".to_string());
         }
-        let m = caps
-            .get(0)
-            .ok_or_else(|| "pattern.replace failed".to_string())?;
         push(&mut out, &s[last..m.start()])?;
         if expand_groups {
-            expand(re, replacement, Some(&caps), &mut out)?;
+            expand(re, replacement, caps, &mut out)?;
         } else {
             push(&mut out, replacement)?;
         }
         last = m.end();
-        if !all {
-            break;
+        Ok(())
+    };
+    let limit = if all { MATCHES + 1 } else { 1 };
+    if expand_groups {
+        for (i, caps) in re.captures_iter(s).take(limit).enumerate() {
+            let m = caps
+                .get(0)
+                .ok_or_else(|| "pattern.replace failed".to_string())?;
+            append(i, m, Some(&caps))?;
+        }
+    } else {
+        for (i, m) in re.find_iter(s).take(limit).enumerate() {
+            append(i, m, None)?;
         }
     }
     push(&mut out, &s[last..])?;
@@ -406,11 +426,18 @@ fn run_result(op: &str, args: &[&[u8]]) -> Result<Vec<u8>, String> {
                 "is_match" => Ok(vec![re.is_match(s) as u8]),
                 "find" => serde_json::to_vec(&re.find(s).map(span)).map_err(|e| e.to_string()),
                 "find_all" => {
-                    let spans: Vec<_> = re.find_iter(s).take(MATCHES + 1).map(span).collect();
-                    if spans.len() > MATCHES {
-                        return Err("regex match limit exceeded".into());
+                    let mut out = vec![b'['];
+                    for (i, m) in re.find_iter(s).enumerate() {
+                        if i >= MATCHES {
+                            return Err("regex match limit exceeded".into());
+                        }
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        serde_json::to_writer(&mut out, &span(m)).map_err(|e| e.to_string())?;
                     }
-                    serde_json::to_vec(&spans).map_err(|e| e.to_string())
+                    out.push(b']');
+                    Ok(out)
                 }
                 "split" => {
                     let parts: Vec<_> = re.split(s).take(MATCHES + 2).collect();
@@ -532,4 +559,31 @@ fn match_limit_is_the_interpreters() {
             "{op}"
         );
     }
+}
+
+#[test]
+fn alternating_patterns_are_reused_and_evicted_in_lru_order() {
+    PATTERNS.with(|cache| cache.borrow_mut().clear());
+    let hot = compile_result("[a-z]+_[0-9]+").unwrap();
+    let cold = compile_result("[0-9]+").unwrap();
+    for i in 2..CACHE_SIZE {
+        compile_result(&i.to_string()).unwrap();
+    }
+    assert!(Rc::ptr_eq(&hot, &compile_result("[a-z]+_[0-9]+").unwrap()));
+    let error = compile_result("[").unwrap_err();
+    assert_eq!(compile_result("[").unwrap_err(), error);
+    PATTERNS.with(|cache| assert_eq!(cache.borrow().back().unwrap().0, "[0-9]+"));
+    compile_result("extra").unwrap();
+    assert!(!Rc::ptr_eq(&cold, &compile_result("[0-9]+").unwrap()));
+    assert!(Rc::ptr_eq(&hot, &compile_result("[a-z]+_[0-9]+").unwrap()));
+    PATTERNS.with(|cache| assert_eq!(cache.borrow().len(), CACHE_SIZE));
+    std::thread::spawn(|| {
+        PATTERNS.with(|cache| assert!(cache.borrow().is_empty()));
+        assert_eq!(
+            run("find_all", &[b"[0-9]+", "式1-23".as_bytes()]).unwrap(),
+            b"[[3,4],[5,7]]"
+        );
+    })
+    .join()
+    .unwrap();
 }

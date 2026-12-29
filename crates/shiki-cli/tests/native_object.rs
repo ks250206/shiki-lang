@@ -1617,3 +1617,69 @@ fn bootstrap_process_accepts_compact_argument_views() {
     );
     success(Command::new(dir.join("host.exe")).output().unwrap());
 }
+
+/// Exercise the shipped prelude and grouped handlers through the native
+/// object bridge. Neither the seed nor a hand-built Core fixture has both.
+#[test]
+fn ordered_endpoints_and_scalar_clauses_stay_incremental() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        r#"
+effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+fn work() -> Int effects { Store[Int] } {
+  let mut m: SortedMap[Int, Int] = SortedMap.new()
+  for i in 0..<256 { m = m.insert(-i, i) }
+  let mut s = 0
+  for i in 0..<256 {
+    let (k, v) = m.min().unwrap()
+    s += k + m.max_key().unwrap() + Store[Int].get()
+    Store[Int].put(v)
+    m = m.remove(k)
+    m = m.insert(i + 1, i)
+  }
+  s
+}
+fn main() effects { Console } {
+  println(Store[Int].handle(work, { get: fn() { 3 }, put: fn(v: Int) { () } }))
+}
+"#,
+    )
+    .unwrap();
+    let mut cmd = build(dir, "ends.exe");
+    if let Some(bin) = stage {
+        cmd.env("SHIKI_STAGE2_BIN", bin);
+    }
+    success(
+        cmd.arg("--release")
+            .env("SHIKI_NATIVE_INSTRUMENT", "1")
+            .output()
+            .unwrap(),
+    );
+    let out = Command::new(dir.join("ends.exe"))
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "768");
+    let counts = String::from_utf8_lossy(&out.stderr);
+    let count = |key: &str| -> usize {
+        counts
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(count("alloc_count="), count("free_count="));
+    assert!(count("copy_bytes=") < 100_000, "{counts}");
+    assert!(count("frameless_count=") >= 512, "{counts}");
+}

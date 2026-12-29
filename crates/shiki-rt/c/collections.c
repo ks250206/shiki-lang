@@ -1605,6 +1605,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       ok = edit_tree(f, a, transfer[0] == 1, b, c, kernel == 2, out);
       break;
     case 3: *out = (Slot){.kind = INTEGER, .word = (int64_t)tree_size(a)}; break;
+    case 18: ok = extreme_entry(f, a, y != 0, out); break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
     case 5: case 7: case 8: case 9:
       ok = edit_collection(f, &r[s->ids[0]], transfer[0] == 1, b, c, kernel, probe, out);

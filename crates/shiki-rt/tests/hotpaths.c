@@ -169,6 +169,60 @@ static void change(Frame *f, Slot *tree, Slot k, Slot v, int remove) {
   *tree = result;
 }
 
+static void check_ends(Frame *f, Slot root, int64_t min, int64_t max) {
+  for (int first = 0; first <= 1; ++first) {
+    Slot item;
+    assert(extreme_entry(f, root, first, &item));
+    assert(prepare_order(f->counts, item));
+    assert(project(item, 2).word == (first ? min : max));
+    release(f, &item);
+  }
+}
+
+static void map_ends(Frame *f) {
+  Slot root = {0}, held;
+  for (int i = 0; i < 512; ++i) {
+    change(f, &root, number(-i), number(i), 0);
+    check_ends(f, root, -i, 0);
+  }
+  // Monotonic sequence keys, repeated min eviction, and tombstone purges.
+  Counts before = *f->counts;
+  for (int i = 1; i <= 2048; ++i) {
+    change(f, &root, number(i - 512), number(0), 1);
+    change(f, &root, number(i), number(-i), 0);
+    check_ends(f, root, i - 511, i);
+    assert(!sorted_buckets((Table *)root.owner));
+  }
+  assert(f->counts->copy_bytes - before.copy_bytes < 1024 * 1024);
+  assert(f->counts->malloc_count - before.malloc_count < 128);
+  // An outstanding endpoint pins the old flat storage. Both a replacement
+  // and a series of path copies must leave its cached index intact.
+  assert(extreme_entry(f, root, 0, &held));
+  change(f, &root, number(2048), number(42), 0);
+  assert(project(held, 3).word == -2048);
+  assert(!flat_of((Table *)root.owner));
+  check_ends(f, root, 1537, 2048);
+  for (int i = 2048; i > 1537; --i) {
+    Slot snap = retain(f, root);
+    change(f, &root, number(i), number(0), 1);
+    check_ends(f, root, 1537, i - 1);
+    check_ends(f, snap, 1537, i);
+    release(f, &snap);
+  }
+  release(f, &held);
+  release(f, &root);
+  // Signed zero and all NaN payloads use value_compare's total order.
+  change(f, &root, ad_real(0.0), number(1), 0);
+  change(f, &root, ad_real(-0.0), number(2), 0);
+  check_ends(f, root, INT64_MIN, 0);
+  Slot nan = ad_real(NAN);
+  change(f, &root, nan, number(3), 0);
+  check_ends(f, root, INT64_MIN, nan.word);
+  change(f, &root, ad_real(-0.0), number(0), 1);
+  check_ends(f, root, 0, nan.word);
+  release(f, &root);
+}
+
 // Exercise both WgMap[Int, Int] and WgSet[Int] (a Bool value) across
 // repeated clusters of deletes, overwrites and fresh insertions.
 static void flat_cycles(Frame *f) {
@@ -425,6 +479,9 @@ static void map_collisions(Frame *f) {
     assert(hash_key(NULL, keys[i], &hashes[i]) && hashes[i] == hashes[0]);
     change(f, &root, keys[i], number(i), 0);
   }
+  Slot endpoint;
+  assert(extreme_entry(f, root, 1, &endpoint) && project(endpoint, 3).word == 2);
+  release(f, &endpoint);
   assert(tree_size(root) == 3 && !depth(root) && prepare_order(NULL, root));
   const Rank *order = tree_order(root);
   Slot snap = retain(f, root);
@@ -438,6 +495,8 @@ static void map_collisions(Frame *f) {
   assert(project(snap, 3).word == 1);
   change(f, &root, keys[0], number(0), 1);
   assert(!sorted_buckets((Table *)root.owner) && tree_size(root) == 2);
+  assert(extreme_entry(f, root, 0, &endpoint) && project(endpoint, 3).word == 99);
+  release(f, &endpoint);
   assert(get_tree(f, &root, 0, keys[0], 32, &v) == 1 && !v.word);
   assert(get_tree(f, &root, 0, keys[1], 32, &v) == 1 && project(v, 0).word == 99);
   assert(get_tree(f, &snap, 0, keys[0], 32, &v) == 1 && v.word);
@@ -493,6 +552,7 @@ static void map_views(Frame *f) {
 static void *map_worker(void *arg) {
   Frame local = {0};
   Slot root = *(Slot *)arg;
+  check_ends(&local, root, 0, 1023);
   assert(prepare_order(NULL, root));
   for (int i = 0; i < 1024; ++i) change(&local, &root, number(i), number(-i), 0);
   assert(prepare_order(NULL, root) && project(root, 3).word == -512);
@@ -1541,6 +1601,7 @@ int main(void) {
   bounded_probes(root);
   substring_probes(root);
   static_borrows(&ctx, root);
+  map_ends(root);
   flat_cycles(root);
   flat_owners(root);
   flat_depths(root);

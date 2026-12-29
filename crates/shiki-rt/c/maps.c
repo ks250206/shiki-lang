@@ -349,6 +349,73 @@ static MAP_RARE Flat *flat_rebuild(Counts *counts, Flat *a, size_t cap, U keys, 
   return b;
 }
 
+// A tournament over groups of eight buckets. Only maps queried for an
+// endpoint pay for this index. Rebuild one path after a unique edit, or
+// discard the whole index if rehashing changed bucket numbers. The two
+// root ranks also back the borrowed one-element ranges of extreme_*.
+enum { END_GROUP = 8 };
+typedef struct { size_t lo, hi; } Ends;
+struct EndIndex {
+  Rank ranks[2];
+  Ends nodes[];
+};
+
+static int earlier(Counts *counts, Slot a, Slot b, int *less) {
+  if (a.kind == INTEGER && b.kind == INTEGER) {
+    *less = a.word < b.word;
+    return 1;
+  }
+  int64_t cmp;
+  if (!value_compare(counts, a, b, 1, &cmp)) return 0;
+  *less = cmp < 0;
+  return 1;
+}
+
+static int combine_ends(Counts *counts, Flat *a, Ends *dst, Ends src) {
+  if (src.lo == SIZE_MAX) return 1;
+  if (dst->lo == SIZE_MAX) { *dst = src; return 1; }
+  int less;
+  if (!earlier(counts, flat_read(a->keys, src.lo), flat_read(a->keys, dst->lo), &less)) return 0;
+  if (less) dst->lo = src.lo;
+  if (!earlier(counts, flat_read(a->keys, dst->hi), flat_read(a->keys, src.hi), &less)) return 0;
+  if (less) dst->hi = src.hi;
+  return 1;
+}
+
+static int build_ends(Counts *counts, Flat *a, EndIndex *index, size_t node) {
+  size_t groups = a->capacity / END_GROUP;
+  Ends pair = {SIZE_MAX, SIZE_MAX};
+  if (node >= groups) {
+    size_t start = (node - groups) * END_GROUP;
+    for (size_t i = start; i < start + END_GROUP; ++i)
+      if (a->ctrl[i] < FLAT_EMPTY && !combine_ends(counts, a, &pair, (Ends){i, i})) return 0;
+  } else {
+    pair = index->nodes[node * 2];
+    if (!combine_ends(counts, a, &pair, index->nodes[node * 2 + 1])) return 0;
+  }
+  index->nodes[node] = pair;
+  if (node == 1) {
+    index->ranks[0] = (Rank){.offset = pair.lo};
+    index->ranks[1] = (Rank){.offset = pair.hi};
+  }
+  return 1;
+}
+
+static void discard_ends(Table *t) {
+  free(t->trie.u.ends);
+  t->trie.u.ends = NULL;
+}
+
+static void refresh_ends(Counts *counts, Table *t, size_t i) {
+  if (!t->trie.u.ends) return;
+  Flat *a = flat_of(t);
+  for (size_t node = (a->capacity + i) / END_GROUP; node; node /= 2) {
+    // Comparisons of deep keys can fail to allocate scratch. The edit
+    // has already committed, so just forget this optional cache.
+    if (!build_ends(counts, a, t->trie.u.ends, node)) { discard_ends(t); break; }
+  }
+}
+
 static void invalidate_order(Table *t) {
   drop_order(t->order);
   t->order = NULL;
@@ -376,6 +443,7 @@ static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
     Slot stored = flat_read(a->keys, i);
     a->ctrl[i] = FLAT_DELETED;
     --t->count;
+    refresh_ends(f->counts, t, i);
     invalidate_order(t);
     if (a->values.kind == FLAT_SLOT) flat_depth(t, a->depths, depth(old), 0);
     release(f, &stored);
@@ -413,6 +481,7 @@ static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
       free(grown);
       return -1;
     }
+    if (rehash) discard_ends(t);
     free(a);
     t->trie.ptr = a = b;
   }
@@ -421,6 +490,7 @@ static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
     invalidate_order(t);
     flat_insert(a, i, hash, retain(f, key));
     ++t->count;
+    refresh_ends(f->counts, t, i);
   }
   if (values == FLAT_SLOT) flat_depth(t, a->depths, depth(old), next);
   flat_write(a->values, i, retain(f, value));
@@ -479,10 +549,116 @@ static void publish_order(Table *t, Order *order, size_t n) {
 #endif
 }
 
+// Cache a one-based child number per endpoint in each HAMT branch.
+// Path copies start uncached, so reads revisit only changed branches and
+// their siblings' winning paths. Concurrent readers compute the same bits.
+// Full-hash collisions still compare the actual keys within a leaf.
+static int hamt_end(Counts *counts, Hamt *node, int high, Rank *result) {
+  unsigned shift = high ? 8 : 0;
+  if (node->bitmap) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+    U cached = (U)_InterlockedCompareExchange((volatile long *)&node->ends, 0, 0);
+#elif defined(SHIKI_PARALLEL)
+    U cached = __atomic_load_n(&node->ends, __ATOMIC_RELAXED);
+#else
+    U cached = node->ends;
+#endif
+    U child = (cached >> shift) & 255;
+    if (child) return hamt_end(counts, (Hamt *)node->slots[child - 1].owner, high, result);
+  }
+  U winner = 0;
+  for (size_t i = 0; i < node->h.len; i += node->bitmap ? 1 : 2) {
+    Rank next = {.key.leaf = node, .offset = i};
+    if (node->bitmap && !hamt_end(counts, (Hamt *)node->slots[i].owner, high, &next)) return 0;
+    if (i) {
+      int less;
+      if (!earlier(counts, next.key.leaf->slots[next.offset],
+                   result->key.leaf->slots[result->offset], &less)) return 0;
+      if (less == high) continue;
+    }
+    *result = next;
+    winner = (U)i + 1;
+  }
+  if (node->bitmap) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+    _InterlockedOr((volatile long *)&node->ends, (long)(winner << shift));
+#elif defined(SHIKI_PARALLEL)
+    __atomic_fetch_or(&node->ends, winner << shift, __ATOMIC_RELAXED);
+#else
+    node->ends |= winner << shift;
+#endif
+  }
+  return 1;
+}
+
+static EndIndex *table_ends(Counts *counts, Table *t) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  EndIndex *index = _InterlockedCompareExchangePointer((void *volatile *)&t->trie.u.ends, NULL, NULL);
+#elif defined(SHIKI_PARALLEL)
+  EndIndex *index = __atomic_load_n(&t->trie.u.ends, __ATOMIC_ACQUIRE);
+#else
+  EndIndex *index = t->trie.u.ends;
+#endif
+  if (index) return index;
+  Flat *a = flat_of(t);
+  size_t n = a ? 2 * (a->capacity / END_GROUP) : 0;
+  if (n > (SIZE_MAX - sizeof(EndIndex)) / sizeof(Ends)) return NULL;
+  index = rt_malloc(counts, sizeof(EndIndex) + n * sizeof(Ends));
+  if (!index) return NULL;
+  if (a) {
+    while (--n)
+      if (!build_ends(counts, a, index, n)) { free(index); return NULL; }
+  } else {
+    for (int j = 0; j < 2; ++j) {
+      Rank *rank = &index->ranks[j];
+      if (!hamt_end(counts, (Hamt *)t->trie.owner, j, rank)) { free(index); return NULL; }
+      rank->key.hash = rank->key.leaf->hash;
+    }
+  }
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  EndIndex *prev = _InterlockedCompareExchangePointer((void *volatile *)&t->trie.u.ends, index, NULL);
+  if (prev) { free(index); return prev; }
+#elif defined(SHIKI_PARALLEL)
+  EndIndex *prev = NULL;
+  if (!__atomic_compare_exchange_n(&t->trie.u.ends, &prev, index, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    free(index);
+    return prev;
+  }
+#else
+  t->trie.u.ends = index;
+#endif
+  return index;
+}
+
+// Only extreme_key and extreme_item consume this projection: they read
+// the key/value and ignore both subtrees. Retain the range owner until
+// the caller has finished projecting, including on an unwind.
+static int extreme_entry(Frame *f, Slot root, int first, Slot *out) {
+  if (root.word && hashed(root)) {
+    Table *t = (Table *)root.owner;
+    if (root.ptr || sorted_buckets(t)) {
+      root.ptr = tree_order(root) + (first ? 0 : root.u.len - 1);
+    } else {
+      EndIndex *index = table_ends(f->counts, t);
+      if (!index) return 0;
+      root.ptr = &index->ranks[!first];
+    }
+    root.u.len = 1;
+  } else {
+    while (root.word) {
+      Slot child = project(root, first ? 4 : 5);
+      if (!child.word) break;
+      root = child;
+    }
+  }
+  *out = retain(f, root);
+  return 1;
+}
+
 // Stable bottom-up merge sort with explicit allocation failure propagation.
 // Concurrent readers publish only a fully constructed permutation.
 static int prepare_order(Counts *counts, Slot root) {
-  if (!hashed(root) || !root.word) return 1;
+  if (!hashed(root) || !root.word || root.ptr) return 1;
   Table *t = (Table *)root.owner;
   if (sorted_buckets(t)) return 1;
   size_t n = t->count;
@@ -547,6 +723,7 @@ static Hamt *new_node(Frame *f, size_t capacity) {
   node->h = (Header){.strong = 1, .fields = node->slots,
                      .desc = &trie, .layout = PAYLOAD_INLINE};
   node->bitmap = 0;
+  node->ends = 0;
   node->hash = 0;
   if (f->counts) {
     ++f->counts->alloc_count;
@@ -696,6 +873,7 @@ static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
   if (remove && !found) return 1;
   node = writable_node(f, link, !found);
   if (!node) return 0;
+  node->ends = 0;
   Slot *child = &node->slots[at];
   if (!found) {
     Hamt *leaf = new_leaf(f, hash, edit->key, edit->value);
@@ -729,9 +907,15 @@ static int hamt_edit(Frame *f, Slot *link, unsigned shift, HamtEdit *edit) {
 static int table_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
                       int remove) {
   HamtEdit edit = {hash, key, value, remove, 0};
-  if (!hamt_edit(f, &t->trie, 0, &edit)) return 0;
+  // Only the owner participates in path copying. Never move the
+  // table-local endpoint cache into a child or another snapshot.
+  Slot link = {.owner = t->trie.owner};
+  int ok = hamt_edit(f, &link, 0, &edit);
+  t->trie.owner = link.owner;
+  if (!ok) return 0;
   if (edit.delta) {
     t->count += edit.delta;
+    discard_ends(t);
     invalidate_order(t);
   }
   t->h.depth = depth(t->trie);
@@ -892,7 +1076,7 @@ static int edit_hashed(Frame *f, Slot root, int consume, uint64_t hash, Slot key
         }
         t->trie = retain(f, (Slot){.owner = base});
       } else {
-        t->trie = retain(f, old->trie);
+        t->trie = retain(f, (Slot){.owner = old->trie.owner});
         t->order = sorted_buckets(old);
         if (t->order) inc_ref(t->order);
       }
