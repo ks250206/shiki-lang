@@ -595,6 +595,100 @@ fn emitted(dir: &Path, source: &str, pipeline: &str) -> String {
     fs::read_to_string(dir.join("program.mjs")).unwrap()
 }
 
+#[test]
+#[ignore = "requires Node.js 24"]
+fn core_concat_preserves_snapshots_and_self_aliases() {
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let source = r#"import std.math
+fn main() effects { Console } {
+  let mut xs = [1, 2]
+  let mut nested = [[0]]
+  for i in 0..<3 {
+    let snap = xs
+    let held = [xs]
+    xs = xs.concat([])
+    xs = xs.concat([i])
+    assert snap == held[0]
+    assert snap.len() + 1 == xs.len()
+    let old = xs
+    xs = xs.concat(xs)
+    assert xs.len() == old.len() * 2
+    let saved = nested
+    nested = nested.concat([old])
+    assert saved.len() + 1 == nested.len()
+    println((snap, old, xs, saved))
+  }
+  println("a" + "b")
+}"#;
+    let js = emitted(dir.path(), source, "core");
+    assert!(js.contains("<prelude>.array_concat"));
+    let run = |target| cli(dir.path(), &["run", "program.shiki", "--target", target]);
+    let expected = success(run("interpreter"));
+    assert_eq!(success(run("js")), expected);
+    // Simulate the array length limit without allocating four billion entries.
+    let limited = js.replace("const MAX_ARRAY = 4294967295;", "const MAX_ARRAY = 5;");
+    fs::write(dir.path().join("limited.mjs"), limited).unwrap();
+    let out = Command::new("node").current_dir(dir.path())
+        .args(["--input-type=module", "-e", "import { main } from './limited.mjs'; try { await main() } catch(e) { console.error(e.code,e.message) }"])
+        .output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("SHK-R005") && error.contains("array length limit"),
+        "{out:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn core_concat_transfers_loop_carried_byte_buffers() {
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let js = emitted(
+        dir.path(),
+        r#"import std.bytes
+fn main() effects { Console } {
+  let chunks = Array.filled(400, Array.filled(256, 65))
+  let data = bytes.concat(chunks).unwrap()
+  println((data.len(), data[0], data[102399]))
+}"#,
+        "core",
+    );
+    // Count the work directly. A wall-time threshold can hide quadratic
+    // growth on fast machines or fail a linear implementation under load.
+    let instrumented = js.replace("function flattenArrays(", "function originalFlatten(");
+    fs::write(
+        dir.path().join("program.mjs"),
+        instrumented
+            + r#"
+export let transferred = 0, copied = 0;
+function flattenArrays(parts, span, owned) {
+  if (owned) transferred++;
+  else copied += parts[0].length;
+  return originalFlatten(parts, span, owned);
+}
+"#,
+    )
+    .unwrap();
+    let result = node(
+        dir.path(),
+        "import {main, transferred, copied} from './program.mjs'; await main(); console.log(transferred, copied)",
+    );
+    assert_eq!(result.lines().next(), Some("(102400, 65, 65)"));
+    let counts: Vec<usize> = result
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(counts[0] >= 399 && counts[1] <= 256, "{result}");
+}
+
 // A direct call after a long straight-line prefix used to disable scalar
 // registers throughout main. The accumulator crosses both precision limits.
 #[test]

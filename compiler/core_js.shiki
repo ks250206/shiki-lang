@@ -402,7 +402,7 @@ fn column_ops(p: ir.Program, f: ir.Function, ts: Map[Int, ir.Ty]) -> Set[Int] {
   columns
 }
 
-fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool]) -> Emitter {
+fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool], transfers: Map[Int, Int]) -> Emitter {
   let ts = value_types(f)
   let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
   let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
@@ -415,7 +415,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning,
   let structured = if tuning.structured && g.reducible && f.blocks.len() <= 128 { Some(g) } else { None }
   let mut webs: Map[Int, Int] = Map.new()
   if tuning.growth && loops {
-    let growth = wasm_opt.growth(f, g)
+    let growth = wasm_opt.growth_with_calls(f, g, transfers, Set.new(), Map.new(), false)
     for x in growth.webs {
       let w = growth.webs.get(x).unwrap()
       if let ir.Ty.Array(_) = growth.types[w] { webs = webs.insert(x, w) }
@@ -827,6 +827,14 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
           if name == "<prelude>::complex_real_fft" || name == "<prelude>::complex_f32_fft" {
             return Ok("fourierOp(" + v(e, args[0]) + "," + v(e, args[1]) + "?'rfft':'fft'," + s + ")")
           }
+          if name == "<prelude>::array_concat" && e.webs.contains_key(i.result.id) {
+            let w = e.webs.get(i.result.id).unwrap()
+            let same = e.webs.get(args[0]) == Some(w)
+            let first = if same { reg(e, args[0]) } else { v(e, args[0]) }
+            // Read the flag last. Evaluating the second argument can share it.
+            let take = if same { owned(w) + "===true" } else { "false" }
+            return Ok("$f" + ir.index_text(id) + "(ctx," + first + "," + v(e, args[1]) + "," + take + ")")
+          }
           // The trailing flag requests a local Int result. Indirect calls,
           // exports and unpromoted frames always retain the BigInt ABI.
           if e.scalars && e.direct.contains(id) && !e.cooperative.contains(id) {
@@ -1140,8 +1148,20 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
       if d.ty == ir.Ty.Int { m = line(m, s, reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
     }
   }
+  // Keep the helper's depth check, trap context and original push span.
+  // The caller marks a growth result private, even for an empty suffix.
+  // flattenArrays copies a shared receiver in that case too.
+  let mut concat = ""
+  if !e.webgpu && !e.raw && item.name == "<prelude>::array_concat" {
+    let mut at = s
+    for b in e.f.blocks {
+      for i in b.instructions { if let ir.Op.Push(_, _) = i.op { at = i.result.span } }
+    }
+    concat = "if(arguments.length===4)return leave(parent,flattenArrays([arguments[1],arguments[2]]," + site(at) + ",arguments[3]===true&&arguments[1]!==arguments[2]));"
+  }
   if let Some(g) = e.structured {
     m = line(m, s, "try { ctx=enter(parent," + site(s) + "); ctx.name=" + name + ";")
+    if concat != "" { m = line(m, s, concat) }
     // Keep the original frame and trap site. Fall through to the prelude
     // for byte offsets in non-ASCII text and exact replacement limits.
     if !e.raw && item.name.starts_with("<prelude>::") {
@@ -1168,6 +1188,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   }
   m = line(m, s, "for (;;) { try {")
   m = line(m, s, "if (!ctx) { ctx=enter(parent," + site(s) + "); ctx.name=" + name + "; }")
+  if concat != "" { m = line(m, s, concat) }
   m = line(m, s, "switch (pc) {")
   for (n, b) in e.f.blocks.iter().enumerate() {
     let handler = match b.unwind {
@@ -1654,6 +1675,12 @@ fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Mod
   let mut m = preamble(p)
   let moves = if webgpu || !tuning.growth { Map.new() } else { cell_moves(p) }
   let mirrors = if webgpu { Set.new() } else { cooperative(p) }
+  // Only the built-in array helper can accept a private receiver. The
+  // growth pass checks liveness and interference with every other argument.
+  let mut transfers: Map[Int, Int] = Map.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.signature.item.name == "<prelude>::array_concat" { transfers = transfers.insert(id, 0) }
+  }
   let mut sizes: Array[Int] = []
   let mut calls: Array[Bool] = []
   let mut slots: Array[Map[Int, Int]] = []
@@ -1679,7 +1706,7 @@ fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Mod
     if f.declaration.is_some() {
       continue
     }
-    let e = Emitter { slots: slots[id], cell_moves: moves.get(id).unwrap_or(Set.new()), ..emitter(p, f, webgpu, tuning, direct, modes[id]) }
+    let e = Emitter { slots: slots[id], cell_moves: moves.get(id).unwrap_or(Set.new()), ..emitter(p, f, webgpu, tuning, direct, modes[id], transfers) }
     m = function(e, m, id)?
     if mirrors.contains(id) {
       m = function(Emitter { cooperative: mirrors, ..e }, m, id)?
@@ -1698,7 +1725,7 @@ pub struct WebFrame {
 }
 
 pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Problem] {
-  let e = emitter(p, f, true, wasm_opt.raw(), Set.new(), None)
+  let e = emitter(p, f, true, wasm_opt.raw(), Set.new(), None, Map.new())
   let empty = Module { code: "", positions: [], exports: [], main: None, async_main: false }
   let mut expressions: Array[Array[String]] = []
   let mut exits: Array[Array[String]] = []
