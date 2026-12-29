@@ -770,7 +770,9 @@ pub fn wasmgc_package(
     let bytes = shiki_compiler::compiler_host::decode_guest(&hex).map_err(io)?;
     let fields: Vec<_> = snapshot.split('\0').collect();
     let files: Vec<_> = fields
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|record| record[0] != "<origin>")
         .map(|record| sources.iter().position(|(path, _)| path == record[2]))
         .collect();
