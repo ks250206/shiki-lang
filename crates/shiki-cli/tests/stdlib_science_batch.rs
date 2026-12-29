@@ -367,6 +367,30 @@ fn main() -> Result[Unit, String] effects { Console } {
 }
 
 #[test]
+fn forward_gradient_preserves_seed_order_and_edge_cases() {
+    let src = r#"
+import std.autodiff as ad
+
+fn main() {
+  let f = fn(a: Array[ad.Dual]) { a[0].mul(a[1]).add(a[2].mul(a[2])) }
+  assert ad.forward_gradient(f, []).unwrap_err() == "expected nonempty matrix"
+  let (value, grad) = ad.forward_gradient(f, [2.0, 3.0, 4.0]).unwrap()
+  assert value == 22.0 && grad == [3.0, 2.0, 8.0]
+  let seed = fn(a: Array[ad.Dual]) { ad.Dual.new(a[1].der, a[0].der) }
+  assert ad.forward_gradient(seed, [0.0, 1.0]).unwrap() == (1.0, [1.0, 0.0])
+  let zero = 0.0
+  let (inf, tangent) = ad.forward_gradient(fn(a: Array[ad.Dual]) { a[0] }, [1.0 / zero]).unwrap()
+  assert !inf.is_finite() && tangent == [1.0]
+  let (nan, _) = ad.forward_gradient(fn(a: Array[ad.Dual]) { a[0] }, [zero / zero]).unwrap()
+  assert nan.is_nan()
+}
+"#;
+    assert_eq!(run_ok(src, None), "");
+    assert_eq!(run_ok(src, Some("native")), "");
+    assert_eq!(run_ok(src, Some("js")), "");
+}
+
+#[test]
 fn autodiff_bulk_array_ops_and_rfft_grad_390() {
     let bulk_src = r#"
 fn main() -> Result[Unit, String] effects { Console } {
