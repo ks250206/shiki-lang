@@ -2869,7 +2869,6 @@ fn adapt_text(
 #[derive(Default)]
 struct LoadReport {
     native: bool,
-    jit_tests: bool,
     // Whether to link the prelude with the limits of Wasm.
     wasm: bool,
     // Import keys in linker file order, including package-local names.
@@ -3261,17 +3260,9 @@ fn load_snapshot(
                     .any(|t| t.text(s) == word)
         })
     };
-    // JIT tests lower Result.unwrap through the hidden Core prelude.
-    // Scan imports too, since the assertion can live in a test helper.
     let prelude = prelude
         || dense
-        || report.as_ref().is_some_and(|r| {
-            if r.jit_tests {
-                mentions("unwrap")
-            } else {
-                r.native && mentions("assert") && mentions("Map")
-            }
-        });
+        || (report.as_ref().is_some_and(|r| r.native) && mentions("assert") && mentions("Map"));
     // Explicit Core needs the lazy flat_map adapters. Auto and legacy must
     // retain the interpreter's built-in iterators and original type scope.
     #[cfg(not(target_family = "wasm"))]
@@ -3451,7 +3442,6 @@ fn execute(
     let mut diagnostics = LoadReport {
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
-        jit_tests: cmd == "test" && target == Some("jit"),
         wasm: wasmgc,
         library: library.then(Vec::new),
         ..Default::default()
@@ -3478,6 +3468,7 @@ fn execute(
         project,
         sources,
         wasmgc
+            || (cmd == "test" && target == Some("jit"))
             || (matches!(target, None | Some("native" | "jit" | "js" | "interpreter"))
                 && matches!(cmd, "run" | "build")
                 && numeric_methods::needs_array_prelude(&entry))
@@ -3489,7 +3480,6 @@ fn execute(
             || library
             || wasm_package
             || target == Some("wasip2")
-            || diagnostics.jit_tests
             || (cmd == "run"
                 && matches!(target, None | Some("jit" | "native" | "js" | "interpreter")))
             || (cmd == "build" && matches!(target, Some("native" | "js"))))

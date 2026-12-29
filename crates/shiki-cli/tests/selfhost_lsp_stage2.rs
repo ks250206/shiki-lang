@@ -293,6 +293,35 @@ fn member_completion_preserves_typed_receivers_and_repairs_incomplete_selectors(
 }
 
 #[test]
+fn member_completion_keeps_empty_structs_empty_after_repair() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    for (version, selector) in [(1, ""), (2, "zz")] {
+        let src = format!(
+            "struct E {{}}\nfn f(e: E) {{ let _ = e.{selector}\n}}\nfn main() {{ let bad: Int = \"oops\"; let _ = bad }}\n"
+        );
+        if version == 1 {
+            c.open(&src);
+        } else {
+            c.change(version, &src);
+        }
+        assert!(
+            !c.report(version)["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let items = completion(&mut c, &src, "\n}");
+        assert!(
+            items.is_empty(),
+            "e.{selector} returned {} items",
+            items.len()
+        );
+    }
+    c.finish();
+}
+
+#[test]
 fn closure_hints_and_incomplete_receiver_completions() {
     let Some(binary) = stage2() else { return };
     let mut c = Client::defaults(&binary);

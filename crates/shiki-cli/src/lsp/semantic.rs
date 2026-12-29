@@ -1060,7 +1060,7 @@ impl Analysis {
                 // An unknown receiver offers every builtin method, so a
                 // nonempty list alone does not indicate successful repair.
                 if let Some(original) = original
-                    && (!resolved || items.is_empty() || original.receiver_type(end).is_some())
+                    && (!resolved || original.receiver_type(end).is_some())
                 {
                     let before = original.completion_items(text, at, snippets, None);
                     if !resolved || before.keys().any(|k| !items.contains_key(k)) {
