@@ -1482,7 +1482,7 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     };
     // `show` prints these by kind, not by their private fields.
     if (matches!(name, "WgMap" | "WgSet" | "WgEnumSet" | "WgU64") && fields.len() == 1
-        || name == "WgEnumMap" && fields.len() == 2
+        || matches!(name, "WgEnumMap" | "WgI128" | "WgU128") && fields.len() == 2
         || name == "WgDeque" && matches!(fields.as_slice(), [root] if root.item.name == "root")
         || name == "WgKeyHeap" && fields.len() == 3
         || name == "WgIter")

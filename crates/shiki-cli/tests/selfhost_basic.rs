@@ -622,19 +622,86 @@ fn a_blanket_impl_without_a_bound_is_a_syntax_error() {
 }
 
 #[test]
+fn native_and_jit_wide_integers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = include_str!("fixtures/native_basic/wide.shiki");
+    fs::write(dir.join("wide.shiki"), source).unwrap();
+    let expected = interpreter(dir, "wide", &[]);
+    assert!(expected.status.success(), "{expected:?}");
+    let exe = build(dir, "wide");
+    same(
+        "native",
+        &run(Command::new(exe).current_dir(dir)),
+        &expected,
+    );
+    let jit = run(Command::new(compiler()).current_dir(dir).args([
+        "run",
+        "wide.shiki",
+        "--target",
+        "jit",
+    ]));
+    same("jit", &jit, &expected);
+}
+
+/// A multibyte prefix distinguishes byte offsets from character offsets.
+/// Compare the whole diagnostic, including the end of the operator expression.
+#[test]
+fn native_and_jit_wide_trap_spans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (expr, code) in [
+        ("U128.MAX + 1u128", "SHK-R001"),
+        ("0u128 - 1u128", "SHK-R001"),
+        ("I128.MAX + 1i128", "SHK-R001"),
+        ("I128.MIN - 1i128", "SHK-R001"),
+        ("-I128.MIN", "SHK-R001"),
+        ("I128.MIN / -1i128", "SHK-R001"),
+        ("I128.MIN % -1i128", "SHK-R001"),
+        ("U128.MAX * 2u128", "SHK-R001"),
+        ("I128.MIN * -1i128", "SHK-R001"),
+        ("1u128 / 0u128", "SHK-R002"),
+        ("1i128 % 0i128", "SHK-R002"),
+        ("1u128 << 128u128", "SHK-R001"),
+        ("1i128 >> -1i128", "SHK-R001"),
+        ("1u128 >> 18446744073709551616u128", "SHK-R001"),
+    ] {
+        let source =
+            format!("fn main() effects {{ Console }} {{\n  // 数\n  println({expr})\n}}\n");
+        fs::write(dir.join("trap.shiki"), &source).unwrap();
+        let args = ["run", "trap.shiki", "--format", "json"];
+        let expected = run(Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .args(args));
+        let diagnostic: serde_json::Value = serde_json::from_slice(&expected.stderr).unwrap();
+        let start = source.find(expr).unwrap();
+        assert_eq!(diagnostic["span"]["startByte"], start, "{expr}");
+        assert_eq!(diagnostic["span"]["endByte"], start + expr.len(), "{expr}");
+        assert_eq!(diagnostic["code"], code, "{expr}");
+        for target in ["native", "jit"] {
+            let output = run(Command::new(compiler())
+                .current_dir(dir)
+                .args(args)
+                .args(["--target", target]));
+            same(&format!("{target}: {expr}"), &output, &expected);
+        }
+    }
+}
+
+#[test]
 fn a_refusal_keeps_the_earlier_executable() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(
-        dir.join("wide.shiki"),
-        "fn main() effects { Console } {\n  let x: I128 = 5i128\n  println(x)\n}\n",
+        dir.join("gradient.shiki"),
+        "fn main() effects { Console } {\n  println(1.0.stop_gradient())\n}\n",
     )
     .unwrap();
     for pipeline in ["core", "auto"] {
-        let (o, trace) = refused(dir, "wide.shiki", pipeline, "");
+        let (o, trace) = refused(dir, "gradient.shiki", pipeline, "");
         let found = text(&o.stderr);
         assert!(
-            found.starts_with("wide.shiki:2:17: error[SHK-B001]"),
+            found.starts_with("gradient.shiki:2:11: error[SHK-B001]"),
             "{pipeline}: {found}"
         );
         assert!(

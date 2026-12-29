@@ -187,6 +187,35 @@ static Slot logical_field(Slot v, size_t i) {
   }
 }
 
+// Reverse the order bias on unsigned words. Divide the magnitude in
+// base 2^32 so printing (including inside aggregates) needs no __int128.
+static void put_wide(Slot v, int is_signed, Sink *file) {
+  uint64_t hi = logical_field(v, 0).word, lo = logical_field(v, 1).word;
+  lo ^= UINT64_C(1) << 63;
+  if (!is_signed) hi ^= UINT64_C(1) << 63;
+  else if (hi >> 63) {
+    put_byte('-', file);
+    lo = ~lo + 1;
+    hi = ~hi + (lo == 0);
+  }
+  uint32_t limbs[] = {(uint32_t)(hi >> 32), (uint32_t)hi, (uint32_t)(lo >> 32), (uint32_t)lo};
+  char buf[39];
+  size_t start = sizeof buf;
+  uint32_t more;
+  do {
+    uint64_t rem = 0;
+    more = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      uint64_t n = (rem << 32) | limbs[i];
+      limbs[i] = (uint32_t)(n / 10);
+      more |= limbs[i];
+      rem = n % 10;
+    }
+    buf[--start] = (char)('0' + rem);
+  } while (more);
+  write_bytes(file, buf + start, sizeof buf - start);
+}
+
 // The facade stores decimal text, or a Bytes field for BigInt. Int-sized
 // BigInts are ASCII and need no linked provider just to print a value.
 static int show_exact(Sink *file, Slot field) {
@@ -289,6 +318,13 @@ static int show(Sink *file, Slot root) {
         // A heap keeps its best item last, and displays it first.
         c->back = 1;
         c->v = logical_field(v, v.u.len - 1);
+        continue;
+      }
+      const char *name = display_name(v.owner);
+      if (v.u.len == 2 && (!strcmp(name, "@WgU128") || !strcmp(name, "@WgI128"))) {
+        put_wide(v, !strcmp(name, "@WgI128"), file);
+        if (!top) break;
+        --top;
         continue;
       }
       // The word of a U64 is stored with its top bit flipped.
