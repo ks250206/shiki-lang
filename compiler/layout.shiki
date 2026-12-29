@@ -183,7 +183,7 @@ pub fn endian(text: String) -> Bool {
   text != base(text) && ["U16", "U32", "U64", "I16", "I32", "I64"].contains(base(text))
 }
 
-fn packet(input: Gen, sizes: Map[String, Int]) -> Result[(Gen, Int), lexer.Diagnostic] {
+fn packet(input: Gen, sizes: Map[String, Int], inline_bits: Bool) -> Result[(Gen, Int), lexer.Diagnostic] {
   let mut g = input
   let mut slots: Array[Slot] = []
   let mut run = 0
@@ -211,9 +211,10 @@ fn packet(input: Gen, sizes: Map[String, Int]) -> Result[(Gen, Int), lexer.Diagn
     }
     let big = text.ends_with("Be")
     slots = slots.push(Slot { key, ty, count, big, nested })
-    // Inline bitfield bytes into the current run. from_bits below still
-    // checks unused bits after the packet has validated every byte.
-    if let Some(bits) = g.out.bitfields.get(ty) {
+    // Keep the standalone syntax tree identical to the seed. Linked
+    // packages inline bitfield bytes into the current run. After validating
+    // all packet bytes, from_bits still checks the unused bits.
+    if let Some(bits) = g.out.bitfields.get(ty) && inline_bits {
       let word = base(bits.backing)
       for k in 0..<count {
         g = g.field(key, ty).method("to_bits", ty, word, 0)
@@ -258,7 +259,7 @@ fn packet(input: Gen, sizes: Map[String, Int]) -> Result[(Gen, Int), lexer.Diagn
   let mut flags: Array[(String, Int)] = []
   for slot in slots {
     let ty = slot.ty
-    if let Some(bits) = g.out.bitfields.get(ty) {
+    if let Some(bits) = g.out.bitfields.get(ty) && inline_bits {
       g = pack(g, base(bits.backing), bits.backing.ends_with("Be"), offset, slot.count)
       g = g.invoke(ty + "@from_bits", "Result[" + ty + "]").push(ExprKind.Try, ty, 1)
     } else if slot.nested {
@@ -453,7 +454,7 @@ fn builtin(n: Name, declared: Array[String]) -> Result[Unit, lexer.Diagnostic] {
   Ok(())
 }
 
-pub fn expand(declared: Array[String], structs: Array[ast.Struct], arena: Array[Expr], tokens: Array[lexer.Token]) -> Result[Output, lexer.Diagnostic] {
+pub fn expand(declared: Array[String], structs: Array[ast.Struct], arena: Array[Expr], tokens: Array[lexer.Token], inline_bits: Bool) -> Result[Output, lexer.Diagnostic] {
   let mut out = Output { bitfields: Map.new(), arena, functions: [], impls: [], origins: [] }
   let mut next = 2147483648
   let mut sizes: Map[String, Int] = Map.new()
@@ -467,7 +468,7 @@ pub fn expand(declared: Array[String], structs: Array[ast.Struct], arena: Array[
           if let TypeKind.Named(n, args) = field.ty.kind { if args.is_empty() { builtin(n, declared)? } }
         }
         let initial = Gen { owner, next, tags: Map.new(), methods: [], stack: [], out }
-        let (g, count) = if attr.name.text == "packet" { packet(initial, sizes)? } else { bitfield(initial, attr, tokens)? }
+        let (g, count) = if attr.name.text == "packet" { packet(initial, sizes, inline_bits)? } else { bitfield(initial, attr, tokens)? }
         // Generated signatures also mention built-ins not written by the author.
         for key in ["Array", "Int", "Result", "String"] {
           let needed = if key == "Result" || key == "String" { g.tags.contains_key("type " + g.result_type()) } else { g.tags.contains_key("type " + BYTES) || key == "Int" && g.tags.contains_key("type Int") }

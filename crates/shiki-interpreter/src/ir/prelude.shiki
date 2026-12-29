@@ -767,14 +767,17 @@ pub fn result_is_err[T, E](r: Result[T, E]) -> Bool { match r { Ok(_) => false, 
 pub fn result_ok[T, E](r: Result[T, E]) -> Option[T] { match r { Ok(x) => Some(x), Err(_) => None } }
 pub fn result_err[T, E](r: Result[T, E]) -> Option[E] { match r { Ok(_) => None, Err(e) => Some(e) } }
 
+// Reconstruct the Err for the diagnostic only in the failing call. Its
+// text does not depend on the absent success type.
+fn unwrap_message[E](e: E) -> String {
+  let failed: Result[Unit, E] = Err(e)
+  "SHK-R003 called unwrap on " + preview(intrinsic_value_text(failed))
+}
+
 pub fn result_unwrap[T, E](r: Result[T, E]) -> WgOr[T] {
   match r {
     Ok(x) => WgOk(x),
-    // Keep formatting on the cold arm so successful calls need only the payload.
-    Err(e) => {
-      let failed: Result[T, E] = Err(e)
-      WgFail("SHK-R003 called unwrap on " + preview(intrinsic_value_text(failed)))
-    },
+    Err(e) => WgFail(unwrap_message(e)),
   }
 }
 

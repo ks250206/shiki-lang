@@ -532,6 +532,18 @@ fn field_wrapper_and_prefix_spread_keep_snapshots() {
     let code = compare(
         tmp.path(),
         r#"struct Buf { xs: Array[Int] }
+struct Log { lines: Array[Int], total: Int }
+fn add(log: Log, n: Int) -> Log {
+  let Log { lines, total } = log
+  let mut lines = lines
+  lines = lines.push(n)
+  Log { lines, total: total + n }
+}
+pub fn logged(n: Int) -> Int {
+  let mut log = Log { lines: [], total: 0 }
+  for i in 0..<n { log = add(log, i) }
+  log.lines.len() + log.total
+}
 fn append(xs: Array[Int], x: Int) -> Array[Int] { xs.push(x) }
 fn four(xs: Array[Int], i: Int) -> Array[Int] { [..xs, i, i, i, i] }
 fn sixteen(xs: Array[Int], i: Int) -> Array[Int] { [..xs, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i] }
@@ -566,7 +578,13 @@ fn main() effects { Console } {
     b = Buf { xs: b.xs.push(i) }
     a = append(a, i)
   }
-  println((saved, fields, copies, work(10)))
+  let mut log = Log { lines: [9], total: 9 }
+  let mut logs: Array[Log] = []
+  for i in 0..<5 {
+    logs = logs.push(log)
+    log = add(log, i)
+  }
+  println((saved, fields, copies, work(10), logs, log, logged(10)))
 }"#,
         None,
     );
@@ -584,8 +602,9 @@ export { sizes };
             "--input-type=module",
             "-e",
             r#"import assert from 'node:assert/strict';
-import {work,shared,sizes} from './checked.mjs';
+import {work,shared,logged,sizes} from './checked.mjs';
 assert.equal(work(8000n),32000n);
+assert.equal(logged(8000n),32004000n);
 assert.deepEqual(sizes, []);
 assert.equal(shared(20000n),60040n);
 assert.deepEqual(sizes, [20004, 20016]);"#,

@@ -1346,7 +1346,7 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   let private = core_opt.scalar_calls(core, disabled, fn(name: String) {
     exports.contains(name) || name.starts_with("<prelude>::") || core_opt.barrier(name)
   })?
-  let p = core_opt.optimize_with_exports(private, disabled, exports)?
+  let p = core_opt.optimize_with_exports(core_opt.js_record_builders(private, disabled), disabled, exports)?
   let m = match emit(pkg, p, wasm_opt.tuning(disabled)) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),

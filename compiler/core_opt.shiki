@@ -524,11 +524,55 @@ fn inline_leaves(p: Program, f: Function, only: Set[Int], room: Int) -> Function
   if aliases.is_empty() { f } else { compact(Function { blocks, ..f }, aliases, Map.new()) }
 }
 
+// Expose small record builders to loop_records and the JS array growth
+// analysis. In particular, destructuring can introduce a forwarding block
+// between the field read and the push. Inlining transfers no ownership:
+// aliases and snapshots still participate in the ordinary web analysis.
+pub fn js_record_builders(p: Program, spec: String) -> Program {
+  let skip = disabled(spec).unwrap_or(Set.new())
+  if skip.contains("inline") || skip.contains("escape-analysis") || skip.contains("array-growth") {
+    return p
+  }
+  let mut builders: Set[Int] = Set.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.signature.params.is_empty() || f.signature.params[0].ty != f.signature.result || !matches_adt(f.signature.result) || size(f) > 24 { continue }
+    let mut push = false
+    let mut record = false
+    let mut simple = true
+    for b in f.blocks {
+      for i in b.instructions {
+        match i.op {
+          Op.Push(_, _) => { push = true },
+          Op.Record(_) => { if i.result.ty == f.signature.result { record = true } },
+          Op.Field(_, _) | Op.Literal(_) | Op.CheckedAdd(_, _) | Op.CheckedSub(_, _) | Op.CheckedMul(_, _) => {},
+          _ => { simple = false },
+        }
+      }
+      match b.terminator.unwrap().kind { Exit.Jump(_) | Exit.Return(_) => {}, _ => { simple = false }, }
+    }
+    if push && record && simple { builders = builders.insert(id) }
+  }
+  if builders.is_empty() {
+    return p
+  }
+  let used = referenced(p)
+  let mut room = MODULE
+  let mut functions = p.functions
+  for (id, f) in p.functions.iter().enumerate() {
+    if room <= 0 { break }
+    if !plain(f) || used.contains(id) { continue }
+    let expanded = inline_small(p, f, room, used, builders)
+    room -= size(expanded) - size(f)
+    functions[id] = expanded
+  }
+  Program { functions, ..p }
+}
+
 // A small direct Result producer and its consumer can be separated by
 // several return joins. Clone only pure, unwind-free bodies. The existing
 // root analysis excludes recursive call paths and the module budget caps
 // total growth. Keep the original definitions and trap positions.
-fn inline_results(p: Program, f: Function, room: Int, used: Set[Int]) -> Function {
+fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Set[Int]) -> Function {
   let mut blocks = f.blocks
   let mut next = size(f)
   let mut left = room.min(96)
@@ -541,17 +585,21 @@ fn inline_results(p: Program, f: Function, room: Int, used: Set[Int]) -> Functio
       if let Op.Call(Callee.Direct(g), args, row) = i.op {
         let callee = p.functions[g]
         let name = callee.signature.item.name
-        let producer = match i.result.ty {
-          ir.Ty.Adt(a, _) => p.adts[a].item.name == "Result",
-          _ => false,
-        }
-        if !producer && name != "<prelude>::result_unwrap_or" && name != "<prelude>::result_unwrap" { continue }
-        // Wasm field_moves follows direct factories, updates and unwraps
-        // to prove these buffers have no surviving aliases. Inlining a
-        // link in that chain forces a full array copy on each update.
-        let result = if producer { i.result.ty } else { callee.signature.params[0].ty }
-        if let ir.Ty.Adt(_, [ir.Ty.Adt(a, _), _]) = result {
-          if ["std.collections::UnionFind", "std.collections::BitSet"].contains(p.adts[a].item.name) { continue }
+        if !builders.is_empty() {
+          if !builders.contains(g) { continue }
+        } else {
+          let producer = match i.result.ty {
+            ir.Ty.Adt(a, _) => p.adts[a].item.name == "Result",
+            _ => false,
+          }
+          if !producer && name != "<prelude>::result_unwrap_or" && name != "<prelude>::result_unwrap" { continue }
+          // Wasm field_moves follows direct factories, updates and unwraps
+          // to prove these buffers have no surviving aliases. Inlining a
+          // link in that chain forces a full array copy on each update.
+          let result = if producer { i.result.ty } else { callee.signature.params[0].ty }
+          if let ir.Ty.Adt(_, [ir.Ty.Adt(a, _), _]) = result {
+            if ["std.collections::UnionFind", "std.collections::BitSet"].contains(p.adts[a].item.name) { continue }
+          }
         }
         if used.contains(g) { continue }
         if row != ir.pure() || !plain(callee) || callee.signature.row != ir.pure() || barrier(name) || callee.blocks.is_empty() || callee.blocks.len() > 12 || size(callee) > left || size(callee) > 48 { continue }
@@ -604,6 +652,9 @@ fn inline_results(p: Program, f: Function, room: Int, used: Set[Int]) -> Functio
     return f
   }
   let out = unreachable_blocks(compact(Function { blocks, ..f }, Map.new(), Map.new()))
+  if !builders.is_empty() {
+    return out
+  }
   // Strip dead Result and WgOr shells now. The normal escape pass
   // can then split records previously referenced by those shells.
   scalarize(thread_results(out), p.adts, true)
@@ -1868,7 +1919,7 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
       for (id, f) in p.functions.iter().enumerate() {
         let next = if f.blocks.is_empty() { f } else { match pass {
           "inline" if plain(f) && !used.contains(id) => {
-            let expanded = if p.wasm && !skip.contains("escape-analysis") { inline_results(p, f, room, used) } else { f }
+            let expanded = if p.wasm && !skip.contains("escape-analysis") { inline_small(p, f, room, used, Set.new()) } else { f }
             let grown = inline_leaves(p, expanded, Set.new(), room - (size(expanded) - size(f)))
             if p.wasm { room += size(f) - size(grown) }
             grown

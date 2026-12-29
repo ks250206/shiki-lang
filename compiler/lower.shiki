@@ -11539,7 +11539,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // A conversion whose Option escapes must still return None outside
     // the representable range. Only the method on Int has this carrier.
     ExprKind.Method(n) if c.len() == 1 && n.text.starts_with("to_") && (cx.p.table.language.narrow_integers || cx.p.table.wasm) && !cx.p.table.library && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
-      if let types.Ty.TyOption(types.Ty.TyFixed(w)) = inferred(cx, id)? && n.text == "to_" + w.to_lower() && inferred(cx, c[0])? == types.Ty.TyInt {
+      let int = types.Ty.TyInt
+      if let types.Ty.TyOption(types.Ty.TyFixed(w)) = inferred(cx, id)? && n.text == "to_" + w.to_lower() && inferred(cx, c[0])? == int {
         if let Some((lo, hi, _)) = shapes.limits(w) {
           let (s, x) = expr(cx, initial, c[0])?
           if s.current < 0 {

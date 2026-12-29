@@ -179,7 +179,9 @@ impl<'a> Snapshot<'a> {
                 } else {
                     first.span.start
                 };
-                edits.insert(0, (pos, pos, format!("import {module}\n")));
+                // A later rewrite (e.g. default arguments) can also map
+                // dbg! sites. Never shift their physical line numbers.
+                edits.insert(0, (pos, pos, format!("import {module}; ")));
             }
             files[file].1 = apply(file, std::mem::take(edits))?;
         }

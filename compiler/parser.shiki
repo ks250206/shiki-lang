@@ -6761,7 +6761,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
   for (alias, path) in implicit {
     imports = imports.push(ast.Import { path, alias: Name { text: alias, span: Span { start: 0, end: 0 } }, names: [], visibility: Visibility.Private })
   }
-  let layouts = layout.expand(declared, structs, arena, p.ts)?
+  let layouts = layout.expand(declared, structs, arena, p.ts, !standalone)?
   arena = layouts.arena
   functions = functions.concat(layouts.functions)
   impls = layouts.impls.concat(impls)
