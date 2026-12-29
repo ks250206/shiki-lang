@@ -23,7 +23,19 @@ typedef struct {
   double x, y;
   int64_t b;
 } AdReplay;
+// First-order matrix products keep one adjoint per output. Copy the
+// primals and parent indices together so the operands can go out of scope.
+typedef struct {
+  double value;
+  U parent;
+} AdLane;
+typedef struct AdProduct {
+  struct AdProduct *next;
+  size_t end, rows, inner, cols;
+  AdLane lanes[];
+} AdProduct;
 struct AdTape {
+  AdProduct *products;
   Frame *owner;
   void *nodes;
   size_t n, inputs, capacity;
@@ -41,6 +53,11 @@ static const char ad_unsupported[] =
     "unsupported operation on a differentiated F64; use stop_gradient() to detach";
 
 static void ad_free(Frame *f, struct AdTape *t) {
+  while (t->products) {
+    AdProduct *product = t->products;
+    t->products = product->next;
+    free(product);
+  }
   while (t->children) {
     struct AdTape *child = t->children;
     t->children = child->next;
@@ -539,6 +556,34 @@ static const char *ad_pullback(struct AdTape *t) {
   return NULL;
 }
 
+// Match the scalar tape's traversal exactly: increasing output index,
+// decreasing inner index, left parent before right (including A == B).
+static const char *ad_product_reverse(struct AdTape *t, const AdProduct *p) {
+  const AdLane *right = p->lanes + p->rows * p->inner;
+  for (size_t i = 0; i < p->rows * p->cols; ++i) {
+    const AdNode *g = ad_node(t, p->end - i);
+    if (!g->reachable) continue;
+    const AdLane *row = p->lanes + (i / p->cols) * p->inner;
+    const AdLane *col = right + (i % p->cols) * p->inner;
+    for (size_t k = p->inner; k-- > 0;) {
+      AdLane a = row[k], b = col[k];
+      if (a.parent) {
+        AdNode *x = ad_node(t, a.parent);
+        x->reachable = 1;
+        x->adjoint += g->adjoint * b.value;
+        if (!isfinite(x->adjoint)) return ad_nonfinite;
+      }
+      if (b.parent) {
+        AdNode *x = ad_node(t, b.parent);
+        x->reachable = 1;
+        x->adjoint += g->adjoint * a.value;
+        if (!isfinite(x->adjoint)) return ad_nonfinite;
+      }
+    }
+  }
+  return NULL;
+}
+
 static const char *ad_reverse(struct AdTape *t, int second, double seed) {
   AdHvpNode *hvp = second ? t->nodes : NULL;
   if (!t->root) return NULL;
@@ -546,7 +591,15 @@ static const char *ad_reverse(struct AdTape *t, int second, double seed) {
   ad_node(t, t->root)->adjoint = 1;
   if (hvp) hvp[t->root].second = seed;
   struct AdTape *child = t->children;
+  AdProduct *product = t->products;
   for (size_t k = t->n; k > t->inputs; k--) {
+    if (product && k == product->end) {
+      const char *bad = ad_product_reverse(t, product);
+      if (bad) return bad;
+      k -= product->rows * product->cols - 1;
+      product = product->next;
+      continue;
+    }
     if (child && k == child->offset + ad_outputs(child)) {
       const char *bad = ad_pullback(child);
       if (bad) return bad;
@@ -1050,6 +1103,63 @@ static U ad_reduce(Context *ctx, Frame *f, const Site *s, U kind, Slot a,
   return 0;
 }
 
+// A fully tracked operand makes every output active. Leave partially
+// tracked products, nested differentiation and HVP on the scalar path.
+static int ad_all_tracked(Slot a) {
+  if (real_storage(a)) return 0;
+  for (size_t i = 0; i < a.u.len; ++i)
+    if (!logical_field(a, i).inner) return 0;
+  return 1;
+}
+
+static U ad_product(Context *ctx, Frame *f, const Site *s, const char *name,
+                    size_t rows, size_t inner, size_t cols, Slot a, Slot b,
+                    Slot *out) {
+  struct AdTape *t = f->chunk->tape;
+  size_t count = rows * cols, saved = a.u.len + b.u.len;
+  if (!ad_reserve(f, t, count)) return report(ctx, s, 7, "allocation failed");
+  AdProduct *p = rt_malloc(f->counts, sizeof(*p) + saved * sizeof(AdLane));
+  if (!p) return report(ctx, s, 7, "allocation failed");
+  Header *h = allocate(f, count, sizeof(Slot));
+  if (!h) {
+    free(p);
+    return report(ctx, s, 7, "allocation failed");
+  }
+  memset(ad_node(t, t->n + 1), 0, count * sizeof(AdNode));
+  t->n += count;
+  t->saved += saved;
+  *p = (AdProduct){t->products, t->n, rows, inner, cols};
+  t->products = p;
+  int format = tensor_format(name);
+  // Pack B transposed once so both passes walk two contiguous vectors.
+  AdLane *right = p->lanes + a.u.len;
+  for (size_t i = 0; i < a.u.len; ++i) {
+    Slot x = logical_field(a, i);
+    p->lanes[i] = (AdLane){ad_float(x), x.inner};
+  }
+  for (size_t i = 0; i < b.u.len; ++i) {
+    Slot x = logical_field(b, i);
+    right[(i % cols) * inner + i / cols] = (AdLane){ad_float(x), x.inner};
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const AdLane *row = p->lanes + (i / cols) * inner;
+    const AdLane *col = right + (i % cols) * inner;
+    double value = 0;
+    for (size_t k = 0; k < inner; ++k)
+      value += row[k].value * col[k].value;
+    Slot z = ad_real(value);
+    ad_round_lane(&z, format);
+    if (!isfinite(ad_float(z))) t->error = ad_nonfinite;
+    z.inner = (U)(p->end - i);
+    h->fields[i] = z;
+  }
+  h->depth = 1;
+  h->len = count;
+  *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
+                .ptr = h->fields, .u.len = count};
+  return 0;
+}
+
 static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
                    const char *name, size_t count, size_t cols,
                    Slot a, Slot b, Slot *out) {
@@ -1057,7 +1167,15 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
   if (kind == TENSOR_MATMUL || kind == TENSOR_TRANSPOSE)
     tensor_axes((const char *)(intptr_t)a.word, axes);
   int format = tensor_format(name);
-  int narrow = format == REAL_F32, packed = !f->chunk->tape;
+  struct AdTape *t = f->chunk->tape;
+  // Budget output IDs and saved operands separately, as in the interpreter.
+  // Fall back for skinny products that can still fit on the scalar tape.
+  if (kind == TENSOR_MATMUL && t && !t->parent && t->mode != 3 && !t->error &&
+      count && axes[1] && t->n - t->inputs + count <= 262144 &&
+      t->saved + a.u.len + b.u.len <= 1048576 &&
+      (ad_all_tracked(a) || ad_all_tracked(b)))
+    return ad_product(ctx, f, s, name, axes[0], axes[1], cols, a, b, out);
+  int narrow = format == REAL_F32, packed = !t;
   int tracked = 0, nonfinite = 0;
   Header *h = allocate(f, count, packed ? (narrow ? 4 : 8) : sizeof(Slot));
   if (!h) return report(ctx, s, 7, "allocation failed");
