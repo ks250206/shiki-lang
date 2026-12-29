@@ -24,7 +24,7 @@ static Slot make_row(Frame *f, int64_t x, Slot y) {
   const U ids[] = {0, 1};
   Slot fields[] = {{.kind = INTEGER, .word = x}, y};
   assert(typed_desc(&d, "Row", fields, ids, 2));
-  Header *h = allocate_typed(f, d, NULL);
+  Header *h = allocate_shape(f, &d, NULL);
   assert(h);
   pack_fields(f, h, fields, ids, NULL);
   h->depth = depth(y) + 1;

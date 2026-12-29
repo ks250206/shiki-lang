@@ -307,7 +307,7 @@ fn entry_tests(src: &str, rename: &[(&str, &str)]) -> (usize, usize) {
 }
 
 #[test]
-fn an_entry_test_is_shared_only_in_a_straight_line_region() {
+fn an_entry_test_is_shared_in_a_straight_line_region_or_by_a_loop() {
     let leaf = "x = leaf(x, 1)\n";
     for (name, body, want) in [
         ("first", leaf.to_owned(), (1, 0)),
@@ -337,10 +337,11 @@ fn an_entry_test_is_shared_only_in_a_straight_line_region() {
             format!("{leaf}{leaf} if x > n {{ {leaf} }} else {{ {leaf}{leaf} }}\n {leaf}{leaf}"),
             (4, 3),
         ),
+        // One test at the entry of the function, for all of its checks.
         (
             "back edge",
             format!("{leaf} while x < n {{ {leaf}{leaf} x += 40 }}\n {leaf}{leaf}"),
-            (3, 2),
+            (0, 5),
         ),
     ] {
         let src = format!(

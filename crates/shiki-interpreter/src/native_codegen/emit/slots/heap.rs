@@ -787,6 +787,8 @@ impl<M: Module> Slots<'_, '_, M> {
             return Ok(());
         }
         let args = ir::seq::operands(&inst.op);
+        // Only the runtime path needs the operands and the result in Slots.
+        let update = self.dense_update(inst, step);
         self.stage(&args)?;
         let code = self.value(p, inst, step, repr, args.clone())?;
         self.check(code, failure);
@@ -804,6 +806,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.helper("shiki_rt_release", &[self.counts, owner]);
                 self.forget(v);
             }
+        }
+        if let Some(join) = update {
+            self.body.b.ins().jump(join, &[]);
+            self.body.b.switch_to_block(join);
         }
         Ok(())
     }

@@ -549,6 +549,69 @@ fn main() effects { Console } {
     assert_eq!(calls, 3, "{calls}\n{}", new.clif);
 }
 
+/// A direct function writes an array that only it owns in place. A shared
+/// array and growth still take the runtime path, and a failing index still
+/// reports its own position.
+#[test]
+fn updates_of_owned_arrays_need_no_runtime_call() {
+    let walk = |more: &str, extra: &str| {
+        format!(
+            r#"
+fn ints(mut a: Array[Int], i: Int) -> Array[Int] {{
+  if i >= a.len() {{ a }} else {{
+    let mut b = ints(a, i + 1)
+    b[i] = b[i] * 2 + 1
+    b
+  }}
+}}
+fn reals(mut a: Array[F64], i: Int) -> Array[F64] {{
+  if i < 0 {{ a }} else {{ a[i] = a[i] / 4.0; reals(a, i - 1) }}
+}}
+fn flags(mut a: Array[Bool], i: Int, on: Bool) -> Array[Bool] {{
+  if i < 0 {{ a }} else {{ a[i] = on; flags(a, i - 1, !on) }}
+}}
+fn grow(mut a: Array[Int], n: Int) -> Array[Int] {{
+  if n == 0 {{ a }} else {{ a = a.push(n); grow(a, n - 1) }}
+}}
+fn keep(mut a: Array[Int], n: Int) -> Array[Int] {{
+  if n == 0 {{ a }} else {{
+    let old = a
+    a[n] = n * 100
+    let mut b = keep(a, n - 1)
+    b[0] = b[0] + old[n]
+    b
+  }}
+}}
+fn main() effects {{ Console }} {{
+  let kept = [1, 2, 3, 4, 5]
+  let a = ints(kept, 0)
+  println(a)
+  println(kept)
+  println(reals([1.0, -0.0, 6.0], 2))
+  println(flags([false, false, false, false], 3, true))
+  println(grow([], 9))
+  println(keep(kept, 4))
+  println(kept)
+  println(ints([{more}1], 0)[0])
+{extra}}}
+"#
+        )
+    };
+    let (new, old) = differential(&walk("", ""));
+    assert!(new.result.is_ok());
+    for name in ["ints", "reals", "flags", "grow", "keep"] {
+        assert!(new.of(name).composite, "{name}: {:?}", new.of(name));
+        assert!(!old.of(name).composite, "{name}");
+    }
+    // Two elements more are two updates more, which the runtime does not see.
+    let calls = |r: &Run| r.counts.opcode_count;
+    let (more, _) = differential(&walk("8, 9, ", ""));
+    assert_eq!(calls(&more), calls(&new));
+    assert_eq!(more.counts.alloc_count, new.counts.alloc_count);
+    let (bad, _) = differential(&walk("", "  println(reals([1.0], 1))\n"));
+    assert_eq!(bad.result.unwrap_err().code, "SHK-R007");
+}
+
 #[test]
 fn depth_limit_and_backtrace_match() {
     let src = r#"

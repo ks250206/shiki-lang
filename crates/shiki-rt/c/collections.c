@@ -1021,33 +1021,29 @@ static void pin_row(Frame *f, const Desc *d, const void *p) {
 // A row returned by Index may outlive, or be written back into, its source.
 // Copy the payload only, excluding stride padding and cached dynamic depth.
 static int detach_row(Frame *f, Slot *out, Slot row) {
-  Desc d = *row.owner->desc;
-  if (enum_rows(&d)) {
-    const char *entry = enum_case(d.name, (size_t)row.word);
-    d.storage = TYPED;
-    d.arity = (uint8_t)*entry;
-    memcpy(d.kinds, entry + 1, 7);
-    d.kinds[7] = ENUM_ROW;
-    d.stride = (uint16_t)(d.arity ? 8 * d.arity : 8);
-    Header *h = allocate_typed(f, d, NULL);
+  const Desc *d = row.owner->desc;
+  if (enum_rows(d)) {
+    const char *entry = enum_case(d->name, (size_t)row.word);
+    size_t arity = (uint8_t)*entry;
+    Header *h = allocate_row(f, d, arity ? 8 * arity : 8, 1);
     if (!h) return 0;
-    h->depth = 1;
+    h->desc->arity = (uint8_t)arity;
+    memcpy(h->desc->kinds, entry + 1, 7);
+    h->desc->kinds[7] = ENUM_ROW;
     h->tag = (U)row.word;
-    h->len = d.arity;
-    if (d.arity) rt_copy(f->counts, h->fields, row.ptr, d.arity * 8);
+    h->len = arity;
+    if (arity) rt_copy(f->counts, h->fields, row.ptr, arity * 8);
     *out = (Slot){.kind = VARIANT, .word = row.word, .owner = h,
-                  .ptr = h->fields, .u.len = d.arity};
+                  .ptr = h->fields, .u.len = arity};
     return 1;
   }
-  d.storage = TYPED;
-  d.stride = 0;
-  for (size_t j = 0; j < d.arity; ++j) d.stride += (uint16_t)field_size(d.kinds[j]);
-  Header *h = allocate_typed(f, d, NULL);
+  size_t stride = 0;
+  for (size_t j = 0; j < d->arity; ++j) stride += field_size(d->kinds[j]);
+  Header *h = allocate_row(f, d, stride, depth(row));
   if (!h) return 0;
-  h->depth = depth(row);
-  h->len = d.arity;
-  rt_copy(f->counts, h->fields, row.ptr, d.stride);
-  pin_row(f, row.owner->desc, row.ptr);
+  h->len = d->arity;
+  rt_copy(f->counts, h->fields, row.ptr, stride);
+  pin_row(f, d, row.ptr);
   *out = (Slot){.kind = row.kind, .ptr = h->fields, .owner = h, .u.len = h->len};
   return 1;
 }

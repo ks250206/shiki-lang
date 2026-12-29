@@ -10,6 +10,7 @@ use crate::native_codegen::jit::Counts;
 use abi::Action;
 use cranelift_module::FuncOrDataId;
 
+mod chunks;
 mod direct;
 mod early;
 mod flow;
@@ -168,6 +169,26 @@ fn straight_line(f: &Function) -> BTreeSet<usize> {
     out
 }
 
+/// The blocks on a cycle, given its closing edges from `control_flow`.
+fn cyclic(f: &Function, polled: &BTreeSet<(usize, usize)>) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    if polled.is_empty() {
+        return out;
+    }
+    let preds = crate::ir::opt::bounds::predecessors(f);
+    for &(latch, header) in polled {
+        let mut seen = BTreeSet::from([header]);
+        let mut work = vec![latch];
+        while let Some(b) = work.pop() {
+            if seen.insert(b) {
+                work.extend(&preds[b]);
+            }
+        }
+        out.extend(seen);
+    }
+    out
+}
+
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     stage_row: bool,
@@ -218,6 +239,8 @@ struct Slots<'a, 'b, M> {
     elided: (usize, usize),
     /// The entry test that still holds at this point.
     entry: Option<SharedEntry>,
+    /// The entry tests of the whole activation, see [`Slots::entry_tests`].
+    tests: BTreeMap<usize, Value>,
 }
 impl Runtime {
     fn indirect(&self, n: usize, ordinary: FuncId) -> Option<FuncId> {
@@ -474,17 +497,51 @@ impl<M: Module> Slots<'_, '_, M> {
         b.switch_to_block(done);
     }
 
-    fn poll(&mut self, failure: Block) -> Result<(), Error> {
-        let id = match self.body.rt.poll {
-            Some(id) => id,
-            None => *self
-                .body
-                .rt
-                .poll
-                .insert(import(self.body.m, "shiki_rt_poll")?),
+    /// Evaluate the entry test of each `NativeCallCheck` once per activation,
+    /// if a loop would repeat one. A test only asks whether the context has a
+    /// published limit above the current depth. The root of the call stack
+    /// publishes the limit, and it stays until that root returns. The depth
+    /// returns to its value after every call, whether that fails or not. Tail
+    /// jumps are the exception, so the caller excludes them. The key is the
+    /// number of inlined calls around the check, each of which adds a level.
+    ///
+    /// As with [`SharedEntry`], the test selects the path of a check and never
+    /// replaces one. Without a limit, every check still enters the runtime.
+    fn entry_tests(&mut self, f: &Function, polled: &BTreeSet<(usize, usize)>) {
+        use shiki_rt::layout::*;
+        let checks = |b: usize| {
+            let mut ops = f.blocks[b].instructions.iter();
+            ops.any(|i| matches!(i.op, Op::NativeCallCheck(_)))
         };
-        let code = self.body.status(id, &[self.body.ctx]);
-        self.check(code, failure);
+        if !cyclic(f, polled).into_iter().any(checks) {
+            return;
+        }
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let depth = b.ins().load(I32, flags, self.body.ctx, DEPTH_OFFSET);
+        let limit = b.ins().load(I32, flags, self.body.ctx, LIMIT_OFFSET);
+        let nested = b.ins().icmp_imm_s(IntCC::NotEqual, depth, 0);
+        let levels = (0..f.blocks.len()).filter(|&b| checks(b));
+        for level in levels.map(|b| f.inline_path(b).len()) {
+            self.tests.entry(level).or_insert_with(|| {
+                let at = b.ins().iadd_imm_s(depth, level as i64);
+                let below = b.ins().icmp(IntCC::UnsignedLessThan, at, limit);
+                let valid = b.ins().band(below, nested);
+                // Keep the outcome in one register. A plain `band` moves
+                // into each test, and then both of its operands stay live.
+                let done = b.create_block();
+                let outcome = b.append_block_param(done, I8);
+                let [yes, no] = [1, 0].map(|v| b.ins().iconst(I8, v));
+                b.ins().brif(valid, done, &[yes.into()], done, &[no.into()]);
+                b.switch_to_block(done);
+                outcome
+            });
+        }
+    }
+
+    fn poll(&mut self, failure: Block) -> Result<(), Error> {
+        let code = self.body.cold_poll()?;
+        self.check_cold(code, failure);
         Ok(())
     }
     fn word(&mut self, v: ValueId, method: u32) -> Value {
@@ -509,14 +566,6 @@ impl<M: Module> Slots<'_, '_, M> {
                 .rt
                 .seq
                 .insert(import(self.body.m, "shiki_rt_seq")?),
-        };
-        let poll_fn = match self.body.rt.poll {
-            Some(id) => id,
-            None => *self
-                .body
-                .rt
-                .poll
-                .insert(import(self.body.m, "shiki_rt_poll")?),
         };
         let ptr = self.body.ptr;
         let align = ptr.bytes().ilog2() as u8;
@@ -605,8 +654,7 @@ impl<M: Module> Slots<'_, '_, M> {
             .brif(need_poll, do_poll, &[], vec_body, &[]);
 
         self.body.b.switch_to_block(do_poll);
-        let ctx = self.body.ctx;
-        let poll_status = self.body.status(poll_fn, &[ctx]);
+        let poll_status = self.body.cold_poll()?;
         self.body
             .b
             .ins()
@@ -690,14 +738,6 @@ impl<M: Module> Slots<'_, '_, M> {
                 .seq
                 .insert(import(self.body.m, "shiki_rt_seq")?),
         };
-        let poll_fn = match self.body.rt.poll {
-            Some(id) => id,
-            None => *self
-                .body
-                .rt
-                .poll
-                .insert(import(self.body.m, "shiki_rt_poll")?),
-        };
         let ptr = self.body.ptr;
         let align = ptr.bytes().ilog2() as u8;
         let len_slot = self.body.b.create_sized_stack_slot(StackSlotData::new(
@@ -775,8 +815,7 @@ impl<M: Module> Slots<'_, '_, M> {
             .brif(need_poll, do_poll, &[], sc_body, &[]);
 
         self.body.b.switch_to_block(do_poll);
-        let ctx = self.body.ctx;
-        let poll_status = self.body.status(poll_fn, &[ctx]);
+        let poll_status = self.body.cold_poll()?;
         self.body
             .b
             .ins()
@@ -832,6 +871,12 @@ impl<M: Module> Slots<'_, '_, M> {
         let ok = b.create_block();
         b.ins().brif(status, fail, &[], ok, &[]);
         b.switch_to_block(ok);
+    }
+    /// The same check on a path which seldom runs.
+    fn check_cold(&mut self, status: Value, fail: Block) {
+        self.check(status, fail);
+        let ok = self.body.b.current_block().unwrap();
+        self.body.b.set_cold_block(ok);
     }
     fn transfer(
         &mut self,
@@ -1689,6 +1734,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         frame,
         exit,
         rt,
+        status_slot: None,
     };
     let one = body.number(1);
     let none = body.number(u32::MAX as usize);
@@ -2114,6 +2160,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         promoted: Default::default(),
         elided: (0, 0),
         entry: None,
+        tests: BTreeMap::new(),
     };
     s.body.b.switch_to_block(ready);
     if let Some(call) = &direct {
@@ -2124,10 +2171,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.reload(id);
         }
     }
+    if entry_depth.is_none() {
+        s.entry_tests(f, &polled);
+    }
     // One budget per activation, shared across nested loops and versions.
     let budget = s.body.b.declare_var(I32);
-    const POLL_INTERVAL: i64 = 64;
-    let interval = s.body.b.ins().iconst(I32, POLL_INTERVAL);
+    let interval = s.body.b.ins().iconst(I32, chunks::POLL_INTERVAL);
     s.body.b.def_var(budget, interval);
     s.body.b.ins().jump(blocks[0], &[]);
     // The Stage 2 user bridge enables dot products. Reserve those headers
@@ -2265,7 +2314,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             );
             continue;
         }
+        // Cold, so that the blocks which split its incoming edges do not sit
+        // in the middle of a loop.
         let failure = s.body.b.create_block();
+        s.body.b.set_cold_block(failure);
         if let Some((op, _)) = adapter {
             use ir::intrinsic::Intrinsic::*;
             let mode = match op {
@@ -2330,7 +2382,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // Every operation drops the entry test, unless it proves below
             // that it can neither call nor change the context.
             let entry = s.entry.take();
-            if active.is_some() && s.promoted_row(inst) {
+            if let Some(version) = active
+                && s.promoted_row(inst, version.counted().is_none(), failure)?
+            {
                 continue;
             }
             s.stage_row = layout.is_none() && s.rc && matches!(inst.op, Op::Record(_))
@@ -2475,7 +2529,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let checked = if let Op::NativeCallCheck(id) = inst.op {
                     // The same name decides in `bridges_c` of startup.c.
                     let ffi = out.frames[id.0].name.starts_with("std.ffi.");
-                    if let Some(shared) = entry.filter(|e| ffi || !e.ffi) {
+                    if let Some(&valid) = s.tests.get(&path.len()) {
+                        out.shared_call_checks += 1;
+                        let b = &mut s.body.b;
+                        let runtime = b.create_block();
+                        b.set_cold_block(runtime);
+                        let done = b.create_block();
+                        b.ins().brif(valid, done, &[], runtime, &[]);
+                        b.switch_to_block(runtime);
+                        Some((done, false))
+                    } else if let Some(shared) = entry.filter(|e| ffi || !e.ffi) {
                         out.shared_call_checks += 1;
                         s.entry = Some(shared);
                         Some((s.cold(shared.slow), false))
@@ -2515,14 +2578,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if let Op::NativeCallCheck(id) = inst.op {
                     // ADR 0422. Even when the text is produced later, a
                     // failed entry still belongs to this exact call span.
-                    let callee = s.body.number(id.0);
-                    let code = s.body.status(s.body.rt.enter, &[ctx, callee]);
-                    s.check(code, failure);
-                    let leave = s
-                        .body
-                        .m
-                        .declare_func_in_func(s.body.rt.leave, s.body.b.func);
-                    s.body.b.ins().call(leave, &[ctx, s.body.frame]);
+                    let code = s.body.cold_check(id.0, logical)?;
+                    s.check_cold(code, failure);
                     let (done, own) = checked.unwrap();
                     if own {
                         let slow = s.body.b.ins().iconst(I8, 1);
@@ -2875,6 +2932,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             flow.leave(&s.synced);
         }
         let mut edges = vec![];
+        let chunk = active
+            .and_then(version::Version::counted)
+            .and_then(|l| l.chunk.as_ref());
         match &t.kind {
             Exit::Return(v) if frameless => {
                 let call = direct.as_ref().unwrap();
@@ -2961,11 +3021,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 then_,
                 else_,
             } => {
-                let cond = s.read(*condition);
                 let a = s.body.b.create_block();
                 let b = s.body.b.create_block();
                 edges.extend([(a, then_, None), (b, else_, None)]);
-                s.body.b.ins().brif(cond, a, &[], b, &[]);
+                if let Some(c) = chunk.filter(|c| c.header == bi) {
+                    s.chunk_test(c, *condition, [a, b], failure)?;
+                } else {
+                    let cond = s.read(*condition);
+                    s.body.b.ins().brif(cond, a, &[], b, &[]);
+                }
             }
             Exit::Switch {
                 value,
@@ -3015,6 +3079,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         });
         for ((start, e, selector), transfer) in edges.into_iter().zip(&bp.exits) {
             s.body.b.switch_to_block(start);
+            // Inside such a copy the counter of the loop counts the polls.
+            let inner = active.is_some_and(|v| v.blocks().contains_key(&e.target.0));
+            let chunked = chunk.is_some() && inner;
+            if let Some(c) = chunk.filter(|_| !inner) {
+                s.close_chunk(c, budget);
+            }
             if matches!(t.kind, Exit::TailJump(_)) {
                 // As a direct call at the original call span: record the
                 // call-site row, then poll, check the logical depth limit
@@ -3033,7 +3103,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .store(MemFlagsData::new(), caller, ctx, offset);
                 let code = s.body.enter_frame(frame);
                 s.check(code, failure);
-            } else if polled.contains(&(bi, e.target.0)) {
+            } else if !chunked && polled.contains(&(bi, e.target.0)) {
                 let remaining = s.body.b.use_var(budget);
                 let remaining = s.body.b.ins().iadd_imm_s(remaining, -1);
                 s.body.b.def_var(budget, remaining);
@@ -3124,6 +3194,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
             dead.retain(|v| !kept.contains(v));
+            // The records of a general copy never had an owner in their Slots.
+            if let Some(version::Version::General(r)) = active {
+                dead.retain(|v| !r.rows.contains_key(v));
+            }
             // A dying niche wrapper owns exactly the payload reference.
             // Transfer it only if no other input needs this selector.
             if plan.rc_elision
@@ -3207,7 +3281,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .get(&bi)
                     .filter(|l| emitted == blocks[bi] && target == l.first)
                 {
-                    let promotion = s.dispatch(l);
+                    let promotion = s.dispatch(l, budget);
                     if let Some(generic) = l.generic {
                         clones.push((bi, generic, None));
                     }

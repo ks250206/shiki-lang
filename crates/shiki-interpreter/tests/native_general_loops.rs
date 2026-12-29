@@ -73,11 +73,16 @@ type Graph<'a> = BTreeMap<&'a str, String>;
 fn graph(clif: &str) -> Graph<'_> {
     let mut blocks = Graph::new();
     let mut current = "";
+    // The loads of a cold block are no work of the loop around it.
+    let mut cold = false;
     for line in clif.lines().map(str::trim) {
         if line.starts_with("block") {
             current = line.split(['(', ':', ' ']).next().unwrap();
+            cold = line.ends_with(" cold:");
             blocks.insert(current, String::new());
-        } else if let Some(text) = blocks.get_mut(current) {
+        } else if !(cold && line.contains("load"))
+            && let Some(text) = blocks.get_mut(current)
+        {
             text.push_str(line);
             text.push('\n');
         }
@@ -1520,4 +1525,257 @@ fn copies_share_one_weighted_budget() {
         assert_eq!((weights[1], used), (62, BUDGET + extra), "{weights:?}");
         assert_eq!(found, 3 - extra);
     }
+}
+
+const ROWS: &str = r#"
+struct Mark { at: Int, on: Bool, tag: Char, weight: F64 }
+fn pick(table: Array[(Int, F64)], out: Array[Int], seed: Int) -> Array[Int] {
+    let mut line = out
+    let mut s = seed
+    for i in 0..<line.len() {
+        s = (s * 3877 + 29573) % 139968
+        let r = s.to_f64() / 139968.0
+        let mut chosen = table[table.len() - 1].0
+        for k in 0..<table.len() {
+            if r < table[k].1 {
+                chosen = table[k].0
+                break
+            }
+        }
+        line[i] = chosen
+    }
+    line
+}
+fn first(a: Array[Mark], tag: Char) -> Int {
+    let mut i = 0
+    while a[i].tag != tag || !a[i].on { i += 1 }
+    a[i].at
+}
+"#;
+
+/// Like [`promoted`], but the fields of a row have the offsets of the Slot
+/// words. Every operation of the runtime names its site by a symbol.
+fn promoted_rows(cycles: &[String]) -> Vec<&String> {
+    let reads = |c: &&String| c.contains(" = load.");
+    let cycles = cycles.iter().filter(reads);
+    let direct = |c: &&String| stride_loads(c) == 0 && !c.contains("symbol_value");
+    cycles.filter(direct).collect()
+}
+
+#[test]
+fn rows_of_scalars_stay_in_registers() {
+    let clif = parity(&format!(
+        "{ROWS}{}",
+        r#"
+fn main() {
+    let table = [(97, 0.25), (99, 0.5), (103, 0.75), (116, 1.0)]
+    let none: Array[Int] = []
+    assert pick(table, [0, 0, 0, 0, 0, 0], 42) == [99, 103, 103, 116, 103, 97]
+    assert pick(table, none, 42) == none
+    assert pick([(5, F64.NAN), (6, 0.0)], [0, 0], 42) == [6, 6]
+    let marks = [
+        Mark { at: 3, on: false, tag: 'b', weight: 0.5 },
+        Mark { at: 4, on: true, tag: 'a', weight: 1.5 },
+        Mark { at: 5, on: true, tag: 'b', weight: 2.5 },
+    ]
+    assert first(marks, 'b') == 5
+    assert first(marks, 'a') == 4
+}
+"#
+    ));
+    for n in 0..2 {
+        let all = cycles(&clif, n);
+        let fast = promoted_rows(&all);
+        assert_eq!((all.len(), fast.len()), (2, 1), "{n}: {clif}");
+        // No record is retained, released or built. Only the polls call.
+        assert_eq!(fast[0].matches("call ").count(), 2 - n, "{}", fast[0]);
+        assert!(fast[0].contains("uge"), "{}", fast[0]);
+    }
+}
+
+#[test]
+fn a_row_read_past_the_end_traps_at_the_index() {
+    for (call, text) in [
+        ("first([], 'b')", "i"),
+        (
+            "first([Mark { at: 3, on: true, tag: 'a', weight: 0.5 }], 'b')",
+            "i",
+        ),
+        ("pick([], [0], 1)", "table.len() - 1"),
+    ] {
+        compare(
+            &format!("{ROWS}fn main() {{ let _ = {call} }}"),
+            Some(("SHK-R007", text)),
+        );
+    }
+}
+
+/// `fields` integer fields, sorted by the first with the partition above.
+fn row_sort(fields: usize) -> String {
+    let names: Vec<_> = (0..fields).map(|k| format!("f{k}")).collect();
+    let decl: Vec<_> = names.iter().map(|n| format!("{n}: Int")).collect();
+    let init: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| format!("{n}: x * {}", k + 1))
+        .collect();
+    let same: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| format!("r.{n} == r.f0 * {}", k + 1))
+        .collect();
+    format!(
+        r#"
+struct R {{ {decl} }}
+fn sort(mut arr: Array[R], low: Int, high: Int) -> Array[R] {{
+    if low >= high {{ return arr }}
+    let pivot = arr[(low + high) / 2].f0
+    let mut i = low
+    let mut j = high
+    while i <= j {{
+        while arr[i].f0 < pivot {{ i += 1 }}
+        while arr[j].f0 > pivot {{ j -= 1 }}
+        if i <= j {{
+            let t = arr[i]
+            arr[i] = arr[j]
+            arr[j] = t
+            i += 1
+            j -= 1
+        }}
+    }}
+    arr = sort(arr, low, j)
+    sort(arr, i, high)
+}}
+fn row(x: Int) -> R {{ R {{ {init} }} }}
+fn check(a: Array[R], first: Int) {{
+    let mut k = 0
+    for r in a {{
+        assert {same}
+        assert r.f0 == first + k
+        k += 1
+    }}
+}}
+fn main() {{
+    let a = [row(4), row(2), row(5), row(1), row(3)]
+    check(sort(a, 0, 4), 1)
+    let kept = [row(3), row(2), row(1)]
+    let sorted = sort(kept, 0, 2)
+    check(sorted, 1)
+    assert kept[0].f0 == 3 && kept[2].f0 == 1
+}}
+"#,
+        decl = decl.join(", "),
+        init = init.join(", "),
+        same = same.join(" && "),
+    )
+}
+
+#[test]
+fn rows_of_every_width_swap_in_place() {
+    // Six fields are padded to seven words. Eight are the most in one row.
+    for fields in [1, 2, 5, 6, 7, 8] {
+        let clif = parity(&row_sort(fields));
+        let all = cycles(&clif, 0);
+        let fast = promoted_rows(&all);
+        assert_eq!((all.len(), fast.len()), (2, 1), "{fields}: {clif}");
+        let stores = fast[0].lines().filter(|l| l.starts_with("store "));
+        assert_eq!(stores.count(), 2 * fields, "{fields}: {}", fast[0]);
+        assert_eq!(fast[0].matches("call ").count(), 3, "{}", fast[0]);
+    }
+    // Nine do not fit the descriptor and keep the original loops.
+    assert_eq!(promoted_rows(&cycles(&parity(&row_sort(9)), 0)).len(), 0);
+}
+
+#[test]
+fn rows_built_in_the_loop_keep_nan_bits_and_aliases() {
+    let clif = parity(
+        r#"
+struct P { x: F64, n: Int }
+fn halve(points: Array[P], stop: Int) -> Array[P] {
+    let mut a = points
+    let mut i = 0
+    loop {
+        if i == a.len() { break }
+        if a[i].n == stop { break }
+        a[i] = P { x: a[i].x / 2.0, n: a[i].n + 1 }
+        i += 1
+    }
+    a
+}
+fn main() {
+    let a = [P { x: 1.0, n: 1 }, P { x: F64.NAN, n: 2 }, P { x: 3.0, n: 9 }]
+    let b = a
+    let c = halve(a, 9)
+    assert c[0].x == 0.5 && c[0].n == 2
+    assert c[1].x.is_nan() && c[1].n == 3
+    assert c[2].x == 3.0 && c[2].n == 9
+    assert b[0].x == 1.0 && b[0].n == 1
+    let d = halve(c, -1)
+    assert d[2].x == 1.5 && d[2].n == 10
+    assert halve([], 0).len() == 0
+}
+"#,
+    );
+    assert_eq!(promoted_rows(&cycles(&clif, 0)).len(), 1, "{clif}");
+}
+
+#[test]
+fn a_row_that_leaves_the_loop_keeps_the_original() {
+    let clif = parity(
+        r#"
+struct P { x: Int, y: Int }
+struct Q { name: String, x: Int }
+struct V { xs: Array[Int], x: Int }
+fn found(a: Array[P], x: Int) -> P {
+    let mut i = 0
+    loop {
+        let p = a[i]
+        if p.x == x { return p }
+        i += 1
+    }
+}
+fn last(a: Array[P], x: Int) -> P {
+    let mut p = P { x: 0, y: 0 }
+    let mut i = 0
+    while p.x != x { p = a[i]; i += 1 }
+    p
+}
+fn text(a: Array[Q], x: Int) -> Int {
+    let mut i = 0
+    while a[i].x != x { i += 1 }
+    i
+}
+fn nested(a: Array[V], x: Int) -> Int {
+    let mut i = 0
+    while a[i].x != x { i += 1 }
+    i
+}
+fn main() {
+    let a = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]
+    assert found(a, 3).y == 4
+    assert last(a, 3).y == 4
+    assert text([Q { name: "a", x: 1 }, Q { name: "b", x: 2 }], 2) == 1
+    assert nested([V { xs: [1], x: 1 }, V { xs: [], x: 2 }], 2) == 1
+}
+"#,
+    );
+    for n in 0..4 {
+        assert_eq!(promoted_rows(&cycles(&clif, n)).len(), 0, "{n}: {clif}");
+    }
+}
+
+#[test]
+fn an_endless_row_scan_observes_the_deadline() {
+    let src = "fn spin(a: Array[(Int, Int)]) -> Int {
+        let mut i = 0
+        while a[i].0 < 5 { i = 1 - i }
+        i
+    }
+    fn main() { let _ = spin([(1, 1), (2, 2)]) }";
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let clif = jit::compile(&checked).unwrap().clif().to_owned();
+    assert_eq!(promoted_rows(&cycles(&clif, 0)).len(), 1, "{clif}");
+    deadline(src, 20);
+    deadline(src, 0);
 }

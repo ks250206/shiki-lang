@@ -153,6 +153,8 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 初回は同梱の C99 ランタイムをコンパイルし、次回からそのオブジェクトを再利用します。どちらも rustc と Cargo は不要です。Linux は cc（GCC または Clang）、リンカと libc 開発ファイル、macOS は Xcode Command Line Tools、Windows は clang.exe、MSVC の link.exe、CRT と Windows SDK が必要です。`CC` でドライバ、`SHIKI_CACHE_DIR` でキャッシュの絶対パスを指定できます。
 
+Linux で文字列や `Map` を多く使うプログラムは、`--cc clang` を付けてビルドすると速くなることがあります。GCC 13 と Clang 18 を比べた測定では、[k_nucleotide と 1brc](https://github.com/ks250206/benchmarks-shiki) の実行時間が 3〜4 割短くなりました。計算結果は同じです。
+
 Native と JIT の Cranelift 最適化は既定で `speed` です。比較測定には `SHIKI_CRANELIFT_OPT_LEVEL=none` または `speed_and_size` を指定できます。コンパイラの自己ビルドと `--save-temps` では再現性のため既定値を使います。
 
 C ランタイムは `-O3` でコンパイルします。利用する標準ライブラリに応じた定義を含むソース、ターゲット、C ドライバ、コンパイル引数が変わると、別のキャッシュ項目を使います。キャッシュが書き込めない場合もビルドを続行します。ランタイムを再利用した場合も `--save-temps` の指定先には `runtime.c` と `runtime.o` の両方を保存します。

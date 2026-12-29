@@ -1138,6 +1138,7 @@ struct Runtime {
     poll: Option<FuncId>,
     /// Imported lazily on the first SIMD-lowered sequence loop.
     seq: Option<FuncId>,
+    stubs: emit::stubs::Stubs,
 }
 
 fn import(m: &mut impl Module, name: &str) -> Result<FuncId, Error> {
@@ -1279,6 +1280,7 @@ fn generate_internal<M: Module>(
         trap: import(m, "shiki_rt_trap")?,
         poll: None,
         seq: None,
+        stubs: Default::default(),
     };
     let mut out = Generated::default();
     let funcs = &program.program().functions;
@@ -1509,6 +1511,7 @@ fn generate_internal<M: Module>(
             m.clear_context(&mut ctx);
         }
     }
+    emit::stubs::define(m, &mut rt)?;
     if let Some((id, bytes)) = rt.slot_pool {
         let mut data = cranelift_module::DataDescription::new();
         data.define(bytes.into_boxed_slice());

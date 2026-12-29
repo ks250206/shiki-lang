@@ -662,8 +662,9 @@ static void set_shape(Header *h, const Desc *d) {
     h->desc = (Desc *)(void *)d;
   }
 }
-static Header *allocate_shape(Frame *f, const Desc *d, Header *scratch) {
-  size_t bin = d->stride / 8 - 1;
+// The caller still has to set the descriptor.
+static Header *allocate_block(Frame *f, size_t stride, U levels, Header *scratch) {
+  size_t bin = stride / 8 - 1;
   assert(bin < CACHE_CLASSES);
   Header *h = scratch;
   if (!h) {
@@ -672,25 +673,37 @@ static Header *allocate_shape(Frame *f, const Desc *d, Header *scratch) {
       recycle.head[bin] = h->pending;
       --recycle.count[bin];
     } else {
-      h = rt_malloc(f->counts, sizeof(FixedObject) + d->stride);
+      h = rt_malloc(f->counts, sizeof(FixedObject) + stride);
       if (!h) return NULL;
     }
     if (f->counts) {
       ++f->counts->alloc_count;
       ++f->counts->inline_count;
-      f->counts->payload_bytes += d->stride;
+      f->counts->payload_bytes += stride;
     }
   }
   FixedObject *o = (FixedObject *)h;
-  o->h = (Header){.strong = 1, .layout = scratch ? PAYLOAD_TEMP : PAYLOAD_INLINE,
+  o->h = (Header){.strong = 1, .depth = levels & 0xffffff,
+                  .layout = scratch ? PAYLOAD_TEMP : PAYLOAD_INLINE,
                   .fields = o->slots};
-  set_shape(h, d);
   return h;
 }
-
-static Header *allocate_typed(Frame *f, Desc d, Header *scratch) {
-  assert(d.name);
-  return allocate_shape(f, &d, scratch);
+static Header *allocate_shape(Frame *f, const Desc *d, Header *scratch) {
+  Header *h = allocate_block(f, d->stride, 0, scratch);
+  if (h) set_shape(h, d);
+  return h;
+}
+// A standalone row with the fields of `d`, the descriptor of its array. Copy
+// that whole and correct it in place. A copy built on the stack field by field
+// would be read back in wider pieces, and such a load waits for the stores.
+static Header *allocate_row(Frame *f, const Desc *d, size_t stride, U levels) {
+  assert(d->name);
+  Header *h = allocate_block(f, stride, levels, NULL);
+  if (!h) return NULL;
+  set_shape(h, d);
+  h->desc->storage = TYPED;
+  h->desc->stride = (uint16_t)stride;
+  return h;
 }
 
 static Header *release_flat(Frame *f, Table *t, Header *next);

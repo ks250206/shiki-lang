@@ -4,7 +4,7 @@ use crate::ir::{
     core::{Edge, Function},
 };
 use cranelift_codegen::ir::{
-    Block, BlockArg, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value,
+    Block, BlockArg, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Value,
     condcodes::IntCC,
 };
 use cranelift_module::DataDescription;
@@ -77,6 +77,8 @@ struct Body<'a, 'b, M> {
     ptr: Type,
     rt: &'a mut Runtime,
     frame: Value,
+    /// The status of a stub, see [`stubs`].
+    status_slot: Option<StackSlot>,
 }
 impl<M: Module> Body<'_, '_, M> {
     fn status(&mut self, id: FuncId, args: &[Value]) -> Value {
@@ -265,6 +267,7 @@ pub(super) fn translate<M: Module>(
         ptr,
         rt,
         frame,
+        status_slot: None,
     };
     let entered = body.status(body.rt.enter, &[ctx, frame]);
     body.b.ins().brif(entered, failed, &[], blocks[0], &entry);
@@ -382,3 +385,4 @@ pub(super) fn translate<M: Module>(
 }
 pub(super) mod simd;
 pub(super) mod slots;
+pub(super) mod stubs;

@@ -675,7 +675,7 @@ impl<M: Module> Slots<'_, '_, M> {
         b.switch_to_block(next);
     }
 
-    fn argument(&mut self, arg: version::Argument) -> Value {
+    pub(super) fn argument(&mut self, arg: version::Argument) -> Value {
         match arg {
             version::Argument::Invariant(id) => self.read(id),
             version::Argument::Literal(n) => self.body.b.ins().iconst(I64, n),
@@ -719,7 +719,7 @@ impl<M: Module> Slots<'_, '_, M> {
 
     // Dispatch only on a taken edge. Every guard fails into the original
     // iteration, before any speculative store or observable diagnostic.
-    pub(super) fn dispatch(&mut self, l: &version::Loop) -> version::Promotion {
+    pub(super) fn dispatch(&mut self, l: &version::Loop, budget: Variable) -> version::Promotion {
         let mut promotion = version::Promotion {
             guarded: l.arrays.guarded.clone(),
             safe: l.arrays.safe.clone(),
@@ -750,20 +750,14 @@ impl<M: Module> Slots<'_, '_, M> {
             let fits = b.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
             let valid = b.ins().band(positive, fits);
             self.require(valid, fallback);
+            if let Some(chunk) = &l.chunk {
+                self.open_chunk(chunk, budget);
+            }
             self.body.b.ins().iadd_imm_s(bound, 1)
         } else {
             bound
         };
-        for (&id, row) in &l.arrays.rows {
-            let vars = row.kinds[..row.count]
-                .iter()
-                .map(|kind| {
-                    let ty = if matches!(kind, 79 | 122) { F64 } else { I64 };
-                    (self.body.b.declare_var(ty), ty)
-                })
-                .collect();
-            promotion.rows.insert(id, vars);
-        }
+        promotion.rows = self.declare_rows(&l.arrays.rows);
         for &id in l.arrays.carried.keys() {
             let data = self.load(id, PTR, I64);
             let owner = self.load(id, OWNER, I64);
@@ -809,18 +803,7 @@ impl<M: Module> Slots<'_, '_, M> {
             let writable = if l.arrays.write.contains(&source) {
                 let borrowed = self.load(source, BORROWED, I32);
                 let unique = self.unique_buffer(owner, data, borrowed);
-                // Header.len counts initialized children. Packed numeric
-                // lanes have none and use the Slot's length exclusively.
-                if matches!(lane, version::Lane::Row(_)) {
-                    let b = &mut self.body.b;
-                    let total =
-                        b.ins()
-                            .load(I64, MemFlagsData::trusted(), owner, shiki_rt::layout::H_LEN);
-                    let full = b.ins().icmp(IntCC::Equal, len, total);
-                    Some(b.ins().band(unique, full))
-                } else {
-                    Some(unique)
-                }
+                Some(self.writable(lane, owner, len, unique))
             } else {
                 None
             };
@@ -864,6 +847,38 @@ impl<M: Module> Slots<'_, '_, M> {
         }
         self.body.b.switch_to_block(fallback);
         promotion
+    }
+
+    /// Header.len counts initialized children. Packed numeric lanes have none
+    /// and use the Slot's length exclusively.
+    fn writable(&mut self, lane: version::Lane, owner: Value, len: Value, unique: Value) -> Value {
+        if !matches!(lane, version::Lane::Row(_)) {
+            return unique;
+        }
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        let total = b.ins().load(I64, flags, owner, shiki_rt::layout::H_LEN);
+        let full = b.ins().icmp(IntCC::Equal, len, total);
+        b.ins().band(unique, full)
+    }
+
+    /// A variable for every field of the records that a loop copy keeps in
+    /// registers.
+    fn declare_rows(
+        &mut self,
+        rows: &BTreeMap<ValueId, version::Row>,
+    ) -> BTreeMap<ValueId, Vec<(Variable, Type)>> {
+        let b = &mut self.body.b;
+        let mut fields = |row: &version::Row| {
+            let kinds = row.kinds[..row.count].iter();
+            kinds
+                .map(|kind| {
+                    let ty = if matches!(kind, 79 | 122) { F64 } else { I64 };
+                    (b.declare_var(ty), ty)
+                })
+                .collect()
+        };
+        rows.iter().map(|(&id, row)| (id, fields(row))).collect()
     }
 
     fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
@@ -960,6 +975,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut promotion = version::Promotion {
             names: r.names.clone(),
             guarded: r.guarded.clone(),
+            rows: self.declare_rows(&r.rows),
             ..Default::default()
         };
         let mut owners = Vec::<(ValueId, Value)>::new();
@@ -973,7 +989,8 @@ impl<M: Module> Slots<'_, '_, M> {
             let write = r.writes.contains(&root);
             let mut ok = if write {
                 let borrowed = self.load(root, BORROWED, I32);
-                self.unique_buffer(owner, data, borrowed)
+                let unique = self.unique_buffer(owner, data, borrowed);
+                self.writable(lane, owner, len, unique)
             } else {
                 let b = &mut self.body.b;
                 let base = b.ins().load(I64, flags, owner, FIELDS);
@@ -991,6 +1008,9 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             owners.push((root, owner));
             self.require(ok, original);
+            if let version::Lane::Row(row) = lane {
+                self.guard_row(owner, row, true, original);
+            }
             let buffer = version::Buffer {
                 lane,
                 owner,
@@ -1221,14 +1241,21 @@ impl<M: Module> Slots<'_, '_, M> {
             IrTy::Bool => 1,
             _ => return None,
         };
-        let src = self.address(source);
-        let dst = self.address(i.result.id);
+        // A direct function keeps the owner, pointer and length in registers.
+        // Only a caller's pin borrows there, see `stage`.
+        let pinned = self.heap.as_ref().map(|h| h.pins.contains(&source));
+        if pinned == Some(true) {
+            return None;
+        }
         let len = self.load(source, LEN, I64);
         let at = index.map_or(len, |id| self.read(id));
         let value = self.read(item);
         let data = self.load(source, PTR, I64);
         let owner = self.load(source, OWNER, I64);
-        let borrowed = self.load(source, BORROWED, I32);
+        let borrowed = match pinned {
+            Some(_) => self.body.number(0),
+            None => self.load(source, BORROWED, I32),
+        };
         let writable = self.unique_buffer(owner, data, borrowed);
         let b = &mut self.body.b;
         let flags = MemFlagsData::trusted();
@@ -1260,13 +1287,23 @@ impl<M: Module> Slots<'_, '_, M> {
             b.ins().store(flags, value, elem, 0);
         }
         // Move the reference. The consumed SSA slot no longer owns anything.
-        let zero = b.ins().iconst(I64, 0);
-        let array = b.ins().iconst(I32, 4);
         let size = if index.is_some() {
             len
         } else {
             b.ins().iadd_imm_s(len, 1)
         };
+        if let Some(heap) = &self.heap {
+            let pass = heap.values[&i.result.id];
+            self.forget(source);
+            self.bind(i.result.id, pass, &[owner, data, size]);
+            self.body.b.ins().jump(join, &[]);
+            self.body.b.switch_to_block(slow);
+            return Some(join);
+        }
+        let (src, dst) = (self.address(source), self.address(i.result.id));
+        let b = &mut self.body.b;
+        let zero = b.ins().iconst(I64, 0);
+        let array = b.ins().iconst(I32, 4);
         b.ins().store(flags, zero, src, OWNER);
         if self.map.is_compressed() {
             // A dead result without an owner leaves its word, inner kind and
@@ -1517,34 +1554,39 @@ impl<M: Module> Slots<'_, '_, M> {
         let room = b.ins().uextend(I64, room);
         let len = b.ins().isub(bound, first);
         let count = b.ins().umin(room, len);
-        let count = b.ins().band_imm_s(count, -2);
+        // Two pairs in each round, so that less of the loop is its own test.
+        // The second pair is read after the first is stored, as in one round
+        // each.
+        let count = b.ins().band_imm_s(count, -4);
         let enough = b.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
         let stop = b.ins().iadd(first, count);
         let scale = b.ins().splat(F64X2, alpha);
         b.ins().brif(enough, pairs, &[first.into()], resume, &[]);
         b.switch_to_block(pairs);
-        self.count(std::mem::offset_of!(Counts, vector_checks_elided), 8);
+        self.count(std::mem::offset_of!(Counts, vector_checks_elided), 16);
         let b = &mut self.body.b;
         let flags = MemFlagsData::new();
         let off = b.ins().imul_imm_s(pos, 8);
         let to = b.ins().iadd(dst, off);
         let from = b.ins().iadd(src, off);
-        let y = b.ins().load(F64X2, flags, to, 0);
-        let x = b.ins().load(F64X2, flags, from, 0);
-        // Separate roundings. Only the stored result exposes NaN bits.
-        let product = b.ins().fmul(scale, x);
-        let result = if a.subtract {
-            b.ins().fsub(y, product)
-        } else {
-            b.ins().fadd(y, product)
-        };
-        let nan = b.ins().fcmp(FloatCC::Unordered, result, result);
-        let mask = b.ins().bitcast(F64X2, flags, nan);
-        let canon = b.ins().f64const(Ieee64::NAN);
-        let canon = b.ins().splat(F64X2, canon);
-        let clean = b.ins().bitselect(mask, canon, result);
-        b.ins().store(flags, clean, to, 0);
-        let next = b.ins().iadd_imm_s(pos, 2);
+        for at in [0, 16] {
+            let y = b.ins().load(F64X2, flags, to, at);
+            let x = b.ins().load(F64X2, flags, from, at);
+            // Separate roundings. Only the stored result exposes NaN bits.
+            let product = b.ins().fmul(scale, x);
+            let result = if a.subtract {
+                b.ins().fsub(y, product)
+            } else {
+                b.ins().fadd(y, product)
+            };
+            let nan = b.ins().fcmp(FloatCC::Unordered, result, result);
+            let mask = b.ins().bitcast(F64X2, flags, nan);
+            let canon = b.ins().f64const(Ieee64::NAN);
+            let canon = b.ins().splat(F64X2, canon);
+            let clean = b.ins().bitselect(mask, canon, result);
+            b.ins().store(flags, clean, to, at);
+        }
+        let next = b.ins().iadd_imm_s(pos, 4);
         let more = b.ins().icmp(IntCC::UnsignedLessThan, next, stop);
         let done = b.create_block();
         b.ins().brif(more, pairs, &[next.into()], done, &[]);
@@ -1560,14 +1602,6 @@ impl<M: Module> Slots<'_, '_, M> {
     // Vectorize only the products. Reassociation or FMA here would change
     // results. Re-enter the ordinary header for tails and all failed guards.
     pub(super) fn dot(&mut self, d: simd::Dot, failure: Block) -> Result<(), Error> {
-        let poll = match self.body.rt.poll {
-            Some(id) => id,
-            None => *self
-                .body
-                .rt
-                .poll
-                .insert(import(self.body.m, "shiki_rt_poll")?),
-        };
         let i = self.read(d.index);
         let acc = self.read(d.acc);
         let limit = self.read(d.limit);
@@ -1608,7 +1642,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let bits = b.ins().band_imm_u(pos, 1022);
         b.ins().brif(bits, work, &[], cancel, &[]);
         b.switch_to_block(cancel);
-        let status = self.body.status(poll, &[self.body.ctx]);
+        let status = self.body.cold_poll()?;
         self.define(d.index, pos);
         self.define(d.acc, sum);
         let b = &mut self.body.b;

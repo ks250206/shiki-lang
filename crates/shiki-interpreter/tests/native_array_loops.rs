@@ -127,14 +127,20 @@ fn main() {
 
 type Blocks<'a> = BTreeMap<&'a str, String>;
 
+/// The text of each block. The loads of a cold block are left out, because
+/// they are no work of the loop around it.
 fn blocks(clif: &str) -> Blocks<'_> {
     let mut blocks = BTreeMap::new();
     let mut current = "";
+    let mut cold = false;
     for line in clif.lines().map(str::trim) {
         if line.starts_with("block") {
             current = line.split(['(', ':', ' ']).next().unwrap();
+            cold = line.ends_with(" cold:");
             blocks.insert(current, String::new());
-        } else if let Some(text) = blocks.get_mut(current) {
+        } else if !(cold && line.contains("load"))
+            && let Some(text) = blocks.get_mut(current)
+        {
             text.push_str(line);
             text.push('\n');
         }
@@ -1215,4 +1221,130 @@ fn main() effects { Console } {
 "#,
         "4\n7\n3\n",
     );
+}
+
+/// Marks every `step`th element, as a sieve does.
+const STRIDED: &str = r#"
+fn mark(mut a: Array[Bool], from: Int, to: Int, step: Int) -> Array[Bool] {
+    let mut m = from
+    while m <= to {
+        a[m] = true
+        m += step
+    }
+    a
+}
+fn blank(n: Int) -> Array[Bool] {
+    let mut a: Array[Bool] = []
+    for i in 0..<n { a = a.push(false) }
+    a
+}
+fn digest(a: Array[Bool]) -> Int {
+    let mut sum = 0
+    for i in 0..<a.len() { if a[i] { sum += i * i + 1 } }
+    sum
+}
+"#;
+
+#[test]
+fn strided_loops_take_every_step_in_chunks() {
+    let mut body = String::new();
+    // Around the poll interval, around powers of two, and steps near the end
+    // of Int, whose distance to the end of a chunk wraps.
+    let wide = [40, 57, 58, 62].map(|n| 1 << n);
+    for step in [1i64, 2, 3, 5, 7, 8, 9, 63, 64, 65].into_iter().chain(wide) {
+        for from in [0, 1, 6] {
+            for to in [5, 640, 699] {
+                let marks = (from..=to).step_by(step as usize);
+                let sum: i64 = marks.map(|m| m * m + 1).sum();
+                body.push_str(&format!(
+                    "    assert digest(mark(blank(700), {from}, {to}, {step})) == {sum}\n"
+                ));
+            }
+        }
+    }
+    let clif = parity(&format!("{STRIDED}\nfn main() {{\n{body}}}\n"));
+    assert!(clif.contains("smin"), "{clif}");
+}
+
+/// A chunk counts the edges that the countdown would count. Nested loops share
+/// one budget, so short inner loops cannot postpone a poll for long.
+#[test]
+fn strided_loops_poll_every_64_edges() {
+    // With a deadline in the past, the first poll of a loop ends the program.
+    let polls = |last: usize, body: &str| {
+        let blank = vec!["false"; last + 1].join(", ");
+        let src = format!("fn main() {{\n    let mut a = [{blank}]\n{body}    assert a[0]\n}}\n");
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let jit = jit::compile(&checked).unwrap();
+        assert!(jit.clif().contains("smin"), "{src}");
+        let main = jit.function("main").unwrap();
+        let mut counts = jit::Counts::default();
+        let err = jit
+            .call_counted(main, Some(jit::Deadline::after(0)), &mut counts)
+            .unwrap_err();
+        assert_eq!(counts.alloc_count, counts.free_count);
+        match err.code {
+            "SHK-R009" => true,
+            "SHK-R003" => false,
+            code => panic!("{code}"),
+        }
+    };
+    let strided = |name: &str, marks: usize, step: usize| {
+        let last = marks * step;
+        format!(
+            r#"
+    let mut {name} = {step}
+    while {name} <= {last} {{
+        a[{name}] = true
+        {name} += {step}
+    }}
+"#
+        )
+    };
+    let nested = |rounds: usize, marks: usize, step: usize| {
+        let inner = strided("m", marks, step);
+        polls(
+            marks * step,
+            &format!("for i in 0..<{rounds} {{{inner}}}\n"),
+        )
+    };
+    // Every mark is an edge of the inner loop, every round one of the outer.
+    for (rounds, marks) in [
+        (1, 62),
+        (1, 63),
+        (1, 64),
+        (7, 8),
+        (8, 7),
+        (7, 7),
+        (31, 1),
+        (32, 1),
+    ] {
+        let edges = rounds * (marks + 1);
+        assert_eq!(nested(rounds, marks, 1), edges >= 64, "{rounds} {marks}");
+        // Another step may give back less than is left, but never more.
+        for step in [2, 3, 5, 8] {
+            let early = nested(rounds, marks, step);
+            assert!(early || edges < 64, "{rounds} {marks} {step}");
+        }
+    }
+    // Consecutive loops share the budget as well. If the last edge of a loop
+    // uses it up, the next edge polls, so each loop may add one edge.
+    for loops in [
+        &[63][..],
+        &[64],
+        &[65],
+        &[66],
+        &[40, 23],
+        &[40, 27],
+        &[64, 1],
+        &[64, 3],
+    ] {
+        let names = ["m", "k"].iter().zip(loops);
+        let body: String = names.map(|(m, &marks)| strided(m, marks, 1)).collect();
+        let edges: usize = loops.iter().sum();
+        let polled = polls(80, &body);
+        assert!(polled || edges <= 64 + loops.len(), "{loops:?}");
+        assert!(!polled || edges >= 64, "{loops:?}");
+    }
 }
