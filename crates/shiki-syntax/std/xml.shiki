@@ -1,5 +1,17 @@
 module std.xml
 
+pub struct ParseOptions {
+  pub max_bytes: Int = 262144,
+  // Nesting below the root, which has depth zero.
+  pub max_depth: Int = 64,
+  invariant max_bytes >= 1 && max_bytes <= 67108864 && max_depth >= 1 && max_depth <= 256
+}
+
+pub fn default_parse_options() -> ParseOptions {
+  // The Stage 0 WasmGC lowerer needs explicit fields for struct defaults.
+  ParseOptions { max_bytes: 262144, max_depth: 64 }
+}
+
 pub struct Element {
   pub name: String,
   pub attrs: Array[(String, String)],
@@ -17,21 +29,23 @@ struct Source {
   text: String,
   data: Array[Int],
   short: Bool,
-  scalar: Bool,
+}
+
+// Keep each Bytes conversion within the 1 MiB portable limit. Split by
+// scalar index so both halves are valid UTF-8, even for mixed-width text.
+fn utf8_data(s: String) -> Array[Int] {
+  if s.byte_len() <= 1048576 {
+    return Bytes.utf8(s).unwrap()
+  }
+  let n = s.len()
+  let mid = n / 2
+  let left = utf8_data(s.substring(0, mid).unwrap())
+  left.concat(utf8_data(s.substring(mid, n).unwrap()))
 }
 
 fn scan(s: String) -> Source {
-  // Standalone escaping has no document limit. Above the portable byte
-  // limit keep scalar values so decoding never splits a UTF-8 sequence.
-  if s.byte_len() > 1048576 {
-    let mut data: Array[Int] = []
-    for part in s.split("") {
-      if !part.is_empty() { data = data.push(part.get(0).unwrap().to_int()) }
-    }
-    return Source { text: s, data: data, short: false, scalar: true }
-  }
-  let data = Bytes.utf8(s).unwrap()
-  Source { text: s, data: data, short: data.len() <= 96 && s.is_ascii(), scalar: false }
+  let data = utf8_data(s)
+  Source { text: s, data: data, short: data.len() <= 96 && s.is_ascii() }
 }
 
 fn span(src: Source, start: Int, end: Int) -> String {
@@ -41,10 +55,12 @@ fn span(src: Source, start: Int, end: Int) -> String {
   if src.short {
     return src.text.substring(start, end).unwrap()
   }
-  if src.scalar {
-    let mut parts: Array[String] = []
-    for i in start..<end { parts = parts.push(src.data[i].to_char().unwrap().to_string()) }
-    return parts.join("")
+  if end - start > 1048576 {
+    // A single text node, CDATA section or attribute can exceed the limit.
+    // Move the byte midpoint back to the start of its scalar.
+    let mut mid = start + (end - start) / 2
+    while src.data[mid] >= 128 && src.data[mid] < 192 { mid -= 1 }
+    return span(src, start, mid) + span(src, mid, end)
   }
   Bytes.from_utf8(src.data.slice(start, end).unwrap()).unwrap()
 }
@@ -138,7 +154,7 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
       let c = data[j]
       if c == 59 || c == 38 || c == 60 || c == 32 || (c >= 9 && c <= 13) { break }
       if c >= 128 {
-        let next = if src.scalar { j + 1 } else { next_scalar(data, j) }
+        let next = next_scalar(data, j)
         if span(src, j, next).get(0).unwrap().is_whitespace() { break }
         j = next
       } else {
@@ -427,8 +443,8 @@ fn parse_name(src: Source, pos: Int) -> Result[(String, Int), String] {
   Ok((span(src, pos, end), end))
 }
 
-fn parse_element(src: Source, start: Int, depth: Int) -> Result[(Element, Int), String] {
-  if depth > 64 {
+fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Element, Int), String] {
+  if remaining_depth < 0 {
     return Err("XML nesting depth exceeded")
   }
   let cs = src.data
@@ -542,7 +558,7 @@ fn parse_element(src: Source, start: Int, depth: Int) -> Result[(Element, Int), 
       i = j + 3
       Text(span(src, body, j))
     } else if cs[i] == 60 {
-      let (child, next) = parse_element(src, i, depth + 1)?
+      let (child, next) = parse_element(src, i, remaining_depth - 1)?
       i = next
       El(child)
     } else {
@@ -559,13 +575,20 @@ fn parse_element(src: Source, start: Int, depth: Int) -> Result[(Element, Int), 
 }
 
 pub fn parse(text: String) -> Result[Element, String] {
-  if text.byte_len() > 262144 {
-    return Err("XML input exceeds 256 KiB")
+  parse_with(text, default_parse_options())
+}
+
+pub fn parse_with(text: String, opts: ParseOptions) -> Result[Element, String] {
+  if text.byte_len() > opts.max_bytes {
+    if opts.max_bytes == 262144 {
+      return Err("XML input exceeds 256 KiB")
+    }
+    return Err("XML input exceeds " + opts.max_bytes.to_string() + " bytes")
   }
   let src = scan(text)
   let cs = src.data
   let start = skip_misc(cs, 0)?
-  let (root, after) = parse_element(src, start, 0)?
+  let (root, after) = parse_element(src, start, opts.max_depth)?
   let end = skip_misc(cs, after)?
   if end != cs.len() {
     return Err("trailing content after root XML element")

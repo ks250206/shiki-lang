@@ -33,6 +33,11 @@ fn wasmgc_repeated_xml_and_large_ini_sections() {
 import std.ini
 
 fn main() -> Result[Unit, String] effects { Console } {
+  // Stage 0 WasmGC supports explicit fields and the library defaults.
+  let opts = xml.ParseOptions { max_bytes: 6, max_depth: 1 }
+  assert xml.parse_with("<根/>", opts)?.name == "根"
+  assert xml.parse_with("<根/> ", opts) == Err("XML input exceeds 6 bytes")
+  assert xml.parse("<r/>") == xml.parse_with("<r/>", xml.default_parse_options())
   let mut n = 0
   for _ in 0..<140000 {
     n += xml.escape("a<b").len()

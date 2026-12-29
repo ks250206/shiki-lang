@@ -154,7 +154,7 @@ const descriptions = {
   semver: ['next/packages', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],
   archive: ['standard', 'パストラバーサルと展開サイズを検証する TAR・tar.gz・ZIP のエンコード・デコード。tar_reader・tar_writer・zip_reader・zip_writer は大きなアーカイブを 1 エントリずつ処理します。'],
   binary: ['standard', '境界検査付きの不変バイナリカーソル Reader/Writer と RFC 8949 CBOR エンコード・デコード。'],
-  xml: ['formats', 'ネスト上限と閉じタグ照合を備えた安全な XML パーサーとシリアライザー。'],
+  xml: ['formats', 'XML の解析と直列化。parse の上限は 256 KiB、深さ 64（ルートは 0）です。parse_with に渡す ParseOptions で max_bytes（1 バイト〜64 MiB）と max_depth（1〜256）を指定できます。'],
   markdown: ['text', 'Markdown ブロック・インライン解析と XSS 安全な HTML 変換・プレーンテキスト抽出。'],
   jwt: ['crypto', 'HS256・EdDSA 固定検証とクレーム有効期限検査を備えた JWT 署名・検証。'],
   template: ['web-apps', '変数展開、条件分岐、ループと自動 HTML エスケープを備えた純粋テンプレートエンジン。'],

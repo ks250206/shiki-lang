@@ -331,6 +331,59 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
+fn portable_xml_parse_options_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import std.xml
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let opts = xml.ParseOptions { max_bytes: 16777216, .. }
+  assert opts.max_depth == 64
+  assert xml.default_parse_options() == xml.ParseOptions.default()
+  let shallow = xml.ParseOptions { max_bytes: 64, max_depth: 1 }
+  assert xml.parse_with("<r><a/></r>", shallow).is_ok()
+  assert xml.parse_with("<r><a><b/></a></r>", shallow) == Err("XML nesting depth exceeded")
+  for n in [-1, 0, 67108865] { assert xml.ParseOptions.try_from(n, 1).is_err() }
+  for n in [-1, 0, 257] { assert xml.ParseOptions.try_from(1, n).is_err() }
+
+  // #1033: a worksheet just over the default limit.
+  let body = "<row r=\"1\"><c r=\"A1\" s=\"1\"><v>1234.5</v></c></row>".repeat(5300)
+  let doc = "<d>" + body + "</d>"
+  assert xml.parse(doc) == Err("XML input exceeds 256 KiB")
+  assert xml.parse_with(doc, xml.ParseOptions.default()) == Err("XML input exceeds 256 KiB")
+  println(xml.parse_with(doc, opts)?.children.len())
+
+  // String.repeat is capped at 1 MiB. Make a single larger span with the
+  // midpoint inside a multibyte scalar, then decode references at its end.
+  let half = "abc日本語🌸".repeat(49152)
+  let text = half + "🌸" + half
+  let large = "<根 名='日本&amp;🌸'><!-- コメント --><子>" + text + "&amp;&#x1F600;</子><![CDATA[<日本>&🌸]]></根>"
+  let root = xml.parse_with(large, opts)?
+  assert root.name == "根" && root.children.len() == 2
+  assert root.text_content() == text + "&😀<日本>&🌸"
+  println(root.attr("名").unwrap())
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm-gc", "wasm", "js"] {
+        let output = shiki_command()
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, "5300\n日本&🌸\n".as_bytes(), "{target}");
+    }
+}
+
+#[test]
 fn portable_tier2_stdlib_modules_agree() {
     let dir = tempdir().unwrap();
     fs::write(

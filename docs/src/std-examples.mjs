@@ -1416,7 +1416,8 @@ fn main() -> Result[Unit, String] effects { Console } {
       code: `import std.xml
 
 fn main() -> Result[Unit, String] effects { Console } {
-  let root = xml.parse("<book lang=\\"ja\\"><title>式入門</title></book>")?
+  let opts = xml.ParseOptions { max_bytes: 16777216, .. }
+  let root = xml.parse_with("<book lang=\\"ja\\"><title>式入門</title></book>", opts)?
   let title = root.first_child("title").unwrap()
   println((root.attr("lang"), title.text_content()))
   Ok(())

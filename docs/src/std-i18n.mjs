@@ -135,7 +135,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   semver: 'Semantic Versioning 2.0.0 parsing, comparison, bumping, and range requirement matching.',
   archive: 'TAR, tar.gz, and ZIP encoding/decoding with path-traversal and decompression-size guards. `tar_reader`, `tar_writer`, `zip_reader` and `zip_writer` process large archives one entry at a time.',
   binary: 'Bounds-checked immutable binary cursor `Reader`/`Writer` and RFC 8949 CBOR codec.',
-  xml: 'Safe XML parser and serializer with nesting limits and strict closing-tag verification.',
+  xml: 'XML parser and serializer. `parse` limits input to 256 KiB and nesting to depth 64 (root at 0). For custom limits, pass `ParseOptions` to `parse_with`. Set `max_bytes` from 1 byte to 64 MiB and `max_depth` from 1 to 256.',
   markdown: 'Markdown block/inline parser with XSS-safe HTML rendering and plain-text extraction.',
   jwt: 'JWT signing and verification with pinned HS256/EdDSA algorithms and expiration/not-before claim checks.',
   template: 'Pure template engine with variable interpolation, conditionals, loops, and automatic HTML escaping.',
