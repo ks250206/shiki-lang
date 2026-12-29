@@ -62,41 +62,52 @@ pub fn converted_checked[T](x: Option[T], shown: String, head: String) -> Result
   match x { Some(v) => Ok(v), None => Err(shown + " is out of range for " + head) }
 }
 
-// A sorted array, best first. Equal items keep the order of their pushes.
+// Same stable heap as the shared prelude, with Wasm ordering.
 pub struct WgOrderHeap[T] {
+  root: WgTree[Bool, T],
   order: fn(T, T) -> Int,
-  items: Array[T],
 }
-pub fn orderheap_min[T]() -> WgOrderHeap[T] { WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(a, b) }, items: [] } }
-pub fn orderheap_max[T]() -> WgOrderHeap[T] { WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(b, a) }, items: [] } }
+pub fn orderheap_min[T]() -> WgOrderHeap[T] { WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(a, b) }, root: WgEmpty } }
+pub fn orderheap_max[T]() -> WgOrderHeap[T] { WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(b, a) }, root: WgEmpty } }
 pub fn orderheap_new[T]() -> WgOrderHeap[T] { orderheap_max() }
 pub fn orderheap_min_by_key[T, K](key: fn(T) -> K) -> WgOrderHeap[T] {
-  WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(key(a), key(b)) }, items: [] }
+  WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(key(a), key(b)) }, root: WgEmpty }
 }
 pub fn orderheap_max_by_key[T, K](key: fn(T) -> K) -> WgOrderHeap[T] {
-  WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(key(b), key(a)) }, items: [] }
+  WgOrderHeap { order: fn(a: T, b: T) { intrinsic_value_cmp(key(b), key(a)) }, root: WgEmpty }
 }
-pub fn orderheap_len[T](h: WgOrderHeap[T]) -> Int { h.items.len() }
-pub fn orderheap_is_empty[T](h: WgOrderHeap[T]) -> Bool { h.items.len() == 0 }
-pub fn orderheap_iter[T](h: WgOrderHeap[T]) -> WgIter[T] { array_iter(h.items) }
-pub fn orderheap_for_items[T](h: WgOrderHeap[T]) -> Array[T] { h.items }
-pub fn orderheap_peek[T](h: WgOrderHeap[T]) -> Option[T] { array_first(h.items) }
+pub fn orderheap_len[T](h: WgOrderHeap[T]) -> Int { size(h.root) }
+pub fn orderheap_is_empty[T](h: WgOrderHeap[T]) -> Bool { size(h.root) == 0 }
+pub fn orderheap_iter[T](h: WgOrderHeap[T]) -> WgIter[T] { array_iter(orderheap_for_items(h)) }
+fn priority_fill[T](t: WgTree[Bool, T], out: Array[T], at: Int) -> Array[T] {
+  match t {
+    WgEmpty => out,
+    WgNode(_, _, _, x, l, r) => {
+      let i = at + size(l)
+      priority_fill(r, std_write(priority_fill(l, out, at), i, x), i + 1)
+    },
+  }
+}
+pub fn orderheap_for_items[T](h: WgOrderHeap[T]) -> Array[T] {
+  match h.root { WgEmpty => [], WgNode(_, n, _, x, _, _) => priority_fill(h.root, std_filled(n, x), 0) }
+}
+pub fn orderheap_peek[T](h: WgOrderHeap[T]) -> Option[T] {
+  priority_first(h.root)
+}
+fn orderheap_add[T](h: WgOrderHeap[T], x: T) -> WgOrderHeap[T] {
+  let order = h.order
+  if size(h.root) == 0 { let _ = order(x, x) }
+  WgOrderHeap { root: priority_insert(h.root, x, order), order }
+}
 pub fn orderheap_push[T](h: WgOrderHeap[T], x: T) -> WgOr[WgOrderHeap[T]] {
   if !intrinsic_value_nests(x) { return nested(x, h) }
-  let order = h.order
-  let mut lo = 0
-  let mut hi = h.items.len()
-  // A key that traps does so even for the first item.
-  if hi == 0 { let _ = order(x, x) }
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    if order(h.items[mid], x) <= 0 { lo = mid + 1 } else { hi = mid }
-  }
-  WgOk(WgOrderHeap { order, items: insert_at(h.items, lo, x) })
+  WgOk(orderheap_add(h, x))
 }
 pub fn orderheap_pop[T](h: WgOrderHeap[T]) -> Option[(T, WgOrderHeap[T])] {
-  let n = h.items.len()
-  if n == 0 { None } else { Some((h.items[0], WgOrderHeap { order: h.order, items: range_of(h.items, 1, n) })) }
+  match priority_first(h.root) {
+    None => None,
+    Some(x) => Some((x, WgOrderHeap { root: priority_drop(h.root), order: h.order })),
+  }
 }
 pub fn intrinsic_compute_isqrt(n: Int) -> Int { 0 }
 pub fn intrinsic_compute_ilog2(n: Int) -> Int { 0 }
@@ -141,7 +152,7 @@ pub fn text_set[T](s: WgSet[T]) -> String {
   out + "}"
 }
 pub fn text_deque[T](d: WgDeque[T]) -> String { "Deque" + text_array(deque_items(d)) }
-pub fn text_heap[T](h: WgOrderHeap[T]) -> String { "BinaryHeap" + text_array(h.items) }
+pub fn text_heap[T](h: WgOrderHeap[T]) -> String { "BinaryHeap" + text_array(orderheap_for_items(h)) }
 pub fn intrinsic_fixed_named[T](x: T) -> String { "" }
 pub fn text_named[T](x: T) -> String { intrinsic_fixed_named(x) }
 

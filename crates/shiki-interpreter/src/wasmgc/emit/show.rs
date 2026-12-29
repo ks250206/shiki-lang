@@ -353,18 +353,12 @@ impl Body<'_> {
                     }
                 } else if kind == "Iter" {
                     text(o, "<iterator>");
-                } else if kind == "Heap" {
-                    // The items in order; a heap prints them best first.
-                    text(o, label);
-                    let items = IrTy::Array(Box::new(args[0].clone()));
-                    let show = self.printer(&items, span)?;
-                    o.extend([LocalGet(0), read(base, 1), I32Const(1), Call(show)]);
                 } else {
                     // Sorted keys for Map/Set, logical indices for Deque.
                     let deque = kind == "Deque";
                     let (node, size, at) = self.tree_access(*a, args);
                     text(o, label);
-                    text(o, if deque { "[" } else { "{" });
+                    text(o, if deque || kind == "Heap" { "[" } else { "{" });
                     o.extend([
                         LocalGet(0),
                         read(base, 1),
@@ -391,7 +385,16 @@ impl Body<'_> {
                             LocalGet(2),
                             Call(at),
                             cast(node),
-                            read(node, if deque { 2 } else { 4 + j }),
+                            read(
+                                node,
+                                if deque {
+                                    2
+                                } else if kind == "Heap" {
+                                    5
+                                } else {
+                                    4 + j
+                                },
+                            ),
                             I32Const(1),
                         ]);
                         let show = self.printer(part, span)?;
@@ -406,7 +409,7 @@ impl Body<'_> {
                         End,
                         End,
                     ]);
-                    text(o, if deque { "]" } else { "}" });
+                    text(o, if deque || kind == "Heap" { "]" } else { "}" });
                 }
             }
             IrTy::Adt(a, args) => {

@@ -2263,7 +2263,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // WgTree caches only the maximum payload depth. WgMap adds
     // the collection level once, and prelude results are transparent.
     // WgBraun includes its item and both children without adding depth.
-    // WgDeque adds one level. Only BinaryHeap wraps an array directly.
+    // WgDeque and WgKeyHeap add one level above the tree.
     int tree = !shape && op == VARIANT && !strcmp(data, "@tree");
     U d = 0;
     for (size_t i = tree ? 3 : 0; i < n && !(shape && shape->static_depth); i++) {
@@ -2274,13 +2274,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // ADR 0148. A cell is an opaque shared handle: count it as one level,
     // never its payload, which can change after construction.
     int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
-    if (!shape && op == RECORD && !strcmp(data, "@WgEnumMap"))
+    if (!shape && op == RECORD && !strcmp(data, "@WgKeyHeap"))
+      d = depth(r[s->ids[0]]) + 1;
+    else if (!shape && op == RECORD && !strcmp(data, "@WgEnumMap"))
       d = depth(r[s->ids[1]]);
     else if (shape) ++d;
     else if (cell || (op == RECORD && (!strcmp(data, "@WgSet") || !strcmp(data, "@WgEnumSet"))))
       d = 1;
-    else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))) &&
-             !(op == RECORD && !strcmp(data, "@WgKeyHeap")))
+    else if (op != DYN && !tree && !(op == VARIANT && (!strcmp(data, "@result") || !strcmp(data, "@braun"))))
       ++d;
     // Named cases count their logical payload record even when flattened.
     if (op == VARIANT && *data == ':') ++d;

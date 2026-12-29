@@ -118,6 +118,30 @@ fn growth() {
     fixture("growth");
 }
 
+#[test]
+fn forwarded_receivers_and_persistent_heaps() {
+    if available() {
+        for name in ["pass_through", "priorities"] {
+            let path = fixtures().join(format!("{name}.shiki"));
+            let out = parity(&path, &["", "array-growth", "all"]);
+            assert!(out.status.success(), "{name}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn heap_and_msgpack_avoid_copying_every_prefix() {
+    if available() {
+        for target in TARGETS {
+            assert_eq!(
+                soon(&fixtures().join("heap_msgpack.shiki"), target),
+                "(Some(99999), 0, 200003, 220, 7)\n",
+                "{target}"
+            );
+        }
+    }
+}
+
 /// ADR 0427. Snapshot safety and Unicode boundaries with and without webs.
 #[test]
 fn bulk_copies_and_character_offsets() {
@@ -262,7 +286,7 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 63);
+    assert_eq!(count, 64);
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -404,15 +428,15 @@ fn appending_is_linear() {
     fs::write(
         &path,
         "fn main() effects { Console } {\n  let mut xs: Array[Int] = []\n  \
-         for i in 0..<1000000 { xs = xs.push(i) }\n  let mut s = \"\"\n  \
-         for i in 0..<200000 { s += \"ab\" }\n  let mut t = 0\n  \
+         for i in 0..<1000000 { xs = xs.push(if i % 2 == 0 { i } else { i + 1 }) }\n  let mut s = \"\"\n  \
+         for i in 0..<200000 { s += if i % 2 == 0 { \"ab\" } else { \"cd\" } }\n  let mut t = 0\n  \
          for x in xs { t += x }\n  println((xs.len(), t, s.len()))\n}\n",
     )
     .unwrap();
     for target in TARGETS {
         assert_eq!(
             soon(&path, target),
-            "(1000000, 499999500000, 400000)\n",
+            "(1000000, 500000000000, 400000)\n",
             "{target}"
         );
     }

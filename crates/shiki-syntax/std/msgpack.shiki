@@ -41,64 +41,61 @@ fn be(n: Int, width: Int) -> Array[Int] {
   out
 }
 
-fn head(out: Array[Int], fix: Int, fix_limit: Int, codes: Array[Int], n: Int) -> Array[Int] {
+fn head(fix: Int, fix_limit: Int, codes: Array[Int], n: Int) -> Array[Int] {
   // codes: 8-, 16- and 32-bit length forms (0 when the form does not exist).
   if n < fix_limit {
-    return out.push(fix | n)
+    return [fix | n]
   }
   if n < 256 && codes[0] != 0 {
-    return out.push(codes[0]).push(n)
+    return [codes[0], n]
   }
   if n < 65536 {
-    return out.push(codes[1]).extend(be(n, 2))
+    return [codes[1]].extend(be(n, 2))
   }
-  out.push(codes[2]).extend(be(n, 4))
+  [codes[2]].extend(be(n, 4))
 }
 
-fn encode_int(out: Array[Int], n: Int) -> Array[Int] {
+fn encode_int(n: Int) -> Array[Int] {
   if n >= 0 {
     if n < 128 {
-      return out.push(n)
+      return [n]
     }
     if n < 256 {
-      return out.push(204).push(n)
+      return [204, n]
     }
     if n < 65536 {
-      return out.push(205).extend(be(n, 2))
+      return [205].extend(be(n, 2))
     }
     if n <= 4294967295 {
-      return out.push(206).extend(be(n, 4))
+      return [206].extend(be(n, 4))
     }
-    return out.push(207).extend(be(n, 8))
+    return [207].extend(be(n, 8))
   }
   if n >= -32 {
-    return out.push(n & 255)
+    return [n & 255]
   }
   if n >= -128 {
-    return out.push(208).push(n & 255)
+    return [208, n & 255]
   }
   if n >= -32768 {
-    return out.push(209).extend(be(n, 2))
+    return [209].extend(be(n, 2))
   }
   if n >= -2147483648 {
-    return out.push(210).extend(be(n, 4))
+    return [210].extend(be(n, 4))
   }
-  out.push(211).extend(be(n, 8))
+  [211].extend(be(n, 8))
 }
 
-fn encode_into(out: Array[Int], v: Value, depth: Int) -> Result[Array[Int], String] {
-  if depth > 64 {
-    return Err("MessagePack nesting limit exceeded")
-  }
+fn chunk(v: Value) -> Result[Array[Int], String] {
   match v {
-    Nil => Ok(out.push(192)),
-    Bool(b) => Ok(out.push(if b { 195 } else { 194 })),
-    Int(n) => Ok(encode_int(out, n)),
-    Float(x) => Ok(out.push(203).extend(bytes.f64_to_be(x)?)),
-    Float32(x) => Ok(out.push(202).extend(bytes.f32_to_be(x)?)),
+    Nil => Ok([192]),
+    Bool(b) => Ok([if b { 195 } else { 194 }]),
+    Int(n) => Ok(encode_int(n)),
+    Float(x) => Ok([203].extend(bytes.f64_to_be(x)?)),
+    Float32(x) => Ok([202].extend(bytes.f32_to_be(x)?)),
     Str(s) => {
       let raw = bytes.utf8(s)?
-      Ok(head(out, 160, 32, [217, 218, 219], raw.len()).extend(raw))
+      Ok(head(160, 32, [217, 218, 219], raw.len()).extend(raw))
     }
     Bin(b) => {
       for x in b {
@@ -106,21 +103,10 @@ fn encode_into(out: Array[Int], v: Value, depth: Int) -> Result[Array[Int], Stri
           return Err("byte outside 0..255")
         }
       }
-      Ok(head(out, 0, 0, [196, 197, 198], b.len()).extend(b))
+      Ok(head(0, 0, [196, 197, 198], b.len()).extend(b))
     }
-    List(items) => {
-      let mut acc = head(out, 144, 16, [0, 220, 221], items.len())
-      for item in items { acc = encode_into(acc, item, depth + 1)? }
-      Ok(acc)
-    }
-    Dict(entries) => {
-      let mut acc = head(out, 128, 16, [0, 222, 223], entries.len())
-      for e in entries {
-        acc = encode_into(acc, e.0, depth + 1)?
-        acc = encode_into(acc, e.1, depth + 1)?
-      }
-      Ok(acc)
-    }
+    List(items) => Ok(head(144, 16, [0, 220, 221], items.len())),
+    Dict(entries) => Ok(head(128, 16, [0, 222, 223], entries.len())),
     Ext(kind, data) => {
       if kind < -128 || kind > 127 {
         return Err("MessagePack ext type outside -128..127")
@@ -132,14 +118,50 @@ fn encode_into(out: Array[Int], v: Value, depth: Int) -> Result[Array[Int], Stri
       }
       let n = data.len()
       let t = kind & 255
-      let start = if n == 1 { out.push(212) } else if n == 2 { out.push(213) } else if n == 4 { out.push(214) } else if n == 8 { out.push(215) } else if n == 16 { out.push(216) } else { head(out, 0, 0, [199, 200, 201], n) }
+      let start = if n == 1 { [212] } else if n == 2 { [213] } else if n == 4 { [214] } else if n == 8 { [215] } else if n == 16 { [216] } else { head(0, 0, [199, 200, 201], n) }
       Ok(start.push(t).extend(data))
     }
   }
 }
 
+// Emit one header or scalar at a time. Keep the growing output local, so
+// returning from a child never shares the prefix with the next append.
+// Frames hold only unfinished containers and the next child to visit.
 pub fn encode(v: Value) -> Result[Array[Int], String] {
-  let out = encode_into([], v, 0)?
+  let mut out: Array[Int] = []
+  let mut stack: Array[(Value, Int)] = []
+  let mut item = v
+  let mut depth = 0
+  loop {
+    if depth > 64 {
+      return Err("MessagePack nesting limit exceeded")
+    }
+    let bytes = chunk(item)?
+    for b in bytes { out = out.push(b) }
+    let mut pos = 0
+    loop {
+      let next = match item {
+        List(items) => items.get(pos),
+        Dict(entries) => match entries.get(pos / 2) {
+          Some(pair) => Some(if pos % 2 == 0 { pair.0 } else { pair.1 }),
+          None => None,
+        },
+        _ => None,
+      }
+      if let Some(child) = next {
+        let frame = (item, pos + 1)
+        if depth == stack.len() { stack = stack.push(frame) } else { stack[depth] = frame }
+        depth += 1
+        item = child
+        break
+      }
+      if depth == 0 { break }
+      depth -= 1
+      item = stack[depth].0
+      pos = stack[depth].1
+    }
+    if depth == 0 { break }
+  }
   if out.len() > 524288 {
     return Err("MessagePack output exceeds 512 KiB")
   }
