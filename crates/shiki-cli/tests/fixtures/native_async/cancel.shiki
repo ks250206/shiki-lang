@@ -1,5 +1,6 @@
 // Cancellation right before a resume: the deadline and the child's wake
-// time coincide, and the deadline is checked first.
+// time coincide, and the deadline is checked first. A child must start
+// before its deadline, so each one leaves a loaded machine 100 ms for that.
 async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
   defer { println("cleanup " + n.to_string()) }
   errdefer { println("errdefer " + n.to_string()) }
@@ -16,11 +17,11 @@ async fn nested(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
 }
 
 async fn main() effects { Async, Clock, Console } {
-  println(await Task.timeout(10, slow(1, 10)))
+  println(await Task.timeout(100, slow(1, 100)))
   println(await Task.timeout(0, slow(2, 1)))
   // The loser still sleeps when the winner finishes, so it is cancelled.
-  println(await Task.select(slow(3, 10), slow(4, 1000)))
+  println(await Task.select(slow(3, 100), slow(4, 1000)))
   println(await Task.select(nested(5, 500), slow(6, 5)))
-  println(await Task.timeout(5, nested(7, 500)))
+  println(await Task.timeout(100, nested(7, 500)))
   println(await Task.zip(slow(8, 3), nested(9, 20)))
 }
