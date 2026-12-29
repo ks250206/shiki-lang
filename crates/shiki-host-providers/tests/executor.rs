@@ -4,7 +4,7 @@ use shiki_host_providers::*;
 use std::{
     ffi::{CStr, c_char, c_void},
     sync::{
-        Mutex, MutexGuard,
+        Condvar, Mutex, MutexGuard,
         atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
@@ -27,7 +27,8 @@ struct Child {
     cancel: AtomicU32,
 }
 
-static LIVE: AtomicI64 = AtomicI64::new(0);
+static LIVE: Mutex<i64> = Mutex::new(0);
+static RELEASED: Condvar = Condvar::new();
 static OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn poll(data: *mut c_void, task: u64, mode: i64, _: u32, wake: *mut u64) -> u32 {
@@ -42,8 +43,12 @@ unsafe extern "C" fn write(data: *const u8, len: u64) -> u32 {
     0
 }
 unsafe extern "C" fn release(data: *mut c_void) {
-    LIVE.fetch_sub(1, SeqCst);
     drop(unsafe { Box::from_raw(data.cast::<i64>()) });
+    let mut live = LIVE.lock().unwrap();
+    *live -= 1;
+    if *live == 0 {
+        RELEASED.notify_one();
+    }
 }
 
 /// One executor per process, so tests take turns. A watchdog aborts a hang.
@@ -94,7 +99,7 @@ impl Session {
             [0; 5],
             "leaked state"
         );
-        assert_eq!(LIVE.load(SeqCst), 0, "leaked message");
+        assert_eq!(*LIVE.lock().unwrap(), 0, "leaked message");
         self.done.send(()).unwrap();
         c
     }
@@ -181,7 +186,7 @@ fn send(task: u64, handle: u64, value: i64, wait: bool) -> Result<bool, String> 
     let mut text = std::ptr::null();
     match unsafe { shiki_host_v2_channel_send(task, handle, &item, wait.into(), &mut text) } {
         0 => {
-            LIVE.fetch_add(1, SeqCst);
+            *LIVE.lock().unwrap() += 1;
             Ok(true)
         }
         // The sender still owns the message on every other path.
@@ -386,7 +391,7 @@ fn a_message_without_an_output_is_dropped() {
             std::ptr::null_mut()
         })
     };
-    assert_eq!((status, counters().items, LIVE.load(SeqCst)), (0, 0, 0));
+    assert_eq!((status, counters().items, *LIVE.lock().unwrap()), (0, 0, 0));
     s.close(&[ch]);
 }
 
@@ -996,7 +1001,7 @@ impl Put {
         let status = unsafe { shiki_host_v2_channel_send(task, self.channel, sent, 1, &mut text) };
         assert_ne!(status, 5, "the provider keeps a waiting message");
         if !self.offered && (status == 0 || status == 9) {
-            LIVE.fetch_add(1, SeqCst);
+            *LIVE.lock().unwrap() += 1;
         } else {
             drop(unsafe { Box::from_raw(data) });
         }
@@ -1277,11 +1282,12 @@ fn a_cancelled_receiver_passes_its_message_on() {
 // worker or timer drops the payload outside it, possibly after group returns.
 // LIVE is decremented by the release callback, after the provider's count.
 fn await_payload_release() {
-    let start = Instant::now();
-    while LIVE.load(SeqCst) != 0 && start.elapsed() < Duration::from_secs(1) {
-        std::thread::yield_now();
-    }
-    assert_eq!((LIVE.load(SeqCst), counters().items), (0, 0));
+    // The session watchdog bounds the wait, including a leaked payload.
+    let live = RELEASED
+        .wait_while(LIVE.lock().unwrap(), |n| *n != 0)
+        .unwrap();
+    drop(live);
+    assert_eq!(counters().items, 0);
 }
 
 #[test]
@@ -1726,7 +1732,7 @@ fn stress_cancellation_against_rendezvous_channels() {
             let began = CLOCK.fetch_add(1, SeqCst);
             take(&fates, began, value.unwrap());
         }
-        assert_eq!(counters().items, 0);
+        await_payload_release();
         for (i, fate) in fates.iter().enumerate() {
             let of = |n: &AtomicUsize| n.load(SeqCst);
             let ends = (of(&fate.sent), of(&fate.refused), of(&fate.received));
@@ -1762,7 +1768,7 @@ fn ownership_chains_are_refused_before_the_queue_changes() {
         let mut text = std::ptr::null();
         let status = unsafe { shiki_host_v2_channel_send(0, handle, &item, 0, &mut text) };
         if status == 0 {
-            LIVE.fetch_add(1, SeqCst);
+            *LIVE.lock().unwrap() += 1;
         } else {
             drop(unsafe { Box::from_raw(data.cast::<i64>()) });
         }

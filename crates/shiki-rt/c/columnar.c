@@ -714,12 +714,12 @@ static U csv_text_record(Context *ctx, Frame *f, const Site *s, int stream) {
   size_t width, limit;
   int64_t left;
   if (stream) {
-    // The wrapper also validates options and skips trailing blank lines.
+    // The reader caches the start of the trailing CR/LF suffix.
     // Other dialects still use the inner kernel after those checks.
-    Slot dialect = project(input, 4);
+    Slot dialect = project(input, 5);
     if (project(input, 2).word == INT64_MAX ||
         project(dialect, 0).word != ',' || project(dialect, 1).word != '"' ||
-        project(dialect, 2).word != '.' || p[i] == '\r' || p[i] == '\n')
+        project(dialect, 2).word != '.' || i >= (size_t)project(input, 3).word)
       return SIMD_FALLBACK;
     delimiter = ',';
     sep = &delimiter;
@@ -791,17 +791,18 @@ static U csv_text_record(Context *ctx, Frame *f, const Site *s, int stream) {
   if (stream) {
     // The old cursor may be used again. Only the offset and record
     // number change, so the new reader has the same descriptor and depth.
-    Header *reader = allocate_fixed(f, 5);
+    Header *reader = allocate_fixed(f, 6);
     if (!reader) goto oom;
-    reader->len = 5;
+    reader->len = 6;
     reader->depth = depth(input);
     reader->desc->name = display_name(input.owner);
     reader->fields[0] = retain(f, source);
     reader->fields[1] = next;
     reader->fields[2] = (Slot){.kind = INTEGER, .word = project(input, 2).word + 1};
-    reader->fields[3] = retain(f, project(input, 3));
+    reader->fields[3] = project(input, 3);
     reader->fields[4] = retain(f, project(input, 4));
-    next = (Slot){.kind = RECORD, .owner = reader, .ptr = reader->fields, .u.len = 5};
+    reader->fields[5] = retain(f, project(input, 5));
+    next = (Slot){.kind = RECORD, .owner = reader, .ptr = reader->fields, .u.len = 6};
   }
   Header *tuple = allocate_fixed(f, stream ? 2 : 3);
   if (!tuple) {

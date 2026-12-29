@@ -872,31 +872,31 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 let source = shiki_interpreter::standard_module("std.csv").unwrap();
                 let s1 = source.replacen(
                     "pub struct TextReader {\n  text: String,\n  at: Int,\n  index: Int,\n",
-                    "pub struct TextReader {\n  bytes: octets.Bytes,\n  at: Int,\n  index: Int,\n",
+                    "pub struct TextReader {\n  bytes: octets.Bytes,\n  at: Int,\n  index: Int,\n  end: Int,\n",
                     1,
                 );
                 assert_ne!(s1, source, "missing std.csv TextReader struct");
                 let s2 = s1.replacen(
                     "let reader = TextReader { text: text, at: 0, index: 0, header: [], options: opts }",
-                    "let bytes = octets.Bytes.from_utf8(text)\n  let reader = TextReader { bytes: bytes, at: csv_skip_bom(bytes), index: 0, header: [], options: opts }",
+                    "let bytes = octets.Bytes.from_utf8(text)\n  let reader = TextReader { bytes: bytes, at: csv_skip_bom(bytes), index: 0, end: csv_records_end(bytes), header: [], options: opts }",
                     1,
                 );
                 assert_ne!(s2, s1, "missing std.csv open_text reader init");
                 let s3 = s2.replacen(
                     "Ok(TextReader { text: rest.text, at: rest.at, index: rest.index, header: names, options: rest.options })",
-                    "Ok(TextReader { bytes: rest.bytes, at: rest.at, index: rest.index, header: names, options: rest.options })",
+                    "Ok(TextReader { bytes: rest.bytes, at: rest.at, index: rest.index, end: rest.end, header: names, options: rest.options })",
                     1,
                 );
                 assert_ne!(s3, s2, "missing std.csv open_text header return");
                 let s4 = s3.replacen(
                     "match Csv.record_at(reader.text, reader.at, reader.options) {",
-                    "match native_record_at_bytes(reader.bytes, reader.at, reader.options) {",
+                    "match csv_record_at_bytes(reader.bytes, reader.at, reader.end, reader.options) {",
                     1,
                 );
                 assert_ne!(s4, s3, "missing std.csv next_text record_at hook");
                 let s5 = s4.replacen(
                     "let next = TextReader { text: reader.text, at: at, index: index, header: reader.header, options: reader.options }",
-                    "let next = TextReader { bytes: reader.bytes, at: at, index: index, header: reader.header, options: reader.options }",
+                    "let next = TextReader { bytes: reader.bytes, at: at, index: index, end: reader.end, header: reader.header, options: reader.options }",
                     1,
                 );
                 assert_ne!(s5, s4, "missing std.csv next_text step");

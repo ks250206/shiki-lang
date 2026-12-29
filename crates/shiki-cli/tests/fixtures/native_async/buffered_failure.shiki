@@ -1,21 +1,29 @@
 // A child behind the head traps. Its output still follows the cancellation
 // output of its head sibling (ADR 0352).
-async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
-  defer { println("cleanup " + n.to_string()) }
-  println("start " + n.to_string())
-  await Task.sleep(ms)
-  println("end " + n.to_string())
-  n
+// The trap must follow the sibling's start and precede its completion.
+// Only cancellation can finish the wait on hold.
+async fn sibling(ready: Channel[Int], hold: Channel[Int]) -> Int effects { Async, Console } {
+  defer { println("cleanup 9") }
+  println("start 9")
+  let _ = await Channel.send(ready, 1)
+  while true {
+    let _ = await Channel.recv(hold)
+  }
+  9
 }
 
-async fn boom() -> Int effects { Async, Clock, Console } {
+async fn boom(ready: Channel[Int]) -> Int effects { Async, Console } {
   defer { println("cleanup boom") }
-  await Task.sleep(5)
+  while true {
+    if let Ok(Some(_)) = await Channel.recv(ready) { break }
+  }
   let z = 0
   10 / z
 }
 
-async fn main() effects { Async, Clock, Console } {
+async fn main() effects { Async, Console } {
   defer { println("main done") }
-  println(await Task.join([slow(9, 50), boom()]))
+  let ready = (await Channel.new[Int](1)).unwrap()
+  let hold = (await Channel.new[Int](1)).unwrap()
+  println(await Task.join([sibling(ready, hold), boom(ready)]))
 }

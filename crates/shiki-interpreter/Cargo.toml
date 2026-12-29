@@ -75,7 +75,7 @@ hyper = {version = "1", features = ["http1", "http2", "client", "server"]}
 hyper-util = {version = "0.1", features = ["tokio"]}
 http-body-util = "0.1"
 rusqlite = {version = "0.44", features = ["bundled", "hooks", "limits"]}
-wasmi = "0.46"
+wasmi = "0.47.2"
 libloading = "0.8"
 shiki-wit.workspace = true
 
