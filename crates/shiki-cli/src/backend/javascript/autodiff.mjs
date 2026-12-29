@@ -385,7 +385,7 @@ function adBinary(op, lhs, rhs) {
 // A tensor of the given values, rounded to its dtype, tracked by `nodes`
 // (science.rs `tracked`).
 function adTensor(dtype, shape, values, nodes) {
-  const t = { dtype, shape, data: dtype === "F64" ? values : values.map(x => adPlain.rounded(dtype, x)) };
+  const t = tensor(dtype, shape, values);
   if (nodes) {
     t.nodes = nodes;
     if (!t.data.every(Number.isFinite)) adReject(AD_NONFINITE);
@@ -1091,7 +1091,7 @@ scientificMethod = function (v, op, args, span) {
     return adPlain.scientificMethod(v, op, args, span);
   const {dtype, shape} = v;
   switch (op) {
-    case "data": return array(v.data.map((_, i) => adElement(v, i)), span);
+    case "data": return array(Array.from(v.data, (_, i) => adElement(v, i)), span);
     case "stop_gradient": return adTensor(dtype, shape, v.data.slice(), null);
     case "add_bias": {
       // Element by element, as adBinary("+", ...) records each sum.

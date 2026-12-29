@@ -558,6 +558,148 @@ fn owned_local_updates_match_the_interpreter() {
     assert_eq!(success(interpreted), expected);
 }
 
+#[test]
+#[ignore = "requires Node.js 24"]
+fn cached_utf8_bytes_and_exact_float_conversions() {
+    let dir = tempdir().unwrap();
+    let code = emitted(dir.path(), "fn main() {}", "legacy");
+    let tests = r#"
+import assert from 'node:assert/strict';
+for (const s of ["", "abc", "a".repeat(256), "\ufeff日本😀", "\ud800", "\udc00", "x😀".repeat(100)]) {
+  const bytes = new TextEncoder().encode(s);
+  for (const i of [-1, 0.5, bytes.length, 9007199254740993n])
+    assert.throws(() => strByte(s, i), TypeError);
+  for (let i = 0; i < bytes.length; ++i) {
+    assert.equal(strByte(s, BigInt(i)), bytes[i]);
+    assert.equal(strByte("!", 0), 33);
+  }
+  if (bytes.length === s.length) assert.equal(utf8Info(s).bytes, null);
+  assert.deepEqual(utf8Bytes(s), bytes);
+  assert.equal(utf8Bytes(s), utf8Bytes(s));
+}
+assert.equal(denseBytes("str.bytes", ["\ufeff日", 0n, 3n]), "\ufeff");
+assert.throws(() => numericOp(null, "str.bytes", ["日", 0n, 1n]), TypeError);
+assert.equal(numericOp(null, "str.bytes", ["日", 0n, 3n]), "日");
+for (const x of [0, -0, Number.MIN_VALUE, -Number.MIN_VALUE, 2**-1022,
+                 Number.MAX_VALUE, -Number.MAX_VALUE, Infinity, -Infinity, NaN]) {
+  assert.equal(floatFromBits(floatBits(x)), x);
+}
+assert.equal(floatBits(canonF64(0/0)), 0x7ff8000000000000n);
+for (const op of [floatMin, floatMax]) {
+  assert.equal(op(-0, 0), -0);
+  assert.equal(op(0, -0), 0);
+  assert.equal(op(NaN, -0), -0);
+  assert.equal(op(-0, NaN), -0);
+  assert.equal(op(NaN, NaN), NaN);
+}
+assert.equal(roundAway(-0.49999999999999994), -0);
+assert.equal(roundAway(-0.5), -1);
+assert.equal(roundAway(-1.5), -2);
+assert.equal(roundAway(1.5), 2);
+"#;
+    fs::write(dir.path().join("program.mjs"), code + tests).unwrap();
+    node(dir.path(), "import './program.mjs'");
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn soa_consuming_edits_are_linear_and_snapshots_are_persistent() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"struct P { id: Int, x: F64 }
+fn p(i: Int) -> P { P { id: i, x: i.to_f64() + 0.125 } }
+pub fn edit(n: Int) -> Int {
+  let mut ps: Soa[P] = Soa.new()
+  for i in 0..<n { ps = ps.push(p(i)) }
+  for i in 0..<n { ps[i] = p(i + 1) }
+  let mut sum = 0
+  for _ in 0..<n {
+    let (row, rest) = ps.pop().unwrap()
+    sum += row.id
+    ps = rest
+  }
+  sum
+}
+fn main() effects { Console } {
+  let mut ps: Soa[P] = Soa.new()
+  ps = ps.push(p(0))
+  let a = ps
+  let b = ps.push(p(1))
+  let c = a.push(p(2))
+  ps = ps.push(p(3))
+  let ids = ps.id
+  let snap = ps
+  ps[0] = p(4)
+  let (last, rest) = ps.pop().unwrap()
+  ps[1] = p(5)
+  println((a.id, b.id, c.id, ids, snap.id, last.id, rest.id, ps.id))
+  println(edit(32))
+}
+"#;
+    let code = emitted(dir, source, "legacy");
+    let expected = success(cli(
+        dir,
+        &["run", "program.shiki", "--target", "interpreter"],
+    ));
+    // Count actual column copies and depth scans instead of timing the host.
+    let checks = r#"
+let work = 0;
+const buffer = coreBuffer, make = array, agg = aggregate, count = countDepths;
+coreBuffer = a => { work += a.length; return buffer(a); };
+array = (a,s) => { work += a.length; return make(a,s); };
+aggregate = (v,a,...xs) => { work += a.length; return agg(v,a,...xs); };
+countDepths = a => { work += a.length; return count(a); };
+export const cost = () => work;
+// Removing the last deepest child must also lower the enclosing Soa's depth.
+const shallow = variant("None", []);
+const deep = variant("Some", [shallow]);
+const row = value => record("Nested", { value });
+let rows = soaPush(soaConstruct("Soa.new"), row(shallow), null, true);
+const initialDepth = rows[depth];
+rows = soaPush(rows, row(deep), null, true);
+if (rows[depth] !== initialDepth + 1) throw Error("push depth");
+const [, shorter] = soaPop(rows, null, true);
+if (shorter[depth] !== initialDepth) throw Error("pop depth");
+"#;
+    fs::write(dir.join("program.mjs"), code + checks).unwrap();
+    assert_eq!(
+        node(
+            dir,
+            r#"
+import assert from 'node:assert/strict';
+import { main, edit, cost } from './program.mjs';
+assert.equal(edit(25000n), 312512500n);
+assert.ok(cost() < 30 * 25000, String(cost()));
+main();
+"#
+        ),
+        expected
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn tensor_buffers_preserve_display_gradients_and_array_snapshots() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"fn loss(t: Tensor[F64, 2, 2]) -> F64 { t.matmul(t).data()[1] }
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, -2.0, 3.0, 4.0])
+  let z = t.matmul(t.transpose())
+  println((z, z.sum(), z.mean(), z.relu(), (t + t).data(), z == z, z == t, z.determinant()))
+  let mut snapshot = z.data()
+  snapshot[0] = 91.0
+  println((z.data(), snapshot, z.as_slice()[0], z.to_csv()))
+  println(t.grad(loss))
+  println(Tensor[F16, 2]([1.0022, -0.0]).data())
+  println(Tensor[BF16, 2]([1.0022, -0.0]).data())
+  println(Tensor[F32, 2]([1.0022, -0.0]).data())
+}
+"#;
+    fs::write(dir.join("tensor.shiki"), source).unwrap();
+    compare(dir, "tensor.shiki", true);
+}
+
 /// The packet handler of Core JavaScript has only the Unicode provider, and
 /// the older backend has them all. Core refuses the others when it compiles,
 /// so the default route takes the older backend (#876).

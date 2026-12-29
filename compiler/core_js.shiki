@@ -92,7 +92,7 @@ fn reg(e: Emitter, id: Int) -> String {
 fn owned(web: Int) -> String { "$owned[" + ir.index_text(web) + "]" }
 
 // Int locals may be exact Numbers. Every observable use (including an
-// aggregate, closure, call or return) still receives the BigInt ABI.
+// aggregate, closure or external call) still receives the BigInt ABI.
 fn v(e: Emitter, id: Int) -> String {
   let r = reg(e, id)
   // Growth proves disjoint SSA lifetimes, not absence of references
@@ -179,7 +179,7 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
       for i in b.instructions {
         let bad = match i.op {
           ir.Op.Handle(id, _, _) => p.operations[id].signature.is_none(),
-          ir.Op.Intrinsic(name, _) if scalars && FLOAT_ARITHMETIC.contains(name) => false,
+          ir.Op.Intrinsic(name, _) if scalars && (FLOAT_ARITHMETIC.contains(name) || float_helper(name) != "" || ["f64.neg", "f64.is_infinite", "int.to_f64"].contains(name)) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
           ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
@@ -235,6 +235,7 @@ struct Emitter {
   used: Set[Int],
   wide: Set[Int],
   scalars: Bool,
+  direct: Set[Int],
   raw: Bool,
 }
 
@@ -247,27 +248,34 @@ pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
   ts
 }
 
-fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning) -> Emitter {
-  let ts = value_types(f)
-  let plain = Emitter { p, f, webgpu, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
-  if webgpu || !(tuning.structured || tuning.growth || tuning.scalars) {
-    return plain
-  }
+// None keeps the state machine. Some(true) also permits scalar registers.
+fn promotion(p: ir.Program, f: ir.Function) -> Option[Bool] {
   // A promoted local consumes stack space in every active JS frame.
   // Bound non-leaf frames even for indirect or mutually recursive calls.
   let mut limit = 1024
+  let mut count = 0
   for b in f.blocks {
+    count += b.params.len() + b.instructions.len()
     if b.unwind.is_some() {
-      return plain
+      return None
     }
     for i in b.instructions {
       match i.op {
         ir.Op.Call(_, _, _) => { limit = 64 },
-        ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return plain,
-        ir.Op.Perform(id, _) if p.operations[id].signature.is_some() => return plain,
+        ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return None,
+        ir.Op.Perform(id, _) if p.operations[id].signature.is_some() => return None,
         _ => {},
       }
     }
+  }
+  Some(count <= limit)
+}
+
+fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool]) -> Emitter {
+  let ts = value_types(f)
+  let plain = Emitter { p, f, webgpu, direct, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
+    return plain
   }
   let g = wasm_opt.flow(f)
   let loops = g.header.contains(true)
@@ -311,12 +319,12 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning)
       }
     }
   }
-  let scalars = tuning.scalars && loops && ts.len() <= limit
+  let scalars = tuning.scalars && mode == Some(true)
   // Keep checked BigInt products and sums feeding a remainder wide until
   // reduction. Normalizing these intermediates can alternate Number and
   // BigInt on every iteration. This hint never skips an overflow check.
   let mut wide: Set[Int] = Set.new()
-  if scalars {
+  if scalars && loops {
     for b in f.blocks {
       let mut k = b.instructions.len()
       while k > 0 {
@@ -409,6 +417,7 @@ fn binary(e: Emitter, a: Int, op: String, b: Int, s: String, result: Int) -> Str
     let tail = if e.wide.contains(result) { ",true)" } else { ")" }
     return match op {
       "+" => "coreAdd(" + x + "," + y + "," + s + tail,
+      "*" if !e.wide.contains(result) => "imul(" + x + "," + y + "," + s + ")",
       "*" => "coreInt(" + v(e, a) + "*" + v(e, b) + "," + s + tail,
       "%" => "coreRem(" + x + "," + y + "," + s + ")",
       "-" => "isub(" + x + "," + y + "," + s + ")",
@@ -531,6 +540,66 @@ fn debug_adt(id: Int, a: ir.Adt) -> String {
   "function $debug" + ir.index_text(id) + "(...p){return {get " + key + "(){return {" + parts.join(",") + "}}}}"
 }
 
+// Bootstrap Core has no Int.to_u64 conversion for F64.from_bits. The
+// significand fits exactly in 53 bits. Scaling by powers of two stays
+// exact down to the final subnormal. Display supplies round-trip digits.
+fn float_literal(bits: Int) -> String {
+  let sign = if bits < 0 { "-" } else { "" }
+  let n = if bits < 0 { bits - Int.MIN } else { bits }
+  let base = 4503599627370496
+  let exp = n / base
+  let frac = n % base
+  if exp == 2047 {
+    return if frac == 0 { sign + "Infinity" } else { "NaN" }
+  }
+  let mut x = (if exp == 0 { frac } else { frac + base }).to_f64()
+  let mut k = if exp == 0 { -1074 } else { exp - 1075 }
+  let mut scale = if k < 0 { 0.5 } else { 2.0 }
+  while k != 0 {
+    if k % 2 != 0 { x *= scale }
+    k = k / 2
+    scale *= scale
+  }
+  sign + x.to_string()
+}
+
+// Keep the shared fdlibm routines (ADR 0135) and the runtime's signed
+// zero, NaN and half-away-from-zero rules.
+fn float_helper(name: String) -> String {
+  match name {
+    "f64.abs" => "Math.abs",
+    "f64.sqrt" => "Math.sqrt",
+    "f64.floor" => "Math.floor",
+    "f64.ceil" => "Math.ceil",
+    "f64.trunc" => "Math.trunc",
+    "f64.round" => "roundAway",
+    "f64.min" => "floatMin",
+    "f64.max" => "floatMax",
+    "f64.is_finite" => "Number.isFinite",
+    "f64.is_nan" => "Number.isNaN",
+    "f64.to_f32" => "Math.fround",
+    "f64.pow" => "scalarPower",
+    "f64.powi" => "scalarPower",
+    "f64.ln" => "fmLog",
+    "f64.exp" => "fmExp",
+    "f64.sin" => "fmSin",
+    "f64.cos" => "fmCos",
+    "f64.tan" => "fmTan",
+    "f64.asin" => "fmAsin",
+    "f64.acos" => "fmAcos",
+    "f64.atan" => "fmAtan",
+    "f64.atan2" => "fmAtan2",
+    "f64.sinh" => "fmSinh",
+    "f64.cosh" => "fmCosh",
+    "f64.tanh" => "fmTanh",
+    "f64.log10" => "fmLog10",
+    "f64.log2" => "fmLog2",
+    "f64.hypot" => "fmHypot",
+    "f64.cbrt" => "fmCbrt",
+    _ => "",
+  }
+}
+
 fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let span = i.result.span
   let s = site(span)
@@ -546,10 +615,18 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       let first = e.p.groups[g].first
       "$handleGroup(ctx," + ir.index_text(first) + "," + s + "," + v(e, body) + "," + list(e, clauses.iter().map(fn(c: (Int, Int)) { c.1 }).collect()) + ")"
     },
-    ir.Op.Intrinsic(name, xs) if e.scalars && FLOAT_ARITHMETIC.contains(name) => {
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && FLOAT_ARITHMETIC.contains(name) => {
       let op = match name { "f64.add" => "+", "f64.sub" => "-", "f64.mul" => "*", "f64.div" => "/", _ => "%" }
-      "canonF64(" + reg(e, xs[0]) + op + reg(e, xs[1]) + ")"
+      "canonF64(" + v(e, xs[0]) + op + v(e, xs[1]) + ")"
     },
+    ir.Op.Intrinsic("str.byte", xs) if !e.webgpu => {
+      let byte = "strByte(" + reg(e, xs[0]) + "," + reg(e, xs[1]) + ")"
+      if e.scalars { byte } else { "BigInt(" + byte + ")" }
+    },
+    ir.Op.Intrinsic("int.to_f64", xs) if !e.webgpu && !e.raw => "Number(" + reg(e, xs[0]) + ")",
+    ir.Op.Intrinsic("f64.neg", xs) if !e.webgpu && !e.raw => "-" + reg(e, xs[0]),
+    ir.Op.Intrinsic("f64.is_infinite", xs) if !e.webgpu && !e.raw => "Math.abs(" + reg(e, xs[0]) + ")===Infinity",
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && !e.raw && name.starts_with("f64.") && float_helper(name) != "" => float_helper(name) + "(" + list(e, xs) + ")",
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
@@ -566,7 +643,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     // Never emit worker-only helpers into the synchronous ESM runtime.
     ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("f64.") || name.starts_with("char.") || ["str.bytes", "str.byte", "str.from_bytes", "str.upper", "str.lower", "int.to_f64", "int.unsigned_text", "value.eq", "value.cmp", "value.text", "value.nests", "trap.text"].contains(name)) => "numericOp(ctx," + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic(_, _) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
-    ir.Op.Literal(ir.Literal.F64(bits)) if !e.webgpu => "floatFromBits(" + bits.to_string() + "n)",
+    ir.Op.Literal(ir.Literal.F64(bits)) if !e.webgpu => float_literal(bits),
     ir.Op.Intrinsic(name, xs) => {
       let spec = match t {
         ir.Ty.Tensor(dtype, axes) => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
@@ -599,6 +676,15 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
           }
           if name == "<prelude>::complex_real_fft" || name == "<prelude>::complex_f32_fft" {
             return Ok("fourierOp(" + v(e, args[0]) + "," + v(e, args[1]) + "?'rfft':'fft'," + s + ")")
+          }
+          // The trailing flag requests a local Int result. Indirect calls,
+          // exports and unpromoted frames always retain the BigInt ABI.
+          if e.scalars && e.direct.contains(id) {
+            let mut call = "$f" + ir.index_text(id) + "(ctx"
+            for x in args {
+              call += "," + (if type_of(e, x) == ir.Ty.Int { reg(e, x) } else { v(e, x) })
+            }
+            return Ok(call + (if t == ir.Ty.Int { ",true)" } else { ")" }))
           }
         }
       }
@@ -692,6 +778,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       get + v(e, source) + ",'view',[" + v(e, start) + "," + v(e, end) + "]," + s + ")"
     },
     ir.Op.Text(text) => quote(text),
+    ir.Op.ByteLength(x) if e.scalars => "textSize(" + reg(e, x) + ")",
     ir.Op.ByteLength(x) => "BigInt(textSize(" + v(e, x) + "))",
     ir.Op.Update(source, index, value) => {
       let args = reg(e, source) + "," + reg(e, index) + "," + v(e, value) + "," + s
@@ -768,13 +855,11 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
       },
       _ => {},
     }
-    if e.scalars {
-      if let ir.Op.Literal(ir.Literal.F64(_)) = i.op { continue }
-    }
     let mut rhs = expr(e, i)?
     if e.scalars && i.result.ty == ir.Ty.Int {
       match i.op {
-        ir.Op.Call(_, _, _) | ir.Op.Index(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Intrinsic(_, _) | ir.Op.ByteLength(_) | ir.Op.Length(_) => { rhs = "norm(" + rhs + ")" },
+        ir.Op.Intrinsic("str.byte", _) => {},
+        ir.Op.Call(_, _, _) | ir.Op.Index(_, _) | ir.Op.Field(_, _) | ir.Op.Capture(_, _) | ir.Op.Intrinsic(_, _) | ir.Op.Length(_) => { rhs = "norm(" + rhs + ")" },
         _ => {},
       }
     }
@@ -788,7 +873,10 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
   let ts = t.span
   match t.kind {
     ir.Exit.Return(x) => {
-      m = line(m, ts, "return leave(parent," + (if e.webs.contains_key(x) { reg(e, x) } else { v(e, x) }) + ");")
+      let result = if e.scalars && type_of(e, x) == ir.Ty.Int {
+        "$local?" + reg(e, x) + ":" + v(e, x)
+      } else if e.webs.contains_key(x) { reg(e, x) } else { v(e, x) }
+      m = line(m, ts, "return leave(parent," + result + ");")
     },
     ir.Exit.Jump(to) => {
       m = edge(e, m, ts, n, to, "")?
@@ -833,31 +921,32 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let item = e.f.signature.item
   let s = item.span
   let name = quote(display_name(item.name))
-  let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent,...args) {")
+  let mut params = ",...args"
+  if e.scalars {
+    params = ""
+    for d in e.f.blocks[0].params { params += "," + reg(e, d.id) }
+    if e.f.signature.result == ir.Ty.Int { params += ",$local" }
+  }
+  let mut m = line(start, s, "function $f" + ir.index_text(id) + "(parent" + params + ") {")
   let state = if e.structured.is_some() { "let ctx" } else { "let ctx, pc=0, handler, pending, trapped=false" }
   if e.scalars {
     let mut locals = [state]
-    for b in e.f.blocks {
-      for d in b.params { locals = locals.push(reg(e, d.id)) }
+    for (k, b) in e.f.blocks.iter().enumerate() {
+      if k != 0 {
+        for d in b.params { locals = locals.push(reg(e, d.id)) }
+      }
       for i in b.instructions { locals = locals.push(reg(e, i.result.id)) }
     }
     m = line(m, s, locals.join(",") + ";")
-    // Decode each exact bit pattern once, even when defined in a loop.
-    for b in e.f.blocks {
-      for i in b.instructions {
-        if let ir.Op.Literal(ir.Literal.F64(_)) = i.op {
-          m = line(m, i.result.span, reg(e, i.result.id) + "=" + expr(e, i)? + ";")
-        }
-      }
-    }
   } else {
     m = line(m, s, state + "; const r=[];")
   }
   if e.webs.len() > 0 { m = line(m, s, "const $owned=[];") }
   if core_opt.barrier(item.name) {
-    m = line(m, s, "benchSink.set(benchSink, args[0]);")
+    let arg = if e.scalars { v(e, e.f.blocks[0].params[0].id) } else { "args[0]" }
+    m = line(m, s, "benchSink.set(benchSink, " + arg + ");")
   }
-  m = copy(e, m, s, 0, "...args")
+  if !e.scalars { m = copy(e, m, s, 0, "...args") }
   if e.scalars {
     for d in e.f.blocks[0].params {
       if d.ty == ir.Ty.Int { m = line(m, s, reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
@@ -865,7 +954,27 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   }
   if let Some(g) = e.structured {
     m = line(m, s, "try { ctx=enter(parent," + site(s) + "); ctx.name=" + name + ";")
-    m = tree(e, m, 0, g)?
+    // Keep the original frame and trap site. Fall through to the prelude
+    // for byte offsets in non-ASCII text and exact replacement limits.
+    if !e.raw && item.name.starts_with("<prelude>::") {
+      let mut args: Array[String] = []
+      for d in e.f.blocks[0].params { args = args.push(reg(e, d.id)) }
+      match item.name {
+        "<prelude>::char_list" => { m = line(m, s, "return leave(parent,array(Array.from(" + args[0] + ")," + site(s) + "));") },
+        "<prelude>::string_contains" => { m = line(m, s, "return leave(parent," + args[0] + ".includes(" + args[1] + "));") },
+        "<prelude>::find_from" => {
+          let result = if e.scalars { "$local?i:BigInt(i)" } else { "BigInt(i)" }
+          m = line(m, s, "if(utf8Info(" + args[0] + ").ascii){const i=" + args[2] + ">" + args[0] + ".length?-1:" + args[0] + ".indexOf(" + args[1] + ",Number(" + args[2] + "));return leave(parent," + result + ");}")
+        },
+        "<prelude>::string_replace" => {
+          m = line(m, s, "const fast=shortReplace(" + args.join(",") + ");if(fast!==undefined)return leave(parent,variant('<prelude>::WgOk',[fast]," + site(s) + "));")
+        },
+        _ => {},
+      }
+    }
+    if e.raw || !["<prelude>::char_list", "<prelude>::string_contains"].contains(item.name) {
+      m = tree(e, m, 0, g)?
+    }
     m = line(m, s, "} catch (e) { const t=$trap(e,parent," + name + "); if (ctx) leave(parent); throw t; } }")
     return Ok(m)
   }
@@ -1218,7 +1327,7 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   let plain = generate(sources, sources, "main.mjs", 0, "all").unwrap()
   let fast = generate(sources, sources, "main.mjs", 0, "").unwrap()
   assert fast.0 != plain.0
-  assert fast.0.contains("42n")
+  assert fast.0.contains("=42;")
 }
 
 @test fn refuses_what_only_another_backend_has() {
@@ -1252,11 +1361,18 @@ pub fn web_program(p: ir.Program) -> Result[String, resolve.Problem] {
 
 fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
   let mut m = preamble(p)
+  let mut modes: Array[Option[Bool]] = []
+  let mut direct: Set[Int] = Set.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    let mode = if webgpu { None } else { promotion(p, f) }
+    modes = modes.push(mode)
+    if tuning.scalars && mode == Some(true) { direct = direct.insert(id) }
+  }
   for (id, f) in p.functions.iter().enumerate() {
     if f.declaration.is_some() {
       continue
     }
-    m = function(emitter(p, f, webgpu, tuning), m, id)?
+    m = function(emitter(p, f, webgpu, tuning, direct, modes[id]), m, id)?
   }
   Ok(m)
 }
@@ -1270,7 +1386,7 @@ pub struct WebFrame {
 }
 
 pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Problem] {
-  let e = emitter(p, f, true, wasm_opt.raw())
+  let e = emitter(p, f, true, wasm_opt.raw(), Set.new(), None)
   let empty = Module { code: "", positions: [], exports: [], main: None }
   let mut expressions: Array[Array[String]] = []
   let mut exits: Array[Array[String]] = []
@@ -1324,7 +1440,7 @@ pub fn preamble(p: ir.Program) -> Module {
 @test fn web_helpers_are_only_used_in_the_worker() {
   let sources = [("@", "fn main() effects { Console } { println(1.25) }")]
   let p = lower.native_user(sources, []).unwrap()
-  assert functions(p, false, wasm_opt.raw()).unwrap().code.contains("floatFromBits(")
+  assert functions(p, false, wasm_opt.raw()).unwrap().code.contains("=1.25;")
   assert !functions(p, false, wasm_opt.raw()).unwrap().code.contains("webFloat(")
   assert web_program(p).unwrap().contains("webFloat(")
 }

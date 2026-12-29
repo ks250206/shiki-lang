@@ -963,7 +963,8 @@ fn statement_exits(st: &Statement) -> bool {
 fn in_place(ty: &Ty, method: &str, args: usize) -> bool {
     matches!(
         (ty, method, args),
-        (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
+        (Ty::Soa(_), "push", 1)
+            | (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
             | (Ty::Array(_), "insert" | "swap" | "set", 2)
             | (Ty::Map(..), "insert" | "update", 2)
             | (Ty::Map(..), "upsert", 3)
@@ -1476,7 +1477,7 @@ impl Lower<'_> {
     }
 
     /// `let (x, rest) = xs.pop().unwrap()` (or `.expect(m)`) at `stmts[i]`
-    /// on an owned array local, followed in the same block by `xs = rest`
+    /// on an owned array or Soa local, followed in the same block by `xs = rest`
     /// (ADR 0127). Between the two nothing mentions `xs` or leaves the
     /// block early, `rest` is read only there, and no `defer` of the
     /// function could see `xs` after a trap, so the array may lose its last
@@ -1515,7 +1516,10 @@ impl Lower<'_> {
             || unwrap_args.iter().any(|a| mentions(a, &xs.text) > 0)
             || self.checked.rewrite(value).is_some()
             || self.checked.rewrite(popped).is_some()
-            || !matches!(self.checked.type_at(base.span), Some(Ty::Array(_)))
+            || !matches!(
+                self.checked.type_at(base.span),
+                Some(Ty::Array(_) | Ty::Soa(_))
+            )
             || !self.owned.contains(self.locals.get(&xs.text)?)
         {
             return None;

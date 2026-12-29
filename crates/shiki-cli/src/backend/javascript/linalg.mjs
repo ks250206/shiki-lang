@@ -79,7 +79,7 @@ function linalgValue({ fraction, exponent }) {
   return fraction * 2 ** exponent;
 }
 function linalgDeterminant(values, n) {
-  const a = values.map(x => linalgScaled(x, 0));
+  const a = Array.from(values, x => linalgScaled(x, 0));
   let product = linalgScaled(1, 0);
   const larger = (x, y) => x.exponent > y.exponent || (x.exponent === y.exponent && Math.abs(x.fraction) > Math.abs(y.fraction));
   for (let k = 0; k < n; k++) {

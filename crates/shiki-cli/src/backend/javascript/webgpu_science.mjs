@@ -44,7 +44,7 @@ function webTensor(ctx, op, a, b, span, spec) {
       return adTensor(a.dtype, spec[1], values, adProduct(a, b, dims));
     }
     case "add_bias": {
-      const rhs = adElements(a.dtype, a.shape, a.data.map((_, i) => adElement(b, i % b.data.length)));
+      const rhs = adElements(a.dtype, a.shape, Array.from(a.data, (_, i) => adElement(b, i % b.data.length)));
       return adKernel(a, "Add", rhs, false);
     }
     case "neg": case "add": case "sub": case "mul": case "div": {
@@ -106,9 +106,7 @@ function webAttention([q, k, v, r, w, h, causal], span) {
 }
 
 function webFloat(bits) {
-  const view = new DataView(new ArrayBuffer(8));
-  view.setBigInt64(0, bits);
-  return view.getFloat64(0);
+  return floatFromBits(bits);
 }
 
 function webIntrinsic(ctx, name, args, span, spec) {
@@ -152,10 +150,10 @@ function webIntrinsic(ctx, name, args, span, spec) {
       return binary(a, {add:"+", sub:"-", mul:"*", div:"/", rem:"%"}[op], b, 0, span);
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
-    case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
+    case "str.byte": return BigInt(strByte(a, b));
     case "str.bytes": case "str.from_bytes": {
       const bytes = b === undefined ? Uint8Array.from(a, Number) : utf8Bytes(a).subarray(Number(b), Number(c));
-      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      return UTF8_FATAL.decode(bytes);
     }
     case "str.upper": return mapCase(a, "to_upper", span);
     case "str.lower": return mapCase(a, "to_lower", span);

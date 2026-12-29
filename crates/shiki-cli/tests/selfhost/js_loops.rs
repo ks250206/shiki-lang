@@ -368,3 +368,66 @@ assert.equal(await recurse(1500n), 60n * 1500n * 1501n / 2n);
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn non_loop_scalar_calls_preserve_precision_overflow_and_return_abi() {
+    if !has_stage2() {
+        return;
+    }
+    for (arg, trap) in [
+        ("9007199254740993", None),
+        ("Int.MAX", Some("SHK-R001")),
+        ("Int.MIN", Some("SHK-R001")),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = format!(
+            r#"pub fn step(x: Int) -> Int {{
+  if x < 0 {{ -x }} else {{ x * 3 + 1 }}
+}}
+fn recurse(n: Int, x: Int) -> Int {{
+  if n == 0 {{ step(x) }} else {{ recurse(n - 1, x) + 1 }}
+}}
+fn main() effects {{ Console }} {{ println(recurse(2, {arg})) }}"#
+        );
+        let code = compare(temp.path(), &source, trap);
+        assert!(code.contains("=imul($r"));
+        assert!(code.contains("return leave(parent,$local?"));
+    }
+}
+
+#[test]
+fn prelude_search_and_scalar_float_intrinsics_match_interpreter() {
+    if !has_stage2() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let code = compare(
+        temp.path(),
+        r#"pub fn check(x: F64, y: F64) effects { Console } {
+  println((x.round(), x.min(y), x.max(y), x / y, x % y, x.is_finite(), x.is_nan()))
+}
+fn main() effects { Console } {
+  for x in [-1.5, -0.5, -0.0, 0.0, 0.5, 1.5, 0.0 / 0.0] {
+    check(x, 0.0)
+    check(x, -0.0)
+    check(x, 0.0 / 0.0)
+  }
+  let s = "a😀日本😀"
+  println((s.contains("日"), s.split_once("😀"), s.replace("😀", "$&"), s.replace("", ".")))
+  println(("abc".split_once(""), "abc".split_once("z"), s.find("本"), s.chars().collect()))
+  println([5e-324, -5e-324, 2.2250738585072014e-308, -2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308])
+}"#,
+        None,
+    );
+    let functions = code.split_once("function $f0(").unwrap().1;
+    for op in [
+        "strByte(",
+        "floatMin(",
+        "floatMax(",
+        "roundAway(",
+        "canonF64(",
+    ] {
+        assert!(functions.contains(op), "{op}");
+    }
+    assert!(!functions.contains("floatFromBits("));
+}
