@@ -1075,15 +1075,16 @@ pub fn benchmark(
         let setup = if target == "js" {
             javascript::benchmark(program, checked)?
         } else {
+            let bytes = match gc_module {
+                Some(bytes) => bytes,
+                None => crate::pipeline::wasmgc("bench", checked, false)?,
+            };
+            fs::write(root.join("case.wasm"), &bytes).map_err(io)?;
             fs::write(
-                root.join("case.wasm"),
-                match gc_module {
-                    Some(bytes) => bytes,
-                    None => crate::pipeline::wasmgc("bench", checked, false)?,
-                },
+                root.join("host.mjs"),
+                wasmgc::portable_host(&bytes).map_err(|e| err(e.to_string()))?,
             )
             .map_err(io)?;
-            fs::write(root.join("host.mjs"), wasmgc::portable_host()).map_err(io)?;
             // Measure on the stack that `shiki run` uses (wasmgc.js).
             fs::write(
                 root.join("main.mjs"),

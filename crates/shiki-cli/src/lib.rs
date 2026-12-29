@@ -318,7 +318,7 @@ fn emit_input_at(
     write(dir, "target", target.as_bytes())?;
     write(dir, "program.o", &bytes)?;
     let providers = input.core.provider_call().is_some();
-    let mut prefix = String::new();
+    let mut prefix = native_codegen::sequence_defines(&input.core);
     // Keep optional prelude kernels out of unrelated executables. The
     // shared JIT runtime accepts every program and includes all kernels.
     let uses = |name: &str| {
@@ -445,7 +445,7 @@ fn emit_input_at(
         prefix.push_str(&format!("#define SHIKI_FOLDED_CHECKS {folded}\n"));
     }
     if native_codegen::parallel_execution(imports.parallel, imports.tasks, network) {
-        prefix.push_str("#define SHIKI_PARALLEL 1\n");
+        prefix.insert_str(0, "#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;
     }
     if providers {

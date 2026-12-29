@@ -4,7 +4,7 @@ use super::{
     ABI_VERSION, Command, Diagnostic, Digest, Fallible, Path, Sha256, Span, err, fs, json,
     output_error, output_parent,
 };
-use shiki_compiler::compiler_host::compute;
+pub use shiki_compiler::compiler_host::portable_host;
 use shiki_compiler::compiler_host::sites::{Site, nearest, position};
 use std::io::Write;
 
@@ -48,42 +48,6 @@ pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fall
         println!("{}", dest.display());
     }
     Ok(())
-}
-
-use shiki_compiler::compiler_host::{formats_module, inline_esm_helper, strip_relative_imports};
-
-/// The portable, zero-Node-API ES module host glue for browsers, Cloudflare
-/// Workers, Deno, Bun, and Node.js 24+ (ADR 0290).
-///
-/// `wasmgc/host.mjs` is directly importable as an ES module with standard
-/// relative imports; `portable_host()` bundles it and its sibling modules into
-/// one self-contained `.mjs` file by stripping relative imports and inlining
-/// their bodies.
-pub fn portable_host() -> String {
-    let mut out = String::new();
-    out.push_str(super::javascript::strip_esm_export(include_str!(
-        "javascript/fmath.mjs"
-    )));
-    out.push('\n');
-    out.push_str(&inline_esm_helper(include_str!("wasmgc/json.mjs")));
-    out.push('\n');
-    out.push_str(super::javascript::strip_esm_export(include_str!(
-        "javascript/regex.mjs"
-    )));
-    out.push('\n');
-    out.push_str(&inline_esm_helper(include_str!("wasmgc/regex.mjs")));
-    out.push('\n');
-    out.push_str(&inline_esm_helper(include_str!("wasmgc/crypto.mjs")));
-    out.push('\n');
-    out.push_str(&inline_esm_helper(&compute::module()));
-    out.push('\n');
-    out.push_str(super::javascript::strip_esm_export(include_str!(
-        "javascript/normalization.mjs"
-    )));
-    out.push_str(&formats_module());
-    out.push('\n');
-    out.push_str(&strip_relative_imports(include_str!("wasmgc/host.mjs")));
-    out
 }
 
 /// Count the files of the trap sites as the caller does.
@@ -183,7 +147,11 @@ pub fn run(bytes: &[u8], policy: Option<&str>) -> Fallible<()> {
     let host_path = dir.path().join("host.mjs");
     let runner_path = dir.path().join("runner.mjs");
     fs::write(&path, bytes).map_err(io)?;
-    fs::write(&host_path, portable_host()).map_err(io)?;
+    fs::write(
+        &host_path,
+        portable_host(bytes).map_err(|e| err(e.to_string()))?,
+    )
+    .map_err(io)?;
     fs::write(&runner_path, include_str!("wasmgc.js")).map_err(io)?;
     let js_string_mode = std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_else(|_| "auto".into());
     let status = Command::new("node")

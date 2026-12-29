@@ -197,7 +197,7 @@ struct Slots<'a, 'b, M> {
     row_slot: Option<cranelift_codegen::ir::StackSlot>,
     field_slot: Option<cranelift_codegen::ir::StackSlot>,
     frame: Value,
-    receiver: Option<(ValueId, Value)>,
+    pinned_args: BTreeMap<ValueId, Value>,
     counts: Value,
     rc: bool,
     option_repr: bool,
@@ -405,6 +405,39 @@ impl<M: Module> Body<'_, '_, M> {
         };
         let g = self.m.declare_data_in_func(id, self.b.func);
         Ok(Some(self.b.ins().symbol_value(self.ptr, g)))
+    }
+    fn callback_address(
+        &mut self,
+        p: &Program<Function>,
+        functions: &[FuncId],
+        index: Value,
+        arity: usize,
+        closure: bool,
+    ) -> Result<(Value, bool), Error> {
+        let table = self.function_table(functions)?;
+        let b = &mut self.b;
+        let mut callee = b.ins().iconst(self.ptr, 0);
+        for (j, &ordinary) in functions.iter().enumerate() {
+            let Some(id) = self.rt.indirect(j, ordinary) else {
+                continue;
+            };
+            let candidate = &p.functions[j];
+            if candidate.declaration.is_some()
+                || candidate.lifted.is_some() != closure
+                || candidate.signature.params.len() != arity
+            {
+                continue;
+            }
+            let address = if let Some(base) = table {
+                b.ins().iadd_imm_s(base, (j * 8) as i64)
+            } else {
+                let r = self.m.declare_func_in_func(id, b.func);
+                b.ins().func_addr(self.ptr, r)
+            };
+            let hit = b.ins().icmp_imm_s(IntCC::Equal, index, j as i64);
+            callee = b.ins().select(hit, address, callee);
+        }
+        Ok((callee, table.is_some()))
     }
     /// `words` are physical Slots, except for the reuse pairs of an edge.
     fn site(
@@ -1931,6 +1964,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             .or_else(|| crate::native_codegen::sequence::kernel(p, f, option_repr))
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
+    let callback = kernel.is_some_and(crate::native_codegen::sequence::callback);
     let extra = insert || kernel.is_some() || adapter.is_some();
     // The failure path of a block enters its handler. A vectorized header
     // also polls on behalf of the protected body it replaces.
@@ -2102,7 +2136,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let spec = body.site(
             f.signature.item.span,
             if extra { size } else { 0 },
-            (size + usize::from(extra)) as i64,
+            (size + usize::from(extra) + 2 * usize::from(callback)) as i64,
             &params.iter().map(|&v| map.slot(v).0).collect::<Vec<_>>(),
             &borrows,
         )?;
@@ -2125,10 +2159,77 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&[one]);
         if let Some(code) = kernel {
             body.b.switch_to_block(entry);
+            if callback {
+                use shiki_rt::layout::{SLOTS, STRIDE};
+                let flags = MemFlagsData::new();
+                let arg = map.slot(params[1]).0 as i64;
+                let at = body
+                    .b
+                    .ins()
+                    .iadd_imm_s(local, i64::from(SLOTS) + arg * i64::from(STRIDE));
+                let index = body.b.ins().load(ptr, flags, at, 0);
+                let IrTy::Function(args, ..) = &f.signature.params[1].ty else {
+                    unreachable!()
+                };
+                let (address, table) =
+                    body.callback_address(p, &out.functions, index, args.len() + 1, true)?;
+                let found = body.b.create_block();
+                body.b.ins().brif(address, found, &[], ready, &[]);
+                body.b.switch_to_block(found);
+                let address = if table {
+                    body.b.ins().load(ptr, flags, address, 0)
+                } else {
+                    address
+                };
+                let dst = body
+                    .b
+                    .ins()
+                    .iadd_imm_s(local, i64::from(SLOTS) + size as i64 * i64::from(STRIDE));
+                body.b.ins().store(flags, address, dst, 0);
+                if code == 0x1110 {
+                    let mut key = null;
+                    for (id, candidate) in p.functions.iter().enumerate() {
+                        if let Some(field) = crate::native_codegen::sequence::sort_key(candidate) {
+                            let hit = body.b.ins().icmp_imm_s(IntCC::Equal, index, id as i64);
+                            let column = body.b.ins().iconst(ptr, field);
+                            key = body.b.ins().select(hit, column, key);
+                        }
+                    }
+                    body.b.ins().store(flags, key, dst, STRIDE);
+                }
+                // A trapping callback must see the same caller span as
+                // the indirect call in the portable loop.
+                let span = f
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .find(|inst| {
+                        matches!(
+                            inst.op,
+                            Op::Call {
+                                target: Callee::Closure(_),
+                                ..
+                            }
+                        )
+                    })
+                    .map_or(f.signature.item.span, |inst| inst.result.span);
+                let caller = body.number(out.frames.len());
+                out.frames.push(Frame {
+                    function: ir::FnId(n),
+                    name: out.frames[n].name.clone(),
+                    span,
+                });
+                body.b.ins().store(flags, caller, ctx, offset);
+            }
             let op = body.number(code as usize);
             let status = body
                 .helper("shiki_rt_simd", &[ctx, local, spec, op])
                 .unwrap();
+            if callback {
+                body.b
+                    .ins()
+                    .store(MemFlagsData::new(), body.frame, ctx, offset);
+            }
             let fallback = body
                 .b
                 .ins()
@@ -2252,7 +2353,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         complex,
         body,
         frame: local,
-        receiver: None,
+        pinned_args: BTreeMap::new(),
         counts,
         rc: plan.rc_elision,
         // Option[F64] normally steals Slot.inner for the payload kind.
@@ -2920,34 +3021,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             }
                             _ => s.tag(args[0], Repr::Closure),
                         };
-                        let table = s.body.function_table(&out.functions)?;
+                        let (callee, table) = s.body.callback_address(
+                            p,
+                            &out.functions,
+                            index,
+                            args.len(),
+                            matches!(target, Callee::Closure(_)),
+                        )?;
                         let b = &mut s.body.b;
                         let mut signature = s.body.m.make_signature();
                         signature.params.extend([AbiParam::new(ptr); 5]);
                         signature.returns.push(AbiParam::new(I32));
                         let sig = b.func.import_signature(signature);
-                        let mut callee = b.ins().iconst(ptr, 0);
-                        for (j, &ordinary) in out.functions.iter().enumerate() {
-                            let Some(id) = s.body.rt.indirect(j, ordinary) else {
-                                continue;
-                            };
-                            let candidate = &p.functions[j];
-                            if candidate.declaration.is_some()
-                                || candidate.lifted.is_some()
-                                    != matches!(target, Callee::Closure(_))
-                                || candidate.signature.params.len() != args.len()
-                            {
-                                continue;
-                            }
-                            let address = if let Some(base) = table {
-                                b.ins().iadd_imm_s(base, (j * 8) as i64)
-                            } else {
-                                let r = s.body.m.declare_func_in_func(id, b.func);
-                                b.ins().func_addr(ptr, r)
-                            };
-                            let hit = b.ins().icmp_imm_s(IntCC::Equal, index, j as i64);
-                            callee = b.ins().select(hit, address, callee);
-                        }
                         let ready = b.create_block();
                         // A verified closure always has a table entry. Even
                         // a failed lookup must first restore dynamic scope.
@@ -2964,9 +3049,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         }
                         let b = &mut s.body.b;
                         b.switch_to_block(ready);
-                        if table.is_some() {
-                            callee = b.ins().load(ptr, MemFlagsData::new(), callee, 0);
-                        }
+                        let callee = if table {
+                            b.ins().load(ptr, MemFlagsData::new(), callee, 0)
+                        } else {
+                            callee
+                        };
                         let call = b.ins().call_indirect(sig, callee, &argv);
                         b.inst_results(call)[0]
                     }
@@ -3055,6 +3142,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if let Some(direct) = &direct {
                     s.direct_return(direct, *v, result);
                 } else {
+                    s.finish_args(call, &params);
                     s.indirect_return(parent, call, *v);
                 }
                 if layout.is_some() {
@@ -3415,6 +3503,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.body.b.ins().jump(dest, &[]);
         }
         s.body.b.switch_to_block(failure);
+        if leaf {
+            s.finish_args(call, &params);
+        }
         let keep = handlers[bi].map_or(0, |h| f.inline_path(h.0).len());
         s.leave_inline(n, path, keep);
         if let Some(layout) = layout {

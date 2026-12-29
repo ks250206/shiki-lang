@@ -2,8 +2,9 @@
    (ADR 0282). `native_codegen/sequence.rs` selects them at function entry
    by name; SIMD_FALLBACK runs the verified Core body instead. */
 enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
-       SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64, SEQ_PACK_INT, SEQ_PACK_REAL,
-       SEQ_UNPACK_INT, SEQ_UNPACK_REAL };
+       SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64, SEQ_SPLIT, SEQ_REPLACE,
+       SEQ_FFT, SEQ_IFFT, SEQ_RFFT, SEQ_IRFFT, SEQ_SORT_BY, SEQ_PAR_MAP, SEQ_PAR_PARTIALS,
+       SEQ_PACK_INT, SEQ_PACK_REAL, SEQ_UNPACK_INT, SEQ_UNPACK_REAL };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -159,10 +160,9 @@ static Header *seq_rows(Frame *f, Slot xs, const SeqKey *order, size_t n) {
   return h;
 }
 
-/* `xs` in the order of `keys`. 1: stored in the frame, -1: allocation failed. */
-static int seq_sort(Frame *f, const Site *s, Slot xs, Slot keys) {
+// Consume the order workspace on every path, including failed allocation.
+static int seq_permute(Frame *f, const Site *s, Slot xs, SeqKey *order, SeqKey *block) {
   size_t n = xs.u.len;
-  SeqKey *block = NULL, *order = n ? seq_order(f->counts, keys, n, &block) : NULL;
   Header *h = NULL;
   if (n && !order) goto done;
   if (compact(storage(xs.owner))) {
@@ -194,6 +194,12 @@ static int seq_sort(Frame *f, const Site *s, Slot xs, Slot keys) {
 done:
   free(block);
   return -1;
+}
+
+static int seq_sort(Frame *f, const Site *s, Slot xs, Slot keys) {
+  SeqKey *block = NULL;
+  SeqKey *order = xs.u.len ? seq_order(f->counts, keys, xs.u.len, &block) : NULL;
+  return seq_permute(f, s, xs, order, block);
 }
 
 static int seq_reverse(Frame *f, const Site *s, Slot xs, size_t n) {
@@ -409,13 +415,113 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   return 1;
 }
 
+#if !defined(SHIKI_NO_SPLIT) || !defined(SHIKI_NO_REPLACE)
+// Valid UTF-8 needles can start only at scalar boundaries. The empty
+// needle visits every boundary, including both ends and the sole one of "".
+static size_t seq_match(Slot text, Slot sep, size_t *cursor) {
+  const unsigned char *p = text.ptr, *q = sep.ptr;
+  size_t i = *cursor, n = text.u.len, m = sep.u.len;
+  if (!m) {
+    if (i > n) return SIZE_MAX;
+    do { ++*cursor; } while (*cursor < n && (p[*cursor] & 0xc0) == 0x80);
+    return i;
+  }
+  while (m <= n - i) {
+    const unsigned char *hit = memchr(p + i, *q, n - i - m + 1);
+    if (!hit) break;
+    i = (size_t)(hit - p);
+    if (m == 1 || !memcmp(hit + 1, q + 1, m - 1)) {
+      *cursor = i + m;
+      return i;
+    }
+    ++i;
+  }
+  return SIZE_MAX;
+}
+
+static size_t seq_matches(Slot text, Slot sep) {
+  if (!sep.u.len) return scalars(text.ptr, text.u.len) + 1;
+  size_t cursor = 0, count = 0;
+  while (seq_match(text, sep, &cursor) != SIZE_MAX) ++count;
+  return count;
+}
+#endif
+
+#ifndef SHIKI_NO_SPLIT
+static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
+  Desc d;
+  if (!element_desc(text, &d)) return 0;
+  size_t count = seq_matches(text, sep), cursor = 0, last = 0;
+  Header *h = new_elements(f, d, count + 1);
+  if (!h) return -1;
+  View *parts = (View *)h->fields;
+  for (size_t i = 0; i <= count; ++i) {
+    size_t end = i == count ? text.u.len : seq_match(text, sep, &cursor);
+    Slot v;
+    if (!text_part(f, text, last, end, &v)) {
+      Slot partial = array_view(h);
+      release(f, &partial);
+      return -1;
+    }
+    parts[h->len++] = (View){v.owner, v.ptr, v.u.len};
+    last = end + sep.u.len;
+  }
+  f->slots[s->dst] = array_view(h);
+  return 1;
+}
+#endif
+
+#ifndef SHIKI_NO_REPLACE
+static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
+  enum { SEQ_TEXT_LIMIT = 16777216 };
+  size_t count = seq_matches(text, sep), cursor = 0, last = 0;
+  size_t kept = text.u.len - count * sep.u.len;
+  // Leave the precise (potentially wider than Int) diagnostic to WgFail.
+  if (kept > SEQ_TEXT_LIMIT || (count && to.u.len > (SEQ_TEXT_LIMIT - kept) / count)) return 0;
+  Slot result;
+  if (!count) result = retain(f, text);
+  else {
+    size_t n = kept + count * to.u.len;
+    Header *h = allocate_text(f, n);
+    if (!h) return -1;
+    char *p = (char *)h->fields;
+    for (size_t i = 0; i <= count; ++i) {
+      size_t end = i == count ? text.u.len : seq_match(text, sep, &cursor);
+      if (end > last) {
+        memcpy(p, (const char *)text.ptr + last, end - last);
+        p += end - last;
+      }
+      if (i < count && to.u.len) {
+        memcpy(p, to.ptr, to.u.len);
+        p += to.u.len;
+      }
+      last = end + sep.u.len;
+    }
+    if (f->counts) f->counts->copy_bytes += n;
+    result = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
+  }
+  Header *ok = allocate_fixed(f, 1);
+  if (!ok) { release(f, &result); return -1; }
+  ok->desc->name = "WgOk";
+  ok->fields[0] = result;
+  ok->depth = ok->len = 1;
+  f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = ok, .ptr = ok->fields, .u.len = 1};
+  return 1;
+}
+#endif
+
+#ifndef SHIKI_NO_JOIN
 static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
   if (xs.kind != ARRAY || sep.kind != TEXT) return 0;
   size_t n = xs.u.len, total = 0;
+  if (n == 1) {
+    f->slots[s->dst] = retain(f, logical_field(xs, 0));
+    return 1;
+  }
   if (n > 1 && sep.u.len > SIZE_MAX / (n - 1)) return -1;
   if (n) total = (n - 1) * sep.u.len;
   for (size_t i = 0; i < n; ++i) {
-    Slot part = logical_field(xs, i);
+    Slot part = array_item(xs, i);
     if (part.kind != TEXT) return 0;
     if (part.u.len > SIZE_MAX - total) return -1;
     total += part.u.len;
@@ -424,7 +530,7 @@ static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
   if (!h) return -1;
   char *p = (char *)h->fields;
   for (size_t i = 0; i < n; ++i) {
-    Slot part = logical_field(xs, i);
+    Slot part = array_item(xs, i);
     if (i && sep.u.len) {
       rt_copy(f->counts, p, sep.ptr, sep.u.len);
       p += sep.u.len;
@@ -437,11 +543,261 @@ static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
   f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
   return 1;
 }
+#endif
+
+#if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT)
+// Keep the operation order of complex_radix, including exact quarter
+// turns and inverse scaling before (not after) each butterfly.
+static void seq_radix2(double *x, size_t n, int inverse) {
+  double sign = inverse ? 1.0 : -1.0, scale = inverse ? 0.5 : 1.0;
+  for (size_t i = 1, j = 0; i < n; ++i) {
+    size_t bit = n / 2;
+    while (j >= bit) { j -= bit; bit /= 2; }
+    j += bit;
+    if (i < j) {
+      for (size_t k = 0; k < 2; ++k) {
+        double t = x[2*i+k];
+        x[2*i+k] = x[2*j+k];
+        x[2*j+k] = t;
+      }
+    }
+  }
+  for (size_t width = 2; width <= n; width *= 2) {
+    for (size_t k = 0; k < width / 2; ++k) {
+      double angle = sign * 6.283185307179586 * (double)(k * (n / width)) / (double)n;
+      double wr = !k ? 1 : 4*k == width ? 0 : fmCos(angle);
+      double wi = !k ? 0 : 4*k == width ? sign : fmSin(angle);
+      for (size_t i = 2*k; i < 2*n; i += 2*width) {
+        double ar = x[i] * scale, ai = x[i+1] * scale;
+        double xr = x[i+width] * scale, xi = x[i+width+1] * scale;
+        double br = wr*xr - wi*xi, bi = wr*xi + wi*xr;
+        x[i] = ar + br;
+        x[i+1] = ai + bi;
+        x[i+width] = ar - br;
+        x[i+width+1] = ai - bi;
+      }
+    }
+  }
+}
+
+// Bluestein convolution. Store the chirp over the consumed input. The
+// length guard below bounds the workspace at two 131072-point transforms.
+static int seq_bluestein(Counts *counts, double *x, size_t n, int inverse) {
+  size_t size = 1;
+  while (size < 2*n) size *= 2;
+  double *a = rt_calloc(counts, 4*size, sizeof(double));
+  if (!a) return 0;
+  double *b = a + 2*size, sign = inverse ? 1.0 : -1.0, peak = 0;
+  for (size_t i = 0; i < 2*n; ++i) if (fabs(x[i]) > peak) peak = fabs(x[i]);
+  double scale = peak == 0 ? 1 : peak;
+  for (size_t k = 0; k < n; ++k) {
+    size_t i = 2*k;
+    double theta = sign * 3.141592653589793 * (double)(k*k % (2*n)) / (double)n;
+    double wr = fmCos(theta), wi = fmSin(theta);
+    double r = x[i] / scale, im = x[i+1] / scale;
+    x[i] = b[i] = wr;
+    x[i+1] = wi;
+    b[i+1] = -wi;
+    a[i] = r*wr - im*wi;
+    a[i+1] = r*wi + im*wr;
+    if (k) { b[2*size-i] = wr; b[2*size-i+1] = -wi; }
+  }
+  seq_radix2(a, size, 0);
+  seq_radix2(b, size, 0);
+  for (size_t i = 0; i < 2*size; i += 2) {
+    double r = a[i]*b[i] - a[i+1]*b[i+1];
+    a[i+1] = a[i]*b[i+1] + a[i+1]*b[i];
+    a[i] = r;
+  }
+  seq_radix2(a, size, 1);
+  double divisor = inverse ? (double)n : 1;
+  for (size_t i = 0; i < 2*n; i += 2) {
+    double r = x[i]*a[i] - x[i+1]*a[i+1];
+    x[i+1] = (x[i]*a[i+1] + x[i+1]*a[i]) / divisor * scale;
+    x[i] = r / divisor * scale;
+  }
+  if (peak == 0) for (size_t i = 0; i < 2*n; ++i) x[i] += 0.0;
+  free(a);
+  return 1;
+}
+
+// Invalid shapes, non-finite values and tape-backed data retain the
+// portable body's diagnostics and derivatives. No partial output escapes.
+static int seq_fft(Frame *f, const Site *s, Slot xs, U op) {
+  int real = op == SEQ_RFFT, restore = op == SEQ_IRFFT;
+  if (f->chunk->tape || xs.kind != ARRAY || s->n != (real || restore ? 2u : 1u)) return 0;
+  size_t n = restore ? (size_t)f->slots[s->ids[1]].word : xs.u.len;
+  if (!n || n > 65536 || (restore && xs.u.len != n/2 + 1)) return 0;
+  int half = real && f->slots[s->ids[1]].word;
+  double *x = rt_malloc(f->counts, 2*n*sizeof(double));
+  if (!x) return -1;
+  int ok = 0;
+  for (size_t i = 0; i < xs.u.len; ++i) {
+    Slot z = logical_field(xs, i);
+    if (!real && (z.kind != VARIANT || z.u.len != 2)) goto done;
+    x[2*i] = ad_float(real ? z : logical_field(z, 0));
+    x[2*i+1] = real ? 0 : ad_float(logical_field(z, 1));
+    if (!isfinite(x[2*i]) || !isfinite(x[2*i+1])) goto done;
+  }
+  for (size_t i = xs.u.len; i < n; ++i) {
+    x[2*i] = x[2*(n-i)];
+    x[2*i+1] = -x[2*(n-i)+1];
+  }
+  int inverse = restore || op == SEQ_IFFT;
+  if (!(n & (n-1))) seq_radix2(x, n, inverse);
+  else if (!seq_bluestein(f->counts, x, n, inverse)) { ok = -1; goto done; }
+  for (size_t i = 0; i < 2*n; ++i) if (!isfinite(x[i])) goto done;
+  if (half) {
+    x[1] = 0;
+    if (!(n & 1)) x[n+1] = 0;
+    n = n/2 + 1;
+  }
+  Header *h = simd_packed(f, n, restore ? 8 : sizeof(ComplexPair),
+                          restore ? wide_lanes : complex_lanes);
+  if (!h) { ok = -1; goto done; }
+  if (restore) {
+    for (size_t i = 0; i < n; ++i) put_wide_word(h->fields, i, simd_bits(x[2*i]));
+  } else {
+    h->depth = 2;
+    for (size_t i = 0; i < n; ++i)
+      ((ComplexPair *)h->fields)[i] = (ComplexPair){simd_bits(x[2*i]), simd_bits(x[2*i+1])};
+  }
+  f->slots[s->dst] = (Slot){.kind = NICHE_OK, .inner = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+  ok = 1;
+done:
+  free(x);
+  return ok;
+}
+#endif
 
 /* Packed complex and binary32 lanes keep their own storage rules. */
 static int seq_covers(Slot v) {
   return v.kind == ARRAY && v.owner && !pair_storage(v) && storage(v.owner) != f32_lanes;
 }
+
+#if !defined(SHIKI_NO_SORT_BY) || !defined(SHIKI_NO_PAR_CALLBACK)
+// The caller pins the closure and source for the whole invocation. A
+// non-leaf callback can still request owned arguments in shiki_rt_frame.
+// Reserve two borrowed arguments after the result, never in the source.
+typedef U (*SeqCallback)(Context *, Frame *, const Site *, int64_t *, Counts *);
+typedef struct {
+  int64_t imm;
+  Span span;
+  U dst, n, ids[3];
+  unsigned char moves[4];
+} SeqCall;
+
+static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
+  if (s->n != 2 || s->dst >= f->n || f->n - s->dst < 3 || f->slots[s->ids[1]].kind != CLOSURE)
+    return SIMD_FALLBACK;
+  Slot *r = f->slots + s->dst;
+  SeqCallback callback;
+  memcpy(&callback, &r->word, sizeof callback);
+  r->word = 0;
+  if (!callback || !seq_covers(xs)) return SIMD_FALLBACK;
+  SeqCall call = {0, s->span, s->dst, 3, {s->ids[1], s->dst+1, s->dst+2}, {2, 2, 2, 0}};
+  size_t n = xs.u.len;
+  if (op == SEQ_SORT_BY) {
+#ifdef SHIKI_NO_SORT_BY
+    return SIMD_FALLBACK;
+#else
+    if (n < 2) { *r = retain(f, xs); return 0; }
+    if (n > SIZE_MAX / 2 / sizeof(SeqKey)) goto oom;
+    SeqKey *block = rt_malloc(f->counts, 2*n*sizeof(SeqKey));
+    if (!block) goto oom;
+    SeqKey *src = block, *tmp = block + n;
+    // Only a proven, pure subtraction (native_codegen/sequence.rs) can
+    // skip calls. A zero limit requires polling at each logical entry.
+    size_t column = (size_t)r[1].word;
+    if (column && ctx->depth < ctx->limit) {
+      uint64_t lo = UINT64_MAX, hi = 0;
+      for (size_t i = 0; i < n; ++i) {
+        Slot item = logical_field(xs, i);
+        Slot value = column == 1 ? item : logical_field(item, column - 2);
+        uint64_t key = seq_key(value.word, 0);
+        src[i] = (SeqKey){key, i};
+        if (key < lo) lo = key;
+        if (key > hi) hi = key;
+      }
+      if (hi - lo <= INT64_MAX) {
+        SeqKey *order = seq_radix(f->counts, src, tmp, n);
+        if (seq_permute(f, s, xs, order, block) < 0) goto oom;
+        return 0;
+      }
+    }
+    for (size_t i = 0; i < n; ++i) src[i].at = i;
+    // Match sort_between's comparison order and left-biased ties. A
+    // failed callback has already reported its own trap and source span.
+    for (size_t step = 1; step < n; step *= 2) {
+      for (size_t start = 0; start < n; start += 2*step) {
+        size_t mid = step < n-start ? start+step : n;
+        size_t end = step < n-mid ? mid+step : n;
+        size_t l = start, j = mid, k = start;
+        while (l < mid && j < end) {
+          r[1] = borrow_slot(logical_field(xs, src[l].at));
+          r[2] = borrow_slot(logical_field(xs, src[j].at));
+          U status = callback(ctx, f, (const Site *)&call, NULL, f->counts);
+          if (status) { free(block); return status; }
+          tmp[k++].at = r->word <= 0 ? src[l++].at : src[j++].at;
+        }
+        while (l < mid) tmp[k++].at = src[l++].at;
+        while (j < end) tmp[k++].at = src[j++].at;
+      }
+      SeqKey *swap = src; src = tmp; tmp = swap;
+    }
+    if (seq_permute(f, s, xs, src, block) < 0) goto oom;
+    return 0;
+#endif
+  }
+
+#ifdef SHIKI_NO_PAR_CALLBACK
+  return SIMD_FALLBACK;
+#else
+  // The parallel scheduler already partitions reductions at multiples of
+  // 256. Emit exactly one left fold per leaf, leaving the upper tree alone.
+  Storage d = storage(xs.owner);
+  if (d != int_lanes && d != wide_lanes) return SIMD_FALLBACK;
+  int map = op == SEQ_PAR_MAP;
+  size_t count = map ? n : (n + 255) / 256;
+  Header *h = simd_packed(f, count, 8, d);
+  if (!h) goto oom;
+  if (map) {
+    call.n = 2;
+    // Move flags immediately follow the last id, even for unary calls.
+    memset(&call.ids[2], 2, sizeof(U));
+  }
+  r[1].kind = r[2].kind = d == int_lanes ? INTEGER : FLOAT64;
+  const char *input = xs.ptr;
+  for (size_t i = 0; i < count; ++i) {
+    U status = 0;
+    if (map) {
+      memcpy(&r[1].word, input + 8*i, 8);
+      status = callback(ctx, f, (const Site *)&call, NULL, f->counts);
+    } else {
+      size_t first = i*256, end = n-first < 256 ? n : first+256;
+      memcpy(&r->word, input + 8*first, 8);
+      for (size_t j = first+1; j < end; ++j) {
+        r[1].word = r->word;
+        memcpy(&r[2].word, input + 8*j, 8);
+        status = callback(ctx, f, (const Site *)&call, NULL, f->counts);
+        if (status) break;
+      }
+    }
+    if (status) {
+      Slot partial = {.owner = h};
+      release(f, &partial);
+      return status;
+    }
+    if (d == int_lanes) write_integer(h, i, r->word);
+    else put_wide_word(h->fields, i, r->word);
+  }
+  simd_array(f, s, h, count);
+  return 0;
+#endif
+oom:
+  return report(ctx, s, 7, "allocation failed");
+}
+#endif
 
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   if (!s->n) return SIMD_FALLBACK;
@@ -509,10 +865,29 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
 #endif
   }
-  if (op == SEQ_CONCAT || op == SEQ_JOIN) {
-    if (s->n != 2) return SIMD_FALLBACK;
-    Slot b = f->slots[s->ids[1]];
-    ok = op == SEQ_CONCAT ? seq_concat(f, s, a, b) : seq_join(f, s, a, b);
+#if !defined(SHIKI_NO_SORT_BY) || !defined(SHIKI_NO_PAR_CALLBACK)
+  if (op >= SEQ_SORT_BY && op <= SEQ_PAR_PARTIALS) return seq_callback(ctx, f, s, a, op);
+#endif
+  if (op >= SEQ_FFT && op <= SEQ_IRFFT) {
+#if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT)
+    ok = seq_fft(f, s, a, op);
+#endif
+#ifndef SHIKI_NO_SPLIT
+  } else if (op == SEQ_SPLIT && s->n == 2 && a.kind == TEXT) {
+    Slot sep = f->slots[s->ids[1]];
+    if (sep.kind == TEXT) ok = seq_split(f, s, a, sep);
+#endif
+#ifndef SHIKI_NO_REPLACE
+  } else if (op == SEQ_REPLACE && s->n == 3 && a.kind == TEXT) {
+    Slot sep = f->slots[s->ids[1]], to = f->slots[s->ids[2]];
+    if (sep.kind == TEXT && to.kind == TEXT) ok = seq_replace(f, s, a, sep, to);
+#endif
+#ifndef SHIKI_NO_JOIN
+  } else if (op == SEQ_JOIN && s->n == 2) {
+    ok = seq_join(f, s, a, f->slots[s->ids[1]]);
+#endif
+  } else if (op == SEQ_CONCAT && s->n == 2) {
+    ok = seq_concat(f, s, a, f->slots[s->ids[1]]);
   } else if (op == SEQ_RANGE) {
     int64_t lo = a.word, hi = s->n > 1 ? f->slots[s->ids[1]].word : lo;
     uint64_t count = lo < hi ? (uint64_t)hi - (uint64_t)lo : 0;
@@ -525,7 +900,7 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     if (out) simd_array(f, s, h, n);
   } else if (op == SEQ_KEYS || op == SEQ_VALUES) {
     ok = seq_tree(f, s, a, op == SEQ_VALUES);
-  } else if (seq_covers(a)) {
+  } else if ((op == SEQ_SORTED || op == SEQ_KEYED || op == SEQ_REVERSE) && seq_covers(a)) {
     Slot keys = op == SEQ_KEYED ? f->slots[s->ids[1]] : a;
     if (op == SEQ_REVERSE) ok = seq_reverse(f, s, a, a.u.len);
     else if (seq_covers(keys) && keys.u.len == a.u.len) ok = seq_sort(f, s, a, keys);

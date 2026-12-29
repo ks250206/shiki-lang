@@ -1706,3 +1706,164 @@ fn main() effects { Console } {
     assert!(count("copy_bytes=") < 100_000, "{counts}");
     assert!(count("frameless_count=") >= 512, "{counts}");
 }
+
+#[test]
+fn sequence_kernels_preserve_values_traps_and_ownership() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (source, trap) in [
+        (
+            r#"import std.fft
+struct Row { key: Int, value: String }
+fn main() effects { Console } {
+  let empty: Array[String] = []
+  println((empty.join("|"), "".split(""), "abc".split(""), "abc".replace("", "x")))
+  println(("🙂式🙂".split(""), "🙂式🙂".replace("", "界"), "aaaaa".replace("aa","X")))
+  println(("aaa".split("aa"), "a::b::::".split("::"), "".replace("","!")))
+  let xs = [(2,"a"), (1,"b"), (2,"c"), (1,"d")]
+  let ys = xs.sort_by(fn(a: (Int,String), b: (Int,String)) { a.0 - b.0 })
+  assert ys == [(1,"b"), (1,"d"), (2,"a"), (2,"c")]
+  assert xs[0].1 == "a"
+  let rows = [Row {key: 1, value: "a"}, Row {key: 0, value: "b"}, Row {key: 1, value: "c"}]
+  let sign = -1
+  let sorted = rows.sort_by(fn(a: Row, b: Row) { sign * (a.key - b.key) })
+  println((sorted[0].value, sorted[1].value, sorted[2].value, rows[1].value))
+  let words = ["a", "bbb", "cc", "d"]
+  println(words.sort_by(fn(a: String, b: String) { a.byte_len() - b.byte_len() }))
+  let mut input: Array[Int] = []
+  for i in 0..<1025 { input = input.push(i) }
+  let suffix = "@" + input.len().to_string()
+  let mapped = input.par_map(fn(i: Int) { i.to_string() + suffix })
+  let nested = mapped.par_map(fn(v: String) { [v, suffix] })
+  let flat = nested.par_reduce(empty, fn(a: Array[String], b: Array[String]) { a.concat(b) })
+  let full = mapped.par_reduce("", fn(a: String,b: String) { a + b })
+  assert flat[2048] == mapped[1024]
+  assert full == mapped.join("")
+  let floats = input.par_map(fn(x: Int) { x.to_f64() / 10.0 }).par_map(fn(x: F64) { x * 0.5 })
+  println((flat.len(), floats.par_reduce(0.0, fn(a: F64,b: F64) { a + b })))
+  println(input.par_reduce(1, fn(a: Int, b: Int) { a - b }))
+  for n in [1, 2, 3, 5, 6, 7, 13, 16, 31, 64, 257] {
+    let mut x: Array[F64] = []
+    let mut z: Array[Complex[F64]] = []
+    for i in 0..<n {
+      let r = (i % 7).to_f64() - 3.0
+      x = x.push(r)
+      z = z.push(Complex(r, (i % 3).to_f64() - 1.0))
+    }
+    let spectrum = fft.rfft(x).unwrap()
+    let back = fft.irfft(spectrum, n).unwrap()
+    let bins = fft.fft(z).unwrap()
+    let restored = fft.ifft(bins).unwrap()
+    for i in 0..<n {
+      assert (back[i] - x[i]).abs() < 1e-11
+      assert (restored[i] - z[i]).abs() < 1e-11
+    }
+    println((n, spectrum[0], bins[n/2]))
+  }
+  let zero: Array[F64] = []
+  println((zero.rfft(), [1.7e308,1.7e308].fft(), [Complex(0.0,(-1.0).sqrt())].ifft()))
+  println(fft.irfft([Complex(1.0, 0.0)], 2))
+}
+"#,
+            "",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  let xs = [(3, "a"), (2, "b"), (0, "c"), (1, "d")]
+  println(xs.sort_by(fn(a: (Int,String), b: (Int,String)) { 42 / (a.0 - 3) - b.0 }))
+}
+"#,
+            "SHK-R002",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<2000 { xs = xs.push(i) }
+  println(xs.par_map(fn(x: Int) { 10 / (x - 700) }).len())
+}
+"#,
+            "SHK-R002",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<2000 { xs = xs.push(i) }
+  println(xs.par_reduce(0, fn(a: Int,b: Int) { a + 10 / (b - 700) }))
+}
+"#,
+            "SHK-R002",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  let mut xs: Array[String] = []
+  for i in 0..<1025 { xs = xs.push("word" + i.to_string()) }
+  let needle = xs[700]
+  println(xs.par_map(fn(x: String) { if x == needle { assert false }; x + needle }).len())
+}
+"#,
+            "SHK-R003",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  println([Int.MAX, -1].sort_by(fn(a: Int, b: Int) { a - b }))
+}
+"#,
+            "SHK-R001",
+        ),
+    ] {
+        fs::write(dir.join("式.shiki"), source).unwrap();
+        let mut cmd = build(dir, "sequence.exe");
+        if let Some(bin) = &stage {
+            cmd.env("SHIKI_STAGE2_BIN", bin);
+        }
+        success(cmd.arg("--release").output().unwrap());
+        let expected = trap.is_empty().then(|| {
+            let out = Command::new(CLI)
+                .current_dir(dir)
+                .args(["run", "式.shiki", "--target", "interpreter"])
+                .env_remove("SHIKI_STAGE2_BIN")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        });
+        for workers in ["1", "4"] {
+            let out = Command::new(dir.join("sequence.exe"))
+                .env("SHIKI_DATA_THREADS", workers)
+                .env("SHIKI_DATA_GRAIN_NS", "0")
+                .env("SHIKI_BACKTRACE", "full")
+                .env("SHIKI_NATIVE_COUNTS", "full")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(bytes) = &expected {
+                assert!(out.status.success(), "{stderr}");
+                assert_eq!(&out.stdout, bytes);
+            } else {
+                assert!(!out.status.success());
+                assert!(
+                    stderr.contains(trap) && stderr.contains("<closure> at"),
+                    "{stderr}"
+                );
+            }
+            let count = |key: &str| -> usize {
+                stderr
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix(key))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            assert_eq!(count("alloc_count="), count("free_count="), "{stderr}");
+            assert_eq!(
+                count("alloc_count=") + count("retain_count="),
+                count("release_count="),
+                "{stderr}"
+            );
+        }
+    }
+}

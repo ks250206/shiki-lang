@@ -12,7 +12,9 @@
 
 Unmodified **`std.schema`** (blocked in ADR 0288 only on `Json.parse_value` and `Regex.is_match`), **`std.serde`**, **`std.regex`**, and **`std.crypto`** programs now execute end-to-end on `--target wasm-gc` and match `--target interpreter` byte for byte on stdout, exit code, and diagnostics (text and `--format=json`).
 
-The portable host glue (`crates/shiki-cli/src/backend/wasmgc/{host,json,regex,crypto}.mjs`) uses **zero Node-only APIs** (`require`, `node:*`, `Buffer`, `process` are absent and pinned by tests). `host.mjs` is directly importable as a standard ES module (importing `./json.mjs`, `./regex.mjs`, `./crypto.mjs`, and `../javascript/fmath.mjs` directly, with no template-substitution placeholders); `wasmgc::portable_host()` can also bundle it into a single self-contained `.mjs` file by stripping relative imports and inlining the sibling modules. It relies exclusively on Web Standard primitives (`TextEncoder`, `TextDecoder("utf-8", { ignoreBOM: true })`, `DataView`, `Uint8Array`, `BigInt`, `RegExp`, `WebAssembly`), running identically across browsers, Cloudflare Workers, Deno, Bun, and Node.js 24+.
+The source module `crates/shiki-cli/src/backend/wasmgc/host.mjs` is directly importable with its sibling modules. It uses only Web Standard APIs and runs in browsers, Cloudflare Workers, Deno, Bun, and Node.js 24+.
+
+For a packaged guest, `portable_host(bytes)` reads the Wasm import section and inlines the selected helpers and their dependencies into one self-contained ES module ([#997](https://github.com/ks250206/shiki-lang/issues/997)). For example, the calendar helper brings in time-zone data. The async Fetch host retains entropy support for guests that explicitly request it. The CLI uses the same selection for WasmGC execution and benchmarking.
 
 ### `wasm:js-string` presence and fallback
 
@@ -85,17 +87,15 @@ Measured from a debug build of `shiki` on macOS arm64 with Node.js v26.13.0, gzi
 
 `wasm:js-string` ON adds ~1.1 KB raw (~500 B gzip) per `.wasm` module for the UTF-8 <-> UTF-16 helpers and `__shiki_u16_*` fallback accessors, while replacing per-byte `print(0, 3, b)` / `take(i)` host-call loops with single-call bulk string transfers.
 
-### Portable JS helper glue sizes
+### Portable host size by guest
 
-| Component | Purpose | Raw (B) | Gzip (B) | Node-only APIs |
-| --- | --- | ---: | ---: | :---: |
-| `wasmgc/host.mjs` | Core host, capability checker, `wasm:js-string` probe & polyfill | 17,517 | 5,634 | None |
-| `javascript/fmath.mjs` | Bit-exact IEEE 754 transcendentals (`shiki:host.math`) | 33,582 | 11,221 | None |
-| `wasmgc/json.mjs` | RFC 8259 JSON parser & string quoter (`shiki:json`) | 9,636 | 2,927 | None |
-| `javascript/regex.mjs` + `wasmgc/regex.mjs` | Rust-`regex` parity engine + WasmGC adapter (`shiki:regex`) | 78,387 | 21,785 | None |
-| `wasmgc/crypto.mjs` | Synchronous SHA-256/512, HMAC, HKDF, AES-256-GCM, Ed25519, PBKDF2 (`shiki:crypto`) | 25,053 | 8,239 | None |
-| **Combined portable ES module bundle** | All browser/edge capabilities in one `.mjs` (`portable_host()`) | **163,434** | **48,619** | **None** |
-| `wasmgc.js` (CLI runner wrapper) | Node CLI `worker_threads` + `fs` adapter executed via temp `runner.mjs` (imports `./host.mjs`) | 814 | 434 | `node:fs`, `node:worker_threads` |
+These measurements cover the generated `host.mjs` alone, with gzip level 9. The minimal guest prints `"bundle-ok:" + (20 + 22).to_string()` and needs no host permissions. Its 787-byte Wasm module is unchanged. Selecting helpers by import reduced the host from 1,036,562 bytes to about 26 KB.
+
+| Guest | Raw (B) | Gzip (B) |
+| --- | ---: | ---: |
+| Minimal console command | 25,980 | 8,559 |
+| `wasmgc/std/regex.shiki` | 115,909 | 33,309 |
+| `wasmgc/std/crypto.shiki` | 118,038 | 34,922 |
 
 ## Reproducible verification
 
@@ -132,18 +132,23 @@ def imports(raw):
 gz = lambda raw: len(gzip.compress(raw, compresslevel=9, mtime=0))
 srcs = sorted(Path("crates/shiki-cli/tests/wasmgc/std").glob("*.shiki")) + [Path("examples/units.shiki")]
 with TemporaryDirectory() as tmp:
-    for src in srcs:
+    minimal = Path(tmp) / "minimal.shiki"
+    minimal.write_text('fn main() effects { Console } { println("bundle-ok:" + (20 + 22).to_string()) }')
+    for src in [minimal, *srcs]:
         for mode in ("on", "off"):
             dst = Path(tmp) / f"{src.stem}-{mode}.wasm"
             env = {**os.environ, "SHIKI_WASMGC_JS_STRING": mode}
             run(["target/debug/shiki", "build", src, "--target", "wasm-gc", "-o", dst], check=True, env=env)
             raw = dst.read_bytes()
-            print(src.name, mode, len(raw), gz(raw), len(imports(raw)))
+            bundle = dst.with_suffix(".bundle")
+            run(["target/debug/shiki", "wasm-gc-bundle", dst, "-o", bundle], check=True)
+            host = (bundle / "host.mjs").read_bytes()
+            print(src.name, mode, len(raw), gz(raw), len(imports(raw)), len(host), gz(host))
 PY
 ```
 
 ## Consequences
 
 - `std.schema`, `std.serde`, `std.regex`, and `std.crypto` run unmodified on `--target wasm-gc` across browsers, edge workers, Deno, Bun, and Node 24+ with zero Node-only dependencies in the core host glue.
-- Tree-shaking or per-capability splitting of the JS glue (shipping only `host.mjs` + `json.mjs` when `shiki:regex`/`shiki:crypto` are unused) is directly supported by the modular file layout under `crates/shiki-cli/src/backend/wasmgc/`.
+- Deploy `host.mjs` and `main.wasm` from the same bundle. Regenerate the bundle when the guest changes. A permission grant cannot supply an omitted import. See [ADR 0438](0438-vscode-guide-budget-and-wasmgc-deploy-e2e.md) for the deployment contract.
 - Typed `@serde` struct codecs (`Json.encode` / `Json.decode` on arbitrary user structs), `Async`/`Task`, and OS I/O remain rejected before execution with `SHK-B001`.

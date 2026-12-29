@@ -1273,6 +1273,17 @@ fn a_cancelled_receiver_passes_its_message_on() {
     s.close(&[ch, other]);
 }
 
+// Cancellation withdraws the offer under the executor lock. The cancelling
+// worker or timer drops the payload outside it, possibly after group returns.
+// LIVE is decremented by the release callback, after the provider's count.
+fn await_payload_release() {
+    let start = Instant::now();
+    while LIVE.load(SeqCst) != 0 && start.elapsed() < Duration::from_secs(1) {
+        std::thread::yield_now();
+    }
+    assert_eq!((LIVE.load(SeqCst), counters().items), (0, 0));
+}
+
 #[test]
 fn a_cancelled_sender_withdraws_its_message() {
     for workers in [1, 4] {
@@ -1283,13 +1294,7 @@ fn a_cancelled_sender_withdraws_its_message() {
             assert_eq!(result, (4, 0, "timeout".into()));
             assert_eq!((counters().waiters, len(ch)), (0, 0));
             assert_eq!(scan(s.root, &[ch], 0, false), Ok(None));
-            // The offer is gone, but the timer thread drops its payload
-            // outside the executor lock and may still be in that callback.
-            let start = Instant::now();
-            while LIVE.load(SeqCst) != 0 && start.elapsed() < Duration::from_secs(1) {
-                std::thread::yield_now();
-            }
-            assert_eq!(counters().items, 0);
+            await_payload_release();
         }
         s.close(&[ch]);
     }
@@ -1353,7 +1358,8 @@ fn a_task_cancelled_while_it_runs_is_not_chosen() {
             VALUE
         });
         assert_eq!(group(&s, ALL, 32, 0, 0, &[loser, partner]).0, 0);
-        assert_eq!((len(ch), counters().items), (0, 0));
+        assert_eq!(len(ch), 0);
+        await_payload_release();
         // A receiver.
         let step = Arc::new(AtomicUsize::new(0));
         let loser = race(&step, |task, ch, cancelled| {
@@ -1368,7 +1374,8 @@ fn a_task_cancelled_while_it_runs_is_not_chosen() {
             VALUE
         });
         assert_eq!(group(&s, ALL, 32, 0, 0, &[loser, partner]).0, 0);
-        assert_eq!((len(ch), counters().items), (0, 0));
+        assert_eq!(len(ch), 0);
+        await_payload_release();
         // A transfer that came first counts: the sender hears of it.
         let step = Arc::new(AtomicUsize::new(0));
         let loser = race(&step, |task, ch, cancelled| {
@@ -1401,7 +1408,8 @@ fn a_task_cancelled_while_it_runs_is_not_chosen() {
             VALUE
         });
         assert_eq!(group(&s, ALL, 32, 0, 0, &[loser, partner]).0, 0);
-        assert_eq!((len(ch), counters().items), (0, 0));
+        assert_eq!(len(ch), 0);
+        await_payload_release();
     }
     s.close(&[ch]);
 }
