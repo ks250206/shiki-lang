@@ -161,106 +161,83 @@ fn csv_float(text: String, decimal: Char) -> Option[F64] {
 // Inspect a full column before converting. Keep original strings if the
 // complete column has no common numeric or boolean representation.
 fn csv_column(name: String, values: Array[Option[String]], decimal: Char) -> Column {
-  let mut missing = false
-  let mut present = false
-  let mut integers = true
-  let mut floats = true
-  let mut booleans = true
-  let mut int_vals: Array[Option[Int]] = []
-  let mut float_vals: Array[Option[F64]] = []
-  let mut bool_vals: Array[Option[Bool]] = []
-  for idx in 0..<values.len() {
-    let value = values[idx]
+  let mut first = 0
+  while first < values.len() && values[first].is_none() { first += 1 }
+  let mut missing = first > 0
+  if first == values.len() {
+    return Strings(Series { name, nullable: missing, values })
+  }
+  let sample = values[first].unwrap()
+  if sample == "true" || sample == "false" {
+    let mut flags: Array[Option[Bool]] = []
+    for value in values {
+      match value {
+        None => {
+          missing = true
+          flags = flags.push(None)
+        },
+        Some(text) => {
+          if text != "true" && text != "false" {
+            return Strings(Series { name, nullable: missing || any_missing(values), values })
+          }
+          flags = flags.push(Some(text == "true"))
+        },
+      }
+    }
+    return Bools(Series { name, nullable: missing, values: flags })
+  }
+
+  let mut ints: Array[Option[Int]] = []
+  let mut floats: Array[Option[F64]] = []
+  let mut promoted = false
+  let mut exact = true
+  for value in values {
     match value {
       None => {
         missing = true
-        if integers { int_vals = int_vals.push(None) }
-        if !integers && floats { float_vals = float_vals.push(None) }
-        if booleans { bool_vals = bool_vals.push(None) }
+        if promoted { floats = floats.push(None) } else { ints = ints.push(None) }
       },
       Some(text) => {
-        present = true
-        if booleans {
-          if text == "true" {
-            bool_vals = bool_vals.push(Some(true))
-          } else if text == "false" {
-            bool_vals = bool_vals.push(Some(false))
-          } else {
-            booleans = false
-          }
-        }
-        if integers {
-          match text.to_int() {
-            Some(n) => {
-              int_vals = int_vals.push(Some(n))
-              // Avoid rounding large integral identifiers in mixed columns.
-              if floats && (n > 9007199254740992 || n < -9007199254740992) {
-                floats = false
-              }
-            },
-            None => {
-              integers = false
-              if floats {
-                let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
-                if !fraction {
-                  floats = false
-                } else {
-                  match csv_float(text, decimal) {
-                    Some(x) => {
-                      // Lazily backfill prior integer rows into float_vals once.
-                      for k in 0..<idx {
-                        match int_vals[k] {
-                          None => { float_vals = float_vals.push(None) },
-                          Some(n) => {
-                            let fv = if n == 0 && values[k].unwrap_or("").starts_with("-") { -0.0 } else { n.to_f64() }
-                            float_vals = float_vals.push(Some(fv))
-                          },
-                        }
-                      }
-                      float_vals = float_vals.push(Some(x))
-                    },
-                    None => { floats = false },
-                  }
+        match text.to_int() {
+          Some(n) => {
+            // Large integral identifiers cannot be promoted without rounding.
+            if n > 9007199254740992 || n < -9007199254740992 { exact = false }
+            if !promoted {
+              ints = ints.push(Some(n))
+              continue
+            }
+            if !exact { break }
+            let x = if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }
+            floats = floats.push(Some(x))
+          },
+          None => {
+            if !exact || !(text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")) { break }
+            let x = match csv_float(text, decimal) { Some(x) => x, None => break }
+            if !promoted {
+              promoted = true
+              for k in 0..<ints.len() {
+                match ints[k] {
+                  None => { floats = floats.push(None) },
+                  Some(n) => {
+                    let fv = if n == 0 && values[k].unwrap_or("").starts_with("-") { -0.0 } else { n.to_f64() }
+                    floats = floats.push(Some(fv))
+                  },
                 }
               }
-            },
-          }
-        } else if floats {
-          match text.to_int() {
-            Some(n) => {
-              if n > 9007199254740992 || n < -9007199254740992 {
-                floats = false
-              } else {
-                let fv = if n == 0 && text.starts_with("-") { -0.0 } else { n.to_f64() }
-                float_vals = float_vals.push(Some(fv))
-              }
-            },
-            None => {
-              let fraction = text.contains(".") || text.contains(",") || text.contains("e") || text.contains("E")
-              if !fraction {
-                floats = false
-              } else {
-                match csv_float(text, decimal) {
-                  Some(x) => { float_vals = float_vals.push(Some(x)) },
-                  None => { floats = false },
-                }
-              }
-            },
-          }
+            }
+            floats = floats.push(Some(x))
+          },
         }
       },
     }
   }
-  if present && integers {
-    return Ints(Series { name: name, nullable: missing, values: int_vals })
+  if ints.len() == values.len() {
+    return Ints(Series { name, nullable: missing, values: ints })
   }
-  if present && floats {
-    return Floats(Series { name: name, nullable: missing, values: float_vals })
+  if floats.len() == values.len() {
+    return Floats(Series { name, nullable: missing, values: floats })
   }
-  if present && booleans {
-    return Bools(Series { name: name, nullable: missing, values: bool_vals })
-  }
-  Strings(Series { name: name, nullable: missing, values: values })
+  Strings(Series { name, nullable: missing || any_missing(values), values })
 }
 
 pub fn validate(df: DataFrame, schema: Array[Field]) -> Result[DataFrame, String] {
@@ -1107,7 +1084,9 @@ fn all_present[T](values: Array[T]) -> Array[Option[T]] {
 
 fn any_missing[T](values: Array[Option[T]]) -> Bool {
   for v in values {
-    if v.is_none() { return true }
+    if v.is_none() {
+      return true
+    }
   }
   false
 }
@@ -1122,7 +1101,9 @@ fn missing_count[T](values: Array[Option[T]]) -> Int {
 
 fn all_finite(values: Array[Option[F64]]) -> Bool {
   for v in values {
-    if !v.unwrap_or(0.0).is_finite() { return false }
+    if !v.unwrap_or(0.0).is_finite() {
+      return false
+    }
   }
   true
 }

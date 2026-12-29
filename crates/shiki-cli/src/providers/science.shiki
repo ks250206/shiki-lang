@@ -1,4 +1,5 @@
 module std.science
+import std.octets as packed
 import std.wire
 
 // Typed calls of the `science` provider: container formats, sample packing
@@ -7,41 +8,34 @@ import std.wire
 
 struct Packet { data: ByteBuf }
 
-fn word(data: ByteBuf, value: Int) -> ByteBuf {
-  let mut out = data
-  for i in 0..<8 { out = out.push((value >> (8 * i)) & 255).unwrap() }
-  out
-}
-
 fn packet() -> Packet { Packet { data: ByteBuf.new() } }
 
 impl Packet {
-  fn int(self: Self, value: Int) -> Packet { Packet { data: word(self.data, value) } }
-  fn float(self: Self, value: F64) -> Packet { Packet { data: word(self.data, wire.to_word(value)) } }
+  fn int(self: Self, value: Int) -> Packet { Packet { data: packed.push_word(self.data, value) } }
+  fn float(self: Self, value: F64) -> Packet { Packet { data: packed.push_word(self.data, wire.to_word(value)) } }
   fn bool(self: Self, value: Bool) -> Packet {
     Packet { data: self.data.push(if value { 1 } else { 0 }).unwrap() }
   }
   fn text(self: Self, value: String) -> Packet {
-    Packet { data: word(self.data, value.byte_len()).extend_utf8(value) }
+    Packet { data: packed.push_word(self.data, value.byte_len()).extend_utf8(value) }
   }
   fn octets(self: Self, value: Array[Int]) -> Result[Packet, String] {
     if value.len() > 16777216 {
       return Err("byte limit exceeded")
     }
-    Ok(Packet { data: word(self.data, value.len()).extend_array(value)? })
+    Ok(Packet { data: packed.push_word(self.data, value.len()).extend_array(value)? })
   }
   fn ints(self: Self, values: Array[Int]) -> Packet {
-    let mut out = word(self.data, values.len())
-    for x in values { out = word(out, x) }
-    Packet { data: out }
+    let out = packed.push_word(self.data, values.len())
+    Packet { data: packed.push_words(out, values) }
   }
   fn floats(self: Self, values: Array[F64]) -> Packet {
-    let mut out = word(self.data, values.len())
-    for x in values { out = word(out, wire.to_word(x)) }
-    Packet { data: out }
+    let mut words: Array[Int] = []
+    for x in values { words = words.push(wire.to_word(x)) }
+    self.ints(words)
   }
   fn bools(self: Self, values: Array[Bool]) -> Packet {
-    let mut out = word(self.data, values.len())
+    let mut out = packed.push_word(self.data, values.len())
     for x in values { out = out.push(if x { 1 } else { 0 }).unwrap() }
     Packet { data: out }
   }
@@ -65,9 +59,7 @@ fn send_to(source: Packet, domain: String, op: String) -> Result[Bytes, String] 
 }
 
 fn int(data: Bytes, at: Int) -> Int {
-  let mut n = if data.at(at + 7) < 128 { data.at(at + 7) } else { data.at(at + 7) - 256 }
-  for i in 1..<8 { n = n * 256 + data.at(at + 7 - i) }
-  n
+  packed.packet_word(data, at)
 }
 
 fn float(data: Bytes, at: Int) -> F64 { wire.from_word(int(data, at)) }

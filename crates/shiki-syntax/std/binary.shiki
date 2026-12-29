@@ -10,10 +10,9 @@ pub struct Reader {
   invariant offset >= 0 && offset <= data.len()
 }
 
-// Immutable bounded binary writer buffer (chunked Deque avoids O(n^2) copies).
+// A flat buffer with value semantics. Retaining a Writer keeps its prefix.
 pub struct Writer {
-  chunks: Deque[Array[Int]],
-  total_len: Int,
+  data: Array[Int],
 }
 
 pub fn reader(data: Array[Int]) -> Result[Reader, String] {
@@ -21,7 +20,7 @@ pub fn reader(data: Array[Int]) -> Result[Reader, String] {
 }
 
 pub fn writer() -> Writer {
-  Writer { chunks: Deque.new(), total_len: 0 }
+  Writer { data: [] }
 }
 
 fn check_byte_at(data: Array[Int], idx: Int) -> Result[Int, String] {
@@ -155,20 +154,11 @@ impl Reader {
 }
 
 impl Writer {
-  pub fn len(self: Self) -> Int { self.total_len }
-  pub fn to_bytes(self: Self) -> Array[Int] {
-    if self.total_len == 0 {
-      return []
-    }
-    let mut out: Array[Int] = []
-    for chunk in self.chunks.iter() {
-      out = out.concat(chunk)
-    }
-    out
-  }
+  pub fn len(self: Self) -> Int { self.data.len() }
+  pub fn to_bytes(self: Self) -> Array[Int] { self.data }
 
   pub fn write_bytes(self: Self, chunk: Array[Int]) -> Result[Self, String] {
-    if self.total_len + chunk.len() > 524288 {
+    if self.data.len() + chunk.len() > 524288 {
       return Err("binary buffer limit exceeded")
     }
     for b in chunk {
@@ -176,14 +166,17 @@ impl Writer {
         return Err("byte outside 0..255")
       }
     }
-    if chunk.is_empty() {
-      return Ok(self)
-    }
-    Ok(Writer { chunks: self.chunks.push_back(chunk), total_len: self.total_len + chunk.len() })
+    Ok(Writer { data: self.data.concat(chunk) })
   }
 
   pub fn write_u8(self: Self, v: Int) -> Result[Self, String] {
-    self.write_bytes([v])
+    if self.data.len() == 524288 {
+      return Err("binary buffer limit exceeded")
+    }
+    if v < 0 || v > 255 {
+      return Err("byte outside 0..255")
+    }
+    Ok(Writer { data: self.data.push(v) })
   }
 
   pub fn write_u16_be(self: Self, v: Int) -> Result[Self, String] {
@@ -259,6 +252,16 @@ fn write_cbor_head(w: Writer, major: Int, n: Int) -> Result[Writer, String] {
   }
 }
 
+// UTF-8 is already a validated byte sequence.
+fn write_cbor_text(w: Writer, s: String) -> Result[Writer, String] {
+  let raw = bytes.utf8(s)?
+  let head = write_cbor_head(w, 3, raw.len())?
+  if head.len() + raw.len() > 524288 {
+    return Err("binary buffer limit exceeded")
+  }
+  Ok(Writer { data: head.data.concat(raw) })
+}
+
 fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, String] {
   if depth > 64 {
     return Err("CBOR nesting limit exceeded")
@@ -274,10 +277,7 @@ fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, St
       }
     }
     serde.Float(x) => w.write_u8(251)?.write_f64_be(x),
-    serde.Text(s) => {
-      let raw = bytes.utf8(s)?
-      write_cbor_head(w, 3, raw.len())?.write_bytes(raw)
-    }
+    serde.Text(s) => write_cbor_text(w, s),
     serde.List(items) => {
       let mut out = write_cbor_head(w, 4, items.len())?
       for item in items {
@@ -288,8 +288,7 @@ fn encode_cbor_value(w: Writer, v: serde.Value, depth: Int) -> Result[Writer, St
     serde.Object(entries) => {
       let mut out = write_cbor_head(w, 5, entries.len())?
       for pair in entries {
-        let key_bytes = bytes.utf8(pair.0)?
-        out = write_cbor_head(out, 3, key_bytes.len())?.write_bytes(key_bytes)?
+        out = write_cbor_text(out, pair.0)?
         out = encode_cbor_value(out, pair.1, depth + 1)?
       }
       Ok(out)

@@ -1672,6 +1672,75 @@ pub fn poly_rec[T: Codec](x: T, n: Int) -> Result[String, String] {
 }
 
 #[test]
+fn provider_codec_edges_match_the_interpreter() {
+    if !has_providers_archive() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "provider_edges",
+        r##"
+import std.serde
+import std.schema
+import std.binary
+import std.archive
+import std.uuid
+import std.ulid
+import std.data
+
+fn main() effects { Console } {
+  let escaped = "\"雪\\n\\t\\\"\\uD83D\\uDE00\""
+  assert serde.parse_json(escaped).unwrap() == serde.Text("雪\n\t\"😀")
+  assert serde.parse_json("[0,1.0,2e0]").unwrap() == serde.List([serde.Int(0), serde.Float(1.0), serde.Float(2.0)])
+  for text in ["\"é\\u12雪\"", "\"\\uD800\"", "\"\\uD800\\u0041\"", "\"\\uDC00\"", "\"\\q", "1e+", "{\"a\":0,\"\\u0061\":1}", "[".repeat(65) + "0" + "]".repeat(65)] {
+    println(serde.parse_json(text))
+  }
+
+  let spec = "{\"additionalProperties\":false,\"properties\":{\"a/b~\":{\"items\":{\"$ref\":\"#/$defs/N\"},\"prefixItems\":[true]}},\"required\":[\"z\"],\"$defs\":{\"N\":{\"maximum\":0,\"minimum\":4,\"type\":\"integer\"}}}"
+  let errors = schema.validate_json(spec, "{\"a/b~\":[0,2],\"extra\":1}").unwrap()
+  assert errors.len() == 4 && errors[0].path == "/z" && errors[3].path == "/extra"
+  assert errors[1].path == "/a~1b~0/1" && errors[1].message == "number 2 < minimum 4"
+  assert errors[2].path == "/a~1b~0/1" && errors[2].message == "number 2 > maximum 0"
+  let mut nested = "true"
+  for _ in 0..<20 { nested = "{\"allOf\":[" + nested + "]}" }
+  assert schema.validate_json(nested, "null").unwrap().is_empty()
+
+  let prefix = binary.writer().write_bytes([0, 128, 255]).unwrap()
+  let extended = prefix.write_u8(1).unwrap()
+  assert prefix.to_bytes() == [0, 128, 255] && extended.to_bytes() == [0, 128, 255, 1]
+  assert prefix.write_bytes([256]).is_err()
+  let msg = serde.List([serde.Int(-25), serde.Text("\u{0}雪")])
+  let bytes = binary.to_cbor(msg).unwrap()
+  assert bytes == [130, 56, 24, 100, 0, 233, 155, 170]
+  assert binary.from_cbor(bytes).unwrap() == msg
+  let entry = archive.entry("雪".repeat(40), prefix.to_bytes()).unwrap()
+  let tar = archive.to_tar([entry]).unwrap()
+  assert archive.from_tar(tar, archive.default_extract_options()).unwrap() == [entry]
+
+  assert uuid.format(uuid.parse("ABCDEF01-2345-6789-ABCD-EF0123456789").unwrap()) == "abcdef01-2345-6789-abcd-ef0123456789"
+  assert uuid.parse("abcdef01-2345-6789-abcd-ef012345678z").is_err()
+  let id = ulid.parse("7" + "z".repeat(25)).unwrap()
+  assert ulid.format(id) == "7" + "Z".repeat(25)
+  assert ulid.timestamp_millis(id) == 281474976710655
+  assert ulid.parse("8" + "0".repeat(25)).is_err()
+  assert ulid.parse("0".repeat(25) + "i").is_err()
+
+  let df = data.read_csv("n,label,flag\r\n-0,\"雪,\"\"x\"\"\ny\",true\r\n2.5,\"\",false\n,,\n\n").unwrap()
+  assert df.rows == 3
+  assert df.strings("label").unwrap().values == [Some("雪,\"x\"\ny"), Some(""), None]
+  assert df.floats("n").unwrap().values == [Some(-0.0), Some(2.5), None]
+  assert df.bools("flag").unwrap().values == [Some(true), Some(false), None]
+  assert data.read_csv("a,a\nx,y").is_err()
+  assert data.read_csv("a\n\"x\"y").is_err()
+}
+"##,
+    );
+}
+
+#[test]
 fn csv_record_cells_match_the_interpreter() {
     let dir = tempfile::tempdir().unwrap();
     let stage = resolve_stage2(dir.path());
