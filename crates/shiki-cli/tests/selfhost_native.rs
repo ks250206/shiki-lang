@@ -614,7 +614,7 @@ fn main() effects { Console } {
     );
     let original = fs::read(dir.join("stdin.exe")).unwrap();
     let bad = stdin(
-        "enum Color { Red, Green } fn main() effects { Console } { println(Json.encode(EnumSet.single(Color.Red))) }",
+        "fn main() effects { Console } { let v: Simd[Int, 4] = Simd.splat(2); println(v.reduce_add()) }",
     );
     assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHK-B001"));
     assert_eq!(fs::read(dir.join("stdin.exe")).unwrap(), original);

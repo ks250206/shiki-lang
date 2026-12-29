@@ -21,7 +21,7 @@ use std::{
 };
 
 const RUST: &str = env!("CARGO_BIN_EXE_shiki");
-const UNSUPPORTED_CODEC: &str = "Json.encode(EnumSet.single(Color.Red))";
+const UNSUPPORTED_CSV: &str = "Tensor[F64, 1, 1]([1.0]).to_csv()";
 
 fn success(output: Output) -> Output {
     assert!(output.status.success(), "{output:?}");
@@ -985,9 +985,9 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
 
     // Both calls are unsupported. The first call must determine the diagnostic.
     let source = format!(
-        "// 式\r\nenum Color {{ Red, Green }} fn main() effects {{ Console }} {{\r\n  println({UNSUPPORTED_CODEC})\r\n  println(Json.encode(EnumSet.single(Color.Green)))\r\n}}\r\n"
+        "// 式\r\nfn main() effects {{ Console }} {{\r\n  println({UNSUPPORTED_CSV})\r\n  println(Tensor[F64, 1, 1]([2.0]).to_csv())\r\n}}\r\n"
     );
-    let start = source.find(UNSUPPORTED_CODEC).unwrap();
+    let start = source.find(UNSUPPORTED_CSV).unwrap();
     fs::write(&src, source).unwrap();
     // Unlink any just-executed binary before writing so Linux cannot return ETXTBSY.
     let _ = fs::remove_file(&exe);
@@ -997,10 +997,10 @@ fn check_native_routes_ad_and_exact(parent: &Path, stage: Option<&Path>) {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let row = event(pipeline, "unsupported");
         assert_eq!(row["reason"], "core_unsupported");
-        assert_eq!(row["feature"], "native intrinsic Json.encode");
+        assert_eq!(row["feature"], "unsupported Core method to_csv");
         assert_eq!(
             row["span"],
-            json!({"file":"plain.shiki", "startByte":start, "endByte":start+UNSUPPORTED_CODEC.len()})
+            json!({"file":"plain.shiki", "startByte":start, "endByte":start+UNSUPPORTED_CSV.len()})
         );
         assert_eq!(row["line"], 3);
         assert_eq!(row["column"], 11);
@@ -1790,17 +1790,15 @@ fn native_listing_profiles(dir: &Path, stage: &Path) {
         }
         cmd.output().unwrap()
     };
-    let source = format!(
-        "enum Color {{ Red, Green }} fn main() effects {{ Console }} {{ println({UNSUPPORTED_CODEC}) }}"
-    );
-    let start = source.find(UNSUPPORTED_CODEC).unwrap();
+    let source = format!("fn main() effects {{ Console }} {{ println({UNSUPPORTED_CSV}) }}");
+    let start = source.find(UNSUPPORTED_CSV).unwrap();
     fs::write(&src, source).unwrap();
     let failed = build(false, "clif");
     assert_eq!(failed.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(failed.stderr).unwrap().trim_end(),
         format!(
-            "plan.shiki:1:{}: error[SHK-B001]: native intrinsic Json.encode",
+            "plan.shiki:1:{}: error[SHK-B001]: unsupported Core method to_csv",
             start + 1
         )
     );

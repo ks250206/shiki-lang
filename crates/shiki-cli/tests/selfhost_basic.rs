@@ -693,15 +693,15 @@ fn a_refusal_keeps_the_earlier_executable() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(
-        dir.join("gradient.shiki"),
-        "fn main() effects { Console } {\n  println(1.0.stop_gradient())\n}\n",
+        dir.join("csv.shiki"),
+        "fn main() effects { Console } {\n  println(Tensor[F64, 1, 1]([1.0]).to_csv())\n}\n",
     )
     .unwrap();
     for pipeline in ["core", "auto"] {
-        let (o, trace) = refused(dir, "gradient.shiki", pipeline, "");
+        let (o, trace) = refused(dir, "csv.shiki", pipeline, "");
         let found = text(&o.stderr);
         assert!(
-            found.starts_with("gradient.shiki:2:11: error[SHK-B001]"),
+            found.starts_with("csv.shiki:2:11: error[SHK-B001]"),
             "{pipeline}: {found}"
         );
         assert!(
