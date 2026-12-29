@@ -15,7 +15,7 @@ pub(crate) fn check_types(program: &Program) -> Fallible<Checked<'_>> {
     let checked = match crate::check::check(program) {
         Ok(checked) => checked,
         error => crate::c_import::verify(program, ModuleLayout::ByFile, error)
-            .map_err(|d| crate::comptime_closures::diagnostic(program, d))?,
+            .map_err(|d| seed_diagnostic(program, d))?,
     };
     if let Some(error) = checked.extra_errors().into_iter().next() {
         return Err(error);
@@ -27,6 +27,7 @@ pub(crate) fn check_types(program: &Program) -> Fallible<Checked<'_>> {
 pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
     let holes = crate::check::inspect(program);
     crate::c_import::verify(program, ModuleLayout::ByFile, holes)
+        .map_err(|d| seed_diagnostic(program, d))
 }
 
 pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
@@ -36,10 +37,39 @@ pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
     }
 }
 
+// The seed reports the first missing field by name. Use the linked
+// constructor at that site so unrelated records with the same field name
+// (including records in other modules) cannot contribute a default.
+fn seed_diagnostic(program: &Program, d: Diagnostic) -> Diagnostic {
+    let mut d = crate::comptime_closures::diagnostic(program, d);
+    if d.code == "SHK-T002"
+        && let Some(field) = d
+            .message
+            .strip_prefix("missing field '")
+            .and_then(|s| s.strip_suffix('\''))
+        && crate::method_checks::functions(program).any(|f| {
+            std::iter::once(&f.body)
+                .chain(&f.requires)
+                .chain(&f.ensures)
+                .chain(&f.decreases)
+                .any(|root| {
+                    root.any(&mut |e| {
+                        matches!(&e.kind, ExprKind::Struct(n, _)
+                        if program.origin(e.span) == d.span && program.structs.iter()
+                            .any(|s| s.name.text == n.text && s.defaults.contains_key(field)))
+                    })
+                })
+        })
+    {
+        d.message.push_str("; it has a default, add '..' to use it");
+    }
+    d
+}
+
 fn seed_errors(program: &Program) -> Vec<Diagnostic> {
     let mut errors: Vec<_> = crate::check::diagnostics(program)
         .into_iter()
-        .map(|d| crate::comptime_closures::diagnostic(program, d))
+        .map(|d| seed_diagnostic(program, d))
         .collect();
     errors.extend(crate::c_import::declaration_errors(program));
     errors.sort_by_key(|d| d.span);

@@ -6732,7 +6732,9 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
       if !seen.contains(f.name) { missing = missing.push(f.name) }
     }
     if !missing.is_empty() {
-      return Err(fail(st, e.span, "SHK-T002", (if columns { "missing column '" } else { "missing field '" }) + missing.sorted()[0] + "'"))
+      let field = missing.sorted()[0]
+      let hint = if !columns && rec.source.fields.iter().any(fn(f: ast.Field) { f.name.text == field && f.default_value.is_some() }) { "; it has a default, add '..' to use it" } else { "" }
+      return Err(fail(st, e.span, "SHK-T002", (if columns { "missing column '" } else { "missing field '" }) + field + "'" + hint))
     }
   }
   Ok((st, if diverges { Ty.TyNever } else if columns { Ty.TyNamed("Soa", [res(st, owner)]) } else { res(st, owner) }))

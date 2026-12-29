@@ -518,6 +518,30 @@ fn main() {
     ]);
 }
 
+#[test]
+fn missing_field_defaults() {
+    let cases = [
+        (
+            "P { a: 1, b: 2 }",
+            "missing field 'c'; it has a default, add '..' to use it",
+        ),
+        ("P { b: 2 }", "missing field 'a'"),
+        ("Q { a: 1 }", "missing field 'c'"),
+    ];
+    let mut sources = vec![];
+    for (literal, message) in cases {
+        let source = format!(
+            "struct P {{ a: Int, b: Int = 0, c: Int = 0 }}\nstruct Q {{ a: Int, c: Int }}\nfn main() {{ let x = {literal} }}"
+        );
+        let program = shiki_syntax::load(&source, |_, _| unreachable!()).unwrap();
+        let d = shiki_interpreter::check(&program).err().unwrap();
+        assert_eq!((d.code, d.message.as_str()), ("SHK-T002", message));
+        assert_eq!(shiki_interpreter::diagnostics(&program)[0].message, message);
+        sources.push(source);
+    }
+    assert_same(&sources.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 /// The first diagnostic of a rejected program: its code, span and message,
 /// including the occurs check and "did you mean" hints.
 #[test]

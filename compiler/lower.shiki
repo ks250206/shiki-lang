@@ -647,27 +647,35 @@ fn sized_method(cx: Context, initial: State, at: ir.Span, name: String, c: Array
   let ty = mono.close(cx.p, result, at)?
   let item = mono.close(cx.p, total, at)?
   let (s, zero) = number(initial, at, 0)
-  let (s, rows) = number(s, at, types.nat_value(types.parts(result)[1]).ok_or(hir.reject(at, "unresolved matrix dimension"))?)
-  let (s, empty) = emit(cx, s, at, ty, Op.Array([]))?
-  let (s, outer) = sized_loop(s, at, rows, zero, ty, empty)
+  let height = types.nat_value(types.parts(result)[1]).ok_or(hir.reject(at, "unresolved matrix dimension"))?
+  let width = if name == "mul_vec" { 0 } else { types.nat_value(types.parts(result)[2]).ok_or(hir.reject(at, "unresolved matrix dimension"))? }
+  let (s, rows) = number(s, at, height)
+  // Core array literals allocate once. Bound their operand lists even for
+  // enormous Nat arguments. Every placeholder is overwritten before use,
+  // so the first product (including -0.0) still seeds each reduction.
+  let fixed = item == Ty.F64 && height <= 256 && width <= 256
+  let (s, fill) = if fixed { cfg.emit(s, at, item, Op.Literal(Literal.F64(0))) } else { (s, zero) }
+  let (s, placeholder) = if fixed && width > 0 { emit(cx, s, at, Ty.Array(item), Op.Array([]))? } else { (s, fill) }
+  let (s, seed) = emit(cx, s, at, ty, Op.Array(if fixed { Array.filled(height, placeholder) } else { [] }))?
+  let (s, outer) = sized_loop(s, at, rows, zero, ty, seed)
   let row_ty = Ty.Array(mono.close(cx.p, x[0], at)?)
   let (s, row) = if transposed { (s, a) } else { emit(cx, s, at, row_ty, Op.Index(a, outer.index))? }
   let (s, value) = if name == "mul_vec" {
     sized_reduce(cx, s, at, Reduction { xs: row, ..r })?
   } else {
-    let (s, cols) = number(s, at, types.nat_value(types.parts(result)[2]).ok_or(hir.reject(at, "unresolved matrix dimension"))?)
-    let (s, empty) = emit(cx, s, at, Ty.Array(item), Op.Array([]))?
-    let (body, inner) = sized_loop(s, at, cols, zero, Ty.Array(item), empty)
+    let (s, cols) = number(s, at, width)
+    let (s, seed) = emit(cx, s, at, Ty.Array(item), Op.Array(if fixed { Array.filled(width, fill) } else { [] }))?
+    let (body, inner) = sized_loop(s, at, cols, zero, Ty.Array(item), seed)
     let (body, value) = if transposed {
       let (body, src) = emit(cx, body, at, row_ty, Op.Index(a, inner.index))?
       emit(cx, body, at, item, Op.Index(src, outer.index))?
     } else {
       sized_reduce(cx, body, at, Reduction { xs: row, column: inner.index, ..r })?
     }
-    let (body, updated) = emit(cx, body, at, Ty.Array(item), Op.Push(inner.acc, value))?
+    let (body, updated) = emit(cx, body, at, Ty.Array(item), if fixed { Op.Update(inner.acc, inner.index, value) } else { Op.Push(inner.acc, value) })?
     sized_end(body, at, inner, updated, s)
   }
-  let (s, updated) = emit(cx, s, at, ty, Op.Push(outer.acc, value))?
+  let (s, updated) = emit(cx, s, at, ty, if fixed { Op.Update(outer.acc, outer.index, value) } else { Op.Push(outer.acc, value) })?
   Ok(sized_end(s, at, outer, updated, initial))
 }
 

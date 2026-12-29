@@ -673,6 +673,13 @@ fn main() effects { Console } {
   let w: Vector[F64, 3] = [4.0, 5.0, 6.0]
   let mv = a.mul_vec(v)
   println((c[0][0].round(), c[1][1].round(), v.dot(w).round(), mv[0].round(), mv[1].round()))
+  let neg: Matrix[F64, 1, 1] = [[-0.0]]
+  let one: Matrix[F64, 1, 1] = [[1.0]]
+  let nan: Matrix[F64, 1, 1] = [[0.0 / 0.0]]
+  let unit: Vector[F64, 1] = [1.0]
+  let cancel: Matrix[F64, 1, 3] = [[1.0e20, -1.0e20, 1.0]]
+  let ones: Matrix[F64, 3, 1] = [[1.0], [1.0], [1.0]]
+  println((1.0 / neg.matmul(one)[0][0] < 0.0, 1.0 / neg.transpose()[0][0] < 0.0, 1.0 / neg.mul_vec(unit)[0] < 0.0, nan.matmul(one)[0][0].is_nan(), cancel.matmul(ones)[0][0] == 1.0))
   let d: Matrix[Int, 1, 2] = [[3, 4]]
   let x: Vector[F64, 2] = [3.0, 4.0]
   let y: Vector[F32, 3] = [16777216.0f32, 1.0f32, -16777216.0f32]
@@ -686,6 +693,7 @@ fn main() effects { Console } {
     fs::write(dir.path().join("main.shiki"), source).unwrap();
     let expected = concat!(
         "(58, 154, 32, 14, 32)\n",
+        "(true, true, true, true, true)\n",
         "(2, 1, 25, 7, 5, 0, true)\n",
         "(Some([3, 4]), None, [[3, 4]])\n",
         "5 Meter\n",

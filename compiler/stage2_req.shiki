@@ -191,8 +191,9 @@ pub fn generic_object(source: String) -> Bool {
 
 // NatScan non-trivia tokens for lexical/syntactic constructs that require Stage 2
 // even before full parsing succeeds (e.g. Phase 17 syntax rejected by Stage 0).
-pub fn lexical_reason(source: String) -> String {
-  let lexed = lexer.lex(source)
+pub fn lexical_reason(source: String) -> String { lexical_input(source, lexer.lex(source)) }
+
+pub(pkg) fn lexical_input(source: String, lexed: lexer.Lexed) -> String {
   let mut words: Array[String] = []
   let mut kinds: Array[lexer.Kind] = []
   let mut starts: Array[Int] = []
@@ -1433,7 +1434,22 @@ fn is_callback(ws: Array[Word], start: Int, end: Int, aliases: Set[String]) -> B
 }
 
 pub fn callback_reason(sources: Array[String]) -> String {
-  let files = sources.iter().map(words_of).collect()
+  // Every callback candidate has a literal local parameter. Tokenize
+  // potential declarations first so a comment containing "local" does
+  // not force the rest of a large package through the lexer again.
+  let mut files: Array[Array[Word]] = []
+  let mut found = false
+  for source in sources {
+    let ws = if source.contains("local") { words_of(source) } else { [] }
+    if ws.iter().any(fn(w: Word) { w.text == "local" }) { found = true }
+    files = files.push(ws)
+  }
+  if !found {
+    return ""
+  }
+  for i in 0..<sources.len() {
+    if !sources[i].contains("local") { files[i] = words_of(sources[i]) }
+  }
   let types = handle_types(files)
   if types.is_empty() {
     return ""

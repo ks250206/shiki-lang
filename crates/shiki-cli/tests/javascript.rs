@@ -595,6 +595,89 @@ fn emitted(dir: &Path, source: &str, pipeline: &str) -> String {
     fs::read_to_string(dir.join("program.mjs")).unwrap()
 }
 
+// A direct call after a long straight-line prefix used to disable scalar
+// registers throughout main. The accumulator crosses both precision limits.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn promoted_non_leaf_keeps_checked_integer_semantics() {
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let padding = "  n += 1\n".repeat(80);
+    // An import keeps the embedded CLI on the Stage 2 package route.
+    let source = format!(
+        r#"import std.math
+fn show(x: Int) effects {{ Console }} {{ println(x) }}
+fn main() effects {{ Console }} {{
+  let mut n = 9007199254740911
+{padding}
+  let beyond = n + 2
+  println((n, beyond, -beyond, beyond - n, beyond ^ n, beyond >> 1))
+  show(beyond)
+  show(Int.MAX + (beyond - n))
+}}
+"#
+    );
+    let js = emitted(dir.path(), &source, "core");
+    let main = js
+        .split("function $f0(")
+        .nth(1)
+        .unwrap()
+        .split("} catch")
+        .next()
+        .unwrap();
+    assert!(
+        main.contains("coreAdd(") && !main.contains("const r=[]"),
+        "{main}"
+    );
+    let run = |target| {
+        cli(
+            dir.path(),
+            &["run", "program.shiki", "--target", target, "--format=json"],
+        )
+    };
+    let expected = run("interpreter");
+    let actual = run("js");
+    assert_eq!(actual.stdout, expected.stdout);
+    assert!(String::from_utf8_lossy(&actual.stdout).contains("9007199254740993"));
+    for output in [expected, actual] {
+        let d: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R001");
+    }
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn wide_recursive_frames_keep_the_call_depth_trap() {
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    // These values are all live until the array is constructed.
+    let items = (0..90)
+        .map(|i| format!("n + {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        "import std.math
+fn recurse(n: Int) -> Int {{
+  if n == 0 {{ return 0 }}
+  let xs = [{items}]
+  recurse(n - 1) + xs[0]
+}}
+fn main() effects {{ Console }} {{ println(recurse(100000)) }}"
+    );
+    let js = emitted(dir.path(), &source, "core");
+    assert!(js.contains("const r=[]"));
+    let actual = cli(
+        dir.path(),
+        &["run", "program.shiki", "--target", "js", "--format=json"],
+    );
+    let d: Value = serde_json::from_slice(&actual.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-R005");
+}
+
 #[test]
 fn owned_local_updates_lower_to_in_place_helpers() {
     let temp = tempdir().unwrap();
