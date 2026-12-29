@@ -4,6 +4,10 @@ use super::{build_js_core, has_stage2, observed, run_node_module, shiki_cmd, sta
 use std::{fs, path::Path, process::Command};
 
 fn compare(dir: &Path, source: &str, trap: Option<&str>) -> String {
+    compare_pipeline(dir, source, trap, "core")
+}
+
+fn compare_pipeline(dir: &Path, source: &str, trap: Option<&str>, pipeline: &str) -> String {
     fs::write(dir.join("main.shiki"), source).unwrap();
     let stage = stage2_bin();
     let reference = shiki_cmd(dir, None)
@@ -18,7 +22,7 @@ fn compare(dir: &Path, source: &str, trap: Option<&str>) -> String {
         .unwrap();
     let expected = observed(&reference, "interpreter");
     assert_eq!(expected.2.as_ref().map(|x| x.0.as_str()), trap, "{source}");
-    let module = build_js_core(dir, stage.as_deref(), "core", "loops.mjs");
+    let module = build_js_core(dir, stage.as_deref(), pipeline, "loops.mjs");
     assert_eq!(
         run_node_module(dir, &module, "optimized JS"),
         expected,
@@ -430,4 +434,85 @@ fn main() effects { Console } {
         assert!(functions.contains(op), "{op}");
     }
     assert!(!functions.contains("floatFromBits("));
+}
+
+#[test]
+fn default_js_compares_floats_with_ieee_partial_order() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = r#"fn check(n: Int) effects { Console } {
+  let x = -(n.to_f64())
+  println((x < 0.0, x >= 0.0, 0.0 * -3.0 >= 0.0))
+  let values = [0.0, -0.0, 1.0, 0.0 / 0.0]
+  for a in values {
+    for b in values {
+      println((a < b, a <= b, a > b, a >= b, a == b, a != b))
+    }
+  }
+}
+fn main() effects { Console } { check(0) }
+"#;
+    let code = compare_pipeline(tmp.path(), source, None, "auto");
+    let functions = code.split_once("function $f0(").unwrap().1;
+    assert!(!functions.contains("=binary("));
+}
+
+#[test]
+fn default_js_soa_edits_are_linear_and_preserve_snapshots() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = include_str!("../fixtures/soa-consuming.shiki");
+    let code = compare_pipeline(dir, source, None, "auto");
+    // Count scanned elements, including persistent tree paths. The upper
+    // bound allows eight nodes of 16 slots per column per edit, plus rows.
+    let checks = r#"
+import assert from 'node:assert/strict';
+let scanned = 0;
+const agg = aggregate, make = array, buffer = coreBuffer;
+aggregate = (v, parts, ...args) => { scanned += parts.length; return agg(v, parts, ...args); };
+array = (xs, span) => { scanned += xs.length; return make(xs, span); };
+coreBuffer = xs => { scanned += xs.length; return buffer(xs); };
+export function checkWork(edit) {
+  for (const n of [2000n, 4000n, 8000n]) {
+    scanned = 0;
+    assert.equal(edit(n), n*(n+1n)/2n);
+    assert.ok(scanned < 800 * Number(n), String(scanned));
+  }
+}
+// Changing the only deepest element must lower the depth of the new
+// column. The original column and projected array remain unchanged.
+const shallow = variant("None", []);
+const deep = variant("Some", [shallow]);
+const base = array(Array(256).fill(shallow));
+const full = columnPush(base, deep);
+const snap = full.array();
+const changed = columnSet(full, 256n, shallow);
+const shorter = columnOwn(columnView(full, 0n, 256n));
+assert.equal(full[depth], base[depth] + 1);
+assert.equal(changed[depth], base[depth]);
+assert.equal(shorter[depth], base[depth]);
+assert.equal(snap[256], deep);
+assert.equal(columnAt(changed, 256n), shallow);
+assert.throws(() => columnAt(shorter, 256n), {code: "SHK-R007"});
+"#;
+    fs::write(dir.join("instrumented.mjs"), code + checks).unwrap();
+    let out = Command::new("node")
+        .current_dir(dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            "import { edit, checkWork } from './instrumented.mjs'; checkWork(edit)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

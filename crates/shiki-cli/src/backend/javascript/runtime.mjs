@@ -2148,6 +2148,7 @@ function partialCompare(a, b) {
   }
   if (a?.unit !== undefined) return partialCompare(a.value, b.value);
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
+  if (a === b) return 0;
   return compare(a, b);
 }
 // Canonicalize arithmetic NaN to positive quiet NaN (0x7ff8_0000_0000_0000)
@@ -2157,6 +2158,18 @@ function canonF64(x) {
 }
 
 function binary(a, op, b, bits, span, unit, dtype) {
+  // IEEE comparisons are partial. The total order for sorting distinguishes
+  // the two zeros and orders NaNs, neither of which applies here.
+  if (typeof a === "number" && typeof b === "number") {
+    switch (op) {
+      case "<": return a < b;
+      case "<=": return a <= b;
+      case ">": return a > b;
+      case ">=": return a >= b;
+      case "==": return a === b;
+      case "!=": return a !== b;
+    }
+  }
   if (op === "==" || op === "!=") {
     try { return equal(a, b) === (op === "=="); }
     catch (e) { throw overflow(e, span); }

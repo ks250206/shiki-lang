@@ -10,6 +10,7 @@ module core_js
 // core` appends, and the map counts the runtime's lines as source-less.
 
 import ir
+import shapes as layout
 import core_opt
 import wasm_opt
 import features
@@ -230,6 +231,7 @@ struct Emitter {
   types: Map[Int, ir.Ty],
   structured: Option[wasm_opt.Flow],
   webs: Map[Int, Int],
+  columns: Set[Int],
   // The values that an instruction, a condition or the result reads, directly
   // or through block parameters. Only filled for a function with webs.
   used: Set[Int],
@@ -271,9 +273,62 @@ fn promotion(p: ir.Program, f: ir.Function) -> Option[Bool] {
   Some(count <= limit)
 }
 
+fn soa_type(p: ir.Program, t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Adt(id, _) => p.adts[id].item.name.starts_with(layout.SOA),
+    _ => false,
+  }
+}
+
+// A whole Soa can escape through Option, tuples and loop parameters.
+// Keep the persistent column representation private to single-use paths
+// from Field to Index, or from Field through an edit back into a Soa.
+// All other projections still produce ordinary Shiki arrays and slices.
+fn column_ops(p: ir.Program, f: ir.Function, ts: Map[Int, ir.Ty]) -> Set[Int] {
+  let mut columns: Set[Int] = Set.new()
+  if !ts.values().any(fn(t: ir.Ty) { soa_type(p, t) }) {
+    return columns
+  }
+  let counts = core_opt.uses(f)
+  let defs = core_opt.definitions(f)
+  let mut inputs: Set[Int] = Set.new()
+  for b in f.blocks {
+    for i in b.instructions {
+      match i.op {
+        ir.Op.Field(x, _) if counts.get(i.result.id) == Some(1) && soa_type(p, ts.get(x).unwrap()) => { inputs = inputs.insert(i.result.id) },
+        _ => {},
+      }
+    }
+  }
+  for b in f.blocks {
+    for i in b.instructions {
+      match i.op {
+        ir.Op.Index(x, _) if inputs.contains(x) => { columns = columns.insert(x) },
+        ir.Op.Record(fields) if soa_type(p, i.result.ty) => {
+          for (_, id) in fields {
+            if counts.get(id) != Some(1) { continue }
+            match defs.get(id) {
+              Some(ir.Op.Push(x, _)) | Some(ir.Op.Update(x, _, _)) if inputs.contains(x) => { columns = columns.insert(x).insert(id) },
+              Some(ir.Op.Own(view)) if counts.get(view) == Some(1) => {
+                if let Some(ir.Op.View(x, _, _)) = defs.get(view) {
+                  if inputs.contains(x) { columns = columns.insert(x).insert(view).insert(id) }
+                }
+              },
+              _ => {},
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  columns
+}
+
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool]) -> Emitter {
   let ts = value_types(f)
-  let plain = Emitter { p, f, webgpu, direct, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
+  let plain = Emitter { p, f, webgpu, direct, columns, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
@@ -664,6 +719,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.CheckedRem(a, b) => binary(e, a, "%", b, s, i.result.id),
     ir.Op.CheckedNeg(a) if e.scalars => "ineg(" + reg(e, a) + "," + s + ")",
     ir.Op.CheckedNeg(a) => "negate(" + v(e, a) + ",-64," + s + ")",
+    ir.Op.Compare(c, a, b) if !e.webgpu && !e.raw && type_of(e, a) == ir.Ty.F64 => reg(e, a) + compare(c) + reg(e, b),
     ir.Op.Compare(c, a, b) => binary(e, a, compare(c), b, s, i.result.id),
     ir.Op.Not(a) => "!" + v(e, a),
     ir.Op.Call(target, args, _) => {
@@ -737,9 +793,11 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
         for (id, x) in sorted {
           values = values.push("[" + field(e, t, id) + "]:" + v(e, x))
         }
-        "record(" + name + ",{" + values.join(",") + "}," + s + ")"
+        let make = if !e.webgpu && !e.raw && soa_type(e.p, t) { "coreSoaRecord(" } else { "record(" }
+        make + name + ",{" + values.join(",") + "}," + s + ")"
       }
     },
+    ir.Op.Field(x, id) if e.columns.contains(i.result.id) => "coreColumn(" + reg(e, x) + "," + field(e, type_of(e, x), id) + ")",
     ir.Op.Field(x, id) if adt(e, type_of(e, x)).item.name == "@Complex" => v(e, x) + (if id == 0 { ".re" } else { ".im" }),
     ir.Op.Field(x, id) => v(e, x) + ".fields[" + field(e, type_of(e, x), id) + "]",
     ir.Op.Variant(id, xs) => {
@@ -763,6 +821,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       _ if e.scalars => reg(e, x) + ".length",
       _ => "BigInt(" + reg(e, x) + ".length)",
     },
+    ir.Op.Index(x, k) if e.columns.contains(x) => "columnAt(" + reg(e, x) + "," + reg(e, k) + "," + s + ")",
     ir.Op.Index(x, k) => {
       let get = match type_of(e, x) {
         ir.Ty.Slice(_) => "viewAt",
@@ -770,6 +829,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       }
       get + "(" + reg(e, x) + "," + reg(e, k) + "," + s + ")"
     },
+    ir.Op.View(source, start, end) if e.columns.contains(i.result.id) => "columnView(" + reg(e, source) + "," + reg(e, start) + "," + reg(e, end) + "," + s + ")",
     ir.Op.View(source, start, end) => {
       let get = match t {
         ir.Ty.StrView => "textView(",
@@ -780,6 +840,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Text(text) => quote(text),
     ir.Op.ByteLength(x) if e.scalars => "textSize(" + reg(e, x) + ")",
     ir.Op.ByteLength(x) => "BigInt(textSize(" + v(e, x) + "))",
+    ir.Op.Update(source, index, value) if e.columns.contains(i.result.id) => "columnSet(" + reg(e, source) + "," + reg(e, index) + "," + v(e, value) + "," + s + ")",
+    ir.Op.Push(x, y) if e.columns.contains(i.result.id) => "columnPush(" + reg(e, x) + "," + v(e, y) + "," + s + ")",
+    ir.Op.Own(x) if e.columns.contains(i.result.id) => "columnOwn(" + reg(e, x) + "," + s + ")",
     ir.Op.Update(source, index, value) => {
       let args = reg(e, source) + "," + reg(e, index) + "," + v(e, value) + "," + s
       match e.webs.get(source) {

@@ -1,0 +1,45 @@
+struct P { id: Int, x: F64 }
+
+fn p(i: Int) -> P { P { id: i, x: i.to_f64() + 0.125 } }
+
+pub fn edit(n: Int) -> Int {
+  let mut ps: Soa[P] = Soa.new()
+  while ps.len() < n { ps = ps.push(p(ps.len())) }
+  for i in 0..<n { ps[i] = p(i + 1) }
+  let mut sum = 0
+  while ps.len() > 0 {
+    if ps.is_empty() {
+      return -1
+    }
+    let (row, rest) = ps.pop().unwrap()
+    sum += row.id
+    ps = rest
+  }
+  sum
+}
+
+fn main() effects { Console } {
+  let mut ps: Soa[P] = Soa.new()
+  ps = ps.push(p(0))
+  let a = ps
+  let b = ps.push(p(1))
+  let c = a.push(p(2))
+  ps = ps.push(p(3))
+  let ids = ps.id
+  let snap = ps
+  ps[0] = p(4)
+  let (last, rest) = ps.pop().unwrap()
+  ps[1] = p(5)
+  println((a.id, b.id, c.id, ids, snap.id, last.id, rest.id, ps.id))
+  println(edit(32))
+
+  while ps.len() < 257 { ps = ps.push(p(ps.len())) }
+  let tree = ps
+  let column = ps.x
+  let (_, prefix) = ps.pop().unwrap()
+  ps = prefix
+  ps[16] = p(-1)
+  ps = ps.push(p(-2))
+  println((tree[16], tree[256], prefix[16], ps[16], ps[256], column[16], column[256]))
+  println((tree == ps, tree == prefix.push(p(256)), ps.is_empty()))
+}

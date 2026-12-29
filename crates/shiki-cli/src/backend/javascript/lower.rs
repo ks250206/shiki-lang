@@ -1036,6 +1036,9 @@ fn primitive(ty: Option<&Ty>) -> bool {
 
 /// Builtin queries that return no reference to their receiver.
 fn query(ty: Option<&Ty>, method: &str) -> bool {
+    if matches!(ty, Some(Ty::Soa(_))) {
+        return matches!(method, "len" | "is_empty");
+    }
     matches!(
         method,
         "len"
@@ -1351,6 +1354,22 @@ impl Lower<'_> {
         format!("v{}", self.counter)
     }
 
+    fn only_soa_query(&self, arg: &Expr, name: &str) -> bool {
+        let Some(read) = sole_read(arg, name) else {
+            return false;
+        };
+        arg.any(&mut |e| {
+            let ExprKind::Method(base, method, args) = &e.kind else {
+                return false;
+            };
+            args.is_empty()
+                && matches!(&base.kind, ExprKind::Var(v) if v.span == read && v.text == name)
+                && matches!(self.checked.type_at(base.span), Some(Ty::Soa(_)))
+                && query(self.checked.type_at(base.span), &method.text)
+                && self.checked.rewrite(e).is_none()
+        })
+    }
+
     /// `x = x.push(e)` and the other consuming updates of a builtin
     /// collection held by a `let mut` local, which `ownedMethod` performs in
     /// place when the local owns its container.
@@ -1361,12 +1380,15 @@ impl Lower<'_> {
         let ExprKind::Var(v) = &base.kind else {
             return None;
         };
-        // An argument that reads or assigns `x` must see the old value,
-        // which the in-place update would already have changed.
+        // Arguments run before the consuming update. A sole Soa size
+        // query, as in ps = ps.push(p(ps.len())), cannot retain the old
+        // container. Keep rejecting other reads, captures and assignments.
         if v.text != n.text
             || self.checked.rewrite(e).is_some()
             || !self.owned.contains(self.locals.get(&n.text)?)
-            || args.iter().any(|a| mentions(a, &n.text) > 0)
+            || args
+                .iter()
+                .any(|a| mentions(a, &n.text) > 0 && !self.only_soa_query(a, &n.text))
         {
             return None;
         }

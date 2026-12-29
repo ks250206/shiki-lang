@@ -596,6 +596,14 @@ assert.equal(roundAway(-0.49999999999999994), -0);
 assert.equal(roundAway(-0.5), -1);
 assert.equal(roundAway(-1.5), -2);
 assert.equal(roundAway(1.5), 2);
+for (const x of [0, -0, 1, NaN]) {
+  for (const y of [0, -0, 1, NaN]) {
+    for (const [op, expected] of [["<", x < y], ["<=", x <= y], [">", x > y],
+                                  [">=", x >= y], ["==", x === y], ["!=", x !== y]])
+      assert.equal(binary(x, op, y, 0), expected);
+  }
+}
+assert.equal(compare(-0, 0), -1);
 "#;
     fs::write(dir.path().join("program.mjs"), code + tests).unwrap();
     node(dir.path(), "import './program.mjs'");
@@ -606,36 +614,7 @@ assert.equal(roundAway(1.5), 2);
 fn soa_consuming_edits_are_linear_and_snapshots_are_persistent() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    let source = r#"struct P { id: Int, x: F64 }
-fn p(i: Int) -> P { P { id: i, x: i.to_f64() + 0.125 } }
-pub fn edit(n: Int) -> Int {
-  let mut ps: Soa[P] = Soa.new()
-  for i in 0..<n { ps = ps.push(p(i)) }
-  for i in 0..<n { ps[i] = p(i + 1) }
-  let mut sum = 0
-  for _ in 0..<n {
-    let (row, rest) = ps.pop().unwrap()
-    sum += row.id
-    ps = rest
-  }
-  sum
-}
-fn main() effects { Console } {
-  let mut ps: Soa[P] = Soa.new()
-  ps = ps.push(p(0))
-  let a = ps
-  let b = ps.push(p(1))
-  let c = a.push(p(2))
-  ps = ps.push(p(3))
-  let ids = ps.id
-  let snap = ps
-  ps[0] = p(4)
-  let (last, rest) = ps.pop().unwrap()
-  ps[1] = p(5)
-  println((a.id, b.id, c.id, ids, snap.id, last.id, rest.id, ps.id))
-  println(edit(32))
-}
-"#;
+    let source = include_str!("fixtures/soa-consuming.shiki");
     let code = emitted(dir, source, "legacy");
     let expected = success(cli(
         dir,

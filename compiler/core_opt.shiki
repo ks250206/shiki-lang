@@ -105,7 +105,7 @@ pub fn exit_operands(t: Exit) -> Array[Int] {
   vs
 }
 
-fn uses(f: Function) -> Ids {
+pub fn uses(f: Function) -> Ids {
   let mut counts: Ids = Map.new()
   for b in f.blocks {
     let mut vs = exit_operands(b.terminator.unwrap().kind)
