@@ -6,7 +6,10 @@ use shiki_syntax::load;
 use std::io::ErrorKind;
 
 fn verify(source: &str) {
-    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let program = load(source, |path, _| {
+        shiki_interpreter::with_standard_module(path, Err(ErrorKind::NotFound.into()))
+    })
+    .unwrap();
     let mut output = Vec::new();
     check(&program).unwrap().run(&mut output).unwrap();
 }
@@ -431,12 +434,7 @@ fn main() {
   assert m.width > 50.0 && m.ascent > 0.0 && m.descent > 0.0 && m.height() > m.ascent
 }
 "#;
-    let program = load(source, |path, _| {
-        shiki_interpreter::with_standard_module(path, Err(ErrorKind::NotFound.into()))
-    })
-    .unwrap();
-    let mut output = Vec::new();
-    check(&program).unwrap().run(&mut output).unwrap();
+    verify(source);
 }
 
 #[test]
@@ -571,6 +569,22 @@ fn main() {
   assert y == [1.0, -1.0] && (z[0] - 1.0.exp()).abs() < 1e-8 && z[1] == -z[0]
   let plateau = optimize.nelder_mead(fn(x: Array[F64]) { if x[0] == 0.0 || x[0].abs() < 0.0001 { 0.0 } else { 1.0 } }, [0.0], optimize.default_minimize_options()).unwrap()
   assert plateau.iterations == 2 && plateau.x == [0.0]
+}
+"#,
+    );
+}
+
+#[test]
+fn gauss_legendre_apply_preserves_moments_and_rejects_non_finite_sums() {
+    verify(
+        r#"
+import std.integrate
+
+fn main() {
+  let full = integrate.gauss_legendre_nodes(16).unwrap()
+  assert (full.apply(fn(x: F64) { x * x }).unwrap() - 2.0 / 3.0).abs() < 1e-13
+  assert (full.apply(fn(x: F64) { 1.0 }).unwrap() - 2.0).abs() < 1e-13
+  assert full.apply(fn(x: F64) { F64.NAN }) == Err("non-finite sum")
 }
 "#,
     );

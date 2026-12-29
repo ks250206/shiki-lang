@@ -58,6 +58,55 @@ async fn main() effects { Async, Environment, Console } {
 }
 
 #[test]
+fn nanoid_native_core_build_matches_interpreter() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.nanoid
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Random } {
+  println(nanoid.step(nanoid.url_alphabet(), 21)?)
+  println(nanoid.from_random("ab", 4, [0, 1, 0, 1])?.unwrap())
+  println(await nanoid.new()?.len())
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("policy.json"), r#"{"random":true}"#).unwrap();
+    let policy = ["--policy", "policy.json"];
+    let reference = shiki_command()
+        .current_dir(dir.path())
+        .args(["run", "main.shiki", "--target", "interpreter"])
+        .args(policy)
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(reference.stdout, b"34\nbaba\n21\n");
+
+    // A successful run alone can miss an unsupported Core call in the native build.
+    let app = dir
+        .path()
+        .join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let build = shiki_command()
+        .current_dir(dir.path())
+        .args(["build", "main.shiki", "--target", "native"])
+        .args(["--pipeline", "core", "-o"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let native = Command::new(app)
+        .current_dir(dir.path())
+        .args(policy)
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert_eq!(native.stdout, reference.stdout);
+}
+
+#[test]
 fn portable_hash_regex_and_exact_arithmetic_agree() {
     let dir = tempdir().unwrap();
     fs::write(

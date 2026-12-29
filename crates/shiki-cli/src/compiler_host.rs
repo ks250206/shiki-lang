@@ -692,6 +692,8 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             "import std.science\nimport std.bytes as native_text\n",
             &[
                 ("Digest.", "science.digest_"),
+                ("Bytes.utf8(", "native_text.utf8("),
+                ("Bytes.from_utf8(", "native_text.from_utf8("),
                 ("Bytes.from_latin1(", "native_text.from_latin1("),
             ],
             "",
