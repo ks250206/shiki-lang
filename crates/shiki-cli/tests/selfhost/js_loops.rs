@@ -6,7 +6,13 @@ use std::{fs, path::Path, process::Command};
 fn compare(dir: &Path, source: &str, trap: Option<&str>) -> String {
     fs::write(dir.join("main.shiki"), source).unwrap();
     let stage = stage2_bin();
-    let reference = shiki_cmd(dir, None)
+    // Spread is Stage 2 syntax, including on the interpreter route.
+    let frontend = if source.contains("[..") {
+        stage.as_deref()
+    } else {
+        None
+    };
+    let reference = shiki_cmd(dir, frontend)
         .args([
             "run",
             "main.shiki",
@@ -367,4 +373,115 @@ assert.equal(await recurse(1500n), 60n * 1500n * 1501n / 2n);
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn field_wrapper_and_prefix_spread_keep_snapshots() {
+    if !has_stage2() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let code = compare(
+        tmp.path(),
+        r#"struct Buf { xs: Array[Int] }
+fn append(xs: Array[Int], x: Int) -> Array[Int] { xs.push(x) }
+pub fn work(n: Int) -> Int {
+  let mut b = Buf { xs: [] }
+  let mut a: Array[Int] = []
+  let mut c: Array[Int] = []
+  for i in 0..<n {
+    b = Buf { xs: b.xs.push(i) }
+    a = append(a, i)
+    c = [..c, i, i + 1]
+  }
+  a.len() + b.xs.len() + c.len()
+}
+fn main() effects { Console } {
+  let mut b = Buf { xs: [1] }
+  let mut a: Array[Int] = []
+  let mut saved: Array[Buf] = []
+  let mut fields: Array[Array[Int]] = []
+  let mut copies: Array[Array[Int]] = []
+  for i in 0..<5 {
+    saved = saved.push(b)
+    fields = fields.push(b.xs)
+    copies = copies.push(a)
+    b = Buf { xs: b.xs.push(i) }
+    a = append(a, i)
+  }
+  println((saved, fields, copies, work(10)))
+}"#,
+        None,
+    );
+    let body = code.split_once("function $f0(").unwrap().1;
+    assert!(!body.contains("flattenArrays("));
+    let counted = r#"
+let copied = 0;
+const buffer = coreBuffer, make = array;
+coreBuffer = a => { copied += a.length; return buffer(a); };
+array = (a,s) => { copied += a.length; return make(a,s); };
+export const count = () => copied;
+"#;
+    fs::write(tmp.path().join("checked.mjs"), code + counted).unwrap();
+    let out = Command::new("node")
+        .current_dir(tmp.path())
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"import assert from 'node:assert/strict';
+import {work,count} from './checked.mjs';
+assert.equal(work(8000n),32000n);
+assert.ok(count() < 8000, String(count()));"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn synchronous_imports_are_emitted_by_stage_two() {
+    if !has_stage2() {
+        return;
+    }
+    for (source, answer) in [
+        (
+            "import std.nanoid\nfn main() effects { Console } { println(nanoid.url_alphabet().len()); println(Ident.nanoid_step(\"abc\", 7)) }",
+            "64\nOk(12)\n",
+        ),
+        (
+            "import std.scpi\nfn main() effects { Console } { println(scpi.parse_identity(\"A,B,C,D\").unwrap().model); println(scpi.parse_array(\"1,2.5\").unwrap().len()); println(scpi.encode_binary_block([65]).unwrap()) }",
+            "B\n2\n[35, 49, 49, 65]\n",
+        ),
+        (
+            "import std.crystal\nfn main() effects { Console } { println(crystal.from_cif(\"data_test\").is_err()) }",
+            "true\n",
+        ),
+        (
+            "import std.nn\nfn main() effects { Console } { let xs = (0..<128).map(fn(i: Int) { i.to_f64() }).collect(); println(nn.step(nn.adam(xs), xs, 0.01).unwrap().weights.len()) }",
+            "128\n",
+        ),
+        (
+            "async fn unused() effects { Async } {}\nfn main() effects { Console } { println((1..=4).map(fn(i: Int) { i + 1 }).collect()) }",
+            "[2, 3, 4, 5]\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let module = build_js_core(dir, stage2_bin().as_deref(), "auto", "stdlib.mjs");
+        let result = run_node_module(dir, &module, source);
+        assert_eq!(result, (Some(0), answer.to_owned(), None), "{source}");
+    }
+}
+
+#[test]
+fn prefix_spread_runs_the_suffix_in_order_before_a_trap() {
+    if has_stage2() {
+        let tmp = tempfile::tempdir().unwrap();
+        compare(
+            tmp.path(),
+            include_str!("../fixtures/wasm_opt/spread_trap.shiki"),
+            Some("SHK-R002"),
+        );
+    }
 }

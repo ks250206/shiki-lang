@@ -1,0 +1,10 @@
+fn mark(i: Int) -> Int effects { Console } {
+  println(i)
+  10 / i
+}
+
+fn main() effects { Console } {
+  let xs = [1, 2]
+  defer { println(xs) }
+  println([..xs, mark(1), mark(0), mark(2)])
+}

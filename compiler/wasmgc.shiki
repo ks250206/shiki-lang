@@ -578,6 +578,7 @@ pub struct Extra {
   pub next: Int,
   pub fn_base: Int,
   pub transfer: Map[Int, Int],
+  pub fields: Set[Int],
   pub reserve: Set[Int],
   // The instances of `Array.filled`.
   pub filled: Set[Int],
@@ -1963,6 +1964,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
             b = if moving && k == moved { exact_buffer(b, a, web.unwrap()) } else { get(b, a) }
           }
           if transfer { b = put(b, [if moving { raw_get(web.unwrap() + 2) } else { i32c(0) }]) }
+          if b.x.fields.contains(id) { b = put(b, [i32c(if b.notes.owned.contains(d.id) { 1 } else { 0 })]) }
           let mut entry = b.x.fn_base + id
           if b.x.hosted && callee.starts_with(wasi_host.PATH + "::") && !b.f.signature.item.name.starts_with(wasi_host.PATH + "::") {
             let sig = b.p.functions[id].signature
@@ -2217,14 +2219,6 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let printed = put(get(mode, xs[0]), [I64_REINTERPRET, call(runtime_index(b.x, PRINT))])
         let (ready, take) = string_helper(printed, "take")
         return Ok(put(ready, [call(take)]))
-      }
-      if !b.x.wasi && (name == "f64.parse" || name == "f64.parses") {
-        // The WasmGC host parses the captured string (PARSE / PARSES).
-        let capture = put(b, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
-        let (next, show) = printer(capture, ir.Ty.String, span)?
-        let op = if name == "f64.parse" { 32 } else { 33 }
-        let parsed = put(get(next, xs[0]), [i32c(0), call(show), i32c(op), double(0), double(0), imported(b.x, "math")])
-        return Ok(if op == 33 { put(parsed, [double(0), compare_op("ne", true)]) } else { parsed })
       }
       if name == "value.text" && local_ty(b, xs[0]) == ir.Ty.Int {
         let (ready, convert) = string_helper(b, "int_to_string")
@@ -4973,6 +4967,11 @@ fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
   if let Some(w) = b.notes.webs.get(i.result.id) {
     let ty = i.result.ty
     match i.op {
+      ir.Op.Field(_, _) => {
+        // A consuming call supplies one flag for the disjoint fields.
+        let next = adopt(op(b, i.op, i.result)?, w, ty)
+        return Ok(put(next, [raw_get(b.f.signature.params.len()), lset(w + 2)]))
+      },
       ir.Op.Array(_) => {
         let next = adopt(op(b, i.op, i.result)?, w, ty)
         return Ok(put(next, [i32c(1), lset(w + 2)]))
@@ -5194,8 +5193,9 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
   let f = if x.tune.scalars { rotations(f) } else { f }
   let transfer = x.transfer.contains_key(me)
-  let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
-  let c = color(f, t, transfer)
+  let fields = x.fields.contains(me)
+  let arity = f.signature.params.len() + if transfer || fields { 1 } else { 0 }
+  let c = color(f, t, transfer || fields)
   let pc = c.types.len()
   let mut refs: Array[Bool] = []
   for v in c.types {
@@ -5219,7 +5219,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes, fields) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new() } }
     frame_locals += 4 * grown.types.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
@@ -5229,12 +5229,14 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       all = all.concat([nullable(value_of(t, ty)), Val.I32, Val.I32, Val.I32])
       refs = refs.concat([true, false, false, false])
     }
+    let mut owned = grown.owned
+    for v in wasm_opt.field_moves(p, f, g, x.fields) { owned = owned.insert(v) }
     b = Body { refs, notes: Notes { transfer,
       literals: if tune.scalars { wasm_opt.literals(f) } else { Map.new() },
       constants: if tune.scalars { facts.constants } else { Map.new() },
       proven: if tune.facts { facts.proven } else { Set.new() },
       webs,
-      owned: grown.owned,
+      owned,
     }, ..b
     }
   }
@@ -5714,7 +5716,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
         }
         if let ir.Op.Intrinsic(name, operands) = inst.op {
           if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
-          if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue", "f64.parse", "f64.parses"].contains(name) { math = true }
+          if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue"].contains(name) { math = true }
           if name == "f64.fixed" || name == "f64.text" { take = true }
           if !take && name == "value.text" {
             // Integer conversion does not capture the console.
@@ -5773,16 +5775,21 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // Component lifting and lowering use the physical array length as the
   // UTF-8 byte count, even if library tuning changes (ADR 0427).
   let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
-  let mut transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Map.new() }
+  let (arrays, records) = if tune.growth && !library { wasm_opt.transfers(p) } else { (Map.new(), Set.new()) }
+  let mut transfer = arrays
+  let mut fields = records
   let mut reserve: Set[Int] = Set.new()
   let mut filled: Set[Int] = Set.new()
   for (i, f) in p.functions.iter().enumerate() {
     // An indirect adapter can tail-call the item without its wrapper.
-    if let Some(target) = core_js.item_target(f) { transfer = transfer.remove(target) }
+    if let Some(target) = core_js.item_target(f) {
+      transfer = transfer.remove(target)
+      fields = fields.remove(target)
+    }
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
     if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -5914,10 +5921,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       params = params.push(value_of(t, a.ty))
     }
     let mut results = [value_of(t, sig.result)]
-    if transfer.contains_key(me) {
-      params = params.push(Val.I32)
-      results = results.push(Val.I32)
-    }
+    if transfer.contains_key(me) || fields.contains(me) { params = params.push(Val.I32) }
+    if transfer.contains_key(me) { results = results.push(Val.I32) }
     let (x5, ty) = add_type(x, func_type(params, results))
     funcs = funcs.concat(uleb(ty))
     nfuncs += 1

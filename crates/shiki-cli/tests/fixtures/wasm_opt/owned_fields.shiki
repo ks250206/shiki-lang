@@ -1,0 +1,34 @@
+import std.collections
+
+fn main() effects { Console } {
+  let mut uf = collections.union_find(12).unwrap()
+  let mut bs = collections.bit_set(120).unwrap()
+  for i in 1..<8 {
+    uf = uf.union(i - 1, i).unwrap()
+    bs = bs.insert(i).unwrap()
+  }
+  let old = uf
+  let read = fn() { bs.count_ones() }
+  uf = uf.union(7, 8).unwrap()
+  bs = bs.remove(1).unwrap()
+  println((old.component_count(), old.is_connected(0, 8), uf.is_connected(0, 8)))
+  println((read(), bs.count_ones()))
+
+  // A second unwrap and a repeated switch must still see the factory value.
+  let result = collections.bit_set(70)
+  let a = result.unwrap().insert(60).unwrap()
+  println((a.contains(60), result.unwrap().contains(60)))
+  for i in 0..<3 {
+    match result {
+      Ok(b) => println(b.insert(i).unwrap().count_ones()),
+      Err(e) => println(e),
+    }
+  }
+  let mut history: Array[collections.BitSet] = []
+  let mut bits = collections.bit_set(100).unwrap()
+  for i in 0..<4 {
+    history = history.push(bits)
+    bits = bits.insert(i).unwrap()
+  }
+  for saved in history { println(saved.count_ones()) }
+}

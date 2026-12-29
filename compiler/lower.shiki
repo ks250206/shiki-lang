@@ -11415,8 +11415,21 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Unary("..") => return Ok((s, vs[0])),
     ExprKind.Array if c.iter().any(fn(i: Int) { is_spread(cx, i) }) => {
-      // Group the single elements, then allocate the result once.
+      // All operands, including the suffix, have already run left to
+      // right. Only now may a push consume the prefix's last reference.
       let mut state = s
+      let mut prefix = is_spread(cx, c[0])
+      for k in 1..<c.len() { if is_spread(cx, c[k]) { prefix = false } }
+      if prefix {
+        let mut xs = vs[0]
+        for k in 1..<vs.len() {
+          let (next, grown) = emit(cx, state, at, t, Op.Push(xs, vs[k]))?
+          state = next
+          xs = grown
+        }
+        return Ok((state, xs))
+      }
+      // Group the single elements, then allocate the result once.
       let mut parts: Array[Int] = []
       let mut run: Array[Int] = []
       for i in 0..<vs.len() {

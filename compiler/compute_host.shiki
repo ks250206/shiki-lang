@@ -23,14 +23,13 @@ pub fn entry(name: String, wasi: Bool) -> Option[(String, String)] {
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "log2", "log10", "pow", "powi", "hypot", "cbrt"
   ]
   let extra = ["expm1", "log1p", "asinh", "acosh", "atanh", "exp2", "log", "fma"]
-  let decimal = ["exp_fixed", "exp_text"]
-  let hosted = ["fixed", "parse", "parses"]
+  let decimal = ["exp_fixed", "exp_text", "parse", "parses"]
   let class = ["is_whitespace", "is_xid_start", "is_xid_continue"]
   let unicode = ["is_alphabetic", "is_numeric", "is_alphanumeric", "is_uppercase", "is_lowercase"]
   let (owner, member) = name.split_once(".")?
   match owner {
     "f64" if math.contains(member) => Some(("math", member)),
-    "f64" if decimal.contains(member) || wasi && hosted.contains(member) => Some(("decimal", member)),
+    "f64" if decimal.contains(member) || wasi && member == "fixed" => Some(("decimal", member)),
     "char" if unicode.contains(member) || wasi && class.contains(member) => Some(("unicode", member)),
     "str" if ["upper", "lower"].contains(member) => Some(("unicode", member)),
     "compute" if extra.contains(member) => Some(("math", member)),

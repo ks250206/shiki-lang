@@ -365,6 +365,8 @@ fn leaf(f: Function) -> Option[Int] {
     if !deletable(i.op) {
       match i.op {
         Op.CheckedAdd(_, _) | Op.CheckedSub(_, _) | Op.CheckedMul(_, _) | Op.CheckedNeg(_) => {},
+        // Expose a push wrapper to the caller's array liveness analysis.
+        Op.Push(_, _) if b.instructions.len() == 1 => {},
         _ => return None,
       }
     }

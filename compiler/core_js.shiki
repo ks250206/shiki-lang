@@ -16,6 +16,7 @@ import features
 import hir
 import infer
 import lower
+import mono
 import check
 import refine
 import resolve
@@ -154,32 +155,30 @@ fn excluded(t: ir.Ty) -> Bool {
   }
 }
 
-fn any_field_excluded(fs: Array[ir.Field]) -> Bool {
-  fs.iter().any(fn(f: ir.Field) { excluded(f.ty) })
-}
-
 const FLOAT_ARITHMETIC: Array[String] = ["f64.add", "f64.sub", "f64.mul", "f64.div", "f64.rem"]
 
 pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsupported] {
-  for a in p.adts {
-    let bad = match a.shape {
-      ir.Shape.Record(fs) => any_field_excluded(fs),
-      ir.Shape.Enum(vs) => vs.iter().any(fn(x: ir.Variant) { any_field_excluded(x.fields) }),
-    }
-    if bad {
-      return Err(unsupported(a.item.span, "tensor"))
-    }
-  }
+  // The declaration table is shared by the package. Check only types
+  // that reach an actual parameter, capture, result or instruction.
   for f in p.functions {
     let s = f.signature
     if excluded(s.result) || s.params.iter().any(fn(x: ir.Param) { excluded(x.ty) }) || f.captures.iter().any(excluded) {
       return Err(unsupported(s.item.span, "tensor"))
     }
     for b in f.blocks {
+      for d in b.params {
+        if excluded(d.ty) {
+          return Err(unsupported(d.span, "tensor"))
+        }
+      }
       for i in b.instructions {
+        if excluded(i.result.ty) {
+          return Err(unsupported(i.result.span, "tensor"))
+        }
         let bad = match i.op {
           ir.Op.Handle(id, _, _) => p.operations[id].signature.is_none(),
-          ir.Op.Intrinsic(name, _) if scalars && FLOAT_ARITHMETIC.contains(name) => false,
+          // The synchronous runtime implements these through numericOp.
+          ir.Op.Intrinsic(name, _) if scalars && (FLOAT_ARITHMETIC.contains(name) || ["int.to_f64", "char.is_whitespace", "str.upper", "str.lower", "f64.parse", "f64.parses", "f64.is_finite", "f64.abs", "f64.floor", "f64.round", "f64.pow", "f64.sqrt", "f64.neg"].contains(name)) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
           ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
@@ -281,36 +280,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning)
       if let ir.Ty.Array(_) = growth.types[w] { webs = webs.insert(x, w) }
     }
   }
-  let mut used: Set[Int] = Set.new()
-  if webs.len() > 0 {
-    for b in f.blocks {
-      for i in b.instructions {
-        for x in verify.operands(i.op) { used = used.insert(x) }
-      }
-      match b.terminator.unwrap().kind {
-        ir.Exit.Return(x) => { used = used.insert(x) },
-        ir.Exit.Branch(x, _, _) => { used = used.insert(x) },
-        ir.Exit.Switch(x, _, _) => { used = used.insert(x) },
-        _ => {},
-      }
-    }
-    // An argument counts only if something reads the parameter in the end.
-    let mut before = -1
-    while before < used.len() {
-      before = used.len()
-      let mut k = f.blocks.len()
-      while k > 0 {
-        k -= 1
-        for to in core_opt.edges(f.blocks[k].terminator.unwrap().kind) {
-          let params = f.blocks[to.target].params
-          let skip = params.len() - to.args.len()
-          for (j, x) in to.args.iter().enumerate() {
-            if used.contains(params[skip + j].id) { used = used.insert(x) }
-          }
-        }
-      }
-    }
-  }
+  let used = if webs.len() > 0 { wasm_opt.read_values(f) } else { Set.new() }
   let scalars = tuning.scalars && loops && ts.len() <= limit
   // Keep checked BigInt products and sums feeding a remainder wide until
   // reduction. Normalizing these intermediates can alternate Number and
@@ -975,42 +945,21 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
   Ok(Module { exports: m.exports.push(name), ..m })
 }
 
-// The first `async fn` in file and source order: checked before Core
-// types, which exclude the async-only `Channel` and `Task` shapes.
-fn is_async(c: infer.Checked) -> Option[ir.Span] {
-  let mut first: Option[ir.Span] = None
-  for name in c.g.functions {
-    let f = match c.g.functions.get(name) {
-      Some(f) => f,
-      None => continue,
-    }
-    let at = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
-    let earlier = match first {
-      Some(s) => at.file < s.file || at.file == s.file && at.start < s.start,
-      None => true,
-    }
-    if f.asynchronous && earlier {
-      first = Some(at)
-    }
-  }
-  first
-}
-
 // The lowering drops the measure of a recursive function, which runs at each
 // call. Refuse such a program: another backend checks it, and a package that
 // only Stage 2 accepts must not run without the check. The measure of an enum
 // value, or in a ghost function, is a proof.
-fn measured(c: infer.Checked) -> Option[resolve.Problem] {
-  for md in c.g.modules {
-    for f in md.program.functions.concat(md.program.impls.iter().flat_map(fn(i: ast.Impl) { i.methods }).collect()) {
-      let id = match f.measure {
-        Some(id) if !hir.is_ghost(f) => id,
-        _ => continue,
-      }
-      let span = md.program.arena[id].span
-      let at = resolve.Loc { file: md.file, start: span.start, end: span.end }
-      if c.types.contains((at, types.Ty.TyInt)) {
-        return Some(reject(unsupported(ir.Span { file: at.file, start: at.start, end: at.end }, "decreases of a function")))
+fn measured(pkg: hir.Package, p: ir.Program) -> Option[resolve.Problem] {
+  for sig in pkg.functions {
+    let f = sig.function
+    let id = match f.measure { Some(id) if !hir.is_ghost(f) => id, _ => continue }
+    let file = sig.decl.file
+    let at = hir.span(file, pkg.arenas.get(file).unwrap()[id].span)
+    if pkg.types.get(hir.key(at)) != Some(types.Ty.TyInt) { continue }
+    let name = hir.span(file, f.signature.name.span)
+    for g in p.functions {
+      if g.signature.item.span == name {
+        return Some(reject(unsupported(at, "decreases of a function")))
       }
     }
   }
@@ -1103,22 +1052,34 @@ pub fn configured(sources: Array[(String, String)], files: Array[(String, String
 }
 
 pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
-  if let Some(at) = is_async(checked) {
-    return Err(reject(unsupported(at, "async function")))
-  }
-  if let Some(d) = measured(checked) {
-    return Err(d)
-  }
   let pkg = hir.selected(checked, features.js())?
+  // Start discovery at the ESM entry points. Lowering follows calls,
+  // closures and trait selections and rejects async code on demand.
+  let mut jobs = mono.empty()
   // A public JS entry may receive a larger argument than any local caller.
   let mut exports: Set[String] = Set.new()
   for k in 0..<pkg.roots {
     let f = pkg.functions[k]
+    if f.decl.file != 0 || hir.is_ghost(f.function) { continue }
+    if f.visibility == ast.Visibility.Public || f.name == "main" || f.name == "@::main" {
+      if f.asynchronous {
+        return Err(reject(unsupported(hir.span(f.decl.file, f.function.signature.name.span), "async function")))
+      }
+      if f.generics.is_empty() && f.row.tail.is_none() {
+        jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: k, args: [] })
+      }
+    }
     if f.visibility == ast.Visibility.Public {
       exports = exports.insert(f.name).insert("@::" + f.name)
     }
   }
-  let core = refine.apply(lower.core(hir.Package { trace_files, ..pkg })?, disabled)?.program
+  let package = hir.Package { trace_files, ..pkg }
+  // ADR 0298 compares the unoptimized program in declaration order.
+  let lowered = if disabled == "all" { lower.core(package)? } else { lower.instances(package, jobs)? }
+  if let Some(d) = measured(pkg, lowered) {
+    return Err(d)
+  }
+  let core = refine.apply(lowered, disabled)?.program
   if let Some(u) = foreign_provider(core) {
     return Err(reject(u))
   }
@@ -1229,8 +1190,12 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
     assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
   }
   let down = "fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n) } }\n"
-  assert measured(check.check_package([("@", down)]).unwrap()).unwrap().message.ends_with("decreases of a function")
-  assert measured(check.check_package([("@", "ghost " + down)]).unwrap()) == None
+  let reached = [("@", down + "fn main() { let _ = down(1) }")]
+  assert generate(reached, reached, "main.mjs", 0, "").unwrap_err().message.ends_with("decreases of a function")
+  for prefix in ["", "ghost "] {
+    let unused = [("@", prefix + down + "fn main() {}")]
+    assert generate(unused, unused, "main.mjs", 0, "").is_ok()
+  }
 }
 
 // ADR 0340. Only a verified, reachable user main is a WebGPU entry point.
