@@ -4050,6 +4050,76 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   Ok(())
 }
 
+// ADR 0104 / 0206. I64 is the spelling of Int, not a fixed width.
+pub fn builtin_conversion(source: Ty, target: Ty, fallible: Bool) -> Bool {
+  match (source, target, fallible) {
+    (Ty.TyFixed(w), Ty.TyInt | Ty.TyF64, false) => ["U8", "U16", "U32", "I8", "I16", "I32"].contains(w),
+    (Ty.TyFixed(a), Ty.TyFixed(b), false) => {
+      let bits = fn(w: String) { w.substring(1, w.len()).unwrap().to_int().unwrap() }
+      bits(b) > bits(a) && (b.starts_with("I") || a.starts_with("U"))
+    },
+    (Ty.TyInt, Ty.TyFixed("I128"), false) | (Ty.TyNarrow(_), Ty.TyF64, false) | (Ty.TyNarrow("F16" | "BF16"), Ty.TyNarrow("F32"), false) | (Ty.TyChar, Ty.TyString, false) => true,
+    (Ty.TyInt, Ty.TyFixed(_), true) | (Ty.TyFixed(_), Ty.TyInt, true) => true,
+    (Ty.TyFixed(a), Ty.TyFixed(b), true) => a != b,
+    _ => false,
+  }
+}
+
+pub fn newtype_base(g: Globals, ty: Ty, site: Loc) -> Result[Unit, Problem] {
+  if let Ty.TyNamed(base, _) = ty {
+    if base != types.TUPLE && g.parameters.contains_key(base) {
+      return Err(problem("SHK-T002", site, "newtype requires a scalar or built-in base type; wrap a struct in a struct instead"))
+    }
+  }
+  Ok(())
+}
+
+// Only direct record and enum fields (including tuple elements) need a
+// finite value first. Containers such as Array and Option can start empty.
+fn field_built(g: Globals, built: Set[String], ty: Ty) -> Bool {
+  if let Ty.TyNamed(name, args) = ty {
+    if name == types.TUPLE {
+      return args.iter().all(fn(t: Ty) { field_built(g, built, t) })
+    } else if g.records.contains_key(name) || g.enums.contains_key(name) {
+      return built.contains(name)
+    }
+  }
+  true
+}
+
+fn constructible(g: Globals) -> Result[Unit, Problem] {
+  let mut built: Set[String] = Set.new()
+  loop {
+    let before = built.len()
+    for (name, r) in g.records.iter() {
+      if !built.contains(name) && r.fields.iter().all(fn(f: FieldInfo) { field_built(g, built, f.ty) }) {
+        built = built.insert(name)
+      }
+    }
+    for (name, e) in g.enums.iter() {
+      if built.contains(name) { continue }
+      if e.tags.is_empty() || e.tags.iter().any(fn(tag: String) {
+        g.variants.get(name + "." + tag).unwrap().fields.iter().all(fn(t: Ty) { field_built(g, built, t) })
+      }) { built = built.insert(name) }
+    }
+    if before == built.len() { break }
+  }
+  // Report the first blocked field in declaration order, independent of
+  // the order in which the fixed point was reached.
+  for md in g.modules {
+    for s in md.program.structs {
+      let name = md.prefix + s.name.text
+      if built.contains(name) { continue }
+      for f in g.records.get(name).unwrap().fields {
+        if !field_built(g, built, f.ty) {
+          return Err(problem("SHK-T001", f.decl, format("struct {0} can never be built: field '{1}' of type {2} needs a value that contains it; use Option[{2}] or Array[{2}] to allow an end", name, f.name, types.show(f.ty))))
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
 // `Globals::collect`, in its order: the names of the structs and enums of
 // every module, then of the aliases, the type parameters, the alias
 // targets, the struct fields, the variants, the impls and the functions.
@@ -4129,6 +4199,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       for f in s.fields {
         seen = unique(seen, f.name.text, at(file, f.name.span))?
         let ty = lower(g, m, generics, f.ty)?
+        if !s.affine && f.name.text == "@inner" { newtype_base(g, ty, at(file, f.name.span))? }
         fields = fields.push(FieldInfo { name: f.name.text, ty, decl: at(file, f.name.span), visibility: f.visibility })
       }
       let name = md.prefix + s.name.text
@@ -4160,6 +4231,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.enums = g.enums.insert(name, EnumInfo { source: e, name, generics, tags, home: m })
     }
   }
+  constructible(g)?
   supertrait_instances(g)?
   g = impl_table(g)?
   for m in 0..<count {

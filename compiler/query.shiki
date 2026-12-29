@@ -2035,9 +2035,17 @@ fn collect_lint_warnings(
       if let Some(l) = map_loc(mapper, resolve.at(md.file, bn.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
     }
 
-    let mut mod_file_by_path: Map[String, Int] = Map.new()
-    for om in checked.g.modules {
-      mod_file_by_path = mod_file_by_path.insert(om.path, om.file)
+    // A method need not spell the trait or the module providing its
+    // implementation. Count only selections made in this file.
+    let mut used_traits: Set[String] = Set.new()
+    let mut used_modules: Set[String] = Set.new()
+    for (site, choice) in checked.selections {
+      if site.file != md.file { continue }
+      used_traits = used_traits.insert(choice.interface)
+      for (home, _) in resolve.traits(checked.g, choice.interface) {
+        used_modules = used_modules.insert(checked.g.modules[home].path)
+      }
+      if let Some(id) = choice.id { used_modules = used_modules.insert(checked.g.modules[id.home].path) }
     }
 
     let is_token_used = fn(name_text: String) -> Bool {
@@ -2062,7 +2070,7 @@ fn collect_lint_warnings(
         continue
       }
       if imp.names.is_empty() {
-        let used = is_token_used(imp.alias.text)
+        let used = is_token_used(imp.alias.text) || used_modules.contains(md.aliases.get(imp.alias.text).unwrap_or(imp.path))
         if !used {
           let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, imp.alias.span))
           if let Some(span) = span_opt {
@@ -2088,6 +2096,7 @@ fn collect_lint_warnings(
           let target_path = md.selected.get(nm.text).unwrap_or(imp.path)
           for om in checked.g.modules {
             if om.path == target_path {
+              if used_traits.contains(om.prefix + nm.text) { used = true }
               for of in om.program.functions {
                 if of.signature.name.text == nm.text && cross_file_target_locs.contains(resolve.packed(resolve.at(om.file, of.signature.name.span))) {
                   used = true

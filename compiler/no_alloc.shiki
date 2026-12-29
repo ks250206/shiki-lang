@@ -398,6 +398,16 @@ fn walk_expr(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) ->
           }
         },
         None => {
+          if n.text.starts_with("$dbg:") {
+            return fail_facts(facts, loc_of(u.file, n.span), "'dbg!' formats and writes to stderr")
+          }
+          if args.len() == 1 && n.text.ends_with("@from") {
+            if let (Some(source), Some(target)) = (ty_at(cx, u.file, arena[args[0]].span), ty_at(cx, u.file, e.span)) {
+              if scalar(target) && resolve.builtin_conversion(source, target, false) {
+                return walk_expr(cx, u, arena, args[0], facts)
+              }
+            }
+          }
           let last = n.text.split(".").last().unwrap_or(n.text)
           let last = last.split("::").last().unwrap_or(last)
           let q = resolve.value_name(cx.g, u.home, n.text)
