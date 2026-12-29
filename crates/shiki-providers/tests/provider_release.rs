@@ -1,6 +1,7 @@
 //! ADR 0357: every successful provider result and every error path releases
-//! its temporary buffers. This binary contains a single test so the counting
-//! allocator observes no concurrent test allocations.
+//! its temporary buffers. Providers run synchronously on the calling thread.
+//! Count there only: even with one test, libtest's runner can allocate
+//! concurrently while waiting for the test thread to finish.
 use shiki_providers::{
     Buffer, Input, shiki_provider_v1_binary, shiki_provider_v1_calendar,
     shiki_provider_v1_compress, shiki_provider_v1_crypto, shiki_provider_v1_exact,
@@ -9,29 +10,32 @@ use shiki_providers::{
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     ptr, slice,
-    sync::atomic::{AtomicIsize, Ordering},
 };
 
 struct Tracking;
 
-static LIVE_BLOCKS: AtomicIsize = AtomicIsize::new(0);
-static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+thread_local! {
+    // Const initialization and no destructor: accessing this from the
+    // allocator must not itself allocate.
+    static LIVE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
 
 unsafe impl GlobalAlloc for Tracking {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
-            LIVE_BLOCKS.fetch_add(1, Ordering::Relaxed);
-            LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            let (blocks, bytes) = LIVE.get();
+            LIVE.set((blocks + 1, bytes + layout.size() as isize));
         }
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if !ptr.is_null() {
-            LIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed);
-            LIVE_BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+            let (blocks, bytes) = LIVE.get();
+            LIVE.set((blocks - 1, bytes - layout.size() as isize));
         }
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -144,89 +148,7 @@ fn repeated_calls_release_all_temporaries() {
         packet
     };
 
-    // Warm every provider and its lazy caches before taking the baseline.
-    assert_eq!(invoke(shiki_provider_v1_crypto, &[b"sha256", b"x"]), 0);
-    assert_eq!(
-        invoke(
-            shiki_provider_v1_crypto,
-            &[b"aes256gcm_seal", &key, &nonce, b"", b"x"]
-        ),
-        0
-    );
-    assert_eq!(
-        invoke(
-            shiki_provider_v1_crypto,
-            &[b"hmac_sha256_verify", b"\x01", b"", &[0u8; 32]]
-        ),
-        0
-    );
-    assert_eq!(
-        invoke(
-            shiki_provider_v1_crypto,
-            &[b"hmac_sha256_verify", b"\x01", b"", &[0u8; 31]]
-        ),
-        1
-    );
-    assert_eq!(
-        invoke(shiki_provider_v1_pattern, &[b"is_match", b"a+", b"aaa"]),
-        0
-    );
-    assert_eq!(
-        invoke(shiki_provider_v1_pattern, &[b"is_match", b"[", b"x"]),
-        1
-    );
-    assert_eq!(
-        invoke(shiki_provider_v1_binary, &[b"decode", b"base64", b"hello"]),
-        0
-    );
-    assert_eq!(
-        invoke(shiki_provider_v1_compress, &[b"gzip_compress", b"payload"]),
-        0
-    );
-    assert_eq!(
-        invoke(
-            shiki_provider_v1_compress,
-            &[b"gzip_decompress", b"bad", b"1"]
-        ),
-        1
-    );
-    assert_eq!(
-        invoke(shiki_provider_v1_exact, &[b"add", b"bigint", b"1", b"2"]),
-        0
-    );
-    assert_eq!(
-        invoke(shiki_provider_v1_exact, &[b"div", b"bigint", b"1", b"0"]),
-        1
-    );
-    assert_eq!(
-        invoke(
-            shiki_provider_v1_calendar,
-            &[b"parse", b"2020-01-01T00:00:00Z"]
-        ),
-        0
-    );
-    assert_eq!(
-        invoke(
-            shiki_provider_v1_formats,
-            &[b"parse", b"json", b"{\"a\":1}"]
-        ),
-        0
-    );
-    assert_eq!(invoke(shiki_provider_v1_raster, &[b"dimensions", &png]), 0);
-    let packed = ok_packet(
-        shiki_provider_v1_science,
-        &[b"SciFormat.pack", &pack_packet],
-    );
-    assert!(packed.len() > 1);
-    ok_packet(
-        shiki_provider_v1_science,
-        &[b"SciFormat.unpack", &unpack_packet],
-    );
-
-    let blocks = LIVE_BLOCKS.load(Ordering::Relaxed);
-    let bytes = LIVE_BYTES.load(Ordering::Relaxed);
-
-    for _ in 0..200 {
+    let exercise = || {
         assert_eq!(invoke(shiki_provider_v1_crypto, &[b"sha256", b"x"]), 0);
         assert_eq!(
             invoke(
@@ -295,22 +217,26 @@ fn repeated_calls_release_all_temporaries() {
             0
         );
         assert_eq!(invoke(shiki_provider_v1_raster, &[b"dimensions", &png]), 0);
-        assert_eq!(
-            invoke(
-                shiki_provider_v1_science,
-                &[b"SciFormat.pack", &pack_packet]
-            ),
-            0
+        let packed = ok_packet(
+            shiki_provider_v1_science,
+            &[b"SciFormat.pack", &pack_packet],
         );
+        assert!(packed.len() > 1);
+        ok_packet(
+            shiki_provider_v1_science,
+            &[b"SciFormat.unpack", &unpack_packet],
+        );
+    };
+
+    // Warm the same paths, including lazy caches, before counting.
+    exercise();
+    let baseline = LIVE.get();
+    for iteration in 1..=200 {
+        exercise();
         assert_eq!(
-            invoke(
-                shiki_provider_v1_science,
-                &[b"SciFormat.unpack", &unpack_packet]
-            ),
-            0
+            LIVE.get(),
+            baseline,
+            "live (blocks, bytes) after {iteration} calls"
         );
     }
-
-    assert_eq!(LIVE_BLOCKS.load(Ordering::Relaxed), blocks);
-    assert_eq!(LIVE_BYTES.load(Ordering::Relaxed), bytes);
 }

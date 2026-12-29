@@ -7,15 +7,31 @@ async fn slow(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
   n
 }
 
-async fn boom(ms: Int) -> Int effects { Async, Clock, Console } {
+// The trap must follow the sibling's start and precede its completion.
+// Only cancellation can finish the wait on hold.
+async fn sibling(ready: Channel[Int], hold: Channel[Int]) -> Int effects { Async, Console } {
+  defer { println("cleanup 3") }
+  println("start 3")
+  let _ = await Channel.send(ready, 1)
+  while true {
+    let _ = await Channel.recv(hold)
+  }
+  3
+}
+
+async fn boom(ready: Channel[Int]) -> Int effects { Async, Console } {
   defer { println("cleanup boom") }
-  await Task.sleep(ms)
-  let z = ms - ms
+  while true {
+    if let Ok(Some(_)) = await Channel.recv(ready) { break }
+  }
+  let z = 0
   10 / z
 }
 
 async fn main() effects { Async, Clock, Console } {
   defer { println("main done") }
   println(await Task.join([slow(1, 1), slow(2, 2)]))
-  println(await Task.join([boom(5), slow(3, 50)]))
+  let ready = (await Channel.new[Int](1)).unwrap()
+  let hold = (await Channel.new[Int](1)).unwrap()
+  println(await Task.join([boom(ready), sibling(ready, hold)]))
 }

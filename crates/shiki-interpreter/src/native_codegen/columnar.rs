@@ -85,13 +85,16 @@ fn kind(p: &Program<Function>, ty: &IrTy) -> Kind {
             if csv_bytes(p, ty) {
                 return Bytes;
             }
-            if let Some([bytes, at, index, header, options]) = record(p, ty, "std.csv::TextReader")
+            if let Some([bytes, at, index, end, header, options]) =
+                record(p, ty, "std.csv::TextReader")
                 && bytes.item.name == "bytes"
                 && csv_bytes(p, &bytes.ty)
                 && at.item.name == "at"
                 && at.ty == IrTy::Int
                 && index.item.name == "index"
                 && index.ty == IrTy::Int
+                && end.item.name == "end"
+                && end.ty == IrTy::Int
                 && header.item.name == "header"
                 && matches!(&header.ty, IrTy::Array(t) if **t == IrTy::String)
                 && options.item.name == "options"

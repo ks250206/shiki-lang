@@ -1775,7 +1775,7 @@ fn u_parse_expr(cs: Array[Char], pos: Int, depth: Int) -> Result[(String, F64, F
   Ok((dim, sc, off, cur))
 }
 
-pub fn native_parse_unit(raw: String) -> Result[(String, F64, F64), String] {
+fn native_parse_unit(raw: String) -> Result[(String, F64, F64), String] {
   let trimmed = raw.trim()
   if trimmed.is_empty() {
     return Err("unit string must be nonempty")

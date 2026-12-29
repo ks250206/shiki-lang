@@ -25,7 +25,25 @@ fn reread() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 
+// Leading and interior blank rows are records, only the final run is EOF.
+fn blanks() -> Result[Unit, String] effects { Console } {
+  let opts = csv.options().with_header(false)
+  let text = "\u{feff}" + "\r\n\n".repeat(64) + "雪\n\n尾\n\r\n\r"
+  let start = csv.open_text(text, opts)?
+  let rows = Csv.records(text, opts)?
+  let (_, streamed) = read(text, opts)?
+  assert rows == streamed && rows.len() == 131
+  assert rows[128] == [Some("雪")] && rows[129] == [None] && rows[130] == [Some("尾")]
+  let (_, next) = csv.next_text(start)?.unwrap()
+  assert csv.next_text(next)?.unwrap().0 == [None]
+  assert csv.next_text(start)?.unwrap().0 == [None]
+  println(Csv.columns("id\n\n1\n\n2\n\n", ','))
+  println(read("h\n\n\n\rX", csv.options()))
+  Ok(())
+}
+
 fn main() effects { Console } {
+  println(blanks())
   println(reread())
   let opts = csv.options().with_header(false)
   for text in [

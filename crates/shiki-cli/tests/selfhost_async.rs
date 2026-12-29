@@ -150,8 +150,22 @@ fn coroutines_match_the_interpreter() {
         let expected = reference(dir, name);
         let actual = native(dir, &exe, false);
         same(name, &actual, &expected);
+        // Agreement alone would miss a cleanup lost by both runtimes.
+        if *name == "failure" {
+            assert_eq!(
+                text(&actual.stdout),
+                "start 1\nend 1\ncleanup 1\nstart 2\nend 2\ncleanup 2\n[1, 2]\ncleanup boom\nstart 3\ncleanup 3\nmain done\n"
+            );
+            assert!(text(&actual.stderr).contains("SHK-R002"));
+        }
+        if *name == "buffered_failure" {
+            assert_eq!(
+                text(&actual.stdout),
+                "start 9\ncleanup 9\ncleanup boom\nmain done\n"
+            );
+            assert!(text(&actual.stderr).contains("SHK-R002"));
+        }
         if *name == "select_cleanup" {
-            // Both runs could agree on a missing cleanup.
             assert_eq!(text(&actual.stdout), "loser defer\n(0, 1)\nmain done\n");
             assert_eq!(actual.status.code(), Some(0), "{name} status");
         }

@@ -33,24 +33,17 @@ pub fn csv_options_with(delimiter: Char, decimal: Char) -> Result[Options, Strin
   Ok(Options { delimiter, quote: '"', decimal, header: true, bom: false, ignore_unknown: false })
 }
 
-fn csv_more_records(b: octets.Bytes, start: Int) -> Bool {
-  let len = b.len()
-  if start >= len {
-    return false
+// Blank lines before data are records. Only a suffix made entirely of
+// CR/LF is EOF. Find that boundary once, but keep the original bytes so
+// the parser can still validate CRLF and read quoted line breaks.
+fn csv_records_end(b: octets.Bytes) -> Int {
+  let mut end = b.len()
+  while end > 0 {
+    let c = b.at(end - 1)
+    if c != 13 && c != 10 { break }
+    end -= 1
   }
-  let first = b.at(start)
-  if first == 13 || first == 10 {
-    let mut i = start
-    while i < len {
-      let c = b.at(i)
-      if c != 13 && c != 10 {
-        return true
-      }
-      i += 1
-    }
-    return false
-  }
-  true
+  end
 }
 
 fn csv_match_bytes(b: octets.Bytes, pos: Int, pat: octets.Bytes) -> Bool {
@@ -168,7 +161,8 @@ pub fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[
   let mut pos = csv_skip_bom(b)
   let mut rows: Array[Array[Option[String]]] = []
   let mut rem = 1048576
-  while csv_more_records(b, pos) {
+  let end = csv_records_end(b)
+  while pos < end {
     let idx = rows.len() + 1
     let (row, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + idx.to_string() + ": " + e })?
     rows = rows.push(row)
@@ -178,12 +172,12 @@ pub fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[
   Ok(rows)
 }
 
-pub fn native_record_at_bytes(b: octets.Bytes, pos: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
+fn csv_record_at_bytes(b: octets.Bytes, pos: Int, end: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
   csv_check_options(opts)?
   if pos < 0 || pos > b.len() {
     return Err("CSV position out of range")
   }
-  if !csv_more_records(b, pos) {
+  if pos >= end {
     return Ok(None)
   }
   let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
@@ -192,7 +186,7 @@ pub fn native_record_at_bytes(b: octets.Bytes, pos: Int, opts: Options) -> Resul
   Ok(Some((row, next)))
 }
 
-pub fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
+fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
   csv_check_options(opts)?
   if at < 0 {
     return Err("CSV position out of range")
@@ -210,7 +204,7 @@ pub fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(
     return Err("CSV position out of range")
   }
   let pos = if start == 0 { csv_skip_bom(b) } else { start }
-  match native_record_at_bytes(b, pos, opts)? {
+  match csv_record_at_bytes(b, pos, csv_records_end(b), opts)? {
     None => Ok(None),
     Some((cells, next)) => {
       let mut read_scalars = 0
@@ -255,7 +249,8 @@ pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Ar
   // Grow each column under one owner. Updating cols[j] for each cell
   // would copy all the values already in that column on every row.
   let mut rows: Array[Array[Option[String]]] = []
-  while csv_more_records(b, pos) {
+  let end = csv_records_end(b)
+  while pos < end {
     let rec_num = rows.len() + 2
     let (cells, next, left) = csv_read_record(b, pos, delim, 34, width, rem).map_err(fn(e: String) { "CSV record " + rec_num.to_string() + ": " + e })?
     if cells.len() != width {
@@ -300,7 +295,8 @@ pub fn csv_read_table(text: String, opts: Options) -> Result[(Option[Array[Strin
     index = 2
   }
   let mut rows: Array[Array[(String, Bool)]] = []
-  while csv_more_records(b, pos) {
+  let end = csv_records_end(b)
+  while pos < end {
     let (cells, next, left) = csv_typed_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + index.to_string() + ": " + e })?
     rows = rows.push(cells)
     pos = next

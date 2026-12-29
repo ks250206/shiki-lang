@@ -1755,6 +1755,51 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn csv_byte_offsets_are_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = resolve_stage2(dir);
+    let reject = |target: &str, name: &str, offsets: &str, code: &str| {
+        fs::write(
+            dir.join("main.shiki"),
+            format!(
+                r#"import std.csv
+fn main() effects {{ Console }} {{
+  println(csv.{name}(Bytes.from_utf8("é"), {offsets}, csv.options()))
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let mut cmd = Command::new(RUST);
+        cmd.current_dir(dir)
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_STAGE2_BIN");
+        if target == "interpreter" {
+            cmd.args(["run", "main.shiki", "--frontend", "stage0"]);
+        } else {
+            cmd.args(["build", "main.shiki", "--pipeline", "core"]);
+            if let Some(stage) = &stage {
+                cmd.env("SHIKI_STAGE2_BIN", stage);
+            }
+        }
+        let out = cmd.args(["--target", target]).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(code) && error.contains(name),
+            "{target} {name}: {out:?}"
+        );
+    };
+    for target in ["interpreter", "native", "wasm", "wasm-gc", "wasip2", "js"] {
+        reject(target, "native_record_at_bytes", "1", "SHK-N001");
+    }
+    // The rewritten module's replacement must also reject external callers.
+    for target in ["native", "wasm", "wasm-gc", "wasip2"] {
+        reject(target, "csv_record_at_bytes", "1, 2", "SHK-N004");
+    }
+}
+
+#[test]
 fn csv_reader_matches_the_interpreter() {
     let dir = tempfile::tempdir().unwrap();
     let stage = resolve_stage2(dir.path());
@@ -1805,8 +1850,7 @@ fn csv_reader_streams_without_per_cell_frames() {
         r#"
 import std.csv
 
-fn main() effects { Console } {
-  let text = "id,name,score,city\n" + "1,\"雪\"\"山\",3.5,\r\n".repeat(1600)
+fn count_cells(text: String) -> Int {
   let mut r = csv.open_text(text, csv.options()).unwrap()
   let mut count = 0
   loop {
@@ -1818,7 +1862,15 @@ fn main() effects { Console } {
       None => break,
     }
   }
-  println(count)
+  count
+}
+
+fn main() effects { Console } {
+  let text = "id,name,score,city\n" + "1,\"雪\"\"山\",3.5,\r\n".repeat(1600)
+  println(count_cells(text))
+  // Rescanning the remaining blank lines on every read would exceed
+  // the frame and retain budgets below even for this short input.
+  println(count_cells("id\n" + "\n".repeat(256) + "x\n"))
 }
 "#,
     );
@@ -1828,7 +1880,7 @@ fn main() effects { Console } {
             .output()
             .unwrap(),
     );
-    assert_eq!(run.stdout, b"6400\n");
+    assert_eq!(run.stdout, b"6400\n257\n");
     let counts = String::from_utf8(run.stderr).unwrap();
     let count = |name: &str| -> usize {
         counts
