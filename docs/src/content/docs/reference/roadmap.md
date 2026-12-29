@@ -1,6 +1,6 @@
 ---
 title: ロードマップと開発計画
-description: 0.14.0 開発版までに完了したマイルストーン、v0.15.0（ADR 0464）の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
+description: 0.14.1 開発版までに完了したマイルストーン、v0.15.0（ADR 0464）の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
 ---
 
 ## 現在の到達点と v0.15.0 の計画
@@ -12,6 +12,7 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - **`0.12.0`**: Native / Wasm 最適化と Runtime ABI v4
 - **`0.13.0`**: WasmGC / WASI 高速化、BigInt 連携、Native 静的借用（RC 除去）、`Array[Struct]` ループ特殊化、Stage 2 Core 運用ゲート
 - **`0.14.0`（完了 — Epic #818）**: 全ターゲット標準ライブラリの信頼性・実用性を完成。Wasm マトリクス必須 57/57 件合格（フォールバック 0・退行 0）、Linux x86-64 の Stage 2 / Stage 3 バイト一致セルフビルド（Core 関数数 6,678 / 7,000、16/16 適合性試験一致）、Native / Wasm 性能予算ゲートを通過しました（実測記録は [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) §1 を参照）。
+- **`0.14.1`** で標準ライブラリ・コンパイラ・ランタイムの性能を改善し、ターゲット間の動作の差を縮小しました。
 
 ### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 
