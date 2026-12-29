@@ -312,6 +312,8 @@ Wasm でほかの実行方法と異なるのは次の点です。
 
 Unix 時刻をミリ秒で読むには `await Clock.now_millis()?`、経過時間を測るには `await Clock.monotonic_nanos()?` を使い、`Async` と `Clock` を宣言します。CLI は既定で時計の読み取りを許可します。`--policy FILE` を指定する場合は `{"clock":true}` が必要です。`shiki policy check main.shiki --target wasm-gc --policy FILE` で事前に検証できます。
 
+ブラウザーや Worker 向けに配布するには、`shiki wasm-gc-bundle app.wasm -o bundle` を実行します。CLI は `app.wasm` のインポートに応じて `host.mjs` に含める処理を選びます。`host.mjs` と `main.wasm` は同じバンドルのものを組み合わせてください。ゲストを変更したら、バンドルを再生成してディレクトリごと配布します。
+
 Node.js やブラウザーでは `host.mjs` から `instantiate` を読み込み、非同期のエントリには `async`、時計の読み取りには `clock` を許可します。次の例では任意の `AbortController` を `controller` としています。
 
 ```js

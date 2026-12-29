@@ -414,6 +414,7 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   return 1;
 }
 
+#if !defined(SHIKI_NO_SPLIT) || !defined(SHIKI_NO_REPLACE)
 // Valid UTF-8 needles can start only at scalar boundaries. The empty
 // needle visits every boundary, including both ends and the sole one of "".
 static size_t seq_match(Slot text, Slot sep, size_t *cursor) {
@@ -443,7 +444,9 @@ static size_t seq_matches(Slot text, Slot sep) {
   while (seq_match(text, sep, &cursor) != SIZE_MAX) ++count;
   return count;
 }
+#endif
 
+#ifndef SHIKI_NO_SPLIT
 static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
   Desc d;
   if (!element_desc(text, &d)) return 0;
@@ -465,7 +468,9 @@ static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
   f->slots[s->dst] = array_view(h);
   return 1;
 }
+#endif
 
+#ifndef SHIKI_NO_REPLACE
 static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
   enum { SEQ_TEXT_LIMIT = 16777216 };
   size_t count = seq_matches(text, sep), cursor = 0, last = 0;
@@ -502,7 +507,9 @@ static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
   f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = ok, .ptr = ok->fields, .u.len = 1};
   return 1;
 }
+#endif
 
+#ifndef SHIKI_NO_JOIN
 static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
   if (xs.kind != ARRAY || sep.kind != TEXT) return 0;
   size_t n = xs.u.len, total = 0;
@@ -535,6 +542,7 @@ static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
   f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
   return 1;
 }
+#endif
 
 #if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT)
 // Keep the operation order of complex_radix, including exact quarter
@@ -666,6 +674,7 @@ static int seq_covers(Slot v) {
   return v.kind == ARRAY && v.owner && !pair_storage(v) && storage(v.owner) != f32_lanes;
 }
 
+#if !defined(SHIKI_NO_SORT_BY) || !defined(SHIKI_NO_PAR_CALLBACK)
 // The caller pins the closure and source for the whole invocation. A
 // non-leaf callback can still request owned arguments in shiki_rt_frame.
 // Reserve two borrowed arguments after the result, never in the source.
@@ -688,6 +697,9 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
   SeqCall call = {0, s->span, s->dst, 3, {s->ids[1], s->dst+1, s->dst+2}, {2, 2, 2, 0}};
   size_t n = xs.u.len;
   if (op == SEQ_SORT_BY) {
+#ifdef SHIKI_NO_SORT_BY
+    return SIMD_FALLBACK;
+#else
     if (n < 2) { *r = retain(f, xs); return 0; }
     if (n > SIZE_MAX / 2 / sizeof(SeqKey)) goto oom;
     SeqKey *block = rt_malloc(f->counts, 2*n*sizeof(SeqKey));
@@ -734,8 +746,12 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
     }
     if (seq_permute(f, s, xs, src, block) < 0) goto oom;
     return 0;
+#endif
   }
 
+#ifdef SHIKI_NO_PAR_CALLBACK
+  return SIMD_FALLBACK;
+#else
   // The parallel scheduler already partitions reductions at multiples of
   // 256. Emit exactly one left fold per leaf, leaving the upper tree alone.
   Storage d = storage(xs.owner);
@@ -776,9 +792,11 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
   }
   simd_array(f, s, h, count);
   return 0;
+#endif
 oom:
   return report(ctx, s, 7, "allocation failed");
 }
+#endif
 
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   if (!s->n) return SIMD_FALLBACK;
@@ -799,24 +817,29 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
 #endif
   }
+#if !defined(SHIKI_NO_SORT_BY) || !defined(SHIKI_NO_PAR_CALLBACK)
   if (op >= SEQ_SORT_BY && op <= SEQ_PAR_PARTIALS) return seq_callback(ctx, f, s, a, op);
+#endif
   if (op >= SEQ_FFT && op <= SEQ_IRFFT) {
 #if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT)
     ok = seq_fft(f, s, a, op);
 #endif
-  } else if (op == SEQ_SPLIT || op == SEQ_REPLACE) {
-    if (s->n != (op == SEQ_SPLIT ? 2 : 3) || a.kind != TEXT) return SIMD_FALLBACK;
+#ifndef SHIKI_NO_SPLIT
+  } else if (op == SEQ_SPLIT && s->n == 2 && a.kind == TEXT) {
     Slot sep = f->slots[s->ids[1]];
-    if (sep.kind != TEXT) return SIMD_FALLBACK;
-    if (op == SEQ_SPLIT) ok = seq_split(f, s, a, sep);
-    else {
-      Slot to = f->slots[s->ids[2]];
-      if (to.kind == TEXT) ok = seq_replace(f, s, a, sep, to);
-    }
-  } else if (op == SEQ_CONCAT || op == SEQ_JOIN) {
-    if (s->n != 2) return SIMD_FALLBACK;
-    Slot b = f->slots[s->ids[1]];
-    ok = op == SEQ_CONCAT ? seq_concat(f, s, a, b) : seq_join(f, s, a, b);
+    if (sep.kind == TEXT) ok = seq_split(f, s, a, sep);
+#endif
+#ifndef SHIKI_NO_REPLACE
+  } else if (op == SEQ_REPLACE && s->n == 3 && a.kind == TEXT) {
+    Slot sep = f->slots[s->ids[1]], to = f->slots[s->ids[2]];
+    if (sep.kind == TEXT && to.kind == TEXT) ok = seq_replace(f, s, a, sep, to);
+#endif
+#ifndef SHIKI_NO_JOIN
+  } else if (op == SEQ_JOIN && s->n == 2) {
+    ok = seq_join(f, s, a, f->slots[s->ids[1]]);
+#endif
+  } else if (op == SEQ_CONCAT && s->n == 2) {
+    ok = seq_concat(f, s, a, f->slots[s->ids[1]]);
   } else if (op == SEQ_RANGE) {
     int64_t lo = a.word, hi = s->n > 1 ? f->slots[s->ids[1]].word : lo;
     uint64_t count = lo < hi ? (uint64_t)hi - (uint64_t)lo : 0;
@@ -829,7 +852,7 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     if (out) simd_array(f, s, h, n);
   } else if (op == SEQ_KEYS || op == SEQ_VALUES) {
     ok = seq_tree(f, s, a, op == SEQ_VALUES);
-  } else if (seq_covers(a)) {
+  } else if ((op == SEQ_SORTED || op == SEQ_KEYED || op == SEQ_REVERSE) && seq_covers(a)) {
     Slot keys = op == SEQ_KEYED ? f->slots[s->ids[1]] : a;
     if (op == SEQ_REVERSE) ok = seq_reverse(f, s, a, a.u.len);
     else if (seq_covers(keys) && keys.u.len == a.u.len) ok = seq_sort(f, s, a, keys);

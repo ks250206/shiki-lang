@@ -5,6 +5,32 @@ use super::{IrTy, abi, ir};
 use ir::Program;
 use ir::core::Function;
 
+/// Trim the C runtime for a single AOT object. Use the same signature
+/// checks as code generation, allowing either option layout. A shared
+/// runtime (including the JIT) still builds every kernel by default.
+pub fn sequence_defines(p: &Program<Function>) -> String {
+    let mut used = std::collections::BTreeSet::new();
+    for f in &p.functions {
+        if let Some(op) = kernel(p, f, true) {
+            used.insert(op);
+        }
+    }
+    let mut prefix = String::new();
+    for (name, codes) in [
+        ("JOIN", 0x1108..=0x1108),
+        ("SPLIT", 0x110a..=0x110a),
+        ("REPLACE", 0x110b..=0x110b),
+        ("FFT", 0x110c..=0x110f),
+        ("SORT_BY", 0x1110..=0x1110),
+        ("PAR_CALLBACK", 0x1111..=0x1112),
+    ] {
+        if used.range(codes).next().is_none() {
+            prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
+        }
+    }
+    prefix
+}
+
 /// The private operation of `shiki_rt_simd`, mirrored in `sequence.c`.
 pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> Option<u32> {
     let s = &f.signature;
