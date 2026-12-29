@@ -3,6 +3,12 @@
 use std::{fs, process::Command};
 use tempfile::tempdir;
 
+fn stage2_available() -> bool {
+    cfg!(shiki_embedded_stage2)
+        || std::env::var_os("SHIKI_TEST_CLI").is_some()
+        || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+}
+
 #[test]
 fn the_environment_grant_is_exact_and_distinguishes_unset_values() {
     let dir = tempdir().unwrap();
@@ -23,11 +29,7 @@ async fn main() effects { Async, Environment, Console } {
     )
     .unwrap();
     let mut targets = vec!["interpreter"];
-    if (cfg!(shiki_embedded_stage2)
-        || std::env::var_os("SHIKI_TEST_CLI").is_some()
-        || std::env::var_os("SHIKI_STAGE2_BIN").is_some())
-        && Command::new("wasmtime").arg("--version").output().is_ok()
-    {
+    if stage2_available() && Command::new("wasmtime").arg("--version").output().is_ok() {
         targets.push("wasm");
     }
     for target in targets {
@@ -55,6 +57,59 @@ async fn main() effects { Async, Environment, Console } {
         );
         assert!(output.stderr.is_empty());
     }
+}
+
+#[test]
+fn nanoid_native_core_build_matches_interpreter() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.nanoid
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Random } {
+  println(nanoid.step(nanoid.url_alphabet(), 21)?)
+  println(nanoid.from_random("ab", 4, [0, 1, 0, 1])?.unwrap())
+  println(await nanoid.new()?.len())
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("policy.json"), r#"{"random":true}"#).unwrap();
+    let policy = ["--policy", "policy.json"];
+    let reference = shiki_command()
+        .current_dir(dir.path())
+        .args(["run", "main.shiki", "--target", "interpreter"])
+        .args(policy)
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(reference.stdout, b"34\nbaba\n21\n");
+
+    if !stage2_available() {
+        return;
+    }
+
+    // A successful run alone can miss an unsupported Core call in the native build.
+    let app = dir
+        .path()
+        .join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let build = shiki_command()
+        .current_dir(dir.path())
+        .args(["build", "main.shiki", "--target", "native"])
+        .args(["--pipeline", "core", "-o"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let native = Command::new(app)
+        .current_dir(dir.path())
+        .args(policy)
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert_eq!(native.stdout, reference.stdout);
 }
 
 #[test]

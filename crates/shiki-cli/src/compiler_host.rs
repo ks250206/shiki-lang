@@ -692,6 +692,8 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             "import std.science\nimport std.bytes as native_text\n",
             &[
                 ("Digest.", "science.digest_"),
+                ("Bytes.utf8(", "native_text.utf8("),
+                ("Bytes.from_utf8(", "native_text.from_utf8("),
                 ("Bytes.from_latin1(", "native_text.from_latin1("),
             ],
             "",
@@ -2800,6 +2802,9 @@ fn verify_checks_written_offsets_and_preserves_modified_stdlib() {
             "std.path",
             "std/path.shiki",
             shiki_interpreter::standard_module("std.path").unwrap(),
+            "std.bytes",
+            "std/bytes.shiki",
+            shiki_interpreter::standard_module("std.bytes").unwrap(),
         ])
     };
     assert_eq!(check(&vc, &fs).unwrap()[0], "0");

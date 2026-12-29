@@ -244,18 +244,6 @@ fn valid_local(local: String) -> Bool {
   if local.starts_with("\"") { valid_quoted_local(local) } else { valid_dot_atom(local) }
 }
 
-fn valid_label(b: Array[Int]) -> Bool {
-  if b.is_empty() || b.len() > 63 || b[0] == 45 || b[b.len() - 1] == 45 {
-    return false
-  }
-  for c in b {
-    if !(is_alpha(c) || is_digit(c) || c == 45) {
-      return false
-    }
-  }
-  true
-}
-
 fn valid_ipv4(text: String) -> Bool {
   let parts = text.split(".")
   if parts.len() != 4 {
@@ -361,8 +349,16 @@ fn valid_domain(domain: String) -> Bool {
   if domain.starts_with("[") {
     return valid_domain_literal(domain)
   }
-  for label in domain.split(".") {
-    if !valid_label(utf8(label).unwrap_or([])) {
+  let raw = utf8(domain).unwrap_or([])
+  let mut start = 0
+  for i in 0..=raw.len() {
+    let c = if i == raw.len() { 46 } else { raw[i] }
+    if c == 46 {
+      if i == start || i - start > 63 || raw[start] == 45 || raw[i - 1] == 45 {
+        return false
+      }
+      start = i + 1
+    } else if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) {
       return false
     }
   }
@@ -408,10 +404,8 @@ fn check_spec(local: String, domain: String) -> Result[Unit, String] {
   if !valid_local(local) {
     return Err("invalid address local part")
   }
-  for c in utf8(domain)? {
-    if c > 127 {
-      return Err("address domain must be ASCII (use the punycode A-label form)")
-    }
+  if !domain.is_ascii() {
+    return Err("address domain must be ASCII (use the punycode A-label form)")
   }
   if !valid_domain(domain) {
     return Err("invalid address domain")
@@ -453,8 +447,8 @@ fn parse_spec(b: Array[Int], s: Int, e: Int) -> Result[(String, String), String]
   let at = spec_at(b, s1, e1).ok_or("address has no '@'")?
   let local = text_of(b, s1, at)?
   let domain = text_of(b, at + 1, e1)?
-  for c in sub(b, s1, at) {
-    if c > 127 {
+  for i in s1..<at {
+    if b[i] > 127 {
       return Err("address local part must be ASCII (SMTPUTF8 is not supported)")
     }
   }
@@ -605,41 +599,55 @@ pub fn parse_address_list(text: String) -> Result[Array[Address], String] {
   if text.byte_len() > 65536 {
     return Err("address list exceeds 64 KiB")
   }
-  let b = utf8(text)?
-  let mut clean: Array[Int] = []
+  // Removing comments only shortens the buffer. Keep the original
+  // read cursor ahead of the compacted prefix, including quoted escapes.
+  let mut clean = utf8(text)?
+  let mut used = 0
   let mut i = 0
   let mut in_quote = false
   let mut depth = 0
-  while i < b.len() {
-    let c = b[i]
-    if is_control(c) { clean = clean.push(32);
-      i += 1;
+  while i < clean.len() {
+    let c = clean[i]
+    if (c < 32 && c != 9) || c == 127 {
+      clean[used] = 32
+      used += 1
+      i += 1
       continue
     }
     if in_quote {
-      clean = clean.push(c)
-      if c == 92 && i + 1 < b.len() { clean = clean.push(b[i + 1]);
-        i += 2;
+      clean[used] = c
+      used += 1
+      if c == 92 && i + 1 < clean.len() {
+        clean[used] = clean[i + 1]
+        used += 1
+        i += 2
         continue
       }
       if c == 34 { in_quote = false }
     } else if depth > 0 {
-      if c == 92 { i += 2;
+      if c == 92 {
+        i += 2
         continue
       }
-      if c == 40 { depth += 1;
+      if c == 40 {
+        depth += 1
         if depth > 16 {
           return Err("comments nested too deeply")
         }
       }
-      if c == 41 { depth -= 1;
-        if depth == 0 { clean = clean.push(32) }
+      if c == 41 {
+        depth -= 1
+        if depth == 0 {
+          clean[used] = 32
+          used += 1
+        }
       }
     } else if c == 40 {
       depth = 1
     } else {
       if c == 34 { in_quote = true }
-      clean = clean.push(c)
+      clean[used] = c
+      used += 1
     }
     i += 1
   }
@@ -651,8 +659,8 @@ pub fn parse_address_list(text: String) -> Result[Array[Address], String] {
   let mut angle = false
   i = 0
   in_quote = false
-  while i <= clean.len() {
-    let c = if i < clean.len() { clean[i] } else { 44 }
+  while i <= used {
+    let c = if i < used { clean[i] } else { 44 }
     if in_quote {
       if c == 92 { i += 2;
         continue
@@ -671,7 +679,8 @@ pub fn parse_address_list(text: String) -> Result[Array[Address], String] {
       let s = trim_start(clean, start, i)
       let e = trim_end(clean, s, i)
       if s < e {
-        out = out.push(parse_mailbox(clean, s, e, true)?)
+        let mailbox = parse_mailbox(clean, s, e, true)?
+        out = out.push(mailbox)
         if out.len() > 1000 {
           return Err("address list has more than 1000 entries")
         }
@@ -738,7 +747,7 @@ impl Address {
 // Encodes text as UTF-8 "B" encoded words of at most 75 characters each,
 // without splitting a character. ASCII text without "=?" is returned as is.
 pub fn encode_header(text: String) -> String {
-  if is_printable_ascii(text).unwrap_or(false) && !text.contains("=?") {
+  if text.is_ascii() && is_printable_ascii(text).unwrap_or(false) && !text.contains("=?") {
     return text
   }
   encode_words(text, " ")
@@ -748,6 +757,9 @@ fn encode_words(text: String, separator: String) -> String {
   let raw = utf8(text).unwrap_or([])
   if raw.is_empty() {
     return "=?UTF-8?B??="
+  }
+  if raw.len() <= 45 {
+    return "=?UTF-8?B?" + Bytes.base64(raw).unwrap_or("") + "?="
   }
   let mut words: Array[String] = []
   let mut start = 0
@@ -768,12 +780,6 @@ fn encode_words(text: String, separator: String) -> String {
     start = end
   }
   words.join(separator)
-}
-
-fn chars_text(cs: Array[Char], s: Int, e: Int) -> String {
-  let mut parts: Array[String] = []
-  for i in s..<e { parts = parts.push(cs[i].to_string()) }
-  parts.join("")
 }
 
 fn pad_base64(text: String) -> String {
@@ -814,44 +820,49 @@ fn q_decode(text: String) -> Option[Array[Int]] {
   Some(out)
 }
 
-// Parses an encoded word starting at `cs[i] == '='`. Returns the decoded
+// Parses an encoded word starting at `cs[i] == 61`. Returns the decoded
 // text and the index after `?=`, or None to keep the text literally.
-fn encoded_word(cs: Array[Char], i: Int) -> Option[(String, Int)] {
+fn encoded_word(cs: Array[Int], i: Int) -> Option[(String, Int)] {
   let n = cs.len()
   let mut j = i + 2
   let cs_start = j
-  while j < n && cs[j] != '?' {
-    if cs[j] == ' ' || cs[j] == '\t' || j - cs_start > 40 {
+  // Bound characters, not bytes, just as in the grammar.
+  let mut count = 0
+  while j < n && cs[j] != 63 {
+    if cs[j] == 32 || cs[j] == 9 || (count > 40 && (cs[j] & 192) != 128) {
       return None
     }
+    if (cs[j] & 192) != 128 { count += 1 }
     j += 1
   }
   if j + 2 >= n || j == cs_start {
     return None
   }
-  let charset = chars_text(cs, cs_start, j)
+  let charset = text_of(cs, cs_start, j).ok()?
   let enc = cs[j + 1]
-  if cs[j + 2] != '?' {
+  if cs[j + 2] != 63 {
     return None
   }
   let t_start = j + 3
   let mut k = t_start
-  while k + 1 < n && !(cs[k] == '?' && cs[k + 1] == '=') {
-    if cs[k] == ' ' || cs[k] == '\t' || k - t_start > 1024 {
+  count = 0
+  while k + 1 < n && !(cs[k] == 63 && cs[k + 1] == 61) {
+    if cs[k] == 32 || cs[k] == 9 || (count > 1024 && (cs[k] & 192) != 128) {
       return None
     }
+    if (cs[k] & 192) != 128 { count += 1 }
     k += 1
   }
   if k + 1 >= n {
     return None
   }
-  let payload = chars_text(cs, t_start, k)
-  let data = if enc == 'B' || enc == 'b' {
+  let payload = text_of(cs, t_start, k).ok()?
+  let data = if enc == 66 || enc == 98 {
     match Bytes.from_base64(pad_base64(payload)) {
       Ok(d) => d,
       Err(_) => return None,
     }
-  } else if enc == 'Q' || enc == 'q' {
+  } else if enc == 81 || enc == 113 {
     q_decode(payload)?
   } else {
     return None
@@ -867,46 +878,47 @@ pub fn decode_header(value: String) -> String {
   if !value.contains("=?") {
     return value
   }
-  let cs = value.chars().collect()
-  let n = cs.len()
-  let mut out: Array[String] = []
-  let mut pending: Array[String] = []
-  let mut last_encoded = false
+  let raw = utf8(value).unwrap_or([])
+  let n = raw.len()
+  let mut parts: Array[String] = []
+  let mut start = 0
   let mut i = 0
+  let mut adjacent = false
   while i < n {
-    if cs[i] == '=' && i + 1 < n && cs[i + 1] == '?' {
-      match encoded_word(cs, i) {
+    let c = raw[i]
+    if c == 61 && i + 1 < n && raw[i + 1] == 63 {
+      match encoded_word(raw, i) {
         Some((text, next)) => {
-          if !last_encoded { out = out.concat(pending) }
-          pending = []
-          out = out.push(text)
-          last_encoded = true
+          if !adjacent && i > start {
+            let literal = text_of(raw, start, i).unwrap_or("")
+            parts = parts.push(literal)
+          }
+          parts = parts.push(text)
+          adjacent = true
+          start = next
           i = next
           continue
         }
         None => (),
       }
     }
-    let c = cs[i]
-    if c == ' ' || c == '\t' {
-      if last_encoded { pending = pending.push(c.to_string()) } else { out = out.push(c.to_string()) }
-      i += 1
-    } else if last_encoded && c == '\r' && i + 2 < n && cs[i + 1] == '\n' && (cs[i + 2] == ' ' || cs[i + 2] == '\t') {
-      pending = pending.push("\r\n").push(cs[i + 2].to_string())
+    if adjacent && c == 13 && i + 2 < n && raw[i + 1] == 10 && is_ws(raw[i + 2]) {
       i += 3
-    } else if last_encoded && c == '\n' && i + 1 < n && (cs[i + 1] == ' ' || cs[i + 1] == '\t') {
-      pending = pending.push("\n").push(cs[i + 1].to_string())
+    } else if adjacent && c == 10 && i + 1 < n && is_ws(raw[i + 1]) {
       i += 2
     } else {
-      out = out.concat(pending)
-      pending = []
-      last_encoded = false
-      out = out.push(c.to_string())
+      if c != 32 && c != 9 { adjacent = false }
       i += 1
     }
   }
-  out = out.concat(pending)
-  out.join("")
+  if start == 0 {
+    return value
+  }
+  if start < n {
+    let tail = text_of(raw, start, n).unwrap_or("")
+    parts = parts.push(tail)
+  }
+  parts.join("")
 }
 
 // ---------------------------------------------------------------- charsets
@@ -1017,31 +1029,34 @@ pub fn decode_charset(data: Array[Int], charset: String) -> Option[String] {
 // (a preceding CR is dropped) and joined with CRLF; encoded lines are at
 // most 76 characters.
 pub fn quoted_printable(text: String) -> Result[String, String] {
-  let mut lines: Array[String] = []
-  for raw in text.split("\n") {
-    let line = if raw.ends_with("\r") { raw.substring(0, raw.len() - 1).unwrap_or("") } else { raw }
-    lines = lines.push(qp_line(line)?)
-  }
-  Ok(lines.join("\r\n"))
-}
-
-fn qp_line(line: String) -> Result[String, String] {
-  let b = utf8(line)?
+  let b = utf8(text)?
   let n = b.len()
   let mut out: Array[Int] = []
   let mut col = 0
   for i in 0..<n {
     let c = b[i]
-    let literal = (c >= 33 && c <= 126 && c != 61) || ((c == 32 || c == 9) && i != n - 1)
+    if c == 13 && (i + 1 == n || b[i + 1] == 10) { continue }
+    if c == 10 {
+      out = out.push(13)
+      out = out.push(10)
+      col = 0
+      continue
+    }
+    let trailing = i + 1 == n || b[i + 1] == 10 || (b[i + 1] == 13 && (i + 2 == n || b[i + 2] == 10))
+    let literal = (c >= 33 && c <= 126 && c != 61) || ((c == 32 || c == 9) && !trailing)
     let width = if literal { 1 } else { 3 }
     if col + width > 75 {
-      out = out.concat([61, 13, 10])
+      out = out.push(61)
+      out = out.push(13)
+      out = out.push(10)
       col = 0
     }
     if literal {
       out = out.push(c)
     } else {
-      out = out.concat([61, hex_digit(c >> 4), hex_digit(c & 15)])
+      out = out.push(61)
+      out = out.push(hex_digit(c >> 4))
+      out = out.push(hex_digit(c & 15))
     }
     col += width
   }
@@ -1085,8 +1100,11 @@ fn qp_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String]
   let mut out: Array[Int] = []
   for i in s..<e {
     let step = qp_decode_line(lines[i])?
-    out = out.concat(step.0)
-    if !step.1 && i + 1 < e { out = out.concat([13, 10]) }
+    for b in step.0 { out = out.push(b) }
+    if !step.1 && i + 1 < e {
+      out = out.push(13)
+      out = out.push(10)
+    }
   }
   Ok(out)
 }

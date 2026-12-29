@@ -334,6 +334,11 @@ pub fn nelder_mead(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptio
     values = values.push(f(pt))
   }
   let m = n + 1
+  // Swap accepted trials with the discarded vertex. A trial buffer must
+  // never alias a live vertex on the next iteration.
+  let mut centroid = Array.filled(n, 0.0)
+  let mut xr = Array.filled(n, 0.0)
+  let mut trial = Array.filled(n, 0.0)
   for iter in 1..=opts.max_iter {
     // Order indices by objective value (simple selection sort on small m <= 33).
     for i in 0..<m {
@@ -354,51 +359,46 @@ pub fn nelder_mead(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptio
       return OptResult.try_from(simplex[0], values[0], iter - 1)
     }
     // Centroid of best n vertices.
-    let mut centroid: Array[F64] = []
     for j in 0..<n {
       let mut acc = 0.0
       for i in 0..<n { acc += simplex[i][j] }
-      centroid = centroid.push(acc / n.to_f64())
+      centroid[j] = acc / n.to_f64()
     }
     let worst = simplex[n]
-    let mut xr: Array[F64] = []
-    for j in 0..<n { xr = xr.push(centroid[j] + (centroid[j] - worst[j])) }
+    for j in 0..<n { xr[j] = centroid[j] + (centroid[j] - worst[j]) }
     let fr = f(xr)
     if fr < values[0] {
-      let mut xe: Array[F64] = []
-      for j in 0..<n { xe = xe.push(centroid[j] + 2.0 * (xr[j] - centroid[j])) }
-      let fe = f(xe)
+      for j in 0..<n { trial[j] = centroid[j] + 2.0 * (xr[j] - centroid[j]) }
+      let fe = f(trial)
       if fe < fr {
-        simplex[n] = xe
+        simplex[n] = trial
+        trial = worst
         values[n] = fe
-      } else {
-        simplex[n] = xr
-        values[n] = fr
+        continue
       }
-    } else if fr < values[n - 1] {
-      simplex[n] = xr
-      values[n] = fr
-    } else {
-      let mut xc: Array[F64] = []
-      if fr < values[n] {
-        for j in 0..<n { xc = xc.push(centroid[j] + 0.5 * (xr[j] - centroid[j])) }
-      } else {
-        for j in 0..<n { xc = xc.push(centroid[j] + 0.5 * (worst[j] - centroid[j])) }
-      }
-      let fc = f(xc)
+    } else if !(fr < values[n - 1]) {
+      let point = if fr < values[n] { xr } else { worst }
+      for j in 0..<n { trial[j] = centroid[j] + 0.5 * (point[j] - centroid[j]) }
+      let fc = f(trial)
       if fc < values[n] {
-        simplex[n] = xc
+        simplex[n] = trial
+        trial = worst
         values[n] = fc
       } else {
         let best_pt = simplex[0]
         for i in 1..<m {
-          let mut shrunk: Array[F64] = []
-          for j in 0..<n { shrunk = shrunk.push(best_pt[j] + 0.5 * (simplex[i][j] - best_pt[j])) }
-          simplex[i] = shrunk
-          values[i] = f(shrunk)
+          let old = simplex[i]
+          for j in 0..<n { trial[j] = best_pt[j] + 0.5 * (old[j] - best_pt[j]) }
+          values[i] = f(trial)
+          simplex[i] = trial
+          trial = old
         }
       }
+      continue
     }
+    simplex[n] = xr
+    xr = worst
+    values[n] = fr
   }
   Err("nelder_mead did not converge within max_iter")
 }
