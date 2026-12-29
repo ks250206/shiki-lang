@@ -28,4 +28,24 @@ fn main() effects { Console } {
   println((g.layer, g.weights.0, g.weights.1.data()))
   println((1.0, [0.0 / 0.0]).grad(fn(q: (F64, Array[F64])) { q.0 }))
   println(t.grad(fn(x: Tensor[F64, 3]) { x.stop_gradient().sum() }).unwrap().data())
+
+  // Captures have zero direction in the inner gradient. A singular second
+  // partial on a capture must not poison its finite mixed derivative.
+  assert 0.0.grad(fn(x: F64) { 3.0.grad(fn(y: F64) { x.pow(1.5) * y }).unwrap_or(-1.0) }) == Ok(0.0)
+  assert 0.0.grad(fn(x: F64) { 3.0.grad(fn(y: F64) { (x ** 1.2) * y }).unwrap_or(-1.0) }) == Ok(0.0)
+  assert 1.0e-160.grad(fn(x: F64) { 3.0.grad(fn(y: F64) { x.atan2(1.0e-160) * y }).unwrap_or(-1.0) }) == Ok(5.0e159)
+  assert 0.0.grad(fn(x: F64) {
+    3.0.grad(fn(y: F64) { Tensor[F64, 1]([x]).map(fn(z: F64) { z.pow(1.5) }).sum() * y }).unwrap_or(-1.0)
+  }) == Ok(0.0)
+  assert 0.0.hvp(fn(x: F64) { x.pow(1.5) }, 0.0).is_err()
+
+  // Validate the stored lanes of a tracked tensor, even if the loss
+  // discards a bad lane or maps an overflow back to a finite value.
+  let big = Tensor[F32, 2]([1.0e30, 2.0])
+  assert big.grad(fn(x: Tensor[F32, 2]) { (x * 1.0e10).tanh().sum() }).is_err()
+  assert 2.0.grad(fn(x: F64) {
+    (Tensor[F64, 2]([x, 1.0]) / Tensor[F64, 2]([1.0, 0.0])).data()[0]
+  }) == Err("non-finite value or derivative")
+  assert 2.0.grad(fn(x: F64) { Tensor[F64, 2]([x, 1.0 / 0.0]).data()[0] }) == Err("non-finite value or derivative")
+  assert 2.0.grad(fn(x: F64) { x * Tensor[F64, 2]([1.0, 1.0 / 0.0]).data()[0] }) == Ok(1.0)
 }

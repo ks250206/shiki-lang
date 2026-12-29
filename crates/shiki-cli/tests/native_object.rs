@@ -1385,8 +1385,12 @@ fn check_ad_backends(src: &str, expected: &[u8]) {
 
 #[test]
 fn ad_tensors_structs_and_higher_derivatives() {
+    // Stage 0 Core only lowers the method spelling of F64 exponentiation.
+    // The self-hosted native test runs the original ** expression.
+    let source =
+        include_str!("selfhost/native_ad_parity.shiki").replace("(x ** 1.2)", "x.pow(1.2)");
     check_ad_backends(
-        include_str!("selfhost/native_ad_parity.shiki"),
+        &source,
         br#"[2, 4, 6]
 Ok(Params { a: 20, b: 4 })
 Ok((20, 4))

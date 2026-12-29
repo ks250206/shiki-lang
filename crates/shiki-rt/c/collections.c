@@ -255,10 +255,20 @@ static int ad_reserve(Frame *f, struct AdTape *t, size_t count) {
   return 1;
 }
 
+enum AdOrder { AD_FIRST, AD_HVP, AD_REPLAY };
+
+// A captured input has no direction in a nested pullback. Skip its term
+// even when the other input moves and the inactive partial is singular.
+static double ad_term(double partial, double direction, enum AdOrder order) {
+  return order == AD_REPLAY && direction == 0 ? 0 : partial * direction;
+}
+
 // Mirror autodiff.rs: first partials and their directional changes. A dead
 // singular derivative is inspected only if the reverse pass reaches it.
-static int ad_rule(U op, Slot a, Slot b, Slot *out, int hvp, double u,
+static int ad_rule(U op, Slot a, Slot b, Slot *out, enum AdOrder order, double u,
                    double v, AdHvpNode *step) {
+  // Direct HVP is strict, including when the supplied direction is zero.
+  int hvp = order == AD_HVP || (order == AD_REPLAY && (u != 0 || v != 0));
   U i = a.kind == FLOAT64 ? a.inner : 0, j = b.kind == FLOAT64 ? b.inner : 0;
   double x = ad_float(a), z = ad_float(b), y = ad_float(*out);
   double p = 0, q = 0, dp = 0, dq = 0;
@@ -312,9 +322,9 @@ static int ad_rule(U op, Slot a, Slot b, Slot *out, int hvp, double u,
     if (hvp) {
       double mixed = i && j ? fmPow(x, z - 1) * (1 + z * l) : 0;
       if (i)
-        dp = z * (z - 1) * fmPow(x, z - 2) * u + mixed * v;
+        dp = ad_term(z * (z - 1) * fmPow(x, z - 2), u, order) + ad_term(mixed, v, order);
       if (j)
-        dq = mixed * u + y * l * l * v;
+        dq = ad_term(mixed, u, order) + ad_term(y * l * l, v, order);
     }
     break;
   }
@@ -360,8 +370,8 @@ static int ad_rule(U op, Slot a, Slot b, Slot *out, int hvp, double u,
     q = -r / d / scale;
     if (hvp) {
       double mixed = i && j ? (r * r - w * w) / (d * d) / scale / scale : 0;
-      dp = 2 * p * q * u + mixed * v;
-      dq = mixed * u - 2 * p * q * v;
+      dp = ad_term(2 * p * q, u, order) + ad_term(mixed, v, order);
+      dq = ad_term(mixed, u, order) - ad_term(2 * p * q, v, order);
     }
     break;
   }
@@ -370,8 +380,8 @@ static int ad_rule(U op, Slot a, Slot b, Slot *out, int hvp, double u,
     q = z / y;
     if (hvp) {
       double mixed = i && j ? -p * q / y : 0;
-      dp = q * q / y * u + mixed * v;
-      dq = mixed * u + p * p / y * v;
+      dp = ad_term(q * q / y, u, order) + ad_term(mixed, v, order);
+      dq = ad_term(mixed, u, order) + ad_term(p * p / y, v, order);
     }
     break;
   }
@@ -438,7 +448,7 @@ static int ad_rule(U op, Slot a, Slot b, Slot *out, int hvp, double u,
     return -1;
   }
   step->node = (AdNode){.first = i, .other = j, .slope = {p, q}};
-  if (hvp) {
+  if (order != AD_FIRST) {
     step->change[0] = dp;
     step->change[1] = dq;
     step->tangent = (i ? p : 0) * u + (j ? q : 0) * v;
@@ -461,7 +471,7 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     v = nodes[j].tangent;
   }
   AdHvpNode step = {0};
-  int recorded = ad_rule(op, a, b, out, hvp, u, v, &step);
+  int recorded = ad_rule(op, a, b, out, hvp ? AD_HVP : AD_FIRST, u, v, &step);
   if (recorded <= 0) {
     if (recorded < 0) t->error = ad_unsupported;
     return 0;
@@ -507,7 +517,8 @@ static const char *ad_pullback(struct AdTape *t) {
     Slot a = ad_real(r.x), b = {.kind = FLOAT64, .word = r.b}, y = ad_real(r.y);
     a.inner = nodes[i].node.first;
     b.inner = nodes[i].node.other;
-    ad_rule(r.op, a, b, &y, 1, nodes[a.inner].tangent, nodes[b.inner].tangent, &nodes[i]);
+    ad_rule(r.op, a, b, &y, AD_REPLAY, nodes[a.inner].tangent,
+            nodes[b.inner].tangent, &nodes[i]);
   }
   double seed = t->mode == 2 ? ad_node(parent, t->inputs + 1)->adjoint : 0;
   const char *bad = ad_reverse(t, 1, seed);
@@ -1025,6 +1036,7 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
   if (kind == TENSOR_MATMUL || kind == TENSOR_TRANSPOSE)
     tensor_axes((const char *)(intptr_t)a.word, axes);
   int narrow = name[8] == '3', packed = !f->chunk->tape;
+  int tracked = 0, nonfinite = 0;
   Header *h = allocate(f, count, packed ? (narrow ? 4 : 8) : sizeof(Slot));
   if (!h) return report(ctx, s, 7, "allocation failed");
   h->depth = 1;
@@ -1038,15 +1050,18 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
       for (size_t j = 0; j < axes[1]; ++j) {
         Slot l = logical_field(a, i / cols * axes[1] + j);
         Slot r = logical_field(b, j * cols + i % cols);
+        tracked |= l.inner || r.inner;
         Slot product;
         if (ad_math(ctx, f, s, 68, l, r, &product) ||
             ad_math(ctx, f, s, 66, z, product, &z)) goto failed;
       }
     } else if (kind == TENSOR_TRANSPOSE) {
       z = logical_field(a, (i % axes[0]) * axes[1] + i / axes[0]);
+      tracked |= z.inner != 0;
     } else {
       if (ad_dense(a)) x = logical_field(a, i);
       if (ad_dense(b)) y = logical_field(b, kind == TENSOR_BIAS ? i % cols : i);
+      tracked |= x.inner || y.inner;
       U op = 0;
       z = x;
       switch (kind) {
@@ -1067,8 +1082,15 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
     }
     if (narrow) z.word = (int64_t)fmBits((double)dense_single(ad_float(z)));
     if (packed) write_real(h, i, z.word);
-    else h->fields[i] = z;
+    else {
+      h->fields[i] = z;
+      nonfinite |= !isfinite(ad_float(z));
+    }
   }
+  // Tracking applies to the whole tensor. A different lane can overflow,
+  // including during the final conversion to F32.
+  if (!packed && tracked && nonfinite && !f->chunk->tape->error)
+    f->chunk->tape->error = ad_nonfinite;
   if (!packed) h->len = count;
   *out = (Slot){.kind = TENSOR, .word = (intptr_t)name, .owner = h,
                 .ptr = h->fields, .u.len = count};
@@ -1136,6 +1158,19 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
     if (a.u.len != count)
       return report(ctx, s, 9, "SHK-R008 tensor element count mismatch");
     if (!narrow) {
+#ifndef SHIKI_COMPILER_NUMBERS
+      // The zero-copy path bypasses ad_tensor. Packed lanes have no nodes.
+      struct AdTape *t = f->chunk->tape;
+      if (t && !t->error && !real_storage(a)) {
+        int tracked = 0, nonfinite = 0;
+        for (size_t i = 0; i < count; ++i) {
+          Slot x = logical_field(a, i);
+          tracked |= x.inner != 0;
+          nonfinite |= !isfinite(ad_float(x));
+        }
+        if (tracked && nonfinite) t->error = ad_nonfinite;
+      }
+#endif
       *out = retain(f, a);
       out->kind = TENSOR;
       out->word = (intptr_t)name;
