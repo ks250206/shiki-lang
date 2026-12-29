@@ -5,7 +5,9 @@ description: Implementation status and verification evidence for every language 
 
 import Support from '../../../../Support.astro'
 
-Current milestone: `0.14.0`. ADR 0317 adopted SemVer 0.x (`0.5.0 → … → 0.10.0 → 0.11.0 → 0.12.0 → 0.13.0 → 0.14.0`), completing toolchain/LSP/VS Code distribution (0.11.0), Native/Wasm optimization and Runtime ABI v4 (0.12.0), WasmGC/WASI speedups, BigInt interop, Native static borrow RC elimination, `Array[Struct]` loop specialization, and the Stage 2 Core operational gate (0.13.0), and cross-target standard library reliability and practicality (57/57 required Wasm matrix entries, shared Core `Soa[T]`, WASI 0.2 TCP/HTTPS/streaming, and Native/Wasm performance budget gates) (0.14.0).
+Current milestone: `0.14.1`. ADR 0317 adopted SemVer 0.x (`0.5.0 → … → 0.10.0 → 0.11.0 → 0.12.0 → 0.13.0 → 0.14.0 → 0.14.1`), completing toolchain/LSP/VS Code distribution (0.11.0), Native/Wasm optimization and Runtime ABI v4 (0.12.0), WasmGC/WASI speedups, BigInt interop, Native static borrow RC elimination, `Array[Struct]` loop specialization, and the Stage 2 Core operational gate (0.13.0), and cross-target standard library reliability and practicality (57/57 required Wasm matrix entries, shared Core `Soa[T]`, WASI 0.2 TCP/HTTPS/streaming, and Native/Wasm performance budget gates) (0.14.0).
+
+Version 0.14.1 addressed 108 issues to improve performance and consistency across targets in the standard library, compiler, and runtime. It added `std.xml.ParseOptions`, upgraded `wasmi` to 0.47.2 for a security fix, and sped up Native loops that build an `EnumSet` by keeping it as a bitmask inside the loop and materializing the tree only where it escapes.
 
 This table is generated directly from `capabilities.json` and `specification/support.json` — the exact same data reported by `shiki doctor`.
 
