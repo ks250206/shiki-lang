@@ -746,7 +746,7 @@ function array(values, span) {
 // once. The parts are never an array of arrays, so the result is as deep as
 // its deepest part.
 const MAX_ARRAY = 4294967295;
-function flattenArrays(parts, span) {
+function flattenArrays(parts, span, owned = false) {
   let total = 0, only, width = 1, narrow = true, numeric = true;
   for (const part of parts) {
     if (!part.length) continue;
@@ -760,6 +760,12 @@ function flattenArrays(parts, span) {
     only = part;
   }
   if (total > MAX_ARRAY) fail(span, "SHK-R005", "array length limit exceeded");
+  // Only Core can transfer a two-part spread's first buffer. Leave empty
+  // and packed prefixes to the allocation path that selects numeric lanes.
+  if (owned && parts[0].length && plainArray(parts[0]) && !parts[0][numericLanes]) {
+    for (const item of parts[1]) corePush(parts[0], item, span, true);
+    return parts[0];
+  }
   let at = 0;
   if (total && numeric) {
     const out = new (narrow ? Float32Array : Float64Array)(total * width);

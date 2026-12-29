@@ -417,6 +417,33 @@ fn soon(source: &Path, target: &str) -> String {
     text(&out.stdout)
 }
 
+#[test]
+fn collection_updates_reuse_their_disjoint_arrays() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("collections.shiki");
+    fs::write(
+        &source,
+        r#"import std.collections
+fn main() effects { Console } {
+  let mut uf = collections.union_find(500000).unwrap()
+  let mut bits = collections.bit_set(500000).unwrap()
+  let mut components = 0
+  for i in 1..<500000 {
+    components += uf.component_count()
+    uf = uf.union(i - 1, i).unwrap()
+    bits = bits.insert(i).unwrap()
+  }
+  for i in 1..<500000 { bits = bits.remove(i).unwrap() }
+  println((components, uf.component_count(), bits.count_ones()))
+}"#,
+    )
+    .unwrap();
+    assert_eq!(soon(&source, "wasm-gc"), "(125000249999, 1, 0)\n");
+}
+
 /// Appending takes linear time. A copy for each item would move terabytes.
 #[test]
 fn appending_is_linear() {
@@ -779,6 +806,47 @@ fn f64_results_have_the_bits_of_the_interpreter() {
     assert_eq!(text(&out.stdout).lines().count(), 1 + 28 * (1 + 4 * 28));
 }
 
+#[test]
+fn consuming_collection_fields_and_decimal_parsing() {
+    if !available() {
+        return;
+    }
+    for name in ["owned_fields", "parse_decimal"] {
+        let source = fixtures().join(format!("{name}.shiki"));
+        let out = parity(&source, &["", "array-growth", "all"]);
+        assert!(out.status.success(), "{name}: {out:?}");
+    }
+}
+
+// Stage 0 cannot parse a spread. Use an independent stdout oracle to
+// distinguish a reordered suffix from an error shared by all emitters.
+#[test]
+fn spread_order_and_first_trap() {
+    if !available() {
+        return;
+    }
+    for (name, expected, trap) in [
+        (
+            "forward_spread",
+            "3\n2\n1\n([1, 2, 3], [2, 4, 6])\n0\n3\n1\n5\n2\n7\n3\n9\n\
+             ([2, 4, 6], [2, 4, 6, 0, 3, 1, 5, 2, 7, 3, 9])\n10\n11\n12\n[10, 11, 12]\n13\n[1, 2, 3, 13, 2, 4, 6]\n\
+             ([1, 2, 3], 15, 19, 7, 9)\n([1, 2], [1, 2, 1, 2, 1, 2, 1, 2])\n",
+            false,
+        ),
+        ("spread_trap", "1\n0\n[1, 2]\n", true),
+    ] {
+        let source = fixtures().join(format!("{name}.shiki"));
+        for target in ["native", "wasm-gc", "wasm", "wasip2", "js"] {
+            let out = command(&source, "run", target, "").output().unwrap();
+            assert_eq!(text(&out.stdout), expected, "{name} {target}: {out:?}");
+            assert_eq!(out.status.success(), !trap, "{name} {target}: {out:?}");
+            if trap {
+                assert!(text(&out.stderr).contains("SHK-R002"), "{out:?}");
+            }
+        }
+    }
+}
+
 /// Private update calls and scalarized fields must not change snapshots.
 /// A cleanup can still inspect a borrowed argument after a later trap.
 #[test]
@@ -788,6 +856,7 @@ fn ownership_and_collect_windows() {
     }
     for (name, trap) in [
         ("transfers", None),
+        ("forward_trap", Some("SHK-R007")),
         ("collect_windows", None),
         ("transfer_trap", Some("SHK-R007")),
         ("collect_trap", Some("SHK-R002")),
@@ -1046,7 +1115,7 @@ fn main() effects {{ Console }} {{
     let f = p.functions[0]
     let g = wasm_opt.flow(f)
     let sizes = wasm_opt.sized(f, g, Set.new().insert(1))
-    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes).owned
+    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes, false).owned
     println((sizes.len(), owned.contains(4), owned.contains(7)))
     println(wasmgc.emit(p).unwrap().iter().map(fn(b: Int) {{ b.to_string() }}).collect().join(","))
   }}
@@ -1121,8 +1190,9 @@ fn array_transfer_parameters_and_modules() {
             }
         }
     }
-    // A module function, local function and method all take the array last.
-    assert_eq!(signatures, 3);
+    // The module function, local function, method, both forwarding
+    // wrappers and the recursive Console function take the array last.
+    assert_eq!(signatures, 6);
 }
 
 #[test]

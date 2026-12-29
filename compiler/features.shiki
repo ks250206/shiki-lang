@@ -110,7 +110,7 @@ pub fn wasm() -> Features {
 
 // JS uses Core frames for suspending calls and the ESM scheduler for tasks.
 pub fn js() -> Features {
-  portable(Language { coroutines: true, tasks: true, cells: true, effect_rows: true, members: true, ..language(false) })
+  portable(Language { coroutines: true, tasks: true, cells: true, effect_rows: true, members: true, collections: true, ..language(false) })
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`

@@ -10,9 +10,19 @@ fn last(x: Int, mut ys: Array[Int]) -> Array[Int] {
   ys[1] = x
   ys
 }
+fn pass(x: Int, ys: Array[Int]) -> Array[Int] { forward(x, ys) }
+fn forward(x: Int, ys: Array[Int]) -> Array[Int] { last(x, ys) }
+fn noisy(n: Int, mut ys: Array[Int]) -> Array[Int] effects { Console } {
+  if n == 0 {
+    return ys
+  }
+  if n < 0 { println(n) }
+  ys[0] += 1
+  noisy(n - 1, ys)
+}
 fn main() effects { Console } {
   let x = updates.replace(2, [0, 0])
-  let y = last(3, x)
+  let y = noisy(2, pass(3, x))
   let w = Writer { value: 4 }
   println(w.set(y))
 }
