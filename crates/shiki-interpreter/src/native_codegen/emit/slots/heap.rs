@@ -623,6 +623,21 @@ impl<M: Module> Slots<'_, '_, M> {
             .ins()
             .iadd_imm_s(self.frame, i64::from(SLOTS) + i64::from(STRIDE) * n as i64)
     }
+    pub(super) fn store_scalar(&mut self, at: Value, id: ValueId) {
+        let r = self.regs[&id];
+        let z = self.body.b.ins().iconst(I64, 0);
+        let word = self.read(id);
+        let b = &mut self.body.b;
+        let kind = b.ins().iconst(I32, r.kind);
+        let flags = MemFlagsData::new();
+        for off in [KIND, INNER, OWNER, PTR, LEN] {
+            b.ins().store(flags, z, at, off);
+        }
+        b.ins().store(flags, kind, at, KIND);
+        b.ins().store(flags, word, at, 0);
+        self.store_tag_name(id, word, at);
+    }
+
     pub(super) fn stage(&mut self, ids: &[ValueId]) -> Result<(), Error> {
         let z = self.body.b.ins().iconst(I64, 0);
         let out = self.temp(0);
@@ -632,17 +647,8 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.b.ins().store(MemFlagsData::new(), z, out, OWNER);
         for (j, &id) in ids.iter().enumerate() {
             let at = self.temp(j + 1);
-            if let Some(r) = self.regs.get(&id).copied() {
-                let word = self.read(id);
-                let b = &mut self.body.b;
-                let kind = b.ins().iconst(I32, r.kind);
-                let flags = MemFlagsData::new();
-                for off in [KIND, INNER, OWNER, PTR, LEN] {
-                    b.ins().store(flags, z, at, off);
-                }
-                b.ins().store(flags, kind, at, KIND);
-                b.ins().store(flags, word, at, 0);
-                self.store_tag_name(id, word, at);
+            if self.regs.contains_key(&id) {
+                self.store_scalar(at, id);
             } else {
                 let pass = self.heap.as_ref().unwrap().values[&id];
                 let lanes = self.lanes(id, pass);

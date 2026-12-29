@@ -16,6 +16,7 @@ mod early;
 mod flow;
 mod general;
 mod heap;
+mod indirect;
 mod map;
 mod probes;
 mod project;
@@ -196,6 +197,7 @@ struct Slots<'a, 'b, M> {
     row_slot: Option<cranelift_codegen::ir::StackSlot>,
     field_slot: Option<cranelift_codegen::ir::StackSlot>,
     frame: Value,
+    receiver: Option<(ValueId, Value)>,
     counts: Value,
     rc: bool,
     option_repr: bool,
@@ -1672,7 +1674,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         rt.direct[n].clone()
     };
-    let frameless = direct.is_some();
+    let mut regs = scalar::registers(&mut b, plan);
+    let leaf = direct.is_none()
+        && (indirect_entry || rt.indirect_only[n])
+        && rt.tracked.is_empty()
+        && !rt.adapters.contains_key(&n)
+        && plan.rc_elision
+        && indirect::leaf(f, plan, &regs);
+    let frameless = direct.is_some() || leaf;
     let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
     let mut returns = vec![];
     let mut zeros = vec![];
@@ -1820,7 +1829,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
-    let mut regs = scalar::registers(&mut body.b, plan);
     if tracking {
         regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
     }
@@ -1902,7 +1910,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 && body.rt.direct[id.0].is_none()
             {
                 let dst = i.result.id;
-                if let Some(kernel) = prelude_kernel(p, &p.functions[id.0], plan.values[&dst]) {
+                let callee = &p.functions[id.0];
+                // These two prelude matches observe only the key/value of
+                // extreme. Other callers may need the original subtrees.
+                if matches!(f.prelude_item(), Some((_, "extreme_key" | "extreme_item")))
+                    && matches!(callee.prelude_item(), Some((_, "extreme")))
+                    && matches!(callee.signature.params.as_slice(), [tree, first]
+                        if is_tree(p, &tree.ty) && tree.ty == callee.signature.result
+                            && first.ty == IrTy::Bool)
+                {
+                    kernels.insert(dst, 18);
+                } else if let Some(kernel) = prelude_kernel(p, callee, plan.values[&dst]) {
                     kernels.insert(dst, kernel);
                 }
             }
@@ -1973,7 +1991,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     out.slot_frames.push(map.stats(
         &facts,
         &f.signature.item.name,
-        direct.as_ref(),
+        frameless.then(|| direct.as_ref().is_some_and(|c| c.composite)),
         if indirect_entry {
             Some(Exclusion::Root("dynamic-method", None))
         } else {
@@ -2162,6 +2180,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         complex,
         body,
         frame: local,
+        receiver: None,
         counts,
         rc: plan.rc_elision,
         // Option[F64] normally steals Slot.inner for the payload kind.
@@ -2174,8 +2193,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         tests: BTreeMap::new(),
     };
     s.body.b.switch_to_block(ready);
-    if let Some(call) = &direct {
+    if frameless {
         s.count(std::mem::offset_of!(Counts, frameless_count), 1);
+    }
+    if leaf {
+        s.indirect_entry(parent, call, &params, f.lifted.is_none());
+    } else if let Some(call) = &direct {
         s.direct_entry(call, &params, &incoming[call.prefix()..]);
     } else {
         for &id in &params {
@@ -2707,20 +2730,29 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .args
                     .iter()
                     .skip(usize::from(matches!(target, Callee::Dyn { .. })));
-                // Evidence calls pin the operands in the caller. The callee
-                // retains its own arguments, including the borrowed closure.
+                // Evidence pins the clause until action 2 restores the scope.
+                // As with dyn dispatch, a framed callee still has to opt in.
                 let moves: Vec<u8> = if scope.is_some() {
-                    vec![0; args.len()]
+                    let mut moves = vec![0; args.len()];
+                    moves[0] = 2;
+                    moves
                 } else {
                     args.iter()
-                        .map(|v| {
+                        .enumerate()
+                        .map(|(j, v)| {
                             if plan.values[v].mode(false) != abi::PassMode::Own {
                                 return 0;
                             }
                             match actions.next() {
                                 Some(Action::Move(w)) if w == v => 1,
                                 Some(Action::Borrow(w)) if w == v => 2,
-                                Some(Action::Retain(w)) if w == v => 0,
+                                Some(Action::Retain(w)) if w == v => {
+                                    if j == 0 && matches!(target, Callee::Dyn { .. }) {
+                                        2
+                                    } else {
+                                        0
+                                    }
+                                }
                                 _ => unreachable!("verified call transfer"),
                             }
                         })
@@ -2948,9 +2980,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             .and_then(|l| l.chunk.as_ref());
         match &t.kind {
             Exit::Return(v) if frameless => {
-                let call = direct.as_ref().unwrap();
-                s.direct_return(call, *v, result);
+                if let Some(direct) = &direct {
+                    s.direct_return(direct, *v, result);
+                } else {
+                    s.indirect_return(parent, call, *v);
+                }
                 if layout.is_some() {
+                    let call = direct.as_ref().unwrap();
                     let t = &bp.exits[0];
                     if call.result.owner() && t.args.contains(&Action::Retain(*v)) {
                         let owner = s.lanes(*v, call.result)[0];

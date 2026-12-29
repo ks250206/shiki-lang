@@ -441,6 +441,11 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn address(&mut self, id: ValueId) -> Value {
+        if let Some((receiver, at)) = self.receiver
+            && id == receiver
+        {
+            return at;
+        }
         // Use pointer arithmetic for frames beyond an i32 offset.
         self.body
             .b

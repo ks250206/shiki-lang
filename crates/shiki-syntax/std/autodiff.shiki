@@ -102,8 +102,26 @@ pub fn forward_jacobian(f: fn(Array[Dual]) -> Array[Dual], x: Array[F64]) -> Res
 
 /// Return a scalar value and its gradient by seeding one input at a time.
 pub fn forward_gradient(f: fn(Array[Dual]) -> Dual, x: Array[F64]) -> Result[(F64, Array[F64]), String] {
-  let (value, j) = forward_jacobian(fn(p: Array[Dual]) { [f(p)] }, x)?
-  Ok((value[0], j.to_flat()))
+  let n = x.len()
+  // Preserve the shape errors from the one-column matrix used by forward_jacobian.
+  if n == 0 {
+    return Err("expected nonempty matrix")
+  }
+  if n > 1048576 {
+    return Err("matrix exceeds 1048576 elements")
+  }
+  let mut input = Array.filled(n, Dual.const_val(0.0))
+  for i in 0..<n { input[i] = Dual.const_val(x[i]) }
+  let mut gradient = Array.filled(n, 0.0)
+  let mut value = 0.0
+  for j in 0..<n {
+    input[j] = Dual.var_val(x[j])
+    let y = f(input)
+    value = y.val
+    gradient[j] = y.der
+    input[j] = Dual.const_val(x[j])
+  }
+  Ok((value, gradient))
 }
 
 /// Color columns so that no two entries in a row share a seed.

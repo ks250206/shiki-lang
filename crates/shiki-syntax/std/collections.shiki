@@ -317,70 +317,166 @@ impl[T] RingBuffer[T] {
   }
 }
 
-// --- Prefix Set (Trie-like ordered prefix lookup backed by sorted words) ---
+// --- Prefix Set ---
 
+// A compressed radix tree. Each edge is the part of the child's path
+// after the parent's depth (in characters). Keep the whole path so a
+// terminal node can return its word without rebuilding it during a walk.
+// Children are sorted by the first character of their distinct edges.
+@derive(Eq)
+struct PrefixNode {
+  path: String,
+  depth: Int,
+  terminal: Bool,
+  children: Array[(Char, PrefixNode)],
+}
+
+@derive(Eq)
 pub struct PrefixSet {
-  words: Array[String],
+  root: PrefixNode,
+  size: Int,
 }
 
 pub fn prefix_set() -> PrefixSet {
-  PrefixSet { words: [] }
+  PrefixSet { root: PrefixNode { path: "", depth: 0, terminal: false, children: [] }, size: 0 }
+}
+
+fn child_index(children: Array[(Char, PrefixNode)], c: Char) -> Int {
+  let mut lo = 0
+  let mut hi = children.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if children[mid].0 < c { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+// Short keys need just a few indexed reads. For long paths, split once
+// so successive character offsets never rescan a long UTF-8 prefix.
+// The empty separator adds an empty string at either end.
+fn index_path(path: String) -> Array[String] {
+  if path.byte_len() <= 32 { [] } else { path.split("") }
+}
+
+fn edge_char(path: String, index: Array[String], depth: Int) -> Char {
+  if index.is_empty() { path.get(depth).unwrap() } else { index[depth + 1].get(0).unwrap() }
+}
+
+// Split at a character boundary. A split creates either a terminal
+// with one child or a branch with two children, never a unary branch.
+fn split_edge(old: PrefixNode, leaf: PrefixNode, key: Array[String], start: Int) -> PrefixNode {
+  let index = index_path(old.path)
+  // The incoming edge already matched at start - 1. The caller ruled
+  // out old.path being a prefix of leaf.path, so old has a next character.
+  let mut depth = start
+  while depth < leaf.depth && edge_char(old.path, index, depth) == edge_char(leaf.path, key, depth) {
+    depth += 1
+  }
+  let c = edge_char(old.path, index, depth)
+  if depth == leaf.depth {
+    return PrefixNode { path: leaf.path, depth, terminal: true, children: [(c, old)] }
+  }
+  let next = edge_char(leaf.path, key, depth)
+  let children = if c < next { [(c, old), (next, leaf)] } else { [(next, leaf), (c, old)] }
+  PrefixNode { path: leaf.path.substring(0, depth).unwrap(), depth, terminal: false, children }
+}
+
+fn insert_word(node: PrefixNode, leaf: PrefixNode, key: Array[String]) -> Option[PrefixNode] {
+  if node.depth == leaf.depth {
+    if node.terminal {
+      return None
+    }
+    return Some(PrefixNode { path: node.path, depth: node.depth, terminal: true, children: node.children })
+  }
+  let c = edge_char(leaf.path, key, node.depth)
+  let mut children = node.children
+  let i = child_index(children, c)
+  if i == children.len() {
+    children = children.push((c, leaf))
+  } else if children[i].0 != c {
+    children = children.slice(0, i).unwrap().push((c, leaf)).concat(children.slice(i, children.len()).unwrap())
+  } else {
+    let old = children[i].1
+    let child = if leaf.path.starts_with(old.path) {
+      insert_word(old, leaf, key)?
+    } else {
+      split_edge(old, leaf, key, node.depth + 1)
+    }
+    children[i] = (c, child)
+  }
+  Some(PrefixNode { path: node.path, depth: node.depth, terminal: node.terminal, children })
+}
+
+// Save only unvisited siblings. The output array stays in the traversal
+// loop, so no recursive call or stack entry shares it while it grows.
+enum PrefixStack {
+  Finished,
+  Siblings(Array[(Char, PrefixNode)], Int, PrefixStack),
 }
 
 impl PrefixSet {
-  pub fn len(self: Self) -> Int { self.words.len() }
-  pub fn is_empty(self: Self) -> Bool { self.words.is_empty() }
+  pub fn len(self: Self) -> Int { self.size }
+  pub fn is_empty(self: Self) -> Bool { self.size == 0 }
 
   pub fn insert(self: Self, word: String) -> Self {
-    let n = self.words.len()
-    let mut lo = 0
-    let mut hi = n
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] == word {
-        return self
-      }
-      if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
+    let key = index_path(word)
+    let leaf = PrefixNode { path: word, depth: word.len(), terminal: true, children: [] }
+    match insert_word(self.root, leaf, key) {
+      Some(root) => PrefixSet { root, size: self.size + 1 },
+      None => self,
     }
-    let before = self.words.slice(0, lo).unwrap_or([])
-    let after = self.words.slice(lo, n).unwrap_or([])
-    PrefixSet { words: before.push(word).concat(after) }
+  }
+
+  // Follow the discriminating characters and verify the skipped parts
+  // once at the end. A prefix can end anywhere inside an edge.
+  fn locate(self: Self, prefix: String) -> Option[PrefixNode] {
+    let mut node = self.root
+    let key = index_path(prefix)
+    let n = prefix.len()
+    while node.depth < n {
+      let c = edge_char(prefix, key, node.depth)
+      let i = child_index(node.children, c)
+      if i == node.children.len() || node.children[i].0 != c {
+        return None
+      }
+      node = node.children[i].1
+    }
+    if node.path.starts_with(prefix) { Some(node) } else { None }
   }
 
   pub fn contains(self: Self, word: String) -> Bool {
-    let mut lo = 0
-    let mut hi = self.words.len()
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] == word {
-        return true
-      }
-      if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
+    match self.locate(word) {
+      Some(node) => node.terminal && node.path == word,
+      None => false,
     }
-    false
   }
 
   pub fn has_prefix(self: Self, prefix: String) -> Bool {
-    let mut lo = 0
-    let mut hi = self.words.len()
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
-    }
-    lo < self.words.len() && self.words[lo].starts_with(prefix)
+    !self.is_empty() && self.locate(prefix).is_some()
   }
 
   pub fn with_prefix(self: Self, prefix: String) -> Array[String] {
-    let mut lo = 0
-    let mut hi = self.words.len()
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
+    let mut node = match self.locate(prefix) {
+      Some(found) => found,
+      None => return [],
     }
-    let mut i = lo
-    while i < self.words.len() && self.words[i].starts_with(prefix) {
-      i += 1
+    let mut out: Array[String] = []
+    let mut pending = Finished
+    while true {
+      if node.terminal { out = out.push(node.path) }
+      if !node.children.is_empty() {
+        if node.children.len() > 1 { pending = Siblings(node.children, 1, pending) }
+        node = node.children[0].1
+      } else {
+        match pending {
+          Finished => return out,
+          Siblings(children, i, rest) => {
+            node = children[i].1
+            pending = if i + 1 < children.len() { Siblings(children, i + 1, rest) } else { rest }
+          }
+        }
+      }
     }
-    self.words.slice(lo, i).unwrap_or([])
+    out
   }
 }

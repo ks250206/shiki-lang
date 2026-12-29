@@ -65,6 +65,13 @@ impl Frame {
                                 | "str.bytes"
                                 | "str.from_bytes"
                         ),
+                        // Dispatch pins operand zero for the entire call.
+                        // Explicit arguments (even the same value again) may
+                        // escape. The parent lifetime proof below still applies.
+                        Op::Call {
+                            target: Callee::Closure(_) | Callee::Dyn { .. },
+                            ..
+                        } => k == 0,
                         Op::Call { .. } => reads(d, k),
                         _ => false,
                     };
