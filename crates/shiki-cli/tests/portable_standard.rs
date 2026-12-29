@@ -3,6 +3,12 @@
 use std::{fs, process::Command};
 use tempfile::tempdir;
 
+fn stage2_available() -> bool {
+    cfg!(shiki_embedded_stage2)
+        || std::env::var_os("SHIKI_TEST_CLI").is_some()
+        || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+}
+
 #[test]
 fn the_environment_grant_is_exact_and_distinguishes_unset_values() {
     let dir = tempdir().unwrap();
@@ -23,11 +29,7 @@ async fn main() effects { Async, Environment, Console } {
     )
     .unwrap();
     let mut targets = vec!["interpreter"];
-    if (cfg!(shiki_embedded_stage2)
-        || std::env::var_os("SHIKI_TEST_CLI").is_some()
-        || std::env::var_os("SHIKI_STAGE2_BIN").is_some())
-        && Command::new("wasmtime").arg("--version").output().is_ok()
-    {
+    if stage2_available() && Command::new("wasmtime").arg("--version").output().is_ok() {
         targets.push("wasm");
     }
     for target in targets {
@@ -84,6 +86,10 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Random } {
         .unwrap();
     assert!(reference.status.success(), "{reference:?}");
     assert_eq!(reference.stdout, b"34\nbaba\n21\n");
+
+    if !stage2_available() {
+        return;
+    }
 
     // A successful run alone can miss an unsupported Core call in the native build.
     let app = dir

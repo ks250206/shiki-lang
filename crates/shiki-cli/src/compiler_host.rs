@@ -2802,6 +2802,9 @@ fn verify_checks_written_offsets_and_preserves_modified_stdlib() {
             "std.path",
             "std/path.shiki",
             shiki_interpreter::standard_module("std.path").unwrap(),
+            "std.bytes",
+            "std/bytes.shiki",
+            shiki_interpreter::standard_module("std.bytes").unwrap(),
         ])
     };
     assert_eq!(check(&vc, &fs).unwrap()[0], "0");
