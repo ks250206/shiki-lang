@@ -1008,18 +1008,18 @@ impl SlotMap {
         &self,
         x: &Facts<'_>,
         name: &str,
-        direct: Option<&DirectCall>,
+        frameless: Option<bool>,
         exclusion: Option<Exclusion>,
         identity: Option<&'static str>,
     ) -> SlotStats {
         // Every value of a frameless function is in registers, options included.
-        if let Some(call) = direct {
+        if let Some(composite) = frameless {
             return SlotStats {
                 function: name.to_owned(),
                 values: x.plan.values.len(),
                 register_only: x.plan.values.len(),
                 frameless: true,
-                composite: call.composite,
+                composite,
                 identity,
                 ..SlotStats::default()
             };

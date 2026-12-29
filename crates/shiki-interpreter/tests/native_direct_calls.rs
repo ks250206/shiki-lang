@@ -1508,3 +1508,67 @@ fn main() effects { Console } {
         assert!(run.of(name).frameless, "{name}");
     }
 }
+
+#[test]
+fn indirect_scalar_leaves_borrow_the_dispatch_operand() {
+    let (run, _) = differential(
+        r#"
+trait Score { fn eval(self: Self, x: Int) -> Int }
+struct Add { n: Int }
+struct Twice { n: Int }
+impl Score for Add { fn eval(self: Self, x: Int) -> Int { self.n + x } }
+impl Score for Twice { fn eval(self: Self, x: Int) -> Int { self.n + x * 2 } }
+fn make(n: Int) -> fn(Int) -> Int { fn(x: Int) { x + n } }
+fn main() effects { Console } {
+  let fs = [make(1), make(2)]
+  let ds: Array[dyn Score] = [Add { n: 3 }, Twice { n: 5 }]
+  let mut s = 0
+  for i in 0..<128 {
+    let f = fs[i & 1]
+    s += ds[i & 1].eval(f(i))
+  }
+  println(s)
+}
+"#,
+    );
+    assert!(run.counts.frame_count < 10, "{:?}", run.counts);
+    assert!(run.counts.retain_count < 10, "{:?}", run.counts);
+}
+
+#[test]
+fn indirect_leaf_overflow_keeps_its_logical_frame() {
+    let (run, _) = differential(
+        r#"
+fn make(k: Int) -> fn(Int) -> Int { fn(x: Int) { x + k } }
+fn main() effects { Console } {
+  let fs = [make(1), make(3)]
+  println(fs[0](Int.MAX))
+}
+"#,
+    );
+    assert_eq!(run.result.unwrap_err().code, "SHK-R001");
+}
+
+#[test]
+fn scalar_performs_restore_the_outer_handler() {
+    let (run, _) = differential(
+        r#"
+effect Ask(x: Int) -> Int
+fn loop_body() -> Int effects { Ask } {
+  let mut n = 0
+  for i in 0..<128 { n += Ask(i) }
+  n
+}
+fn nested() -> Int effects { Ask } {
+  Ask.handle(fn() effects { Ask } { Ask(2) }, fn(x: Int) effects { Ask } { Ask(x) + 1 })
+}
+fn main() effects { Console } {
+  let k = 3
+  let ans = Ask.handle(fn() effects { Ask } { nested() + loop_body() }, fn(x: Int) { x + k })
+  println(ans)
+}
+"#,
+    );
+    assert!(run.counts.frame_count < 12, "{:?}", run.counts);
+    assert!(run.counts.retain_count < 12, "{:?}", run.counts);
+}

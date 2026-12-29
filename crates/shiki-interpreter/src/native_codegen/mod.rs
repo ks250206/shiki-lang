@@ -1115,6 +1115,8 @@ struct Runtime {
     /// always use the original Core ID, even across the adapter boundary.
     tracked: BTreeMap<usize, FuncId>,
     vtable: BTreeMap<usize, FuncId>,
+    // An ordinary entry may also be called directly with moved owners.
+    indirect_only: Vec<bool>,
     /// The convention of each frameless function, for both sides (#610).
     direct: Vec<Option<emit::slots::DirectCall>>,
     /// One result area per activation. Off with `composite-calls`.
@@ -1265,6 +1267,11 @@ fn generate_internal<M: Module>(
             .collect(),
         tracked: BTreeMap::new(),
         vtable: BTreeMap::new(),
+        indirect_only: plan
+            .functions
+            .iter()
+            .map(|f| !f.boundaries.is_empty())
+            .collect(),
         direct: vec![],
         exclusions: vec![],
         share_results: policy.composite_calls,
@@ -1335,6 +1342,13 @@ fn generate_internal<M: Module>(
             .flat_map(|f| &f.blocks)
             .flat_map(|b| &b.instructions)
         {
+            if let Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } = i.op
+            {
+                rt.indirect_only[id.0] = false;
+            }
             if let ir::core::Op::MakeDyn { methods, .. } = &i.op {
                 for &ir::FnId(n) in methods {
                     if rt.direct[n].is_some() && !rt.vtable.contains_key(&n) {

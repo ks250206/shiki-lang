@@ -31,6 +31,7 @@ struct Slot {
   union {
     size_t len;
     int64_t payload;
+    struct EndIndex *ends; // only in Table.trie
   } u;
 };
 enum {
@@ -205,8 +206,10 @@ typedef struct {
   size_t capacity;
   uint64_t hash;   // common hash of a collision leaf
   uint32_t bitmap; // zero for leaves, otherwise one bit per child
+  U ends; // cached min/max child indices, or zero
   Slot slots[];
 } Hamt;
+typedef struct EndIndex EndIndex;
 typedef struct {
   union { Hamt *leaf; uint64_t hash; } key;
   size_t offset;
@@ -387,7 +390,7 @@ typedef struct {
   U dst, n;
   U ids[];
 } Site;
-RT_STATIC_ASSERT(offsetof(Site, ids) == 28, "Site");
+RT_STATIC_ASSERT(offsetof(Site, dst) == 20 && offsetof(Site, ids) == 28, "Site");
 
 // Parallel programs share immutable payloads only. Every worker owns its
 // slots and pins shared headers. An in-place update still requires the
@@ -758,6 +761,7 @@ static void release(Frame *f, Slot *v) {
     case PAYLOAD_TABLE:
       next = release_flat(f, (Table *)h, next);
       drop_order(((Table *)h)->order);
+      free(((Table *)h)->trie.u.ends);
       break;
     default: break; // PAYLOAD_INLINE: released with h itself
     }
