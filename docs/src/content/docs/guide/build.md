@@ -79,7 +79,7 @@ Preview 1 の明示的な `--pipeline legacy` 同梱実行系は `shiki.wasm` �
 
 ビルドが `SHK-B001` で止まるようになったときは、次の順に対応してください。
 
-1. 診断が示す位置の機能を、対応している書き方に変えます。例えば Native の `I128` は `Int` や `std.exact` の `BigInt` に、WASI Preview 1 のネットワーク呼び出しは `--target wasip2` に、50,000 式を超える巨大な配列・テーブル関数は複数関数または外部データ読み込みに分割できます。
+1. 診断に応じてコードやターゲットを変更します。例えば、WASI でネットワークを使う場合は `--target wasm` から `--target wasip2` に切り替えます。50,000 式を超える関数は、複数の関数に分割するか、大きなテーブルを外部ファイルから読み込むようにします。
 2. 配布が不要なら `shiki run` で実行します（`shiki run`、`shiki test`、`shiki prove` の挙動は変わりません）。
 3. すぐに書き換えられない場合に限り `--pipeline legacy` を付け、対応してほしい機能を [Issue](https://github.com/ks250206/shiki-lang/issues) で知らせてください。
 
@@ -139,13 +139,14 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 ネイティブビルドでは、次の基本操作も Stage 2 がそのまま変換します。結果、`Map`・`Set` の並び、診断の文面と位置はインタプリタと同じです（[ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md)）。
 
 - `Int` の `**`・`gcd`・`clamp`・`checked_*` などと、`F64` の数学関数。
-- `U8`〜`U64` と `I8`〜`I32` の範囲検査付き演算、単位付きの数と複素数の演算、`std.exact` の演算子。
+- `U8`〜`U128`、`I8`〜`I32`、`I128` の範囲検査付き演算。
+- 単位付きの数と複素数の演算、`std.exact` の演算子。
 - `cmp`・`min`・`max` と整列。利用者が実装した `Ord` にも従います。
 - `sum`・`scan`・`windows`・`chunks`・`partition`・`group_by_key` など、`Array` と `Iterator` の操作。
 - `Map.from`・`Set.from`・`EnumMap`・`Deque`・`BinaryHeap`・`SortedMap`・`SortedSet`。
 - `{:>8.2f}` のような書式指定、`panic`・`todo`・`unreachable`。
 
-`I128`・`U128`、`Simd`、`Tensor` の線形代数、`second_derivative`、`F64.stop_gradient`、`Tensor` の自動微分（`F64` スカラーおよび `Array[F64]` 入力に対する 1 階の `grad`・`value_and_grad` と 2 階の `hvp` は対応、`Tensor.stop_gradient()` は微分コールバック外で利用可）、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
+`Simd`、`Tensor` の線形代数、`second_derivative`、`F64.stop_gradient`、`Tensor` の自動微分（`F64` スカラーおよび `Array[F64]` 入力に対する 1 階の `grad`・`value_and_grad` と 2 階の `hvp` は対応、`Tensor.stop_gradient()` は微分コールバック外で利用可）、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
 
 ネイティブ AOT では、配列・構造体・列挙型・`Map` の比較を含む `assert` が失敗すると、比較式の位置に左右の値を表示します。各値は先頭 80 文字までで、続きがあるときは `...` が付きます。左右の式は左から順に 1 回ずつ評価し、失敗時だけ表示用の文字列を作ります。
 
