@@ -3031,6 +3031,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         0,
                         match code.as_str() {
                             "SHK-R001" => abi::TrapCode::Overflow,
+                            "SHK-R002" => abi::TrapCode::DivideByZero,
                             EXPLICIT_TRAP => abi::TrapCode::Explicit,
                             _ => abi::TrapCode::Contract,
                         } as i64,

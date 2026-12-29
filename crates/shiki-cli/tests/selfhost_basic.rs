@@ -321,6 +321,138 @@ fn measure_loop(dir: &Path, name: &str, source: &str) -> (String, (u64, u64, u64
 }
 
 #[test]
+fn native_word_and_pair_loops_have_constant_cost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sources = [
+        r#"fn main() effects { Console } {
+  let mut a = 123456789u64
+  for i in 0..<LIMIT {
+    let x = U64.try_from(i + 1).unwrap()
+    let y = (x * 2654435761u64) ^ (a >> 3u64)
+    a = (a + y / 7u64 + y % 7u64) & 1073741823u64
+  }
+  println(a)
+}"#,
+        r#"fn main() effects { Console } {
+  let c = Complex(-0.1, 0.3)
+  let mut z = Complex(0.0, 0.0)
+  for i in 0..<LIMIT {
+    z = z * z + c
+    if z.norm_sq() > 4.0 { break }
+  }
+  println((z.real(), z.imag()))
+}"#,
+        r#"enum Kind { A, B, C, D }
+fn main() effects { Console } {
+  let keys = [Kind.A, Kind.B, Kind.C, Kind.D]
+  let mut m: EnumMap[Kind, Int] = EnumMap.filled(0)
+  let mut s: EnumSet[Kind] = EnumSet.empty()
+  for i in 0..<LIMIT {
+    let k = keys[i & 3]
+    m = m.set(k, m.get(k) + 1)
+    m[Kind.A] = m[Kind.A] + 1
+    s = s.insert(k)
+  }
+  println((m[Kind.A], m[Kind.D], s.len()))
+}"#,
+    ];
+    for src in sources {
+        let measure = |n| {
+            let dir = tmp.path();
+            let (answer, counts) = measure_loop(dir, "loop", &src.replace("LIMIT", n));
+            let expected = interpreter(dir, "loop", &[]);
+            assert!(expected.status.success(), "{expected:?}");
+            assert_eq!(answer, text(&expected.stdout));
+            counts
+        };
+        assert_eq!(measure("16"), measure("1024"), "{src}");
+    }
+}
+
+#[test]
+fn native_word_traps_keep_the_expression_byte_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases = [
+        ("U64.MAX + 1u64", "SHK-R001"),
+        ("0u64 - 1u64", "SHK-R001"),
+        ("U64.MAX * 2u64", "SHK-R001"),
+        ("(1u64 << 32) * (1u64 << 32)", "SHK-R001"),
+        ("1u64 << 64", "SHK-R001"),
+        ("1u64 >> 64u64", "SHK-R001"),
+        ("1u64 >> U64.MAX", "SHK-R001"),
+        ("1u64 << 9223372036854775808u64", "SHK-R001"),
+        ("U64.MAX / 0u64", "SHK-R002"),
+        ("U64.MAX % 0u64", "SHK-R002"),
+        ("U64.try_from(-1).unwrap()", "SHK-R003"),
+    ];
+    let mut src = String::from(
+        "import std.cli\n// 符号なし\nasync fn main() -> Result[Unit, String] effects { Async, Console } {\n  let args = await Cli.args()?\n  let x = match args[0] {\n",
+    );
+    let mut spans = vec![];
+    for (i, (expr, _)) in cases.iter().enumerate() {
+        src.push_str(&format!("    \"{i}\" => "));
+        spans.push((src.len(), src.len() + expr.len()));
+        src.push_str(expr);
+        src.push_str(",\n");
+    }
+    src.push_str("    _ => 0u64,\n  }\n  println(x)\n  Ok(())\n}\n");
+    let dir = tmp.path();
+    fs::write(dir.join("word.shiki"), &src).unwrap();
+    let exe = build(dir, "word");
+    for (i, (expr, code)) in cases.iter().enumerate() {
+        let out = run(Command::new(&exe)
+            .current_dir(dir)
+            .arg(i.to_string())
+            .env("SHIKI_DIAGNOSTIC_FORMAT", "json"));
+        assert!(!out.status.success(), "{expr}");
+        let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["code"], *code, "{expr}: {err}");
+        assert_eq!(err["span"]["startByte"], spans[i].0, "{expr}: {err}");
+        assert_eq!(err["span"]["endByte"], spans[i].1, "{expr}: {err}");
+    }
+}
+
+#[test]
+fn native_word_order_bits_complex_and_enum_snapshots() {
+    compare_programs(&[(
+        "specialized",
+        r#"enum K { A, B }
+struct Row { word: U64 }
+fn main() effects { Console } {
+  let hi = 1u64 << 63
+  let lo = hi - 1u64
+  let top = U64.MAX
+  println((top > 0u64, hi >= lo, lo < hi, hi <= lo, hi == lo, hi != lo))
+  println((top / hi, top % hi, hi >> 63u64, hi << 1, (hi | lo).count_ones()))
+  println((U64.try_from(-5), U64.try_from(Int.MAX), top.to_string()))
+  println((Row { word: hi }, [lo, hi, top], Map.from([(hi, 1), (lo, 2)]).get(hi)))
+  println((top.wrapping_add(2u64), top.saturating_mul(2u64), hi.rotate_left(1)))
+  let a = Complex(1.0, -0.0)
+  let b = Complex(2.0, 3.0)
+  let big = Complex(1.0e300, -1.0e300)
+  let tiny = Complex(1.0e-300, 1.0e-300)
+  println((a + b, a - b, a * b, -a, b.norm_sq(), big / big, tiny / tiny))
+  let nan = F64.from_bits(9221120237041090561u64)
+  let z = Complex(nan, 2.0)
+  assert z.real().to_bits() == 9221120237041090561u64
+  assert (-z).real().to_bits() == (-nan).to_bits()
+  assert (z + b).real().to_bits() == 9221120237041090560u64
+  assert (z - b).real().to_bits() == 9221120237041090560u64
+  assert (z * b).real().to_bits() == 9221120237041090560u64
+  assert (z / b).real().to_bits() == 9221120237041090560u64
+  assert z.norm_sq().to_bits() == 9221120237041090560u64
+  println((nan.to_bits(), (z * b).real().to_bits(), z.norm_sq().to_bits(), (-a).imag().to_bits()))
+  let mut m: EnumMap[K, Int] = EnumMap { A: 1, B: 2 }
+  let alias = m
+  m = m.set(K.A, 7)
+  let middle = m
+  m[K.B] = 9
+  println((alias[K.A], alias[K.B], middle[K.A], middle[K.B], m[K.A], m[K.B]))
+}"#,
+    )]);
+}
+
+#[test]
 fn scalar_wrappers_and_unwraps_have_constant_native_cost() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

@@ -439,8 +439,15 @@ impl Data {
     }
 
     pub fn negate(&self) -> V {
-        if matches!(self.spec, Numeric::Quantity(_)) && self.nodes.is_none() {
-            return data(self.spec.clone(), vec![-self.values[0]]);
+        if self.nodes.is_none() {
+            // Like F64.neg, flip the sign bit even for a NaN payload.
+            match self.spec {
+                Numeric::Quantity(_) => return data(self.spec.clone(), vec![-self.values[0]]),
+                Numeric::Complex(_) => {
+                    return data(self.spec.clone(), vec![-self.values[0], -self.values[1]]);
+                }
+                _ => {}
+            }
         }
         self.scale("*", -1.0)
     }
@@ -541,7 +548,13 @@ impl Data {
             "/" => divide(a, b, c, d),
             _ => unreachable!(),
         };
-        Ok(data(spec, vec![re, im]))
+        // Match the scalar F64 operations in complex.shiki. Preserve the
+        // original payload on construction and projection, only canonicalize
+        // arithmetic results (including a propagated noncanonical NaN).
+        Ok(data(
+            spec,
+            vec![crate::bulk::canon_nan(re), crate::bulk::canon_nan(im)],
+        ))
     }
 
     pub fn binary(&self, op: &str, b: &Data, span: Span) -> Fallible<V> {

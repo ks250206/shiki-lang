@@ -219,6 +219,14 @@ pub(super) fn inline_intrinsic(op: Intrinsic) -> bool {
             | F64Max
             | IntShl
             | IntShr
+            | IntWrappingAdd
+            | IntWrappingSub
+            | IntWrappingMul
+            | IntUmulhi
+            | IntUdiv
+            | IntUrem
+            | IntUshr
+            | IntPopcnt
             | IntBitAnd
             | IntBitOr
             | IntBitXor
@@ -645,6 +653,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let b = &mut self.body.b;
         Some(match op {
             CharCode => x,
+            IntPopcnt => b.ins().popcnt(x),
             F64Bits => b.ins().bitcast(I64, MemFlagsData::new(), x),
             F64FromBits => b.ins().bitcast(F64, MemFlagsData::new(), x),
             F64Neg => b.ins().fneg(x),
@@ -712,6 +721,21 @@ impl<M: Module> Slots<'_, '_, M> {
                     // CLIF masks shift counts modulo the width, as in collections.c.
                     IntShl => b.ins().ishl(x, y),
                     IntShr => b.ins().sshr(x, y),
+                    IntWrappingAdd => b.ins().iadd(x, y),
+                    IntWrappingSub => b.ins().isub(x, y),
+                    IntWrappingMul => b.ins().imul(x, y),
+                    IntUmulhi => b.ins().umulhi(x, y),
+                    IntUshr => b.ins().ushr(x, y),
+                    IntUdiv | IntUrem => {
+                        let zero = b.ins().icmp_imm_s(IntCC::Equal, y, 0);
+                        let one = b.ins().iconst(I64, 1);
+                        let divisor = b.ins().select(zero, one, y);
+                        if op == IntUdiv {
+                            b.ins().udiv(x, divisor)
+                        } else {
+                            b.ins().urem(x, divisor)
+                        }
+                    }
                     IntBitAnd => b.ins().band(x, y),
                     IntBitOr => b.ins().bor(x, y),
                     IntBitXor => b.ins().bxor(x, y),

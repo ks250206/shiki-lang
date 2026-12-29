@@ -182,3 +182,36 @@ fn main() effects { Console } {
 }"#,
     );
 }
+
+#[test]
+fn masks_and_large_sets_in_the_same_program() {
+    let tags = |count| {
+        (0..count)
+            .map(|i| format!("V{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let source = format!(
+        r#"enum Word {{ {} }}
+enum Wide {{ {} }}
+fn main() effects {{ Console }} {{
+  let all: EnumSet[Word] = EnumSet.all()
+  let ends = EnumSet.single(Word.V0).insert(Word.V63)
+  let middle = all.remove(Word.V63).remove(Word.V0)
+  let extra = EnumSet.from_array([Word.V0, Word.V63, Word.V63])
+  println((all.len(), ends.len(), middle.len(), ends.contains(Word.V63), middle.contains(Word.V63)))
+  println((all.difference(middle) == ends, ends.union(middle) == all, ends == extra))
+  println((ends.intersection(middle).is_empty(), all.symmetric_difference(ends) == middle))
+  println((ends.is_subset(all), ends.is_superset(all), ends != middle))
+  let big: EnumSet[Wide] = EnumSet.all()
+  let xs = EnumSet.single(Wide.V129).insert(Wide.V64).insert(Wide.V0)
+  println((big.len(), big.difference(xs).len(), xs.to_array(), big.union(xs) == big))
+}}"#,
+        tags(64),
+        tags(130)
+    );
+    assert_eq!(
+        compare(&source),
+        "(64, 2, 62, true, false)\n(true, true, true)\n(true, true)\n(true, false, true)\n(130, 127, [V0, V64, V129], true)\n"
+    );
+}
