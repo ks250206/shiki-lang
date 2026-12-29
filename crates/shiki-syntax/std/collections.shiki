@@ -317,70 +317,117 @@ impl[T] RingBuffer[T] {
   }
 }
 
-// --- Prefix Set (Trie-like ordered prefix lookup backed by sorted words) ---
+// --- Prefix Set ---
+
+// Persistent red-black tree. Insertion copies only the search path, and
+// prefix queries can start at the lower bound instead of scanning every key.
+enum WordTree {
+  Empty,
+  Node(Bool, WordTree, String, WordTree),
+}
 
 pub struct PrefixSet {
-  words: Array[String],
+  words: WordTree,
+  size: Int,
 }
 
 pub fn prefix_set() -> PrefixSet {
-  PrefixSet { words: [] }
+  PrefixSet { words: Empty, size: 0 }
+}
+
+// A red parent and red child below a black node have four possible
+// orientations. Promote the median, keeping the black height unchanged.
+fn balance_words(red: Bool, left: WordTree, word: String, right: WordTree) -> WordTree {
+  if !red {
+    match left {
+      Node(true, Node(true, a, x, b), y, c) => return Node(true, Node(false, a, x, b), y, Node(false, c, word, right)),
+      Node(true, a, x, Node(true, b, y, c)) => return Node(true, Node(false, a, x, b), y, Node(false, c, word, right)),
+      _ => (),
+    }
+    match right {
+      Node(true, Node(true, b, y, c), z, d) => return Node(true, Node(false, left, word, b), y, Node(false, c, z, d)),
+      Node(true, b, y, Node(true, c, z, d)) => return Node(true, Node(false, left, word, b), y, Node(false, c, z, d)),
+      _ => (),
+    }
+  }
+  Node(red, left, word, right)
+}
+
+fn insert_word(tree: WordTree, word: String) -> Option[WordTree] {
+  match tree {
+    Empty => Some(Node(true, Empty, word, Empty)),
+    Node(red, left, key, right) => {
+      if word == key {
+        return None
+      }
+      if word < key {
+        Some(balance_words(red, insert_word(left, word)?, key, right))
+      } else {
+        Some(balance_words(red, left, key, insert_word(right, word)?))
+      }
+    }
+  }
 }
 
 impl PrefixSet {
-  pub fn len(self: Self) -> Int { self.words.len() }
-  pub fn is_empty(self: Self) -> Bool { self.words.is_empty() }
+  pub fn len(self: Self) -> Int { self.size }
+  pub fn is_empty(self: Self) -> Bool { self.size == 0 }
 
   pub fn insert(self: Self, word: String) -> Self {
-    let n = self.words.len()
-    let mut lo = 0
-    let mut hi = n
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] == word {
-        return self
-      }
-      if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
+    match insert_word(self.words, word) {
+      Some(Node(_, left, key, right)) => PrefixSet { words: Node(false, left, key, right), size: self.size + 1 },
+      _ => self,
     }
-    let before = self.words.slice(0, lo).unwrap_or([])
-    let after = self.words.slice(lo, n).unwrap_or([])
-    PrefixSet { words: before.push(word).concat(after) }
+  }
+
+  fn lower_bound(self: Self, word: String) -> Option[String] {
+    let mut tree = self.words
+    let mut best: Option[String] = None
+    while let Node(_, left, key, right) = tree {
+      if key < word {
+        tree = right
+      } else {
+        best = Some(key)
+        tree = left
+      }
+    }
+    best
   }
 
   pub fn contains(self: Self, word: String) -> Bool {
-    let mut lo = 0
-    let mut hi = self.words.len()
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] == word {
-        return true
-      }
-      if self.words[mid] < word { lo = mid + 1 } else { hi = mid }
-    }
-    false
+    self.lower_bound(word) == Some(word)
   }
 
   pub fn has_prefix(self: Self, prefix: String) -> Bool {
-    let mut lo = 0
-    let mut hi = self.words.len()
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
+    match self.lower_bound(prefix) {
+      Some(key) => key.starts_with(prefix),
+      None => false,
     }
-    lo < self.words.len() && self.words[lo].starts_with(prefix)
   }
 
   pub fn with_prefix(self: Self, prefix: String) -> Array[String] {
-    let mut lo = 0
-    let mut hi = self.words.len()
-    while lo < hi {
-      let mid = lo + (hi - lo) / 2
-      if self.words[mid] < prefix { lo = mid + 1 } else { hi = mid }
+    let mut out: Array[String] = []
+    let mut pending: Array[(String, WordTree)] = []
+    let mut tree = self.words
+    while true {
+      while let Node(_, left, key, right) = tree {
+        if key < prefix {
+          tree = right
+        } else {
+          pending = pending.push((key, right))
+          tree = left
+        }
+      }
+      match pending.pop() {
+        Some(((key, right), rest)) => {
+          if !key.starts_with(prefix) { break }
+          out = out.push(key)
+          pending = rest
+          tree = right
+        }
+        None => break,
+      }
     }
-    let mut i = lo
-    while i < self.words.len() && self.words[i].starts_with(prefix) {
-      i += 1
-    }
-    self.words.slice(lo, i).unwrap_or([])
+    out
   }
 }
