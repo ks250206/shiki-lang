@@ -272,6 +272,12 @@ fn order(p: &Program<Function>) -> (Vec<usize>, Vec<bool>) {
             }
         }
     }
+    components(&edges, &reverse)
+}
+
+/// DFS postorder and membership in a nontrivial SCC (including self-loops).
+pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<usize>, Vec<bool>) {
+    let n = edges.len();
     let mut done = vec![false; n];
     let mut post = Vec::with_capacity(n);
     for root in 0..n {

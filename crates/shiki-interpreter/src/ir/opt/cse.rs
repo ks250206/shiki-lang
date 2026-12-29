@@ -110,6 +110,10 @@ pub(super) fn edges_mut(exit: &mut Exit) -> Vec<&mut Edge> {
 /// keep their parameters: they own nothing, and the range analysis of loops
 /// recognizes the counter by them.
 pub(super) fn forward(f: &mut Function) {
+    forward_matching(f, heap);
+}
+
+pub(super) fn forward_matching(f: &mut Function, eligible: impl Fn(&IrTy) -> bool) -> bool {
     let mut to: HashMap<ValueId, ValueId> = HashMap::new();
     let resolve = |to: &HashMap<ValueId, ValueId>, mut v: ValueId| {
         while let Some(&next) = to.get(&v) {
@@ -121,7 +125,7 @@ pub(super) fn forward(f: &mut Function) {
         // The one value each parameter has received so far, or `None` for two.
         let mut from: HashMap<ValueId, Option<ValueId>> = HashMap::new();
         for b in &f.blocks {
-            let Some(t) = &b.terminator else { return };
+            let Some(t) = &b.terminator else { return false };
             for e in edges(&t.kind) {
                 let block = &f.blocks[e.target.0];
                 // The fields of a matched variant precede the arguments.
@@ -131,7 +135,7 @@ pub(super) fn forward(f: &mut Function) {
                 }
                 for (d, &v) in block.params[payload..].iter().zip(&e.args) {
                     let (id, v) = (resolve(&to, d.id), resolve(&to, v));
-                    if id != d.id || v == id || !heap(&d.ty) {
+                    if id != d.id || v == id || !eligible(&d.ty) {
                         continue;
                     }
                     from.entry(id)
@@ -156,7 +160,7 @@ pub(super) fn forward(f: &mut Function) {
         }
     }
     if to.is_empty() {
-        return;
+        return false;
     }
     let keep: Vec<Vec<bool>> = f
         .blocks
@@ -179,6 +183,7 @@ pub(super) fn forward(f: &mut Function) {
         }
     }
     compact_function(f);
+    true
 }
 
 /// The first value of each operation on the same operands.
