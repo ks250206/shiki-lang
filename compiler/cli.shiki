@@ -475,27 +475,16 @@ fn host_requirement(pkg: Package, tasks: Bool, tests: Bool) -> Option[resolve.Pr
     if name == "std.sync" && !tasks {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
-    let constants = pkg.stage2_reason == "" && source.contains("comptime")
-    if !constants && !generators && !streams && !(source.contains("@") && source.contains("describe")) && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    if !generators && !streams && !(source.contains("@") && source.contains("describe")) && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
     let input = lexer.lex(source)
     let mut previous = ""
     let mut signature = false
-    let mut depth = 0
     for token in input.tokens {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
       if !tests && previous == "@" && word == "describe" {
         return Some(resolve.problem("SHK-B001", at, "describe"))
-      }
-      // The host evaluates closure-bearing deferred blocks before any
-      // backend runs. Ordinary comptime blocks keep their existing route.
-      if constants {
-        if word == "{" && (previous == "comptime" || depth > 0) { depth += 1 }
-        if word == "}" && depth > 0 { depth -= 1 }
-        if word == "fn" && depth > 0 {
-          return Some(resolve.problem("SHK-B001", at, "comptime closure"))
-        }
       }
       if word == "generator" { signature = streams } else if word == "{" { signature = false }
       if signature && previous == "->" && (word == "Stream" || word == "AsyncStream") {
@@ -1756,7 +1745,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let _ = await translate_host(pkg.sources)?
       // These host passes precede Core lowering. This is not a request
       // to recheck a refused build or to bundle the legacy runner.
-      if d.message == "Simd" || d.message == "comptime closure" {
+      if d.message == "Simd" {
         let detail = sourcemap.diagnostic(d, pkg.trace_files, entry, true)
         return await service("\0native", [pipeline, json.to_string(), "false", out, emit, detail, "normalize"])
       }

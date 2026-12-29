@@ -5,6 +5,7 @@ mod affine;
 mod array;
 mod autodiff;
 mod basics;
+pub mod bigint_keys;
 mod bulk;
 pub mod c_import;
 mod check;

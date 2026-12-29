@@ -286,6 +286,8 @@ class Classification(unittest.TestCase):
         entries = nc.load_manifest(nc.MANIFEST)["examples"]
         loose = [k for k, e in entries.items() if e["outcome"] != "rejected" and not e.get("native")]
         self.assertEqual(loose, [])
+        # #993: the portable SIMD dot product builds through Native Core.
+        self.assertNotIn("guide/science.md#2f2f2f4477", entries)
         # ADR 0368: enum keys have the order of the interpreter.
         self.assertEqual([k for k in entries if k.startswith("conformance/map-set-from.shiki#")], [])
         # #835: Parse.Error and Add.Output resolve through their declared bounds.
@@ -294,7 +296,7 @@ class Classification(unittest.TestCase):
     def test_the_reviewed_number_of_gaps(self):
         """ADR 0368 lists them. Another number is a decision."""
         outcomes = Counter(e["outcome"] for e in nc.load_manifest(nc.MANIFEST)["examples"].values())
-        self.assertEqual(outcomes, {"rejected": 48})
+        self.assertEqual(outcomes, {"rejected": 47})
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]

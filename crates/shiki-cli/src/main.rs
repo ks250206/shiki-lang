@@ -3396,7 +3396,8 @@ fn load_snapshot(
     // operations must already be direct async calls (ADRs 0323 and 0328).
     let mut program = shiki_interpreter::prepare_host(program);
     numeric_methods::prepare(&mut program, sources)?;
-    shiki_interpreter::comptime_closures::fold(&mut program)?;
+    shiki_interpreter::bigint_keys::prepare(&mut program);
+    shiki_interpreter::comptime_closures::prepare(&mut program)?;
     if shiki_interpreter::simd::uses(&program) {
         let file = sources.len();
         sources.push((
@@ -3405,7 +3406,7 @@ fn load_snapshot(
         ));
         let mut snapshot = report
             .as_ref()
-            .is_some_and(|r| r.wasi)
+            .is_some_and(|r| r.wasi || r.native)
             .then(|| shiki_interpreter::simd::Snapshot::new(&sources[..file]));
         if let Some(kernels) = shiki_interpreter::simd::normalize_for_emitter(
             &mut program,
@@ -3414,7 +3415,15 @@ fn load_snapshot(
             snapshot.as_mut(),
         )? {
             if let (Some(snapshot), Some(report)) = (snapshot, report) {
-                report.simd_sources = Some(snapshot.finish(&kernels, &mut report.modules)?);
+                let files = snapshot.finish(&kernels, &mut report.modules, |file, edits| {
+                    host_source::vector_source(
+                        file,
+                        &sources[file],
+                        report.original.get(file),
+                        edits,
+                    )
+                })?;
+                report.simd_sources = Some(files);
             }
             sources[file].1 = kernels;
         }
@@ -3422,29 +3431,6 @@ fn load_snapshot(
     // Last, since it needs a program that passes the check (ADR 0377).
     shiki_interpreter::sync_api::resolve_closes(&mut program);
     Ok(program)
-}
-
-/// ADR 0440 permits a BigInt field or enum payload in a structural
-/// key. Match linked declarations, never a user's own type named BigInt.
-/// The package checker still validates every field and direct Map key.
-#[cfg(not(target_family = "wasm"))]
-fn bigint_key(program: &shiki_syntax::Program) -> bool {
-    let bigint = |ty: &shiki_syntax::Type| {
-        matches!(ty, shiki_syntax::Type::Named(n, args)
-            if n.text == "std::exact::BigInt" && args.is_empty())
-    };
-    program.impls.iter().any(|i| {
-        i.derived
-            && i.interface.as_ref().is_some_and(|n| n.text == "Hash")
-            && (program
-                .structs
-                .iter()
-                .any(|s| s.name.text == i.target.text && s.fields.iter().any(|(_, t)| bigint(t)))
-                || program.enums.iter().any(|e| {
-                    e.name.text == i.target.text
-                        && e.variants.iter().any(|(_, ts)| ts.iter().any(bigint))
-                }))
-    })
 }
 
 /// The values of `--wit` and `--world`.
@@ -3672,27 +3658,6 @@ fn execute(
         pipeline::wasip2_unsupported(cmd, &d);
         return Err(located(d));
     }
-    #[cfg(not(target_family = "wasm"))]
-    if cmd == "run"
-        && matches!(target, None | Some("interpreter"))
-        && policy_file.is_none()
-        && input.args.is_empty()
-        && !input.stdin
-        && !pipeline::use_runner()
-        && bigint_key(&program)
-    {
-        let request = match backend::package_core(&diagnostics.original, &diagnostics.modules) {
-            Ok(request) => request,
-            Err(d) => return emitted(d),
-        };
-        let ok = shiki_compiler::compiler_host::interpret_package(&request, json)
-            .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e.to_string()))?;
-        return Ok(if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
-    }
     let checked = match shiki_interpreter::check(&program) {
         Ok(checked) => checked,
         Err(first) => {
@@ -3898,6 +3863,12 @@ fn execute(
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
         && !(export && target == Some("native"))
         && (export
+            // Keep the seed's packed lowering where available. Host async
+            // handlers use the task runner on a normal native run.
+            || target == Some("native")
+                && diagnostics.simd_sources.is_some()
+                && (cmd == "build" || !program.functions.iter().any(|f| f.name.text == "main" && f.asynchronous))
+                && shiki_interpreter::ir::lower_checked_to_core(&checked).is_err()
             || target == Some("jit") && program.functions.iter().any(|f| f.generator)
             || has_numeric_imports()
                 && (target == Some("jit")
@@ -3908,7 +3879,13 @@ fn execute(
                             shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
                         )
                     }))) {
-        match backend::numeric_core(&diagnostics.original, &diagnostics.modules) {
+        match backend::numeric_core(
+            diagnostics
+                .simd_sources
+                .as_ref()
+                .unwrap_or(&diagnostics.original),
+            &diagnostics.modules,
+        ) {
             Ok(package) => Some(package),
             Err(d) => return emitted(d),
         }
@@ -4279,7 +4256,9 @@ fn execute(
                 // The WASI emitter understands the original syntax. Seed-only
                 // rewrites such as Http.post -> Http.request would change its
                 // operation names and source spans.
-                if let Some(files) = &diagnostics.simd_sources {
+                if let Some(files) = &diagnostics.simd_sources
+                    && matches!(target, None | Some("wasm" | "wasip2"))
+                {
                     files
                 } else if package || export {
                     &diagnostics.original
@@ -4314,7 +4293,7 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         let result = match compile(
             target == Some("wasip2")
-                || diagnostics.simd_sources.is_some()
+                || diagnostics.wasi && diagnostics.simd_sources.is_some()
                 || direct && sources.len() > 1
                 || matches!(target, Some("wasm") | None)
                     && backend::differentiates(&diagnostics.original),

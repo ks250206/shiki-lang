@@ -132,47 +132,56 @@ impl<'a> Snapshot<'a> {
     /// Keep the generated module separate so traps point to the same
     /// <simd> line and column as the interpreter and native backends.
     pub fn finish(
-        mut self,
+        self,
         kernels: &str,
         modules: &mut Vec<String>,
+        mut apply: impl FnMut(usize, Vec<(usize, usize, String)>) -> Fallible<String>,
     ) -> Fallible<Vec<(String, String)>> {
         let module = format!("std.{}", self.prefix);
         let mut files = self.files.to_vec();
-        for (file, (_, text)) in files.iter_mut().enumerate() {
+        let mut changes = vec![Vec::new(); files.len()];
+        for (span, value) in self.edits {
+            changes[span.file].push((span.start, span.end, value));
+        }
+        for (file, edits) in changes.iter_mut().enumerate() {
+            if edits.is_empty() {
+                continue;
+            }
+            let source = &self.files[file].1;
             let span = Span {
                 file,
                 start: 0,
-                end: text.len(),
+                end: source.len(),
             };
-            let mut source = self.take(span).ok_or_else(|| {
-                Diagnostic::new("SHK-B001", span, "unsupported SIMD source spans")
-            })?;
-            if source.contains(&self.prefix) {
+            if edits
+                .iter()
+                .any(|(_, _, value)| value.contains(&self.prefix))
+            {
                 // A module declaration must precede its imports.
-                let tokens = shiki_syntax::lex_recovering(&source).0;
+                let tokens = shiki_syntax::lex_recovering(source).0;
                 let first = tokens
                     .iter()
                     .find(|t| {
                         !matches!(
                             t.kind,
                             shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
-                        ) && t.text(&source) != ";"
+                        ) && t.text(source) != ";"
                     })
                     .ok_or_else(|| {
                         Diagnostic::new("SHK-B001", span, "missing SIMD module header")
                     })?;
-                let pos = if first.text(&source) == "module" {
+                let pos = if first.text(source) == "module" {
                     tokens
                         .iter()
                         .skip_while(|t| t.span.start < first.span.start)
-                        .find(|t| t.kind == shiki_syntax::Kind::Newline || t.text(&source) == ";")
+                        .find(|t| t.kind == shiki_syntax::Kind::Newline || t.text(source) == ";")
                         .map_or(source.len(), |t| t.span.end)
                 } else {
                     first.span.start
                 };
-                source.insert_str(pos, &format!("import {module}\n"));
+                edits.insert(0, (pos, pos, format!("import {module}\n")));
             }
-            *text = source;
+            files[file].1 = apply(file, std::mem::take(edits))?;
         }
         modules.push(module);
         files.push((SOURCE_NAME.into(), kernels.replace("\nfn ", "\npub fn ")));

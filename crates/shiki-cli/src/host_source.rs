@@ -358,6 +358,52 @@ pub fn record(path: &str, generated: &str, original: String, origin: Origin) {
     });
 }
 
+/// Apply vector edits to written source, preserving dbg! calls for the
+/// direct emitter. Its own diagnostics and traces use the same origin.
+pub fn vector_source(
+    file: usize,
+    (path, generated): &(String, String),
+    original: Option<&(String, String)>,
+    edits: Vec<(usize, usize, String)>,
+) -> shiki_syntax::Fallible<String> {
+    use shiki_syntax::{Diagnostic, Span};
+    let written = original.map_or(generated, |(_, text)| text);
+    let mut out = Rewrite::new(written);
+    let mut cursor = 0;
+    for (start, end, value) in edits {
+        let at = original_span(generated, written, Span { file, start, end });
+        if at.start < cursor || written.get(at.start..at.end).is_none() {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                at,
+                "unsupported SIMD source spans",
+            ));
+        }
+        out.copy(cursor..at.start);
+        out.replace(at.start..at.end, &value);
+        cursor = at.end;
+    }
+    out.copy(cursor..written.len());
+    let (text, origin) = out.finish();
+    record(path, &text, written.clone(), origin);
+    Ok(text)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn emitter_origin(path: &str, source: &str) -> Option<[String; 4]> {
+    WRITTEN.with_borrow(|files| {
+        let w = files.get(path)?;
+        (w.generated == source).then(|| {
+            [
+                "<origin>".into(),
+                w.origin.encode(),
+                path.to_owned(),
+                w.original.clone(),
+            ]
+        })
+    })
+}
+
 /// The source text a user wrote and the location in it of a span of the
 /// rewritten `source`. Text that no pass changed has no entry.
 pub fn written(

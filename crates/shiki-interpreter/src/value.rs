@@ -240,6 +240,8 @@ pub struct Fields {
     owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+pub(crate) const BIGINT_SLOT: &str = "@bigint:";
+
 impl Fields {
     /// Fields from names in ascending order and their values.
     pub fn from_parts(names: Arc<[String]>, values: Vec<Value>) -> Self {
@@ -321,6 +323,23 @@ impl Fields {
         &self,
     ) -> std::iter::Zip<std::slice::Iter<'_, String>, std::slice::Iter<'_, Value>> {
         self.names.iter().zip(self.values.iter())
+    }
+
+    pub(crate) fn written(&self) -> impl Iterator<Item = (&str, &Value)> {
+        // Only compiler storage for BigInt keys needs a new sort order.
+        // Ordinary records keep their allocation-free, sorted iterator.
+        let mut entries = Vec::new();
+        if self.names.first().is_some_and(|n| n.starts_with('@')) {
+            entries.extend(
+                self.iter()
+                    .map(|(n, v)| (n.strip_prefix(BIGINT_SLOT).unwrap_or(n), v)),
+            );
+            entries.sort_unstable_by_key(|(n, _)| *n);
+        }
+        self.iter()
+            .skip(entries.len())
+            .map(|(n, v)| (n.as_str(), v))
+            .chain(entries)
     }
 
     pub fn iter_mut(
@@ -1599,12 +1618,7 @@ impl Value {
                 Ok(())
             }
             // Exact numbers print as numbers: 12345, 3/4, 12.34.
-            // Core qualifies the module with dots. Its text facade has
-            // the same canonical field as the seed, unlike packed BigInt.
-            Self::Record(name, fields, _)
-                if exact_kind(name).is_some()
-                    || name.as_ref() == "std.exact::BigInt" && fields.contains_key("canonical") =>
-            {
+            Self::Record(name, fields, _) if exact_kind(name).is_some() => {
                 f.write_str(exact_text(fields))
             }
             Self::Record(name, fields, _)
@@ -1717,7 +1731,7 @@ impl Value {
                     return f.write_str(")");
                 }
                 write!(f, "{name} {{ ")?;
-                for (i, (key, value)) in fields.iter().enumerate() {
+                for (i, (key, value)) in fields.written().enumerate() {
                     if i != 0 {
                         f.write_str(", ")?;
                     }

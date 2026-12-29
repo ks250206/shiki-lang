@@ -161,6 +161,7 @@ fn run(path: &Path, target: &str) -> std::process::Output {
 fn every_lane_type_agrees_on_every_target_that_lowers_it() {
     let dir = tempdir().unwrap();
     let path = write(dir.path(), "full.shiki", FULL);
+    build_and_run(&path, FULL_OUTPUT.as_bytes());
     for target in ["interpreter", "native", "wasm", "js"] {
         let out = run(&path, target);
         assert!(out.status.success(), "{target}: {out:?}");
@@ -574,6 +575,7 @@ fn main() effects { Console } {
 }
 "#,
     );
+    build_and_run(&path, b"9221120237041090560\n");
     for target in ["interpreter", "native"] {
         let out = run(&path, target);
         assert!(out.status.success(), "{target}: {out:?}");
@@ -607,14 +609,18 @@ fn main() effects { Console } {
 }
 "#,
     );
-    let expected = b"[4, 6, 8, 10]\n15\n";
+    build_and_run(&source, b"[4, 6, 8, 10]\n15\n");
+}
+
+fn build_and_run(source: &Path, expected: &[u8]) {
+    let dir = tempdir().unwrap();
     for target in ["native", "wasm", "wasip2"] {
         let artifact = dir.path().join(format!("output-{target}"));
         let trace = dir.path().join(format!("{target}.json"));
         let out = shiki_command()
             .env("SHIKI_PIPELINE_TRACE", &trace)
             .args(["build", "--target", target])
-            .arg(&source)
+            .arg(source)
             .arg("-o")
             .arg(&artifact)
             .output()
@@ -625,12 +631,88 @@ fn main() effects { Console } {
         let out = if target == "native" {
             Command::new(&artifact).output().unwrap()
         } else {
-            let run = run(&source, target);
+            let run = run(source, target);
             assert!(run.status.success(), "{target}: {run:?}");
             assert_eq!(run.stdout, expected);
             Command::new("wasmtime").arg(&artifact).output().unwrap()
         };
         assert!(out.status.success(), "{target}: {out:?}");
         assert_eq!(out.stdout, expected, "{target}");
+    }
+}
+
+#[test]
+fn fixed_and_narrow_lane_extrema_build() {
+    let dir = tempdir().unwrap();
+    let source = write(
+        dir.path(),
+        "extrema.shiki",
+        r#"fn main() effects { Console } {
+  let f: Simd[F32, 2] = Simd.splat(1.5f32)
+  let i: Simd[I32, 2] = Simd.load([-4i32, 3i32], 0)
+  println((f.max(f).reduce_min(), i.abs().reduce_max(), i.min(i).reduce_min()))
+}
+"#,
+    );
+    build_and_run(&source, b"(1.5, 4, -4)\n");
+}
+
+#[test]
+fn simd_and_comptime_closures_share_the_host_checker() {
+    let dir = tempdir().unwrap();
+    let source = write(
+        dir.path(),
+        "combined.shiki",
+        r#"fn main() effects { Console } {
+  let a = comptime { [1, 2].iter().map(fn(x: Int) { x * 2 }).collect() }
+  let v: Simd[Int, 2] = Simd.load(a, 0)
+  println(v)
+}
+"#,
+    );
+    let out = run(&source, "interpreter");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"[2, 4]\n");
+}
+
+#[test]
+fn wasi_vectors_keep_written_sites_and_debug_labels() {
+    let dir = tempdir().unwrap();
+    for (text, site) in [
+        (
+            "fn main() effects { Console } {\n  let v: Simd[Int, 2] = Simd.splat(3)\n  let idx = 2\n\n  println(v[idx])\n}\n",
+            ":5:13:",
+        ),
+        (
+            "fn main() effects { Console } {\n  let v: Simd[Int, 2] = Simd.splat(3); let idx = 2;                              println(v[idx])\n}\n",
+            ":2:92:",
+        ),
+    ] {
+        let source = write(dir.path(), "bounds.shiki", text);
+        for target in ["wasm", "wasip2"] {
+            let out = run(&source, target);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains(&format!("{site} error[SHK-R007]")),
+                "{target}: {out:?}"
+            );
+        }
+    }
+    let source = write(
+        dir.path(),
+        "debug.shiki",
+        r#"fn main() effects { Console } {
+  let v: Simd[Int, 2] = Simd.splat(3)
+  println(dbg!(v[0]))
+}
+"#,
+    );
+    for target in ["wasm", "wasip2"] {
+        let out = run(&source, target);
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("debug.shiki:3] v[0] = 3"),
+            "{target}: {out:?}"
+        );
     }
 }

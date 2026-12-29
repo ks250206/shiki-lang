@@ -4,10 +4,18 @@ use crate::{Checked, Hole, Ty, parallel, types::ModuleLayout};
 use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Function, Program, Span, Statement};
 
 pub fn check(program: &Program) -> Fallible<Checked<'_>> {
-    // Diagnostics come in source order, also across the two checks.
+    let mut checked = check_types(program)?;
+    crate::comptime_closures::evaluate(&mut checked)?;
+    Ok(checked)
+}
+
+// The SIMD typing view contains stubs. Evaluate deferred closure calls
+// only once the real kernels have replaced them.
+pub(crate) fn check_types(program: &Program) -> Fallible<Checked<'_>> {
     let checked = match crate::check::check(program) {
         Ok(checked) => checked,
-        error => crate::c_import::verify(program, ModuleLayout::ByFile, error)?,
+        error => crate::c_import::verify(program, ModuleLayout::ByFile, error)
+            .map_err(|d| crate::comptime_closures::diagnostic(program, d))?,
     };
     if let Some(error) = checked.extra_errors().into_iter().next() {
         return Err(error);
@@ -29,7 +37,10 @@ pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
 }
 
 fn seed_errors(program: &Program) -> Vec<Diagnostic> {
-    let mut errors = crate::check::diagnostics(program);
+    let mut errors: Vec<_> = crate::check::diagnostics(program)
+        .into_iter()
+        .map(|d| crate::comptime_closures::diagnostic(program, d))
+        .collect();
     errors.extend(crate::c_import::declaration_errors(program));
     errors.sort_by_key(|d| d.span);
     errors

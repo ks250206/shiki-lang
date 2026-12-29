@@ -1819,30 +1819,140 @@ fn invalid_generator_result_suggests_iterator_on_every_backend() {
 }
 
 #[test]
-fn failed_constants_never_run() {
-    for (body, error) in [
+fn failed_host_constants_never_run() {
+    for (body, seed_error, stage_error) in [
         (
             "println(\"side\"); [1].iter().map(fn(x: Int) { x }).collect()",
+            "SHK-C001",
             "SHK-C001",
         ),
         (
             "[1].iter().map(fn(x: Int) effects { Console } { println(x); x }).collect()",
+            // Stage 2 checks the callback effect before the host handles comptime.
             "SHK-C001",
+            "SHK-E001",
         ),
         (
             "[1].iter().map(fn(x: Int) { x + local }).collect()",
+            "SHK-C001",
             "SHK-C001",
         ),
         (
             "[1].iter().map(fn(x: Int) { 1 / (x - 1) }).collect()",
             "SHK-C003",
+            "SHK-C003",
         ),
     ] {
-        portable_rejection(
-            &format!(
-                "fn main() effects {{ Console }} {{ let local = 1; println(\"before\"); let a = comptime {{ {body} }}; println(a) }}"
-            ),
-            error,
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "fn main() effects {{ Console }} {{ let local = 1; println(\"before\"); let a = comptime {{ {body} }}; println(a) }}"
+        );
+        fs::write(dir.path().join("main.shiki"), &source).unwrap();
+        let verify = |out: Output, error: &str| {
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && String::from_utf8_lossy(&out.stderr).contains(error),
+                "{source}: {out:?}"
+            );
+        };
+        verify(run_stage0(dir.path(), &["run", "main.shiki"]), seed_error);
+        if let Some(stage) = stage2_bin() {
+            verify(
+                run_stage2(dir.path(), &stage, &["run", "main.shiki"]),
+                stage_error,
+            );
+        }
+    }
+}
+
+#[test]
+fn bigint_keys_keep_exact_arithmetic_and_interpreter_options() {
+    let source = r#"import std.exact as ex
+type B = ex.BigInt
+@derive(Hash)
+struct BigKey { a: Int, n: B }
+struct Plain { n: Int }
+fn main() effects { Console } {
+  let a = ex.bigint("-000123").unwrap()
+  let b = ex.bigint_from_int(3)
+  let k = BigKey { a: 0, n: a }
+  let p = Plain { n: 2 }
+  println((k.hash(), p.n, k.n))
+  println((k.n + b, a * b, a - b, a / b, a % b))
+  println((a.pow(2), a.gcd(b), a.abs(), a.to_int(), a.abs().isqrt()))
+  println((ex.decimal("oops").is_err(), ex.rational("2/4").unwrap() == ex.rational("1/2").unwrap()))
+  let m: Map[BigKey, Int] = Map.new().insert(k, 9)
+  println(m.get(BigKey { n: ex.bigint_from_int(-123), a: 0 }))
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    fs::write(dir.path().join("policy.json"), r#"{"clock":false}"#).unwrap();
+    let expected = b"(-3872610751194015049, 2, -123)\n(-120, -369, -126, -41, 0)\n(Ok(15129), Ok(3), 123, Some(-123), Ok(11))\n(true, true)\nSome(9)\n";
+    for args in [
+        &["run", "main.shiki"][..],
+        &["run", "--pipeline", "legacy", "main.shiki"],
+        &["run", "main.shiki", "--", "ARG"],
+        &["run", "--stdin", "main.shiki"],
+        &["run", "--policy", "policy.json", "main.shiki"],
+    ] {
+        let verify = |out: Output| {
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(out.stdout, expected, "{args:?}");
+        };
+        verify(run_stage0(dir.path(), args));
+        if let Some(stage) = stage2_bin() {
+            verify(run_stage2(dir.path(), &stage, args));
+        }
+    }
+}
+
+#[test]
+fn comptime_preserves_empty_collection_and_loop_types() {
+    portable_program(
+        r#"fn main() effects { Console } {
+  let a = comptime { [1].iter().filter(fn(x: Int) { x > 5 }).collect() }
+  let b = comptime { let mut s = 0; for x in [1, 2].iter().map(fn(x: Int) { x }).collect() { s += x }; s }
+  println((a, b))
+}
+"#,
+        "([], 3)\n",
+    );
+}
+
+#[test]
+fn comptime_closures_keep_stage2_syntax() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"const K: Int = 3
+enum Color { Red, Blue }
+newtype Id = Int
+fn add(x: Int, y: Int = 2) -> Int { x + y }
+fn get(v: Option[Int]) -> Option[Int] { Some(v? + K) }
+fn main() effects { Console } {
+  let a = comptime { [1, 2].iter().map(fn(x: Int) { x * 2 }).collect() }
+  let i: I32 = 7
+  let u: U64 = 11
+  println((a, get(Some(add(K))), Color.Red, Id(9).value(), i, u))
+}
+"#,
+    )
+    .unwrap();
+    let check = run_stage2(dir.path(), &stage, &["check", "main.shiki"]);
+    assert!(check.status.success(), "{check:?}");
+    for target in ["jit", "native", "wasm-gc", "wasm", "wasip2", "js"] {
+        let out = run_stage2(
+            dir.path(),
+            &stage,
+            &["run", "--target", target, "main.shiki"],
+        );
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            out.stdout, b"([2, 4], Some(8), Red, 9, 7, 11)\n",
+            "{target}"
         );
     }
 }
