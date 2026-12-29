@@ -197,11 +197,12 @@ fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
     });
 }
 
-const PURE: [&str; 13] = [
+const PURE: [&str; 14] = [
     "codecs",
     "json-codec",
     "csv",
     "csv-text-stream",
+    "csv_reader",
     "serde-parse-json",
     "defaults_json",
     "untagged_budget_json",

@@ -26,6 +26,55 @@ fn run_ok(src: &str, target: Option<&str>) -> String {
 }
 
 #[test]
+fn wasmgc_repeated_xml_and_large_ini_sections() {
+    // The WasmGC closure table holds 65,536 environments. Exercise both
+    // short XML paths, a large section and repeated saves in one guest.
+    let src = r#"import std.xml
+import std.ini
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut n = 0
+  for _ in 0..<140000 {
+    n += xml.escape("a<b").len()
+    assert xml.escape("plain text") == "plain text"
+    assert xml.unescape("a&lt;b") == "a<b"
+  }
+  println(n)
+  let mut lines: Array[String] = []
+  for i in 0..<28000 {
+    lines = lines.push("k" + i.to_string() + "=v")
+  }
+  let doc = ini.parse(lines.join("\n"))?
+  let entries = doc.section("").unwrap()
+  assert entries[0].0 == "k0" && entries[27999].0 == "k27999"
+  println(entries.len())
+  let small = ini.parse(lines.slice(0, 50).unwrap().join("\n"))?
+  let mut bytes = 0
+  for _ in 0..<2000 { bytes += small.to_string().byte_len() }
+  println(bytes)
+  Ok(())
+}
+"#;
+    assert_eq!(run_ok(src, Some("wasm-gc")), "840000\n28000\n778000\n");
+}
+
+#[test]
+fn webformat_does_not_export_scanner_helpers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.shiki");
+    for call in [r#"utf8("a")"#, "slice([97], 0, 1)", r#"spans("a", [97])"#] {
+        let source = format!("import std.webformat\nfn main() {{ let _ = webformat.{call} }}");
+        fs::write(&path, source).unwrap();
+        let out = cli(&["check", path.to_str().unwrap()]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("SHK-N001"),
+            "{call}: {error}"
+        );
+    }
+}
+
+#[test]
 fn otp_sha512_rfc6238_vectors_and_uri_364() {
     let src = r#"
 import std.bytes

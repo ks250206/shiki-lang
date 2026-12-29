@@ -772,13 +772,41 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             &[("Bytes.", "native_text.")],
             "",
         ),
-        "std.http" | "std.url" => {
-            static HTTP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let slot = if key == "std.url" { &URL } else { &HTTP };
-            slot.get_or_init(|| {
-                let forms = [("WebFormat.", "webformat.")];
-                patched(key, "import std.webformat\n", &forms, "")
+        "std.http" => patched!(
+            key,
+            "import std.webformat\n",
+            &[("WebFormat.", "webformat.")],
+            ""
+        ),
+        "std.url" => patched!(
+            key,
+            "import std.webformat\nimport std.bytes as native_text\n",
+            &[
+                ("WebFormat.", "webformat."),
+                ("Bytes.utf8(", "native_text.utf8("),
+                ("Bytes.from_utf8(", "native_text.from_utf8("),
+            ],
+            "",
+        ),
+        // Keep the dependency-free Bytes namespace in the interpreter.
+        // Native Core needs the byte provider for these two primitives.
+        "std.xml" | "std.ini" | "std.expr" | "std.markdown" => {
+            type Slot = std::sync::OnceLock<String>;
+            static SOURCES: [Slot; 4] = [const { Slot::new() }; 4];
+            let slot = ["std.xml", "std.ini", "std.expr", "std.markdown"]
+                .iter()
+                .position(|name| *name == key)
+                .unwrap();
+            SOURCES[slot].get_or_init(|| {
+                patched(
+                    key,
+                    "import std.bytes as native_text\n",
+                    &[
+                        ("Bytes.utf8(", "native_text.utf8("),
+                        ("Bytes.from_utf8(", "native_text.from_utf8("),
+                    ],
+                    "",
+                )
             })
         }
         "std.octets" => {
@@ -3010,14 +3038,17 @@ mod tests {
         "std.eis",
         "std.email",
         "std.exact",
+        "std.expr",
         "std.hash",
         "std.hdf5",
         "std.html",
         "std.http",
         "std.ident",
         "std.image",
+        "std.ini",
         "std.io",
         "std.linalg",
+        "std.markdown",
         "std.ml",
         "std.nanoid",
         "std.net",
@@ -3043,6 +3074,7 @@ mod tests {
         "std.uuid",
         "std.web",
         "std.webformat",
+        "std.xml",
         "std.zarr",
     ];
 
