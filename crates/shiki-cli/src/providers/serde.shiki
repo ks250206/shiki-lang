@@ -539,12 +539,16 @@ fn escape_error(text: String, p: Int, end: Int, rem: Int) -> (Int, Int, String) 
   }
 }
 
-// The byte after a string with escapes, and its value: `start` is after the
-// quote and `first` at a backslash.
+// Return the packed reader state after the closing quote and the decoded
+// value. With rem = 0 the state is just the byte offset for the Value parser.
+// `start` is after the opening quote and `first` at a backslash.
 fn j_escaped(c: JsonCursor, rem: Int, start: Int, first: Int) -> Result[(Int, String), (Int, Int, String)] {
   let text = c.text
   let end = c.end
   let mut out = raw_text(text, start, first)
+  // Accumulate at most four escapes per piece. Only longer strings need
+  // an array, and each piece is copied a bounded number of times.
+  let mut pieces: Option[Array[String]] = None
   let mut left = 4
   let mut p = first
   loop {
@@ -575,55 +579,17 @@ fn j_escaped(c: JsonCursor, rem: Int, start: Int, first: Int) -> Result[(Int, St
     }
     let b = raw_byte(text, p)
     if b == 34 {
-      return Ok((p + 1, out))
+      if let Some(xs) = pieces { out = xs.push(out).join("") }
+      return Ok((rem * ONE + p + 1, out))
     }
     if b != 92 {
       return Err((p + 1, rem, "unescaped control character"))
     }
     left -= 1
     if left == 0 {
-      return j_escaped_parts(text, p, end, rem, out)
-    }
-  }
-}
-
-// Only a fifth escape needs a parts array. From here on, copy each
-// remaining span once and join the pieces in a single pass.
-fn j_escaped_parts(text: String, first: Int, end: Int, rem: Int, prefix: String) -> Result[(Int, String), (Int, Int, String)] {
-  let mut parts = [prefix]
-  let mut p = first
-  loop {
-    p += 1
-    if p >= end {
-      return Err((p, rem, "unexpected end of input"))
-    }
-    // The next piece may start with the escaped character itself.
-    let mut from = p
-    let mut scan = p + 1
-    let k = escape_index(raw_byte(text, p))
-    if k < 0 {
-      let found = unicode_value(text, p, end)
-      match Char.from_int(found >> 25) {
-        Some(ch) if found >= 0 => { parts = parts.push(ch.to_string()) },
-        _ => return Err(escape_error(text, p, end, rem)),
-      }
-      from = found & POS
-      scan = from
-    } else if k < 5 {
-      parts = parts.push(raw_text(CONTROLS, k, k + 1))
-      from = scan
-    }
-    p = plain_run(text, scan, end)
-    if p > from { parts = parts.push(raw_text(text, from, p)) }
-    if p >= end {
-      return Err((p, rem, "unexpected end of input"))
-    }
-    let b = raw_byte(text, p)
-    if b == 34 {
-      return Ok((p + 1, parts.join("")))
-    }
-    if b != 92 {
-      return Err((p + 1, rem, "unescaped control character"))
+      pieces = Some(match pieces { None => [out], Some(xs) => xs.push(out) })
+      out = ""
+      left = 4
     }
   }
 }
@@ -640,7 +606,7 @@ fn j_quoted_raw(c: JsonCursor) -> Result[(JsonCursor, String), (Int, Int, String
   }
   if b == 92 {
     let (after, s) = j_escaped(c, c.remaining, c.pos, stop)?
-    return Ok((JsonCursor { pos: after, ..c }, s))
+    return Ok((JsonCursor { pos: after & POS, ..c }, s))
   }
   Err((stop + 1, c.remaining, "unescaped control character"))
 }
@@ -1120,8 +1086,7 @@ fn jx_string(c: JsonCursor, st: Int) -> Result[(Int, String), (Int, Int, String)
   if start < c.end && raw_byte(c.text, start) == 34 {
     let stop = plain_run(c.text, start + 1, c.end)
     if stop < c.end && raw_byte(c.text, stop) == 92 {
-      let (after, s) = j_escaped(c, next >> 25, start + 1, stop)?
-      return Ok((next - start + after, s))
+      return j_escaped(c, next >> 25, start + 1, stop)
     }
   }
   jx_quoted(c, next)
