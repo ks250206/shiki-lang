@@ -148,7 +148,9 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 Native と JIT では、`F64`、`Array[F64]`、F64 と F32 のテンソル、それらを含むタプルと構造体に `grad`・`value_and_grad`・`hvp` を使えます。1 階微分の入れ子は 2 階まで扱えます。`F64.second_derivative` と、スカラーおよびテンソルの `stop_gradient()` にも対応します。テンソルの要素ごとの四則演算、`sum`、`matmul` などは、スカラー演算ごとにテープに記録します。大きな行列の積ではテープの上限に達することがあります。
 
-`Simd`、テンソルの行列分解・連立一次方程式の求解・行ごとの集約・`softmax`、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
+Native と `shiki run --target jit` では、F32 と F64 のテンソルの行列分解、`solve`、`least_squares` に対応しています。これらのメソッドを呼ぶテストは `shiki test` で実行してください。
+
+`Simd`、テンソルの行ごとの集約・`softmax`、テスト用のハンドラには対応していません。ドキュメントのどの例が動かないかは、理由とともに [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) に記録しています。
 
 ネイティブ AOT では、配列・構造体・列挙型・`Map` の比較を含む `assert` が失敗すると、比較式の位置に左右の値を表示します。各値は先頭 80 文字までで、続きがあるときは `...` が付きます。左右の式は左から順に 1 回ずつ評価し、失敗時だけ表示用の文字列を作ります。
 

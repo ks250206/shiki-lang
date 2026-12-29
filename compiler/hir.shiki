@@ -546,7 +546,7 @@ fn generated_codec_in_exact_disables_host_bigints() {
 
 @test
 fn structured_hir_ids_and_ops() {
-  let src = "effect Ask() -> Int\ntrait Show { fn show(self: Self) -> String }\n@ghost fn g() -> Int { 0 }\nfn f() -> Int effects { Ask } { Ask() }\n"
+  let src = "effect Ask() -> Int\ntrait Show { fn show(self: Self) -> String }\nghost fn g() -> Int { 0 }\nfn f() -> Int effects { Ask } { Ask() }\n"
   let g = resolve.globals(resolve.load([("@", src)]).unwrap()).unwrap()
   let c = infer.check(g).unwrap()
   let p = package(c, false).unwrap()

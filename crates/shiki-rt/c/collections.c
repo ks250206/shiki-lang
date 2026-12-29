@@ -1051,7 +1051,8 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
   size_t axes[8] = {0};
   if (kind == TENSOR_MATMUL || kind == TENSOR_TRANSPOSE)
     tensor_axes((const char *)(intptr_t)a.word, axes);
-  int narrow = name[8] == '3', packed = !f->chunk->tape;
+  int format = tensor_format(name);
+  int narrow = format == REAL_F32, packed = !f->chunk->tape;
   int tracked = 0, nonfinite = 0;
   Header *h = allocate(f, count, packed ? (narrow ? 4 : 8) : sizeof(Slot));
   if (!h) return report(ctx, s, 7, "allocation failed");
@@ -1097,6 +1098,8 @@ static U ad_tensor(Context *ctx, Frame *f, const Site *s, U kind,
       if (op && ad_math(ctx, f, s, op, x, y, &z)) goto failed;
     }
     if (narrow) z.word = (int64_t)fmBits((double)dense_single(ad_float(z)));
+    else if (format == REAL_F16 || format == REAL_BF16)
+      z.word = (int64_t)fmBits(round_half(ad_float(z), format));
     if (packed) write_real(h, i, z.word);
     else {
       h->fields[i] = z;

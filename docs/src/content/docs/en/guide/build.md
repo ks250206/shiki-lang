@@ -218,7 +218,9 @@ In native builds, Stage 2 also compiles these basic operations. Results, the ord
 
 Native and JIT support `grad`, `value_and_grad` and `hvp` on `F64`, `Array[F64]`, F64 and F32 tensors, and tuples and records of these types. You can nest first derivatives up to second order, call `F64.second_derivative`, and use `stop_gradient()` on scalars and tensors. Tensor operations such as elementwise arithmetic, `sum` and `matmul` record individual scalar operations. Large matrix products can reach the gradient tape limit.
 
-`Simd`, tensor decompositions, linear solves, row reductions, `softmax` and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+Native and `shiki run --target jit` support matrix factorizations, `solve` and `least_squares` on F32 and F64 tensors. Use `shiki test` for tests that call these methods.
+
+`Simd`, row reductions, `softmax` and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 

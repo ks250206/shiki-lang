@@ -214,6 +214,9 @@ fn main() effects { Console } {
   let row = Tensor[F16, 1, 3]([2048.0, 1.0, 1.0])
   println(row.matmul(Tensor[F16, 3, 1]([1.0, 1.0, 1.0])))
   println(b.matmul(b.transpose()).data())
+  // These operations share the AD kernel even without a tape.
+  println((a.exp().data(), b.tanh().data()))
+  println(b.add_bias(Tensor[BF16, 2]([0.1, 0.2])).data())
   let nan = 0.0 / 0.0
   let x = Tensor[F16, 6]([-0.0, 2.98023223876953125e-8, 5.960464477539063e-8, 65504.0, 65520.0, nan])
   let y = Tensor[BF16, 5]([-0.0, 4.591774807899561e-41, 9.183549615799121e-41, -4e38, nan])
