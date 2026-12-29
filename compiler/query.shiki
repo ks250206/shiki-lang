@@ -2070,7 +2070,19 @@ fn collect_lint_warnings(
         continue
       }
       if imp.names.is_empty() {
-        let used = is_token_used(imp.alias.text) || used_modules.contains(md.aliases.get(imp.alias.text).unwrap_or(imp.path))
+        let path = md.aliases.get(imp.alias.text).unwrap_or(imp.path)
+        let mut used = is_token_used(imp.alias.text) || used_modules.contains(path)
+        if !used && !used_traits.is_empty() {
+          if let Some(index) = resolve.module_by_path(checked.g, path) {
+            // Selections name the declaring module, even through a re-export.
+            for (name, home) in checked.g.modules[index].reexports.iter() {
+              if used_traits.contains(home + "." + name) {
+                used = true
+                break
+              }
+            }
+          }
+        }
         if !used {
           let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, imp.alias.span))
           if let Some(span) = span_opt {

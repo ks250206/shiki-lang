@@ -2743,6 +2743,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       arity(st, n, 1, args.len())?
       let (next, source) = expr(st, args[0])?
       let source = res(next, source)
+      if types.has_var(source) {
+        return Err(fail(next, n.span, "SHK-T003", "cannot infer the type converted by " + interface + "; add a type annotation"))
+      }
       let result = if fallible { Ty.TyResult(target, Ty.TyString) } else { target }
       if resolve.builtin_conversion(source, target, fallible) {
         return Ok((next, result))
@@ -3345,7 +3348,13 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   }
   let st = define(st, loc(st, n.span), sig.decl)
   let (st, ty, actuals) = explicit_call(st, Name { text: key, ..n }, sig, written)?
-  let st = match provider { Some(c) => promised(st, n.span, c, target, n.text, actuals), None => st }
+  let st = match provider {
+    Some(c) => {
+      let st = uses_trait(st, n.span, Some(c.info), c.info.interface, resolve.trait_arguments(c), target)
+      promised(st, n.span, c, target, n.text, actuals)
+    },
+    None => st,
+  }
   let (st, result) = declared_call(adopted(st, ty, hint), e, n, sig, None, ty, args, actuals)?
   let proto = sig.function.signature
   for b in bounds_of(proto) {
@@ -3537,6 +3546,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
                 if let Some(info) = resolve.implementers(st.g, q, name).iter().find(fn(info: resolve.ImplInfo) { resolve.method_of(st.g, info, n.text) == Some(sig) }) {
                   let c = resolve.Choice { info, values: actuals[0..<info.generics.len()], open: false }
                   let target = types.substitute(info.receiver, info.generics, c.values)
+                  next = uses_trait(next, n.span, Some(info), name, resolve.trait_arguments(c), target)
                   next = promised(owed(next, n.span, c, target), n.span, c, target, n.text, actuals)
                 }
                 return apply(next, n, ty, args, true)
@@ -8721,12 +8731,6 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int], tables: Array[Tables]
   st.within = None
   for md in g.modules {
     for r in md.program.structs {
-      // Preserve the ownership diagnostics of Stage 2-only wrappers
-      // (ADR 0409) before rejecting their nominal base.
-      if r.affine && r.fields.len() == 1 && r.fields[0].name.text == "@inner" {
-        let f = g.records.get(md.prefix + r.name.text).unwrap().fields[0]
-        resolve.newtype_base(g, f.ty, f.decl)?
-      }
       if r.invariants.is_empty() { continue }
       let mut values: Map[String, comptime.Constant] = Map.new()
       for field in r.fields {

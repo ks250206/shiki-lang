@@ -108,6 +108,21 @@ fn conversions_and_no_alloc() {
             "SHK-T007",
         );
     }
+    for (call, interface) in [
+        ("Int.from(None.unwrap())", "From"),
+        ("U8.try_from([])", "TryFrom"),
+    ] {
+        let error = check(
+            dir,
+            &stage,
+            &format!("fn main() {{ let _ = {call} }}"),
+            "SHK-T003",
+        );
+        assert!(
+            error.contains(&format!("cannot infer the type converted by {interface}")),
+            "{error}"
+        );
+    }
     let mut src = String::from(
         "fn main() { let _ = U8.try_from(1); let _ = Int.try_from(2u64); let _ = U8.try_from(9i16); let _ = String.from('a') }\n",
     );
@@ -200,6 +215,30 @@ fn finite_records_and_newtypes() {
     check(
         dir,
         &stage,
+        "struct Pair { x: Int, y: Int }\nnewtype WrappedPair = Pair",
+        "SHK-T002",
+    );
+    check(
+        dir,
+        &stage,
+        r#"struct Conn { id: Int }
+affine newtype Session = Conn
+linear newtype Handle = Conn
+fn main() effects { Console } {
+  let session = Session(Conn { id: 20 })
+  let handle = Handle(Conn { id: 22 })
+  println(session.value().id + handle.value().id)
+}
+"#,
+        "",
+    );
+    assert_eq!(
+        success(run_stage2(dir, &stage, &["run", "main.shiki"])),
+        "42\n"
+    );
+    check(
+        dir,
+        &stage,
         "newtype A = Int\nnewtype B = (Int, String)\nnewtype C = Option[A]\nnewtype D = Array[A]",
         "",
     );
@@ -255,6 +294,13 @@ fn pipe_arguments_and_evaluation_order() {
     let Some(stage) = stage2_bin() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
+    let error = check(
+        dir,
+        &stage,
+        "fn f(a: Int, b: Int) -> Int { a + b }\nfn main() { let _ = 5 |> f(a: _, b: _) }",
+        "SHK-P001",
+    );
+    assert!(error.contains("can appear at most once"), "{error}");
     check(
         dir,
         &stage,
@@ -331,14 +377,27 @@ fn trait_imports_survive_lint_fix() {
         r#"module ext
 import model.{Item}
 pub trait Score { fn score(self: Self) -> Int }
+pub trait Mk { fn zero() -> Self }
+impl Mk for Item { fn zero() -> Self { Item { n: 0 } } }
 pub trait Unused { fn unused(self: Self) -> Int }
 impl Score for Item { fn score(self: Self) -> Int { self.n } }
 "#,
     )
     .unwrap();
-    for import in ["import ext.{Score}", "import ext"] {
+    fs::write(
+        dir.join("facade.shiki"),
+        "module facade\npub import ext.{Score}\n",
+    )
+    .unwrap();
+    let score = "Item { n: 42 }.score()";
+    for (import, call) in [
+        ("import ext.{Score}", score),
+        ("import ext", score),
+        ("import facade", score),
+        ("import ext.{Mk}", "Item.zero().n"),
+    ] {
         let src = format!(
-            "import model.{{Item}}\n{import}\nfn main() effects {{ Console }} {{ println(Item {{ n: 42 }}.score()) }}\n"
+            "import model.{{Item}}\n{import}\nfn main() effects {{ Console }} {{ println({call}) }}\n"
         );
         check(dir, &stage, &src, "");
         for args in [
@@ -349,8 +408,8 @@ impl Score for Item { fn score(self: Self) -> Int { self.n } }
             assert_eq!(fs::read_to_string(dir.join("main.shiki")).unwrap(), src);
         }
     }
-    // The only direct use of numbers is the operator. The factory
-    // supplies the operands without spelling their type at the call.
+    // Keep the direct import of the selected Add impl's module even
+    // though factory already imports it transitively.
     fs::write(
         dir.join("numbers.shiki"),
         r#"module numbers
@@ -377,7 +436,7 @@ impl Add for N {
     assert!(
         diagnostics.contains("SHK-W005")
             && diagnostics.contains("Unused")
-            && !diagnostics.contains("unused import Score"),
+            && !diagnostics.contains("unused import ext.Score"),
         "{diagnostics}"
     );
 }
