@@ -291,6 +291,96 @@ fn updates_in_place_linear_maps_cells() {
     run_updates_in_place(moves::compare_linear_second_half);
 }
 
+// #954 and #972. Compare the observable bits (including signed zero)
+// against the evaluator, and bound dispatch separately from printing.
+#[test]
+fn scalar_cells_and_float_intrinsics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = dir.join("stage1.exe");
+    stage1::build(&stage);
+    let edges = r#"fn main() effects { State, Console } {
+  let xs = [0.0, -0.0, 5.0e-324, -5.0e-324, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0,
+    0.49999999999999994, -0.49999999999999994, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5,
+    4503599627370495.0, 4503599627370495.5, 4503599627370496.0, 4503599627370497.0,
+    -4503599627370495.0, -4503599627370495.5, -4503599627370496.0, -4503599627370497.0]
+  let f = Cell.new(0.0)
+  for x in xs {
+    f.set(x)
+    let y = f.get()
+    println((y.to_bits(), y.is_finite(), y.is_infinite(), y.floor().to_bits(), y.ceil().to_bits(), y.trunc().to_bits(), y.round().to_bits()))
+    for z in [0.0, -0.0, 1.0, 0.0 / 0.0] {
+      println((y.min(z).to_bits(), y.max(z).to_bits(), z.min(y).to_bits(), z.max(y).to_bits()))
+    }
+  }
+  f.set(F64.from_bits(9221120237041090561u64))
+  println(f.get().to_bits())
+  f.set(f.get() + 1.0)
+  println(f.get().to_bits())
+  let flag = Cell.new(false)
+  let ch = Cell.new('a')
+  let text = Cell.new("abc")
+  let list = Cell.new([1, 2])
+  flag.set(!flag.get())
+  ch.set('式')
+  text.set(text.get() + "!")
+  list.set(list.get().push(3))
+  println((flag.get(), ch.get(), text.get(), list.get()))
+}
+"#;
+    let hot = r#"fn main() effects { State, Console } {
+  let acc = Cell.new(0)
+  let f = Cell.new(0.0)
+  let flag = Cell.new(false)
+  let ch = Cell.new('a')
+  for i in 0..<1024 {
+    let x = i.to_f64() + 0.5
+    f.set(x.floor().min(x.ceil()) + x.trunc().max(x.round()))
+    flag.set(f.get().is_finite() && !x.is_infinite())
+    ch.set(if flag.get() { 'a' } else { 'b' })
+    if ch.get() == 'a' { acc.set(acc.get() + 1) }
+  }
+  println(acc.get())
+}
+"#;
+    for (source, check_ops) in [(edges, false), (hot, true)] {
+        fs::write(dir.join("case.shiki"), source).unwrap();
+        let expected = ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env("SHIKI_FRONTEND", "stage0")
+            .args(["run", "case.shiki", "--pipeline", "legacy"]));
+        ok(Command::new(&stage).current_dir(dir).args([
+            "build",
+            "case.shiki",
+            "--target",
+            "native",
+            "--release",
+            "-o",
+            "case.exe",
+        ]));
+        let actual = ok(Command::new(dir.join("case.exe")).env("SHIKI_NATIVE_COUNTS", "full"));
+        assert_eq!(actual.stdout, expected.stdout);
+        let log = String::from_utf8(actual.stderr).unwrap();
+        let count = |key: &str| {
+            log.split_whitespace()
+                .find_map(|s| s.strip_prefix(key))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(count("alloc_count="), count("free_count="), "{log}");
+        if check_ops {
+            assert!(count("opcode_count=") < 32, "{log}");
+        }
+        let jit = ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env("SHIKI_STAGE2_BIN", &stage)
+            .env_remove("SHIKI_FRONTEND")
+            .args(["run", "case.shiki", "--target", "jit", "--pipeline", "core"]));
+        assert_eq!(jit.stdout, expected.stdout);
+    }
+}
+
 #[test]
 fn bootstrap() {
     let tmp = tempfile::tempdir().unwrap();

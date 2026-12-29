@@ -170,7 +170,42 @@ static U section(Context *ctx, Frame *parent, const Site *call, int64_t *result,
     shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
     return status;
 }
-const Kernel shiki_program_functions[] = {coroutine, section};
+// A synchronous wait may poll a child on this very thread. Force a
+// spill in the outer poll and make sure neither segment is aliased.
+static U nested(Context *ctx, Frame *parent, const Site *call, int64_t *result, Counts *counts) {
+    (void)call; (void)result;
+    if (parent->slots[2].word) {
+        const Site wide = {.imm = 8192};
+        Frame *spill = shiki_rt_frame(ctx, parent, NULL, counts, &wide);
+        assert(spill && spill->chunk != parent->chunk);
+        Task child = {.closure = {.kind = CLOSURE, .word = 2}};
+        uint64_t wake;
+        assert(task_poll(&child, 8, 0, 0, &wake) == SHIKI_TASK_VALUE);
+        assert(parent->slots[2].word == 1 && poll_chunks != parent->chunk);
+        assert(poll_chunks != spill->chunk);
+        shiki_rt_finish(spill, parent, NULL, NULL, UINT32_MAX, 0);
+    }
+    parent->slots[3] = (Slot){.kind = INTEGER};
+    return 0;
+}
+const Kernel shiki_program_functions[] = {coroutine, section, nested};
+
+static void poll_reuse(void) {
+    Counts counts = {0};
+    Context ctx = {.user = &counts};
+    assert(task_open(&ctx));
+    Task t = {.closure = {.kind = CLOSURE, .word = 2}};
+    uint64_t wake;
+    assert(task_poll(&t, 7, 1, 0, &wake) == SHIKI_TASK_VALUE);
+    assert(t.counts.chunk_count == 2); // root and spill
+    assert(poll_chunks && !poll_chunks->used && poll_chunks->next && !poll_chunks->next->next);
+    for (int i = 0; i < 100; ++i)
+        assert(task_poll(&t, 7, 0, 0, &wake) == SHIKI_TASK_VALUE);
+    assert(t.counts.chunk_count == 2 && t.counts.chunk_reuse_count == 100);
+    task_finish(NULL);
+    assert(!poll_chunks);
+    counting = 0;
+}
 
 static Task task(void) {
     cleanups = dropped = 0;
@@ -498,6 +533,7 @@ static void sharing(void) {
 
 int main(void) {
     assert(host_start(0, NULL));
+    poll_reuse();
     cancellation();
     sections();
     resumed_section();

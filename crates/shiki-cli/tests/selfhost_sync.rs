@@ -226,6 +226,58 @@ fn sanitizer(dir: &Path) -> Option<PathBuf> {
     runs.then_some(wrapper)
 }
 
+// #933 and #995. Both repeated ready awaits and suspended channel
+// operations reuse poll frames. The receiver keeps a cell across awaits.
+#[test]
+fn poll_chunks_follow_concurrency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("polls.shiki"),
+        r#"async fn send(c: Channel[Int]) -> Result[Unit, String] effects { Async } {
+  for i in 0..<512 { await Channel.send(c, i)? }
+  await Channel.close(c)
+}
+async fn drain(c: Channel[Int]) -> Result[Int, String] effects { Async, State } {
+  let sum = Cell.new(0)
+  while true {
+    match await Channel.recv(c)? {
+      Some(x) => sum.set(sum.get() + x),
+      None => break,
+    }
+  }
+  Ok(sum.get())
+}
+async fn main() -> Result[Unit, String] effects { Async, State, Console } {
+  let m = await Mutex.new(0)?
+  let a = await Atomic.new(0)?
+  for _ in 0..<256 {
+    let _ = await Mutex.with(m, fn(v: Int) -> (Int, Int) { (v + 1, v) })?
+    let _ = await Atomic.fetch_add(a, 1)?
+  }
+  let c = await Channel.new[Int](16)?
+  let (sent, sum) = await Task.zip(send(c), drain(c))
+  sent?
+  println((sum?, await Atomic.load(a)?))
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    build(dir, "polls", "polls.exe", None);
+    for workers in [1, 4] {
+        let mut cmd = Command::new(dir.join("polls.exe"));
+        cmd.env("SHIKI_ASYNC_WORKERS", workers.to_string())
+            .env("SHIKI_NATIVE_COUNTS", "full");
+        let out = finish(cmd);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out.stdout), "(130816, 256)\n");
+        let log = text(&out.stderr);
+        balanced("polls", &log);
+        assert!(count(&log, "chunk_count") < 16, "{log}");
+    }
+}
+
 #[test]
 fn programs_match_the_interpreter_for_any_worker_count() {
     let tmp = tempfile::tempdir().unwrap();

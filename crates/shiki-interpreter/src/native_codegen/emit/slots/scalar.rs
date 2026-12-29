@@ -195,7 +195,7 @@ pub(super) fn narrow(
     words
 }
 
-fn inline_intrinsic(op: Intrinsic) -> bool {
+pub(super) fn inline_intrinsic(op: Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(
         op,
@@ -209,6 +209,14 @@ fn inline_intrinsic(op: Intrinsic) -> bool {
             | F64ToF32
             | F64ToInt
             | F64IsNan
+            | F64IsFinite
+            | F64IsInfinite
+            | F64Floor
+            | F64Ceil
+            | F64Trunc
+            | F64Round
+            | F64Min
+            | F64Max
             | IntShl
             | IntShr
             | IntBitAnd
@@ -623,7 +631,8 @@ impl<M: Module> Slots<'_, '_, M> {
         if !self.regs.contains_key(&first) {
             return None;
         }
-        let x = if arithmetic(op) {
+        // Classification ignores the sign and payload of arithmetic NaNs.
+        let x = if arithmetic(op) || matches!(op, F64IsFinite | F64IsInfinite) {
             self.raw(first)
         } else {
             self.read(first)
@@ -636,6 +645,49 @@ impl<M: Module> Slots<'_, '_, M> {
             F64Neg => b.ins().fneg(x),
             F64Abs => b.ins().fabs(x),
             F64Sqrt => b.ins().sqrt(x),
+            F64IsFinite | F64IsInfinite => {
+                let bits = b.ins().bitcast(I64, MemFlagsData::new(), x);
+                let exponent = f64::INFINITY.to_bits() as i64;
+                let (mask, cc) = if op == F64IsFinite {
+                    (exponent, IntCC::NotEqual)
+                } else {
+                    (i64::MAX, IntCC::Equal)
+                };
+                let masked = b.ins().band_imm_s(bits, mask);
+                let bit = b.ins().icmp_imm_s(cc, masked, exponent);
+                b.ins().uextend(I64, bit)
+            }
+            F64Floor => b.ins().floor(x),
+            F64Ceil => b.ins().ceil(x),
+            F64Trunc => b.ins().trunc(x),
+            F64Round => {
+                // As in WasmGC, compare the exact fraction before adding.
+                // nearest ties to even, and x + 0.5 can round up below a tie.
+                let whole = b.ins().trunc(x);
+                let fraction = b.ins().fsub(x, whole);
+                let magnitude = b.ins().fabs(fraction);
+                let half = b.ins().f64const(Ieee64::with_bits(0.5f64.to_bits()));
+                let away = b.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, half);
+                let one = b.ins().f64const(Ieee64::with_bits(1.0f64.to_bits()));
+                let step = b.ins().fcopysign(one, x);
+                let rounded = b.ins().fadd(whole, step);
+                b.ins().select(away, rounded, whole)
+            }
+            F64Min | F64Max => {
+                // Select the receiver on ties (including opposite zeros)
+                // and the other operand if the receiver is NaN.
+                let y = self.read(rest[0]);
+                let b = &mut self.body.b;
+                let cc = if op == F64Min {
+                    FloatCC::LessThan
+                } else {
+                    FloatCC::GreaterThan
+                };
+                let better = b.ins().fcmp(cc, y, x);
+                let nan = b.ins().fcmp(FloatCC::Unordered, x, x);
+                let choose_y = b.ins().bor(nan, better);
+                b.ins().select(choose_y, y, x)
+            }
             IntToF64 => b.ins().fcvt_from_sint(F64, x),
             // Like runtime opcode 62, round once to binary32 and observe
             // canonical NaNs through the deferred arithmetic path.
@@ -879,6 +931,62 @@ impl<M: Module> Slots<'_, '_, M> {
                 .collect()
         };
         rows.iter().map(|(&id, row)| (id, fields(row))).collect()
+    }
+
+    // Cell is a one-Slot record, never packed. Keep the ordinary Slot
+    // plan on both paths, including the last use of the cell handle.
+    pub(super) fn scalar_cell(
+        &mut self,
+        site: Value,
+        op: usize,
+        cell: ValueId,
+        payload: ValueId,
+        dst: ValueId,
+    ) -> Value {
+        let flags = MemFlagsData::trusted();
+        let b = &mut self.body.b;
+        let slow = b.create_block();
+        let done = b.create_block();
+        let status = b.append_block_param(done, I32);
+        // Even though Cell is !Send, use the runtime lock for task
+        // programs once workers exist. Never race a whole-Slot take.
+        if let Some(flag) = self.body.rt.worker_flag {
+            let global = self.body.m.declare_data_in_func(flag, b.func);
+            let addr = b.ins().symbol_value(I64, global);
+            let started = b.ins().atomic_load(I32, flags, addr);
+            let serial = b.create_block();
+            b.ins().brif(started, slow, &[], serial, &[]);
+            b.switch_to_block(serial);
+        }
+        let owner = self.load(cell, OWNER, I64);
+        let b = &mut self.body.b;
+        // A failed update leaves the field empty. Only the runtime can
+        // diagnose a read or restore the entire Slot on a subsequent set.
+        let empty = b.ins().load(I32, flags, owner, shiki_rt::layout::H_TAG);
+        let ready = b.create_block();
+        b.ins().brif(empty, slow, &[], ready, &[]);
+        b.switch_to_block(ready);
+        let field = b.ins().load(I64, flags, owner, FIELDS);
+        let word = if op == 256 {
+            b.ins().load(I64, flags, field, 0)
+        } else {
+            let value = self.read(payload);
+            let b = &mut self.body.b;
+            b.ins().store(flags, value, field, 0);
+            b.ins().iconst(I64, 0)
+        };
+        let out = self.address(dst);
+        let b = &mut self.body.b;
+        let kind = b.ins().iconst(I32, self.regs[&dst].kind);
+        b.ins().store(flags, word, out, 0);
+        b.ins().store(flags, kind, out, KIND);
+        let ok = b.ins().iconst(I32, 0);
+        b.ins().jump(done, &[ok.into()]);
+        b.switch_to_block(slow);
+        let code = self.operation(site, op);
+        self.body.b.ins().jump(done, &[code.into()]);
+        self.body.b.switch_to_block(done);
+        status
     }
 
     fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
