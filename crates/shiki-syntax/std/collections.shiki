@@ -319,115 +319,42 @@ impl[T] RingBuffer[T] {
 
 // --- Prefix Set ---
 
-// Persistent red-black tree. Insertion copies only the search path, and
-// prefix queries can start at the lower bound instead of scanning every key.
-enum WordTree {
-  Empty,
-  Node(Bool, WordTree, String, WordTree),
-}
-
+@derive(Eq)
 pub struct PrefixSet {
-  words: WordTree,
-  size: Int,
+  words: SortedSet[String],
 }
 
 pub fn prefix_set() -> PrefixSet {
-  PrefixSet { words: Empty, size: 0 }
-}
-
-// A red parent and red child below a black node have four possible
-// orientations. Promote the median, keeping the black height unchanged.
-fn balance_words(red: Bool, left: WordTree, word: String, right: WordTree) -> WordTree {
-  if !red {
-    match left {
-      Node(true, Node(true, a, x, b), y, c) => return Node(true, Node(false, a, x, b), y, Node(false, c, word, right)),
-      Node(true, a, x, Node(true, b, y, c)) => return Node(true, Node(false, a, x, b), y, Node(false, c, word, right)),
-      _ => (),
-    }
-    match right {
-      Node(true, Node(true, b, y, c), z, d) => return Node(true, Node(false, left, word, b), y, Node(false, c, z, d)),
-      Node(true, b, y, Node(true, c, z, d)) => return Node(true, Node(false, left, word, b), y, Node(false, c, z, d)),
-      _ => (),
-    }
-  }
-  Node(red, left, word, right)
-}
-
-fn insert_word(tree: WordTree, word: String) -> Option[WordTree] {
-  match tree {
-    Empty => Some(Node(true, Empty, word, Empty)),
-    Node(red, left, key, right) => {
-      if word == key {
-        return None
-      }
-      if word < key {
-        Some(balance_words(red, insert_word(left, word)?, key, right))
-      } else {
-        Some(balance_words(red, left, key, insert_word(right, word)?))
-      }
-    }
-  }
+  PrefixSet { words: SortedSet.new() }
 }
 
 impl PrefixSet {
-  pub fn len(self: Self) -> Int { self.size }
-  pub fn is_empty(self: Self) -> Bool { self.size == 0 }
+  pub fn len(self: Self) -> Int { self.words.len() }
+  pub fn is_empty(self: Self) -> Bool { self.words.is_empty() }
 
   pub fn insert(self: Self, word: String) -> Self {
-    match insert_word(self.words, word) {
-      Some(Node(_, left, key, right)) => PrefixSet { words: Node(false, left, key, right), size: self.size + 1 },
-      _ => self,
-    }
-  }
-
-  fn lower_bound(self: Self, word: String) -> Option[String] {
-    let mut tree = self.words
-    let mut best: Option[String] = None
-    while let Node(_, left, key, right) = tree {
-      if key < word {
-        tree = right
-      } else {
-        best = Some(key)
-        tree = left
-      }
-    }
-    best
+    // Move the set out so a uniquely owned update can reuse its storage.
+    let PrefixSet { words } = self
+    let mut words = words
+    words = words.insert(word)
+    PrefixSet { words }
   }
 
   pub fn contains(self: Self, word: String) -> Bool {
-    self.lower_bound(word) == Some(word)
+    self.words.contains(word)
+  }
+
+  // Prefix matches form a contiguous run. Use the set's actual maximum
+  // rather than a sentinel character that could also occur in a word.
+  fn matching(self: Self, prefix: String) -> Iterator[String] {
+    self.words.range_inclusive(prefix, self.words.max().unwrap_or(prefix)).take_while(fn(word: String) { word.starts_with(prefix) })
   }
 
   pub fn has_prefix(self: Self, prefix: String) -> Bool {
-    match self.lower_bound(prefix) {
-      Some(key) => key.starts_with(prefix),
-      None => false,
-    }
+    if prefix.is_empty() { !self.is_empty() } else { self.matching(prefix).first().is_some() }
   }
 
   pub fn with_prefix(self: Self, prefix: String) -> Array[String] {
-    let mut out: Array[String] = []
-    let mut pending: Array[(String, WordTree)] = []
-    let mut tree = self.words
-    while true {
-      while let Node(_, left, key, right) = tree {
-        if key < prefix {
-          tree = right
-        } else {
-          pending = pending.push((key, right))
-          tree = left
-        }
-      }
-      match pending.pop() {
-        Some(((key, right), rest)) => {
-          if !key.starts_with(prefix) { break }
-          out = out.push(key)
-          pending = rest
-          tree = right
-        }
-        None => break,
-      }
-    }
-    out
+    if prefix.is_empty() { self.words.to_array() } else { self.matching(prefix).collect() }
   }
 }

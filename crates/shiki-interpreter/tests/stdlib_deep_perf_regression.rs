@@ -1217,7 +1217,7 @@ fn main() {
 }
 
 #[test]
-fn prefix_set_balancing_order_and_snapshots() {
+fn prefix_set_order_and_snapshots() {
     verify(
         r#"
 import std.collections as col
@@ -1249,6 +1249,69 @@ fn main() {
 }
 
 #[test]
+fn prefix_set_equality_is_independent_of_insertion_order() {
+    verify(
+        r#"
+import std.collections as col
+
+@derive(Eq)
+struct Wrapper { words: col.PrefixSet }
+
+fn main() {
+  let empty = col.prefix_set()
+  let ab = empty.insert("a").insert("b")
+  let ba = empty.insert("b").insert("a")
+  assert ab == ba
+  assert Wrapper { words: ab } == Wrapper { words: ba }
+  let keys = ["", "a", "猫", "猫咪"]
+  let expected = ab.insert("猫").insert("猫咪")
+  let all = empty.insert("").insert("a").insert("猫").insert("猫咪")
+  assert all != expected
+  for a in keys {
+    for b in keys {
+      if a == b { continue }
+      for c in keys {
+        if c == a || c == b { continue }
+        for d in keys {
+          if d == a || d == b || d == c { continue }
+          let words = empty.insert(a).insert(b).insert(c).insert(d).insert(a)
+          assert words == all
+          assert Wrapper { words: words } == Wrapper { words: all }
+          assert words.with_prefix("") == keys
+          assert words.with_prefix("猫") == ["猫", "猫咪"]
+        }
+      }
+    }
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn prefix_set_enumerates_large_sorted_inputs() {
+    verify(
+        r#"
+import std.collections as col
+
+fn main() {
+  let mut words = col.prefix_set()
+  assert words.with_prefix("absent") == []
+  for i in 0..<8000 {
+    words = words.insert("key" + i.to_string().pad_start(4, "0"))
+    if i == 1999 || i == 7999 {
+      let all = words.with_prefix("")
+      assert all.len() == i + 1
+      assert all[0] == "key0000" && all[i] == "key" + i.to_string()
+      assert !words.has_prefix("z") && words.with_prefix("z") == []
+    }
+  }
+}
+"#,
+    );
+}
+
+#[test]
 fn slugify_preserves_every_accent_mapping() {
     verify(
         r#"
@@ -1269,6 +1332,31 @@ fn main() {
   assert text.slugify("HTTPResponseCode 温度センサー") == "http-response-code-温度センサー"
   assert text.slugify("A...simple_HTTPServer!!") == "a-simple-http-server"
   assert text.slugify("Straße Cafe\u{301} Æsir") == "strasse-cafe-aesir"
+}
+"#,
+    );
+}
+
+#[test]
+fn mime_large_quoted_ranges_and_escaped_delimiters() {
+    verify(
+        r#"
+import std.mime
+
+fn main() {
+  // The backslash escapes the separator that split the two pieces.
+  let m = mime.parse("a/b;x=\"猫\\;a;b\\\"c\\\\d\";y=\"e\"").unwrap()
+  assert m.param("x") == Some("猫;a;b\"c\\d")
+  assert m.param("y") == Some("e")
+  let candidate = "a/b;x=\"猫,a,b\""
+  assert mime.negotiate("a/b;x=\"猫\\,a,b\", text/*;q=.5", ["text/plain", candidate]).unwrap() == Some(candidate)
+  assert mime.parse("a/b;x=\"a\\;").unwrap_err() == "unterminated quoted string in media type"
+  assert mime.parse("a/b;x=\"a;\\").unwrap_err() == "unterminated escape in quoted string"
+  assert mime.parse("text/plain;x=\"\";\"=\";z=v").unwrap_err() == "unterminated quoted parameter value"
+  let escaped = "a/b;x=\"" + "\\x".repeat(2000) + "\""
+  assert mime.parse(escaped).unwrap().param("x") == Some("x".repeat(2000))
+  let accept = "text/plain;x=\"e\"" + ",a/b".repeat(16384)
+  assert mime.negotiate(accept, ["a/b"]).unwrap() == Some("a/b")
 }
 "#,
     );

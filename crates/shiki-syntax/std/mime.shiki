@@ -28,27 +28,39 @@ pub struct MediaType {
 }
 
 fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
+  let delimiter = sep.to_string()
+  let pieces = s.split(delimiter)
   if !s.contains("\"") {
-    return Ok(s.split(sep.to_string()))
+    return Ok(pieces)
   }
+
+  // Split once, then rejoin only the runs separated inside a quoted
+  // string. Repeated substrings of s would rescan its entire UTF-8 prefix.
   let mut parts: Array[String] = []
   let mut start = 0
   let mut quoted = false
   let mut escaped = false
-  let mut i = 0
-  // substring uses character offsets, including for non-ASCII quoted text.
-  for c in s.chars() {
-    if escaped {
-      escaped = false
-    } else if quoted && c == '\\' {
-      escaped = true
-    } else if c == '"' {
-      quoted = !quoted
-    } else if !quoted && c == sep {
-      parts = parts.push(s.substring(start, i).unwrap())
-      start = i + 1
+  for i in 0..<pieces.len() {
+    let piece = pieces[i]
+    if quoted || piece.contains("\"") {
+      for c in piece.chars() {
+        if escaped {
+          escaped = false
+        } else if quoted && c == '\\' {
+          escaped = true
+        } else if c == '"' {
+          quoted = !quoted
+        }
+      }
     }
-    i += 1
+    if !quoted {
+      let part = if start == i { piece } else { pieces.slice(start, i + 1).unwrap().join(delimiter) }
+      parts = parts.push(part)
+      start = i + 1
+    } else if i + 1 < pieces.len() {
+      // A trailing backslash escapes the delimiter, not the next piece.
+      escaped = false
+    }
   }
   if escaped {
     return Err("unterminated escape in quoted string")
@@ -56,7 +68,7 @@ fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
   if quoted {
     return Err("unterminated quoted string in media type")
   }
-  Ok(parts.push(s.substring(start, i).unwrap()))
+  Ok(parts)
 }
 
 fn unquote_param(raw: String) -> Result[String, String] {
@@ -67,28 +79,32 @@ fn unquote_param(raw: String) -> Result[String, String] {
     }
     return Ok(t)
   }
+  let n = t.len()
+  if n >= 2 && t.ends_with("\"") && !t.contains("\\") {
+    let body = t.substring(1, n - 1).unwrap()
+    if !body.contains("\"") {
+      return Ok(body)
+    }
+  }
+  // Scan once, including the closing quote. A malformed parameter name
+  // can leave the value unbalanced even when the whole header is balanced.
   let mut chunks: Array[String] = []
-  let mut start = 1
   let mut escaped = false
   let mut i = 0
   for c in t.chars() {
-    if i == 0 || escaped {
-      escaped = false
-    } else if c == '"' {
-      if i != t.len() - 1 {
+    i += 1
+    if i == 1 { continue }
+    if !escaped && c == '\\' {
+      escaped = true
+    } else if !escaped && c == '"' {
+      if i != n {
         return Err("unexpected characters after closing quote in media type parameter")
       }
-      let tail = t.substring(start, i).unwrap()
-      if chunks.is_empty() {
-        return Ok(tail)
-      }
-      return Ok(chunks.push(tail).join(""))
-    } else if c == '\\' {
-      chunks = chunks.push(t.substring(start, i).unwrap())
-      start = i + 1
-      escaped = true
+      return Ok(chunks.join(""))
+    } else {
+      chunks = chunks.push(c.to_string())
+      escaped = false
     }
-    i += 1
   }
   if escaped {
     return Err("unterminated escape in quoted parameter")
