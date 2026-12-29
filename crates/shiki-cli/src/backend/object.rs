@@ -80,10 +80,13 @@ pub(super) fn emit(
     let object = match specialized {
         Some(core) => {
             native_codegen::verified_object(core, |frames, sites| table(sources, frames, sites))
+                .map(|bytes| (bytes, native_codegen::sequence_defines(core.program())))
         }
-        None => native_codegen::object(checked, |frames, sites| table(sources, frames, sites)),
+        None => native_codegen::object_with_runtime(checked, |frames, sites| {
+            table(sources, frames, sites)
+        }),
     };
-    let bytes = match object {
+    let (bytes, mut prefix) = match object {
         Ok(bytes) => bytes,
         Err(Error::Unsupported(u)) => return Ok(Err(u)),
         Err(e) => return Err(err(format!("native object: {e:?}"))),
@@ -97,11 +100,12 @@ pub(super) fn emit(
             feature: "native host operations require Stage 2",
         }));
     }
+    prefix.push_str(checked.main_runtime_prefix());
     publish(
         Program::Seed {
             bytes,
             parallel: imports.parallel,
-            prefix: checked.main_runtime_prefix(),
+            prefix,
         },
         output_name()?,
         output,
@@ -144,7 +148,7 @@ pub(super) enum Program<'a> {
     Seed {
         bytes: Vec<u8>,
         parallel: bool,
-        prefix: &'static str,
+        prefix: String,
     },
     Package {
         request: &'a str,
@@ -201,10 +205,9 @@ pub(super) fn publish(
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
         let mut archives = vec![];
-        let rt = if let Some(prefix) = seed {
-            let mut prefix = prefix.to_owned();
+        let rt = if let Some(mut prefix) = seed {
             if parallel {
-                prefix.push_str("#define SHIKI_PARALLEL 1\n");
+                prefix.insert_str(0, "#define SHIKI_PARALLEL 1\n");
             }
             runtime(dir.path(), &cc, &prefix, bench)?
         } else {

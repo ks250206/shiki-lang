@@ -125,7 +125,9 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 `--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は NaN のビット列だけです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
 
-行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）など未対応の演算は、該当箇所を示す `SHK-B001` になります。`--target wasm` でも自動的なインタプリタ同梱は行いません（移行用に同梱が必要な場合のみ `--pipeline legacy` を明示してください。`SHK-B007` の非推奨警告が出ます）。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
+Wasm の 3 ターゲットでは `inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`（薄い特異値分解）も使えます。Native と `shiki run --target jit` では `F32`・`F64` のテンソルでこの 6 メソッドと `solve`・`least_squares` を使えます。`shiki test --target jit` は別のコンパイル経路を使うため、この 8 メソッドには未対応です。これらを呼ぶテストは `shiki test` で実行してください。
+
+`Tensor.to_csv` など未対応の演算は、該当箇所を示す `SHK-B001` になります。`--target wasm` でも自動的なインタプリタ同梱は行いません（移行用に同梱が必要な場合のみ `--pipeline legacy` を明示してください。`SHK-B007` の非推奨警告が出ます）。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
 
 ## Wasm の標準ライブラリ
 
@@ -311,6 +313,8 @@ Wasm でほかの実行方法と異なるのは次の点です。
 `Random.bytes` と `Uuid.v4` は `shiki:entropy` を使います。CLI ではポリシーファイルの `{"random":true}` で許可します。許可を省略するか `false` にすると、呼び出し時に `Err("permission denied: Random.bytes")` または `Err("permission denied: Uuid.v4")` が返ります。`Random.bytes` は個数を検査する前に権限を確認します。ブラウザーや Fetch ハンドラーでは権限として `{ async: true, entropy: true }` を渡してください。埋め込み先が `entropy` を許可しない場合は、インスタンス化の前に `SHK-B002` で停止します。既定で有効な `shiki:random` は決定論的な疑似乱数専用です。正規化には既定で有効な `shiki:unicode` を通じて実行環境の Unicode 版を使います。
 
 Unix 時刻をミリ秒で読むには `await Clock.now_millis()?`、経過時間を測るには `await Clock.monotonic_nanos()?` を使い、`Async` と `Clock` を宣言します。CLI は既定で時計の読み取りを許可します。`--policy FILE` を指定する場合は `{"clock":true}` が必要です。`shiki policy check main.shiki --target wasm-gc --policy FILE` で事前に検証できます。
+
+ブラウザーや Worker 向けに配布するには、`shiki wasm-gc-bundle app.wasm -o bundle` を実行します。CLI は `app.wasm` のインポートに応じて `host.mjs` に含める処理を選びます。`host.mjs` と `main.wasm` は同じバンドルのものを組み合わせてください。ゲストを変更したら、バンドルを再生成してディレクトリごと配布します。
 
 Node.js やブラウザーでは `host.mjs` から `instantiate` を読み込み、非同期のエントリには `async`、時計の読み取りには `clock` を許可します。次の例では任意の `AbortController` を `controller` としています。
 

@@ -1040,13 +1040,10 @@ pub fn array_zip[T, U](xs: Array[T], ys: Array[U]) -> Array[(T, U)] {
 }
 
 pub fn array_unique[T](xs: Array[T]) -> Array[T] {
-  let mut seen: WgSet[T] = WgSet { root: WgEmpty }
+  // Value equality merges signed zeros and keeps each NaN distinct, even in composite keys.
   let mut out: Array[T] = []
   for x in xs {
-    if !set_contains(seen, x) {
-      seen = set_insert(seen, x)
-      out = out.push(x)
-    }
+    if !array_contains(out, x) { out = out.push(x) }
   }
   out
 }

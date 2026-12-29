@@ -3,23 +3,16 @@
   "conformance/autodiff-parity.shiki#9af9c1471e": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "the text of a Tensor of F16",
+   "reason": "Tensor.to_csv",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core text of a value which holds a function, U64 or F16"
-  },
-  "conformance/bits.shiki#6f64a31206": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
+   "diagnostic": "SHK-B001 unsupported Core method to_csv"
   },
   "conformance/fixed-width-operator-bounds.shiki#c44e9f1231": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
+   "reason": "missing type for the generic function total used as a value",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
+   "diagnostic": "SHK-B001 unsupported Core missing type"
   },
   "conformance/format-extensions.shiki#78394b1b8a": {
    "status": "assigned_issue",
@@ -28,13 +21,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core format template"
   },
-  "conformance/generic-codecs.shiki#4ec8ea5e8a": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "generic JSON encoding of an EnumSet",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic Json.encode"
-  },
   "conformance/generic-traits.shiki#67bcca3481": {
    "status": "assigned_issue",
    "issue": "#882",
@@ -42,19 +28,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method fold"
   },
-  "conformance/json-serde.shiki#f46cd5e487": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "JSON encoding of a record containing an EnumSet",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core EnumSet[Perm]"
-  },
   "conformance/lossless-conversions.shiki#60aa8d575e": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
+   "reason": "lossless conversion from F32 to F64 with F64.from",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
+   "diagnostic": "SHK-B001 unsupported Core call F64@from"
   },
   "conformance/phase0-ergonomics.shiki#8cb2f30847": {
    "status": "assigned_issue",
@@ -63,26 +42,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core call Console.capture"
   },
-  "conformance/std-api-additions.shiki#b877e4d363": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
-  },
   "conformance/std-linalg-dense.shiki#86fc8f604e": {
    "status": "assigned_issue",
    "issue": "#882",
    "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core call Linear.solve"
-  },
-  "conformance/struct-grad.shiki#afe4e3123b": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "gradients of a callback with Tensor operations",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: tensor operation in AD callback"
   },
   "conformance/task-handlers.shiki#ab4cfba9b1": {
    "status": "assigned_issue",
@@ -91,61 +56,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core non-sequential await"
   },
-  "conformance/tensor-factorizations.shiki#41bb544d76": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method svd"
-  },
   "conformance/tensor-map.shiki#1494e7a90a": {
    "status": "assigned_issue",
    "issue": "#882",
-   "reason": "Tensor[F16] has no native representation",
+   "reason": "Tensor.map has no native operation",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 native representation"
-  },
-  "conformance/tensor-scalar-grad.shiki#e606092e7d": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "gradients of a callback with Tensor operations",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: tensor operation in AD callback"
-  },
-  "guide/autodiff.mdx#26832dabe1": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "second derivatives and nested differentiation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic ad.second_derivative"
-  },
-  "guide/autodiff.mdx#59a8bf5dde": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "second derivatives and nested differentiation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native intrinsic ad.second_derivative"
-  },
-  "guide/autodiff.mdx#b57d0cda93": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "stop_gradient has no Core method",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
-  },
-  "guide/classification.md#1c49e344bb": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "F64.stop_gradient has no Core method",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
-  },
-  "guide/classification.md#b7af0ed76e": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "F64.stop_gradient has no Core method",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
+   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: native operation"
   },
   "guide/concurrency.md#9fc4ae7765": {
    "status": "assigned_issue",
@@ -231,41 +147,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core async operation Http.handle"
   },
-  "guide/linear.mdx#5d4b06736e": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method eigh"
-  },
-  "guide/linear.mdx#a584b49953": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: native operation"
-  },
-  "guide/linear.mdx#bfb3fbc4ad": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: native operation"
-  },
-  "guide/linear.mdx#d2c428d469": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "linear algebra on Tensor: solve, inverse, eigh, svd",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method inverse"
-  },
-  "guide/numerics.md#b09cb1d8b9": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "I128 and U128 have no Core representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core I128"
-  },
   "guide/plot.mdx#122b832fd0": {
    "status": "assigned_issue",
    "issue": "#882",
@@ -294,40 +175,12 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core expression"
   },
-  "guide/science.md#ef9b58d922": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "Tensor[F16] and Tensor[BF16] have no native representation",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native representation"
-  },
   "guide/tensor-grad.md#300a01ef1a": {
    "status": "assigned_issue",
    "issue": "#882",
    "reason": "Tensor.softmax and the row reductions have no native operation",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 native object emission failed: unsupported feature: native operation"
-  },
-  "guide/tensor-grad.md#58d2888b19": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "gradients of a callback with Tensor operations",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: tensor operation in AD callback"
-  },
-  "guide/tensor-grad.md#c1d1663442": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "gradients of a callback with Tensor operations",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 native object emission failed: unsupported feature: tensor operation in AD callback"
-  },
-  "next/arrays.md#db4c73ce09": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "the methods of Vector and Matrix",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core method dot"
   },
   "reference/http.md#d831b17305": {
    "status": "assigned_issue",

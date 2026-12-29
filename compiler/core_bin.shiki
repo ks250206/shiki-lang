@@ -4,6 +4,7 @@ module core_bin
 // declarations. The host borrows this UTF-8 compatible binary buffer, NULs
 // included. Only string payloads use the top bit of a byte.
 import ir
+import tensor_linear
 
 fn byte(n: Int) -> String { Char.from_int(n).unwrap().to_string() }
 
@@ -176,6 +177,7 @@ fn function(f: ir.Function) -> String {
 }
 
 pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
+  let sources = tensor_linear.sources(p, sources)
   let profile = if bootstrap { "\u{1}\u{1}\u{1}" } else { "\0\0" }
   // Keep byte-for-byte v1 for programs without named variants.
   let mut extended = false

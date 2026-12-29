@@ -198,7 +198,8 @@ pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
     return Err("too many archive entries")
   }
   let zero512 = zeros(512)
-  let mut parts: Deque[Array[Int]] = Deque.new()
+  // Concatenating into a growing prefix copies the entire archive on Wasm.
+  let mut parts: Array[Array[Int]] = []
   let mut total_size = 0
   for e in entries {
     validate_entry_name(e.name)?
@@ -216,10 +217,10 @@ pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
       if total_size + 512 + pax_payload.len() + pax_pad + 512 + e.data.len() + 1024 > 524288 {
         return Err("archive exceeds 512 KiB limit")
       }
-      parts = parts.push_back(pax_hdr)
-      parts = parts.push_back(pax_payload)
+      parts = parts.push(pax_hdr)
+      parts = parts.push(pax_payload)
       if pax_pad > 0 {
-        parts = parts.push_back(zero512.slice(0, pax_pad).unwrap())
+        parts = parts.push(zero512.slice(0, pax_pad).unwrap())
       }
       total_size += 512 + pax_payload.len() + pax_pad
     }
@@ -228,21 +229,20 @@ pub fn to_tar(entries: Array[Entry]) -> Result[Array[Int], String] {
     if total_size + 512 + e.data.len() + 1024 > 524288 {
       return Err("archive exceeds 512 KiB limit")
     }
-    parts = parts.push_back(hdr)
+    parts = parts.push(hdr)
     if !e.data.is_empty() {
-      parts = parts.push_back(e.data)
+      parts = parts.push(e.data)
     }
     let rem = e.data.len() % 512
     let padding = if rem == 0 { 0 } else { 512 - rem }
     if padding > 0 {
-      parts = parts.push_back(zero512.slice(0, padding).unwrap())
+      parts = parts.push(zero512.slice(0, padding).unwrap())
     }
     total_size += 512 + e.data.len() + padding
   }
   // End-of-archive marker: two 512-byte zero blocks.
-  parts = parts.push_back(zero512).push_back(zero512)
-  let chunks = parts.iter().collect()
-  Ok(concat_range(chunks, 0, chunks.len()))
+  parts = parts.push(zero512).push(zero512)
+  Ok(concat_range(parts, 0, parts.len()))
 }
 
 fn field_text(hdr: Array[Int], start: Int, len: Int) -> Result[String, String] {

@@ -539,11 +539,36 @@ fn targets_agree_with_the_reference_lexer() {
     let mut paths = Vec::new();
     shiki_files(&root().join("compiler"), &mut paths);
     cases.extend(files(paths));
-    let dir = driver(&cases);
-    let main = dir.path().join("main.shiki");
-    let main = main.to_str().unwrap();
-    for target in ["native", "js", "wasm"] {
-        let actual = shiki(&["run", main, "--target", target]);
-        assert_same(&cases, &actual, target);
+    let compare = |batch: &[(String, String)], target: &str| {
+        let dir = driver(batch);
+        let main = dir.path().join("main.shiki");
+        let actual = shiki(&["run", main.to_str().unwrap(), "--target", target]);
+        assert_same(batch, &actual, target);
+    };
+
+    // Wasm limits captured closures per instance (ADR 0283). Keep each
+    // file intact for byte spans and start a fresh instance for each batch.
+    let mut batches = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, (_, text)) in cases.iter().enumerate() {
+        if i > start && bytes + text.len() > 384 * 1024 {
+            batches.push(&cases[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes += text.len();
     }
+    batches.push(&cases[start..]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| compare(&cases, "native"));
+        scope.spawn(|| compare(&cases, "js"));
+        for worker in 0..4 {
+            let batches = &batches;
+            scope.spawn(move || {
+                for batch in batches.iter().skip(worker).step_by(4) {
+                    compare(batch, "wasm");
+                }
+            });
+        }
+    });
 }

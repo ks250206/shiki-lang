@@ -150,13 +150,14 @@ static int range_input(Worker *w, size_t start, size_t end) {
 // Compiled failure edges release frames and return a nonzero status. Never
 // unwind through generated code (it has no Windows unwind tables).
 static int range_run(Worker *w, size_t start, size_t end) {
-    // Pass both arguments by retain. The worker keeps its own pins.
+    // The root pins the range and callback through both continuations.
+    // Only compiled parameters with a verified entry borrow accept this.
     static const struct {
         int64_t imm;
         Span span;
         U dst, n, ids[2];
         unsigned char moves[4];
-    } call = {0, {0, 0, 0}, 2, 2, {0, 1}, {0, 0, 0, 0}};
+    } call = {0, {0, 0, 0}, 2, 2, {0, 1}, {2, 2, 0, 0}};
     if (!range_input(w, start, end)) return !report(&w->ctx, w->section->call, 7, "allocation failed");
     return !w->section->kernel(&w->ctx, w->root, (const Site *)&call, NULL, w->root->counts);
 }
@@ -330,6 +331,16 @@ static size_t round_up(double items, const Section *s, size_t left) {
     return (n + s->unit - 1) / s->unit * s->unit;
 }
 
+// Shrink claims with the remaining work so a costly tail can still
+// spread across the workers. The time sample bounds scheduling overhead.
+static size_t measured_grain(const Section *s, size_t width, size_t left, size_t taken, double each) {
+    double items = width > 1 ? (double)left / 8 / (double)width : 8 * (double)taken;
+    double most = 1e6 / each, least = 2 * SAMPLE_NS / each;
+    if (width == 1 && items > most) items = most;
+    if (items < least) items = least;
+    return round_up(items, s, left ? left : 1);
+}
+
 U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
                     Kernel kernel, Counts *counts) {
     Slot xs = parent->slots[call->ids[0]], f = parent->slots[call->ids[1]];
@@ -416,12 +427,7 @@ U shiki_rt_parallel(Context *ctx, Frame *parent, const Site *call,
             ++width;
         }
         if (cost && each > 0) {
-            // Several claims per thread level out uneven elements and CPUs.
-            double items = width > 1 ? (double)left / 8 / (double)width : 8 * (double)workers->taken;
-            double most = 1e6 / each, least = 2 * SAMPLE_NS / each;
-            if (width == 1 && items > most) items = most;
-            if (items < least) items = least;
-            data_store(&s.grain, round_up(items, &s, left ? left : 1));
+            data_store(&s.grain, measured_grain(&s, width, left, workers->taken, each));
         } else if (cost && workers->taken) {
             data_store(&s.grain, round_up(8 * (double)workers->taken, &s, left ? left : 1));
         }

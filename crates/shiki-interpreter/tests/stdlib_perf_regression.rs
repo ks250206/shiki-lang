@@ -6,7 +6,10 @@ use shiki_syntax::load;
 use std::io::ErrorKind;
 
 fn verify(source: &str) {
-    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let program = load(source, |path, _| {
+        shiki_interpreter::with_standard_module(path, Err(ErrorKind::NotFound.into()))
+    })
+    .unwrap();
     let mut output = Vec::new();
     check(&program).unwrap().run(&mut output).unwrap();
 }
@@ -431,10 +434,158 @@ fn main() {
   assert m.width > 50.0 && m.ascent > 0.0 && m.descent > 0.0 && m.height() > m.ascent
 }
 "#;
-    let program = load(source, |path, _| {
-        shiki_interpreter::with_standard_module(path, Err(ErrorKind::NotFound.into()))
-    })
-    .unwrap();
-    let mut output = Vec::new();
-    check(&program).unwrap().run(&mut output).unwrap();
+    verify(source);
+}
+
+#[test]
+fn path_and_ipv4_scans_preserve_boundaries_and_error_priority() {
+    verify(
+        r#"
+import std.path
+import std.ip
+
+fn main() {
+  assert path.normalize("") == "."
+  assert path.normalize("////") == "/"
+  assert path.normalize("/.././日本/😀/../../a//") == "/a"
+  assert path.normalize("../a/b/../../../../c") == "../../../c"
+  assert path.join_all([]) == ""
+  assert path.join_all(["a", "/b", "", "/c//", "d", "", "e"]) == "/c//d/e"
+  assert path.parent("//a///b///") == Some("//a")
+  assert path.parent("///a") == Some("/")
+  assert path.file_name("山/😀.txt///") == Some("😀.txt")
+  assert path.extension("dir.foo/.env/") == None
+  assert path.extension("dir.foo/.env.本//") == Some("本")
+  assert path.stem(".abc.") == Some(".abc.")
+  assert ip.parse_v4(" 0.10.100.255 ").unwrap().to_string() == "0.10.100.255"
+  assert ip.parse_v4("00.1.2") == Err("expected 4 octets in IPv4 address")
+  assert ip.parse_v4("0本.1.2.3") == Err("leading zero in IPv4 octet: 0本")
+  assert ip.parse_v4("1.2.３.4") == Err("invalid IPv4 octet: ３")
+  assert ip.parse_v4("1.256.００.4") == Err("IPv4 octet out of range: 256")
+  assert ip.parse_cidr4(" 255.255.255.255 /0 ").unwrap().to_string() == "0.0.0.0/0"
+  assert ip.parse_cidr4("192.168.32.1/32").unwrap().netmask().to_string() == "255.255.255.255"
+  assert ip.parse_cidr4("1.2.3.4/01") == Err("leading zero in IPv4 prefix length: 01")
+  assert ip.parse_cidr4("invalid/01/2") == Err("expected addr/prefix in IPv4 CIDR")
+}
+"#,
+    );
+}
+
+#[test]
+fn packet_scans_respect_empty_levels_lengths_and_invalid_bytes() {
+    verify(
+        r##"
+import std.mqtt
+import std.modbus
+
+fn main() {
+  assert mqtt.topic_matches("a/+/b/#", "a//b") == Ok(true)
+  assert mqtt.topic_matches("a/+", "a") == Ok(false)
+  assert mqtt.topic_matches("a/+", "a/") == Ok(true)
+  assert mqtt.topic_matches("a/#", "ab") == Ok(false)
+  assert mqtt.topic_matches("山/+/温度", "山/あ/温度") == Ok(true)
+  assert mqtt.topic_matches("#", "$SYS/a") == Ok(false)
+  assert mqtt.topic_matches("x+#", "a") == Err("MQTT '#' wildcard must occupy the entire last level")
+  assert mqtt.topic_matches("x+/a#", "a") == Err("MQTT '+' wildcard must occupy an entire level")
+  for size in [0, 115, 116, 16371, 16372] {
+    let packet = mqtt.Connect(mqtt.connect_options("x".repeat(size)))
+    let wire = mqtt.encode_packet(packet).unwrap()
+    let parsed = mqtt.decode_packet(wire.concat([255]), 65536).unwrap()
+    assert parsed.1 == wire.len()
+    assert mqtt.encode_packet(parsed.0).unwrap() == wire
+    assert mqtt.decode_packet(wire.slice(0, wire.len() - 1).unwrap(), 65536).is_err()
+  }
+  let opts = mqtt.ConnectOptions { client_id: "センサー", clean_session: false, keep_alive_sec: 65535, username: Some(""), password: Some([0, 255]), max_packet_bytes: 65536 }
+  let wire = mqtt.encode_packet(mqtt.Connect(opts)).unwrap()
+  assert mqtt.encode_packet(mqtt.decode_packet(wire, 65536).unwrap().0).unwrap() == wire
+  assert mqtt.decode_packet([16, 2, 0, 4, 77, 81, 84, 84], 65536) == Err("truncated MQTT string payload")
+  assert modbus.encode_read_holding_registers(65535, 125) == Ok([3, 255, 255, 0, 125])
+  assert modbus.crc16([49,50,51,52,53,54,55,56,57]) == Ok(19255)
+  assert modbus.verify_crc16([1, 256, 0, 0]) == Err("byte outside 0..255")
+  assert modbus.verify_crc16([1, 3, 0, -1]) == Err("byte outside 0..255")
+}
+"##,
+    );
+}
+
+#[test]
+fn unicode_and_escaping_in_ids_logs_mail_and_locale_data() {
+    verify(
+        r##"
+import std.nanoid
+import std.log
+import std.email
+import std.i18n
+import std.geo
+
+fn main() {
+  assert nanoid.from_random("a😀", 2, [1, 0]) == Ok(Some("a😀"))
+  assert nanoid.from_random("a😀a", 0, []) == Err("nanoid alphabet characters must be unique")
+  assert nanoid.from_random("aA!1", 1, [0, 3, 300]) == Err("byte outside 0..255")
+  assert nanoid.from_random("aA!1", 1, [0, 3]) == Ok(Some("1"))
+  let record = log.record(log.Warn, "山", "a\\b", [("x", "old"), ("y", "2"), ("x", "a\n\"")])
+  assert log.format_json(record) == "{\"level\":\"WARN\",\"target\":\"山\",\"message\":\"a\\\\b\",\"fields\":{\"x\":\"a\\n\\\"\",\"y\":\"2\"}}"
+  let many = log.record(log.Info, "", "", [("a", "1"), ("b", "2"), ("a", "3"), ("c", "4"), ("a", "5")])
+  assert log.format_json(many).ends_with("{\"a\":\"5\",\"b\":\"2\",\"c\":\"4\"}}")
+  let list = email.parse_address_list("Group: (a(b)) \"A, B\" <a@b.co>, 日本 <b@c.co>;").unwrap()
+  assert list.len() == 2 && list[0].name == Some("A, B") && list[1].name == Some("日本")
+  assert email.decode_header("前 =?UTF-8?Q?abc?=\r\n =?UTF-8?Q?def?= 後") == "前 abcdef 後"
+  assert email.decode_header(email.encode_header("😀".repeat(30))) == "😀".repeat(30)
+  assert email.quoted_printable("a \r\nb\t\n=\r") == Ok("a=20\r\nb=09\r\n=3D")
+  assert email.quoted_printable("x".repeat(75) + "=") == Ok("x".repeat(75) + "=\r\n=3D")
+  let fr = i18n.locale("fr").unwrap()
+  assert i18n.number(fr, -1234567.5, 2) == Ok("-1\u{202f}234\u{202f}567,50")
+  assert i18n.currency(fr, -0.001, "EUR") == Ok("0,00\u{a0}€")
+  assert i18n.plural_category(fr, -1000000) == Ok("many")
+  assert geo.from_geohash("WXYZ").unwrap().center.lat == geo.from_geohash("wxyz").unwrap().center.lat
+  for bad in ["a", "I", "L", "o", "K", "0😀"] {
+    assert geo.from_geohash(bad) == Err("invalid geohash character")
+  }
+}
+"##,
+    );
+}
+
+#[test]
+fn scratch_buffers_preserve_ties_rejections_and_callback_aliases() {
+    verify(
+        r#"
+import std.graph
+import std.optimize
+import std.numeric
+
+fn main() {
+  let mut g = graph.directed(6).unwrap()
+  for (u, v, w) in [(0, 3, 10.0), (0, 2, 1.0), (0, 1, 1.0), (1, 3, 1.0), (2, 3, 1.0), (3, 4, 0.0)] {
+    g = graph.add_edge(g, u, v, w).unwrap()
+  }
+  assert graph.bfs(g, 0).unwrap() == [0, 3, 2, 1, 4]
+  assert graph.topological_sort(g).unwrap() == [0, 5, 2, 1, 3, 4]
+  let paths = graph.dijkstra(g, 0).unwrap()
+  assert paths.distances[4] == Some(2.0) && paths.predecessors[3] == Some(1)
+  assert paths.distances[5] == None
+  let y = [1.0, -1.0]
+  let z = numeric.rk45(fn(t: F64, state: Array[F64]) { state }, 0.0, 1.0, y, 1e-10, 1e-10).unwrap()
+  assert y == [1.0, -1.0] && (z[0] - 1.0.exp()).abs() < 1e-8 && z[1] == -z[0]
+  let plateau = optimize.nelder_mead(fn(x: Array[F64]) { if x[0] == 0.0 || x[0].abs() < 0.0001 { 0.0 } else { 1.0 } }, [0.0], optimize.default_minimize_options()).unwrap()
+  assert plateau.iterations == 2 && plateau.x == [0.0]
+}
+"#,
+    );
+}
+
+#[test]
+fn gauss_legendre_apply_preserves_moments_and_rejects_non_finite_sums() {
+    verify(
+        r#"
+import std.integrate
+
+fn main() {
+  let full = integrate.gauss_legendre_nodes(16).unwrap()
+  assert (full.apply(fn(x: F64) { x * x }).unwrap() - 2.0 / 3.0).abs() < 1e-13
+  assert (full.apply(fn(x: F64) { 1.0 }).unwrap() - 2.0).abs() < 1e-13
+  assert full.apply(fn(x: F64) { F64.NAN }) == Err("non-finite sum")
+}
+"#,
+    );
 }

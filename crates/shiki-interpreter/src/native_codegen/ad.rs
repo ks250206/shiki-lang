@@ -13,7 +13,10 @@ pub(super) struct Scope {
 fn supported(op: Intrinsic) -> bool {
     matches!(
         op,
-        Intrinsic::AdGrad | Intrinsic::AdValueAndGrad | Intrinsic::AdHvp
+        Intrinsic::AdGrad
+            | Intrinsic::AdValueAndGrad
+            | Intrinsic::AdHvp
+            | Intrinsic::AdSecondDerivative
     )
 }
 
@@ -29,7 +32,7 @@ pub(super) fn present(p: &Program<Function>) -> bool {
 /// Known closures have a single target. For parameters, captures, block
 /// arguments and projections, consider every matching constructor in this
 /// closed program. A closure uses slot zero, a trait object its method slot.
-fn callbacks(p: &Program<Function>, scope: &mut Scope) -> Result<(), Error> {
+fn callbacks(p: &Program<Function>, scope: &mut Scope) {
     let mut types = BTreeMap::new();
     let mut known = BTreeMap::new();
     let mut possible = BTreeMap::<(&IrTy, usize), Vec<FnId>>::new();
@@ -84,12 +87,7 @@ fn callbacks(p: &Program<Function>, scope: &mut Scope) -> Result<(), Error> {
         }
         for inst in p.functions[n].blocks.iter().flat_map(|b| &b.instructions) {
             match &inst.op {
-                Op::Intrinsic(op, _) if op.name().starts_with("ad.") => {
-                    return Err(reject(inst.result.span, "nested differentiation"));
-                }
-                Op::Intrinsic(op, _) if op.name().starts_with("tensor.") => {
-                    return Err(reject(inst.result.span, "tensor operation in AD callback"));
-                }
+                Op::Intrinsic(Intrinsic::TensorMap, args) => enqueue(&mut pending, (n, args[1]), 0),
                 // Evidence dispatch calls a closure through a scratch Slot.
                 // Callbacks are pure, so any performed, handled operation
                 // must be bound within this same dynamic extent.
@@ -115,7 +113,83 @@ fn callbacks(p: &Program<Function>, scope: &mut Scope) -> Result<(), Error> {
             }
         }
     }
-    Ok(())
+}
+
+// Keep the map callback inside the ordinary tracked dispatch table. Going
+// through tensor.data and tensor.from_array also preserves F32 rounding.
+fn tensor_map(f: &mut Function, entry: ir::BlockId, span: Span) {
+    use ir::core::{Compare, Edge};
+    use ir::{IrTy::*, Literal};
+    let array = Array(Box::new(F64));
+    let tensor = f.param(entry, 0);
+    let callback = f.param(entry, 1);
+    let data = f.emit(
+        entry,
+        span,
+        array.clone(),
+        Op::Intrinsic(Intrinsic::TensorData, vec![tensor]),
+    );
+    let len = f.emit(entry, span, Int, Op::Length(data));
+    let zero = f.emit(entry, span, Int, Op::Literal(Literal::Int(0)));
+    let empty = f.emit(entry, span, array.clone(), Op::Array(vec![]));
+    let head = f.block(span, [(span, Int), (span, array.clone())]);
+    let body = f.block(span, []);
+    let done = f.block(span, []);
+    f.finish(
+        entry,
+        span,
+        Exit::Jump(Edge {
+            target: head,
+            args: vec![zero, empty],
+        }),
+    );
+    let i = f.param(head, 0);
+    let acc = f.param(head, 1);
+    let condition = f.emit(head, span, Bool, Op::Compare(Compare::Lt, i, len));
+    f.finish(
+        head,
+        span,
+        Exit::Branch {
+            condition,
+            then_: Edge {
+                target: body,
+                args: vec![],
+            },
+            else_: Edge {
+                target: done,
+                args: vec![],
+            },
+        },
+    );
+    let x = f.emit(body, span, F64, Op::Index(data, i));
+    let y = f.emit(
+        body,
+        span,
+        F64,
+        Op::Call {
+            target: Callee::Closure(callback),
+            args: vec![x],
+            effects: Effects::default(),
+        },
+    );
+    let next = f.emit(body, span, array, Op::Push(acc, y));
+    let one = f.emit(body, span, Int, Op::Literal(Literal::Int(1)));
+    let j = f.emit(body, span, Int, Op::CheckedAdd(i, one));
+    f.finish(
+        body,
+        span,
+        Exit::Jump(Edge {
+            target: head,
+            args: vec![j, next],
+        }),
+    );
+    let result = f.emit(
+        done,
+        span,
+        f.signature.result.clone(),
+        Op::Intrinsic(Intrinsic::TensorFromArray, vec![acc]),
+    );
+    f.finish(done, span, Exit::Return(result));
 }
 
 pub(super) fn lower(
@@ -125,10 +199,10 @@ pub(super) fn lower(
     if !present(p) {
         return Ok(None);
     }
-    callbacks(p, scope)?;
+    callbacks(p, scope);
     let mut core = ir::opt::clone_program(p);
     let mut extra = Vec::new();
-    for f in &mut core.functions {
+    for (n, f) in core.functions.iter_mut().enumerate() {
         let types: BTreeMap<_, _> = f
             .blocks
             .iter()
@@ -143,17 +217,11 @@ pub(super) fn lower(
             let Op::Intrinsic(op, args) = &mut inst.op else {
                 continue;
             };
-            if !supported(*op) {
+            if !supported(*op) && *op != Intrinsic::TensorMap {
                 continue;
             }
             let span = inst.result.span;
-            let ty = &types[&args[0]];
-            if *ty != IrTy::F64 && !matches!(ty, IrTy::Array(t) if **t == IrTy::F64) {
-                return Err(reject(
-                    span,
-                    "native differentiation requires F64 or Array[F64]",
-                ));
-            }
+            // The Core verifier has already checked every differentiable leaf.
             let id = p.functions.len() + extra.len();
             let params: Vec<_> = args
                 .iter()
@@ -179,19 +247,26 @@ pub(super) fn lower(
                 effects: Effects::default(),
             });
             let entry = adapter.block(span, inputs);
-            adapter.emit(
-                entry,
-                span,
-                IrTy::F64,
-                Op::Call {
-                    target: Callee::Closure(adapter.param(entry, 1)),
-                    args: vec![adapter.param(entry, 0)],
-                    effects: Effects::default(),
-                },
-            );
-            // The tape epilogue returns the Result. No portable continuation.
-            adapter.finish(entry, span, Exit::Unreachable);
-            scope.adapters.insert(id, *op);
+            if *op == Intrinsic::TensorMap {
+                tensor_map(&mut adapter, entry, span);
+                if scope.reachable.contains(&n) {
+                    scope.reachable.insert(id);
+                }
+            } else {
+                adapter.emit(
+                    entry,
+                    span,
+                    IrTy::F64,
+                    Op::Call {
+                        target: Callee::Closure(adapter.param(entry, 1)),
+                        args: vec![adapter.param(entry, 0)],
+                        effects: Effects::default(),
+                    },
+                );
+                // The tape epilogue returns the Result. No portable continuation.
+                adapter.finish(entry, span, Exit::Unreachable);
+                scope.adapters.insert(id, *op);
+            }
             extra.push(adapter);
             inst.op = Op::Call {
                 target: Callee::Direct(ir::FnId(id)),

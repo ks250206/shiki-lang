@@ -129,23 +129,27 @@ pub fn bfs(g: Graph, start: Int) -> Result[Array[Int], String] {
     return Err("graph node index out of bounds")
   }
   let adj = g.adjacency
-  let mut visited: Array[Bool] = []
-  for _ in 0..<n { visited = visited.push(false) }
+  let mut visited = Array.filled(n, false)
   visited[start] = true
-  let mut order: Array[Int] = [start]
+  let mut order = Array.filled(n, 0)
+  order[0] = start
+  let mut tail = 1
   let mut head = 0
-  while head < order.len() {
+  while head < tail {
     let u = order[head]
     head += 1
-    for edge in adj[u] {
+    let row = adj[u]
+    for index in 0..<row.len() {
+      let edge = row[index]
       let v = edge.0
       if !visited[v] {
         visited[v] = true
-        order = order.push(v)
+        order[tail] = v
+        tail += 1
       }
     }
   }
-  Ok(order)
+  Ok(if tail == n { order } else { order.slice(0, tail).unwrap() })
 }
 
 pub fn dfs(g: Graph, start: Int) -> Result[Array[Int], String] {
@@ -231,6 +235,10 @@ pub fn shortest_path(g: Graph, start: Int, goal: Int) -> Result[Option[Array[Int
   Ok(Some(rev.reverse()))
 }
 
+fn nearer(d: F64, u: Int, other: F64, v: Int) -> Bool {
+  d < other || (d == other && u < v)
+}
+
 // Single-source shortest paths for non-negative finite weights. When multiple
 // shortest paths tie in total distance, ties break deterministically by lowest
 // node index.
@@ -241,47 +249,80 @@ pub fn dijkstra(g: Graph, start: Int) -> Result[ShortestPaths, String] {
   }
   let adj = g.adjacency
   for u in 0..<n {
-    for edge in adj[u] {
+    let row = adj[u]
+    for index in 0..<row.len() {
+      let edge = row[index]
       if edge.1 < 0.0 {
         return Err("dijkstra requires non-negative edge weights")
       }
     }
   }
-  let mut dist_val: Array[F64] = []
-  let mut has_dist: Array[Bool] = []
-  let mut pred_id: Array[Int] = []
-  for _ in 0..<n {
-    dist_val = dist_val.push(0.0)
-    has_dist = has_dist.push(false)
-    pred_id = pred_id.push(-1)
-  }
-  has_dist[start] = true
-  let mut heap: BinaryHeap[(F64, Int)] = BinaryHeap.min().push((0.0, start))
-  while let Some((entry, next_h)) = heap.pop() {
-    heap = next_h
-    let d = entry.0
-    let u = entry.1
-    if d <= dist_val[u] {
-      for edge in adj[u] {
-        let v = edge.0
-        let cand = d + edge.1
-        if !cand.is_finite() {
-          return Err("non-finite path distance")
+  // Indexed min heap. Keep one slot per frontier node, decreasing a key
+  // in place instead of allocating a new entry and later popping stale ones.
+  let mut dist_val = Array.filled(n, 0.0)
+  let mut pred_id = Array.filled(n, -1)
+  // pos is -1 for an unseen node and -2 once settled.
+  let mut pos = Array.filled(n, -1)
+  let mut heap = Array.filled(n, 0)
+  let mut size = 1
+  heap[0] = start
+  pos[start] = 0
+  while size > 0 {
+    let u = heap[0]
+    let d = dist_val[u]
+    pos[u] = -2
+    size -= 1
+    if size > 0 {
+      let last = heap[size]
+      let mut i = 0
+      while 2 * i + 1 < size {
+        let mut child = 2 * i + 1
+        if child + 1 < size {
+          let a = heap[child]
+          let b = heap[child + 1]
+          if nearer(dist_val[b], b, dist_val[a], a) { child += 1 }
         }
-        if !has_dist[v] || cand < dist_val[v] {
-          has_dist[v] = true
-          dist_val[v] = cand
-          pred_id[v] = u
-          heap = heap.push((cand, v))
-        }
+        let v = heap[child]
+        if nearer(dist_val[last], last, dist_val[v], v) { break }
+        heap[i] = v
+        pos[v] = i
+        i = child
       }
+      heap[i] = last
+      pos[last] = i
+    }
+    let row = adj[u]
+    for j in 0..<row.len() {
+      let v = row[j].0
+      let cand = d + row[j].1
+      if !cand.is_finite() {
+        return Err("non-finite path distance")
+      }
+      let mut i = pos[v]
+      if i == -2 || (i >= 0 && cand >= dist_val[v]) { continue }
+      if i == -1 {
+        i = size
+        size += 1
+      }
+      dist_val[v] = cand
+      pred_id[v] = u
+      while i > 0 {
+        let parent = (i - 1) / 2
+        let p = heap[parent]
+        if nearer(dist_val[p], p, cand, v) { break }
+        heap[i] = p
+        pos[p] = i
+        i = parent
+      }
+      heap[i] = v
+      pos[v] = i
     }
   }
-  let mut dist: Array[Option[F64]] = []
-  let mut pred: Array[Option[Int]] = []
+  let mut dist: Array[Option[F64]] = Array.filled(n, None)
+  let mut pred: Array[Option[Int]] = Array.filled(n, None)
   for i in 0..<n {
-    dist = dist.push(if has_dist[i] { Some(dist_val[i]) } else { None })
-    pred = pred.push(if pred_id[i] >= 0 { Some(pred_id[i]) } else { None })
+    if pos[i] != -1 { dist[i] = Some(dist_val[i]) }
+    if pred_id[i] >= 0 { pred[i] = Some(pred_id[i]) }
   }
   Ok(ShortestPaths { distances: dist, predecessors: pred })
 }
@@ -320,33 +361,39 @@ pub fn topological_sort(g: Graph) -> Result[Array[Int], String] {
   }
   let n = g.nodes
   let adj = g.adjacency
-  let mut indegree: Array[Int] = []
-  for _ in 0..<n { indegree = indegree.push(0) }
+  let mut indegree = Array.filled(n, 0)
   for u in 0..<n {
-    for edge in adj[u] {
+    let row = adj[u]
+    for index in 0..<row.len() {
+      let edge = row[index]
       indegree[edge.0] += 1
     }
   }
-  let mut order: Array[Int] = []
+  let mut order = Array.filled(n, 0)
+  let mut tail = 0
   for u in 0..<n {
     if indegree[u] == 0 {
-      order = order.push(u)
+      order[tail] = u
+      tail += 1
     }
   }
   let mut head = 0
-  while head < order.len() {
+  while head < tail {
     let u = order[head]
     head += 1
-    for edge in adj[u] {
+    let row = adj[u]
+    for index in 0..<row.len() {
+      let edge = row[index]
       let v = edge.0
       let next_deg = indegree[v] - 1
       indegree[v] = next_deg
       if next_deg == 0 {
-        order = order.push(v)
+        order[tail] = v
+        tail += 1
       }
     }
   }
-  if order.len() != n {
+  if tail != n {
     return Err("graph contains a cycle")
   }
   Ok(order)

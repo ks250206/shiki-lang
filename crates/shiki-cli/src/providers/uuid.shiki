@@ -1,37 +1,60 @@
 // RFC 9562 text and bytes without the interpreter's uuid crate.
 fn native_format(data: Array[Int]) -> String {
-  let digits = "0123456789abcdef".chars().collect()
-  let mut out = ""
+  let mut out = Array.filled(36, 45)
+  let mut pos = 0
   for i in 0..<16 {
-    if i == 4 || i == 6 || i == 8 || i == 10 { out += "-" }
-    out += digits[data[i] / 16].to_string() + digits[data[i] % 16].to_string()
+    if i == 4 || i == 6 || i == 8 || i == 10 { pos += 1 }
+    let hi = data[i] >> 4
+    let lo = data[i] & 15
+    out[pos] = if hi < 10 { hi + 48 } else { hi + 87 }
+    out[pos + 1] = if lo < 10 { lo + 48 } else { lo + 87 }
+    pos += 2
   }
-  out
+  native_text.from_utf8(out).unwrap()
 }
 
 fn native_bytes(text: String) -> Result[Array[Int], String] {
   if text.byte_len() != 36 {
     return Err("expected UUID in 8-4-4-4-12 notation")
   }
-  let mut nibbles: Array[Int] = []
+  let mut out: Array[Int] = []
+  let mut hi = -1
   for (i, c) in text.chars().enumerate() {
     if i == 8 || i == 13 || i == 18 || i == 23 {
       if c != '-' {
         return Err("invalid UUID")
       }
     } else {
-      nibbles = nibbles.push(c.to_digit(16).ok_or("invalid UUID")?)
+      let n = c.to_digit(16).ok_or("invalid UUID")?
+      if hi < 0 {
+        hi = n
+      } else {
+        out = out.push(hi * 16 + n)
+        hi = -1
+      }
     }
   }
-  if nibbles.len() != 32 {
-    return Err("invalid UUID")
-  }
-  let mut out: Array[Int] = []
-  for i in 0..<16 { out = out.push(nibbles[2 * i] * 16 + nibbles[2 * i + 1]) }
   Ok(out)
 }
 
-fn native_parse(text: String) -> Result[String, String] { Ok(native_format(native_bytes(text)?)) }
+fn native_parse(text: String) -> Result[String, String] {
+  if text.byte_len() != 36 {
+    return Err("expected UUID in 8-4-4-4-12 notation")
+  }
+  let mut upper = false
+  for (i, c) in text.chars().enumerate() {
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != '-' {
+        return Err("invalid UUID")
+      }
+    } else if c >= 'A' && c <= 'F' {
+      upper = true
+    } else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+      return Err("invalid UUID")
+    }
+  }
+  Ok(if upper { text.to_lower() } else { text })
+}
 
 fn native_check(data: Array[Int], n: Int, message: String) -> Result[Array[Int], String] {
   for x in data {

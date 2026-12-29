@@ -115,8 +115,8 @@ static int task_print(const Sink *sink) {
 }
 
 static LOCK cells = LOCK_INIT;
-static void cell_lock(void) { lock(&cells); }
-static void cell_unlock(void) { unlock(&cells); }
+static void cell_lock(void) { if (workers_started()) lock(&cells); }
+static void cell_unlock(void) { if (workers_started()) unlock(&cells); }
 
 static void task_abandon(Task *t) {
 #ifdef SHIKI_NET
@@ -251,6 +251,30 @@ static void task_clear(Frame *f, Task *t) {
     t->waiting = t->settled = 0;
 }
 
+// The executor owns one root segment per concurrent poll. Only idle
+// segments are linked here, so even a nested poll gets a distinct stack.
+// No lock is held across allocation, release, or a callback.
+static LOCK poll_lock = LOCK_INIT;
+static Chunk *poll_chunks;
+
+static Chunk *poll_checkout(void) {
+    lock(&poll_lock);
+    Chunk *chunk = poll_chunks;
+    if (chunk) {
+        poll_chunks = chunk->next;
+        chunk->next = NULL;
+    }
+    unlock(&poll_lock);
+    return chunk;
+}
+
+static void poll_return(Chunk *chunk) {
+    lock(&poll_lock);
+    chunk->next = poll_chunks;
+    poll_chunks = chunk;
+    unlock(&poll_lock);
+}
+
 static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial, uint64_t *wake) {
     // The poll function, the frame by move, and the mode.
     static const struct {
@@ -288,7 +312,9 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     Counts counts = {0};
     Context ctx = {.depth = t->depth, .frame = t->frame, .user = counting ? &counts : NULL};
     uint32_t end = SHIKI_TASK_CANCELLED;
-    Frame *f = shiki_rt_frame(&ctx, NULL, NULL, ctx.user, &params);
+    // The root always has four slots. A checked-out chunk always fits.
+    Chunk *chunk = poll_checkout();
+    Frame *f = frame_begin(&ctx, NULL, NULL, ctx.user, &params, chunk);
     U status = 1;
     if (f) {
         if (mode == SHIKI_TASK_CANCEL && t->waiting) {
@@ -315,7 +341,8 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
             wit_clear(t);
 #endif
         }
-        shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+        frame_finish(f, NULL, NULL, NULL, UINT32_MAX, 0, &chunk);
+        poll_return(chunk);
     }
     if (end != SHIKI_TASK_PENDING) task_abandon(t);
     if (status && mode != SHIKI_TASK_CANCEL && !task_stopped) {
@@ -374,6 +401,11 @@ static void task_finish(Counts *counts) {
     shiki_host_v2_component_close();
 #endif
     shiki_host_v2_executor_close(root_task.id);
+    while (poll_chunks) {
+        Chunk *next = poll_chunks->next;
+        free(poll_chunks);
+        poll_chunks = next;
+    }
     root_task = (Task){0};
     current = NULL;
     if (!counts) return;

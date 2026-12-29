@@ -77,9 +77,23 @@ impl Rule {
     if self.nodes.len() != self.weights.len() || self.nodes.is_empty() {
       return Err("expected one weight per node")
     }
-    let mut terms: Array[F64] = []
-    for i in 0..<self.nodes.len() { terms = terms.push(self.weights[i] * f(self.nodes[i])) }
-    compensated_sum(terms)
+    // Neumaier accumulation in node order without a terms vector.
+    let mut sum = 0.0
+    let mut correction = 0.0
+    for i in 0..<self.nodes.len() {
+      let x = self.weights[i] * f(self.nodes[i])
+      let next = sum + x
+      if sum.abs() >= x.abs() {
+        correction += (sum - next) + x
+      } else {
+        correction += (x - next) + sum
+      }
+      sum = next
+    }
+    if !(sum + correction).is_finite() {
+      return Err("non-finite sum")
+    }
+    Ok(sum + correction)
   }
   pub fn interval(self: Self, f: fn(F64) -> F64, a: F64, b: F64) -> Result[F64, String] {
     let h = b * 0.5 - a * 0.5
@@ -92,14 +106,31 @@ impl Rule {
   }
 }
 
+// Same scaled Euclidean length as Core's Complex.abs, without constructing
+// a complex value at every plane rotation.
+fn rotation_norm(x: F64, y: F64) -> F64 {
+  let scale = x.abs().max(y.abs())
+  if scale == 0.0 || !scale.is_finite() {
+    return scale
+  }
+  let a = x / scale
+  let b = y / scale
+  scale * (a * a + b * b).sqrt()
+}
+
 // Golub–Welsch. Implicit QL on the tridiagonal Jacobi matrix only needs
 // the first row of its eigenvectors to recover the quadrature weights.
 fn gaussian(diagonal: Array[F64], sub: Array[F64], mass: F64) -> Result[Rule, String] {
+  // The evaluator can use hypot for Complex.abs whereas Core uses the
+  // scaled expression above. They differ by one ulp at (1, 5). Check
+  // once per rule and keep the original operation when rounding differs:
+  // a one-ulp shift can change subsequent QL rotations and eigenvalues.
+  let scaled = Complex(1.0, 5.0).abs() == rotation_norm(1.0, 5.0)
   let n = diagonal.len()
   let mut d = diagonal
   let mut e = sub
-  let mut z = [1.0]
-  for _ in 1..<n { z = z.push(0.0) }
+  let mut z = Array.filled(n, 0.0)
+  z[0] = 1.0
   for l in 0..<n {
     let mut steps = 0
     loop {
@@ -111,7 +142,7 @@ fn gaussian(diagonal: Array[F64], sub: Array[F64], mass: F64) -> Result[Rule, St
         return Err("quadrature eigenvalues did not converge")
       }
       let shift = (d[l + 1] - d[l]) / (2.0 * e[l])
-      let radius = Complex(shift, 1.0).abs()
+      let radius = if scaled { rotation_norm(shift, 1.0) } else { Complex(shift, 1.0).abs() }
       let mut g = d[m] - d[l] + e[l] / (shift + if shift >= 0.0 { radius } else { -radius })
       let mut s = 1.0
       let mut c = 1.0
@@ -120,7 +151,7 @@ fn gaussian(diagonal: Array[F64], sub: Array[F64], mass: F64) -> Result[Rule, St
         let i = m - 1 - (j - l)
         let f = s * e[i]
         let b = c * e[i]
-        let r = Complex(f, g).abs()
+        let r = if scaled { rotation_norm(f, g) } else { Complex(f, g).abs() }
         e[i + 1] = r
         if r == 0.0 {
           return Err("degenerate quadrature rotation")
@@ -154,9 +185,8 @@ fn gaussian(diagonal: Array[F64], sub: Array[F64], mass: F64) -> Result[Rule, St
     d[k] = node
     z[k] = component
   }
-  let mut weights: Array[F64] = []
-  for v in z { weights = weights.push(mass * v * v) }
-  Ok(Rule { nodes: d, weights })
+  for i in 0..<n { z[i] = mass * z[i] * z[i] }
+  Ok(Rule { nodes: d, weights: z })
 }
 
 fn order(n: Int) -> Result[Unit, String] {
@@ -169,12 +199,11 @@ fn order(n: Int) -> Result[Unit, String] {
 /// Unit weight on [-1, 1]. All node constructors accept 1 through 512 points.
 pub fn gauss_legendre_nodes(n: Int) -> Result[Rule, String] {
   order(n)?
-  let mut d: Array[F64] = []
-  let mut e: Array[F64] = []
+  let d = Array.filled(n, 0.0)
+  let mut e = Array.filled(n, 0.0)
   for i in 1..=n {
     let j = i.to_f64()
-    d = d.push(0.0)
-    e = e.push(j / (4.0 * j * j - 1.0).sqrt())
+    e[i - 1] = j / (4.0 * j * j - 1.0).sqrt()
   }
   gaussian(d, e, 2.0)
 }

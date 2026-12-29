@@ -41,6 +41,12 @@ fn main() effects { Console } {
   println([true, false].extend([false, true]))
   println([0.5, -0.0].concat([0.1, 1e100]))
   println([0.1].extend([0.5]))
+  let nan = 0.0 / 0.0
+  let values = [1.0, -0.0, 0.0, nan, nan, 2.0]
+  println(values.unique())
+  println(values.unique_by_key(fn(x: F64) { x }))
+  println(values.unique_by_key(fn(x: F64) { (x, 1) }))
+  println([(1, -0.0), (2, 0.0), (1, 0.0), (1, nan), (1, nan)].unique())
   println(points.extend(points))
   println([xs].concat([none, xs]))
   let no_words: Array[String] = []

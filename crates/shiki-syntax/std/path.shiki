@@ -1,5 +1,7 @@
 module std.path
 
+import std.bytes
+
 pub fn is_absolute(path: String) -> Bool {
   path.starts_with("/")
 }
@@ -9,37 +11,66 @@ pub fn components(path: String) -> Array[String] {
 }
 
 pub fn normalize(path: String) -> String {
-  let absolute = is_absolute(path)
-  let mut stack: Array[String] = []
-  for part in path.split("/") {
-    if part.is_empty() || part == "." {
-      ()
-    } else if part == ".." {
-      match stack.last() {
-        Some(top) if top != ".." => {
-          match stack.pop() {
-            Some((_, rest)) => { stack = rest },
-            None => (),
-          }
-        }
-        _ => {
-          if !absolute {
-            stack = stack.push("..")
-          }
-        }
-      }
-    } else {
-      stack = stack.push(part)
+  // Compact in place. Separators are ASCII, so even a rewind over UTF-8
+  // always stops at a character boundary. Each byte is removed at most once.
+  let mut buf = match bytes.utf8(path) {
+    Ok(raw) => raw,
+    Err(_) => return normalize_large(path),
+  }
+  let n = buf.len()
+  let root = if n > 0 && buf[0] == 47 { 1 } else { 0 }
+  let mut floor = root
+  let mut used = root
+  let mut i = root
+  while i < n {
+    let start = i
+    while i < n && buf[i] != 47 { i += 1 }
+    let len = i - start
+    i += 1
+    if len == 0 || (len == 1 && buf[start] == 46) { continue }
+    let up = len == 2 && buf[start] == 46 && buf[start + 1] == 46
+    if up && used > floor {
+      while used > floor && buf[used - 1] != 47 { used -= 1 }
+      if used > floor { used -= 1 }
+      continue
     }
+    if up && root == 1 { continue }
+    if used > root {
+      buf[used] = 47
+      used += 1
+    }
+    for j in 0..<len {
+      buf[used] = buf[start + j]
+      used += 1
+    }
+    if up { floor = used }
   }
-  let body = stack.join("/")
-  if absolute {
-    "/" + body
-  } else if body.is_empty() {
-    "."
-  } else {
-    body
+  if used == 0 {
+    return "."
   }
+  if used == n {
+    return path
+  }
+  bytes.from_utf8(buf.slice(0, used).unwrap()).unwrap()
+}
+
+// Bytes.utf8 has a target-dependent size limit. Keep string-only handling
+// for paths larger than that limit.
+fn normalize_large(path: String) -> String {
+  let absolute = is_absolute(path)
+  let mut kept: Array[String] = []
+  let mut skip = 0
+  for part in path.rsplit("/") {
+    if part.is_empty() || part == "." { continue }
+    if part == ".." { skip += 1 }
+    else if skip > 0 { skip -= 1 }
+    else { kept = kept.push(part) }
+  }
+  if !absolute {
+    for _ in 0..<skip { kept = kept.push("..") }
+  }
+  let body = kept.reverse().join("/")
+  if absolute { "/" + body } else if body.is_empty() { "." } else { body }
 }
 
 pub fn join(base: String, segment: String) -> String {
@@ -56,50 +87,36 @@ pub fn join(base: String, segment: String) -> String {
 }
 
 pub fn join_all(parts: Array[String]) -> String {
-  let mut start = 0
-  for i in 0..<parts.len() {
-    if is_absolute(parts[i]) { start = i }
+  if parts.is_empty() {
+    return ""
   }
+  let mut start = parts.len() - 1
+  while start > 0 && !parts[start].starts_with("/") { start -= 1 }
   let mut segs: Array[String] = []
-  let mut has_any = false
-  let mut prev_ends_slash = false
+  let mut need_slash = false
   for i in start..<parts.len() {
     let p = parts[i]
     if p.is_empty() { continue }
-    if has_any && !prev_ends_slash {
-      segs = segs.push("/")
-    }
+    if need_slash { segs = segs.push("/") }
     segs = segs.push(p)
-    has_any = true
-    prev_ends_slash = p.ends_with("/")
+    need_slash = !p.ends_with("/")
   }
   segs.join("")
 }
 
 fn trim_trailing_slashes(path: String) -> String {
-  if path.len() <= 1 || !path.ends_with("/") {
+  if !path.ends_with("/") {
     return path
   }
-  let cs = path.chars().collect()
-  let mut end = cs.len()
-  while end > 1 && cs[end - 1] == '/' {
-    end -= 1
-  }
-  path.substring(0, end).unwrap_or("")
+  let trimmed = path.trim_end_matches("/")
+  if trimmed.is_empty() { "/" } else { trimmed }
 }
 
 pub fn file_name(path: String) -> Option[String] {
   let trimmed = trim_trailing_slashes(path)
-  if trimmed.is_empty() || trimmed == "/" {
-    return None
-  }
-  let parts = trimmed.split("/")
-  let last = parts[parts.len() - 1]
-  if last.is_empty() || last == "." || last == ".." {
-    None
-  } else {
-    Some(last)
-  }
+  let start = trimmed.rfind("/").unwrap_or(-1) + 1
+  let last = if start == 0 { trimmed } else { trimmed.substring(start, trimmed.len()).unwrap() }
+  if last.is_empty() || last == "." || last == ".." { None } else { Some(last) }
 }
 
 pub fn parent(path: String) -> Option[String] {
@@ -107,47 +124,32 @@ pub fn parent(path: String) -> Option[String] {
   if trimmed.is_empty() || trimmed == "/" {
     return None
   }
-  let parts = trimmed.split("/")
-  if parts.len() <= 1 {
+  let end = trimmed.rfind("/").unwrap_or(-1)
+  if end < 0 {
     return Some("")
   }
-  let raw_prefix = parts.slice(0, parts.len() - 1).unwrap_or([]).join("/")
-  let prefix = if raw_prefix.is_empty() { "" } else { trim_trailing_slashes(raw_prefix) }
-  if prefix.is_empty() && is_absolute(trimmed) {
-    Some("/")
-  } else {
-    Some(prefix)
+  if end == 0 {
+    return Some("/")
   }
-}
-
-fn split_name_ext(name: String) -> (String, Option[String]) {
-  let parts = name.split(".")
-  if parts.len() <= 1 {
-    return (name, None)
-  }
-  // Hidden dotfile like ".gitignore" has no extension.
-  if parts.len() == 2 && parts[0].is_empty() {
-    return (name, None)
-  }
-  let ext = parts[parts.len() - 1]
-  if ext.is_empty() {
-    return (name, None)
-  }
-  let stem = parts.slice(0, parts.len() - 1).unwrap_or([]).join(".")
-  (stem, Some(ext))
+  Some(trim_trailing_slashes(trimmed.substring(0, end).unwrap()))
 }
 
 pub fn extension(path: String) -> Option[String] {
-  match file_name(path) {
-    None => None,
-    Some(name) => split_name_ext(name).1,
+  let trimmed = trim_trailing_slashes(path)
+  let dot = trimmed.rfind(".").unwrap_or(-1)
+  if dot <= 0 || dot + 1 == trimmed.len() || dot <= trimmed.rfind("/").unwrap_or(-1) + 1 {
+    return None
   }
+  trimmed.substring(dot + 1, trimmed.len())
 }
 
 pub fn stem(path: String) -> Option[String] {
   match file_name(path) {
     None => None,
-    Some(name) => Some(split_name_ext(name).0),
+    Some(name) => {
+      let dot = name.rfind(".").unwrap_or(-1)
+      if dot <= 0 || dot + 1 == name.len() { Some(name) } else { name.substring(0, dot) }
+    }
   }
 }
 

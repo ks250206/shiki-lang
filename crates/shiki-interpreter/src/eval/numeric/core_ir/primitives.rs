@@ -292,7 +292,9 @@ pub(super) fn run(
                 .unwrap_or("SHK-R001");
             return Err(Diagnostic::new(code, span, message));
         }
-        F64Abs | F64Exp | F64Ln | F64Sin | F64Cos | F64Tanh | F64Sqrt => ad::function(member, a),
+        AdStopGradient | F64Abs | F64Exp | F64Ln | F64Sin | F64Cos | F64Tanh | F64Sqrt => {
+            ad::function(member, a)
+        }
         F64Floor | F64Ceil | F64Round | F64Trunc | F64Min | F64Max | F64Pow | F64Powi
         | F64Atan2 | F64Hypot | F64Tan | F64Asin | F64Acos | F64Atan | F64Log10 | F64Log2
         | F64Sinh | F64Cosh | F64Cbrt => crate::basics::number(a, x(), member, &args[1..], span)?,

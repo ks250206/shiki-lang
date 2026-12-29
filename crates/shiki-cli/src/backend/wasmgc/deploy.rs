@@ -37,8 +37,11 @@ fn bundle(input: &Path, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
-    fs::write(staging.path().join("main.wasm"), bytes)?;
-    fs::write(staging.path().join("host.mjs"), super::portable_host())?;
+    fs::write(staging.path().join("main.wasm"), &bytes)?;
+    fs::write(
+        staging.path().join("host.mjs"),
+        super::portable_host(&bytes)?,
+    )?;
     fs::write(staging.path().join("fetch.mjs"), include_str!("fetch.mjs"))?;
     fs::write(
         staging.path().join("manifest.json"),

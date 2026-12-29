@@ -203,7 +203,7 @@ pub fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String]
   match t {
     Ty.TyUnit => Some("Unit"),
     Ty.TyString | Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar => Some(types.show(t)),
-    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) => Some(types.head(t) + "[" + spelling(g, md, x)? + "]"),
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) | Ty.TyEnumSet(x) => Some(types.head(t) + "[" + spelling(g, md, x)? + "]"),
     Ty.TyResult(a, b) => Some("Result[" + spelling(g, md, a)? + ", " + spelling(g, md, b)? + "]"),
     Ty.TyMap(k, v) => Some("Map[" + spelling(g, md, k)? + ", " + spelling(g, md, v)? + "]"),
     Ty.TyEnumMap(k, v) => Some("EnumMap[" + spelling(g, md, k)? + ", " + spelling(g, md, v)? + "]"),
@@ -649,6 +649,15 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
         gen = g2
         body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor __x in __v {\n  let __s = " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 " + full + "\n  __out = __out.push(__s)\n}\nOk(\"[\" + __out.join(\",\") + \"]\")"
       },
+      Ty.TyEnumSet(Ty.TyNamed(q, _)) => {
+        let head = enum_head(gen.g, gen.md, q)?
+        let mut lines = ["let mut __out: Array[String] = []"]
+        for raw in gen.g.enums.get(q)?.tags {
+          let tag = raw.split("@").last().unwrap()
+          lines = lines.push("if __v.contains(" + head + "." + tag + ") { __out = __out.push(" + quote_lit(json_text(tag)) + ") }")
+        }
+        body = lines.push("Ok(\"[\" + __out.join(\",\") + \"]\")").join("\n")
+      },
       Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
         let (g2, child) = ensure_encode(gen, mode, x)?
         gen = g2
@@ -950,10 +959,10 @@ fn json_call(name: String, out: String, depth: String, fail: String) -> String {
 }
 
 // An array whose items are read into __x, then changed by `convert`.
-fn json_array_body(dom: String, ty: String, read: String, convert: String) -> String {
+fn json_array_body(dom: String, ty: String, empty: String, read: String, convert: String) -> String {
   let mut lines = [
     "let mut __st = " + fast_or(dom + ".js_open(__t, __st0, 91, 93)", dom + ".jx_open_array(__c, __st0)?"),
-    "let mut __out: " + ty + " = []",
+    "let mut __out: " + ty + " = " + empty,
     "if __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", __out)) }",
     "loop {",
     read,
@@ -1005,7 +1014,7 @@ fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
     }
     let body = match concrete {
       Ty.TyOption(_) => "let mut __st = " + dom + ".js_null(__t, __st0)\nif __st < 0 { return Err(" + dom + ".j_fault(__st0, \"too many values\")) }\nif __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", None)) }\n" + raw + "\n" + si + "\nOk((__st, Some(" + qctor + "(__si))))",
-      Ty.TyArray(_) => json_array_body(dom, fty, raw + "\n" + si, "__out = __out.push(" + qctor + "(__si))"),
+      Ty.TyArray(_) => json_array_body(dom, fty, "[]", raw + "\n" + si, "__out = __out.push(" + qctor + "(__si))"),
       _ => "let mut __st = __st0\n" + raw + "\n" + si + "\nOk((__st, " + qctor + "(__si)))",
     }
     return Some((push_def(gen, json_fn(name, dom, fty, body)), name))
@@ -1593,6 +1602,20 @@ fn jdec_enum_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], caller_
   Some((gen, header + lines.join("\n"), true))
 }
 
+// EnumSet uses the declared names, even when the enum has serde attributes.
+fn enum_set_insert(gen: Gen, q: String, json: Bool) -> Option[String] {
+  let head = enum_head(gen.g, gen.md, q)?
+  let mut arms: Array[String] = []
+  for raw in gen.g.enums.get(q)?.tags {
+    let tag = raw.split("@").last().unwrap()
+    arms = arms.push(quote_lit(tag) + " => " + head + "." + tag)
+  }
+  let unknown = gen.dom + ".j_unknown(\"variant\", __key)"
+  let err = if json { gen.dom + ".j_fault(__st, " + unknown + ")" } else { "(__r1, " + unknown + ")" }
+  arms = arms.push("_ => return Err(" + err + ")")
+  Some("__out = __out.insert(match __key { " + arms.join(", ") + " })")
+}
+
 // An absent key differs from a present null even when V is Option[T].
 // Both readers validate wire keys before decoding the payload, then build
 // a total literal in declaration order.
@@ -1697,7 +1720,12 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
       Ty.TyArray(x) => {
         let (g2, read) = json_read(gen, mode, x, "__v", "__d", "__e")?
         gen = g2
-        body = json_array_body(dom, ty, read, "__out = __out.push(__v)")
+        body = json_array_body(dom, ty, "[]", read, "__out = __out.push(__v)")
+      },
+      Ty.TyEnumSet(Ty.TyNamed(q, _)) => {
+        let (g2, read) = json_read(gen, mode, Ty.TyString, "__key", "__d", "__e")?
+        gen = g2
+        body = json_array_body(dom, ty, "EnumSet.empty()", read, enum_set_insert(gen, q, true)?)
       },
       Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
         let (g2, code) = enum_map_decode(gen, mode, q, x, ty, true)?
@@ -2387,11 +2415,16 @@ fn ensure_val_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
           "let __r1 = " + dom + ".v_count(__rem)?\nif __v.is_null() { Ok((__r1, None)) } else { let (__r2, __x) = " + child + "(__v, __r1, __d)?; Ok((__r2, Some(__x))) }"
         }
       },
-      Ty.TyArray(x) => {
-        let (g2, child) = ensure_val_decode(gen, mode, x)?
+      Ty.TyArray(_) | Ty.TyEnumSet(_) => {
+        let (item, empty, append) = match t {
+          Ty.TyEnumSet(Ty.TyNamed(q, _)) => (Ty.TyString, "EnumSet.empty()", enum_set_insert(gen, q, false)?),
+          Ty.TyArray(x) => (x, "[]", "__out = __out.push(__key)"),
+          _ => return None,
+        }
+        let (g2, child) = ensure_val_decode(gen, mode, item)?
         gen = g2
         let obj_err = if is_toml { "if __v.as_object().is_some() { return Err((__r1, \"expected TOML table\")) }\n" } else { "" }
-        body = "let mut __r1 = " + dom + ".v_count(__rem)?\n" + obj_err + "let __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + ty + " = []\nfor __item in __xs {\n  let (__r2, __val) = " + child + "(__item, __r1, __d)?\n  __r1 = __r2\n  __out = __out.push(__val)\n}\nOk((__r1, __out))"
+        body = "let mut __r1 = " + dom + ".v_count(__rem)?\n" + obj_err + "let __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + ty + " = " + empty + "\nfor __item in __xs {\n  let (__r2, __key) = " + child + "(__item, __r1, __d)?\n  __r1 = __r2\n  " + append + "\n}\nOk((__r1, __out))"
       },
       Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
         let (g2, code) = enum_map_decode(gen, mode, q, x, ty, false)?
@@ -3472,7 +3505,7 @@ fn ensure_type_imports(gen_in: Gen, t: Ty, visited_in: Set[String]) -> (Gen, Set
   let mut gen = gen_in
   let mut visited = visited_in
   match t {
-    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) => ensure_type_imports(gen, x, visited),
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) | Ty.TyEnumSet(x) => ensure_type_imports(gen, x, visited),
     Ty.TyMap(k, v) | Ty.TyEnumMap(k, v) | Ty.TyResult(k, v) => {
       let (g1, v1) = ensure_type_imports(gen, k, visited)
       ensure_type_imports(g1, v, v1)

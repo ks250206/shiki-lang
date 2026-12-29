@@ -136,7 +136,7 @@ These forms are rejected:
 
 If a build now stops with `SHK-B001`:
 
-1. Replace or migrate the feature at the reported position: e.g., use `Int` or `std.exact` `BigInt` instead of `I128` on native, switch WASI networking programs from `--target wasm` to `--target wasip2`, or split functions exceeding 50,000 expressions into smaller helpers or external data.
+1. Update the code or target based on the diagnostic. For example, switch WASI networking programs from `--target wasm` to `--target wasip2`. For functions exceeding 50,000 expressions, split the work into smaller helpers or move large tables into external files.
 2. If you do not need to distribute the program, run it with `shiki run` (`shiki run`, `shiki test`, and `shiki prove` are unchanged).
 3. Only if you cannot change the program yet, add `--pipeline legacy` and [open an issue](https://github.com/ks250206/shiki-lang/issues) for the feature you need.
 
@@ -209,13 +209,18 @@ The JIT and development object generator support checked Int arithmetic, compari
 In native builds, Stage 2 also compiles these basic operations. Results, the order of a `Map` or `Set`, and diagnostics with their positions match the interpreter. ([ADR 0362](https://github.com/ks250206/shiki-lang/blob/main/specification/0362-native-basic-operations.md))
 
 - `**`, `gcd`, `clamp` and the `checked_*` methods of `Int`, and the mathematical functions of `F64`.
-- Range-checked arithmetic on `U8` to `U64` and `I8` to `I32`, arithmetic on quantities and complex numbers, and the operators of `std.exact`.
+- Range-checked arithmetic on `U8` through `U128`, `I8` through `I32`, and `I128`.
+- Arithmetic on quantities and complex numbers, and the operators of `std.exact`.
 - `cmp`, `min`, `max` and sorting, which also follow your own `Ord` implementations.
 - `Array` and `Iterator` operations such as `sum`, `scan`, `windows`, `chunks`, `partition` and `group_by_key`.
 - `Map.from`, `Set.from`, `EnumMap`, `Deque`, `BinaryHeap`, `SortedMap` and `SortedSet`.
 - Format specifiers such as `{:>8.2f}`, and `panic`, `todo` and `unreachable`.
 
-`I128`, `U128`, `Simd`, linear algebra on `Tensor`, `second_derivative`, `F64.stop_gradient`, `Tensor` automatic differentiation (first-order `grad` / `value_and_grad` and second-order `hvp` work on scalar `F64` and `Array[F64]` inputs; `Tensor.stop_gradient()` works outside differentiated callbacks), and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+Native and JIT support `grad`, `value_and_grad` and `hvp` on `F64`, `Array[F64]`, F64 and F32 tensors, and tuples and records of these types. You can nest first derivatives up to second order, call `F64.second_derivative`, and use `stop_gradient()` on scalars and tensors. Tensor operations such as elementwise arithmetic, `sum` and `matmul` record individual scalar operations. Large matrix products can reach the gradient tape limit.
+
+Native and `shiki run --target jit` support matrix factorizations, `solve` and `least_squares` on F32 and F64 tensors. Use `shiki test` for tests that call these methods.
+
+`Simd`, row reductions, `softmax` and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 

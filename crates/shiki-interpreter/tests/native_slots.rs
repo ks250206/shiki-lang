@@ -190,6 +190,19 @@ fn frame(src: &str, name: &str) -> SlotStats {
 }
 
 #[test]
+fn half_tensor_views_survive_slot_reuse() {
+    differential(
+        r#"fn main() effects { Console } {
+  let source = [0.1, 1.003, -0.0]
+  let a = Tensor[F16, 3](source)
+  let b = Tensor[BF16, 3](source)
+  let view = a.data()
+  println((a + a, b + b, view, b.data(), source))
+}"#,
+    );
+}
+
+#[test]
 fn values_on_opposite_arms_share_slots() {
     let arms = |n: usize| {
         let mut s = String::from("fn pick(k: Int, xs: Array[Int]) -> Int {\n");

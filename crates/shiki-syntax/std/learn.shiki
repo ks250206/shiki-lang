@@ -319,7 +319,7 @@ pub struct KMeans {
   centers: Array[F64],
 }
 
-fn nearest(x: Array[F64], i: Int, c: Array[F64], k: Int, d: Int) -> (Int, F64) {
+fn nearest(x: Array[F64], i: Int, c: Array[F64], k: Int, d: Int) -> Int {
   let mut best = 0
   let mut best_d = dist2(x, i, c, 0, d)
   for j in 1..<k {
@@ -329,11 +329,13 @@ fn nearest(x: Array[F64], i: Int, c: Array[F64], k: Int, d: Int) -> (Int, F64) {
       best_d = dj
     }
   }
-  (best, best_d)
+  best
 }
 
 fn assign(x: Array[F64], n: Int, d: Int, c: Array[F64], k: Int) -> Array[Int] {
-  (0..<n).map(fn(i: Int) { nearest(x, i, c, k, d).0 }).collect()
+  let mut labels: Array[Int] = []
+  for i in 0..<n { labels = labels.push(nearest(x, i, c, k, d)) }
+  labels
 }
 
 // k-means++ seeding: the first centre uniformly, each next one with
@@ -343,7 +345,11 @@ fn plus_plus(x: Array[F64], n: Int, d: Int, k: Int, r: random.Rng) -> Result[(Ar
   let mut rng = r1
   let seed_row = x.slice(first * d, first * d + d).unwrap_or([])
   let mut centers = seed_row
-  let mut closest: Array[F64] = (0..<n).map(fn(i: Int) { dist2(x, i, seed_row, 0, d) }).collect()
+  if k == 1 {
+    return Ok((centers, rng))
+  }
+  let mut closest: Array[F64] = []
+  for i in 0..<n { closest = closest.push(dist2(x, i, seed_row, 0, d)) }
   for j in 1..<k {
     let mut total = 0.0
     for v in closest { total += v }
@@ -353,6 +359,7 @@ fn plus_plus(x: Array[F64], n: Int, d: Int, k: Int, r: random.Rng) -> Result[(Ar
     let (pick, next) = rng.next_weighted_index(closest)?
     rng = next
     for f in 0..<d { centers = centers.push(x[pick * d + f]) }
+    if j + 1 == k { break }
     for i in 0..<n {
       let dj = dist2(x, i, centers, j, d)
       if dj < closest[i] { closest[i] = dj }
@@ -372,9 +379,10 @@ fn update(x: Array[F64], n: Int, d: Int, k: Int, labels: Array[Int], old: Array[
     for f in 0..<d { sums[c * d + f] += x[i * d + f] }
   }
   let mut out = labels
-  let mut taken: Array[Bool] = (0..<n).map(fn(i: Int) { false }).collect()
+  let mut taken: Array[Bool] = []
   for c in 0..<k {
     if counts[c] == 0 {
+      if taken.is_empty() { taken = Array.filled(n, false) }
       let mut far = -1
       let mut far_d = -1.0
       for i in 0..<n {
@@ -522,13 +530,13 @@ impl KMeans {
     check_row(row, d)?
     let row_scale = pow2_scale(max_abs(row))
     if row_scale <= self.scale {
-      Ok(nearest(scaled(row, self.scale), 0, self.centers, self.centroids.len(), d).0)
+      Ok(nearest(scaled(row, self.scale), 0, self.centers, self.centroids.len(), d))
     } else {
       let mut flat: Array[F64] = []
       for c in self.centroids {
         for v in c { flat = flat.push(v / row_scale) }
       }
-      Ok(nearest(scaled(row, row_scale), 0, flat, self.centroids.len(), d).0)
+      Ok(nearest(scaled(row, row_scale), 0, flat, self.centroids.len(), d))
     }
   }
 

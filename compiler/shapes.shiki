@@ -542,9 +542,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyNarrow("F32") => return Ok(ir.Ty.F32),
     Ty.TyNarrow(_) if table.fixed || table.bootstrap || table.native.numbers => return Ok(ir.Ty.F64),
     Ty.TyFixed("U64") if table.bootstrap && !table.native.numbers => return Ok(ir.Ty.Int),
-    Ty.TyFixed("U64") if table.native.numbers => return match table.ids.get(U64) {
+    Ty.TyFixed(w) if table.native.numbers && (w == "U64" || w.ends_with("128")) => return match table.ids.get("<prelude>.Wg" + w) {
       Some(i) => Ok(ir.Ty.Adt(i, [])),
-      None => Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core prelude U64")),
+      None => Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core prelude " + w)),
     },
     Ty.TyF64 => return Ok(ir.Ty.F64),
     Ty.TyNever if table.language.diverging => return Ok(ir.Ty.Never),
@@ -793,7 +793,11 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   if g.records.contains_key(ENUM_SET) {
     table = Table { ids: table.ids.insert(ENUM_SET, table.ids.len()), ..table }
   }
-  if chosen.native.numbers && g.records.contains_key(U64) { table = reserve(table, g, Ty.TyNamed(U64, [])) }
+  if chosen.native.numbers {
+    for name in [U64, "<prelude>.WgU128", "<prelude>.WgI128"] {
+      if g.records.contains_key(name) { table = reserve(table, g, Ty.TyNamed(name, [])) }
+    }
+  }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {

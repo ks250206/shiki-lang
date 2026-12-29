@@ -318,7 +318,7 @@ fn emit_input_at(
     write(dir, "target", target.as_bytes())?;
     write(dir, "program.o", &bytes)?;
     let providers = input.core.provider_call().is_some();
-    let mut prefix = String::new();
+    let mut prefix = native_codegen::sequence_defines(&input.core);
     let adapter = user_c::stage(dir, &input.core, policy).map_err(|(span, message)| {
         location(span);
         (7, message)
@@ -417,7 +417,7 @@ fn emit_input_at(
         prefix.push_str(&format!("#define SHIKI_FOLDED_CHECKS {folded}\n"));
     }
     if native_codegen::parallel_execution(imports.parallel, imports.tasks, network) {
-        prefix.push_str("#define SHIKI_PARALLEL 1\n");
+        prefix.insert_str(0, "#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;
     }
     if providers {

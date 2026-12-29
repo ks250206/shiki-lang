@@ -923,7 +923,7 @@ fn two(local once f: fn() -> Int, local once g: fn() -> Int) -> Int { f() + g() 
 fn both(local once f: fn() -> Int, t: Tok) -> Int { f() + close(t) }
 fn peeks(local once f: fn() -> Int, local t: Tok) -> Int { f() + inspect(t) }
 lemma fn note(n: Int) ensures true {}
-@ghost fn positive(n: Int) -> Bool { n > 0 }
+ghost fn positive(n: Int) -> Bool { n > 0 }
 
 === n_late_try | SHK-T013 linear value 't' is not consumed before `?` leaves
 fn run() -> Result[Int, String] { let t = make_tok(1); Ok(invoke(fn() { close(t) }, step(0)?)) }

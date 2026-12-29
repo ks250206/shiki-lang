@@ -10,7 +10,22 @@ pub struct ULID {
 }
 
 pub fn parse(text: String) -> Result[ULID, String] {
-  Ok(ULID { text: Ident.ulid_encode(Ident.ulid_decode(text)?)? })
+  if text.byte_len() != 26 || !text.is_ascii() {
+    return Err("expected a 26-character ULID")
+  }
+  let mut lower = false
+  for (i, ch) in text.chars().enumerate() {
+    let n = ch.to_int()
+    if n >= 97 && n <= 122 { lower = true }
+    let c = if n >= 97 { n - 32 } else { n }
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 && c != 73 && c != 76 && c != 79 && c != 85) {
+      return Err("ULID contains a character outside Crockford Base32")
+    }
+    if i == 0 && c > 55 {
+      return Err("ULID exceeds 128 bits")
+    }
+  }
+  Ok(ULID { text: if lower { text.to_upper() } else { text } })
 }
 
 impl Parse for ULID {
@@ -39,9 +54,16 @@ pub fn from_parts(millis: Int, random: Array[Int]) -> Result[ULID, String] {
 
 // Unix milliseconds encoded in the first 48 bits.
 pub fn timestamp_millis(id: ULID) -> Int {
-  let raw = bytes(id).unwrap_or([])
   let mut millis = 0
-  for b in raw.slice(0, 6).unwrap_or([]) { millis = (millis << 8) | b }
+  for ch in id.text.chars().take(10) {
+    let c = ch.to_int()
+    let mut digit = if c <= 57 { c - 48 } else { c - 55 }
+    if c > 73 { digit -= 1 }
+    if c > 76 { digit -= 1 }
+    if c > 79 { digit -= 1 }
+    if c > 85 { digit -= 1 }
+    millis = (millis << 5) | digit
+  }
   millis
 }
 

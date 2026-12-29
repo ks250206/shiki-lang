@@ -729,6 +729,29 @@ static void joins(Frame *f) {
   release(f, &xs);
 }
 
+// #943. Model four workers reaching the last 5% of a map together.
+// The sample still describes the cheap prefix. Assign the next claim to
+// the first worker to finish, using simulated costs instead of wall time.
+static void skewed_tail(void) {
+  Section map = {.n = 200000, .unit = 1};
+  size_t finish[4] = {0};
+  size_t left = map.n / 20;
+  double each = 25; // nanoseconds per item before the tail
+  while (left) {
+    size_t worker = 0;
+    for (size_t i = 1; i < 4; ++i)
+      if (finish[i] < finish[worker]) worker = i;
+    size_t claim = measured_grain(&map, 4, left, 0, each);
+    assert(claim && claim <= left);
+    finish[worker] += claim * 20000;
+    left -= claim;
+    each = 20000;
+  }
+  // Ideal time is 50 ms. A floor derived from the initial size would
+  // give one worker all 200 ms of the costly tail on its first claim.
+  for (size_t i = 0; i < 4; ++i) assert(finish[i] <= 60000000);
+}
+
 // The measured split. Light callbacks stay on the caller for every length,
 // slow ones use helpers from two elements on.
 static void measured(Frame *f) {
@@ -878,6 +901,7 @@ int main(void) {
   moved(root);
   grains();
   joins(root);
+  skewed_tail();
   measured(root);
   nesting(root);
   assert(workers_started());

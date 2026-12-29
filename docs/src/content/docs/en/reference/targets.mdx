@@ -125,7 +125,9 @@ For Node.js 24.2+ with a WebGPU provider, use `shiki run examples/tensor_grad.sh
 
 `--target wasm-gc`, `wasm` and `wasip2` generate CPU tensors directly for `F16`, `BF16`, `F32` and `F64`. Constructors, arithmetic with tensors and scalars, `map`, activations, reductions, `softmax`, matrix products, `solve` and `least_squares` match the interpreter bit for bit, except for the bits of a NaN. Arithmetic that produces a NaN gives a NaN on every target, but the Wasm engine chooses its sign and payload. Operations that only move elements, and rounding to `F16` or `BF16`, keep the bits of an existing NaN. Each operation computes in `F64` and rounds once when it stores an element. Reductions such as `sum()` return `F64` and do not round between steps, even for `F32` tensors.
 
-Unsupported operations such as matrix factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`) report `SHK-B001` at the call site. `--target wasm` does not automatically bundle the interpreter; pass `--pipeline legacy` explicitly only when you need the deprecated bundled fallback (which emits `SHK-B007`). [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
+All three Wasm targets also support `inverse`, `determinant`, `lu`, `cholesky`, `eigh` and thin `svd`. Native and `shiki run --target jit` support these six methods, `solve` and `least_squares` on `F32` and `F64` tensors. The separate `shiki test --target jit` compiler path does not yet support these eight methods. Use `shiki test` to run tests that call them.
+
+Unsupported operations such as `Tensor.to_csv` report `SHK-B001` at the call site. `--target wasm` does not automatically bundle the interpreter. Pass `--pipeline legacy` explicitly only when you need the deprecated bundled fallback (which emits `SHK-B007`). [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
 
 ## Standard library on Wasm
 
@@ -311,6 +313,8 @@ The following differences apply on Wasm.
 `Random.bytes` and `Uuid.v4` require the `shiki:entropy` import. The CLI allows OS randomness only with `{"random":true}` in a policy file. If the grant is missing or false, the call returns `Err("permission denied: Random.bytes")` or `Err("permission denied: Uuid.v4")`. `Random.bytes` checks permission before validating the count. For a browser or Fetch handler, pass `{ async: true, entropy: true }` as permissions. If the embedder omits or denies `entropy`, instantiation fails with `SHK-B002`. The default `shiki:random` capability provides only deterministic draws. Normalization uses the runtime's Unicode version through `shiki:unicode` (enabled by default).
 
 In Shiki, use `await Clock.now_millis()?` for Unix milliseconds and `await Clock.monotonic_nanos()?` for elapsed time. Declare both `Async` and `Clock`. The CLI allows reads by default. With `--policy FILE`, reads require `{"clock":true}`. Check a policy with `shiki policy check main.shiki --target wasm-gc --policy FILE`.
+
+Run `shiki wasm-gc-bundle app.wasm -o bundle` to package a guest for a browser or Worker. The CLI selects helpers for `host.mjs` from the imports in `app.wasm`. Keep `host.mjs` with its matching `main.wasm`. When you change the guest, regenerate and deploy the entire bundle.
 
 In Node.js or a browser, import `instantiate` from `host.mjs`. Grant `async` for an async entry and `clock` for clock reads. With an optional `AbortController` named `controller`, run the module as follows.
 

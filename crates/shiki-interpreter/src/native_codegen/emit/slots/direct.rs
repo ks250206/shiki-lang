@@ -259,13 +259,8 @@ fn convention(
                 | Op::Call {
                     target: Callee::Direct(_),
                     ..
-                }
-                | Op::Intrinsic(
-                    CharCode | F64Bits | F64FromBits | F64Neg | F64Abs | F64Sqrt | IntToF64
-                    | F64ToF32 | F64ToInt | F64IsNan | IntShl | IntShr | IntBitAnd | IntBitOr
-                    | IntBitXor | F64Add | F64Sub | F64Mul | F64Div,
-                    _,
-                ) => true,
+                } => true,
+                Op::Intrinsic(op, _) if scalar::inline_intrinsic(*op) => true,
                 Op::Variant(..) => {
                     repr(&i.result.id) == Some(Repr::EnumTag)
                         || composite && matches!(repr(&i.result.id), Some(Repr::InlineOption(_)))

@@ -159,6 +159,97 @@ fn native_core_and_interpreter_match_byte_for_byte() {
     assert!(text.contains("[0, -20000000000000000, 6, 8]"), "{text}");
 }
 
+#[test]
+fn relu_maps_negative_zero_to_positive_zero_and_preserves_nan() {
+    let source = r#"
+fn main() effects { Console } {
+  let xs = [-0.0, 0.0, -1.0, 1.0, 0.0 / 0.0]
+  let a = Tensor[F16, 5](xs).relu().data()
+  let b = Tensor[BF16, 5](xs).relu().data()
+  let c = Tensor[F32, 5](xs).relu().data()
+  let d = Tensor[F64, 5](xs).relu().data()
+  println((1.0 / a[0], 1.0 / b[0], 1.0 / c[0], 1.0 / d[0]))
+  println((a, b, c, d))
+}
+"#;
+    let reference = interpreter(source);
+    assert!(reference.status.success(), "{reference:?}");
+    assert!(reference.stdout.starts_with(b"(inf, inf, inf, inf)\n"));
+    let native = native_core(source, "relu signed zero");
+    let aot = run_binary(&native.exe, &[]);
+    assert!(aot.status.success(), "{aot:?}");
+    assert_eq!(aot.stdout, reference.stdout);
+
+    // The JIT uses the runtime built by the host C compiler, which can
+    // optimize the zero comparison differently from the AOT compiler.
+    let jit = shiki()
+        .current_dir(native.exe.parent().unwrap())
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "jit",
+            "--pipeline",
+            "core",
+            "--no-cache",
+        ])
+        .output()
+        .unwrap();
+    assert!(jit.status.success(), "{jit:?}");
+    assert_eq!(jit.stdout, reference.stdout);
+}
+
+#[test]
+fn native_half_tensors_round_at_tensor_boundaries() {
+    let source = r#"
+fn main() effects { Console } {
+  // The neighbours just above a midpoint would tie after a cast to F32.
+  let xs = [1.00048828125, 1.00048828126, 1.00146484375, 0.1]
+  let a = Tensor[F16, 2, 2](xs)
+  let b = Tensor[BF16, 2, 2]([1.00390625, 1.0039062501, 1.01171875, 0.1])
+  println((xs, a, a.data(), b, b.data()))
+  println((a == a.transpose().transpose(), b == b + b, b.data()[1]))
+  println(((a * 0.1).data(), (b + b).data(), (a - 1.00048828125).data()))
+  println((a.sum(), b.mean(), a.max(), Tensor[BF16, 1]([1.003]).data()[0]))
+  let row = Tensor[F16, 1, 3]([2048.0, 1.0, 1.0])
+  println(row.matmul(Tensor[F16, 3, 1]([1.0, 1.0, 1.0])))
+  println(b.matmul(b.transpose()).data())
+  // These operations share the AD kernel even without a tape.
+  println((a.exp().data(), b.tanh().data()))
+  println(b.add_bias(Tensor[BF16, 2]([0.1, 0.2])).data())
+  let nan = 0.0 / 0.0
+  let x = Tensor[F16, 6]([-0.0, 2.98023223876953125e-8, 5.960464477539063e-8, 65504.0, 65520.0, nan])
+  let y = Tensor[BF16, 5]([-0.0, 4.591774807899561e-41, 9.183549615799121e-41, -4e38, nan])
+  println((x, x.data(), y, y.data(), x == x, y == y))
+  println((1.0 / x.data()[0], 1.0 / y.data()[0]))
+}
+"#;
+    let reference = interpreter(source);
+    assert!(reference.status.success(), "{reference:?}");
+    let native = native_core(source, "half tensors");
+    let actual = run_binary(&native.exe, &[]);
+    assert!(actual.status.success(), "{actual:?}");
+    // The self-hosted frontend also decides whether a nested value needs
+    // special scalar formatting before handing it to the native printer.
+    if let Some(stage) = std::env::var_os("SHIKI_TEST_STAGE2") {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_source(dir.path(), "main.shiki", source);
+        let jit = shiki()
+            .env("SHIKI_STAGE2_BIN", stage)
+            .arg("run")
+            .arg(path)
+            .args(["--target", "jit", "--pipeline", "core", "--no-cache"])
+            .output()
+            .unwrap();
+        assert!(jit.status.success(), "{jit:?}");
+        assert_eq!(jit.stdout, reference.stdout);
+    }
+    assert_eq!(
+        String::from_utf8(actual.stdout).unwrap(),
+        String::from_utf8(reference.stdout).unwrap()
+    );
+}
+
 /// Shapes around the register blocks (2x4 and 4x8), the 8x8 transpose tiles and
 /// the widened row blocks (32), with cancellation, signed zeros, NaN and values
 /// that only some storage layouts hold exactly.

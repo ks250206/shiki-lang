@@ -5,10 +5,10 @@ use std::{
 };
 
 fn sample(source: &str, target: &str) -> Output {
-    sample_on(source, target, false)
+    sample_on(source, target, false, &[])
 }
 
-fn sample_on(source: &str, target: &str, mask_f64: bool) -> Output {
+fn sample_on(source: &str, target: &str, mask_f64: bool, args: &[&str]) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.shiki");
     fs::write(&main, source).unwrap();
@@ -20,6 +20,7 @@ fn sample_on(source: &str, target: &str, mask_f64: bool) -> Output {
         .arg("run")
         .arg(&main)
         .args(["--target", target, "--format", "json"])
+        .args(args)
         .output()
         .unwrap()
 }
@@ -179,9 +180,21 @@ fn dispatches_wgsl_and_rejects_unsupported_operations() {
     ] {
         let body = format!("fn main() {{ let x = Tensor[F32,1,1]([1.0]).{method} }}");
         let out = sample(&body, "gpu");
+        let stage0 = if cfg!(shiki_embedded_stage2) {
+            assert!(
+                out.status.success(),
+                "{method}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            sample_on(&body, "gpu", false, &["--frontend", "stage0"])
+        } else {
+            out
+        };
+        assert!(!stage0.status.success(), "{method}: {stage0:?}");
         assert_eq!(
-            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
-            "SHK-B001"
+            serde_json::from_slice::<Value>(&stage0.stderr).unwrap()["code"],
+            "SHK-B001",
+            "{method}"
         );
     }
     let out = sample(include_str!("../../../examples/kernel.shiki"), "gpu");
@@ -369,7 +382,7 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
         "x.softmax()",
     ] {
         let src = format!("fn main() {{ let x=Tensor[F64,1,1]([1.0]); let y={expr} }}");
-        let out = sample_on(&src, "gpu", true);
+        let out = sample_on(&src, "gpu", true, &[]);
         assert!(!out.status.success(), "{expr}");
         let d: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B002");
@@ -379,7 +392,8 @@ fn tensor_layers_refuse_an_adapter_without_shader_f64() {
         sample_on(
             "fn main(){let x=Tensor[F32,1]([1.0]); assert x.softmax()==x}",
             "gpu",
-            true
+            true,
+            &[],
         )
         .status
         .success()

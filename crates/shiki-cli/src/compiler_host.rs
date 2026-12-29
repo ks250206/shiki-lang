@@ -692,6 +692,8 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             "import std.science\nimport std.bytes as native_text\n",
             &[
                 ("Digest.", "science.digest_"),
+                ("Bytes.utf8(", "native_text.utf8("),
+                ("Bytes.from_utf8(", "native_text.from_utf8("),
                 ("Bytes.from_latin1(", "native_text.from_latin1("),
             ],
             "",
@@ -1241,6 +1243,16 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 String::new(),
             ]
         }
+        "Fs.read_text" if arg(0)? == "\0cc" => vec![match std::env::var("CC") {
+            Ok(cc) if !cc.trim().is_empty() => cc.trim().to_owned(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CC must be valid UTF-8",
+                ));
+            }
+            _ => "cc".into(),
+        }],
         "Fs.read_text" if arg(0)? == "\0pipeline" => {
             vec![std::env::var("SHIKI_PIPELINE").unwrap_or_default()]
         }
@@ -2570,24 +2582,10 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     .stdin(std::process::Stdio::inherit());
             } else if run {
                 fs::create_dir(root.join("wasmgc"))?;
-                fs::create_dir(root.join("javascript"))?;
-                macro_rules! asset {
-                    ($path:literal) => {
-                        fs::write(root.join($path), include_str!(concat!("backend/", $path)))?
-                    };
-                }
-                asset!("javascript/fmath.mjs");
-                asset!("javascript/normalization.mjs");
-                asset!("javascript/regex.mjs");
-                asset!("javascript/documents.mjs");
-                asset!("javascript/yamlread.mjs");
-                asset!("wasmgc/host.mjs");
-                asset!("wasmgc/crypto.mjs");
-                asset!("wasmgc/formats.mjs");
-                asset!("wasmgc/formatvalues.mjs");
-                asset!("wasmgc/json.mjs");
-                asset!("wasmgc/regex.mjs");
-                fs::write(root.join("wasmgc/compute.mjs"), compute::module())?;
+                fs::write(
+                    root.join("wasmgc/host.mjs"),
+                    portable_host(&bytes).map_err(io::Error::other)?,
+                )?;
                 let runner = root.join("wasmgc/run.mjs");
                 fs::write(&runner, include_str!("backend/wasmgc.js"))?;
                 let grants = wasmgc_grants(policy).map_err(io::Error::other)?;
@@ -2644,6 +2642,9 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
 
 #[path = "backend/wasmgc/compute.rs"]
 pub mod compute;
+#[path = "backend/wasmgc/portable.rs"]
+mod portable;
+pub use portable::portable_host;
 #[path = "backend/wasmgc/sites.rs"]
 pub mod sites;
 
@@ -2828,6 +2829,9 @@ fn verify_checks_written_offsets_and_preserves_modified_stdlib() {
             "std.path",
             "std/path.shiki",
             shiki_interpreter::standard_module("std.path").unwrap(),
+            "std.bytes",
+            "std/bytes.shiki",
+            shiki_interpreter::standard_module("std.bytes").unwrap(),
         ])
     };
     assert_eq!(check(&vc, &fs).unwrap()[0], "0");

@@ -33,7 +33,7 @@ fn check_packet_id(id: Int) -> Result[Int, String] {
   }
 }
 
-fn encode_utf8_string(text: String) -> Result[Array[Int], String] {
+fn string_bytes(text: String) -> Result[Array[Int], String] {
   let raw = bytes.utf8(text)?
   if raw.len() > 65535 {
     return Err("MQTT UTF-8 string exceeds 65535 bytes")
@@ -43,15 +43,24 @@ fn encode_utf8_string(text: String) -> Result[Array[Int], String] {
       return Err("MQTT UTF-8 string must not contain NUL")
     }
   }
-  Ok(bytes.u16_to_be(raw.len())?.concat(raw))
+  Ok(raw)
+}
+
+fn encode_utf8_string(text: String) -> Result[Array[Int], String] {
+  let raw = string_bytes(text)?
+  Ok([raw.len() >> 8, raw.len() & 255].concat(raw))
 }
 
 fn decode_utf8_string(data: Array[Int], offset: Int) -> Result[(String, Int), String] {
-  if offset + 2 > data.len() {
+  read_string(data, offset, data.len())
+}
+
+fn read_string(data: Array[Int], offset: Int, end: Int) -> Result[(String, Int), String] {
+  if offset + 2 > end {
     return Err("truncated MQTT string length")
   }
-  let n = bytes.u16_from_be(bytes.slice(data, offset, offset + 2)?)?
-  if offset + 2 + n > data.len() {
+  let n = (check_byte(data[offset])? << 8) | check_byte(data[offset + 1])?
+  if offset + 2 + n > end {
     return Err("truncated MQTT string payload")
   }
   let raw = bytes.slice(data, offset + 2, offset + 2 + n)?
@@ -66,6 +75,11 @@ fn decode_utf8_string(data: Array[Int], offset: Int) -> Result[(String, Int), St
 
 // Validates a PUBLISH topic name (non-empty, <= 65535 bytes, no NUL, no '+' or '#').
 pub fn validate_topic_name(topic: String) -> Result[String, String] {
+  let _ = topic_bytes(topic)?
+  Ok(topic)
+}
+
+fn topic_bytes(topic: String) -> Result[Array[Int], String] {
   if topic.is_empty() {
     return Err("MQTT topic name must not be empty")
   }
@@ -81,11 +95,16 @@ pub fn validate_topic_name(topic: String) -> Result[String, String] {
       return Err("MQTT topic name must not contain wildcards '+' or '#'")
     }
   }
-  Ok(topic)
+  Ok(raw)
 }
 
 // Validates a SUBSCRIBE topic filter per MQTT 3.1.1 §4.7.
 pub fn validate_topic_filter(filter: String) -> Result[String, String] {
+  let _ = filter_bytes(filter)?
+  Ok(filter)
+}
+
+fn filter_bytes(filter: String) -> Result[Array[Int], String] {
   if filter.is_empty() {
     return Err("MQTT topic filter must not be empty")
   }
@@ -98,49 +117,64 @@ pub fn validate_topic_filter(filter: String) -> Result[String, String] {
       return Err("MQTT topic filter must not contain NUL")
     }
   }
-  let levels = filter.split("/")
-  for i in 0..<levels.len() {
-    let lvl = levels[i]
-    if lvl.contains("#") {
-      if lvl != "#" || i != levels.len() - 1 {
-        return Err("MQTT '#' wildcard must occupy the entire last level")
-      }
+  // Check NUL above before any wildcard error. Within a level '#' has
+  // priority over '+', even when '+' occurs first.
+  let mut start = 0
+  let mut plus = false
+  for i in 0..=raw.len() {
+    let c = if i == raw.len() { 47 } else { raw[i] }
+    if c == 35 && (i != start || i + 1 != raw.len()) {
+      return Err("MQTT '#' wildcard must occupy the entire last level")
     }
-    if lvl.contains("+") && lvl != "+" {
-      return Err("MQTT '+' wildcard must occupy an entire level")
+    if c == 43 { plus = true }
+    if c == 47 {
+      if plus && i != start + 1 {
+        return Err("MQTT '+' wildcard must occupy an entire level")
+      }
+      start = i + 1
+      plus = false
     }
   }
-  Ok(filter)
+  Ok(raw)
 }
 
-// Matches a topic name against a topic filter per MQTT 3.1.1 §4.7 (including $-topic rule).
+// Match complete UTF-8 levels, including empty ones and the $-topic rule.
 pub fn topic_matches(filter: String, topic: String) -> Result[Bool, String] {
-  let _ = validate_topic_filter(filter)?
-  let _ = validate_topic_name(topic)?
-  if topic.starts_with("$") && (filter.starts_with("+") || filter.starts_with("#")) {
+  let f = filter_bytes(filter)?
+  let t = topic_bytes(topic)?
+  if t[0] == 36 && (f[0] == 43 || f[0] == 35) {
     return Ok(false)
   }
-  let f_levels = filter.split("/")
-  let t_levels = topic.split("/")
   let mut i = 0
-  while i < f_levels.len() {
-    let fl = f_levels[i]
-    if fl == "#" {
+  let mut j = 0
+  loop {
+    if i < f.len() && f[i] == 35 {
       return Ok(true)
     }
-    if i >= t_levels.len() {
-      return Ok(false)
+    if i < f.len() && f[i] == 43 {
+      i += 1
+      while j < t.len() && t[j] != 47 { j += 1 }
+    } else {
+      while i < f.len() && f[i] != 47 {
+        if j == t.len() || f[i] != t[j] {
+          return Ok(false)
+        }
+        i += 1
+        j += 1
+      }
     }
-    if fl != "+" && fl != t_levels[i] {
+    if i == f.len() {
+      return Ok(j == t.len())
+    }
+    if j == t.len() {
+      return Ok(i + 2 == f.len() && f[i + 1] == 35)
+    }
+    if t[j] != 47 {
       return Ok(false)
     }
     i += 1
+    j += 1
   }
-  if i == t_levels.len() {
-    return Ok(true)
-  }
-  // Filter "a/b" does not match "a/b/c", but "a/b/#" already returned true above.
-  Ok(false)
 }
 
 // ---------------------------------------------------------------- remaining length varint
@@ -342,12 +376,15 @@ pub fn encode_packet(pkt: Packet) -> Result[Array[Int], String] {
       let mut flags = if opts.clean_session { 2 } else { 0 }
       if opts.username.is_some() { flags = flags | 128 }
       if opts.password.is_some() { flags = flags | 64 }
-      // Protocol Name "MQTT", Protocol Level 4, Connect Flags, Keep Alive
-      let mut body = [0, 4, 77, 81, 84, 84, 4, flags].concat(bytes.u16_to_be(opts.keep_alive_sec)?)
-      body = body.concat(encode_utf8_string(opts.client_id)?)
-      match opts.username {
-        Some(u) => { body = body.concat(encode_utf8_string(u)?) }
-        None => {}
+      let id = string_bytes(opts.client_id)?
+      let mut length = 12 + id.len()
+      let user = match opts.username {
+        Some(u) => {
+          let raw = string_bytes(u)?
+          length += 2 + raw.len()
+          raw
+        }
+        None => [],
       }
       match opts.password {
         Some(pw) => {
@@ -355,13 +392,47 @@ pub fn encode_packet(pkt: Packet) -> Result[Array[Int], String] {
             return Err("MQTT password exceeds 65535 bytes")
           }
           for b in pw {
-            let _ = check_byte(b)?
+            if b < 0 || b > 255 {
+              return Err("byte outside 0..255")
+            }
           }
-          body = body.concat(bytes.u16_to_be(pw.len())?).concat(pw)
+          length += 2 + pw.len()
         }
         None => {}
       }
-      wrap_packet(16, body, limit)
+      // CONNECT can contain at most three 16-bit length-prefixed fields.
+      let width = if length < 128 { 1 } else if length < 16384 { 2 } else { 3 }
+      let total = 1 + width + length
+      if total > limit {
+        return Err("MQTT packet exceeds max_packet_bytes")
+      }
+      let mut wire = Array.filled(total, 0)
+      wire[0] = 16
+      for k in 1..=width {
+        wire[k] = (length & 127) | (if k < width { 128 } else { 0 })
+        length = length >> 7
+      }
+      let start = 1 + width
+      wire[start + 1] = 4
+      wire[start + 2] = 77
+      wire[start + 3] = 81
+      wire[start + 4] = 84
+      wire[start + 5] = 84
+      wire[start + 6] = 4
+      wire[start + 7] = flags
+      wire[start + 8] = opts.keep_alive_sec >> 8
+      wire[start + 9] = opts.keep_alive_sec & 255
+      let mut pos = start + 10
+      let fields = if opts.password.is_some() { 3 } else if opts.username.is_some() { 2 } else { 1 }
+      for k in 0..<fields {
+        let raw = if k == 0 { id } else if k == 1 { user } else { opts.password.unwrap() }
+        wire[pos] = raw.len() >> 8
+        wire[pos + 1] = raw.len() & 255
+        pos += 2
+        for j in 0..<raw.len() { wire[pos + j] = raw[j] }
+        pos += raw.len()
+      }
+      Ok(wire)
     }
     ConnAck(session_present, code) => {
       let sp = if session_present { 1 } else { 0 }
@@ -458,23 +529,23 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
   if data.len() < total {
     return Err("truncated MQTT packet body")
   }
-  let body = bytes.slice(data, body_start, total)?
   if pkt_type == 1 {
     if flags != 0 {
       return Err("invalid MQTT CONNECT fixed header flags")
     }
-    let (proto, pos1) = decode_utf8_string(body, 0)?
-    if proto != "MQTT" {
+    let pos1 = body_start + 6
+    if pos1 > total || data[body_start] != 0 || data[body_start + 1] != 4 || data[body_start + 2] != 77 || data[body_start + 3] != 81 || data[body_start + 4] != 84 || data[body_start + 5] != 84 {
+      let (proto, _) = read_string(data, body_start, total)?
       return Err("unsupported MQTT protocol name: " + proto)
     }
-    if pos1 + 4 > body.len() {
+    if pos1 + 4 > total {
       return Err("truncated MQTT CONNECT variable header")
     }
-    let level = check_byte(body[pos1])?
+    let level = check_byte(data[pos1])?
     if level != 4 {
       return Err("unsupported MQTT protocol level (expected 4 for 3.1.1)")
     }
-    let cflags = check_byte(body[pos1 + 1])?
+    let cflags = check_byte(data[pos1 + 1])?
     if (cflags & 1) != 0 {
       return Err("MQTT CONNECT reserved flag bit must be 0")
     }
@@ -490,43 +561,43 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
     if (cflags & 64) != 0 && (cflags & 128) == 0 {
       return Err("MQTT CONNECT Password Flag requires Username Flag")
     }
-    let keep_alive = bytes.u16_from_be(bytes.slice(body, pos1 + 2, pos1 + 4)?)?
-    let (client_id, p0) = decode_utf8_string(body, pos1 + 4)?
+    let keep_alive = (check_byte(data[pos1 + 2])? << 8) | check_byte(data[pos1 + 3])?
+    let (client_id, p0) = read_string(data, pos1 + 4, total)?
     let mut pos = p0
     if (cflags & 4) != 0 {
       // Skip Will Topic & Will Message if present in decoded CONNECT.
-      let (_, p2) = decode_utf8_string(body, pos)?
-      if p2 + 2 > body.len() {
+      let (_, p2) = read_string(data, pos, total)?
+      if p2 + 2 > total {
         return Err("truncated MQTT will payload")
       }
-      let wl = bytes.u16_from_be(bytes.slice(body, p2, p2 + 2)?)?
-      if p2 + 2 + wl > body.len() {
+      let wl = (check_byte(data[p2])? << 8) | check_byte(data[p2 + 1])?
+      if p2 + 2 + wl > total {
         return Err("truncated MQTT will payload")
       }
       pos = p2 + 2 + wl
     }
     let username = if (cflags & 128) != 0 {
-      let (u, next_pos) = decode_utf8_string(body, pos)?
+      let (u, next_pos) = read_string(data, pos, total)?
       pos = next_pos
       Some(u)
     } else {
       None
     }
     let password = if (cflags & 64) != 0 {
-      if pos + 2 > body.len() {
+      if pos + 2 > total {
         return Err("truncated MQTT password")
       }
-      let pl = bytes.u16_from_be(bytes.slice(body, pos, pos + 2)?)?
-      if pos + 2 + pl > body.len() {
+      let pl = (check_byte(data[pos])? << 8) | check_byte(data[pos + 1])?
+      if pos + 2 + pl > total {
         return Err("truncated MQTT password")
       }
-      let pw = bytes.slice(body, pos + 2, pos + 2 + pl)?
+      let pw = bytes.slice(data, pos + 2, pos + 2 + pl)?
       pos = pos + 2 + pl
       Some(pw)
     } else {
       None
     }
-    if pos != body.len() {
+    if pos != total {
       return Err("trailing bytes in MQTT CONNECT packet")
     }
     let opts = ConnectOptions {
@@ -539,6 +610,7 @@ pub fn decode_packet(data: Array[Int], max_packet_bytes: Int) -> Result[(Packet,
     }
     return Ok((Connect(opts), total))
   }
+  let body = bytes.slice(data, body_start, total)?
   if pkt_type == 2 {
     if flags != 0 || body.len() != 2 {
       return Err("invalid MQTT CONNACK packet")
