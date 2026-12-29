@@ -6072,9 +6072,9 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
       }
     }
   }
-  // Hashing a derived enum uses the same canonical text on every target.
+  // Hashing a derived record or enum uses the same canonical text on every target.
   if !cx.p.table.language.collections && !(member == "hash" && match t {
-    types.Ty.TyNamed(q, _) => cx.p.g.enums.contains_key(q),
+    types.Ty.TyNamed(q, _) => cx.p.g.enums.contains_key(q) || cx.p.g.records.contains_key(q),
     _ => false,
   }) {
     return Ok(None)
@@ -6926,6 +6926,15 @@ fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Ou
 // value quotes strings.
 fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, how: Style) -> Out {
   if how.canonical {
+    // ADR 0440. A BigInt field hashes as the canonical decimal record
+    // even when the target's exact-number facade stores packed bytes.
+    if t == types.Ty.TyNamed("std.exact.BigInt", []) && has_field(cx, t, "encoded") {
+      let (s, number) = dispatch(cx, s, t, "format", [value], Ty.String, at)?
+      let (s, text) = prelude_apply(cx, s, at, "string_hash_text", [types.Ty.TyString], [number], types.Ty.TyString)?
+      let (s, head) = cfg.emit(s, at, Ty.String, Op.Text("rBigInt{canonical="))
+      let (s, body) = emit(cx, s, at, Ty.String, Op.Concat(head, text))?
+      return append(cx, s, at, body, "}")
+    }
     let whole = t == types.Ty.TyInt || carried_width(cx, t).is_some()
     let scalar = if whole { "int" } else if wide(cx, t) { types.show(t).to_lower() } else if is_u64(cx, t) { "u64" } else { match t { types.Ty.TyBool => "bool", types.Ty.TyChar => "char", types.Ty.TyString => "string", types.Ty.TyUnit => "unit", _ => "" } }
     if scalar == "unit" {
@@ -7768,6 +7777,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         emit(cx, st, at, ty, Op.Variant(1, [msg]))
       }
       if inner == types.Ty.TyString {
+        // The text facade returns canonical digits, not String.parse's
+        // identity. Packed providers and host exact primitives bypass it.
+        if n.text == "BigInt@parse" && cx.p.g.modules[cx.file].path == "std.exact" {
+          return prelude_apply(cx, s, at, "bigint_parse_text", [types.Ty.TyString], vs, result)
+        }
         return emit(cx, s, at, ty, Op.Variant(0, [s_val]))
       }
       if inner == types.Ty.TyInt || inner == types.Ty.TyF64 {

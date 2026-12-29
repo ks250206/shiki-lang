@@ -204,6 +204,20 @@ impl Origin {
         out.finish().1
     }
 
+    /// Encode one pass for compiler/origin.shiki.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn encode(&self) -> String {
+        self.0
+            .iter()
+            .map(|p| match p.kind {
+                Kind::Copied => format!("c{}:{}", p.len, p.from),
+                Kind::Replaced => format!("r{}:{}:{}", p.len, p.from, p.size),
+                Kind::Inserted => format!("i{}", p.len),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// The passes of the self-hosted compiler as `compiler/origin.shiki`
     /// writes them. `None` when they do not describe these texts.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]

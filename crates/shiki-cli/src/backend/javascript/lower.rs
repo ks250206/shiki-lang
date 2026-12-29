@@ -772,7 +772,7 @@ impl Shapes<'_> {
         for (f, t) in fields.iter().flatten() {
             let shape = self.build(t);
             if shape != "0" {
-                parts.push(format!("{}:{shape}", quote(f)));
+                parts.push(format!("{}:{shape}", quote_field(f)));
             }
         }
         for (tag, payload) in variants.iter().flatten() {
@@ -1789,7 +1789,7 @@ impl Lower<'_> {
         let r = self.temp(span, value);
         let args = names
             .iter()
-            .map(|p| format!("{r}.fields[{}]", quote(p)))
+            .map(|p| format!("{r}.fields[{}]", quote_field(p)))
             .collect::<Vec<_>>()
             .join(", ");
         format!("invariantResult({id}($ctx, {args}), {pos})")
@@ -2070,7 +2070,7 @@ impl Lower<'_> {
             PatKind::Struct(_, fields, _) => {
                 let mut tests = vec!["true".to_string()];
                 for (name, part) in fields {
-                    let at = format!("{value}.fields[{}]", quote(&name.text));
+                    let at = format!("{value}.fields[{}]", quote_field(&name.text));
                     tests.push(self.pattern(part, &at)?);
                 }
                 tests.join(" && ")
@@ -2183,7 +2183,7 @@ impl Lower<'_> {
             {
                 let id = self.locals[&n.text].clone();
                 let args = self.args(args)?;
-                let steps: Vec<String> = fields.into_iter().map(quote).collect();
+                let steps: Vec<String> = fields.into_iter().map(quote_field).collect();
                 self.module.line(
                     n.span,
                     format!(
@@ -2299,7 +2299,7 @@ impl Lower<'_> {
                 let mut steps: Vec<String> = vec![];
                 for place in path {
                     match place {
-                        Place::Field(field) => steps.push(quote(&field.text)),
+                        Place::Field(field) => steps.push(quote_field(&field.text)),
                         Place::Index(i) => {
                             let idx = self.expr(i)?;
                             self.module.line(
@@ -3347,7 +3347,7 @@ impl Lower<'_> {
             // A checked call without a nominal method invokes a function field.
             return Ok(format!(
                 "invoke($ctx, {v}.fields[{}], {}, {args})",
-                quote(op),
+                quote_field(op),
                 site(span)
             ));
         }
@@ -4333,7 +4333,11 @@ impl Lower<'_> {
                     }
                     let mut parts = vec![];
                     for (field, expr) in fields {
-                        parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
+                        parts.push(format!(
+                            "[{}]: {}",
+                            quote_field(&field.text),
+                            self.expr(expr)?
+                        ));
                     }
                     let record = format!(
                         "record({}, {{{}}}, {pos})",
@@ -4355,7 +4359,7 @@ impl Lower<'_> {
                 for (field, expr) in fields {
                     let value = self.expr(expr)?;
                     let temp = self.temp(expr.span, value);
-                    parts.push(format!("[{}]: {temp}", quote(&field.text)));
+                    parts.push(format!("[{}]: {temp}", quote_field(&field.text)));
                 }
                 let base = self.expr(base)?;
                 let update = format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "));
@@ -4369,13 +4373,13 @@ impl Lower<'_> {
             }
             // A field of a struct of arrays is its column (ADR 0109).
             Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {
-                format!("soaColumn({}, {})", self.expr(v)?, quote(&n.text))
+                format!("soaColumn({}, {})", self.expr(v)?, quote_field(&n.text))
             }
             // Taking a field out of a value keeps the value's marks; the
             // field itself is another reference to the part (ADR 0171).
             Field(v, n) => {
                 self.exempt.insert(v.span);
-                let code = format!("{}.fields[{}]", self.expr(v)?, quote(&n.text));
+                let code = format!("{}.fields[{}]", self.expr(v)?, quote_field(&n.text));
                 if self.exempt.contains(&s) || primitive(self.checked.type_at(s)) {
                     code
                 } else {

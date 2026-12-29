@@ -286,6 +286,8 @@ class Classification(unittest.TestCase):
         entries = nc.load_manifest(nc.MANIFEST)["examples"]
         loose = [k for k, e in entries.items() if e["outcome"] != "rejected" and not e.get("native")]
         self.assertEqual(loose, [])
+        # #993: the portable SIMD dot product builds through Native Core.
+        self.assertNotIn("guide/science.md#2f2f2f4477", entries)
         # ADR 0368: enum keys have the order of the interpreter.
         self.assertEqual([k for k in entries if k.startswith("conformance/map-set-from.shiki#")], [])
         # #835: Parse.Error and Add.Output resolve through their declared bounds.

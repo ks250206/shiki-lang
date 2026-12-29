@@ -1948,7 +1948,7 @@ function showValue(out, value, shape) {
     const kind = CORE_COLLECTIONS.get(value.name);
     if (kind) return showCoreCollection(out, kind, value.fields, shape);
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
-    if (exactKind(value)) return out.push(value.fields.canonical);
+    if (exactKind(value) || value.name === "std.exact::BigInt") return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // The getter of a shape builds its parts anew: read it once.
     const parts = shape?.f;

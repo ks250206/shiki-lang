@@ -118,6 +118,18 @@ fn trace_key(o: Origins, file: Int, n: ast.Name) -> Int {
   resolve.packed(resolve.Loc { file: at, start, end })
 }
 
+// Read trace labels before applying the source-to-source rewrite.
+pub fn written_traces(o: Origins, file: Int, source: ast.Program) -> Origins {
+  let mut labels = o.labels
+  for e in source.arena {
+    if let Some(n) = is_trace(e) {
+      let key = resolve.packed(resolve.Loc { file, start: n.span.start, end: n.span.end })
+      labels = labels.insert(key, labels.get(key).unwrap_or([]).push(n.text))
+    }
+  }
+  Origins { labels, ..o }
+}
+
 // Remember the labels of every `dbg!` in `modules`.
 pub fn traced(o: Origins, modules: Array[resolve.Module]) -> Origins {
   let mut labels: Map[Int, Array[String]] = Map.new()

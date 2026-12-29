@@ -162,6 +162,25 @@ pub fn char_hash_text(c: Char) -> String { "s1:" + char_to_string(c) }
 
 pub fn char_hash(c: Char) -> Int { text_hash(char_hash_text(c)) }
 
+// Canonical decimal text for the JS BigInt record. Structural equality
+// and hashing must see the same digits for +001, 1 and bigint_from_int(1).
+pub fn bigint_parse_text(text: String) -> Result[String, String] {
+  let n = text.byte_len()
+  if n > 1048576 { return Err("exact number exceeds 1048576 bytes") }
+  let negative = n > 0 && intrinsic_str_byte(text, 0) == 45
+  let start = if negative || n > 0 && intrinsic_str_byte(text, 0) == 43 { 1 } else { 0 }
+  if n <= start { return Err("invalid integer") }
+  let mut first = start
+  for i in start..<n {
+    let b = intrinsic_str_byte(text, i)
+    if b < 48 || b > 57 { return Err("invalid integer") }
+    if i == first && b == 48 { first += 1 }
+  }
+  if first == n { return Ok("0") }
+  let digits = intrinsic_str_bytes(text, first, n)
+  Ok(if negative { "-" + digits } else { digits })
+}
+
 pub fn string_hash_text(s: String) -> String { "s" + int_to_string(s.len()) + ":" + s }
 
 pub fn string_hash(s: String) -> Int { text_hash(string_hash_text(s)) }
