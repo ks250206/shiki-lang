@@ -538,8 +538,6 @@ fn main() effects { Console } {
     assert_parity("bounds", &source, "7\n8\n6\n", None);
 }
 
-/// Function types in the signature of an operation, also where they are the
-/// only use of an instance of another effect.
 /// Issue #1110: a method with an open row takes the effects of its callbacks,
 /// as a function does. Core checks exact closure types, so two calls that
 /// shared an instance would not build.
@@ -750,6 +748,63 @@ async fn main() -> Unit effects { Async, Clock, Console } {
     assert_eq!(run(&["--target", "js"]), stdout, "js");
 }
 
+/// #1105 and #1110 together: effect parameters of traits, and methods that
+/// take the effects of their callbacks, in the same calls.
+#[test]
+fn methods_with_callbacks_serve_handlers_with_effect_parameters() {
+    let source = r#"trait Handler[effect e] {
+  fn handle(self: Self, n: Int) -> Int effects { e }
+}
+// It also takes a callback with `e`, so an object needs exactly its effects.
+trait Chain[effect e]: Handler[e] {
+  fn after(self: Self, n: Int, f: fn(Int) -> Int effects { e }) -> Int effects { e } { f(self.handle(n)) }
+}
+struct Plain {}
+impl Handler for Plain { fn handle(self: Self, n: Int) -> Int { n + 1 } }
+struct Timed { base: Int }
+impl Handler[Clock] for Timed { fn handle(self: Self, n: Int) -> Int effects { Clock } { tick(n) + self.base } }
+impl Chain for Plain {}
+impl Chain[Clock] for Timed {}
+fn tick(n: Int) -> Int effects { Clock } { n * 10 }
+fn say(n: Int) -> Int effects { Console } { println("say " + n.to_string());
+  n
+}
+
+struct Server { n: Int }
+impl Server {
+  fn run(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(self.n) }
+  fn both(self: Self, f: fn(Int) -> Int effects { | e }, g: fn(Int) -> Int effects { | e }) -> Int effects { | e } { self.run(f) * 1000 + self.run(g) }
+  fn serve[effect e, H: Handler[e]](self: Self, h: H) -> Int effects { e } { self.run(fn(n: Int) effects { e } { h.handle(n) }) }
+  fn then[effect e, H: Chain[e]](self: Self, h: H, f: fn(Int) -> Int effects { e }) -> Int effects { e } { self.run(f) + h.after(self.n, f) }
+  fn dynamic(self: Self, h: dyn Handler[Clock], f: fn(Int) -> Int effects { | e }) -> Int effects { Clock | e } {
+    self.run(fn(n: Int) effects { Clock } { h.handle(n) }) + self.run(f)
+  }
+}
+fn all(s: Server, hs: Array[dyn Handler[Clock]]) -> Int effects { Clock } {
+  let mut sum = 0
+  for h in hs { sum += s.serve(h) }
+  sum
+}
+// A pure callback where the object expects one with `Clock`.
+fn chained(s: Server, h: dyn Chain[Clock]) -> Int effects { Clock } { h.after(s.n, fn(n: Int) { n }) + s.then(h, tick) }
+// Neither feature may leak an effect into a call that has none.
+fn pure(s: Server) -> Int { s.serve(Plain {}) + s.then(Plain {}, fn(n: Int) { n * 2 }) + s.run(fn(n: Int) { n }) }
+fn main() -> Unit effects { Console, Clock } {
+  let s = Server { n: 3 }
+  println(pure(s))
+  println((s.serve(Timed { base: 5 }), s.serve(Plain {})))
+  println((s.then(Timed { base: 5 }, fn(n: Int) { n + 2 }), s.then(Timed { base: 5 }, tick)))
+  println((s.dynamic(Plain {}, say), s.dynamic(Timed { base: 1 }, fn(n: Int) { n }), s.dynamic(Timed { base: 1 }, tick)))
+  println(s.both(say, tick))
+  println((all(s, [Plain {}, Timed { base: 7 }]), chained(s, Timed { base: 7 })))
+}
+"#;
+    let stdout = "21\n(35, 4)\n(42, 380)\nsay 3\n(7, 34, 61)\nsay 3\n3030\n(41, 437)\n";
+    assert_methods_parity("effect parameters", source, stdout);
+}
+
+/// Function types in the signature of an operation, also where they are the
+/// only use of an instance of another effect.
 #[test]
 fn operations_take_and_return_functions() {
     let source = with_store(

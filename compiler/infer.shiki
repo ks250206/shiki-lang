@@ -5743,9 +5743,17 @@ fn task(st: St, v: Int) -> Out {
 
 // Why `await v` fails if `v` only looks awaited (#1107): a prefix `await`
 // takes the call before `?`, and `await (f()?)` takes no call at all. Only a
-// function that this program declares is known not to be async.
+// function that this program declares is known not to be async. The postfix
+// `v.await` (ADR 0469) stands where it applies and needs no parentheses.
 fn await_hint(st: St, v: Int) -> String {
   let e = st.arena[v]
+  let parent = fn(id: Int) -> Option[Int] { st.arena.iter().position(fn(x: Expr) { x.children.contains(id) }) }
+  let waited = match parent(v) {
+    Some(u) if st.arena[u].kind == Syntax.Expr(ExprKind.Unary("await")) => u,
+    _ => return "",
+  }
+  let end = st.arena[waited].span.end
+  let postfix = excerpt(st, end - 5, end, "") == "await"
   let declared = fn(id: Int) -> Option[FnSig] {
     match kind_of(st, id) {
       Some(ExprKind.Call(n)) => st.g.functions.get(resolve.value_name(st.g, st.m, n.text)),
@@ -5756,13 +5764,8 @@ fn await_hint(st: St, v: Int) -> String {
     let call = e.children[0]
     return if declared(call).is_some_and(fn(sig: FnSig) { sig.asynchronous }) {
       let shown = excerpt(st, st.arena[call].span.start, st.arena[call].span.end, "f(...)")
-      "; `?` inside the parentheses takes the call first; write `(await " + shown + ")?`"
+      if postfix { "; `?` takes the call first; write `" + shown + ".await?`" } else { "; `?` inside the parentheses takes the call first; write `(await " + shown + ")?`" }
     } else { "" }
-  }
-  let parent = fn(id: Int) -> Option[Int] { st.arena.iter().position(fn(x: Expr) { x.children.contains(id) }) }
-  let waited = match parent(v) {
-    Some(u) if st.arena[u].kind == Syntax.Expr(ExprKind.Unary("await")) => u,
-    _ => return "",
   }
   if declared(v).is_none() {
     return ""
@@ -5771,6 +5774,9 @@ fn await_hint(st: St, v: Int) -> String {
   let tried = match parent(waited) {
     Some(t) if st.arena[t].kind == Syntax.Expr(ExprKind.Try) => t,
     _ => return "; `" + shown + "` is not async",
+  }
+  if postfix {
+    return "; `" + shown + "` is not async; write `" + shown + "?` without `.await`"
   }
   // The calls and fields that follow `?`, up to the first async method.
   let mut top = tried

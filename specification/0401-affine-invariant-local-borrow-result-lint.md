@@ -76,6 +76,8 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 この警告を抑制しない。`SHK-W012` は修正を提案しない。検出は `compiler/query.shiki` と `development.rs` の両方で
 行い、関数、メソッド、トレイトの既定の本体、クロージャ、テストのどこに書いても、どちらのフロントエンドでも
 同じ位置に同じメッセージを出す。プログラムが型 `Task` を宣言しているときは対象外とする。
+後置の `Task.sleep(ms).await` も同じ構文木になるので、同じく警告する。入れ子の前置 `await` の lint
+`SHK-W013` は [ADR 0469](0469-postfix-await-expressions.md) が定め、両者は独立に報告する。
 
 ## 検証
 

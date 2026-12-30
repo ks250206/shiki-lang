@@ -1062,6 +1062,17 @@ fn a_misplaced_await_or_variant_names_the_correct_form() {
             "write `make(1)?` without `await`",
             "make(1)?",
         ),
+        // The postfix form (ADR 0469) gets postfix advice.
+        (
+            "later()?.await",
+            "`?` takes the call first; write `later().await?`",
+            "later().await?",
+        ),
+        (
+            "make(1).await?.go().await?",
+            "`make(1)` is not async; write `make(1)?` without `.await`",
+            "make(1)?.go().await?",
+        ),
     ] {
         let (passed, _, stderr) = check(&body(wrong));
         assert!(!passed && stderr.contains("main.shiki:6:"), "{stderr}");

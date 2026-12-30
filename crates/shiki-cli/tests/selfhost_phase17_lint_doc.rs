@@ -2152,6 +2152,53 @@ fn lint_reports_a_discarded_sleep_on_both_front_ends() {
     }
 }
 
+const POSTFIX_SLEEPS: &str = "struct N { n: Int }
+
+impl N {
+  async fn go(self: Self) -> Result[N, String] effects { Async, Clock } {
+    let _ = Task.sleep(20000).await
+    Task.sleep(5).await
+    let _s = Task.sleep(5).await
+    Ok(self)
+  }
+}
+
+async fn make(n: Int) -> Result[N, String] effects { Async } { Ok(N { n }) }
+
+async fn main() -> Result[Unit, String] effects { Async, Clock } {
+  let _a = await (await make(1)?).go()?
+  let _b = make(1).await?.go().await?
+  Ok(())
+}
+";
+
+/// SHK-W012 and SHK-W013 in one file. The postfix `.await` (#1109) discards a
+/// sleep like the prefix form. Only Stage 2 has SHK-W013.
+#[test]
+fn a_postfix_sleep_and_a_nested_await_are_reported_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(dir.join("sleeps.shiki"), POSTFIX_SLEEPS).unwrap();
+    for (stage, out) in lint_on_both(dir, &["sleeps.shiki", "--format", "json"]) {
+        assert_eq!(out.status.code(), Some(1), "{stage}: {out:?}");
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .or_else(|_| serde_json::from_slice(&out.stderr))
+            .unwrap_or_else(|e| panic!("{stage}: {e}: {out:?}"));
+        let mut found: Vec<(u64, &str)> = json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (d["line"].as_u64().unwrap(), d["code"].as_str().unwrap()))
+            .collect();
+        found.sort_unstable();
+        let mut expected = vec![(5, "SHK-W012"), (6, "SHK-W012")];
+        if stage != "stage0" {
+            expected.push((15, "SHK-W013"));
+        }
+        assert_eq!(found, expected, "{stage}: {json}");
+    }
+}
+
 const BARE_SLEEPS: &str = "const WAIT: Int = 30000
 
 trait Napper {
