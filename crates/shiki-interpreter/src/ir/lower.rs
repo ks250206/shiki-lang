@@ -47,11 +47,22 @@ pub struct Extensions {
     /// `assert cond` on a Bool, lowered to a branch
     /// to an `SHK-R003` "assertion failed" trap at the condition's span.
     pub tests: bool,
+    /// Let Cranelift reconstruct scalar operands from the branch into the trap.
+    pub native_scalar_asserts: bool,
 }
 
 impl Extensions {
     /// Everything the native Cranelift pipeline lowers beyond the default subset.
-    pub const NATIVE: Self = Self { tests: true };
+    pub const NATIVE: Self = Self {
+        tests: true,
+        native_scalar_asserts: true,
+    };
+
+    /// VM and JS execute traps literally, so preserve comparison details in Core.
+    pub const PORTABLE_TESTS: Self = Self {
+        tests: true,
+        native_scalar_asserts: false,
+    };
 }
 
 /// The test runner selects its own roots. Native language extensions (for
@@ -1990,10 +2001,11 @@ impl<'a> Builder<'a, '_> {
                 if self.extensions.tests
                     && let ast::ExprKind::Binary(op, lhs, _) = &e.kind
                     && crate::value::is_comparison(op)
-                    && !matches!(
-                        self.checked.type_at(lhs.span),
-                        Some(Ty::Int | Ty::Unit | Ty::Bool | Ty::F64)
-                    )
+                    && (!self.extensions.native_scalar_asserts
+                        || !matches!(
+                            self.checked.type_at(lhs.span),
+                            Some(Ty::Int | Ty::Unit | Ty::Bool | Ty::F64)
+                        ))
                     && self.checked.rewrite(e).is_none() =>
             {
                 (e.span, S::Eval(self.assertion(e, scope)?))

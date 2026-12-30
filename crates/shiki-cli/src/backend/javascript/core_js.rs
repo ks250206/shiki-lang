@@ -33,7 +33,7 @@ pub(super) fn generate(
         .iter()
         .any(|f| f.name.text == ir::prelude::function("complex_one"))
     {
-        ir::lower_checked_to_core_with(checked, ir::Extensions { tests: true })?
+        ir::lower_checked_to_core_with(checked, ir::Extensions::PORTABLE_TESTS)?
     } else {
         ir::lower_checked_to_core(checked)?
     };

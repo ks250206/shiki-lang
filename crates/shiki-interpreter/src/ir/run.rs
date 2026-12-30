@@ -197,7 +197,7 @@ pub fn prepare_main_with_config(
         .iter()
         .any(|f| f.name.text == super::prelude::function("complex_one"))
     {
-        super::lower_checked_to_core_with(checked, super::Extensions { tests: true })?
+        super::lower_checked_to_core_with(checked, super::Extensions::PORTABLE_TESTS)?
     } else {
         super::lower_checked_to_core(checked)?
     };
