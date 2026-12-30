@@ -676,7 +676,9 @@ const numericLanes = Symbol("numeric lanes");
 // share this storage with the proxy, including after growth or widening.
 const laneStorage = new WeakMap();
 function laneRead({ lanes, width }, i) {
-  return width === 1 ? lanes[i] : makeComplex(lanes[2 * i], lanes[2 * i + 1], undefined);
+  // @with makeComplex
+  if (width !== 1) return makeComplex(lanes[2 * i], lanes[2 * i + 1], undefined);
+  return lanes[i];
 }
 function laneWrite(data, i, v) {
   const { width, target } = data;
@@ -731,6 +733,7 @@ function array(values, span) {
   if (typeof values[0] === "number" && values.every(x => typeof x === "number")) {
     return values.every(fitsBinary32) ? f32Array(values) : laneArray(Float64Array.from(values), 1, values.length);
   }
+  // @with makeComplex
   if (values[0]?.complex && values[0].unit === undefined &&
       values.every(x => x?.complex && x.unit === undefined)) {
     const lanes = new Float64Array(2 * values.length);
@@ -1118,12 +1121,14 @@ function at(values, index, span) {
   return values[checkedSlot(values, index, span)];
 }
 function replace(values, index, value, span) {
+  // @with enumMap
   if (values.enumMap !== undefined) {
     const idx = values.variants.indexOf(index.tag);
     const copy = values.values.slice();
     copy[idx] = value;
     return enumMap(values.enumMap, values.variants, copy, span);
   }
+  // @with soaValue
   if (values.soa) return soaSetRow(values, index, value, span);
   at(values, index, span);
   const copy = values.slice();
@@ -1470,12 +1475,19 @@ function sortedCopy(ctx, v, span, desc = false) {
 function equal(a, b) {
   if (a instanceof Uint8Array) return a.length === b.length && a.every((x, i) => x === b[i]);
   if (typeof a !== "object") return a === b;
+  // @with makeComplex
   if (a.complex) return Boolean(b.complex) && a.unit === b.unit && a.re === b.re && a.im === b.im;
+  // @with construct quantityValue makeComplex "quantity"
   if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
+  // @with enumSet
   if (a.enumSet !== undefined) return b.enumSet === a.enumSet && a.bits === b.bits;
+  // @with enumMap
   if (a.enumMap !== undefined) return b.enumMap === a.enumMap && equal(a.values, b.values);
+  // @with emptyQueue
   if (a.queue === "Deque") return b.queue === "Deque" && equal(queueItems(a), queueItems(b));
+  // @with soaValue
   if (a.soa) return soaEqual(a, b);
+  // @with tensor
   if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) &&
     a.data.length === b.data.length && a.data.every((x, i) => x === b.data[i]);
   if (a instanceof Map || a instanceof Set) {
@@ -1489,6 +1501,7 @@ function equal(a, b) {
   if (a instanceof ShikiSlice) return sliceEqual(a, b);
   // WgBraun has one shape per length, so ordinary recursive equality
   // below compares exactly the deque items. Map and Set can differ in shape.
+  // @with ~::Wg
   if (a.fields?.root && a.name === b.name && ["Map", "Set", "EnumSet"].includes(CORE_COLLECTIONS.get(a.name))) {
     const x = Array.from(treeNodes(a.fields.root)), y = Array.from(treeNodes(b.fields.root));
     return x.length === y.length && x.every((n, i) => equal(n[2], y[i][2]) && equal(n[3], y[i][3]));
@@ -1959,6 +1972,16 @@ function showItems(out, items, each) {
     each(item, i++);
   }
 }
+function showQuantity(out, value) {
+  const coreQuantityF32 = value.name?.startsWith("@quantity_f32:");
+  const coreQuantity = coreQuantityF32 || value.name?.startsWith("@quantity:");
+  let x = coreQuantity ? value.fields.value : value.value;
+  if (coreQuantityF32) x = dtypeShortest("F32", x);
+  const unit = coreQuantityF32 ? (value.name.slice(14) || "One") : coreQuantity ? (value.name.slice(10) || "One") : value.unit;
+  const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
+  // A ratio of like quantities (unit One) is a plain number.
+  return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (unit === "One" ? "" : " " + unit));
+}
 function showValue(out, value, shape) {
   if (value instanceof Uint8Array) { out.push("[", value.join(", "), "]"); return; }
   if (value?.[dynValue]) value = value.value;
@@ -1966,7 +1989,9 @@ function showValue(out, value, shape) {
   if (typeof value === "function") return out.push("<function>");
   if (value instanceof ShikiCell) return out.push("<Cell>");
   if (value.handle !== undefined) return out.push("<" + value.handle + ">");
-  if (typeof value === "number") return out.push(numberText(typeof shape === "string" && shape !== "c" ? dtypeShortest(shape, value) : value));
+  // @with "F32" "F16" "BF16"
+  if (typeof value === "number" && typeof shape === "string" && shape !== "c") return out.push(numberText(dtypeShortest(shape, value)));
+  if (typeof value === "number") return out.push(numberText(value));
   if (typeof value !== "object") return out.push(String(value));
   // A Slice shows as the array it reads (ADR 0252).
   if (Array.isArray(value) || value instanceof ShikiSlice) {
@@ -1974,11 +1999,13 @@ function showValue(out, value, shape) {
     showItems(out, value, x => showNested(out, x, shape?.i));
     return out.push("]");
   }
+  // @with enumSet
   if (value.enumSet !== undefined) {
     out.push("EnumSet{");
     showItems(out, enumSetItems(value, ""), x => showValue(out, x));
     return out.push("}");
   }
+  // @with ~::WgEnumMap
   if (value.name === "<prelude>::WgEnumMap") {
     out.push("EnumMap{");
     showItems(out, value.fields.keys, (k, i) => {
@@ -1987,6 +2014,7 @@ function showValue(out, value, shape) {
     });
     return out.push("}");
   }
+  // @with enumMap
   if (value.enumMap !== undefined) {
     out.push("EnumMap{");
     showItems(out, value.variants, (t, i) => {
@@ -1995,10 +2023,12 @@ function showValue(out, value, shape) {
     });
     return out.push("}");
   }
+  // @with emptyQueue
   if (value.queue) {
     out.push(value.queue);
     return showValue(out, queueItems(value), shape);
   }
+  // @with soaValue
   if (value.soa) {
     out.push("Soa");
     return showValue(out, soaRows(value), shape);
@@ -2015,9 +2045,11 @@ function showValue(out, value, shape) {
     });
     return out.push("}");
   }
+  // @with makeComplex
   if (value.complex) {
     return out.push("Complex(" + numberText(value.re) + ", " + numberText(value.im) + ")" + (value.unit !== undefined ? " " + value.unit : ""));
   }
+  // @with ~@ComplexQuantity
   if (value.name === "@ComplexQuantity") {
     const p0 = value.fields["0"], p1 = value.fields["1"];
     if (p0?.name?.startsWith("@quantity:") && p1?.name?.startsWith("@quantity:")) {
@@ -2026,16 +2058,9 @@ function showValue(out, value, shape) {
     }
   }
   // A Core quantity retains its single-field record and canonical SI/domain name.
-  const coreQuantityF32 = value.name?.startsWith("@quantity_f32:");
-  const coreQuantity = coreQuantityF32 || value.name?.startsWith("@quantity:");
-  if (coreQuantity || value.unit !== undefined) {
-    let x = coreQuantity ? value.fields.value : value.value;
-    if (coreQuantityF32) x = dtypeShortest("F32", x);
-    const unit = coreQuantityF32 ? (value.name.slice(14) || "One") : coreQuantity ? (value.name.slice(10) || "One") : value.unit;
-    const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
-    // A ratio of like quantities (unit One) is a plain number.
-    return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (unit === "One" ? "" : " " + unit));
-  }
+  // @with ~@quantity construct quantityValue makeComplex "quantity"
+  if (value.unit !== undefined || /^@quantity(?:_f32)?:/.test(value.name)) return showQuantity(out, value);
+  // @with tensor
   if (value.dtype) return out.push(displayTensor(value));
   if (value.tag) {
     // Flat variants carry names. Legacy programs use a private E@V record (ADR 0120).
@@ -2059,10 +2084,12 @@ function showValue(out, value, shape) {
     return out.push(")");
   }
   // An iterator of the Core prelude shows no state (#656).
+  // @with ~::WgIter
   if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return out.push("<iterator>");
   // Its Map and Set are balanced trees: height, size, key, value, left, right.
-  const tree = /^(?:<prelude>|std::wasmgc_prelude)::Wg(Map|Set)$/.exec(value.name);
-  if (tree) {
+  // @with ~::WgMap ~::WgSet
+  if (/^(?:<prelude>|std::wasmgc_prelude)::Wg(?:Map|Set)$/.test(value.name)) {
+    const tree = value.name.split("::Wg");
     const map = tree[1] === "Map", part = shape?.f?.root?.v?.WgNode;
     let first = true;
     const walk = node => {
@@ -2083,9 +2110,10 @@ function showValue(out, value, shape) {
     return out.push("}");
   }
   if (value.name) {
-    const kind = CORE_COLLECTIONS.get(value.name);
-    if (kind) return showCoreCollection(out, kind, value.fields, shape);
+    // @with ~::Wg
+    if (CORE_COLLECTIONS.has(value.name)) return showCoreCollection(out, CORE_COLLECTIONS.get(value.name), value.fields, shape);
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
+    // @with ~exact::
     if (exactKind(value) || value.name === "std.exact::BigInt") return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // The getter of a shape builds its parts anew: read it once.
@@ -2326,6 +2354,7 @@ function exactKind(value) {
 }
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
+  // @with ~exact::
   if (exactKind(value)) {
     // A sign flip on the canonical text; zero of any scale stays unsigned.
     const text = value.fields.canonical;
@@ -2333,7 +2362,9 @@ function negate(value, bits, span) {
     if (flipped.length > 1048576) fail(span, "SHK-R001", "exact number exceeds 1048576 bytes");
     return record(value.name, { ...value.fields, canonical: flipped }, span);
   }
+  // @with makeComplex
   if (value?.complex) return makeComplex(-value.re, -value.im, value.unit);
+  // @with tensor construct quantityValue makeComplex "quantity"
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
@@ -2381,8 +2412,8 @@ function binary(a, op, b, bits, span, unit, dtype) {
   }
   if (op === "==" || op === "!=") return same(a, b, span) === (op === "==");
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
-  const exact = exactKind(a);
-  if (exact !== undefined && exact !== "BigFloat") return exactBinary(exact, a, op, b, span);
+  // @with ~exact::
+  if (exactKind(a) !== undefined && exactKind(a) !== "BigFloat") return exactBinary(exactKind(a), a, op, b, span);
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
   if (["<", ">", "<=", ">="].includes(op) && (a?.tag === "@tuple" || a?.unit !== undefined)) {
@@ -2392,6 +2423,7 @@ function binary(a, op, b, bits, span, unit, dtype) {
     if (Number.isNaN(c)) return false;
     return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
   }
+  // @with tensor construct quantityValue makeComplex "quantity"
   if (a?.complex || b?.complex || a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
     // `'a'..='e'` yields each scalar value between the bounds (#216).
@@ -2535,10 +2567,15 @@ function relativePath(s) {
 // Lazy callbacks execute in the consuming task and stack frame. A stored
 // pipeline can outlive the call that constructed it and be traversed again.
 function iterable(value, ctx = hookRoot, span = "0:0:0") {
+  // @with enumSet
   if (value.enumSet !== undefined) return enumSetItems(value, "");
+  // @with enumMap
   if (value.enumMap !== undefined) return value.variants.map(tag => variant(tag, [], ""));
+  // @with emptyQueue
   if (value.queue === "BinaryHeap") return priorityOrder(value, ctx, span);
+  // @with emptyQueue
   if (value.queue === "Deque") return queueItems(value, ctx, span);
+  // @with soaValue
   if (value.soa) return soaRows(value);
   if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) {
@@ -2971,7 +3008,9 @@ function method(ctx, v, op, args, bits, span) {
   const [a, b] = args;
   const some = x => variant("Some", [x], span);
   const none = () => variant("None", [], span);
+  // @with emptyQueue
   if (v?.queue && op !== "iter") return queueMethod(ctx, v, op, a, span, some, none);
+  // @with enumSet
   if (v?.enumSet !== undefined) {
     switch (op) {
       case "len": return enumSetLen(v.bits);
@@ -2992,6 +3031,7 @@ function method(ctx, v, op, args, bits, span) {
       }
     }
   }
+  // @with enumMap
   if (v?.enumMap !== undefined) {
     switch (op) {
       case "len": return BigInt(v.values.length);
@@ -3015,18 +3055,16 @@ function method(ctx, v, op, args, bits, span) {
       };
     }
   }
+  // @with emptyQueue
   if (v?.queue === "Deque") v = array(queueItems(v), span);
+  // @with soaValue
   if (v?.soa) {
     if (op !== "iter") return soaMethod(v, op, a, span, some, none);
     v = array(soaRows(v, span), span);
   }
-  if (plainArray(v) && ["pop", "insert", "remove_at", "swap", "rotate_left", "rotate_right", "fill", "split_at", "is_sorted", "flatten",
-    "set", "retain", "par_map", "par_filter", "par_reduce", "starts_with", "ends_with", "last_index_of", "chunks_exact", "dedup_by_key", "unique_by_key", "join"].includes(op))
-    return arrayMethod(ctx, v, op, args, span, some, none);
-  if (v instanceof Set && ["union", "intersection", "difference", "symmetric_difference", "is_subset", "is_superset", "is_disjoint", "to_array"].includes(op))
-    return setMethod(v, op, a, span);
-  if (v instanceof Map && ["get_or", "__key", "__value", "__entry", "__seed", "update", "upsert", "merge", "filter", "map_values"].includes(op))
-    return mapMethod(ctx, v, op, args, span);
+  if (ARRAY_METHODS.has(op) && plainArray(v)) return arrayMethod(ctx, v, op, args, span, some, none);
+  if (SET_METHODS.has(op) && v instanceof Set) return setMethod(v, op, a, span);
+  if (MAP_METHODS.has(op) && v instanceof Map) return mapMethod(ctx, v, op, args, span);
   if (typeof v === "bigint" && (INTEGER_METHODS.has(op) || (bits !== -64 && (op === "abs" || op === "pow"))))
     return integerMethod(v, op, a, bits, span, some, none);
   if (op === "iter" && v instanceof Map) op = "entries";
@@ -3039,46 +3077,8 @@ function method(ctx, v, op, args, bits, span) {
   const success = v?.tag === "Ok" || v?.tag === "Some";
   // Variant callbacks are evaluated at most once. Iterator map/filter below
   // remain lazy and can be traversed repeatedly.
-  if (success || v?.tag === "Err" || v?.tag === "None") {
-    switch (op) {
-      case "map": return success ? variant(v.tag, [invoke(ctx, a, span, v.fields[0])], span) : v;
-      case "and_then": return success ? invoke(ctx, a, span, v.fields[0]) : v;
-      case "filter": return success && !invoke(ctx, a, span, v.fields[0]) ? none() : v;
-      case "or_else": return success ? v : invoke(ctx, a, span, ...v.fields);
-      // ADR 0143.
-      case "or": return success ? v : a;
-      case "iter": return method(ctx, array(success ? [v.fields[0]] : [], span), "iter", [], bits, span);
-      case "unwrap_or_else": return success ? v.fields[0] : invoke(ctx, a, span, ...v.fields);
-      case "ok": case "err": return (op === "ok") === success ? some(v.fields[0]) : none();
-      case "unwrap": case "expect":
-        if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + preview(v));
-        return v.fields[0];
-      // Option and Result combinators (ADR 0137, #446).
-      case "map_or": return success ? invoke(ctx, args[1], span, v.fields[0]) : a;
-      case "map_or_else": return success ? invoke(ctx, args[1], span, v.fields[0]) : invoke(ctx, a, span, ...v.fields);
-      case "and": return success ? a : v;
-      case "transpose":
-        if (v.tag === "None") return variant("Ok", [none()], span);
-        if (v.tag === "Some") {
-          const inner = v.fields[0];
-          return inner.tag === "Ok" ? variant("Ok", [some(inner.fields[0])], span) : inner;
-        }
-        if (v.tag === "Err") return some(v);
-        return v.fields[0].tag === "Some" ? some(variant("Ok", [v.fields[0].fields[0]], span)) : none();
-      case "is_some_and": case "is_ok_and": return success && Boolean(invoke(ctx, a, span, v.fields[0]));
-      case "is_err_and": return !success && Boolean(invoke(ctx, a, span, v.fields[0]));
-      case "ok_or_else": return success ? variant("Ok", v.fields, span) : variant("Err", [invoke(ctx, a, span)], span);
-      case "unwrap_err": case "expect_err":
-        if (success) fail(span, "SHK-R003", op === "expect_err" ? a : "called unwrap_err on " + preview(v));
-        return v.fields[0];
-      case "xor": {
-        const other = a?.tag === "Some";
-        return success && !other ? v : !success && other ? a : none();
-      }
-      case "zip": return success && a?.tag === "Some" ? some(variant("@tuple", [v.fields[0], a.fields[0]], span)) : none();
-      case "flatten": return success ? v.fields[0] : v;
-    }
-  }
+  if ((success || v?.tag === "Err" || v?.tag === "None") && VARIANT_METHODS.has(op))
+    return variantMethod(ctx, v, op, args, bits, span, success, some, none);
   if (typeof v === "bigint" || typeof v === "number") {
     if (op === "min") return floatMin(v, a);
     if (op === "max") return floatMax(v, a);
@@ -3663,6 +3663,56 @@ function method(ctx, v, op, args, bits, span) {
     default: throw new Error("invalid method");
   }
 }
+// Names that `method` passes on to the functions for their types.
+const ARRAY_METHODS = new Set(["pop", "insert", "remove_at", "swap", "rotate_left", "rotate_right", "fill", "split_at", "is_sorted", "flatten",
+  "set", "retain", "par_map", "par_filter", "par_reduce", "starts_with", "ends_with", "last_index_of", "chunks_exact", "dedup_by_key", "unique_by_key", "join"]);
+const SET_METHODS = new Set(["union", "intersection", "difference", "symmetric_difference", "is_subset", "is_superset", "is_disjoint", "to_array"]);
+const MAP_METHODS = new Set(["get_or", "__key", "__value", "__entry", "__seed", "update", "upsert", "merge", "filter", "map_values"]);
+const VARIANT_METHODS = new Set(["map", "and_then", "filter", "or_else", "or", "iter", "unwrap_or_else", "ok", "err", "unwrap", "expect",
+  "map_or", "map_or_else", "and", "transpose", "is_some_and", "is_ok_and", "is_err_and", "ok_or_else", "unwrap_err", "expect_err", "xor",
+  "zip", "flatten"]);
+// The methods of an Option or a Result, where `success` is Some or Ok.
+function variantMethod(ctx, v, op, args, bits, span, success, some, none) {
+  const [a] = args;
+  switch (op) {
+    case "map": return success ? variant(v.tag, [invoke(ctx, a, span, v.fields[0])], span) : v;
+    case "and_then": return success ? invoke(ctx, a, span, v.fields[0]) : v;
+    case "filter": return success && !invoke(ctx, a, span, v.fields[0]) ? none() : v;
+    case "or_else": return success ? v : invoke(ctx, a, span, ...v.fields);
+    // ADR 0143.
+    case "or": return success ? v : a;
+    case "iter": return method(ctx, array(success ? [v.fields[0]] : [], span), "iter", [], bits, span);
+    case "unwrap_or_else": return success ? v.fields[0] : invoke(ctx, a, span, ...v.fields);
+    case "ok": case "err": return (op === "ok") === success ? some(v.fields[0]) : none();
+    case "unwrap": case "expect":
+      if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + preview(v));
+      return v.fields[0];
+    // Option and Result combinators (ADR 0137, #446).
+    case "map_or": return success ? invoke(ctx, args[1], span, v.fields[0]) : a;
+    case "map_or_else": return success ? invoke(ctx, args[1], span, v.fields[0]) : invoke(ctx, a, span, ...v.fields);
+    case "and": return success ? a : v;
+    case "transpose":
+      if (v.tag === "None") return variant("Ok", [none()], span);
+      if (v.tag === "Some") {
+        const inner = v.fields[0];
+        return inner.tag === "Ok" ? variant("Ok", [some(inner.fields[0])], span) : inner;
+      }
+      if (v.tag === "Err") return some(v);
+      return v.fields[0].tag === "Some" ? some(variant("Ok", [v.fields[0].fields[0]], span)) : none();
+    case "is_some_and": case "is_ok_and": return success && Boolean(invoke(ctx, a, span, v.fields[0]));
+    case "is_err_and": return !success && Boolean(invoke(ctx, a, span, v.fields[0]));
+    case "ok_or_else": return success ? variant("Ok", v.fields, span) : variant("Err", [invoke(ctx, a, span)], span);
+    case "unwrap_err": case "expect_err":
+      if (success) fail(span, "SHK-R003", op === "expect_err" ? a : "called unwrap_err on " + preview(v));
+      return v.fields[0];
+    case "xor": {
+      const other = a?.tag === "Some";
+      return success && !other ? v : !success && other ? a : none();
+    }
+    case "zip": return success && a?.tag === "Some" ? some(variant("@tuple", [v.fields[0], a.fields[0]], span)) : none();
+    case "flatten": return success ? v.fields[0] : v;
+  }
+}
 
 // The sole import mechanism is a typed callback passed to a public function.
 // Data and callbacks are copied/wrapped in both directions. Internal tagged
@@ -3718,6 +3768,27 @@ function toNamed(path, value) {
   if (!types.length) return { tag };
   return { tag, value: types.length === 1 ? args[0] : args };
 }
+// What JavaScript holds of a std.js.Opaque (ADR 0479): a frozen object with
+// nothing in it but a name for debuggers. Only these tables lead to the
+// value, so it can be neither read nor forged. An Opaque keeps its handle.
+const opaqueValues = new WeakMap(), opaqueHandles = new WeakMap();
+function fromOpaque(type, handle) {
+  const held = opaqueValues.get(handle);
+  if (held?.type === type) return held.value;
+  const actual = held ? "an opaque Shiki " + held.type : handle === null ? "null"
+    : typeof handle === "object" ? "an object that this module did not make" : typeof handle;
+  throw new TypeError("expected an opaque Shiki " + type + ", got " + actual);
+}
+function toOpaque(type, value) {
+  let handle = opaqueHandles.get(value);
+  if (handle === undefined) {
+    handle = Object.freeze(Object.defineProperty({}, Symbol.toStringTag, { value: "Opaque<" + type + ">" }));
+    // JavaScript may pass it any number of times: no update is in place.
+    opaqueValues.set(handle, { type, value: share(value) });
+    opaqueHandles.set(value, handle);
+  }
+  return handle;
+}
 function fromJS(type, value) {
   if (typeof type === "number") {
     if (typeof value === "number") {
@@ -3758,6 +3829,7 @@ function fromJS(type, value) {
       break;
     }
     case "named": return fromNamed(type[1], value);
+    case "opaque": return fromOpaque(type[1], value);
     case "map": {
       const pairs = Array.from(Map.prototype.entries.call(value), ([k, v]) =>
         ({ fields: [fromJS(type[1], k), fromJS(type[2], v)] }));
@@ -3806,6 +3878,7 @@ function toJS(type, value) {
       for (const item of iterable(value, root())) yield toJS(type[1], item);
     }};
     case "named": return toNamed(type[1], value);
+    case "opaque": return toOpaque(type[1], value);
     case "map": return new Map(Array.from(value, ([k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
     case "set": return new Set(Array.from(value, k => toJS(type[1], k)));
     case "array": return value.map(x => toJS(type[1], x));

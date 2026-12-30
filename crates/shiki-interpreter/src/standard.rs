@@ -5,7 +5,7 @@ mod bytetext;
 mod calendar;
 mod cnn;
 mod common;
-mod compress;
+pub mod compress;
 #[cfg_attr(target_family = "wasm", path = "standard/crypto_portable.rs")]
 mod crypto;
 mod digest;

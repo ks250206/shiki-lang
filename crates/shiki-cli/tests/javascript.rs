@@ -888,7 +888,8 @@ fn owned_local_updates_match_the_interpreter() {
 #[ignore = "requires Node.js 24"]
 fn cached_utf8_bytes_and_exact_float_conversions() {
     let dir = tempdir().unwrap();
-    let code = emitted(dir.path(), "fn main() {}", "legacy");
+    // A program has only the parts of it that it reaches.
+    let code = shiki_compiler::compiler_host::js_runtime();
     let tests = r#"
 import assert from 'node:assert/strict';
 for (const s of ["", "abc", "a".repeat(256), "\ufeff日本😀", "\ud800", "\udc00", "x😀".repeat(100)]) {
@@ -4477,21 +4478,22 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
     assert_eq!(actual.len(), expected.len());
 }
 
-/// A program holds the shared modules of its own calls and no others.
+/// A program holds what it reaches of the modules of its own calls, and
+/// nothing of others.
 #[test]
 fn js_output_has_only_the_modules_it_calls() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
     let marks = [
         ("shared", "function sharedOp("),
-        ("compress", "function compInflateRaw("),
+        ("compress", "function compFail("),
         ("zstd", "function zstdOp("),
-        ("science", "function scienceOp("),
+        ("science", "function sciFail("),
         ("hdf5", "function hdf5Op("),
-        ("raster", "function rasterOp("),
+        ("raster", "function rasterBytes("),
         ("pixels", "function pixelOp("),
         ("safetensors", "const safetensorsOp ="),
-        ("linalg", "function linearOp("),
+        ("linalg", "function linearIndex("),
         ("sparse", "function sparseOp("),
         ("calendar", "function calendarOp("),
         ("zones", "TZ_DATA"),
@@ -5340,5 +5342,395 @@ pub fn size(xs: Array[Int]) -> Int { Body { text: \"\" }.json(xs).len() }
             ),
             format!("{{ tag: 'Some', value: {shown} }}\n")
         );
+    }
+}
+
+/// The three programs of #1170, with room for small additions.
+#[test]
+fn bundles_hold_what_the_program_reaches() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (source, limit, minified, call, absent) in [
+        (
+            "pub fn f() -> Int { 1 }",
+            20_000,
+            14_000,
+            "assert.equal(lib.f(), 1n);",
+            &[
+                "function method(",
+                "function showValue(",
+                "class JsonReader",
+            ][..],
+        ),
+        (
+            "pub fn f(text: String) -> Array[Int] { Json.decode[Array[Int]](text).unwrap() }",
+            66_000,
+            44_000,
+            r#"assert.deepEqual(lib.f("[1, 2]"), [1n, 2n]);
+assert.throws(() => lib.f("{}"), e => e.code === "SHK-R003" && e.message.includes('called unwrap on Err("JSON byte 0: expected'));"#,
+            &[
+                "class CsvReader",
+                "class UnitParser",
+                "function formatCodec(",
+                "function writeJson(",
+                "function emptyQueue(",
+                "function exactBinary(",
+                "function fmPow(",
+                "function fmSin(",
+                "function soaValue(",
+            ],
+        ),
+        (
+            "import std.time\npub fn f(ms: Int) -> String { time.from_millis(ms).unwrap().format_with(\"%Y-%m-%d %H:%M\", \"Asia/Tokyo\").unwrap() }",
+            130_000,
+            100_000,
+            r#"assert.equal(lib.f(1700000000000), "2023-11-15 07:13");"#,
+            &["function calStrptime(", "function compDeflateRaw("],
+        ),
+    ] {
+        fs::write(dir.join("lib.shiki"), source).unwrap();
+        for (options, limit) in [(&[][..], limit), (&["--minify"], minified)] {
+            let args = ["build", "lib.shiki", "--target", "js", "-o", "lib.mjs"];
+            success(cli(dir, &[&args, options].concat()));
+            let code = fs::read_to_string(dir.join("lib.mjs")).unwrap();
+            assert!(code.len() < limit, "{} bytes: {source}", code.len());
+            for name in absent {
+                assert!(!code.contains(name), "{name}: {source}");
+            }
+            assert_eq!(code.contains("\n  // "), options.is_empty());
+            node(
+                dir,
+                &format!(
+                    "import assert from 'node:assert/strict';\nimport * as lib from './lib.mjs';\n{call}"
+                ),
+            );
+        }
+        // A package goes through the same steps.
+        success(cli(
+            dir,
+            &[
+                "build",
+                "lib.shiki",
+                "--target",
+                "js",
+                "--bindings",
+                "typescript",
+                "--minify",
+                "-o",
+                "pkg",
+            ],
+        ));
+        assert_eq!(
+            fs::metadata(dir.join("pkg/index.js")).unwrap().len(),
+            fs::metadata(dir.join("lib.mjs")).unwrap().len() - "lib.mjs".len() as u64
+                + "index.js".len() as u64
+        );
+        fs::remove_dir_all(dir.join("pkg")).unwrap();
+    }
+}
+
+#[test]
+fn minified_modules_keep_text_and_positions() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"// A comment.
+pub fn texts() -> Array[String] {
+  ["// not a comment", "/* nor  this */", "a  b\n  c", "`${x}`", "'\"\\", "式  🍎"]
+}
+
+pub fn later(n: Int) -> Int {
+  let kept = "  // 2  "
+  // Before the trap.
+  n - 1 - -kept.len()
+}
+
+pub fn words(s: String) -> Array[String] { s.split_whitespace() }
+
+fn main() effects { Console } {
+  println(texts())
+  println(1.5e-3)
+  println(later(1))
+}
+"#;
+    fs::write(dir.join("lib.shiki"), source).unwrap();
+    let build = |name: &str, options: &[&str]| {
+        let args = ["build", "lib.shiki", "--target", "js", "-o", name];
+        success(cli(dir, &[&args, options].concat()));
+        let run = Command::new("node").current_dir(dir).arg(name).output();
+        success(run.unwrap())
+    };
+    let plain = build("plain.mjs", &[]);
+    assert!(plain.contains("not a comment") && plain.ends_with("0.0015\n8\n"));
+    assert_eq!(build("small.mjs", &["--minify"]), plain);
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import { SourceMap } from "node:module";
+import { readFileSync } from "node:fs";
+import * as plain from "./plain.mjs";
+import * as small from "./small.mjs";
+assert.deepEqual(small.texts(), plain.texts());
+assert.equal(small.texts()[2], "a  b\n  c");
+assert.deepEqual(small.words(" a\t\u3000b "), ["a", "b"]);
+const least = -(1n << 63n);
+const trap = lib => { try { lib.later(least); } catch (e) { return e; } };
+assert.equal(trap(small).message, trap(plain).message);
+for (const lib of [plain, small])
+  assert(trap(lib).stack.includes("lib.shiki:9:3"), trap(lib).stack);
+// Every generated line still has the position it had.
+const positions = name => {
+  const map = JSON.parse(readFileSync(name + ".map"));
+  const lines = readFileSync(name, "utf8").split("\n");
+  const found = new SourceMap(map);
+  return lines.map((line, i) => found.findEntry(i, 0))
+    .filter((entry, i) => entry.generatedLine === i)
+    .map(entry => [entry.originalLine, entry.originalColumn]);
+};
+assert(positions("small.mjs").length > 20);
+assert.deepEqual(positions("small.mjs"), positions("plain.mjs"));
+"#,
+    );
+    for args in [
+        &["build", "lib.shiki", "--target", "wasm-gc", "--minify"][..],
+        &["run", "lib.shiki", "--target", "js", "--minify"],
+    ] {
+        let out = cli(dir, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--minify"),
+            "{out:?}"
+        );
+    }
+    // The GPU routes start before the host reads the options, also with an
+    // external Stage 2, which must not even start.
+    for args in [
+        &[
+            "build",
+            "lib.shiki",
+            "--target",
+            "js",
+            "--webgpu",
+            "--minify",
+        ][..],
+        &[
+            "build",
+            "lib.shiki",
+            "--minify",
+            "--webgpu",
+            "--target",
+            "wasm-gc",
+        ],
+        &["build", "lib.shiki", "--target", "gpu", "--minify"],
+        &["run", "lib.shiki", "--target", "gpu", "--minify"],
+        &["run", "lib.shiki", "--target", "js", "--webgpu", "--minify"],
+    ] {
+        for stage2 in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+            cmd.current_dir(dir).args(args).env_remove("SHIKI_FRONTEND");
+            if stage2 {
+                cmd.env("SHIKI_STAGE2_BIN", dir.join("missing"));
+            } else {
+                cmd.env_remove("SHIKI_STAGE2_BIN");
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("--minify requires shiki build --target js without --webgpu"),
+                "{args:?}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Node reads what the minifier leaves of each slash.
+#[test]
+fn minified_slashes_mean_the_same() {
+    use shiki_compiler::compiler_host::js_output::assemble;
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let text = include_str!("fixtures/javascript/slashes.mjs");
+    let (library, program) = text.split_at(text.find("export const").unwrap());
+    fs::write(dir.join("plain.mjs"), text).unwrap();
+    let short = assemble(library, program, true);
+    assert!(short.runtime.len() < library.len());
+    fs::write(dir.join("compact.mjs"), short.runtime + &short.program).unwrap();
+    let long = assemble("", text, true).program;
+    assert_eq!(long.lines().count(), text.lines().count());
+    fs::write(dir.join("lines.mjs"), long).unwrap();
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import { results } from "./plain.mjs";
+assert.equal(results.length, 12);
+assert.deepEqual(results[0], [3, 1, "a/b", "  kept  "]);
+assert.deepEqual(results[4], [1, 2, "a  b", 4, 5, 1.5, 6]);
+for (const name of ["compact", "lines"])
+  assert.deepEqual((await import(`./${name}.mjs`)).results, results, name);
+"#,
+    );
+}
+
+/// The packed time zones, of which the interpreter reads the TZif files.
+#[test]
+fn packed_time_zones_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let zones: Vec<_> = jiff_tzdb::available().map(|z| format!("{z:?}")).collect();
+    assert!(zones.len() > 590);
+    // From the first local mean times to years that only the rules cover.
+    let source = format!(
+        r#"import std.time
+fn main() -> Result[Unit, String] effects {{ Console }} {{
+  let mut line = ""
+  for zone in [{}] {{
+    line = zone
+    for i in 0..<28 {{
+      let ms = -4_000_000_000_000 + i * 271_828_182_845
+      line = line + time.from_millis(ms)?.format_with(" %d%H%M%z%Z", zone)?
+    }}
+    println(line)
+  }}
+  Ok(())
+}}
+"#,
+        zones.join(", ")
+    );
+    fs::write(dir.join("zones.shiki"), source).unwrap();
+    let run = |target| success(cli(dir, &["run", "zones.shiki", "--target", target]));
+    let (expected, actual) = std::thread::scope(|s| {
+        let expected = s.spawn(|| run("interpreter"));
+        (expected.join().unwrap(), run("js"))
+    });
+    assert_eq!(expected.lines().count(), zones.len());
+    for (a, b) in actual.lines().zip(expected.lines()) {
+        assert_eq!(a, b);
+    }
+    assert_eq!(actual.len(), expected.len());
+}
+
+const OPAQUE: &str = r#"import std.js.{Opaque}
+
+pub struct Row { pub id: Int, pub name: String, pub xs: Array[F64] }
+pub struct Model { pub rows: Array[Row], pub step: Int, secret: String }
+pub struct Other { pub n: Int }
+pub struct Pair { pub left: Opaque[Model], pub right: Option[Opaque[Model]] }
+
+pub fn load(n: Int) -> Opaque[Model] {
+  let rows = (0..<n).map(fn(i: Int) { Row { id: i, name: "row", xs: [1.0, 2.0] } }).collect()
+  Opaque.new(Model { rows: rows, step: 0, secret: "s" })
+}
+pub fn size(m: Opaque[Model]) -> Int { m.value().rows.len() }
+pub fn step(m: Opaque[Model]) -> Int { m.value().step }
+pub fn same(m: Opaque[Model]) -> Opaque[Model] { m }
+pub fn update(m: Opaque[Model], action: String) -> Opaque[Model] {
+  let mut model = m.value()
+  model.step += 1
+  model.rows = model.rows.push(Row { id: model.step, name: action, xs: [] })
+  model.rows[0].name = action
+  model.rows[0].xs[0] = 9.0
+  Opaque.new(model)
+}
+pub fn first(m: Opaque[Model]) -> Row { m.value().rows[0] }
+pub fn other() -> Opaque[Other] { Opaque.new(Other { n: 1 }) }
+pub fn many(ms: Array[Opaque[Model]]) -> (Int, Option[Opaque[Model]]) { (ms.len(), ms.first()) }
+pub fn swap(p: Pair) -> Pair { Pair { left: p.right.unwrap_or(p.left), right: Some(p.left) } }
+pub fn through(m: Opaque[Model], f: fn(Opaque[Model]) -> Opaque[Model]) -> Opaque[Model] { f(m) }
+pub fn numbers() -> Opaque[Array[Int]] { Opaque.new([1, 2, 3]) }
+pub fn push(m: Opaque[Array[Int]], x: Int) -> Opaque[Array[Int]] {
+  let mut xs = m.value()
+  xs = xs.push(x)
+  xs[0] = x
+  Opaque.new(xs)
+}
+pub fn read(m: Opaque[Array[Int]]) -> Array[Int] { m.value() }
+"#;
+
+/// ADR 0479: a handle has one identity, tells nothing and cannot be made.
+#[test]
+fn opaque_values_pass_as_handles() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("lib.shiki"), OPAQUE).unwrap();
+    let build = ["build", "lib.shiki", "--target", "js"];
+    success(cli(dir, &[&build[..], &["-o", "lib.mjs"]].concat()));
+    success(cli(
+        dir,
+        &[&build[..], &["--minify", "-o", "small.mjs"]].concat(),
+    ));
+    success(cli(
+        dir,
+        &[&build[..], &["--bindings", "typescript", "-o", "pkg"]].concat(),
+    ));
+    let declarations = fs::read_to_string(dir.join("pkg/index.d.ts")).unwrap();
+    for line in [
+        "export interface Opaque<Name extends string> { readonly [opaque]: Name }",
+        r#"declare function $api3(m: Opaque<"Model">): Opaque<"Model">;"#,
+        r#"declare function $api4(m: Opaque<"Model">, action: string): Opaque<"Model">;"#,
+        r#"  readonly right: Option<Opaque<"Model">>;"#,
+    ] {
+        assert!(declarations.contains(line), "{line}\n{declarations}");
+    }
+    assert!(!declarations.contains("secret") && !declarations.contains("interface Model"));
+    for module in ["lib.mjs", "small.mjs", "pkg/index.js"] {
+        node(
+            dir,
+            &format!(
+                "import * as m from './{module}';\nimport * as twin from './{module}?twin';\n{OPAQUE_CHECKS}"
+            ),
+        );
+    }
+}
+
+const OPAQUE_CHECKS: &str = r#"
+import assert from "node:assert/strict";
+const a = m.load(3), other = m.other();
+assert.equal(m.same(a), a);
+assert.equal(m.same(m.same(a)), a);
+assert.equal(m.through(a, x => { assert.equal(x, a); return x; }), a);
+assert.deepEqual(m.swap({ left: a, right: null }), { left: a, right: { tag: "Some", value: a } });
+assert.equal(m.many([a, m.load(1)])[1].value, a);
+// An update never reaches a handle that JavaScript holds.
+const b = m.update(a, "add"), c = m.update(a, "again"), d = m.update(b, "third");
+assert.notEqual(a, b);
+assert.deepEqual([a, b, c, d].map(x => [m.size(x), m.step(x), m.first(x).name, m.first(x).xs[0]]),
+  [[3n, 0n, "row", 1], [4n, 1n, "add", 9], [4n, 1n, "again", 9], [5n, 2n, "third", 9]]);
+const xs = m.numbers(), ys = m.push(xs, 7), zs = m.push(xs, 8);
+assert.deepEqual([xs, ys, zs].map(x => m.read(x)), [[1n, 2n, 3n], [7n, 2n, 3n, 7n], [8n, 2n, 3n, 8n]]);
+// Nothing else is taken for one, and nothing in it can be read.
+for (const [bad, actual] of [
+  [null, "null"], [undefined, "undefined"], [1, "number"], [1n, "bigint"], ["x", "string"], [Symbol(), "symbol"],
+  [() => 0, "function"], [other, "an opaque Shiki Other"], [xs, "an opaque Shiki Array[Int]"],
+  ...[{}, [], { rows: [], step: 0n }, { ...a }, Object.create(a), new Proxy(a, {}), structuredClone(a),
+    twin.load(3)].map(x => [x, "an object that this module did not make"]),
+]) assert.throws(() => m.size(bad), { name: "TypeError", message: "expected an opaque Shiki Model, got " + actual });
+assert(Object.isFrozen(a));
+assert.deepEqual(Reflect.ownKeys(a), [Symbol.toStringTag]);
+assert.equal(`${a}`, "[object Opaque<Model>]");
+assert.equal(JSON.stringify(a), "{}");
+// Constant time: 10,000 rows took 10 ms to convert (#1172).
+const big = m.load(10000), start = performance.now();
+for (let i = 0; i < 1000; i++) m.size(big);
+assert((performance.now() - start) / 1000 < 0.1);
+"#;
+
+#[test]
+fn opaque_names_are_not_ambiguous() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for exports in [
+        "pub fn f(m: js.Opaque[Int]) -> Opaque { Opaque { n: m.value() } }",
+        "pub fn f(m: Opaque) -> js.Opaque[Int] { js.opaque(m.n) }",
+    ] {
+        let source = format!("import std.js\npub struct Opaque {{ pub n: Int }}\n{exports}\n");
+        fs::write(dir.join("lib.shiki"), source).unwrap();
+        let out = cli(
+            dir,
+            &["build", "lib.shiki", "--target", "js", "-o", "lib.mjs"],
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("ambiguous binding name Opaque"), "{err}");
     }
 }

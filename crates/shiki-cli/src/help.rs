@@ -283,7 +283,8 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             "shiki build [file.shiki|directory] --target native [--release] [-o FILE]",
             "shiki build [file.shiki|directory] --target native|wasm --explain [-o FILE]",
             "shiki build [file.shiki|directory] --target js|wasm-gc --webgpu [-o FILE]",
-            "shiki build [file.shiki|directory] --target js --bindings typescript -o DIR",
+            "shiki build [file.shiki|directory] --target js [--minify] [-o FILE]",
+            "shiki build [file.shiki|directory] --target js --bindings typescript -o DIR [--minify]",
             "shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]",
         ],
         options: &[
@@ -298,6 +299,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--release",
                 description: "Enable release optimizations (--target native)",
+            },
+            OptionSpec {
+                flags: "--minify",
+                description: "Leave comments and unneeded whitespace out of the module (--target js)",
             },
             OptionSpec {
                 flags: "--explain",

@@ -321,6 +321,7 @@ fn generate_mode(
     }
     // Append the dependency-free CPU implementation only for callers of
     // the local model primitives, after all source-mapped statements.
+    let generated = std::mem::take(&mut lower.module.code);
     if lower.inference {
         lower.module.code.push_str(include_str!("inference.mjs"));
     }
@@ -440,8 +441,12 @@ fn generate_mode(
             lower.module.code.push_str(file);
         }
     }
-    // Zone-aware std.time primitives carry the bundled IANA data.
+    // Zone-aware std.time primitives carry the bundled IANA data, which is
+    // compressed.
     if lower.runtime.contains("tzdata") {
+        if added.insert(compress) {
+            lower.module.code.push_str(compress);
+        }
         lower.module.code.push_str(&super::tzdata::module());
     }
     // Exact records reach the runtime's operators, so std.exact brings its
@@ -461,6 +466,7 @@ fn generate_mode(
     if lower.runtime.contains("cryptoOp") {
         lower.module.code.push_str(include_str!("crypto.mjs"));
     }
+    lower.module.library = std::mem::replace(&mut lower.module.code, generated);
     // Last: it replaces runtime functions, codec.mjs's included.
     if lower.autodiff {
         lower.module.code.push_str(include_str!("autodiff.mjs"));

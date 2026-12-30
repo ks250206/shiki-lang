@@ -1,24 +1,71 @@
-//! Leave the parts of the runtime out of a TypeScript package that nothing in
-//! it names (#1139). A single-file module keeps the whole runtime, whose lines
-//! Stage 2 also counts (ADR 0298).
+//! Leave the parts of the runtime out of a JavaScript module that nothing in
+//! it names (#1139, #1170).
 //!
 //! The runtime is one declaration after another, each at the start of a line,
 //! so no JavaScript parser is needed. Every word outside a `//` line counts as
 //! a use, unless it is clearly the text of a string: the runtime never looks up
 //! its own names by a string. That can only keep too much. A test checks that
 //! the pieces cover the runtime.
+use super::lex::{code, name_char};
 use std::collections::{HashMap, HashSet};
 
 /// The functions whose `switch` selects a `case` by a word that is always
 /// written out as a string somewhere: the first of a type descriptor for the
-/// conversions at the boundary, and the name of a trait hook. So a case is
-/// left out if no string has its label.
-const CONVERSIONS: [&str; 3] = ["fromJS", "toJS", "builtinHook"];
+/// conversions at the boundary, and the name of a trait hook, a method, an
+/// operator or a primitive. So a case is left out if no string has its label.
+const CONVERSIONS: [&str; 29] = [
+    "arrayMethod",
+    "binary",
+    "bitMethod",
+    "builtinHook",
+    "bulk",
+    "calendarRun",
+    "charMethod",
+    "compressBytes",
+    "cryptoCompute",
+    "denseBytes",
+    "digestRun",
+    "fromJS",
+    "hostTensor",
+    "integerMethod",
+    "mapMethod",
+    "method",
+    "numericOp",
+    "pixelRun",
+    "queueMethod",
+    "regexRun",
+    "scienceRun",
+    "scientificMethod",
+    "setMethod",
+    "sizedMethod",
+    "sliceMethod",
+    "soaMethod",
+    "sparseRun",
+    "toJS",
+    "variantMethod",
+];
+
+/// Sets of the names that a conversion has a case for. They only test one that
+/// comes from elsewhere, so their strings are no use of a case.
+const TABLES: [&str; 6] = [
+    "BULK",
+    "ARRAY_METHODS",
+    "INTEGER_METHODS",
+    "MAP_METHODS",
+    "SET_METHODS",
+    "VARIANT_METHODS",
+];
+
+/// A comment before a statement that only handles values which some of the
+/// words after it make. The statement is left out if no word applies:
+/// `emptyQueue`, a name that is reached; `"quantity"`, a string; `~exact::`,
+/// text of the program. The comment itself is always left out.
+const GUARD: &str = "// @with ";
 
 /// Lines of the runtime that are kept or left out together.
 #[derive(Default)]
 struct Piece<'a> {
-    /// The top-level declaration that this belongs to.
+    /// The piece without which this one is left out, or itself.
     owner: usize,
     text: String,
     names: Vec<&'a str>,
@@ -26,10 +73,16 @@ struct Piece<'a> {
     strings: HashSet<&'a str>,
     /// Of a case in a conversion. Empty for any other piece.
     labels: Vec<&'a str>,
+    /// The words of a guard. Empty without one.
+    guard: Vec<&'a str>,
 }
 
-fn name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
+/// A guarded statement whose end has not been read.
+struct Guarded {
+    indent: usize,
+    /// The piece around it.
+    outer: usize,
+    started: bool,
 }
 
 /// The names in a line, except those of properties (`x.name`) and the text of
@@ -57,88 +110,25 @@ fn code_words(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The quoted words in a line. `@add#F64` is the hook `@add`.
+/// The quoted words in a line. `@add#F64` is the hook `@add`, and the
+/// primitive `f64.sqrt` is the method `sqrt`. What a value is compared with
+/// is not where the value comes from.
 fn strings(line: &str) -> impl Iterator<Item = &str> {
-    line.split(['"', '\''])
-        .skip(1)
-        .map(|s| s.split('#').next().unwrap_or(s))
+    let tested = |before: &str| ["=== ", "!== "].iter().any(|op| before.ends_with(op));
+    let parts = move || line.split(['"', '\'']);
+    let found = parts().skip(1).zip(parts());
+    found
+        .filter(move |(_, before)| !tested(before))
+        .flat_map(|(s, _)| {
+            let s = s.split('#').next().unwrap_or(s);
+            [Some(s), s.rsplit_once('.').map(|(_, op)| op)]
+                .into_iter()
+                .flatten()
+        })
 }
 
 fn comment(line: &str) -> bool {
     line.trim_start().starts_with("//")
-}
-
-/// The rest of `text` after a string, template, comment or regular expression
-/// at its start, or `None` if it starts with code. `value` is whether a value
-/// ends just before, so that a slash divides.
-fn skip_literal(text: &str, value: bool) -> Option<&str> {
-    let end = |mark: &str| text[2..].find(mark).map_or(text.len(), |i| i + 2);
-    if text.starts_with("//") {
-        return Some(&text[end("\n")..]);
-    }
-    if text.starts_with("/*") {
-        return Some(&text[(end("*/") + 2).min(text.len())..]);
-    }
-    let quote = text.chars().next()?;
-    if !(matches!(quote, '"' | '\'' | '`') || quote == '/' && !value) {
-        return None;
-    }
-    let mut rest = &text[1..];
-    // A slash in a class does not end a regular expression.
-    let mut class = false;
-    while let Some(c) = rest.chars().next() {
-        if quote == '`' && rest.starts_with("${") {
-            rest = skip_group(&rest[1..]);
-            continue;
-        }
-        rest = &rest[c.len_utf8()..];
-        match c {
-            '\\' => rest = &rest[rest.chars().next().map_or(0, char::len_utf8)..],
-            '[' if quote == '/' => class = true,
-            ']' if quote == '/' => class = false,
-            c if c == quote && !class => break,
-            _ => {}
-        }
-    }
-    Some(rest)
-}
-
-/// The code in `text` one step at a time: a name or number, or one character.
-/// Literals, comments and spaces are left out.
-struct Code<'a> {
-    rest: &'a str,
-    value: bool,
-}
-
-impl<'a> Iterator for Code<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<&'a str> {
-        loop {
-            self.rest = self.rest.trim_start();
-            let Some(rest) = skip_literal(self.rest, self.value) else {
-                break;
-            };
-            // Comments leave it as it was.
-            self.value |= !(self.rest.starts_with("//") || self.rest.starts_with("/*"));
-            self.rest = rest;
-        }
-        let first = self.rest.chars().next()?;
-        let end = if name_char(first) {
-            self.rest.find(|c| !name_char(c)).unwrap_or(self.rest.len())
-        } else {
-            first.len_utf8()
-        };
-        let (token, rest) = self.rest.split_at(end);
-        self.rest = rest;
-        self.value = matches!(token, ")" | "]" | "}")
-            || name_char(first) && !matches!(token, "return" | "typeof" | "case" | "in" | "of");
-        Some(token)
-    }
-}
-
-fn code(rest: &str) -> Code<'_> {
-    Code { rest, value: false }
 }
 
 fn nesting(token: &str) -> isize {
@@ -147,19 +137,6 @@ fn nesting(token: &str) -> isize {
         ")" | "]" | "}" => -1,
         _ => 0,
     }
-}
-
-/// The rest of `text` after the brackets that open at its start.
-fn skip_group(text: &str) -> &str {
-    let mut tokens = code(text);
-    let mut depth = 0;
-    for token in tokens.by_ref() {
-        depth += nesting(token);
-        if depth == 0 {
-            break;
-        }
-    }
-    tokens.rest
 }
 
 /// The names that `text`, one or more whole declarations, declares.
@@ -197,7 +174,8 @@ fn declared(text: &str) -> Vec<&str> {
     names
 }
 
-fn labels(line: &str) -> Vec<&str> {
+/// The labels at the start of a line, and what follows them.
+fn labels(line: &str) -> (Vec<&str>, &str) {
     let mut found = vec![];
     let mut rest = line.trim_start();
     while let Some((label, after)) = rest
@@ -207,7 +185,7 @@ fn labels(line: &str) -> Vec<&str> {
         found.push(label);
         rest = after.trim_start();
     }
-    found
+    (found, rest)
 }
 
 fn pieces(runtime: &str) -> Vec<Piece<'_>> {
@@ -219,9 +197,40 @@ fn pieces(runtime: &str) -> Vec<Piece<'_>> {
     let mut comments = String::new();
     let mut owner = 0;
     let mut conversion = false;
+    let mut guarded: Option<Guarded> = None;
     for line in runtime.split_inclusive('\n') {
         let start = at;
         at += line.len();
+        let code = line.trim_start();
+        let indent = line.len() - code.len();
+        if let Some(guard) = &mut guarded {
+            let inside = code.is_empty()
+                || indent > guard.indent
+                || indent == guard.indent && (!guard.started || code.starts_with(['}', ')', ']']));
+            guard.started = true;
+            if !inside {
+                let owner = guard.outer;
+                guarded = None;
+                found.push(Piece {
+                    owner,
+                    ..Piece::default()
+                });
+            }
+        }
+        if let Some(words) = code.strip_prefix(GUARD) {
+            assert!(guarded.is_none() && indent > 0, "{line}");
+            let outer = found.len() - 1;
+            guarded = Some(Guarded {
+                indent,
+                outer,
+                started: false,
+            });
+            found.push(Piece {
+                owner: outer,
+                guard: words.split_whitespace().collect(),
+                ..Piece::default()
+            });
+        }
         if line.starts_with("//") {
             comments.push_str(line);
             continue;
@@ -238,10 +247,26 @@ fn pieces(runtime: &str) -> Vec<Piece<'_>> {
                 owner,
                 ..Piece::default()
             });
-        } else if conversion && (line.starts_with("    case ") || line == "  }\n") {
+        } else if conversion && guarded.is_none() && line.starts_with("    case ") {
+            let labels = labels(line).0;
+            let last = found.last_mut().expect("a declaration");
+            let empty = |line: &str| comment(line) || self::labels(line).1.is_empty();
+            if !last.labels.is_empty() && last.text.lines().all(empty) {
+                // The labels so far fall into this case.
+                last.labels.extend(labels);
+            } else {
+                found.push(Piece {
+                    owner,
+                    labels,
+                    ..Piece::default()
+                });
+            }
+        } else if conversion
+            && guarded.is_none()
+            && (line == "  }\n" || line.starts_with("    default:"))
+        {
             found.push(Piece {
                 owner,
-                labels: labels(line),
                 ..Piece::default()
             });
         }
@@ -251,9 +276,7 @@ fn pieces(runtime: &str) -> Vec<Piece<'_>> {
         if !comment(line) {
             piece.words.extend(words(line));
             // A case does not name itself.
-            if labels(line).is_empty() {
-                piece.strings.extend(strings(line));
-            }
+            piece.strings.extend(strings(labels(line).1));
         }
     }
     if let Some(last) = found.last_mut() {
@@ -262,6 +285,9 @@ fn pieces(runtime: &str) -> Vec<Piece<'_>> {
     let ends = starts.iter().skip(1).map(|(start, _)| *start);
     for (&(start, owner), end) in starts.iter().zip(ends.chain([runtime.len()])) {
         found[owner].names = declared(&runtime[start..end]);
+        if found[owner].names.iter().any(|n| TABLES.contains(n)) {
+            found[owner].strings.clear();
+        }
     }
     found
 }
@@ -296,6 +322,15 @@ pub(super) fn runtime(runtime: &str, program: &str) -> String {
             })
         })
     };
+    let made = |word: &str, seen: &HashSet<&str>, quoted: &HashSet<&str>| {
+        if let Some(text) = word.strip_prefix('~') {
+            program.contains(text)
+        } else if let Some(text) = word.strip_prefix('"') {
+            quoted.contains(text.trim_end_matches('"'))
+        } else {
+            seen.contains(word)
+        }
+    };
     let mut kept = vec![false; pieces.len()];
     let mut seen: HashSet<&str> = HashSet::new();
     let mut quoted: HashSet<&str> = HashSet::new();
@@ -318,8 +353,9 @@ pub(super) fn runtime(runtime: &str, program: &str) -> String {
         }
         for (&owner, parts) in &parts {
             let wanted = |&&i: &&usize| {
-                let labels = &pieces[i].labels;
-                labels.is_empty() || labels.iter().any(|label| quoted.contains(label))
+                let Piece { labels, guard, .. } = &pieces[i];
+                (labels.is_empty() || labels.iter().any(|label| quoted.contains(label)))
+                    && (guard.is_empty() || guard.iter().any(|word| made(word, &seen, &quoted)))
             };
             if kept[owner] || added.contains(&owner) {
                 added.extend(parts.iter().filter(wanted).copied());
@@ -337,7 +373,8 @@ pub(super) fn runtime(runtime: &str, program: &str) -> String {
     let mut out = String::new();
     for (piece, kept) in pieces.iter().zip(kept) {
         if kept {
-            out.push_str(&piece.text);
+            let lines = piece.text.split_inclusive('\n');
+            out.extend(lines.filter(|line| !line.trim_start().starts_with(GUARD)));
         } else if piece.text.contains("Copyright") {
             // The notice of a file precedes its first declaration only.
             let notice = piece.text.split_inclusive('\n');
@@ -351,6 +388,38 @@ pub(super) fn runtime(runtime: &str, program: &str) -> String {
 mod tests {
     use super::super::RUNTIME;
     use super::*;
+
+    /// The modules that programs add to the runtime, with conversions.
+    const MODULES: [&str; 11] = [
+        include_str!("calendar.mjs"),
+        include_str!("codec.mjs"),
+        include_str!("compress.mjs"),
+        include_str!("crypto.mjs"),
+        include_str!("digest.mjs"),
+        include_str!("pixels.mjs"),
+        include_str!("regex.mjs"),
+        include_str!("science.mjs"),
+        include_str!("sparse.mjs"),
+        include_str!("../wasmgc/science.mjs"),
+        include_str!("../wasmgc/hdf5.mjs"),
+    ];
+
+    #[test]
+    fn declarations_end_after_every_literal() {
+        for value in [
+            "`${ (await /}/).source + `  inner  ` }  outer  `",
+            "a++ / 2 + b / 2",
+            "o.new / 2 + b / 2",
+            "6. / 2 + b / 2",
+            "function* () { yield /[;,]}/; throw /;}/; }",
+            "() => { if (a) /;}`/.test(b); else /;}'/.test(b); }",
+            "() => { { a; } /;}`/.test(b); void /;}/; }",
+            "[void /;]/, new A(/;]/), a instanceof /;]/]",
+        ] {
+            let text = format!("const x = {value}, y = 1; const z = 1;\n");
+            assert_eq!(declared(&text), ["x", "y", "z"], "{value}");
+        }
+    }
 
     #[test]
     fn pieces_cover_the_runtime() {
@@ -393,17 +462,35 @@ mod tests {
                 assert!(names.contains(name), "{line}");
             }
         }
-        // A case that another one falls into cannot be left out by itself.
-        for owner in CONVERSIONS {
-            let owner = pieces.iter().position(|p| p.names == [owner]).unwrap();
+    }
+
+    #[test]
+    fn cases_do_not_fall_into_others() {
+        let sources: Vec<_> = MODULES.into_iter().chain([RUNTIME.as_str()]).collect();
+        let pieces: Vec<_> = sources.iter().map(|text| pieces(text)).collect();
+        for name in CONVERSIONS {
+            let mut found = pieces.iter().filter_map(|pieces| {
+                let owner = pieces.iter().position(|p| p.names == [name])?;
+                Some((pieces, owner))
+            });
+            let (pieces, owner) = found.next().unwrap_or_else(|| panic!("no {name}"));
             let cases: Vec<_> = pieces
                 .iter()
                 .filter(|p| p.owner == owner && !p.labels.is_empty())
                 .collect();
-            assert!(cases.len() > 8);
+            assert!(cases.len() > 4, "{name}");
             for case in &cases[..cases.len() - 1] {
-                let code: Vec<_> = case.text.trim_end().lines().collect();
+                let code = case.text.lines().filter(|line| !comment(line));
+                // A `finally` runs on the way out.
+                let code: Vec<_> = code
+                    .take_while(|line| *line != "      } finally {")
+                    .collect();
                 if code[0].contains("\": return ") {
+                    continue;
+                }
+                if code.contains(&"      try {") {
+                    let exits = code.iter().any(|line| line.starts_with("        return "));
+                    assert!(exits, "{name}: {}", case.text);
                     continue;
                 }
                 // The rest of a long expression is deeper than its statement.
@@ -417,11 +504,62 @@ mod tests {
                     .unwrap();
                 assert!(
                     ["return", "break"].iter().any(|exit| last.contains(exit)),
-                    "{}",
+                    "{name}: {}",
                     case.text
                 );
             }
         }
+    }
+
+    /// Whatever a guard names exists, so a renamed function is noticed.
+    #[test]
+    fn guards_name_what_the_runtime_has() {
+        let sources = MODULES.into_iter().chain([RUNTIME.as_str()]);
+        let pieces: Vec<_> = sources.flat_map(pieces).collect();
+        let names: HashSet<_> = pieces.iter().flat_map(|p| &p.names).collect();
+        let mut guards = 0;
+        for word in pieces.iter().flat_map(|p| &p.guard) {
+            guards += 1;
+            assert!(
+                word.starts_with(['~', '"']) || names.contains(word),
+                "{word}"
+            );
+        }
+        assert!(guards > 60);
+        for name in TABLES {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn guarded_statements_need_what_makes_their_values() {
+        let all = "\
+function queue() { return { queue: 1 }; }
+function slow(x) { return x; }
+function show(x) {
+  // @with queue ~Core::
+  if (x.queue) {
+    x = slow(x);
+  }
+  // @with \"F32\"
+  if (x.f32) return x
+    .f32;
+  // @with queue
+  else if (x.other) return 2;
+  return x === \"F32\";
+}
+";
+        let shown = "function show(x) {\n  return x === \"F32\";\n}\n";
+        assert_eq!(runtime(all, "show(1)"), shown);
+        assert_eq!(runtime(all, "// queue()\nshow(1);"), shown);
+        let core = runtime(all, "show('Core::Queue')");
+        assert!(core.contains("slow(x);\n  }\n  return x ===") && core.contains("function slow"));
+        assert!(!core.contains("else"));
+        let float = runtime(all, "show(['F32'])");
+        assert!(float.contains("return x\n    .f32;\n  return x ===") && !float.contains("slow"));
+        let queue = runtime(all, "show(queue())");
+        assert!(queue.contains("else if") && queue.contains("slow(x)") && !queue.contains("f32;"));
+        assert!(!runtime(all, "show(queue(), 'F32')").contains("@with"));
     }
 
     #[test]

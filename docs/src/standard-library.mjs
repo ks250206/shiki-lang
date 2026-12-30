@@ -53,7 +53,7 @@ const MODULE_CATEGORY = {
   // system
   cli: 'system', cron: 'system', db: 'system', diag: 'system', env: 'system', eventstore: 'system',
   fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
-  bench: 'system', ffi: 'system', retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
+  bench: 'system', ffi: 'system', js: 'system', retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
   // crypto
   crypto: 'crypto', hash: 'crypto', ident: 'crypto', jwt: 'crypto', nanoid: 'crypto',
   otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
@@ -104,6 +104,7 @@ const descriptions = {
   special: ['numerics', 'ベッセル関数、Faddeeva 関数と Voigt 分布、逆誤差関数、フェルミ・ディラック積分、Boys 関数、直交多項式を計算します。'],
   fft: ['fft', '多次元 FFT、離散コサイン・サイン変換、ヒルベルト変換、クラマース・クローニッヒ変換、チャープ Z 変換と周波数軸の生成。NDArray のビューを 2 次元・3 次元 FFT にそのまま渡せます。'],
   ffi: ['async', 'extern "C" の宣言で使う C の int と出力配列。長さを決めて out で渡すと、C が書いた配列が呼び出し結果に入ります。success は状態コード 0 の出力を取り出します。'],
+  js: ['javascript', 'JavaScript が中身を見ずに保持する値 Opaque[T]。公開関数の引数と戻り値に使うと、大きな値も変換せず一定時間で受け渡せます。'],
   integrate: ['numerics', 'ガウス求積、Clenshaw–Curtis 求積、長方形上の二重積分と Lebedev 球面求積。標本値による積分は座標 x、値 y の順に渡します。'],
   autodiff: ['autodiff', '双対数による前進モード自動微分。ヤコビ行列とベクトルの積、勾配、グラフ彩色による疎なヤコビ行列を計算します。'],
   numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲・共分散・相関行列付きの非線形最小二乗（curve_fit / curve_fit_bounded）と CSR 形式の疎行列積。'],

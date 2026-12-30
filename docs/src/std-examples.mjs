@@ -769,6 +769,31 @@ async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
     output: null,
     runnable: false,
   }],
+  js: [{
+    title: '中身を公開せずに状態を受け渡す',
+    titleEn: 'Pass a state without exposing its contents',
+    code: `import std.js.{Opaque}
+
+struct Model { rows: Array[Int] }
+
+pub fn start() -> Opaque[Model] {
+  Opaque.new(Model { rows: [1, 2] })
+}
+
+pub fn update(model: Opaque[Model], row: Int) -> Opaque[Model] {
+  Opaque.new(Model { rows: model.value().rows.push(row) })
+}
+
+pub fn size(model: Opaque[Model]) -> Int {
+  model.value().rows.len()
+}
+
+fn main() effects { Console } {
+  println(size(update(start(), 3)))
+}`,
+    output: `3`,
+    runnable: true,
+  }],
   integrate: [{
     title: '多項式のガウス求積',
     titleEn: 'Integrate a polynomial by Gaussian quadrature',

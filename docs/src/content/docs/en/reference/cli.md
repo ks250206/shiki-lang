@@ -14,6 +14,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki build app.shiki --target wasip2` | Emit a WASI 0.2 command or HTTP handler |
 | `shiki run app.shiki --target wasip2 --timeout-ms 5000` | Run a command with Wasmtime 51+ and a five-second timeout (`--timeout-ms N` with `N >= 1` on `shiki run` is only supported with `--target wasip2`) |
 | `shiki build model.shiki --target gpu` | Link a standalone executable with the packaged GPU provider |
+| `shiki build app.shiki --target js --minify -o app.mjs` | Generate an ES module without comments and unneeded whitespace. Also works with `--bindings typescript` |
 | `shiki build model.shiki --target js --webgpu` | Generate a WebGPU program for JS or use `--target wasm-gc --webgpu` for WasmGC |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
 | `shiki wasm-gc-bundle app.wasm -o bundle` | Package the emitted command in a new directory with `main.wasm`, portable `host.mjs`, `fetch.mjs` and `manifest.json`. Review required permissions and JSPI support before deployment. See the [browser and Worker template](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc). |

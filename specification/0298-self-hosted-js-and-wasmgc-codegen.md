@@ -19,7 +19,7 @@ ADR 0296 の `lower` が作る検証済み Core IR から、Rust 版と同じ ES
 
 `core_js.generate` はパッケージを検査し、`lower.core` で全関数を変換する。`check_portable_subset` は Rust と同じく F64・Char、ハンドラ、intrinsic を拒否する。`async fn` は Core 型の構築より前に、ファイル順と位置順で最初の宣言を SHK-B001 で拒否する。生成順は Rust と同じで、`core_trace.mjs` の定数、宣言を除く各関数、入口ファイルの `pub fn` と `main` のエクスポート、`$sources`、`asProgram` による起動、`sourceMappingURL` コメントの順である。各行は Core の位置を持ち、`site` は `'file:start:end'` で表す。
 
-マップの JSON は serde_json と同じくキーを辞書順に並べる。`sources` は `shiki/{id}/{ファイル名}` の形式で、`sourcesContent` に元の文字列を入れる。ランタイムの行には対応を持たせず、その行数だけ先頭に `;` を置く。`$sources` の文字列は U+2028 と U+2029 もエスケープする。URL のファイル名は `form_urlencoded` と同じ規則で符号化し、空白は `%20` とする。
+マップの JSON は serde_json と同じくキーを辞書順に並べる。`sources` は `shiki/{id}/{ファイル名}` の形式で、`sourcesContent` に元の文字列を入れる。ランタイムの行には対応を持たせず、その行数だけ先頭に `;` を置く。[ADR 0479](0479-javascript-reachable-runtime-and-opaque-handles.md) により、ホストは届かない宣言を除いてから書き出し、`;` の数を残した行数に合わせる。`$sources` の文字列は U+2028 と U+2029 もエスケープする。URL のファイル名は `form_urlencoded` と同じ規則で符号化し、空白は `%20` とする。
 
 ## 非同期の状態機械
 

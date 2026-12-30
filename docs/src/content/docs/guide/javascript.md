@@ -131,6 +131,73 @@ npm pack ./readings --ignore-scripts
 
 `node client.mjs` は `42n` を表示します。`npm pack` はローカルで配布できる `shiki-readings-0.0.0.tgz` を作ります。生成時の設定は `private: true` です。
 
+## 出力を小さくする
+
+出力には、プログラムが使うランタイムの関数だけが入ります。整数を返すだけの関数なら 20 KB 未満、`Json` の型付きの変換を使うと 60 KB ほどです。`--minify` を付けると、コメントと不要な空白も除きます。
+
+```sh
+shiki build readings.shiki --target js --minify -o readings.mjs
+```
+
+名前や文字列は変わりません。エラーが指す Shiki の位置とソースマップもそのままです。`--bindings typescript` とも併用できます。`--webgpu` とは併用できません。
+
+## 中身を変換せずに状態を渡す
+
+公開構造体を受け渡すと、呼び出しのたびに全フィールドを検査して複製します。JavaScript が中身を読まない値は、`std.js` の `Opaque[T]` で包みます。大きさによらず一定時間で受け渡せます。
+
+```shiki title="counter.shiki"
+import std.js.{Opaque}
+
+pub struct Row { pub id: Int, pub title: String }
+struct Model { rows: Array[Row], query: String }
+
+pub fn start(count: Int) -> Opaque[Model] {
+  let rows = (0..<count).map(fn(i) { Row { id: i, title: "row " + i.to_string() } }).collect()
+  Opaque.new(Model { rows: rows, query: "" })
+}
+
+pub fn update(model: Opaque[Model], query: String) -> Opaque[Model] {
+  Opaque.new(Model { rows: model.value().rows, query: query })
+}
+
+pub fn visible(model: Opaque[Model]) -> Array[Row] {
+  let state = model.value()
+  state.rows.iter().filter(fn(row) { row.title.contains(state.query) }).collect()
+}
+
+pub fn size(model: Opaque[Model]) -> Int {
+  model.value().rows.len()
+}
+```
+
+```sh
+shiki build counter.shiki --target js --bindings typescript -o app
+```
+
+```js title="use.mjs"
+import { size, start, update, visible } from "./app/index.js";
+
+const first = start(10_000);
+const next = update(first, "99");
+console.log(size(next), visible(first).length, visible(next).length);
+console.log(Object.keys(first), first === next);
+try { size({ rows: [] }); } catch (e) { console.log(e.message); }
+```
+
+`node use.mjs` で実行します。
+
+```text
+10000n 10000 280
+[] false
+expected an opaque Shiki Model, got an object that this module did not make
+```
+
+JavaScript が受け取るのは空のオブジェクトです。中身を読むには、`visible` のように必要な部分だけを返す関数を公開します。`Model` は公開しなくてもかまいません。`update` が新しい値を返しても、`first` の中身は変わりません。
+
+同じ `Opaque` を返す関数からは同じオブジェクトが返るので、`===` で変化を調べられます。`Opaque.new` を呼ぶと、中身が等しくても別のオブジェクトになります。`null`、普通のオブジェクト、別の型の `Opaque`、別のモジュールが作った `Opaque` を渡すと `TypeError` になります。TypeScript では `Opaque<"Model">` 型になり、違いをコンパイル時にも検出します。
+
+`Opaque` を使う公開関数があるプログラムは `--pipeline core` では `SHK-B001` になるので、既定の `auto` でビルドします。JavaScript 以外の実行先では、1 フィールドの構造体として動きます（[ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-javascript-reachable-runtime-and-opaque-handles.md)）。
+
 ## 必要なぶんだけ値を取り出す
 
 `generator fn` は、値が必要になったときに `yield` まで計算します。次の例では同じ列から最初の 3 個を取り出し、もう一度先頭を読みます。最後の `defer` はブロックを抜けるときに実行されます。
@@ -243,7 +310,7 @@ console.log(await read("sample.txt")); // こちらは Err
 
 `std.parquet` の `decode`・`encode` と `std.data` との変換は、メモリ上のバイト列に対してどの JavaScript 実行環境でも使えます。`read`・`write`・`read_frame`・`write_frame` は `Fs.read_bytes` と `Fs.write_bytes` を呼ぶので、`/proc/self/fd` を使える Linux の Node.js と、`--policy` の `files` の許可が必要です。macOS、Windows、ブラウザでは使えません。`std.parquet` を使うプログラムは `--pipeline core` では `SHK-B001` になるので、既定の `auto` で実行します。`std.image` では、`from_bytes` で作った画像の切り出し・反転・回転、タイル分割、`decode_exact`・`png_exact`、PNG・JPEG・WebP・GIF の読み書き、画素の演算を使えます。CNN へ渡す `nchw` は `SHK-B001` になります。`std.tiff` の `read_index`・`read_page`・`read_roi` も `SHK-B001` になるので、`read` で読むか、メモリ上のバイト列を `decode_page`・`decode_roi` に渡します。
 
-- 時間帯を使う `std.time` の関数を呼ぶプログラムには、インタプリタと同じ版の IANA 時間帯データ（約 280 KB）が出力に含まれます。日付だけを扱うプログラムには含まれません。
+- 時間帯を使う `std.time` の関数を呼ぶプログラムには、インタプリタと同じ版の IANA 時間帯データ（圧縮して約 30 KB）が出力に含まれます。日付だけを扱うプログラムには含まれません。
 - `std.regex` はインタプリタの正規表現エンジンと同じ意味で動きます。空一致の進め方、繰り返しの中の捕獲、大文字と小文字の同一視、`(?x)`・`(?R)`・`(?-u)` などのフラグ、Unicode のプロパティ、入れ子の深さ 64 と大きさの上限、置換の `$1`・`${name}` の扱いを再現します。JavaScript の正規表現で同じ結果になるパターンはそのまま実行し、意味が異なるパターン（空文字列に一致しうる部分の繰り返しなど）は同梱の NFA で実行します。JavaScript の正規表現の `v` フラグを使うので、Node.js 20 以降か同等のブラウザが必要です。`Age`・`Grapheme_Cluster_Break`・`Sentence_Break`・`Word_Break` と、JavaScript が扱えない一部の真偽値プロパティ（`Other_Alphabetic` など）を使うパターンは、実行時に内部エラーになります。Unicode の版がインタプリタと異なる文字では、プロパティの判定が異なることがあります。
 - `std.crypto`（ハッシュ、HMAC、HKDF、PBKDF2、AES-GCM、Ed25519、RS256、ES256）は Node.js の `node:crypto` で実行します。ES256 は署名ごとに新しい乱数を使うため、署名のバイト列は毎回変わります（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。ブラウザでは実行時に `SHK-B001` になります。
 - `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。

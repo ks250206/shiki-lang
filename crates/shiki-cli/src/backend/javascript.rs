@@ -3,15 +3,15 @@
 mod bindings;
 mod core_js;
 mod lower;
-mod shake;
 mod tzdata;
 
 use super::{err, io, run_program};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use shiki_compiler::compiler_host::js_output;
 use shiki_interpreter::{Checked, bigint_keys::written_field};
 use shiki_syntax::{Diagnostic, Fallible, Program, Span};
-use std::{fs, path::Path, process::Command, sync::LazyLock};
+use std::{fs, path::Path, process::Command};
 
 /// Strip a trailing `export { ... };` block from helper `.mjs` files when
 /// concatenating them into a single-file runtime bundle, preserving one
@@ -22,8 +22,6 @@ pub(crate) fn strip_esm_export(src: &str) -> &str {
         None => src,
     }
 }
-
-static RUNTIME: LazyLock<String> = LazyLock::new(shiki_compiler::compiler_host::js_runtime);
 
 #[derive(PartialEq)]
 pub enum Mode<'a> {
@@ -61,12 +59,16 @@ fn site(s: Span) -> String {
 }
 
 struct Module {
+    /// The generated lines, whose sources are `positions`, then code without
+    /// a source.
     code: String,
-    /// The lines of the runtime before the generated ones.
-    runtime_lines: usize,
+    /// Runtime files that only some programs need, as whole declarations.
+    library: String,
     positions: Vec<Span>,
     declarations: String,
     binding_types: Vec<bindings::BoundType>,
+    /// Whether `declarations` has the type of `std.js.Opaque` handles.
+    opaque: bool,
     binding_ctors: Vec<(String, Span)>,
     exports: Vec<String>,
     /// The name of each exported function, for its `///` documentation.
@@ -84,11 +86,12 @@ struct Module {
 impl Module {
     fn new() -> Self {
         Self {
-            code: RUNTIME.to_owned(),
-            runtime_lines: RUNTIME.lines().count(),
+            code: String::new(),
+            library: String::new(),
             positions: vec![],
             declarations: bindings::TYPES.into(),
             binding_types: vec![],
+            opaque: false,
             binding_ctors: vec![],
             exports: vec![],
             export_spans: vec![],
@@ -139,15 +142,16 @@ impl Module {
         self.blocks.last().copied().unwrap_or(0)
     }
 
-    /// Keep only the reachable part of the runtime.
-    fn shake(&mut self) {
-        let program = self.code.split_off(RUNTIME.len());
-        self.code = shake::runtime(&RUNTIME, &program);
-        self.runtime_lines = self.code.lines().count();
-        self.code.push_str(&program);
+    /// The module after the reachable part of the runtime, which has no
+    /// lines of the source, and the number of those lines.
+    fn assemble(&self, minify: bool) -> (String, usize) {
+        let library = format!("{}{}", *js_output::RUNTIME, self.library);
+        let out = js_output::assemble(&library, &self.code, minify);
+        let lines = out.runtime_lines();
+        (out.runtime + &out.program, lines)
     }
 
-    fn source_map(&self, sources: &[(String, String)], file: &str) -> String {
+    fn source_map(&self, sources: &[(String, String)], file: &str, runtime_lines: usize) -> String {
         let mut names = vec![];
         let mut contents = vec![];
         let mut lines = vec![];
@@ -162,7 +166,7 @@ impl Module {
         }
         // Source Map v3 uses relative VLQs and UTF-16 columns, even though
         // runtime diagnostics use byte offsets. Runtime lines have no source.
-        let mut mappings = ";".repeat(self.runtime_lines);
+        let mut mappings = ";".repeat(runtime_lines);
         let mut previous = [0; 3];
         for span in &self.positions {
             // Generated layout code (ADR 0108) has no source position.
@@ -237,10 +241,10 @@ worker.on("error", e => { writeFileSync(2, String(e?.stack ?? e) + "\n"); proces
 worker.on("exit", code => { process.exitCode ||= code; });
 "#;
 
-fn run(module: &Module, policy: Option<&str>, args: &[String], json: bool) -> Fallible<u8> {
+fn run(mut module: Module, policy: Option<&str>, args: &[String], json: bool) -> Fallible<u8> {
     let main = module
         .main
-        .as_deref()
+        .take()
         .ok_or_else(|| Diagnostic::new("SHK-N001", Span::default(), "missing main function"))?;
     // Validate the policy file up front so missing or malformed policies fail
     // with SHK-I005 even when the program uses no host effects (#318).
@@ -258,16 +262,15 @@ fn run(module: &Module, policy: Option<&str>, args: &[String], json: bool) -> Fa
     } else {
         ""
     };
-    let program = format!(
-        r#"{}
+    module.code.push_str(&format!(
+        r#"
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
 try {{ {validate}{main} }} catch (e) {{ if (!cliExited(e)) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }} }}
-"#,
-        module.code
-    );
-    fs::write(&path, program).map_err(io)?;
+"#
+    ));
+    fs::write(&path, module.assemble(false).0).map_err(io)?;
     let runner = dir.path().join("run.mjs");
     fs::write(&runner, RUNNER).map_err(io)?;
     let mut node = Command::new("node");
@@ -357,6 +360,7 @@ pub fn compile(
     json: bool,
     package_name_hint: Option<&str>,
     warn: &dyn Fn(Diagnostic),
+    minify: bool,
 ) -> Fallible<u8> {
     let command = if matches!(mode, Mode::Run(..)) {
         "run"
@@ -404,7 +408,7 @@ pub fn compile(
                 .replacen(&head, &format!("/**\n{body} */\n{head}"), 1);
     }
     if let Mode::Run(policy, args) = mode {
-        return run(&module, policy, args, json);
+        return run(module, policy, args, json);
     }
     if module.exports.is_empty() {
         // Only generic functions are public: an empty module is a mistake.
@@ -419,7 +423,6 @@ pub fn compile(
         ));
     }
     let path = if package {
-        module.shake();
         package_dir(output)?.join("index.js")
     } else {
         // Run as a program, the module reports a runtime error as `shiki
@@ -459,9 +462,13 @@ pub fn compile(
         "//# sourceMappingURL={}\n",
         url.replace('+', "%20")
     ));
+    let (code, runtime_lines) = module.assemble(minify);
     let mut files = vec![
-        (parent.join(&map), module.source_map(sources, file)),
-        (path.clone(), module.code),
+        (
+            parent.join(&map),
+            module.source_map(sources, file, runtime_lines),
+        ),
+        (path.clone(), code),
     ];
     if package {
         let manifest = json!({"name":package_name(input, package_name_hint),"version":"0.0.0","private":true,"type":"module",
@@ -513,16 +520,45 @@ pub fn compile(
 }
 
 pub(super) fn benchmark(program: &Program, checked: &Checked) -> Fallible<String> {
-    let module = match crate::pipeline::prepare("bench", "js", || {
+    let mut module = match crate::pipeline::prepare("bench", "js", || {
         core_js::generate(program, checked, true, false)
     })? {
         Some(module) => module?,
         None => lower::generate(program, checked)?,
     };
-    let main = module.main.ok_or_else(|| err("missing benchmark entry"))?;
+    let main = module
+        .main
+        .take()
+        .ok_or_else(|| err("missing benchmark entry"))?;
     let prefix = if module.main_async { "async " } else { "" };
-    Ok(format!(
-        "{}\nwriteOutput=writeError=()=>{{}};\nconst benchAsync={};\n{prefix}function benchCall(){{{main}}}",
-        module.code, module.main_async
-    ))
+    module.code.push_str(&format!(
+        "\nwriteOutput=writeError=()=>{{}};\nconst benchAsync={};\n{prefix}function benchCall(){{{main}}}",
+        module.main_async
+    ));
+    Ok(module.assemble(false).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Module;
+
+    #[test]
+    fn shakes_the_runtime_and_the_library_of_a_module() {
+        let mut module = Module::new();
+        module.library = "function kept() {}\nfunction dropped() {}\n".into();
+        module.code = "export function f(a) { return iadd(a, kept()); }\n".into();
+        for minify in [false, true] {
+            let (text, lines) = module.assemble(minify);
+            assert!(text.len() < 20_000);
+            for name in ["iadd", "kept"] {
+                assert!(text.contains(&format!("function {name}(")), "{name}");
+            }
+            for name in ["dropped", "fromJS"] {
+                assert!(!text.contains(&format!("function {name}(")), "{name}");
+            }
+            // The source map skips exactly the lines before the program.
+            let program = text.lines().nth(lines).unwrap();
+            assert!(program.starts_with("export function f("), "{program}");
+        }
+    }
 }

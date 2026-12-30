@@ -75,6 +75,8 @@ pub fn shrinks(n: Int) -> Int {
   for i in 0..<n { a[i] = None }
   match a[n - 1] { Some(_) => 0, None => a.len() }
 }
+// The checks of the test call the helpers of these operators.
+pub fn quotients(a: Int, b: Int) -> Int { -a / b }
 fn main() effects { Console } {
   println(pushes(8000))
   println(pushes(32000))

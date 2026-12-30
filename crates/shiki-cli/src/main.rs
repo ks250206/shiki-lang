@@ -544,6 +544,8 @@ struct RunInput {
     #[cfg(not(target_family = "wasm"))]
     release: bool,
     #[cfg(not(target_family = "wasm"))]
+    minify: bool,
+    #[cfg(not(target_family = "wasm"))]
     args: Vec<String>,
     #[cfg(not(target_family = "wasm"))]
     stdin: bool,
@@ -1103,6 +1105,8 @@ fn command() -> ExitCode {
             }
             #[cfg(not(target_family = "wasm"))]
             "--release" if !input.release => input.release = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--minify" if !input.minify => input.minify = true,
             "--explain" if !explain => explain = true,
             #[cfg(not(target_family = "wasm"))]
             "--webgpu" if !webgpu => webgpu = true,
@@ -1251,6 +1255,7 @@ fn command() -> ExitCode {
         let extra_flags = extra_flags
             || input.stdin
             || input.release
+            || input.minify
             || tests.watch
             || opts.locked
             || opts.offline
@@ -1335,6 +1340,14 @@ fn command() -> ExitCode {
             || bindings.is_some())
     {
         return usage_error("--release requires shiki build --target native");
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if input.minify
+        && (positional.first().is_none_or(|c| c != "build")
+            || target.as_deref() != Some("js")
+            || webgpu)
+    {
+        return usage_error("--minify requires shiki build --target js without --webgpu");
     }
     // --explain reports how native code is generated, so it needs that build.
     // A WASM module is generated the same way (ADR 0155).
@@ -4694,6 +4707,7 @@ fn execute(
                 json,
                 name.as_deref(),
                 &|d| warn_with_sources(sources, located(d), json),
+                input.minify,
             )
             .map(ExitCode::from)
             .map_err(|d| standard_caller(&program, sources, located(d)));

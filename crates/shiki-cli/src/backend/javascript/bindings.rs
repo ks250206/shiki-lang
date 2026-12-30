@@ -10,6 +10,13 @@ pub(super) const TYPES: &str = r#"export type Option<T> = { readonly tag: "None"
 export type Result<T, E> = { readonly tag: "Ok", readonly value: T } | { readonly tag: "Err", readonly error: E };
 "#;
 
+/// What `std.js.Opaque` is to TypeScript: no field can be read, and no other
+/// value or type name is assignable to it. Declared where a module needs it.
+const OPAQUE: &str = r#"declare const opaque: unique symbol;
+/** A Shiki value that only the module which made it can read. */
+export interface Opaque<Name extends string> { readonly [opaque]: Name }
+"#;
+
 struct Binding {
     shape: Value,
     input: String,
@@ -236,6 +243,7 @@ fn binding(module: &mut Module, checked: &Checked<'_>, ty: &Ty, span: Span) -> F
                 output: tuple(false),
             }
         }
+        Ty::Named(path, args) if is_opaque(path) => opaque(module, &args[0], span)?,
         Ty::Named(path, _) => named(module, checked, ty, path, span)?,
         Ty::Function(parts, result, row) if row.is_empty() => {
             let args = parts
@@ -396,6 +404,35 @@ pub(super) fn generic_export(f: &Function) -> Diagnostic {
     )
 }
 
+/// `std.js.Opaque` as the seed or the self-hosted compiler links it.
+fn is_opaque(path: &str) -> bool {
+    let path = path.strip_prefix("std").unwrap_or_default();
+    matches!(path, "::js::Opaque" | ".js::Opaque" | ".js.Opaque")
+}
+
+/// A handle for a value of type `ty`, whose fields no binding has to describe
+/// (ADR 0479). The runtime and TypeScript compare the name of the type.
+fn opaque(module: &mut Module, ty: &Ty, span: Span) -> Fallible<Binding> {
+    if module
+        .binding_types
+        .iter()
+        .any(|b| short_name(&b.path) == "Opaque")
+    {
+        return Err(unsupported(span, "ambiguous binding name Opaque"));
+    }
+    if !module.opaque {
+        module.opaque = true;
+        module.declarations.push_str(OPAQUE);
+    }
+    let name = ty.to_string();
+    let output = format!("Opaque<{}>", quote(&name));
+    Ok(Binding {
+        shape: json!(["opaque", name]),
+        input: output.clone(),
+        output,
+    })
+}
+
 // Register the type before descending so recursive enums have finite schemas.
 // Input and output differ for integer, option and callback fields.
 fn named(
@@ -426,6 +463,9 @@ fn named(
                 prev.ty
             ),
         ));
+    }
+    if module.opaque && short == "Opaque" {
+        return Err(unsupported(span, "ambiguous binding name Opaque"));
     }
     if matches!(
         short.as_str(),
@@ -605,6 +645,7 @@ pub(super) fn export(
     }
     // An unsupported main result skips export. Roll back any declarations
     // registered while descending, including incomplete recursive schemas.
+    let opaque = module.opaque;
     let checkpoint = (
         module.binding_types.len(),
         module.binding_ctors.len(),
@@ -615,6 +656,7 @@ pub(super) fn export(
     let result = match binding(module, checked, result, span) {
         Ok(b) => b,
         Err(_) if name == "main" => {
+            module.opaque = opaque;
             module.binding_types.truncate(checkpoint.0);
             module.binding_ctors.truncate(checkpoint.1);
             module.declarations.truncate(checkpoint.2);

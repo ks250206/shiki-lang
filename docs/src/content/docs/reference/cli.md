@@ -50,6 +50,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
+| `shiki build app.shiki --target js --minify -o app.mjs` | コメントと不要な空白を除いた ES Module を生成。`--bindings typescript` とも併用可 |
 | `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |
 | `shiki run file.shiki --target js` | 生成した JavaScript を Node.js で実行 |
 | `shiki build lib.shiki --target component` | [WIT と Wasm コンポーネントを生成](../../guide/interop/) |

@@ -583,7 +583,7 @@ const MODULE_OVERRIDES = {
 const CORE_FULL = new Set(`audio autodiff battery binary bytes cache
   bench collections color constants control cron crystal data db diag
   dsp exact expr fft fsm geo geometry gp graph hash html i18n ident ini
-  integrate interp ip jwt learn markdown math mime msgpack order otp path polynomial
+  integrate interp ip js jwt learn markdown math mime msgpack order otp path polynomial
   prompt protobuf random regex schema semver serde session signal special
   spectroscopy template test text units url webformat xml`.split(/\s+/))
 // These also need host operations, typed codecs or numerical providers.
