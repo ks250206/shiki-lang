@@ -16,7 +16,8 @@ shiki run src/app.shiki --target js
 - Requires Node.js 24.2+ for CLI execution; pure ES Modules run in Node.js, Deno, Bun, and modern browsers.
 - Supports `Json`, `Csv`, `Toml`, `Yaml`, `std.exact`, `std.regex`, `std.time`, `std.hash`, `std.crypto`, `std.linalg`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, and `Cli.args`. Node.js also supports basic `Fs` operations on Linux and RS256 and ES256 signing and verification via `node:crypto`.
 - `std.parquet` can `decode` and `encode` bytes in memory on every JavaScript runtime. Its `read`, `write`, `read_frame` and `write_frame` call `Fs.read_bytes` and `Fs.write_bytes`, so they need Node.js on Linux with `/proc/self/fd` and a `files` grant in `--policy`. They do not work on macOS, Windows or in browsers. `--pipeline core` rejects programs that use `std.parquet` with `SHK-B001`; use the default `auto`.
-- `std.image` can crop, flip, rotate and tile images made with `from_bytes`, and it reads and writes WebP, GIF and, through `decode_exact` and `png_exact`, PNG. There is no JPEG codec, so `decode_format` and `encode_format` return `Err` for JPEG at run time.
+- `std.image` reads and writes PNG, JPEG, WebP and GIF, and supports cropping, flipping, rotation, tiling and pixel operations. `nchw`, which makes batches for CNNs, fails at build time with `SHK-B001`.
+- `std.tiff` works on bytes in memory, including `decode_page` and `decode_roi`. `read_index`, `read_page` and `read_roi` fail at build time with `SHK-B001`; use `read`, which needs a file grant.
 
 Pass a policy file with `--policy` to the CLI or the built program. For async ES module exports, pass host options as the last argument on each call.
 
@@ -24,7 +25,9 @@ Pass a policy file with `--policy` to the CLI or the built program. For async ES
 - `environment` lists the names that `Env.get` and `Env.list` can read in Node.js.
 - `network` lists numeric IP addresses with ports for `Http.get` and Node.js `Http.request`. The latter preserves duplicate headers and returns the encoded body without following redirects.
 
-Calls to `Https.request` or zstd compression and decompression fail at build time with `SHK-B001`.
+The built program also contains the codecs and solvers that it calls: zstd, `std.pde`, sparse Cholesky and LU, `std.zarr`, `std.netcdf`, `std.tiff`, `std.hdf5`, `std.safetensors` and `std.image`. Reading or writing their files needs a file grant in Node.js.
+
+Calls to `Https.request` fail at build time with `SHK-B001`. So do the training functions of `std.nn` and fits of `std.eis`.
 
 ### File access in Node.js
 

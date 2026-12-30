@@ -399,34 +399,6 @@ const RGB_CROP: (&str, &str) = (
     "if im.format == Rgb8 { return scaled(im, unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))?) }",
 );
 
-/// The standard module for `js` where it differs from the interpreter. There
-/// is no host JPEG codec, so `codec_support` and the explicit codec functions
-/// report that instead of failing to compile for the other formats (ADR 0467).
-pub fn js_source(key: &str) -> Option<&'static str> {
-    static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    (key == "std.image").then(|| {
-        IMAGE
-            .get_or_init(|| {
-                let edits = [
-                    (
-                        "fn has_jpeg() -> Bool { true }",
-                        "fn has_jpeg() -> Bool { false }",
-                    ),
-                    (
-                        "-> Result[Image, String] { decode(data) }\nfn write_jpeg",
-                        "-> Result[Image, String] { Err(NO_JPEG) }\nfn write_jpeg",
-                    ),
-                    (
-                        "fn write_jpeg(im: Image) -> Result[Array[Int], String] { jpeg(im) }",
-                        "fn write_jpeg(im: Image) -> Result[Array[Int], String] { Err(NO_JPEG) }",
-                    ),
-                ];
-                patched(key, "", &edits, "")
-            })
-            .as_str()
-    })
-}
-
 /// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
 /// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
 /// with the checks and errors of the interpreter; the others are as on native.
@@ -600,6 +572,19 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
             static SOURCE: Slot = Slot::new();
             Some(SOURCE.get_or_init(|| patched(key, SCIENCE, &[("Linear.", "science.linear_")], "")))
         }
+        // The reader calls its built-ins directly here (ADR 0357). The JSON
+        // codec of a signal still needs the plain records of the provider.
+        "std.hdf5" if !wasi => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| {
+                patched(
+                    key,
+                    "import std.time as time\n",
+                    &HDF5_SIGNAL,
+                    include_str!("providers/hdf5.shiki"),
+                )
+            }))
+        }
         // Keep BigInt intermediates packed on WASI, as on native. The
         // JavaScript host on wasm-gc still expects the textual builtins.
         "std.exact" if wasi => provider_source(key),
@@ -647,6 +632,16 @@ macro_rules! patched {
     }};
 }
 const SCIENCE: &str = "import std.science\n";
+const HDF5_SIGNAL: [(&str, &str); 2] = [
+    (
+        "let result: Result[signal.Signal[F64], String] = Json.decode(text)",
+        "let result = native_decode(text)",
+    ),
+    (
+        "Json.encode(signal.regular(x.series, x.period)?)",
+        "native_encode(signal.regular(x.series, x.period)?)",
+    ),
+];
 
 /// Modules that only `--target native` replaces (Issue #591). Wasm lowers
 /// supported Safetensors intrinsics through the compute table (ADR 0456).
@@ -685,17 +680,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.hdf5" => patched!(
             key,
             "import std.science\nimport std.time as time\n",
-            &[
-                ("SciFormat.", "science."),
-                (
-                    "let result: Result[signal.Signal[F64], String] = Json.decode(text)",
-                    "let result = native_decode(text)",
-                ),
-                (
-                    "Json.encode(signal.regular(x.series, x.period)?)",
-                    "native_encode(signal.regular(x.series, x.period)?)",
-                ),
-            ],
+            &[("SciFormat.", "science."), HDF5_SIGNAL[0], HDF5_SIGNAL[1],],
             include_str!("providers/hdf5.shiki"),
         ),
         "std.netcdf" => patched!(key, SCIENCE, &[("SciFormat.", "science.")], ""),

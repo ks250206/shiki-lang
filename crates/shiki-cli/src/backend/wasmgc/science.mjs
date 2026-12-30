@@ -11,10 +11,10 @@ function sciUtf8(bytes, message) {
 function sciLossy(bytes) { return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes); }
 function sciEncode(text) { return new TextEncoder().encode(text); }
 function sciTrim(text) { return text.replace(/\0+$/u, ""); }
+// Bytes, or the words of an Array[Int]. `wasm-gc` sends words only when one
+// of them is no byte. The JavaScript target always holds words.
 function sciBytes(value) {
-  if (value.length > SCI_BYTES) sciFail("byte limit exceeded");
-  if (!(value instanceof Uint8Array)) sciFail("byte outside 0..255");
-  return value;
+  try { return compReadBytes(value); } catch (e) { throw e instanceof CompressError ? new SciError(e.message) : e; }
 }
 function sciOutput(bytes) { return bytes.length > SCI_BYTES ? sciFail("byte limit exceeded") : bytes; }
 function sciItems(xs) { return xs.length > SCI_ELEMENTS ? sciFail("element limit exceeded") : xs; }
@@ -30,9 +30,35 @@ function sciFloat(x) {
   if (k < 0) return sign + "0." + "0".repeat(-k - 1) + d;
   return sign + (d.length <= k + 1 ? d + "0".repeat(k + 1 - d.length) : d.slice(0, k + 1) + "." + d.slice(k + 1));
 }
+// The characters above ASCII that Rust's `{:?}` of a string escapes, as the
+// lengths of alternating ranges: base 32, low digit first. Node has another
+// version of Unicode. The test `debug_escapes` compares and writes the text.
+const SCI_ESCAPED = "#D$/$U5S&+%)'*$$$7$C**I($I$$[$Q$$$$%$%$,>')4-.$$Q$83$H&+$)%%$'C$%$$A@]%.$1N$,*&;'$,$&$*2$<($$.(C$3M$]$Z$$$$'+'$&*-%@$%$+%%%9$*$$&'&$$%)%%%$$0%$&';($$)'%%9$*$%$%$%'&;'$$*-%&$$/$$,$&$9$*$%$(&'+$$%&$2%'/*$+%$+%%%9$*$%$(&$%$)%%%2%$&'5.$$)&&$'&%$$$%&%&&&/($$%&&$&&$88)&$+$&$:$3&$&'6&$%%%'-*-$.$&$:$-$(&%%$$%:&$%'-$&1.$&$L$%$$%(&$&$%'&$-'=%%$5&;$,$$%*,%)**-%&/S$$%.++0H$%$$$($;$$$-$%,$%($$,-%'C$;%>$$$$$1$G$5$($%(T$+$)$0H$P$'$)$%%%<%'&3'0$%%)$2$K$$$($%R'%K*$'%*$$$'%L$$'%D$$'%*$$$'%2$]$$'%F%(@&=)Y%%)%C7$?&]%*506&%,510$&2W$%$*+$%.,&-)-).(-)]%*(%E$$$(I%-B''%&'%$)*$&M$%(.O$'=).&]$%%&[$$$,$$%+)0-)-)1Y%S$-'&+$@,/%C$'%)[$$$%&$$0S$+%(2&b$(N$%..$0$*'$)$&%$(C)C%Y+%)%I$%)%+$$$$$$$B%X$$2$1%)$6%&$,4;+R$4%%T%_$O''^79.8W[$%].&%(P$$$($%[$*%2:,*$*$*$*$*$*$*$*D$b%%'?=$]%/Y)=3$L$)3$Y%'H&(N$$V$$M$$Y%,S$$PV?&Z$,`-7R$'$-C$%S%%)+b)'$14$&$'$<%('-)[$+G%-/;0$I$+<.$/A)S$$%'%%%$0$.'*$<$L$)%%%.&$+$$%-%C$$V$$$&%%(%$$$;4%+.)%)%),*$*$b$%X&$%$'&-)Ga-/:'T$GK+Q.%M&I$*/(($$;$($$$%$%$M7C$33-9F$$6$''($J''c'$A&)%)%)%&&*$*0%%/$=$6$%$2%1E$_&(&'P$&[%$0&$R$P$F'@&T$3>'G$,A(I$-A$H$'1M$b'%-)G$'G$'K$+W$./$2$*$%$.$2$*$%&W$/Z,,9-+;)$M$$1C%)%$$O$$%&$%:$K%+,S$6$%(D$&>(>I$[$'7%R$2'$&$@-,*,*C%C$H$)/,Y$&@%>(=*'/*S%L%Z$V$0V$*M$/-)I$+;+%S)B$M$&$%%3)$%(B4K$+9.,95''I$?7:,$$Y$2*'A$%%$/T$'%%%$'1<*-,G$($,5+F$$&.W$,$$+'%$3$7.5$?&%')$%c$*$$$'$2$.)R$$&0-+%$+%%%9$*$%$(&$$$$'%%%%&$/*?-$$%$$I$$$$%2$$%&$$&$%J$[$+%&$$8$$$&AS$$%)$$%$$%$%'+-I(R$$%)'%$%>G$V$+%$$%'.-)06N$$$$%+%)-)7?>&$$%'$,:](R$,$%$G&V%/+%$%+$%$;$($%)'$&,-I%+%M$+'$'>$-K$)%'+,$)%&Q$0$%,0L%*.Y%$&$$$[%E$1-),$I$1$$)-@&C$<$*$%$N%*$%$I$8$,-))$%$H$'%$$$$*-)O$'-*$Q*6%',2$G$+%&:Y%$2U$0_?I&G-/Z,LK%F&0SD$4)<_`&(J5]X)A/&&-IY$]4*B$-'T%$-)A*$-S$*2--$*$8(6S0^$I)_%(<%<O$N%([$.0C%'1(,_I*G$E$c%V&0U?1V$aS*'$*$%$L,,$@&%$1(*O/GK%N&(0&,*-%$%$C_&a*&W0):$&+D$U%W&`$Y*-J$%`$(&9%*A'W'&$0+%%$C$C%7/7/Z%,<J'X%$J%$%%$%%%'$/$$$*$D%$'%+$*$?$'$($$&*$X-$G,%U4Z$'U$+$1$*W&@FBE'1*Y$V$S$b$U'P$-*%-'%C-A5O$'-($S1?'-Y)A%.'$C)B$&$%$*%(,%C**$'$%$2$H)%,S$G%*$'-'%T;G%O%a$E)'$>$%$$%$$-$'$$$$)$'$$$$$$&$%$$%$$$$$$$$$$%$$%'$*$'$'$$$-$4(&$($4W$%Q+O$'G&/2%2$2$H$-R(Z$@0O$',*%1)^'^A%4&0&`)'/'?'[$+-)K$+A%/'%1,J$[-+1%0&J%$$&5$0&/(V'$J&HC$CZL$C$cK'$QW(%TL*2Q6EP%b3ER$N^'(ML+I`I$CE.";
+let sciEscapes;
+function sciEscaped(code) {
+  if (!sciEscapes) {
+    sciEscapes = [];
+    let at = 128, n = 0, scale = 1;
+    for (let i = 0; i < SCI_ESCAPED.length; i++) {
+      const c = SCI_ESCAPED.charCodeAt(i), d = c - (c > 92 ? 36 : 35);
+      n += (d & 31) * scale;
+      scale *= 32;
+      if (d < 32) { sciEscapes.push(at += n); n = 0; scale = 1; }
+    }
+  }
+  let lo = 0, hi = sciEscapes.length;
+  while (lo < hi) {
+    const mid = lo + hi >> 1;
+    if (sciEscapes[mid] <= code) lo = mid + 1; else hi = mid;
+  }
+  return lo % 2 === 1;
+}
 function sciQuote(s) {
   const plain = { "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\\": "\\\\", '"': '\\"' };
-  return '"' + s.replace(/["\\\p{Cc}]/gu, c => plain[c] ?? "\\u{" + c.codePointAt(0).toString(16) + "}") + '"';
+  return '"' + s.replace(/["\\\0-\x1f\x7f]|[^\0-\x7f]/gu, c => {
+    const code = c.codePointAt(0);
+    return plain[c] ?? (code < 128 || sciEscaped(code) ? "\\u{" + code.toString(16) + "}" : c);
+  }) + '"';
 }
 class SciOut {
   constructor(big) { this.bytes = new Uint8Array(1024); this.length = 0; this.big = big; }
@@ -162,7 +188,9 @@ function sciPackFloats(dtype, values) {
     const at = i * dtype.size;
     if (dtype.kind !== "float") {
       if (!Number.isInteger(x)) sciFail("expected integral samples for an integer dtype");
-      sciPutInt(view, at, dtype, BigInt(x));
+      // Rust's `x as i128` saturates, and the message shows the result.
+      const v = BigInt(x), top = 1n << 127n;
+      sciPutInt(view, at, dtype, v >= top ? top - 1n : v < -top ? -top : v);
     } else if (dtype.size === 2) view.setUint16(at, sciToHalf(x), little);
     else if (dtype.size === 4) view.setFloat32(at, x, little);
     else view.setFloat64(at, x, little);
@@ -1198,6 +1226,6 @@ function scienceOp(op, args) {
   }
 }
 
-export { scienceOp };
-import { CompressError, compGunzipMember, compGzip, compUnzlib, compZlib } from "../javascript/compress.mjs";
+export { SCI_BYTES, SCI_DECODED, SCI_ELEMENTS, SciCursor, SciError, sciBytes, sciFail, sciTuple, sciUnpackFloats, sciUnpackInts, sciUtf8, scienceOp };
+import { CompressError, compGunzipMember, compGzip, compReadBytes, compUnzlib, compZlib } from "../javascript/compress.mjs";
 import { record, variant } from "./values.mjs";

@@ -109,7 +109,7 @@ echo '{"files":{"root":".","allow":["read","create"]}}' > images-policy.json
 | 6（RGBA） | 8 | `Rgba8` | R、G、B、A（アルファ乗算前） |
 
 `png`、`png_bytes`、`to_png` はこの表の形式を書き出します。`Rgb8` では従来のエンコーダーを使います。
-`png_exact` は全形式で同じ処理を使い、JS でも利用できます。`Gray16` は PNG 内では上位バイトが先です。
+`png_exact` は全形式で同じ処理を使います。`Gray16` は PNG 内では上位バイトが先です。
 入出力は各辺 4096 以下、合計 65536 画素以下です。精度を保てない形式（パレット、`tRNS`、`F32` など）は
 `Err` になります。画素以外のメタデータは保存されません。
 
@@ -143,12 +143,12 @@ fn main() -> Result[Unit, String] effects { Console } {
 | 形式 | 復号 | 符号化 | 指定できるオプション |
 | --- | --- | --- | --- |
 | PNG | 可 | 可 | なし。上の「画素値をそのまま読み書きする」と同じ |
-| JPEG | 可（JS は不可） | 可（JS は不可） | `quality: Some(75)` |
+| JPEG | 可 | 可 | `quality: Some(75)` |
 | WebP | 可逆・非可逆、アルファ付き | 可逆・非可逆、アルファ付き | `quality: Some(0..=100)` で非可逆。省略すると可逆 |
 | GIF | GIF87a・GIF89a、透明色、インターレース | 静止画の GIF89a | `colors: Some(2..=256)` で減色、`alpha_threshold` で半透明を 2 値化 |
 | AVIF | 不可。`probe_avif` で寸法などを確認 | 不可 | なし |
 
-実行中のターゲットでの対応状況は `codec_support(img.Jpeg)` の `can_decode`・`can_encode` で、できない理由や制限は `reason` で確認できます。
+形式ごとの対応状況は `codec_support(img.Jpeg)` の `can_decode`・`can_encode` で、できない理由や制限は `reason` で確認できます。
 256 色を超える画像を `colors` なしで GIF にすると `Err` です。半透明の画素も `alpha_threshold` なしでは `Err` です。
 
 アニメーションは既定で `Err` です。先頭のフレームだけを使う場合は、`img.DecodeOptions { first_frame: true, ..img.decode_options() }` を渡します。

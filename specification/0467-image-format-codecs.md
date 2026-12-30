@@ -16,7 +16,7 @@ Core、Runtime ABI v4、Host ABI v2、Provider ABI v1 は変更しない。依�
 
 `detect_format` は先頭のバイト列だけから形式を決める。`decode_format` と `encode_format` は形式を引数に取り、内容が一致しなければ `Err` を返す。書き出せない形式を別の形式で代用しない。
 
-`codec_support` は、実行中のターゲットで検査、復号、符号化のそれぞれができるかを返す。`reason` には、できない理由か、残る制限を入れる。JavaScript には JPEG コーデックがないため、`compiler_host::js_source` が JPEG の 3 関数だけを差し替え、非対応と報告する。
+`codec_support` は、検査、復号、符号化のそれぞれができるかを返す。`reason` には、できない理由か、残る制限を入れる。JPEG は JavaScript でも使える。[ADR 0468](0468-shared-javascript-host-kernels.md) が Wasm-GC と共通のコーデックを組み込むため、結果はどのターゲットでも同じになる。
 
 ### 2. WebP と GIF は Shiki で実装する
 

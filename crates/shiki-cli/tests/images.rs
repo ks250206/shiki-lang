@@ -116,39 +116,48 @@ fn image_formats_and_halo_filters() {
     }
 }
 
-/// ADR 0467. JavaScript has no JPEG codec. `codec_support` says so there, and
-/// the explicit functions return its reason and never another format.
+/// ADR 0467 and 0468. JavaScript runs the JPEG codec, the array conversions of
+/// std.numpy and the TIFF regions of the other targets, with the same bytes.
 #[test]
-fn jpeg_support_is_reported_per_target() {
+fn jpeg_and_array_conversion_match_on_every_target() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("main.shiki");
     fs::write(
         &file,
         r#"
 import std.image as im
+import std.numpy as np
+import std.tiff as tiff
+import std.hash as hash
 
 fn main() -> Result[Unit, String] effects { Console } {
-  let caps = im.codec_support(im.Jpeg)
-  println(caps.can_decode.to_string() + " " + caps.can_encode.to_string())
-  let a = im.from_bytes(1, 1, im.Rgb8, Bytes.from_array([5, 10, 15])?)?
-  match im.encode_format(a, im.Jpeg, im.encode_options()) {
-    Ok(data) => println(im.detect_format_bytes(data)? == im.Jpeg),
-    Err(e) => println(e == caps.reason),
-  }
-  println(im.decode_format([255, 216, 255, 224], im.Jpeg, im.decode_options()).is_err())
+  println(im.codec_support(im.Jpeg))
+  let mut rgb: Array[Int] = []
+  for i in 0..<20 * 12 * 3 { rgb = rgb.push((i * i / 5 + i % 11) % 256) }
+  let a = im.from_bytes(20, 12, im.Rgb8, Bytes.from_array(rgb)?)?
+  let data = im.encode_format(a, im.Jpeg, im.encode_options())?
+  println((data.len(), hash.crc32(data), data == im.jpeg(a)?, im.detect_format_bytes(data)? == im.Jpeg))
+  println(im.inspect(data)?)
+  let b = im.decode_format(data, im.Jpeg, im.decode_options())?
+  println((b.width, b.height, hash.crc32(b.pixels), b.pixels == im.decode(data)?.pixels))
+  println(im.decode_format([255, 216, 255, 224], im.Jpeg, im.decode_options()).map(fn(x) { x.width }))
+  println(im.encode_format(a, im.Jpeg, im.EncodeOptions { quality: Some(50), ..im.encode_options() }))
+  println(im.decode_format(data, im.Png, im.decode_options()).map(fn(x) { x.width }))
+  let gray = im.from_bytes(2, 2, im.Gray16, Bytes.from_array([1, 2, 3, 4, 5, 6, 7, 255])?)?
+  let array = np.from_image(gray)?
+  println(array.to_values())
+  println(np.to_image(array.transpose()?, im.Gray16)?.data.to_array())
+  println(np.to_image(np.array([0.5], [1, 1])?, im.Gray8).map(fn(x) { x.width }))
+  let page = tiff.image(3, 2, 1, 16, tiff.Unsigned, [1.0, 2.0, 3.0, 4.0, 5.0, 65535.0])?
+  let pages = tiff.encode([page, page], tiff.Deflate, tiff.LittleEndian)?
+  println(tiff.decode_page(pages, 1)?.data)
+  println(tiff.decode_roi(pages, 1, 1, 0, 2, 2)?.page.data)
   Ok(())
 }
 "#,
     )
     .unwrap();
-    for (target, expected) in [
-        ("interpreter", "true true\ntrue\ntrue\n"),
-        ("native", "true true\ntrue\ntrue\n"),
-        ("js", "false false\ntrue\ntrue\n"),
-    ] {
-        if target == "js" && Command::new("node").arg("--version").output().is_err() {
-            continue;
-        }
+    let run = |target: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
             .arg("run")
             .arg(&file)
@@ -156,7 +165,13 @@ fn main() -> Result[Unit, String] effects { Console } {
             .output()
             .unwrap();
         assert!(out.status.success(), "{target}: {out:?}");
-        assert_eq!(out.stdout, expected.as_bytes(), "{target}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected = run("interpreter");
+    assert!(expected.contains("can_decode: true, can_encode: true"));
+    assert_eq!(run("native"), expected, "native");
+    if Command::new("node").arg("--version").output().is_ok() {
+        assert_eq!(run("js"), expected, "js");
     }
 }
 

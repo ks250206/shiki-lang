@@ -241,7 +241,7 @@ console.log(await read("sample.txt")); // こちらは Err
 
 独自の操作と `Op.handle`（[独自の操作とタスクのハンドラー](../host-effects/)）もインタプリタと同じ結果になります。`Json` と `Csv` の型付きの変換（`std.csv` のオプション、`Csv.columns` と `std.data` の読み込みを含む）、`std.serde`、`std.exact` の多倍長整数・有理数・10 進数・`BigFloat`・区間も、出力・エラーの文言・上限がインタプリタと同じです。`Toml`・`Yaml` の型付きの変換（ADR 0144 の拡張と入れ子・入力・出力の上限を含む）、`std.time`（`strftime` 形式の書式と解析、時間帯の変換、`Clock`）、`std.regex`、`std.hash`、`Fs.replace_text`・`Fs.replace_bytes`、テンソルの `inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`、`std.linalg`・`std.numpy` が使う密行列の `Linear.solve`・`Linear.least_squares`・`Linear.svd`・`Linear.eig` も、出力・エラーの文言・上限がインタプリタと同じです。浮動小数点数の計算はインタプリタと同じ手順で行うので、結果のビットも一致します。
 
-`std.parquet` の `decode`・`encode` と `std.data` との変換は、メモリ上のバイト列に対してどの JavaScript 実行環境でも使えます。`read`・`write`・`read_frame`・`write_frame` は `Fs.read_bytes` と `Fs.write_bytes` を呼ぶので、`/proc/self/fd` を使える Linux の Node.js と、`--policy` の `files` の許可が必要です。macOS、Windows、ブラウザでは使えません。`std.parquet` を使うプログラムは `--pipeline core` では `SHK-B001` になるので、既定の `auto` で実行します。`std.image` では、`from_bytes` で作った画像の切り出し・反転・回転、タイル分割、`decode_exact`・`png_exact`、WebP と GIF の読み書きを使えます。JPEG のコーデックはないので、`decode_format` と `encode_format` に JPEG を指定すると実行時に `Err` になります。
+`std.parquet` の `decode`・`encode` と `std.data` との変換は、メモリ上のバイト列に対してどの JavaScript 実行環境でも使えます。`read`・`write`・`read_frame`・`write_frame` は `Fs.read_bytes` と `Fs.write_bytes` を呼ぶので、`/proc/self/fd` を使える Linux の Node.js と、`--policy` の `files` の許可が必要です。macOS、Windows、ブラウザでは使えません。`std.parquet` を使うプログラムは `--pipeline core` では `SHK-B001` になるので、既定の `auto` で実行します。`std.image` では、`from_bytes` で作った画像の切り出し・反転・回転、タイル分割、`decode_exact`・`png_exact`、PNG・JPEG・WebP・GIF の読み書き、画素の演算を使えます。CNN へ渡す `nchw` は `SHK-B001` になります。`std.tiff` の `read_index`・`read_page`・`read_roi` も `SHK-B001` になるので、`read` で読むか、メモリ上のバイト列を `decode_page`・`decode_roi` に渡します。
 
 - 時間帯を使う `std.time` の関数を呼ぶプログラムには、インタプリタと同じ版の IANA 時間帯データ（約 280 KB）が出力に含まれます。日付だけを扱うプログラムには含まれません。
 - `std.regex` はインタプリタの正規表現エンジンと同じ意味で動きます。空一致の進め方、繰り返しの中の捕獲、大文字と小文字の同一視、`(?x)`・`(?R)`・`(?-u)` などのフラグ、Unicode のプロパティ、入れ子の深さ 64 と大きさの上限、置換の `$1`・`${name}` の扱いを再現します。JavaScript の正規表現で同じ結果になるパターンはそのまま実行し、意味が異なるパターン（空文字列に一致しうる部分の繰り返しなど）は同梱の NFA で実行します。JavaScript の正規表現の `v` フラグを使うので、Node.js 20 以降か同等のブラウザが必要です。`Age`・`Grapheme_Cluster_Break`・`Sentence_Break`・`Word_Break` と、JavaScript が扱えない一部の真偽値プロパティ（`Other_Alphabetic` など）を使うパターンは、実行時に内部エラーになります。Unicode の版がインタプリタと異なる文字では、プロパティの判定が異なることがあります。
@@ -249,7 +249,9 @@ console.log(await read("sample.txt")); // こちらは Err
 - `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。
 - `std.uuid`・`std.ulid`・`std.nanoid` で `Uuid.v4` や `Random.bytes` を使って ID を生成するには、ポリシーで `random: true` を指定します。
 
-複素数（`Complex` を返す `std.linalg.eig` を含む）や疎行列の LU 分解・Cholesky 分解は未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+複素数（`Complex` を返す `std.linalg.eig` を含む）は未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+
+`std.compress` の zstd、`std.pde`、疎行列の Cholesky・LU 分解、`std.zarr`・`std.netcdf`・`std.tiff`・`std.hdf5`・`std.safetensors`・`std.image` は、インタプリタと同じ値とエラーになります。実装は、使うプログラムの出力にだけ含まれます。ファイルの読み書きには Node.js のファイル権限が必要です。`std.nn` の学習と `std.eis` のフィッティングは未対応です（[ADR 0468](https://github.com/ks250206/shiki-lang/blob/main/specification/0468-shared-javascript-host-kernels.md)）。
 
 [自動微分](../autodiff/)（`grad`・`value_and_grad`・`hvp`・`second_derivative`）も使えます。`F64`、`Array[F64]`、テンソル、それらを入れた構造体とタプルを微分でき、F32・F16・BF16 のテンソルの丸め、勾配・ヘッセ行列とベクトルの積の値、`Err` の文言とテープの上限までインタプリタと同じです（[ADR 0184](https://github.com/ks250206/shiki-lang/blob/main/specification/0184-javascript-autodiff.md)）。微分する関数を含むプログラムでは `F64` の演算が実行時ライブラリを通るため、微分しないプログラムより少し遅くなります。複素数と FFT は微分の有無によらず未対応です。
 

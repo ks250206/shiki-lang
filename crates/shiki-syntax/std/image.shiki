@@ -741,19 +741,12 @@ pub fn format_name(format: ImageFormat) -> String {
   }
 }
 
-// The JavaScript target has no JPEG codec. Its loader replaces these three.
-fn has_jpeg() -> Bool { true }
-fn read_jpeg(data: Array[Int]) -> Result[Image, String] { decode(data) }
-fn write_jpeg(im: Image) -> Result[Array[Int], String] { jpeg(im) }
-
 const NO_AVIF: String = "AVIF pixels need an AV1 codec, which is reserved for an optional provider and is not part of std.image; only headers can be inspected"
-const NO_JPEG: String = "JPEG is not available on this target"
 
 pub fn codec_support(format: ImageFormat) -> CodecCapabilities {
-  let jpeg = has_jpeg()
   let (works, lossless, lossy, alpha, reason) = match format {
     Png => (true, true, false, true, "exact Gray8, Gray16, Rgb8 and Rgba8, up to 65536 pixels"),
-    Jpeg => (jpeg, false, jpeg, false, if jpeg { "Rgb8 at quality 75, up to 65536 pixels; alpha is not representable" } else { NO_JPEG }),
+    Jpeg => (true, false, true, false, "Rgb8 at quality 75, up to 65536 pixels; alpha is not representable"),
     Webp => (true, true, true, true, "8-bit still images; an animation needs first_frame"),
     Gif => (true, true, false, true, "up to 256 colors with one-bit alpha; an animation needs first_frame"),
     Avif => (false, false, false, false, NO_AVIF),
@@ -950,7 +943,7 @@ pub fn decode_format(data: Array[Int], format: ImageFormat, options: DecodeOptio
       let info = if format == Png { png_info(data)? } else { jpeg_info(data)? }
       extent(info.width, info.height, 4, options.max_pixels)?
       one_frame(info, options)?
-      if format == Png { decode_exact(data) } else { read_jpeg(data) }
+      if format == Png { decode_exact(data) } else { decode(data) }
     },
   }
 }
@@ -975,16 +968,13 @@ pub fn encode_format(im: Image, format: ImageFormat, options: EncodeOptions) -> 
     },
     Jpeg => {
       plain_options(Jpeg, options)?
-      if !has_jpeg() {
-        return Err(NO_JPEG)
-      }
       if im.format != Rgb8 {
         return Err("JPEG encoding needs Rgb8 pixels; convert the image first")
       }
       if options.quality.unwrap_or(75) != 75 {
         return Err("the JPEG encoder only supports quality 75")
       }
-      write_jpeg(im)
+      jpeg(im)
     },
   }
 }

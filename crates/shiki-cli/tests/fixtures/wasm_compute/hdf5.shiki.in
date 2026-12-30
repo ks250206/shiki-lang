@@ -1,0 +1,47 @@
+// std.hdf5 on files that the test embeds as Base64: whole, cut short and with
+// a few bytes changed. A damaged file prints less of what it still holds.
+import std.bytes
+import std.hdf5
+
+fn show(data: Array[Int], path: String, whole: Bool) effects { Console } {
+  let read = hdf5.decode(data, path)
+  match read {
+    Ok(d) if !whole => println((d.path, d.kind, d.shape, d.attributes.len(), d.values.len(), d.integers.len(), d.texts)),
+    _ => println(read),
+  }
+}
+
+fn list(data: Array[Int], whole: Bool) effects { Console } {
+  let listing = hdf5.inspect(data)
+  match listing {
+    Ok(all) => {
+      if whole { println(listing) } else { println((all.version, all.datasets.len(), all.links.len())) }
+      for d in all.datasets { show(data, d.path, whole) }
+      for l in all.links.take(3) { show(data, l.path, whole) }
+      show(data, "/", whole)
+      show(data, "missing", whole)
+    },
+    // The path to a dataset may be intact.
+    Err(e) => {
+      println(e)
+      show(data, "/run/frames/energy", whole)
+    },
+  }
+}
+
+fn main() effects { Console } {
+  for text in [@FILES@] {
+    let data = bytes.from_base64(text).unwrap()
+    list(data, true)
+    for n in [0, 7, 40, 700, data.len() - 1] { list(data[0..<n], false) }
+    for n in 1..<16 {
+      for x in [0, 1, 255] {
+        let mut bad = data
+        for k in 0..<4 { bad[n * data.len() / 16 + k] = x }
+        list(bad, false)
+      }
+    }
+  }
+  println(hdf5.inspect([137, 72, 256]))
+  println(hdf5.decode([-1], "/x"))
+}

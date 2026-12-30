@@ -1,0 +1,24 @@
+// Sizes of a Safetensors header up to 64 bits. The WASI provider has 32-bit
+// sizes and refuses such a descriptor as a whole.
+import std.bytes
+import std.safetensors as st
+
+fn show(header: String) effects { Console } {
+  let h = bytes.utf8(header).unwrap()
+  let file = [h.len() % 256, h.len() / 256, 0, 0, 0, 0, 0, 0].concat(h).concat([0, 0, 160, 63])
+  match st.load(file, "x") {
+    Ok(w) => println((w.dtype, w.tensor.shape)),
+    Err(e) => println(e),
+  }
+}
+
+fn main() effects { Console } {
+  for n in ["4294967295", "4294967296", "9007199254740993", "9223372036854775808", "18446744073709551615", "18446744073709551616"] {
+    show("{\"x\":{\"dtype\":\"F32\",\"shape\":[" + n + "],\"data_offsets\":[0,4]}}")
+    show("{\"x\":{\"dtype\":\"F32\",\"shape\":[0," + n + "],\"data_offsets\":[0,0]}}")
+    show("{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0," + n + "]}}")
+    show("{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[" + n + "," + n + "]}}")
+  }
+  // Offsets that differ below the precision of a float still sort exactly.
+  show(r"""{"a":{"dtype":"I8","shape":[1],"data_offsets":[9007199254740993,9]},"b":{"dtype":"F32","shape":[1],"data_offsets":[9007199254740992,9]}}""")
+}

@@ -36,7 +36,7 @@ const host = 'crates/shiki-host-providers/'
 const dispatch = [
   ['fs', 'native', 'full', 'crates/shiki-rt/c/host_files_windows.c', 'Fs.write_at', tests + 'windows_native_hosts.rs', 'await Fs.write_at('],
   ['fs', 'js', 'partial', js + 'host.mjs', 'Fs.exists', tests + 'fixtures/javascript/files.shiki', 'await Fs.exists('],
-  ['sparse', 'js', 'partial', js + 'linalg.mjs', 'Linear.spmv', tests + 'lang_js_dx_batch.rs', 'sparse.mul('],
+  ['sparse', 'js', 'full', js + 'linalg.mjs', 'Linear.spmv', tests + 'lang_js_dx_batch.rs', 'sparse.mul('],
   ['compress', 'js', 'partial', js + 'compress.mjs', 'Compress.gzip_compress', tests + 'lang_js_dx_batch.rs', 'compress.gzip_compress('],
   ['net', 'native', 'full', host + 'src/tcp.rs', 'Tcp.exchange', host + 'tests/executor.rs', 'shiki_host_v2_tcp_exchange('],
   ['sql', 'native', 'full', host + 'src/sql.rs', 'Sql.query_int', tests + 'fixtures/native_net/database.shiki', 'Sql.query_int('],
@@ -166,8 +166,8 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   evidence(tests + 'fixtures/native_basic/compress.shiki', 'crypto.aes256gcm_seal(')
   expect('crypto', 'native', 'full')
   for (const [column, target] of Object.entries(targets)) {
-    for (const slug of ['sparse', 'pde', 'safetensors']) expect(slug, column, 'partial')
-    for (const slug of ['linalg', 'numpy']) expect(slug, column, 'full')
+    expect('safetensors', column, 'partial')
+    for (const slug of ['linalg', 'numpy', 'sparse', 'pde']) expect(slug, column, 'full')
     for (const path of ['tests/conformance/explicit-type-arguments-imported.shiki',
       'tests/plot-scene/clip_rgba_cmyk.shiki', 'tests/plot-scene/bitmap_rasterizer_perf_parity.shiki',
       'tests/conformance/soa.shiki', 'tests/conformance/soa-direct.shiki',
@@ -197,13 +197,17 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
     errors.push('cli/wasm_gc: missing Cli.args refusal')
   expect('web', 'wasip2', 'partial')
   expect('web', 'wasm', 'impossible')
-  expect('safetensors', 'js', 'no')
+  for (const slug of ['safetensors', 'image', 'tiff', 'netcdf', 'zarr', 'hdf5']) expect(slug, 'js', 'partial')
+  for (const slug of ['sparse', 'pde']) expect(slug, 'js', 'full')
+  expect('hdf5', 'wasm_gc', 'partial')
   evidence('compiler/wasmgc.shiki', '"host.science"')
   evidence(tests + 'wasip2/https.rs', 'https_hosts')
   evidence(tests + 'wasip2/body.shiki', 'web.request_stream(')
   evidence(tests + 'wasip2/body_proxy.shiki', 'web.StreamIncoming')
   for (const name of ['Linear.solve', 'Linear.least_squares', 'Linear.svd', 'Linear.eig', 'Linear.evolve',
-    'Linear.laplacian', 'Linear.cg', 'Safetensors.load', 'Safetensors.save_cnn', 'Safetensors.load_cnn']) {
+    'Linear.laplacian', 'Linear.cg', 'Linear.mean_zero_direct', 'Linear.sparse_ordering', 'Linear.sparse_cholesky',
+    'Linear.sparse_cholesky_solve', 'Linear.sparse_lu', 'Linear.sparse_lu_solve', 'SciFormat.hdf5_inspect',
+    'SciFormat.hdf5_decode', 'Safetensors.load', 'Safetensors.save_cnn', 'Safetensors.load_cnn']) {
     evidence('compiler/compute_std.shiki', name + ' ')
     evidence('crates/shiki-cli/src/backend/wasmgc/compute.mjs', name + ' ')
   }
@@ -214,8 +218,9 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const name of ['cholesky', 'lu']) {
     const builtin = 'Linear.sparse_' + name
     evidence('crates/shiki-syntax/std/sparse.shiki', builtin + '(')
-    if (lower.includes('"' + builtin + '"')) errors.push('review JS support for ' + builtin)
-    operation('sparse', 'js', name, 'no')
+    evidence(js + 'lower.rs', '"' + builtin + '"')
+    evidence(tests + 'fixtures/wasm_compute/sparse_direct.shiki', 'sp.' + name + '_with(')
+    operation('sparse', 'js', name, 'full')
   }
   for (const name of ['parse', 'bytes', 'from_bytes', 'v7']) {
     operation('uuid', 'js', name, 'full')
@@ -249,13 +254,14 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   operation('uuid', 'js', 'v4', 'full')
   operation('web', 'js', 'request', 'full')
   evidence('crates/shiki-syntax/std/web.shiki', 'await Http.request(')
-  for (const [slug, name, op] of [['web', 'https', 'Https.request'],
-    ['compress', 'zstd_compress', 'Compress.zstd_compress'],
-    ['compress', 'zstd_decompress', 'Compress.zstd_decompress']]) {
-    operation(slug, 'js', name, 'no')
-    evidence('crates/shiki-syntax/std/' + slug + '.shiki', op + '(')
-    if (lower.includes('"' + op + '"')) errors.push('review JS support for ' + op)
+  for (const name of ['zstd_compress', 'zstd_decompress']) {
+    operation('compress', 'js', name, 'full')
+    evidence(js + 'lower.rs', '"Compress.' + name + '"')
+    evidence(tests + 'fixtures/wasm_compute/zstd.shiki', 'compress.' + name + '(')
   }
+  operation('web', 'js', 'https', 'no')
+  evidence('crates/shiki-syntax/std/web.shiki', 'Https.request(')
+  if (lower.includes('"Https.request"')) errors.push('review JS support for Https.request')
   for (const slug of ['ulid', 'nanoid']) {
     expect(slug, 'js', 'full')
     evidence('crates/shiki-syntax/std/' + slug + '.shiki', 'await Random.bytes(')
@@ -301,30 +307,41 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const op of ['compress.gzip_reader(', 'archive.tar_writer('])
     evidence(tests + 'portable_standard.rs', op)
   expect('archive', 'js', 'partial')
-  // #1063 shares the Parquet codec with JS. #1034, #1038 and #1039 need no
-  // Raster builtin, so these std.image functions work there as well.
+  // #1063 shares the Parquet codec with JS.
   expect('parquet', 'js', 'partial')
   for (const name of ['decode', 'encode']) {
     operation('parquet', 'js', name, 'full')
     evidence(js + 'lower.rs', '"SciFormat.parquet_' + name + '"')
   }
   evidence(tests + 'javascript.rs', 'fn parquet_round_trip_matches_interpreter()')
-  expect('image', 'js', 'partial')
+  // Plain Shiki (#1034, #1038-#1040), then the shared host modules (ADR 0468).
   for (const name of ['decode_exact', 'png_exact', 'crop', 'map_tiles']) {
     operation('image', 'js', name, 'full')
     evidence('crates/shiki-syntax/std/image.shiki', 'pub fn ' + name + '(')
   }
   for (const name of ['image_tiles', 'image_png']) evidence(tests + 'images.rs', '"' + name + '"')
-  for (const name of ['decode', 'jpeg']) {
-    operation('image', 'js', name, 'no')
-    if (lower.includes('"Raster.' + name + '"')) errors.push('review JS support for Raster.' + name)
+  evidence(tests + 'javascript.rs', '"raster"')
+  for (const name of ['decode', 'png', 'jpeg', 'rgb', 'resize', 'gray', 'convolve']) {
+    operation('image', 'js', name, 'full')
+    evidence(js + 'lower.rs', '"Raster.' + name + '"')
   }
-  expect('numpy', 'js', 'partial')
+  evidence(tests + 'images.rs', 'fn jpeg_and_array_conversion_match_on_every_target()')
+  operation('image', 'js', 'nchw', 'no')
+  evidence('crates/shiki-syntax/std/image.shiki', 'Cnn.batch(')
+  if (lower.includes('"Cnn.batch"')) errors.push('review JS support for Cnn.batch')
+  expect('numpy', 'js', 'full')
   for (const [name, op] of [['from_image', 'SciFormat.unpack'], ['to_image', 'SciFormat.pack']]) {
-    operation('numpy', 'js', name, 'no')
+    operation('numpy', 'js', name, 'full')
     evidence('crates/shiki-syntax/std/numpy.shiki', op + '(')
-    if (lower.includes('"' + op + '"')) errors.push('review JS support for ' + op)
+    evidence(js + 'lower.rs', '"' + op + '"')
+    evidence(tests + 'images.rs', 'np.' + name + '(')
   }
+  for (const name of ['decode_page', 'decode_roi']) {
+    operation('tiff', 'js', name, 'full')
+    evidence(tests + 'images.rs', 'tiff.' + name + '(')
+  }
+  for (const name of ['read_index', 'read_page', 'read_roi']) operation('tiff', 'js', name, 'no')
+  if (lower.includes('"Fs.open_reader"')) errors.push('review JS support for Fs.open_reader')
   expect('net', 'wasm', 'impossible')
   expect('net', 'wasm_gc', 'no')
   expect('fs', 'wasm_gc', 'out_of_scope')

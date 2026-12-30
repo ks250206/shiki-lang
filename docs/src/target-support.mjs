@@ -111,21 +111,21 @@ const WASM_PLOT = {
   ...partial('coordinates() による単位変換と plot.show に対応。Plot.paper は SHK-B001', 'Supports unit conversion with coordinates() and plot.show. Plot.paper reports SHK-B001.'),
   operations: { coordinates: 'full', show: 'full', paper: 'no' },
 }
-// #1040. Raster.* needs a host codec, and Cnn.batch has no Wasm lowering.
-const WASM_IMAGE = partial(
+// #1040. Cnn.batch has no lowering to Wasm or JS.
+const IMAGE = partial(
   'PNG・JPEG の読み書き、画素の演算、5 形式の切り出し・反転・回転、タイル分割、Gray16 PNG、WebP・GIF の読み書きに対応。AVIF はヘッダーの確認のみ。CNN へ渡す nchw は SHK-B001',
   'PNG and JPEG codecs, pixel operations, crop, flip and rotate in 5 formats, tiling, Gray16 PNG, and WebP and GIF codecs. AVIF headers only. nchw batches for CNNs report SHK-B001.',
 )
 const JS_IMAGE = {
-  ...partial(
-    'from_bytes で作る 5 形式の画像の切り出し・反転・回転、タイル分割、decode_exact・png_exact（Gray16 を含む）、WebP・GIF の読み書き、AVIF ヘッダーの確認に対応。decode_format・encode_format に JPEG を指定すると実行時に Err。rgb・decode・png・jpeg・resize・gray・convolve と CNN 用の変換は SHK-B001',
-    'Images from from_bytes: crop, flip and rotate in 5 formats, tiling, decode_exact and png_exact (including Gray16), WebP and GIF codecs, and AVIF headers. decode_format and encode_format return Err for JPEG at run time. rgb, decode, png, jpeg, resize, gray, convolve and CNN batches report SHK-B001.',
-  ),
-  operations: { crop: 'full', map_tiles: 'full', decode_exact: 'full', png_exact: 'full', decode: 'no', jpeg: 'no' },
+  ...IMAGE,
+  operations: {
+    crop: 'full', map_tiles: 'full', decode_exact: 'full', png_exact: 'full', decode: 'full', png: 'full', jpeg: 'full',
+    rgb: 'full', resize: 'full', gray: 'full', convolve: 'full', nchw: 'no',
+  },
 }
 const JS_NUMPY = {
-  ...partial('配列の演算、軸の選択、行列積、連立方程式に対応。from_image と to_image は SHK-B001', 'Array operations, axis selection, matrix products and solves. from_image and to_image report SHK-B001.'),
-  operations: { from_image: 'no', to_image: 'no' },
+  ...full('配列の演算、軸の選択、行列積、連立方程式、画像との相互変換に対応', 'Array operations, axis selection, matrix products, solves and image conversion.'),
+  operations: { from_image: 'full', to_image: 'full' },
 }
 const JS_RANDOM_ID = full('Random.bytes による生成には random: true が必要', 'Generation with Random.bytes requires a random: true grant.')
 const WASI_SYS = {
@@ -188,7 +188,7 @@ function sciFormatModule(feat = 'compress, files', extra = {}) {
     interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
     native: full(`完全対応（ファイル入出力は --policy・同梱: ${feat}）`, `Full support (file I/O needs --policy; bundled: ${feat})`),
     wasm: partial('一部対応（WASI P1 はメモリ内デコード/エンコードのみ。P1 のファイル I/O は --policy で使えるが、これらのコーデックと同じプログラムでは使えない）', 'Partial (WASI P1: in-memory codecs only. P1 file I/O works with --policy, but not in one program with these codecs)'),
-    js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
+    js: partial('一部対応（メモリ内デコード/エンコード。ファイル入出力は Linux の Node.js のみ）', 'Partial (in-memory codecs; file I/O needs Node.js on Linux)'),
     playground: partial('一部対応（メモリ内デコード/エンコードのみ・ホスト FS なし）', 'Partial (in-memory codecs only; no host filesystem)'),
     browser: NO_CARGO_LIB(feat),
     ...extra,
@@ -224,8 +224,8 @@ function protocolModule(proto) {
 const DENSE = full('密行列の連立方程式、最小二乗法、SVD、固有値分解に対応', 'Dense solves, least squares, SVD and eigendecomposition.')
 const SOLVES = full('密行列の連立方程式と最小二乗法に対応', 'Dense linear solves and least squares.')
 const GC_DENSE = full('密行列の計算には shiki:science の許可が必要', 'Dense linear algebra requires shiki:science.')
-const ITERATIVE = partial('CSR・COO、帯行列、CG、BiCGSTAB に対応', 'Supports CSR, COO, banded systems, CG and BiCGSTAB.')
-const GRID = partial('ラプラシアン、反復法による Poisson 方程式の解法と拡散の時間発展に対応', 'Laplacians, iterative Poisson solves and diffusion time stepping.')
+const SPARSE = full('CSR・COO、帯行列、CG、BiCGSTAB、並べ替え付きの Cholesky・LU 分解に対応', 'Supports CSR, COO, banded systems, CG, BiCGSTAB, and Cholesky and LU with fill-reducing orderings.')
+const GRID = full('ラプラシアン、反復法と直接法による Poisson 方程式の解法、拡散の時間発展に対応', 'Laplacians, iterative and direct Poisson solves, and diffusion time stepping.')
 const WEIGHTS = partial('メモリ上の F32・F64 と許可されたファイルの読み込みに対応。型付き CNN 保存は未対応', 'Loads F32 and F64 weights from memory or granted files. Typed CNN checkpoints are unsupported.')
 
 // Per-module target overrides.
@@ -257,17 +257,11 @@ const MODULE_OVERRIDES = {
   gp: bundledPortable(),
   learn: bundledPortable(),
   sparse: bundledPortable({
-    wasm: ITERATIVE, wasip2: ITERATIVE,
-    wasm_gc: partial('shiki:science で CSR・COO、帯行列、CG、BiCGSTAB に対応。疎行列の直接分解は未対応', 'shiki:science supports CSR, COO, banded systems, CG and BiCGSTAB. Sparse direct factorization is unsupported.'),
-    js: {
-      ...partial('CSR・行列ベクトル積・帯行列・反復法に対応。疎 LU・Cholesky は未対応', 'CSR, matrix-vector products, banded and iterative solvers. No sparse LU or Cholesky.'),
-      operations: { mul: 'full', cholesky: 'no', lu: 'no' },
-    },
+    wasm: SPARSE, wasip2: SPARSE, wasm_gc: SPARSE,
+    js: { ...SPARSE, operations: { mul: 'full', cholesky: 'full', lu: 'full' } },
   }),
   pde: bundledPortable({
-    wasm: GRID, wasip2: GRID,
-    wasm_gc: partial('shiki:science でラプラシアン、拡散と反復解法に対応。平均ゼロの直接解法は未対応', 'shiki:science supports Laplacians, diffusion and iterative solves. The direct mean-zero solver is unsupported.'),
-    js: no('未対応（Linear.evolve / laplacian / mean_zero_* は JS 未実装）', 'Unsupported (Linear.evolve / laplacian / mean_zero_* not lowered to JS)'),
+    wasm: GRID, wasip2: GRID, wasm_gc: GRID, js: GRID,
   }),
   eis: bundledPortable({
     wasm: EIS_POINT, wasip2: EIS_POINT, wasm_gc: EIS_POINT,
@@ -355,8 +349,8 @@ const MODULE_OVERRIDES = {
   compress: cargoFeatureModule('binary, compress', {
     ...streams({ gzip_text: 'full', gzip_reader: 'no' }),
     js: {
-      ...partial('gzip・zlib・deflate の一括処理に対応。ストリームは未対応。zstd は SHK-B001', 'Buffered gzip, zlib and deflate. No streams. zstd reports SHK-B001.'),
-      operations: { gzip_compress: 'full', gzip_reader: 'no', zstd_compress: 'no', zstd_decompress: 'no' },
+      ...partial('gzip・zlib・deflate・zstd の一括処理に対応。ストリームは未対応', 'Buffered gzip, zlib, deflate and zstd. No streams.'),
+      operations: { gzip_compress: 'full', gzip_reader: 'no', zstd_compress: 'full', zstd_decompress: 'full' },
     },
   }),
   archive: cargoFeatureModule('binary, compress', {
@@ -384,12 +378,12 @@ const MODULE_OVERRIDES = {
   }),
   image: cargoFeatureModule('raster', {
     js: JS_IMAGE,
-    wasm: WASM_IMAGE, wasip2: WASM_IMAGE, wasm_gc: WASM_IMAGE,
+    wasm: IMAGE, wasip2: IMAGE, wasm_gc: IMAGE,
   }),
   safetensors: cargoFeatureModule('safetensors', {
     wasm: WEIGHTS, wasip2: WEIGHTS,
     wasm_gc: partial('shiki:science でメモリ上の F32・F64 と生の CNN パラメーターに対応。ファイルと型付きチェックポイントは未対応', 'shiki:science supports in-memory F32 and F64 weights and raw CNN parameters. Files and typed checkpoints are unsupported.'),
-    js: no('未対応（Safetensors.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Safetensors.* / Cnn.* builtins are not lowered to JS)'),
+    js: partial('F32・F64 の重みの読み込みと生の CNN パラメーターに対応。型付きチェックポイントは未対応', 'Loads F32 and F64 weights and raw CNN parameters. Typed checkpoints are unsupported.'),
   }),
   nanoid: cargoFeatureModule('entropy', {
     wasm_gc: GC_ENTROPY,
@@ -455,7 +449,12 @@ const MODULE_OVERRIDES = {
       operations: { decode: 'full', encode: 'full' },
     },
   }),
-  tiff: sciFormatModule('compress, files'),
+  tiff: sciFormatModule('compress, files', {
+    js: {
+      ...partial('一部対応（メモリ内のデコード/エンコード。ページや矩形だけの復号も可。read と write は Linux の Node.js のみ。read_index・read_page・read_roi は SHK-B001）', 'Partial (in-memory codecs, including single pages and regions; read and write need Node.js on Linux; read_index, read_page and read_roi report SHK-B001)'),
+      operations: { decode_page: 'full', decode_roi: 'full', read_index: 'no', read_page: 'no', read_roi: 'no' },
+    },
+  }),
   netcdf: sciFormatModule('compress, files'),
   zarr: sciFormatModule('binary, compress, files'),
 
@@ -566,6 +565,7 @@ const MODULE_OVERRIDES = {
   }),
   // Reading is a SciFormat codec. Only the h5py Bridge starts a process.
   hdf5: sciFormatModule('compress, calendar, files', {
+    wasm_gc: partial('shiki:science でメモリ上の inspect と decode に対応。ファイルと Bridge は未対応', 'shiki:science supports inspect and decode on bytes in memory. No files or Bridge.'),
     interpreter: full('完全対応（読み込みは Python 不要・ファイル入力は --policy。Bridge の書き込みは Python と spawns の許可が必要）', 'Full support (reading needs no Python; file input requires --policy; Bridge writes need Python and a spawns grant)'),
     native: partial('一部対応（読み込みは完全対応・ファイル入力は --policy。Bridge は Linux・macOS のみ・同梱: compress, calendar, files）', 'Partial (reading is fully supported; file input needs --policy; the Bridge needs Linux or macOS; bundled: compress, calendar, files)'),
   }),

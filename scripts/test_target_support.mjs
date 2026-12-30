@@ -48,9 +48,10 @@ test('broad defaults cannot hide a partial implementation or an explicit exclusi
     ['uuid', 'wasm_gc', 'no'], ['nanoid', 'wasm_gc', 'partial'], ['ulid', 'wasm_gc', 'partial'],
     ['fs', 'native', 'partial'], ['fs', 'js', 'full'], ['compress', 'wasip2', 'full'], ['archive', 'wasm_gc', 'full'],
     ['parquet', 'js', 'no'], ['parquet', 'js', 'full'], ['image', 'js', 'no'], ['image', 'js', 'full'],
-    ['numpy', 'js', 'no'], ['numpy', 'js', 'full'],
+    ['numpy', 'js', 'no'], ['numpy', 'js', 'partial'],
     ['sync', 'wasm_gc', 'no'], ['net', 'wasip2', 'no'], ['net', 'wasm', 'no'],
     ['fs', 'wasm_gc', 'no'], ['sql', 'native', 'no'], ['uuid', 'js', 'no'],
+    ['tiff', 'js', 'no'],
   ]) {
     const support = name => {
       const cells = moduleTargetSupport(name)
@@ -125,7 +126,7 @@ test('detects status drift, unverified operations and unexplained WASI divergenc
   for (const [slug, column, patch, expected] of [
     ['safetensors', 'wasip2', { status: 'full' }, /safetensors\/wasip2: expected partial/],
     ['net', 'wasip2', { operations: { tcp_connect: 'no' } }, /expected tcp_connect to be full/],
-    ['pde', 'wasm_gc', { status: 'no' }, /pde\/wasm_gc: expected partial/],
+    ['pde', 'wasm_gc', { status: 'no' }, /pde\/wasm_gc: expected full/],
     ['web', 'wasip2', { status: 'no' }, /web\/wasip2: expected partial/],
     ['cli', 'wasm_gc', { status: 'full' }, /cli\/wasm_gc: expected out_of_scope/],
     ['net', 'js', { status: 'full' }, /net\/js: expected no/],
@@ -133,7 +134,7 @@ test('detects status drift, unverified operations and unexplained WASI divergenc
     ['uuid', 'wasm', { operations: { v4: 'no' } }, /uuid\/wasm: expected v4 to be full/],
     ['env', 'native', { status: 'no' }, /env\/native: expected full/],
     ['web', 'js', { operations: { https: 'full' } }, /expected https to be no/],
-    ['compress', 'js', { operations: { zstd_compress: 'full' } }, /expected zstd_compress to be no/],
+    ['compress', 'js', { operations: { zstd_compress: 'no' } }, /expected zstd_compress to be full/],
     ['crypto', 'native', { status: 'no' }, /crypto\/native: expected full/],
     ['net', 'wasip2', { operations: { dns_resolve: 'no' } }, /expected dns_resolve to be full/],
     ['fs', 'js', { operations: { exists: 'no' } }, /expected exists to be full/],
