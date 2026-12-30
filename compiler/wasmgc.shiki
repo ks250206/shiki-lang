@@ -4370,6 +4370,49 @@ fn exact_digits(start: Body, number: ir.Ty, limbs: ir.Ty, span: ir.Span) -> Resu
   Ok((Body { x: Extra { named: next.named.insert("exact.digits", id), ..next }, ..b }, id))
 }
 
+// The order of two BigInt values inside a key on WASI. The facade of the other
+// targets holds an Int as decimal text, and a larger value as its sign byte
+// before the bytes of the magnitude, low first. Keep the order of those bytes.
+// Locals 2 and 3 are the numbers of records, or the result on a tie and an
+// index, 4 and 5 two words, 6 and 7 the powers of ten above them.
+fn exact_order(start: Body, number: ir.Ty, limbs: ir.Ty) -> (Body, Int) {
+  let v = value_of(start.t, number)
+  let (x, sig) = add_type(start.x, func_type([v, v], [Val.I32]))
+  let base = index_of(start.t, number)
+  let array = index_of(start.t, limbs)
+  let record = match limbs { ir.Ty.Array(e) => index_of(start.t, e), _ => 0 }
+  let value = [raw_get(0).concat(read(base, 1)), raw_get(1).concat(read(base, 1))]
+  let words = [raw_get(0).concat(read(base, 2)), raw_get(1).concat(read(base, 2))]
+  // -1 if the test that follows holds, else 1.
+  let first = i32c(-1).concat(i32c(1))
+  let mut o = flat([words[0], ARRAY_LEN, ltee(2), I32_EQZ, words[1], ARRAY_LEN, ltee(3), I32_EQZ, I32_NE, IF, first, raw_get(2), SELECT, RETURN, END,
+    raw_get(2), I32_EQZ, IF,
+    value[0], i64c(0), I64_LT_S, value[1], i64c(0), I64_LT_S, I32_NE, IF, first, value[0], i64c(0), I64_LT_S, SELECT, RETURN, END])
+  for i in 0..<2 {
+    o = o.concat(flat([i64c(0), value[i], I64_SUB, value[i], value[i], i64c(0), I64_LT_S, SELECT, lset(4 + i), i64c(10), lset(6 + i),
+      BLOCK, LOOP, raw_get(6 + i), raw_get(4 + i), I64_GT_U, br_if(1), raw_get(6 + i), i64c(10), I64_MUL, lset(6 + i), br(0), END, END]))
+  }
+  // Pad the text with fewer digits. It comes first if nothing else differs.
+  for i in 0..<2 {
+    o = o.concat(flat([BLOCK, LOOP, raw_get(6 + i), raw_get(7 - i), I64_GE_U, br_if(1), raw_get(6 + i), i64c(10), I64_MUL, lset(6 + i),
+      raw_get(4 + i), i64c(10), I64_MUL, lset(4 + i), i32c(2 * i - 1), lset(2), br(0), END, END]))
+  }
+  o = o.concat(flat([raw_get(2), first, raw_get(4), raw_get(5), I64_LT_U, SELECT, raw_get(4), raw_get(5), I64_EQ, SELECT, RETURN, END,
+    value[0], value[1], I64_NE, IF, first, value[0], value[1], I64_GT_S, SELECT, RETURN, END,
+    BLOCK, LOOP, raw_get(8), raw_get(2), I32_GE_U, br_if(1), raw_get(8), raw_get(3), I32_GE_U, br_if(1)]))
+  for j in 0..<16 {
+    for i in 0..<2 { o = o.concat(flat([words[i], raw_get(8), array_get(array), AS_NON_NULL, read(record, j + 1), lset(4 + i)])) }
+    o = o.concat(flat([raw_get(4), raw_get(5), I64_NE, br_if(1)]))
+  }
+  o = o.concat(flat([raw_get(8), i32c(1), I32_ADD, lset(8), br(0), END, END,
+    // The lowest byte that differs decides, else the length.
+    raw_get(4), raw_get(5), [0x85], ltee(6), I64_EQZ, IF, raw_get(2), raw_get(3), I32_GT_U, raw_get(2), raw_get(3), I32_LT_U, I32_SUB, RETURN, END,
+    raw_get(6), [0x7a], i64c(56), I64_AND, lset(6), first]))
+  for i in 0..<2 { o = o.concat(flat([raw_get(4 + i), raw_get(6), I64_SHR_U, i64c(255), I64_AND])) }
+  let (next, id) = add_helper(x, sig, [(2, Val.I32), (4, Val.I64), (1, Val.I32)], flat([o, I64_LT_U, SELECT, END]))
+  (Body { x: next, ..start }, id)
+}
+
 fn last_segment(name: String, sep: String) -> String {
   let parts = name.split(sep)
   parts[parts.len() - 1]
@@ -4588,6 +4631,11 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
   } else if let ir.Ty.Adt(a, args) = t {
     let base = index_of(b.t, t)
     match b.p.adts[a].shape {
+      ir.Shape.Record(fs) if !eq && b.p.adts[a].item.name == "std.exact::BigInt" && fs[0].ty == ir.Ty.Int => {
+        let (next, order) = exact_order(b, t, fs[1].ty)
+        b = next
+        o = flat([raw_get(0), raw_get(1), call(order), ltee(5), IF, raw_get(5), RETURN, END])
+      },
       ir.Shape.Record(fs) => {
         for (k, f) in fs.iter().enumerate() {
           let (next, compare) = compare_part(b, verify.subst(f.ty, args), eq, span)?

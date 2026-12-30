@@ -610,7 +610,8 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
 }
 
 /// Repeat each line with a `#` for the 16 words of a record of BigInt. `#` is
-/// the word, `#n` the next one and `#d` the same one counted from the top.
+/// the word, `#n` the next one and `#d` the same one counted from the top. The
+/// fields have hexadecimal names, so a key compares them in their own order.
 fn unrolled(source: &str) -> String {
     let mut out = String::new();
     for line in source.split_inclusive('\n') {
@@ -620,6 +621,8 @@ fn unrolled(source: &str) -> String {
         }
         for i in 0..16 {
             out += &line
+                .replace("w#d", &format!("w{:x}", 15 - i))
+                .replace("w#", &format!("w{i:x}"))
                 .replace("#n", &(i + 1).to_string())
                 .replace("#d", &(15 - i).to_string())
                 .replace('#', &i.to_string());

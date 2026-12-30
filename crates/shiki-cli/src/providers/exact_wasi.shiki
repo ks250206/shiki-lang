@@ -11,12 +11,14 @@ struct Limbs {
   w#: Int,
 }
 
-// `limbs` is empty for a value of the Int range, which `value` holds. A
+// `words` is empty for a value of the Int range, which `value` holds. A
 // larger one has its sign in `value`, 1 or -1, and no zero record at the
 // top. So equal values have equal fields.
+// All field names ascend. Then a key is compared by one `value.cmp`, which the
+// emitter orders like the bytes that Native stores.
 pub struct BigInt {
   value: Int,
-  limbs: Array[Limbs],
+  words: Array[Limbs],
 }
 
 // Up to this length no sum or product with an Int reaches the size limit.
@@ -38,7 +40,7 @@ fn limb_exchange(at: Int, size: Int) -> Int { 0 }
 fn limb_release(reply: Int) { () }
 fn limb_take(reply: Int) -> Bytes { Bytes.from_utf8("") }
 
-fn small(value: Int) -> BigInt { BigInt { value, limbs: [] } }
+fn small(value: Int) -> BigInt { BigInt { value, words: [] } }
 
 // ---- Magnitudes ------------------------------------------------------------
 
@@ -51,7 +53,7 @@ fn low(n: Int) -> Limbs {
 }
 
 fn magnitude(x: BigInt) -> Array[Limbs] {
-  if !x.limbs.is_empty() { return x.limbs }
+  if !x.words.is_empty() { return x.words }
   if x.value == 0 { [] } else { [low(if x.value < 0 { 0.wrapping_sub(x.value) } else { x.value })] }
 }
 
@@ -101,7 +103,7 @@ fn signed(minus: Bool, a: Array[Limbs]) -> BigInt {
     if first >= 0 { return small(if minus { -first } else { first }) }
     if minus && first == MIN { return small(MIN) }
   }
-  BigInt { value: if minus { -1 } else { 1 }, limbs }
+  BigInt { value: if minus { -1 } else { 1 }, words: limbs }
 }
 
 fn compare_magnitudes(a: Array[Limbs], b: Array[Limbs]) -> Int {
@@ -311,7 +313,7 @@ fn sum(a: BigInt, b: BigInt, flip: Bool) -> BigInt {
   if compare_magnitudes(x, y) >= 0 { signed(negative(a), sub_magnitudes(x, y)) } else { signed(minus, sub_magnitudes(y, x)) }
 }
 
-fn safe(a: BigInt, b: BigInt) -> Bool { a.limbs.len() <= SAFE && b.limbs.len() <= SAFE }
+fn safe(a: BigInt, b: BigInt) -> Bool { a.words.len() <= SAFE && b.words.len() <= SAFE }
 
 // ---- Provider --------------------------------------------------------------
 
@@ -325,17 +327,17 @@ fn write_text(at: Int, text: Bytes) -> Int {
 }
 
 fn write_number(at: Int, x: BigInt) -> Int {
-  if x.limbs.is_empty() { return write_text(at, Bytes.from_utf8(x.value.to_string())) }
-  let count = words(x.limbs)
+  if x.words.is_empty() { return write_text(at, Bytes.from_utf8(x.value.to_string())) }
+  let count = words(x.words)
   let size = 1 + 8 * count
   for i in 0..<4 { limb_set_byte(at + i, (size >> (8 * i)) & 255) }
   limb_set_byte(at + 4, if x.value < 0 { 1 } else { 0 })
   for i in 0..<count / 16 {
-    let limbs = x.limbs[i]
+    let limbs = x.words[i]
     let to = at + 5 + 128 * i
     limb_set_word(to + 8 * #, limbs.w#)
   }
-  for i in count / 16 * 16..<count { limb_set_word(at + 5 + 8 * i, word_at(x.limbs, i)) }
+  for i in count / 16 * 16..<count { limb_set_word(at + 5 + 8 * i, word_at(x.words, i)) }
   at + 4 + size
 }
 
@@ -343,7 +345,7 @@ fn send(fields: Array[String], numbers: Array[BigInt]) -> Int {
   let texts = fields.iter().map(fn(field) { Bytes.from_utf8(field) }).collect()
   let mut size = 0
   for text in texts { size += 4 + text.len() }
-  for x in numbers { size += 4 + (if x.limbs.is_empty() { x.value.to_string().byte_len() } else { 1 + 8 * words(x.limbs) }) }
+  for x in numbers { size += 4 + (if x.words.is_empty() { x.value.to_string().byte_len() } else { 1 + 8 * words(x.words) }) }
   let start = limb_alloc(size)
   let mut at = start
   for text in texts { at = write_text(at, text) }
@@ -380,7 +382,7 @@ fn read_number(reply: Int) -> Option[BigInt] {
         w#: r#,
       })
     }
-    BigInt { value: if first == 1 { -1 } else { 1 }, limbs }
+    BigInt { value: if first == 1 { -1 } else { 1 }, words: limbs }
   }
   limb_release(reply)
   Some(result)
@@ -410,7 +412,7 @@ pub fn bigint_from_int(n: Int) -> BigInt { small(n) }
 
 impl BigInt {
   pub fn format(self: Self) -> String {
-    if self.limbs.is_empty() { return self.value.to_string() }
+    if self.words.is_empty() { return self.value.to_string() }
     read_text(send(["exact", "format", "bigint-le"], [self])).unwrap()
   }
 
@@ -419,7 +421,7 @@ impl BigInt {
   }
 
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
-    if self.limbs.is_empty() && other.limbs.is_empty() {
+    if self.words.is_empty() && other.words.is_empty() {
       return Ok(if self.value < other.value { -1 } else if self.value > other.value { 1 } else { 0 })
     }
     if negative(self) != negative(other) { return Ok(if negative(self) { -1 } else { 1 }) }
@@ -428,33 +430,33 @@ impl BigInt {
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    if self.limbs.is_empty() && other.limbs.is_empty() {
+    if self.words.is_empty() && other.words.is_empty() {
       if let Some(n) = self.value.checked_add(other.value) { return Ok(small(n)) }
     }
     if safe(self, other) { Ok(sum(self, other, false)) } else { provided("add", [self, other]) }
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    if self.limbs.is_empty() && other.limbs.is_empty() {
+    if self.words.is_empty() && other.words.is_empty() {
       if let Some(n) = self.value.checked_sub(other.value) { return Ok(small(n)) }
     }
     if safe(self, other) { Ok(sum(self, other, true)) } else { provided("sub", [self, other]) }
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    if self.limbs.is_empty() && other.limbs.is_empty() {
+    if self.words.is_empty() && other.words.is_empty() {
       if let Some(n) = self.value.checked_mul(other.value) { return Ok(small(n)) }
     }
-    let (a, n) = if other.limbs.is_empty() { (self, other.value) } else { (other, self.value) }
-    if !self.limbs.is_empty() && !other.limbs.is_empty() || a.limbs.len() > SAFE { return provided("mul", [self, other]) }
+    let (a, n) = if other.words.is_empty() { (self, other.value) } else { (other, self.value) }
+    if !self.words.is_empty() && !other.words.is_empty() || a.words.len() > SAFE { return provided("mul", [self, other]) }
     if n == 0 { return Ok(small(0)) }
     Ok(signed(negative(a) != (n < 0), multiply(magnitude(a), if n < 0 { 0.wrapping_sub(n) } else { n })))
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
     let d = other.value
-    if other.limbs.is_empty() {
-      if self.limbs.is_empty() && d != 0 && d != -1 { return Ok(small(self.value / d)) }
+    if other.words.is_empty() {
+      if self.words.is_empty() && d != 0 && d != -1 { return Ok(small(self.value / d)) }
       if d != 0 && d > -2147483648 && d < 2147483648 {
         return Ok(signed(negative(self) != (d < 0), divide(magnitude(self), d.abs()).0))
       }
@@ -466,8 +468,8 @@ impl BigInt {
 
   pub fn rem(self: Self, other: Self) -> Result[Self, String] {
     let d = other.value
-    if other.limbs.is_empty() {
-      if self.limbs.is_empty() && d != 0 && d != -1 { return Ok(small(self.value % d)) }
+    if other.words.is_empty() {
+      if self.words.is_empty() && d != 0 && d != -1 { return Ok(small(self.value % d)) }
       if d != 0 && d > -2147483648 && d < 2147483648 {
         let rest = divide(magnitude(self), d.abs()).1
         return Ok(small(if negative(self) { -rest } else { rest }))
@@ -481,7 +483,7 @@ impl BigInt {
   }
 
   pub fn to_int(self: Self) -> Option[Int] {
-    if self.limbs.is_empty() { Some(self.value) } else { None }
+    if self.words.is_empty() { Some(self.value) } else { None }
   }
 
   pub fn to_rational(self: Self) -> Rational {
@@ -494,7 +496,7 @@ impl BigInt {
 
   // The limit of a negative number is one digit lower.
   fn neg(self: Self) -> Result[Self, String] {
-    if self.limbs.len() > SAFE { return provided("neg", [self]) }
+    if self.words.len() > SAFE { return provided("neg", [self]) }
     Ok(signed(!negative(self), magnitude(self)))
   }
 

@@ -1332,6 +1332,22 @@ fn main() effects { Console } {
     }
 }
 
+// Beyond 64 bits the order follows the packed bytes that Native stores.
+#[test]
+fn wasi_bigint_keys_keep_the_native_order() {
+    if !available() {
+        return;
+    }
+    let path = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/bigint_keys.shiki");
+    let native = run(&path, "native");
+    assert!(native.status.success(), "{}", text(&native.stderr));
+    for target in ["wasm", "wasip2"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), text(&native.stdout), "{target}");
+    }
+}
+
 // Enum payloads follow the rule of record fields. BigInt itself and a tuple
 // that holds one are still no keys, and other payloads still need Hash.
 #[test]
