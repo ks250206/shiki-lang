@@ -284,8 +284,9 @@ end f2
     );
 }
 
+/// ADR 0469: the VM collects the environments that no register reaches.
 #[test]
-fn only_nonempty_environments_consume_the_arena() {
+fn dropped_environments_have_no_limit() {
     // A shallow tree constructs 2^17 closures in a single outer call.
     let mut src = String::from("fn tree0(n: Int) -> Int { let f = fn() { 0 }; f() }\n");
     for i in 1..=17 {
@@ -294,13 +295,10 @@ fn only_nonempty_environments_consume_the_arena() {
             "fn tree{i}(n: Int) -> Int {{ tree{prev}(n) + tree{prev}(n) }}\n"
         ));
     }
-    src.push_str("fn answer() -> Int { tree17(0) }");
+    src.push_str("fn answer() -> Int { tree17(1) }");
     assert_eq!(run(&src).unwrap(), Literal::Int(0));
     let captured = src.replace("fn() { 0 }", "fn() { n }");
-    let d = run(&captured).unwrap_err();
-    assert_eq!(d.code, "SHK-R005");
-    assert_eq!(&captured[d.span.start..d.span.end], "fn() { n }");
-    assert!(d.backtrace.is_some());
+    assert_eq!(run(&captured).unwrap(), Literal::Int(1 << 17));
 }
 
 #[test]
