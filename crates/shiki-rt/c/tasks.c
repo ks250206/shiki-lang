@@ -91,7 +91,7 @@ static Counts residual;
 // local to the poll that drops the last pin. A sent box is an independent
 // allocation and can outlive both its sender and the releasing worker.
 // Watch, broadcast and gate payloads can have concurrent readers.
-typedef struct { Slot value; int recycle; } MessageBox;
+typedef struct { Slot value; int recycle; } ShikiScalarBox;
 enum { SCALAR_SLOTS = 64 };
 static SHIKI_TLS Slot *scalar_free;
 static SHIKI_TLS size_t scalar_count;
@@ -118,7 +118,7 @@ static int message_immediate(const void *data) { return (uintptr_t)data & 1; }
 // Called only on a rejected offer or after the host drops its last pin.
 static int scalar_return(void *data) {
     if (message_immediate(data)) return 1;
-    if (!current || !((MessageBox *)data)->recycle) return 0;
+    if (!current || !((ShikiScalarBox *)data)->recycle) return 0;
     Slot *box = data;
     assert(!box->owner);
     if (scalar_count == SCALAR_SLOTS) free(scalar_box());
@@ -610,7 +610,7 @@ static int message_build(Frame *f, Slot value, Message *m, int recycle) {
         if (!message_measure(f->counts, value, m)) { free(m->edges); return 0; }
     }
     if (!box) {
-        MessageBox *fresh = malloc(sizeof(*fresh));
+        ShikiScalarBox *fresh = malloc(sizeof(*fresh));
         if (!fresh) { free(m->edges); return 0; }
         fresh->recycle = recycle;
         box = &fresh->value;
