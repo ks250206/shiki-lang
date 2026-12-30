@@ -330,7 +330,10 @@ fn a_comment_may_split_the_await() {
 fn the_guide_example_prints_what_the_guide_says() {
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");
     for page in ["guide/async.md", "en/guide/async.md"] {
-        let text = fs::read_to_string(docs.join(page)).unwrap();
+        // Git may check the page out with CRLF on Windows.
+        let text = fs::read_to_string(docs.join(page))
+            .unwrap()
+            .replace("\r\n", "\n");
         let fences: Vec<_> = text.split("\n```shiki stage2\n").skip(1).collect();
         assert_eq!(fences.len(), 1, "{page}");
         let (source, rest) = fences[0].split_once("```").unwrap();
