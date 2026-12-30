@@ -25,6 +25,17 @@ pub fn owning_package_dir(file: &Path) -> Option<std::path::PathBuf> {
         .map(Path::to_owned)
 }
 
+/// A test path below a package root. Resolve symlinks before looking for
+/// the closest manifest, so the selected path and its imports agree.
+pub fn test_package(path: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let root = find_manifest_root(&path)?;
+    (path != root
+        && path != root.join("shiki.toml")
+        && !crate::package::workspace::is_virtual_workspace_dir(&root))
+    .then_some((root, path))
+}
+
 /// Return whether `dest` is a regular non-symlink WebAssembly binary (`\0asm`)
 /// safe to remove as a stale build artifact (ADR 0373).
 fn is_wasm_artifact(dest: &Path) -> bool {
@@ -1262,6 +1273,11 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             "main.shiki"
         }
     });
+    // Only the host runner can resolve a package while restricting its
+    // test plan to one file or subtree.
+    if cmd == "test" && entry.is_some() && test_package(Path::new(path)).is_some() {
+        return None;
+    }
     if !matches!(cmd, "test" | "bench")
         && Path::new(path).is_dir()
         && !Path::new(path).join("shiki.toml").exists()

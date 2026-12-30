@@ -50,8 +50,8 @@ pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fall
     Ok(())
 }
 
-/// Count the files of the trap sites as the caller does.
-pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fallible<Vec<u8>> {
+/// Map trap sites and call frames to the caller's files and byte offsets.
+pub fn remap_sites(bytes: &[u8], place: impl Fn(Span) -> Option<Span>) -> Fallible<Vec<u8>> {
     let mut module = wasm_encoder::Module::new();
     for part in wasmparser::Parser::new(0).parse_all(bytes) {
         let part = part.map_err(|e| err(e.to_string()))?;
@@ -64,10 +64,10 @@ pub fn renumber_sites(bytes: &[u8], file: impl Fn(usize) -> Option<usize>) -> Fa
             let mut sites: Vec<Site> =
                 serde_json::from_slice(custom.data()).map_err(|e| err(e.to_string()))?;
             for site in &mut sites {
-                site.1 = site.1.and_then(&file);
-                if site.1.is_none() {
-                    (site.2, site.3) = (0, 0);
-                }
+                (site.1, site.2, site.3) = match position(site).and_then(&place) {
+                    Some(span) => (Some(span.file), span.start, span.end),
+                    None => (None, 0, 0),
+                };
             }
             module.section(&wasm_encoder::CustomSection {
                 name: "shiki.sites".into(),
@@ -98,9 +98,13 @@ fn trap_sites_follow_the_callers_files() {
         name: "other".into(),
         data: (&code).into(),
     });
-    let out = renumber_sites(&module.finish(), |file| match file {
-        0 => Some(0),
-        4 => Some(1),
+    let out = remap_sites(&module.finish(), |s| match s.file {
+        0 => Some(s),
+        4 => Some(Span {
+            file: 1,
+            start: s.start - 2,
+            end: s.end - 2,
+        }),
         _ => None,
     })
     .unwrap();
@@ -115,7 +119,7 @@ fn trap_sites_follow_the_callers_files() {
     let sites: Vec<Site> = serde_json::from_slice(&found[0].1).unwrap();
     let span = |file, start, end| Some(Span { file, start, end });
     assert_eq!(position(&sites[0]), span(0, 1, 2));
-    assert_eq!(position(&sites[1]), span(1, 3, 9));
+    assert_eq!(position(&sites[1]), span(1, 1, 7));
     assert_eq!(sites[1].4, "SHK-R008");
     assert_eq!(position(&sites[2]), None);
 }

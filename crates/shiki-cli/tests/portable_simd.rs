@@ -843,3 +843,118 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+fn simd_fma_with_tensor_and_struct_defaults_matches_interpreter() {
+    let dir = tempdir().unwrap();
+    for (declaration, scale) in [
+        ("", "2.0"),
+        ("struct Box { pub scale: F64 = 2.0 }", "Box { .. }.scale"),
+        ("", "Tensor[F64, 2, 2]([2.0, 1.0, 3.0, 4.0]).data()[0]"),
+    ] {
+        let source = format!(
+            r#"{declaration}
+fn main() effects {{ Console }} {{
+  let scale = {scale}
+  let a = Simd.splat[F64, 4](scale)
+  let b = Simd.load[F64, 4]([1.0, 2.0, 3.0, 4.0], 0)
+  let c = Simd.fma(a, b, a)
+  println(c.reduce_add())
+}}
+"#
+        );
+        let path = write(dir.path(), "fma.shiki", &source);
+        let reference = run(&path, "interpreter");
+        assert!(reference.status.success(), "{scale}: {reference:?}");
+        assert_eq!(reference.stdout, b"28\n");
+        for target in ["jit", "wasm-gc", "native", "wasm", "wasip2"] {
+            let out = run(&path, target);
+            assert!(out.status.success(), "{scale} {target}: {out:?}");
+            assert_eq!(out.stdout, reference.stdout, "{scale} {target}");
+        }
+    }
+}
+
+#[test]
+fn simd_with_tensor_keeps_written_trap_positions() {
+    let dir = tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "bounds.shiki",
+        r#"fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  let a = Simd.load[F64, 4](t.data(), 0)
+  let i = 5
+  println(a[i])
+}
+"#,
+    );
+    for target in ["interpreter", "jit", "wasm-gc"] {
+        let out = run(&path, target);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("bounds.shiki:5:13: error[SHK-R007]"),
+            "{target}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn jit_simd_trap_uses_written_offsets_across_parameter_defaults() {
+    let dir = tempdir().unwrap();
+    let source = r#"struct Box { pub scale: F64 = 2.0 } // 前
+fn f(a: Int, bbbb: Int = 1000000, cccc: Int = 2000000, dddd: Int = 3000000) -> Int { a }
+fn at(xs: Array[Int], i: Int) -> Int {
+  xs[i] // 後
+}
+fn main() effects { Console } {
+  let v = Simd.splat[F64, 4](Box { .. }.scale)
+  println(v.reduce_add())
+  println(at([f(1)], 0))
+  println(at([f(1)], 3))
+}
+"#;
+    // The frozen parser lacks parameter defaults. Exercise the same
+    // source displacement via dbg! expansion on a seed-only checkout.
+    let stage = std::env::var_os("SHIKI_TEST_STAGE2");
+    let seed;
+    let source = if cfg!(shiki_embedded_stage2)
+        || stage.is_some()
+        || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+        || std::env::var_os("SHIKI_TEST_CLI").is_some()
+    {
+        source
+    } else {
+        seed = source.replace(
+            source.lines().nth(1).unwrap(),
+            "fn f(a: Int) -> Int { dbg!(a) }",
+        );
+        &seed
+    };
+    let path = write(dir.path(), "defaults.shiki", source);
+    let index = source.find("xs[i]").unwrap() + 3;
+    for target in ["interpreter", "jit"] {
+        let mut command = shiki_command();
+        if let Some(stage) = &stage {
+            command.env("SHIKI_STAGE2_BIN", stage);
+        }
+        let out = command
+            .env("SHIKI_BACKTRACE", "1")
+            .arg("run")
+            .arg(&path)
+            .args(["--target", target, "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{target}: {out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let d: serde_json::Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        assert_eq!(d["code"], "SHK-R007", "{target}: {d}");
+        assert_eq!(d["line"], 4, "{target}: {d}");
+        assert_eq!(d["column"], 6, "{target}: {d}");
+        assert_eq!(d["span"]["startByte"], index, "{target}: {d}");
+        assert_eq!(d["span"]["endByte"], index + 1, "{target}: {d}");
+        assert_eq!(d["backtrace"][0]["line"], 4, "{target}: {d}");
+        assert_eq!(d["backtrace"][1]["line"], 10, "{target}: {d}");
+    }
+}
