@@ -1,7 +1,7 @@
 module std.crystal
 
 // Deprecated in 0.9.0. Retained throughout Edition 2026.
-// Migrate to zairyo.crystal in ks250206/zairyo (ADR 0347).
+// Migrate to zairyo.crystal in package 'zairyo' (ADR 0347).
 
 // Crystal structures (ADR 0071): symmetry operations, CIF reading, expansion
 // of the asymmetric unit, interatomic distances, reflection lists with
