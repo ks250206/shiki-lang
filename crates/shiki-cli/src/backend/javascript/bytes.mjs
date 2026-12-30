@@ -2,10 +2,16 @@
 const byteLimit = 16 << 20;
 function checkedBytes(input) {
   if (input.length > byteLimit) throw new Error("byte limit exceeded");
-  return Uint8Array.from(input, x => {
-    if (x < 0n || x > 255n) throw new Error("byte outside 0..255");
-    return Number(x);
-  });
+  // `Uint8Array.from` with a callback cost several times the hash of the
+  // result (issue #1073).
+  const out = new Uint8Array(input.length);
+  let at = 0;
+  for (const item of input) {
+    const x = Number(item);
+    if (x < 0 || x > 255) throw new Error("byte outside 0..255");
+    out[at++] = x;
+  }
+  return out;
 }
 function byteArray(bytes, span) {
   if (bytes.length > byteLimit) throw new Error("byte limit exceeded");

@@ -772,6 +772,47 @@ fn main() effects { Console } {
     compare(dir, "tensor.shiki", true);
 }
 
+/// Issue #1073: the compression functions reuse one message schedule. Cover
+/// every padding boundary, interleaved hashers and the byte checks.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn block_digests_match_the_interpreter_at_every_boundary() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("digests.shiki"),
+        r#"import std.hash
+
+fn main() -> Result[Unit, String] effects { Console } {
+  for n in [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 5000] {
+    let mut data: Array[Int] = []
+    for i in 0..<n { data = data.push((i * 167 + n) % 256) }
+    let mut md5 = hash.hasher(hash.Md5)
+    let mut sha1 = hash.hasher(hash.Sha1)
+    let mut sha256 = hash.hasher(hash.Sha256)
+    for piece in data.chunks(37) {
+      md5 = md5.update(piece)?
+      sha1 = sha1.update(piece)?
+      sha256 = sha256.update(piece)?
+    }
+    assert md5.finish_hex()? == hash.md5(data)?
+    assert sha1.finish_hex()? == hash.sha1(data)?
+    assert sha256.finish_hex()? == hash.sha256(data)?
+    println(hash.md5(data)? + " " + hash.sha1(data)? + " " + hash.sha256(data)?)
+    println(hash.hmac(hash.Sha256, [n % 256, 255], data)?.to_string())
+  }
+  println(hash.sha256([0, 256]).to_string() + hash.md5([-1]).to_string())
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let [expected, actual] = ["interpreter", "js"]
+        .map(|target| success(cli(dir, &["run", "digests.shiki", "--target", target])));
+    assert!(expected.starts_with("d41d8cd98f00b204e9800998ecf8427e "));
+    assert_eq!(actual, expected);
+}
+
 /// The packet handler of Core JavaScript has only the Unicode provider, and
 /// the older backend has them all. Core refuses the others when it compiles,
 /// so the default route takes the older backend (#876).
