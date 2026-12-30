@@ -67,8 +67,34 @@ impl Drop for Payload {
     }
 }
 
+// Recycle only the allocation of a uniquely held view. Topic subscribers
+// and watch readers can keep pins long after the holder changes. Dropping
+// the payload itself must precede locking the cache: release can re-enter.
+type Pin = Arc<Option<Payload>>;
+static PINS: Mutex<Vec<Pin>> = Mutex::new(Vec::new());
+
+fn pin(payload: Payload) -> Pin {
+    if let Some(mut slot) = PINS.try_lock().ok().and_then(|mut pool| pool.pop()) {
+        *Arc::get_mut(&mut slot).unwrap() = Some(payload);
+        slot
+    } else {
+        Arc::new(Some(payload))
+    }
+}
+
+pub(super) fn unpin(mut slot: Pin) {
+    if let Some(value) = Arc::get_mut(&mut slot) {
+        drop(value.take());
+        if let Ok(mut pool) = PINS.try_lock()
+            && pool.len() < 1024
+        {
+            pool.push(slot);
+        }
+    }
+}
+
 pub struct Item {
-    pub payload: Arc<Payload>,
+    pub payload: Pin,
     cost: u64,
     edges: Vec<(u64, u64)>,
 }
@@ -1477,7 +1503,7 @@ impl State {
                 _ => c"resource ownership is too deep",
             })?;
         Ok(Item {
-            payload: Arc::new(Payload::new(offer.data, release)),
+            payload: pin(Payload::new(offer.data, release)),
             cost: offer.cost,
             edges,
         })

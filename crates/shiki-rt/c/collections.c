@@ -2039,6 +2039,49 @@ static int hex_result(Frame *f, Slot a, int decode, Slot *out) {
 }
 #endif
 
+// Claim room for a complete dense append. Only the published length
+// participates in branch detection, never the spare capacity.
+// Keep the original single call site inline in programs without packets.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline Header *reserve_octets(Frame *f, Slot a, size_t used, size_t total,
+                                     size_t minimum, Slot *out) {
+  Header *h = a.owner;
+  // Reserve only the unpublished suffix. A branch from a previously
+  // extended prefix detaches, even when it has the same capacity.
+  int reuse = h && a.ptr == h->fields && total <= buffer(h)->capacity;
+  if (reuse) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+    reuse = (size_t)_InterlockedCompareExchange64((volatile __int64 *)&buffer(h)->text_len, total, used) == used;
+#elif defined(SHIKI_PARALLEL)
+    size_t expected = used;
+    reuse = __atomic_compare_exchange_n(&buffer(h)->text_len, &expected, total, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#else
+    reuse = buffer(h)->text_len == used;
+    if (reuse) buffer(h)->text_len = total;
+#endif
+  }
+  if (reuse) {
+    *out = retain(f, a);
+  } else {
+    size_t cap = used < 8 ? 16 : used * 2;
+    if (cap < total) cap = total;
+    if (cap < minimum) cap = minimum;
+    // Only [0, total) is published, after writing both parts.
+    h = allocate_lanes(f, cap, 1);
+    if (!h) return NULL;
+    buffer(h)->text_len = total;
+    if (f->counts && a.owner && !unique(a.owner)) cow(f->counts, used);
+    if (used) rt_copy(f->counts, h->fields, a.ptr, used);
+    *out = (Slot){0};
+    out->kind = OCTETS;
+    out->owner = h;
+    out->ptr = h->fields;
+  }
+  return h;
+}
+
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // Static traps have no operands or result and also serve frameless calls.
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
@@ -2229,37 +2272,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     size_t used = (size_t)y, add = op == 114 ? 1 : c.u.len;
     if (add > INT32_MAX || used > INT32_MAX - add) goto oom;
     size_t total = used + add;
-    h = a.owner;
-    // Reserve only the unpublished suffix. A branch from a previously
-    // extended prefix detaches, even when it has the same capacity.
-    int reuse = h && a.ptr == h->fields && total <= buffer(h)->capacity;
-    if (reuse) {
-#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-      reuse = (size_t)_InterlockedCompareExchange64((volatile __int64 *)&buffer(h)->text_len, total, used) == used;
-#elif defined(SHIKI_PARALLEL)
-      size_t expected = used;
-      reuse = __atomic_compare_exchange_n(&buffer(h)->text_len, &expected, total, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-#else
-      reuse = buffer(h)->text_len == used;
-      if (reuse) buffer(h)->text_len = total;
-#endif
-    }
-    if (reuse) {
-      *out = retain(f, a);
-    } else {
-      size_t cap = used < 8 ? 16 : used * 2;
-      if (cap < total) cap = total;
-      // Only [0, total) is published, after writing both parts.
-      h = allocate_lanes(f, cap, 1);
-      if (!h) goto oom;
-      buffer(h)->text_len = total;
-      if (f->counts && a.owner && !unique(a.owner)) cow(f->counts, used);
-      if (used) rt_copy(f->counts, h->fields, a.ptr, used);
-      *out = zero;
-      out->kind = OCTETS;
-      out->owner = h;
-      out->ptr = h->fields;
-    }
+    h = reserve_octets(f, a, used, total, total, out);
+    if (!h) goto oom;
     unsigned char *dst = (unsigned char *)h->fields + used;
     if (op == 114) *dst = (unsigned char)c.word;
     else if (add) rt_move(f->counts, dst, c.ptr, add);

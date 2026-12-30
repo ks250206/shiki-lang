@@ -262,6 +262,23 @@ impl Runtime {
     }
 }
 impl<M: Module> Body<'_, '_, M> {
+    fn count(&mut self, counts: Value, offset: usize, amount: i64) {
+        if !self.rt.instrument {
+            return;
+        }
+        let b = &mut self.b;
+        let add = b.create_block();
+        let done = b.create_block();
+        b.ins().brif(counts, add, &[], done, &[]);
+        b.switch_to_block(add);
+        let flags = MemFlagsData::new();
+        let value = b.ins().load(I64, flags, counts, offset as i32);
+        let next = b.ins().iadd_imm_s(value, amount);
+        b.ins().store(flags, next, counts, offset as i32);
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
+    }
+
     // Only an AOT root without polling obligations publishes a nonzero
     // limit. The slow path also owns JIT callers and interrupted tasks.
     fn fast_entry(&mut self) -> (Value, Value) {
@@ -516,20 +533,7 @@ impl<M: Module> Slots<'_, '_, M> {
     // No added CLIF instructions in a timing build. Even instrumented
     // objects may be invoked with a null pointer (including by the JIT).
     fn count(&mut self, offset: usize, amount: i64) {
-        if !self.body.rt.instrument {
-            return;
-        }
-        let b = &mut self.body.b;
-        let add = b.create_block();
-        let done = b.create_block();
-        b.ins().brif(self.counts, add, &[], done, &[]);
-        b.switch_to_block(add);
-        let flags = MemFlagsData::new();
-        let value = b.ins().load(I64, flags, self.counts, offset as i32);
-        let next = b.ins().iadd_imm_s(value, amount);
-        b.ins().store(flags, next, self.counts, offset as i32);
-        b.ins().jump(done, &[]);
-        b.switch_to_block(done);
+        self.body.count(self.counts, offset, amount);
     }
 
     /// Evaluate the entry test of each `NativeCallCheck` once per activation,
@@ -1780,12 +1784,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rt.direct[n].clone()
     };
     let mut regs = scalar::registers(&mut b, plan);
-    let leaf = direct.is_none()
+    let indirect = direct.is_none()
         && (indirect_entry || rt.indirect_only[n])
         && rt.tracked.is_empty()
         && !rt.adapters.contains_key(&n)
-        && plan.rc_elision
-        && indirect::leaf(f, plan, &regs);
+        && plan.rc_elision;
+    let leaf = indirect && indirect::leaf(f, plan, &regs);
     let frameless = direct.is_some() || leaf;
     let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
     let mut returns = vec![];
@@ -2140,6 +2144,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &params.iter().map(|&v| map.slot(v).0).collect::<Vec<_>>(),
             &borrows,
         )?;
+        if indirect && let Some(cell) = indirect::cell_leaf(p, f, &regs) {
+            body.cell_entry(cell, parent, call, counts, previous);
+        }
         let local = body
             .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
             .unwrap();
@@ -2906,9 +2913,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 // Evidence pins the clause until action 2 restores the scope.
                 // As with dyn dispatch, a framed callee still has to opt in.
                 let moves: Vec<u8> = if scope.is_some() {
-                    let mut moves = vec![0; args.len()];
-                    moves[0] = 2;
-                    moves
+                    // The caller keeps every perform operand alive across
+                    // the call. Escaping parameters still retain on entry.
+                    vec![2; args.len()]
                 } else {
                     args.iter()
                         .enumerate()

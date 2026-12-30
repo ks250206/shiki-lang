@@ -161,9 +161,9 @@ unsafe fn offer(item: *const ItemArg) -> Option<Offer> {
     })
 }
 
-fn view(payload: Arc<Payload>) -> View {
+fn view(payload: Arc<Option<Payload>>) -> View {
     View {
-        data: payload.data,
+        data: payload.as_ref().as_ref().unwrap().data,
         pin: Arc::into_raw(payload).cast_mut().cast(),
     }
 }
@@ -178,7 +178,7 @@ const EMPTY: View = View {
 ///
 /// # Safety
 /// `out` is null or valid for one write.
-unsafe fn hand(out: *mut View, payload: Option<Arc<Payload>>) {
+unsafe fn hand(out: *mut View, payload: Option<Arc<Option<Payload>>>) {
     if !out.is_null() {
         // SAFETY: by this function's contract.
         unsafe { out.write(payload.map_or(EMPTY, view)) }
@@ -540,7 +540,12 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
         let Some(handles) = (unsafe { lent(handles, count) }) else {
             return ARGUMENT;
         };
-        let handles = handles.to_vec();
+        // Keep the snapshot independent of the caller across callbacks and
+        // output writes. A select has at most 32 inputs, usually just one.
+        let mut snapshot = [0; 32];
+        let channels = &mut snapshot[..handles.len()];
+        channels.copy_from_slice(handles);
+        let handles = &*channels;
         let start = start.rem_euclid(count as i64) as usize;
         let result = attempt(task, wait, |state| {
             // A task that is told to stop would lose the message. It resumes
@@ -548,7 +553,7 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
             if wait != 0 && state.cancelled(task) {
                 return Ok((BUSY, 0, None));
             }
-            if let Some((from, item)) = state.given(task, &handles) {
+            if let Some((from, item)) = state.given(task, handles) {
                 let mut order = (0..handles.len()).map(|n| (start + n) % handles.len());
                 let i = order.find(|&i| handles[i] == from).unwrap_or(0);
                 return Ok((OK, i, Some(item.payload)));
@@ -574,7 +579,7 @@ pub unsafe extern "C" fn shiki_host_v2_channel_recv(
                 }
             }
             if wait != 0 {
-                state.park(task, &handles)?;
+                state.park(task, handles)?;
             }
             Ok((BUSY, 0, None))
         });
@@ -894,8 +899,8 @@ pub unsafe extern "C" fn shiki_host_v2_receiver_recv(
 pub unsafe extern "C" fn shiki_host_v2_item_drop(pin: *mut c_void) {
     if !pin.is_null() {
         // SAFETY: by this function's contract, `view` leaked this reference.
-        let payload = unsafe { Arc::from_raw(pin.cast_const().cast::<Payload>()) };
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+        let payload = unsafe { Arc::from_raw(pin.cast_const().cast::<Option<Payload>>()) };
+        let _ = catch_unwind(AssertUnwindSafe(|| exec::unpin(payload)));
     }
 }
 

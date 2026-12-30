@@ -975,25 +975,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let slow = b.create_block();
         let done = b.create_block();
         let status = b.append_block_param(done, I32);
-        // Even though Cell is !Send, use the runtime lock for task
-        // programs once workers exist. Never race a whole-Slot take.
-        if let Some(flag) = self.body.rt.worker_flag {
-            let global = self.body.m.declare_data_in_func(flag, b.func);
-            let addr = b.ins().symbol_value(I64, global);
-            let started = b.ins().atomic_load(I32, flags, addr);
-            let serial = b.create_block();
-            b.ins().brif(started, slow, &[], serial, &[]);
-            b.switch_to_block(serial);
-        }
         let owner = self.load(cell, OWNER, I64);
+        let field = self.body.scalar_cell_field(owner, slow);
         let b = &mut self.body.b;
-        // A failed update leaves the field empty. Only the runtime can
-        // diagnose a read or restore the entire Slot on a subsequent set.
-        let empty = b.ins().load(I32, flags, owner, shiki_rt::layout::H_TAG);
-        let ready = b.create_block();
-        b.ins().brif(empty, slow, &[], ready, &[]);
-        b.switch_to_block(ready);
-        let field = b.ins().load(I64, flags, owner, FIELDS);
         let word = if op == 256 {
             b.ins().load(I64, flags, field, 0)
         } else {
@@ -1849,4 +1833,29 @@ fn canonical_nan(b: &mut FunctionBuilder<'_>, value: Value) -> Value {
     let nan = b.ins().fcmp(FloatCC::Unordered, value, value);
     let canon = b.ins().f64const(Ieee64::with_bits(0x7ff8_0000_0000_0000));
     b.ins().select(nan, canon, value)
+}
+
+impl<M: Module> Body<'_, '_, M> {
+    pub(super) fn scalar_cell_field(&mut self, owner: Value, slow: Block) -> Value {
+        let flags = MemFlagsData::trusted();
+        let b = &mut self.b;
+        // Even though Cell is !Send, use the runtime lock for task
+        // programs once workers exist. Never race a whole-Slot take.
+        if let Some(flag) = self.rt.worker_flag {
+            let global = self.m.declare_data_in_func(flag, b.func);
+            let addr = b.ins().symbol_value(I64, global);
+            let started = b.ins().atomic_load(I32, flags, addr);
+            let serial = b.create_block();
+            b.ins().brif(started, slow, &[], serial, &[]);
+            b.switch_to_block(serial);
+        }
+        let b = &mut self.b;
+        // A failed update leaves the field empty. Only the runtime can
+        // diagnose a read or restore the entire Slot on a subsequent set.
+        let empty = b.ins().load(I32, flags, owner, shiki_rt::layout::H_TAG);
+        let ready = b.create_block();
+        b.ins().brif(empty, slow, &[], ready, &[]);
+        b.switch_to_block(ready);
+        b.ins().load(I64, flags, owner, FIELDS)
+    }
 }

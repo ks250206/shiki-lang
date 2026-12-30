@@ -936,3 +936,41 @@ fn compiler_host_builds_with_bootstrap_numbers() {
         .unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
 }
+
+#[test]
+fn dense_science_fields_and_crc_match_the_interpreter() {
+    compare_programs(&[
+        (
+            "packets",
+            r#"import std.tiff
+import std.netcdf as nc
+fn main() -> Result[Unit, String] effects { Console } {
+  let samples = [-4.25, 0.0, 8.5, 1.75]
+  let page = tiff.image(2, 2, 1, 64, tiff.Float, samples)?
+  let pages = tiff.decode(tiff.encode([page], tiff.Uncompressed, tiff.BigEndian)?)?
+  println(pages[0].data)
+  let ds = nc.dataset().with_dimension("x", 2).with_dimension("y", 2)
+    .with_variable(nc.variable("one", nc.NcDouble, ["x", "y"], samples))
+    .with_variable(nc.variable("two", nc.NcDouble, ["y"], [0.125, -7.5]))
+  let result = nc.decode(nc.encode(ds)?)?
+  for v in result.variables { println((v.name, v.shape, v.values, v.dimensions)) }
+  Ok(())
+}
+"#,
+        ),
+        (
+            "crc",
+            r#"import std.hash
+fn main() effects { Console } {
+  println(hash.crc32([]))
+  println(hash.crc32([255]))
+  println(hash.crc32([49,50,51,52,53,54,55,56,57]))
+  println(hash.crc32([0,128,255,13,10,1,0]))
+  println(hash.crc32(Array.filled(655360, 165)))
+  println(hash.crc32([-1]))
+  println(hash.crc32([0,256]))
+}
+"#,
+        ),
+    ]);
+}

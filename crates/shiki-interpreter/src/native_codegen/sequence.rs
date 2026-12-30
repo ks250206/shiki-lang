@@ -23,6 +23,7 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("FFT", 0x110c..=0x110f),
         ("SORT_BY", 0x1110..=0x1110),
         ("PAR_CALLBACK", 0x1111..=0x1112),
+        ("CRC32", 0x111b..=0x111b),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -45,6 +46,16 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
     }
 
     let params = s.params.iter().map(|v| &v.ty).collect::<Vec<_>>();
+    if option_repr
+        && s.item.name == "std.hash::native_crc32"
+        && s.effects == ir::Effects::default()
+        && matches!(params.as_slice(), [IrTy::Array(e)] if **e == IrTy::Int)
+        && let IrTy::Adt(id, args) = &s.result
+        && abi::is_builtin_result_adt(&p.adts[id.0])
+        && args.as_slice() == [IrTy::Int, IrTy::String]
+    {
+        return Some(0x111b);
+    }
     if option_repr && let Some(name) = s.item.name.strip_prefix("std.regex::") {
         use IrTy::{Adt, Array, Bool, String};
         let Adt(id, args) = &s.result else {
@@ -72,15 +83,29 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
     // These private helpers have ordinary portable bodies. Match their
     // full signatures before selecting the provider-only packed kernel.
     if let Some(name) = s.item.name.strip_prefix("std.science::") {
-        use IrTy::{Array, F64, Int};
-        let Array(result) = &s.result else {
+        use super::columnar::record;
+        use IrTy::{Array, F64, Int, Octets};
+        if s.effects != ir::Effects::default() {
             return None;
-        };
-        return match (name, params.as_slice(), &**result) {
-            ("pack_ints", [Array(e)], Int) if **e == Int => Some(0x1113),
-            ("pack_floats", [Array(e)], Int) if **e == F64 => Some(0x1114),
-            ("unpack_ints", [Array(e), Int, Int], Int) if **e == Int => Some(0x1115),
-            ("unpack_floats", [Array(e), Int, Int], F64) if **e == Int => Some(0x1116),
+        }
+        return match (params.as_slice(), &s.result) {
+            ([buf, Array(e)], out)
+                if *buf == out
+                    && matches!(record(p, buf, "std.octets::ByteBuf"), Some([raw, used]) if raw.ty == Octets && used.ty == Int) =>
+            {
+                match (name, &**e) {
+                    ("pack_ints", Int) => Some(0x1113),
+                    ("pack_floats", F64) => Some(0x1114),
+                    _ => None,
+                }
+            }
+            ([bytes, Int, Int], Array(e)) if matches!(record(p, bytes, "std.octets::Bytes"), Some([raw]) if raw.ty == Octets) => {
+                match (name, &**e) {
+                    ("unpack_ints", Int) => Some(0x1115),
+                    ("unpack_floats", F64) => Some(0x1116),
+                    _ => None,
+                }
+            }
             _ => None,
         };
     }

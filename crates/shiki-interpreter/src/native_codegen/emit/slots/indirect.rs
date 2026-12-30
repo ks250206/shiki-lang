@@ -68,16 +68,115 @@ pub(super) fn leaf(
     })
 }
 
-impl<M: Module> Slots<'_, '_, M> {
+// Only an exact capture followed by a scalar Cell read or write. No
+// cleanup, argument ownership, forwarding or further effects may escape.
+pub(super) struct CellLeaf {
+    capture: usize,
+    store: bool,
+    kind: i64,
+}
+
+pub(super) fn cell_leaf(
+    p: &Program<Function>,
+    f: &Function,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+) -> Option<CellLeaf> {
+    let [block] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [capture, perform] = block.instructions.as_slice() else {
+        return None;
+    };
+    let Op::Capture(env, field) = capture.op else {
+        return None;
+    };
+    let Op::Perform(id, args) = &perform.op else {
+        return None;
+    };
+    if f.lifted != Some(LiftedKind::Lambda)
+        || block.unwind.is_some()
+        || block.params.first()?.id != env
+        || args.first() != Some(&capture.result.id)
+        || !matches!(block.terminator.as_ref()?.kind, Exit::Return(v) if v == perform.result.id)
+    {
+        return None;
+    }
+    let (payload, store) = match (
+        p.operations[id.0].item.name.as_str(),
+        args.as_slice(),
+        block.params.as_slice(),
+    ) {
+        ("$cell.get", [_], [_]) => (perform.result.id, false),
+        ("$cell.set", [_, v], [_, param]) if *v == param.id => (*v, true),
+        _ => return None,
+    };
+    matches!(regs.get(&payload)?.kind, 1 | 2 | 35 | 79).then_some(CellLeaf {
+        capture: field.0,
+        store,
+        kind: regs.get(&perform.result.id)?.kind,
+    })
+}
+
+impl<M: Module> Body<'_, '_, M> {
     // Site layout is shared with Body::site and checked in memory.c.
     fn caller_slot(&mut self, parent: Value, call: Value, offset: i32) -> Value {
-        let b = &mut self.body.b;
+        let b = &mut self.b;
         let id = b.ins().uload32(MemFlagsData::new(), call, offset);
         let delta = b.ins().imul_imm_s(id, i64::from(STRIDE));
         let slots = b.ins().iadd_imm_s(parent, i64::from(SLOTS));
         b.ins().iadd(slots, delta)
     }
 
+    // The caller pins the closure. Keep the ordinary logical entry and
+    // leave checks, and fall through to the framed body when the runtime
+    // must lock the Cell or diagnose a failed update at its original span.
+    pub(super) fn cell_entry(
+        &mut self,
+        cell: CellLeaf,
+        parent: Value,
+        call: Value,
+        counts: Value,
+        previous: Value,
+    ) {
+        let flags = MemFlagsData::new();
+        let slow = self.b.create_block();
+        let closure = self.caller_slot(parent, call, 28);
+        let fields = self.b.ins().load(I64, flags, closure, scalar::PTR);
+        let offset = cell.capture as i64 * i64::from(STRIDE) + i64::from(scalar::OWNER);
+        let addr = self.b.ins().iadd_imm_s(fields, offset);
+        let owner = self.b.ins().load(I64, flags, addr, 0);
+        let field = self.scalar_cell_field(owner, slow);
+        let zero = self.b.ins().iconst(I64, 0);
+        let word = if cell.store {
+            let arg = self.caller_slot(parent, call, 32);
+            let value = self.b.ins().load(I64, flags, arg, 0);
+            self.b.ins().store(flags, value, field, 0);
+            zero
+        } else {
+            self.b.ins().load(I64, flags, field, 0)
+        };
+        let out = self.caller_slot(parent, call, 20);
+        for off in [
+            scalar::KIND,
+            scalar::INNER,
+            scalar::OWNER,
+            scalar::PTR,
+            scalar::LEN,
+        ] {
+            self.b.ins().store(flags, zero, out, off);
+        }
+        let kind = self.b.ins().iconst(I32, cell.kind);
+        self.b.ins().store(flags, word, out, 0);
+        self.b.ins().store(flags, kind, out, scalar::KIND);
+        self.count(counts, std::mem::offset_of!(Counts, frameless_count), 1);
+        self.leave_frame(previous);
+        let ok = self.number(0);
+        self.b.ins().return_(&[ok]);
+        self.b.switch_to_block(slow);
+    }
+}
+
+impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn indirect_entry(
         &mut self,
         parent: Value,
@@ -86,7 +185,7 @@ impl<M: Module> Slots<'_, '_, M> {
         dyn_method: bool,
     ) {
         for (i, &id) in params.iter().enumerate() {
-            let mut at = self.caller_slot(parent, call, 28 + 4 * i as i32);
+            let mut at = self.body.caller_slot(parent, call, 28 + 4 * i as i32);
             let flags = MemFlagsData::new();
             if i == 0 {
                 if dyn_method {
@@ -135,7 +234,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn indirect_return(&mut self, parent: Value, call: Value, id: ValueId) {
-        let at = self.caller_slot(parent, call, 20);
+        let at = self.body.caller_slot(parent, call, 20);
         self.store_scalar(at, id);
     }
 }

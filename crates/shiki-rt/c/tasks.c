@@ -87,7 +87,49 @@ static int counting;
 static LOCK residual_lock = LOCK_INIT;
 static Counts residual;
 
+// Only channel items have a single receiver. Keep their empty boxes
+// local to the poll that drops the last pin. A sent box is an independent
+// allocation and can outlive both its sender and the releasing worker.
+// Watch, broadcast and gate payloads can have concurrent readers.
+typedef struct { Slot value; int recycle; } ShikiScalarBox;
+enum { SCALAR_SLOTS = 64 };
+static SHIKI_TLS Slot *scalar_free;
+static SHIKI_TLS size_t scalar_count;
+
+static Slot *scalar_box(void) {
+    Slot *box = scalar_free;
+    if (box) {
+        scalar_free = (Slot *)box->ptr;
+        --scalar_count;
+    }
+    return box;
+}
+
+static void scalar_clear(void) {
+    while (scalar_free) free(scalar_box());
+}
+
+// Host v2 only copies the opaque data token. Malloc returns aligned boxes,
+// so an odd, non-null token can carry a signed 32-bit Int without a box.
+// Bias before shifting to avoid signed overflow and implementation-defined
+// sign extension. Never dereference an immediate.
+static int message_immediate(const void *data) { return (uintptr_t)data & 1; }
+
+// Called only on a rejected offer or after the host drops its last pin.
+static int scalar_return(void *data) {
+    if (message_immediate(data)) return 1;
+    if (!current || !((ShikiScalarBox *)data)->recycle) return 0;
+    Slot *box = data;
+    assert(!box->owner);
+    if (scalar_count == SCALAR_SLOTS) free(scalar_box());
+    box->ptr = scalar_free;
+    scalar_free = box;
+    ++scalar_count;
+    return 1;
+}
+
 static void task_release(void *data) {
+    if (scalar_return(data)) return;
     Counts counts = {0};
     Frame frame = {.counts = counting ? &counts : NULL};
     release(&frame, data);
@@ -355,6 +397,9 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     }
     merge_counts(&t->counts, &counts);
     *wake = t->wake;
+    // Nested polls share this thread. Drain only the idle boxes when
+    // control returns to the executor, including on cancellation.
+    if (!outer) scalar_clear();
     current = outer;
     pending = outer_trap;
     failed = outer_failed;
@@ -406,6 +451,7 @@ static void task_finish(Counts *counts) {
         free(poll_chunks);
         poll_chunks = next;
     }
+    scalar_clear();
     root_task = (Task){0};
     current = NULL;
     if (!counts) return;
@@ -549,19 +595,38 @@ static int message_measure(Counts *counts, Slot value, Message *m) {
 }
 
 // Returns 0 when memory is exhausted. `m->error` refuses the value.
-static int message_make(Frame *f, Slot value, Message *m) {
+static int message_build(Frame *f, Slot value, Message *m, int recycle) {
     *m = (Message){0};
-    if (!message_measure(f->counts, value, m)) { free(m->edges); return 0; }
-    Slot *box = malloc(sizeof(*box));
-    if (!box) { free(m->edges); return 0; }
+    Slot *box = NULL;
+    // An ownerless text, inline option or closure is not a scalar. Preserve
+    // its ordinary variable cost, projection and transfer checks.
+    if (!value.owner && (value.kind == INTEGER || value.kind == BOOLEAN ||
+        value.kind == FLOAT64 || value.kind == FLOAT32 || value.kind == CHARACTER ||
+        value.kind == UNIT)) {
+        m->item.cost = 8; // One word in message_measure, no handle edges.
+        if (recycle) box = scalar_box();
+    } else {
+        recycle = 0;
+        if (!message_measure(f->counts, value, m)) { free(m->edges); return 0; }
+    }
+    if (!box) {
+        ShikiScalarBox *fresh = malloc(sizeof(*fresh));
+        if (!fresh) { free(m->edges); return 0; }
+        fresh->recycle = recycle;
+        box = &fresh->value;
+    }
     *box = retain(f, value);
     m->item.data = box;
     return 1;
 }
 
+static int message_make(Frame *f, Slot value, Message *m) {
+    return message_build(f, value, m, 1);
+}
+
 static void message_done(Frame *f, Message *m, int accepted) {
     free(m->edges);
-    if (!accepted) {
+    if (!accepted && !scalar_return(m->item.data)) {
         release(f, m->item.data);
         free(m->item.data);
     }
@@ -569,7 +634,10 @@ static void message_done(Frame *f, Message *m, int accepted) {
 
 static void task_view(Frame *f, Task *t, ShikiHostV2View view) {
     release(f, &t->payload);
-    if (view.data) t->payload = retain(f, *(Slot *)view.data);
+    if (message_immediate(view.data)) {
+        int64_t value = (int64_t)((uintptr_t)view.data >> 1) + INT32_MIN;
+        t->payload = (Slot){.kind = INTEGER, .word = value};
+    } else t->payload = retain(f, *(Slot *)view.data);
     shiki_host_v2_item_drop(view.pin);
 }
 
@@ -822,7 +890,11 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         if (t->offered && s->imm == CHANNEL_SEND) {
             status = shiki_host_v2_channel_send(t->id, handle, NULL, 1, &error);
         } else {
-            if (!message_make(f, b, &m)) goto oom;
+            if (sizeof(uintptr_t) >= 8 && b.kind == INTEGER && !b.owner &&
+                b.word >= INT32_MIN && b.word <= INT32_MAX) {
+                uintptr_t bits = (uintptr_t)(b.word - INT32_MIN);
+                m = (Message){.item = {.data = (void *)((bits << 1) | 1), .cost = 8}};
+            } else if (!message_make(f, b, &m)) goto oom;
             error = m.error;
             if (!error) status = shiki_host_v2_channel_send(t->id, handle, &m.item, s->imm == CHANNEL_SEND, &error);
             message_done(f, &m, !error && (!status || status == SHIKI_HOST_V2_OFFERED));
@@ -869,7 +941,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         status = shiki_host_v2_close(handle);
         break;
     case WATCH_NEW:
-        if (!message_make(f, a, &m)) goto oom;
+        if (!message_build(f, a, &m, 0)) goto oom;
         error = m.error;
         if (!error) status = shiki_host_v2_topic_new(1, 1, &m.item, &made, &error);
         message_done(f, &m, !error && !status);
@@ -885,7 +957,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         break;
     case WATCH_SEND:
     case BROADCAST_SEND:
-        if (!message_make(f, b, &m)) goto oom;
+        if (!message_build(f, b, &m, 0)) goto oom;
         error = m.error;
         if (!error) status = shiki_host_v2_topic_send(handle, &m.item, &t->number, &error);
         message_done(f, &m, !error && !status);
@@ -911,7 +983,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         break;
     case MUTEX_NEW:
         if (s->n) {
-            if (!message_make(f, a, &m)) goto oom;
+            if (!message_build(f, a, &m, 0)) goto oom;
             error = m.error;
             if (!error) status = shiki_host_v2_gate_new(1, &m.item, &made, &error);
             message_done(f, &m, !error && !status);
@@ -922,7 +994,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         status = shiki_host_v2_gate_read(handle, &view);
         break;
     case MUTEX_WRITE:
-        if (!message_make(f, b, &m)) goto oom;
+        if (!message_build(f, b, &m, 0)) goto oom;
         error = m.error;
         if (!error) status = shiki_host_v2_gate_write(handle, &m.item, &error);
         message_done(f, &m, !error && !status);
