@@ -424,6 +424,9 @@ fn invoke_subprocess_raw(
         .env_remove("SHIKI_STAGE2_BIN")
         .env_remove("SHIKI_FRONTEND")
         .env("SHIKI_STAGE2_HANDOFF", &marker);
+    if crate::incremental::disabled_for_children() {
+        cmd.env("SHIKI_NO_CACHE", "1");
+    }
     let output = cmd
         .output()
         .map_err(|e| QueryError::Transport(format!("cannot start Stage 2 {command}: {e}")))?;

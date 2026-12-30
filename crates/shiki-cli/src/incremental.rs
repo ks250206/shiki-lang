@@ -18,6 +18,7 @@ pub mod report;
 
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
 
 pub fn takes_value(flag: &str) -> bool {
     matches!(
@@ -59,6 +60,19 @@ pub fn disabled() -> bool {
     DISABLED.load(Ordering::Relaxed) || env::var("SHIKI_NO_CACHE").as_deref() == Ok("1")
 }
 
+/// The language server looks at projects without changing anything on disk, so
+/// it reads the build caches but neither creates nor writes them. Keys keep
+/// working: the server compares them in memory.
+pub fn read_only() -> bool {
+    READ_ONLY.load(Ordering::Relaxed)
+}
+
+/// Whether a compiler in a child process must run without a cache. It cannot
+/// see the flags of this process, and `SHIKI_NO_CACHE` works in every version.
+pub fn disabled_for_children() -> bool {
+    disabled() || read_only()
+}
+
 // Called once at startup, before selecting an embedded or external driver.
 // Never inspect program arguments beyond "--".
 pub fn options(args: &mut Vec<String>) {
@@ -67,6 +81,9 @@ pub fn options(args: &mut Vec<String>) {
         Some("check" | "build" | "test" | "run" | "lsp" | "bench")
     ) {
         return;
+    }
+    if args[0] == "lsp" {
+        READ_ONLY.store(true, Ordering::Relaxed);
     }
     let mut report = None;
     let mut i = 1;
@@ -388,6 +405,9 @@ pub fn save(key: &str, data: &str) -> Option<()> {
 }
 
 fn save_to(path: &Path, key: &str, data: &str) -> Option<()> {
+    if read_only() {
+        return None;
+    }
     let mut file = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
     file.write_all(&checksum(key, data.as_bytes())).ok()?;
     file.write_all(data.as_bytes()).ok()?;
@@ -721,6 +741,63 @@ mod tests {
         for (i, x) in digests.iter().enumerate() {
             assert!(digests[..i].iter().all(|y| x != y), "{i}");
         }
+    }
+
+    // The mode is global and the cache directory comes from the environment, so
+    // the assertions run in a child process.
+    #[test]
+    fn the_language_server_reads_the_cache_but_never_writes_it() {
+        const CHILD: &str = "SHIKI_TEST_READ_ONLY_CACHE";
+        let Some(base) = env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap().join("cache");
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "incremental::tests::the_language_server_reads_the_cache_but_never_writes_it",
+                ])
+                .env(CHILD, &base)
+                .env("SHIKI_CACHE_DIR", &base)
+                .env_remove("SHIKI_NO_CACHE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("compiler");
+        fs::write(&exe, b"compiler").unwrap();
+        settle();
+        options(&mut vec!["lsp".into(), "--stdio".into()]);
+        assert!(read_only() && disabled_for_children() && !disabled());
+
+        // Without a cache, the server gets its keys but creates no directory.
+        let name = key(&["editor"]).unwrap();
+        assert_eq!(root(), None);
+        assert_eq!(save(&name, "data"), None);
+        assert_eq!(request(&["put", &name, "data"]), "");
+        assert!(!base.exists());
+
+        // Other commands create it. The server still adds nothing to it, not
+        // even the digest of a settled binary, which they would remember.
+        READ_ONLY.store(false, Ordering::Relaxed);
+        let cache = root().unwrap();
+        READ_ONLY.store(true, Ordering::Relaxed);
+        assert_eq!(root().as_ref(), Some(&cache));
+        assert_eq!(digest(&exe, Some(&cache)), sha256(b"compiler"));
+        assert_eq!(save(&name, "data"), None);
+        assert_eq!(entries(&cache), [] as [PathBuf; 0]);
+
+        // It uses the entries that they saved.
+        READ_ONLY.store(false, Ordering::Relaxed);
+        assert_eq!(digest(&exe, Some(&cache)), sha256(b"compiler"));
+        let planted = plant(&cache);
+        save(&name, "data").unwrap();
+        READ_ONLY.store(true, Ordering::Relaxed);
+        assert_eq!(digest(&exe, Some(&cache)), Some(planted));
+        assert_eq!(read(&name).as_deref(), Some("data"));
+        assert_eq!(entries(&cache).len(), 2);
+        assert_eq!(entries(&base), [cache]);
     }
 
     // The cache directory comes from the environment, so the assertions run

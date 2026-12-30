@@ -78,17 +78,24 @@ pub fn resolved_base_dir() -> Option<PathBuf> {
     base.is_absolute().then_some(base)
 }
 
+/// A private directory of the build cache. The language server only finds
+/// existing ones. All other commands create it if necessary.
 pub(crate) fn directory(name: &str) -> Option<PathBuf> {
     if crate::incremental::disabled() {
         return None;
     }
+    let create = !crate::incremental::read_only();
     let base = resolved_base_dir()?;
-    create_private(&base)?;
+    if create {
+        create_private(&base)?;
+    }
     let root = base.join(name);
     if !private(&base) {
         return None;
     }
-    create_private(&root)?;
+    if create {
+        create_private(&root)?;
+    }
     if !private(&root) {
         return None;
     }
@@ -232,6 +239,10 @@ fn publish(path: &Path, obj: &Path) -> io::Result<()> {
 /// A per-key lock coalesces concurrent misses and protects corruption repair.
 pub fn compile(command: &mut Command, dir: &Path) -> io::Result<Option<Output>> {
     let obj = dir.join("runtime.o");
+    // Even a hit needs a lock file.
+    if crate::incremental::read_only() {
+        return command.output().map(Some);
+    }
     let Some(path) = entry(command, dir) else {
         return command.output().map(Some);
     };
