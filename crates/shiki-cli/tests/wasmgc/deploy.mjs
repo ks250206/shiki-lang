@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runBrowser } from "./launch.mjs";
 
 const dir = process.argv[2];
 // Some Windows development hosts still use Node 22 for the test runner.
@@ -90,10 +88,7 @@ async function browserTest(executable) {
   }
   // A loopback-only allowlist and a result POST keep real timers and Worker
   // scheduling intact. --dump-dom can finish before a suspended guest returns.
-  const { promise, resolve, reject } = Promise.withResolvers();
-  const requests = [];
-  const server = createServer(async (req, res) => {
-    requests.push(req.url);
+  console.log(await runBrowser([executable], join(dir, "profile"), async (req, res, resolve, reject) => {
     if (req.url === "/") {
       res.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html><body><script type="module">
         try {
@@ -113,24 +108,5 @@ async function browserTest(executable) {
       const mime = { mjs: "text/javascript", html: "text/html", json: "application/json", wasm: "application/wasm" };
       res.writeHead(200, { "Content-Type": mime[req.url.split(".").pop()] }).end(readFileSync(files.get(req.url)));
     } else res.writeHead(404).end();
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const child = spawn(executable, [
-    "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-    "--user-data-dir=" + join(dir, "profile"), "http://127.0.0.1:" + server.address().port,
-  ], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
-  let log = "";
-  child.stderr.on("data", data => { log = (log + data).slice(-2000); });
-  child.on("error", reject);
-  child.on("exit", code => reject(new Error("Browser exited " + code + "\n" + log)));
-  const timer = setTimeout(() => reject(new Error("Browser timed out: " + requests.join(" ") + "\n" + log)), 45000);
-  try {
-    console.log(await promise);
-  } finally {
-    clearTimeout(timer);
-    child.kill();
-    server.close();
-    server.closeAllConnections();
-  }
+  }));
 }

@@ -111,6 +111,22 @@ const WASM_PLOT = {
   ...partial('coordinates() による単位変換と plot.show に対応。Plot.paper は SHK-B001', 'Supports unit conversion with coordinates() and plot.show. Plot.paper reports SHK-B001.'),
   operations: { coordinates: 'full', show: 'full', paper: 'no' },
 }
+// #1040. Raster.* needs a host codec, and Cnn.batch has no Wasm lowering.
+const WASM_IMAGE = partial(
+  'PNG・JPEG の読み書き、画素の演算、5 形式の切り出し・反転・回転、タイル分割、Gray16 PNG、WebP・GIF の読み書きに対応。AVIF はヘッダーの確認のみ。CNN へ渡す nchw は SHK-B001',
+  'PNG and JPEG codecs, pixel operations, crop, flip and rotate in 5 formats, tiling, Gray16 PNG, and WebP and GIF codecs. AVIF headers only. nchw batches for CNNs report SHK-B001.',
+)
+const JS_IMAGE = {
+  ...partial(
+    'from_bytes で作る 5 形式の画像の切り出し・反転・回転、タイル分割、decode_exact・png_exact（Gray16 を含む）、WebP・GIF の読み書き、AVIF ヘッダーの確認に対応。decode_format・encode_format に JPEG を指定すると実行時に Err。rgb・decode・png・jpeg・resize・gray・convolve と CNN 用の変換は SHK-B001',
+    'Images from from_bytes: crop, flip and rotate in 5 formats, tiling, decode_exact and png_exact (including Gray16), WebP and GIF codecs, and AVIF headers. decode_format and encode_format return Err for JPEG at run time. rgb, decode, png, jpeg, resize, gray, convolve and CNN batches report SHK-B001.',
+  ),
+  operations: { crop: 'full', map_tiles: 'full', decode_exact: 'full', png_exact: 'full', decode: 'no', jpeg: 'no' },
+}
+const JS_NUMPY = {
+  ...partial('配列の演算、軸の選択、行列積、連立方程式に対応。from_image と to_image は SHK-B001', 'Array operations, axis selection, matrix products and solves. from_image and to_image report SHK-B001.'),
+  operations: { from_image: 'no', to_image: 'no' },
+}
 const JS_RANDOM_ID = full('Random.bytes による生成には random: true が必要', 'Generation with Random.bytes requires a random: true grant.')
 const WASI_SYS = {
   ...partial('Sys.platform と一時ファイルに対応。Sys.cwd とシグナルは対象外', 'Sys.platform and temp files are available. Sys.cwd and signals are out of scope.'),
@@ -233,7 +249,7 @@ const MODULE_OVERRIDES = {
   }),
   numpy: bundledPortable({
     wasm: SOLVES, wasip2: SOLVES, wasm_gc: GC_DENSE,
-    js: full('完全対応（Linear.solve / Linear.least_squares は JS linalg.mjs で実装）', 'Full support (Linear.solve / Linear.least_squares implemented in JS linalg.mjs)'),
+    js: JS_NUMPY,
   }),
   interp: bundledPortable(),
   polynomial: bundledPortable(),
@@ -289,7 +305,7 @@ const MODULE_OVERRIDES = {
 
   // Numerical fixtures exercised by the WasmGC runner (ADR 0345).
   special: purePortable({ wasm_gc: full('特殊関数に対応', 'Supports special functions') }),
-  fft: purePortable({ wasm_gc: full('実数・複素数の変換に対応', 'Supports real and complex transforms') }),
+  fft: purePortable({ wasm_gc: full('実数・複素数の変換と NDArray の 2 次元・3 次元 FFT に対応', 'Supports real and complex transforms, and 2D and 3D FFTs of an NDArray') }),
   integrate: purePortable({ wasm_gc: full('数値積分に対応', 'Supports numerical quadrature') }),
   autodiff: purePortable({ wasm_gc: full('前進モード自動微分に対応', 'Supports forward-mode differentiation') }),
 
@@ -367,7 +383,8 @@ const MODULE_OVERRIDES = {
     js: partial('一部対応（ピークフィッティング・バックグラウンド除去は動作。Plot 描画は JS 未実装）', 'Partial (peak fitting & background subtraction work; Plot rendering unsupported on JS)'),
   }),
   image: cargoFeatureModule('raster', {
-    js: no('未対応（Raster.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Raster.* / Cnn.* builtins are not lowered to JS)'),
+    js: JS_IMAGE,
+    wasm: WASM_IMAGE, wasip2: WASM_IMAGE, wasm_gc: WASM_IMAGE,
   }),
   safetensors: cargoFeatureModule('safetensors', {
     wasm: WEIGHTS, wasip2: WEIGHTS,
@@ -432,7 +449,12 @@ const MODULE_OVERRIDES = {
     playground: partial('一部対応（メモリ内 CSV 解析・生成のみ）', 'Partial (in-memory CSV parse & encode only)'),
     browser: NO_CARGO_LIB('files'),
   },
-  parquet: sciFormatModule('compress, files'),
+  parquet: sciFormatModule('compress, files', {
+    js: {
+      ...partial('一部対応（メモリ内の decode/encode は JS 全般で動作。read/write は Linux の Node.js と --policy の files 許可が必要で、macOS・Windows・ブラウザでは使えない。--pipeline core は未対応）', 'Partial (in-memory decode/encode work on every JS runtime; read/write need Node.js on Linux and a files grant in --policy, not macOS, Windows or browsers; no --pipeline core)'),
+      operations: { decode: 'full', encode: 'full' },
+    },
+  }),
   tiff: sciFormatModule('compress, files'),
   netcdf: sciFormatModule('compress, files'),
   zarr: sciFormatModule('binary, compress, files'),

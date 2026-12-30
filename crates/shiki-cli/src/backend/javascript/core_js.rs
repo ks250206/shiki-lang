@@ -1,6 +1,8 @@
 //! Verified Core to synchronous ESM (ADR 0271).
 use super::*;
-use shiki_interpreter::ir::{self, IrTy, Literal, Shape, Unsupported, ValueId, core::*};
+use shiki_interpreter::ir::{
+    self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, seq::Write,
+};
 use std::collections::HashMap;
 
 pub(super) fn generate(
@@ -199,7 +201,7 @@ pub(super) fn emit(
             p,
             f,
             types,
-            private: ir::seq::private_float_pushes(f),
+            arrays: ir::seq::array_writes(f),
         }
         .function(&mut m, id)?;
     }
@@ -255,7 +257,7 @@ struct Emitter<'a> {
     p: &'a ir::Program<Function>,
     f: &'a Function,
     types: HashMap<ValueId, &'a IrTy>,
-    private: std::collections::BTreeSet<ValueId>,
+    arrays: ir::seq::ArrayWrites,
 }
 fn v(id: ValueId) -> String {
     format!("r[{}]", id.0)
@@ -273,6 +275,10 @@ impl Emitter<'_> {
             s,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
         );
+        // An array may outlive this activation, so its tag must not lead to `r`.
+        if self.arrays.writes.values().any(|w| *w == Write::Tracked) {
+            m.line(s, "const frame={};");
+        }
         if matches!(
             item.name.as_str(),
             "std::bench::black_box" | "std.bench::black_box"
@@ -292,6 +298,13 @@ impl Emitter<'_> {
         for (n, b) in self.f.blocks.iter().enumerate() {
             let handler = b.unwind.map_or(-1, |h| h.0 as isize);
             m.line(b.span, format!("case {n}: handler={handler};"));
+            for d in b
+                .params
+                .iter()
+                .filter(|d| self.arrays.aliases.contains(&d.id))
+            {
+                m.line(b.span, format!("disown({});", v(d.id)));
+            }
             for i in &b.instructions {
                 let span = i.result.span;
                 match &i.op {
@@ -310,10 +323,19 @@ impl Emitter<'_> {
                     }
                     _ => {}
                 }
+                for x in self.arrays.shared.get(&i.result.id).into_iter().flatten() {
+                    m.line(span, format!("disown({});", v(*x)));
+                }
                 m.line(span, format!("{}={};", v(i.result.id), self.expr(i)?));
+                if self.arrays.aliases.contains(&i.result.id) {
+                    m.line(span, format!("disown({});", v(i.result.id)));
+                }
             }
             let t = b.terminator.as_ref().unwrap();
             let s = t.span;
+            for x in self.arrays.forks.get(&n).into_iter().flatten() {
+                m.line(s, format!("disown({});", v(*x)));
+            }
             match &t.kind {
                 Exit::Return(x) => m.line(s, format!("return leave(parent,{});", v(*x))),
                 Exit::Jump(e) => self.edge(m, s, e, ""),
@@ -694,7 +716,14 @@ impl Emitter<'_> {
                 source,
                 index,
                 value,
-            } => format!("replace({},{},{},{s})", v(*source), v(*index), v(*value)),
+            } => {
+                let args = format!("{},{},{},{s}", v(*source), v(*index), v(*value));
+                match self.arrays.writes.get(&i.result.id) {
+                    Some(Write::Owned) => format!("coreUpdate({args},true)"),
+                    Some(Write::Tracked) => format!("frameUpdate({args},frame)"),
+                    _ => format!("frameUpdate({args})"),
+                }
+            }
             // The private loops below own the accumulator on every iteration.
             Op::Push(x, y)
                 if matches!(t, IrTy::Array(e) if matches!(**e,IrTy::F32 | IrTy::F64))
@@ -710,10 +739,14 @@ impl Emitter<'_> {
             {
                 format!("ownedMethod(ctx,{},'push',[{}],{s})", v(*x), v(*y))
             }
-            Op::Push(x, y) if self.private.contains(x) => {
-                format!("corePush({},{},{s},true)", v(*x), v(*y))
+            Op::Push(x, y) => {
+                let args = format!("{},{},{s}", v(*x), v(*y));
+                match self.arrays.writes.get(&i.result.id) {
+                    Some(Write::Owned) => format!("corePush({args},true)"),
+                    Some(Write::Tracked) => format!("framePush({args},frame)"),
+                    _ => format!("framePush({args})"),
+                }
             }
-            Op::Push(x, y) => format!("array([...{},{}],{s})", v(*x), v(*y)),
             Op::Concat(x, y) => format!("{}+{}", v(*x), v(*y)),
             Op::Own(x) if matches!(t, IrTy::String) => v(*x),
             Op::Own(x) => format!("array([...{}],{s})", v(*x)),

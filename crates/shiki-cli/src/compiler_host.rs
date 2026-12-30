@@ -399,6 +399,34 @@ const RGB_CROP: (&str, &str) = (
     "if im.format == Rgb8 { return scaled(im, unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))?) }",
 );
 
+/// The standard module for `js` where it differs from the interpreter. There
+/// is no host JPEG codec, so `codec_support` and the explicit codec functions
+/// report that instead of failing to compile for the other formats (ADR 0467).
+pub fn js_source(key: &str) -> Option<&'static str> {
+    static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    (key == "std.image").then(|| {
+        IMAGE
+            .get_or_init(|| {
+                let edits = [
+                    (
+                        "fn has_jpeg() -> Bool { true }",
+                        "fn has_jpeg() -> Bool { false }",
+                    ),
+                    (
+                        "-> Result[Image, String] { decode(data) }\nfn write_jpeg",
+                        "-> Result[Image, String] { Err(NO_JPEG) }\nfn write_jpeg",
+                    ),
+                    (
+                        "fn write_jpeg(im: Image) -> Result[Array[Int], String] { jpeg(im) }",
+                        "fn write_jpeg(im: Image) -> Result[Array[Int], String] { Err(NO_JPEG) }",
+                    ),
+                ];
+                patched(key, "", &edits, "")
+            })
+            .as_str()
+    })
+}
+
 /// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
 /// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
 /// with the checks and errors of the interpreter; the others are as on native.

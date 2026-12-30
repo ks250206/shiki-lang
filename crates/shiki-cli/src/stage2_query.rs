@@ -9,6 +9,8 @@ use crate::compiler_host;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, fmt, fs, path::Path, process::Command};
 
+pub mod simd;
+
 pub const QUERY_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +648,21 @@ pub fn parse_analysis_response(
     validate_analysis_response(response, expected_doc_version, expected_graph_gen)
 }
 
+/// The answer to `request`, which was sent as `view` if it has one.
+fn parse_analysis_response_for(
+    raw: &str,
+    request: &AnalysisRequest,
+    view: Option<simd::View>,
+) -> Result<AnalysisResponse, QueryError> {
+    let raw = view.as_ref().map_or(raw.into(), |v| v.reply(raw));
+    let mut response =
+        parse_analysis_response(&raw, request.document_version, request.graph_generation)?;
+    if let Some(view) = view {
+        view.restore(&mut response);
+    }
+    Ok(response)
+}
+
 /// The worker envelope and the single-shot CLI share the same invariants.
 pub fn validate_analysis_response(
     response: AnalysisResponse,
@@ -722,9 +739,10 @@ pub fn query_module_info_with_binary(
 
 /// Stage 2 versioned `analysis` query via the active Stage 2 backend.
 pub fn query_analysis(request: &AnalysisRequest) -> Result<AnalysisResponse, QueryError> {
-    let input = build_analysis_input(request)?;
+    let view = simd::View::new(request);
+    let input = build_analysis_input(view.as_ref().map_or(request, simd::View::request))?;
     let raw = invoke_query("analysis", input)?;
-    parse_analysis_response(&raw, request.document_version, request.graph_generation)
+    parse_analysis_response_for(&raw, request, view)
 }
 
 /// Lint and document several modules of one request, checked once (ADR 0465).
@@ -734,12 +752,12 @@ pub fn query_views(
     request: &AnalysisRequest,
     files: &[usize],
 ) -> Result<AnalysisResponse, QueryError> {
-    let mut input = build_analysis_input(request)?;
+    let view = simd::View::new(request);
+    let mut input = build_analysis_input(view.as_ref().map_or(request, simd::View::request))?;
     let list: Vec<String> = files.iter().map(usize::to_string).collect();
     input.insert(3, format!("\0views={}", list.join(",")));
     let raw = invoke_query("analysis", input)?;
-    let response =
-        parse_analysis_response(&raw, request.document_version, request.graph_generation)?;
+    let response = parse_analysis_response_for(&raw, request, view)?;
     // A module whose result would differ on its own has no view (ADR 0465).
     let mut rest = files.iter();
     if !response
@@ -757,11 +775,12 @@ pub fn query_views(
 /// Request the lookup projection instead of lint and documentation extraction.
 /// The extra header field makes old backends reject the request by arity.
 pub fn query_lookup(request: &AnalysisRequest, name: &str) -> Result<Lookup, QueryError> {
-    let mut input = build_analysis_input(request)?;
+    let view = simd::View::new(request);
+    let mut input = build_analysis_input(view.as_ref().map_or(request, simd::View::request))?;
+    let name = view.as_ref().map_or(name.into(), |v| v.name(name));
     input.insert(3, format!("\0show={name}"));
     let raw = invoke_query("analysis", input)?;
-    let response =
-        parse_analysis_response(&raw, request.document_version, request.graph_generation)?;
+    let response = parse_analysis_response_for(&raw, request, view)?;
     if let Some(d) = response
         .diagnostics
         .into_iter()
@@ -796,9 +815,10 @@ pub fn query_analysis_with_binary(
     binary: &Path,
     request: &AnalysisRequest,
 ) -> Result<AnalysisResponse, QueryError> {
-    let input = build_analysis_input(request)?;
+    let view = simd::View::new(request);
+    let input = build_analysis_input(view.as_ref().map_or(request, simd::View::request))?;
     let raw = invoke_subprocess(binary, "analysis", &input)?;
-    parse_analysis_response(&raw, request.document_version, request.graph_generation)
+    parse_analysis_response_for(&raw, request, view)
 }
 
 /// Authoritative Stage B `requires-stage2` query over an in-memory snapshot

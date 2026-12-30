@@ -15,7 +15,7 @@
 //! is not `local` ([`local_escapes`]).
 use super::core::{self, Callee, Exit, Op};
 use super::{Adt, AdtId, IrTy, Program, Shape, Span, ValueId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A sequence operation of HIR. Operands are evaluated left to right, then
 /// the operation runs, except as noted.
@@ -516,84 +516,263 @@ pub(crate) fn last_uses(f: &core::Function) -> Vec<Vec<Vec<ValueId>>> {
         .collect()
 }
 
-/// Prove the numeric push loops that the register-based JS emitter can
-/// consume. Only fresh arrays, pushes and exclusive SSA moves produce an
-/// owner. Any retaining use (including a capture) disqualifies that value
-/// and all its subsequent moves. A push itself always produces a fresh owner.
-pub fn private_float_pushes(f: &core::Function) -> BTreeSet<ValueId> {
-    let mut pushes = BTreeSet::new();
-    if f.blocks.iter().any(|b| b.unwind.is_some())
-        || !f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-            matches!(i.op, Op::Push(..))
-                && matches!(&i.result.ty, IrTy::Array(t) if **t == IrTy::F64)
-        })
-    {
-        return pushes;
-    }
-    let live = live_in(f, |_| true);
-    let last = last_uses(f);
-    let mut shared: BTreeSet<_> = f.blocks[0].params.iter().map(|p| p.id).collect();
-    let mut moves = Vec::new();
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for (k, i) in b.instructions.iter().enumerate() {
-            match &i.op {
-                Op::Push(x, _) if matches!(&i.result.ty, IrTy::Array(t) if **t == IrTy::F64) => {
-                    if last[bi][k].contains(x) {
-                        pushes.insert(*x);
-                    } else {
-                        shared.insert(*x);
-                    }
-                }
-                op => {
-                    if !matches!(op, Op::Array(_)) {
-                        shared.insert(i.result.id);
-                    }
-                    if !matches!(op, Op::Length(_) | Op::Index(..)) {
-                        shared.extend(operands(op));
-                    }
-                }
-            }
-        }
-        let mut edge = |e: &core::Edge| {
+/// How a push or an update may write to its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    /// The source is read again later.
+    Copy,
+    /// Nothing else can hold the source, on any path.
+    Owned,
+    /// This is the last use of the source, but another holder is possible.
+    /// Write in place only if this activation still owns it at run time.
+    Tracked,
+}
+
+/// Where the register-based JS emitter can write to an array in place
+/// (#1040). An activation owns the result of a write. It loses the array at
+/// every point in `shared`, `aliases` and `forks`, before another name or
+/// holder can appear, so an owned array always has one live register.
+#[derive(Default)]
+pub struct ArrayWrites {
+    /// By the result of the push or update.
+    pub writes: BTreeMap<ValueId, Write>,
+    /// Arrays that an instruction may retain although they are used later,
+    /// by the result of the instruction.
+    pub shared: BTreeMap<ValueId, Vec<ValueId>>,
+    /// Arrays that enter the function other than as its parameters. One can
+    /// be an alias of an array that was written here.
+    pub aliases: BTreeSet<ValueId>,
+    /// Arrays that get a second live name at the exit of a block.
+    pub forks: BTreeMap<usize, Vec<ValueId>>,
+}
+
+/// Block parameters that always equal one other value. Unoptimized Core
+/// passes every mutable local through each join, changed or not.
+fn trivial_params(f: &core::Function) -> BTreeMap<ValueId, ValueId> {
+    let mut incoming: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+    let mut fixed: BTreeSet<ValueId> = f.blocks[0].params.iter().map(|d| d.id).collect();
+    for b in &f.blocks {
+        for e in b.terminator.iter().flat_map(|t| edges(&t.kind)) {
             let params = &f.blocks[e.target.0].params;
             let skip = params.len() - e.args.len();
-            shared.extend(params[..skip].iter().map(|d| d.id));
-            let mut seen = BTreeSet::new();
+            fixed.extend(params[..skip].iter().map(|d| d.id));
             for (&x, d) in e.args.iter().zip(&params[skip..]) {
-                if !seen.insert(x) || live[e.target.0].contains(&x) {
-                    shared.insert(x);
-                }
-                moves.push((x, d.id));
+                incoming.entry(d.id).or_default().push(x);
             }
-        };
-        match &b.terminator.as_ref().unwrap().kind {
-            Exit::Jump(e) | Exit::TailJump(e) => edge(e),
-            Exit::Branch { then_, else_, .. } => {
-                edge(then_);
-                edge(else_);
+        }
+    }
+    let mut same = BTreeMap::new();
+    loop {
+        let before = same.len();
+        for (&d, xs) in &incoming {
+            if fixed.contains(&d) || same.contains_key(&d) {
+                continue;
             }
-            Exit::Switch { cases, default, .. } => {
-                for c in cases {
-                    edge(&c.edge);
-                }
-                if let Some(e) = default {
-                    edge(e);
+            let mut from: Vec<_> = xs.iter().map(|&x| resolve(&same, x)).collect();
+            from.retain(|&x| x != d);
+            from.dedup();
+            if let [x] = from[..] {
+                same.insert(d, x);
+            }
+        }
+        if same.len() == before {
+            return same;
+        }
+    }
+}
+
+fn resolve(same: &BTreeMap<ValueId, ValueId>, mut x: ValueId) -> ValueId {
+    while let Some(&y) = same.get(&x) {
+        x = y;
+    }
+    x
+}
+
+fn edges(exit: &Exit) -> Vec<&core::Edge> {
+    match exit {
+        Exit::Jump(e) | Exit::TailJump(e) => vec![e],
+        Exit::Branch { then_, else_, .. } => vec![then_, else_],
+        Exit::Switch { cases, default, .. } => {
+            cases.iter().map(|c| &c.edge).chain(default).collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// Find the array writes of a function that need not copy. A retaining use
+/// that is the last one needs no action: no later write can go through that
+/// value, and an alias that comes back is in `aliases`.
+pub fn array_writes(f: &core::Function) -> ArrayWrites {
+    let mut out = ArrayWrites::default();
+    let writes = |op: &Op| matches!(op, Op::Push(..) | Op::Update { .. });
+    let instructions = || f.blocks.iter().flat_map(|b| &b.instructions);
+    if !instructions().any(|i| writes(&i.op)) {
+        return out;
+    }
+    // A handler can read any value of the blocks that it protects.
+    if f.blocks.iter().any(|b| b.unwind.is_some()) {
+        let results = instructions().filter(|i| writes(&i.op));
+        out.writes = results.map(|i| (i.result.id, Write::Copy)).collect();
+        return out;
+    }
+    let arrays: BTreeSet<ValueId> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter(|d| matches!(d.ty, IrTy::Array(_)))
+        .map(|d| d.id)
+        .collect();
+    let same = trivial_params(f);
+    let uses = |op: &Op| -> Vec<ValueId> {
+        let xs = operands(op).into_iter().filter(|x| arrays.contains(x));
+        xs.map(|x| resolve(&same, x)).collect()
+    };
+    // Array arguments of the exits of a block, without collapsed parameters.
+    let moves: Vec<Vec<(usize, ValueId, ValueId)>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut out = vec![];
+            for e in b.terminator.iter().flat_map(|t| edges(&t.kind)) {
+                let params = &f.blocks[e.target.0].params;
+                let skip = params.len() - e.args.len();
+                for (&x, d) in e.args.iter().zip(&params[skip..]) {
+                    if arrays.contains(&d.id) && !same.contains_key(&d.id) {
+                        out.push((e.target.0, resolve(&same, x), d.id));
+                    }
                 }
             }
-            _ => {}
+            out
+        })
+        .collect();
+    // A parameter that nothing reads does not hold its argument.
+    let mut read: BTreeSet<ValueId> = instructions().flat_map(|i| uses(&i.op)).collect();
+    for b in &f.blocks {
+        if let Some(Exit::Return(x)) = b.terminator.as_ref().map(|t| &t.kind) {
+            read.insert(resolve(&same, *x));
         }
     }
     loop {
-        let before = shared.len();
-        for &(x, y) in &moves {
-            if shared.contains(&x) {
-                shared.insert(y);
+        let before = read.len();
+        for (_, x, d) in moves.iter().flatten() {
+            if read.contains(d) {
+                read.insert(*x);
             }
         }
-        if shared.len() == before {
+        if read.len() == before {
             break;
         }
     }
-    pushes.retain(|x| !shared.contains(x));
-    pushes
+    // Arrays live at the end of each block, apart from its own moves.
+    let n = f.blocks.len();
+    let mut live_in = vec![BTreeSet::new(); n];
+    let after = |b: usize, live_in: &[BTreeSet<ValueId>]| -> BTreeSet<ValueId> {
+        let next = super::verify::successors(&f.blocks[b]);
+        let mut live: BTreeSet<_> = next.iter().flat_map(|s| live_in[s.0].clone()).collect();
+        live.extend(moves[b].iter().filter(|m| read.contains(&m.2)).map(|m| m.1));
+        if let Some(Exit::Return(x)) = f.blocks[b].terminator.as_ref().map(|t| &t.kind) {
+            live.insert(resolve(&same, *x));
+        }
+        live
+    };
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let mut live = after(b, &live_in);
+            for i in f.blocks[b].instructions.iter().rev() {
+                live.remove(&i.result.id);
+                live.extend(uses(&i.op));
+            }
+            for d in &f.blocks[b].params {
+                live.remove(&d.id);
+            }
+            changed |= live.len() != live_in[b].len();
+            live_in[b] = live;
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Values that another holder may share with this activation.
+    let mut open: BTreeSet<ValueId> = f.blocks[0].params.iter().map(|d| d.id).collect();
+    let mut sources = vec![];
+    for (b, block) in f.blocks.iter().enumerate() {
+        let mut live = after(b, &live_in);
+        for i in block.instructions.iter().rev() {
+            live.remove(&i.result.id);
+            let xs = uses(&i.op);
+            let last =
+                |x: ValueId| !live.contains(&x) && xs.iter().filter(|&&y| y == x).count() == 1;
+            let mut held = &xs[..];
+            if writes(&i.op) {
+                let source = xs[0];
+                held = &xs[1..];
+                if last(source) {
+                    sources.push((i.result.id, source));
+                } else {
+                    out.writes.insert(i.result.id, Write::Copy);
+                }
+            } else if matches!(i.op, Op::Length(_) | Op::Index(..)) {
+                held = &[];
+            }
+            let kept: Vec<_> = held.iter().copied().filter(|&x| !last(x)).collect();
+            if !kept.is_empty() {
+                open.extend(&kept);
+                out.shared.insert(i.result.id, kept);
+            }
+            if arrays.contains(&i.result.id) && !writes(&i.op) && !matches!(i.op, Op::Array(_)) {
+                out.aliases.insert(i.result.id);
+            }
+            live.extend(xs);
+        }
+        for e in block.terminator.iter().flat_map(|t| edges(&t.kind)) {
+            let params = &f.blocks[e.target.0].params;
+            let payload = params[..params.len() - e.args.len()].iter().map(|d| d.id);
+            out.aliases.extend(payload.filter(|x| arrays.contains(x)));
+            let mut seen = BTreeSet::new();
+            let to = e.target.0;
+            for &(target, x, d) in moves[b].iter().filter(|m| read.contains(&m.2)) {
+                if target == to && params.iter().any(|p| p.id == d) {
+                    // Two edges to one block repeat each move. That only
+                    // costs a copy.
+                    if !seen.insert(x) || live_in[to].contains(&x) {
+                        open.insert(x);
+                        out.forks.entry(b).or_default().push(x);
+                    }
+                }
+            }
+        }
+    }
+    open.extend(&out.aliases);
+    loop {
+        let before = open.len();
+        for (_, x, d) in moves.iter().flatten() {
+            if open.contains(x) {
+                open.insert(*d);
+            }
+        }
+        if open.len() == before {
+            break;
+        }
+    }
+    let mut tracked = false;
+    for (result, x) in sources {
+        tracked |= open.contains(&x);
+        let write = if open.contains(&x) {
+            Write::Tracked
+        } else {
+            Write::Owned
+        };
+        out.writes.insert(result, write);
+    }
+    if !tracked {
+        out.shared.clear();
+        out.aliases.clear();
+        out.forks.clear();
+    }
+    out
 }

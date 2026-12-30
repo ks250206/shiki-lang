@@ -775,6 +775,16 @@ fn msgpack_uses_minimal_forms_and_enforces_limits() {
     assert mp.encode(c.0)? == c.1
     assert mp.decode(c.1)? == c.0
   }
+  assert mp.encode(mp.Str("山".repeat(11)))?.take(2) == [217, 33]
+  let a = mp.Str("色".repeat(10) + "ab")
+  let b = mp.Str("π".repeat(250))
+  let strings = mp.List([mp.Str("x".repeat(31)), a, b, b, mp.Str(""), b, mp.Str("π".repeat(249) + "ab"), a])
+  assert mp.decode(mp.encode(strings)?)? == strings
+  assert mp.encode(mp.Bin(Array.filled(256, 1)))?.take(3) == [197, 1, 0]
+  assert mp.encode(mp.Ext(-1, Array.filled(256, 0)))?.take(4) == [200, 1, 0, 255]
+  assert mp.encode(mp.Dict(Array.filled(16, (mp.Nil, mp.Bool(true)))))?.take(3) == [222, 0, 16]
+  assert mp.encode(mp.Ext(128, [-1])) == Err("MessagePack ext type outside -128..127")
+  assert mp.encode(mp.List([mp.Int(0), mp.Bin([256])])) == Err("byte outside 0..255")
   let long = "x".repeat(40)
   assert mp.encode(mp.Str(long))?.take(2) == [217, 40]
   assert mp.encode(mp.Str("y".repeat(300)))?.take(3) == [218, 1, 44]
@@ -1319,6 +1329,230 @@ fn tiff_ifds(data: &[u8], pages: &[Vec<(u16, u16, u32, u32)>]) -> Vec<u8> {
         f.extend_from_slice(&(next as u32).to_le_bytes());
     }
     f
+}
+
+/// Text and opaque bytes cost the 8 MiB tag budget one byte each on both paths.
+#[test]
+fn tiff_index_reads_megabyte_descriptions_and_icc_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    // The last length is more than one SciFormat.unpack call accepts.
+    for (tag, kind, len) in [
+        (270, 2, 1_000_000),
+        (34675, 7, 1_000_000),
+        (34675, 7, 1_048_577),
+    ] {
+        let mut data = vec![1, 2, 3, 4];
+        data.resize(4 + len as usize, b'x');
+        let page = vec![
+            (256, 4, 1, 2),
+            (257, 4, 1, 2),
+            (258, 3, 1, 8),
+            (273, 4, 1, 8),
+            (279, 4, 1, 4),
+            (tag, kind, len, 12),
+        ];
+        let name = format!("{tag}-{len}.tif");
+        fs::write(dir.path().join(&name), tiff_ifds(&data, &[page])).unwrap();
+        let source = format!(
+            r#"import std.tiff
+async fn main() -> Result[Unit, String] effects {{ Async, FileSystem, Console }} {{
+  let raw = await Fs.read_bytes("{name}")?
+  let full = tiff.decode(raw)?[0]
+  let tag = full.tag({tag}).ok_or("missing tag")?
+  assert (if tag.kind == 2 {{ tag.text.len() }} else {{ tag.numbers.len() }}) == {len}
+  let info = tiff.index(raw)?.page(0)?
+  assert info.tags == full.tags
+  assert tiff.decode_page(raw, 0)? == full
+  let roi = tiff.decode_roi(raw, 0, 1, 1, 1, 1)?.page
+  assert roi.data == [4.0] && roi.tags == full.tags
+  assert (await tiff.read_roi("{name}", 0, 1, 1, 1, 1)?).page == roi
+  println("ok")
+  Ok(())
+}}
+"#
+        );
+        let path = dir.path().join("policy.json");
+        fs::write(&path, json!({"read_root": dir.path()}).to_string()).unwrap();
+        let policy = Policy::load(path.to_str().unwrap()).unwrap();
+        let program = super::support_extended::load_extended(&source, |_| None).unwrap();
+        let mut out = vec![];
+        check(&program)
+            .unwrap()
+            .run_with(&mut out, &policy)
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "ok\n", "{name}");
+    }
+
+    // Tags may share one range. Each still pays for its copy, and a huge
+    // count is refused before anything is read.
+    let base = [
+        (256, 4, 1, 2),
+        (257, 4, 1, 2),
+        (258, 3, 1, 8),
+        (273, 4, 1, 8),
+        (279, 4, 1, 4),
+    ];
+    let mut data = vec![1, 2, 3, 4];
+    data.resize(1 << 20, b'x');
+    for kind in [2, 7] {
+        let mut shared = base.to_vec();
+        shared.extend((0..9).map(|i| (40_000 + i, kind, 1 << 20, 8)));
+        let mut huge = base.to_vec();
+        huge.push((40_000, kind, u32::MAX, 8));
+        for (name, page, data) in [
+            ("shared", shared, &data[..]),
+            ("huge", huge, &[1, 2, 3, 4][..]),
+        ] {
+            fs::write(dir.path().join("bad.tif"), tiff_ifds(data, &[page])).unwrap();
+            let out = run_with(
+                json!({ "read_root": dir.path() }),
+                r#"
+  let raw = await Fs.read_bytes("bad.tif")?
+  assert tiff.decode(raw).is_err()
+  assert err_has(tiff.index(raw), "directory exceeds size limit")
+"#,
+            );
+            assert!(out.ends_with("Ok(())\n"), "{name} {kind}: {out}");
+        }
+    }
+}
+
+#[test]
+fn tiff_indexed_pages_interpret_tags_like_full_decoding() {
+    let two = |a: u32, b: u32| a | b << 16;
+    let base = [
+        (256, 4, 1, 2),
+        (257, 4, 1, 2),
+        (258, 3, 1, 8),
+        (273, 4, 1, 8),
+        (279, 4, 1, 4),
+    ];
+    // Four pixels, an invalid UTF-8 text at 12 and a rational at 18.
+    let mut data = vec![1, 2, 3, 4];
+    data.extend(b"\xb5m\xe3\x81\0\0");
+    data.extend([72, 0, 0, 0, 1, 0, 0, 0]);
+    // Entries before and after the base ones, then the expected width or None.
+    type Tags = Vec<(u16, u16, u32, u32)>;
+    let cases: Vec<(&str, Tags, Tags, Option<u32>)> = vec![
+        ("duplicate width", vec![(256, 4, 1, 4)], vec![], Some(2)),
+        (
+            "duplicate width and height",
+            vec![],
+            vec![(256, 4, 1, 4), (257, 4, 1, 1)],
+            Some(4),
+        ),
+        (
+            "duplicate of unknown type",
+            vec![],
+            vec![(256, 99, 1, 4)],
+            Some(2),
+        ),
+        (
+            "duplicate strip",
+            vec![(273, 4, 1, 1 << 30), (279, 4, 2, 8)],
+            vec![],
+            Some(2),
+        ),
+        (
+            "duplicate text",
+            vec![(270, 2, 2, u32::from(b'a'))],
+            vec![(270, 2, 2, u32::from(b'b'))],
+            Some(2),
+        ),
+        (
+            "unsorted",
+            vec![(305, 2, 2, u32::from(b'a'))],
+            vec![(254, 4, 1, 0)],
+            Some(2),
+        ),
+        ("byte width", vec![], vec![(256, 1, 1, 2)], Some(2)),
+        ("IFD width", vec![], vec![(256, 13, 1, 2)], Some(2)),
+        (
+            "first of two widths",
+            vec![],
+            vec![(256, 3, 2, two(2, 9))],
+            Some(2),
+        ),
+        (
+            "first of two formats",
+            vec![],
+            vec![(339, 3, 2, two(1, 2))],
+            Some(2),
+        ),
+        ("opaque format", vec![], vec![(339, 7, 1, 2)], Some(2)),
+        ("negative planar", vec![], vec![(284, 6, 1, 255)], Some(2)),
+        ("text photometric", vec![], vec![(262, 2, 1, 65)], Some(2)),
+        (
+            "short invalid text",
+            vec![],
+            vec![(270, 2, 1, 0xb5)],
+            Some(2),
+        ),
+        ("invalid text", vec![], vec![(270, 2, 6, 12)], Some(2)),
+        ("opaque bytes", vec![], vec![(34675, 7, 6, 12)], Some(2)),
+        ("strip in header", vec![], vec![(273, 4, 1, 0)], Some(2)),
+        ("text in header", vec![], vec![(270, 2, 5, 0)], Some(2)),
+        ("resolution", vec![], vec![(282, 5, 1, 18)], Some(2)),
+        ("last width is zero", vec![], vec![(256, 4, 1, 0)], None),
+        ("opaque width", vec![], vec![(256, 7, 1, 2)], None),
+        ("last depth is opaque", vec![], vec![(258, 7, 1, 8)], None),
+        ("text resolution", vec![], vec![(282, 2, 1, 0)], None),
+        (
+            "first resolution",
+            vec![(282, 4, 1, 72)],
+            vec![(282, 5, 1, 18)],
+            None,
+        ),
+        (
+            "first value out of bounds",
+            vec![(270, 2, 9, 1 << 30)],
+            vec![(270, 2, 1, 0)],
+            None,
+        ),
+        ("text tile width", vec![], vec![(322, 2, 1, 65)], None),
+        ("huge strip", vec![], vec![(279, 4, 1, u32::MAX)], None),
+    ];
+    for (name, before, after, width) in cases {
+        let page = [before, base.to_vec(), after].concat();
+        let raw = bytes(&tiff_ifds(&data, &[page]));
+        let expected = match width {
+            Some(w) => format!(
+                "  let full = tiff.decode(raw)?[0]\n  assert full.width == {w}\n  \
+                 assert tiff.decode_page(raw, 0)? == full\n  \
+                 assert tiff.index(raw)?.page(0)?.tags == full.tags"
+            ),
+            None => "  assert tiff.decode(raw).is_err() && tiff.index(raw).is_err()".into(),
+        };
+        let out = run_with(json!({}), &format!("  let raw = {raw}\n{expected}"));
+        assert!(out.ends_with("Ok(())\n"), "{name}: {out}");
+    }
+
+    // An Array[Int] can hold values that are not bytes, in either a text or
+    // an opaque tag, inline or out of line.
+    for (kind, count, value) in [(7, 6, 12), (7, 2, 0), (2, 6, 12)] {
+        let page = [base.to_vec(), vec![(34675, kind, count, value)]].concat();
+        let file = tiff_ifds(&data, &[page]);
+        // The inline value is the last field before the next-IFD offset.
+        let at = if count > 4 { 14 } else { file.len() - 8 };
+        let raw = bytes(&file);
+        ok(
+            json!({}),
+            &format!(
+                r#"
+  let good = {raw}
+  assert tiff.decode_page(good, 0)? == tiff.decode(good)?[0]
+  for value in [300, -1, 256] {{
+    let mut raw = good
+    raw[{at}] = value
+    assert err_has(tiff.decode(raw), "byte outside")
+    assert err_has(tiff.index(raw), "byte outside")
+    assert err_has(tiff.decode_page(raw, 0), "byte outside")
+    assert err_has(tiff.decode_roi(raw, 0, 0, 0, 1, 1), "byte outside")
+  }}
+"#
+            ),
+        );
+    }
 }
 
 #[test]

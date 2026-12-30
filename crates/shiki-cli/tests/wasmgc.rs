@@ -506,6 +506,19 @@ fn pure_standard_library_graph() {
     check_pure_standard_library("tests/wasmgc/std/graph.shiki");
 }
 
+/// Issue #1088. The program checks each element itself.
+#[test]
+fn pure_standard_library_numpy_broadcast() {
+    let fixture = "../shiki-interpreter/tests/fixtures/numpy_broadcast.shiki";
+    check_pure_standard_library(fixture);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
+    for target in ["interpreter", "wasm-gc", "js"] {
+        let run = invoke(&path, "run", target, &[]);
+        assert!(run.status.success(), "{target}: {run:?}");
+        assert_eq!(run.stdout, b"Ok(2485)\n", "{target}");
+    }
+}
+
 #[test]
 fn pure_standard_library_units() {
     check_pure_standard_library("tests/wasmgc/std/units.shiki");

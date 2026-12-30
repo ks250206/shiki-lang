@@ -195,7 +195,7 @@ Err("Simd.from_array expected 4 lanes, got 3")
 
 `fma(b, c)` computes `a * b + c` with two roundings, one for the product and one for the sum. Fused multiply-add (one rounding) is not available on every CPU, so it is not used. Results therefore match bit for bit on every target. `F32` lanes compute in `F64` and round once, as scalar `F32` operations do.
 
-Native executables run `F64`, `Int` and `Bool` lane operations as batch loops in the C runtime, which the C compiler turns into hardware SIMD instructions. Lanes do not mix with scalars (`v * 2.0`). Write `Simd.splat(2.0)`.
+With 2, 4, 8 or 16 lanes, each operation expands to one scalar operation per lane. Native executables then allocate no array for an `F64`, `Int` or `Bool` vector that stays inside a function. Any `F64`, `Int`, `I64` and `Bool` operations that remain run as batch loops in the C runtime, which the C compiler turns into hardware SIMD instructions. `Simd` works on [every target](../../reference/targets/#explicit-simd-simdt-n). Lanes do not mix with scalars (`v * 2.0`). Write `Simd.splat(2.0)`.
 
 ## Work with missing values
 
@@ -423,4 +423,4 @@ Any other character returns the error `glyph not in Plate Sans: …`. `Å` works
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)
 - **Materials, Spectroscopy & Signal**: [`std.crystal`](../../reference/std/crystal/), [`std.eis`](../../reference/std/eis/), [`std.xps`](../../reference/std/xps/), [`std.spectroscopy`](../../reference/std/spectroscopy/), [`std.dsp`](../../reference/std/dsp/), [`std.signal`](../../reference/std/signal/), [`std.battery`](../../reference/std/battery/)
-- **Data Formats & Visualization**: [`std.data`](../../reference/std/data/), [`std.parquet`](../../reference/std/parquet/), [`std.netcdf`](../../reference/std/netcdf/), [`std.hdf5`](../../reference/std/hdf5/), [`std.zarr`](../../reference/std/zarr/), [`std.tiff`](../../reference/std/tiff/), [`std.plot`](../../reference/std/plot/) ([guide](../plot/))
+- **Data Formats & Visualization**: [`std.data`](../../reference/std/data/), [`std.parquet`](../../reference/std/parquet/), [`std.netcdf`](../../reference/std/netcdf/), [`std.hdf5`](../../reference/std/hdf5/), [`std.zarr`](../../reference/std/zarr/), [`std.tiff`](../../reference/std/tiff/) (single pages and regions), [`std.image`](../../reference/std/image/) (Gray16 PNG, tiling, WebP and GIF), [`std.numpy`](../../reference/std/numpy/) and [`std.fft`](../../reference/std/fft/) (2D and 3D FFTs of array views), [`std.plot`](../../reference/std/plot/) ([guide](../plot/))

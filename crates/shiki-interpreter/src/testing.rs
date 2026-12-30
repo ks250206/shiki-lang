@@ -412,7 +412,11 @@ impl Probes {
 
 /// Visit executable expressions in evaluation order. Skip what execution
 /// skips: ghost assertions, quantifier bodies and loop contracts.
-fn walk<'e>(e: &'e Expr, ghost: &dyn Fn(&Expr) -> bool, visit: &mut dyn FnMut(&'e Expr)) {
+pub(crate) fn walk<'e>(
+    e: &'e Expr,
+    ghost: &dyn Fn(&Expr) -> bool,
+    visit: &mut dyn FnMut(&'e Expr),
+) {
     visit(e);
     use ExprKind::*;
     let mut go =

@@ -276,12 +276,16 @@ pub const JIT_BACKEND: &str = "jit_backend_error";
 /// machine code. The caller records [`enter_jit`] once entry-point or test
 /// selection checks pass (or [`jit_unsupported`] if they refuse). `None` only
 /// under the test hook of `--pipeline core` (see [`FORCE_LEGACY_ENV`]): the
-/// caller then runs the evaluator, which records the fallback.
+/// caller then runs the evaluator, which records the fallback. `retry` may
+/// compile a program outside the subset in another way.
 #[cfg(not(target_family = "wasm"))]
 pub fn jit(
     command: &str,
     checked: &shiki_interpreter::Checked<'_>,
     specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
+    retry: impl FnOnce(
+        &shiki_interpreter::ir::Unsupported,
+    ) -> Option<shiki_interpreter::native_codegen::jit::Jit>,
 ) -> Result<Option<shiki_interpreter::native_codegen::jit::Jit>, Diagnostic> {
     use shiki_interpreter::native_codegen::jit::{self, Rejection};
     match requested() {
@@ -305,13 +309,11 @@ pub fn jit(
     match specialized.map_or_else(|| compile(checked), jit::compile_verified) {
         Ok(compiled) => Ok(Some(compiled)),
         Err(Rejection::Unsupported(u)) => {
+            if let Some(compiled) = retry(&u) {
+                return Ok(Some(compiled));
+            }
             record(command, "jit", "unsupported", Some(JIT_UNSUPPORTED));
-            Err(u.diagnostic(|feature| {
-                format!(
-                    "--target jit does not support this program yet ({JIT_UNSUPPORTED}: {feature}); \
-                     nothing was run; use the default target"
-                )
-            }))
+            Err(u.diagnostic(jit_unsupported_message))
         }
         Err(Rejection::Backend(why)) => {
             record(command, "jit", "unsupported", Some(JIT_BACKEND));
@@ -322,6 +324,20 @@ pub fn jit(
             ))
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn jit_unsupported_message(feature: &str) -> String {
+    format!(
+        "--target jit does not support this program yet ({JIT_UNSUPPORTED}: {feature}); \
+         nothing was run; use the default target"
+    )
+}
+
+/// What [`jit`] reports when another lowering refuses `feature`.
+#[cfg(not(target_family = "wasm"))]
+pub fn jit_refusal(feature: &str, span: Span) -> Diagnostic {
+    Diagnostic::new("SHK-B001", span, jit_unsupported_message(feature))
 }
 
 #[cfg(not(target_family = "wasm"))]

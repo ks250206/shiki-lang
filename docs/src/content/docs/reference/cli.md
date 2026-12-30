@@ -61,6 +61,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki run file.shiki --target jit` / `shiki test file.shiki --target jit` | [Cranelift でプロセス内にコンパイルして実行](#cranelift-jit)。全体を実行前に判定し、範囲外なら何も実行せずに `SHK-B001` |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
+| `shiki test tests/foo.shiki` / `shiki test src/bar.shiki` / `shiki test tests/` | パッケージ内のパスを渡すと、[上位の `shiki.toml` を見つけて依存を解決し、そのパスの下のテストだけを実行](#パッケージの一部をテストする) |
 | `shiki test --list` | Stage 2 のケース一覧を実行せずに表示 |
 | `shiki test --filter TEXT` / `--failed` | [名前に `TEXT` を含むテスト、前回失敗したテストだけを実行](../../guide/contracts/#テストを選んで実行する) |
 | `shiki test --no-capture` | 成功したテストの出力も表示（既定では失敗したテストの出力だけを表示） |
@@ -80,7 +81,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
 | `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止。`shiki.lock` がなければ `shiki lock` を案内して失敗 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
-| `shiki profile file.shiki [--loops] [--format json]` | [関数別の実行時間とヒープ割り当てを計測し、`--loops` でループ別の内訳も表示](../../guide/profile/) |
+| `shiki profile file.shiki [--policy FILE] [--loops] [--format json]` | [関数別の実行時間とヒープ割り当てを計測し、`--loops` でループ別の内訳も表示](../../guide/profile/) |
 | `shiki abi app.wasm --metadata app.json` | ABI 4 とハッシュを照合。同じメジャー系列の古い安定版（例: `0.12.0`）の ABI 4 記録を受け入れるには `--compatible` を追加（旧 ABI 3 記録は `SHK-B002`） |
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
@@ -90,7 +91,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | ターゲット別の実行ポリシー検証器（Native / WASI / WasmGC / Interpreter）を再利用し、不足権限・拒否対象・ターゲット非互換・`unknown` 対象・未使用の過剰許可を実行前に診断 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
-| `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
+| `shiki test DIR` / `shiki check DIR` | `shiki.toml` のないディレクトリでは（`test` ではパッケージの外にある場合だけ）、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
 | `shiki fmt file.shiki` | ファイルを整形して上書き |
 | `shiki fmt --check src` | ファイルを変更せず、整形が必要なら終了コード 1 |
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
@@ -452,9 +453,22 @@ CI の selfhost ジョブは Native のトラップ位置や WasmGC の実行を
 
 Map と Set を永続 AVL 木に変更し、挿入・削除を O(log N) にしました。Apple M4 Max（macOS 27.2.1）で Stage 2 は 115.450 秒、Stage 3 は 311.043 秒でした。ADR 0302 の Stage 3（468.711 秒）と比べて約 1.51 倍の速度です。全 4 段階が各 16 件中 16 件に合格し、Core 2 ファイル、オブジェクト 2 ファイル、28,361,704 バイトの実行ファイルが一致しました。[ADR 0303](https://github.com/ks250206/shiki-lang/blob/main/specification/0303-persistent-balanced-tree-map-set.md) に測定条件とハッシュを掲載しています。
 
+## パッケージの一部をテストする
+
+```sh
+shiki test                    # src/ と tests/ のすべてのテスト
+shiki test tests/foo.shiki    # このファイルのテストだけ
+shiki test src/bar.shiki
+shiki test tests/             # tests/ の下のテストだけ
+```
+
+`shiki test` にファイルかディレクトリを渡すと、そこから上に向かって `shiki.toml` を探します。見つかれば、そのパッケージとして依存を解決し、指定したパスの下のテストだけを実行します。`tests/` のファイルは、自分のパッケージ（`import req.m`）も `shiki.toml` の依存も読み込めます。読み込んだモジュールのテストは、パスの外にあれば実行しません。`shiki.toml` そのものか、パッケージのディレクトリを渡すと、全体をテストします。`--target jit`・`--filter`・`--list`・`--watch` とも組み合わせられます。
+
+`shiki.toml` がなければ、ファイルやディレクトリを単独で扱います。`shiki.toml` が壊れているか、依存を解決できない場合は、`import` のないファイルだけを単独で実行し、それ以外は `SHK-I004` などのエラーになります。
+
 ## Cranelift JIT
 
-`shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。
+`shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。`Soa[T]` や既定値を使う構造体リテラル（`Cfg { a: 10, .. }`）など、ホストの変換が対応しない構文を含むテストは、セルフホストコンパイラが Core IR に変換します。
 
 ```sh
 shiki run app.shiki --target jit
@@ -486,7 +500,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-I002` / `SHK-I003` | モジュール名とパスの対応、循環や深すぎる読み込み。見つからないモジュールは探したファイル（`looked for .../src/pkg/geo.shiki`）と、パッケージで `pkg` が依存にない場合はその旨を示す |
 | `SHK-I004` | `shiki.toml` の記述、依存パスと循環 |
 | `SHK-T001` | 引数や戻り値の型、末尾のセミコロン |
-| `SHK-T002` | 引数の数、フィールドの不足 |
+| `SHK-T002` | 引数の数、フィールドの不足。省いたフィールドに既定値があれば `missing field 'c'; it has a default, add '..' to use it` と表示するので、`P { a: 1, .. }` のように末尾へ `..` を足す。`..` がなければ既定値は使われない |
 | `SHK-T003` | 型推論に必要な注釈。例えば `let x: Option[Int] = None` |
 | `SHK-T004` | 再代入先の `mut`、クロージャーの中での捕捉した変数への代入 |
 | `SHK-T005` | `?` の内側と外側の型、契約内の制御移動 |
@@ -503,7 +517,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | `SHK-T016` | [`local` の値](../../guide/local-views/) やそこから借りたビューが、戻り値・`local` でない変数や引数・より長く生きる変数へ出ている。`to_string()`・`to_array()` で複写するか、受け手を `local` にする |
 | `SHK-T015` | 副作用のない式の値を文として捨てている。`xs.push(x)` は新しい値を返すだけなので `xs = xs.push(x)` と書く。捨てる場合は `let _ = ...` |
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
-| `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐、常に一致する let-else |
+| `SHK-M001` / `SHK-M002` | `SHK-M001` は `match` の分岐の漏れ、または一致しない値がある `let` のパターン。分岐の漏れでは ``non-exhaustive match: missing `C`; add the case or an unguarded wildcard`` のように、足りない例を 1 つ示す（例を作れなければ省く）。Stage 0 と Stage 2 のどちらでも、`check`・`lint`・LSP・`run`・`build` が報告する。`SHK-M002` は到達不能な分岐と、常に一致する let-else |
 | `SHK-M003` | パターンの網羅性解析の上限。`match` を分割・単純化 |
 | `SHK-M004` | or パターンの選択肢ごとに束縛する名前の違い |
 | `SHK-K001` / `SHK-K002` | 証明規則と証明書の対応 |

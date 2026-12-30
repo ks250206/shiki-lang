@@ -37,13 +37,10 @@ fn normalize_lon(lon: F64) -> F64 {
   wrapped.max(-180.0).min(180.0)
 }
 
-fn geohash_alphabet() -> String { "0123456789bcdefghjkmnpqrstuvwxyz" }
-
 fn encode_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
   if precision < 1 || precision > 12 {
     return Err("geohash precision must be in 1..=12")
   }
-  let alpha = bytes.utf8(geohash_alphabet())?
   let mut lat_lo = -90.0
   let mut lat_hi = 90.0
   let mut lon_lo = -180.0
@@ -76,7 +73,9 @@ fn encode_geohash(pos: LatLon, precision: Int) -> Result[String, String] {
     is_lon = !is_lon
     bit += 1
     if bit == 5 {
-      out[used] = alpha[ch]
+      // Inverse of geohash_digit: skip a, i, l and o.
+      let offset = if ch < 10 { 48 } else if ch < 17 { 88 } else if ch < 19 { 89 } else if ch < 21 { 90 } else { 91 }
+      out[used] = ch + offset
       used += 1
       bit = 0
       ch = 0

@@ -301,6 +301,30 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const op of ['compress.gzip_reader(', 'archive.tar_writer('])
     evidence(tests + 'portable_standard.rs', op)
   expect('archive', 'js', 'partial')
+  // #1063 shares the Parquet codec with JS. #1034, #1038 and #1039 need no
+  // Raster builtin, so these std.image functions work there as well.
+  expect('parquet', 'js', 'partial')
+  for (const name of ['decode', 'encode']) {
+    operation('parquet', 'js', name, 'full')
+    evidence(js + 'lower.rs', '"SciFormat.parquet_' + name + '"')
+  }
+  evidence(tests + 'javascript.rs', 'fn parquet_round_trip_matches_interpreter()')
+  expect('image', 'js', 'partial')
+  for (const name of ['decode_exact', 'png_exact', 'crop', 'map_tiles']) {
+    operation('image', 'js', name, 'full')
+    evidence('crates/shiki-syntax/std/image.shiki', 'pub fn ' + name + '(')
+  }
+  for (const name of ['image_tiles', 'image_png']) evidence(tests + 'images.rs', '"' + name + '"')
+  for (const name of ['decode', 'jpeg']) {
+    operation('image', 'js', name, 'no')
+    if (lower.includes('"Raster.' + name + '"')) errors.push('review JS support for Raster.' + name)
+  }
+  expect('numpy', 'js', 'partial')
+  for (const [name, op] of [['from_image', 'SciFormat.unpack'], ['to_image', 'SciFormat.pack']]) {
+    operation('numpy', 'js', name, 'no')
+    evidence('crates/shiki-syntax/std/numpy.shiki', op + '(')
+    if (lower.includes('"' + op + '"')) errors.push('review JS support for ' + op)
+  }
   expect('net', 'wasm', 'impossible')
   expect('net', 'wasm_gc', 'no')
   expect('fs', 'wasm_gc', 'out_of_scope')

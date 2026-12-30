@@ -375,7 +375,9 @@ pub(super) fn hints(loaded: &Loaded, checked: &Checked<'_>, requested: &Value) -
     let mut hints = vec![];
     let lines = Positions::new(text);
     let mut hint = |name: Token| {
-        if let Some(ty) = checked.type_at(loaded.checked_span(name.span)) {
+        let span = loaded.checked_span(name.span);
+        if let Some(ty) = checked.type_at(span) {
+            let ty = loaded.type_name(span, ty);
             hints.push(
                 json!({"kind":1,"position":lines.position(name.span.end),"label":format!(": {ty}")}),
             );

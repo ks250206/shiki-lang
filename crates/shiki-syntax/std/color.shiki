@@ -1,6 +1,7 @@
 module std.color
 
 import std.math
+import std.bytes
 
 // sRGB color with components in 0.0..=1.0.
 pub struct Rgb {
@@ -35,51 +36,36 @@ pub fn from_u8(r: Int, g: Int, b: Int) -> Result[Rgb, String] {
   Rgb.try_from(r.to_f64() / 255.0, g.to_f64() / 255.0, b.to_f64() / 255.0)
 }
 
-fn hex_nibble(c: Char) -> Result[Int, String] {
-  if c >= '0' && c <= '9' {
-    return Ok(c.to_string().to_int().unwrap_or(0))
+// Decode into RRGGBBAA. Length errors are in character units, even when
+// the input includes a non-ASCII digit.
+fn hex_channels(raw: String, alpha: Bool) -> Result[Int, String] {
+  let start = if raw.starts_with("#") { 1 } else { 0 }
+  let n = raw.len() - start
+  let has_alpha = alpha && (n == 4 || n == 8)
+  if n != 3 && n != 6 && !has_alpha {
+    if alpha { return Err("expected #RGBA or #RRGGBBAA hex color") }
+    return Err("expected #RGB or #RRGGBB hex color")
   }
-  if c == 'a' || c == 'A' {
-    return Ok(10)
+  let data = bytes.utf8(raw)?
+  // Rgba previously passed the RGB part through from_hex, which strips
+  // another prefix before validating its length.
+  if alpha && data[start] == 35 { return Err("expected #RGB or #RRGGBB hex color") }
+  let mut channels = 0
+  for i in start..<data.len() {
+    let c = data[i]
+    let digit = if c >= 48 && c <= 57 { c - 48 }
+      else if c >= 97 && c <= 102 { c - 87 }
+      else if c >= 65 && c <= 70 { c - 55 }
+      else { return Err("invalid hex digit in color") }
+    channels = (channels << 4) | digit
+    if n <= 4 { channels = (channels << 4) | digit }
   }
-  if c == 'b' || c == 'B' {
-    return Ok(11)
-  }
-  if c == 'c' || c == 'C' {
-    return Ok(12)
-  }
-  if c == 'd' || c == 'D' {
-    return Ok(13)
-  }
-  if c == 'e' || c == 'E' {
-    return Ok(14)
-  }
-  if c == 'f' || c == 'F' {
-    return Ok(15)
-  }
-  Err("invalid hex digit in color")
-}
-
-fn hex_byte(a: Char, b: Char) -> Result[Int, String] {
-  Ok(hex_nibble(a)? * 16 + hex_nibble(b)?)
+  Ok(if has_alpha { channels } else { (channels << 8) | 255 })
 }
 
 pub fn from_hex(raw: String) -> Result[Rgb, String] {
-  let s = if raw.starts_with("#") { raw.substring(1, raw.len()).unwrap_or("") } else { raw }
-  let cs = s.chars().collect()
-  if cs.len() == 3 {
-    let r = hex_byte(cs[0], cs[0])?
-    let g = hex_byte(cs[1], cs[1])?
-    let b = hex_byte(cs[2], cs[2])?
-    return from_u8(r, g, b)
-  }
-  if cs.len() == 6 {
-    let r = hex_byte(cs[0], cs[1])?
-    let g = hex_byte(cs[2], cs[3])?
-    let b = hex_byte(cs[4], cs[5])?
-    return from_u8(r, g, b)
-  }
-  Err("expected #RGB or #RRGGBB hex color")
+  let c = hex_channels(raw, false)?
+  from_u8(c >> 24, (c >> 16) & 255, (c >> 8) & 255)
 }
 
 fn srgb_to_linear(c: F64) -> F64 {
@@ -136,11 +122,14 @@ pub fn from_oklab(lab: Oklab) -> Result[Rgb, String] {
   Rgb.try_from(linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb))
 }
 
-fn byte_to_hex(n: Int) -> String {
-  let hex = "0123456789abcdef"
-  let hi = (n >> 4) & 15
-  let lo = n & 15
-  hex.substring(hi, hi + 1).unwrap_or("0") + hex.substring(lo, lo + 1).unwrap_or("0")
+fn hex_digit(n: Int) -> Int {
+  if n < 10 { n + 48 } else { n + 87 }
+}
+
+fn format_hex(r: Int, g: Int, b: Int, alpha: Int) -> String {
+  let mut out = [35, hex_digit(r >> 4), hex_digit(r & 15), hex_digit(g >> 4), hex_digit(g & 15), hex_digit(b >> 4), hex_digit(b & 15)]
+  if alpha >= 0 { out = out.push(hex_digit(alpha >> 4)).push(hex_digit(alpha & 15)) }
+  bytes.from_utf8(out).unwrap()
 }
 
 impl Rgb {
@@ -153,7 +142,7 @@ impl Rgb {
 
   pub fn to_hex(self: Self) -> String {
     let (r, g, b) = self.to_u8()
-    "#" + byte_to_hex(r) + byte_to_hex(g) + byte_to_hex(b)
+    format_hex(r, g, b, -1)
   }
 
   pub fn to_hsl(self: Self) -> Hsl {
@@ -232,88 +221,80 @@ impl Rgb {
 // --- 9-stop scientific colormaps (piecewise linear sRGB LUTs, t in 0.0..=1.0) ---
 // Stops are matplotlib's values at t = 0, 1/8, ..., 1, rounded to 4 digits.
 
-fn sample_stops(stops: Array[(F64, F64, F64)], t: F64) -> Result[Rgb, String] {
-  if !(t >= 0.0 && t <= 1.0) {
-    return Err("colormap parameter t must be in 0..=1")
+// Pass the stops for one channel as scalars. Select one interval without
+// materializing a table or boxing its RGB triples.
+fn sample_channel(i: Int, f: F64, s0: F64, s1: F64, s2: F64, s3: F64, s4: F64, s5: F64, s6: F64, s7: F64, s8: F64) -> F64 {
+  match i {
+    0 => s0 + (s1 - s0) * f,
+    1 => s1 + (s2 - s1) * f,
+    2 => s2 + (s3 - s2) * f,
+    3 => s3 + (s4 - s3) * f,
+    4 => s4 + (s5 - s4) * f,
+    5 => s5 + (s6 - s5) * f,
+    6 => s6 + (s7 - s6) * f,
+    7 => s7 + (s8 - s7) * f,
+    _ => s8,
   }
-  let last = stops.len() - 1
-  let scaled = t * last.to_f64()
-  let lo = scaled.floor().to_int().unwrap_or(0).min(last)
-  let hi = (lo + 1).min(last)
-  let frac = scaled - lo.to_f64()
-  let a = stops[lo]
-  let b = stops[hi]
-  Rgb.try_from(a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac, a.2 + (b.2 - a.2) * frac)
 }
 
 pub fn viridis(t: F64) -> Result[Rgb, String] {
-  sample_stops([
-    (0.2670, 0.0049, 0.3294),
-    (0.2788, 0.1755, 0.4834),
-    (0.2297, 0.3224, 0.5457),
-    (0.1727, 0.4488, 0.5579),
-    (0.1276, 0.5669, 0.5506),
-    (0.1579, 0.6838, 0.5017),
-    (0.3692, 0.7889, 0.3829),
-    (0.6785, 0.8637, 0.1895),
-    (0.9932, 0.9062, 0.1439),
-  ], t)
+  if !(t >= 0.0 && t <= 1.0) { return Err("colormap parameter t must be in 0..=1") }
+  let scaled = t * 8.0
+  let i = scaled.floor().to_int().unwrap_or(0)
+  let f = scaled - i.to_f64()
+  Rgb.try_from(
+    sample_channel(i, f, 0.2670, 0.2788, 0.2297, 0.1727, 0.1276, 0.1579, 0.3692, 0.6785, 0.9932),
+    sample_channel(i, f, 0.0049, 0.1755, 0.3224, 0.4488, 0.5669, 0.6838, 0.7889, 0.8637, 0.9062),
+    sample_channel(i, f, 0.3294, 0.4834, 0.5457, 0.5579, 0.5506, 0.5017, 0.3829, 0.1895, 0.1439),
+  )
 }
 
 pub fn plasma(t: F64) -> Result[Rgb, String] {
-  sample_stops([
-    (0.0504, 0.0298, 0.5280),
-    (0.2999, 0.0096, 0.6316),
-    (0.4949, 0.0120, 0.6579),
-    (0.6651, 0.1386, 0.5856),
-    (0.7982, 0.2802, 0.4695),
-    (0.9018, 0.4251, 0.3597),
-    (0.9734, 0.5858, 0.2515),
-    (0.9930, 0.7717, 0.1548),
-    (0.9400, 0.9752, 0.1313),
-  ], t)
+  if !(t >= 0.0 && t <= 1.0) { return Err("colormap parameter t must be in 0..=1") }
+  let scaled = t * 8.0
+  let i = scaled.floor().to_int().unwrap_or(0)
+  let f = scaled - i.to_f64()
+  Rgb.try_from(
+    sample_channel(i, f, 0.0504, 0.2999, 0.4949, 0.6651, 0.7982, 0.9018, 0.9734, 0.9930, 0.9400),
+    sample_channel(i, f, 0.0298, 0.0096, 0.0120, 0.1386, 0.2802, 0.4251, 0.5858, 0.7717, 0.9752),
+    sample_channel(i, f, 0.5280, 0.6316, 0.6579, 0.5856, 0.4695, 0.3597, 0.2515, 0.1548, 0.1313),
+  )
 }
 
 pub fn inferno(t: F64) -> Result[Rgb, String] {
-  sample_stops([
-    (0.0015, 0.0005, 0.0139),
-    (0.1293, 0.0473, 0.2908),
-    (0.3415, 0.0623, 0.4294),
-    (0.5409, 0.1347, 0.4151),
-    (0.7357, 0.2159, 0.3302),
-    (0.8943, 0.3534, 0.1936),
-    (0.9784, 0.5579, 0.0349),
-    (0.9746, 0.7977, 0.2063),
-    (0.9884, 0.9984, 0.6449),
-  ], t)
+  if !(t >= 0.0 && t <= 1.0) { return Err("colormap parameter t must be in 0..=1") }
+  let scaled = t * 8.0
+  let i = scaled.floor().to_int().unwrap_or(0)
+  let f = scaled - i.to_f64()
+  Rgb.try_from(
+    sample_channel(i, f, 0.0015, 0.1293, 0.3415, 0.5409, 0.7357, 0.8943, 0.9784, 0.9746, 0.9884),
+    sample_channel(i, f, 0.0005, 0.0473, 0.0623, 0.1347, 0.2159, 0.3534, 0.5579, 0.7977, 0.9984),
+    sample_channel(i, f, 0.0139, 0.2908, 0.4294, 0.4151, 0.3302, 0.1936, 0.0349, 0.2063, 0.6449),
+  )
 }
 
 pub fn cividis(t: F64) -> Result[Rgb, String] {
-  sample_stops([
-    (0.0000, 0.1351, 0.3048),
-    (0.1034, 0.2204, 0.4358),
-    (0.2637, 0.3078, 0.4228),
-    (0.3808, 0.3952, 0.4357),
-    (0.4887, 0.4853, 0.4710),
-    (0.6091, 0.5798, 0.4636),
-    (0.7365, 0.6806, 0.4240),
-    (0.8707, 0.7896, 0.3433),
-    (0.9957, 0.9093, 0.2178),
-  ], t)
+  if !(t >= 0.0 && t <= 1.0) { return Err("colormap parameter t must be in 0..=1") }
+  let scaled = t * 8.0
+  let i = scaled.floor().to_int().unwrap_or(0)
+  let f = scaled - i.to_f64()
+  Rgb.try_from(
+    sample_channel(i, f, 0.0000, 0.1034, 0.2637, 0.3808, 0.4887, 0.6091, 0.7365, 0.8707, 0.9957),
+    sample_channel(i, f, 0.1351, 0.2204, 0.3078, 0.3952, 0.4853, 0.5798, 0.6806, 0.7896, 0.9093),
+    sample_channel(i, f, 0.3048, 0.4358, 0.4228, 0.4357, 0.4710, 0.4636, 0.4240, 0.3433, 0.2178),
+  )
 }
 
 pub fn coolwarm(t: F64) -> Result[Rgb, String] {
-  sample_stops([
-    (0.2298, 0.2987, 0.7537),
-    (0.3837, 0.5102, 0.9178),
-    (0.5543, 0.6901, 0.9955),
-    (0.7240, 0.8149, 0.9757),
-    (0.8674, 0.8644, 0.8626),
-    (0.9595, 0.7670, 0.6741),
-    (0.9567, 0.5980, 0.4773),
-    (0.8654, 0.3711, 0.2958),
-    (0.7057, 0.0156, 0.1502),
-  ], t)
+  if !(t >= 0.0 && t <= 1.0) { return Err("colormap parameter t must be in 0..=1") }
+  let scaled = t * 8.0
+  let i = scaled.floor().to_int().unwrap_or(0)
+  let f = scaled - i.to_f64()
+  Rgb.try_from(
+    sample_channel(i, f, 0.2298, 0.3837, 0.5543, 0.7240, 0.8674, 0.9595, 0.9567, 0.8654, 0.7057),
+    sample_channel(i, f, 0.2987, 0.5102, 0.6901, 0.8149, 0.8644, 0.7670, 0.5980, 0.3711, 0.0156),
+    sample_channel(i, f, 0.7537, 0.9178, 0.9955, 0.9757, 0.8626, 0.6741, 0.4773, 0.2958, 0.1502),
+  )
 }
 
 // Straight (unassociated) alpha in sRGB, with the same channel scale as Rgb.
@@ -351,23 +332,13 @@ impl Rgba {
   }
 
   pub fn from_hex(raw: String) -> Result[Rgba, String] {
-    let s = if raw.starts_with("#") { raw.substring(1, raw.len()).unwrap_or("") } else { raw }
-    let n = s.len()
-    if n == 3 || n == 6 {
-      return from_hex(s)?.to_rgba(1.0)
-    }
-    if n != 4 && n != 8 {
-      return Err("expected #RGBA or #RRGGBBAA hex color")
-    }
-    let split = if n == 4 { 3 } else { 6 }
-    let rgb = from_hex(s.substring(0, split).unwrap())?
-    let cs = s.chars().collect()
-    let a = hex_byte(cs[split], cs[n - 1])?
-    rgb.to_rgba(a.to_f64() / 255.0)
+    let c = hex_channels(raw, true)?
+    Rgba.from_u8(c >> 24, (c >> 16) & 255, (c >> 8) & 255, c & 255)
   }
 
   pub fn to_hex(self: Self) -> String {
-    self.to_rgb().to_hex() + byte_to_hex(self.to_u8().3)
+    let (r, g, b, a) = self.to_u8()
+    format_hex(r, g, b, a)
   }
 
   // Porter-Duff source-over on stored channels. Transparent black is

@@ -870,6 +870,28 @@ fn main() -> Result[Unit, String] effects { Console } {
       output: `(true, false)\n(true, 2)`,
       runnable: true,
     },
+    {
+      title: '画像を行ごとに並列で二値化する',
+      code: `import std.collections
+
+fn threshold(xs: Array[F64], width: Int) -> Array[Int] {
+  collections.par_flat_map_chunks(xs.len(), width, fn(start, end) {
+    let mut row: Array[Int] = []
+    for i in start..<end {
+      row = row.push(if xs[i] >= 0.5 { 1 } else { 0 })
+    }
+    row
+  })
+}
+
+fn main() effects { Console } {
+  let pixels = [0.1, 0.9, 0.5, 0.7, 0.2, 0.4, 0.8]
+  println(threshold(pixels, 3))
+  println(threshold(pixels, 0))
+}`,
+      output: `[0, 1, 1, 1, 0, 0, 1]\n[]`,
+      runnable: true,
+    },
   ],
   color: [
     {

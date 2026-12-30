@@ -2,10 +2,16 @@ module std.compress
 import std.wire
 import std.bytes
 
+// The evaluator limits both the input and the output of a compression.
+fn check_length(size: Int) -> Result[Unit, String] {
+  if size > 16777216 { Err("byte limit exceeded") } else { Ok(()) }
+}
+
 // A provider call only succeeds or fails. The first byte of these results
 // tells why, so the messages are those of the evaluator.
 fn check_size(size: Int, max_bytes: Int) -> Result[Unit, String] {
-  if size > 16777216 { Err("byte limit exceeded") } else if max_bytes < 0 { Err("invalid decompression limit") } else if max_bytes == 0 || max_bytes > 16777216 { Err("decompression limit out of range") } else { Ok(()) }
+  check_length(size)?
+  if max_bytes < 0 { Err("invalid decompression limit") } else if max_bytes == 0 || max_bytes > 16777216 { Err("decompression limit out of range") } else { Ok(()) }
 }
 
 fn reason(code: Int) -> String {
@@ -36,7 +42,12 @@ fn unpacked_bytes(op: String, data: Bytes, max_bytes: Int) -> Result[Bytes, Stri
 pub fn gzip_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "gzip_compress", [data]) }
 pub fn gzip_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { unpacked("gzip", data, max_bytes) }
 pub fn gzip_decompress(data: Array[Int]) -> Result[Array[Int], String] { gzip_decompress_limit(data, 65536) }
-pub fn zstd_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "zstd_compress", [data]) }
+pub fn zstd_compress(data: Array[Int]) -> Result[Array[Int], String] {
+  check_length(data.len())?
+  let out = wire.call("compress", "zstd_compress", [data])?
+  check_length(out.len())?
+  Ok(out)
+}
 pub fn zstd_decompress_limit(data: Array[Int], max_bytes: Int) -> Result[Array[Int], String] { unpacked("zstd", data, max_bytes) }
 pub fn zstd_decompress(data: Array[Int]) -> Result[Array[Int], String] { zstd_decompress_limit(data, 65536) }
 pub fn zlib_compress(data: Array[Int]) -> Result[Array[Int], String] { wire.call("compress", "zlib_compress", [data]) }
@@ -60,7 +71,10 @@ pub fn gunzip_bytes_limit(data: Bytes, max_bytes: Int) -> Result[Bytes, String] 
 pub fn gunzip_bytes(data: Bytes) -> Result[Bytes, String] { gunzip_bytes_limit(data, 65536) }
 
 pub fn zstd_bytes(data: Bytes) -> Result[Bytes, String] {
-  wire.call_bytes("compress", "zstd_compress", [data])
+  check_length(data.len())?
+  let out = wire.call_bytes("compress", "zstd_compress", [data])?
+  check_length(out.len())?
+  Ok(out)
 }
 
 pub fn unzstd_bytes_limit(data: Bytes, max_bytes: Int) -> Result[Bytes, String] {

@@ -212,6 +212,15 @@ fn sequences_and_parsing_match_the_interpreter() {
 }
 
 #[test]
+fn zstd_limits_and_padded_email_match_the_interpreter() {
+    compare_programs(fixtures![
+        "zstd_limit",
+        "zstd_limit_arrays",
+        "email_padding"
+    ]);
+}
+
+#[test]
 fn map_probes_preserve_effects_snapshots_and_derivatives() {
     compare_programs(fixtures!["map_probes"]);
     let tmp = tempfile::tempdir().unwrap();

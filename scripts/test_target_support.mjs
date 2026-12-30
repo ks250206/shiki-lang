@@ -47,6 +47,8 @@ test('broad defaults cannot hide a partial implementation or an explicit exclusi
     ['crypto', 'wasm_gc', 'partial'], ['text', 'wasm_gc', 'partial'], ['plot', 'wasm_gc', 'full'],
     ['uuid', 'wasm_gc', 'no'], ['nanoid', 'wasm_gc', 'partial'], ['ulid', 'wasm_gc', 'partial'],
     ['fs', 'native', 'partial'], ['fs', 'js', 'full'], ['compress', 'wasip2', 'full'], ['archive', 'wasm_gc', 'full'],
+    ['parquet', 'js', 'no'], ['parquet', 'js', 'full'], ['image', 'js', 'no'], ['image', 'js', 'full'],
+    ['numpy', 'js', 'no'], ['numpy', 'js', 'full'],
     ['sync', 'wasm_gc', 'no'], ['net', 'wasip2', 'no'], ['net', 'wasm', 'no'],
     ['fs', 'wasm_gc', 'no'], ['sql', 'native', 'no'], ['uuid', 'js', 'no'],
   ]) {
