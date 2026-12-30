@@ -23,6 +23,8 @@ mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
 #[cfg(not(target_family = "wasm"))]
+mod jit_tests;
+#[cfg(not(target_family = "wasm"))]
 mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
@@ -2979,6 +2981,8 @@ struct LoadReport {
     wasi: bool,
     iterator_only: bool,
     simd_sources: Option<Vec<(String, String)>>,
+    // The types with a vector as written, if the caller shows types.
+    vectors: Option<std::collections::HashMap<Span, String>>,
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
@@ -3522,11 +3526,16 @@ fn load_snapshot(
             .as_ref()
             .is_some_and(|r| r.wasi || r.wasm || r.native)
             .then(|| shiki_interpreter::simd::Snapshot::new(&sources[..file]));
+        let (additional, shown) = report
+            .as_deref_mut()
+            .map(|r| (&mut r.additional, r.vectors.as_mut()))
+            .unzip();
         if let Some(kernels) = shiki_interpreter::simd::normalize_for_emitter(
             &mut program,
             file,
-            report.as_deref_mut().map(|r| &mut r.additional),
+            additional,
             snapshot.as_mut(),
+            shown.flatten(),
         )? {
             if let (Some(snapshot), Some(report)) = (snapshot, report) {
                 let linked = report.modules.len();
@@ -3646,6 +3655,7 @@ fn execute(
             || target == Some("wasip2")
             || (cmd == "run"
                 && matches!(target, None | Some("jit" | "native" | "js" | "interpreter")))
+            || (cmd == "test" && target == Some("jit"))
             || (cmd == "build" && matches!(target, Some("native" | "js"))))
         .then_some(&mut diagnostics),
     );
@@ -3718,7 +3728,7 @@ fn execute(
         }
         return Ok(status);
     }
-    if let Some(d) = diagnostics.bindings.into_iter().next() {
+    if let Some(d) = std::mem::take(&mut diagnostics.bindings).into_iter().next() {
         // Stage 2 located this error in the text before any host rewrite.
         for (file, (_, text)) in sources.iter_mut().zip(diagnostics.original) {
             file.1 = text;
@@ -4105,7 +4115,23 @@ fn execute(
     #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "test") && target == Some("jit") {
         let frontend = checked_at.time - start.time;
-        let compiled = match pipeline::jit(cmd, &checked, specialized.as_ref()) {
+        let (mut places, mut refusal) = (None, None);
+        let retry = |u: &shiki_interpreter::ir::Unsupported| {
+            if cmd != "test" {
+                return None;
+            }
+            match jit_tests::compile(&program, &diagnostics, u) {
+                Ok(tests) => {
+                    places = Some(tests.places);
+                    Some(tests.jit)
+                }
+                Err(d) => {
+                    refusal = d;
+                    None
+                }
+            }
+        };
+        let compiled = match pipeline::jit(cmd, &checked, specialized.as_ref(), retry) {
             Ok(Some(compiled)) => compiled,
             // The test hook of --pipeline core: the evaluator, recorded as
             // the fallback it is.
@@ -4119,6 +4145,7 @@ fn execute(
                 checked.run(&mut io::stdout().lock()).map_err(located)?;
                 return Ok(ExitCode::SUCCESS);
             }
+            Err(_) if let Some(d) = refusal.take() => return emitted(d),
             Err(d) if specialized.is_some() => {
                 return Ok(packaged(d));
             }
@@ -4134,6 +4161,7 @@ fn execute(
             let code = testing::run_jit(
                 &checked,
                 &compiled,
+                places.as_ref().map(|places| (places, &diagnostics)),
                 sources,
                 &project.entry,
                 json,

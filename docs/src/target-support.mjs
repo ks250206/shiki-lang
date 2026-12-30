@@ -111,6 +111,22 @@ const WASM_PLOT = {
   ...partial('coordinates() による単位変換と plot.show に対応。Plot.paper は SHK-B001', 'Supports unit conversion with coordinates() and plot.show. Plot.paper reports SHK-B001.'),
   operations: { coordinates: 'full', show: 'full', paper: 'no' },
 }
+// #1040. Cnn.batch has no lowering to Wasm or JS.
+const IMAGE = partial(
+  'PNG・JPEG の読み書き、画素の演算、5 形式の切り出し・反転・回転、タイル分割、Gray16 PNG、WebP・GIF の読み書きに対応。AVIF はヘッダーの確認のみ。CNN へ渡す nchw は SHK-B001',
+  'PNG and JPEG codecs, pixel operations, crop, flip and rotate in 5 formats, tiling, Gray16 PNG, and WebP and GIF codecs. AVIF headers only. nchw batches for CNNs report SHK-B001.',
+)
+const JS_IMAGE = {
+  ...IMAGE,
+  operations: {
+    crop: 'full', map_tiles: 'full', decode_exact: 'full', png_exact: 'full', decode: 'full', png: 'full', jpeg: 'full',
+    rgb: 'full', resize: 'full', gray: 'full', convolve: 'full', nchw: 'no',
+  },
+}
+const JS_NUMPY = {
+  ...full('配列の演算、軸の選択、行列積、連立方程式、画像との相互変換に対応', 'Array operations, axis selection, matrix products, solves and image conversion.'),
+  operations: { from_image: 'full', to_image: 'full' },
+}
 const JS_RANDOM_ID = full('Random.bytes による生成には random: true が必要', 'Generation with Random.bytes requires a random: true grant.')
 const WASI_SYS = {
   ...partial('Sys.platform と一時ファイルに対応。Sys.cwd とシグナルは対象外', 'Sys.platform and temp files are available. Sys.cwd and signals are out of scope.'),
@@ -233,7 +249,7 @@ const MODULE_OVERRIDES = {
   }),
   numpy: bundledPortable({
     wasm: SOLVES, wasip2: SOLVES, wasm_gc: GC_DENSE,
-    js: full('完全対応（Linear.solve / Linear.least_squares は JS linalg.mjs で実装）', 'Full support (Linear.solve / Linear.least_squares implemented in JS linalg.mjs)'),
+    js: JS_NUMPY,
   }),
   interp: bundledPortable(),
   polynomial: bundledPortable(),
@@ -283,7 +299,7 @@ const MODULE_OVERRIDES = {
 
   // Numerical fixtures exercised by the WasmGC runner (ADR 0345).
   special: purePortable({ wasm_gc: full('特殊関数に対応', 'Supports special functions') }),
-  fft: purePortable({ wasm_gc: full('実数・複素数の変換に対応', 'Supports real and complex transforms') }),
+  fft: purePortable({ wasm_gc: full('実数・複素数の変換と NDArray の 2 次元・3 次元 FFT に対応', 'Supports real and complex transforms, and 2D and 3D FFTs of an NDArray') }),
   integrate: purePortable({ wasm_gc: full('数値積分に対応', 'Supports numerical quadrature') }),
   autodiff: purePortable({ wasm_gc: full('前進モード自動微分に対応', 'Supports forward-mode differentiation') }),
 
@@ -361,7 +377,8 @@ const MODULE_OVERRIDES = {
     js: partial('一部対応（ピークフィッティング・バックグラウンド除去は動作。Plot 描画は JS 未実装）', 'Partial (peak fitting & background subtraction work; Plot rendering unsupported on JS)'),
   }),
   image: cargoFeatureModule('raster', {
-    js: partial('PNG・JPEG の読み書きと画素の演算に対応。CNN へ渡すバッチは未対応', 'PNG and JPEG codecs and pixel operations. No batches for CNNs.'),
+    js: JS_IMAGE,
+    wasm: IMAGE, wasip2: IMAGE, wasm_gc: IMAGE,
   }),
   safetensors: cargoFeatureModule('safetensors', {
     wasm: WEIGHTS, wasip2: WEIGHTS,
@@ -432,7 +449,12 @@ const MODULE_OVERRIDES = {
       operations: { decode: 'full', encode: 'full' },
     },
   }),
-  tiff: sciFormatModule('compress, files'),
+  tiff: sciFormatModule('compress, files', {
+    js: {
+      ...partial('一部対応（メモリ内のデコード/エンコード。ページや矩形だけの復号も可。read と write は Linux の Node.js のみ。read_index・read_page・read_roi は SHK-B001）', 'Partial (in-memory codecs, including single pages and regions; read and write need Node.js on Linux; read_index, read_page and read_roi report SHK-B001)'),
+      operations: { decode_page: 'full', decode_roi: 'full', read_index: 'no', read_page: 'no', read_roi: 'no' },
+    },
+  }),
   netcdf: sciFormatModule('compress, files'),
   zarr: sciFormatModule('binary, compress, files'),
 

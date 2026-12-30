@@ -15,6 +15,9 @@ shiki run src/app.shiki --target js
 
 - Requires Node.js 24.2+ for CLI execution; pure ES Modules run in Node.js, Deno, Bun, and modern browsers.
 - Supports `Json`, `Csv`, `Toml`, `Yaml`, `std.exact`, `std.regex`, `std.time`, `std.hash`, `std.crypto`, `std.linalg`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, and `Cli.args`. Node.js also supports basic `Fs` operations on Linux and RS256 and ES256 signing and verification via `node:crypto`.
+- `std.parquet` can `decode` and `encode` bytes in memory on every JavaScript runtime. Its `read`, `write`, `read_frame` and `write_frame` call `Fs.read_bytes` and `Fs.write_bytes`, so they need Node.js on Linux with `/proc/self/fd` and a `files` grant in `--policy`. They do not work on macOS, Windows or in browsers. `--pipeline core` rejects programs that use `std.parquet` with `SHK-B001`; use the default `auto`.
+- `std.image` reads and writes PNG, JPEG, WebP and GIF, and supports cropping, flipping, rotation, tiling and pixel operations. `nchw`, which makes batches for CNNs, fails at build time with `SHK-B001`.
+- `std.tiff` works on bytes in memory, including `decode_page` and `decode_roi`. `read_index`, `read_page` and `read_roi` fail at build time with `SHK-B001`; use `read`, which needs a file grant.
 
 Pass a policy file with `--policy` to the CLI or the built program. For async ES module exports, pass host options as the last argument on each call.
 

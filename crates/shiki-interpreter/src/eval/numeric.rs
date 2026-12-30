@@ -7092,6 +7092,30 @@ fn main() -> Result[Unit, String] {
     }
 
     #[test]
+    fn a_return_inside_a_value_leaves_the_compiled_loop() {
+        check_one_loop(
+            r#"
+fn digits(data: Array[Int]) -> Result[Int, String] {
+  let mut n = 0
+  for i in 0..<data.len() {
+    // evaluator
+    let c = data[i]
+    let d = if c < 10 { c } else if c < 20 { c - 10 } else { return Err("bad " + c.to_string() + " at " + i.to_string() + " after " + n.to_string()) }
+    n = n * 10 + d
+  }
+  Ok(n)
+}
+
+fn main() {
+  assert digits([1, 12, 3]) == Ok(123)
+  assert digits([4, 15, 77, 1]) == Err("bad 77 at 2 after 45")
+}
+"#,
+            "",
+        );
+    }
+
+    #[test]
     fn packed_hypot_preserves_extremes_and_special_values() {
         check_one_loop(
             r#"

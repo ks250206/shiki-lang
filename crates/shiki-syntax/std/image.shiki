@@ -668,3 +668,3413 @@ impl Image {
 impl NHWC {
   pub fn to_nchw(self: Self, limit: Int) -> Result[nn.Batch, String] { to_nchw(self, limit) }
 }
+
+// Format-explicit codecs (#1040, ADR 0467). WebP and GIF are plain integer
+// Shiki, so every target produces the same bytes and needs no provider.
+// Output is appended in order. Random writes stay in small local arrays.
+pub enum ImageFormat { Png, Jpeg, Webp, Gif, Avif }
+
+const MAX_SIDE: Int = 16384
+const MAX_AREA: Int = 16777216
+const MAX_BYTES: Int = 67108864
+
+// What this build does on the active target. `reason` explains each false
+// flag and the restrictions that remain when both flags are true.
+pub struct CodecCapabilities {
+  pub format: ImageFormat,
+  pub can_inspect: Bool,
+  pub can_decode: Bool,
+  pub can_encode: Bool,
+  pub lossless: Bool,
+  pub lossy: Bool,
+  pub alpha: Bool,
+  pub reason: String,
+}
+
+// Header facts, read without allocating pixels. `alpha` means that the header
+// declares transparency. A lossless WebP can leave that bit clear, so its
+// pixels can still decode to Rgba8. `frames` counts the frames of an animation, or is
+// 0 for an AVIF sequence, whose sample tables are not read.
+pub struct ImageInfo {
+  pub format: ImageFormat,
+  pub width: Int,
+  pub height: Int,
+  pub bit_depth: Int,
+  pub alpha: Bool,
+  pub animated: Bool,
+  pub frames: Int,
+}
+
+// `first_frame` accepts an animation and decodes only its first frame.
+// `max_pixels` can lower the fixed limit of 16777216 pixels.
+pub struct DecodeOptions {
+  pub first_frame: Bool,
+  pub max_pixels: Int,
+}
+
+// `quality: None` means lossless WebP and the only quality of JPEG, 75.
+// `Some(0..=100)` selects lossy WebP. `colors` bounds a GIF palette, with the
+// transparent entry, and permits quantization. Without it, an image that does
+// not fit 256 colors is an error. `alpha_threshold` makes GIF pixels with a
+// smaller alpha transparent. Without it, partial alpha is an error.
+pub struct EncodeOptions {
+  pub quality: Option[Int],
+  pub colors: Option[Int],
+  pub alpha_threshold: Option[Int],
+}
+
+pub struct FirstFrame {
+  pub image: Image,
+  pub frames: Int,
+}
+
+pub fn decode_options() -> DecodeOptions { DecodeOptions { first_frame: false, max_pixels: MAX_AREA } }
+pub fn encode_options() -> EncodeOptions { EncodeOptions { quality: None, colors: None, alpha_threshold: None } }
+
+pub fn format_name(format: ImageFormat) -> String {
+  match format {
+    Png => "PNG",
+    Jpeg => "JPEG",
+    Webp => "WebP",
+    Gif => "GIF",
+    Avif => "AVIF",
+  }
+}
+
+const NO_AVIF: String = "AVIF pixels need an AV1 codec, which is reserved for an optional provider and is not part of std.image; only headers can be inspected"
+
+pub fn codec_support(format: ImageFormat) -> CodecCapabilities {
+  let (works, lossless, lossy, alpha, reason) = match format {
+    Png => (true, true, false, true, "exact Gray8, Gray16, Rgb8 and Rgba8, up to 65536 pixels"),
+    Jpeg => (true, false, true, false, "Rgb8 at quality 75, up to 65536 pixels; alpha is not representable"),
+    Webp => (true, true, true, true, "8-bit still images; an animation needs first_frame"),
+    Gif => (true, true, false, true, "up to 256 colors with one-bit alpha; an animation needs first_frame"),
+    Avif => (false, false, false, false, NO_AVIF),
+  }
+  CodecCapabilities { format, can_inspect: true, can_decode: works, can_encode: works, lossless, lossy, alpha, reason }
+}
+
+fn be_at(data: Array[Int], at: Int, n: Int) -> Int {
+  let mut value = 0
+  for i in 0..<n { value = value * 256 + data[at + i] }
+  value
+}
+
+fn le_at(data: Array[Int], at: Int, n: Int) -> Int {
+  let mut value = 0
+  for i in 0..<n { value = value * 256 + data[at + n - 1 - i] }
+  value
+}
+
+fn le_bytes(value: Int, n: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut rest = value
+  for _ in 0..<n {
+    out = out.push(rest % 256)
+    rest = rest / 256
+  }
+  out
+}
+
+// Hexadecimal keeps the constant tables out of every checked syntax tree.
+// Reading bytes makes no closure per digit, which Wasm-GC would count.
+fn hex_table(text: String, digits: Int) -> Array[Int] {
+  let data = bytes.utf8(text).unwrap_or([])
+  let n = data.len() / digits
+  let mut out = Array.filled(n, 0)
+  let mut i = 0
+  while i < n {
+    let mut value = 0
+    let mut k = i * digits
+    while k < (i + 1) * digits {
+      let c = data[k]
+      value = value * 16 + if c < 58 { c - 48 } else { c - 87 }
+      k += 1
+    }
+    out[i] = value
+    i += 1
+  }
+  out
+}
+
+fn encoded_input(data: Array[Int]) -> Result[Unit, String] {
+  if data.len() > MAX_BYTES {
+    return Err("encoded image exceeds 64 MiB")
+  }
+  for b in data {
+    if b < 0 || b > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  Ok(())
+}
+
+// Check a header before allocating anything in proportion to it.
+fn extent(w: Int, h: Int, channels: Int, max_pixels: Int) -> Result[Unit, String] {
+  if w <= 0 || h <= 0 {
+    return Err("image dimensions must be positive")
+  }
+  if w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_AREA {
+    return Err("image exceeds 16384 pixels per side or 16777216 pixels")
+  }
+  if w * h > max_pixels {
+    return Err("image exceeds the max_pixels option")
+  }
+  if w * h * channels > MAX_BYTES {
+    return Err("decoded image exceeds 64 MiB")
+  }
+  Ok(())
+}
+
+pub fn detect_format(data: bytes.Bytes) -> Result[ImageFormat, String] {
+  // An ftyp box is short. Do not unpack a whole file to read its magic.
+  detect_format_bytes(data.slice(0, data.len().min(4096))?.to_array())
+}
+
+// Only the start of the data is read, and it is checked before any arithmetic.
+pub fn detect_format_bytes(data: Array[Int]) -> Result[ImageFormat, String] {
+  let n = data.len()
+  for i in 0..<n.min(4096) {
+    if data[i] < 0 || data[i] > 255 {
+      return Err("byte outside 0..255")
+    }
+  }
+  if n >= 8 && be_at(data, 0, 4) == 0x89504e47 && be_at(data, 4, 4) == 0x0d0a1a0a {
+    return Ok(Png)
+  }
+  if n >= 4 && be_at(data, 0, 3) == 0xffd8ff && data[3] >= 0xc0 && data[3] < 0xff {
+    return Ok(Jpeg)
+  }
+  if n >= 12 && be_at(data, 0, 4) == 0x52494646 && be_at(data, 8, 4) == 0x57454250 {
+    return Ok(Webp)
+  }
+  if n >= 6 && be_at(data, 0, 3) == 0x474946 && (be_at(data, 3, 3) == 0x383761 || be_at(data, 3, 3) == 0x383961) {
+    return Ok(Gif)
+  }
+  if n >= 16 && be_at(data, 4, 4) == 0x66747970 && avif_brands(data)? != 0 {
+    return Ok(Avif)
+  }
+  Err("unrecognized or truncated image format; expected PNG, JPEG, WebP, GIF or AVIF")
+}
+
+fn expect_format(data: Array[Int], format: ImageFormat) -> Result[Unit, String] {
+  encoded_input(data)?
+  let found = detect_format_bytes(data)?
+  if found != format {
+    return Err("expected " + format_name(format) + " data, found " + format_name(found))
+  }
+  Ok(())
+}
+
+// Read the header of any supported format, without its pixels. A corrupt
+// payload can still fail in the decoder.
+pub fn inspect(data: Array[Int]) -> Result[ImageInfo, String] {
+  encoded_input(data)?
+  match detect_format_bytes(data)? {
+    Png => png_info(data),
+    Jpeg => jpeg_info(data),
+    Webp => webp_info(data),
+    Gif => gif_info(data),
+    Avif => probe_avif(data),
+  }
+}
+
+pub fn inspect_bytes(data: bytes.Bytes) -> Result[ImageInfo, String] { inspect(data.to_array()) }
+
+fn still(format: ImageFormat, width: Int, height: Int, bit_depth: Int, alpha: Bool, frames: Int) -> ImageInfo {
+  ImageInfo { format, width, height, bit_depth, alpha, animated: frames != 1, frames }
+}
+
+fn png_info(data: Array[Int]) -> Result[ImageInfo, String] {
+  if data.len() < 33 || be_at(data, 8, 4) != 13 || be_at(data, 12, 4) != 0x49484452 {
+    return Err("truncated PNG header")
+  }
+  let color = data[25]
+  let mut alpha = color == 4 || color == 6
+  let mut frames = 1
+  let mut pos = 33
+  while pos + 12 <= data.len() {
+    let n = be_at(data, pos, 4)
+    let tag = be_at(data, pos + 4, 4)
+    if tag == 0x49444154 || pos + 12 + n > data.len() { break }
+    if tag == 0x74524e53 { alpha = true }
+    if tag == 0x6163544c && n == 8 { frames = be_at(data, pos + 8, 4).max(1) }
+    pos += 12 + n
+  }
+  let (w, h) = (be_at(data, 16, 4), be_at(data, 20, 4))
+  extent(w, h, 4, MAX_AREA)?
+  Ok(still(Png, w, h, data[24], alpha, frames))
+}
+
+fn jpeg_info(data: Array[Int]) -> Result[ImageInfo, String] {
+  let mut pos = 2
+  while pos + 4 <= data.len() {
+    if data[pos] != 255 {
+      return Err("invalid JPEG marker")
+    }
+    let marker = data[pos + 1]
+    if marker == 255 {
+      pos += 1
+      continue
+    }
+    let n = be_at(data, pos + 2, 2)
+    if marker == 0xda || marker == 0xd9 || n < 2 { break }
+    // SOF0..SOF15 without DHT, JPG and DAC.
+    if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+      if n < 8 || pos + 9 > data.len() { break }
+      let (w, h) = (be_at(data, pos + 7, 2), be_at(data, pos + 5, 2))
+      extent(w, h, 3, MAX_AREA)?
+      return Ok(still(Jpeg, w, h, data[pos + 4], false, 1))
+    }
+    pos += 2 + n
+  }
+  Err("truncated JPEG header")
+}
+
+// Decode a file that must have the given format. PNG keeps its exact samples,
+// JPEG gives Rgb8, and WebP and GIF give Rgb8 or, with transparency, Rgba8.
+pub fn decode_format(data: Array[Int], format: ImageFormat, options: DecodeOptions) -> Result[Image, String] {
+  match format {
+    Webp => decode_webp(data, options),
+    Gif => decode_gif(data, options),
+    Avif => decode_avif(data, options),
+    _ => {
+      expect_format(data, format)?
+      let info = if format == Png { png_info(data)? } else { jpeg_info(data)? }
+      extent(info.width, info.height, 4, options.max_pixels)?
+      one_frame(info, options)?
+      if format == Png { decode_exact(data) } else { decode(data) }
+    },
+  }
+}
+
+pub fn decode_format_bytes(data: bytes.Bytes, format: ImageFormat, options: DecodeOptions) -> Result[Image, String] {
+  decode_format(data.to_array(), format, options)
+}
+
+// Encode in exactly this format, or explain why the image or the options do
+// not fit it. No other format is ever substituted.
+pub fn encode_format(im: Image, format: ImageFormat, options: EncodeOptions) -> Result[Array[Int], String] {
+  match format {
+    Webp => encode_webp(im, options),
+    Gif => encode_gif(im, options),
+    Avif => encode_avif(im, options),
+    Png => {
+      plain_options(Png, options)?
+      if options.quality != None {
+        return Err("PNG is lossless and takes no quality")
+      }
+      png_exact(im)
+    },
+    Jpeg => {
+      plain_options(Jpeg, options)?
+      if im.format != Rgb8 {
+        return Err("JPEG encoding needs Rgb8 pixels; convert the image first")
+      }
+      if options.quality.unwrap_or(75) != 75 {
+        return Err("the JPEG encoder only supports quality 75")
+      }
+      jpeg(im)
+    },
+  }
+}
+
+pub fn encode_format_bytes(im: Image, format: ImageFormat, options: EncodeOptions) -> Result[bytes.Bytes, String] {
+  bytes.from_array(encode_format(im, format, options)?)
+}
+
+fn plain_options(format: ImageFormat, options: EncodeOptions) -> Result[Unit, String] {
+  if options.colors != None || options.alpha_threshold != None {
+    return Err("colors and alpha_threshold apply to GIF, not " + format_name(format))
+  }
+  Ok(())
+}
+
+fn one_frame(info: ImageInfo, options: DecodeOptions) -> Result[Unit, String] {
+  if info.animated && !options.first_frame {
+    return Err("animated " + format_name(info.format) + " has " + info.frames.to_string() + " frames; set first_frame to decode only the first")
+  }
+  Ok(())
+}
+
+// Least significant bit first, as in GIF and in lossless WebP.
+fn pack_bits(values: Array[Int], sizes: Array[Int]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut acc = 0
+  let mut n = 0
+  for i in 0..<values.len() {
+    acc += values[i] << n
+    n += sizes[i]
+    while n >= 8 {
+      out = out.push(acc & 255)
+      acc = acc >> 8
+      n -= 8
+    }
+  }
+  if n > 0 { out = out.push(acc) }
+  out
+}
+
+// ISO-BMFF. An AVIF file names avif or avis in its brands, whatever the major
+// brand is (mif1 and msf1 are common). 1 is a still image and 2 a sequence:
+// it names avis, and either its major brand is a sequence brand or it does
+// not name avif.
+fn avif_brands(data: Array[Int]) -> Result[Int, String] {
+  let mut end = be_at(data, 0, 4)
+  let mut major = 8
+  if end == 1 {
+    if data.len() < 24 {
+      return Err("truncated ftyp box")
+    }
+    // The size is in the 64 bits after the type.
+    end = if be_at(data, 8, 4) == 0 { be_at(data, 12, 4) } else { 0 }
+    major = 16
+  }
+  if end < major + 8 || end % 4 != 0 || end > 4096 {
+    return Err("invalid ftyp box")
+  }
+  if end > data.len() {
+    return Err("truncated ftyp box")
+  }
+  let mut image = false
+  let mut sequence = false
+  let mut pos = major
+  while pos < end {
+    let brand = be_at(data, pos, 4)
+    // The minor version is not a brand.
+    if pos != major + 4 {
+      if brand == 0x61766966 { image = true }
+      if brand == 0x61766973 { sequence = true }
+    }
+    pos += 4
+  }
+  let first = be_at(data, major, 4)
+  if sequence && (!image || first == 0x61766973 || first == 0x6d736631) {
+    return Ok(2)
+  }
+  Ok(if image { 1 } else { 0 })
+}
+
+// (type, body, end) of the box at `at`, which must fit in `limit`.
+fn bmff_box(data: Array[Int], at: Int, limit: Int) -> Result[(Int, Int, Int), String] {
+  if at + 8 > limit {
+    return Err("truncated AVIF box")
+  }
+  let short = be_at(data, at, 4)
+  let mut body = at + 8
+  let mut size = short
+  if short == 1 {
+    body = at + 16
+    if body > limit || be_at(data, at + 8, 4) != 0 {
+      return Err("truncated AVIF box")
+    }
+    size = be_at(data, at + 12, 4)
+  } else if short == 0 {
+    size = limit - at
+  }
+  if size < body - at {
+    return Err("invalid AVIF box size")
+  }
+  if at + size > limit {
+    return Err("truncated AVIF box")
+  }
+  Ok((be_at(data, at + 4, 4), body, at + size))
+}
+
+fn bmff_boxes(data: Array[Int], start: Int, limit: Int) -> Result[Array[(Int, Int, Int)], String] {
+  let mut out: Array[(Int, Int, Int)] = []
+  let mut pos = start
+  while pos < limit {
+    let item = bmff_box(data, pos, limit)?
+    out = out.push(item)
+    pos = item.2
+  }
+  Ok(out)
+}
+
+// The property numbers, from 1, that an ipma box gives to one item.
+fn avif_associations(data: Array[Int], body: Int, end: Int, item: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  if body + 8 > end {
+    return Err("truncated AVIF ipma")
+  }
+  let id_size = if data[body] == 0 { 2 } else { 4 }
+  let wide = 1 + data[body + 3] % 2
+  let mut pos = body + 8
+  for _ in 0..<be_at(data, body + 4, 4) {
+    if pos + id_size + 1 > end {
+      return Err("truncated AVIF ipma")
+    }
+    let id = be_at(data, pos, id_size)
+    let n = data[pos + id_size]
+    pos += id_size + 1
+    if pos + n * wide > end {
+      return Err("truncated AVIF ipma")
+    }
+    for _ in 0..<n {
+      if id == item { out = out.push(be_at(data, pos, wide) % (if wide == 1 { 128 } else { 32768 })) }
+      pos += wide
+    }
+  }
+  Ok(out)
+}
+
+// The items that an auxl reference names as auxiliary images of `to`.
+fn avif_auxiliary(data: Array[Int], body: Int, end: Int, to: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  if body + 4 > end {
+    return Err("truncated AVIF iref")
+  }
+  let id_size = if data[body] == 0 { 2 } else { 4 }
+  for (tag, at, stop) in bmff_boxes(data, body + 4, end)? {
+    if at + id_size + 2 > stop {
+      return Err("truncated AVIF iref")
+    }
+    let n = be_at(data, at + id_size, 2)
+    let first = at + id_size + 2
+    if first + n * id_size > stop {
+      return Err("truncated AVIF iref")
+    }
+    if tag == 0x6175786c {
+      for i in 0..<n { if be_at(data, first + i * id_size, id_size) == to { out = out.push(be_at(data, at, id_size)) } }
+    }
+  }
+  Ok(out)
+}
+
+// A file offset or length of 0, 4 or 8 bytes. One past 32 bits lies outside
+// any accepted file.
+fn avif_offset(data: Array[Int], at: Int, size: Int) -> Result[Int, String] {
+  if size == 8 {
+    if be_at(data, at, 4) != 0 {
+      return Err("AVIF item data is outside the file")
+    }
+    return Ok(be_at(data, at + 4, 4))
+  }
+  Ok(be_at(data, at, size))
+}
+
+// Check that the coded data of one item exists: inside an mdat box, or in
+// the idat box of the metadata. The data itself is not parsed.
+fn avif_extents(data: Array[Int], body: Int, end: Int, item: Int, media: Array[(Int, Int)], inline: (Int, Int)) -> Result[Unit, String] {
+  if body + 8 > end {
+    return Err("truncated AVIF iloc")
+  }
+  let version = data[body]
+  let (offset_size, length_size) = (data[body + 4] / 16, data[body + 4] % 16)
+  let (base_size, index_size) = (data[body + 5] / 16, if version == 0 { 0 } else { data[body + 5] % 16 })
+  for n in [offset_size, length_size, base_size, index_size] {
+    if n != 0 && n != 4 && n != 8 {
+      return Err("invalid AVIF iloc field size")
+    }
+  }
+  if version > 2 {
+    return Err("unsupported AVIF iloc version")
+  }
+  let id_size = if version == 2 { 4 } else { 2 }
+  let mut pos = body + 6 + id_size
+  if pos > end {
+    return Err("truncated AVIF iloc")
+  }
+  let step = index_size + offset_size + length_size
+  for _ in 0..<be_at(data, body + 6, id_size) {
+    let head = id_size + (if version == 0 { 2 } else { 4 }) + base_size + 2
+    if pos + head > end {
+      return Err("truncated AVIF iloc")
+    }
+    let found = be_at(data, pos, id_size) == item
+    let method = if version == 0 { 0 } else { data[pos + id_size + 1] % 16 }
+    let source = be_at(data, pos + head - base_size - 4, 2)
+    let count = be_at(data, pos + head - 2, 2)
+    let at = pos + head
+    if at + count * step > end {
+      return Err("truncated AVIF iloc")
+    }
+    pos = at + count * step
+    if !found { continue }
+    if source != 0 || method > 1 {
+      return Err("AVIF item data is not stored in this file")
+    }
+    let base = avif_offset(data, at - 2 - base_size, base_size)? + if method == 1 { inline.0 } else { 0 }
+    let areas = if method == 1 { [inline] } else { media }
+    if count == 0 {
+      return Err("AVIF item has no data")
+    }
+    for i in 0..<count {
+      let start = base + avif_offset(data, at + i * step + index_size, offset_size)?
+      let size = avif_offset(data, at + i * step + index_size + offset_size, length_size)?
+      let mut inside = false
+      for (low, high) in areas {
+        // A length of 0 means the rest of the area.
+        if start >= low && start < high && start + size <= high { inside = true }
+      }
+      if !inside {
+        return Err("AVIF item data is outside the file")
+      }
+    }
+    return Ok(())
+  }
+  Err("AVIF item has no location")
+}
+
+// The depth in a pixi property, which gives one per channel.
+fn avif_pixi(data: Array[Int], body: Int, end: Int) -> Result[Int, String] {
+  if body + 6 > end || data[body + 4] < 1 || data[body + 4] > 4 || end - body != 5 + data[body + 4] {
+    return Err("invalid AVIF pixi property")
+  }
+  let depth = data[body + 5]
+  for i in 1..<data[body + 4] {
+    if data[body + 5 + i] != depth {
+      return Err("AVIF channels differ in bit depth")
+    }
+  }
+  if depth != 8 && depth != 10 && depth != 12 {
+    return Err("invalid AVIF bit depth")
+  }
+  Ok(depth)
+}
+
+// Dimensions, bit depth and alpha of the primary item. The coded AV1 data is
+// only checked to lie inside the file. Rotation properties are not applied.
+pub fn probe_avif(data: Array[Int]) -> Result[ImageInfo, String] {
+  expect_format(data, Avif)?
+  let mut meta = (0, 0, 0)
+  let mut media: Array[(Int, Int)] = []
+  for item in bmff_boxes(data, 0, data.len())? {
+    if item.0 == 0x6d657461 && meta.0 == 0 { meta = item }
+    if item.0 == 0x6d646174 { media = media.push((item.1, item.2)) }
+  }
+  if meta.0 == 0 || meta.1 + 4 > meta.2 {
+    return Err("AVIF has no image metadata")
+  }
+  let mut primary = -1
+  let mut props = (0, 0, 0)
+  let mut places = (0, 0, 0)
+  let mut refs = (0, 0, 0)
+  let mut inline = (0, 0)
+  for (tag, body, end) in bmff_boxes(data, meta.1 + 4, meta.2)? {
+    if tag == 0x7069746d {
+      let n = if body < end && data[body] == 0 { 2 } else { 4 }
+      if body + 4 + n > end {
+        return Err("truncated AVIF pitm")
+      }
+      primary = be_at(data, body + 4, n)
+    }
+    if tag == 0x69707270 { props = (tag, body, end) }
+    if tag == 0x696c6f63 { places = (tag, body, end) }
+    if tag == 0x69726566 { refs = (tag, body, end) }
+    if tag == 0x69646174 { inline = (body, end) }
+  }
+  if primary < 0 {
+    return Err("AVIF has no primary item")
+  }
+  avif_extents(data, places.1, places.2, primary, media, inline)?
+  let mut items: Array[(Int, Int, Int)] = []
+  let mut links: Array[(Int, Int, Int)] = []
+  for item in bmff_boxes(data, props.1, props.2)? {
+    if item.0 == 0x6970636f { items = bmff_boxes(data, item.1, item.2)? }
+    if item.0 == 0x69706d61 { links = links.push(item) }
+  }
+  let mut w = 0
+  let mut h = 0
+  let mut depth = 0
+  let mut coded = 0
+  for (tag, body, end) in avif_properties(data, items, links, primary)? {
+    if tag == 0x69737065 && body + 12 <= end {
+      w = be_at(data, body + 4, 4)
+      h = be_at(data, body + 8, 4)
+    }
+    if tag == 0x70697869 { depth = avif_pixi(data, body, end)? }
+    if tag == 0x61763143 && body + 3 <= end {
+      let bits = data[body + 2] / 32 % 4
+      coded = if bits == 3 { 12 } else if bits == 2 { 10 } else { 8 }
+    }
+  }
+  if depth == 0 { depth = coded }
+  if w == 0 || h == 0 || depth == 0 {
+    return Err("AVIF primary item lacks dimensions or bit depth")
+  }
+  if coded != 0 && coded != depth {
+    return Err("AVIF properties disagree on the bit depth")
+  }
+  extent(w, h, 4, MAX_AREA)?
+  let urn = bytes.utf8("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0")?
+  let mut alpha = false
+  if refs.0 != 0 {
+    for item in avif_auxiliary(data, refs.1, refs.2, primary)? {
+      let mut found = false
+      for (tag, body, end) in avif_properties(data, items, links, item)? {
+        if tag == 0x61757843 && body + 4 <= end && bytes.starts_with(data[body + 4..<end], urn) { found = true }
+      }
+      if found {
+        avif_extents(data, places.1, places.2, item, media, inline)?
+        alpha = true
+      }
+    }
+  }
+  Ok(still(Avif, w, h, depth, alpha, if avif_brands(data)? == 2 { 0 } else { 1 }))
+}
+
+// The properties of one item, in the order of its associations.
+fn avif_properties(data: Array[Int], items: Array[(Int, Int, Int)], links: Array[(Int, Int, Int)], item: Int) -> Result[Array[(Int, Int, Int)], String] {
+  let mut out: Array[(Int, Int, Int)] = []
+  for (_, body, end) in links {
+    for k in avif_associations(data, body, end, item)? {
+      // 0 means that no property is associated.
+      if k == 0 { continue }
+      if k > items.len() {
+        return Err("invalid AVIF property index")
+      }
+      out = out.push(items[k - 1])
+    }
+  }
+  Ok(out)
+}
+
+// Validate the container first, so that corrupt input and the missing codec
+// are different errors.
+pub fn decode_avif(data: Array[Int], options: DecodeOptions) -> Result[Image, String] {
+  let info = probe_avif(data)?
+  extent(info.width, info.height, 4, options.max_pixels)?
+  Err(NO_AVIF)
+}
+
+pub fn encode_avif(im: Image, options: EncodeOptions) -> Result[Array[Int], String] {
+  plain_options(Avif, options)?
+  Err(NO_AVIF)
+}
+
+// The first image of a GIF. Offsets refer to the file. The scan checks that
+// every block ends inside the data.
+struct GifScan {
+  width: Int, height: Int, x: Int, y: Int, w: Int, h: Int,
+  interlaced: Bool, palette: Int, colors: Int, transparent: Int, code: Int,
+  // The offset of the background color, or -1 for a transparent background.
+  back: Int,
+}
+
+fn gif_skip(data: Array[Int], start: Int) -> Result[Int, String] {
+  let mut pos = start
+  while pos < data.len() {
+    let n = data[pos]
+    pos += n + 1
+    if n == 0 {
+      return Ok(pos)
+    }
+  }
+  Err("truncated GIF block")
+}
+
+fn gif_scan(data: Array[Int]) -> Result[(GifScan, Int), String] {
+  expect_format(data, Gif)?
+  let len = data.len()
+  if len < 13 {
+    return Err("truncated GIF header")
+  }
+  let (width, height) = (le_at(data, 6, 2), le_at(data, 8, 2))
+  extent(width, height, 4, MAX_AREA)?
+  let shared = if data[10] >= 128 { 2 << (data[10] % 8) } else { 0 }
+  let mut pos = 13 + 3 * shared
+  let mut transparent = -1
+  let mut frames = 0
+  let back = if data[11] < shared { 13 + 3 * data[11] } else { -1 }
+  let mut first = GifScan { width, height, x: 0, y: 0, w: 0, h: 0, interlaced: false, palette: 13, colors: shared, transparent, code: 0, back }
+  loop {
+    if pos + 1 >= len && (pos >= len || data[pos] != 0x3b) {
+      return Err("truncated GIF data")
+    }
+    let kind = data[pos]
+    if kind == 0x3b { break }
+    if kind == 0x21 {
+      if data[pos + 1] == 0xf9 {
+        if pos + 8 > len || data[pos + 2] != 4 || data[pos + 7] != 0 {
+          return Err("invalid GIF graphic control extension")
+        }
+        transparent = if data[pos + 3] % 2 == 1 { data[pos + 6] } else { -1 }
+      }
+      pos = gif_skip(data, pos + 2)?
+    } else if kind == 0x2c {
+      if pos + 11 > len {
+        return Err("truncated GIF image descriptor")
+      }
+      let (x, y, w, h) = (le_at(data, pos + 1, 2), le_at(data, pos + 3, 2), le_at(data, pos + 5, 2), le_at(data, pos + 7, 2))
+      if w == 0 || h == 0 || x + w > width || y + h > height {
+        return Err("GIF frame lies outside its screen")
+      }
+      let flags = data[pos + 9]
+      let own = if flags >= 128 { 2 << (flags % 8) } else { 0 }
+      let code = pos + 10 + 3 * own
+      if code >= len {
+        return Err("truncated GIF color table")
+      }
+      if data[code] < 2 || data[code] > 8 {
+        return Err("invalid GIF LZW code size")
+      }
+      if frames == 0 {
+        first = GifScan {
+          width, height, x, y, w, h, interlaced: flags / 64 % 2 == 1, transparent, code,
+          palette: if own > 0 { pos + 10 } else { 13 }, colors: if own > 0 { own } else { shared },
+          back: if transparent >= 0 { -1 } else { back },
+        }
+      }
+      transparent = -1
+      frames += 1
+      pos = gif_skip(data, code + 1)?
+    } else {
+      return Err("invalid GIF block type")
+    }
+  }
+  if frames == 0 {
+    return Err("GIF has no image")
+  }
+  if first.colors == 0 {
+    return Err("GIF has no color table")
+  }
+  Ok((first, frames))
+}
+
+// The screen around a smaller frame shows the background color. It stays
+// transparent if the frame uses transparency, as in other decoders, or if
+// there is no such color.
+fn gif_alpha(g: GifScan) -> Bool { g.transparent >= 0 || g.back < 0 && (g.w != g.width || g.h != g.height) }
+
+fn gif_info(data: Array[Int]) -> Result[ImageInfo, String] {
+  let (g, frames) = gif_scan(data)?
+  Ok(still(Gif, g.width, g.height, 8, gif_alpha(g), frames))
+}
+
+// Each string in the dictionary is the previous string and one more symbol,
+// so it already lies contiguously in the output. Store offsets, not chains.
+fn gif_unpack(data: Array[Int], start: Int, count: Int) -> Result[Array[Int], String] {
+  let low = data[start]
+  let mut codes: Array[Int] = []
+  let mut pos = start + 1
+  while data[pos] != 0 {
+    for i in 1..=data[pos] { codes = codes.push(data[pos + i]) }
+    pos += data[pos] + 1
+  }
+  let limit = codes.len() * 8
+  codes = codes.push(0)
+  codes = codes.push(0)
+  let clear = 1 << low
+  let first = clear + 2
+  let mut starts: Array[Int] = []
+  let mut lens: Array[Int] = []
+  let mut size = low + 1
+  let mut last = -1
+  let mut last_len = 0
+  let mut bit = 0
+  let mut ended = false
+  let mut out: Array[Int] = []
+  while bit + size <= limit {
+    let p = bit >> 3
+    let code = (codes[p] + codes[p + 1] * 256 + codes[p + 2] * 65536) >> (bit & 7) & ((1 << size) - 1)
+    bit += size
+    if code == clear {
+      starts = []
+      lens = []
+      size = low + 1
+      last = -1
+      continue
+    }
+    if code == clear + 1 {
+      ended = true
+      break
+    }
+    let at = out.len()
+    let known = starts.len()
+    let mut from = -1
+    let mut n = 1
+    if code >= clear {
+      let k = code - first
+      if k < known {
+        from = starts[k]
+        n = lens[k]
+      } else if k == known && last >= 0 {
+        from = last
+        n = last_len + 1
+      } else {
+        return Err("invalid GIF LZW code")
+      }
+    }
+    if at + n > count {
+      return Err("GIF pixel data exceeds its frame")
+    }
+    if from < 0 {
+      out = out.push(code)
+    } else {
+      for i in 0..<n {
+        let v = out[from + i]
+        out = out.push(v)
+      }
+    }
+    if last >= 0 && first + known < 4096 {
+      starts = starts.push(last)
+      lens = lens.push(last_len + 1)
+      if first + known + 1 == 1 << size && size < 12 { size += 1 }
+    }
+    last = at
+    last_len = n
+  }
+  if out.len() < count {
+    return Err("truncated GIF pixel data")
+  }
+  if !ended {
+    return Err("GIF pixel data has no end code")
+  }
+  Ok(out)
+}
+
+fn gif_frame(data: Array[Int], options: DecodeOptions) -> Result[FirstFrame, String] {
+  let (g, frames) = gif_scan(data)?
+  let alpha = gif_alpha(g)
+  extent(g.width, g.height, if alpha { 4 } else { 3 }, options.max_pixels)?
+  one_frame(still(Gif, g.width, g.height, 8, alpha, frames), options)?
+  let index = gif_unpack(data, g.code, g.w * g.h)?
+  let mut out: Array[Int] = []
+  for y in 0..<g.height {
+    let r = y - g.y
+    // The stored row of a display row. The passes start at 0, 4, 2 and 1.
+    let row = if !g.interlaced {
+      r
+    } else if r % 8 == 0 {
+      r / 8
+    } else if r % 8 == 4 {
+      (g.h + 7) / 8 + r / 8
+    } else if r % 4 == 2 {
+      (g.h + 7) / 8 + (g.h + 3) / 8 + r / 4
+    } else {
+      (g.h + 7) / 8 + (g.h + 3) / 8 + (g.h + 1) / 4 + r / 2
+    }
+    for x in 0..<g.width {
+      if r < 0 || r >= g.h || x < g.x || x >= g.x + g.w {
+        for k in 0..<3 { out = out.push(if g.back < 0 { 0 } else { data[g.back + k] }) }
+        if alpha { out = out.push(0) }
+        continue
+      }
+      let c = index[row * g.w + x - g.x]
+      if c >= g.colors {
+        if c != g.transparent {
+          return Err("GIF color index is outside its table")
+        }
+        out = out.push(0)
+        out = out.push(0)
+        out = out.push(0)
+      } else {
+        let p = g.palette + 3 * c
+        out = out.push(data[p])
+        out = out.push(data[p + 1])
+        out = out.push(data[p + 2])
+      }
+      if alpha { out = out.push(if c == g.transparent { 0 } else { 255 }) }
+    }
+  }
+  let image = from_bytes(g.width, g.height, if alpha { Rgba8 } else { Rgb8 }, bytes.from_array(out)?)?
+  Ok(FirstFrame { image, frames })
+}
+
+pub fn decode_gif(data: Array[Int], options: DecodeOptions) -> Result[Image, String] {
+  Ok(gif_frame(data, options)?.image)
+}
+
+// The first frame on its full canvas, with the number of frames in the file.
+pub fn decode_gif_first_frame(data: Array[Int]) -> Result[FirstFrame, String] {
+  gif_frame(data, DecodeOptions { first_frame: true, max_pixels: MAX_AREA })
+}
+
+// Median cut over distinct colors, weighted by pixel count. Returns the
+// palette and the entry of each color.
+fn gif_quantize(colors: Array[Int], counts: Array[Int], limit: Int) -> (Array[Int], Array[Int]) {
+  // Above 32768 colors, split 5-bit cells instead of single colors.
+  let coarse = colors.len() > 32768
+  let mut cell = Array.filled(if coarse { 32768 } else { 0 }, -1)
+  let mut points: Array[Int] = []
+  let mut weights: Array[Int] = []
+  let mut home: Array[Int] = []
+  for i in 0..<colors.len() {
+    let c = colors[i]
+    if !coarse {
+      points = points.push(c)
+      weights = weights.push(counts[i])
+      home = home.push(i)
+      continue
+    }
+    let k = (c >> 19) * 1024 + (c >> 11 & 31) * 32 + (c >> 3 & 31)
+    if cell[k] < 0 {
+      cell[k] = points.len()
+      points = points.push(c & 0xf8f8f8)
+      weights = weights.push(0)
+    }
+    weights[cell[k]] = weights[cell[k]] + counts[i]
+    home = home.push(cell[k])
+  }
+  let mut boxes = [(0..<points.len()).collect()]
+  let mut spans = [gif_span(points, boxes[0])]
+  while boxes.len() < limit {
+    let mut best = 0
+    for i in 1..<spans.len() { if spans[i] / 4 > spans[best] / 4 { best = i } }
+    if spans[best] / 4 == 0 { break }
+    let shift = 8 * (spans[best] % 4)
+    let mut bins = Array.filled(256, 0)
+    let mut total = 0
+    let mut top = 0
+    for p in boxes[best] {
+      let v = points[p] >> shift & 255
+      bins[v] = bins[v] + weights[p]
+      total += weights[p]
+      top = top.max(v)
+    }
+    let mut cut = 0
+    let mut sum = bins[0]
+    while sum * 2 < total && cut + 1 < top || sum == 0 {
+      cut += 1
+      sum += bins[cut]
+    }
+    let mut left: Array[Int] = []
+    let mut right: Array[Int] = []
+    for p in boxes[best] {
+      if (points[p] >> shift & 255) <= cut { left = left.push(p) } else { right = right.push(p) }
+    }
+    spans[best] = gif_span(points, left)
+    spans = spans.push(gif_span(points, right))
+    boxes[best] = left
+    boxes = boxes.push(right)
+  }
+  let mut group = Array.filled(points.len(), 0)
+  for i in 0..<boxes.len() {
+    for p in boxes[i] { group[p] = i }
+  }
+  let mut sums = Array.filled(4 * boxes.len(), 0)
+  let mut entry: Array[Int] = []
+  for i in 0..<colors.len() {
+    let g = group[home[i]]
+    entry = entry.push(g)
+    for (k, v) in [counts[i], (colors[i] >> 16) * counts[i], (colors[i] >> 8 & 255) * counts[i], (colors[i] & 255) * counts[i]].iter().enumerate() {
+      sums[4 * g + k] = sums[4 * g + k] + v
+    }
+  }
+  let mut palette: Array[Int] = []
+  for g in 0..<boxes.len() {
+    let n = sums[4 * g]
+    let mean = fn(k: Int) { (sums[4 * g + k] * 2 + n) / (2 * n) }
+    palette = palette.push(mean(1) * 65536 + mean(2) * 256 + mean(3))
+  }
+  (palette, entry)
+}
+
+// The widest channel of a box as range * 4 + byte position (blue is 0).
+fn gif_span(points: Array[Int], box: Array[Int]) -> Int {
+  let mut best = 0
+  for k in 0..<3 {
+    let mut low = 255
+    let mut high = 0
+    for p in box {
+      let v = points[p] >> (8 * k) & 255
+      low = low.min(v)
+      high = high.max(v)
+    }
+    if high - low > best / 4 { best = (high - low) * 4 + k }
+  }
+  best
+}
+
+// Slots of a hash table for `n` pixels, a power of two. A quarter at most is
+// in use, because a GIF dictionary holds no more than 4096 codes.
+fn hash_room(n: Int) -> Int {
+  let mut room = 256
+  while room < 16384 && room < 4 * n { room *= 2 }
+  room
+}
+
+fn gif_pack(index: Array[Int], low: Int) -> Array[Int] {
+  let clear = 1 << low
+  let room = hash_room(index.len())
+  let mut keys = Array.filled(room, -1)
+  let mut slots = Array.filled(room, 0)
+  let mut next = clear + 2
+  let mut size = low + 1
+  let mut values = [clear]
+  let mut sizes = [size]
+  let mut prefix = index[0]
+  for i in 1..<index.len() {
+    let key = prefix * 256 + index[i]
+    let mut slot = (key * 40503 >> 4) & (room - 1)
+    while keys[slot] >= 0 && keys[slot] != key { slot = (slot + 1) & (room - 1) }
+    if keys[slot] == key {
+      prefix = slots[slot]
+      continue
+    }
+    values = values.push(prefix)
+    sizes = sizes.push(size)
+    prefix = index[i]
+    if next < 4096 {
+      keys[slot] = key
+      slots[slot] = next
+      if next == 1 << size && size < 12 { size += 1 }
+      next += 1
+    } else {
+      values = values.push(clear)
+      sizes = sizes.push(size)
+      keys = Array.filled(room, -1)
+      next = clear + 2
+      size = low + 1
+    }
+  }
+  values = values.push(prefix)
+  sizes = sizes.push(size)
+  // The decoder adds an entry for that code, which can widen the next one.
+  if next == 1 << size && size < 12 { size += 1 }
+  pack_bits(values.push(clear + 1), sizes.push(size))
+}
+
+// A static GIF89a. Palette entries follow the first use of each color.
+pub fn encode_gif(im: Image, options: EncodeOptions) -> Result[Array[Int], String] {
+  if options.quality != None {
+    return Err("GIF takes no quality; set colors to reduce its palette")
+  }
+  if im.format == Gray16 || im.format == F32 {
+    return Err("GIF encoding needs Gray8, Rgb8 or Rgba8 pixels; convert the image first")
+  }
+  let n = options.colors.unwrap_or(256)
+  if n < 2 || n > 256 {
+    return Err("GIF colors must be in 2..=256")
+  }
+  let threshold = options.alpha_threshold.unwrap_or(0)
+  if options.alpha_threshold != None && (threshold < 1 || threshold > 255) {
+    return Err("GIF alpha_threshold must be in 1..=255")
+  }
+  extent(im.width, im.height, 4, MAX_AREA)?
+  let src = pixel_data(im)?.to_array()
+  let stride = bytes_per_pixel(im.format)
+  let mut seen: Map[Int, Int] = Map.new()
+  let mut colors: Array[Int] = []
+  let mut counts: Array[Int] = []
+  let mut index: Array[Int] = []
+  let mut clear = false
+  let mut last = -1
+  let mut slot = 0
+  for i in 0..<(im.width * im.height) {
+    let p = i * stride
+    if stride == 4 && src[p + 3] < 255 {
+      let a = src[p + 3]
+      if a > 0 && threshold == 0 {
+        return Err("GIF has one-bit alpha; set alpha_threshold to convert partial alpha")
+      }
+      if a < threshold.max(1) {
+        clear = true
+        index = index.push(-1)
+        continue
+      }
+    }
+    let c = if stride == 1 { src[p] * 65793 } else { src[p] * 65536 + src[p + 1] * 256 + src[p + 2] }
+    if c != last {
+      last = c
+      slot = seen.get(c).unwrap_or(-1)
+      if slot < 0 {
+        slot = colors.len()
+        seen = seen.insert(c, slot)
+        colors = colors.push(c)
+        counts = counts.push(0)
+      }
+    }
+    counts[slot] = counts[slot] + 1
+    index = index.push(slot)
+  }
+  let limit = if clear { n - 1 } else { n }
+  if colors.len() > limit {
+    if options.colors == None {
+      return Err("image has " + colors.len().to_string() + " colors, more than a GIF palette of " + limit.to_string() + "; set colors to quantize it")
+    }
+    let (palette, entry) = gif_quantize(colors, counts, limit)
+    let mut mapped: Array[Int] = []
+    for k in index { mapped = mapped.push(if k < 0 { k } else { entry[k] }) }
+    index = mapped
+    colors = palette
+  }
+  let hole = colors.len()
+  if clear {
+    let mut mapped: Array[Int] = []
+    for k in index { mapped = mapped.push(if k < 0 { hole } else { k }) }
+    index = mapped
+    colors = colors.push(0)
+  }
+  let mut depth = 1
+  while (1 << depth) < colors.len() { depth += 1 }
+  let size = le_bytes(im.width, 2).concat(le_bytes(im.height, 2))
+  let mut out = bytes.ByteBuf.new().extend_array([71, 73, 70, 56, 57, 97])?.extend_array(size)?.extend_array([0xf0 + depth - 1, 0, 0])?
+  for i in 0..<(1 << depth) {
+    let c = if i < colors.len() { colors[i] } else { 0 }
+    out = out.push(c >> 16)?.push(c >> 8 & 255)?.push(c & 255)?
+  }
+  if clear { out = out.extend_array([0x21, 0xf9, 4, 1, 0, 0, hole, 0])? }
+  let low = depth.max(2)
+  out = out.extend_array([0x2c, 0, 0, 0, 0])?.extend_array(size)?.extend_array([0, low])?
+  let packed = gif_pack(index, low)
+  let mut pos = 0
+  while pos < packed.len() {
+    let count = (packed.len() - pos).min(255)
+    out = out.push(count)?.extend_array(packed[pos..<(pos + count)])?
+    pos += count
+  }
+  Ok(out.push(0)?.push(0x3b)?.to_bytes().to_array())
+}
+
+// Lossless WebP (RFC 9649). A bit position into zero-padded data is the whole
+// reader state. Every loop compares it with the end of the input.
+fn peek_bits(data: Array[Int], bit: Int) -> Int {
+  let p = bit >> 3
+  (data[p] + data[p + 1] * 256 + data[p + 2] * 65536) >> (bit & 7)
+}
+
+fn read_bits(data: Array[Int], bit: Int, n: Int) -> Int { peek_bits(data, bit) & ((1 << n) - 1) }
+
+// A prefix code as [root[256], counts[16], symbols...]. A root entry holds
+// symbol * 16 + length for lengths up to 8. One symbol takes no bits.
+fn prefix_code(lens: Array[Int]) -> Result[Array[Int], String] {
+  let mut counts = Array.filled(16, 0)
+  let mut used = 0
+  let mut last = 0
+  for i in 0..<lens.len() {
+    if lens[i] > 0 {
+      counts[lens[i]] = counts[lens[i]] + 1
+      used += 1
+      last = i
+    }
+  }
+  if used == 0 {
+    return Err("empty WebP prefix code")
+  }
+  if used == 1 {
+    return Ok([last * 16])
+  }
+  let mut room = 1
+  let mut starts = [0, 0]
+  for n in 1..<16 {
+    room = room * 2 - counts[n]
+    if room < 0 {
+      return Err("invalid WebP prefix code")
+    }
+    starts = starts.push(starts[n] + counts[n])
+  }
+  if room != 0 {
+    return Err("incomplete WebP prefix code")
+  }
+  let mut code = Array.filled(256, -1).concat(counts).concat(Array.filled(used, 0))
+  for i in 0..<lens.len() {
+    if lens[i] > 0 {
+      code[272 + starts[lens[i]]] = i
+      starts[lens[i]] = starts[lens[i]] + 1
+    }
+  }
+  let mut next = 0
+  let mut at = 272
+  for n in 1..=8 {
+    for _ in 0..<counts[n] {
+      let mut k = reverse_bits(next, n)
+      while k < 256 {
+        code[k] = code[at] * 16 + n
+        k += 1 << n
+      }
+      at += 1
+      next += 1
+    }
+    next = next * 2
+  }
+  Ok(code)
+}
+
+fn reverse_bits(value: Int, n: Int) -> Int {
+  let mut out = 0
+  let mut rest = value
+  for _ in 0..<n {
+    out = out * 2 + rest % 2
+    rest = rest / 2
+  }
+  out
+}
+
+// The next symbol as symbol * 16 + length.
+fn prefix_symbol(code: Array[Int], data: Array[Int], bit: Int) -> Int {
+  if code.len() == 1 {
+    return code[0]
+  }
+  let bits = peek_bits(data, bit)
+  let found = code[bits & 255]
+  if found >= 0 {
+    return found
+  }
+  let mut value = 0
+  let mut first = 0
+  let mut at = 272
+  let mut n = 1
+  loop {
+    value = value * 2 + (bits >> (n - 1) & 1)
+    let count = code[256 + n]
+    if value - first < count {
+      return code[at + value - first] * 16 + n
+    }
+    at += count
+    first = (first + count) * 2
+    n += 1
+  }
+}
+
+fn webp_code(data: Array[Int], start: Int, limit: Int, size: Int) -> Result[(Array[Int], Int), String] {
+  let mut bit = start
+  let mut lens = Array.filled(size, 0)
+  if read_bits(data, bit, 1) == 1 {
+    let two = read_bits(data, bit + 1, 1)
+    let wide = 1 + 7 * read_bits(data, bit + 2, 1)
+    let a = read_bits(data, bit + 3, wide)
+    bit += 3 + wide
+    let b = if two == 1 { read_bits(data, bit, 8) } else { a }
+    bit += 8 * two
+    if a >= size || b >= size {
+      return Err("invalid WebP prefix symbol")
+    }
+    lens[a] = 1
+    lens[b] = 1
+  } else {
+    let order = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let mut sizes = Array.filled(19, 0)
+    let n = 4 + read_bits(data, bit + 1, 4)
+    bit += 5
+    for i in 0..<n {
+      sizes[order[i]] = read_bits(data, bit, 3)
+      bit += 3
+      if bit > limit {
+        return Err("truncated WebP data")
+      }
+    }
+    let code = prefix_code(sizes)?
+    let mut left = size
+    if read_bits(data, bit, 1) == 1 {
+      let wide = 2 + 2 * read_bits(data, bit + 1, 3)
+      left = 2 + read_bits(data, bit + 4, wide)
+      bit += 4 + wide
+      if left > size {
+        return Err("invalid WebP prefix code length")
+      }
+    } else {
+      bit += 1
+    }
+    let mut i = 0
+    let mut previous = 8
+    while i < size && left > 0 {
+      left -= 1
+      let found = prefix_symbol(code, data, bit)
+      let kind = found / 16
+      bit += found % 16
+      if kind < 16 {
+        lens[i] = kind
+        i += 1
+        if kind > 0 { previous = kind }
+      } else {
+        let extra = if kind == 16 { 2 } else if kind == 17 { 3 } else { 7 }
+        let count = (if kind == 18 { 11 } else { 3 }) + read_bits(data, bit, extra)
+        bit += extra
+        if i + count > size {
+          return Err("invalid WebP prefix code length")
+        }
+        if kind == 16 {
+          for k in 0..<count { lens[i + k] = previous }
+        }
+        i += count
+      }
+      if bit > limit {
+        return Err("truncated WebP data")
+      }
+    }
+  }
+  if bit > limit {
+    return Err("truncated WebP data")
+  }
+  Ok((prefix_code(lens)?, bit))
+}
+
+// The value of a length or distance prefix as value * 32 + extra bits.
+fn webp_extent(symbol: Int, data: Array[Int], bit: Int) -> Int {
+  if symbol < 4 {
+    return (symbol + 1) * 32
+  }
+  let extra = (symbol - 2) / 2
+  let low = extra.min(9)
+  let bits = read_bits(data, bit, low) + read_bits(data, bit + low, extra - low) * (1 << low)
+  (((2 + symbol % 2) << extra) + bits + 1) * 32 + extra
+}
+
+// An entropy-coded image as packed ARGB. Only the main image can select its
+// prefix codes by block.
+fn webp_pixels(data: Array[Int], start: Int, limit: Int, w: Int, h: Int, main: Bool) -> Result[(Array[Int], Int), String] {
+  let count = w * h
+  let mut bit = start + 1
+  let mut cache_bits = 0
+  if read_bits(data, start, 1) == 1 {
+    cache_bits = read_bits(data, bit, 4)
+    bit += 4
+    if cache_bits < 1 || cache_bits > 11 {
+      return Err("invalid WebP color cache")
+    }
+  }
+  let mut blocks: Array[Int] = []
+  let mut shift = 0
+  let mut groups = 1
+  if main {
+    bit += 1
+    if read_bits(data, bit - 1, 1) == 1 {
+      shift = 2 + read_bits(data, bit, 3)
+      let (map, next) = webp_pixels(data, bit + 3, limit, blocks_of(w, shift), blocks_of(h, shift), false)?
+      bit = next
+      for v in map {
+        let g = v >> 8 & 65535
+        blocks = blocks.push(g)
+        groups = groups.max(g + 1)
+      }
+    }
+  }
+  let mut codes: Array[Array[Int]] = []
+  let mut total = 0
+  for _ in 0..<groups {
+    for k in 0..<5 {
+      let size = if k == 0 { 280 + (if cache_bits > 0 { 1 << cache_bits } else { 0 }) } else if k == 4 { 40 } else { 256 }
+      let (code, next) = webp_code(data, bit, limit, size)?
+      bit = next
+      total += code.len()
+      if total > MAX_AREA {
+        return Err("too many WebP prefix codes")
+      }
+      codes = codes.push(code)
+    }
+  }
+  let near = hex_table(webp_distances(), 3)
+  let across = blocks_of(w, shift)
+  let mut green = codes[0]
+  let mut red = codes[1]
+  let mut blue = codes[2]
+  let mut alpha = codes[3]
+  let mut distance = codes[4]
+  let mut group = 0
+  let mut cache = Array.filled(1 << cache_bits, 0)
+  let mut cached = 0
+  let mut out: Array[Int] = []
+  let mut x = 0
+  let mut y = 0
+  while out.len() < count {
+    if groups > 1 {
+      let g = blocks[(y >> shift) * across + (x >> shift)]
+      if g != group {
+        group = g
+        green = codes[5 * g]
+        red = codes[5 * g + 1]
+        blue = codes[5 * g + 2]
+        alpha = codes[5 * g + 3]
+        distance = codes[5 * g + 4]
+      }
+    }
+    let found = prefix_symbol(green, data, bit)
+    bit += found % 16
+    let symbol = found / 16
+    if symbol < 256 {
+      let r = prefix_symbol(red, data, bit)
+      bit += r % 16
+      let b = prefix_symbol(blue, data, bit)
+      bit += b % 16
+      let a = prefix_symbol(alpha, data, bit)
+      bit += a % 16
+      out = out.push(a / 16 * 16777216 + r / 16 * 65536 + symbol * 256 + b / 16)
+      x += 1
+    } else if symbol < 280 {
+      let length = webp_extent(symbol - 256, data, bit)
+      bit += length % 32
+      let d = prefix_symbol(distance, data, bit)
+      bit += d % 16
+      let far = webp_extent(d / 16, data, bit)
+      bit += far % 32
+      let mut back = far / 32 - 120
+      if back <= 0 {
+        // Short distances are (x, y) offsets, stored as (x + 8) * 16 + y.
+        let plane = near[back + 119]
+        back = (plane / 16 - 8 + plane % 16 * w).max(1)
+      }
+      let n = length / 32
+      let from = out.len() - back
+      if from < 0 || out.len() + n > count {
+        return Err("invalid WebP back reference")
+      }
+      for i in 0..<n {
+        let v = out[from + i]
+        out = out.push(v)
+      }
+      x += n
+    } else {
+      // Fill the cache only when a symbol can read it.
+      while cached < out.len() {
+        let c = out[cached]
+        cache[webp_hash(c, cache_bits)] = c
+        cached += 1
+      }
+      out = out.push(cache[symbol - 280])
+      x += 1
+    }
+    if x >= w {
+      y += x / w
+      x = x % w
+    }
+    if bit > limit {
+      return Err("truncated WebP data")
+    }
+  }
+  Ok((out, bit))
+}
+
+fn blocks_of(n: Int, bits: Int) -> Int { (n + (1 << bits) - 1) >> bits }
+
+// The top bits of argb * 0x1e35a7bd modulo 2^32. Splitting the product keeps
+// it exact in a JavaScript number.
+fn webp_hash(argb: Int, bits: Int) -> Int {
+  let product = argb % 65536 * 506832829 + argb / 65536 * 506832829 % 65536 * 65536
+  product % 4294967296 >> (32 - bits)
+}
+
+fn webp_distances() -> String {
+  "0810900910710820a00920720a10610a20620830b00930730b10510a30630b20520840c00940740c10410b30530a40640c20420850b40540c30430d00950750d" +
+    "10310a50650d20320c40440b50550d30330860e00960760e10210a60660e20220c50450d40340b60560e30230870f00970770d50350f10110c60460e40240a70" +
+    "670f20120b70570f30130d60360e50251000c70470f40141011020e60261030d70370f50151040e70270f60161050f7017106107"
+}
+
+// ARGB arithmetic on two halves, so that no lane carries into another.
+fn argb_add(a: Int, b: Int) -> Int {
+  let high = (a / 65536 & 0xff00) + (b / 65536 & 0xff00) & 0xff00
+  let middle = (a / 65536 & 255) + (b / 65536 & 255) & 255
+  let low = (a & 0xff00) + (b & 0xff00) & 0xff00
+  (high + middle) * 65536 + low + ((a & 255) + (b & 255) & 255)
+}
+
+fn argb_mean(a: Int, b: Int) -> Int {
+  let high = (a / 65536 & b / 65536) + ((a / 65536 ^ b / 65536) & 0xfefe) / 2
+  high * 65536 + (a % 65536 & b % 65536) + ((a % 65536 ^ b % 65536) & 0xfefe) / 2
+}
+
+fn byte_clamp(v: Int) -> Int { if v < 0 { 0 } else if v > 255 { 255 } else { v } }
+
+// Clamp a + b - c, or m + (m - c) / 2 for the mean m of a and b, by channel.
+fn argb_gradient(a: Int, b: Int, c: Int, half: Bool) -> Int {
+  let mut out = 0
+  let mut scale = 1
+  for _ in 0..<4 {
+    let x = a / scale & 255
+    let y = b / scale & 255
+    let z = c / scale & 255
+    let v = if half { x + (x - z) / 2 } else { x + y - z }
+    out += byte_clamp(v) * scale
+    scale = scale * 256
+  }
+  out
+}
+
+fn argb_far(a: Int, b: Int) -> Int {
+  ((a / 16777216) - (b / 16777216)).abs() + ((a / 65536 & 255) - (b / 65536 & 255)).abs() + ((a & 0xff00) / 256 - (b & 0xff00) / 256).abs() + ((a & 255) - (b & 255)).abs()
+}
+
+fn webp_predict(mode: Int, l: Int, t: Int, tl: Int, tr: Int) -> Int {
+  match mode {
+    1 => l,
+    2 => t,
+    3 => tr,
+    4 => tl,
+    5 => argb_mean(argb_mean(l, tr), t),
+    6 => argb_mean(l, tl),
+    7 => argb_mean(l, t),
+    8 => argb_mean(tl, t),
+    9 => argb_mean(t, tr),
+    10 => argb_mean(argb_mean(l, tl), argb_mean(t, tr)),
+    11 => if argb_far(t, tl) < argb_far(l, tl) { l } else { t },
+    12 => argb_gradient(l, t, tl, false),
+    13 => argb_gradient(argb_mean(l, t), 0, tl, true),
+    _ => 0xff000000,
+  }
+}
+
+fn webp_unpredict(src: Array[Int], w: Int, h: Int, bits: Int, modes: Array[Int]) -> Array[Int] {
+  let across = blocks_of(w, bits)
+  let mut out: Array[Int] = []
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = y * w + x
+      let p = if y == 0 {
+        if x == 0 { 0xff000000 } else { out[i - 1] }
+      } else if x == 0 {
+        out[i - w]
+      } else {
+        // The last column has the first pixel of its own row at top right.
+        webp_predict(modes[(y >> bits) * across + (x >> bits)] >> 8 & 15, out[i - 1], out[i - w], out[i - w - 1], out[i - w + 1])
+      }
+      out = out.push(argb_add(src[i], p))
+    }
+  }
+  out
+}
+
+fn webp_delta(t: Int, c: Int) -> Int { ((t ^ 128) - 128) * ((c ^ 128) - 128) >> 5 }
+
+fn webp_uncross(src: Array[Int], w: Int, h: Int, bits: Int, blocks: Array[Int]) -> Array[Int] {
+  let across = blocks_of(w, bits)
+  let mut out: Array[Int] = []
+  for y in 0..<h {
+    for x in 0..<w {
+      let c = src[y * w + x]
+      let t = blocks[(y >> bits) * across + (x >> bits)]
+      let g = c >> 8 & 255
+      let r = (c >> 16 & 255) + webp_delta(t & 255, g) & 255
+      let b = (c & 255) + webp_delta(t >> 8 & 255, g) + webp_delta(t >> 16 & 255, r) & 255
+      out = out.push(c / 16777216 * 16777216 + r * 65536 + g * 256 + b)
+    }
+  }
+  out
+}
+
+fn webp_ungreen(src: Array[Int]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for c in src {
+    let g = c >> 8 & 255
+    out = out.push(c - (c & 0xff00ff) + (((c >> 16) + g & 255) * 65536) + (c + g & 255))
+  }
+  out
+}
+
+// Expand palette indexes, which pack up to eight pixels into one.
+fn webp_unindex(src: Array[Int], w: Int, h: Int, bits: Int, palette: Array[Int]) -> Array[Int] {
+  let across = blocks_of(w, bits)
+  let depth = 8 >> bits
+  let mut out: Array[Int] = []
+  for y in 0..<h {
+    for x in 0..<w {
+      let c = src[y * across + (x >> bits)] >> 8 & 255
+      let k = c >> ((x & ((1 << bits) - 1)) * depth) & ((1 << depth) - 1)
+      out = out.push(if k < palette.len() { palette[k] } else { 0 })
+    }
+  }
+  out
+}
+
+// A VP8L image stream after its header, as packed ARGB.
+fn webp_stream(input: Array[Int], start: Int, end: Int, w: Int, h: Int) -> Result[Array[Int], String] {
+  let data = input[start..<end].concat(Array.filled(16, 0))
+  webp_stream_from(data, 0, (end - start) * 8, w, h)
+}
+
+fn webp_stream_from(data: Array[Int], start: Int, limit: Int, w: Int, h: Int) -> Result[Array[Int], String] {
+  let mut bit = start
+  let mut width = w
+  let mut kinds: Array[(Int, Int, Int)] = []
+  let mut tables: Array[Array[Int]] = []
+  while read_bits(data, bit, 1) == 1 {
+    let kind = read_bits(data, bit + 1, 2)
+    bit += 3
+    for k in kinds {
+      if k.0 == kind {
+        return Err("repeated WebP transform")
+      }
+    }
+    let mut table: Array[Int] = []
+    let mut bits = 0
+    let before = width
+    if kind < 2 {
+      bits = 2 + read_bits(data, bit, 3)
+      let (blocks, next) = webp_pixels(data, bit + 3, limit, blocks_of(width, bits), blocks_of(h, bits), false)?
+      table = blocks
+      bit = next
+    } else if kind == 3 {
+      let n = 1 + read_bits(data, bit, 8)
+      let (deltas, next) = webp_pixels(data, bit + 8, limit, n, 1, false)?
+      bit = next
+      let mut c = 0
+      for d in deltas {
+        c = argb_add(c, d)
+        table = table.push(c)
+      }
+      bits = if n <= 2 { 3 } else if n <= 4 { 2 } else if n <= 16 { 1 } else { 0 }
+      width = blocks_of(width, bits)
+    }
+    kinds = kinds.push((kind, bits, before))
+    tables = tables.push(table)
+    if bit > limit {
+      return Err("truncated WebP data")
+    }
+  }
+  let (coded, _) = webp_pixels(data, bit + 1, limit, width, h, true)?
+  let mut pixels = coded
+  let mut i = kinds.len()
+  while i > 0 {
+    i -= 1
+    let (kind, bits, before) = kinds[i]
+    pixels = match kind {
+      0 => webp_unpredict(pixels, before, h, bits, tables[i]),
+      1 => webp_uncross(pixels, before, h, bits, tables[i]),
+      2 => webp_ungreen(pixels),
+      _ => webp_unindex(pixels, before, h, bits, tables[i]),
+    }
+  }
+  Ok(pixels)
+}
+
+// Code lengths of at most `limit` bits. Raising the smallest counts flattens
+// a tree that is too deep.
+fn prefix_lengths(counts: Array[Int], limit: Int) -> Array[Int] {
+  let mut floor = 1
+  loop {
+    let mut order: Array[Int] = []
+    for i in 0..<counts.len() { if counts[i] > 0 { order = order.push(counts[i].max(floor) * 4096 + i) } }
+    let mut lens = Array.filled(counts.len(), 0)
+    let n = order.len()
+    if n < 2 {
+      lens[if n == 1 { order[0] % 4096 } else { 0 }] = 1
+      return lens
+    }
+    order = order.sorted()
+    // Leaves and inner nodes both appear in increasing weight.
+    let mut parent = Array.filled(2 * n - 1, 0)
+    let mut inner: Array[Int] = []
+    let mut leaf = 0
+    let mut node = 0
+    for k in 0..<(n - 1) {
+      let mut sum = 0
+      for _ in 0..<2 {
+        if leaf < n && (node >= inner.len() || order[leaf] / 4096 <= inner[node]) {
+          sum += order[leaf] / 4096
+          parent[leaf] = n + k
+          leaf += 1
+        } else {
+          sum += inner[node]
+          parent[n + node] = n + k
+          node += 1
+        }
+      }
+      inner = inner.push(sum)
+    }
+    let mut depth = Array.filled(2 * n - 1, 0)
+    let mut deepest = 0
+    let mut i = 2 * n - 2
+    while i > 0 {
+      i -= 1
+      depth[i] = depth[parent[i]] + 1
+      deepest = deepest.max(depth[i])
+    }
+    if deepest <= limit {
+      for k in 0..<n { lens[order[k] % 4096] = depth[k] }
+      return lens
+    }
+    floor = floor * 2
+  }
+}
+
+// Canonical codes, reversed for writing, as code * 16 + length.
+fn prefix_codes(lens: Array[Int]) -> Array[Int] {
+  let mut used = 0
+  for n in lens { if n > 0 { used += 1 } }
+  let mut out = Array.filled(lens.len(), 0)
+  if used > 1 {
+    let mut next = 0
+    for n in 1..<16 {
+      for i in 0..<lens.len() {
+        if lens[i] == n {
+          out[i] = reverse_bits(next, n) * 16 + n
+          next += 1
+        }
+      }
+      next = next * 2
+    }
+  }
+  out
+}
+
+// The description of a prefix code, as (value, bits) pairs.
+fn webp_code_bits(lens: Array[Int]) -> Array[(Int, Int)] {
+  let mut used: Array[Int] = []
+  for i in 0..<lens.len() { if lens[i] > 0 && used.len() < 3 { used = used.push(i) } }
+  if used.len() < 3 && used.last().unwrap_or(0) < 256 {
+    let out = [(1, 1), (used.len() - 1, 1), (1, 1), (used[0], 8)]
+    return if used.len() == 2 { out.push((used[1], 8)) } else { out }
+  }
+  // Runs as symbol + extra * 32.
+  let mut runs: Array[Int] = []
+  let mut counts = Array.filled(19, 0)
+  let mut i = 0
+  while i < lens.len() {
+    let v = lens[i]
+    let mut n = 1
+    while i + n < lens.len() && lens[i + n] == v { n += 1 }
+    i += n
+    if v > 0 {
+      runs = runs.push(v)
+      counts[v] = counts[v] + 1
+      n -= 1
+    }
+    while n > 0 {
+      let kind = if n < 3 { v } else if v > 0 { 16 } else if n < 11 { 17 } else { 18 }
+      let base = if kind == 18 { 11 } else { 3 }
+      let take = if n < 3 { 1 } else { n.min(if kind == 16 { 6 } else if kind == 17 { 10 } else { 138 }) }
+      runs = runs.push(if n < 3 { v } else { kind + (take - base) * 32 })
+      counts[kind] = counts[kind] + 1
+      n -= take
+    }
+  }
+  let sizes = prefix_lengths(counts, 7)
+  let codes = prefix_codes(sizes)
+  let mut out = [(0, 1), (15, 4)]
+  for k in [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] { out = out.push((sizes[k], 3)) }
+  out = out.push((0, 1))
+  for r in runs {
+    let k = r % 32
+    out = out.push((codes[k] / 16, codes[k] % 16))
+    if k > 15 { out = out.push((r / 32, if k == 16 { 2 } else if k == 17 { 3 } else { 7 })) }
+  }
+  out
+}
+
+// Subtract green, then the select predictor (mode 11) for the whole image.
+fn webp_residual(argb: Array[Int], w: Int, h: Int, green: Bool) -> Array[Int] {
+  let mut src = argb
+  if green {
+    src = []
+    for c in argb {
+      let g = c >> 8 & 255
+      src = src.push(c - (c & 0xff00ff) + (((c >> 16) - g & 255) * 65536) + ((c & 255) - g & 255))
+    }
+  }
+  let mut out: Array[Int] = []
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = y * w + x
+      let p = if y == 0 {
+        if x == 0 { 0xff000000 } else { src[i - 1] }
+      } else if x == 0 {
+        src[i - w]
+      } else if src[i - 1] == src[i - w] {
+        src[i - 1]
+      } else {
+        webp_predict(11, src[i - 1], src[i - w], src[i - w - 1], 0)
+      }
+      // Subtraction modulo 256 is the addition of the negated channels.
+      out = out.push(if src[i] == p { 0 } else { argb_add(src[i], argb_add(argb_not(p), 0x01010101)) })
+    }
+  }
+  out
+}
+
+fn argb_not(c: Int) -> Int { 4294967295 - c }
+
+// Literals stay nonnegative. A copy is -(distance * 4096 + length - 1) - 1.
+fn webp_matches(px: Array[Int], w: Int) -> Array[Int] {
+  let n = px.len()
+  let room = hash_room(n)
+  let mut table = Array.filled(room, -1)
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let mut best = 0
+    let mut from = 0
+    if i + 3 <= n {
+      let key = webp_hash(px[i], 16) * 31 + webp_hash(px[i + 1], 16) * 17 + webp_hash(px[i + 2], 16) & (room - 1)
+      for k in [table[key], i - 1, i - w] {
+        if k < 0 || i - k > 1048000 || px[k] != px[i] { continue }
+        let mut len = 1
+        while len < 4096 && i + len < n && px[k + len] == px[i + len] { len += 1 }
+        if len > best {
+          best = len
+          from = k
+        }
+      }
+      table[key] = i
+    }
+    if best >= 3 {
+      out = out.push(-((i - from) * 4096 + best - 1) - 1)
+      i += best
+    } else {
+      out = out.push(px[i])
+      i += 1
+    }
+  }
+  out
+}
+
+// The prefix symbol and extra bits of a length or distance, as symbol + 64 *
+// (extra bits + 32 * value).
+fn webp_prefix(value: Int) -> Int {
+  let v = value - 1
+  if v < 4 {
+    return v
+  }
+  let mut extra = 1
+  while (4 << extra) <= v { extra += 1 }
+  let half = v >> extra & 1
+  2 * extra + 2 + half + 64 * (extra + 32 * (v & ((1 << extra) - 1)))
+}
+
+// The bytes of a VP8L image stream, optionally with its own header.
+fn webp_lossless(argb: Array[Int], w: Int, h: Int, header: Array[(Int, Int)], green: Bool) -> Array[Int] {
+  let ops = webp_matches(webp_residual(argb, w, h, green), w)
+  let mut g = Array.filled(280, 0)
+  let mut r = Array.filled(256, 0)
+  let mut b = Array.filled(256, 0)
+  let mut a = Array.filled(256, 0)
+  let mut d = Array.filled(40, 0)
+  for op in ops {
+    if op >= 0 {
+      g[op >> 8 & 255] = g[op >> 8 & 255] + 1
+      r[op >> 16 & 255] = r[op >> 16 & 255] + 1
+      b[op & 255] = b[op & 255] + 1
+      a[op / 16777216] = a[op / 16777216] + 1
+    } else {
+      let length = 256 + webp_prefix((-op - 1) % 4096 + 1) % 64
+      let far = webp_prefix(webp_plane((-op - 1) / 4096, w)) % 64
+      g[length] = g[length] + 1
+      d[far] = d[far] + 1
+    }
+  }
+  let mut values: Array[Int] = []
+  let mut sizes: Array[Int] = []
+  // Predictor blocks of 512 pixels share one mode, so they take no bits.
+  let mut head = if green { header.concat([(1, 1), (2, 2)]) } else { header }
+  head = head.concat([(1, 1), (0, 2), (7, 3), (0, 1), (1, 1), (0, 1), (1, 1), (11, 8)])
+  for _ in 0..<4 { head = head.concat([(1, 1), (0, 1), (0, 1), (0, 1)]) }
+  head = head.concat([(0, 1), (0, 1), (0, 1)])
+  let mut codes: Array[Array[Int]] = []
+  for counts in [g, r, b, a, d] {
+    let lens = prefix_lengths(counts, 15)
+    head = head.concat(webp_code_bits(lens))
+    codes = codes.push(prefix_codes(lens))
+  }
+  for (v, n) in head {
+    values = values.push(v)
+    sizes = sizes.push(n)
+  }
+  let gc = codes[0]
+  let rc = codes[1]
+  let bc = codes[2]
+  let ac = codes[3]
+  let dc = codes[4]
+  for op in ops {
+    if op >= 0 {
+      let x = gc[op >> 8 & 255]
+      let y = rc[op >> 16 & 255]
+      let z = bc[op & 255]
+      let t = ac[op / 16777216]
+      values = values.push(x / 16 + (y / 16 << (x % 16)))
+      values = values.push(z / 16 + (t / 16 << (z % 16)))
+      sizes = sizes.push(x % 16 + y % 16)
+      sizes = sizes.push(z % 16 + t % 16)
+    } else {
+      let length = webp_prefix((-op - 1) % 4096 + 1)
+      let far = webp_prefix(webp_plane((-op - 1) / 4096, w))
+      let x = gc[256 + length % 64]
+      let y = dc[far % 64]
+      values = values.push(x / 16)
+      values = values.push(length / 2048)
+      values = values.push(y / 16)
+      values = values.push(far / 2048)
+      sizes = sizes.push(x % 16)
+      sizes = sizes.push(length / 64 % 32)
+      sizes = sizes.push(y % 16)
+      sizes = sizes.push(far / 64 % 32)
+    }
+  }
+  pack_bits(values, sizes)
+}
+
+// The pixel above and the pixel to the left have the shortest codes.
+fn webp_plane(distance: Int, w: Int) -> Int {
+  if distance == w { 1 } else if distance == 1 { 2 } else { distance + 120 }
+}
+
+// Key frames of VP8 (RFC 6386). The state of the boolean decoder is packed as
+// bit position * 65536 + range * 256 + value, and each read returns the next
+// state * 2 + bit. That stays exact in a JavaScript number up to 64 MiB.
+fn vp8_bool(data: Array[Int], state: Int, prob: Int) -> Int {
+  let low = state % 65536
+  let value = low % 256
+  let split = 1 + (low / 256 - 1) * prob / 256
+  let bit = if value >= split { 1 } else { 0 }
+  let mut range = if bit == 1 { low / 256 - split } else { split }
+  let rest = value - bit * split
+  if range >= 128 {
+    return (state - low + range * 256 + rest) * 2 + bit
+  }
+  let mut shift = 0
+  while range < 128 {
+    range = range * 2
+    shift += 1
+  }
+  let at = state / 65536
+  let p = at / 8
+  let window = if p + 1 < data.len() {
+    data[p] * 256 + data[p + 1]
+  } else if p < data.len() {
+    data[p] * 256
+  } else {
+    0
+  }
+  let next = (window >> (16 - at % 8 - shift)) & ((1 << shift) - 1)
+  ((at + shift) * 65536 + range * 256 + (rest << shift) + next) * 2 + bit
+}
+
+fn vp8_start(data: Array[Int]) -> Result[Int, String] {
+  let first = if data.is_empty() { 0 } else { data[0] }
+  // An encoder starts with range 255, so its first byte is smaller.
+  if first == 255 { Err("invalid VP8 partition") } else { Ok(8 * 65536 + 255 * 256 + first) }
+}
+
+fn vp8_ended(data: Array[Int], state: Int) -> Bool { state / 65536 > data.len() * 8 + 8 }
+
+fn vp8_literal(data: Array[Int], start: Int, bits: Int) -> (Int, Int) {
+  let mut state = start
+  let mut value = 0
+  for _ in 0..<bits {
+    let r = vp8_bool(data, state, 128)
+    state = r / 2
+    value = value * 2 + r % 2
+  }
+  (value, state)
+}
+
+// A flag, then a magnitude and a sign. `other` is the value without a flag.
+fn vp8_optional(data: Array[Int], start: Int, bits: Int, signed: Bool, other: Int) -> (Int, Int) {
+  let (flag, state) = vp8_literal(data, start, 1)
+  if flag == 0 {
+    return (other, state)
+  }
+  let (value, next) = vp8_literal(data, state, bits)
+  if !signed {
+    return (value, next)
+  }
+  let (sign, last) = vp8_literal(data, next, 1)
+  (if sign == 1 { -value } else { value }, last)
+}
+
+fn vp8_updates() -> String {
+  "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb0f6ffffffffffffffffffdff1fcfffffffffffffffff9fdfdffffffffffff" +
+    "fffffff4fcffffffffffffffffeafefefffffffffffffffffdfffffffffffffffffffffff6feffffffffffffffffeffdfefffffffffffffffffefffeffffffff" +
+    "fffffffffff8fefffffffffffffffffbfffefffffffffffffffffffffffffffffffffffffffffdfefffffffffffffffffbfefefffffffffffffffffefffeffff" +
+    "fffffffffffffffefdfffefffffffffffffafffefffefffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+    "ffffffffffffffffd9ffffffffffffffffffffe1fcf1fdfffffeffffffffeafaf1fafdfffdfefffffffffeffffffffffffffffffdffefeffffffffffffffffee" +
+    "fdfefefffffffffffffffff8fefffffffffffffffff9fefffffffffffffffffffffffffffffffffffffffffffdfffffffffffffffffff7feffffffffffffffff" +
+    "fffffffffffffffffffffffffffdfefffffffffffffffffcfffffffffffffffffffffffffffffffffffffffffffffefefffffffffffffffffdffffffffffffff" +
+    "fffffffffffffffffffffffffffffffefdfffffffffffffffffafffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+    "ffffffffffffffffffffffffffffffffbafbfaffffffffffffffffeafbf4fefffffffffffffffbfbf3fdfefffefffffffffffdfeffffffffffffffffecfdfeff" +
+    "fffffffffffffffbfdfdfefefffffffffffffffefefffffffffffffffffefefefffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffefe" +
+    "fffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+    "fffffffffffffffffffffffffffffffffffffffffffffffff8fffffffffffffffffffffafefcfefffffffffffffff8fef9fdfffffffffffffffffdfdffffffff" +
+    "fffffffff6fdfdfffffffffffffffffcfefbfefefffffffffffffffefcfffffffffffffffff8fefdfffffffffffffffffdfffefefffffffffffffffffbfeffff" +
+    "fffffffffffff5fbfefffffffffffffffffdfdfefffffffffffffffffffbfdfffffffffffffffffcfdfefffffffffffffffffffefffffffffffffffffffffcff" +
+    "fffffffffffffffff9fffefffffffffffffffffffffefffffffffffffffffffffdfffffffffffffffffaffffffffffffffffffffffffffffffffffffffffffff" +
+    "fffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffff"
+}
+
+fn vp8_probs() -> String {
+  "808080808080808080808080808080808080808080808080808080808080808080fd88feffe4db8080808080bd81f2ffe3d5ffdb8080806a7ee3fcd6d1ffff80" +
+    "80800162f8ffece2ffff808080b585eefeddeaff9a8080804e86caf7c6b4ffdb80808001b9f9fff3ff8080808080b896f7ffece080808080804d6ed8ffece680" +
+    "808080800165fbfff1ff8080808080aa8bf1fcecd1ffff8080802574c4f3e4ffffff80808001ccfefff5ff8080808080cfa0faffee8080808080806667e7ffd3" +
+    "ab80808080800198fcfff0ff8080808080b187f3ffeae180808080805081d3ffc2e080808080800101ff8080808080808080f601ff8080808080808080ff8080" +
+    "8080808080808080c623eddfc1bba2a0919b3e832dc6ddacb0dc9dfcdd01442f92d095a7dda2ffdf800195f1ffdde0ffff808080b88deafddedcffc780808051" +
+    "63b5f2b0bef9caffff800181e8fdd6c5f2c4ffff806379d2fac9c6ffca808080175ba3f2aabbf7d2ffff8001c8f6ffeaff80808080806db2f1ffe7f5ffff8080" +
+    "802c82c9fdcdc0ffff8080800184effbdbd1ffa58080805e88e1fbdabeffff8080801664aef5baa1ffc780808001b6f9ffe8eb80808080807c8ff1ffe3ea8080" +
+    "808080234db5fbc1d3ffcd808080019df7ffece7ffff808080798debffe1e3ffff8080802d63bcfbc3d9ffe08080800101fbffd5ff8080808080cb01f8ffff80" +
+    "80808080808901b1ffe0ff8080808080fd09f8fbcfd0ffc0808080af0de0f3c1b9f9c6ffff804911abdda1b3eca7ffea80015ff7fdd4b7ffff808080ef5af4fa" +
+    "d3d1ffff8080809b4dc3f8bcc3ffff8080800118effbdadbffcd808080c933dbffc4ba8080808080452ebeefc9daffe480808001bffbffff808080808080dfa5" +
+    "f9ffd5ff80808080808d7cf8ffff8080808080800110f8ffff808080808080be24e6ffecff80808080809501ff808080808080808001e2ff8080808080808080" +
+    "f7c0ff8080808080808080f080ff80808080808080800186fcffff808080808080d53efaffff808080808080375dff8080808080808080808080808080808080" +
+    "808080808080808080808080808080808080808080808080ca18d5ebbabfdca0f0afff7e26b6e8a9b8e4aeffbb803d2e8adb97b2f0aaffd8800170e6fac7bff7" +
+    "9fffff80a66de4fcd3d7ffae808080274da2e8acb4f5b2ffff800134dcf6c6c7f9dcffff807c4abff3b7c1faddffff80184782db9aaaf3b6ffff8001b6e1f9db" +
+    "f0ffe08080809596e2fcd8cdffab8080801c6caaf2b7c2fedfffff800151e6fccccbffc08080807b66d1f7bcc4ffe9808080145f99f3a4adffcb80808001def8" +
+    "ffd8d58080808080a8aff6fcebcdffff8080802f74d7ffd3d4ffff8080800179ecfdd4d6ffff8080808d54d5fcc9caffdb8080802a50a0f0a2b9ffcd80808001" +
+    "01ff8080808080808080f401ff8080808080808080ee01ff8080808080808080"
+}
+
+fn vp8_mode_probs() -> String {
+  "e7783059737178987098b3407eaa762e465faf458f505552489b67383a0aabdabd110d9890470a26abd590221a721a11a32cc3150aad791850c31a3e2c4055aa" +
+    "2e371388a021ce473f14087272d00c09e251280b60b6541d102486b7598962656aa59448bb64829d6f204b504266a7634a3e28ea80293509b2f18d1a086b684f" +
+    "0c1bd9ff5711074a2b1a9249a631179d412669a033341f73805744472c72330fba172f290e6eb6b71511c2422d1966c5bd171216585893962a2e2dc4cd2b61b7" +
+    "75552623b33d2735c8571a152be8ab3822336872661d5d4d6b36201a3301512b1f271c55ab3aa55a6240221674ce17222ba64944196a1640ab24e17222131566" +
+    "84bc104c7c3e124e5f5539323033c165239fd76f592e6f3c941facdbe415126f70714d55b3ff267872282a01c4f5d10a196d6450082b9a01331a47582b1d8ca6" +
+    "d5252b9a3d3f1e9b432d4401d18e4e4e10ff8022c5ab29280566d3b70401dd333211a8d1c01719527d622a58685575af525f543559806471652d4b4f7b2f3380" +
+    "51ab013911054766393529317315020a66ffa6170626210d7939491a0155290a438a4d6e5a2f72651d100a558065c41a39120a6666d522142b75140f24a38044" +
+    "011a8a1f24ab1ba6262ce543573aa952731a3bb33f3b5ab43ba65d499a282815748fd12227af392e161880013611252f0f10b722df312db72e1121b706620f20" +
+    "b7412049731c801780cd2803097333c01206df572509733b4d40152f68372cda09363582e2405a46cd2829171a39363970b8052926a6d51e221a8598740a2086" +
+    "4b200c33c0ffa02b33271335dd1a722049ff1f0941ea020f017649581f2343665537ba553815176f3bcd2d25c03726467c4966012262663d472522351ff3c045" +
+    "3c472649771cde25442d8022012f0bf5ab3e1113469255373e464b0f090940ffb87710252b259a64a355a0013f095c881c4020c95556061c0540ff19f8013808" +
+    "118489ff3774803a0f145287391a7928a4321f899a851923da33672c83837b1f069e5628408794e02db780161a1183f09a0e01d1530c0d36c0ff442f1c2d1015" +
+    "5b40de0701c53815279b3c8a1766d5551a555580802092ab120b073f90ab0404f6231b0a92aeab0c1a80be502363b4507e362d557e2f57b033291420654b808b" +
+    "769274805538290fb0ec5525093e9224131eabff611b14471e117776ff11128a65263c8a37462b1a8e8a2d3d3edb0151bc4020291475978e1415a370130c3dc3" +
+    "80300418"
+}
+
+fn vp8_dc() -> String {
+  "00400500600700800900a00a00b00c00d00e00f01001101101201301401401501501601601701701801901901a01b01c01d01e01f02002102202302402502502" +
+    "602702802902a02b02c02d02e02e02f03003103203303403503603703803903a03b03c03d03e03f04004104204304404504604704804904a04b04c04c04d04e0" +
+    "4f05005105205305405505605705805905b05d05f06006206406506606806a06c06e07007207407607a07c07e08008208408608808a08c08f09109409709a09d"
+}
+
+fn vp8_ac() -> String {
+  "00400500600700800900a00b00c00d00e00f01001101201301401501601701801901a01b01c01d01e01f02002102202302402502602702802902a02b02c02d02" +
+    "e02f03003103203303403503603703803903a03c03e04004204404604804a04c04e05005205405605805a05c05e06006206406606806a06c06e0700720740770" +
+    "7a07d08008308608908c08f09209509809b09e0a10a40a70aa0ad0b10b50b90bd0c10c50c90cd0d10d50d90dd0e10e50ea0ef0f50f90fe10310810d11211711c"
+}
+
+// [luma dc, luma ac, second-order dc, second-order ac, chroma dc, chroma ac]
+fn vp8_quant(dc: Array[Int], ac: Array[Int], base: Int, deltas: Array[Int]) -> Array[Int] {
+  let q = fn(k: Int, top: Int) { (base + deltas[k]).max(0).min(top) }
+  [
+    dc[q(0, 127)], ac[base.max(0).min(127)], dc[q(1, 127)] * 2,
+    (ac[q(2, 127)] * 155 / 100).max(8), dc[q(3, 117)], ac[q(4, 127)],
+  ]
+}
+
+// Offsets of a probability row by coefficient position, and the zigzag scan.
+fn vp8_bands() -> Array[Int] { [0, 33, 66, 99, 198, 132, 165, 198, 198, 198, 198, 198, 198, 198, 198, 231] }
+fn vp8_scan() -> Array[Int] { [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15] }
+
+struct Vp8Tables { bands: Array[Int], scan: Array[Int], tail: Array[Array[Int]] }
+
+fn vp8_tables() -> Vp8Tables {
+  Vp8Tables {
+    bands: vp8_bands(), scan: vp8_scan(),
+    tail: [[173, 148, 140], [176, 155, 140, 135], [180, 157, 141, 134, 130], [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]],
+  }
+}
+
+// The dequantized coefficients of one macroblock: 16 luma and 8 chroma blocks.
+// Contexts are bit sets: luma 0..3, U 4..5, V 6..7 and second order 8.
+struct Vp8Block { coefs: Array[Int], state: Int, above: Int, left: Int, any: Bool }
+
+fn vp8_block(data: Array[Int], start: Int, probs: Array[Int], quant: Array[Int], t: Vp8Tables, split: Bool, top: Int, side: Int) -> Vp8Block {
+  let mut coefs = Array.filled(400, 0)
+  let mut state = start
+  let mut above = top
+  let mut left = side
+  let mut any = false
+  let bands = t.bands
+  let scan = t.scan
+  for k in (if split { 1 } else { 0 })..<25 {
+    let block = (k + 24) % 25
+    let (a, l) = if k == 0 {
+      (8, 8)
+    } else if k < 17 {
+      (block % 4, block / 4)
+    } else {
+      (4 + (block - 16) / 4 * 2 + block % 2, 4 + (block - 16) / 4 * 2 + block / 2 % 2)
+    }
+    let kind = if k == 0 { 1 } else if k > 16 { 2 } else if split { 3 } else { 0 }
+    let q = if k == 0 { 2 } else if k > 16 { 4 } else { 0 }
+    let base = kind * 264
+    let first = if kind == 0 { 1 } else { 0 }
+    let mut n = first
+    let mut p = base + bands[n] + ((above >> a & 1) + (left >> l & 1)) * 11
+    let mut r = vp8_bool(data, state, probs[p])
+    state = r / 2
+    let found = r % 2
+    if found == 1 { any = true }
+    let mut more = found == 1
+    while more {
+      r = vp8_bool(data, state, probs[p + 1])
+      state = r / 2
+      if r % 2 == 0 {
+        n += 1
+        more = n < 16
+        if more { p = base + bands[n] }
+        continue
+      }
+      let mut v = 1
+      r = vp8_bool(data, state, probs[p + 2])
+      state = r / 2
+      let large = r % 2
+      if large == 1 {
+        r = vp8_bool(data, state, probs[p + 3])
+        state = r / 2
+        if r % 2 == 0 {
+          r = vp8_bool(data, state, probs[p + 4])
+          state = r / 2
+          v = 2
+          if r % 2 == 1 {
+            r = vp8_bool(data, state, probs[p + 5])
+            state = r / 2
+            v = 3 + r % 2
+          }
+        } else {
+          r = vp8_bool(data, state, probs[p + 6])
+          state = r / 2
+          if r % 2 == 0 {
+            r = vp8_bool(data, state, probs[p + 7])
+            state = r / 2
+            if r % 2 == 0 {
+              r = vp8_bool(data, state, 159)
+              v = 5 + r % 2
+            } else {
+              r = vp8_bool(data, state, 165)
+              v = 7 + r % 2 * 2
+              r = vp8_bool(data, r / 2, 145)
+              v += r % 2
+            }
+            state = r / 2
+          } else {
+            r = vp8_bool(data, state, probs[p + 8])
+            let high = r % 2
+            r = vp8_bool(data, r / 2, probs[p + 9 + high])
+            state = r / 2
+            let size = high * 2 + r % 2
+            v = 0
+            for prob in t.tail[size] {
+              r = vp8_bool(data, state, prob)
+              state = r / 2
+              v = v * 2 + r % 2
+            }
+            v += 3 + (8 << size)
+          }
+        }
+      }
+      r = vp8_bool(data, state, 128)
+      state = r / 2
+      let level = if r % 2 == 1 { -v } else { v }
+      coefs[block * 16 + scan[n]] = level * quant[if n > 0 { q + 1 } else { q }]
+      n += 1
+      more = n < 16
+      if more {
+        p = base + bands[n] + (1 + large) * 11
+        r = vp8_bool(data, state, probs[p])
+        state = r / 2
+        more = r % 2 == 1
+      }
+    }
+    if (above >> a & 1) != found { above = above ^ (1 << a) }
+    if (left >> l & 1) != found { left = left ^ (1 << l) }
+    if k == 0 && found == 1 {
+      let dc = vp8_unwalsh(coefs)
+      for i in 0..<16 { coefs[i * 16] = dc[i] }
+    }
+  }
+  Vp8Block { coefs, state, above, left, any }
+}
+
+// The inverse Walsh transform of the second-order block, at offset 384.
+fn vp8_unwalsh(c: Array[Int]) -> Array[Int] {
+  let mut tmp: Array[Int] = []
+  for i in 384..<388 {
+    let a = c[i] + c[i + 12]
+    let b = c[i + 4] + c[i + 8]
+    let d = c[i + 4] - c[i + 8]
+    let e = c[i] - c[i + 12]
+    tmp = tmp.push(a + b)
+    tmp = tmp.push(e + d)
+    tmp = tmp.push(a - b)
+    tmp = tmp.push(e - d)
+  }
+  let mut out: Array[Int] = []
+  for i in 0..<4 {
+    let a = tmp[i] + 3 + tmp[i + 12]
+    let b = tmp[i + 4] + tmp[i + 8]
+    let d = tmp[i + 4] - tmp[i + 8]
+    let e = tmp[i] + 3 - tmp[i + 12]
+    out = out.push(a + b >> 3)
+    out = out.push(e + d >> 3)
+    out = out.push(a - b >> 3)
+    out = out.push(e - d >> 3)
+  }
+  out
+}
+
+// The residual of one 4 by 4 block, in row order. Empty when it is zero.
+fn vp8_idct(c: Array[Int], at: Int) -> Array[Int] {
+  let mut zero = true
+  for i in 1..<16 {
+    if c[at + i] != 0 {
+      zero = false
+      break
+    }
+  }
+  if zero {
+    let dc = c[at] + 4 >> 3
+    return if dc == 0 { [] } else { Array.filled(16, dc) }
+  }
+  let mut tmp: Array[Int] = []
+  for i in at..<(at + 4) {
+    let a = c[i] + c[i + 8]
+    let b = c[i] - c[i + 8]
+    let d = (c[i + 4] * 35468 >> 16) - (c[i + 12] * 20091 >> 16) - c[i + 12]
+    let e = (c[i + 4] * 20091 >> 16) + c[i + 4] + (c[i + 12] * 35468 >> 16)
+    tmp = tmp.push(a + e)
+    tmp = tmp.push(b + d)
+    tmp = tmp.push(b - d)
+    tmp = tmp.push(a - e)
+  }
+  let mut out: Array[Int] = []
+  for i in 0..<4 {
+    let a = tmp[i] + 4 + tmp[i + 8]
+    let b = tmp[i] + 4 - tmp[i + 8]
+    let d = (tmp[i + 4] * 35468 >> 16) - (tmp[i + 12] * 20091 >> 16) - tmp[i + 12]
+    let e = (tmp[i + 4] * 20091 >> 16) + tmp[i + 4] + (tmp[i + 12] * 35468 >> 16)
+    out = out.push(a + e >> 3)
+    out = out.push(b + d >> 3)
+    out = out.push(b - d >> 3)
+    out = out.push(a - e >> 3)
+  }
+  out
+}
+
+// Whole-block prediction. `above` starts with the corner. The modes are DC,
+// vertical, horizontal and TrueMotion.
+fn vp8_flat(mode: Int, size: Int, above: Array[Int], left: Array[Int], x: Int, y: Int) -> Array[Int] {
+  let mut dc = 128
+  if mode == 0 && (x > 0 || y > 0) {
+    let mut sum = 0
+    for i in 0..<size {
+      if y > 0 { sum += above[i + 1] }
+      if x > 0 { sum += left[i] }
+    }
+    let n = if x > 0 && y > 0 { 2 * size } else { size }
+    dc = (sum + n / 2) / n
+  }
+  let mut out: Array[Int] = []
+  for r in 0..<size {
+    for c in 0..<size {
+      out = out.push(match mode {
+        0 => dc,
+        1 => above[c + 1],
+        2 => left[r],
+        _ => byte_clamp(left[r] + above[c + 1] - above[0]),
+      })
+    }
+  }
+  out
+}
+
+fn vp8_add(pred: Array[Int], size: Int, coefs: Array[Int], base: Int) -> Array[Int] {
+  let mut residuals: Array[Array[Int]] = []
+  let across = size / 4
+  for b in 0..<(across * across) { residuals = residuals.push(vp8_idct(coefs, base + b * 16)) }
+  let mut out: Array[Int] = []
+  for r in 0..<size {
+    for b in 0..<across {
+      let part = residuals[r / 4 * across + b]
+      let p = r * size + b * 4
+      if part.is_empty() {
+        out = out.push(pred[p])
+        out = out.push(pred[p + 1])
+        out = out.push(pred[p + 2])
+        out = out.push(pred[p + 3])
+      } else {
+        for c in 0..<4 { out = out.push(byte_clamp(pred[p + c] + part[r % 4 * 4 + c])) }
+      }
+    }
+  }
+  out
+}
+
+// The 16 pixels of a 4 by 4 mode from its 13 neighbors, which run from the
+// bottom left through the corner (index 4) to the top right.
+fn vp8_small(mode: Int, e: Array[Int]) -> Array[Int] {
+  let m = fn(i: Int) { (e[i - 1] + 2 * e[i] + e[i + 1] + 2) / 4 }
+  let h = fn(i: Int) { (e[i] + e[i + 1] + 1) / 2 }
+  match mode {
+    0 => Array.filled(16, (e[0] + e[1] + e[2] + e[3] + e[5] + e[6] + e[7] + e[8] + 4) / 8),
+    1 => {
+      let mut out: Array[Int] = []
+      for r in 0..<4 {
+        for c in 0..<4 { out = out.push(byte_clamp(e[3 - r] + e[5 + c] - e[4])) }
+      }
+      out
+    },
+    2 => {
+      let row = [m(5), m(6), m(7), m(8)]
+      row.concat(row).concat(row).concat(row)
+    },
+    3 => {
+      let last = (e[1] + 3 * e[0] + 2) / 4
+      let (a, b, c) = (m(3), m(2), m(1))
+      [a, a, a, a, b, b, b, b, c, c, c, c, last, last, last, last]
+    },
+    4 => {
+      let (a, b, c, d) = (m(6), m(7), m(8), m(9))
+      let (f, g, i) = (m(10), m(11), (e[11] + 3 * e[12] + 2) / 4)
+      [a, b, c, d, b, c, d, f, c, d, f, g, d, f, g, i]
+    },
+    5 => {
+      let (a, b, c, d) = (m(1), m(2), m(3), m(4))
+      let (f, g, i) = (m(5), m(6), m(7))
+      [d, f, g, i, c, d, f, g, b, c, d, f, a, b, c, d]
+    },
+    6 => {
+      let (a, b, c, d) = (m(2), m(3), m(4), m(5))
+      let (f, g) = (m(6), m(7))
+      let (p, q, r, s) = (h(4), h(5), h(6), h(7))
+      [p, q, r, s, c, d, f, g, b, p, q, r, a, c, d, f]
+    },
+    7 => {
+      let (p, q, r, s) = (h(5), h(6), h(7), h(8))
+      let (a, b, c, d) = (m(6), m(7), m(8), m(9))
+      [p, q, r, s, a, b, c, d, q, r, s, m(10), b, c, d, m(11)]
+    },
+    8 => {
+      let (p, q, r, s) = (h(3), h(2), h(1), h(0))
+      let (a, b, c, d) = (m(4), m(3), m(2), m(1))
+      [p, a, m(5), m(6), q, b, p, a, r, c, q, b, s, d, r, c]
+    },
+    _ => {
+      let (p, q, r) = (h(2), h(1), h(0))
+      let (a, b, c) = (m(2), m(1), (e[1] + 3 * e[0] + 2) / 4)
+      let z = e[0]
+      [p, a, q, b, q, b, r, c, r, c, z, z, z, z, z, z]
+    },
+  }
+}
+
+// Sixteen 4 by 4 predictions, each from the finished blocks around it. `top`
+// has the corner, 16 pixels and the 4 above the next macroblock.
+fn vp8_split(modes: Array[Int], top: Array[Int], left: Array[Int], coefs: Array[Int]) -> Array[Int] {
+  // Rows of 21 pixels with the borders in row 0 and column 0.
+  let mut ws = top.concat(Array.filled(336, 0))
+  for r in 0..<16 { ws[(r + 1) * 21] = left[r] }
+  // The right column takes the row above the macroblock in every row.
+  for r in 1..<4 {
+    for c in 17..<21 { ws[r * 84 + c] = top[c] }
+  }
+  for b in 0..<16 {
+    let at = (b / 4 * 4 + 1) * 21 + b % 4 * 4 + 1
+    let up = at - 21
+    let edge = [
+      ws[at + 62], ws[at + 41], ws[at + 20], ws[at - 1], ws[up - 1], ws[up], ws[up + 1],
+      ws[up + 2], ws[up + 3], ws[up + 4], ws[up + 5], ws[up + 6], ws[up + 7],
+    ]
+    let pred = vp8_small(modes[b], edge)
+    let part = vp8_idct(coefs, b * 16)
+    for i in 0..<16 { ws[at + i / 4 * 21 + i % 4] = if part.is_empty() { pred[i] } else { byte_clamp(pred[i] + part[i]) } }
+  }
+  let mut out: Array[Int] = []
+  for r in 1..=16 {
+    for c in 1..=16 { out = out.push(ws[r * 21 + c]) }
+  }
+  out
+}
+
+// The row above a block, with its corner, and `more` pixels to the right.
+fn vp8_above(plane: Array[Int], stride: Int, size: Int, x: Int, y: Int, more: Int) -> Array[Int] {
+  if y == 0 {
+    return Array.filled(size + 1 + more, 127)
+  }
+  let row = (y * size - 1) * stride
+  let mut out = [if x == 0 { 129 } else { plane[row + x * size - 1] }]
+  for i in 0..<(size + more) { out = out.push(plane[row + (x * size + i).min(stride - 1)]) }
+  out
+}
+
+fn vp8_left(block: Array[Int], size: Int, x: Int) -> Array[Int] {
+  if x == 0 {
+    return Array.filled(size, 129)
+  }
+  let mut out: Array[Int] = []
+  for r in 0..<size { out = out.push(block[r * size + size - 1]) }
+  out
+}
+
+fn vp8_row(blocks: Array[Array[Int]], size: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for r in 0..<size {
+    for b in blocks {
+      for c in 0..<size { out = out.push(b[r * size + c]) }
+    }
+  }
+  out
+}
+
+fn signed_clamp(v: Int, n: Int) -> Int { v.max(-n).min(n - 1) }
+
+// The loop filter over one plane. `params` has level + limit * 64 +
+// threshold * 4096 + inner * 16384 for each macroblock.
+fn vp8_smooth(plane: Array[Int], stride: Int, size: Int, params: Array[Int], simple: Bool) -> Array[Int] {
+  let mut px = plane
+  let across = stride / size
+  for i in 0..<params.len() {
+    let f = params[i]
+    if f % 64 == 0 { continue }
+    let x = i % across
+    let y = i / across
+    let inside = f / 64 % 64
+    let hev = f / 4096 % 4
+    for pass in 0..<4 {
+      let outer = pass % 2 == 0
+      let vertical = pass < 2
+      if outer && (if vertical { x } else { y }) == 0 || !outer && f < 16384 { continue }
+      let step = if vertical { 1 } else { stride }
+      let along = if vertical { stride } else { 1 }
+      let limit = 2 * (2 * (f % 64) + inside + (if outer { 4 } else { 0 })) + 1
+      let mut edge = if outer { 0 } else { 4 }
+      while edge < (if outer { 1 } else { size }) {
+        let base = (y * stride + x) * size + edge * step
+        edge += 4
+        for k in 0..<size {
+          let q = base + k * along
+          let p0 = px[q - step]
+          let p1 = px[q - 2 * step]
+          let q0 = px[q]
+          let q1 = px[q + step]
+          if 4 * (p0 - q0).abs() + (p1 - q1).abs() > limit { continue }
+          let mut wide = false
+          if !simple {
+            let p2 = px[q - 3 * step]
+            let q2 = px[q + 2 * step]
+            if (px[q - 4 * step] - p2).abs() > inside || (p2 - p1).abs() > inside || (p1 - p0).abs() > inside || (q1 - q0).abs() > inside || (q2 - q1).abs() > inside || (px[q + 3 * step] - q2).abs() > inside { continue }
+            wide = (p1 - p0).abs() <= hev && (q1 - q0).abs() <= hev
+            if wide && outer {
+              let a = signed_clamp(3 * (q0 - p0) + signed_clamp(p1 - q1, 128), 128)
+              let a1 = 27 * a + 63 >> 7
+              let a2 = 18 * a + 63 >> 7
+              let a3 = 9 * a + 63 >> 7
+              px[q - 3 * step] = byte_clamp(p2 + a3)
+              px[q - 2 * step] = byte_clamp(p1 + a2)
+              px[q - step] = byte_clamp(p0 + a1)
+              px[q] = byte_clamp(q0 - a1)
+              px[q + step] = byte_clamp(q1 - a2)
+              px[q + 2 * step] = byte_clamp(q2 - a3)
+              continue
+            }
+          }
+          let a = 3 * (q0 - p0) + (if wide { 0 } else { signed_clamp(p1 - q1, 128) })
+          let a1 = signed_clamp(a + 4 >> 3, 16)
+          px[q - step] = byte_clamp(p0 + signed_clamp(a + 3 >> 3, 16))
+          px[q] = byte_clamp(q0 - a1)
+          if wide {
+            px[q - 2 * step] = byte_clamp(p1 + (a1 + 1 >> 1))
+            px[q + step] = byte_clamp(q1 - (a1 + 1 >> 1))
+          }
+        }
+      }
+    }
+  }
+  px
+}
+
+// BT.601 limited range. Chroma is interpolated bilinearly (9:3:3:1).
+fn vp8_rgb(planes: Array[Array[Int]], w: Int, h: Int, alpha: Array[Int]) -> Array[Int] {
+  let yp = planes[0]
+  let up = planes[1]
+  let vp = planes[2]
+  let half = (w + 15) / 16 * 8
+  let cw = (w + 1) / 2 - 1
+  let ch = (h + 1) / 2 - 1
+  let mut out: Array[Int] = []
+  for y in 0..<h {
+    let near = y / 2 * half
+    let far = (y / 2 + y % 2 * 2 - 1).max(0).min(ch) * half
+    for x in 0..<w {
+      let a = x / 2
+      let b = (a + x % 2 * 2 - 1).max(0).min(cw)
+      let u = (9 * up[near + a] + 3 * (up[near + b] + up[far + a]) + up[far + b] + 8) / 16
+      let v = (9 * vp[near + a] + 3 * (vp[near + b] + vp[far + a]) + vp[far + b] + 8) / 16
+      let l = yp[y * half * 2 + x] * 19077 / 256
+      out = out.push(byte_clamp(l + v * 26149 / 256 - 14234 >> 6))
+      out = out.push(byte_clamp(l - u * 6419 / 256 - v * 13320 / 256 + 8708 >> 6))
+      out = out.push(byte_clamp(l + u * 33050 / 256 - 17685 >> 6))
+      if !alpha.is_empty() { out = out.push(alpha[y * w + x]) }
+    }
+  }
+  out
+}
+
+// Width and height of a key frame, packed as width * 65536 + height.
+fn vp8_size(data: Array[Int], at: Int, end: Int) -> Result[Int, String] {
+  if at + 10 > end {
+    return Err("truncated VP8 header")
+  }
+  if data[at] % 2 != 0 || data[at] / 2 % 8 > 3 || be_at(data, at + 3, 3) != 0x9d012a {
+    return Err("invalid VP8 key frame")
+  }
+  Ok(le_at(data, at + 6, 2) % 16384 * 65536 + le_at(data, at + 8, 2) % 16384)
+}
+
+fn vp8_decode(input: Array[Int], at: Int, end: Int) -> Result[Array[Array[Int]], String] {
+  let size = vp8_size(input, at, end)?
+  let mbw = (size / 65536 + 15) / 16
+  let mbh = (size % 65536 + 15) / 16
+  let split = at + 10 + le_at(input, at, 3) / 32
+  if split > end {
+    return Err("truncated VP8 partition")
+  }
+  let head = input[(at + 10)..<split]
+  let mut state = vp8_start(head)?
+  let mut n = 0
+  // Color space and clamping do not change the reconstruction here.
+  let g1 = vp8_literal(head, state, 3)
+  n = g1.0
+  state = g1.1
+  let segmented = n % 2 == 1
+  let mut mapped = 0
+  let mut absolute = 0
+  let mut segment_q = [0, 0, 0, 0]
+  let mut segment_f = [0, 0, 0, 0]
+  let mut tree = [255, 255, 255]
+  if segmented {
+    let g2 = vp8_literal(head, state, 1)
+    mapped = g2.0
+    state = g2.1
+    let g3 = vp8_literal(head, state, 1)
+    n = g3.0
+    state = g3.1
+    if n == 1 {
+      let g4 = vp8_literal(head, state, 1)
+      absolute = g4.0
+      state = g4.1
+      for i in 0..<4 {
+        let g5 = vp8_optional(head, state, 7, true, 0)
+        n = g5.0
+        state = g5.1
+        segment_q[i] = n
+      }
+      for i in 0..<4 {
+        let g6 = vp8_optional(head, state, 6, true, 0)
+        n = g6.0
+        state = g6.1
+        segment_f[i] = n
+      }
+    }
+    if mapped == 1 {
+      for i in 0..<3 {
+        let g7 = vp8_optional(head, state, 8, false, 255)
+        n = g7.0
+        state = g7.1
+        tree[i] = n
+      }
+    }
+  }
+  let mut simple = 0
+  let mut level = 0
+  let mut sharpness = 0
+  let g8 = vp8_literal(head, state, 1)
+  simple = g8.0
+  state = g8.1
+  let g9 = vp8_literal(head, state, 6)
+  level = g9.0
+  state = g9.1
+  let g10 = vp8_literal(head, state, 3)
+  sharpness = g10.0
+  state = g10.1
+  let mut delta_ref = 0
+  let mut delta_split = 0
+  let g11 = vp8_literal(head, state, 1)
+  n = g11.0
+  state = g11.1
+  if n == 1 {
+    let g12 = vp8_literal(head, state, 1)
+    n = g12.0
+    state = g12.1
+    if n == 1 {
+      for i in 0..<8 {
+        let g13 = vp8_optional(head, state, 6, true, 0)
+        n = g13.0
+        state = g13.1
+        if i == 0 { delta_ref = n }
+        if i == 4 { delta_split = n }
+      }
+    }
+  }
+  let g14 = vp8_literal(head, state, 2)
+  n = g14.0
+  state = g14.1
+  let count = 1 << n
+  let mut base = 0
+  let g15 = vp8_literal(head, state, 7)
+  base = g15.0
+  state = g15.1
+  let mut deltas: Array[Int] = []
+  for _ in 0..<5 {
+    let g16 = vp8_optional(head, state, 4, true, 0)
+    n = g16.0
+    state = g16.1
+    deltas = deltas.push(n)
+  }
+  let g17 = vp8_literal(head, state, 1)
+  n = g17.0
+  state = g17.1
+  let updates = hex_table(vp8_updates(), 2)
+  let mut probs = hex_table(vp8_probs(), 2)
+  for i in 0..<1056 {
+    let r = vp8_bool(head, state, updates[i])
+    state = r / 2
+    if r % 2 == 1 {
+      let g18 = vp8_literal(head, state, 8)
+      n = g18.0
+      state = g18.1
+      probs[i] = n
+    }
+  }
+  let mut skips = 0
+  let mut skip_prob = 0
+  let g19 = vp8_literal(head, state, 1)
+  skips = g19.0
+  state = g19.1
+  if skips == 1 {
+    let g0 = vp8_literal(head, state, 8)
+    skip_prob = g0.0
+    state = g0.1
+  }
+  // The token partitions. All but the last have an explicit size.
+  let mut parts: Array[Array[Int]] = []
+  let mut states: Array[Int] = []
+  let mut pos = split + 3 * (count - 1)
+  if pos > end {
+    return Err("truncated VP8 partition")
+  }
+  for i in 0..<count {
+    let stop = if i + 1 < count { pos + le_at(input, split + 3 * i, 3) } else { end }
+    if stop > end {
+      return Err("truncated VP8 partition")
+    }
+    let part = input[pos..<stop]
+    states = states.push(vp8_start(part)?)
+    parts = parts.push(part)
+    pos = stop
+  }
+  let dc = hex_table(vp8_dc(), 3)
+  let ac = hex_table(vp8_ac(), 3)
+  let mut quants: Array[Array[Int]] = []
+  for q in segment_q { quants = quants.push(vp8_quant(dc, ac, if absolute == 1 { q } else { base + q }, deltas)) }
+  if !segmented { quants = [vp8_quant(dc, ac, base, deltas)] }
+  let mode_probs = hex_table(vp8_mode_probs(), 2)
+  let tables = vp8_tables()
+  let mut yp: Array[Int] = []
+  let mut up: Array[Int] = []
+  let mut vp: Array[Int] = []
+  let mut params: Array[Int] = []
+  // Four modes for each column, and the coefficient contexts.
+  let mut above_modes = Array.filled(4 * mbw, 0)
+  let mut above_bits = Array.filled(mbw, 0)
+  for my in 0..<mbh {
+    let part = parts[my % count]
+    let mut tokens = states[my % count]
+    let mut left_modes = [0, 0, 0, 0]
+    let mut left_bits = 0
+    let mut ys: Array[Array[Int]] = []
+    let mut us: Array[Array[Int]] = []
+    let mut vs: Array[Array[Int]] = []
+    for mx in 0..<mbw {
+      let mut r = 0
+      let mut segment = 0
+      if mapped == 1 {
+        r = vp8_bool(head, state, tree[0])
+        segment = r % 2 * 2
+        r = vp8_bool(head, r / 2, tree[1 + r % 2])
+        state = r / 2
+        segment += r % 2
+      }
+      let mut skip = false
+      if skips == 1 {
+        r = vp8_bool(head, state, skip_prob)
+        state = r / 2
+        skip = r % 2 == 1
+      }
+      r = vp8_bool(head, state, 145)
+      state = r / 2
+      let small = r % 2 == 0
+      let mut mode = 0
+      let mut modes: Array[Int] = []
+      if small {
+        for b in 0..<16 {
+          let row = (above_modes[4 * mx + b % 4] * 10 + left_modes[b / 4]) * 9
+          let mut node = 0
+          let mut found = -1
+          // Inner nodes in the order of their probabilities (RFC 6386, 11.2).
+          while found < 0 {
+            r = vp8_bool(head, state, mode_probs[row + node])
+            state = r / 2
+            let one = r % 2
+            let next = [100, 1, 101, 2, 102, 3, 4, 6, 103, 5, 105, 106, 104, 7, 107, 8, 108, 109][2 * node + one]
+            if next >= 100 { found = next - 100 } else { node = next }
+          }
+          above_modes[4 * mx + b % 4] = found
+          left_modes[b / 4] = found
+          modes = modes.push(found)
+        }
+      } else {
+        r = vp8_bool(head, state, 156)
+        mode = r % 2 * 2
+        r = vp8_bool(head, r / 2, if mode == 0 { 163 } else { 128 })
+        state = r / 2
+        mode += r % 2
+        // The same direction in the numbering of the small modes.
+        let same = [0, 2, 3, 1][mode]
+        for i in 0..<4 {
+          above_modes[4 * mx + i] = same
+          left_modes[i] = same
+        }
+      }
+      let mut chroma = 0
+      r = vp8_bool(head, state, 142)
+      if r % 2 == 1 {
+        r = vp8_bool(head, r / 2, 114)
+        chroma = 1
+        if r % 2 == 1 {
+          r = vp8_bool(head, r / 2, 183)
+          chroma = 2 + r % 2
+        }
+      }
+      state = r / 2
+      if vp8_ended(head, state) {
+        return Err("truncated VP8 modes")
+      }
+      let mut coefs: Array[Int] = []
+      let mut any = false
+      if skip {
+        // The second-order context survives a block that does not use it.
+        let keep = if small { 256 } else { 0 }
+        above_bits[mx] = above_bits[mx] & keep
+        left_bits = left_bits & keep
+        coefs = Array.filled(400, 0)
+      } else {
+        let b = vp8_block(part, tokens, probs, quants[segment.min(quants.len() - 1)], tables, small, above_bits[mx], left_bits)
+        tokens = b.state
+        above_bits[mx] = b.above
+        left_bits = b.left
+        coefs = b.coefs
+        any = b.any
+        if vp8_ended(part, tokens) {
+          return Err("truncated VP8 coefficients")
+        }
+      }
+      let left_y = vp8_left(if mx > 0 { ys[mx - 1] } else { [] }, 16, mx)
+      let top = vp8_above(yp, mbw * 16, 16, mx, my, 4)
+      ys = ys.push(if small { vp8_split(modes, top, left_y, coefs) } else { vp8_add(vp8_flat(mode, 16, top, left_y, mx, my), 16, coefs, 0) })
+      let left_u = vp8_left(if mx > 0 { us[mx - 1] } else { [] }, 8, mx)
+      us = us.push(vp8_add(vp8_flat(chroma, 8, vp8_above(up, mbw * 8, 8, mx, my, 0), left_u, mx, my), 8, coefs, 256))
+      let left_v = vp8_left(if mx > 0 { vs[mx - 1] } else { [] }, 8, mx)
+      vs = vs.push(vp8_add(vp8_flat(chroma, 8, vp8_above(vp, mbw * 8, 8, mx, my, 0), left_v, mx, my), 8, coefs, 320))
+      let mut strength = if !segmented { level } else if absolute == 1 { segment_f[segment] } else { level + segment_f[segment] }
+      strength = (strength + delta_ref + (if small { delta_split } else { 0 })).max(0).min(63)
+      params = params.push(vp8_strength(strength, sharpness, small || any))
+    }
+    states[my % count] = tokens
+    for v in vp8_row(ys, 16) { yp = yp.push(v) }
+    for v in vp8_row(us, 8) { up = up.push(v) }
+    for v in vp8_row(vs, 8) { vp = vp.push(v) }
+  }
+  if level == 0 && !segmented {
+    return Ok([yp, up, vp])
+  }
+  let y = vp8_smooth(yp, mbw * 16, 16, params, simple == 1)
+  if simple == 1 { Ok([y, up, vp]) } else { Ok([y, vp8_smooth(up, mbw * 8, 8, params, false), vp8_smooth(vp, mbw * 8, 8, params, false)]) }
+}
+
+fn vp8_strength(level: Int, sharpness: Int, inner: Bool) -> Int {
+  let mut limit = level
+  if sharpness > 0 { limit = (level >> (if sharpness > 4 { 2 } else { 1 })).min(9 - sharpness) }
+  let hev = if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+  level + limit.max(1) * 64 + hev * 4096 + (if inner { 16384 } else { 0 })
+}
+
+// The boolean encoder over (probability * 2 + bit) decisions. Only the last
+// byte and a run of 255 can still take a carry, so output is append-only.
+fn vp8_write(ops: Array[Int]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut range = 254
+  let mut value = 0
+  let mut bits = -8
+  let mut last = -1
+  let mut run = 0
+  // Sixteen even decisions push every pending bit out.
+  for i in 0..<(ops.len() + 16) {
+    let op = if i < ops.len() { ops[i] } else { 256 }
+    let split = range * (op / 2) >> 8
+    if op % 2 == 1 {
+      value += split + 1
+      range -= split + 1
+    } else {
+      range = split
+    }
+    while range < 127 {
+      range = range * 2 + 1
+      value = value * 2
+      bits += 1
+      if bits == 0 {
+        let byte = value >> 8
+        value = value & 255
+        bits = -8
+        if byte % 256 == 255 {
+          run += 1
+        } else {
+          if last >= 0 { out = out.push(last + byte / 256) }
+          for _ in 0..<run { out = out.push(if byte >= 256 { 0 } else { 255 }) }
+          run = 0
+          last = byte % 256
+        }
+      }
+    }
+  }
+  if last >= 0 { out = out.push(last) }
+  for _ in 0..<run { out = out.push(255) }
+  out
+}
+
+fn vp8_bits(value: Int, n: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<n { out = out.push(256 + (value >> (n - 1 - i) & 1)) }
+  out
+}
+
+// The forward transform of a 4 by 4 difference at (x, y) in a block.
+fn vp8_dct(src: Array[Int], pred: Array[Int], size: Int, x: Int, y: Int) -> Array[Int] {
+  let mut tmp: Array[Int] = []
+  for r in 0..<4 {
+    let i = (y + r) * size + x
+    let a = src[i] - pred[i] + src[i + 3] - pred[i + 3]
+    let b = src[i + 1] - pred[i + 1] + src[i + 2] - pred[i + 2]
+    let c = src[i + 1] - pred[i + 1] - src[i + 2] + pred[i + 2]
+    let d = src[i] - pred[i] - src[i + 3] + pred[i + 3]
+    tmp = tmp.push((a + b) * 8)
+    tmp = tmp.push(c * 2217 + d * 5352 + 1812 >> 9)
+    tmp = tmp.push((a - b) * 8)
+    tmp = tmp.push(d * 2217 - c * 5352 + 937 >> 9)
+  }
+  let mut out = Array.filled(16, 0)
+  for i in 0..<4 {
+    let a = tmp[i] + tmp[i + 12]
+    let b = tmp[i + 4] + tmp[i + 8]
+    let c = tmp[i + 4] - tmp[i + 8]
+    let d = tmp[i] - tmp[i + 12]
+    out[i] = a + b + 7 >> 4
+    out[i + 4] = (c * 2217 + d * 5352 + 12000 >> 16) + (if d != 0 { 1 } else { 0 })
+    out[i + 8] = a - b + 7 >> 4
+    out[i + 12] = d * 2217 - c * 5352 + 51000 >> 16
+  }
+  out
+}
+
+fn vp8_walsh(dc: Array[Int]) -> Array[Int] {
+  let mut tmp: Array[Int] = []
+  for i in 0..<4 {
+    let a = dc[4 * i] + dc[4 * i + 2]
+    let b = dc[4 * i + 1] + dc[4 * i + 3]
+    let c = dc[4 * i + 1] - dc[4 * i + 3]
+    let d = dc[4 * i] - dc[4 * i + 2]
+    tmp = tmp.push(a + b)
+    tmp = tmp.push(d + c)
+    tmp = tmp.push(d - c)
+    tmp = tmp.push(a - b)
+  }
+  let mut out = Array.filled(16, 0)
+  for i in 0..<4 {
+    let a = tmp[i] + tmp[i + 8]
+    let b = tmp[i + 4] + tmp[i + 12]
+    let c = tmp[i + 4] - tmp[i + 12]
+    let d = tmp[i] - tmp[i + 8]
+    out[i] = a + b >> 1
+    out[i + 4] = d + c >> 1
+    out[i + 8] = d - c >> 1
+    out[i + 12] = a - b >> 1
+  }
+  out
+}
+
+// Quantize with rounding, less for AC coefficients, to 11-bit levels.
+fn vp8_level(c: Int, q: Int, ac: Bool) -> Int {
+  let n = ((c.abs() * 8 + q * (if ac { 3 } else { 4 })) / (8 * q)).min(2047)
+  if c < 0 { -n } else { n }
+}
+
+// The mode with the least squared error, times 2^32, plus that error.
+fn vp8_choose(src: Array[Int], size: Int, above: Array[Int], left: Array[Int], x: Int, y: Int) -> (Int, Array[Int], Int) {
+  let mut best = -1
+  let mut mode = 0
+  let mut chosen: Array[Int] = []
+  for m in 0..<4 {
+    // Vertical and horizontal prediction from outside the image is flat.
+    if m == 1 && y == 0 || m == 2 && x == 0 || m == 3 && (x == 0 || y == 0) { continue }
+    let pred = vp8_flat(m, size, above, left, x, y)
+    let mut sum = 0
+    for i in 0..<src.len() { sum += (src[i] - pred[i]) * (src[i] - pred[i]) }
+    if best < 0 || sum < best {
+      best = sum
+      mode = m
+      chosen = pred
+    }
+  }
+  (mode, chosen, best)
+}
+
+// The decisions for one block of levels in scan order, from `first`.
+fn vp8_tokens(levels: Array[Int], at: Int, first: Int, base: Int, ctx: Int, probs: Array[Int], t: Vp8Tables) -> Array[Int] {
+  let mut end = 16
+  while end > first && levels[at + t.scan[end - 1]] == 0 { end -= 1 }
+  let mut out: Array[Int] = []
+  let mut p = base + t.bands[first] + ctx * 11
+  let mut zero = false
+  for n in first..<end {
+    let level = levels[at + t.scan[n]]
+    let v = level.abs()
+    if !zero { out = out.push(probs[p] * 2 + 1) }
+    out = out.push(probs[p + 1] * 2 + (if v > 0 { 1 } else { 0 }))
+    if v > 0 {
+      out = out.push(probs[p + 2] * 2 + (if v > 1 { 1 } else { 0 }))
+      if v > 1 && v < 5 {
+        out = out.push(probs[p + 3] * 2)
+        out = out.push(probs[p + 4] * 2 + (if v > 2 { 1 } else { 0 }))
+        if v > 2 { out = out.push(probs[p + 5] * 2 + v - 3) }
+      } else if v > 4 && v < 11 {
+        out = out.push(probs[p + 3] * 2 + 1)
+        out = out.push(probs[p + 6] * 2)
+        out = out.push(probs[p + 7] * 2 + (if v > 6 { 1 } else { 0 }))
+        out = if v < 7 { out.push(318 + v - 5) } else { out.push(330 + (v - 7) / 2).push(290 + (v - 7) % 2) }
+      } else if v > 10 {
+        let size = if v < 19 { 0 } else if v < 35 { 1 } else if v < 67 { 2 } else { 3 }
+        out = out.push(probs[p + 3] * 2 + 1)
+        out = out.push(probs[p + 6] * 2 + 1)
+        out = out.push(probs[p + 8] * 2 + size / 2)
+        out = out.push(probs[p + 9 + size / 2] * 2 + size % 2)
+        let rest = v - 3 - (8 << size)
+        let tail = t.tail[size]
+        for i in 0..<tail.len() { out = out.push(tail[i] * 2 + (rest >> (tail.len() - 1 - i) & 1)) }
+      }
+      out = out.push(256 + (if level < 0 { 1 } else { 0 }))
+    }
+    zero = v == 0
+    if n < 15 { p = base + t.bands[n + 1] + v.min(2) * 11 }
+  }
+  if end < 16 { out = out.push(probs[p] * 2) }
+  out
+}
+
+// The planes of an image, extended to whole macroblocks by its last pixels.
+fn vp8_planes(src: Array[Int], stride: Int, w: Int, h: Int) -> Array[Array[Int]] {
+  let aw = (w + 15) / 16 * 16
+  let ah = (h + 15) / 16 * 16
+  let c1 = if stride == 1 { 0 } else { 1 }
+  let mut yp: Array[Int] = []
+  for y in 0..<ah {
+    for x in 0..<aw {
+      let p = (y.min(h - 1) * w + x.min(w - 1)) * stride
+      yp = yp.push(16839 * src[p] + 33059 * src[p + c1] + 6420 * src[p + 2 * c1] + 1081344 >> 16)
+    }
+  }
+  let mut up: Array[Int] = []
+  let mut vp: Array[Int] = []
+  for y in 0..<(ah / 2) {
+    for x in 0..<(aw / 2) {
+      let mut r = 0
+      let mut g = 0
+      let mut b = 0
+      for k in 0..<4 {
+        let p = ((2 * y + k / 2).min(h - 1) * w + (2 * x + k % 2).min(w - 1)) * stride
+        r += src[p]
+        g += src[p + c1]
+        b += src[p + 2 * c1]
+      }
+      up = up.push(byte_clamp(28800 * b - 9719 * r - 19081 * g + 33685504 >> 18))
+      vp = vp.push(byte_clamp(28800 * r - 24116 * g - 4684 * b + 33685504 >> 18))
+    }
+  }
+  [yp, up, vp]
+}
+
+fn vp8_cut(plane: Array[Int], stride: Int, size: Int, x: Int, y: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for r in 0..<size {
+    let row = (y * size + r) * stride + x * size
+    for c in 0..<size { out = out.push(plane[row + c]) }
+  }
+  out
+}
+
+// One key frame with 16 by 16 prediction, default probabilities and a single
+// token partition. Quality maps to the quantizer as in libwebp.
+fn vp8_encode(src: Array[Int], stride: Int, w: Int, h: Int, quality: Int) -> Result[Array[Int], String] {
+  // The least q with ((127 - q) / 127)^3 <= linear(quality), in integers.
+  let linear = if quality < 75 { 2 * quality } else { 6 * quality - 300 }
+  let mut base = 0
+  while (127 - base) * (127 - base) * (127 - base) * 300 > 2048383 * linear { base += 1 }
+  let quant = vp8_quant(hex_table(vp8_dc(), 3), hex_table(vp8_ac(), 3), base, [0, 0, 0, 0, 0])
+  let probs = hex_table(vp8_probs(), 2)
+  let t = vp8_tables()
+  let planes = vp8_planes(src, stride, w, h)
+  let mbw = (w + 15) / 16
+  let mbh = (h + 15) / 16
+  let level = base / 3
+  let mut head: Array[Int] = []
+  for v in vp8_bits(0, 4).concat(vp8_bits(level, 6)).concat(vp8_bits(0, 6)).concat(vp8_bits(base, 7)).concat(vp8_bits(1, 6)) { head = head.push(v) }
+  for p in hex_table(vp8_updates(), 2) { head = head.push(p * 2) }
+  for v in vp8_bits(1, 1).concat(vp8_bits(200, 8)) { head = head.push(v) }
+  let mut tokens: Array[Int] = []
+  let mut done: Array[Array[Int]] = [[], [], []]
+  let mut above_bits = Array.filled(mbw, 0)
+  for my in 0..<mbh {
+    let mut left_bits = 0
+    let mut rows: Array[Array[Array[Int]]] = [[], [], []]
+    for mx in 0..<mbw {
+      let mut levels = Array.filled(400, 0)
+      let mut coefs = Array.filled(400, 0)
+      let mut picked: Array[(Int, Int, Array[Int])] = []
+      let mut chroma = -1
+      for k in 0..<3 {
+        let size = if k == 0 { 16 } else { 8 }
+        let source = vp8_cut(planes[k], mbw * size, size, mx, my)
+        let above = vp8_above(done[k], mbw * size, size, mx, my, 0)
+        let left = vp8_left(if mx > 0 { rows[k][mx - 1] } else { [] }, size, mx)
+        // Both chroma planes share the mode that suits U.
+        let (mode, pred, _) = if k == 2 { (chroma, vp8_flat(chroma, 8, above, left, mx, my), 0) } else { vp8_choose(source, size, above, left, mx, my) }
+        if k == 1 { chroma = mode }
+        picked = picked.push((mode, size, pred))
+        let first = if k == 0 { 0 } else { 256 + 64 * (k - 1) }
+        let q = if k == 0 { 0 } else { 4 }
+        let mut dc: Array[Int] = []
+        for b in 0..<(size * size / 16) {
+          let c = vp8_dct(source, pred, size, b % (size / 4) * 4, b / (size / 4) * 4)
+          dc = dc.push(c[0])
+          for i in (if k == 0 { 1 } else { 0 })..<16 {
+            let v = vp8_level(c[i], quant[if i > 0 { q + 1 } else { q }], i > 0)
+            levels[first + 16 * b + i] = v
+            coefs[first + 16 * b + i] = v * quant[if i > 0 { q + 1 } else { q }]
+          }
+        }
+        if k == 0 {
+          let second = vp8_walsh(dc)
+          for i in 0..<16 {
+            let v = vp8_level(second[i], quant[if i > 0 { 3 } else { 2 }], i > 0)
+            levels[384 + i] = v
+            coefs[384 + i] = v * quant[if i > 0 { 3 } else { 2 }]
+          }
+          let back = vp8_unwalsh(coefs)
+          for i in 0..<16 { coefs[16 * i] = back[i] }
+        }
+      }
+      let mut any = false
+      for v in levels {
+        if v != 0 {
+          any = true
+          break
+        }
+      }
+      head = head.push(400 + (if any { 0 } else { 1 }))
+      head = head.push(291)
+      let mode = picked[0].0
+      head = head.push(312 + mode / 2)
+      head = head.push((if mode < 2 { 326 } else { 256 }) + mode % 2)
+      head = head.push(284 + (if chroma > 0 { 1 } else { 0 }))
+      if chroma > 0 { head = head.push(228 + (if chroma > 1 { 1 } else { 0 })) }
+      if chroma > 1 { head = head.push(366 + chroma - 2) }
+      for k in 0..<3 {
+        let (_, size, pred) = picked[k]
+        rows[k] = rows[k].push(vp8_add(pred, size, coefs, if k == 0 { 0 } else { 256 + 64 * (k - 1) }))
+      }
+      if !any {
+        above_bits[mx] = 0
+        left_bits = 0
+        continue
+      }
+      let mut above = above_bits[mx]
+      for k in 0..<25 {
+        let block = (k + 24) % 25
+        let (a, l) = if k == 0 {
+          (8, 8)
+        } else if k < 17 {
+          (block % 4, block / 4)
+        } else {
+          (4 + (block - 16) / 4 * 2 + block % 2, 4 + (block - 16) / 4 * 2 + block / 2 % 2)
+        }
+        let kind = if k == 0 { 1 } else if k > 16 { 2 } else { 0 }
+        let first = if kind == 0 { 1 } else { 0 }
+        let ops = vp8_tokens(levels, 16 * block, first, kind * 264, (above >> a & 1) + (left_bits >> l & 1), probs, t)
+        for v in ops { tokens = tokens.push(v) }
+        // A lone end-of-block decision means that nothing was coded.
+        let bit = if ops.len() > 1 { 1 } else { 0 }
+        if (above >> a & 1) != bit { above = above ^ (1 << a) }
+        if (left_bits >> l & 1) != bit { left_bits = left_bits ^ (1 << l) }
+      }
+      above_bits[mx] = above
+    }
+    for k in 0..<3 { done[k] = done[k].concat(vp8_row(rows[k], if k == 0 { 16 } else { 8 })) }
+  }
+  let first = vp8_write(head)
+  if first.len() >= 524288 {
+    return Err("image is too large for one lossy WebP frame")
+  }
+  let tag = le_bytes(16 + first.len() * 32, 3)
+  Ok(tag.concat([0x9d, 1, 0x2a]).concat(le_bytes(w, 2)).concat(le_bytes(h, 2)).concat(first).concat(vp8_write(tokens)))
+}
+
+// The chunks of the first image in a WebP file. Offsets are -1 when absent.
+struct WebpScan {
+  width: Int, height: Int, alpha: Bool, frames: Int, x: Int, y: Int, w: Int, h: Int,
+  image: Int, image_end: Int, lossless: Bool, extra: Int, extra_end: Int,
+}
+
+fn webp_image_size(data: Array[Int], at: Int, end: Int, lossless: Bool) -> Result[(Int, Int, Bool), String] {
+  if !lossless {
+    let size = vp8_size(data, at, end)?
+    return Ok((size / 65536, size % 65536, false))
+  }
+  if at + 5 > end {
+    return Err("truncated WebP lossless header")
+  }
+  let bits = le_at(data, at + 1, 4)
+  if data[at] != 0x2f || bits / 536870912 != 0 {
+    return Err("invalid WebP lossless header")
+  }
+  Ok((bits % 16384 + 1, bits / 16384 % 16384 + 1, bits / 268435456 % 2 == 1))
+}
+
+fn webp_scan(data: Array[Int]) -> Result[WebpScan, String] {
+  expect_format(data, Webp)?
+  let end = 8 + le_at(data, 4, 4)
+  if end > data.len() || end < 20 {
+    return Err("truncated WebP file")
+  }
+  let mut width = 0
+  let mut height = 0
+  let mut alpha = false
+  let mut animated = false
+  let mut looped = false
+  let mut frames = 0
+  // The rectangle of the first frame and its two payloads.
+  let mut x = 0
+  let mut y = 0
+  let mut w = 0
+  let mut h = 0
+  let mut image = -1
+  let mut image_end = 0
+  let mut lossless = false
+  let mut extra = -1
+  let mut extra_end = 0
+  let mut extended = false
+  let mut pos = 12
+  // The end of the first animation frame while inside it.
+  let mut inner = 0
+  while pos < end {
+    if inner > 0 && pos >= inner {
+      if image < 0 {
+        return Err("WebP animation frame has no image")
+      }
+      inner = 0
+    }
+    let limit = if inner > 0 { inner } else { end }
+    if pos + 8 > limit {
+      return Err("truncated WebP chunk")
+    }
+    let tag = be_at(data, pos, 4)
+    let at = pos + 8
+    let stop = at + le_at(data, pos + 4, 4)
+    if stop > limit {
+      return Err("truncated WebP chunk")
+    }
+    pos = stop + stop % 2
+    if tag == 0x56503858 {
+      if at != 20 || stop - at < 10 {
+        return Err("invalid WebP VP8X chunk")
+      }
+      extended = true
+      width = le_at(data, at + 4, 3) + 1
+      height = le_at(data, at + 7, 3) + 1
+      alpha = data[at] / 16 % 2 == 1
+      animated = data[at] / 2 % 2 == 1
+      extent(width, height, 4, MAX_AREA)?
+    } else if tag == 0x414e494d {
+      if !animated || frames > 0 || stop - at < 6 {
+        return Err("invalid WebP ANIM chunk")
+      }
+      looped = true
+    } else if tag == 0x414e4d46 {
+      if !looped {
+        return Err("WebP animation has no ANIM chunk before its frames")
+      }
+      if !animated || stop - at < 16 {
+        return Err("invalid WebP ANMF chunk")
+      }
+      frames += 1
+      if frames == 1 {
+        x = le_at(data, at, 3) * 2
+        y = le_at(data, at + 3, 3) * 2
+        w = le_at(data, at + 6, 3) + 1
+        h = le_at(data, at + 9, 3) + 1
+        inner = stop
+        pos = at + 16
+      }
+    } else if tag == 0x414c5048 {
+      if image < 0 && (inner > 0 || !animated) {
+        extra = at
+        extra_end = stop
+      }
+    } else if tag == 0x56503820 || tag == 0x5650384c {
+      if animated && inner == 0 || !extended && at != 20 {
+        return Err("invalid WebP chunk order")
+      }
+      if image < 0 {
+        lossless = tag == 0x5650384c
+        let (iw, ih, clear) = webp_image_size(data, at, stop, lossless)?
+        if !extended {
+          width = iw
+          height = ih
+        }
+        if !animated {
+          w = width
+          h = height
+          frames = 1
+        }
+        if iw != w || ih != h || x + w > width || y + h > height {
+          return Err("WebP image and canvas sizes differ")
+        }
+        let own = if lossless { clear } else { extra >= 0 }
+        alpha = own || animated && alpha
+        image = at
+        image_end = stop
+      }
+    } else if !extended && image < 0 {
+      return Err("invalid WebP chunk order")
+    }
+  }
+  if image < 0 {
+    return Err("WebP has no image")
+  }
+  extent(width, height, 4, MAX_AREA)?
+  // A frame that leaves part of the canvas uncovered leaves it transparent.
+  alpha = alpha || w != width || h != height
+  Ok(WebpScan { width, height, alpha, frames, x, y, w, h, image, image_end, lossless, extra, extra_end })
+}
+
+fn webp_info(data: Array[Int]) -> Result[ImageInfo, String] {
+  let s = webp_scan(data)?
+  Ok(still(Webp, s.width, s.height, 8, s.alpha, s.frames))
+}
+
+// The alpha plane of a lossy image, with its spatial filter undone.
+fn webp_alpha(data: Array[Int], at: Int, end: Int, w: Int, h: Int) -> Result[Array[Int], String] {
+  if at >= end {
+    return Err("truncated WebP alpha")
+  }
+  let method = data[at] % 4
+  let filter = data[at] / 4 % 4
+  if method > 1 || data[at] / 16 > 1 {
+    return Err("invalid WebP alpha")
+  }
+  let mut raw: Array[Int] = []
+  if method == 0 {
+    if end - at - 1 < w * h {
+      return Err("truncated WebP alpha")
+    }
+    for i in 0..<(w * h) { raw = raw.push(data[at + 1 + i]) }
+  } else {
+    for c in webp_stream(data, at + 1, end, w, h)? { raw = raw.push(c >> 8 & 255) }
+  }
+  if filter == 0 {
+    return Ok(raw)
+  }
+  let mut out: Array[Int] = []
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = y * w + x
+      let p = if y == 0 {
+        if x == 0 { 0 } else { out[i - 1] }
+      } else if x == 0 || filter == 2 {
+        out[i - w]
+      } else if filter == 1 {
+        out[i - 1]
+      } else {
+        byte_clamp(out[i - 1] + out[i - w] - out[i - w - 1])
+      }
+      out = out.push(raw[i] + p & 255)
+    }
+  }
+  Ok(out)
+}
+
+fn webp_frame(data: Array[Int], options: DecodeOptions) -> Result[FirstFrame, String] {
+  let s = webp_scan(data)?
+  extent(s.width, s.height, if s.alpha { 4 } else { 3 }, options.max_pixels)?
+  one_frame(still(Webp, s.width, s.height, 8, s.alpha, s.frames), options)?
+  let mut out: Array[Int] = []
+  let covered = s.w == s.width && s.h == s.height
+  let mut clear = s.alpha
+  if s.lossless {
+    let argb = webp_stream(data, s.image + 5, s.image_end, s.w, s.h)?
+    // The alpha bit of the header is only a hint (RFC 9649, section 3.4).
+    for c in argb { if c < 4278190080 { clear = true } }
+    for c in argb {
+      out = out.push(c >> 16 & 255)
+      out = out.push(c >> 8 & 255)
+      out = out.push(c & 255)
+      if clear { out = out.push(c / 16777216) }
+    }
+  } else {
+    let mut alpha = if s.extra >= 0 { webp_alpha(data, s.extra, s.extra_end, s.w, s.h)? } else { [] }
+    if s.alpha && alpha.is_empty() { alpha = Array.filled(s.w * s.h, 255) }
+    if !s.alpha { alpha = [] }
+    out = vp8_rgb(vp8_decode(data, s.image, s.image_end)?, s.w, s.h, alpha)
+  }
+  if !covered {
+    let mut canvas: Array[Int] = []
+    for y in 0..<s.height {
+      for x in 0..<s.width {
+        let inside = x >= s.x && x < s.x + s.w && y >= s.y && y < s.y + s.h
+        for k in 0..<4 { canvas = canvas.push(if inside { out[((y - s.y) * s.w + x - s.x) * 4 + k] } else { 0 }) }
+      }
+    }
+    out = canvas
+  }
+  let image = from_bytes(s.width, s.height, if clear { Rgba8 } else { Rgb8 }, bytes.from_array(out)?)?
+  Ok(FirstFrame { image, frames: s.frames })
+}
+
+pub fn decode_webp(data: Array[Int], options: DecodeOptions) -> Result[Image, String] {
+  Ok(webp_frame(data, options)?.image)
+}
+
+// The first frame on its full canvas, with the number of frames in the file.
+pub fn decode_webp_first_frame(data: Array[Int]) -> Result[FirstFrame, String] {
+  webp_frame(data, DecodeOptions { first_frame: true, max_pixels: MAX_AREA })
+}
+
+fn webp_chunk(tag: Array[Int], body: Array[Int]) -> Array[Int] {
+  let chunk = tag.concat(le_bytes(body.len(), 4)).concat(body)
+  if body.len() % 2 == 1 { chunk.push(0) } else { chunk }
+}
+
+// Lossless without a quality, and lossy with one. Alpha is always lossless,
+// also below a lossy image, and transparent pixels keep their colors when
+// the image is lossless. Gray8 is stored, and read back, as RGB.
+pub fn encode_webp(im: Image, options: EncodeOptions) -> Result[Array[Int], String] {
+  plain_options(Webp, options)?
+  if im.format == Gray16 || im.format == F32 {
+    return Err("WebP encoding needs Gray8, Rgb8 or Rgba8 pixels; convert the image first")
+  }
+  let (w, h) = (im.width, im.height)
+  extent(w, h, 4, MAX_AREA)?
+  let src = pixel_data(im)?.to_array()
+  let stride = bytes_per_pixel(im.format)
+  let alpha = stride == 4
+  let c1 = if stride == 1 { 0 } else { 1 }
+  let mut chunks: Array[Int] = []
+  match options.quality {
+    None => {
+      let mut argb: Array[Int] = []
+      for i in 0..<(w * h) {
+        let p = i * stride
+        let a = if alpha { src[p + 3] } else { 255 }
+        argb = argb.push(a * 16777216 + src[p] * 65536 + src[p + c1] * 256 + src[p + 2 * c1])
+      }
+      let header = [(0x2f, 8), (w - 1, 14), (h - 1, 14), (if alpha { 1 } else { 0 }, 1), (0, 3)]
+      chunks = webp_chunk([86, 80, 56, 76], webp_lossless(argb, w, h, header, true))
+    },
+    Some(quality) => {
+      if quality < 0 || quality > 100 {
+        return Err("WebP quality must be in 0..=100")
+      }
+      if w > 16383 || h > 16383 {
+        return Err("lossy WebP holds at most 16383 pixels per side")
+      }
+      if alpha {
+        let mut plane: Array[Int] = []
+        for i in 0..<(w * h) { plane = plane.push(4278190080 + src[i * 4 + 3] * 256) }
+        chunks = webp_chunk([86, 80, 56, 88], [16, 0, 0, 0].concat(le_bytes(w - 1, 3)).concat(le_bytes(h - 1, 3)))
+        chunks = chunks.concat(webp_chunk([65, 76, 80, 72], [1].concat(webp_lossless(plane, w, h, [], false))))
+      }
+      chunks = chunks.concat(webp_chunk([86, 80, 56, 32], vp8_encode(src, stride, w, h, quality)?))
+    },
+  }
+  if chunks.len() + 12 > MAX_BYTES {
+    return Err("encoded image exceeds 64 MiB")
+  }
+  Ok([82, 73, 70, 70].concat(le_bytes(chunks.len() + 4, 4)).concat([87, 69, 66, 80]).concat(chunks))
+}

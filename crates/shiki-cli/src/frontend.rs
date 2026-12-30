@@ -372,6 +372,29 @@ pub fn format_host(source: &str) -> Option<String> {
     (result == Some(ExitCode::SUCCESS) && !text.is_empty()).then_some(text)
 }
 
+/// The key of the entry module when another module imports it.
+pub fn entry_name(source: &str) -> String {
+    let tokens = shiki_syntax::lex_recovering(source).0;
+    let mut words = tokens
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+            )
+        })
+        .map(|t| t.text(source));
+    if words.next() != Some("module") {
+        return "__shikiEntry".to_owned();
+    }
+    let mut entry = words.next().unwrap_or("").to_owned();
+    while words.next() == Some(".") {
+        entry.push('.');
+        entry.push_str(words.next().unwrap_or(""));
+    }
+    entry
+}
+
 fn build_preparation_input(files: &[(String, String)], extra: &[String]) -> Vec<String> {
     let mut input: Vec<_> = files
         .iter()
@@ -381,25 +404,7 @@ fn build_preparation_input(files: &[(String, String)], extra: &[String]) -> Vec<
     // modules through a virtual root. Visit the real entry first, keeping
     // the host's file order and every byte of the original documents.
     if !extra.is_empty() && !files.is_empty() {
-        let source = &files[0].1;
-        let tokens = shiki_syntax::lex_recovering(source).0;
-        let mut words = tokens
-            .iter()
-            .filter(|t| {
-                !matches!(
-                    t.kind,
-                    shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
-                )
-            })
-            .map(|t| t.text(source));
-        let mut entry = "__shikiEntry".to_owned();
-        if words.next() == Some("module") {
-            entry = words.next().unwrap_or("").to_owned();
-            while words.next() == Some(".") {
-                entry.push('.');
-                entry.push_str(words.next().unwrap_or(""));
-            }
-        }
+        let entry = entry_name(&files[0].1);
         let mut root = format!("import {entry} as entry0\n");
         for (i, name) in extra.iter().enumerate() {
             root.push_str(&format!("import {name} as extra{i}\n"));

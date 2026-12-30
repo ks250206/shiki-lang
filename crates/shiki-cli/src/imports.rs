@@ -1,6 +1,7 @@
 //! Dependency discovery runs before Stage 2 can translate the package.
 //! Stage 0 only needs the header, but lexes the entire file to parse it.
 use shiki_syntax::{Fallible, Import};
+use std::ops::Range;
 
 pub fn parse_imports(source: &str) -> Fallible<Vec<Import>> {
     if !source.contains("f\"") {
@@ -46,8 +47,37 @@ fn quoted(bytes: &[u8], start: usize, raw: bool) -> usize {
 }
 
 fn scrub(source: &str) -> String {
+    let mut out = source.as_bytes().to_vec();
+    // Keep byte offsets intact for editor requests.
+    for range in scan(source).0 {
+        out[range.start..range.start + 2].copy_from_slice(b"\"\"");
+        out[range.start + 2..range.end].fill(b' ');
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// `source` with every comment and literal blank, at the same offsets. The
+/// fields of an f-string are code, so they stay.
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)]
+pub(crate) fn code(source: &str) -> String {
+    let mut out = source.as_bytes().to_vec();
+    for range in scan(source).1 {
+        for b in &mut out[range] {
+            if !matches!(b, b'\r' | b'\n') {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// The outermost f-strings, and all text that is no code: comments, literals
+/// and the text and quotes around the fields of an f-string.
+fn scan(source: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let bytes = source.as_bytes();
-    let mut out = bytes.to_vec();
+    let mut strings = Vec::new();
+    let mut text = Vec::new();
     // Each open f-string is either in literal text (zero) or in a field
     // with this many unmatched braces. Nested strings use their own depth.
     let mut fields = Vec::<usize>::new();
@@ -55,6 +85,7 @@ fn scrub(source: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &bytes[i..];
+        let from = i;
         if fields.last() == Some(&0) {
             match rest {
                 [b'\\', _, ..] | [b'{', b'{', ..] | [b'}', b'}', ..] => i += 2,
@@ -66,13 +97,12 @@ fn scrub(source: &str) -> String {
                     fields.pop();
                     i += 1;
                     if fields.is_empty() {
-                        // Keep byte offsets intact for editor requests.
-                        out[start..start + 2].copy_from_slice(b"\"\"");
-                        out[start + 2..i].fill(b' ');
+                        strings.push(start..i);
                     }
                 }
                 _ => i += 1,
             }
+            text.push(from..i.min(bytes.len()));
             continue;
         }
         match rest {
@@ -81,6 +111,7 @@ fn scrub(source: &str) -> String {
                     .iter()
                     .position(|b| matches!(b, b'\r' | b'\n'))
                     .unwrap_or(rest.len());
+                text.push(from..i);
             }
             [b'/', b'*', ..] => {
                 i += 2;
@@ -98,6 +129,7 @@ fn scrub(source: &str) -> String {
                         _ => i += 1,
                     }
                 }
+                text.push(from..i.min(bytes.len()));
             }
             [b'f', b'"', ..] => {
                 if fields.is_empty() {
@@ -105,8 +137,12 @@ fn scrub(source: &str) -> String {
                 }
                 fields.push(0);
                 i += 2;
+                text.push(from..i);
             }
-            [b'r', b'#' | b'"', ..] => i = quoted(bytes, i, true),
+            [b'r', b'#' | b'"', ..] => {
+                i = quoted(bytes, i, true);
+                text.push(from..i);
+            }
             [b'a'..=b'z' | b'A'..=b'Z' | b'_', ..] => {
                 // An identifier ending in f or r is not a string prefix.
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -122,7 +158,10 @@ fn scrub(source: &str) -> String {
             {
                 i += 1
             }
-            [b'"' | b'\'', ..] => i = quoted(bytes, i, false),
+            [b'"' | b'\'', ..] => {
+                i = quoted(bytes, i, false);
+                text.push(from..i);
+            }
             [b'{' | b'}', ..] if !fields.is_empty() => {
                 let depth = fields.last_mut().unwrap();
                 if bytes[i] == b'{' {
@@ -135,7 +174,7 @@ fn scrub(source: &str) -> String {
             _ => i += 1,
         }
     }
-    String::from_utf8(out).unwrap()
+    (strings, text)
 }
 
 #[cfg(test)]
@@ -161,6 +200,13 @@ let d = "####;
                 "\"\"",
                 width = literal.len()
             )
+        );
+        let code = code(&source);
+        assert_eq!(code.len(), source.len());
+        assert_eq!(
+            code.split_whitespace().collect::<Vec<_>>().join(" "),
+            "import model.{Watch} let a = let b = let c = let d = \
+             Thing { x: , y: , z: } } + + } let e = 1} ;"
         );
         let imports = parse_imports(&source).unwrap();
         assert_eq!(imports.len(), 1);

@@ -42,14 +42,13 @@ fn crc_prefix(data: Array[Int], end: Int) -> Result[Int, String] {
     if byte < 0 || byte > 255 {
       return Err("byte outside 0..255")
     }
-    crc = crc ^ byte
-    for _ in 0..<8 {
-      if (crc & 1) != 0 {
-        crc = (crc >> 1) ^ 40961
-      } else {
-        crc = crc >> 1
-      }
-    }
+    // The 0xA001 byte table factors into (index << 6) XOR (index << 7)
+    // and 0xC001 for odd parity. Fold the two nibbles and look up parity
+    // in the 16 bits of 0x6996, so no table array is needed.
+    let index = (crc ^ byte) & 255
+    let nibble = (index ^ (index >> 4)) & 15
+    let odd = (27030 >> nibble) & 1
+    crc = (crc >> 8) ^ (index << 6) ^ (index << 7) ^ (odd * 49153)
   }
   Ok(crc & 65535)
 }

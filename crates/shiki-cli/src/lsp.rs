@@ -82,6 +82,15 @@ impl Loaded {
         self.text(span.file).get(span.start..span.end)
     }
 
+    /// The type at `span` as the user writes it. The seed only checks what
+    /// `Simd[T, N]` is lowered to.
+    fn type_name(&self, span: Span, ty: &shiki_interpreter::Ty) -> String {
+        let vectors = self.report.vectors.as_ref();
+        vectors
+            .and_then(|v| v.get(&span).cloned())
+            .unwrap_or_else(|| ty.to_string())
+    }
+
     /// An offset, and a token, of the open document in the program.
     fn checked_offset(&self, at: usize) -> usize {
         self.report.rewrites.first().map_or(at, |r| r.forward(at))
@@ -378,6 +387,7 @@ impl Server {
             )
         })?;
         *lint = project.lint.clone();
+        report.vectors = Some(Default::default());
         let result = crate::load_snapshot(
             &project,
             files,
@@ -736,8 +746,12 @@ impl Server {
             Some((site, decl)) => {
                 let item = index.decls.iter().find(|d| d.span == decl).map(|d| d.item);
                 let ty = index.checked.and_then(|c| {
-                    c.type_at(decl)
-                        .or_else(|| c.definition(site).and(typed.and_then(|t| t.2)))
+                    let read = || {
+                        let (span, _, ty) = c.definition(site).and(typed)?;
+                        Some(loaded.type_name(span, ty?))
+                    };
+                    let declared = c.type_at(decl).map(|ty| loaded.type_name(decl, ty));
+                    declared.or_else(read)
                 });
                 let declared = matches!(
                     item,
@@ -751,7 +765,7 @@ impl Server {
                 let label = match ty {
                     Some(ty) if !declared => match loaded.slice(decl) {
                         Some(name) if !decl.is_synthetic() => format!("{name}: {ty}"),
-                        _ => ty.to_string(),
+                        _ => ty,
                     },
                     _ => index.signature(decl),
                 };
@@ -759,7 +773,7 @@ impl Server {
             }
             None => {
                 let (span, _, ty) = typed?;
-                (span, ty?.to_string(), String::new())
+                (span, loaded.type_name(span, ty?), String::new())
             }
         };
         let value = if self.markdown {

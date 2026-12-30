@@ -505,3 +505,206 @@ fn async_main_requires_the_promise_backend() {
     assert!(auto.status.success(), "{auto:?}");
     assert_eq!(auto.stdout, b"Some(\"A\")\nSome(\"B\")\nNone\n");
 }
+
+/// A returned array must not keep the registers of the activation that wrote
+/// it (#1040). Here each call also holds a buffer of 200,000 elements, about
+/// 160 MB for all calls.
+#[test]
+fn returned_arrays_release_the_activation_that_wrote_them() {
+    let text = r#"fn step(i: Int, xs: Array[Int]) -> (Int, Array[Int]) {
+  let buf = Array.filled(200000, i)
+  (i, xs.push(buf[i]))
+}
+fn set(i: Int, xs: Array[Int]) -> (Int, Array[Int]) {
+  let buf = Array.filled(200000, i)
+  let mut out = xs
+  out[0] = buf[i] + 1
+  (i, out)
+}
+fn main() effects { Console } {
+  let mut all: Array[(Int, Array[Int])] = []
+  for i in 0..<100 { all = all.push(if i % 2 == 0 { step(i, [i]) } else { set(i, [i, i]) }) }
+  let mut t = 0
+  for p in all { t += p.1.len() + p.1[0] }
+  println(t + Bytes.from_array([1, 2]).unwrap().len())
+}
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, js) = (tmp.path().join("a.shiki"), tmp.path().join("a.mjs"));
+    fs::write(&src, text).unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env_remove("SHIKI_STAGE2_BIN")
+        .arg("build")
+        .arg(&src)
+        .args(["--target", "js", "--pipeline", "core", "-o"])
+        .arg(&js)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let code = fs::read_to_string(&js).unwrap();
+    for write in ["=framePush(", "=frameUpdate("] {
+        assert!(
+            code.lines()
+                .any(|l| l.contains(write) && l.ends_with(",frame);")),
+            "no {write}"
+        );
+    }
+    let run = Command::new("node")
+        .arg("--max-old-space-size=96")
+        .arg(&js)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"5202\n");
+}
+
+/// Writes go to the array itself when this activation owns it (#1040). Every
+/// snapshot, field, capture, payload and returned alias must keep its value.
+#[test]
+fn array_writes_in_place_keep_every_alias() {
+    let text = r#"struct Held { xs: Array[Int], n: Int }
+
+fn same(xs: Array[Int]) -> Array[Int] { xs }
+fn total(xs: Array[Int]) -> Int { let mut t = 0; for x in xs { t += x }; t }
+fn grow(xs: Array[Int], v: Int) -> Array[Int] {
+  let mut out = xs
+  out = out.push(v)
+  out[0] = v
+  out.push(v)
+}
+fn pick(c: Bool, a: Array[Int], b: Array[Int]) -> Option[Array[Int]] { if c { Some(a) } else if b.len() > 9 { None } else { Some(b) } }
+
+// Every snapshot below must keep its elements while `a` is written.
+fn snapshots(n: Int) -> Array[Array[Int]] {
+  let mut a = Array.filled(3, 0)
+  let mut all: Array[Array[Int]] = []
+  for i in 0..<n {
+    a[i % 3] = i + 1
+    if i % 2 == 0 { all = all.push(a) }
+    a = a.push(i)
+  }
+  all.push(a)
+}
+fn fields(n: Int) -> Array[Int] {
+  let mut a = [0, 0]
+  let mut h = Held { xs: a, n: 0 }
+  for i in 0..<n {
+    a[0] = a[0] + i
+    if i == 1 { h = Held { xs: a, n: i } }
+    let mut b = h.xs
+    b[1] = i
+    a[1] = b[1] * 10
+  }
+  a.concat(h.xs)
+}
+fn swaps(n: Int) -> (Array[Int], Array[Int]) {
+  let mut a = [1, 2]
+  let mut b = [3, 4]
+  for i in 0..<n {
+    let t = a
+    a = b
+    b = t
+    a[0] = a[0] + 10
+    if i == 2 { b = a }
+    b = b.push(i)
+  }
+  (a, b)
+}
+fn returned(n: Int) -> Array[Int] {
+  let mut a = [5]
+  let mut old: Array[Int] = []
+  for i in 0..<n {
+    a = a.push(i)
+    let back = same(a)
+    a[0] = 100 + i
+    old = old.push(back[0])
+    let mut c = same(a)
+    c[0] = -1
+    old = old.push(a[0])
+  }
+  old
+}
+fn nested(n: Int) -> Array[Array[Int]] {
+  let mut rows = [[0], [1]]
+  let row = rows[0]
+  for i in 0..<n {
+    let mut r = rows[i % 2]
+    r = r.push(i)
+    rows[i % 2] = r
+    r[0] = 99
+    rows[1][0] = rows[1][0] + 1
+  }
+  rows.push(row)
+}
+fn options(n: Int) -> Array[Int] {
+  let mut a = [0]
+  let mut b = [0]
+  let mut out: Array[Int] = []
+  for i in 0..<n {
+    match pick(i % 2 == 0, a, b) {
+      Some(x) => {
+        let mut y = x
+        y = y.push(i)
+        y[0] = 7
+        out = out.push(y.len() * 10 + x[0])
+        if i % 3 == 0 { a = y } else { b = y }
+      },
+      None => { b = [0] },
+    }
+    a[0] = a[0] + 1
+  }
+  out.concat(a).concat(b)
+}
+fn closures(n: Int) -> Array[Int] {
+  let mut a = [1]
+  let mut fs: Array[fn() -> Int] = []
+  for i in 0..<n {
+    let snap = a
+    fs = fs.push(fn() { total(snap) })
+    a[0] = a[0] * 2
+    a = a.push(i)
+  }
+  fs.iter().map(fn(f: fn() -> Int) { f() }).collect()
+}
+fn twice(n: Int) -> Array[Int] {
+  let mut a = [1, 2, 3]
+  let mut b = a
+  for i in 0..<n {
+    if i % 2 == 0 { b = a } else { a[1] = i }
+    b[2] = b[2] + a[2]
+    a = a.push(b.len())
+  }
+  a.concat(b)
+}
+
+fn main() effects { Console } {
+  println(Bytes.from_array([7]).unwrap().len())
+  let base = [1, 2]
+  println(grow(base, 9))
+  println(base)
+  println(snapshots(5))
+  println(fields(4))
+  println(swaps(5))
+  println(returned(3))
+  println(nested(5))
+  println(options(7))
+  println(closures(4))
+  println(twice(5))
+}
+"#;
+    compare(
+        text,
+        "1\n\
+         [9, 2, 9, 9]\n\
+         [1, 2]\n\
+         [[1, 0, 0], [1, 2, 3, 0, 1], [4, 5, 3, 0, 1, 2, 3], [4, 5, 3, 0, 1, 2, 3, 4]]\n\
+         [6, 30, 1, 0]\n\
+         ([33, 4, 1, 3], [33, 4, 1, 2, 4])\n\
+         [5, 100, 100, 101, 101, 102]\n\
+         [[0, 0, 2, 4], [6, 1, 3], [0]]\n\
+         [20, 20, 39, 47, 58, 67, 60, 8, 0, 2, 3, 6, 7, 0, 2, 3, 4, 5]\n\
+         [1, 2, 5, 11]\n\
+         [1, 3, 3, 3, 3, 5, 5, 7, 1, 3, 6, 3, 3, 5, 5]\n",
+        None,
+    );
+}

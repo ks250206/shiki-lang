@@ -1,0 +1,26 @@
+// zstd takes and returns at most 16 MiB on every target.
+import std.bytes
+import std.compress
+import std.crypto
+
+fn lengths(r: Result[Bytes, String]) -> Result[Int, String] { r.map(fn(b: Bytes) { b.len() }) }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let limit = 16777216
+  let whole = Bytes.filled(limit, 7)?
+  let over = Bytes.filled(limit + 1, 7)?
+  let packed = compress.zstd_bytes(whole)?
+  println(packed.len() < limit)
+  println(compress.unzstd_bytes_limit(packed, limit)? == whole)
+  println((lengths(compress.zstd_bytes(over)), lengths(compress.unzstd_bytes_limit(over, 9)), lengths(compress.unzstd_bytes_limit(over, 0))))
+  // Data without repetition grows, so this input fits and its result does not.
+  let zeros = Array.filled(65536 - 16, 0)
+  let mut noise = ByteBuf.with_capacity(limit)
+  for k in 0..<256 {
+    let block = crypto.aes256gcm_seal(Array.filled(32, 1), Array.filled(12, k), [], zeros)?
+    noise = noise.extend(Bytes.from_array(block)?)
+  }
+  let data = noise.to_bytes()
+  println((data.len(), lengths(compress.zstd_bytes(data))))
+  Ok(())
+}

@@ -1,13 +1,15 @@
 //! Reduce fully inferred types to closed data schemas, before execution.
 use crate::{
-    Ty,
+    Checked, Ty,
     codec::{EnumTagging, EnumWire, Fallback, FormatKind, Shape, UnitSpec, UnknownFields, Wire},
-    types::Globals,
+    types::{Globals, SpanState},
 };
 #[cfg(not(target_family = "wasm"))]
 use shiki_syntax::Literal;
-use shiki_syntax::{Diagnostic, Fallible, Name, Numeric, Span, TUPLE, Width};
-use std::collections::{BTreeMap, BTreeSet};
+use shiki_syntax::{
+    Diagnostic, Dtype, Expr, ExprKind, Fallible, Name, Numeric, Span, TUPLE, Width,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 fn attach_unit(shape: &mut Shape, unit: UnitSpec) {
     match shape {
@@ -87,6 +89,44 @@ impl<'p> Schema<'p> {
 }
 
 impl Globals<'_> {
+    /// The place that names the data type, where the fields of its records
+    /// must be visible. Two callers of [`Globals::codec`] do not know it
+    /// (#1099):
+    ///
+    /// - [`Globals::implements`] decides a `Codec` bound for a type alone,
+    ///   with a default span. [`Globals::implements_at`] supplies the place;
+    ///   the frozen checker asks without one.
+    /// - The shapes of witnessed conversions are built for types that the
+    ///   callers of a generic function name, with the span of the conversion
+    ///   inside it. This is the only use of an elaborated program with a
+    ///   span; the witnesses are themselves rewrites.
+    ///
+    /// [`Checked::verify_codec_privacy`] checks what both leave out.
+    fn demand_site(&self, span: Span) -> Option<Span> {
+        if span != Span::default() && self.rewrites.is_empty() {
+            return Some(span);
+        }
+        DEMAND.with_borrow(|d| d.as_ref().map(|d| d.site))
+    }
+
+    /// [`Globals::implements`] for a type named at `site`: every `Codec`
+    /// bound it reaches, through whichever implementations it selects, also
+    /// needs the fields to be visible there. `Err` only for such a field.
+    fn implements_at(
+        &self,
+        ty: &Ty,
+        bound: &str,
+        available: &[(Name, Name)],
+        site: Span,
+    ) -> Fallible<bool> {
+        let _restore = Restore(DEMAND.replace(Some(Demand { site, hidden: None })));
+        let holds = self.implements(ty, bound, available);
+        match DEMAND.take().and_then(|d| d.hidden) {
+            Some(message) if !holds => Err(Diagnostic::new("SHK-T007", site, message)),
+            _ => Ok(holds),
+        }
+    }
+
     pub(crate) fn codec(
         &self,
         ty: &Ty,
@@ -94,7 +134,18 @@ impl Globals<'_> {
         span: Span,
         cx: &mut Schema<'_>,
     ) -> Fallible<Shape> {
-        let shape = self.shape(ty, span, 0, &mut 2048, cx)?;
+        let shape = self.shape(ty, span, 0, &mut 2048, cx).inspect_err(|d| {
+            if d.code == "SHK-N004" && span == Span::default() {
+                DEMAND.with_borrow_mut(|demand| {
+                    if let Some(demand) = demand {
+                        demand.hidden = Some(format!(
+                            "{ty} does not implement Codec here: {} (ADR 0204)",
+                            d.message
+                        ));
+                    }
+                });
+            }
+        })?;
         if csv && !shape.is_csv_table() {
             return Err(Diagnostic::new(
                 "SHK-T011",
@@ -232,14 +283,18 @@ impl Globals<'_> {
                     if key.starts_with('@') {
                         return Err(error(NEWTYPE_DECODE));
                     }
-                    let field = self.field(
-                        name,
-                        &Name {
-                            text: key.clone(),
-                            span,
-                            public: false,
-                        },
-                    )?;
+                    let field = if let Some(span) = self.demand_site(span) {
+                        self.field(
+                            name,
+                            &Name {
+                                text: key.clone(),
+                                span,
+                                public: false,
+                            },
+                        )?
+                    } else {
+                        &self.records[name][key]
+                    };
                     let concrete = self.specialize(ty, field);
                     // `Wit.call` takes no part in serialization (#671): every
                     // field has its declared type there, and no `@serde`
@@ -249,8 +304,14 @@ impl Globals<'_> {
                         && let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get(key)
                         && desc.is_empty()
                     {
-                        if !self.standard("Default") || !self.implements(&concrete, "Default", &[])
-                        {
+                        let implemented = match self.demand_site(span) {
+                            // A bound query keeps its own place.
+                            Some(site) if span != Span::default() => {
+                                self.implements_at(&concrete, "Default", &[], site)?
+                            }
+                            _ => self.implements(&concrete, "Default", &[]),
+                        };
+                        if !self.standard("Default") || !implemented {
                             return Err(Diagnostic::new(
                                 "SHK-T011",
                                 span,
@@ -417,6 +478,217 @@ impl Globals<'_> {
                 ));
             }
         })
+    }
+}
+
+/// A bound query for a type named at `site`, and why a `Codec` bound it
+/// reached fails there.
+struct Demand {
+    site: Span,
+    hidden: Option<String>,
+}
+
+thread_local! {
+    /// The query in progress. `Globals::implements` is part of the frozen
+    /// seed (ADR 0310) and passes no place on to [`Globals::codec`].
+    static DEMAND: std::cell::RefCell<Option<Demand>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Restore(Option<Demand>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        DEMAND.set(self.0.take());
+    }
+}
+
+/// The witness descriptor that `e` evaluates to, where a witness `@T` of the
+/// enclosing function stands for itself. `None` for any other expression.
+fn witness_text(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Lit(shiki_syntax::Literal::String(s)) => Some(s.as_str().to_owned()),
+        ExprKind::Var(n) if n.text.starts_with('@') => Some(n.text.clone()),
+        ExprKind::Binary(op, l, r) if op == "+" => Some(witness_text(l)? + &witness_text(r)?),
+        _ => None,
+    }
+}
+
+/// The bound whose hook a call of `@static` runs for a type that needs no
+/// function of its own, such as a tuple. The other hooks (`@add`, a source
+/// associated function) are only called through a parameter.
+fn hook_bound(hook: &str) -> Option<&'static str> {
+    match hook {
+        "@default" => Some("Default"),
+        "@parse" => Some("Parse"),
+        _ => None,
+    }
+}
+
+/// Demands for bounds in an elaborated program, each at the place that names
+/// the type.
+struct Demands<'c> {
+    globals: &'c Globals<'c>,
+    types: &'c HashMap<Span, Ty, SpanState>,
+}
+
+impl Demands<'_> {
+    /// The type that a witness descriptor names, with `@T` as the parameter
+    /// `T`: the inverse of [`crate::types::descriptor`].
+    fn witnessed(&self, desc: &str) -> Ty {
+        let (head, args) = crate::hooks::parse_descriptor(desc);
+        let mut args: Vec<Ty> = args.iter().map(|a| self.witnessed(a)).collect();
+        let boxed = |t: &mut Ty| Box::new(std::mem::replace(t, Ty::Unit));
+        match (head, args.as_mut_slice()) {
+            ("Int", []) => Ty::Int,
+            ("F64", []) => Ty::F64,
+            ("Bool", []) => Ty::Bool,
+            ("Char", []) => Ty::Char,
+            ("String", []) => Ty::String,
+            ("Unit", []) => Ty::Unit,
+            ("StrView", []) => Ty::StrView,
+            ("Array", [t]) => Ty::Array(boxed(t)),
+            ("Option", [t]) => Ty::Option(boxed(t)),
+            ("Set", [t]) => Ty::Set(boxed(t)),
+            ("Deque", [t]) => Ty::Deque(boxed(t)),
+            ("BinaryHeap", [t]) => Ty::BinaryHeap(boxed(t)),
+            ("Soa", [t]) => Ty::Soa(boxed(t)),
+            ("Slice", [t]) => Ty::Slice(boxed(t)),
+            ("EnumSet", [t]) => Ty::EnumSet(boxed(t)),
+            ("Map", [k, v]) => Ty::Map(boxed(k), boxed(v)),
+            ("EnumMap", [k, v]) => Ty::EnumMap(boxed(k), boxed(v)),
+            ("Result", [t, e]) => Ty::Result(boxed(t), boxed(e)),
+            (TUPLE, _) => Ty::Named(TUPLE.into(), args),
+            (_, []) if let Some(w) = Width::named(head) => Ty::Fixed(w),
+            (_, []) if let Some(d) = Dtype::named(head) => Ty::Narrow(d),
+            (_, []) if let Ok(n) = head.parse() => Ty::Nat(n),
+            _ if let Some(param) = head.strip_prefix('@')
+                && !self.globals.records.contains_key(head)
+                && !self.globals.enums.contains_key(head) =>
+            {
+                Ty::Param(param.into())
+            }
+            _ => Ty::Named(head.into(), args),
+        }
+    }
+
+    /// `near` is the last source span around `e`: a function value becomes a
+    /// closure over a call with an empty span.
+    fn expr(&self, e: &Expr, params: &[(Name, Name)], near: Span) -> Fallible<()> {
+        let e = self
+            .globals
+            .rewrites
+            .get(&(std::ptr::from_ref(e) as usize))
+            .unwrap_or(e);
+        let source = |span: Span, near| if span.start < span.end { span } else { near };
+        let near = source(e.span, near);
+        // The checker proved each bound already, so only a field can fail.
+        let demand = |ty: &Ty, bound: &str, site: Span| {
+            (self.globals.implements_at(ty, bound, params, site)).map(|_| ())
+        };
+        match &e.kind {
+            ExprKind::Call(callee, args) if callee.text == "@static" => {
+                if let [witness, hook, ..] = args.as_slice()
+                    && let Some(desc) = witness_text(witness)
+                    && let Some(bound) = witness_text(hook).as_deref().and_then(hook_bound)
+                {
+                    demand(&self.witnessed(&desc), bound, source(callee.span, near))?;
+                }
+            }
+            ExprKind::Call(callee, args) => {
+                if let Some(sig) = self.globals.functions.get(&callee.text) {
+                    for ((param, _), arg) in sig.function.params.iter().zip(args) {
+                        let Some(p) = param.text.strip_prefix('@') else {
+                            continue;
+                        };
+                        let Some(desc) = witness_text(arg) else {
+                            continue;
+                        };
+                        let ty = self.witnessed(&desc);
+                        for (_, bound) in sig.bounds.iter().filter(|(q, _)| q.text == p) {
+                            demand(&ty, &bound.text, source(callee.span, near))?;
+                        }
+                    }
+                }
+            }
+            // An update keeps the type arguments of its base, which met the
+            // bounds of the record when it was built.
+            ExprKind::Struct(n, _) | ExprKind::Validated(n, _) => {
+                if let Some(bounds) = self.globals.record_bounds.get(&n.text)
+                    && let Some(Ty::Named(name, args)) = self.types.get(&e.span)
+                    && *name == n.text
+                {
+                    for (i, bound) in bounds {
+                        if let Some(arg) = args.get(*i) {
+                            demand(arg, bound, n.span)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        crate::check::expr_children(e)
+            .into_iter()
+            .try_for_each(|child| self.expr(child, params, near))
+    }
+
+    /// `@serde(default)` and `@serde(skip)` build the default of a field
+    /// while decoding, without a call in the program. The declaration names
+    /// its type; a type with parameters is settled at the conversion.
+    fn field_default(&self, ty: &Ty, fallback: &Fallback, site: Span) -> Fallible<()> {
+        match (fallback, ty) {
+            (Fallback::DefaultTrait(desc), _) if !desc.is_empty() => {
+                (self.globals.implements_at(ty, "Default", &[], site)).map(|_| ())
+            }
+            (Fallback::SomeVal(inner), Ty::Option(ty)) => self.field_default(ty, inner, site),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Checked<'_> {
+    /// A type argument with the bound `Codec` is converted by the function
+    /// that takes it, so the code that names the type must see every field,
+    /// as at a direct conversion (#1099). A composed argument such as
+    /// `Page[T]` answers for `Page` alone: whoever names `T` answers for it.
+    /// Other bounds count as well, because the implementation they select can
+    /// have a `Codec` bound (`impl[T: Codec] Default for Wrap[T]`).
+    pub(crate) fn verify_codec_privacy(&self) -> Fallible<()> {
+        let globals = &self.globals;
+        let program = self.program;
+        let bounds = (program.functions.iter().map(|f| &f.bounds))
+            .chain(program.structs.iter().map(|s| &s.bounds))
+            .chain(program.impls.iter().map(|i| &i.bounds));
+        if !globals.standard("Codec") || !bounds.flatten().any(|(_, b)| b.text == "Codec") {
+            return Ok(());
+        }
+        let demands = Demands {
+            globals,
+            types: &self.types,
+        };
+        for s in &program.structs {
+            let Some(wire) = globals.json_wire.get(&s.name.text) else {
+                continue;
+            };
+            for (field, _) in &s.fields {
+                if let Some(fallback) = wire.serde_default.get(&field.text) {
+                    let ty = &globals.records[&s.name.text][&field.text];
+                    demands.field_default(ty, fallback, field.span)?;
+                }
+            }
+        }
+        let functions = program.functions.iter().map(|f| (f, &[][..]));
+        let defaults = (program.traits.iter())
+            .flat_map(|t| &t.defaults)
+            .map(|f| (f, &[][..]));
+        let methods =
+            (program.impls.iter()).flat_map(|i| i.methods.iter().map(|f| (f, i.bounds.as_slice())));
+        for (f, outer) in functions.chain(defaults).chain(methods) {
+            let params = [&f.bounds, outer].concat();
+            for e in f.requires.iter().chain(&f.ensures).chain([&f.body]) {
+                demands.expr(e, &params, e.span)?;
+            }
+        }
+        Ok(())
     }
 }
 

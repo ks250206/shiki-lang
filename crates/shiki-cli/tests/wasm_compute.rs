@@ -108,7 +108,18 @@ fn fixture(name: &str) {
 macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
-fixtures! { samples sparse_builtins linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster image_png image_tiles columns interval_elementary }
+fixtures! { samples sparse_builtins linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster image_png image_tiles image_webp_gif image_formats image_edges columns interval_elementary }
+
+/// The same programs run on native in `selfhost_basic.rs`.
+#[test]
+fn zstd_limits_and_padded_email() {
+    if available() {
+        for name in ["zstd_limit", "email_padding"] {
+            let file = format!("crates/shiki-cli/tests/fixtures/native_basic/{name}.shiki");
+            parity(&root().join(file), 0);
+        }
+    }
+}
 
 /// Builds the program with Stage 2 and runs the executable.
 fn native(source: &Path) -> Output {

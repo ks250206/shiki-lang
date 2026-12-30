@@ -113,6 +113,7 @@ pub(crate) fn run(
 pub(crate) fn run_jit(
     checked: &Checked<'_>,
     jit: &shiki_interpreter::native_codegen::jit::Jit,
+    places: Places<'_>,
     sources: &[(String, String)],
     entry: &Path,
     json: bool,
@@ -122,7 +123,7 @@ pub(crate) fn run_jit(
 ) -> Fallible<ExitCode> {
     run_on(
         checked,
-        Engine::Jit(jit),
+        Engine::Jit(jit, places),
         sources,
         entry,
         json,
@@ -132,12 +133,17 @@ pub(crate) fn run_jit(
     )
 }
 
+/// For tests that the self-hosted compiler lowered: where their code was
+/// written, and the package as written.
+#[cfg(not(target_family = "wasm"))]
+type Places<'a> = Option<(&'a crate::jit_tests::Places, &'a crate::LoadReport)>;
+
 /// What runs each test.
 #[derive(Clone, Copy)]
 enum Engine<'a> {
     Interpreter,
     #[cfg(not(target_family = "wasm"))]
-    Jit(&'a shiki_interpreter::native_codegen::jit::Jit),
+    Jit(&'a shiki_interpreter::native_codegen::jit::Jit, Places<'a>),
     #[cfg(target_family = "wasm")]
     #[allow(dead_code)]
     Never(std::marker::PhantomData<&'a ()>),
@@ -148,6 +154,7 @@ enum Engine<'a> {
 #[cfg(not(target_family = "wasm"))]
 fn jit_functions(
     jit: &shiki_interpreter::native_codegen::jit::Jit,
+    places: Places<'_>,
     plan: &[TestCase],
     selected: &dyn Fn(&TestCase) -> bool,
 ) -> Fallible<Vec<Option<shiki_interpreter::ir::FnId>>> {
@@ -165,7 +172,11 @@ fn jit_functions(
             } else {
                 None
             };
-            match jit.test_entry_at(case.span) {
+            let entry = match places {
+                Some((places, _)) => places.entry(jit, case.span),
+                None => jit.test_entry_at(case.span),
+            };
+            match entry {
                 Some(f) if why.is_none() && jit.arity(f) == Some(0) && jit.returns_unit(f) => {
                     Ok(Some(f))
                 }
@@ -214,6 +225,16 @@ fn run_on(
         case.name = rename(&case.name);
         case.module = rename(&case.module);
     }
+    // Those places are in the text as written, so show all places there.
+    #[cfg(not(target_family = "wasm"))]
+    let sources = if let Engine::Jit(_, Some((_, report))) = engine {
+        for case in &mut plan {
+            case.span = report.closest_span(sources, case.span);
+        }
+        &report.original
+    } else {
+        sources
+    };
     #[cfg(not(target_family = "wasm"))]
     let record = state::path(entry);
     #[cfg(target_family = "wasm")]
@@ -304,8 +325,8 @@ fn run_on(
     }
     #[cfg(not(target_family = "wasm"))]
     let natives = match engine {
-        Engine::Jit(jit) => {
-            let functions = jit_functions(jit, &plan, &selected)
+        Engine::Jit(jit, places) => {
+            let functions = jit_functions(jit, places, &plan, &selected)
                 .inspect_err(|_| crate::pipeline::jit_unsupported("test"))?;
             crate::pipeline::enter_jit("test");
             functions
@@ -349,7 +370,7 @@ fn run_on(
         // the test fails; --no-capture streams it (ADR 0131).
         let result = match engine {
             #[cfg(not(target_family = "wasm"))]
-            Engine::Jit(jit) => {
+            Engine::Jit(jit, places) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
                 let capture_jit = !options.no_capture || crate::json_capture::is_active();
@@ -359,6 +380,10 @@ fn run_on(
                     capture_jit.then_some(&mut output),
                 )
                 .map(|_| None)
+                .map_err(|d| match places {
+                    Some((places, _)) => places.locate(d, case.span),
+                    None => d,
+                })
             }
             #[cfg(target_family = "wasm")]
             Engine::Never(_) => unreachable!(),

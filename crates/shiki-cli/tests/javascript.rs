@@ -1046,6 +1046,76 @@ fn main() -> Result[Unit, String] effects { Console } {
     assert_eq!(actual, expected);
 }
 
+/// Issue #1073: a getter of the input may digest something else while a block
+/// is read. The nested call must not touch the schedule of the outer one, and
+/// a getter that throws must not break the calls after it.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn block_digests_survive_a_reentrant_input() {
+    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/backend/javascript/digest.mjs");
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e"])
+        .arg(
+            r#"
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
+const { dgDigest } = await import(pathToFileURL(process.argv[1]));
+const names = ["md5", "sha1", "sha256"];
+const digest = (alg, data) => Buffer.from(dgDigest(alg, 0n, data)).toString("hex");
+const expected = (alg, data) => createHash(names[alg - 1]).update(data).digest("hex");
+const data = Uint8Array.from({ length: 300 }, (_, i) => (i * 7) & 255);
+const other = data.slice(50, 250).reverse();
+const input = getter => ({
+  length: data.length,
+  subarray(start, end = data.length) {
+    const view = { length: end - start };
+    for (let i = start; i < end; i++) Object.defineProperty(view, i - start, { get: () => getter(i) });
+    return view;
+  },
+});
+for (const alg of [1, 2, 3]) {
+  let calls = 0;
+  const nested = input(i => {
+    for (const inner of [1, 2, 3]) assert.equal(digest(inner, other), expected(inner, other));
+    calls++;
+    return data[i];
+  });
+  assert.equal(digest(alg, nested), expected(alg, data), names[alg - 1]);
+  assert.ok(calls >= data.length);
+  const throwing = input(i => {
+    if (i === 70) throw new Error("getter failed");
+    return data[i];
+  });
+  assert.throws(() => dgDigest(alg, 0n, throwing), /getter failed/);
+  assert.equal(digest(alg, data), expected(alg, data));
+}
+"#,
+        )
+        .arg(module)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Native and WasmGC run the same program (`selfhost_basic.rs`,
+/// `wasm_compute.rs`).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn padded_base64_email_matches_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("email.shiki"),
+        include_str!("fixtures/native_basic/email_padding.shiki"),
+    )
+    .unwrap();
+    let [expected, actual] = ["interpreter", "js"]
+        .map(|target| success(cli(dir, &["run", "email.shiki", "--target", target])));
+    assert!(expected.starts_with("(1, true, true)\n"));
+    assert_eq!(actual, expected);
+}
+
 /// The packet handler of Core JavaScript has only the Unicode provider, and
 /// the older backend has them all. Core refuses the others when it compiles,
 /// so the default route takes the older backend (#876).
@@ -4356,6 +4426,8 @@ fn js_shares_the_wasm_gc_codecs_and_solvers() {
 }
 
 /// `read_dataset` and `inspect_file` under a policy, for each h5py fixture.
+/// File grants need `/proc/self/fd`.
+#[cfg(target_os = "linux")]
 #[test]
 fn js_reads_hdf5_files() {
     let temp = tempdir().unwrap();

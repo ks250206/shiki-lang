@@ -75,11 +75,19 @@ const DG_SHA256_K = [
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 const DG_SHA256_IV = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-// The compression functions call no user code, so they never overlap and can
-// share one message schedule. A round allocates nothing (issue #1073).
-const DG_W = new Uint32Array(80);
+// The compression functions share one message schedule, so a round allocates
+// nothing (issue #1073). Reading a block can run a getter that digests something
+// else. Each call therefore takes the schedule and returns it at the end, and a
+// nested call finds none and allocates its own. If a getter throws, the next
+// call replaces the lost schedule.
+let DG_W = null;
+function dgSchedule() {
+  const w = DG_W ?? new Uint32Array(80);
+  DG_W = null;
+  return w;
+}
 function dgMd5(h, block) {
-  const m = DG_W;
+  const m = dgSchedule();
   for (let k = 0; k < 16; k++) m[k] = dgLe32(block, 4 * k);
   let a = h[0], b = h[1], c = h[2], d = h[3];
   for (let i = 0; i < 64; i++) {
@@ -93,9 +101,10 @@ function dgMd5(h, block) {
     a = d; d = c; c = b; b = (b + ((x << n) | (x >>> (32 - n)))) | 0;
   }
   h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+  DG_W = m;
 }
 function dgSha1(h, block) {
-  const w = DG_W;
+  const w = dgSchedule();
   for (let k = 0; k < 16; k++) w[k] = dgBe32(block, 4 * k);
   for (let k = 16; k < 80; k++) {
     const x = w[k - 3] ^ w[k - 8] ^ w[k - 14] ^ w[k - 16];
@@ -113,9 +122,10 @@ function dgSha1(h, block) {
   }
   h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
   h[4] = (h[4] + e) >>> 0;
+  DG_W = w;
 }
 function dgSha256(h, block) {
-  const w = DG_W;
+  const w = dgSchedule();
   for (let k = 0; k < 16; k++) w[k] = dgBe32(block, 4 * k);
   for (let i = 16; i < 64; i++) {
     const x = w[i - 15], y = w[i - 2];
@@ -134,6 +144,7 @@ function dgSha256(h, block) {
   }
   h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
   h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+  DG_W = w;
 }
 
 // ---- SHA-512 ---------------------------------------------------------------

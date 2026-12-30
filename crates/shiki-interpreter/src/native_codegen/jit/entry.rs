@@ -9,16 +9,9 @@ use crate::ir::{
 
 pub(super) fn adapters(
     p: &Program<Function>,
-    tests: Option<&crate::Checked<'_>>,
+    tests: Option<&std::collections::HashSet<shiki_syntax::Span>>,
 ) -> Vec<(FnId, Function)> {
-    if let Some(checked) = tests {
-        let spans: std::collections::HashSet<_> = checked
-            .program
-            .functions
-            .iter()
-            .filter(|f| f.test)
-            .map(|f| f.name.span)
-            .collect();
+    if let Some(spans) = tests {
         return p
             .functions
             .iter()

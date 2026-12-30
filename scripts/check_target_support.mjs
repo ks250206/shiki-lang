@@ -314,6 +314,34 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
     evidence(js + 'lower.rs', '"SciFormat.parquet_' + name + '"')
   }
   evidence(tests + 'javascript.rs', 'fn parquet_round_trip_matches_interpreter()')
+  // Plain Shiki (#1034, #1038-#1040), then the shared host modules (ADR 0468).
+  for (const name of ['decode_exact', 'png_exact', 'crop', 'map_tiles']) {
+    operation('image', 'js', name, 'full')
+    evidence('crates/shiki-syntax/std/image.shiki', 'pub fn ' + name + '(')
+  }
+  for (const name of ['image_tiles', 'image_png']) evidence(tests + 'images.rs', '"' + name + '"')
+  evidence(tests + 'javascript.rs', '"raster"')
+  for (const name of ['decode', 'png', 'jpeg', 'rgb', 'resize', 'gray', 'convolve']) {
+    operation('image', 'js', name, 'full')
+    evidence(js + 'lower.rs', '"Raster.' + name + '"')
+  }
+  evidence(tests + 'images.rs', 'fn jpeg_and_array_conversion_match_on_every_target()')
+  operation('image', 'js', 'nchw', 'no')
+  evidence('crates/shiki-syntax/std/image.shiki', 'Cnn.batch(')
+  if (lower.includes('"Cnn.batch"')) errors.push('review JS support for Cnn.batch')
+  expect('numpy', 'js', 'full')
+  for (const [name, op] of [['from_image', 'SciFormat.unpack'], ['to_image', 'SciFormat.pack']]) {
+    operation('numpy', 'js', name, 'full')
+    evidence('crates/shiki-syntax/std/numpy.shiki', op + '(')
+    evidence(js + 'lower.rs', '"' + op + '"')
+    evidence(tests + 'images.rs', 'np.' + name + '(')
+  }
+  for (const name of ['decode_page', 'decode_roi']) {
+    operation('tiff', 'js', name, 'full')
+    evidence(tests + 'images.rs', 'tiff.' + name + '(')
+  }
+  for (const name of ['read_index', 'read_page', 'read_roi']) operation('tiff', 'js', name, 'no')
+  if (lower.includes('"Fs.open_reader"')) errors.push('review JS support for Fs.open_reader')
   expect('net', 'wasm', 'impossible')
   expect('net', 'wasm_gc', 'no')
   expect('fs', 'wasm_gc', 'out_of_scope')

@@ -1266,6 +1266,23 @@ function coreUpdate(a, index, value, span, owned) {
   a[i] = value;
   return a;
 }
+// Core without the Stage 2 optimizer has no growth webs. A write tags its
+// result with the activation that owns it. The tag is an empty object, unique
+// to the activation: a returned array keeps it, and must not keep the
+// registers. disown() drops the tag before the array gets a second holder.
+// Without a frame, a write copies and leaves no owner.
+const FRAME = Symbol("frame");
+function inFrame(a, frame) {
+  if (Array.isArray(a)) a[FRAME] = frame;
+  return a;
+}
+function framePush(a, value, span, frame) {
+  return inFrame(corePush(a, value, span, frame !== undefined && a[FRAME] === frame), frame);
+}
+function frameUpdate(a, index, value, span, frame) {
+  return inFrame(coreUpdate(a, index, value, span, frame !== undefined && a[FRAME] === frame), frame);
+}
+function disown(a) { if (a[FRAME] !== undefined) a[FRAME] = undefined; }
 // Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
 // fields and std.order.Reverse into a Descending wrapper.
 class Descending { constructor(key) { this.key = key; } }

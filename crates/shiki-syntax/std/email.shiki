@@ -46,6 +46,16 @@ fn hex_value(b: Int) -> Int {
 // The decoders below pass at most this many bytes to one Bytes.* call.
 fn chunk_limit() -> Int { 60000 }
 
+// The pieces in order. The evaluator copies the whole result for every piece
+// of `flatten` or `concat` when Bytes.* made it, so append single bytes.
+fn join(pieces: Array[Array[Int]]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for piece in pieces {
+    for b in piece { out = out.push(b) }
+  }
+  out
+}
+
 // UTF-8 bytes of text. One Bytes.* call takes 16 MiB; a longer text is
 // encoded in pieces of 4194304 characters (at most 16 MiB each).
 fn utf8(text: String) -> Result[Array[Int], String] {
@@ -60,7 +70,7 @@ fn utf8(text: String) -> Result[Array[Int], String] {
     pieces = pieces.push(Bytes.utf8(text.substring(i, end).unwrap_or(""))?)
     i = end
   }
-  Ok(pieces.flatten())
+  Ok(join(pieces))
 }
 
 fn ascii(data: Array[Int]) -> Result[String, String] {
@@ -1169,7 +1179,7 @@ fn b64_batches(lines: Array[String]) -> Option[Array[Int]] {
   for line in lines {
     if size >= 4 && (padded || size + line.byte_len() > chunk_limit()) {
       let text = parts.join("")
-      pieces = pieces.push(b64_groups(text, size - size % 4)?)
+      for piece in b64_groups(text, size - size % 4)? { pieces = pieces.push(piece) }
       parts = [text.substring(size - size % 4, size).unwrap_or("")]
       size = size % 4
     }
@@ -1179,12 +1189,12 @@ fn b64_batches(lines: Array[String]) -> Option[Array[Int]] {
   }
   let text = parts.join("")
   let whole = size - size % 4
-  pieces = pieces.push(b64_groups(text, whole)?)
+  for piece in b64_groups(text, whole)? { pieces = pieces.push(piece) }
   pieces = pieces.push(b64_stream(text.substring(whole, size).unwrap_or(""))?)
-  Some(pieces.flatten())
+  Some(join(pieces))
 }
 
-fn b64_groups(text: String, whole: Int) -> Option[Array[Int]] {
+fn b64_groups(text: String, whole: Int) -> Option[Array[Array[Int]]] {
   let mut pieces: Array[Array[Int]] = []
   let mut j = 0
   while j < whole {
@@ -1192,7 +1202,7 @@ fn b64_groups(text: String, whole: Int) -> Option[Array[Int]] {
     pieces = pieces.push(Bytes.from_base64(text.substring(j, end).unwrap_or("")).ok()?)
     j = end
   }
-  Some(pieces.flatten())
+  Some(pieces)
 }
 
 // Decodes base64 text, ignoring line breaks and whitespace.

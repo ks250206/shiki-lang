@@ -26,6 +26,8 @@ pub(super) struct Analysis {
 
 pub(super) struct Packet {
     request: AnalysisRequest,
+    /// What `body` asks instead of `request` if a module uses `Simd`.
+    view: Option<stage2_query::simd::View>,
     body: Vec<u8>,
 }
 
@@ -44,19 +46,25 @@ impl Packet {
                 return Err(format!("ambiguous module key: {name}"));
             }
         }
+        let view = stage2_query::simd::View::new(&request);
+        let sent = view.as_ref().map_or(&request, |v| v.request());
         let mut payload = json!({
             "schemaVersion":stage2_query::QUERY_SCHEMA_VERSION, "requestId":id,
             "documentVersion":request.document_version, "graphGeneration":request.graph_generation,
-            "modules":request.modules, "editor":true,
+            "modules":sent.modules, "editor":true,
         });
         if let Some(name) = lookup {
-            payload["lookup"] = json!(name);
+            payload["lookup"] = json!(view.as_ref().map_or(name.into(), |v| v.name(name)));
         }
         let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         if body.len() > 16 << 20 {
             return Err("analysis snapshot exceeds 16 MiB".into());
         }
-        Ok(Self { request, body })
+        Ok(Self {
+            request,
+            view,
+            body,
+        })
     }
 }
 
@@ -109,7 +117,8 @@ impl Worker {
                             if bytes.len() > 128 << 20 {
                                 return Err(io::Error::other("oversized lookup reply"));
                             }
-                            checked(packet.request, serde_json::from_slice(&bytes)?)
+                            let response = parse(&bytes, packet.view.as_ref())?;
+                            checked(packet.request, packet.view, response)
                         })();
                         let _ = events.send(Event::Reply(id, result));
                     }
@@ -191,7 +200,11 @@ fn exchange(
 
 fn exchange_once(
     id: i64,
-    Packet { request, body }: Packet,
+    Packet {
+        request,
+        view,
+        body,
+    }: Packet,
     input: &mut impl Write,
     output: &mut impl io::BufRead,
 ) -> io::Result<Box<Analysis>> {
@@ -206,20 +219,39 @@ fn exchange_once(
         request_id: i64,
         result: AnalysisResponse,
     }
-    let envelope: Reply = serde_json::from_slice(&bytes)?;
+    let envelope: Reply = parse(&bytes, view.as_ref())?;
     if envelope.request_id != id {
         return Err(io::Error::other("analysis requestId mismatch"));
     }
-    checked(request, envelope.result)
+    checked(request, view, envelope.result)
 }
 
-fn checked(request: AnalysisRequest, response: AnalysisResponse) -> io::Result<Box<Analysis>> {
+/// An answer as JSON, with the names that the user knows.
+fn parse<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    view: Option<&stage2_query::simd::View>,
+) -> io::Result<T> {
+    let Some(view) = view else {
+        return Ok(serde_json::from_slice(bytes)?);
+    };
+    let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+    Ok(serde_json::from_str(&view.reply(text))?)
+}
+
+fn checked(
+    request: AnalysisRequest,
+    view: Option<stage2_query::simd::View>,
+    response: AnalysisResponse,
+) -> io::Result<Box<Analysis>> {
     let mut response = stage2_query::validate_analysis_response(
         response,
         request.document_version,
         request.graph_generation,
     )
     .map_err(|e| io::Error::other(e.to_string()))?;
+    if let Some(view) = view {
+        view.restore(&mut response);
+    }
     if response.files.len() != request.modules.len()
         || response.files.iter().enumerate().any(|(i, f)| {
             f.file != i || f.path != request.modules[i].path || f.key != request.modules[i].key

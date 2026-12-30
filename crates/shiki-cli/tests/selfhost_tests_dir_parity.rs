@@ -839,3 +839,127 @@ fn package_prove_with_dependency_importing_bundled_stdlib() {
         "prove failed with invalid vc1 source reference on dependency std.math:\n{stderr}"
     );
 }
+
+/// #1099: `tests/` may convert its own records, private fields included,
+/// through the `T: Codec` functions of the package. Both frontends agree, for
+/// the whole package and for one file, which the host runner always checks.
+#[test]
+fn package_tests_convert_private_records_through_codec_bounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("demo");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::create_dir_all(pkg.join("tests")).unwrap();
+    let write = |path: &str, text: &str| fs::write(pkg.join(path), text).unwrap();
+    write(
+        "shiki.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    write(
+        "src/lib.shiki",
+        r#"pub struct Page[T] { items: Array[T], total: Int }
+pub fn first[T](p: Page[T]) -> Option[T] { p.items.get(0) }
+pub fn parse[T: Codec](s: String) -> Result[T, String] { Json.decode[T](s) }
+pub fn encode[T: Codec](x: T) -> Result[String, String] { Json.encode(x) }
+pub fn toml[T: Codec](x: T) -> Result[T, String] { Toml.decode[T](Toml.encode(x)?) }
+pub fn yaml[T: Codec](x: T) -> Result[T, String] { Yaml.decode[T](Yaml.encode(x)?) }
+pub fn page[T: Codec](s: String) -> Result[Page[T], String] { parse[Page[T]](s) }
+"#,
+    );
+    write(
+        "src/hop.shiki",
+        r#"import lib
+import other
+pub fn page[T: Codec](s: String) -> Result[lib.Page[T], String] { lib.page[T](s) }
+@test fn package_fields() { assert lib.encode(other.shared()) == Ok("{\"id\":4}") }
+"#,
+    );
+    write(
+        "src/other.shiki",
+        r#"pub struct Shared { pub(pkg) id: Int }
+pub fn shared() -> Shared { Shared { id: 4 } }
+pub struct Hidden { secret: Int }
+pub fn hidden() -> Hidden { Hidden { secret: 1 } }
+"#,
+    );
+    let stage2 = external_stage2();
+    // Every run gets its own cache, so none replays another's result.
+    let run = |name: &str, args: &[&str]| {
+        let cache = tmp.path().join(format!("cache-{name}"));
+        run_cli(&pkg, &cache, args, stage2.as_deref())
+    };
+    let routes: [(&str, &[&str]); 3] = [
+        ("default", &["test", "--format=json"]),
+        ("stage0", &["test", "--frontend", "stage0", "--format=json"]),
+        ("file", &["test", "tests/example.shiki", "--format=json"]),
+    ];
+    for (i, row) in [
+        "struct Row { id: Int }",
+        "pub struct Row { id: Int }",
+        "struct Row { pub id: Int }",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(
+            "tests/example.shiki",
+            &format!(
+                r#"import demo
+import demo.hop
+{row}
+@test fn decode_row() {{
+  let row = demo.parse[Row]("{{\"id\":1}}").unwrap()
+  assert row.id == 1
+}}
+@test fn round_trips() {{
+  assert demo.encode(Row {{ id: 2 }}) == Ok("{{\"id\":2}}")
+  assert demo.toml(Row {{ id: 3 }}).unwrap().id == 3
+  assert demo.yaml(Row {{ id: 3 }}).unwrap().id == 3
+}}
+@test fn forwards_through_modules() {{
+  let page = hop.page[Row]("{{\"items\":[{{\"id\":5}}],\"total\":1}}").unwrap()
+  assert demo.first(page).unwrap().id == 5
+}}
+"#
+            ),
+        );
+        for (route, args) in routes {
+            let out = run(&format!("{route}-{i}"), args);
+            assert!(out.status.success(), "{route} {row}: {out:?}");
+            // One file of `tests/` leaves out the test in `src/hop.shiki`.
+            let passed = if route == "file" { 3 } else { 4 };
+            assert_eq!(json_summary(&out)["passed"], passed, "{route} {row}");
+        }
+    }
+
+    // `tests/` is outside the package for `pub(pkg)`.
+    for (i, (call, code, field)) in [
+        (
+            "demo.parse[other.Hidden](\"{}\").is_ok()",
+            "SHK-T007",
+            "secret",
+        ),
+        ("demo.encode(other.hidden()).is_ok()", "SHK-T007", "secret"),
+        ("demo.encode(other.shared()).is_ok()", "SHK-T007", "id"),
+        (
+            "Json.decode[other.Hidden](\"{}\").is_ok()",
+            "SHK-N004",
+            "secret",
+        ),
+        ("Json.encode(other.hidden()).is_ok()", "SHK-N004", "secret"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(
+            "tests/example.shiki",
+            &format!("import demo\nimport demo.other\n@test fn f() {{ assert {call} }}\n"),
+        );
+        let out = run(&format!("hidden-{i}"), &["test", "--frontend", "stage0"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{call}: {out:?}");
+        assert!(
+            stderr.contains(code) && stderr.contains(&format!("field '{field}' is private")),
+            "{call}: {stderr}"
+        );
+    }
+}

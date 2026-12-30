@@ -1318,6 +1318,9 @@ impl Checked<'_> {
     /// Compile-time verification of default field values on guarded structs
     /// with `invariant` clauses (ADR 0111).
     pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
+        // The first pass over the elaborated program outside the frozen
+        // checker (ADR 0310), and before anything of it runs.
+        self.verify_codec_privacy()?;
         for s in &self.program.structs {
             // A refined newtype (`newtype N = Int where ...`) checks its
             // predicate in the same `@try_from` constructor (#246).
@@ -3148,7 +3151,7 @@ impl Vm<'_> {
         locals: Vec<(String, Value)>,
         env: &mut Env,
     ) -> Eval {
-        let Some(value) = compiled_return(nest, site) else {
+        let Some(value) = compiled_return(nest, site).or_else(|| nested_return(nest, site)) else {
             unreachable!("compiled return site")
         };
         let result = match value {
@@ -4126,8 +4129,7 @@ impl Vm<'_> {
 }
 
 /// The `return` with this span among the statements that a compiled loop
-/// nest runs, and its value expression. The numeric compiler accepts a
-/// `return` only in these positions (ADR 0224).
+/// nest runs, and its value expression (ADR 0224).
 fn compiled_return(e: &Expr, span: Span) -> Option<Option<&Expr>> {
     use ExprKind::*;
     match &e.kind {
@@ -4145,6 +4147,21 @@ fn compiled_return(e: &Expr, span: Span) -> Option<Option<&Expr>> {
         Match(_, arms) => arms.iter().find_map(|a| compiled_return(&a.body, span)),
         _ => None,
     }
+}
+
+/// A `return` that is one branch of a conditional value, as in
+/// `let x = if c { v } else { return e }`. It can be inside any expression,
+/// so look there only after the statements.
+fn nested_return(e: &Expr, span: Span) -> Option<Option<&Expr>> {
+    let mut found = None;
+    crate::testing::walk(e, &|_| false, &mut |e| {
+        if let ExprKind::Return(value) = &e.kind
+            && e.span == span
+        {
+            found = Some(value.as_deref());
+        }
+    });
+    found
 }
 
 /// Move a local out of the innermost binding of its name (ADR 0105).

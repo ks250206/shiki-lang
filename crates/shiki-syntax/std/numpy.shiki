@@ -118,33 +118,93 @@ pub fn contiguous(a: NDArray) -> Bool {
   true
 }
 
+// The elements of an array already known to be contiguous.
+fn packed(a: NDArray) -> Array[F64] {
+  if a.offset == 0 && a.size == a.storage.len() {
+    return a.storage
+  }
+  a.storage.slice(a.offset, a.offset + a.size).unwrap_or([])
+}
+
+// Axes of a nonempty broadcast, innermost first and at least two. Singleton
+// axes are dropped, and neighbours that both operands step through evenly
+// are merged, so that the innermost loop is as long as possible.
+struct Axes {
+  dims: Array[Int],
+  xs: Array[Int],
+  ys: Array[Int],
+}
+
+fn merge_axes(shape: Array[Int], xs: Array[Int], ys: Array[Int]) -> Axes {
+  let mut dims: Array[Int] = []
+  let mut xt: Array[Int] = []
+  let mut yt: Array[Int] = []
+  for i in 0..<shape.len() {
+    let axis = shape.len() - i - 1
+    let d = shape[axis]
+    let k = dims.len() - 1
+    if d != 1 {
+      if k >= 0 && xs[axis] == xt[k] * dims[k] && ys[axis] == yt[k] * dims[k] {
+        dims[k] *= d
+      } else {
+        dims = dims.push(d)
+        xt = xt.push(xs[axis])
+        yt = yt.push(ys[axis])
+      }
+    }
+  }
+  while dims.len() < 2 {
+    dims = dims.push(1)
+    xt = xt.push(0)
+    yt = yt.push(0)
+  }
+  Axes { dims: dims, xs: xt, ys: yt }
+}
+
+// Doubling allocates the exact size and copies whole blocks. Growing by
+// push, which Array.filled also does on Native and JavaScript, costs more
+// than the arithmetic on the elements.
+fn zeros(n: Int) -> Array[F64] {
+  if n == 0 {
+    return []
+  }
+  let half = zeros(n / 2)
+  let even = half.concat(half)
+  if n % 2 == 0 { even } else { even.push(0.0) }
+}
+
 pub fn values(a: NDArray) -> Array[F64] {
   if a.size == 0 {
     return []
   }
   if contiguous(a) {
-    if a.offset == 0 && a.size == a.storage.len() {
-      return a.storage
-    }
-    return a.storage.slice(a.offset, a.offset + a.size).unwrap_or([])
+    return packed(a)
   }
-  let n = a.size
-  let sh = a.shape
-  let st = a.strides
-  let rank = sh.len()
-  let off = a.offset
+  let axes = merge_axes(a.shape, a.strides, a.strides)
   let data = a.storage
-  let mut out: Array[F64] = []
-  for idx in 0..<n {
-    let mut k = idx
-    let mut pos = off
-    for i in 0..<rank {
-      let axis = rank - i - 1
-      let d = sh[axis]
-      pos += (k % d) * st[axis]
-      k = k / d
+  let n = a.size
+  let cols = axes.dims[0]
+  let step = axes.xs[0]
+  let mut out = zeros(n)
+  let mut left = axes.dims
+  let mut base = a.offset
+  let mut k = 0
+  while k < n {
+    let mut pos = base
+    for j in 0..<cols {
+      out[k + j] = data[pos]
+      pos += step
     }
-    out = out.push(data[pos])
+    k += cols
+    let mut axis = 1
+    while axis < left.len() {
+      base += axes.xs[axis]
+      left[axis] -= 1
+      if left[axis] > 0 { break }
+      left[axis] = axes.dims[axis]
+      base -= axes.dims[axis] * axes.xs[axis]
+      axis += 1
+    }
   }
   out
 }
@@ -281,70 +341,151 @@ pub fn zip_with(a: NDArray, b: NDArray, f: fn(F64, F64) -> F64) -> Result[NDArra
   array(out, shape)
 }
 
-pub fn add(a: NDArray, b: NDArray) -> Result[NDArray, String] {
-  if a.shape == b.shape && contiguous(a) && contiguous(b) {
-    let ad = a.storage
-    let bd = b.storage
-    let ao = a.offset
-    let bo = b.offset
-    let n = a.size
-    let mut out: Array[F64] = []
-    for i in 0..<n { out = out.push(ad[ao + i] + bd[bo + i]) }
-    return array(out, a.shape)
+enum Arithmetic { Plus, Minus, Times, Over }
+
+// Write every element of `x op y` over `seed`, in logical order. Offsets
+// advance by addition. The operator is chosen once per pair of inner loops.
+// This stays free of calls: Core JavaScript then keeps Int in Number.
+fn combine(x: NDArray, y: NDArray, axes: Axes, seed: Array[F64], op: Arithmetic) -> Result[Array[F64], String] {
+  let xd = x.storage
+  let yd = y.storage
+  let n = x.size
+  let cols = axes.dims[0]
+  let rows = axes.dims[1]
+  let xc = axes.xs[0]
+  let yc = axes.ys[0]
+  let mut out = seed
+  let mut left = axes.dims
+  let mut xo = x.offset
+  let mut yo = y.offset
+  let mut k = 0
+  while k < n {
+    let mut xr = xo
+    let mut yr = yo
+    if op == Plus {
+      for _ in 0..<rows {
+        let mut p = xr
+        let mut q = yr
+        for j in 0..<cols {
+          out[k + j] = xd[p] + yd[q]
+          p += xc
+          q += yc
+        }
+        k += cols
+        xr += axes.xs[1]
+        yr += axes.ys[1]
+      }
+    } else if op == Minus {
+      for _ in 0..<rows {
+        let mut p = xr
+        let mut q = yr
+        for j in 0..<cols {
+          out[k + j] = xd[p] - yd[q]
+          p += xc
+          q += yc
+        }
+        k += cols
+        xr += axes.xs[1]
+        yr += axes.ys[1]
+      }
+    } else if op == Times {
+      for _ in 0..<rows {
+        let mut p = xr
+        let mut q = yr
+        for j in 0..<cols {
+          out[k + j] = xd[p] * yd[q]
+          p += xc
+          q += yc
+        }
+        k += cols
+        xr += axes.xs[1]
+        yr += axes.ys[1]
+      }
+    } else {
+      for _ in 0..<rows {
+        let mut p = xr
+        let mut q = yr
+        for j in 0..<cols {
+          let d = yd[q]
+          if !d.is_finite() {
+            return Err("non-finite element")
+          }
+          if d == 0.0 {
+            return Err("division by zero")
+          }
+          let v = xd[p] / d
+          if !v.is_finite() {
+            return Err("non-finite element")
+          }
+          out[k + j] = v
+          p += xc
+          q += yc
+        }
+        k += cols
+        xr += axes.xs[1]
+        yr += axes.ys[1]
+      }
+    }
+    let mut axis = 2
+    while axis < left.len() {
+      xo += axes.xs[axis]
+      yo += axes.ys[axis]
+      left[axis] -= 1
+      if left[axis] > 0 { break }
+      left[axis] = axes.dims[axis]
+      xo -= axes.dims[axis] * axes.xs[axis]
+      yo -= axes.dims[axis] * axes.ys[axis]
+      axis += 1
+    }
   }
+  Ok(out)
+}
+
+fn elementwise(a: NDArray, b: NDArray, op: Arithmetic) -> Result[NDArray, String] {
   let shape = broadcast_shape(a.shape, b.shape)?
   let x = broadcast_to(a, shape)?
   let y = broadcast_to(b, shape)?
-  let xv = values(x)
-  let yv = values(y)
-  let n = x.size
-  let mut out: Array[F64] = []
-  for i in 0..<n { out = out.push(xv[i] + yv[i]) }
-  array(out, shape)
+  // Beside a zero, the other dimensions may have any product. merge_axes
+  // multiplies them, which only a nonempty shape keeps within the limit.
+  if x.size == 0 {
+    return array([], shape)
+  }
+  // Only the length of the seed matters. A contiguous operand has it.
+  let seed = if contiguous(x) { packed(x) } else if contiguous(y) { packed(y) } else { zeros(x.size) }
+  array(combine(x, y, merge_axes(shape, x.strides, y.strides), seed, op)?, shape)
+}
+
+pub fn add(a: NDArray, b: NDArray) -> Result[NDArray, String] {
+  if a.shape == b.shape && contiguous(a) && contiguous(b) {
+    let bd = b.storage
+    let bo = b.offset
+    let mut out = packed(a)
+    for i in 0..<a.size { out[i] = out[i] + bd[bo + i] }
+    return array(out, a.shape)
+  }
+  elementwise(a, b, Plus)
 }
 
 pub fn subtract(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   if a.shape == b.shape && contiguous(a) && contiguous(b) {
-    let ad = a.storage
     let bd = b.storage
-    let ao = a.offset
     let bo = b.offset
-    let n = a.size
-    let mut out: Array[F64] = []
-    for i in 0..<n { out = out.push(ad[ao + i] - bd[bo + i]) }
+    let mut out = packed(a)
+    for i in 0..<a.size { out[i] = out[i] - bd[bo + i] }
     return array(out, a.shape)
   }
-  let shape = broadcast_shape(a.shape, b.shape)?
-  let x = broadcast_to(a, shape)?
-  let y = broadcast_to(b, shape)?
-  let xv = values(x)
-  let yv = values(y)
-  let n = x.size
-  let mut out: Array[F64] = []
-  for i in 0..<n { out = out.push(xv[i] - yv[i]) }
-  array(out, shape)
+  elementwise(a, b, Minus)
 }
 
 pub fn multiply(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   if a.shape == b.shape && contiguous(a) && contiguous(b) {
-    let ad = a.storage
     let bd = b.storage
-    let ao = a.offset
     let bo = b.offset
-    let n = a.size
-    let mut out: Array[F64] = []
-    for i in 0..<n { out = out.push(ad[ao + i] * bd[bo + i]) }
+    let mut out = packed(a)
+    for i in 0..<a.size { out[i] = out[i] * bd[bo + i] }
     return array(out, a.shape)
   }
-  let shape = broadcast_shape(a.shape, b.shape)?
-  let x = broadcast_to(a, shape)?
-  let y = broadcast_to(b, shape)?
-  let xv = values(x)
-  let yv = values(y)
-  let n = x.size
-  let mut out: Array[F64] = []
-  for i in 0..<n { out = out.push(xv[i] * yv[i]) }
-  array(out, shape)
+  elementwise(a, b, Times)
 }
 
 fn checked(x: F64) -> Result[F64, String] {
@@ -405,27 +546,26 @@ pub fn abs(a: NDArray) -> Result[NDArray, String] {
 }
 
 pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
-  let shape = broadcast_shape(a.shape, b.shape)?
-  let x = broadcast_to(a, shape)?
-  let y = broadcast_to(b, shape)?
-  let mut output = values(x)
-  let yv = values(y)
-  let n = x.size
-  for i in 0..<n {
-    let d = yv[i]
-    if !d.is_finite() {
-      return Err("non-finite element")
+  if a.shape == b.shape && contiguous(a) && contiguous(b) {
+    let bd = packed(b)
+    let mut out = packed(a)
+    for i in 0..<a.size {
+      let d = bd[i]
+      if !d.is_finite() {
+        return Err("non-finite element")
+      }
+      if d == 0.0 {
+        return Err("division by zero")
+      }
+      let q = out[i] / d
+      if !q.is_finite() {
+        return Err("non-finite element")
+      }
+      out[i] = q
     }
-    if d == 0.0 {
-      return Err("division by zero")
-    }
-    let q = output[i] / d
-    if !q.is_finite() {
-      return Err("non-finite element")
-    }
-    output[i] = q
+    return array(out, a.shape)
   }
-  array(output, shape)
+  elementwise(a, b, Over)
 }
 
 // A vector contributes its contracted dimension only. Index each input

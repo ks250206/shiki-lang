@@ -450,6 +450,8 @@ fn ifd_length(data: Array[Int], big: Bool) -> Result[Int, String] {
 
 // The only out-of-line reads while indexing are tag values. All counts
 // are bounded before fetching them, even when many tags alias one range.
+// As in decode, text and opaque bytes cost one byte each. Other values
+// also cost the eight bytes of the number they become.
 struct Entry {
   id: Int,
   kind: Int,
@@ -476,75 +478,112 @@ fn directory(data: Array[Int], big: Bool, remaining: Int) -> Result[Directory, S
     if kind < 1 || kind >= sizes.len() { continue }
     let count = word(data, p + 4, 4, big)?
     let size = sizes[kind] * count
-    budget -= size + 8 * count
+    budget -= size + (if kind == 2 || kind == 7 { 0 } else { 8 * count })
     if budget < 0 { return Err("TIFF directory exceeds size limit") }
     let at = if size <= 4 { p + 8 } else { word(data, p + 8, 4, big)? }
-    if size > 4 {
-      if at < 8 { return Err("invalid TIFF tag offset") }
-      metadata += size
-    }
+    if size > 4 { metadata += size }
     entries = entries.push(Entry { id, kind, at, size })
   }
   let next = word(data, data.len() - 4, 4, big)?
   Ok(Directory { entries, next, metadata_bytes: metadata, budget })
 }
 
-fn parse_tag(e: Entry, raw: Array[Int], big: Bool) -> Result[Tag, String] {
-  if e.kind == 2 {
-    let text = bytes.from_utf8(raw).unwrap_or(bytes.from_latin1(raw).unwrap_or(""))
-    return Ok(Tag { id: e.id, kind: e.kind, numbers: [], text: text.trim_end_matches("\0") })
+// Text that is not UTF-8 gets the replacement characters of the full
+// decoder, which reads it here from a one-pixel page. The padding keeps
+// short text out of line and is trimmed with the terminator.
+fn lossy_text(raw: Array[Int]) -> Result[String, String] {
+  let mut page = bytes.ByteBuf.new().extend_array([73, 73, 42, 0, 8, 0, 0, 0, 6, 0])?
+  for (tag, kind, n, v) in [
+    (256, 4, 1, 1), (257, 4, 1, 1), (258, 3, 1, 8), (270, 2, raw.len() + 4, 86), (273, 4, 1, 0), (279, 4, 1, 1)
+  ] {
+    page = page.extend(directory_entry(tag, kind, n, v)?)
   }
-  let types = ["", "u1", "", "u2", "u4", "u4", "i1", "u1", "i2", "i4", "i4", "f4", "f8", "u4"]
-  let prefix = if big { ">" } else { "<" }
-  let values = SciFormat.unpack(raw, prefix + types[e.kind])?
-  let mut numbers = values
-  if e.kind == 5 || e.kind == 10 {
-    numbers = []
-    for i in 0..<(values.len() / 2) {
-      numbers = numbers.push(values[2 * i] / values[2 * i + 1])
+  let data = page.extend_array([0, 0, 0, 0])?.to_bytes().to_array().concat(raw).concat([0, 0, 0, 0])
+  let tags = SciFormat.tiff_decode(data, 1)?[0].8
+  Ok(tags.iter().find(fn(t: (Int, Int, Array[F64], String)) { t.0 == 270 }).ok_or("missing TIFF text")?.3)
+}
+
+fn parse_tag(e: Entry, raw: Array[Int], big: Bool) -> Result[Tag, String] {
+  let mut numbers: Array[F64] = []
+  let mut text = ""
+  if e.kind == 2 {
+    text = match bytes.from_utf8(raw) {
+      Ok(t) => t.trim_end_matches("\0"),
+      Err(_) => lossy_text(raw)?,
+    }
+  } else if e.kind == 7 {
+    if raw.iter().any(fn(b: Int) { b < 0 || b > 255 }) { return Err("byte outside 0..255") }
+    // Opaque data may be longer than one unpack call allows.
+    numbers = raw.iter().map(fn(b: Int) { b.to_f64() }).collect()
+  } else {
+    let types = ["", "u1", "", "u2", "u4", "u4", "i1", "", "i2", "i4", "i4", "f4", "f8", "u4"]
+    numbers = SciFormat.unpack(raw, (if big { ">" } else { "<" }) + types[e.kind])?
+    if e.kind == 5 || e.kind == 10 {
+      let parts = numbers
+      numbers = []
+      for i in 0..<(parts.len() / 2) {
+        numbers = numbers.push(parts[2 * i] / parts[2 * i + 1])
+      }
     }
   }
   if (e.id == 282 || e.id == 283) && (e.kind != 5 || numbers.len() != 1 || !numbers[0].is_finite()) {
     return Err("invalid TIFF resolution")
   }
-  Ok(Tag { id: e.id, kind: e.kind, numbers, text: "" })
+  Ok(Tag { id: e.id, kind: e.kind, numbers, text })
 }
 
-fn integers(tags: Array[Tag], id: Int, fallback: Array[Int]) -> Result[Array[Int], String] {
-  for tag in tags {
-    if tag.id != id { continue }
-    if (tag.kind != 3 && tag.kind != 4) || tag.numbers.is_empty() { return Err("invalid TIFF integer field") }
-    let mut out: Array[Int] = []
-    for n in tag.numbers { out = out.push(n.to_int().ok_or("invalid TIFF integer")?) }
-    return Ok(out)
+// As in decode, the last of several entries with one id wins and tags are
+// in id order. Sorting is stable.
+fn last_tags(tags: Array[Tag]) -> Array[Tag] {
+  let sorted = tags.sort_by_key(fn(t: Tag) { t.id })
+  let mut out: Array[Tag] = []
+  for i in 0..<sorted.len() {
+    if i + 1 == sorted.len() || sorted[i + 1].id != sorted[i].id { out = out.push(sorted[i]) }
   }
-  Ok(fallback)
+  out
 }
 
+// The values the full decoder uses for layout fields: any numeric type,
+// but not opaque bytes.
+fn field(tags: Array[Tag], id: Int) -> Array[F64] {
+  match tags.iter().find(fn(t: Tag) { t.id == id }) {
+    Some(t) => if t.kind == 7 { [] } else { t.numbers },
+    None => [],
+  }
+}
+
+fn natural(n: F64) -> Bool { n.is_finite() && n >= 0.0 && n.floor() == n }
+
+fn integers(tags: Array[Tag], id: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  for n in field(tags, id) {
+    if !natural(n) { return Err("invalid TIFF integer field") }
+    out = out.push(n.to_int().ok_or("invalid TIFF integer")?)
+  }
+  Ok(out)
+}
+
+// The first value counts. A missing or non-integral one means the default.
 fn scalar(tags: Array[Tag], id: Int, fallback: Int) -> Result[Int, String] {
-  let ns = integers(tags, id, [fallback])?
-  if ns.len() != 1 { return Err("expected one TIFF integer") }
-  Ok(ns[0])
-}
-
-fn shared_sample(tags: Array[Tag], id: Int, samples: Int) -> Result[Int, String] {
-  let ns = integers(tags, id, [1])?
-  if ns.len() != 1 && ns.len() != samples { return Err("TIFF sample count mismatch") }
-  for n in ns {
-    if n != ns[0] { return Err("mixed TIFF samples are unsupported") }
+  match field(tags, id).first() {
+    Some(n) => if natural(n) { n.to_int().ok_or("invalid TIFF integer") } else { Ok(fallback) },
+    None => Ok(fallback),
   }
-  Ok(ns[0])
 }
 
-fn page_info(tags: Array[Tag], big: Bool, length: Int) -> Result[PageInfo, String] {
+fn page_info(entries: Array[Tag], big: Bool, length: Int) -> Result[PageInfo, String] {
+  let tags = last_tags(entries)
   let width = scalar(tags, 256, 0)?
   let height = scalar(tags, 257, 0)?
   let samples = scalar(tags, 277, 1)?
   if width < 1 || width > 65536 || height < 1 || height > 65536 || samples < 1 || samples > 16 {
     return Err("invalid TIFF dimensions or SamplesPerPixel")
   }
-  let bits = shared_sample(tags, 258, samples)?
-  let kind = shared_sample(tags, 339, samples)?
+  let depths = integers(tags, 258)?
+  if depths.len() != 1 && depths.len() != samples { return Err("TIFF sample count mismatch") }
+  let bits = depths[0]
+  if depths.iter().any(fn(b: Int) { b != bits }) { return Err("mixed TIFF samples are unsupported") }
+  let kind = scalar(tags, 339, 1)?
   if kind < 1 || kind > 3 || (bits != 8 && bits != 16 && bits != 32 && bits != 64) || (kind == 3 && bits == 8) {
     return Err("unsupported TIFF sample type")
   }
@@ -554,18 +593,17 @@ fn page_info(tags: Array[Tag], big: Bool, length: Int) -> Result[PageInfo, Strin
   if (planar != 1 && planar != 2) || (predictor != 1 && (predictor != 2 || kind == 3)) {
     return Err("unsupported TIFF layout or predictor")
   }
-  let tw = scalar(tags, 322, -1)?
-  let tiled = tw != -1
-  let bw = if tiled { tw } else { width }
+  let tiled = tags.iter().any(fn(t: Tag) { t.id == 322 })
+  let bw = if tiled { scalar(tags, 322, 0)? } else { width }
   let bh = if tiled { scalar(tags, 323, 0)? } else { scalar(tags, 278, height)?.min(height) }
   if bw < 1 || bw > 65536 || bh < 1 || bh > 65536 { return Err("invalid TIFF strip or tile dimensions") }
-  let offsets = integers(tags, if tiled { 324 } else { 273 }, [])?
-  let counts = integers(tags, if tiled { 325 } else { 279 }, [])?
+  let offsets = integers(tags, if tiled { 324 } else { 273 })?
+  let counts = integers(tags, if tiled { 325 } else { 279 })?
   let planes = if planar == 2 { samples } else { 1 }
   let blocks = ((width + bw - 1) / bw) * ((height + bh - 1) / bh) * planes
   if offsets.len() != blocks || counts.len() != blocks { return Err("TIFF strip or tile count mismatch") }
   for i in 0..<blocks {
-    if offsets[i] < 8 || counts[i] < 1 || offsets[i] + counts[i] > length {
+    if counts[i] < 1 || offsets[i] > length || counts[i] > length - offsets[i] {
       return Err("TIFF strip or tile out of bounds")
     }
   }

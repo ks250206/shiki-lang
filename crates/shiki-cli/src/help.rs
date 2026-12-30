@@ -465,9 +465,14 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         examples: &[
             "shiki test",
             "shiki test --filter parser --no-capture",
+            "shiki test tests/foo.shiki",
+            "shiki test src/bar.shiki",
             "shiki test tests/ --junit report.xml",
         ],
-        extra: &[],
+        extra: &[ExtraSection {
+            heading: "Paths inside a package",
+            body: "  A file or directory inside a package uses the enclosing shiki.toml and its\n  dependencies. Only tests under that path run. Without a path, or with the\n  package directory, all tests in src/ and tests/ run. If the manifest cannot be\n  used, a file without imports runs on its own. Other paths report the error.",
+        }],
     },
     CommandSpec {
         name: "fmt",

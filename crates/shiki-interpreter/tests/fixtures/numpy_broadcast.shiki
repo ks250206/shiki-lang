@@ -1,0 +1,203 @@
+import std.numpy as np
+
+// The broadcast operands in logical order, read through `np.at`. It adds
+// index times stride, so it shares no traversal with the operators.
+fn elements(a: np.NDArray, shape: Array[Int]) -> Result[Array[F64], String] {
+  let x = np.broadcast_to(a, shape)?
+  let mut out: Array[F64] = []
+  let mut index = shape
+  for i in 0..<x.size {
+    let mut k = i
+    for j in 0..<shape.len() {
+      let axis = shape.len() - j - 1
+      index[axis] = k % shape[axis]
+      k = k / shape[axis]
+    }
+    out = out.push(np.at(x, index)?)
+  }
+  Ok(out)
+}
+
+fn scalar(u: F64, v: F64, op: Int) -> Result[F64, String] {
+  if op == 3 {
+    if !v.is_finite() {
+      return Err("non-finite element")
+    }
+    if v == 0.0 {
+      return Err("division by zero")
+    }
+    if !(u / v).is_finite() {
+      return Err("non-finite element")
+    }
+  }
+  Ok(if op == 0 { u + v } else if op == 1 { u - v } else if op == 2 { u * v } else { u / v })
+}
+
+fn reference(xs: Array[F64], ys: Array[F64], op: Int) -> Result[Array[F64], String] {
+  let mut out: Array[F64] = []
+  for i in 0..<xs.len() { out = out.push(scalar(xs[i], ys[i], op)?) }
+  Ok(out)
+}
+
+fn apply(a: np.NDArray, b: np.NDArray, op: Int) -> Result[np.NDArray, String] {
+  if op == 0 { np.add(a, b) } else if op == 1 { np.subtract(a, b) } else if op == 2 { np.multiply(a, b) } else { np.divide(a, b) }
+}
+
+// The sign separates the two zeros. All NaN are alike.
+fn same(x: F64, y: F64) -> Bool {
+  if x.is_nan() || y.is_nan() { x.is_nan() && y.is_nan() } else { x == y && (x != 0.0 || 1.0 / x == 1.0 / y) }
+}
+
+fn check(a: np.NDArray, b: np.NDArray) -> Result[Int, String] {
+  let shape = match np.broadcast_shape(a.shape, b.shape) {
+    Ok(shape) => shape,
+    Err(e) => {
+      for op in 0..<4 {
+        assert apply(a, b, op) == Err(e)
+      }
+      return Ok(0)
+    },
+  }
+  let xs = elements(a, shape)?
+  let ys = elements(b, shape)?
+  let mut good = 0
+  for op in 0..<4 {
+    match (apply(a, b, op), reference(xs, ys, op)) {
+      (Ok(c), Ok(want)) => {
+        let got = np.values(c)
+        assert c.shape == shape && np.contiguous(c) && c.offset == 0
+        assert c.size == want.len() && got.len() == want.len()
+        for i in 0..<want.len() {
+          assert same(got[i], want[i])
+        }
+        good += 1
+      },
+      (Err(e), Err(want)) => {
+        assert e == want
+      },
+      _ => {
+        assert false
+      },
+    }
+  }
+  Ok(good)
+}
+
+fn make(shape: Array[Int], seed: Int, special: Bool) -> Result[np.NDArray, String] {
+  let zero = 0.0
+  let unusual = [0.0, -zero, 1.0 / zero, -1.0 / zero, zero / zero, 1.0e308, 5.0e-324]
+  let mut n = 1
+  for d in shape { n *= d }
+  let mut data: Array[F64] = []
+  for i in 0..<n {
+    let x = ((i * 37 + seed * 11) % 23 + 1).to_f64() * (if i % 2 == 0 { 0.3 } else { -0.7 })
+    data = data.push(if special && (i + seed) % 3 == 1 { unusual[(i + seed) % 7] } else { x })
+  }
+  np.array(data, shape)
+}
+
+fn views(special: Bool) -> Result[Array[np.NDArray], String] {
+  let cube = make([4, 5, 6], 8, special)?
+  let four = make([3, 2, 4, 3], 9, special)?
+  Ok([
+    make([], 1, special)?,
+    make([3], 2, special)?,
+    np.slice(make([7], 3, special)?, 0, 5, -1, -2)?,
+    np.slice(make([5], 4, special)?, 0, 1, 4, 1)?,
+    np.broadcast_to(make([1], 5, special)?, [3])?,
+    make([4, 3], 6, special)?,
+    make([4, 1], 7, special)?,
+    np.transpose(make([3, 4], 10, special)?)?,
+    np.slice(make([6, 3], 11, special)?, 0, 1, 5, 1)?,
+    np.slice(np.slice(make([4, 3], 12, special)?, 0, 3, -1, -1)?, 1, 2, -1, -1)?,
+    make([2, 1, 3], 13, special)?,
+    make([1, 4, 1], 14, special)?,
+    np.slice(np.slice(np.slice(cube, 0, 1, 3, 1)?, 1, 1, 5, 1)?, 2, 1, 6, 2)?,
+    np.permute(make([3, 2, 4], 15, special)?, [1, 2, 0])?,
+    make([3, 1, 1, 3], 16, special)?,
+    np.permute(four, [0, 1, 2, 3])?,
+    np.slice(np.permute(make([2, 3, 4, 3], 17, special)?, [1, 0, 2, 3])?, 2, 3, -1, -1)?,
+    make([2, 1, 4, 1], 18, special)?,
+    make([0, 3], 19, special)?,
+    make([2, 0, 3], 20, special)?,
+  ])
+}
+
+fn large() -> Result[Unit, String] {
+  let column = make([128, 1], 1, false)?
+  let row = make([1, 128], 2, false)?
+  let square = make([128, 128], 3, false)?
+  let xs = np.values(column)
+  let ys = np.values(row)
+  let zs = np.values(square)
+  for op in 0..<4 {
+    let outer = np.values(apply(column, row, op)?)
+    let equal = np.values(apply(square, square, op)?)
+    let mixed = np.values(apply(row, square, op)?)
+    assert outer.len() == 16384 && equal.len() == 16384 && mixed.len() == 16384
+    for k in 0..<1639 {
+      let i = k * 10 - k / 1638
+      let z = zs[i]
+      assert Ok(outer[i]) == scalar(xs[i / 128], ys[i % 128], op)
+      assert Ok(equal[i]) == scalar(z, z, op) && Ok(mixed[i]) == scalar(ys[i % 128], z, op)
+    }
+  }
+  assert check(make([4, 1, 5], 5, false)?, make([1, 7, 5], 6, false)?)? == 4
+  // The first error in logical order decides, on both paths.
+  let ones = np.array([1.0, 1.0, 1.0, 1.0], [2, 2])?
+  let zero = 0.0
+  let first = np.array([1.0, 0.0, 1.0 / zero, 1.0], [2, 2])?
+  assert np.divide(ones, first) == Err("division by zero")
+  assert np.divide(ones, np.transpose(first)?) == Err("non-finite element")
+  assert np.divide(np.array([1.0e308], [1])?, np.array([0.1, 0.0], [2])?) == Err("non-finite element")
+  assert np.divide(np.array([0.0], [1])?, np.array([-3.0, 2.0], [2])?).is_ok()
+  let mismatch: Result[np.NDArray, String] = Err("incompatible broadcast dimensions")
+  let limit: Result[np.NDArray, String] = Err("array exceeds 1048576 elements")
+  let tall = make([1025, 1], 1, false)?
+  let wide = make([1, 1024], 1, false)?
+  for op in 0..<4 {
+    assert apply(row, ones, op) == mismatch
+    assert apply(tall, wide, op) == limit
+  }
+  // Operands and their other views keep their elements.
+  let sum = np.add(ones, ones)?
+  assert np.values(ones) == [1.0, 1.0, 1.0, 1.0] && np.values(sum) == [2.0, 2.0, 2.0, 2.0]
+  Ok(())
+}
+
+// The product of the other dimensions of an empty array exceeds Int.
+fn empty() -> Result[Unit, String] {
+  let d = 1048576
+  let a = np.array([], [0, d, d, d, d])?
+  let last = np.array([], [d, d, d, d, 0])?
+  let one = np.array([2.0], [])?
+  let ones = np.array([2.0], [1, 1, 1, 1, 1])?
+  for x in [a, last, np.transpose(a)?, np.broadcast_to(one, [d, d, 0, d, d])?] {
+    assert np.values(x) == []
+    for op in 0..<4 {
+      for c in [apply(x, one, op)?, apply(one, x, op)?, apply(x, ones, op)?, apply(x, x, op)?] {
+        assert c.shape == x.shape && c.size == 0 && np.values(c) == []
+      }
+    }
+  }
+  let mismatch: Result[np.NDArray, String] = Err("incompatible broadcast dimensions")
+  for op in 0..<4 {
+    assert apply(a, last, op) == mismatch
+  }
+  Ok(())
+}
+
+fn verify() -> Result[Int, String] {
+  let mut good = 0
+  for special in [false, true] {
+    let all = views(special)?
+    for a in all {
+      for b in all { good += check(a, b)? }
+    }
+  }
+  large()?
+  empty()?
+  Ok(good)
+}
+
+fn main() effects { Console } { println(verify()) }

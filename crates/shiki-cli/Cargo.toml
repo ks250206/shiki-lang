@@ -571,3 +571,7 @@ path = "tests/policy_cli.rs"
 [[test]]
 name = "selfhost_show"
 path = "tests/selfhost_show.rs"
+
+[[test]]
+name = "selfhost_simd_tooling"
+path = "tests/selfhost_simd_tooling.rs"

@@ -21,6 +21,7 @@ use crate::{
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use shiki_syntax::{Diagnostic, Fallible, Span};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// Why [`compile`] produced no code.
@@ -161,13 +162,20 @@ fn compile_checked_internal(
     .map_err(Rejection::Unsupported)?;
     let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
     let lower = started.elapsed();
+    let spans = tests.then(|| {
+        let functions = checked.program.functions.iter();
+        functions
+            .filter(|f| f.test)
+            .map(|f| f.name.span)
+            .collect::<HashSet<_>>()
+    });
     let mut jit = compile_verified_internal(
         &verified,
         config,
         loop_mode,
         None,
         Providers::Jit,
-        tests.then_some(checked),
+        spans.as_ref(),
     )?;
     jit.timings.lower = lower;
     Ok(jit)
@@ -178,6 +186,15 @@ pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
     compile_verified_with_config(verified, ambient_config()?)
 }
 
+/// [`compile_verified`] for a program that another frontend lowered, whose
+/// roots are the tests with their names at `tests`.
+pub fn compile_verified_tests(
+    verified: &ir::Verified<'_>,
+    tests: &HashSet<Span>,
+) -> Result<Jit, Rejection> {
+    compile_with_providers(verified, ambient_config()?, Providers::Jit, Some(tests))
+}
+
 enum Providers {
     Jit,
     Interpreter,
@@ -186,7 +203,7 @@ enum Providers {
 /// Retry the interpreter's verified Core with its std.regex packet facade.
 /// Explicit JIT requests retain their own provider subset.
 pub fn compile_interpreter_fallback(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
-    compile_with_providers(verified, ambient_config()?, Providers::Interpreter)
+    compile_with_providers(verified, ambient_config()?, Providers::Interpreter, None)
 }
 
 /// [`compile_verified`] with an explicit [`NativeOptConfig`].
@@ -194,13 +211,14 @@ pub fn compile_verified_with_config(
     verified: &ir::Verified<'_>,
     config: NativeOptConfig,
 ) -> Result<Jit, Rejection> {
-    compile_with_providers(verified, config, Providers::Jit)
+    compile_with_providers(verified, config, Providers::Jit, None)
 }
 
 fn compile_with_providers(
     verified: &ir::Verified<'_>,
     config: NativeOptConfig,
     providers: Providers,
+    tests: Option<&HashSet<Span>>,
 ) -> Result<Jit, Rejection> {
     compile_verified_internal(
         verified,
@@ -212,7 +230,7 @@ fn compile_with_providers(
         },
         None,
         providers,
-        None,
+        tests,
     )
 }
 
@@ -293,7 +311,7 @@ fn compile_verified_internal(
     loop_mode: emit::slots::LoopMode,
     policy: Option<super::Policy>,
     providers: Providers,
-    tests: Option<&Checked<'_>>,
+    tests: Option<&HashSet<Span>>,
 ) -> Result<Jit, Rejection> {
     if let Some(op) = verified
         .program()

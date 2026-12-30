@@ -50,7 +50,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ファイルでは `let dir = await tiff.read_index(path)?` で索引を作り、`let roi = await tiff.read_roi_indexed(path, dir.page(1)?, 1, 0, 1, 1)?` で 2 ページ目の 1 画素を読み取れます。1 回だけなら `await tiff.read_roi(path, 1, 1, 0, 1, 1)?` でも同じです。`read_page` と `read_page_indexed` も使えます。`Fs.read_at` で必要な範囲だけを読み、矩形と交わるブロックを丸ごと復号してから切り出します。幅と高さは正の整数で、画像をはみ出すと `Err` になります。
 
-`roi.page` の寸法と画素は指定した矩形に対応し、タグは元のページのものです。`roi.blocks_decoded` は復号したブロック数、`roi.compressed_bytes` はその格納バイト数です。索引の読み込み量は `dir.metadata_bytes` に分けて記録します。出力は最大 1,048,576 サンプルです。矩形に交わるブロックの合計は格納時 16 MiB、復号時 8 MiB までで、各ブロックにも既存の TIFF コーデックの上限が適用されます。
+`roi.page` の寸法と画素は指定した矩形に対応し、タグは元のページのものです。`roi.blocks_decoded` は復号したブロック数、`roi.compressed_bytes` はその格納バイト数です。索引の読み込み量は `dir.metadata_bytes` に分けて記録します。索引に入れるタグは全ページの合計で 8 MiB までです。OME-XML などの文字列と ICC プロファイルなどの不透明なバイト列は 1 バイトを 1 バイト、数値はさらに 1 個につき 8 バイトと数えます。同じ番号のタグが 1 ページに複数あれば、`decode` と同じく最後のものを使います。出力は最大 1,048,576 サンプルです。矩形に交わるブロックの合計は格納時 16 MiB、復号時 8 MiB までで、各ブロックにも既存の TIFF コーデックの上限が適用されます。
 
 ## NetCDF と単位
 
