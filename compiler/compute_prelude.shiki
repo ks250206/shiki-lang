@@ -637,9 +637,10 @@ pub fn format_float(x: F64, text: String, width: Int, precision: Int) -> Option[
   let spec = match field_spec(text, width, precision) { Some(s) => s, None => return None }
   let kind = spec.kind
   if is_radix(kind) || (kind == 0 && spec.alternate) { return None }
-  if kind != 0 && kind != 63 && !x.is_finite() { return None }
   let digits = if spec.precision < 0 { 6 } else { spec.precision }
-  let body = match kind {
+  // Infinity and NaN take a width and a sign but no digits.
+  let notation = if x.is_finite() || kind == 63 { kind } else { 0 }
+  let body = match notation {
     102 => intrinsic_f64_fixed(x, digits),
     101 => intrinsic_f64_exp_fixed(x, digits),
     69 => ascii_upper(intrinsic_f64_exp_fixed(x, digits)),

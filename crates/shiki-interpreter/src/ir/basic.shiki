@@ -1517,11 +1517,10 @@ pub fn format_f64(x: F64, spec: String, w: Int, p: Int) -> WgOr[String] {
         }
         return format_padded(intrinsic_f64_text(x), s, 0)
       }
-      if !x.is_finite() {
-        return format_error()
-      }
       let digits = if s.precision < 0 { 6 } else { s.precision }
       match s.kind {
+        // Infinity and NaN take a width and a sign but no digits.
+        "f" | "e" | "E" | "g" | "G" if !x.is_finite() => format_padded(intrinsic_f64_text(x), s, 0),
         "f" => format_padded(intrinsic_f64_fixed(x, digits), s, 0),
         "e" => format_padded(intrinsic_f64_exp_fixed(x, digits), s, 0),
         "E" => format_padded(intrinsic_str_upper(intrinsic_f64_exp_fixed(x, digits)), s, 0),

@@ -3803,7 +3803,7 @@ fn implementation_tables(g: Globals) -> Globals {
 
 // Add an item to the group of `key`. The table gives the group up first:
 // two references to it would make every push copy the group.
-fn grouped[T](table: Map[String, Array[T]], key: String, item: T) -> Map[String, Array[T]] {
+pub fn grouped[T](table: Map[String, Array[T]], key: String, item: T) -> Map[String, Array[T]] {
   let group = table.get(key).unwrap_or([])
   let rest = table.insert(key, [])
   rest.insert(key, group.push(item))
@@ -4029,7 +4029,7 @@ fn orphan(g: Globals, m: Int, info: ImplInfo) -> Result[Unit, Problem] {
       return Ok(())
     }
     if !nominal {
-      return Err(problem("SHK-T007", site, "only binary operator and conversion traits (Add, Sub, Mul, Div, Rem, From, TryFrom) can be implemented for the built-in type " + shown + ", with a type of this module as the argument; " + name + " is a standard trait, so declare a trait in this module and implement that instead (orphan rule, ADR 0174)"))
+      return Err(problem("SHK-T007", site, only_operators(shown, name)))
     }
     return Err(problem("SHK-T007", site, "impl requires the trait or the type to be declared in this module (orphan rule, ADR 0174): " + name + " is a standard trait and " + shown + " is declared in another module"))
   }
@@ -4166,6 +4166,148 @@ fn ancestry_fault(g: Globals, name: String, own: Array[Ty]) -> AncestryFault {
   AncestryFault.Fine
 }
 
+// The methods of a standard trait (ADR 0104), the required one first. `S` is
+// the implementing type, `A` the argument of the trait and `O` its associated
+// type. `Eq` and `Hash` have only derived impls, and `Error` is a declaration.
+fn standard_methods(name: String) -> Array[(String, String)] {
+  match name {
+    "Ord" => [("cmp", "fn(S) -> Int"), ("min", "fn(S) -> S"), ("max", "fn(S) -> S"), ("clamp", "fn(S, S) -> S")],
+    "Display" => [("to_string", "fn() -> String")],
+    "Default" => [("default", "fn() -> S")],
+    "From" => [("from", "fn(A) -> S")],
+    "TryFrom" => [("try_from", "fn(A) -> Result[S, O]")],
+    "Parse" => [("parse", "fn(String) -> Result[S, O]")],
+    "Iterator" => [("next", "fn() -> Option[(O, S)]")],
+    "IntoIterator" => [("into_iter", "fn() -> Iterator[O]")],
+    "Neg" => [("neg", "fn() -> O")],
+    "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Index" => [(name.to_lower(), "fn(A) -> O")],
+    _ => [],
+  }
+}
+
+// `Globals::standard_impl` of the seed: no module declares a standard trait,
+// so its impls are checked against `standard_methods`.
+fn standard_impl(g: Globals, m: Int, info: ImplInfo) -> Result[Unit, Problem] {
+  let name = info.interface
+  let methods = standard_methods(name)
+  if methods.is_empty() {
+    return Ok(())
+  }
+  let i = info.source
+  let file = g.modules[m].file
+  let written = i.interface.unwrap()
+  let site = at(file, match written.kind { TypeKind.Named(n, _) => n.span, _ => written.span })
+  let target = at(file, match i.target.kind { TypeKind.Named(n, _) => n.span, _ => i.target.span })
+  let owner = head(i.target).replace("::", ".")
+  let argued = ["From", "TryFrom", "Index"].contains(name)
+  let count = arguments(written).len()
+  if count == 0 && argued {
+    return Err(problem("SHK-T007", site, name + " needs a type argument, as in impl " + name + "[Int] for " + owner))
+  }
+  if count > 1 || count == 1 && !argued && !BINARY.contains(name) {
+    return Err(problem("SHK-T007", site, name + " takes at most one type argument"))
+  }
+  let argument = info.arguments.get(0).unwrap_or(info.receiver)
+  match info.receiver {
+    Ty.TyNamed(_, _) => (),
+    Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyUnit | Ty.TyFixed(_) => {
+      if name == "Index" || !argued && !BINARY.contains(name) {
+        return Err(problem("SHK-T007", target, only_operators(owner, name)))
+      }
+      if !mentions_own(g, m, argument) {
+        return Err(problem("SHK-T007", target, "an impl for the built-in type " + owner + " needs a trait argument defined in this module, as in impl Mul[Vec2] for F64 or impl From[MyError] for String"))
+      }
+    },
+    _ => return Err(problem("SHK-T007", target, "impl requires a struct or enum defined in this module")),
+  }
+  let item = match name {
+    "TryFrom" | "Parse" => "Error",
+    "Iterator" | "IntoIterator" => "Item",
+    _ => if methods[0].1.ends_with("O") { "Output" } else { "" },
+  }
+  let mut associated: Option[Ty] = None
+  for (key, t) in i.associated {
+    if key.text != item {
+      return Err(problem("SHK-T007", at(file, key.span), "unknown associated type"))
+    }
+    let ty = lower(g, m, info.generics, t)?
+    if is_affine(g, ty) {
+      return Err(problem("SHK-T013", at(file, key.span), "associated types must be copyable: " + types.show(ty) + " is affine"))
+    }
+    if associated != None {
+      return Err(problem("SHK-T007", at(file, key.span), "duplicate associated type binding"))
+    }
+    associated = Some(ty)
+  }
+  if item != "" && associated == None {
+    return Err(problem("SHK-T007", target, "missing associated type '" + item + "'"))
+  }
+  let fixed = ["Default", "From", "TryFrom", "Parse"].contains(name)
+  let mut defined: Array[String] = []
+  for f in i.methods {
+    let member = f.signature.name.text
+    let mut shape = ""
+    for (key, text) in methods { if key == member { shape = text } }
+    let own = match f.signature.params.get(0) { Some(p) => p.name.text == "self", None => false }
+    let actual = signature(g, m, member, info.generics, f)?
+    let mut params: Array[Ty] = []
+    for (k, t) in actual.params.iter().enumerate() {
+      if !f.signature.params[k].name.text.starts_with("@") { params = params.push(associated_type(g, m, i, t)?) }
+    }
+    let wrong = if shape == "" {
+      "method '" + member + "' is not declared in " + name
+    } else if defined.contains(member) {
+      "duplicate member '" + member + "'"
+    } else if f.signature.generics.len() > info.generics.len() {
+      "method '" + member + "' of " + name + " takes no type parameters"
+    } else if fixed && own {
+      "'" + member + "' is a static method of " + name + "; remove self"
+    } else if !fixed && (!own || params[0] != info.receiver) {
+      "expected self with the implementing type"
+    } else {
+      let expected = types.substitute(types.parse(shape), ["S", "A", "O"], [info.receiver, argument, associated.unwrap_or(Ty.TyUnit)])
+      let found = types.function(params[if own { 1 } else { 0 }..<params.len()], associated_type(g, m, i, actual.result)?)
+      if found == expected && types.is_empty_row(actual.row) && !actual.asynchronous { "" } else { "method '" + member + "' must match the trait signature " + name + ": " + types.show(expected) }
+    }
+    if wrong != "" {
+      return Err(problem("SHK-T007", actual.decl, wrong))
+    }
+    defined = defined.push(member)
+  }
+  if name != "Display" && !defined.contains(methods[0].0) {
+    return Err(problem("SHK-T007", target, "missing method '" + methods[0].0 + "'"))
+  }
+  if name == "Ord" && !implements(g, types.constructor(info.receiver), "Eq") {
+    return Err(problem("SHK-T007", site, "Ord requires Eq; add @derive(Eq) to " + owner))
+  }
+  Ok(())
+}
+
+// Whether a value of `t` moves. `moves.is_affine` also knows the parameters
+// of a body.
+pub fn is_affine(g: Globals, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(name, args) if name != types.TUPLE => match (g.records.get(name), g.enums.get(name)) {
+      (Some(r), _) => r.source.affine,
+      (_, Some(e)) => e.source.affine,
+      _ => false,
+    },
+    Ty.TyNamed(_, _) | Ty.TyOption(_) | Ty.TyResult(_, _) => {
+      for part in types.parts(t) {
+        if is_affine(g, part) {
+          return true
+        }
+      }
+      false
+    },
+    _ => false,
+  }
+}
+
+fn only_operators(shown: String, name: String) -> String {
+  "only binary operator and conversion traits (Add, Sub, Mul, Div, Rem, From, TryFrom) can be implemented for the built-in type " + shown + ", with a type of this module as the argument; " + name + " is a standard trait, so declare a trait in this module and implement that instead (orphan rule, ADR 0174)"
+}
+
 fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   let md = g.modules[m]
   for tr in md.program.traits {
@@ -4188,7 +4330,16 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     }
     if i.derived { continue }
     let info = match describe(g, m, index) { Ok(info) => Some(info), Err(_) => None }
-    if let Some(info) = info { orphan(g, m, info)? }
+    let undeclared = traits_in(g, home, raw).is_empty()
+    if undeclared && ["Eq", "Hash"].contains(name) {
+      return Err(problem("SHK-T007", site, name + " is structural and cannot be implemented by hand; add @derive(" + name + ") to the declaration (ADR 0104)"))
+    }
+    if let Some(info) = info {
+      orphan(g, m, info)?
+      if undeclared { standard_impl(g, m, info)? }
+    } else if undeclared && type_name(g, m, head(i.target)).is_none() && lower(g, m, generic_names(i.generics), i.target).is_err() && !standard_methods(name).is_empty() {
+      return Err(problem("SHK-T007", at(md.file, i.target.span), "impl requires a struct or enum defined in this module"))
+    }
     // The standard trait `Error` is only among the traits of a program that uses
     // its objects or bounds, but each impl of it must agree with it.
     let declared = if standard(g, home, raw) { [(home, error_trait(name))] } else { traits_in(g, home, raw) }

@@ -7414,12 +7414,6 @@ fn spec_argument(cx: Context, s: State, at: ir.Span, call: Int, index: Int, vs: 
   Ok(cfg.emit(s, at, Ty.Int, Op.Intrinsic("int.bit_xor", [word, mask])))
 }
 
-// `format` rejects a non-finite number in a field of fixed precision.
-fn finite(cx: Context, s: State, at: ir.Span, value: Int) -> Result[State, Problem] {
-  let (s, ok) = cfg.emit(s, at, Ty.Bool, Op.Intrinsic("f64.is_finite", [value]))
-  formattable(cx, s, at, ok)
-}
-
 fn formattable(cx: Context, s: State, at: ir.Span, ok: Int) -> Result[State, Problem] {
   let next = s.blocks.len()
   let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(ok, cfg.plain(next), cfg.plain(next + 1)))
@@ -7635,8 +7629,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
           if spec != "" && !lexer.valid_spec(spec) {
             return Err(hir.reject(at, "format specifier"))
           }
-          let ready = if spec.starts_with(".") && !interpolated && (cx.p.table.language.formatting || cx.p.table.wasm) { finite(cx, s, at, vs[index])? } else { s }
-          render_field(cx, ready, at, vs[index], t, spec)?
+          render_field(cx, s, at, vs[index], t, spec)?
         }
         let (e, value) = append_text(cx, d, at, out, arg)?
         out = value

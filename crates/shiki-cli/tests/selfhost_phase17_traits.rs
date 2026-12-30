@@ -796,6 +796,7 @@ const MARKED: &str = "trait Mark { fn mark(self: Self) -> Int }
 struct No { v: Int }
 struct Yes { v: Int }
 impl Mark for Yes { fn mark(self: Self) -> Int { self.v } }
+@derive(Eq)
 struct Box[T] { v: T }
 struct Pair[A, B] { a: A, b: B }
 ";
@@ -1735,12 +1736,18 @@ fn a_derived_impl_counts_for_coherence() {
                 "conflicting trait implementation",
             ),
         ] {
+            // Equality has no handwritten impl at all (ADR 0104).
+            let expected = if name == "Display" {
+                expected.to_owned()
+            } else {
+                format!("{name} is structural and cannot be implemented by hand")
+            };
             case.rejects(
                 &format!("{name} for {target}"),
                 &format!(
                     "@derive({derived})\nstruct {declared}\nimpl {name} for {target} {{ {member} }}\nfn main() {{}}\n"
                 ),
-                &["SHK-T007", expected],
+                &["SHK-T007", &expected],
             );
         }
     }

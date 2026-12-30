@@ -78,7 +78,7 @@ The distributed CLI checks the sources through Stage 2 without running `main` or
 
 The default text includes the declaration, its location and documentation. `--impls` lists checked implementation declarations for a type or trait in the analyzed graph. A private item is inaccessible. A `pub(pkg)` item is visible within the current package. When several declarations match, retry with a qualified name from the diagnostic.
 
-If a short name also matches an inaccessible package declaration, lookup fails and lists only visible candidates. Private standard-library helpers are excluded from short-name searches. For a type alias, `--impls` follows the resolved target. Byte types and their implementations appear under `std.bytes`.
+If a short name also matches an inaccessible package declaration, lookup fails and lists only visible candidates. Private standard-library helpers are excluded from short-name searches. For a type alias, `--impls` follows the resolved target. Byte types and their implementations appear under `std.bytes`, also when the package does not import it. Built-in types such as `Complex`, `Soa`, `Tensor`, `Channel` and `AsyncStream`, and members such as `Complex.real`, appear under `prelude`. A declaration in your sources takes precedence over a built-in one when you search by a single name.
 
 When `Cat.name` matches both an inherent method and a trait method, `main.Cat.name` selects the inherent method. Use `shiki show '<main.Cat as Named>.name'` for the trait method. The names in `qualifiedName` and `error.candidates` preserve type arguments on both the target and the trait, as in `<main.Box[Int] as Tag>.tag` and `<main.X as From[Int]>.from`. Quote the whole name so the shell passes it as one argument.
 

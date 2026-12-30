@@ -1241,12 +1241,12 @@ affine struct W[T] { v: T }
 impl[T] Display for W[T] { fn to_string(self: W[T]) -> String { "x" } }
 fn main() effects { Console } { println(W { v: make_tok(1) }) }
 
-=== n_trait_add | SHK-T013 this operation would drop a linear value without consuming it
+=== n_trait_add | SHK-T013 associated types must be copyable: W[T] is affine
 affine struct W[T] { v: T }
-impl[T] Add for W[T] { fn add(self: W[T], other: W[T]) -> W[T] { self } }
+impl[T] Add for W[T] { type Output = W[T]; fn add(self: W[T], other: W[T]) -> W[T] { self } }
 fn main() { let W { v } = W { v: make_tok(1) } + W { v: make_tok(2) }; let _ = close(v); () }
 
-=== n_trait_eq | SHK-T013 this operation would drop a linear value without consuming it
+=== n_trait_eq | SHK-T007 Eq is structural and cannot be implemented by hand; add @derive(Eq) to the declaration (ADR 0104)
 affine struct W[T] { v: T }
 impl[T] Eq for W[T] { fn eq(self: W[T], other: W[T]) -> Bool { true } }
 fn main() { let _ = W { v: make_tok(1) } == W { v: make_tok(2) }; () }

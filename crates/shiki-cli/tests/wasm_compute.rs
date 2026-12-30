@@ -633,10 +633,6 @@ fn failures() {
         ("1u32 << 40u32", "integer overflow"),
         ("2 ** -1", "negative integer exponent"),
         ("2 ** 63", "integer overflow"),
-        (
-            r#"format("{:.2}", F64.NAN)"#,
-            "invalid format, argument count or output length",
-        ),
         ("F64.INFINITY.to_fixed(2).unwrap()", "called unwrap on None"),
         ("[Int.MAX, 1].iter().sum()", "integer overflow"),
         ("[Int.MAX, 2].iter().product()", "integer overflow"),

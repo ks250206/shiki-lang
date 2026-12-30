@@ -5950,9 +5950,12 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       let last = children[children.len() - 1]
       let open = index(p, arena[last].span.start)
       if open > a && p.w[open] == "{" && p.w[open - 1] == "else" {
+        if p.w[a + 1] == "mut" {
+          return Err(Diagnostic { code: "SHK-P001", start: p.ts[open - 1].start, end: p.ts[open - 1].end, message: "let mut cannot have an else block; match with `let pattern = value else { ... }` and then rebind with `let mut`" })
+        }
         if children.len() == 2 {
           let key = name(p, a + 1)
-          let pat = if key.text == "_" { Pattern.Wild } else { Pattern.Variant(key) }
+          let pat = if key.text == "_" { Pattern.Wild } else if key.text.get(0).unwrap().is_uppercase() { Pattern.Variant(key) } else { Pattern.Bind(key) }
           children = [arena.len()].concat(children)
           arena = arena.push(Expr { span: key.span, kind: Syntax.Pat(pat), children: [] })
         }

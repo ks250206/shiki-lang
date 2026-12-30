@@ -606,10 +606,12 @@ fn render_field(value: &V, spec: &FormatSpec) -> Option<(bool, String)> {
                 V::Lit(L::Narrow(_, x)) => *x,
                 _ => value.float()?,
             };
-            if !x.is_finite() {
-                return None;
-            }
-            split(general(x, spec.precision, upper, spec.alternate))
+            // Infinity and NaN have no digits: every form shows them alike.
+            split(if x.is_finite() {
+                general(x, spec.precision, upper, spec.alternate)
+            } else {
+                x.to_string()
+            })
         }
         _ => render_plain(value, spec, body, split)?,
     };
@@ -645,9 +647,6 @@ fn render_plain(
                 _ => value.float()?,
             };
             let n = spec.precision.unwrap_or(6);
-            if !x.is_finite() {
-                return None;
-            }
             let _ = match spec.kind {
                 FormatKind::Exponent(false) => write!(body, "{x:.n$e}"),
                 FormatKind::Exponent(true) => write!(body, "{x:.n$E}"),

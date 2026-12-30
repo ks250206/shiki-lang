@@ -1181,8 +1181,7 @@ fn show(fault: Fault) -> String {
   match fault { Bad(s) => "bad " + s, Pair(n, s) => n.to_string() + s, Other => "other" }
 }
 fn apply(f: fn(Int, String) -> Fault) -> Fault { f(3, "x") }
-fn local() -> String {
-  let Bad = fn(s: String) -> Fault { Pair(0, s) }
+fn local(Bad: fn(String) -> Fault) -> String {
   let made: Result[Int, Fault] = Err("local").map_err(Bad)
   match made { Err(f) => show(f), Ok(_) => "ok" }
 }
@@ -1198,7 +1197,7 @@ fn main() effects { Console } {
   let failed: Result[Int, Failure] = Err("file").map_err(Missing)
   println(match failed { Err(f) => errors.text(f), Ok(_) => "ok" })
   println([1, 2].iter().map(Some).collect())
-  println(local())
+  println(local(fn(s: String) -> Fault { Pair(0, s) }))
 }
 "#,
     )

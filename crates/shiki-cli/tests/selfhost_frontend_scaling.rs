@@ -162,7 +162,7 @@ impl P {
   fn sum(self: Self) -> Int { self.a + self.b }
   fn mix(self: Self, a: Int, b: Int = 3) -> P { P { a, b } }
 }
-impl Add for P { fn add(self: Self, rhs: Self) -> Self { P { a: self.a + rhs.a, b: self.b } } }
+impl Add for P { type Output = P\n fn add(self: Self, rhs: Self) -> Self { P { a: self.a + rhs.a, b: self.b } } }
 impl Base for P { fn base(self: Self) -> Int { 0 } }
 fn main() {}
 ";
@@ -251,7 +251,7 @@ fn declarations_scale_linearly() {
         ),
         (
             "traits",
-            "struct T# { a: Int }\nimpl Add for T# { fn add(self: Self, rhs: Self) -> Self { T# { a: self.a + rhs.a } } }",
+            "struct T# { a: Int }\nimpl Add for T# { type Output = T#\n fn add(self: Self, rhs: Self) -> Self { T# { a: self.a + rhs.a } } }",
             "",
         ),
     ]);
@@ -306,7 +306,7 @@ fn scopes_scale_linearly() {
 #[test]
 fn combined_shapes_scale_linearly() {
     const ADDS: &str = "struct T# { a: Int }
-impl Add for T# { fn add(self: Self, rhs: Self) -> Self { T# { a: self.a + rhs.a } } }";
+impl Add for T# { type Output = T#\n fn add(self: Self, rhs: Self) -> Self { T# { a: self.a + rhs.a } } }";
     const TRAITS: &str = "trait T# { fn t#(self: Self) -> Int }
 impl T# for P { fn t#(self: Self) -> Int { self.a } }";
     check(&[

@@ -182,11 +182,11 @@ function formatField(value, spec, args = []) {
       value = precision !== undefined || mode ? value.narrow : shown(value.narrow, value.dtype);
     const integer = typeof value === "bigint", float = typeof value === "number";
     if (mode === "g" || mode === "G") {
-      if (!float || !Number.isFinite(value)) return null;
-      s = split(generalText(value, Number(precision ?? 6), mode === "G", !!alternate));
+      if (!float) return null;
+      s = split(!Number.isFinite(value) ? display(value) : generalText(value, Number(precision ?? 6), mode === "G", !!alternate));
     } else if (precision !== undefined || mode === "f" || mode === "e" || mode === "E") {
-      if (!float || !Number.isFinite(value)) return null;
-      s = split(mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n)));
+      if (!float) return null;
+      s = split(!Number.isFinite(value) ? display(value) : mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n)));
     } else if (radix) {
       if (!integer) return null;
       s = split(value.toString(radix));
