@@ -306,6 +306,20 @@ fn main() effects { Console } {
             expected,
             "{name} native"
         );
+        // The Core JS backend has no provider for the pattern packets.
+        if name == "http router" {
+            continue;
+        }
+        let js = command(dir.path(), false)
+            .args(["run", "--target", "js", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(
+            js.status.success(),
+            "{name} js: {}",
+            String::from_utf8_lossy(&js.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&js.stdout), expected, "{name} js");
     }
 }
 
@@ -778,7 +792,7 @@ fn stored_suspension_and_backend_limits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("main.shiki");
     fs::write(&path, BODY).unwrap();
-    for (target, output) in [("wasm", "a.wasm"), ("js", "a.js"), ("wasm-gc", "gc.wasm")] {
+    for (target, output) in [("wasm", "a.wasm"), ("wasm-gc", "gc.wasm")] {
         let out = command(dir.path(), false)
             .args(["build", "--target", target, "main.shiki", "-o", output])
             .output()

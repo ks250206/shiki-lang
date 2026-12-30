@@ -3689,24 +3689,33 @@ function fromNamed(path, value) {
     }
     const tag = Object.hasOwn(value, "tag") && value.tag;
     const entry = schema.cases.find(([name]) => name === tag);
-    if (!entry || Object.hasOwn(value, "value") !== (entry[2].length !== 0))
+    if (!entry || Object.hasOwn(value, "value") !== (entry[2].length !== 0 || entry[3] !== undefined))
       throw new TypeError("invalid case of " + path);
-    const [, linked, types] = entry;
-    const args = types.length === 0 ? [] : types.length === 1 ? [value.value] : value.value;
+    // `names` are the fields of a record-style variant (ADR 0120).
+    const [, linked, types, names] = entry;
+    const args = names ? namedPayload(path + "@" + tag, value.value, names) : types.length === 0 ? [] : types.length === 1 ? [value.value] : value.value;
     if (!Array.isArray(args) || args.length !== types.length)
       throw new TypeError("invalid payload of " + tag);
-    return variant(linked, types.map((t, i) => fromJS(t, args[i])), "argument");
+    return variant(linked, types.map((t, i) => fromJS(t, args[i])), "argument", names);
   } finally {
     bindingPath.delete(value);
   }
+}
+function namedPayload(path, value, names) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("invalid Shiki " + path);
+  return names.map(name => {
+    if (!Object.hasOwn(value, name)) throw new TypeError("missing " + path + "." + name);
+    return value[name];
+  });
 }
 function toNamed(path, value) {
   const schema = bindingTypes.get(path);
   if (schema.fields)
     return Object.fromEntries(schema.fields.map(([key, field, t]) => [key, toJS(t, value.fields[field])]));
-  const [tag, , types] = schema.cases.find(([, linked]) => linked === value.tag);
-  if (!types.length) return { tag };
+  const [tag, , types, names] = schema.cases.find(([, linked]) => linked === value.tag);
   const args = types.map((t, i) => toJS(t, value.fields[i]));
+  if (names) return { tag, value: Object.fromEntries(names.map((name, i) => [name, args[i]])) };
+  if (!types.length) return { tag };
   return { tag, value: types.length === 1 ? args[0] : args };
 }
 function fromJS(type, value) {

@@ -20,11 +20,12 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
 /// A function of the program's own source that is lowered whether or not
 /// emitted code names it: `main`, an export, or a generated function
 /// (`T@try_from`, `T@from_bytes`, ...), which has no JavaScript name. Every
-/// other function is lowered only once reached (ADR 0211). Ghost fns are
-/// never executed (ADR 0074).
+/// other function is lowered only once reached (ADR 0211), also a public
+/// generic function, which is not an export (#1176). Ghost fns are never
+/// executed (ADR 0074).
 fn root(f: &Function) -> bool {
     let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-    !f.ghost && (name == "main" || f.name.public || name.contains('@'))
+    !f.ghost && (name == "main" || name.contains('@') || f.name.public && !bindings::generic(f))
 }
 
 fn generate_mode(

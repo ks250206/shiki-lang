@@ -212,11 +212,10 @@ pub(super) fn emit(
         .function(&mut m, id)?;
     }
     for f in &ast.functions {
-        let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-        if f.ghost
-            || (f.name.span.file != 0 && name != "main")
-            || !(name == "main" || f.name.public && !name.contains('@'))
-        {
+        let Some(name) = bindings::public_name(f) else {
+            continue;
+        };
+        if name != "main" && bindings::generic(f) {
             continue;
         }
         let unsupported = Unsupported {

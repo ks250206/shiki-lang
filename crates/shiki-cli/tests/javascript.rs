@@ -4788,3 +4788,557 @@ fn main() effects { Console } {
         );
     }
 }
+
+/// The files of one JavaScript library, built on every pipeline that takes it
+/// and as a TypeScript package. Returns the imports of the modules.
+fn library(dir: &Path, files: &[(&str, &str)], pipelines: &[&str]) -> Vec<String> {
+    for (path, source) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let build = |output: &str, extra: &[&str]| {
+        let mut args = vec!["build", "lib.shiki", "--target", "js", "-o", output];
+        args.extend(extra);
+        success(cli(dir, &args));
+    };
+    let mut imports = vec![];
+    for pipeline in pipelines {
+        let output = format!("{pipeline}.mjs");
+        build(&output, &["--pipeline", pipeline]);
+        imports.push(format!("./{output}"));
+    }
+    build("typed", &["--bindings", "typescript"]);
+    imports.push("./typed/index.js".into());
+    imports
+}
+
+#[test]
+fn exports_tell_same_named_types_of_two_modules_apart() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let modules = library(
+        dir,
+        &[
+            (
+                "x.shiki",
+                "pub struct Model { pub a: Int }\npub fn initial() -> Model { Model { a: 1 } }",
+            ),
+            (
+                "y.shiki",
+                "pub struct Model { pub a: Int }\npub fn initial() -> Model { Model { a: 2 } }",
+            ),
+            (
+                "lib.shiki",
+                "import x\nimport y\npub struct Only { pub m: x.Model }
+pub fn first() -> x.Model { x.initial() }
+pub fn second() -> y.Model { y.initial() }
+pub fn sum(p: Only, q: y.Model) -> Int { p.m.a * 10 + q.a }",
+            ),
+        ],
+        &["auto", "core", "legacy"],
+    );
+    for module in modules {
+        let out = node(
+            dir,
+            &format!(
+                "import * as m from '{module}'; import assert from 'node:assert/strict';
+assert.deepEqual(m.first(), {{ a: 1n }}); assert.deepEqual(m.second(), {{ a: 2n }});
+assert.equal(m.sum({{ m: {{ a: 3 }} }}, {{ a: 4n }}), 34n);
+assert.throws(() => m.sum({{ m: {{ a: 'x' }} }}, {{ a: 4n }}), TypeError); console.log('ok');"
+            ),
+        );
+        assert_eq!(out, "ok\n", "{module}");
+    }
+    let types = fs::read_to_string(dir.join("typed/index.d.ts")).unwrap();
+    for line in [
+        "export interface x_Model {",
+        "export interface x_ModelInput {",
+        "export interface y_Model {",
+        // Only a name that collides takes the module path.
+        "export interface Only {\n  readonly m: x_Model;\n}",
+        "export interface OnlyInput {\n  readonly m: x_ModelInput;\n}",
+        "declare function $api2(p: OnlyInput, q: y_ModelInput): bigint;",
+    ] {
+        assert!(types.contains(line), "{line}\n{types}");
+    }
+    assert!(!types.contains("interface Model"), "{types}");
+}
+
+#[test]
+fn exports_qualify_nested_modules_enums_and_input_names() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let modules = library(
+        dir,
+        &[
+            (
+                "a/b.shiki",
+                "pub struct Model { pub n: Int }\npub enum State { On, Off(Int) }",
+            ),
+            (
+                "c/b.shiki",
+                "pub struct Model { pub s: String }\npub enum State { Up(String), Down }",
+            ),
+            ("a_b.shiki", "pub struct Model { pub f: F64 }"),
+            ("r.shiki", "pub struct Row { pub v: Bool }"),
+            ("s.shiki", "pub struct RowInput { pub w: Bool }"),
+            (
+                "lib.shiki",
+                "import a.b as p\nimport c.b as q\nimport a_b\nimport r\nimport s
+pub struct Model { pub root: Bool }
+pub type Alias = p.Model
+pub fn one(m: Alias) -> Int { m.n }
+pub fn two(m: q.Model) -> String { m.s }
+pub fn three(m: a_b.Model) -> Model { Model { root: m.f > 1.0 } }
+pub fn four(s: p.State) -> q.State { match s { p.State.On => q.State.Down, p.State.Off(n) => q.State.Up(n.to_string()) } }
+pub fn five(x: r.Row) -> s.RowInput { s.RowInput { w: x.v } }",
+            ),
+        ],
+        &["auto", "legacy"],
+    );
+    for module in modules {
+        let out = node(
+            dir,
+            &format!(
+                "import * as m from '{module}'; import assert from 'node:assert/strict';
+assert.equal(m.one({{ n: 3 }}), 3n); assert.equal(m.two({{ s: 't' }}), 't');
+assert.deepEqual(m.three({{ f: 1.5 }}), {{ root: true }});
+assert.deepEqual(m.four({{ tag: 'On' }}), {{ tag: 'Down' }});
+assert.deepEqual(m.four({{ tag: 'Off', value: 2n }}), {{ tag: 'Up', value: '2' }});
+assert.throws(() => m.four({{ tag: 'Down' }}), TypeError);
+assert.deepEqual(m.five({{ v: true }}), {{ w: true }}); console.log('ok');"
+            ),
+        );
+        assert_eq!(out, "ok\n", "{module}");
+    }
+    let types = fs::read_to_string(dir.join("typed/index.d.ts")).unwrap();
+    for name in [
+        // `a_b.Model` and `a.b.Model` need `$`, which Shiki names cannot have.
+        "interface a$b$Model ",
+        "interface a_b$Model ",
+        "interface c_b_Model ",
+        // A type of the entry module keeps its name.
+        "interface Model ",
+        "interface ModelInput ",
+        "type a_b_State ",
+        "type c_b_State ",
+        // `Row` also declares `RowInput`.
+        "interface r_Row ",
+        "interface s_RowInput ",
+        "interface s_RowInputInput ",
+    ] {
+        assert_eq!(types.matches(name).count(), 1, "{name}\n{types}");
+    }
+}
+
+#[test]
+fn generic_exports_are_skipped_with_a_warning() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = "pub fn same[T](x: T) -> T { x }
+pub fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }
+pub fn one() -> Int { same(1) }";
+    fs::write(dir.join("lib.shiki"), source).unwrap();
+    let warning = "lib.shiki:1:8: warning[SHK-B009]: skipped generic export 'same'";
+    for (args, module) in [
+        (vec!["-o", "auto.mjs"], "./auto.mjs"),
+        (vec!["-o", "core.mjs", "--pipeline", "core"], "./core.mjs"),
+        (vec!["-o", "old.mjs", "--pipeline", "legacy"], "./old.mjs"),
+        (
+            vec!["-o", "typed", "--bindings", "typescript"],
+            "./typed/index.js",
+        ),
+    ] {
+        let mut command = vec!["build", "lib.shiki", "--target", "js"];
+        command.extend(&args);
+        let out = cli(dir, &command);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        success(out);
+        assert!(stderr.contains(warning), "{stderr}");
+        assert_eq!(stderr.matches("SHK-B009").count(), 2, "{stderr}");
+        assert_eq!(
+            node(
+                dir,
+                &format!("import * as m from '{module}'; console.log(Object.keys(m), m.one())")
+            ),
+            "[ 'one' ] 1n\n"
+        );
+    }
+    let types = fs::read_to_string(dir.join("typed/index.d.ts")).unwrap();
+    assert!(!types.contains("same"), "{types}");
+
+    // JSON output keeps the warning apart from the result.
+    let out = cli(
+        dir,
+        &[
+            "build",
+            "lib.shiki",
+            "--target",
+            "js",
+            "-o",
+            "json.mjs",
+            "--format=json",
+        ],
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["code"], "SHK-B009");
+    assert_eq!(lines[0]["severity"], "warning");
+    assert_eq!(lines[0]["span"]["startByte"], 7);
+    let stdout = success(out);
+    // The Stage 2 route of a standalone file prints no build result.
+    if !has_stage2() {
+        let built: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(built["exports"], serde_json::json!(["one"]));
+    }
+
+    // `main` alone also makes the module useful.
+    fs::write(
+        dir.join("app.shiki"),
+        "pub fn same[T](x: T) -> T { x }\nfn main() effects { Console } { println(same(2)) }",
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &["build", "app.shiki", "--target", "js", "-o", "app.mjs"],
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SHK-B009"));
+    success(out);
+    let run = Command::new("node")
+        .current_dir(dir)
+        .arg("app.mjs")
+        .output();
+    assert_eq!(success(run.unwrap()), "2\n");
+
+    // Without a concrete export the module would be empty.
+    fs::write(dir.join("only.shiki"), "pub fn same[T](x: T) -> T { x }").unwrap();
+    for pipeline in ["auto", "core", "legacy"] {
+        let args = [
+            "build",
+            "only.shiki",
+            "--target",
+            "js",
+            "--pipeline",
+            pipeline,
+        ];
+        let out = cli(dir, &args);
+        assert!(!out.status.success(), "{pipeline}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only.shiki:1:8: error[SHK-B001]") && stderr.contains("generic export"),
+            "{stderr}"
+        );
+        assert!(!dir.join("only.js").exists());
+    }
+}
+
+/// Whether the CLI has Stage 2, which packages with a Codec-bound method need.
+fn has_stage2() -> bool {
+    cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+}
+
+#[test]
+fn codec_methods_encode_and_decode_like_free_functions() {
+    if !has_stage2() {
+        return;
+    }
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    // The program of #1171.
+    fs::write(
+        dir.join("exact.shiki"),
+        "pub struct Request { pub body: String }
+impl Request {
+  pub fn json[T: Codec](self: Self, value: T) -> Request { Request { body: Json.encode(value).unwrap() } }
+}
+pub fn send(ids: Array[Int]) -> Request { Request { body: \"\" }.json(ids) }
+",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "exact.shiki", "--target", "js", "-o", "exact.mjs"],
+    ));
+    assert_eq!(
+        node(
+            dir,
+            "import { send } from './exact.mjs'; console.log(send([1n, 2n]))"
+        ),
+        "{ body: '[1,2]' }\n"
+    );
+
+    fs::write(
+        dir.join("all.shiki"),
+        r#"@derive(Eq)
+pub struct User { pub id: Int, pub name: String, pub tags: Array[String] }
+@derive(Eq)
+pub enum Event { Ping, Login(User), Move(Int, Int) }
+struct Body { text: String }
+impl Body {
+  fn json[T: Codec](self: Self, value: T) -> String { self.text + Json.encode(value).unwrap() }
+  fn pretty[T: Codec](self: Self, value: T) -> String { Json.encode_pretty(value).unwrap() }
+  fn read[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.text) }
+  fn lenient[T: Codec](self: Self) -> Result[T, String] { Json.decode_lenient(self.text) }
+  fn toml[T: Codec](self: Self, value: T) -> Result[T, String] { Toml.decode(Toml.encode(value)?) }
+  fn yaml[T: Codec](self: Self, value: T) -> Result[T, String] { Yaml.decode(Yaml.encode(value)?) }
+}
+trait Sink { fn put[T: Codec](self: Self, value: T) -> String }
+impl Sink for Body { fn put[T: Codec](self: Self, value: T) -> String { "put " + self.json(value) } }
+struct Pair[A] { first: A }
+impl[A] Pair[A] {
+  fn with[T: Codec](self: Self, second: T, show: fn(A) -> String) -> String {
+    show(self.first) + " " + Json.encode(second).unwrap()
+  }
+}
+fn free[T: Codec](value: T) -> String { Json.encode(value).unwrap() }
+fn user() -> User { User { id: 7, name: "日本 \"q\"", tags: ["a"] } }
+pub fn login(u: User) -> Event { Event.Login(u) }
+pub fn decode_user(text: String) -> Result[User, String] { Body { text }.read() }
+pub fn encode[T: Codec](value: T) -> String { free(value) }
+fn main() effects { Console } {
+  let b = Body { text: "" }
+  let u = user()
+  println(b.json(u) == free(u))
+  for line in [b.json([1, 2]), b.json(Event.Login(u)), b.json(Event.Move(1, 2)), b.json(Some(1.5)), b.pretty(u), b.put((1, 'x'))] {
+    println(line)
+  }
+  println(Pair { first: 3 }.with([true], fn(n: Int) { n.to_string() }))
+  println((b.toml(u) == Ok(u), b.yaml(u) == Ok(u), decode_user(free(u)) == Ok(u)))
+  println(decode_user("{\"id\":true}").unwrap_err())
+  let more: Result[User, String] = Body { text: "{\"id\":1,\"name\":\"n\",\"tags\":[],\"x\":0}" }.lenient()
+  println(more.unwrap().name)
+}
+"#,
+    )
+    .unwrap();
+    let expected = success(cli(dir, &["run", "all.shiki"]));
+    assert!(expected.contains("(true, true, true)\n"), "{expected}");
+    assert_eq!(
+        success(cli(dir, &["run", "all.shiki", "--target", "js"])),
+        expected
+    );
+    let out = cli(
+        dir,
+        &["build", "all.shiki", "--target", "js", "-o", "all.mjs"],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("all.shiki:26:8: warning[SHK-B009]: skipped generic export 'encode'"),
+        "{out:?}"
+    );
+    success(out);
+    assert_eq!(
+        node(
+            dir,
+            "import * as m from './all.mjs'; import assert from 'node:assert/strict';
+const u = { id: 1n, name: 'n', tags: ['t'] };
+assert.deepEqual(m.login(u), { tag: 'Login', value: u });
+assert.deepEqual(m.decode_user('{\"id\":1,\"name\":\"n\",\"tags\":[\"t\"]}'), { tag: 'Ok', value: u });
+assert.equal(m.decode_user('[]').tag, 'Err');
+assert.throws(() => m.login({ id: 1 }), TypeError); console.log(Object.keys(m).join());"
+        ),
+        "decode_user,login,main\n"
+    );
+}
+
+/// A package that only Stage 2 compiles gets its bindings from Stage 2.
+#[test]
+fn codec_methods_bind_types_of_several_modules() {
+    if !has_stage2() {
+        return;
+    }
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (path, source) in [
+        (
+            "api.shiki",
+            "pub struct Model { pub a: Int }
+pub struct Client { base: String }
+impl Client {
+  pub fn new(base: String) -> Client { Client { base } }
+  pub fn post[T: Codec](self: Self, value: T) -> String { self.base + Json.encode(value).unwrap() }
+}
+",
+        ),
+        (
+            "other.shiki",
+            "pub struct Model { pub a: Int }
+pub newtype Port = Int where self > 0 && self < 65536
+pub struct Range { pub lo: Int, pub hi: Int, invariant lo <= hi }
+",
+        ),
+        (
+            "lib.shiki",
+            "import api
+import other
+pub fn first(m: api.Model) -> String { api.Client.new(\"/x \").post(m) }
+pub fn second(n: Int) -> other.Model { other.Model { a: n } }
+pub fn port(p: other.Port) -> Int { p.value() }
+pub fn width(r: other.Range, scale: U8) -> Int { (r.hi - r.lo) * Int.from(scale) }
+pub fn at(xs: Array[Int], i: Int) -> Int { api.Client.new(\"\").post(xs).len() + xs[i] }
+",
+        ),
+    ] {
+        fs::write(dir.join(path), source).unwrap();
+    }
+    success(cli(
+        dir,
+        &["build", "lib.shiki", "--target", "js", "-o", "lib.mjs"],
+    ));
+    let source = fs::read_to_string(dir.join("lib.shiki")).unwrap();
+    let at = source.find("xs[i]").unwrap() + 3;
+    assert_eq!(
+        node(
+            dir,
+            "import * as m from './lib.mjs'; import assert from 'node:assert/strict';
+assert.equal(m.first({ a: 1 }), '/x {\"a\":1}'); assert.deepEqual(m.second(2), { a: 2n });
+assert.equal(m.port({ value: 80 }), 80n); assert.throws(() => m.port({ value: 0 }), /constructor rejected/);
+assert.equal(m.width({ lo: 2, hi: 5 }, 10), 30n);
+assert.throws(() => m.width({ lo: 5, hi: 2 }, 1), /constructor rejected/);
+assert.throws(() => m.width({ lo: 1, hi: 2 }, 256), RangeError);
+// The generated codecs do not move a trap.
+try { m.at([1], 4); } catch (e) { console.log(e.code, e.span); }"
+        ),
+        format!("SHK-R007 0:{at}:{}\n", at + 1)
+    );
+    // Stage 2 keeps a Map as a record of its prelude.
+    for (source, reason) in [
+        (
+            "import api\npub fn f(m: Map[String, Int]) -> Int { m.insert(\"a\", 1).len() }",
+            "public binding for Map[String, Int]",
+        ),
+        (
+            "import api\npub fn f() -> api.Client { api.Client.new(\"\") }",
+            "boundary record Client has private fields",
+        ),
+        (
+            "import api\npub fn f[T: Codec](x: T) -> String { api.Client.new(\"\").post(x) }",
+            "generic export (use a concrete pub fn wrapper)",
+        ),
+    ] {
+        fs::write(dir.join("bad.shiki"), source).unwrap();
+        let out = cli(dir, &["build", "bad.shiki", "--target", "js"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("bad.shiki:2:8: error[SHK-B001]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!dir.join("bad.js").exists());
+    }
+}
+
+/// Core holds the fields of a record-style variant in the variant (ADR 0120),
+/// but JavaScript sees `{ tag, value: { field } }` as from the host backends.
+#[test]
+fn record_variants_cross_the_boundary_with_their_field_names() {
+    let msg = "@derive(Eq)
+pub enum Msg { Move { x: Int, y: U8 }, One { only: Array[Msg] }, Pair(Int, Int), Stop }
+pub fn mk() -> Msg { Msg.Move { x: 10, y: 20 } }
+pub fn back(m: Msg) -> Msg { m }
+pub fn f(m: Msg) -> Int {
+  match m { Msg.Move { x, y } => x - Int.from(y), Msg.One { only } => only.len(), Msg.Pair(a, b) => a * b, Msg.Stop => 0 }
+}
+pub fn same(m: Msg) -> Bool { m == mk() }
+";
+    // Only Stage 2 compiles a package with a Codec-bound method.
+    let codec = "struct Body { text: String }
+impl Body { fn json[T: Codec](self: Self, value: T) -> String { self.text + Json.encode(value).unwrap() } }
+pub fn text(xs: Array[Int]) -> String { Body { text: \"\" }.json(xs) }
+";
+    // An async function adds frame types after the declared ones.
+    let wait = "async fn one() -> Int effects { Async } { 1 }
+pub async fn later(m: Msg) -> Int effects { Async } { await one() + f(m) }
+";
+    let mut cases = vec![("host", msg.to_owned())];
+    if has_stage2() {
+        cases.push(("sync", format!("{msg}{codec}")));
+        cases.push(("async", format!("{msg}{codec}{wait}")));
+    }
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (name, source) in cases {
+        let (file, module) = (format!("{name}.shiki"), format!("{name}.mjs"));
+        fs::write(dir.join(&file), source).unwrap();
+        success(cli(dir, &["build", &file, "--target", "js", "-o", &module]));
+        let out = node(
+            dir,
+            &format!(
+                "import * as m from './{module}'; import assert from 'node:assert/strict';
+const move = {{ tag: 'Move', value: {{ x: 10n, y: 20n }} }};
+assert.deepEqual(m.mk(), move); assert.equal(m.f(m.mk()), -10n); assert.equal(m.same(move), true);
+assert.equal(m.f({{ tag: 'Move', value: {{ y: 1, x: 5 }} }}), 4n);
+const one = {{ tag: 'One', value: {{ only: [move, {{ tag: 'Stop' }}] }} }};
+assert.deepEqual(m.back(one), one); assert.equal(m.f(one), 2n);
+assert.equal(m.f({{ tag: 'Pair', value: [2, 3] }}), 6n); assert.deepEqual(m.back({{ tag: 'Stop' }}), {{ tag: 'Stop' }});
+assert.throws(() => m.f({{ tag: 'Move' }}), /invalid case of .*Msg/);
+assert.throws(() => m.f({{ tag: 'Move', value: [1, 2] }}), /invalid Shiki .*Msg@Move/);
+assert.throws(() => m.f({{ tag: 'Move', value: {{ x: 1 }} }}), /missing .*Msg@Move.y/);
+assert.throws(() => m.f({{ tag: 'Move', value: {{ x: 1, y: 256 }} }}), RangeError);
+if (m.text) assert.equal(m.text([1, 2]), '[1,2]');
+if (m.later) assert.equal(await m.later(move), -9n);
+console.log(Object.keys(m).length);"
+            ),
+        );
+        let exports = match name {
+            "host" => 4,
+            "sync" => 5,
+            _ => 6,
+        };
+        assert_eq!(out, format!("{exports}\n"), "{name}");
+    }
+}
+
+/// `main` is an export even without `pub`, so the types it returns need their
+/// constructors as well.
+#[test]
+fn a_private_main_returns_a_guarded_type_of_another_module() {
+    if !has_stage2() {
+        return;
+    }
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("other.shiki"),
+        "pub newtype Port = Int where self > 0 && self < 65536
+pub struct Range { pub lo: Int, pub hi: Int, invariant lo <= hi }
+struct Body { text: String }
+impl Body { fn json[T: Codec](self: Self, value: T) -> String { self.text + Json.encode(value).unwrap() } }
+pub fn size(xs: Array[Int]) -> Int { Body { text: \"\" }.json(xs).len() }
+",
+    )
+    .unwrap();
+    for (name, result, value, shown) in [
+        (
+            "port",
+            "Option[other.Port]",
+            "other.Port.try_from(other.size([1, 2])).ok()",
+            "{ value: 5n }",
+        ),
+        (
+            "range",
+            "Option[other.Range]",
+            "other.Range.try_from(1, other.size([])).ok()",
+            "{ lo: 1n, hi: 2n }",
+        ),
+    ] {
+        let (file, module) = (format!("{name}.shiki"), format!("{name}.mjs"));
+        fs::write(
+            dir.join(&file),
+            format!("import other\nfn main() -> {result} {{ {value} }}"),
+        )
+        .unwrap();
+        success(cli(dir, &["build", &file, "--target", "js", "-o", &module]));
+        assert_eq!(
+            node(
+                dir,
+                &format!("import {{ main }} from './{module}'; console.log(main())")
+            ),
+            format!("{{ tag: 'Some', value: {shown} }}\n")
+        );
+    }
+}

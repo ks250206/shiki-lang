@@ -433,6 +433,11 @@ fn explain_known_diagnostics_and_update_project_lock() {
             .unwrap()
             .contains("self-hosted checker")
     );
+    let help = value(cli(d, &["explain", "SHK-B009", "--format=json"], 0));
+    assert_eq!(help["code"], "SHK-B009");
+    assert!(help["advice"].as_str().unwrap().contains("concrete pub fn"));
+    let text = cli(d, &["explain", "SHK-B009"], 0);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("concrete pub fn"));
     let hint = value(cli(d, &["explain", "SHK-X00", "--format=json"], 1));
     assert!(hint["error"].as_str().unwrap().contains("SHK-X000"));
     cli(d, &["new", "demo"], 0);

@@ -26,6 +26,7 @@ This release is planned to improve the core of scientific computing ([ADR 0471](
 - A loop that updates a small struct or tuple no longer allocates it in each iteration. Such loops become 34 to 38 times faster on Native, 3 to 5 times on JavaScript, and about 1.2 times on Wasm-GC.
 - On Wasm-GC and WASI, updating an array inside a `mut` record parameter and updating `a[i][j]` no longer copy the array on each write, so such loops take linear time. Integer code, small functions and `Map.insert` get shorter code ([ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)).
 - On JavaScript, methods of `Array`, `Map`, `Option` and other known types are called directly.
+- `--target js` supports methods with a `Codec` bound, tells same-named types of different modules apart, and skips generic `pub fn`s with a warning.
 
 ### Next Milestone: `0.15.0` ([ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md))
 

@@ -69,4 +69,8 @@ For a public struct `User`, TypeScript emits `UserInput` for arguments and a rea
 
 Pass JavaScript `Map` and `Set` instances. The binding copies them, checks their elements and applies Shiki structural key equality. Returned copies have TypeScript types `ReadonlyMap` and `ReadonlySet`. Native bindings and WIT use sequences of pairs for maps and sequences of elements for sets.
 
+Types of the same name from different modules take their module path in TypeScript: `x.Model` becomes `x_Model` and `a.b.Model` becomes `a_b_Model`. Other types keep their short names.
+
+JavaScript cannot choose the type arguments of a generic `pub fn`. The module leaves it out and the build prints the warning `SHK-B009`. Add a concrete `pub fn` that calls it to export it. If nothing concrete remains, the build fails with `SHK-B001`.
+
 A tuple such as `(U8, I128)` becomes `tuple[int, int]` in Python, `(u8, i128)` in Rust and `(byte, Int128)` in C#. Python rejects out-of-range integers before calling the library. WIT uses `tuple<u64, u64>` for both 128-bit types, low word first, with two’s complement for signed values. Shiki rounds `F16` and `BF16` on entry from Python floats, Rust and WIT `f32`, or C# `float`. See the [full mapping in ADR 0330](https://github.com/ks250206/shiki-lang/blob/main/specification/0330-cross-target-ffi-boundary-type-unification.md).

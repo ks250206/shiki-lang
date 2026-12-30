@@ -32,6 +32,9 @@ pub enum Mode<'a> {
     Package,
 }
 
+/// The warning for a public function that the module leaves out (#1176).
+const GENERIC_EXPORT: &str = "SHK-B009";
+
 fn unsupported(span: Span, feature: impl std::fmt::Display) -> Diagnostic {
     Diagnostic::new(
         "SHK-B001",
@@ -63,7 +66,7 @@ struct Module {
     runtime_lines: usize,
     positions: Vec<Span>,
     declarations: String,
-    binding_types: Vec<(String, shiki_interpreter::Ty)>,
+    binding_types: Vec<bindings::BoundType>,
     binding_ctors: Vec<(String, Span)>,
     exports: Vec<String>,
     /// The name of each exported function, for its `///` documentation.
@@ -353,6 +356,7 @@ pub fn compile(
     mode: Mode<'_>,
     json: bool,
     package_name_hint: Option<&str>,
+    warn: &dyn Fn(Diagnostic),
 ) -> Fallible<u8> {
     let command = if matches!(mode, Mode::Run(..)) {
         "run"
@@ -379,6 +383,9 @@ pub fn compile(
             lower::generate(program, checked)?
         }
     };
+    if mode == Mode::Package {
+        module.declarations = bindings::declarations(&module)?;
+    }
     // `///` comments above an exported function become its JSDoc.
     for (i, span) in module.export_spans.iter().enumerate() {
         let doc = crate::development::doc_comment(&sources[span.file].1, *span);
@@ -400,6 +407,12 @@ pub fn compile(
         return run(&module, policy, args, json);
     }
     if module.exports.is_empty() {
+        // Only generic functions are public: an empty module is a mistake.
+        if module.main.is_none()
+            && let Some(f) = bindings::generic_exports(program).next()
+        {
+            return Err(bindings::generic_export(f));
+        }
         return Err(unsupported(
             Span::default(),
             "expected main or at least one pub fn",
@@ -472,6 +485,16 @@ pub fn compile(
             .map_err(|e| super::output_error(dest, e.error))?;
     }
     crate::pipeline::published("direct", files[1].1.len());
+    for f in bindings::generic_exports(program) {
+        let name = bindings::public_name(f).unwrap_or(&f.name.text);
+        warn(Diagnostic::new(
+            GENERIC_EXPORT,
+            f.name.span,
+            format!(
+                "skipped generic export '{name}': JavaScript cannot choose its type arguments (use a concrete pub fn wrapper)"
+            ),
+        ));
+    }
     if json {
         crate::emit_build_json(json!({
             "schemaVersion": 1,

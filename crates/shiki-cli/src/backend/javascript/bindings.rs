@@ -262,7 +262,141 @@ fn binding(module: &mut Module, checked: &Checked<'_>, ty: &Ty, span: Span) -> F
     })
 }
 
-// Register the name before descending so recursive enums have finite schemas.
+/// A named type that a public signature reaches.
+pub(super) struct BoundType {
+    path: String,
+    ty: Ty,
+    span: Span,
+}
+
+/// The TypeScript name depends on every type that the module binds, so the
+/// declarations refer to a type by its index until [`declarations`].
+fn placeholder(index: usize) -> String {
+    format!("\u{1}{index}\u{2}")
+}
+
+fn short_name(path: &str) -> String {
+    path.rsplit("::").next().unwrap().replace('@', "$")
+}
+
+/// The name of a type after its module path: `x_Model` for `x.Model`. With
+/// `$`, which no Shiki name has, `a_b.Model` differs from `a.b.Model`. A type
+/// of the entry module has no path and always keeps its short name.
+fn qualified_name(path: &str, separator: char) -> String {
+    let short = short_name(path);
+    let module = path
+        .rsplit_once("::")
+        .map_or("", |(module, _)| module.trim_matches('@'));
+    if module.is_empty() {
+        return short;
+    }
+    let mut name: String = module
+        .replace("::", ".")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                separator
+            }
+        })
+        .collect();
+    if name.starts_with(|c: char| c.is_numeric()) {
+        name.insert(0, '_');
+    }
+    name.push(separator);
+    name + &short
+}
+
+/// The TypeScript name of each bound type. Only types whose names collide
+/// take their module path (#1175). `NameInput` also belongs to `Name`.
+fn type_names(types: &[BoundType]) -> Fallible<Vec<String>> {
+    let clash = |a: &str, b: &str| {
+        a == b || a.strip_suffix("Input") == Some(b) || b.strip_suffix("Input") == Some(a)
+    };
+    let mut levels = vec![0; types.len()];
+    loop {
+        let names: Vec<String> = types
+            .iter()
+            .zip(&levels)
+            .map(|(t, level)| match level {
+                0 => short_name(&t.path),
+                1 => qualified_name(&t.path, '_'),
+                _ => qualified_name(&t.path, '$'),
+            })
+            .collect();
+        let other = |i: usize| (0..names.len()).find(|&j| i != j && clash(&names[i], &names[j]));
+        let clashes: Vec<(usize, usize)> = (0..names.len())
+            .filter_map(|i| Some((i, other(i)?)))
+            .collect();
+        let Some(&(first, second)) = clashes.first() else {
+            return Ok(names);
+        };
+        let mut raised = false;
+        for (i, _) in clashes {
+            if levels[i] < 2 {
+                levels[i] += 1;
+                raised = true;
+            }
+        }
+        if !raised {
+            let shown = |i: usize| types[i].path.trim_start_matches("@::").replace("::", ".");
+            return Err(unsupported(
+                types[second].span,
+                format!(
+                    "ambiguous binding name {}: rename {} or {}",
+                    names[second],
+                    shown(first),
+                    shown(second)
+                ),
+            ));
+        }
+    }
+}
+
+/// The TypeScript declarations with the final name of each type.
+pub(super) fn declarations(module: &Module) -> Fallible<String> {
+    let names = type_names(&module.binding_types)?;
+    let mut parts = module.declarations.split('\u{1}');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (index, rest) = part.split_once('\u{2}').expect("closed placeholder");
+        out.push_str(&names[index.parse::<usize>().expect("placeholder index")]);
+        out.push_str(rest);
+    }
+    Ok(out)
+}
+
+/// The JavaScript name of a function in the public surface of the entry
+/// module, whether or not JavaScript can call it.
+pub(super) fn public_name(f: &Function) -> Option<&str> {
+    let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
+    (!f.ghost && (name == "main" || f.name.span.file == 0 && f.name.public && !name.contains('@')))
+        .then_some(name)
+}
+
+/// Whether a public function has a type or effect parameter. A JavaScript
+/// caller cannot choose its instance, so the module leaves it out (#1176).
+pub(super) fn generic(f: &Function) -> bool {
+    !f.generics.is_empty() || f.effects.tail.is_some()
+}
+
+/// The public functions that the module leaves out.
+pub(super) fn generic_exports(program: &Program) -> impl Iterator<Item = &Function> {
+    program
+        .functions
+        .iter()
+        .filter(|f| generic(f) && public_name(f).is_some_and(|name| name != "main"))
+}
+
+pub(super) fn generic_export(f: &Function) -> Diagnostic {
+    unsupported(
+        f.name.span,
+        "generic export (use a concrete pub fn wrapper)",
+    )
+}
+
+// Register the type before descending so recursive enums have finite schemas.
 // Input and output differ for integer, option and callback fields.
 fn named(
     module: &mut Module,
@@ -271,23 +405,30 @@ fn named(
     path: &str,
     span: Span,
 ) -> Fallible<Binding> {
-    let name = path.rsplit("::").next().unwrap().replace('@', "$");
+    let known = module.binding_types.iter().position(|b| &b.ty == ty);
+    let name = placeholder(known.unwrap_or(module.binding_types.len()));
     let input = format!("{name}Input");
     let reference = Binding {
         shape: json!(["named", path]),
         input: input.clone(),
         output: name.clone(),
     };
-    for (prev, t) in &module.binding_types {
-        if t == ty {
-            return Ok(reference);
-        }
-        if prev == &name || prev == &input || format!("{prev}Input") == name {
-            return Err(unsupported(span, format!("ambiguous binding name {name}")));
-        }
+    if known.is_some() {
+        return Ok(reference);
+    }
+    let short = short_name(path);
+    // The runtime finds a schema by its path alone.
+    if let Some(prev) = module.binding_types.iter().find(|b| b.path == path) {
+        return Err(unsupported(
+            span,
+            format!(
+                "ambiguous binding name {short}: {} and {ty} are instances of one type",
+                prev.ty
+            ),
+        ));
     }
     if matches!(
-        name.as_str(),
+        short.as_str(),
         "ReadonlyMap"
             | "ReadonlySet"
             | "ReadonlyArray"
@@ -296,23 +437,27 @@ fn named(
             | "PromiseLike"
             | "Option"
             | "Result"
-    ) || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        || !name
+    ) || !short.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !short
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
     {
         return Err(unsupported(
             span,
-            format!("unsupported binding name {name}"),
+            format!("unsupported binding name {short}"),
         ));
     }
-    module.binding_types.push((name.clone(), ty.clone()));
+    module.binding_types.push(BoundType {
+        path: path.to_owned(),
+        ty: ty.clone(),
+        span,
+    });
     let mut schema = vec![];
     if let Some((fields, guarded)) = checked.binding_record(ty) {
         if checked.record_has_private_fields(ty) {
             return Err(unsupported(
                 span,
-                format!("boundary record {name} has private fields"),
+                format!("boundary record {short} has private fields"),
             ));
         }
         let mut inputs = String::new();
@@ -416,10 +561,7 @@ pub(super) fn export(
         ));
     }
     if !f.generics.is_empty() {
-        return Err(unsupported(
-            span,
-            "generic export (use a concrete pub fn wrapper)",
-        ));
+        return Err(generic_export(f));
     }
     if name == "main" && !f.params.is_empty() {
         return Err(Diagnostic::new(

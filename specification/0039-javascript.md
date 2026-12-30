@@ -59,6 +59,10 @@ The [file_limit](0015-file-access.md) default is 4 MiB. File byte arrays are als
 
 ## Scope and checks
 
-Supported internals include scalar operations, records, variants, pattern matching, closures, arrays, maps, sets, ranges and selected iterator and text methods. Effects include `Console`, `Async`, `Clock` for sleep, and the listed file and network operations. Unsupported features fail at build time with `SHK-B001`, including complex numbers, automatic differentiation, unlisted host tasks, generic exports, nonportable public types and an exported `then` (which would interfere with dynamic import). Module and package I/O or runner failures use `SHK-B002`.
+Supported internals include scalar operations, records, variants, pattern matching, closures, arrays, maps, sets, ranges and selected iterator and text methods. Effects include `Console`, `Async`, `Clock` for sleep, and the listed file and network operations. Unsupported features fail at build time with `SHK-B001`, including complex numbers, automatic differentiation, unlisted host tasks, nonportable public types and an exported `then` (which would interfere with dynamic import). Module and package I/O or runner failures use `SHK-B002`.
+
+JavaScript cannot choose the type or effect arguments of a generic `pub fn`, so the module leaves it out and the build warns with `SHK-B009`. Calls inside the module still reach it. If no concrete `pub fn` and no `main` remain, the build fails with `SHK-B001`, because the module would be empty.
+
+A TypeScript type keeps its short Shiki name unless another bound type, or its generated `Input` type, has the same name. Then each of them outside the entry module takes its module path: `x.Model` becomes `x_Model` and `a.b.Model` becomes `a_b_Model`. If a name still collides, the separator is `$` (`a$b$Model`), which no Shiki name contains.
 
 [Integration tests](../crates/shiki-cli/tests/javascript.rs) compare interpreter output and diagnostics, decode linked Unicode source maps with Node, exercise callbacks and promised arguments and run a strict TypeScript consumer after offline installation from an npm tarball. With Node 24.2+, npm and `tsc` on PATH, run `cargo test --locked --test javascript -- --include-ignored`.

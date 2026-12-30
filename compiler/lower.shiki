@@ -12939,6 +12939,20 @@ fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem
   Ok(jobs)
 }
 
+// The functions that an ESM can run: `main` and the public functions of the
+// entry module. JavaScript cannot choose an instance of a generic one (#1176).
+pub fn export_jobs(p: hir.Package) -> mono.Queue {
+  let mut jobs = mono.empty()
+  for i in 0..<p.roots {
+    let f = p.functions[i]
+    if f.decl.file != 0 || hir.is_ghost(f.function) || !f.generics.is_empty() || f.row.tail.is_some() { continue }
+    if f.visibility == ast.Visibility.Public || f.name == "main" || f.name == "@::main" {
+      jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] })
+    }
+  }
+  jobs
+}
+
 pub fn test_jobs(p: hir.Package, names: Array[String]) -> mono.Queue {
   let mut jobs = mono.empty()
   for i in 0..<p.roots {
@@ -12953,9 +12967,10 @@ pub fn test_jobs(p: hir.Package, names: Array[String]) -> mono.Queue {
 // Follow the same static calls, closures and trait selections as the final
 // lowering. No speculative IR is verified, serialized or executed.
 pub fn codec_requests(c: infer.Checked, action: String, tests: Array[String]) -> Result[Array[(String, String, types.Ty)], Problem] {
-  let mut p = selected_package(c, features.native(), [])?
+  let mut p = if action == "js" { hir.selected(c, features.js_codecs())? } else { selected_package(c, features.native(), [])? }
   let plan = async_sm.plan(p)
   let roots = match action {
+    "js" => export_jobs(p),
     "test" => test_jobs(p, tests),
     "bench" => root_jobs(p, None)?,
     _ => root_jobs(p, Some("main"))?,
@@ -12981,12 +12996,16 @@ pub fn native_with_codecs(c: infer.Checked, files: Array[(String, String)], entr
 }
 
 pub fn codec_package(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[hir.Package, Problem] {
-  let p = selected_package(c, features.native(), files)?
+  Ok(with_entries(selected_package(c, features.native(), files)?, entries))
+}
+
+// `p` with the generated codec functions by the keys that `invoke` looks up.
+pub fn with_entries(p: hir.Package, entries: Map[String, String]) -> hir.Package {
   let mut names = p.by_name
   for (key, name) in entries.iter() {
     if let Some(index) = p.by_name.get(name) { names = names.insert(key, index) }
   }
-  Ok(hir.Package { by_name: names, ..p })
+  hir.Package { by_name: names, ..p }
 }
 
 // A problem inside the prelude (or a bundled std module dropping a WIT

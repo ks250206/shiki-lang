@@ -2627,6 +2627,25 @@ fn report_with_sources(sources: &[(String, String)], d: Diagnostic, json: bool) 
     }
 }
 
+/// Report a problem that does not stop the build.
+#[cfg(not(target_family = "wasm"))]
+fn warn_with_sources(sources: &[(String, String)], d: Diagnostic, json: bool) {
+    let (path, source) = sources
+        .get(d.span.file)
+        .map_or(("<unknown>", ""), |(path, source)| (path, source));
+    let lines = Lines::new(source);
+    if json {
+        let mut value = located_json_in(path, &lines, &d);
+        value["severity"] = json!("warning");
+        if !json_capture::push_diagnostic(value.clone()) {
+            eprintln!("{value}");
+        }
+    } else {
+        let text = located_text_in(path, &lines, &d);
+        eprint!("{}", text.replacen(": error[", ": warning[", 1));
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn guard_watch_project(cmd: &str, project: &Project, json: bool) -> Option<ExitCode> {
     let entry_path = project.entry.display().to_string();
@@ -4674,6 +4693,7 @@ fn execute(
                 mode,
                 json,
                 name.as_deref(),
+                &|d| warn_with_sources(sources, located(d), json),
             )
             .map(ExitCode::from)
             .map_err(|d| standard_caller(&program, sources, located(d)));

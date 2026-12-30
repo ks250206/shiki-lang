@@ -119,6 +119,13 @@ pub fn js() -> Features {
   Features { host: Host { routes: true, ..own.host }, ..own }
 }
 
+// JS for a package that only Stage 2 compiles (ADR 0410). Generated Shiki code
+// replaces its codecs, because the host runtime cannot take the package over.
+pub fn js_codecs() -> Features {
+  let chosen = js()
+  Features { language: Language { codecs: true, ..chosen.language }, ..chosen }
+}
+
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`
 // of main.shiki. The empty name selects nothing, and any other name that is
 // not a language feature gives None.

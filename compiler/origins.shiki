@@ -96,7 +96,7 @@ pub fn problem(o: Origins, d: resolve.Problem) -> resolve.Problem {
   resolve.Problem { at: relocate(d.at), related: d.related.map(relocate), ..d }
 }
 
-fn span(o: Origins, at: ir.Span) -> ir.Span {
+pub fn span(o: Origins, at: ir.Span) -> ir.Span {
   let file = home(o, at.file)
   if ir.is_synthetic(at) {
     return ir.Span { file, ..at }
