@@ -2,6 +2,11 @@
 
 Accepted for Phase 11.3, compiler 0.9.0 ([#564](https://github.com/ks250206/shiki-lang/issues/564), [#558](https://github.com/ks250206/shiki-lang/issues/558)).
 
+> **Renamed (2026-12-30).** shiki-ext/matlib became a standalone package and
+> is now [zairyo](https://github.com/ks250206/zairyo). In new code, replace
+> `matlib` below with `zairyo` and add the package as a Git dependency. The
+> rest of this record keeps the names used when it was accepted.
+
 ## Decision
 
 Keep reusable algorithms and representations in Shiki. Maintain materials
