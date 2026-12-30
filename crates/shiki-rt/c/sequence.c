@@ -7,7 +7,8 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_PACK_INT, SEQ_PACK_REAL, SEQ_UNPACK_INT, SEQ_UNPACK_REAL,
        SEQ_IS_MATCH, SEQ_FIND, SEQ_FIND_ALL, SEQ_REPLACE_ALL, SEQ_CRC32,
        SEQ_MATMUL, SEQ_QR, SEQ_TRIDIAGONAL, SEQ_ROTATE, SEQ_LU, SEQ_SUBSTITUTE,
-       SEQ_FFT_AXES, SEQ_FFT_REAL, SEQ_REAL_PARTS };
+       SEQ_FFT_AXES, SEQ_FFT_REAL, SEQ_REAL_PARTS,
+       SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -297,6 +298,35 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   return 1;
 }
 
+/* The nodes of a hashed WgTree between two keys: a slice of its ordered index,
+   found by two binary searches. */
+static int seq_tree_range(Frame *f, const Site *s, Slot root, Slot lo, Slot hi, int inclusive) {
+  if (!hashed(root)) return 0;
+  if (root.word && !seq_index(f->counts, root)) return -1;
+  size_t at[2] = {0, root.word ? root.u.len : 0};
+  const Rank *order = root.word ? tree_order(root) : NULL;
+  size_t n = at[1];
+  for (int k = 0; k < 2; ++k) {
+    // The first rank not before `lo`, then from there the first one past `hi`.
+    size_t l = at[0], r = n;
+    while (l < r) {
+      size_t mid = l + (r - l) / 2;
+      Slot key = ordered_field(root, order[mid], 0), bound = k ? hi : lo;
+      int64_t cmp;
+      if (key.kind == INTEGER && bound.kind == INTEGER)
+        cmp = (key.word > bound.word) - (key.word < bound.word);
+      else if (!value_compare(f->counts, key, bound, 1, &cmp)) return -1;
+      if (cmp < 0 || (k && inclusive && !cmp)) l = mid + 1;
+      else r = mid;
+    }
+    at[k] = l;
+  }
+  size_t len = at[1] - at[0];
+  f->slots[s->dst] = retain(f, (Slot){.kind = VARIANT, .word = len != 0, .owner = root.owner,
+                                      .ptr = order ? order + at[0] : NULL, .u.len = len});
+  return 1;
+}
+
 static Storage seq_layout(Slot v) {
   if (v.kind == BYTE_ARRAY) return int_lanes;
   return pair_storage(v) ? complex_lanes : simd_layout(v);
@@ -418,7 +448,13 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   return 1;
 }
 
-#if !defined(SHIKI_NO_SPLIT) || !defined(SHIKI_NO_REPLACE)
+#if defined(SHIKI_NO_SPLIT) && defined(SHIKI_NO_SPLITN)
+#define SEQ_NO_SPLIT
+#endif
+#if defined(SHIKI_NO_REPLACE) && defined(SHIKI_NO_REPLACEN)
+#define SEQ_NO_REPLACE
+#endif
+#if !defined(SEQ_NO_SPLIT) || !defined(SEQ_NO_REPLACE)
 // Valid UTF-8 needles can start only at scalar boundaries. The empty
 // needle visits every boundary, including both ends and the sole one of "".
 static size_t seq_match(Slot text, Slot sep, size_t *cursor) {
@@ -442,19 +478,32 @@ static size_t seq_match(Slot text, Slot sep, size_t *cursor) {
   return SIZE_MAX;
 }
 
-static size_t seq_matches(Slot text, Slot sep) {
-  if (!sep.u.len) return scalars(text.ptr, text.u.len) + 1;
+// The matches, but at most `limit`: the search ends at the last one.
+static size_t seq_matches(Slot text, Slot sep, size_t limit) {
+  if (!sep.u.len && limit == SIZE_MAX) return scalars(text.ptr, text.u.len) + 1;
   size_t cursor = 0, count = 0;
-  while (seq_match(text, sep, &cursor) != SIZE_MAX) ++count;
+  while (count < limit && seq_match(text, sep, &cursor) != SIZE_MAX) ++count;
   return count;
+}
+
+// Store `WgOk(value)`, taking over the reference to `value`.
+static int seq_ok(Frame *f, const Site *s, Slot value) {
+  Header *ok = allocate_fixed(f, 1);
+  if (!ok) { release(f, &value); return -1; }
+  ok->desc->name = "WgOk";
+  ok->fields[0] = value;
+  ok->depth = depth(value) + 1;
+  ok->len = 1;
+  f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = ok, .ptr = ok->fields, .u.len = 1};
+  return 1;
 }
 #endif
 
-#ifndef SHIKI_NO_SPLIT
-static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
+#ifndef SEQ_NO_SPLIT
+static int seq_split(Frame *f, const Site *s, Slot text, Slot sep, size_t limit, int checked) {
   Desc d;
   if (!element_desc(text, &d)) return 0;
-  size_t count = seq_matches(text, sep), cursor = 0, last = 0;
+  size_t count = seq_matches(text, sep, limit), cursor = 0, last = 0;
   Header *h = new_elements(f, d, count + 1);
   if (!h) return -1;
   View *parts = (View *)h->fields;
@@ -469,15 +518,16 @@ static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
     parts[h->len++] = (View){v.owner, v.ptr, v.u.len};
     last = end + sep.u.len;
   }
+  if (checked) return seq_ok(f, s, array_view(h));
   f->slots[s->dst] = array_view(h);
   return 1;
 }
 #endif
 
-#ifndef SHIKI_NO_REPLACE
-static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
+#ifndef SEQ_NO_REPLACE
+static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to, size_t limit) {
   enum { SEQ_TEXT_LIMIT = 16777216 };
-  size_t count = seq_matches(text, sep), cursor = 0, last = 0;
+  size_t count = seq_matches(text, sep, limit), cursor = 0, last = 0;
   size_t kept = text.u.len - count * sep.u.len;
   // Leave the precise (potentially wider than Int) diagnostic to WgFail.
   if (kept > SEQ_TEXT_LIMIT || (count && to.u.len > (SEQ_TEXT_LIMIT - kept) / count)) return 0;
@@ -503,15 +553,30 @@ static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
     if (f->counts) f->counts->copy_bytes += n;
     result = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
   }
-  Header *ok = allocate_fixed(f, 1);
-  if (!ok) { release(f, &result); return -1; }
-  ok->desc->name = "WgOk";
-  ok->fields[0] = result;
-  ok->depth = ok->len = 1;
-  f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = ok, .ptr = ok->fields, .u.len = 1};
-  return 1;
+  return seq_ok(f, s, result);
 }
 #endif
+
+/* The scalars of `text` in the opposite order, each with its own bytes. */
+static int seq_text_reverse(Frame *f, const Site *s, Slot text) {
+  size_t n = text.u.len;
+  if (n < 2) {
+    f->slots[s->dst] = retain(f, text);
+    return 1;
+  }
+  Header *h = allocate_text(f, n);
+  if (!h) return -1;
+  const unsigned char *p = text.ptr;
+  unsigned char *out = (unsigned char *)h->fields;
+  for (size_t i = 0; i < n;) {
+    size_t start = i++;
+    while (i < n && (p[i] & 0xc0) == 0x80) ++i;
+    for (size_t j = start; j < i; ++j) out[n - i + j - start] = p[j];
+  }
+  if (f->counts) f->counts->copy_bytes += n;
+  f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
+  return 1;
+}
 
 #ifndef SHIKI_NO_JOIN
 static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
@@ -1466,16 +1531,28 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   } else if (op >= SEQ_MATMUL && op <= SEQ_SUBSTITUTE) {
     ok = seq_dense(f, s, a, op);
 #endif
-#ifndef SHIKI_NO_SPLIT
+#ifndef SEQ_NO_SPLIT
   } else if (op == SEQ_SPLIT && s->n == 2 && a.kind == TEXT) {
     Slot sep = f->slots[s->ids[1]];
-    if (sep.kind == TEXT) ok = seq_split(f, s, a, sep);
+    if (sep.kind == TEXT) ok = seq_split(f, s, a, sep, SIZE_MAX, 0);
+  } else if (op == SEQ_SPLITN && s->n == 3 && a.kind == TEXT) {
+    // Zero parts, and the error of a negative count, stay with the prelude.
+    Slot parts = f->slots[s->ids[1]], sep = f->slots[s->ids[2]];
+    if (sep.kind == TEXT && parts.word > 0) ok = seq_split(f, s, a, sep, (size_t)parts.word - 1, 1);
 #endif
-#ifndef SHIKI_NO_REPLACE
+#ifndef SEQ_NO_REPLACE
   } else if (op == SEQ_REPLACE && s->n == 3 && a.kind == TEXT) {
     Slot sep = f->slots[s->ids[1]], to = f->slots[s->ids[2]];
-    if (sep.kind == TEXT && to.kind == TEXT) ok = seq_replace(f, s, a, sep, to);
+    if (sep.kind == TEXT && to.kind == TEXT) ok = seq_replace(f, s, a, sep, to, SIZE_MAX);
+  } else if (op == SEQ_REPLACEN && s->n == 4 && a.kind == TEXT) {
+    Slot sep = f->slots[s->ids[1]], to = f->slots[s->ids[2]], count = f->slots[s->ids[3]];
+    if (sep.kind == TEXT && to.kind == TEXT && count.word >= 0)
+      ok = seq_replace(f, s, a, sep, to, (size_t)count.word);
 #endif
+  } else if (op == SEQ_TEXT_REVERSE && s->n == 1 && a.kind == TEXT) {
+    ok = seq_text_reverse(f, s, a);
+  } else if (op == SEQ_TREE_RANGE && s->n == 4) {
+    ok = seq_tree_range(f, s, a, f->slots[s->ids[1]], f->slots[s->ids[2]], f->slots[s->ids[3]].word != 0);
 #ifndef SHIKI_NO_JOIN
   } else if (op == SEQ_JOIN && s->n == 2) {
     ok = seq_join(f, s, a, f->slots[s->ids[1]]);

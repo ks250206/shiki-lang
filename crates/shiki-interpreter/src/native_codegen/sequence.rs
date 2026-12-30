@@ -19,7 +19,9 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
     for (name, codes) in [
         ("JOIN", 0x1108..=0x1108),
         ("SPLIT", 0x110a..=0x110a),
+        ("SPLITN", 0x1126..=0x1126),
         ("REPLACE", 0x110b..=0x110b),
+        ("REPLACEN", 0x1127..=0x1127),
         ("FFT", 0x110c..=0x110f),
         ("SORT_BY", 0x1110..=0x1110),
         ("PAR_CALLBACK", 0x1111..=0x1112),
@@ -119,6 +121,11 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
         matches!((t, &s.result), (IrTy::Adt(id, args), IrTy::Array(e))
             if p.adts[id.0].item.name == format!("{module}::WgTree") && args.get(i) == Some(&**e))
     };
+    // `WgOr[T]`, whose failures the portable body words.
+    let checked = |t: &IrTy| {
+        matches!(&s.result, IrTy::Adt(id, args)
+            if p.adts[id.0].item.name == format!("{module}::WgOr") && args.as_slice() == [t.clone()])
+    };
     let op = match (name, params.as_slice()) {
         ("array_sorted", [IrTy::Array(_)]) if *params[0] == s.result => 1,
         ("sort_keyed", [IrTy::Array(_), IrTy::Array(_)]) if *params[0] == s.result => 2,
@@ -147,9 +154,7 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
             10
         }
         ("string_replace", [IrTy::String, IrTy::String, IrTy::String])
-            if matches!(&s.result, IrTy::Adt(id, args)
-                if p.adts[id.0].item.name == format!("{module}::WgOr")
-                    && args.as_slice() == [IrTy::String]) =>
+            if checked(&IrTy::String) =>
         {
             11
         }
@@ -171,6 +176,26 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
                 18
             }
         }
+        ("tree_range", [t, lo, hi, IrTy::Bool])
+            if lo == hi
+                && **t == s.result
+                && matches!(*t, IrTy::Adt(id, args)
+                    if p.adts[id.0].item.name == format!("{module}::WgTree")
+                        && args.first() == Some(*lo)) =>
+        {
+            37
+        }
+        ("string_splitn", [IrTy::String, IrTy::Int, IrTy::String])
+            if checked(&IrTy::Array(Box::new(IrTy::String))) =>
+        {
+            38
+        }
+        ("string_replacen", [IrTy::String, IrTy::String, IrTy::String, IrTy::Int])
+            if checked(&IrTy::String) =>
+        {
+            39
+        }
+        ("string_reverse", [IrTy::String]) if s.result == IrTy::String => 40,
         _ => return None,
     };
     Some(0x1100 + op)

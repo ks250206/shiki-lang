@@ -1,0 +1,89 @@
+// #1120 and #1121: the bounded forms give what a full scan gave.
+
+@derive(Eq, Hash)
+struct Point { x: Int, y: Int }
+
+fn show[K, V](label: String, m: Map[K, V], lo: K, hi: K) effects { Console } {
+  println((label, m.range(lo, hi).collect(), m.range_inclusive(lo, hi).collect()))
+}
+
+fn ranges() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  show("empty", m, 0, 5)
+  // Not in key order, and past the size where Native indexes by radix.
+  for i in 0..<200 { m = m.insert(i * 73 % 200 * 2, i) }
+  show("middle", m, 31, 40)
+  show("first", m, -100, 3)
+  show("last", m, 393, 1000)
+  show("ends", m, 398, 398)
+  show("between keys", m, 41, 41)
+  show("before", m, -9, -1)
+  show("after", m, 500, 600)
+  show("reversed", m, 40, 30)
+  println((m.range(Int.MIN, Int.MAX).count(), m.range_inclusive(Int.MIN, Int.MAX).count(), m.range(0, 400).collect() == m.entries().collect()))
+  // A range is a snapshot, and an edit after it moves the bounds.
+  let old = m.range(10, 16)
+  let kept = m
+  m = m.remove(12).insert(13, -1).insert(10, -2)
+  println((old.collect(), m.range(10, 16).collect(), kept.range(10, 16).collect()))
+  println((m.range(0, 100).rev().take(3).collect(), m.range(0, 100).skip(48).collect(), m.range(0, 9).map(fn(e: (Int, Int)) { e.0 }).sum()))
+  // Mapped values are an ordinary tree without an index.
+  let mapped = m.map_values(fn(v: Int) { v * 10 })
+  println((mapped.range(10, 16).collect(), mapped.range_inclusive(396, 398).collect()))
+  let mut total = 0
+  for (k, v) in m.range_inclusive(20, 24) { total += k * v }
+  println(total)
+}
+
+fn keys() effects { Console } {
+  let mut s: Set[String] = Set.new()
+  for w in ["pear", "apple", "fig", "雪", "", "figs", "Zoo"] { s = s.insert(w) }
+  println((s.range("", "fig").collect(), s.range_inclusive("fig", "figs").collect(), s.range("g", "雪").collect(), s.range_inclusive("g", "雪").collect()))
+  let mut p: Map[Point, String] = Map.new()
+  for x in 0..<4 {
+    for y in 0..<4 { p = p.insert(Point { x, y }, format("{}{}", x, y)) }
+  }
+  println(p.range(Point { x: 1, y: 2 }, Point { x: 2, y: 1 }).map(fn(e: (Point, String)) { e.1 }).collect())
+  println(p.range_inclusive(Point { x: 1, y: 2 }, Point { x: 2, y: 1 }).map(fn(e: (Point, String)) { e.1 }).collect())
+  let mut t: Set[(Int, String)] = Set.new()
+  for i in 0..<9 { t = t.insert((i % 3, i.to_string())) }
+  println((t.range((0, "6"), (2, "")).collect(), t.range_inclusive((2, "2"), (2, "5")).collect()))
+}
+
+// Structural keys with arrays, enums, options and signed zeros inside, and one
+// that is longer than the part of a key that is hashed.
+@derive(Eq, Hash)
+enum Tag { Bare, One(Int), Many(Array[String]) }
+
+@derive(Eq, Hash)
+struct Wide { items: Array[Int], tag: Tag }
+
+fn wide(last: Int, tag: Tag) -> Wide { Wide { items: (0..<100).map(fn(k: Int) { if k == 99 { last } else { k } }).collect(), tag } }
+
+fn structural() effects { Console } {
+  let mut w: Map[Wide, Int] = Map.new()
+  for i in 0..<40 { w = w.insert(wide(i % 20, if i % 2 == 0 { Tag.One(i % 20) } else { Tag.Many(["a", (i % 20).to_string()]) }), i) }
+  println((w.len(), w.get(wide(19, Tag.Many(["a", "19"]))), w.get(wide(19, Tag.Bare)), w.get(wide(18, Tag.One(18)))))
+  println(w.range_inclusive(wide(3, Tag.Bare), wide(5, Tag.Many(["b"]))).map(fn(e: (Wide, Int)) { e.1 }).collect())
+  let mut t: Map[(Int, Int, Int), Int] = Map.new()
+  for i in 0..<300 { t = t.insert((i % 5 - 2, i % 7 - 3, i % 3 - 1), i) }
+  println((t.len(), t.get((-2, -3, -1)), t.get((2, 3, 1)), t.get((3, 0, 0)), t.range((0, 0, 0), (0, 1, 0)).collect()))
+}
+
+fn text() effects { Console } {
+  for (s, sep) in [("a,b,c", ","), ("a,b,c", ""), ("", ""), ("", ","), (",", ","), ("雪月雪花雪", "雪"), ("é😀z", ""), ("aaaa", "aa"), ("abc", "abcd")] {
+    for n in 0..=5 { println((s, sep, n, s.splitn(n, sep), s.replacen(sep, "<>", n), s.replacen(sep, "", n))) }
+    println((s.splitn(Int.MAX, sep) == s.split(sep), s.replacen(sep, "-", Int.MAX) == s.replace(sep, "-")))
+  }
+  for s in ["", "a", "ab", "é", "aé😀z雪", "e\u{301}x", "\r\n\t", "ab".repeat(40)] { println((s.reverse(), s.reverse().reverse() == s)) }
+  for s in ["Hello, WORLD [`{@}] 123", "aZ".repeat(20), "ÀÉß straße ŉ Ǆ", "ΑΣ ΑΣΑ Σ ΑΣ.", "İSTANBUL ı", "abcdefgHIJKLMNOPé QRSTUVWX yz", "雪Aa😀Zz", "", "\u{7f}\u{80}@[`{"] {
+    println((s.to_lower(), s.to_upper(), s.eq_ignore_case(s.to_upper())))
+  }
+}
+
+fn main() effects { Console } {
+  ranges()
+  keys()
+  structural()
+  text()
+}

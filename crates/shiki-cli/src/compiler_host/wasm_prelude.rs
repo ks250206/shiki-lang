@@ -2,6 +2,13 @@
 //! Only the compiler's own definitions are candidates for removal. The
 //! ordinary checker and emitter still decide whether the attempt succeeds.
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+/// Faster forms of functions that the sealed Wasm prelude also defines
+/// (#1120, #1121). Each has the result of the definition it replaces, so an
+/// attempt with the original text stays correct. They follow the library: the
+/// offsets of its own definitions do not move.
+const FASTER: &str = include_str!("wasm_prelude.shiki");
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -155,15 +162,9 @@ fn root(name: &str, used: &HashSet<&str>) -> bool {
         })
 }
 
-pub(super) fn select(library: &str, sources: &[&str]) -> Option<String> {
-    // Exercise the original retry as an independent test oracle. A forced
-    // retry can neither read nor populate the graph or module caches.
-    if crate::incremental::disabled()
-        && std::env::var("SHIKI_TEST_WASM_FULL_PRELUDE").as_deref() == Ok("1")
-    {
-        return None;
-    }
-    let used: HashSet<_> = sources.iter().flat_map(|s| words(s)).collect();
+/// The functions of `library` with the text of each, or `None` for a text
+/// that does not lex, is not balanced, or defines a function twice.
+fn definitions(library: &str) -> Option<HashMap<&str, Range<usize>>> {
     // A generated width can start immediately after another function's
     // closing brace. Use token spans, including an optional pub, so a
     // comment, literal or anonymous fn cannot split a definition.
@@ -214,6 +215,40 @@ pub(super) fn select(library: &str, sources: &[&str]) -> Option<String> {
     if depth != 0 || current.is_some() {
         return None;
     }
+    Some(functions)
+}
+
+pub(super) fn select(library: &str, sources: &[&str]) -> Option<String> {
+    // Exercise the original retry as an independent test oracle. A forced
+    // retry can neither read nor populate the graph or module caches.
+    if crate::incremental::disabled()
+        && std::env::var("SHIKI_TEST_WASM_FULL_PRELUDE").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let used: HashSet<_> = sources.iter().flat_map(|s| words(s)).collect();
+    let mut functions: HashMap<_, _> = definitions(library)?
+        .into_iter()
+        .map(|(name, range)| (name, (library, range)))
+        .collect();
+    let mut text = library.as_bytes().to_vec();
+    let mut blank = |range: Range<usize>| {
+        for byte in &mut text[range] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    // Only a function that this library defines has callers that expect it, and
+    // only a library with the range methods has the helper of `tree_between`.
+    let ranges = functions.contains_key("tree_range");
+    for (name, range) in definitions(FASTER)? {
+        if (name != "tree_between" || ranges)
+            && let Some(slower) = functions.get_mut(name)
+        {
+            blank(std::mem::replace(slower, (FASTER, range)).1);
+        }
+    }
     // References in retained bodies are by full identifier. Include words
     // in comments and literals as well, so interpolation cannot hide an edge.
     let mut todo: Vec<_> = functions
@@ -221,18 +256,24 @@ pub(super) fn select(library: &str, sources: &[&str]) -> Option<String> {
         .copied()
         .filter(|name| root(name, &used))
         .collect();
+    let mut added = Vec::new();
     while let Some(name) = todo.pop() {
-        if let Some(range) = functions.remove(name) {
-            todo.extend(words(&library[range]).filter(|word| functions.contains_key(word)));
-        }
-    }
-    let mut text = library.as_bytes().to_vec();
-    for range in functions.into_values() {
-        for byte in &mut text[range] {
-            if *byte != b'\n' {
-                *byte = b' ';
+        if let Some((source, range)) = functions.remove(name) {
+            todo.extend(words(&source[range.clone()]).filter(|word| functions.contains_key(word)));
+            if source == FASTER {
+                added.push(range);
             }
         }
+    }
+    for (source, range) in functions.into_values() {
+        if source != FASTER {
+            blank(range);
+        }
+    }
+    added.sort_by_key(|range| range.start);
+    for range in added {
+        text.push(b'\n');
+        text.extend_from_slice(FASTER[range].as_bytes());
     }
     String::from_utf8(text).ok()
 }
@@ -348,5 +389,69 @@ mod tests {
         assert_eq!(selected.lines().count(), lib.lines().count());
         assert_eq!(select(lib, &["xs.join(\",\")"]).unwrap(), selected);
         assert!(select("fn a() {}\nfn a() {}", &[]).is_none());
+    }
+
+    // An override the prelude no longer defines would never be linked, and
+    // one that calls a missing helper would turn every attempt into the retry.
+    #[test]
+    fn faster_forms_replace_functions_of_the_sealed_prelude() {
+        let collections = include_str!("../../../../compiler/compute_collections.shiki");
+        let prelude = include_str!("../../../../compiler/compute_prelude.shiki");
+        let shared = include_str!("../../../shiki-interpreter/src/ir/prelude.shiki");
+        let basic = include_str!("../../../shiki-interpreter/src/ir/basic.shiki");
+        let mut known = HashSet::new();
+        for name in definitions(FASTER).unwrap().into_keys() {
+            let head = format!("fn {name}");
+            assert!(
+                [collections, prelude, shared].iter().any(|text| {
+                    text.match_indices(&head)
+                        .any(|(at, _)| matches!(text.as_bytes()[at + head.len()], b'(' | b'['))
+                }),
+                "{name}"
+            );
+            known.insert(name);
+        }
+        assert_eq!(
+            known,
+            HashSet::from(["tree_between", "string_splitn", "string_reverse"])
+        );
+        assert!(
+            basic.contains("fn tree_range[K, V](t: WgTree[K, V], lo: K, hi: K, inclusive: Bool)")
+        );
+    }
+
+    #[test]
+    fn a_faster_form_moves_no_offset_and_brings_its_helpers() {
+        let library = "fn count_error() {}\npub fn string_splitn() { old_helper() }\nfn old_helper() {}\nfn next_match() {}\nfn std_append() {}\nfn unused() {}\n";
+        let selected = select(library, &["s.splitn(2, sep)"]).unwrap();
+        for name in ["count_error", "next_match", "std_append"] {
+            assert_eq!(selected.find(name), library.find(name), "{name}");
+        }
+        assert!(!selected.contains("old_helper") && !selected.contains("unused"));
+        assert!(!selected.contains("string_reverse"));
+        let (kept, added) = selected.split_at(library.len());
+        assert!(!kept.contains("string_splitn"));
+        assert_eq!(added.matches("fn string_splitn").count(), 1);
+        // A program that names no replaced function gets no new text.
+        assert_eq!(select(library, &["s.trim()"]).unwrap().len(), library.len());
+    }
+
+    #[test]
+    fn a_faster_form_needs_the_original_and_its_helpers() {
+        // `between` is a name of the program, which has no range method.
+        let library = "fn map_items() {}\nfn tree_between() { map_items() }\n";
+        let program = "fn between(x: Int) -> Bool { x > 0 }\nfn main() { println(between(3)) }";
+        assert_eq!(select(library, &[program]).unwrap(), library);
+        // The prelude of a target may lack the function altogether.
+        let library = "fn map_items() {}\n";
+        let program = "fn between() {} fn splitn() {} fn reverse() {}";
+        assert_eq!(select(library, &[program]).unwrap(), library);
+        // With the range methods, their helper comes along.
+        let library = "fn map_items() {}\nfn tree_between() { slow() }\nfn slow() {}\nfn tree_range() {}\npub fn map_range() { tree_between() }\n";
+        let selected = select(library, &["m.range(1, 2)"]).unwrap();
+        let (kept, added) = selected.split_at(library.len());
+        assert!(!kept.contains("fn tree_between") && !kept.contains("slow"));
+        assert!(kept.contains("fn tree_range()"));
+        assert_eq!(added.matches("fn tree_between[").count(), 1);
     }
 }
