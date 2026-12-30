@@ -1,0 +1,40 @@
+// A heap is as deep as the items left in it, also after the deepest one left:
+// in place, from a shared heap, or from a tree (#1118).
+@derive(Eq, Ord)
+enum Deep { Leaf, More(Deep) }
+enum Wrap { Heap(BinaryHeap[(Int, Deep)]), Next(Wrap) }
+fn deep(n: Int) -> Deep {
+  let mut x = Deep.Leaf
+  for _ in 0..<n { x = Deep.More(x) }
+  x
+}
+fn wrap(h: BinaryHeap[(Int, Deep)], n: Int) -> String {
+  let mut x = Wrap.Heap(h)
+  for _ in 0..<n { x = Wrap.Next(x) }
+  match x { Wrap.Next(_) => "ok", Wrap.Heap(_) => "heap" }
+}
+// A small heap, a large one whose deepest item came first, and a large one
+// that a deep item turns into a tree.
+fn rest(k: Int, shape: Int, shared: Bool) -> BinaryHeap[(Int, Deep)] effects { Console } {
+  let mut h: BinaryHeap[(Int, Deep)] = BinaryHeap.min()
+  if shape == 1 { h = h.push((0, deep(k))) }
+  for i in 1..<(if shape == 0 { 40 } else { 300 }) { h = h.push((i, deep(i % 3))) }
+  if shape != 1 { h = h.push((0, deep(k))) }
+  if shared {
+    let left = h.pop().unwrap().1
+    println((h.len(), left.len()))
+    return left
+  }
+  h.pop().unwrap().1
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let args = await Cli.args()?
+  let n = args[0].to_int().unwrap()
+  for k in [3, 5, 7, 8, 9, 20] {
+    for shape in 0..<3 {
+      for shared in [false, true] { println((k, shape, shared, wrap(rest(k, shape, shared), n))) }
+    }
+  }
+  println(wrap(rest(2, args[1].to_int().unwrap(), false), n + 1))
+  Ok(())
+}

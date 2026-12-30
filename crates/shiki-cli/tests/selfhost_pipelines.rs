@@ -1760,3 +1760,130 @@ fn nested_fusion_has_bounded_core() {
         );
     }
 }
+
+/// Issues #1117, #1118 and #1119: `unique`, `BinaryHeap` and iterators that
+/// do not fuse run as C kernels or without a closure per element. The values,
+/// their order, the calls of the callbacks and the trap at the end stay those
+/// of the interpreter.
+fn sequence_fixture(name: &str, args: &[&str], success: bool) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sequences");
+    let src = fs::read_to_string(fixtures.join(name)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    build(dir, &src);
+    let expected = reference(dir, args);
+    assert_eq!(expected.status.success(), success, "{expected:?}");
+    assert_eq!(native(dir, args), expected, "{name}");
+    if success {
+        allocations(dir, args);
+    }
+}
+
+#[test]
+fn unique_and_permutations_match_the_interpreter() {
+    sequence_fixture("unique.shiki", &[], true);
+}
+
+#[test]
+fn heaps_match_the_interpreter() {
+    sequence_fixture("heap.shiki", &[], true);
+}
+
+#[test]
+fn iterators_across_functions_match_the_interpreter() {
+    sequence_fixture("iterator.shiki", &[], false);
+}
+
+#[test]
+fn iterator_bounds_and_directions_match_the_interpreter() {
+    sequence_fixture("bounds.shiki", &[], false);
+}
+
+/// The largest depth that still fits, and one more.
+#[test]
+fn a_heap_forgets_the_depth_of_a_popped_item() {
+    sequence_fixture("heap_depth.shiki", &["99993", "0"], true);
+    for shape in ["0", "1", "2"] {
+        sequence_fixture("heap_depth.shiki", &["99994", shape], false);
+    }
+}
+
+/// Issues #1117, #1118 and #1119: the work for one more element is small and
+/// does not grow with the number of elements.
+#[test]
+fn sequences_do_constant_work_per_element() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = ["distinct", "keyed", "shuffled", "pairs", "ints", "stages"];
+    let src = r#"
+fn total(it: Iterator[Int]) -> Int { it.fold(0, fn(a: Int, b: Int) { a + b }) }
+fn numbers(n: Int) -> Array[Int] { (0..<n).map(fn(i: Int) { (i * 7919) % 100003 }).collect() }
+fn distinct(n: Int) effects { Console } { println(numbers(n).unique().len()) }
+fn keyed(n: Int) effects { Console } {
+  println(numbers(n).unique_by_key(fn(x: Int) { x + 1 }).len())
+}
+fn shuffled(n: Int) effects { Console } {
+  let xs = numbers(n)
+  println(xs.is_permutation_of(xs.reverse()))
+}
+fn pairs(n: Int) effects { Console } {
+  let mut h: BinaryHeap[(Int, Int)] = BinaryHeap.min()
+  for x in numbers(n) { h = h.push((x % 97, x)) }
+  let mut acc = 0
+  while let Some((x, rest)) = h.pop() {
+    acc = (acc * 31 + x.1) % 1000003
+    h = rest
+  }
+  println(acc)
+}
+fn ints(n: Int) effects { Console } {
+  let mut h: BinaryHeap[Int] = BinaryHeap.max()
+  for x in numbers(n) { h = h.push(x) }
+  let mut acc = 0
+  while let Some((x, rest)) = h.pop() {
+    acc = (acc * 31 + x) % 1000003
+    h = rest
+  }
+  println(acc)
+}
+fn stages(n: Int) effects { Console } {
+  let xs = numbers(n)
+  println(total(xs.iter().filter(fn(x: Int) { x % 2 == 0 }).map(fn(x: Int) { x * 3 + 1 })))
+}
+"#;
+    build(dir, &format!("{src}{}", dispatch(&names.map(String::from))));
+    // Function frames and allocations of `n` elements.
+    let work = |name: &str, n: usize| -> [u64; 2] {
+        let out = Command::new(dir.join("p.exe"))
+            .current_dir(dir)
+            .args([name, &n.to_string()])
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        ["frame_count=", "alloc_count="].map(|key| {
+            let rest = text.split_once(key).unwrap_or_else(|| panic!("{text}")).1;
+            rest.split_whitespace().next().unwrap().parse().unwrap()
+        })
+    };
+    for (name, frames, allocs) in [
+        ("distinct", 2, 1),
+        ("keyed", 3, 1),
+        ("shuffled", 2, 1),
+        ("pairs", 8, 8),
+        ("ints", 8, 6),
+        ("stages", 5, 4),
+    ] {
+        let (small, large) = (work(name, 1000), work(name, 9000));
+        println!("{name} {small:?} {large:?}");
+        assert!(
+            large[0] <= small[0] + frames * 8000,
+            "{name}: {small:?} {large:?} frames"
+        );
+        assert!(
+            large[1] <= small[1] + allocs * 8000,
+            "{name}: {small:?} {large:?} allocations"
+        );
+    }
+}

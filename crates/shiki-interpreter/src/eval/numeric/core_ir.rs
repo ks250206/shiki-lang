@@ -340,7 +340,7 @@ fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupp
         | IrTy::String
         | IrTy::Octets
         | IrTy::StrView => Ok(()),
-        // WgIter stores its next/back closures. The word is an index in
+        // WgIter stores its stage closure. The word is an index in
         // this run's environment arena and never crosses a host boundary.
         IrTy::Function(..) => register(p, ty, span).map(|_| ()),
         IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span),

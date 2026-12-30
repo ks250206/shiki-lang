@@ -26,8 +26,9 @@ pub fn collection_prelude(trees: bool) -> String {
                     return false;
                 }
                 match rest.split(['[', '(', ' ']).next().unwrap_or("") {
-                    "WgOr" | "WgIter" | "range_of" | "array_reverse" | "array_iter"
-                    | "iter_from" | "iter_pull" | "iter_map" | "iter_collect" => true,
+                    "WgOr" | "WgIter" | "WgState" | "WgStep" | "range_of" | "array_reverse"
+                    | "array_iter" | "int_min" | "iter_from" | "iter_pull" | "iter_map"
+                    | "iter_collect" => true,
                     "WgTree"
                     | "WgMap"
                     | "WgSet"

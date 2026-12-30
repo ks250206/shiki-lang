@@ -1701,7 +1701,7 @@ impl Value {
                 }
                 f.write_str("}")
             }
-            // The Core prelude's iterator holds two closures.
+            // The Core prelude's iterator holds a closure and its position.
             Self::Record(name, ..)
                 if matches!(
                     name.as_ref(),

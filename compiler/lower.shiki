@@ -6611,10 +6611,8 @@ pub const FORMAT_PRELUDE: String = r"""
   }
 
 pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
-  match it.back {
-    Some(_) => iter_rev(it),
-    None => WgIter { next: fn() { iter_pull(array_iter(array_reverse(closing_collect(it)))) }, bound: it.bound, back: None },
-  }
+  if it.back > 0 { return iter_rev(it) }
+  WgIter { bound: it.bound, ..iter_rest(fn() { iter_pull(array_iter(array_reverse(closing_collect(it)))) }) }
 }
 
   fn closing_collect[T](it: WgIter[T]) -> Array[T] {

@@ -8,7 +8,9 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_IS_MATCH, SEQ_FIND, SEQ_FIND_ALL, SEQ_REPLACE_ALL, SEQ_CRC32,
        SEQ_MATMUL, SEQ_QR, SEQ_TRIDIAGONAL, SEQ_ROTATE, SEQ_LU, SEQ_SUBSTITUTE,
        SEQ_FFT_AXES, SEQ_FFT_REAL, SEQ_REAL_PARTS,
-       SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE };
+       SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE,
+       SEQ_UNIQUE, SEQ_UNIQUE_KEYED, SEQ_PERMUTATION,
+       SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -164,9 +166,9 @@ static Header *seq_rows(Frame *f, Slot xs, const SeqKey *order, size_t n) {
   return h;
 }
 
-// Consume the order workspace on every path, including failed allocation.
-static int seq_permute(Frame *f, const Site *s, Slot xs, SeqKey *order, SeqKey *block) {
-  size_t n = xs.u.len;
+// The `n` elements of `xs` that `order` names. Consume the order workspace
+// on every path, including failed allocation.
+static int seq_permute(Frame *f, const Site *s, Slot xs, SeqKey *order, size_t n, SeqKey *block) {
   Header *h = NULL;
   if (n && !order) goto done;
   if (compact(storage(xs.owner))) {
@@ -176,7 +178,14 @@ static int seq_permute(Frame *f, const Site *s, Slot xs, SeqKey *order, SeqKey *
     f->slots[s->dst] = array_view(h);
     return 1;
   }
-  if (n && logical_field(xs, 0).kind == INTEGER) {
+  if (pair_storage(xs) || storage(xs.owner) == f32_lanes) {
+    size_t width = lane_width(xs);
+    h = simd_packed(f, n, width, storage(xs.owner));
+    if (!h) goto done;
+    if (pair_storage(xs)) h->depth = 2;
+    for (size_t i = 0; i < n; ++i)
+      memcpy((char *)h->fields + i * width, (const char *)xs.ptr + order[i].at * width, width);
+  } else if (n && logical_field(xs, 0).kind == INTEGER) {
     int64_t *out = seq_words(f, &h, n);
     if (!out) goto done;
     for (size_t i = 0; i < n; ++i) out[i] = array_item(xs, order[i].at).word;
@@ -203,8 +212,266 @@ done:
 static int seq_sort(Frame *f, const Site *s, Slot xs, Slot keys) {
   SeqKey *block = NULL;
   SeqKey *order = xs.u.len ? seq_order(f->counts, keys, xs.u.len, &block) : NULL;
-  return seq_permute(f, s, xs, order, block);
+  return seq_permute(f, s, xs, order, xs.u.len, block);
 }
+
+static int seq_items(Slot v) { return (v.kind == ARRAY || v.kind == BYTE_ARRAY) && v.owner; }
+
+#ifndef SHIKI_NO_DISTINCT
+/* Groups of items that are equal under `==` (#1117). That is not the order of
+   Map keys: both zeros are one value, and a NaN at any depth equals nothing.
+   `at` is the first item of the group in the array it was entered from. `n` is
+   0 for a free bucket, else one more than the occurrences left. */
+typedef struct { uint64_t hash; size_t at, n; } SeqGroup;
+typedef struct { SeqGroup *groups; size_t mask, used; SeqGroup first[32]; } SeqGroups;
+
+/* The hash of an item, or 0 if the item differs from itself. */
+static int seq_hash(Counts *counts, Slot v, uint64_t *hash) {
+  if (v.kind != INTEGER && v.kind != TEXT) {
+    // This also prepares nested collections, as in hash_structural_key.
+    int64_t differs;
+    if (!value_compare(counts, v, v, 0, &differs)) return 0;
+    if (differs) { *hash = 0; return 1; }
+  }
+  size_t budget = 64;
+  *hash = slot_hash(v, &budget, NULL, 1);
+  if (!*hash) *hash = 1;
+  return 1;
+}
+
+/* The group of `v`, or the free bucket for it. NULL if out of memory. */
+static SeqGroup *seq_group(Counts *counts, SeqGroups *t, Slot items, Slot v, uint64_t hash) {
+  for (size_t i = hash & t->mask;; i = (i + 1) & t->mask) {
+    SeqGroup *g = t->groups + i;
+    if (!g->n) return g;
+    if (g->hash != hash) continue;
+    Slot item = logical_field(items, g->at);
+    int64_t differs = item.word != v.word;
+    if (v.kind != INTEGER && !value_compare(counts, item, v, 0, &differs)) return NULL;
+    if (!differs) return g;
+  }
+}
+
+static int seq_enter(Counts *counts, SeqGroups *t, SeqGroup *g, uint64_t hash, size_t at) {
+  *g = (SeqGroup){hash, at, 2};
+  if (2 * ++t->used <= t->mask) return 1;
+  size_t mask = 4 * t->mask + 3;
+  if (mask > SIZE_MAX / sizeof *g - 1) return 0;
+  SeqGroup *next = rt_calloc(counts, mask + 1, sizeof *next);
+  if (!next) return 0;
+  for (size_t i = 0; i <= t->mask; ++i) {
+    if (!t->groups[i].n) continue;
+    size_t j = t->groups[i].hash & mask;
+    while (next[j].n) j = (j + 1) & mask;
+    next[j] = t->groups[i];
+  }
+  if (t->groups != t->first) free(t->groups);
+  t->groups = next;
+  t->mask = mask;
+  return 1;
+}
+
+/* The items of `xs` whose key equals no earlier key, in their order. */
+static int seq_unique(Frame *f, const Site *s, Slot xs, Slot keys) {
+  size_t n = xs.u.len, kept = 0;
+  if (n > SIZE_MAX / sizeof(SeqKey)) return -1;
+  SeqKey *order = n > 1 ? rt_malloc(f->counts, n * sizeof *order) : NULL;
+  SeqGroups t = {.mask = sizeof t.first / sizeof *t.first - 1};
+  t.groups = t.first;
+  int ok = n < 2 || order;
+  for (size_t i = 0; ok && order && i < n; ++i) {
+    Slot v = logical_field(keys, i);
+    uint64_t hash;
+    ok = seq_hash(f->counts, v, &hash);
+    if (ok && hash) {
+      SeqGroup *g = seq_group(f->counts, &t, keys, v, hash);
+      if (g && g->n) continue;
+      ok = g && seq_enter(f->counts, &t, g, hash, i);
+    }
+    order[kept++].at = i;
+  }
+  if (t.groups != t.first) free(t.groups);
+  if (ok && order && kept < n) return seq_permute(f, s, xs, order, kept, order);
+  free(order);
+  if (ok) f->slots[s->dst] = retain(f, xs);
+  return ok ? 1 : -1;
+}
+
+/* Whether equal items pair off. A NaN has no partner on either side. */
+static int seq_permutation(Frame *f, const Site *s, Slot xs, Slot ys) {
+  size_t n = xs.u.len;
+  int same = n == ys.u.len, ok = 1;
+  SeqGroups t = {.mask = sizeof t.first / sizeof *t.first - 1};
+  t.groups = t.first;
+  for (int side = 0; side < 2; ++side) {
+    for (size_t i = 0; ok && same && i < n; ++i) {
+      Slot v = logical_field(side ? xs : ys, i);
+      uint64_t hash;
+      ok = seq_hash(f->counts, v, &hash);
+      same = ok && hash;
+      if (!same) break;
+      SeqGroup *g = seq_group(f->counts, &t, ys, v, hash);
+      if (!g) ok = 0;
+      else if (side) same = g->n > 1 && g->n--;
+      else if (g->n) ++g->n;
+      else ok = seq_enter(f->counts, &t, g, hash, i);
+    }
+  }
+  if (t.groups != t.first) free(t.groups);
+  if (ok) simd_scalar(f, s, BOOLEAN, same);
+  return ok ? 1 : -1;
+}
+#endif
+
+#ifndef SHIKI_NO_HEAP
+/* The items of a WgKeyHeap (#1118). They move as whole elements of the
+   buffer, so their references need no counting. */
+typedef struct {
+  Counts *counts;
+  Slot items, moved; /* `moved` is the one item outside of the buffer. */
+  size_t width;
+  int64_t direction;
+  int counted;
+  union { Slot slot; unsigned char bytes[SHIKI_LAYOUT_MAX_ROW]; } hole;
+} SeqHeap;
+
+static int heap_open(SeqHeap *h, Frame *f, Slot xs, int64_t direction) {
+  Header *own = xs.owner;
+  if (!direction || xs.kind != ARRAY || xs.borrowed || !unique(own) || xs.ptr != own->fields ||
+      nullable_words(xs) || text_options(xs) || text_selection(xs) ||
+      lane_width(xs) > sizeof h->hole) return 0;
+  /* Only a buffer with references counts its items in the header. */
+  h->counted = compact(storage(own)) || lane_width(xs) == sizeof(Slot);
+  if (own->layout != PAYLOAD_SEPARATE && (h->counted || own->layout != PAYLOAD_BYTES)) return 0;
+  if (h->counted && own->len != xs.u.len) return 0;
+  h->counts = f->counts;
+  h->items = h->moved = xs;
+  h->moved.ptr = &h->hole;
+  h->moved.u.len = 1;
+  h->width = lane_width(xs);
+  h->direction = direction;
+  return 1;
+}
+
+static void *heap_at(SeqHeap *h, size_t i) { return (char *)h->items.owner->fields + i * h->width; }
+
+/* Whether item `i` of `xs` leaves after item `j` of `ys`; -1 if out of memory. */
+static int heap_after(SeqHeap *h, Slot xs, size_t i, Slot ys, size_t j) {
+  const Desc *d = xs.owner->desc;
+  int64_t cmp = 0;
+  if (storage(xs.owner) == int_lanes) {
+    int64_t x = ((const int64_t *)xs.ptr)[i], y = ((const int64_t *)ys.ptr)[j];
+    return h->direction > 0 ? x > y : x < y;
+  }
+  if (storage(xs.owner) == ROWS && !enum_rows(d)) {
+    Slot x = array_item(xs, i), y = array_item(ys, j);
+    for (size_t k = 0; !cmp && k < d->arity; ++k) {
+      if (d->kinds[k] == INTEGER) {
+        int64_t v, w;
+        memcpy(&v, (const char *)x.ptr + 8 * k, sizeof v);
+        memcpy(&w, (const char *)y.ptr + 8 * k, sizeof w);
+        cmp = (v > w) - (v < w);
+      } else if (!value_compare(h->counts, project(x, k), project(y, k), 1, &cmp)) return -1;
+    }
+  } else if (!value_compare(h->counts, logical_field(xs, i), logical_field(ys, j), 1, &cmp)) return -1;
+  return h->direction > 0 ? cmp > 0 : cmp < 0;
+}
+
+/* Fill the free place `i` with `moved`, or with the parents that leave after
+   it. The buffer is whole again even if a comparison runs out of memory. */
+static int heap_place(SeqHeap *h, size_t i) {
+  int after = 0;
+  while (i) {
+    size_t parent = (i - 1) / 2;
+    after = heap_after(h, h->items, parent, h->moved, 0);
+    if (after <= 0) break;
+    memcpy(heap_at(h, i), heap_at(h, parent), h->width);
+    i = parent;
+  }
+  memcpy(heap_at(h, i), &h->hole, h->width);
+  return after < 0 ? -1 : 1;
+}
+
+static int heap_rise(Frame *f, const Site *s, SeqHeap *h) {
+  size_t last = h->items.u.len - 1;
+  /* The known depth of a prefix does not survive a move (update_array_depth). */
+  if (h->counted) buffer(h->items.owner)->text_len = buffer(h->items.owner)->ascii_prefix = 0;
+  memcpy(&h->hole, heap_at(h, last), h->width);
+  int ok = heap_place(h, last);
+  if (ok > 0) f->slots[s->dst] = take(&f->slots[s->ids[0]]);
+  return ok;
+}
+
+/* The last item fills the place of the first. It mostly belongs near a leaf:
+   go down along the first child to leave, which takes one comparison for
+   each level, and place it from there. */
+static int heap_sink(Frame *f, const Site *s, SeqHeap *h) {
+  Header *own = h->items.owner;
+  size_t n = h->items.u.len - 1, i = 0;
+  int ok = 1;
+  U popped = h->counted ? child_depth(own, 0) + 1 : 0;
+  if (compact(storage(own))) drop_row(f, own, 0);
+  else if (h->counted) release(f, &own->fields[0]);
+  memcpy(&h->hole, heap_at(h, n), h->width);
+  if (h->counted) own->len = n;
+  if (n) {
+    for (size_t child; (child = 2 * i + 1) < n; i = child) {
+      int after = child + 1 < n ? heap_after(h, h->items, child, h->items, child + 1) : 0;
+      if (after < 0) { ok = -1; break; }
+      child += (size_t)after;
+      memcpy(heap_at(h, i), heap_at(h, child), h->width);
+    }
+    if (ok > 0) ok = heap_place(h, i);
+    else memcpy(heap_at(h, i), &h->hole, h->width);
+  } else own->depth = 1;
+  if (h->counted || buffer(own)->text_len > n) buffer(own)->text_len = buffer(own)->ascii_prefix = 0;
+  if (n && popped >= own->depth && !(compact(storage(own)) && own->desc->static_depth)) update_array_depth(own);
+  size_t cap = buffer(own)->capacity;
+  if (own->layout == PAYLOAD_SEPARATE && cap > 64 && n < cap / 4) { /* As for a range, return unused memory. */
+    void *fields = rt_realloc(f->counts, own->fields, cap / 2 * h->width);
+    if (fields) {
+      own->fields = fields;
+      buffer(own)->capacity = cap / 2;
+    }
+  }
+  if (ok > 0) {
+    (void)take(&f->slots[s->ids[0]]);
+    f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = own, .ptr = own->fields, .u.len = n};
+  }
+  return ok;
+}
+
+/* The direction for a heap whose last item is new, or 0 if it needs a tree:
+   the ties of a NaN keep their order of insertion. A tree also knows the depth
+   of what is left after a deep item without a search. In a buffer the search
+   is short as long as the first item is as deep as the new one. */
+static int heap_direction(Frame *f, const Site *s, Slot xs, int64_t direction) {
+  int64_t differs = 0;
+  if (xs.u.len) {
+    Slot x = logical_field(xs, xs.u.len - 1);
+    if (x.kind != INTEGER && x.kind != TEXT && !value_compare(f->counts, x, x, 0, &differs)) return -1;
+    if (depth(x) > 8 || (xs.u.len > 64 && depth(x) > depth(logical_field(xs, 0)))) differs = 1;
+  }
+  simd_scalar(f, s, INTEGER, differs ? 0 : direction);
+  return 1;
+}
+
+/* All items in the order they would leave. */
+static int heap_sorted(Frame *f, const Site *s, Slot xs, int64_t direction) {
+  size_t n = xs.u.len;
+  if (n < 2) {
+    f->slots[s->dst] = retain(f, xs);
+    return 1;
+  }
+  SeqKey *block = NULL, *order = seq_order(f->counts, xs, n, &block);
+  for (size_t i = 0; order && direction < 0 && i < n / 2; ++i) {
+    SeqKey swap = order[i];
+    order[i] = order[n - 1 - i];
+    order[n - 1 - i] = swap;
+  }
+  return seq_permute(f, s, xs, order, n, block);
+}
+#endif
 
 static int seq_reverse(Frame *f, const Site *s, Slot xs, size_t n) {
   if (compact(storage(xs.owner))) {
@@ -1161,7 +1428,7 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
       }
       if (!checked || hi - lo <= INT64_MAX) {
         SeqKey *order = seq_radix(f->counts, src, tmp, n);
-        if (seq_permute(f, s, xs, order, block) < 0) goto oom;
+        if (seq_permute(f, s, xs, order, n, block) < 0) goto oom;
         return 0;
       }
     }
@@ -1195,7 +1462,7 @@ static U seq_callback(Context *ctx, Frame *f, const Site *s, Slot xs, U op) {
       }
       SeqKey *swap = src; src = tmp; tmp = swap;
     }
-    if (seq_permute(f, s, xs, src, block) < 0) goto oom;
+    if (seq_permute(f, s, xs, src, n, block) < 0) goto oom;
     return 0;
 #endif
   }
@@ -1569,6 +1836,25 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     ok = out ? 1 : -1;
     for (size_t i = 0; out && i < n; ++i) out[i] = lo + (int64_t)i;
     if (out) simd_array(f, s, h, n);
+#ifndef SHIKI_NO_DISTINCT
+  } else if (op >= SEQ_UNIQUE && op <= SEQ_PERMUTATION && seq_items(a)) {
+    Slot b = s->n > 1 ? f->slots[s->ids[1]] : a;
+    if (op == SEQ_PERMUTATION) {
+      if (seq_items(b)) ok = seq_permutation(f, s, a, b);
+    } else if (seq_items(b) && b.u.len == a.u.len) {
+      ok = seq_unique(f, s, a, b);
+    }
+#endif
+#ifndef SHIKI_NO_HEAP
+  } else if (op >= SEQ_HEAP_DIRECTION && op <= SEQ_HEAP_SORTED && s->n == 3 &&
+             (a.kind == ARRAY || a.kind == BYTE_ARRAY)) {
+    int64_t direction = f->slots[s->ids[2]].word;
+    SeqHeap h;
+    if (op == SEQ_HEAP_DIRECTION) ok = heap_direction(f, s, a, direction);
+    else if (op == SEQ_HEAP_SORTED) ok = direction && a.owner ? heap_sorted(f, s, a, direction) : 0;
+    else if (a.u.len && heap_open(&h, f, a, direction))
+      ok = op == SEQ_HEAP_RISE ? heap_rise(f, s, &h) : heap_sink(f, s, &h);
+#endif
   } else if (op == SEQ_KEYS || op == SEQ_VALUES) {
     ok = seq_tree(f, s, a, op == SEQ_VALUES);
   } else if ((op == SEQ_SORTED || op == SEQ_KEYED || op == SEQ_REVERSE) && seq_covers(a)) {

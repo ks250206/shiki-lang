@@ -1045,19 +1045,29 @@ fn wide_divide(ah: Int, al: Int, bh: Int, bl: Int, rem: Bool) -> (Int, Int) {
 
 const NATIVE_WIDE: String = r"""
 pub struct Wg@W { high: Int, low: Int }
-// Like range_walk, stop at the last value before stepping past a limit.
-fn @w_walk(i: @W, end: @W, down: Bool) -> WgIter[@W] {
-  iter_rest(fn() {
-    if i == end { Some((i, iter_empty())) } else {
-      Some((i, @w_walk(if down { i - 1@w } else { i + 1@w }, end, down)))
-    }
-  })
+// Like range_walk, stop at the last value before stepping past a limit. A
+// position holds both words of the next value, or is a plain number at the end.
+fn @w_at(i: @W) -> WgState { WgWith(@w_high(i), WgAt(@w_low(i))) }
+fn @w_walk(first: @W, end: @W, down: Bool) -> WgIter[@W] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[@W] {
+      match s {
+        WgWith(high, WgAt(low)) => {
+          let i = @w_join(high, low)
+          if what != 0 { return WgView(if what == 1 { @w_walk(end, i, true) } else { @w_walk(i, end, down) }) }
+          WgSame(i, if i == end { WgAt(0) } else { @w_at(if down { i - 1@w } else { i + 1@w }) })
+        },
+        _ => if what == 0 { WgDone } else { WgView(iter_empty()) },
+      }
+    },
+    state: @w_at(first),
+    bound: -1,
+    back: if down { 0 } else { 1 },
+  }
 }
 pub fn @w_range(lo: @W, hi: @W, closed: Bool) -> WgIter[@W] {
   if lo > hi || lo == hi && !closed { return iter_empty() }
-  let end = if closed { hi } else { hi - 1@w }
-  let up = @w_walk(lo, end, false)
-  WgIter { next: up.next, bound: -1, back: Some(fn() { @w_walk(end, lo, true) }) }
+  @w_walk(lo, if closed { hi } else { hi - 1@w }, false)
 }
 
 pub fn @w_hash_text(x: @W) -> String { "i" + @w_to_string(x) + ";" }
