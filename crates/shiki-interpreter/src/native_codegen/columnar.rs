@@ -36,7 +36,11 @@ enum Kind {
 
 // The streaming kernel projects these private fields by position. Match
 // only the native provider layout, not the public String-backed reader.
-fn record<'a>(p: &'a Program<Function>, ty: &IrTy, name: &str) -> Option<&'a [ir::Field]> {
+pub(super) fn record<'a>(
+    p: &'a Program<Function>,
+    ty: &IrTy,
+    name: &str,
+) -> Option<&'a [ir::Field]> {
     if let IrTy::Adt(id, args) = ty
         && args.is_empty()
         && p.adts[id.0].item.name == name

@@ -344,6 +344,28 @@ static void messages(void) {
     assert(handle_of(f->slots[0]) == 41);
     const char *text = "value cannot be transferred";
     const Slot integer = {.kind = INTEGER, .word = 9};
+    // Fill the pool, spill, and drop out of order. Never recycle an
+    // accepted scalar before the provider drops its last pin.
+    void *pins[SCALAR_SLOTS + 1];
+    const U kinds[] = {INTEGER, BOOLEAN, FLOAT64, CHARACTER, FLOAT32, UNIT};
+    for (size_t i = 0; i <= SCALAR_SLOTS; ++i) {
+        Message m;
+        Slot v = {.kind = kinds[i % 6], .word = (int64_t)i};
+        assert(message_make(f, v, &m) && !m.error);
+        assert(m.item.cost == 8 && !m.item.edge_count && !m.edges);
+        pins[i] = m.item.data;
+        message_done(f, &m, 1);
+    }
+    assert(!scalar_box());
+    for (size_t i = SCALAR_SLOTS + 1; i--;) {
+        assert(((Slot *)pins[i])->word == (int64_t)i);
+        task_release(pins[i]);
+    }
+    refuse(&ctx, f, integer, NULL);
+    assert(cost == 8 && scalar_free == pins[0]);
+    refuse(&ctx, f, (Slot){.kind = TEXT, .ptr = "abc", .u.len = 3}, NULL);
+    assert(cost == 3);
+    refuse(&ctx, f, (Slot){.kind = CLOSURE}, text);
     // A closure keeps what it captures alive, here the channel itself.
     Slot env = record(f, NULL, retain(f, f->slots[0]));
     env.kind = ENV;

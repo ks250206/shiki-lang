@@ -841,3 +841,37 @@ fn main() effects { Console } { println(fail(5)) }
         }
     }
 }
+
+#[test]
+fn scalar_cell_handlers_borrow_their_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = dir.join("stage1.exe");
+    stage1::build(&stage);
+    fs::write(
+        dir.join("cell.shiki"),
+        r#"effect Get() -> Int
+effect Put(v: Int)
+fn run() effects { Get, Put } {
+  for _ in 0..<1000 { Put(Get() + 1) }
+}
+fn main() effects { Console, State } {
+  let st = Cell.new(0)
+  Get.handle(fn() effects { Get, State } {
+    Put.handle(run, fn(v: Int) effects { State } { st.set(v) })
+  }, fn() effects { State } { st.get() })
+  println(st.get())
+}
+"#,
+    )
+    .unwrap();
+    build_with(&stage, dir, "cell", "cell.exe", "", None, true);
+    let out = run(dir, "cell.exe", true);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "1000\n");
+    let c = fields(&text(&out.stderr), "native_counts");
+    assert!(c["frameless_count"] >= 2000, "{c:?}");
+    assert!(c["frame_count"] < 10 && c["retain_count"] < 20, "{c:?}");
+    assert_eq!(c["alloc_count"], c["free_count"]);
+    assert_eq!(c["alloc_count"] + c["retain_count"], c["release_count"]);
+}

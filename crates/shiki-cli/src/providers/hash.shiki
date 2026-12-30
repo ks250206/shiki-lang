@@ -10,15 +10,22 @@ fn native_crc32(data: Array[Int]) -> Result[Int, String] {
   if data.len() > 16777216 {
     return Err("byte limit exceeded")
   }
+  // Portable fallback for targets without the packed Native kernel.
+  // Four reflected steps of 0xedb88320 per table lookup.
+  let table = [
+    0, 498536548, 997073096, 651767980,
+    1994146192, 1802195444, 1303535960, 1342533948,
+    3988292384, 4027552580, 3604390888, 3412177804,
+    2607071920, 2262029012, 2685067896, 3183342108,
+  ]
   let mut crc = 4294967295
   for b in data {
     if b < 0 || b > 255 {
       return Err("byte outside 0..255")
     }
     crc = crc ^ b
-    for _ in 0..<8 {
-      crc = if (crc & 1) == 1 { (crc >> 1) ^ 3988292384 } else { crc >> 1 }
-    }
+    crc = (crc >> 4) ^ table[crc & 15]
+    crc = (crc >> 4) ^ table[crc & 15]
   }
   Ok(crc ^ 4294967295)
 }

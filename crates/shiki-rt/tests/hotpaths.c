@@ -1614,6 +1614,10 @@ static void byte_concat(Context *ctx, Frame *f) {
 
 int main(void) {
   hash_views();
+  Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
+  assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.payload == 0xcbf43926);
+  crc = seq_crc32((Slot){.kind = ARRAY, .u.len = 16777217});
+  assert(crc.kind == NICHE_ERR && !strcmp(crc.ptr, "byte limit exceeded"));
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
   double largest = -0x1.fffffffffffffp1023;

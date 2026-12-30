@@ -23,15 +23,17 @@ impl Packet {
     if value.len() > 16777216 {
       return Err("byte limit exceeded")
     }
-    Ok(Packet { data: packed.push_word(self.data, value.len()).extend_array(value)? })
+    // Leave space for a following word (e.g. the TIFF page limit).
+    let buf = if self.data.is_empty() { ByteBuf.with_capacity(value.len() + 16) } else { self.data }
+    Ok(Packet { data: packed.push_word(buf, value.len()).extend_array(value)? })
   }
   fn ints(self: Self, values: Array[Int]) -> Packet {
     let out = packed.push_word(self.data, values.len())
-    Packet { data: out.extend_array(pack_ints(values)).unwrap() }
+    Packet { data: pack_ints(out, values) }
   }
   fn floats(self: Self, values: Array[F64]) -> Packet {
     let out = packed.push_word(self.data, values.len())
-    Packet { data: out.extend_array(pack_floats(values)).unwrap() }
+    Packet { data: pack_floats(out, values) }
   }
   fn bools(self: Self, values: Array[Bool]) -> Packet {
     let mut out = packed.push_word(self.data, values.len())
@@ -73,22 +75,23 @@ fn octets(data: Bytes, at: Int) -> (Array[Int], Int) {
   (data.slice(at + 8, end).unwrap().to_array(), end)
 }
 
-fn pack_ints(values: Array[Int]) -> Array[Int] {
-  let mut out: Array[Int] = []
-  for x in values {
-    let bits = x
-    for i in 0..<8 { out = out.push((bits >> (8 * i)) & 255) }
-  }
+// Native recognizes these private helpers by their complete signatures.
+// Keep the portable path on the same dense packet, even for small fields.
+fn pack_ints(data: ByteBuf, values: Array[Int]) -> ByteBuf {
+  packed.push_words(data, values)
+}
+
+fn pack_floats(data: ByteBuf, values: Array[F64]) -> ByteBuf {
+  let mut out = data
+  for x in values { out = packed.push_word(out, wire.to_word(x)) }
   out
 }
 
-fn unpack_ints(data: Array[Int], at: Int, end: Int) -> Array[Int] {
+fn unpack_ints(data: Bytes, at: Int, end: Int) -> Array[Int] {
   let mut out: Array[Int] = []
   let mut next = at
   while next < end {
-    let mut n = 0
-    for i in 0..<8 { n = (n << 8) | data[next + 7 - i] }
-    out = out.push(n)
+    out = out.push(packed.packet_word(data, next))
     next += 8
   }
   out
@@ -96,25 +99,22 @@ fn unpack_ints(data: Array[Int], at: Int, end: Int) -> Array[Int] {
 
 fn ints(data: Bytes, at: Int) -> (Array[Int], Int) {
   let end = at + 8 + 8 * int(data, at)
-  (unpack_ints(data.to_array(), at + 8, end), end)
+  (unpack_ints(data, at + 8, end), end)
 }
 
-fn pack_floats(values: Array[F64]) -> Array[Int] {
-  let mut out: Array[Int] = []
-  for x in values {
-    let bits = wire.to_word(x)
-    for i in 0..<8 { out = out.push((bits >> (8 * i)) & 255) }
+fn unpack_floats(data: Bytes, at: Int, end: Int) -> Array[F64] {
+  let mut out: Array[F64] = []
+  let mut next = at
+  while next < end {
+    out = out.push(float(data, next))
+    next += 8
   }
   out
 }
 
-fn unpack_floats(data: Array[Int], at: Int, end: Int) -> Array[F64] {
-  wire.read_floats(data, at, end)
-}
-
 fn floats(data: Bytes, at: Int) -> (Array[F64], Int) {
   let end = at + 8 + 8 * int(data, at)
-  (unpack_floats(data.to_array(), at + 8, end), end)
+  (unpack_floats(data, at + 8, end), end)
 }
 
 fn bools(data: Bytes, at: Int) -> (Array[Bool], Int) {
@@ -209,6 +209,14 @@ pub fn unpack(source: Array[Int], dtype: String) -> Result[Array[F64], String] {
 
 type Attribute = (String, String, Array[F64], String)
 
+fn attribute_size(values: Array[Attribute]) -> Int {
+  let mut size = 8
+  for a in values {
+    size += 32 + a.0.byte_len() + a.1.byte_len() + 8 * a.2.len() + a.3.byte_len()
+  }
+  size
+}
+
 fn put_attributes(target: Packet, values: Array[Attribute]) -> Packet {
   let mut out = target.int(values.len())
   for a in values { out = out.text(a.0).text(a.1).floats(a.2).text(a.3) }
@@ -256,7 +264,15 @@ pub fn netcdf_decode(source: Array[Int]) -> Result[(Int, Array[(String, Int, Boo
 }
 
 pub fn netcdf_encode(version: Int, dims: Array[(String, Int, Bool)], globals: Array[Attribute], vars: Array[(String, Array[Int], Array[Attribute], String, Array[F64], String)]) -> Result[Array[Int], String] {
-  let mut out = packet().int(version).int(dims.len())
+  // Reserve once across variables. All lengths are byte counts or
+  // element counts already known without visiting the numeric lanes.
+  let mut size = 24 + attribute_size(globals)
+  for d in dims { size += 17 + d.0.byte_len() }
+  for v in vars {
+    size += 40 + v.0.byte_len() + 8 * v.1.len() + attribute_size(v.2) + v.3.byte_len() + 8 * v.4.len() + v.5.byte_len()
+  }
+  let reserved = Packet { data: ByteBuf.with_capacity(size) }
+  let mut out = reserved.int(version).int(dims.len())
   for d in dims { out = out.text(d.0).int(d.1).bool(d.2) }
   out = put_attributes(out, globals).int(vars.len())
   for v in vars {
