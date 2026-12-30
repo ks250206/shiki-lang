@@ -589,7 +589,21 @@ fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
 }
 
 fn failure(p: Input, i: Int, message: String) -> Node {
-  Node { issue: Some(error(p.ts[i], message)), ..node(p, "Failure", i, i) }
+  let hint = if message.contains("..<") { "" } else { range_hint(p, i) }
+  Node { issue: Some(error(p.ts[i], message + hint)), ..node(p, "Failure", i, i) }
+}
+
+// `0..5` has no meaning, because it does not say whether 5 is in the range.
+// `..` before an operand is also a spread, a rest pattern or a struct update
+// base, so `a ..b` with a space only on its left is not taken for a range.
+fn range_hint(p: Input, i: Int) -> String {
+  if p.w[i] != ".." || i == 0 || i + 1 >= p.ts.len() {
+    return ""
+  }
+  let ends = ident(p, i - 1) || lexer.is_literal(p.ts[i - 1].kind) || [")", "]"].contains(p.w[i - 1])
+  let starts = ident(p, i + 1) || lexer.is_literal(p.ts[i + 1].kind) || ["(", "-"].contains(p.w[i + 1])
+  let spread = p.ts[i - 1].end < p.ts[i].start && p.ts[i].end == p.ts[i + 1].start
+  if ends && starts && !spread { "; write a range as `0..<5` (half-open) or `0..=5` (inclusive)" } else { "" }
 }
 
 fn ident(p: Input, i: Int) -> Bool { p.names[i] }
@@ -2432,7 +2446,10 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
           break
         }
       }
-      if issue == None && i < b && !sep(p.w[i]) { issue = Some(error(p.ts[i], if p.w[i] == ".." { "a range without an end is only an index: `a[i..]`" } else { "expected statement separator" })) }
+      if issue == None && i < b && !sep(p.w[i]) {
+        let hint = range_hint(p, i)
+        issue = Some(error(p.ts[i], if hint != "" { "expected statement separator" + hint } else if p.w[i] == ".." { "a range without an end is only an index: `a[i..]`" } else { "expected statement separator" }))
+      }
     }
     match issue {
       Some(d) => {
@@ -4383,6 +4400,25 @@ fn precedence() {
   let tree = parse_tree("fn f(){a+b*c}").unwrap()
   assert tree.nodes[3] == Node { issue: None, kind: "Expression", tag: "Binary *", span_end: 12, start: 9, end: 12 }
   assert tree.nodes[4] == Node { issue: None, kind: "Expression", tag: "Binary +", span_end: 12, start: 7, end: 12 }
+}
+
+@test
+fn a_bare_range_names_both_operators() {
+  let hint = "; write a range as `0..<5` (half-open) or `0..=5` (inclusive)"
+  let error = fn(body: String) { parse_syntax("struct P { a: Int, b: Int }\nfn f(n: Int, base: P, xs: Array[Int]) {\n" + body + "\n}").map(fn(_p: Program) { "" }).unwrap_or_else(fn(d) { d.message }) }
+  for body in ["for i in 0..5 { g(i) }", "for i in 0 .. n { g(i) }", "for i in xs.len()..n { g(i) }", "for i in 0..xs.len() { g(i) }", "for i in -2..-1 { g(i) }", "let r = 0..5", "g(0..5)", "let r = (0..5)", "let a = [0..5]", "if n in 0..5 { g(n) }", "match n { 0..5 => 1, _ => 2 }"] {
+    assert error(body).ends_with(hint)
+  }
+  assert error("for i in 0..5 { g(i) }") == "expected '{'" + hint
+  // Spreads, rest patterns, struct updates and both ranges stay as they are.
+  for body in ["for i in 0..<5 { g(i) }", "for i in 0..=5 { g(i) }", "let a = [..xs, 1]", "let a = [1, ..xs]", "let p = P { a: 1, ..base }", "let P { a, .. } = base", "let [first, ..rest] = xs else { return }", "let [first, .., last] = xs else { return }", "let a = xs[1..]", "match n { 0..<5 => 1, 5..=9 => 2, _ => 3 }", "match s { \"GET \"..path => path, _ => s }"] {
+    assert error(body) == ""
+  }
+  // A missing comma before a spread is no range.
+  for body in ["let p = P { a: 1 ..base }", "let P { a .. } = base", "let a = [1 ..xs]", "let r = 2.."] {
+    let found = error(body)
+    assert found != "" && !found.contains("half-open")
+  }
 }
 
 // ADR 0469. Each postfix form reads as the prefix form beside it.

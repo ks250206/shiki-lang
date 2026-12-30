@@ -84,6 +84,10 @@ fn pattern(bytes: &[u8], parse: bool) -> Option<&str> {
             .or_else(|| {
                 let c = tail.chars().next()?;
                 ("YymdeHIMSpPjaAbBFTRzfs".contains(c) || (!parse && c == 'Z')).then_some(1)
+            })
+            .or_else(|| {
+                let c = tail.strip_prefix('-')?.chars().next()?;
+                (!parse && "YymdeHIMSj".contains(c)).then_some(2)
             })?;
         rest = &tail[len..];
     }
@@ -167,4 +171,13 @@ fn check_bounds_and_offsets() {
         b"[0]"
     );
     assert!(run("strptime", &[b"UTC", b"%Z", b"UTC"]).is_none());
+    // `-` drops the padding of a number, and only of a number.
+    assert_eq!(
+        run("strftime", &[b"1798729500000", b"Asia/Tokyo", b"%-m/%-d"]).unwrap(),
+        b"1/1"
+    );
+    for fmt in [&b"%-Z"[..], b"%-", b"%-%", b"%--m"] {
+        assert!(run("strftime", &[b"0", b"UTC", fmt]).is_none());
+    }
+    assert!(run("strptime", &[b"1", b"%-m", b"UTC"]).is_none());
 }

@@ -139,7 +139,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       logical = base + ".shiki"
       path = logical
     } else if key != "@" {
-      logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
+      logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else {
+        // `import x.Model` may name an item of `x` (`resolve.missing_import`).
+        if let Some((outer, _)) = key.rsplit_once(".") { pending = pending.push((outer, owner)) }
+        continue
+      }
       path = dir + logical
     }
     let local = base.replace("/", ".")
@@ -173,7 +177,10 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     // JS runs the linear algebra of `std.science` in its own runtime.
     let facade = if providers != "" { providers } else if implicit_modules && ["std.linalg", "std.numpy", "std.pde", "std.sparse"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
-    if bundled && source == "" { continue }
+    if bundled && source == "" {
+      if let Some((outer, _)) = key.rsplit_once(".") { if outer != "std" { pending = pending.push((outer, owner)) } }
+      continue
+    }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
       let cand = if local == "lib" { pkg_name } else { pkg_name + "." + local }
       if seen.get(cand).unwrap_or(dir) != dir { "pkg" + owner_id.to_string() + "_" + pkg_name + "." + local } else { cand }

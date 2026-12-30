@@ -126,6 +126,27 @@ Cargo embeds these excerpts at build time. Run
 `cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
 to check the text and execute the examples in both languages.
 
+### Fields of `shiki doc --format json`
+
+The top level has `schemaVersion` (`2`) and the arrays `functions`, `types`,
+`constants`, `reexports` and `theorems`. Every element except a theorem has
+these three fields:
+
+| Field | Example | Meaning |
+| --- | --- | --- |
+| `name` | `"el"`, `"Point.area"` | Name inside the module. Methods and variants have the name of their type |
+| `module` | `"lib"`, `"shapes.core"` | Module that declares the item, or re-exports it in `reexports` |
+| `qualifiedName` | `"lib.el"` | `module` and `name` joined with `.` |
+
+They do not depend on how many modules the package has, or on whether you
+pass a file, a directory or `--workspace`. For a file outside a package,
+`module` is the file name without `.shiki`. For a standard module such as
+`std.web` it is that name.
+
+`schemaVersion` 1 (up to v0.14.2) had neither `module` nor `qualifiedName`, and
+`name` became `lib.el` when a package had two or more modules. Read
+`qualifiedName` where you need that form. Markdown headings are unchanged.
+
 ## Function benchmarks and Stage 1 tools
 
 Mark a zero-argument function returning Unit with `@bench`. Use `--filter TEXT` to select qualified names by substring. Pass inputs and results through `bench.black_box` to discourage constant folding and removal of unused computations.

@@ -126,6 +126,9 @@ fn instant_millis(t: Timestamp) -> Data<i64> {
     Ok(ms)
 }
 
+/// The numbers that `-` prints without padding, as in `%-m` (#1177).
+const PADDED: &str = "YymdeHIMSj";
+
 /// strftime-style patterns are limited to a documented subset of
 /// conversions so that the language, not the library, defines them.
 fn check_pattern(pattern: &str, parse: bool) -> Data<()> {
@@ -143,13 +146,25 @@ fn check_pattern(pattern: &str, parse: bool) -> Data<()> {
                 let c = rest.chars().next()?;
                 let ok = "YymdeHIMSpPjaAbBFTRzfs".contains(c) || (c == 'Z' && !parse);
                 ok.then_some(c.len_utf8())
+            })
+            .or_else(|| {
+                let c = rest.strip_prefix('-')?.chars().next()?;
+                (!parse && PADDED.contains(c)).then_some(2)
             });
         match spec {
             Some(n) => rest = &rest[n..],
             None => {
-                let shown: String = rest.chars().take(3).collect();
+                let length = if rest.starts_with('-') { 2 } else { 3 };
+                let shown: String = rest.chars().take(length).collect();
                 return Err(if shown.starts_with('Z') {
                     "%Z (zone abbreviation) can only be formatted, not parsed; use %z or %:z".into()
+                } else if let Some(c) = shown.strip_prefix('-')
+                    && !c.is_empty()
+                    && PADDED.contains(c)
+                {
+                    format!(
+                        "%-{c} (without padding) can only be formatted, not parsed; %{c} also reads numbers without padding"
+                    )
                 } else {
                     format!("unsupported time pattern directive '%{shown}'")
                 });

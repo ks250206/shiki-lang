@@ -449,6 +449,8 @@ function calOffsetText(off, colon, second) {
 }
 
 // ---- strftime / strptime -------------------------------------------------
+// The numbers that "-" prints without padding, as in "%-m".
+const CAL_PADDED = "YymdeHIMSj";
 function calPattern(pattern, parse) {
   if (calEncoder.encode(pattern).length > 256) calFail("time pattern longer than 256 bytes");
   let rest = pattern;
@@ -458,9 +460,12 @@ function calPattern(pattern, parse) {
     if (n === undefined && rest.length > 0) {
       const c = String.fromCodePoint(rest.codePointAt(0));
       if ("YymdeHIMSpPjaAbBFTRzfs".includes(c) || (c === "Z" && !parse)) n = c.length;
+      else if (c === "-" && !parse && rest.length > 1 && CAL_PADDED.includes(rest[1])) n = 2;
     }
     if (n === undefined) {
-      const shown = Array.from(rest).slice(0, 3).join("");
+      const shown = Array.from(rest).slice(0, rest.startsWith("-") ? 2 : 3).join("");
+      if (shown.length === 2 && shown[0] === "-" && CAL_PADDED.includes(shown[1]))
+        calFail(`%${shown} (without padding) can only be formatted, not parsed; %${shown[1]} also reads numbers without padding`);
       calFail(shown.startsWith("Z") ? "%Z (zone abbreviation) can only be formatted, not parsed; use %z or %:z"
         : `unsupported time pattern directive '%${shown}'`);
     }
@@ -482,6 +487,10 @@ function calStrftime(z, pattern) {
       continue;
     }
     const hour12 = z.hh % 12 === 0 ? 12 : z.hh % 12;
+    if (c === "-") {
+      out += String({ Y: z.y, y: z.y % 100, m: z.m, d: z.d, e: z.d, H: z.hh, I: hour12, M: z.mm, S: z.ss, j: z.doy }[pattern[++i]]);
+      continue;
+    }
     out += c === "%" ? "%" : c === "A" ? CAL_WEEKDAYS[z.weekday] : c === "a" ? CAL_WEEKDAYS[z.weekday].slice(0, 3)
       : c === "B" ? CAL_MONTHS[z.m - 1] : c === "b" ? CAL_MONTHS[z.m - 1].slice(0, 3)
       : c === "d" ? calPad(z.d, 2) : c === "e" ? String(z.d).padStart(2, " ")

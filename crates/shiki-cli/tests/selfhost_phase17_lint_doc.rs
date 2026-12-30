@@ -229,12 +229,12 @@ fn phase17_library_package_end_to_end_fmt_lint_and_doc() {
         String::from_utf8_lossy(&doc_json_out.stderr)
     );
     let doc_json: Value = serde_json::from_slice(&doc_json_out.stdout).unwrap();
-    assert_eq!(doc_json["schemaVersion"], 1);
+    assert_eq!(doc_json["schemaVersion"], 2);
 
     let types = doc_json["types"].as_array().unwrap();
     let session_ty = types
         .iter()
-        .find(|t| t["name"] == "session.Session")
+        .find(|t| t["qualifiedName"] == "session.Session")
         .unwrap_or_else(|| panic!("missing session.Session in {doc_json}"));
     assert_eq!(session_ty["kind"], "struct");
     assert_eq!(
@@ -260,21 +260,21 @@ fn phase17_library_package_end_to_end_fmt_lint_and_doc() {
 
     let show_ty = types
         .iter()
-        .find(|t| t["name"] == "traits.Show")
+        .find(|t| t["qualifiedName"] == "traits.Show")
         .unwrap_or_else(|| panic!("missing traits.Show generic trait in {doc_json}"));
     assert_eq!(show_ty["kind"], "trait");
     assert_eq!(show_ty["documentation"], "Generic display trait.");
 
     let audit_ty = types
         .iter()
-        .find(|t| t["name"] == "lib.Audit")
+        .find(|t| t["qualifiedName"] == "lib.Audit")
         .unwrap_or_else(|| panic!("missing lib.Audit effect in {doc_json}"));
     assert_eq!(audit_ty["kind"], "effect");
 
     let funcs = doc_json["functions"].as_array().unwrap();
     let peek_fn = funcs
         .iter()
-        .find(|f| f["name"] == "session.peek")
+        .find(|f| f["qualifiedName"] == "session.peek")
         .unwrap_or_else(|| panic!("missing session.peek in {doc_json}"));
     assert_eq!(peek_fn["status"], "typed");
     assert_eq!(peek_fn["ensures"], serde_json::json!(["result > 0"]));
@@ -288,7 +288,7 @@ fn phase17_library_package_end_to_end_fmt_lint_and_doc() {
 
     let vec_id_fn = funcs
         .iter()
-        .find(|f| f["name"] == "lib.vec_id")
+        .find(|f| f["qualifiedName"] == "lib.vec_id")
         .unwrap_or_else(|| panic!("missing lib.vec_id in {doc_json}"));
     assert!(
         vec_id_fn["signature"]
@@ -300,7 +300,7 @@ fn phase17_library_package_end_to_end_fmt_lint_and_doc() {
 
     let render_fn = funcs
         .iter()
-        .find(|f| f["name"] == "lib.render")
+        .find(|f| f["qualifiedName"] == "lib.render")
         .unwrap_or_else(|| panic!("missing lib.render in {doc_json}"));
     assert_eq!(render_fn["effects"], serde_json::json!(["Console"]));
 
@@ -308,13 +308,13 @@ fn phase17_library_package_end_to_end_fmt_lint_and_doc() {
     assert!(
         reexports
             .iter()
-            .any(|r| r["name"] == "lib.Session" && r["declaredIn"] == "session"),
+            .any(|r| r["qualifiedName"] == "lib.Session" && r["declaredIn"] == "session"),
         "expected lib.Session re-export: {reexports:?}"
     );
     assert!(
         reexports
             .iter()
-            .any(|r| r["name"] == "lib.Show" && r["declaredIn"] == "traits"),
+            .any(|r| r["qualifiedName"] == "lib.Show" && r["declaredIn"] == "traits"),
         "expected lib.Show re-export: {reexports:?}"
     );
 
@@ -1435,7 +1435,7 @@ fn stage2_doc_succeeds_for_every_public_std_module() {
             failures.push(format!("{module}: invalid JSON stdout"));
             continue;
         };
-        if json["schemaVersion"] != 1 {
+        if json["schemaVersion"] != 2 {
             failures.push(format!(
                 "{module}: unexpected schemaVersion {}",
                 json["schemaVersion"]
@@ -1558,7 +1558,9 @@ fn succeed(out: Output, what: &str) -> String {
 
 fn names(list: &Value) -> Vec<&str> {
     let items = list.as_array().unwrap().iter();
-    items.map(|x| x["name"].as_str().unwrap()).collect()
+    items
+        .map(|x| x["qualifiedName"].as_str().unwrap())
+        .collect()
 }
 
 /// #909. A file of a dependency has one name inside its package (`journal`)
@@ -1960,16 +1962,9 @@ fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
         let own = json(&["doc", "--format=json", &path]);
         for kind in ["functions", "types", "constants", "reexports"] {
             for item in own[kind].as_array().unwrap() {
-                let found = docs[kind].as_array().unwrap().iter().any(|d| {
-                    // The documentation of several modules qualifies the names.
-                    item.as_object().unwrap().iter().all(|(key, value)| {
-                        if key == "name" {
-                            d[key] == format!("{name}.{}", value.as_str().unwrap())
-                        } else {
-                            d.get(key) == Some(value)
-                        }
-                    })
-                });
+                // The same row, also in the documentation of several modules.
+                assert_eq!(item["module"], name);
+                let found = docs[kind].as_array().unwrap().contains(item);
                 assert!(found, "{path} {kind}: {item}\n{docs}");
             }
         }

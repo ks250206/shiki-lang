@@ -93,6 +93,36 @@ fn main() effects { Console } {
 Assignments change only the variable. Copies made earlier, like `before` above,
 keep their value. See [ADR 0355](https://github.com/ks250206/shiki-lang/blob/main/specification/0355-map-element-update-syntax.md).
 
+## Naming the methods of a builder
+
+A method cannot have the name of a field of the same struct (`SHK-T007`).
+Fields and methods share one table of names. A field that holds a function is
+called directly, as in `c.on_done(3)`. If a method could have the same name,
+that expression could mean either of them.
+
+Give the methods that set a value the prefix `with_`. The update syntax keeps
+the other settings.
+
+```shiki title="command.shiki"
+struct Command { url: String, key: String, on_done: fn(Int) -> Int }
+
+fn get(url: String) -> Command { Command { url, key: "", on_done: fn(n: Int) { n } } }
+
+impl Command {
+  fn with_key(self: Self, key: String) -> Command { Command { key, ..self } }
+  fn with_done(self: Self, on_done: fn(Int) -> Int) -> Command { Command { on_done, ..self } }
+}
+
+fn main() effects { Console } {
+  let c = get("/items").with_key("a").with_done(fn(n: Int) { n + 1 })
+  println((c.url, c.key, c.on_done(3)))
+}
+```
+
+```text title="Output"
+("/items", "a", 4)
+```
+
 ## Choosing a decode type
 
 Use `Json.decode[Config](text)?` inside a function returning a compatible

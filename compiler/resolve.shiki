@@ -315,6 +315,48 @@ fn source_of(l: Loader, path: String) -> Option[String] {
   None
 }
 
+// The source of the module `target` and its name in its own package. A
+// dependency submodule has a package-local header and a qualified import
+// path. Its key has both, so the source bytes stay as they are.
+fn dependency_source(l: Loader, target: String) -> Option[(String, String)] {
+  if let Some(text) = source_of(l, target) {
+    return Some((target, text))
+  }
+  for (key, text) in l.sources {
+    if key.starts_with(target + "\0") {
+      // A root module can carry only `alias=` tags after its path.
+      let parts = key.split("\0")
+      return Some((if parts[1].starts_with("alias=") { target } else { parts[1].split("#")[0] }, text))
+    }
+  }
+  None
+}
+
+// `import x.Model` names a module. The loader also reads `x` when there is no
+// such module, so that this can tell an item of `x` from an unknown path.
+fn missing_import(l: Loader, package: String, site: Loc, path: String) -> Problem {
+  let plain = problem("SHK-I002", site, "cannot import '" + path + "': not found")
+  let (owner, name) = path.rsplit_once(".").unwrap_or(("", path))
+  if owner == "" || owner == "std.octets" {
+    return plain
+  }
+  let target = match resolve_target(l.edges, l.by_pkg, package, owner) { Some(t) => t, None => return plain }
+  let text = match dependency_source(l, target) { Some((_, text)) => text, None => return plain }
+  let p = match parser.discover(text, []) { Ok(p) => p, Err(_) => return plain }
+  let (kinds, values) = declared(p)
+  let mut found = [kinds.get(name), values.get(name)]
+  for d in p.dimensions { if d.name.text == name { found = found.push(Some(d.visibility)) } }
+  for u in p.unit_aliases { if u.name.text == name { found = found.push(Some(u.visibility)) } }
+  for f in p.macros { if f.signature.name.text == name { found = found.push(Some(f.visibility)) } }
+  for i in p.imports {
+    for n in i.names { if n.text == name && i.visibility == Visibility.Public { found = found.push(Some(i.visibility)) } }
+  }
+  if !found.contains(Some(Visibility.Public)) && !(found.contains(Some(Visibility.Package)) && l.packages.get(target).unwrap_or("") == package) {
+    return plain
+  }
+  Problem { message: plain.message + "; '" + name + "' is an item of the module '" + owner + "', so write `import " + owner + ".{" + name + "}`", ..plain }
+}
+
 fn located(file: Int, d: lexer.Diagnostic) -> Problem { Problem { related: None, code: d.code, at: Loc { file, start: d.start, end: d.end }, message: d.message } }
 
 fn visibility_of(v: Visibility) -> Visibility { v }
@@ -1378,7 +1420,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     }
     let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
       Some(t) => t,
-      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+      None => return Err(missing_import(l, package, site, imp.path)),
     }
     if l.active.contains(target) {
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
@@ -1387,24 +1429,9 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       if l.active.len() >= 64 {
         return Err(problem("SHK-I003", site, "import depth limit exceeded"))
       }
-      // A dependency submodule has a package-local header and a qualified
-      // import path. Keep both in the loader key, preserving source bytes.
-      let mut local = target
-      let mut dep_source = source_of(l, target)
-      if dep_source == None {
-        for (key, text) in l.sources {
-          if key.starts_with(target + "\0") {
-            // A root module can carry only `alias=` tags after its path.
-            let parts = key.split("\0")
-            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
-            dep_source = Some(text)
-            break
-          }
-        }
-      }
-      let dep = match dep_source {
-        Some(s) => s,
-        None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+      let (local, dep) = match dependency_source(l, target) {
+        Some(found) => found,
+        None => return Err(missing_import(l, package, site, imp.path)),
       }
       let id = l.modules.len()
       l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
@@ -2232,6 +2259,12 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
 }
 
 fn module_at(l: Loader, file: Int) -> Module { l.modules[file].unwrap() }
+
+// `x.key` and `x.key(...)` look one name up in one table, so that a field of
+// a function type can be called (ADR 0294).
+fn field_clash(member: String, owner: String) -> String {
+  "'" + member + "' is already a field of " + owner + "; a field and a method cannot share a name, so rename one of them, such as the method to 'with_" + member + "'"
+}
 
 // `import m.{Name}` names a declaration that `m` exports (ADR 0167).
 fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
@@ -4383,7 +4416,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
               let bounds = implied(g, m, impl_info.generics, declared_bounds(i.generics, i.bounds), owner)?
               if bounds.iter().any(fn(b: (String, Array[Ty])) { candidates(g, r.name, b.0).is_empty() }) { continue }
             }
-            return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + r.name.replace("::", ".")))
+            return Err(problem("SHK-T007", site, field_clash(member, r.name.replace("::", "."))))
           }
         }
         let mut found = defaults.contains(member)
@@ -4663,7 +4696,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
           None => false,
         }
         if field && !default_source(g, m, i, member) {
-          return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + shown))
+          return Err(problem("SHK-T007", site, field_clash(member, shown)))
         }
         let sig = signature(g, m, owner + "." + member, outer, f)?
         let result = associated_type(g, m, i, sig.result)?
@@ -4848,6 +4881,42 @@ fn an_operator_impl_without_an_operand_takes_its_own_type() {
   }
   assert build(own + operator(" Add[Int] for Box[Int]", "Int")).is_ok()
   assert build(own + operator(" Add for Box[String]", "Self")).is_ok()
+}
+
+@test
+fn an_import_of_an_item_suggests_the_selective_form() {
+  let error = fn(sources: Array[(String, String)]) { load(sources).map(fn(_m: Array[Module]) { "" }).unwrap_or_else(fn(e: Problem) { e.code + " " + e.message }) }
+  let x = "pub struct Model { pub n: Int }\npub enum Color { Red }\npub trait Show { fn show(self: Self) -> String }\npub const LIMIT: Int = 3\npub fn make() -> Int { 1 }\nstruct Hidden { n: Int }\npub(pkg) fn inner() -> Int { 1 }\nmacro twice(n: Int) -> Int { n * 2 }\npub macro thrice(n: Int) -> Int { n * 3 }\n"
+  let missing = fn(path: String) { "SHK-I002 cannot import '" + path + "': not found" }
+  let hint = fn(owner: String, name: String) { missing(owner + "." + name) + "; '" + name + "' is an item of the module '" + owner + "', so write `import " + owner + ".{" + name + "}`" }
+  for name in ["Model", "Color", "Show", "LIMIT", "make", "inner", "thrice"] {
+    assert error([("@", "import x." + name + "\n"), ("x", x)]) == hint("x", name)
+    assert error([("@", "import a.b." + name + "\n"), ("a.b", x)]) == hint("a.b", name)
+    assert error([("@", "import x.{" + name + "}\n"), ("x", x)]) == ""
+  }
+  for name in ["Modle", "Hidden", "twice", "Model.n"] {
+    assert error([("@", "import x." + name + "\n"), ("x", x)]) == missing("x." + name)
+  }
+  assert error([("@", "import x.Model\n")]) == missing("x.Model")
+  assert error([("@", "import Model\n"), ("x", x)]) == missing("Model")
+  // A re-export is an item of the module, a plain import is not.
+  assert error([("@", "import api.Model\n"), ("api", "pub import x.{Model}\n"), ("x", x)]) == hint("api", "Model")
+  assert error([("@", "import api.Model\n"), ("api", "import x.{Model}\n"), ("x", x)]) == missing("api.Model")
+  // Dependencies: the root module of a package, and an item that only the
+  // package itself can import.
+  let graph = fn(path: String) { error([("@\0:geo=1", "import " + path + "\n"), ("geo\0lib#1", x), ("geo.shapes\0shapes#1", x)]) }
+  assert graph("geo.Model") == hint("geo", "Model")
+  assert graph("geo.shapes.Model") == hint("geo.shapes", "Model")
+  assert graph("geo.inner") == missing("geo.inner")
+}
+
+@test
+fn a_method_with_the_name_of_a_field_is_an_error_with_a_way_out() {
+  let source = "struct Command { key: String }\nimpl Command { fn key(self: Self, value: String) -> Command { Command { key: value } } }\n"
+  let error = globals(load([("@", source)]).unwrap()).unwrap_err()
+  assert error.code == "SHK-T007"
+  assert error.message == "'key' is already a field of Command; a field and a method cannot share a name, so rename one of them, such as the method to 'with_key'"
+  assert globals(load([("@", source.replace("fn key(", "fn with_key("))]).unwrap()).is_ok()
 }
 
 @test

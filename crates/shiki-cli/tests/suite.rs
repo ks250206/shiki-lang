@@ -21,6 +21,8 @@ mod compatibility;
 mod dense;
 #[path = "development.rs"]
 mod development;
+#[path = "dx_hints.rs"]
+mod dx_hints;
 #[path = "eis.rs"]
 mod eis;
 #[path = "eventstore.rs"]

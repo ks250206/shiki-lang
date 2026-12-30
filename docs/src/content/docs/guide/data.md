@@ -180,6 +180,32 @@ true
 - [アフィン構造体](../typestate/)を更新構文で作れるのは定義したモジュールの中だけです。`..t` の後で `t` は使えなくなります。`let mut` にはコピーできる値しか置けないので、アフィン構造体のフィールドは代入できません。
 - タプルの要素は代入できません。新しいタプルを作ります。
 
+## 設定をつなげて書くメソッドの名前
+
+メソッドには、同じ構造体のフィールドと同じ名前を付けられません（`SHK-T007`）。フィールドとメソッドは 1 つの名前の表に入ります。関数を持つフィールドは `c.on_done(3)` のように直接呼べるので、同じ名前を許すと、この式がフィールドの関数とメソッドのどちらを呼ぶのか決まりません。
+
+設定をつなげて書くときは、値を設定するメソッドに `with_` を付けます。更新構文を使うと、残りの設定をそのまま引き継げます。
+
+```shiki title="command.shiki"
+struct Command { url: String, key: String, on_done: fn(Int) -> Int }
+
+fn get(url: String) -> Command { Command { url, key: "", on_done: fn(n: Int) { n } } }
+
+impl Command {
+  fn with_key(self: Self, key: String) -> Command { Command { key, ..self } }
+  fn with_done(self: Self, on_done: fn(Int) -> Int) -> Command { Command { on_done, ..self } }
+}
+
+fn main() effects { Console } {
+  let c = get("/items").with_key("a").with_done(fn(n: Int) { n + 1 })
+  println((c.url, c.key, c.on_done(3)))
+}
+```
+
+```text title="実行結果"
+("/items", "a", 4)
+```
+
 ## 列挙型で状態を表す
 
 `enum` は複数の選択肢のどれかひとつを表します。選択肢を作る名前をコンストラクタと呼びます。各コンストラクタには異なる数や型の値を持たせられます。

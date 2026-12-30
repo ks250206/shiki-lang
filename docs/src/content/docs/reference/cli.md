@@ -168,6 +168,20 @@ Cargo がビルド時に該当箇所を組み込みます。
 `cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
 で両言語の表示内容を照合し、例を実行できます。
 
+### `shiki doc --format json` の項目
+
+トップレベルは `schemaVersion`（`2`）と、`functions`・`types`・`constants`・`reexports`・`theorems` の配列です。`theorems` 以外の各要素には、次の 3 つの項目が必ずあります。
+
+| 項目 | 例 | 意味 |
+| --- | --- | --- |
+| `name` | `"el"`、`"Point.area"` | モジュールの中での名前。メソッドと列挙子は型の名前が付きます |
+| `module` | `"lib"`、`"shapes.core"` | 宣言（`reexports` では再公開）しているモジュール |
+| `qualifiedName` | `"lib.el"` | `module` と `name` を `.` でつないだ名前 |
+
+3 つの値は、パッケージのモジュールの数や、ファイル・ディレクトリ・`--workspace` のどれを指定したかで変わりません。パッケージの外にあるファイルでは、`module` はファイル名から `.shiki` を除いたものです。`std.web` のような標準モジュールでは、その名前です。
+
+v0.14.2 までの `schemaVersion` 1 には `module` と `qualifiedName` がなく、モジュールが 2 つ以上あると `name` が `lib.el` になりました。その形が必要なときは `qualifiedName` を読んでください。Markdown の見出しは変わりません。
+
 ## 関数の計測と Stage 1 の開発ツール
 
 引数なしで Unit を返す関数に `@bench` を付けます。`--filter TEXT` は修飾名の部分一致です。入力と結果を `bench.black_box` に通して、定数畳み込みや未使用の計算の削除を抑えます。

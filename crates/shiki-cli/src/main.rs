@@ -19,6 +19,7 @@ mod fmt;
 mod frontend;
 mod guide;
 mod help;
+mod hints;
 mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
@@ -2863,6 +2864,7 @@ fn report_inner(
     if d.code == "SHK-R006" && broken_pipe(&d.message) {
         return ExitCode::SUCCESS;
     }
+    hints::enrich(source, &mut d);
     if let Some(hint) = permission_hint(&d.message) {
         d.message = format!("{}; {hint}", d.message);
     }
@@ -3494,10 +3496,11 @@ fn gather_analysis_modules(
             }
             scan_idx += 1;
         }
-        let Some((id, name, module)) =
+        let Some((from, id, name, module)) =
             std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
                 if name == "std.sync_events" || name == "std.octets" {
                     return (!modules.contains_key(&(0, name.clone()))).then_some((
+                        from,
                         0,
                         name.clone(),
                         name,
@@ -3510,7 +3513,7 @@ fn gather_analysis_modules(
                 {
                     return None;
                 }
-                (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
+                (!modules.contains_key(&(id, module.clone()))).then_some((from, id, name, module))
             })
         else {
             break;
@@ -3548,7 +3551,10 @@ fn gather_analysis_modules(
             };
             (display, content)
         };
-        let Ok(content) = content else { continue };
+        let Ok(content) = content else {
+            pending.extend(hints::enclosing(&name).map(|m| (from, m)));
+            continue;
+        };
         let key = if name.starts_with("std.") {
             name
         } else {
@@ -3780,6 +3786,8 @@ fn load_snapshot(
     if prelude {
         extra.push(prelude::MODULE.into());
     }
+    // The package of each file, by its id.
+    let mut owners = vec![0];
     let result = shiki_syntax::load_package_with(
         &sync.prepare(&source),
         &extra,
@@ -3790,6 +3798,7 @@ fn load_snapshot(
             project.resolve(from, name)
         },
         |package, module, id| {
+            owners.resize(id + 1, package);
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
                 let mut text = prelude::stage0().to_owned();
@@ -3854,6 +3863,11 @@ fn load_snapshot(
             Ok(sync.prepare(&content))
         },
     );
+    let result = result.map_err(|mut d| {
+        let package = owners.get(d.span.file).copied().unwrap_or(0);
+        hints::import_item(project, package, &mut d, &read);
+        d
+    });
     sources[0].1 = source;
     bindings.retain_mut(|d| {
         if let Some(id) = ids[d.span.file] {
