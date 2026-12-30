@@ -345,7 +345,7 @@ static int net_rows(Frame *f, const ShikiHostV2Op *op, const char *schema, Slot 
                 done = net_value(f, cell, letter, &texts, time, v);
                 if (done && nullable && v->owner) net_some(v);
                 else if (done && nullable)
-                    *v = (Slot){.word = 1, .kind = INLINE, .ptr = "Some", .inner = v->kind, .u.payload = v->word};
+                    *v = (Slot){.word = 1, .kind = INLINE, .ptr = "Some", .inner = v->kind, .u.len = (size_t)v->word};
             }
             if (done && depth(*v) >= r->depth) r->depth = depth(*v) + 1;
         }

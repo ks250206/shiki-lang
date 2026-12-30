@@ -811,7 +811,7 @@ static U host_answer(Context *ctx, Frame *f, const Site *s, Slot v, const char *
     if (s->imm) {
         v.inner = v.kind;
         if (v.owner) v.kind = error ? NICHE_ERR : NICHE_OK;
-        else { v.kind = INLINE; v.u.payload = v.word; v.ptr = "Ok"; }
+        else { v.kind = INLINE; v.u.len = (size_t)v.word; v.ptr = "Ok"; }
         v.word = error != NULL;
     } else if (!host_box(f, &v, error ? "Err" : "Ok", error != NULL)) goto oom;
     f->slots[s->dst] = v;

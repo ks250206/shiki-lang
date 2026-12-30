@@ -146,7 +146,7 @@ static void deques(Context *ctx) {
   int64_t cmp;
   uint64_t x, y;
   assert(value_compare(&counts, snapshot, q[1], 0, &cmp) && !cmp);
-  assert(hash_key(&counts, snapshot, &x) && hash_key(&counts, q[1], &y) && x == y);
+  assert(hash_key(&counts, &snapshot, &x) && hash_key(&counts, &q[1], &y) && x == y);
   Sink sink = {.counts = &counts};
   const char expected[] = "Deque[0, 1, 2, 3, 4, 5, 6, 7, 8]";
   assert(show(&sink, snapshot) && sink.used == sizeof(expected) - 1);
@@ -335,7 +335,7 @@ static void nan_keys(Frame *f) {
   Slot sum = {.kind = FLOAT64, .word = rt_number(f->counts, 66, raw.word, 0, 0, NULL, 0)};
   assert(sum.word == INT64_C(0x7ff8000000000000));
   uint64_t a, b;
-  assert(hash_key(NULL, raw, &a) && hash_key(NULL, sum, &b) && a == b);
+  assert(hash_key(NULL, &raw, &a) && hash_key(NULL, &sum, &b) && a == b);
   for (int set = 0; set <= 1; ++set) {
     Slot root = {0}, v, value = set ? (Slot){.kind = BOOLEAN, .word = 1} : number(42);
     change(f, &root, raw, value, 0);
@@ -368,7 +368,7 @@ static uint64_t option_key(Frame *f, int some, double value) {
   assert(value_compare(f->counts, immediate, boxed, 1, &cmp) && !cmp);
   assert(value_compare(f->counts, boxed, immediate, 1, &cmp) && !cmp);
   uint64_t a, b;
-  assert(hash_key(f->counts, immediate, &a) && hash_key(f->counts, boxed, &b) && a == b);
+  assert(hash_key(f->counts, &immediate, &a) && hash_key(f->counts, &boxed, &b) && a == b);
   // Deep keys may exhaust the budget just before the payload.
   for (size_t n = 1; n <= 2; ++n) {
     size_t left = n, right = n;
@@ -476,7 +476,7 @@ static void map_collisions(Frame *f) {
     static Desc ints = {.storage = int_lanes, .stride = 8};
     owners[i] = (Header){.strong = 1, .depth = SHIKI_VALUE_DEPTH, .desc = &ints};
     keys[i] = (Slot){.kind = ARRAY, .owner = &owners[i], .ptr = words[i], .u.len = 65};
-    assert(hash_key(NULL, keys[i], &hashes[i]) && hashes[i] == hashes[0]);
+    assert(hash_key(NULL, &keys[i], &hashes[i]) && hashes[i] == hashes[0]);
     change(f, &root, keys[i], number(i), 0);
   }
   Slot endpoint;
@@ -640,7 +640,7 @@ static void maps(Frame *f) {
   assert(value_compare(NULL, m, n, 0, &cmp) && !cmp);
   assert(value_compare(NULL, m, n, 1, &cmp) && !cmp);
   uint64_t x, y;
-  assert(hash_key(NULL, m, &x) && hash_key(NULL, n, &y) && x == y);
+  assert(hash_key(NULL, &m, &x) && hash_key(NULL, &n, &y) && x == y);
   // The two logical maps also represent one composite key, even though
   // one has a flat table and the other has a trie.
   a.strong = b.strong = 1;
@@ -1403,7 +1403,7 @@ static void substring_probes(Frame *f) {
     assert(key.owner == src.owner && key.u.len == (i ? 7u : 2u));
     assert(!memcmp(key.ptr, i ? "雪🙂" : "AA", key.u.len));
     assert(buffer(src.owner)->ascii_prefix <= 5);
-    assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && !got.word);
+    assert(get_probed(f, &root, 0, &key, 32, &probe, &got) == 1 && !got.word);
     assert(f->counts->alloc_count == before);
     assert(edit_probed(f, root, 1, key, number(i), 0, &probe, &out) == 1);
     release(f, &root);
@@ -1411,7 +1411,7 @@ static void substring_probes(Frame *f) {
     assert(prepare_order(f->counts, root));
     assert(ordered_field(root, tree_order(root)[i], 0).owner != src.owner);
     before = f->counts->alloc_count;
-    assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && got.word);
+    assert(get_probed(f, &root, 0, &key, 32, &probe, &got) == 1 && got.word);
     assert(edit_probed(f, root, 1, key, number(i+1), 0, &probe, &out) == 1);
     assert(out.owner == root.owner && f->counts->alloc_count == before);
     release(f, &out);
@@ -1454,7 +1454,7 @@ static void static_borrows(Context *ctx, Frame *f) {
     }
     Slot root = {0}, got, probe = {0};
     assert(r[3].borrowed && r[3].owner == r[0].owner && r[3].u.len == 3);
-    assert(get_probed(f, &root, 0, r[3], 34, &probe, &got) == 1 && !got.inner);
+    assert(get_probed(f, &root, 0, &r[3], 34, &probe, &got) == 1 && !got.inner);
     release(f, &got);
     assert(start.alloc_count == f->counts->alloc_count && start.retain_count == f->counts->retain_count);
     Slot val = text(f, "value");
@@ -1464,7 +1464,7 @@ static void static_borrows(Context *ctx, Frame *f) {
     same.kind = r[3].kind;
     start = *f->counts;
     assert(get_tree(f, &root, 0, same, 35, &got) == 1 && got.word);
-    assert(get_probed(f, &root, 0, r[3], 34, &probe, &got) == 1 && got.inner);
+    assert(get_probed(f, &root, 0, &r[3], 34, &probe, &got) == 1 && got.inner);
     assert(got.borrowed && got.owner && !memcmp(got.ptr, "value", 5));
     assert(start.alloc_count == f->counts->alloc_count && start.retain_count == f->counts->retain_count);
     Slot published = retain(f, project(got, 0));
@@ -1494,7 +1494,7 @@ static void hash_views(void) {
     Slot a = {.kind = TEXT, .ptr = data + sizeof data - n, .u.len = n};
     Slot b = {.kind = OCTETS, .ptr = copy, .u.len = n};
     uint64_t x, y;
-    assert(hash_key(NULL, a, &x) && hash_key(NULL, b, &y) && x == y);
+    assert(hash_key(NULL, &a, &x) && hash_key(NULL, &b, &y) && x == y);
   }
 }
 
@@ -1615,7 +1615,7 @@ static void byte_concat(Context *ctx, Frame *f) {
 int main(void) {
   hash_views();
   Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
-  assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.payload == 0xcbf43926);
+  assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.len == 0xcbf43926);
   crc = seq_crc32((Slot){.kind = ARRAY, .u.len = 16777217});
   assert(crc.kind == NICHE_ERR && !strcmp(crc.ptr, "byte limit exceeded"));
   // Direct Core formatting can exceed the public to_fixed limit of 18.

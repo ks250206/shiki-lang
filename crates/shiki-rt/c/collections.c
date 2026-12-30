@@ -924,45 +924,55 @@ static U reuse_edge(Frame *f, const Site *s, size_t payload) {
 }
 // Stage all parameters before dropping anything, including switch payloads.
 // ids = [sources..., destinations..., dead registers...].
-U shiki_rt_edge(Frame *f, const Site *s) {
+// The value that one edge carries. 0 retains, 1 moves, 2 moves the payload of
+// a dying niche and 3 borrows it. The source of a move is empty afterwards.
+static RT_INLINE Slot edge_value(Frame *f, Slot *src, int move, int payload, size_t i) {
+  if (move == 1) return take(src);
+  if (!payload) return retain(f, *src);
+  // A last-use niche projection can transfer its owner's reference.
+  // A borrowed source or a boxed representation needs promotion.
+  int niche = src->kind == NICHE_OPT || is_niche(src->kind);
+  Slot child = src->kind == NICHE_OPT
+                   ? (Slot){.word = src->word, .kind = src->inner, .owner = src->owner,
+                            .ptr = src->ptr, .u.len = src->u.len}
+                   : project(*src, i);
+  // A single-predecessor key chain has a separate, dominating pin.
+  if (move == 3 && src->borrowed) return borrow_slot(child);
+  if (move && niche && !src->borrowed) {
+    memset(src, 0, sizeof(*src));
+    return child;
+  }
+  return retain(f, child);
+}
+RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
   size_t n = (size_t)s->imm, payload = s->dst;
   if (payload & REUSE_EDGE) return reuse_edge(f, s, payload & ~(size_t)REUSE_EDGE);
-  Slot *tmp = f->slots + f->n - n;
+  Slot *slots = f->slots;
   const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
-  // A single move can stage its value locally, even on a self-edge.
-  if (n == 1 && !payload && moves[0]) {
-    Slot v = take(&f->slots[s->ids[0]]);
+  // A single value can be staged locally, even on a self-edge.
+  if (n == 1) {
+    Slot v = edge_value(f, &slots[s->ids[0]], moves[0], payload != 0, 0);
     for (size_t i = 2; i < s->n; i++)
-      if (f->slots[s->ids[i]].owner) release(f, &f->slots[s->ids[i]]);
-    Slot *dest = &f->slots[s->ids[1]];
+      if (slots[s->ids[i]].owner) release(f, &slots[s->ids[i]]);
+    Slot *dest = &slots[s->ids[1]];
     if (dest->owner) release(f, dest);
     *dest = v;
     return 0;
   }
+  Slot *tmp = slots + f->n - n;
   for (size_t i = 0; i < n; i++) {
-    Slot *src = &f->slots[s->ids[i]];
-    Slot v = *src;
-    if (moves[i] == 3 && v.borrowed) {
-      // A single-predecessor key chain has a separate, dominating pin.
-      tmp[i] = borrow_slot(project(v, i));
-    } else if (moves[i] >= 2) {
-      // A last-use niche projection can transfer its owner's reference.
-      // A borrowed source or a boxed representation needs promotion.
-      Slot child = project(v, i);
-      if (!v.borrowed && (v.kind == NICHE_OPT || is_niche(v.kind))) {
-        tmp[i] = child;
-        memset(src, 0, sizeof(*src));
-      } else tmp[i] = retain(f, child);
-    } else tmp[i] = moves[i] ? v : retain(f, i < payload ? project(v, i) : v);
+    // Two inputs can name one source, so empty the moved ones afterwards.
+    Slot *src = &slots[s->ids[i]];
+    tmp[i] = moves[i] == 1 ? *src : edge_value(f, src, moves[i], i < payload, i);
   }
   for (size_t i = 0; i < n; i++) {
     if (moves[i] == 1)
-      memset(&f->slots[s->ids[i]], 0, sizeof(Slot));
+      memset(&slots[s->ids[i]], 0, sizeof(Slot));
   }
   for (size_t i = n * 2; i < s->n; i++)
-    if (f->slots[s->ids[i]].owner) release(f, &f->slots[s->ids[i]]);
+    if (slots[s->ids[i]].owner) release(f, &slots[s->ids[i]]);
   for (size_t i = 0; i < n; i++) {
-    Slot *dest = &f->slots[s->ids[n + i]];
+    Slot *dest = &slots[s->ids[n + i]];
     if (dest->owner) release(f, dest);
     *dest = tmp[i];
     memset(tmp + i, 0, sizeof(Slot));
@@ -1588,7 +1598,7 @@ static void write_element(Frame *f, Header *h, size_t i, Slot v) {
   } else if (d->storage == STRINGS) {
     *(View *)p = (View){v.owner, v.ptr, v.u.len};
   } else if (d->stride == sizeof(OptionalWord)) {
-    *(OptionalWord *)p = (OptionalWord){v.u.payload, v.inner, v.kind == INLINE};
+    *(OptionalWord *)p = (OptionalWord){(int64_t)v.u.len, v.inner, v.kind == INLINE};
   } else {
     *(OptionalView *)p = (OptionalView){v.word, {v.owner, v.ptr, v.u.len}, v.inner};
   }
@@ -1807,7 +1817,7 @@ static int deque_option(Frame *f, int repr, int found, Slot value, Slot *out) {
     out->kind = NICHE_OPT;
   } else if (repr == 32) {
     *out = (Slot){.kind = found ? INLINE : TAG, .word = found,
-                  .ptr = name, .inner = value.kind, .u.payload = value.word};
+                  .ptr = name, .inner = value.kind, .u.len = (size_t)value.word};
   } else {
     Header *h = allocate_fixed(f, found);
     if (!h) return 0;
@@ -2082,7 +2092,68 @@ static inline Header *reserve_octets(Frame *f, Slot a, size_t used, size_t total
   return h;
 }
 
+// The Map, Set and substring kernels of operation 124. They read their
+// operands in place: value_general copies three Slots before it looks at the
+// operation. NOT_PRELUDE leaves everything untouched. Otherwise the result is
+// that of edit_collection: 1, 0 without memory, or -1 beyond the depth limit.
+enum { NOT_PRELUDE = 2 };
+static RT_HOT int prelude_value(Frame *f, const Site *s, U op) {
+  Slot *r = f->slots, *out = &r[s->dst], *a = &r[s->ids[0]];
+  const unsigned char *transfer = (const unsigned char *)(s->ids + s->n);
+  size_t scratch = (size_t)s->imm >> 8;
+  Slot *probe = scratch ? &r[scratch - 1] : NULL;
+  int kernel = (int)(s->imm & 255), loan = (op & BORROW_VALUE) != 0, ok = 1;
+  switch (kernel) {
+  case 5: case 7: case 8: case 9:
+    ok = edit_collection(f, a, transfer[0] == 1, &r[s->ids[1]],
+                         s->n > 2 ? &r[s->ids[2]] : NULL, kernel, probe, out);
+    break;
+  case 10: // Non-escaping substring key.
+    *out = substring_key(loan ? NULL : f, *a, r[s->ids[1]].word, r[s->ids[2]].word);
+    break;
+  case 11: // The substring's option_unwrap. Keep the caller's WgFail edge.
+    if (niche_some(*a)) {
+      *out = loan && a->borrowed ? borrow_slot(*a) :
+             transfer[0] == 1 && !a->borrowed ? take(a) : retain(f, *a);
+      out->kind = NICHE_OK;
+      out->word = 0;
+    } else {
+      static const char message[] = "SHK-R003 called unwrap on None";
+      Slot text = {.kind = TEXT, .ptr = message, .u.len = sizeof message - 1};
+      if (!(ok = copy_text_part(f, text, out))) break;
+      out->inner = TEXT;
+      out->kind = NICHE_ERR;
+      out->word = 1;
+    }
+    break;
+  default:
+    if (kernel < 64 && kernel != 6 && (kernel < 32 || kernel > 36)) return NOT_PRELUDE;
+    if (loan && kernel == 64 + 33) ++kernel; // borrowed niche payload
+    ok = get_probed(f, a, (op & TAKE_VALUE) != 0, &r[s->ids[1]], kernel, probe, out);
+    if (ok == 2) {
+      *out = retain(f, r[s->ids[2]]);
+      ok = 1;
+    }
+    break;
+  }
+  if (f->counts) ++f->counts->opcode_count;
+  for (size_t i = 0; i < s->n; ++i)
+    if (transfer[i] == 1 && r[s->ids[i]].kind) release(f, &r[s->ids[i]]);
+  return ok;
+}
+
+static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s, U op);
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
+  if ((op & ~(BORROW_VALUE | TAKE_VALUE)) == 124 && s->n) {
+    assert(!f->slots[s->dst].owner);
+    int ok = prelude_value(f, s, op);
+    if (ok == 1) return 0;
+    if (ok < 0) return report(ctx, s, 4, "value depth limit exceeded");
+    if (!ok) return report(ctx, s, 7, "allocation failed");
+  }
+  return value_general(ctx, f, s, op);
+}
+static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s, U op) {
   // Static traps have no operands or result and also serve frameless calls.
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
   if (f->counts) ++f->counts->opcode_count;
@@ -2374,8 +2445,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     const unsigned char *transfer = (const unsigned char *)data;
     int ok = 1;
     int kernel = (int)(s->imm & 255);
-    size_t scratch = (size_t)s->imm >> 8;
-    Slot *probe = scratch ? &r[scratch - 1] : NULL;
     switch (kernel) {
     case 1: case 2:
       ok = edit_tree(f, a, transfer[0] == 1, b, c, kernel == 2, out);
@@ -2459,9 +2528,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
 #endif
     case 18: ok = extreme_entry(f, a, y != 0, out); break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
-    case 5: case 7: case 8: case 9:
-      ok = edit_collection(f, &r[s->ids[0]], transfer[0] == 1, b, c, kernel, probe, out);
-      break;
     case 14: case 15: case 16: case 17: {
       // collect_buffer(lo, hi). Unsigned subtraction handles windows
       // spanning Int.MIN..Int.MAX without introducing an earlier trap.
@@ -2496,30 +2562,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       out->word = 0;
       break;
     }
-    case 10: // Non-escaping substring key.
-      *out = substring_key(loan ? NULL : f, a, y, c.word);
-      break;
-    case 11: // The substring's option_unwrap. Keep the caller's WgFail edge.
-      if (niche_some(a)) {
-        *out = loan && a.borrowed ? borrow_slot(a) :
-               transfer[0] == 1 && !a.borrowed ? take(&r[s->ids[0]]) : retain(f, a);
-        out->kind = NICHE_OK;
-        out->word = 0;
-      } else {
-        static const char message[] = "SHK-R003 called unwrap on None";
-        Slot text = {.kind = TEXT, .ptr = message, .u.len = sizeof message - 1};
-        if (!(ok = copy_text_part(f, text, out))) break;
-        out->inner = TEXT;
-        out->kind = NICHE_ERR;
-        out->word = 1;
-      }
-      break;
-    default:
-      if (loan && kernel == 64 + 33) ++kernel; // borrowed niche payload
-      ok = probe ? get_probed(f, &r[s->ids[0]], taken, b, kernel, probe, out)
-                 : get_tree(f, &r[s->ids[0]], taken, b, kernel, out);
-      if (kernel == 64 + 36 && ok == 2) *out = retain(f, c);
-      break;
+    default: assert(0); // prelude_value has the others.
     }
     for (size_t i = 0; i < n; ++i)
       if (transfer[i] == 1) release(f, &r[s->ids[i]]);
@@ -3202,7 +3245,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       out->inner = a.kind;
       out->word = s->imm;
       out->ptr = data;
-      out->u.payload = a.word;
+      out->u.len = (size_t)a.word;
       return 0;
     }
     U d = depth(a) + 1;

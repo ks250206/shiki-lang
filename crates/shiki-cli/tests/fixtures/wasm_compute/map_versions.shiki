@@ -1,0 +1,126 @@
+module main
+
+// ADR 0477. On Wasm a Map becomes a hash table while it grows, and a tree again
+// when an older version is used. No order of edits and reads may show that.
+
+struct Rec { a: Int, b: String }
+
+fn lcg(s: Int) -> Int { (s * 1103515245 + 12345) & 2147483647 }
+fn mix(h: Int, x: Int) -> Int { ((h ^ x) * 16777619) & 4294967295 }
+
+fn text_sum(h: Int, s: String) -> Int {
+  let mut out = h
+  for c in s.chars() { out = mix(out, c.to_int()) }
+  out
+}
+
+// Random edits of random versions: every Map in `all` must keep its value.
+fn versions(seed: Int, rounds: Int, keys: Int, keep: Int) -> Int {
+  let mut s = seed
+  let mut h = 7
+  let mut all: Array[Map[Int, Int]] = [Map.new()]
+  for i in 0..<rounds {
+    s = lcg(s)
+    let at = if s / 7 % 10 < keep { all.len() - 1 } else { s / 77 % all.len() }
+    let m = all[at]
+    s = lcg(s)
+    let k = s / 3 % keys * 1000003 - 500
+    s = lcg(s)
+    let op = s / 5 % 100
+    if op < 70 { all = all.push(m.insert(k, i)) }
+    else if op < 80 { h = mix(h, m.get(k).unwrap_or(-1)) }
+    else if op < 85 { h = mix(h, if m.contains_key(k) { 1 } else { 2 }) }
+    else if op < 90 { all = all.push(m.remove(k)) }
+    else if op < 92 { h = mix(h, m.len()) }
+    else if op < 93 { h = text_sum(h, m.to_string()) }
+    else if op < 94 { for (a, b) in m.entries() { h = mix(mix(h, a), b) } }
+    else if op < 95 { h = mix(h, m.min_key().unwrap_or(-9)) }
+    else if op < 96 { h = mix(h, if m == all[all.len() - 1] { 3 } else { 4 }) }
+    else if op < 97 { all = all.push(m.merge(all[s / 999 % all.len()])) }
+    else if op < 98 { for v in m.values() { h = mix(h, v) } }
+    else { all = all.push(m.update(k, fn(v: Int) { v + 1 })) }
+  }
+  for m in all { h = text_sum(mix(h, m.len()), m.to_string()) }
+  h
+}
+
+fn strings(seed: Int, rounds: Int, keys: Int) -> Int {
+  let mut s = seed
+  let mut h = 11
+  let mut m: Map[String, Rec] = Map.new()
+  let mut old = m
+  for i in 0..<rounds {
+    s = lcg(s)
+    let k = "k" + (s / 3 % keys).to_string()
+    match m.get(k) {
+      Some(r) => { h = mix(h, r.a); m = m.insert(k, Rec { a: r.a + i, b: r.b }) },
+      None => { m = m.insert(k, Rec { a: i, b: k + "!" }) },
+    }
+    if i % 1000 == 999 { h = mix(h, old.len()); h = mix(h, old.get(k).map(fn(r: Rec) { r.a }).unwrap_or(-3)); old = m }
+  }
+  for (k, r) in m.entries() { h = text_sum(mix(text_sum(h, k), r.a), r.b) }
+  h = text_sum(h, old.to_string())
+  h
+}
+
+fn nested(n: Int) -> Int {
+  let mut m: Map[Char, Array[Int]] = Map.new()
+  for i in 0..<n {
+    let c = Char.from_int(97 + i * 7 % 900).unwrap_or('a')
+    m = m.insert(c, m.get(c).unwrap_or([]).push(i))
+  }
+  let mut groups: Map[(Int, String), Option[Int]] = Map.new()
+  for i in 0..<n { groups = groups.insert((i % 13, "x" + (i % 7).to_string()), if i % 3 == 0 { None } else { Some(i) }) }
+  let mut f: Map[Int, F64] = Map.new()
+  for i in 0..<n { f = f.insert(-i * i, i.to_f64() / 3.0) }
+  let copy = f
+  f = f.insert(1, 2.0)
+  text_sum(text_sum(text_sum(text_sum(3, m.to_string()), groups.to_string()), f.to_string()), copy.to_string())
+}
+
+fn printed() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<40 { m = m.insert(i * 7 % 41, i) }
+  println(m.to_string())
+  let mut c: Map[Char, Array[Int]] = Map.new()
+  for i in 0..<40 {
+    let k = Char.from_int(97 + i * 7 % 900).unwrap_or('a')
+    c = c.insert(k, c.get(k).unwrap_or([]).push(i))
+  }
+  println(c.to_string())
+  let mut g: Map[(Int, String), Option[Int]] = Map.new()
+  for i in 0..<60 { g = g.insert((i % 13, "x" + (i % 7).to_string()), if i % 3 == 0 { None } else { Some(i) }) }
+  println(g.to_string())
+  let mut f: Map[Int, F64] = Map.new()
+  for i in 0..<40 { f = f.insert(-i * i, i.to_f64() / 3.0) }
+  println(f.to_string())
+  let mut a: Map[Int, Int] = m
+  for i in 0..<5 { a = a.insert(100 + i, i) }
+  let b = a.insert(3, 1000)
+  let d = b.remove(3)
+  println(a.to_string()); println(b.to_string()); println(d.to_string()); println(m.to_string())
+  println((a == b).to_string() + " " + (a == a).to_string() + " " + a.min_key().unwrap_or(-1).to_string())
+  let e = m.update(3, fn(v: Int) { v + 1 }).merge(a)
+  println(e.to_string())
+}
+
+// Texts with the same hash on Wasm would only be found by search, so use many
+// keys that share their low bits instead.
+fn crowded() -> Int {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<600 { m = m.insert(i << 40, i).insert(-(i << 32), i) }
+  let mut h = m.len()
+  for i in 0..<600 { h = mix(h, m.get(i << 40).unwrap_or(-1) + m.get(i << 33).unwrap_or(-2)) }
+  h
+}
+
+fn main() effects { Console } {
+  printed()
+  println(crowded().to_string())
+  for seed in 1..=6 { println(versions(seed, 600, 60 * seed, 9 - seed).to_string()) }
+  println(versions(9, 1000, 40, 9).to_string())
+  println(strings(5, 6000, 1500).to_string())
+  println(strings(6, 5000, 31).to_string())
+  println(strings(7, 5000, 16).to_string())
+  println(nested(500).to_string())
+}

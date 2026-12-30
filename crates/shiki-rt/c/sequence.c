@@ -892,7 +892,7 @@ static Slot seq_crc32(Slot bytes) {
       crc = (crc >> 8) ^ crc32_table[(uint8_t)(crc ^ b)];
 #endif
     }
-    return (Slot){.kind = INLINE, .inner = INTEGER, .ptr = "Ok", .u.payload = ~crc};
+    return (Slot){.kind = INLINE, .inner = INTEGER, .ptr = "Ok", .u.len = (size_t)~crc};
   }
 invalid:
   return (Slot){.kind = NICHE_ERR, .word = 1, .inner = TEXT, .ptr = error, .u.len = strlen(error)};
@@ -924,7 +924,7 @@ static U seq_regex(Context *ctx, Frame *f, const Site *s, U op) {
   Slot text = f->slots[s->ids[1]], result = {0};
   U status = 0;
   if (op == SEQ_IS_MATCH) {
-    result = (Slot){.kind = INLINE, .inner = BOOLEAN, .ptr = "Ok", .u.payload = reply.data[0]};
+    result = (Slot){.kind = INLINE, .inner = BOOLEAN, .ptr = "Ok", .u.len = (size_t)reply.data[0]};
   } else if (op == SEQ_REPLACE_ALL) {
     Slot raw = {.kind = TEXT, .ptr = reply.data, .u.len = reply.len};
     if (!copy_text_part(f, raw, &result)) goto oom;
@@ -1072,7 +1072,7 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     int some = parse_f64(f->counts, a.ptr, a.u.len, &v) && isfinite(v);
     f->slots[s->dst] = some
       ? (Slot){.kind = INLINE, .word = 1, .ptr = "Some", .inner = FLOAT64,
-               .u.payload = (int64_t)fmBits(v)}
+               .u.len = (size_t)fmBits(v)}
       : (Slot){.kind = TAG, .ptr = "None"};
     return 0;
 #endif
