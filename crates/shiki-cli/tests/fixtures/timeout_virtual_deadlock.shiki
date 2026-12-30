@@ -10,10 +10,21 @@ async fn send() -> Result[Result[Unit, String], String] effects { Async, Clock }
   (await Channel.send(ch, "full")).unwrap()
   await Task.timeout(50, Channel.send(ch, "blocked"))
 }
+// The interpreter runs both tasks on threads, so either could take the lock
+// first. The waiter waits for the holder's message.
+async fn hold(locked: Channel[String], ch: Channel[String]) -> Result[Option[String], String] effects { Async } {
+  (await Channel.send(locked, "locked")).unwrap()
+  await Channel.recv(ch)
+}
+async fn wait(locked: Channel[String], m: Mutex, ch: Channel[String]) -> Result[Result[Result[Option[String], String], String], String] effects { Async, Clock } {
+  (await Channel.recv(locked)).unwrap()
+  await Task.timeout(50, Mutex.with(m, Channel.recv(ch)))
+}
 async fn lock() -> (Result[Result[Option[String], String], String], Result[Result[Result[Option[String], String], String], String]) effects { Async, Clock } {
   let m = (await Mutex.new()).unwrap()
   let ch = (await Channel.new(1)).unwrap()
-  await Task.zip(Mutex.with(m, Channel.recv(ch)), Task.timeout(50, Mutex.with(m, Channel.recv(ch))))
+  let locked = (await Channel.new(1)).unwrap()
+  await Task.zip(Mutex.with(m, hold(locked, ch)), wait(locked, m, ch))
 }
 // The waiter may report the deadlock on the lock, or acquire it after the
 // holder fails and report it on the channel. Either way it fails at once.
