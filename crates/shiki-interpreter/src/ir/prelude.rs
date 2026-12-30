@@ -14,6 +14,11 @@ pub const MODULE: &str = "std.wasmgc_prelude";
 /// The prefix of the prelude's linked declaration names.
 pub const PATH: &str = "std::wasmgc_prelude";
 
+/// The host checker installs this private ADR 0327 leaf only for the
+/// bundled collections module, after resolving the public call.
+pub const CHUNK_LEAF: &str = "std::wasmgc_prelude::array_par_chunks";
+pub const CHUNK_API: &str = "std::collections::par_flat_map_chunks";
+
 /// The prelude source.
 pub const SOURCE: &str = concat!(
     include_str!("prelude.shiki"),

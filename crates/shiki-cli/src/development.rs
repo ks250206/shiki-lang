@@ -320,7 +320,10 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
         let result = read_entry(project).and_then(|original| {
             #[cfg(not(target_family = "wasm"))]
-            if matches!(cmd.as_str(), "lint" | "doc") && crate::frontend::primary() == "stage2" {
+            if matches!(cmd.as_str(), "lint" | "doc")
+                && crate::frontend::primary() == "stage2"
+                && !crate::stage2_detect::uses_parallel_chunks(&project.entry, false)
+            {
                 sources[0].1 = original.clone();
                 return match cmd.as_str() {
                     "lint" => lint_stage2(
@@ -500,7 +503,10 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
             let result = read_entry(project).and_then(|original| {
                 #[cfg(not(target_family = "wasm"))]
-                if matches!(cmd, "lint" | "doc") && crate::frontend::primary() == "stage2" {
+                if matches!(cmd, "lint" | "doc")
+                    && crate::frontend::primary() == "stage2"
+                    && !crate::stage2_detect::uses_parallel_chunks(&project.entry, false)
+                {
                     sources[0].1 = original.clone();
                     return match cmd {
                         "lint" => lint_stage2(

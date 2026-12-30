@@ -1,5 +1,6 @@
 //! Scalar replacement for verified, shallow Core aggregates (#615).
 //! Analyze original IDs, then rewrite definitions, uses and edges together.
+pub(super) mod lanes;
 pub(super) mod native;
 use super::{
     compact_function, dce, visit_exit_values, visit_exit_values_mut, visit_op_values,

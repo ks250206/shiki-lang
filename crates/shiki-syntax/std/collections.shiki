@@ -480,3 +480,31 @@ impl PrefixSet {
     out
   }
 }
+
+/// Split [0, count) at multiples of size. Concatenate the arrays returned by
+/// f(start, end) in increasing start order. Both bounds are absolute and the
+/// upper bound is exclusive. Nonpositive count or size gives an empty array.
+pub fn par_flat_map_chunks[T: Send](count: Int, size: Int, f: fn(Int, Int) -> Array[T]) -> Array[T] {
+  let mut spans: Array[(Int, Int)] = []
+  if size > 0 {
+    let mut start = 0
+    while start < count {
+      let end = if count - start < size { count } else { start + size }
+      spans = spans.push((start, end))
+      start = end
+    }
+  }
+  collect_chunks(spans, f)
+}
+
+// This is also the serial implementation. Keep just one callback result
+// alive at a time, and grow a private flat buffer for the whole range.
+fn collect_chunks[T](spans: Array[(Int, Int)], f: fn(Int, Int) -> Array[T]) -> Array[T] {
+  let mut out: Array[T] = []
+  for span in spans {
+    let (start, end) = span
+    let part = f(start, end)
+    for x in part { out = out.push(x) }
+  }
+  out
+}

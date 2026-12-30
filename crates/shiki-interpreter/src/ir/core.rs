@@ -340,7 +340,7 @@ impl Function {
         };
         matches!(
             name,
-            "array_par_map" | "array_par_filter" | "array_par_partials"
+            "array_par_map" | "array_par_filter" | "array_par_partials" | "array_par_chunks"
         ) && self.instance.is_some()
             && s.effects == Effects::default()
             && matches!(s.params.as_slice(), [xs, f]

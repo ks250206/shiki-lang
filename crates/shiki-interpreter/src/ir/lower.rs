@@ -113,7 +113,12 @@ pub fn lower_checked_to_core_with(
             .iter()
             .any(|f| f.name.text == helper)
     };
+    // A call to the chunk kernel does not need the unrelated collection
+    // impls (including derived traits) as Core entry points.
     if native_prelude
+        || p.functions
+            .iter()
+            .any(|f| f.name.text == prelude::CHUNK_LEAF)
         || crate::bytes::has_user_values(checked)
         || checked
             .program

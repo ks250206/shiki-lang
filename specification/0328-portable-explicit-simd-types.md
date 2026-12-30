@@ -70,7 +70,7 @@ the kernels by name and keep the Shiki body as the reference:
 - The interpreter computes `F64`, `Int` and `F32` lanes and the generic
   moves in Rust loops over the array buffer. It runs the Shiki body for other
   lanes and for every trap, so the diagnostic is the reference one.
-- The native backend replaces the body of an `F64`, `Int`, `I64` or `Bool`
+- For calls that remain after inlining, the native backend replaces the body of an `F64`, `Int`, `I64` or `Bool`
   kernel with a call to `shiki_rt_simd` in the C runtime (`simd.c`). The C
   runtime reads packed arrays in place and writes a packed result, in loops
   that the C compiler vectorizes (SSE2 on x86-64, NEON on arm64). It hands
@@ -105,7 +105,7 @@ executables built with `shiki build --target native`, AMD Ryzen 7 8745H
 | `dot_simd_f64x64` (`Simd[F64, 64]`) | 0.19 s | 0.13 s |
 | `dot_simd_f32x8` (`Simd[F32, 8]`) | 1.20 s | 1.21 s |
 
-Each lane operation is a runtime call that allocates its result. With 4 lanes
+In this original implementation each lane operation allocated its result. With 4 lanes
 that cost exceeds the work, and the native vector is slower than the native
 scalar loop. From 8 lanes the packed loops win: 1.4 times faster at 8 lanes,
 2.3 times at 16 and 4.2 times at 64. The interpreter already runs the scalar
@@ -227,7 +227,7 @@ other runs gave 3.5 to 6.1 µs. The kernel alone takes 2.5 µs, against 185 µs.
 | `dot_simd_f64x64` | 148.5 | 30.9 | 4.81 |
 | `dot_simd_f32x8` | 823.9 | 747.9 | 1.10 |
 
-Each `Simd` operation still allocates its result. On this machine the scalar
+In this version each `Simd` operation still allocated its result. On this machine the scalar
 loop, whose products the code generator already vectorizes, stays the fastest.
 
 Hand-written loops are not changed. For `dot_scalar` and the `Core` forms of
@@ -265,3 +265,59 @@ column), transpose tiles of 4, 16 and 32, chunks of 64 and 1,024 lanes, register
 blocks 4 × 4, 6 × 8, 2 × 8 and 8 × 4, and splitting `max` into independent
 chains. The last is 4 times faster, but it can change the sign of zero and the
 NaN result.
+
+## Fixed-width lowering (#1056)
+
+For 2, 4, 8 and 16 lanes, the host generates ordered array literals for
+loads, splats, iota, arithmetic, comparisons, masks and select. Operands
+are still evaluated once. Reductions start at lane zero and update the
+accumulator in lane order. FMA retains separate multiply and add rounding.
+The other widths keep their loops.
+
+Native can inline the specialized kernels within a bounded budget. It
+replaces nonescaping F64, Int and Bool arrays with scalar values, including
+loop-carried parameters, when every projection uses a known in-range
+index. A whole connected group of parameters keeps its array representation
+if any input is unknown, the widths differ, or a value escapes. Reads from
+the original input remain checked. Stores keep their ordered bounds checks
+and copy-on-write behavior. The direct WASI snapshot uses the same helpers
+and preserves written source sites. The positions *inside* the generated
+`<simd>` file depend on the generated code.
+
+Core JS enables its numeric runtime for SIMD, including the input
+conversion in the dot product. Previously this program fell back to
+the legacy evaluator. Small scalar literals in specialized JS kernels
+use ordinary arrays with aggregate depth tracking.
+
+### Dot product measurements
+
+The earlier timings above describe the original implementations. For
+this comparison use `benchmarks/simd/dot_simd_f64x4.shiki` with both
+input lengths changed from 4,096 to 1,024, keeping 2,000 repetitions.
+Each target printed `4090875`. The table gives median process wall time
+over three runs on Linux x86-64 (Ryzen 7 8745H) including startup and input
+generation, excluding compilation. The baseline was `c90b9dfd`. JS and
+WasmGC used Node, WASI used Wasmtime.
+
+| Target | Before (ms) | After (ms) |
+|---|---:|---:|
+| Native | 141.91 | 5.88 |
+| WasmGC | 109.50 | 68.88 |
+| WASI | 78.41 | 28.18 |
+| JS | 8,960.30 | 769.57 |
+
+Native counts from separate runs with `SHIKI_NATIVE_COUNTS=full` follow.
+
+| Counter | Before | After |
+|---|---:|---:|
+| Allocations | 1,540,004 | 4 |
+| Frees | 1,540,004 | 4 |
+| malloc | 3,078,007 | 7 |
+| realloc | 4,028 | 28 |
+| Frames | 1,540,001 | 2,001 |
+| Bytes copied | 32,768,000 | 0 |
+
+With zero repetitions the two input builders alone made 28 reallocations.
+With the same 1,024 values per input supplied as literals, the full
+2,000 repetitions went from 4,000 reallocations to zero and from
+1,540,002 allocations to two.

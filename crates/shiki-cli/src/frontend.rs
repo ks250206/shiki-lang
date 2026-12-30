@@ -1276,7 +1276,15 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if entry.is_none() && crate::package::workspace::is_in_virtual_workspace(None) {
         return None;
     }
-    // Native builds always use the Stage 2 package driver. Some run and
+    // Check the resolved chunk callback on the host before any direct
+    // Stage 2 check, build, execution or test can use the serial body.
+    if crate::stage2_detect::uses_parallel_chunks(
+        Path::new(path),
+        matches!(cmd, "check" | "test" | "bench"),
+    ) {
+        return None;
+    }
+    // Other Native builds use the Stage 2 package driver. Some run and
     // JS requests still use the shared checked driver, with Stage 2
     // translations before the frozen parser consumes the sources.
     #[cfg(any(shiki_embedded_stage2, test))]
@@ -1447,6 +1455,33 @@ mod tests {
             let (args, preflight) = route(&line).unwrap();
             assert!(!preflight, "{line}");
             assert_eq!(args[0], "build");
+        }
+    }
+
+    #[test]
+    fn chunk_routing_follows_imports_and_ignores_unrelated_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("main.shiki");
+        let helper = dir.path().join("rows.shiki");
+        let build = format!("build --target native {}", entry.display());
+        std::fs::write(&entry, "import rows\nfn main() { rows.run() }").unwrap();
+        std::fs::write(
+            &helper,
+            r#"module rows
+import std.collections
+// collections.par_flat_map_chunks
+fn par_flat_map_chunks() -> String { "collections.par_flat_map_chunks" }
+pub fn run() { let s = par_flat_map_chunks() }
+"#,
+        )
+        .unwrap();
+        assert!(route(&build).is_some());
+        for body in [
+            "import std.collections as c\npub fn run() { let f = c.par_flat_map_chunks }",
+            "import std.collections.{par_flat_map_chunks}\npub fn run() { let f = par_flat_map_chunks }",
+        ] {
+            std::fs::write(&helper, format!("module rows\n{body}")).unwrap();
+            assert!(route(&build).is_none(), "{body}");
         }
     }
 

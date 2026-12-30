@@ -548,6 +548,17 @@ pub(crate) fn verify_with_inline_frames<'p>(
     if !config.escape_analysis {
         return verify_native_counted(program, &remaining);
     }
+    let kernels: Vec<_> = program
+        .functions
+        .iter()
+        .map(|f| crate::simd::fixed_kernel(&f.signature.item.name))
+        .collect();
+    if kernels.contains(&true) {
+        for f in &mut program.functions {
+            sroa::lanes::run(f, &kernels);
+        }
+        verify(program)?;
+    }
     if enum_mask::run(program) {
         verify(program)?;
     }

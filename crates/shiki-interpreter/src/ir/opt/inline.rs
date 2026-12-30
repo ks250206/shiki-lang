@@ -165,6 +165,13 @@ fn control(f: &Function) -> bool {
     )
 }
 
+// Statically unrolled SIMD kernels have up to sixteen projections per
+// operand. Admit the complete expression under the same bounded budget as
+// control helpers so lane replacement can see all producers and consumers.
+fn expanded_budget(f: &Function) -> bool {
+    control(f) || crate::simd::fixed_kernel(&f.signature.item.name)
+}
+
 // Do not split a live reuse token across the new blocks, or replicate
 // already versionable array loops that benefit from caller-pinned inputs.
 fn cost(f: &Function, config: &OptConfig) -> usize {
@@ -227,7 +234,7 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
     let mut size = 2;
     for b in &f.blocks {
         size += 2 + b.params.len() + b.instructions.len();
-        if size > SITE && !control(f) {
+        if size > SITE && !expanded_budget(f) {
             break;
         }
         for i in &b.instructions {
@@ -793,12 +800,12 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             .iter()
             .map(|b| b.params.len() + b.instructions.len())
             .sum();
-        let controls = original.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-            matches!(i.op, Op::Call { target: Callee::Direct(g), .. } if control(&p.functions[g.0]))
+        let expanded = original.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            matches!(i.op, Op::Call { target: Callee::Direct(g), .. } if expanded_budget(&p.functions[g.0]))
         });
         let mut budget = if recursive[caller] {
             64
-        } else if controls {
+        } else if expanded {
             1600
         } else {
             CALLER
@@ -826,7 +833,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     let price = costs[id.0];
                     if id.0 == caller
                         || price
-                            > if control(&p.functions[id.0]) {
+                            > if expanded_budget(&p.functions[id.0]) {
                                 640
                             } else {
                                 SITE
