@@ -42,7 +42,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki debug [PATH] [--break LINE] [--steps N] [--interactive] [--format json]` | Step debugger (`--steps N` caps execution steps; `--break LINE` beyond EOF reports `SHK-D002`) |
 | `shiki fuzz [PATH] [--seed N] [--iterations N] [--format json]` | Parser recovery and source-span fuzzer |
 | `shiki bench [PATH\|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--target ...] [--baseline FILE.json] [--check-budget] [--format json\|--json]` | Measure mean, median, p95 and calls/sec for `@bench` functions (or `--suite arrays`); `--check-budget` validates Native `@budget` limits |
-| `shiki profile [PATH] [--policy FILE]` | Profile execution time and heap allocations |
+| `shiki profile [PATH] [--policy FILE] [--loops] [--format json]` | [Profile execution time and heap allocations by function and optionally by loop](../../guide/profile/) |
 | `shiki add ALIAS --path DIR` / `shiki add ALIAS [--package NAME] --version REQ [--registry DIR]` | Add a local path or registry dependency |
 | `shiki add ALIAS --git URL [--tag TAG \| --rev SHA \| --branch NAME \| --version REQ] [--subdir PATH]` | Add a Git repository dependency |
 | `shiki remove ALIAS` / `shiki lock [DIR] [--registry DIR]` / `shiki update [DIR] [--registry DIR]` | Remove dependencies, resolve/update `shiki.lock`, or upgrade locked versions |

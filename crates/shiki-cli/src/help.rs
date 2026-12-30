@@ -870,8 +870,16 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         category: Category::Verification,
         summary: "Profile execution time and heap allocations",
         description: "Execute a Shiki file or package and report per-function runtime and heap allocation metrics.",
-        usage: &["shiki profile [file.shiki|directory] [--policy FILE]"],
+        usage: &["shiki profile [file.shiki|directory] [--policy FILE] [--loops] [--format json]"],
         options: &[
+            OptionSpec {
+                flags: "--loops",
+                description: "Show loop sites, routes, iterations, inclusive/self time and allocations",
+            },
+            OptionSpec {
+                flags: "--format json",
+                description: "Emit JSON (default without --loops, otherwise text)",
+            },
             OptionSpec {
                 flags: "--policy FILE",
                 description: "Capability policy JSON file",
@@ -891,6 +899,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         ],
         examples: &[
             "shiki profile src/main.shiki",
+            "shiki profile src/main.shiki --loops --format=json",
             "shiki profile . --policy policy.json",
         ],
         extra: &[],

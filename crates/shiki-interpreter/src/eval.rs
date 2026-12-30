@@ -16,6 +16,10 @@ mod browser;
 mod generator;
 #[cfg(not(target_family = "wasm"))]
 mod html;
+#[cfg(not(target_family = "wasm"))]
+mod loop_profile;
+#[cfg(not(target_family = "wasm"))]
+pub use loop_profile::{LoopProfile, LoopStats};
 mod numeric;
 mod owners;
 mod parallel;
@@ -378,6 +382,7 @@ pub struct FunctionStats {
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone)]
 pub(super) struct Profile {
+    loops: Option<Box<loop_profile::Recorder>>,
     rows: Arc<std::sync::Mutex<BTreeMap<Span, FunctionStats>>>,
     totals: fn() -> (u64, u64),
 }
@@ -485,6 +490,7 @@ impl Checked<'_> {
         totals: fn() -> (u64, u64),
     ) -> Fallible<BTreeMap<Span, FunctionStats>> {
         let stats = Profile {
+            loops: None,
             rows: Default::default(),
             totals,
         };
@@ -3077,10 +3083,13 @@ impl Vm<'_> {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let control = &self.control;
-            if control.debugger.is_some() || control.coverage.is_some() {
+            if self.control.debugger.is_some() || self.control.coverage.is_some() {
                 return None;
             }
+            // The cancellation callback borrows control while the packed VM
+            // owns the same loop stack as the surrounding tree walk.
+            let mut loops = self.control.profile.as_mut().and_then(|p| p.loops.take());
+            let control = &self.control;
             let cancel = |span| {
                 if control.cancelled() {
                     Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
@@ -3094,7 +3103,7 @@ impl Vm<'_> {
             // can answer them from its cells.
             let functions =
                 self.cells.is_none() && self.widgets.is_none() && control.profile.is_none();
-            numeric::run(
+            let result = numeric::run(
                 expr,
                 env,
                 self.globals,
@@ -3102,11 +3111,16 @@ impl Vm<'_> {
                 &mut self.numeric_cache,
                 self.depth,
                 numeric::Options {
+                    loops: loops.as_deref_mut(),
                     functions,
                     poll,
                     types: self.types,
                 },
-            )
+            );
+            if let Some(loops) = loops {
+                self.control.profile.as_mut().unwrap().loops = Some(loops);
+            }
+            result
         }
         #[cfg(target_family = "wasm")]
         numeric::run(
@@ -3367,14 +3381,20 @@ impl Vm<'_> {
             return self.eval(replacement, env);
         }
         let span = expr.span;
-        if matches!(expr.kind, For(..) | While(..))
-            && let Some(result) = self.compiled(expr, env)
-        {
-            return match result? {
-                numeric::Outcome::Done => Ok(UNIT),
-                numeric::Outcome::Propagate(value) => Err(Exit::Return(value)),
-                numeric::Outcome::Return(site, locals) => self.returned(expr, site, locals, env),
-            };
+        if matches!(expr.kind, For(..) | While(..)) {
+            if let Some(result) = self.compiled(expr, env) {
+                return match result? {
+                    numeric::Outcome::Done => Ok(UNIT),
+                    numeric::Outcome::Propagate(value) => Err(Exit::Return(value)),
+                    numeric::Outcome::Return(site, locals) => {
+                        self.returned(expr, site, locals, env)
+                    }
+                };
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if self.loop_recorder().is_some() {
+                return self.profiled_tree_loop(expr, env);
+            }
         }
         // Each arm hands back its own `Eval`, so no arm's result needs a
         // slot of its own in this frame, which every level of a recursion
@@ -3444,11 +3464,17 @@ impl Vm<'_> {
                 } else {
                     UNIT
                 };
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(loops) = self.loop_recorder() {
+                    loops.break_at(span);
+                }
                 Err(Exit::Break(label.as_ref().map(|l| l.text.clone()), result))
             }
             Continue(label) => Err(Exit::Continue(label.as_ref().map(|l| l.text.clone()))),
-            For(pattern, items, spec, body) => self.for_expr(pattern, items, spec, body, span, env),
-            While(cond, spec, body) => self.while_expr(cond, spec, body, env),
+            For(pattern, items, spec, body) => {
+                self.for_expr(pattern, items, spec, body, span, env, |_| {})
+            }
+            While(cond, spec, body) => self.while_expr(cond, spec, body, env, |_| {}),
             Match(value, arms) => self.match_expr(value, arms, env),
             Try(value) => self.try_expr(value, env),
             Return(v) => {
@@ -3954,6 +3980,7 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn for_expr(
         &mut self,
         pattern: &Pattern,
@@ -3962,6 +3989,7 @@ impl Vm<'_> {
         body: &Expr,
         span: Span,
         env: &mut Env,
+        mut iteration: impl FnMut(&mut Self),
     ) -> Eval {
         Ok({
             let outer = env.len();
@@ -3997,6 +4025,7 @@ impl Vm<'_> {
                 if let Some(m) = &spec.decreases {
                     prev = Some(vm.measure(m, env, prev)?);
                 }
+                iteration(vm);
                 let result = vm.expr(body, env);
                 env.truncate(outer + 1);
                 reusable = env.pop().unwrap();
@@ -4012,7 +4041,14 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
-    fn while_expr(&mut self, cond: &Expr, spec: &LoopSpec, body: &Expr, env: &mut Env) -> Eval {
+    fn while_expr(
+        &mut self,
+        cond: &Expr,
+        spec: &LoopSpec,
+        body: &Expr,
+        env: &mut Env,
+        mut iteration: impl FnMut(&mut Self),
+    ) -> Eval {
         Ok({
             self.contract(&spec.invariants, env, "invariant")?;
             loop {
@@ -4029,6 +4065,7 @@ impl Vm<'_> {
                     None
                 };
                 let outer = env.len();
+                iteration(self);
                 let result = self.expr(body, env);
                 env.truncate(outer);
                 match result {

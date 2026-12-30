@@ -160,6 +160,33 @@ shiki profile count.shiki --format json > profile.json
 
 時間の単位はナノ秒です。`main` の時間には `step` の時間が含まれます。再帰や並行タスクでも時間が重なるため、行を合計すると `runNs` を超えることがあります。`inclusiveNs` を `calls` で割ると、1 回あたりの平均が分かります。
 
+## 同じ関数のループを区別する
+
+```sh
+shiki profile count.shiki --loops
+shiki profile count.shiki --loops --format=json > loops.json
+```
+
+`--loops` を付けると、関数とループの表を表示します。`--format json` または `--format=json` を併用すると、従来の JSON に `loops` と測定条件の `loopProfile` が加わります。`--loops` を省くと従来どおり関数別の JSON を出力し、ループの計測は行いません。
+
+`count.shiki` の `main` にある `while` は `entries` が 1、`iterations` が 1,000 です。同じ行に複数のループがあっても、`file` と範囲で区別できます。
+
+| フィールド | 読み方 |
+| --- | --- |
+| `function`、`kind` | ループを囲む関数と `for` または `while`。無条件の `loop` は `while` として扱います。 |
+| `startByte`、`endByte` | 先頭を 0 とするバイト位置。終端は範囲に含みません。`line`、`column`、`endLine`、`endColumn` は 1 始まりで、列は Unicode スカラー値単位です。 |
+| `id`、`parentId`、`depth` | 実行時に同じ評価器で直上にあったループを親とします。最上位は親が `null`、深さが 0 です。再帰で実行中のループに戻る場合を除き、同じ場所でも親や実行経路が異なれば別の行になります。 |
+| `entries`、`iterations` | ループに入った回数と本体を開始した回数の合計。空の範囲は 1 回入って 0 回反復します。`break` や `return` の回も数えます。 |
+| `inclusiveNs`、`selfNs` | ループの経過時間の合計と、各実行で直接の子ループの時間を引いた残りの合計です。数値ループのコンパイルとレジスタ準備はそのループの時間に含めません。 |
+| `intervalAllocations` | 関数と同じプロセス全体のヒープ割り当ての差分です。子ループ、並行タスク、測定処理の影響を含みますが、当該評価器のループ記録用の表とスタックの拡張は除きます。 |
+| `route`、`routeChangedByProfiling` | `packed` は数値用のレジスタ命令、`tree_walk` は式ごとの評価です。`--loops` は通常の `profile` の経路を保つため、後者のフィールドは `false` です。 |
+
+`while let` は条件がすべて成立した回だけを反復に数えます。ジェネレーターは `yield` で計測を中断し、次の要素を要求したときや反復を打ち切って後始末をするときに計測を再開します。再開時に `entries` は増えず、呼び出し側での処理はジェネレーターの時間や割り当てに含みません。
+
+再帰で実行中のループに同じ経路で入ると、同じ行に回数と `selfNs` を加算します。`inclusiveNs` と割り当ては最も外側の実行だけを数えます。再帰の呼び出し関係は木に表示されないため、再帰がある場合は表示された子の時間だけから `selfNs` を計算できません。
+
+`profile` は名前付き関数の呼び出しを数えるため、通常の `run` で可能な関数の展開を抑えます。また、`run --target interpreter` ではプログラム全体が Core VM で動く場合もあります。別のタスクで始まったループは独立した木になります。子の時間を二重に数えずに処理の重い場所を探すには `selfNs` を比較します。短いループに何度も入る場合は、計測時間の影響が大きくなります。
+
 ## ヒープへの割り当てを調べる
 
 `allocations.load`、`allocations.check`、`allocations.run` はそれぞれ読み込み・検査・実行中の集計です。`count` が割り当てに成功した回数、`bytes` が要求したバイト数の合計です。たとえば実行中の負荷を調べたいときは、ループの回数を変えて `allocations.run` の値を比較します。

@@ -80,7 +80,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
 | `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止。`shiki.lock` がなければ `shiki lock` を案内して失敗 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
-| `shiki profile file.shiki` | [実行時間とヒープの割り当てを計測](../../guide/profile/) |
+| `shiki profile file.shiki [--loops] [--format json]` | [関数別の実行時間とヒープ割り当てを計測し、`--loops` でループ別の内訳も表示](../../guide/profile/) |
 | `shiki abi app.wasm --metadata app.json` | ABI 4 とハッシュを照合。同じメジャー系列の古い安定版（例: `0.12.0`）の ABI 4 記録を受け入れるには `--compatible` を追加（旧 ABI 3 記録は `SHK-B002`） |
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
