@@ -17,6 +17,8 @@ Shiki supports `async fn`, `async fn(...)` closures, async trait/impl methods, w
 
 ## Chaining with Postfix `.await`
 
+<span id="後置の-await-でつなぐ"></span>
+
 You can also write `await` after an expression. `e.await` awaits the chain of calls, members, indexing and `?` before it, so an async call that follows `?` needs no parentheses:
 
 ```shiki stage2
