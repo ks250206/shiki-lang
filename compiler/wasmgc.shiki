@@ -796,12 +796,16 @@ fn frame_bytes(x: Extra, f: ir.Function, shared: Int, locals: Int) -> Int {
 // fits in the part of the stack that is kept in reserve for such a frame.
 fn enters_nothing(f: ir.Function) -> Bool {
   for block in f.blocks {
-    if block.unwind.is_some() { return false }
+    if block.unwind.is_some() {
+      return false
+    }
     for i in block.instructions {
       match i.op {
         ir.Op.Call(_, _, _) | ir.Op.Perform(_, _) | ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return false,
         ir.Op.Intrinsic(name, _) => {
-          if !name.starts_with("int.") && !name.starts_with("f64.") && !name.starts_with("char.") && !name.starts_with("compute.") { return false }
+          if !name.starts_with("int.") && !name.starts_with("f64.") && !name.starts_with("char.") && !name.starts_with("compute.") {
+            return false
+          }
         },
         _ => {},
       }
@@ -1118,7 +1122,9 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
     at
   }
   // The words of a BigInt are no level of their own (ADR 0479).
-  if a.item.name == "std.exact::BigInt" && fields[0].ty == ir.Ty.Int { return -2 }
+  if a.item.name == "std.exact::BigInt" && fields[0].ty == ir.Ty.Int {
+    return -2
+  }
   let prefix = if a.item.name.starts_with("<prelude>::") { "<prelude>::Wg" } else { PRELUDE + "::Wg" }
   if !a.item.name.starts_with(prefix) {
     return -1
@@ -1449,21 +1455,29 @@ fn dense_op(start: Body, name: String, xs: Array[Int], result: ir.Ty) -> Body {
 
 fn known_level(b: Body, t: ir.Ty) -> (Body, Int) {
   let name = key(t)
-  if let Some(depth) = b.x.levels.get(name) { return (b, depth) }
+  if let Some(depth) = b.x.levels.get(name) {
+    return (b, depth)
+  }
   let depth = level(b.p, t, 0).unwrap_or(-1)
   (Body { x: Extra { levels: b.x.levels.insert(name, depth), ..b.x }, ..b }, depth)
 }
 
 // The depth of every value of `t`, when they all have the same.
 fn level(p: ir.Program, t: ir.Ty, nested: Int) -> Option[Int] {
-  if nested > 8 || pair(p, t) { return None }
+  if nested > 8 || pair(p, t) {
+    return None
+  }
   match t {
     ir.Ty.Int | ir.Ty.F64 | ir.Ty.Bool | ir.Ty.Char | ir.Ty.Unit | ir.Ty.String | ir.Ty.Octets => Some(0),
     ir.Ty.Array(e) => if has_depth(p, e) || level(p, e, nested + 1).is_none() { None } else { Some(1) },
     ir.Ty.Adt(id, args) => {
       let name = p.adts[id].item.name
-      if name == "std.exact::BigInt" { return Some(1) }
-      if name != "@tuple" && (name.starts_with("@") && !name.starts_with("@::") || name.starts_with("$") || name.starts_with("<")) || is_cell(p, t) || task_handle(p, t) { return None }
+      if name == "std.exact::BigInt" {
+        return Some(1)
+      }
+      if name != "@tuple" && (name.starts_with("@") && !name.starts_with("@::") || name.starts_with("$") || name.starts_with("<")) || is_cell(p, t) || task_handle(p, t) {
+        return None
+      }
       let fields = fn(fs: Array[ir.Field]) -> Option[Int] {
         let mut most = 0
         for f in fs { most = most.max(level(p, verify.subst(f.ty, args), nested + 1)?) }
@@ -1474,9 +1488,13 @@ fn level(p: ir.Program, t: ir.Ty, nested: Int) -> Option[Int] {
         ir.Shape.Enum(vs) => {
           let mut same: Option[Int] = None
           for v in vs {
-            if v.named_fields { return None }
+            if v.named_fields {
+              return None
+            }
             let depth = fields(v.fields)?
-            if same.unwrap_or(depth) != depth { return None }
+            if same.unwrap_or(depth) != depth {
+              return None
+            }
             same = Some(depth)
           }
           same
@@ -3754,7 +3772,9 @@ struct DataIndex {
 
 // FNV-1a modulo 2^32. Fold the high bits into the initial slot.
 fn text_hash(b: Body) -> (Body, Int) {
-  if let Some(id) = b.x.named.get("text.hash") { return (b, id) }
+  if let Some(id) = b.x.named.get("text.hash") {
+    return (b, id)
+  }
   let text = index_of(b.t, ir.Ty.String)
   let h = raw_get(1)
   let code = flat([

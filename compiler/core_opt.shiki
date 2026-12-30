@@ -702,7 +702,9 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
 // length and the only owner of the new array (`wasm_opt.sized`).
 fn library_shell(adts: Array[ir.Adt], f: Function) -> Bool {
   let name = f.signature.item.name
-  if !name.starts_with("<prelude>::") || name == "<prelude>::array_filled" { return false }
+  if !name.starts_with("<prelude>::") || name == "<prelude>::array_filled" {
+    return false
+  }
   let opened = name == "<prelude>::option_unwrap" || name == "<prelude>::option_unwrap_or"
   let shell = if opened { f.signature.params[0].ty } else { f.signature.result }
   match shell {
