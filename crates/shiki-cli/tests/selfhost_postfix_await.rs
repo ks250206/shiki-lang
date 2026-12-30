@@ -5,7 +5,7 @@
 use serde_json::Value;
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 use tempfile::TempDir;
@@ -322,6 +322,25 @@ fn a_comment_may_split_the_await() {
             "{text}"
         );
     });
+}
+
+/// The `guide` test of shiki-interpreter has only the parser of Stage 0, which
+/// does not know the postfix form, so it skips these fences.
+#[test]
+fn the_guide_example_prints_what_the_guide_says() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");
+    for page in ["guide/async.md", "en/guide/async.md"] {
+        let text = fs::read_to_string(docs.join(page)).unwrap();
+        let fences: Vec<_> = text.split("\n```shiki stage2\n").skip(1).collect();
+        assert_eq!(fences.len(), 1, "{page}");
+        let (source, rest) = fences[0].split_once("```").unwrap();
+        let output = rest.split("```").nth(1).unwrap();
+        let output = output.split_once('\n').unwrap().1;
+        Case::each(source, |c| {
+            c.succeed(&["fmt", "--check", "case.shiki"]);
+            assert_eq!(c.succeed(&["run", "case.shiki"]), output, "{page}");
+        });
+    }
 }
 
 #[test]

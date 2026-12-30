@@ -31,8 +31,9 @@ fn verify_page(path: &Path, fence: &str) -> usize {
         if opener.split_whitespace().next() != Some(opener_tag.as_str()) {
             continue;
         }
-        // Stage 0 rejects these with SHK-B002. `selfhost_phase17_linear` in
-        // shiki-cli runs them through Stage 2 (ADR 0405).
+        // The Stage 0 parser and checker do not know this syntax. In shiki-cli,
+        // `selfhost_phase17_linear` (ADR 0405) and `selfhost_postfix_await`
+        // (ADR 0469) run such examples.
         let stage2 = opener.split_whitespace().any(|word| word == "stage2");
         let location = format!("{}:{}", path.display(), line + 1);
         let mut source = String::new();

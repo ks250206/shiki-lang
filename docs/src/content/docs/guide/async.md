@@ -46,7 +46,7 @@ shiki run examples/portable_async.shiki --target wasm
 
 `await` は式の後にも書けます。`e.await` は、直前までの呼び出し、メンバー、添字、`?` の連なり `e` を待ちます。`?` の後に非同期の呼び出しが続く式を、括弧なしで左から右へ読めます。
 
-```shiki
+```shiki stage2
 struct Wallet { n: Int }
 
 impl Wallet {

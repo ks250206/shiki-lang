@@ -19,7 +19,7 @@ Shiki supports `async fn`, `async fn(...)` closures, async trait/impl methods, w
 
 You can also write `await` after an expression. `e.await` awaits the chain of calls, members, indexing and `?` before it, so an async call that follows `?` needs no parentheses:
 
-```shiki
+```shiki stage2
 struct Wallet { n: Int }
 
 impl Wallet {
