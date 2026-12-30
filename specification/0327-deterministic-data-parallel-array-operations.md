@@ -186,3 +186,89 @@ rules for operations inside tasks.
 
 Every thread ends before the operation returns, and its thread-local state
 with it. Nothing survives a failure, a cancellation or a call.
+
+## Contiguous rows and tiles (#1041)
+
+Import `std.collections` and call
+`collections.par_flat_map_chunks[T: Send](count, size, f)`, where
+`f: fn(Int, Int) -> Array[T]`. For example, this computes one output
+value for each input pixel, with one callback per row.
+
+```shiki
+import std.collections
+
+fn threshold(xs: Array[F64], width: Int) -> Array[Int] {
+  collections.par_flat_map_chunks(xs.len(), width, fn(start, end) {
+    let mut out: Array[Int] = []
+    for i in start..<end {
+      out = out.push(if xs[i] >= 0.5 { 1 } else { 0 })
+    }
+    out
+  })
+}
+```
+
+The callback gets absolute bounds `[start, end)` in `[0, count)`. Starts
+are multiples of `size`. The last range may be short. A nonpositive
+argument yields an empty array without calling the callback. Results can
+have different lengths, including zero. Concatenation follows increasing
+start order and the earliest failing range wins. For a tile of several
+whole rows use `size = width * rows_per_tile` and advance by one row
+inside the callback.
+
+The distributed CLI routes references to this API through the host
+checker, including imported modules and calls without SIMD. Direct calls
+follow the same effect, Send and reuse rules as `par_map`. The closure
+can read the entire image, including neighboring rows. Each callback
+owns its result. The implementation
+allocates one pair of bounds per chunk, appends each temporary result
+into a private flat range buffer and joins those buffers into one
+contiguous array. It needs no per-pixel index array or collection of
+all the rows. This costs linear copying and avoids shared mutable writes.
+
+The host Native path uses the adaptive scheduler above. The interpreter
+applies its 512-element threshold to the number of chunks. JS, WasmGC
+and WASI execute the serial collector with the same order. Invoking the
+self-hosted compiler outside the CLI bypasses this routing. Its ordinary
+generic function has a pure callback and a Send bound on result elements.
+It runs serially without the extra capture check.
+
+### Measurements
+
+Run `python3 -B benchmarks/simd/chunks.py` after building the release CLI.
+The benchmark uses 128 rows of F64 pixels on Linux x86-64 (Ryzen 7 8745H),
+Stage 0 Native Core, `SHIKI_DATA_THREADS=4` and the default grain.
+Each cell gives **median milliseconds / allocations / workers**.
+Five fresh processes include startup, input generation, the kernel and
+printing two observations. A separate run with `SHIKI_NATIVE_COUNTS=full`
+supplies the allocation and worker counts and checks reference balance.
+The scheduler may choose a different number of workers on each run.
+
+The reference is sequential scalar. Threshold masks at 0.5 must match
+exactly. The 3×3 Sobel magnitude has a zero border and must agree within
+1e-12 absolute error at every pixel. SIMD handles groups of four adjacent
+pixels within a row and uses scalar code at the edges and for the tail.
+All four modes passed at every width. The standalone `chunks.shiki`
+also checks the same widths at height five on the interpreter, Native,
+JS, WasmGC and WASI.
+
+| Kernel | Width | Scalar | Parallel | SIMD | Parallel + SIMD |
+|---|---:|---:|---:|---:|---:|
+| Threshold | 1 | 0.719 / 4 / 1 | 1.355 / 506 / 4 | 0.965 / 4 / 1 | 1.314 / 498 / 4 |
+| Sobel | 1 | 0.959 / 4 / 1 | 0.901 / 270 / 1 | 0.992 / 4 / 1 | 1.039 / 270 / 1 |
+| Threshold | 3 | 0.969 / 4 / 1 | 1.265 / 518 / 4 | 0.935 / 4 / 1 | 1.255 / 486 / 4 |
+| Sobel | 3 | 0.946 / 4 / 1 | 1.245 / 438 / 4 | 1.023 / 4 / 1 | 0.898 / 498 / 4 |
+| Threshold | 4 | 1.002 / 4 / 1 | 1.107 / 496 / 4 | 0.902 / 4 / 1 | 1.304 / 282 / 2 |
+| Sobel | 4 | 0.981 / 4 / 1 | 1.334 / 282 / 2 | 0.973 / 4 / 1 | 1.227 / 456 / 4 |
+| Threshold | 5 | 0.924 / 4 / 1 | 1.261 / 384 / 4 | 0.721 / 4 / 1 | 1.283 / 408 / 4 |
+| Sobel | 5 | 0.942 / 4 / 1 | 1.277 / 424 / 4 | 0.994 / 4 / 1 | 1.301 / 476 / 4 |
+| Threshold | 1023 | 4.649 / 4 / 1 | 4.404 / 438 / 4 | 3.692 / 4 / 1 | 4.190 / 444 / 4 |
+| Sobel | 1023 | 5.306 / 4 / 1 | 5.112 / 446 / 4 | 6.260 / 4 / 1 | 4.899 / 442 / 4 |
+| Threshold | 1024 | 4.532 / 4 / 1 | 4.338 / 438 / 4 | 3.435 / 4 / 1 | 4.384 / 442 / 4 |
+| Sobel | 1024 | 5.054 / 4 / 1 | 4.488 / 442 / 4 | 6.366 / 4 / 1 | 5.300 / 440 / 4 |
+| Threshold | 1025 | 4.710 / 4 / 1 | 4.470 / 442 / 4 | 3.817 / 4 / 1 | 4.409 / 442 / 4 |
+| Sobel | 1025 | 5.020 / 4 / 1 | 4.869 / 442 / 4 | 6.284 / 4 / 1 | 5.198 / 440 / 4 |
+
+At width 1,024 the sequential SIMD threshold was fastest. Parallel Sobel
+with scalar lanes was fastest at that width. Thread startup and collecting
+the output can outweigh the work saved, especially for narrow images.

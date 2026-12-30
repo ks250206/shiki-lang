@@ -969,3 +969,201 @@ fn native_simd_callback_reloads_scalars_and_releases_frames() {
     assert_ne!(alloc, "0");
     assert_eq!(alloc, free, "{error}");
 }
+
+#[test]
+fn flat_chunks_use_absolute_bounds_and_keep_short_tails() {
+    let src = r#"import std.collections
+fn main() effects { Console } {
+  let xs = [10, 20, 30, 40, 50, 60, 70, 80, 90]
+  let out = collections.par_flat_map_chunks(xs.len(), 4, fn(start, end) {
+    if end - start == 4 {
+      let a: Simd[Int, 4] = Simd.load(xs, start)
+      (a + Simd.iota()).to_array()
+    } else { [xs[start]] }
+  })
+  println(out)
+  println(collections.par_flat_map_chunks(5, 2, fn(i, j) { [i, j] }))
+  println(collections.par_flat_map_chunks(0, 1, fn(i, j) { [1 / i] }))
+  println(collections.par_flat_map_chunks(5, 0, fn(i, j) { [1 / i] }))
+}
+"#;
+    for target in ["interpreter", "native", "js", "wasm-gc", "wasm", "wasip2"] {
+        let out = frontend(src, &["run", "--target", target], true);
+        assert_eq!(
+            success(out),
+            b"[10, 21, 32, 43, 50, 61, 72, 83, 90]\n[0, 2, 2, 4, 4, 5]\n[]\n[]\n",
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn flat_chunks_check_callback_effects_and_captures() {
+    for (body, code) in [
+        ("fn(i, j) { println(i)\n [j] }", "SHK-E001"),
+        ("fn(i, j) { let v = c\n [j] }", "SHK-T007"),
+        ("callback", "SHK-T007"),
+    ] {
+        let src = format!(
+            r#"import std.collections
+fn bad(callback: fn(Int, Int) -> Array[Int]) effects {{ State, Console }} {{
+  let c = Cell.new(1)
+  let result = collections.par_flat_map_chunks(512, 2, {body})
+}}
+"#
+        );
+        let out = frontend(&src, &["check"], true);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(code),
+            "{body}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn flat_chunks_join_worker_ranges_and_keep_the_first_error() {
+    let source = r#"import std.collections
+fn main() effects { Console } {
+  let out = collections.par_flat_map_chunks(2051, 2, fn(start, end) {
+    if start == 2 { [1 / (start - 2)] }
+    else if start == 1024 { [1 / (start - 1024)] }
+    else { [start, end] }
+  })
+  println(out.len())
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.shiki");
+    std::fs::write(&path, source).unwrap();
+    for threads in ["1", "4"] {
+        let out = command(true)
+            .args(["run", "--target", "native", "--pipeline", "core"])
+            .arg(&path)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .env("SHIKI_DATA_THREADS", threads)
+            .env("SHIKI_DATA_GRAIN_NS", "0")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && text.contains("rows.shiki:4:") && text.contains("SHK-R002"),
+            "{out:?}"
+        );
+        let (allocated, freed) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("alloc_count=")?.split_once(" free_count="))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(allocated, freed);
+        if threads == "4" && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert!(text.contains("parallel_workers="), "{text}");
+        }
+    }
+}
+
+#[test]
+fn flat_chunks_preserve_order_across_empty_worker_results() {
+    let source = r#"import std.collections
+fn main() effects { Console } {
+  let xs = [10, 20]
+  let out = collections.par_flat_map_chunks(2049, 1, fn(i, end) {
+    if i % 2 == 0 { [xs[0] + i, xs[1] + end] } else { [] }
+  })
+  let mut valid = out.len() == 2050
+  for i in 0..<1025 {
+    valid = valid && out[i*2] == 10 + i*2 && out[i*2+1] == 21 + i*2
+  }
+  println(valid)
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("variable.shiki");
+    std::fs::write(&path, source).unwrap();
+    for target in ["interpreter", "native"] {
+        let out = command(true)
+            .args(["run", "--target", target])
+            .arg(&path)
+            .env("SHIKI_DATA_THREADS", "4")
+            .env("SHIKI_DATA_GRAIN_NS", "0")
+            .output()
+            .unwrap();
+        assert_eq!(success(out), b"true\n", "{target}");
+    }
+}
+
+#[test]
+fn default_frontend_checks_flat_chunks_before_direct_execution() {
+    for body in [
+        "let xs = collections.par_flat_map_chunks(2000, 1, fn(i, j) { let v = c; [j] })",
+        "let xs = collections.par_flat_map_chunks(2000, 1, fn(i, j) { [c] })",
+        "let f = fn(i: Int, j: Int) { [i, j] }\n  let xs = collections.par_flat_map_chunks(2000, 1, f)",
+        "let g = collections.par_flat_map_chunks\n  let xs = g(2000, 1, fn(i: Int, j: Int) { [j] })",
+    ] {
+        let source = format!(
+            r#"import std.collections
+fn main() effects {{ State, Console }} {{
+  let c = Cell.new(1)
+  {body}
+  println(xs.len())
+}}
+"#
+        );
+        for args in [
+            &["check"][..],
+            &["run", "--target", "native"],
+            &["run", "--target", "js"],
+        ] {
+            let out = invoke(&source, args);
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SHK-T007"),
+                "{args:?} {body}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_native_build_partitions_flat_chunks_without_simd() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("main.shiki");
+    let app = dir.path().join("chunks.exe");
+    std::fs::write(
+        &entry,
+        r#"import std.collections as rows
+fn main() effects { Console } {
+  let xs = rows.par_flat_map_chunks(4096, 1, fn(i, end) { [i, end] })
+  println(xs.len())
+  println(xs[8191])
+}
+"#,
+    )
+    .unwrap();
+    success(
+        command(false)
+            .arg("build")
+            .arg(&entry)
+            .args(["--target", "native", "-o"])
+            .arg(&app)
+            .output()
+            .unwrap(),
+    );
+    for threads in ["1", "8"] {
+        let out = Command::new(&app)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .env("SHIKI_DATA_THREADS", threads)
+            .env("SHIKI_DATA_GRAIN_NS", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"8192\n4096\n");
+        let text = String::from_utf8_lossy(&out.stderr);
+        let workers = text
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("parallel_workers=")?.parse::<usize>().ok())
+            .unwrap_or(1);
+        if threads == "1" {
+            assert_eq!(workers, 1, "{text}");
+        } else if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert!(workers > 1, "{text}");
+        }
+    }
+}

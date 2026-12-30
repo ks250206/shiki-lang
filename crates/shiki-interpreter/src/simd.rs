@@ -522,7 +522,7 @@ struct Lowering<'a, 's> {
     sites: HashMap<Span, Site>,
     file: usize,
     next: usize,
-    kernels: BTreeSet<(String, String)>,
+    kernels: BTreeSet<(String, String, Option<usize>)>,
     error: Option<Diagnostic>,
 }
 
@@ -563,13 +563,16 @@ impl Lowering<'_, '_> {
         }
     }
 
-    fn kernel(&mut self, op: &str, lane: &str) -> String {
-        self.kernels.insert((op.to_owned(), lane.to_owned()));
-        if lane.is_empty() {
-            format!("{KERNEL_PREFIX}{op}")
-        } else {
-            format!("{KERNEL_PREFIX}{op}_{lane}")
-        }
+    fn kernel(&mut self, op: &str, lane: &str, count: Option<usize>) -> String {
+        let width = count.filter(|n| {
+            matches!(n, 2 | 4 | 8 | 16)
+                && !matches!(
+                    op,
+                    "store" | "store_at" | "replace" | "from_array" | "same" | "any" | "all"
+                )
+        });
+        self.kernels.insert((op.to_owned(), lane.to_owned(), width));
+        format!("{KERNEL_PREFIX}{}", kernel_name(op, lane, width))
     }
 
     fn call(&mut self, span: Span, kernel: String, args: Vec<Expr>) -> Expr {
@@ -657,7 +660,7 @@ impl Lowering<'_, '_> {
             );
             return None;
         }
-        Some(self.kernel(kind, &site.lane))
+        Some(self.kernel(kind, &site.lane, site.count))
     }
 
     fn expr(&mut self, e: &mut Expr) {
@@ -749,7 +752,7 @@ impl Lowering<'_, '_> {
             }
             // Lane by lane, so a NaN lane is unequal on every target.
             Binary(op, a, b) if matches!(op.as_str(), "==" | "!=") => {
-                let kernel = self.kernel("same", &site.lane);
+                let kernel = self.kernel("same", &site.lane, None);
                 if op == "==" {
                     self.call(span, kernel, vec![*a, *b]).kind
                 } else {
@@ -763,7 +766,7 @@ impl Lowering<'_, '_> {
                     self.fail(span, "unary - needs signed integer or float lanes");
                     Unary(op, a)
                 } else {
-                    let kernel = self.kernel("neg", &site.lane);
+                    let kernel = self.kernel("neg", &site.lane, site.count);
                     self.call(span, kernel, vec![*a]).kind
                 }
             }
@@ -866,7 +869,7 @@ impl Lowering<'_, '_> {
             }
         };
         let op = op.to_owned();
-        let kernel = self.kernel(&op, if typed { &lane } else { "" });
+        let kernel = self.kernel(&op, if typed { &lane } else { "" }, site.count);
         self.call(span, kernel, all).kind
     }
 
@@ -924,7 +927,7 @@ impl Lowering<'_, '_> {
         };
         let op = op.to_owned();
         let lane = site.lane.clone();
-        let kernel = self.kernel(&op, if typed { &lane } else { "" });
+        let kernel = self.kernel(&op, if typed { &lane } else { "" }, site.count);
         self.call(span, kernel, args).kind
     }
 }
@@ -1267,9 +1270,20 @@ const NATIVE_OPS: &[&str] = &[
     "replace",
 ];
 
+/// Only the normalizer can install width-specialized declarations.
+pub fn fixed_kernel(name: &str) -> bool {
+    name.starts_with(KERNEL_PREFIX)
+        && matches!(name.rsplit_once("_x"), Some((_, "2" | "4" | "8" | "16")))
+}
+
 /// Check the full internal name and exact arity before either fast path
 /// reads arguments. Module-qualified user functions never match.
 fn packed_kernel(name: &str, argc: usize) -> Option<(&str, &str)> {
+    let name = if fixed_kernel(name) {
+        name.rsplit_once("_x")?.0
+    } else {
+        name
+    };
     let name = name.strip_prefix(KERNEL_PREFIX)?;
     let (op, lane) = match name.rsplit_once('_') {
         Some((op, lane @ ("F64" | "F32" | "Int" | "I64" | "Bool"))) => (op, lane),
@@ -1315,10 +1329,10 @@ pub fn native_kernel(name: &str, argc: usize) -> Option<u32> {
 }
 
 /// The Shiki source of the kernels, in a stable order.
-fn kernel_source(kernels: &BTreeSet<(String, String)>) -> String {
+fn kernel_source(kernels: &BTreeSet<(String, String, Option<usize>)>) -> String {
     let mut out = String::new();
-    for (op, lane) in kernels {
-        out.push_str(&kernel_text(op, lane));
+    for (op, lane, width) in kernels {
+        out.push_str(&kernel_text(op, lane, *width));
         out.push('\n');
     }
     out
@@ -1342,17 +1356,43 @@ fn narrow(lane: &str, x: String) -> String {
     }
 }
 
-fn map2(name: &str, lane: &str, out: &str, body: &str) -> String {
-    format!(
-        "fn {name}(a: Array[{lane}], b: Array[{lane}]) -> Array[{out}] {{\n  let mut r: Array[{out}] = []\n  for i in 0..<a.len() {{\n    r = r.push({body})\n  }}\n  r\n}}\n"
-    )
+fn kernel_name(op: &str, lane: &str, width: Option<usize>) -> String {
+    let mut name = op.to_owned();
+    if !lane.is_empty() {
+        name.push('_');
+        name.push_str(lane);
+    }
+    if let Some(n) = width {
+        name.push_str(&format!("_x{n}"));
+    }
+    name
 }
 
-fn kernel_text(op: &str, lane: &str) -> String {
-    let name = if lane.is_empty() {
-        format!("{SOURCE_PREFIX}{op}")
-    } else {
-        format!("{SOURCE_PREFIX}{op}_{lane}")
+// Generate the same scalar expression in source order in both forms.
+// Arguments remain helper parameters, so even effectful operands run once.
+fn kernel_text(op: &str, lane: &str, width: Option<usize>) -> String {
+    let name = format!("{SOURCE_PREFIX}{}", kernel_name(op, lane, width));
+    let build = |params: &str, out: &str, end: &str, expr: &str| {
+        let body = if let Some(n) = width {
+            let lanes = (0..n)
+                .map(|i| expr.replace("$i", &i.to_string()))
+                .collect::<Vec<_>>();
+            format!("[{}]", lanes.join(", "))
+        } else {
+            let expr = expr.replace("$i", "i");
+            format!(
+                "let mut r: Array[{out}] = []\n  for i in 0..<{end} {{\n    r = r.push({expr})\n  }}\n  r"
+            )
+        };
+        format!("fn {name}{params} -> Array[{out}] {{\n  {body}\n}}\n")
+    };
+    let map2 = |lane: &str, out: &str, body: &str| {
+        build(
+            &format!("(a: Array[{lane}], b: Array[{lane}])"),
+            out,
+            "a.len()",
+            body,
+        )
     };
     let t = lane;
     match op {
@@ -1363,7 +1403,7 @@ fn kernel_text(op: &str, lane: &str) -> String {
                 "mul" => "*",
                 _ => "/",
             };
-            map2(&name, t, t, &format!("a[i] {sym} b[i]"))
+            map2(t, t, &format!("a[$i] {sym} b[$i]"))
         }
         "eq" | "ne" | "lt" | "le" | "gt" | "ge" => {
             let sym = match op {
@@ -1374,74 +1414,82 @@ fn kernel_text(op: &str, lane: &str) -> String {
                 "gt" => ">",
                 _ => ">=",
             };
-            map2(&name, t, "Bool", &format!("a[i] {sym} b[i]"))
+            map2(t, "Bool", &format!("a[$i] {sym} b[$i]"))
         }
         "min" | "max" => {
             let body = if float(t) {
                 narrow(
                     t,
-                    format!("{}.{op}({})", widen(t, "a[i]"), widen(t, "b[i]")),
+                    format!("{}.{op}({})", widen(t, "a[$i]"), widen(t, "b[$i]")),
                 )
             } else {
                 let pick = if op == "min" {
-                    "b[i] < a[i]"
+                    "b[$i] < a[$i]"
                 } else {
-                    "a[i] < b[i]"
+                    "a[$i] < b[$i]"
                 };
-                format!("if {pick} {{ b[i] }} else {{ a[i] }}")
+                format!("if {pick} {{ b[$i] }} else {{ a[$i] }}")
             };
-            map2(&name, t, t, &body)
+            map2(t, t, &body)
         }
         "neg" | "abs" | "sqrt" => {
             let body = match op {
-                "neg" => "-a[i]".to_owned(),
-                _ if float(t) => narrow(t, format!("{}.{op}()", widen(t, "a[i]"))),
-                "abs" => "if a[i] < 0 { -a[i] } else { a[i] }".to_owned(),
-                _ => format!("a[i].{op}()"),
+                "neg" => "-a[$i]".to_owned(),
+                _ if float(t) => narrow(t, format!("{}.{op}()", widen(t, "a[$i]"))),
+                "abs" => "if a[$i] < 0 { -a[$i] } else { a[$i] }".to_owned(),
+                _ => format!("a[$i].{op}()"),
             };
-            format!(
-                "fn {name}(a: Array[{t}]) -> Array[{t}] {{\n  let mut r: Array[{t}] = []\n  for i in 0..<a.len() {{\n    r = r.push({body})\n  }}\n  r\n}}\n"
-            )
+            build(&format!("(a: Array[{t}])"), t, "a.len()", &body)
         }
-        "fma" => format!(
-            "fn {name}(a: Array[{t}], b: Array[{t}], c: Array[{t}]) -> Array[{t}] {{\n  let mut r: Array[{t}] = []\n  for i in 0..<a.len() {{\n    r = r.push(a[i] * b[i] + c[i])\n  }}\n  r\n}}\n"
+        "fma" => build(
+            &format!("(a: Array[{t}], b: Array[{t}], c: Array[{t}])"),
+            t,
+            "a.len()",
+            "a[$i] * b[$i] + c[$i]",
         ),
         "reduce_add" | "reduce_mul" | "reduce_min" | "reduce_max" => {
             let step = match op {
-                "reduce_add" => "acc + a[i]".to_owned(),
-                "reduce_mul" => "acc * a[i]".to_owned(),
+                "reduce_add" => "acc + a[$i]".to_owned(),
+                "reduce_mul" => "acc * a[$i]".to_owned(),
                 _ => {
                     let m = &op[7..];
                     if float(t) {
-                        narrow(t, format!("{}.{m}({})", widen(t, "acc"), widen(t, "a[i]")))
+                        narrow(t, format!("{}.{m}({})", widen(t, "acc"), widen(t, "a[$i]")))
                     } else {
                         let pick = if m == "min" {
-                            "a[i] < acc"
+                            "a[$i] < acc"
                         } else {
-                            "acc < a[i]"
+                            "acc < a[$i]"
                         };
-                        format!("if {pick} {{ a[i] }} else {{ acc }}")
+                        format!("if {pick} {{ a[$i] }} else {{ acc }}")
                     }
                 }
             };
-            format!(
-                "fn {name}(a: Array[{t}]) -> {t} {{\n  let mut acc = a[0]\n  for i in 1..<a.len() {{\n    acc = {step}\n  }}\n  acc\n}}\n"
-            )
+            // Keep a strict left fold, including the sign of lane zero.
+            let steps = if let Some(n) = width {
+                (1..n)
+                    .map(|i| format!("  acc = {}\n", step.replace("$i", &i.to_string())))
+                    .collect::<String>()
+            } else {
+                format!(
+                    "  for i in 1..<a.len() {{\n    acc = {}\n  }}\n",
+                    step.replace("$i", "i")
+                )
+            };
+            format!("fn {name}(a: Array[{t}]) -> {t} {{\n  let mut acc = a[0]\n{steps}  acc\n}}\n")
         }
         "and" | "or" | "xor" => {
             let body = match op {
-                "and" => "a[i] && b[i]",
-                "or" => "a[i] || b[i]",
-                _ => "a[i] != b[i]",
+                "and" => "a[$i] && b[$i]",
+                "or" => "a[$i] || b[$i]",
+                _ => "a[$i] != b[$i]",
             };
-            map2(&name, "Bool", "Bool", body)
+            map2("Bool", "Bool", body)
         }
         "same" => format!(
             "fn {name}(a: Array[{t}], b: Array[{t}]) -> Bool {{\n  for i in 0..<a.len() {{\n    if a[i] != b[i] {{\n      return false\n    }}\n  }}\n  true\n}}\n"
         ),
-        "not" => format!(
-            "fn {name}(a: Array[Bool]) -> Array[Bool] {{\n  let mut r: Array[Bool] = []\n  for x in a {{\n    r = r.push(!x)\n  }}\n  r\n}}\n"
-        ),
+        "not" => build("(a: Array[Bool])", "Bool", "a.len()", "!a[$i]"),
         "any" => format!(
             "fn {name}(a: Array[Bool]) -> Bool {{\n  for x in a {{\n    if x {{\n      return true\n    }}\n  }}\n  false\n}}\n"
         ),
@@ -1450,19 +1498,18 @@ fn kernel_text(op: &str, lane: &str) -> String {
         ),
         "iota" => {
             let value = match t {
-                "F64" | "F32" => narrow(t, "i.to_f64()".to_owned()),
-                "Int" | "I64" => "i".to_owned(),
-                _ => format!("{t}.try_from(i).unwrap()"),
+                "F64" | "F32" => narrow(t, "($i).to_f64()".to_owned()),
+                "Int" | "I64" => "$i".to_owned(),
+                _ => format!("{t}.try_from($i).unwrap()"),
             };
-            format!(
-                "fn {name}(n: Int) -> Array[{t}] {{\n  let mut r: Array[{t}] = []\n  for i in 0..<n {{\n    r = r.push({value})\n  }}\n  r\n}}\n"
-            )
+            build("(n: Int)", t, "n", &value)
         }
-        "splat" => format!(
-            "fn {name}[T](x: T, n: Int) -> Array[T] {{\n  let mut r: Array[T] = []\n  for i in 0..<n {{\n    r = r.push(x)\n  }}\n  r\n}}\n"
-        ),
-        "load" => format!(
-            "fn {name}[T](xs: Array[T], offset: Int, n: Int) -> Array[T] {{\n  let mut r: Array[T] = []\n  for i in 0..<n {{\n    r = r.push(xs[offset + i])\n  }}\n  r\n}}\n"
+        "splat" => build("[T](x: T, n: Int)", "T", "n", "x"),
+        "load" => build(
+            "[T](xs: Array[T], offset: Int, n: Int)",
+            "T",
+            "n",
+            "xs[offset + $i]",
         ),
         "from_array" => format!(
             "fn {name}[T](xs: Array[T], n: Int) -> Result[Array[T], String] {{\n  if xs.len() != n {{\n    return Err(\"Simd.from_array expected \" + n.to_string() + \" lanes, got \" + xs.len().to_string())\n  }}\n  Ok(xs)\n}}\n"
@@ -1470,8 +1517,11 @@ fn kernel_text(op: &str, lane: &str) -> String {
         "replace" => format!(
             "fn {name}[T](v: Array[T], index: Int, value: T) -> Array[T] {{\n  let mut r = v\n  r[index] = value\n  r\n}}\n"
         ),
-        "select" => format!(
-            "fn {name}[T](mask: Array[Bool], a: Array[T], b: Array[T]) -> Array[T] {{\n  let mut r: Array[T] = []\n  for i in 0..<a.len() {{\n    r = r.push(if mask[i] {{ a[i] }} else {{ b[i] }})\n  }}\n  r\n}}\n"
+        "select" => build(
+            "[T](mask: Array[Bool], a: Array[T], b: Array[T])",
+            "T",
+            "a.len()",
+            "if mask[$i] { a[$i] } else { b[$i] }",
         ),
         "store" => format!(
             "fn {name}[T](v: Array[T], xs: Array[T], offset: Int) -> Array[T] {{\n  let mut out = xs\n  for i in 0..<v.len() {{\n    out[offset + i] = v[i]\n  }}\n  out\n}}\n"

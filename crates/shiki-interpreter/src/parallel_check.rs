@@ -195,6 +195,11 @@ impl Checked<'_> {
     // Inspect the inferred receiver. A user method with the same spelling
     // has its own callback signature and transfer rules.
     fn visit_parallel(&self, mut visit: impl FnMut(&Function, &Expr) -> bool) -> bool {
+        let chunks = self
+            .program
+            .functions
+            .iter()
+            .any(|f| f.name.text == crate::ir::prelude::CHUNK_LEAF);
         for f in crate::method_checks::functions(self.program) {
             for root in std::iter::once(&f.body)
                 .chain(&f.requires)
@@ -202,6 +207,12 @@ impl Checked<'_> {
                 .chain(&f.decreases)
             {
                 if root.any(&mut |e| {
+                    if chunks
+                        && let ExprKind::Call(n, args) = &e.kind
+                        && n.name.text == crate::ir::prelude::CHUNK_API
+                    {
+                        return args.last().is_some_and(|cb| visit(f, cb));
+                    }
                     matches!(&e.kind, ExprKind::Method(base, name, args)
                         if parallel::operation(&name.text).is_some()
                             && matches!(self.type_at(base.span), Some(Ty::Array(_)))

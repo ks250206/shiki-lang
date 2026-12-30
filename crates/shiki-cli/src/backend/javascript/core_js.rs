@@ -39,7 +39,12 @@ pub(super) fn generate(
     };
     // Standalone min/max need the numeric runtime even without a Complex
     // record. Match the same reachable Core operations as the Shiki emitter.
+    // The numeric runtime also implements the F64 operations in portable
+    // SIMD kernels. Use only the private names installed by normalization.
     let numeric = program.functions.iter().any(|f| {
+        if f.signature.item.name.starts_with(shiki_interpreter::simd::KERNEL_PREFIX) {
+            return true;
+        }
         f.blocks.iter().any(|b| b.instructions.iter().any(|i| {
             matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
                 || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
@@ -646,6 +651,15 @@ impl Emitter<'_> {
             Op::Field(x, id) => format!("{}.fields[{}]", v(*x), self.field(self.types[x], *id)),
             Op::Variant(id, xs) => format!("variant({},[{}],{s})", self.tag(t, *id), list(xs)),
             Op::IsVariant(x, id) => format!("{}.tag==={}", v(*x), self.tag(self.types[x], *id)),
+            // A small vector has only scalar children. Keep its ordinary
+            // array depth, without packing every temporary into a typed
+            // buffer and wrapping it in a Proxy.
+            Op::Array(xs)
+                if shiki_interpreter::simd::fixed_kernel(&self.f.signature.item.name)
+                    && matches!(t, IrTy::Array(e) if matches!(**e, IrTy::F64 | IrTy::Int | IrTy::Bool)) =>
+            {
+                format!("aggregate([{}],[],{s})", list(xs))
+            }
             Op::Array(xs) => format!("array([{}],{s})", list(xs)),
             Op::Length(x) => match self.types[x] {
                 IrTy::String | IrTy::StrView => {

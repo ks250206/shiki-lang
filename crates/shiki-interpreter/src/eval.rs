@@ -3195,6 +3195,9 @@ impl Vm<'_> {
             if let Some(op) = crate::bytes::intrinsic(&n.text) {
                 return Ok(crate::bytes::run(op.name(), &args, span)?);
             }
+            if n.text == crate::ir::prelude::CHUNK_LEAF {
+                return Ok(self.array_job("chunks", &args, span)?);
+            }
             // A portable SIMD kernel (ADR 0328) on flat lanes.
             if n.text.starts_with(crate::simd::KERNEL_PREFIX)
                 && self.fuel.is_none()

@@ -718,6 +718,133 @@ fn wasi_vectors_keep_written_sites_and_debug_labels() {
 }
 
 #[test]
+fn fma_loop_scalarizes_and_js_takes_core() {
+    let dir = tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "loop.shiki",
+        r#"fn main() effects { Console } {
+  let a = [1.0, 2.0, 3.0, 4.0]
+  let mut acc: Simd[F64, 4] = Simd.splat(0.0)
+  for i in 0..<1000 {
+    let v: Simd[F64, 4] = Simd.load(a, 0)
+    acc = v.fma(v, acc)
+  }
+  println(acc.reduce_add())
+}
+"#,
+    );
+    for target in ["native", "js"] {
+        let mut cmd = shiki_command();
+        cmd.env("SHIKI_FRONTEND", "stage0")
+            .args(["run", "--target", target, "--pipeline", "core"])
+            .arg(&path);
+        if target == "native" {
+            cmd.env("SHIKI_NATIVE_COUNTS", "full");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, b"30000\n");
+        if target == "native" {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let count = |field: &str| {
+                text.split_whitespace()
+                    .find_map(|word| word.strip_prefix(field)?.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("{text}"))
+            };
+            assert_eq!(count("realloc_count="), 0, "{text}");
+            assert!(
+                count("alloc_count=") < 10 && count("frame_count=") < 10,
+                "{text}"
+            );
+            assert_eq!(count("alloc_count="), count("free_count="));
+        }
+    }
+}
+
+#[test]
+fn scalarized_lanes_keep_signed_zero_and_reduce_left_to_right() {
+    let dir = tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "bits.shiki",
+        r#"fn main() effects { Console } {
+  let z = Simd.splat[F64, 4](-0.0)
+  println(1.0 / z.reduce_add())
+  let a = Simd.load[F64, 4]([1.0e30, 1.0, -1.0e30, 1.0], 0)
+  println(a.reduce_add())
+  let b = Simd.select(a.lanes_gt(z), z, a)
+  println(1.0 / b[1])
+  println(1.0 / b.abs()[1])
+  println(b[2] == a[2])
+}
+"#,
+    );
+    for target in ["interpreter", "native", "wasm-gc", "wasm", "js"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, b"-inf\n1\n-inf\ninf\ntrue\n", "{target}");
+    }
+}
+
+#[test]
+fn fixed_integer_overflow_uses_the_scalar_trap() {
+    let dir = tempdir().unwrap();
+    for (lane, max, one) in [
+        ("I32", "2147483647", "1i32"),
+        ("I64", "9223372036854775807", "1"),
+    ] {
+        let source = format!(
+            r#"fn main() effects {{ Console }} {{
+  let a: Simd[{lane}, 4] = Simd.splat({max})
+  println((a + Simd.splat({one})).reduce_add())
+}}
+"#
+        );
+        let path = write(dir.path(), &format!("{lane}.shiki"), &source);
+        for target in ["interpreter", "native", "wasm-gc", "wasm", "js"] {
+            // Stage 0 WasmGC does not lower scalar I32 (ADR 0328).
+            if lane == "I32" && target == "wasm-gc" {
+                continue;
+            }
+            let out = run(&path, target);
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SHK-R001"),
+                "{lane} {target}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_width_array_join_keeps_the_written_bounds_check() {
+    let dir = tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "mixed.shiki",
+        r#"fn get(flag: Bool) -> Int {
+  let v = if flag { Simd.iota[Int, 2]().to_array() } else { Simd.iota[Int, 4]().to_array() }
+  v[3]
+}
+fn main() effects { Console } {
+  println(get(false))
+  println(get(true))
+}
+"#,
+    );
+    for target in ["interpreter", "native", "js", "wasm-gc", "wasm", "wasip2"] {
+        let out = run(&path, target);
+        assert_eq!(out.stdout, b"3\n", "{target}: {out:?}");
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("mixed.shiki:3:5: error[SHK-R007]"),
+            "{target}: {out:?}"
+        );
+    }
+}
+
+#[test]
 fn simd_fma_with_tensor_and_struct_defaults_matches_interpreter() {
     let dir = tempdir().unwrap();
     for (declaration, scale) in [

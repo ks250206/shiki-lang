@@ -2657,6 +2657,71 @@ fn walk_package_files(
     include_tests: bool,
     mut visit: impl FnMut(&Path, &str) -> bool,
 ) -> Option<(PathBuf, &'static str)> {
+    let visited_files =
+        visit_package_files(entry, include_tests, |path, text, _| visit(path, text))?;
+    let mut all_affines: HashSet<String> = HashSet::new();
+    let mut all_aliases: Vec<(String, Vec<String>)> = Vec::new();
+    let mut token_lists: Vec<(PathBuf, Vec<TokenView<'_>>)> =
+        Vec::with_capacity(visited_files.len());
+    for (path, text) in &visited_files {
+        let tokens = lex_code(text);
+        collect_affine_names_tokens(&tokens, &mut all_affines);
+        all_aliases.extend(collect_type_aliases_tokens(&tokens));
+        token_lists.push((path.clone(), tokens));
+    }
+    expand_affine_aliases(&all_aliases, &mut all_affines);
+    if !all_affines.is_empty() {
+        for (path, tokens) in &token_lists {
+            if tokens_have_local_affine(tokens, &all_affines) {
+                return Some((path.clone(), "local affine borrow"));
+            }
+        }
+    }
+    let files: Vec<&[TokenView<'_>]> = token_lists.iter().map(|(_, t)| t.as_slice()).collect();
+    tokens_borrow_in_callback(&files).map(|k| (token_lists[k].0.clone(), CALLBACK_BORROW))
+}
+
+/// The independent compiler sees the serial body in std.collections.
+/// Dispatch the whole command to the host for the checked parallel leaf.
+/// A local function with the same name or a mention in documentation
+/// must leave the command on its normal route.
+#[cfg(not(target_family = "wasm"))]
+pub fn uses_parallel_chunks(entry: &Path, include_tests: bool) -> bool {
+    const NAME: &str = "par_flat_map_chunks";
+    let mut found = false;
+    visit_package_files(entry, include_tests, |_, text, imports| {
+        found = text.contains(NAME)
+            && imports.iter().any(|import| {
+                if import.path != "std.collections" {
+                    return false;
+                }
+                if !import.names.is_empty() {
+                    return import.names.iter().any(|name| name.text == NAME);
+                }
+                let tokens = lex_code(text);
+                tokens.windows(3).any(|w| {
+                    w[0].text == import.alias.text && w[1].text == "." && w[2].text == NAME
+                }) || tokens.windows(2).any(|w| {
+                    w[0].text == "f"
+                        && w[0].end == w[1].start
+                        && w[1].kind == Kind::String
+                        && w[1].text.contains(NAME)
+                        && interpolated(w[1].text).contains(&import.alias.text.as_str())
+                })
+            });
+        !found
+    });
+    found
+}
+
+// Keep package discovery separate from cross-module affine analysis so
+// dispatch can stop at the first matching import without a second lex.
+#[cfg(not(target_family = "wasm"))]
+fn visit_package_files(
+    entry: &Path,
+    include_tests: bool,
+    mut visit: impl FnMut(&Path, &str, &[shiki_syntax::Import]) -> bool,
+) -> Option<Vec<(PathBuf, String)>> {
     let mut visited = BTreeSet::new();
     let mut visited_pkgs = BTreeSet::new();
     let mut queue = Vec::new();
@@ -2703,10 +2768,15 @@ fn walk_package_files(
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if !visit(&path, &text) {
+        let imports = if text.contains("import") {
+            crate::imports::parse_imports(&text).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !visit(&path, &text, &imports) {
             return None;
         }
-        if let Ok(imports) = crate::imports::parse_imports(&text) {
+        if !imports.is_empty() {
             let owner_dir = path
                 .parent()
                 .filter(|d| !d.as_os_str().is_empty())
@@ -2731,26 +2801,7 @@ fn walk_package_files(
         }
         visited_files.push((path, text));
     }
-    let mut all_affines: HashSet<String> = HashSet::new();
-    let mut all_aliases: Vec<(String, Vec<String>)> = Vec::new();
-    let mut token_lists: Vec<(PathBuf, Vec<TokenView<'_>>)> =
-        Vec::with_capacity(visited_files.len());
-    for (path, text) in &visited_files {
-        let tokens = lex_code(text);
-        collect_affine_names_tokens(&tokens, &mut all_affines);
-        all_aliases.extend(collect_type_aliases_tokens(&tokens));
-        token_lists.push((path.clone(), tokens));
-    }
-    expand_affine_aliases(&all_aliases, &mut all_affines);
-    if !all_affines.is_empty() {
-        for (path, tokens) in &token_lists {
-            if tokens_have_local_affine(tokens, &all_affines) {
-                return Some((path.clone(), "local affine borrow"));
-            }
-        }
-    }
-    let files: Vec<&[TokenView<'_>]> = token_lists.iter().map(|(_, t)| t.as_slice()).collect();
-    tokens_borrow_in_callback(&files).map(|k| (token_lists[k].0.clone(), CALLBACK_BORROW))
+    Some(visited_files)
 }
 
 #[cfg(not(target_family = "wasm"))]

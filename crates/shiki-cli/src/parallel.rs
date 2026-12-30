@@ -27,8 +27,24 @@ pub fn prepare(
         .filter(|n| n.text.rsplit("::").next() == Some("Parallel"))
         .map(|n| n.span.file)
         .collect();
+    // Only the bundled implementation can become a parallel leaf. Leave
+    // overrides and independent source emitters on the serial body.
+    const COLLECT: &str = "std::collections::collect_chunks";
+    let chunks = program.functions.iter().find_map(|f| {
+        let file = f.name.span.file;
+        (f.name.text == COLLECT
+            && sources[file].1 == shiki_interpreter::standard_module("std.collections").unwrap()
+            && sources
+                .iter()
+                .enumerate()
+                .any(|(id, (_, text))| id != file && text.contains("par_flat_map_chunks")))
+        .then_some(file)
+    });
     let mut used = false;
     for f in functions(program) {
+        if chunks == Some(f.name.span.file) && f.name.text == COLLECT {
+            f.name.text = prelude::CHUNK_LEAF.into();
+        }
         let shadowed = declared.contains(&f.name.span.file)
             || f.params.iter().any(|(n, _)| n.text == "Parallel");
         for root in std::iter::once(&mut f.body)
@@ -37,6 +53,23 @@ pub fn prepare(
             .chain(&mut f.decreases)
         {
             visit("Parallel", root, shadowed, &mut |e, shadowed| {
+                if chunks.is_some() {
+                    match &mut e.kind {
+                        ExprKind::Call(n, _)
+                            if chunks == Some(e.span.file) && n.name.text == COLLECT =>
+                        {
+                            n.name.text = prelude::CHUNK_LEAF.into();
+                        }
+                        ExprKind::Var(n) if n.text == prelude::CHUNK_API => {
+                            return Err(shiki_syntax::Diagnostic::new(
+                                "SHK-T007",
+                                n.span,
+                                "collections.par_flat_map_chunks needs a direct call to check Send captures",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 if let ExprKind::Method(receiver, name, args) = &mut e.kind {
                     if !shadowed
                         && matches!(&receiver.kind, ExprKind::Var(v) if v.text == "Parallel")

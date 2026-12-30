@@ -40,6 +40,16 @@ impl ArrayJob<'_> {
                 output.push(acc);
             } else {
                 for i in start..end {
+                    if self.op == "chunks" {
+                        let bounds = xs.item(i);
+                        let Value::Array(part, _) =
+                            call(vec![bounds.field("0"), bounds.field("1")])?
+                        else {
+                            unreachable!("checked chunk callback")
+                        };
+                        output.extend((0..part.len()).map(|j| part.item(j)));
+                        continue;
+                    }
                     let v = call(vec![xs.item(i)])?;
                     if self.op == "map" {
                         output.push(v);
