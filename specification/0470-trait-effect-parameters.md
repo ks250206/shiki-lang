@@ -35,6 +35,9 @@ effect_row_arg = "{" [ effect_label { "," effect_label } [ "|" lower_ident ] ] "
 | `fn dispatch[effect e, H: Handler[e]](h: H) effects { Async \| e }` | 関数のエフェクトパラメータ。位置は自由 |
 
 - `effect` は `[` か `,` の直後で名前が続くときだけの文脈依存の語で、予約語ではない。
+- エフェクトの名前も小文字で始められる。宣言か import した名前は `effects { tick }` で従来どおりエフェクトを
+  表す。トレイトの引数に単独で書いた小文字の名前はエフェクトパラメータなので、波括弧を付けて
+  `Handler[{ tick }]` と書く。
 - エフェクトパラメータの名前は小文字で始める。エフェクトの名前と区別でき、`Handler[e]` と `Handler[Database]` を読み分けられる。
 - 1 つの宣言に 1 つだけ書ける。1 つで任意個のエフェクトを表せるので、2 つ以上あると `Handler[A, B]` の分け方が決まらない。
 - 上限（`effect e: ...`）は書けない。

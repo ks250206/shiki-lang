@@ -4470,8 +4470,8 @@ fn row_at(p: Input, open: Int) -> Effects {
       j = if next < bar && p.w[next] == "[" { p.close[next] + 1 } else { next }
     }
     if bar + 1 < end { tail = Some(name(p, bar + 1)) }
-    // `effects { e }` is `effects { | e }`: no effect has such a name.
-    if let Some(n) = labels.last() && tail == None && arguments.last() == Some([]) && ast.row_name(n.text) {
+    // `effects { e }` is `effects { | e }`, unless `e` names an effect or import.
+    if let Some(n) = labels.last() && tail == None && arguments.last() == Some([]) && ast.row_name(n.text) && (p.rows.contains(n.text) || !p.operation_names.contains(n.text) && !p.imported.contains(n.text)) {
       tail = Some(n)
       labels = labels[0..<labels.len() - 1]
       arguments = arguments[0..<labels.len()]

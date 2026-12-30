@@ -1858,7 +1858,7 @@ fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
     let args = ast.label_arguments(row, i)
     for t in args { linked_type(l, file, t)? }
     // An effect parameter, which `row_of` looks up.
-    if ast.row_name(n.text) { continue }
+    if row_variable(m, n.text) { continue }
     let mut key = n.text
     if !parser.builtin_effect(n.text) && !m.program.effect_visibility.contains_key(n.text) {
       if n.text.contains("::") { linked(l, file, n, "effect")? }
@@ -2739,7 +2739,7 @@ pub fn row_of(g: Globals, m: Int, generics: Array[String], e: ast.Effects) -> Re
       labels = labels.push(types.row_label(Ty.TyParam("!" + e.labels[i].text)))
       continue
     }
-    if ast.row_name(e.labels[i].text) {
+    if row_variable(g.modules[m], e.labels[i].text) {
       return Err(unknown_row(g.modules[m].file, e.labels[i]))
     }
     labels = labels.concat(effect_labels(g, m, generics, e.labels[i], ast.label_arguments(e, i))?)
@@ -2907,6 +2907,9 @@ fn trait_argument(g: Globals, m: Int, generics: Array[String], name: String, a: 
   }
   if name.starts_with("$") { axis(g, m, generics, a) } else { lower(g, m, generics, a) }
 }
+
+// Whether `text` can only be an effect parameter. Effects may have such names.
+fn row_variable(m: Module, text: String) -> Bool { ast.row_name(text) && !m.program.effect_visibility.contains_key(text) && !m.selected.contains_key(text) }
 
 fn unknown_row(file: Int, n: Name) -> Problem {
   problem("SHK-E001", at(file, n.span), "unknown effect parameter '" + n.text + "'; declare it as [effect " + n.text + "] (ADR 0470)")

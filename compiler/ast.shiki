@@ -348,7 +348,8 @@ pub fn own_argument(p: TypeParam) -> TypeExpr {
   if p.row { row_type(Effects { tail: Some(p.name), ..no_effects() }, p.name.span) } else { TypeExpr { span: p.name.span, kind: TypeKind.Named(p.name, []) } }
 }
 
-// The name of an effect parameter. An effect starts with an upper case letter.
+// The name of an effect parameter. Effects usually start with an upper case
+// letter, but one that a module declares or imports may not.
 pub fn row_name(text: String) -> Bool { text.get(0).is_some_and(fn(c: Char) { c.is_lowercase() }) && !text.contains("::") }
 
 // `row` with the effects of the type argument `t`: a row in braces, one effect

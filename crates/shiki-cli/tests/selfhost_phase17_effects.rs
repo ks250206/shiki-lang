@@ -803,6 +803,37 @@ fn main() -> Unit effects { Console, Clock } {
     assert_methods_parity("effect parameters", source, stdout);
 }
 
+/// Effects can have lower case names, like the row variables of ADR 0470.
+#[test]
+fn effects_with_lower_case_names_are_no_row_variables() {
+    let other = "pub effect tell(n: Int) -> Int\npub fn both() -> Int effects { tell, Console } { println(\"both\"); tell(5) }\n";
+    let source = r#"import other.{tell, both}
+effect tick(n: Int) -> Int
+trait Handler[effect e] { fn handle(self: Self) -> Int effects { e } }
+struct Ticks {}
+impl Handler[{ tick }] for Ticks { fn handle(self: Self) -> Int effects { tick } { tick(3) } }
+fn one() -> Int effects { tick } { tick(1) }
+fn first() -> Int effects { tick, Console } { println("first"); one() }
+fn last() -> Int effects { Console, tick } { println("last"); one() }
+fn imported() -> Int effects { tell } { tell(2) }
+fn use_it[effect e, H: Handler[e]](h: H) -> Int effects { e } { h.handle() }
+fn with_callback(f: fn() -> Int effects { tick | e }) -> Int effects { tick | e } { f() + tick(4) }
+fn main() -> Unit effects { Console } {
+  let up = fn(n: Int) { n + 1 }
+  println(tick.handle(fn() effects { Console, tick } { first() + last() + use_it(Ticks {}) + with_callback(one) }, up))
+  println(tell.handle(fn() effects { Console, tell } { imported() * both() }, fn(n: Int) { n * 10 }))
+}
+"#;
+    let stdout = "first\nlast\n15\nboth\n1000\n";
+    assert_modules_parity(
+        "lower case effects",
+        source,
+        &[("other.shiki", other)],
+        stdout,
+        None,
+    );
+}
+
 /// Function types in the signature of an operation, also where they are the
 /// only use of an instance of another effect.
 #[test]
