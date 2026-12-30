@@ -224,6 +224,26 @@ pub const COMPILER_HOST: &[&str] = &[
     "Clock.monotonic_nanos",
 ];
 
+/// Whether the name of a standard library function selects a runtime kernel or
+/// another special lowering, so that calls of it must stay calls.
+pub(crate) fn intrinsic(p: &ir::Program<ir::core::Function>, f: &ir::core::Function) -> bool {
+    let name = f.signature.item.name.as_str();
+    columnar::kernel(p, f).is_some()
+        || sequence::kernel(p, f, true).is_some()
+        // `bridges_c` of startup.c reads the frames of std.ffi.
+        || name.starts_with("std.ffi::")
+        || matches!(
+            name,
+            "std.bench::black_box"
+                | "std.bytes::hex"
+                | "std.bytes::from_hex"
+                | "std.bytes::from_utf8"
+                | "std.octets::array_text"
+                | "std.octets::Bytes.to_utf8"
+                | "std.octets::decode"
+        )
+}
+
 /// Validate the full shape before using this operation to generate a C
 /// prototype. The IR verifier already checks each Perform against it.
 pub fn c_import<'a>(

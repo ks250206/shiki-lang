@@ -3459,8 +3459,8 @@ fn exact_numbers_compile_directly_alone_and_beside_random() {
             assert!(size < limit, "{name} {target}: {size} bytes");
         }
     }
-    // Whole arrays of floats, and picks beyond the 65,536 closure environments
-    // of a module. Preview 1 keeps these on the bundled runner for speed.
+    // Whole arrays of floats, and many picks. Preview 1 keeps these on the
+    // bundled runner for speed.
     let path = dir.path().join("bulk.shiki");
     fs::write(
         &path,

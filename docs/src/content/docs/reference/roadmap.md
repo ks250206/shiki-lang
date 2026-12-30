@@ -14,6 +14,14 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - **`0.14.0`（完了 — Epic #818）**: 全ターゲット標準ライブラリの信頼性・実用性を完成。Wasm マトリクス必須 57/57 件合格（フォールバック 0・退行 0）、Linux x86-64 の Stage 2 / Stage 3 バイト一致セルフビルド（Core 関数数 6,678 / 7,000、16/16 適合性試験一致）、Native / Wasm 性能予算ゲートを通過しました（実測記録は [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) §1 を参照）。
 - **`0.14.1`** で標準ライブラリ・コンパイラ・ランタイムの性能を改善し、ターゲット間の動作の差を縮小しました。
 
+### リリース予定: `0.14.3`
+
+科学計算の核の改善が入る予定です（[ADR 0469](https://github.com/ks250206/shiki-lang/blob/main/specification/0469-closure-lifetime-library-inlining-and-pivot-scales.md)）。
+
+- Native で、`std.numpy` の軸方向の集計と `np.map` が 16〜30 倍速くなります。
+- クロージャを累計 65,536 個作ると止まる制限を、Wasm-GC、WASI、インタープリタの Core VM からなくします。
+- `linalg.det` などの特異判定が、行や列の単位の違いに影響されなくなります。
+
 ### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 
 1. **Stage 2 Core 関数予算の削減（`< 6,200`）**: JS 統合の前提条件として、現在の 6,678 関数から正味 479 関数以上削減し、`< 6,200`（上限 8,192 は維持）を達成します。単相化前の単純な長さ・バリアント判定の直接変換、空 Map 構築と `map_put` / `map_get` の融合、深さ検査・木メタデータ射影の共通化、`native_formats` / `codec` / `wasmgc` の共通化を段階的に検証します。

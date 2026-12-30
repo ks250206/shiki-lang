@@ -311,12 +311,6 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
     ] {
         entry_point.instruction(&op);
     }
-    if extra.captures {
-        for (slot, limit) in (CAPTURES..).zip(CAPTURE_LIMITS) {
-            entry_point.instruction(&I32Const(limit));
-            entry_point.instruction(&GlobalSet(slot));
-        }
-    }
     for op in [
         Block(BlockType::Result(ValType::EXNREF)),
         TryTable(Empty, vec![wasm_encoder::Catch::AllRef { label: 0 }].into()),
@@ -416,20 +410,8 @@ pub fn emit_with_options(v: &Verified<'_>, options: EmitOptions) -> Result<Vec<u
             &ConstExpr::i32_const(value),
         );
     }
-    if extra.captures || !extra.bench_sinks.is_empty() {
-        for limit in CAPTURE_LIMITS {
-            globals.global(
-                GlobalType {
-                    val_type: I32,
-                    mutable: true,
-                    shared: false,
-                },
-                &ConstExpr::i32_const(limit),
-            );
-        }
-    }
-    // The two slots at CAPTURES are reserved for capture limits. Each specialization
-    // gets a private typed sink so even an unused result escapes the call.
+    // Each specialization gets a private typed sink so even an unused result
+    // escapes the call.
     for ty in extra.bench_sinks {
         let init = match ty {
             I32 => ConstExpr::i32_const(0),
@@ -659,7 +641,6 @@ struct HostSlots {
 #[derive(Default)]
 struct Extra {
     byte_views: Option<sequence::ByteViews>,
-    captures: bool,
     bench_sinks: Vec<ValType>,
     types: TypeSection,
     next: u32,
@@ -755,12 +736,10 @@ const STACK: u32 = 3;
 const SITE: u32 = 4;
 /// The floor of the budget: 0, and `-CLEANUP` once a trap runs cleanups.
 const FLOOR: u32 = 5;
-/// The budget of a new entry. The benchmark sinks follow the two capture
-/// budgets.
+/// The budget of a new entry.
 const BASE: u32 = 6;
-const CAPTURES: u32 = 7;
-/// The closures and captured values of one entry.
-const CAPTURE_LIMITS: [i32; 2] = [65536, 1 << 20];
+/// The first benchmark sink.
+const SINKS: u32 = 7;
 /// The bytes for the cleanups that run after a trap.
 const CLEANUP: i32 = 32768;
 /// The Wasmtime default of 512 KiB without `CLEANUP` and without 32 KiB for
@@ -1285,7 +1264,7 @@ impl<'a> Body<'a> {
         ) && f.signature.params.len() == 1
         {
             let ty = nullable(table.value(&f.signature.params[0].ty).unwrap());
-            let slot = CAPTURES + 2 + s.extra.bench_sinks.len() as u32;
+            let slot = SINKS + s.extra.bench_sinks.len() as u32;
             s.extra.bench_sinks.push(ty);
             s.put([LocalGet(0), GlobalSet(slot)]);
         }
@@ -1708,33 +1687,6 @@ impl<'a> Body<'a> {
                 I32Eq,
             ]),
             Op::Environment(_, ref xs) => {
-                if !xs.is_empty() {
-                    // Per-entry Core environment and capture budgets. Empty environments are free.
-                    self.extra.captures = true;
-                    let n = xs.len() as i32;
-                    self.put([
-                        GlobalGet(CAPTURES),
-                        I32Eqz,
-                        GlobalGet(CAPTURES + 1),
-                        I32Const(n),
-                        I32LtU,
-                        I32Or,
-                        If(Empty),
-                    ]);
-                    self.trap(span, "SHK-R005", "closure environment limit exceeded");
-                    self.put([
-                        End,
-                        GlobalGet(CAPTURES),
-                        I32Const(1),
-                        I32Sub,
-                        GlobalSet(CAPTURES),
-                        GlobalGet(CAPTURES + 1),
-                        I32Const(n),
-                        I32Sub,
-                        GlobalSet(CAPTURES + 1),
-                    ]);
-                }
-
                 for x in xs {
                     self.put([self.get(*x)])
                 }

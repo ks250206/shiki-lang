@@ -1087,7 +1087,18 @@ pub(super) fn sparse_lu(a: &Matrix, ordering: i64) -> Data<LuFactor> {
     if max_a == 0.0 || !max_a.is_finite() {
         return Err("sparse matrix is singular".into());
     }
-    let tiny = max_a * (n as f64) * 1e-15;
+    // As the dense LU of std.linalg: judge a pivot against its row and column.
+    let mut row_scale = vec![0.0_f64; n];
+    for (i, scale) in row_scale.iter_mut().enumerate() {
+        *scale = a.row(i).fold(0.0, |m, k| m.max(a.values[k].abs()));
+    }
+    let mut col_scale = vec![0.0_f64; n];
+    for (i, &scale) in row_scale.iter().enumerate() {
+        for k in a.row(i) {
+            let c = &mut col_scale[a.columns[k]];
+            *c = c.max(a.values[k].abs() / scale);
+        }
+    }
     let perm = compute_ordering(a, ordering)?;
     let mut inv_perm = vec![0usize; n];
     for (new_i, &old_i) in perm.iter().enumerate() {
@@ -1191,7 +1202,11 @@ pub(super) fn sparse_lu(a: &Matrix, ordering: i64) -> Data<LuFactor> {
                 }
             }
         }
-        if piv_row == usize::MAX || !piv_abs.is_finite() || piv_abs <= tiny {
+        if piv_row == usize::MAX || !piv_abs.is_finite() {
+            return Err("sparse matrix is singular".into());
+        }
+        let scale = row_scale[perm[piv_row]] * col_scale[perm[k]];
+        if piv_abs <= scale * (n as f64) * 1e-15 {
             return Err("sparse matrix is singular".into());
         }
 

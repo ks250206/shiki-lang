@@ -789,10 +789,10 @@ fn native_checks_loop_contracts() {
     }
 }
 
-/// Long traversals that stopped at the closure limit of ADR 0283 while each
-/// step of an iterator made closures. Since ADR 0372 only a stage makes one.
+/// Long traversals, for which each step of an iterator made closures before
+/// ADR 0372.
 #[test]
-fn long_traversals_stay_within_the_closure_budget() {
+fn long_traversals_run_to_the_end() {
     if !available() {
         return;
     }
@@ -820,7 +820,7 @@ fn long_traversals_stay_within_the_closure_budget() {
 /// Core lowering turns these chains into loops (ADR 0362), so they make no
 /// closure for an element. A range is a source like an array.
 #[test]
-fn fused_chains_have_no_closure_budget() {
+fn fused_chains_count_like_loops() {
     if !available() {
         return;
     }
@@ -852,15 +852,15 @@ fn fused_chains_have_no_closure_budget() {
     );
 }
 
-/// ADR 0283: an instance makes at most 65,536 closures with captures. The
-/// Core VM of the interpreter has the same limit.
+/// ADR 0469: neither the closures that a program keeps nor those that it made
+/// and dropped have a limit of their own.
 #[test]
-fn closure_environments_are_limited() {
+fn closures_have_no_limit_of_their_own() {
     if !available() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    // Every closure stays reachable: 257 rows of 256.
+    // Every closure stays reachable: 300 rows of 256.
     let source = |rows: usize| {
         format!(
             "fn row(n: Int) -> Array[fn(Int) -> Int] {{\n  let mut fs: Array[fn(Int) -> Int] = []\n  \
@@ -870,13 +870,36 @@ fn closure_environments_are_limited() {
         )
     };
     let path = tmp.path().join("closures.shiki");
-    fs::write(&path, source(256)).unwrap();
-    assert_eq!(text(&parity(&path, 0).stdout), "65536\n");
-    fs::write(&path, source(257)).unwrap();
-    let out = parity(&path, 1);
-    assert!(
-        text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
-        "{out:?}"
+    fs::write(&path, source(300)).unwrap();
+    assert_eq!(text(&parity(&path, 0).stdout), "76800\n");
+    // A new closure for every call, some of them kept in arrays and records.
+    fs::write(
+        &path,
+        "struct Step { run: fn(Int) -> Int, weight: Int }
+fn adder(k: Int) -> fn(Int) -> Int { fn(x: Int) { x + k } }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+fn main() effects { Console } {
+  let mut total = 0
+  let mut steps: Array[Step] = []
+  let mut kept: Array[fn(Int) -> Int] = []
+  for i in 0..<150000 {
+    total += apply(adder(i), 1)
+    if i % 5000 == 0 {
+      let inner = adder(i)
+      steps = steps.push(Step { run: fn(x: Int) { inner(x) * 2 }, weight: i })
+      kept = kept.push(adder(-i))
+    }
+  }
+  println(total)
+  println(steps.iter().map(fn(s: Step) { apply(s.run, 1) - s.weight }).sum())
+  println(kept.iter().map(fn(f: fn(Int) -> Int) { f(7) }).sum())
+}
+",
+    )
+    .unwrap();
+    assert_eq!(
+        text(&parity(&path, 0).stdout),
+        "11250075000\n2175060\n-2174790\n"
     );
 }
 

@@ -81,8 +81,8 @@ code:
   one or two, because they hold a value of any type, and `flat_map` makes one
   for each outer item. The rest that `next()` leaves has the bound and the
   direction of the interpreter's rest: `zip` pulls its left side no further,
-  and only a range or an array stays reversible. The budget of 65,536 closures
-  stays, and a program that keeps more still stops with `SHK-R005`.
+  and only a range or an array stays reversible. [ADR 0469](0469-closure-lifetime-library-inlining-and-pivot-scales.md)
+  removes the budget of 65,536 closures.
 - **Environment names of WASI.** Each module compared 13 names byte by byte in
   3,570 bytes of code. A loop of 233 bytes and a table of 287 bytes replace it.
 - **Float printer of WASI.** Its 794 bytes are left out if nothing prints a

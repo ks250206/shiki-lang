@@ -91,9 +91,6 @@ const HELPER_FRAME: Int = 256
 // The engine allocates a frame before the function can check it. Above this
 // size a small guard function checks the budget first.
 const LARGE_FRAME: Int = 16384
-// The closures and captured values of one entry.
-const CAPTURE_COUNT: Int = 65536
-const CAPTURE_SLOTS: Int = 1048576
 const MIN: Int = -9223372036854775808
 const PRELUDE: String = "std::wasmgc_prelude"
 const DATA_JOIN: String = "std.data::string_join_index"
@@ -567,7 +564,6 @@ pub struct Extra {
   // First defined function. On WasmGC this pushes a site.
   pub runtime: Int,
   pub diagnostics: Array[(ir.Span, String, String)],
-  pub captures: Bool,
   // Some printer formats a float.
   pub floats: Bool,
   // The type of a handler entry (ADR 0280), or -1 without handlers, and
@@ -718,8 +714,8 @@ fn site(b: Body, span: ir.Span, code: String, msg: String) -> Body {
 // +1 the site that reports SHK-R005 for a callee without a location.
 // +2 the floor of the budget: 0, and -CLEANUP once a trap runs cleanups.
 // +3 the budget of a new entry, which the host can replace.
-// The two capture budgets, the handler stack with the two globals of a
-// capture, the state of the WASI host runtime and the benchmark sinks follow.
+// The handler stack with the two globals of a capture, the state of the WASI
+// host runtime and the benchmark sinks follow.
 fn budget(x: Extra) -> Int {
   if x.wasi { 1 } else if x.library { 0 } else { 3 }
 }
@@ -736,8 +732,7 @@ fn host_state(x: Extra) -> Int {
 pub fn fresh(x: Extra) -> Array[Int] {
   let g = budget(x)
   let state = if x.wasi || x.library { assign_word(24, 0) } else { flat([gget(ACTIVE), imported(x, "enter"), DROP, i32c(1), gset(ACTIVE), i32c(0), gset(DEPTH)]) }
-  let captures = if x.captures { flat([i32c(CAPTURE_COUNT), gset(g + 4), i32c(CAPTURE_SLOTS), gset(g + 5)]) } else { [] }
-  let reset = flat([gget(g + 3), gset(g), i32c(-1), gset(g + 1), i32c(0), gset(g + 2), captures])
+  let reset = flat([gget(g + 3), gset(g), i32c(-1), gset(g + 1), i32c(0), gset(g + 2)])
   if x.wasi || x.library { reset.concat(state) } else { state.concat(reset) }
 }
 
@@ -994,8 +989,6 @@ fn in_prelude(b: Body) -> Bool {
     None => false,
   }
 }
-
-fn in_derivative(b: Body) -> Bool { b.p.modules[b.f.signature.module_id].name == ad.MODULE }
 
 // The runtime of derivatives neither recurses without the bound of its tape
 // nor traps, so its calls push no frame.
@@ -1448,7 +1441,7 @@ fn cell_op(start: Body, name: String, args: Array[Int], span: ir.Span) -> Body {
 // The whole state of a task is therefore this global and the chain below it.
 // The scheduler of #638 can exchange the global when it changes tasks.
 
-fn handler_global(x: Extra) -> Int { budget(x) + 6 }
+fn handler_global(x: Extra) -> Int { budget(x) + 4 }
 
 // While a value is rendered for a capture: one more than the bytes that
 // still fit, else 0. The next global holds the site to report.
@@ -1867,17 +1860,6 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(get(b, x), [read_tag(idx(b, x)), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
-      // The copy of a captured function value is not one of the program's.
-      if !xs.is_empty() && !in_derivative(b) {
-        // Per-entry Core environment and capture budgets. Empty
-        // environments are free.
-        b = Body { x: Extra { captures: true, ..b.x }, ..b }
-        let n = xs.len()
-        let base_global = budget(b.x) + 4
-        b = put(b, [gget(base_global), I32_EQZ, gget(base_global + 1), i32c(n), I32_LT_U, I32_OR, IF])
-        b = trap(b, span, "SHK-R005", "closure environment limit exceeded")
-        b = put(b, [END, gget(base_global), i32c(1), I32_SUB, gset(base_global), gget(base_global + 1), i32c(n), I32_SUB, gset(base_global + 1)])
-      }
       for x in xs {
         b = get(b, x)
       }
@@ -5769,7 +5751,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
     if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -5937,7 +5919,7 @@ pub fn struct_type(items: Array[Val]) -> Array[Int] { enc_composite(Composite.CS
 // The index after the globals of a library's program. `assemble` puts the two
 // globals of a library with Core imports there.
 pub fn first_free_global(obj: Object) -> Int {
-  if obj.x.captures || obj.x.tasks.is_some() || obj.x.iters.is_some() || !obj.sinks.is_empty() || obj.x.handlers >= 0 { host_state(obj.x) + obj.sinks.len() } else { budget(obj.x) + 4 }
+  host_state(obj.x) + obj.sinks.len()
 }
 
 // The types and functions of the executor, before any function that calls them.
@@ -6055,12 +6037,6 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
   for value in [STACK_DEFAULT, -1, 0, STACK_DEFAULT] {
     globals = globals.concat([0x7f, 1]).concat(i32c(value)).concat(END)
     nglobals += 1
-  }
-  if x.captures || x.tasks.is_some() || x.iters.is_some() || !sinks.is_empty() || x.handlers >= 0 {
-    for limit in [CAPTURE_COUNT, CAPTURE_SLOTS] {
-      globals = globals.concat([0x7f, 1]).concat(i32c(limit)).concat(END)
-      nglobals += 1
-    }
   }
   if x.handlers >= 0 {
     globals = globals.concat(flat([enc_val(Val.Ref(true, x.handlers)), [1, 0xd0], sleb(x.handlers), END]))

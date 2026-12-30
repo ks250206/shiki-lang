@@ -446,6 +446,13 @@ fn main() -> Result[Unit, String] {
   // 5. Singular sparse matrix rejected by sparse LU.
   let sing = sp.csr(2, 2, [0, 2, 4], [0, 1, 0, 1], [1.0, 2.0, 2.0, 4.0])?
   assert sp.lu(sing).is_err()
+  // The units of the equations and unknowns do not make a matrix singular.
+  let mixed = sp.csr(2, 2, [0, 1, 2], [0, 1], [1e-10, 1e10]).unwrap()
+  let scaled = sp.csr(2, 2, [0, 2, 4], [0, 1, 0, 1], [1e10, 2e10, 2e-10, 4e-10]).unwrap()
+  for order in [sp.Natural, sp.Rcm, sp.MinDegree] {
+    assert sp.lu_with(mixed, order).unwrap().solve([1e-10, 1e10]).unwrap() == [1.0, 1.0]
+    assert sp.lu_with(scaled, order).is_err()
+  }
   assert sp.cholesky(sing).is_err()
   Ok(())
 }

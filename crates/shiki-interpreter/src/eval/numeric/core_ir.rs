@@ -58,7 +58,9 @@ use crate::ir::{
     core::{self as c, Callee, Compare, Edge, Exit},
 };
 use crate::value::{RecordLayout, Tag};
+mod arena;
 mod primitives;
+use arena::{Arena, Field};
 use shiki_syntax::{Diagnostic, Fallible, Literal as Lit, Span};
 use std::sync::Arc;
 
@@ -182,13 +184,6 @@ struct Site {
     /// Whether the result is a word.
     ret_word: bool,
     ret_pair: Option<usize>,
-}
-
-/// One closure environment field.
-#[derive(Clone)]
-enum Field {
-    Word(u64),
-    Val(Value),
 }
 
 /// One sequence instruction (ADR 0268). Registers are SSA value indices;
@@ -422,13 +417,6 @@ fn word_value(ty: &IrTy, w: u64) -> Value {
     }
 }
 
-// Callbacks run synchronously. Keep the caller's captured slots and
-// resource budget, including on nested differentiation.
-struct Arena {
-    envs: Vec<(usize, Vec<Field>)>,
-    remaining_fields: usize,
-    depth: usize,
-}
 enum Inputs<'a> {
     Literals(&'a [Literal]),
     Callback(u64, Value),
@@ -485,17 +473,7 @@ impl CoreVm {
         poll: Poll,
         out: Output<'_>,
     ) -> Fallible<Value> {
-        self.execute(
-            entry,
-            Inputs::Literals(args),
-            poll,
-            out,
-            &mut Arena {
-                envs: vec![],
-                remaining_fields: 1 << 20,
-                depth: 0,
-            },
-        )
+        self.execute(entry, Inputs::Literals(args), poll, out, &mut Arena::new())
     }
 
     fn execute(
@@ -594,7 +572,7 @@ impl CoreVm {
             }
         }
         // A verified environment identifies its code uniquely. Its arena
-        // index is also the closure word, valid until the outer call ends.
+        // index is also the closure word, valid while a register reaches it.
         // Handles below base encode the code ID with a shared empty environment.
         let base = self.functions.len();
         let mut stack: Vec<Saved> = Vec::new();
@@ -686,7 +664,7 @@ impl CoreVm {
                                 let id = if key < base {
                                     key
                                 } else {
-                                    arena.envs[key - base].0
+                                    arena.code(key - base)
                                 };
                                 let depth = arena.depth;
                                 if depth + stack.len() + 1 >= crate::CALL_DEPTH_LIMIT {
@@ -697,6 +675,8 @@ impl CoreVm {
                                     ));
                                 }
                                 arena.depth += stack.len() + 1;
+                                let made = arena.len();
+                                let pinned = std::mem::replace(&mut arena.pinned, made);
                                 let result = crate::grow_stack(|| {
                                     self.execute(
                                         FnId(id),
@@ -707,6 +687,7 @@ impl CoreVm {
                                     )
                                 });
                                 arena.depth = depth;
+                                arena.pinned = pinned;
                                 result
                             },
                         );
@@ -792,36 +773,35 @@ impl CoreVm {
                                 pc = resume;
                                 continue 'run;
                             }
-                            if arena.envs.len() >= 65536 || site.args.len() > arena.remaining_fields
-                            {
-                                let d = Diagnostic::new(
-                                    "SHK-R005",
-                                    span,
-                                    "closure environment limit exceeded",
-                                );
-                                break 'call Some(trace(d, None, cur, entered, &stack));
-                            }
-                            arena.remaining_fields -= site.args.len();
-                            let fields = site
-                                .args
-                                .iter()
-                                .map(|&(r, word)| {
-                                    if word {
-                                        Field::Word(words[r])
-                                    } else {
-                                        Field::Val(vals[r].clone())
+                            if arena.full() {
+                                let mut mark = arena.mark(base);
+                                mark.registers(&words, &vals);
+                                for frame in &stack {
+                                    mark.registers(&frame.words, &frame.vals);
+                                    if let Some(binding) = &frame.binding {
+                                        mark.words(&[binding.clause]);
+                                        mark.words(&binding.rest);
                                     }
-                                })
-                                .collect();
-                            words[site.ret] = (base + arena.envs.len()) as u64;
+                                }
+                                let reached = mark.finish();
+                                arena.sweep(reached);
+                            }
+                            let fields = site.args.iter().map(|&(r, word)| {
+                                if word {
+                                    Field::Word(words[r])
+                                } else {
+                                    Field::Val(vals[r].clone())
+                                }
+                            });
+                            let index = arena.insert(id, fields);
+                            words[site.ret] = (base + index) as u64;
                             #[cfg(test)]
                             ENV_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-                            arena.envs.push((id, fields));
                             pc = resume;
                             continue 'run;
                         }
                         &Action::Capture(src, index) => {
-                            match &arena.envs[words[src] as usize - base].1[index] {
+                            match arena.field(words[src] as usize - base, index) {
                                 Field::Word(w) => words[site.ret] = *w,
                                 Field::Val(v) => vals[site.ret] = v.clone(),
                             }
@@ -871,7 +851,7 @@ impl CoreVm {
                             let id = if key < base {
                                 key
                             } else {
-                                arena.envs[key - base].0
+                                arena.code(key - base)
                             };
                             match self.functions[id].item_target {
                                 Some(target) => (target, None),
