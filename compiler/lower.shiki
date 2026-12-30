@@ -1044,7 +1044,7 @@ fn operator(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: types.T
   let trait_name = infer.operator_name(op)
   if trait_name != "" && !(left == right && ["Int", "F64", "String"].contains(types.show(left))) {
     if let Some((source, args)) = find_method(cx, left, trait_name.to_lower(), trait_name, right, at)? {
-      let (s, index) = instance(s, source, args, at)?
+      let (s, index) = instance(cx, s, source, args, [left, right], at)?
       let row = mono.row(cx.p, cx.p.functions[source], s.jobs.items[index], at)?
       return emit(cx, s, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
     }
@@ -5161,7 +5161,7 @@ fn methods_of(cx: Context, receiver: types.Ty, name: String, wanted: String, at:
   let mut found: Array[(hir.Method, Array[types.Ty])] = []
   for (m, args) in candidates(cx, receiver, name, wanted) {
     let f = cx.p.functions[m.source]
-    if f.generics.len() != args.len() { continue }
+    if mono.parameters(f).len() != args.len() { continue }
     if args.is_empty() && !f.params.is_empty() && !types.parts(receiver).is_empty() && f.params[0] != receiver { continue }
     if mono.oversized(args) {
       return Err(hir.reject(at, "type limit"))
@@ -5191,8 +5191,8 @@ fn candidates(cx: Context, receiver: types.Ty, name: String, wanted: String) -> 
 fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: String, pick: Pick, at: ir.Span) -> Result[(State, Int), Problem] {
   if let Some(chosen) = pick.chosen {
     if let Some((m, args)) = mono.selected(cx.p, cx.p.functions[cx.source], chosen, name, cx.names, cx.args) {
-      if cx.p.functions[m.source].generics.len() == args.len() {
-        return instance(s, m.source, args, at)
+      if mono.parameters(cx.p.functions[m.source]).len() == args.len() {
+        return instance(cx, s, m.source, args, pick.given, at)
       }
     }
   }
@@ -5201,11 +5201,15 @@ fn method(cx: Context, s: State, receiver: types.Ty, name: String, wanted: Strin
     return Err(hir.reject(at, "method " + name))
   }
   let (chosen, args) = choose_method(cx, found, pick, name, at)?
-  instance(s, chosen.source, args, at)
+  instance(cx, s, chosen.source, args, pick.given, at)
 }
 
-fn instance(s: State, source: Int, args: Array[types.Ty], at: ir.Span) -> Result[(State, Int), Problem] {
-  let (jobs, index) = mono.request_instance(s.jobs, source, args, at)?
+// `given` are the source types of the operands, with the receiver first. The
+// callbacks among them tell the effects of a method with an open row. It is
+// empty where the compiler makes the call and passes no callback.
+fn instance(cx: Context, s: State, source: Int, args: Array[types.Ty], given: Array[types.Ty], at: ir.Span) -> Result[(State, Int), Problem] {
+  let f = cx.p.functions[source]
+  let (jobs, index) = mono.request_call(s.jobs, source, f, if given.is_empty() { f.params } else { given }, args, at)?
   Ok((State { jobs, ..s }, index))
 }
 
@@ -5439,7 +5443,7 @@ fn dispatch_static_concrete(cx: Context, s: State, owner_name: String, name: ast
     return Err(hir.reject(at, if saw_open { "open instance" } else { "method " + name.text }))
   }
   let (chosen, values) = choose_method(cx, found, pick, name.text, at)?
-  let (next, index) = instance(s, chosen.source, values, at)?
+  let (next, index) = instance(cx, s, chosen.source, values, pick.given, at)?
   let job = next.jobs.items[index]
   let row = mono.row(cx.p, cx.p.functions[job.source], job, at)?
   emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
@@ -5497,14 +5501,27 @@ fn static_member(p: hir.Package, id: resolve.ImplId, member: String) -> Bool {
 // `owner` is the trait that a call `Trait.method(x)` names, or "".
 fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name, owner: String, vs: Array[Int], t: Ty) -> Result[Option[(State, Int)], Problem] {
   let at = site(cx, id)
+  match generic_instance(cx, s, id, c, name, owner, false)? {
+    Some((s, index)) => {
+      let row = mono.row(cx.p, cx.p.functions[s.jobs.items[index].source], s.jobs.items[index], at)?
+      Ok(Some(emit(cx, s, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
+    },
+    None => Ok(None),
+  }
+}
+
+// The instance that such a call means. Only `await` calls an async method.
+fn generic_instance(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name, owner: String, asynchronous: Bool) -> Result[Option[(State, Int)], Problem] {
+  let at = site(cx, id)
   let receiver = inferred(cx, c[0])?
   let wanted = if owner != "" { owner } else { bound_trait(cx, c[0], name.text) }
   let explicit = cx.p.associated.get(hir.key(hir.span(cx.file, name.span)))
   let pick = call_pick(cx, id, name, c)
   let fits = fn(m: hir.Method, outer: Array[types.Ty]) {
     let f = cx.p.functions[m.source]
+    let names = mono.parameters(f)
     // Without `members`, only a constant needs an instance of its own.
-    f.generics.len() > outer.len() && f.params.len() == vs.len() && !f.asynchronous && (cx.p.table.language.members || explicit.is_some() || f.generics[outer.len()..<f.generics.len()].iter().any(fn(g: String) { g.starts_with("$") }))
+    names.len() > outer.len() && f.params.len() == pick.given.len() && f.asynchronous == asynchronous && (cx.p.table.language.members || explicit.is_some() || names[outer.len()..<names.len()].iter().any(fn(g: String) { g.starts_with("$") }))
   }
   let chosen = pick.chosen.and_then(fn(it: resolve.Selection) { mono.selected(cx.p, cx.p.functions[cx.source], it, name.text, cx.names, cx.args) })
   let found = match chosen {
@@ -5530,8 +5547,7 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
     },
     _ => mono.request_within(s.jobs, m.source, f, outer, pick.given, inferred(cx, id)?, bracketed(cx, name, f, outer.len(), if mono.open_effects(f) { explicit.unwrap_or([]) } else { [] })?, at)?,
   }
-  let row = mono.row(cx.p, f, jobs.items[index], at)?
-  Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
+  Ok(Some((State { jobs, ..s }, index)))
 }
 
 fn selected_slot(cx: Context, tr: Int, name: String, owner: String, pick: Pick) -> Option[Int] {
@@ -5585,8 +5601,8 @@ fn implementation(cx: Context, s: State, receiver: types.Ty, slot: shapes.Slot, 
   }
   let chosen = resolve.Selection { id: None, interface: slot.name, arguments: slot.arguments, receiver, values: [] }
   if let Some((m, args)) = mono.selected(cx.p, cx.p.functions[cx.source], chosen, member, [], []) {
-    if cx.p.functions[m.source].generics.len() == args.len() {
-      return instance(s, m.source, args, at)
+    if mono.parameters(cx.p.functions[m.source]).len() == args.len() {
+      return instance(cx, s, m.source, args, [], at)
     }
   }
   Err(hir.reject(at, "method " + member + " of " + types.show_instance(slot.name, slot.arguments)))
@@ -5615,7 +5631,7 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
           return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
         }
         let source = cx.p.by_name.get("<prelude>.quantity_display").ok_or(hir.reject(at, "prelude quantity display"))?
-        let (next, i) = instance(start, source, [receiver], at)?
+        let (next, i) = instance(cx, start, source, [receiver], [], at)?
         return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
       }
       let mut next = start
@@ -9720,7 +9736,7 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
       None => Err(coro_reject(at, "task " + n.text)),
     },
     Syntax.Expr(ExprKind.Method(n)) => {
-      let (s, index) = method(cx, s, ts[0], n.text, bound_trait(cx, async_sm.values(cx.arena, id)[0], n.text), call_pick(cx, id, n, async_sm.values(cx.arena, id)), at)?
+      let (s, index) = task_method(cx, s, id, n, ts[0], at)?
       let f = cx.p.functions[s.jobs.items[index].source]
       if !f.asynchronous {
         return Err(hir.reject(at, "synchronous await"))
@@ -9856,7 +9872,16 @@ fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Opt
   if let Ok(Ty.Dyn(_, _)) = mono.close(cx.p, receiver, at) {
     return None
   }
-  method(cx, s, receiver, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), at).ok()
+  task_method(cx, s, id, n, receiver, at).ok()
+}
+
+// The instance of the method that `await receiver.n(...)` calls.
+fn task_method(cx: Context, s: State, id: Int, n: ast.Name, receiver: types.Ty, at: ir.Span) -> Result[(State, Int), Problem] {
+  let c = async_sm.values(cx.arena, id)
+  if let Some(found) = generic_instance(cx, s, id, c, n, "", true)? {
+    return Ok(found)
+  }
+  method(cx, s, receiver, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), at)
 }
 
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {

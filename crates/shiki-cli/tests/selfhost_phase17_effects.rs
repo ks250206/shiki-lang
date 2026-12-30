@@ -540,6 +540,216 @@ fn main() effects { Console } {
 
 /// Function types in the signature of an operation, also where they are the
 /// only use of an instance of another effect.
+/// Issue #1110: a method with an open row takes the effects of its callbacks,
+/// as a function does. Core checks exact closure types, so two calls that
+/// shared an instance would not build.
+fn assert_methods_parity(name: &str, source: &str, stdout: &str) {
+    assert_parity(name, source, stdout, None);
+    let Some(stage) = stage2_bin() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("main.shiki"), source).unwrap();
+    let args = [
+        "run",
+        "main.shiki",
+        "--target",
+        "wasm",
+        "--pipeline",
+        "core",
+    ];
+    assert_eq!(
+        succeeds(tmp.path(), stage.as_deref(), &args),
+        stdout,
+        "{name}: wasm"
+    );
+}
+
+#[test]
+fn a_method_takes_the_effects_of_its_callback() {
+    let source = r#"struct W { n: Int }
+impl W {
+  fn run(self: Self, f: fn(Int) -> Unit effects { | e }) -> Unit effects { | e } { f(self.n) }
+}
+fn report(n: Int) -> Unit effects { Console } { println(n) }
+fn main() -> Unit effects { Console } { W { n: 1 }.run(report) }
+"#;
+    assert_methods_parity("issue 1110", source, "1\n");
+}
+
+#[test]
+fn each_effect_set_of_a_method_has_its_own_instance() {
+    let source = r#"struct W { n: Int }
+impl W {
+  fn run(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(self.n) }
+  fn loud(self: Self, f: fn(Int) -> Int effects { Console | e }) -> Int effects { Console | e } {
+    println("loud")
+    f(self.n)
+  }
+  fn two(self: Self, f: fn(Int) -> Int effects { | e }, k: Int, g: fn(Int) -> Int effects { | e }) -> Int effects { | e } {
+    f(self.n) * k + g(self.n)
+  }
+  fn named[E](self: Self, f: fn(Int) -> Int effects { | E }) -> Int effects { | E } { f(self.n) }
+  fn inner(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { self.run(f) }
+  fn outer(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { self.inner(f) + apply(self.n, f) }
+}
+fn apply(n: Int, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(n) }
+fn through(w: W, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { w.outer(f) }
+fn report(n: Int) -> Int effects { Console } { println("report"); n }
+// No effect may leak from another call of the same method.
+fn pure(w: W) -> Int { w.run(fn(n: Int) { n * 2 }) + w.outer(fn(n: Int) { n }) + w.two(fn(n: Int) { n }, 1, fn(n: Int) { n }) }
+fn main() -> Unit effects { Console, State } {
+  let w = W { n: 3 }
+  let cell = Cell.new(10)
+  let tag = 100
+  let count = fn(n: Int) effects { State } { cell.set(cell.get() + n); cell.get() }
+  println((w.run(report), pure(w), w.run(count)))
+  println((w.loud(fn(n: Int) { n * 3 }), w.loud(report), w.loud(count)))
+  println((w.two(report, 2, fn(n: Int) { n }), w.two(fn(n: Int) { n }, 3, count), w.two(count, 4, report)))
+  println((w.named(report), w.named(fn(n: Int) { n + 1 })))
+  println(w.outer(report))
+  println(through(w, fn(n: Int) effects { Console } { println("tag " + tag.to_string()); n + tag }))
+}
+"#;
+    let stdout = "report\n(3, 18, 13)\nloud\nloud\nreport\nloud\n(9, 3, 16)\n\
+        report\nreport\n(9, 28, 91)\nreport\n(3, 4)\nreport\nreport\n6\n\
+        tag 100\ntag 100\n206\n";
+    assert_methods_parity("effect sets", source, stdout);
+}
+
+#[test]
+fn methods_of_generic_types_take_the_effects_of_a_callback() {
+    let source = r#"struct Box[T] { v: T }
+impl[T] Box[T] {
+  fn make(v: T, f: fn(T) -> Unit effects { | e }) -> Box[T] effects { | e } { f(v); Box { v } }
+  fn run(self: Self, f: fn(T) -> Unit effects { | e }) -> Unit effects { | e } { f(self.v) }
+  fn map_run[U](self: Self, f: fn(T) -> U effects { | e }) -> U effects { | e } { f(self.v) }
+  fn named[U, E](self: Self, f: fn(T) -> U effects { | E }) -> U effects { | E } { f(self.v) }
+  fn via[U](self: Self, f: fn(T) -> U effects { | e }) -> Box[U] effects { | e } { Box { v: self.map_run(f) } }
+}
+enum Maybe[T] { No, Yes(T) }
+impl[T] Maybe[T] {
+  fn each(self: Self, f: fn(T) -> Unit effects { Console | e }) -> Unit effects { Console | e } {
+    match self { Maybe.No => println("none"), Maybe.Yes(v) => f(v) }
+  }
+}
+fn main() -> Unit effects { Console, State } {
+  let b = Box.make(4, fn(n: Int) effects { Console } { println("made " + n.to_string()) })
+  Box.make("x", fn(s: String) { () }).run(fn(s: String) effects { Console } { println(s) })
+  b.run(fn(n: Int) effects { Console } { println(n) })
+  b.run(fn(n: Int) { () })
+  println(b.map_run(fn(n: Int) { n.to_string() + "s" }))
+  println(b.map_run(fn(n: Int) effects { Console } { println("m"); n + 1 }))
+  println(b.map_run[String](fn(n: Int) effects { Console } { println("w"); n.to_string() }))
+  println(b.named(fn(n: Int) effects { Console } { println("n"); n > 3 }))
+  println(b.via(fn(n: Int) effects { Console } { println("v"); n.to_string() }).v)
+  let cell = Cell.new(0)
+  Maybe.Yes(3).each(fn(n: Int) effects { State } { cell.set(n) })
+  Maybe.Yes("t").each(fn(s: String) effects { Console } { println(s) })
+  let no: Maybe[Int] = Maybe.No
+  no.each(fn(n: Int) { () })
+  println(cell.get())
+}
+"#;
+    let stdout = "made 4\nx\n4\n4s\nm\n5\nw\n4\nn\ntrue\nv\n4\nt\nnone\n3\n";
+    assert_methods_parity("generic types", source, stdout);
+}
+
+#[test]
+fn trait_methods_take_the_effects_of_a_callback() {
+    let source = r#"trait Runner {
+  fn go(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e }
+  fn twice(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { self.go(f) + self.go(f) }
+}
+trait Conv[T] { fn conv(self: Self, f: fn(T) -> Int effects { | e }) -> Int effects { | e } }
+trait Build { fn build(f: fn(Int) -> Int effects { | e }) -> Self effects { | e } }
+struct A { n: Int }
+struct B { n: Int }
+impl Runner for A { fn go(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(self.n) } }
+impl Runner for B { fn go(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(self.n * 10) } }
+impl Conv[Int] for A { fn conv(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(self.n) } }
+impl Conv[String] for A { fn conv(self: Self, f: fn(String) -> Int effects { | e }) -> Int effects { | e } { f("s") } }
+impl Build for A { fn build(f: fn(Int) -> Int effects { | e }) -> Self effects { | e } { A { n: f(2) } } }
+fn drive[T: Runner](x: T, f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { x.go(f) + x.twice(f) }
+fn made[T: Build](f: fn(Int) -> Int effects { | e }) -> T effects { | e } { T.build(f) }
+fn main() -> Unit effects { Console } {
+  let say = fn(n: Int) effects { Console } { println(n); n }
+  println(drive(A { n: 1 }, say))
+  println(drive(A { n: 1 }, fn(n: Int) { n }))
+  println(drive(B { n: 2 }, fn(n: Int) { n }))
+  println(A { n: 7 }.twice(say))
+  println(Runner.go(B { n: 1 }, say))
+  println(Conv[Int].conv(A { n: 5 }, say))
+  println(Conv[String].conv(A { n: 5 }, fn(s: String) effects { Console } { println(s); 6 }))
+  println(Conv[String].conv(A { n: 5 }, fn(s: String) { 7 }))
+  println(A.build(fn(n: Int) { n + 1 }).n)
+  let a: A = made(say)
+  println(a.n)
+}
+"#;
+    let stdout = "1\n1\n1\n3\n3\n60\n7\n7\n14\n10\n10\n5\n5\ns\n6\n7\n3\n2\n2\n";
+    assert_methods_parity("traits", source, stdout);
+}
+
+#[test]
+fn async_methods_take_the_effects_of_a_callback() {
+    let source = r#"struct W { n: Int }
+impl W {
+  async fn run(self: Self, f: async fn(Int) -> Int effects { Async | e }) -> Int effects { Async | e } { await f(self.n) }
+  async fn sync(self: Self, f: fn(Int) -> Int effects { | e }) -> Int effects { Async, Clock | e } {
+    await Task.sleep(1)
+    f(self.n)
+  }
+  async fn named[E](self: Self, f: async fn(Int) -> Int effects { Async | E }) -> Int effects { Async | E } { await f(self.n) }
+  async fn both(self: Self, f: async fn(Int) -> Int effects { Async | e }) -> Int effects { Async | e } {
+    await self.run(f) + await self.run(f)
+  }
+}
+struct Box[T] { v: T }
+impl[T] Box[T] {
+  async fn go(self: Self, f: async fn(T) -> T effects { Async | e }) -> T effects { Async | e } { await f(self.v) }
+  async fn map[U](self: Self, f: async fn(T) -> U effects { Async | e }) -> U effects { Async | e } { await f(self.v) }
+  async fn closed[U](self: Self, f: fn(T) -> U) -> U effects { Async, Clock } { await Task.sleep(1); f(self.v) }
+}
+trait Job { async fn go(self: Self, f: async fn(Int) -> Int effects { Async | e }) -> Int effects { Async | e } }
+impl Job for W {
+  async fn go(self: Self, f: async fn(Int) -> Int effects { Async | e }) -> Int effects { Async | e } { await f(self.n + 1) }
+}
+async fn work[T: Job](job: T, f: async fn(Int) -> Int effects { Async | e }) -> Int effects { Async | e } { await job.go(f) }
+async fn slow(n: Int) -> Int effects { Async, Clock } { await Task.sleep(1); n * 2 }
+async fn talk(n: Int) -> Int effects { Async, Clock, Console } { println("talk"); await Task.sleep(1); n * 3 }
+async fn main() -> Unit effects { Async, Clock, Console } {
+  let w = W { n: 5 }
+  let tag = 100
+  println((await w.run(slow), await w.run(talk), await w.run(async fn(n: Int) effects { Async } { n + tag })))
+  println((await w.sync(fn(n: Int) { n + 1 }), await w.sync(fn(n: Int) effects { Console } { println("sync"); n + tag })))
+  println((await w.both(talk), await w.named(talk), await w.named(slow)))
+  println((await Box { v: 8 }.go(talk), await Box { v: 8 }.go(slow)))
+  println(await Box { v: "s" }.go(async fn(s: String) effects { Async, Console } { println(s); s + "!" }))
+  println(await Box { v: 8 }.map(async fn(n: Int) effects { Async, Console } { println("map"); n.to_string() + "u" }))
+  println(await Box { v: 8 }.map(async fn(n: Int) effects { Async } { n > tag }))
+  println(await Box { v: 8 }.closed(fn(n: Int) { n + tag }))
+  println((await work(w, talk), await work(w, slow)))
+}
+"#;
+    let stdout = "talk\n(10, 15, 105)\nsync\n(6, 105)\ntalk\ntalk\ntalk\n(30, 15, 10)\n\
+        talk\n(24, 16)\ns\ns!\nmap\n8u\nfalse\n108\ntalk\n(18, 12)\n";
+    let Some(stage) = stage2_bin() else { return };
+    let stage = stage.as_deref();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let run = |target: &[&str]| succeeds(dir, stage, &[&["run", "main.shiki"], target].concat());
+    assert_eq!(run(&["--target", "interpreter"]), stdout);
+    for target in ["native", "wasm", "wasm-gc"] {
+        assert_eq!(
+            run(&["--target", target, "--pipeline", "core"]),
+            stdout,
+            "{target}"
+        );
+    }
+    // Core JavaScript has no `Task.sleep` yet, so this uses the other backend.
+    assert_eq!(run(&["--target", "js"]), stdout, "js");
+}
+
 #[test]
 fn operations_take_and_return_functions() {
     let source = with_store(
