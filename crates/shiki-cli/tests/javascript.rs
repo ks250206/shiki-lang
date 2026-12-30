@@ -643,6 +643,62 @@ fn main() effects { Console } {
 
 #[test]
 #[ignore = "requires Node.js 24"]
+fn core_concat_copies_shared_prefixes_before_writes() {
+    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let js = emitted(
+        dir.path(),
+        r#"import std.math
+fn main() effects { Console } {
+  let mut a = [1, 2]
+  for i in 0..<3 {
+    let o = a
+    a = a.concat([i, i])
+    assert a.len() == o.len() + 2
+    let snap = a
+    a = a.concat([])
+    a[0] = 99
+    assert snap[0] != 99
+    a[0] = i
+    a = a.concat(a)
+    let shared = a
+    a = a.concat(a)
+    assert a.len() == shared.len() * 2
+    println((o, snap, shared, a))
+  }
+}"#,
+        "core",
+    );
+    let run = |target| cli(dir.path(), &["run", "program.shiki", "--target", target]);
+    assert_eq!(success(run("js")), success(run("interpreter")));
+
+    // Probe both ownership flags directly, even when the caller detects a
+    // self-alias. The length check must precede the first write.
+    let limited = js.replace("const MAX_ARRAY = 4294967295;", "const MAX_ARRAY = 4;");
+    fs::write(
+        dir.path().join("limited.mjs"),
+        limited + "\nexport { array, flattenArrays };\n",
+    )
+    .unwrap();
+    node(
+        dir.path(),
+        r#"import assert from 'node:assert/strict';
+import {array, flattenArrays} from './limited.mjs';
+for (const owned of [false, true]) {
+  const a = array([1n, 2n], 'test');
+  const b = flattenArrays([a, a], 'test', owned);
+  assert.deepEqual([...b], [1n, 2n, 1n, 2n]);
+  assert.throws(() => flattenArrays([a, [3n, 4n, 5n]], 'test', owned),
+                {code: 'SHK-R005', span: 'test'});
+  assert.deepEqual([...a], [1n, 2n]);
+}"#,
+    );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
 fn core_concat_transfers_loop_carried_byte_buffers() {
     if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
         return;

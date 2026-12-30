@@ -760,11 +760,13 @@ function flattenArrays(parts, span, owned = false) {
     only = part;
   }
   if (total > MAX_ARRAY) fail(span, "SHK-R005", "array length limit exceeded");
-  // Only Core can transfer a two-part spread's first buffer. Leave empty
-  // and packed prefixes to the allocation path that selects numeric lanes.
-  if (owned && parts[0].length && plainArray(parts[0]) && !parts[0][numericLanes]) {
-    for (const item of parts[1]) corePush(parts[0], item, span, true);
-    return parts[0];
+  // A plain prefix already knows its depth. Copy it even for an empty
+  // suffix if shared, since Core may update the result in place. Never
+  // append to the buffer we're iterating for self-concat.
+  if (parts.length === 2 && parts[0].length && plainArray(parts[0]) && !parts[0][numericLanes]) {
+    const a = owned && parts[0] !== parts[1] ? parts[0] : coreBuffer(parts[0]);
+    for (const item of parts[1]) corePush(a, item, span, true);
+    return a;
   }
   let at = 0;
   if (total && numeric) {
