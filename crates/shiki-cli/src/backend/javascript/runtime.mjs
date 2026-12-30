@@ -3177,6 +3177,7 @@ function method(ctx, v, op, args, bits, span) {
     case "atan2": return fmAtan2(v, a);
     case "hypot": return fmHypot(v, a);
     case "total_cmp": return totalCmp(v, a);
+    case "cmp": return BigInt(floatOrder(v, a));
     case "round": return roundAway(v);
     case "signum": return Number.isNaN(v) ? NaN : (v < 0 || Object.is(v, -0) ? -1 : 1);
     case "pow": case "powi": return scalarPower(v, a, span);

@@ -311,7 +311,12 @@ pub fn transformer_logits(m: Transformer, ids: Array[Int]) -> Result[Array[F64],
   let v = np.matmul(x, m.value)?
   let attention = multi_head(q, k, v, m.heads, true)?
   let last = np.slice(attention, 0, n - 1, n, 1)?
-  Ok(np.values(np.matmul(last, np.array(m.base.projection, [w, vocab])?)?))
+  let scores = np.values(np.matmul(last, np.array(m.base.projection, [w, vocab])?)?)
+  // NumPy operations propagate an overflow, and scores are finite.
+  if !finite(scores) {
+    return Err("non-finite element")
+  }
+  Ok(scores)
 }
 
 fn draw(scores: Array[F64], temperature: F64, top_k: Int, u: F64) -> Result[Int, String] {

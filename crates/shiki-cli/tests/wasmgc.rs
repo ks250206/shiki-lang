@@ -515,7 +515,7 @@ fn pure_standard_library_numpy_broadcast() {
     for target in ["interpreter", "wasm-gc", "js"] {
         let run = invoke(&path, "run", target, &[]);
         assert!(run.status.success(), "{target}: {run:?}");
-        assert_eq!(run.stdout, b"Ok(2485)\n", "{target}");
+        assert_eq!(run.stdout, b"Ok(2800)\n", "{target}");
     }
 }
 

@@ -346,7 +346,7 @@ enum Arithmetic { Plus, Minus, Times, Over }
 // Write every element of `x op y` over `seed`, in logical order. Offsets
 // advance by addition. The operator is chosen once per pair of inner loops.
 // This stays free of calls: Core JavaScript then keeps Int in Number.
-fn combine(x: NDArray, y: NDArray, axes: Axes, seed: Array[F64], op: Arithmetic) -> Result[Array[F64], String] {
+fn combine(x: NDArray, y: NDArray, axes: Axes, seed: Array[F64], op: Arithmetic) -> Array[F64] {
   let xd = x.storage
   let yd = y.storage
   let n = x.size
@@ -406,18 +406,7 @@ fn combine(x: NDArray, y: NDArray, axes: Axes, seed: Array[F64], op: Arithmetic)
         let mut p = xr
         let mut q = yr
         for j in 0..<cols {
-          let d = yd[q]
-          if !d.is_finite() {
-            return Err("non-finite element")
-          }
-          if d == 0.0 {
-            return Err("division by zero")
-          }
-          let v = xd[p] / d
-          if !v.is_finite() {
-            return Err("non-finite element")
-          }
-          out[k + j] = v
+          out[k + j] = xd[p] / yd[q]
           p += xc
           q += yc
         }
@@ -438,7 +427,7 @@ fn combine(x: NDArray, y: NDArray, axes: Axes, seed: Array[F64], op: Arithmetic)
       axis += 1
     }
   }
-  Ok(out)
+  out
 }
 
 fn elementwise(a: NDArray, b: NDArray, op: Arithmetic) -> Result[NDArray, String] {
@@ -452,7 +441,7 @@ fn elementwise(a: NDArray, b: NDArray, op: Arithmetic) -> Result[NDArray, String
   }
   // Only the length of the seed matters. A contiguous operand has it.
   let seed = if contiguous(x) { packed(x) } else if contiguous(y) { packed(y) } else { zeros(x.size) }
-  array(combine(x, y, merge_axes(shape, x.strides, y.strides), seed, op)?, shape)
+  array(combine(x, y, merge_axes(shape, x.strides, y.strides), seed, op), shape)
 }
 
 pub fn add(a: NDArray, b: NDArray) -> Result[NDArray, String] {
@@ -488,81 +477,60 @@ pub fn multiply(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   elementwise(a, b, Times)
 }
 
-fn checked(x: F64) -> Result[F64, String] {
-  if x.is_finite() { Ok(x) } else { Err("non-finite element") }
+// NaN and infinities follow IEEE 754 through every function of this module
+// except the linear solvers, as in NumPy: an operation never fails because of
+// the values. `Err` reports shapes, axes and sizes. Check with `all_finite`.
+pub fn all_finite(a: NDArray) -> Bool {
+  if contiguous(a) {
+    let data = a.storage
+    let start = a.offset
+    for i in 0..<a.size {
+      if !data[start + i].is_finite() {
+        return false
+      }
+    }
+  } else {
+    for i in 0..<a.size {
+      if !read(a, i).is_finite() {
+        return false
+      }
+    }
+  }
+  true
 }
 
 pub fn map(a: NDArray, f: fn(F64) -> F64) -> Result[NDArray, String] {
   let mut output = values(a)
-  for i in 0..<a.size { output[i] = checked(f(checked(output[i])?))? }
+  for i in 0..<a.size { output[i] = f(output[i]) }
   array(output, a.shape)
 }
 
 pub fn exp(a: NDArray) -> Result[NDArray, String] {
   let mut output = values(a)
-  let n = output.len()
-  for i in 0..<n {
-    let v = output[i]
-    if !v.is_finite() {
-      return Err("non-finite element")
-    }
-    let r = v.exp()
-    if !r.is_finite() {
-      return Err("non-finite element")
-    }
-    output[i] = r
-  }
+  for i in 0..<a.size { output[i] = output[i].exp() }
   array(output, a.shape)
 }
 
+// NaN for a negative element.
 pub fn sqrt(a: NDArray) -> Result[NDArray, String] {
   let mut output = values(a)
-  let n = output.len()
-  for i in 0..<n {
-    let v = output[i]
-    if !v.is_finite() {
-      return Err("non-finite element")
-    }
-    let r = v.sqrt()
-    if !r.is_finite() {
-      return Err("non-finite element")
-    }
-    output[i] = r
-  }
+  for i in 0..<a.size { output[i] = output[i].sqrt() }
   array(output, a.shape)
 }
 
 pub fn abs(a: NDArray) -> Result[NDArray, String] {
   let mut output = values(a)
-  let n = output.len()
-  for i in 0..<n {
-    let v = output[i]
-    if !v.is_finite() {
-      return Err("non-finite element")
-    }
-    output[i] = v.abs()
-  }
+  for i in 0..<a.size { output[i] = output[i].abs() }
   array(output, a.shape)
 }
 
+// Division by zero gives an infinity, and 0 / 0 gives NaN.
 pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   if a.shape == b.shape && contiguous(a) && contiguous(b) {
-    let bd = packed(b)
+    let bd = b.storage
+    let bo = b.offset
     let mut out = packed(a)
-    for i in 0..<a.size {
-      let d = bd[i]
-      if !d.is_finite() {
-        return Err("non-finite element")
-      }
-      if d == 0.0 {
-        return Err("division by zero")
-      }
-      let q = out[i] / d
-      if !q.is_finite() {
-        return Err("non-finite element")
-      }
-      out[i] = q
-    }
+    for i in 0..<a.size { out[i] = out[i] / bd[bo + i] }
     return array(out, a.shape)
   }
   elementwise(a, b, Over)
@@ -604,16 +572,13 @@ pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   if s == 2 { shape = shape.push(cols) }
   count(shape)?
   let output = matrix_product(values(a), values(b), rows, b.shape[0], cols)
-  for x in output {
-    if !x.is_finite() {
-      return Err("non-finite element")
-    }
-  }
   array(output, shape)
 }
 
 enum Reduction { Sum, Mean, Largest, Smallest, Argmax }
 
+// The largest and smallest element of a run with a NaN is NaN, and argmax is
+// the position of the first NaN.
 fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, String] {
   let mut shape: Array[Int] = []
   let mut width = a.size
@@ -642,18 +607,19 @@ fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, Strin
     let mut value = 0.0
     let mut best = 0
     for k in 0..<width {
-      let x = checked(vals[base + k * stride])?
+      let x = vals[base + k * stride]
       if op == Sum { value += x }
+      else if op == Mean && (!x.is_finite() || !value.is_finite()) { value += x }
       else if op == Mean {
         let m = (k + 1).to_f64()
         if (x < 0.0) != (value < 0.0) { value = value * (1.0 - 1.0 / m) + x / m }
         else { value += (x - value) / m }
-      } else if k == 0 || (op == Smallest && x < value) || (op != Smallest && x > value) {
+      } else if k == 0 || !value.is_nan() && (x.is_nan() || (if op == Smallest { x < value } else { x > value })) {
         value = x
         best = k
       }
     }
-    output = output.push(if op == Argmax { best.to_f64() } else { checked(value)? })
+    output = output.push(if op == Argmax { best.to_f64() } else { value })
   }
   array(output, shape)
 }
@@ -666,20 +632,15 @@ pub fn sum(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] {
   let data = a.storage
   let start = a.offset
   let mut total = 0.0
-  for i in 0..<a.size {
-    let x = data[start + i]
-    if !x.is_finite() {
-      return Err("non-finite element")
-    }
-    total += x
-  }
-  array([checked(total)?], [])
+  for i in 0..<a.size { total += data[start + i] }
+  array([total], [])
 }
 pub fn mean(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Mean) }
 pub fn max(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Largest) }
 pub fn min(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Smallest) }
 pub fn argmax(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Argmax) }
 
+// The solvers, unlike the functions above, reject a NaN or an infinity.
 // Keep the right-hand side rank. A sliced or transposed operand is read
 // in its logical order before the column-pivoted QR factorization.
 pub fn solve(a: NDArray, b: NDArray) -> Result[NDArray, String] {
@@ -748,4 +709,5 @@ impl NDArray {
   pub fn slice_range(self: Self, range: SliceRange) -> Result[Self, String] { slice(self, range.axis, range.start, range.stop, range.step) }
   pub fn broadcast_to(self: Self, shape: Array[Int]) -> Result[Self, String] { broadcast_to(self, shape) }
   pub fn map(self: Self, f: fn(F64) -> F64) -> Result[Self, String] { map(self, f) }
+  pub fn all_finite(self: Self) -> Bool { all_finite(self) }
 }

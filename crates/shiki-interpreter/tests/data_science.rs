@@ -279,9 +279,10 @@ fn verify() -> Result[Unit, String] {
   let a = np.array([1.0,2.0,3.0,4.0,5.0,6.0],[2,3])?
   let r = np.slice(a,1,2,-1,-1)?
   let b = np.broadcast_to(np.array([2.0],[1])?,[3])?
+  let inf = 9999.0.exp()
   assert np.values(np.divide(r,b)?) == [1.5,1.0,0.5,3.0,2.5,2.0]
-  assert np.divide(a,np.array([0.0],[])?).is_err()
-  assert np.divide(a,np.array([9999.0.exp()],[])?).is_err()
+  assert np.values(np.divide(a,np.array([0.0],[])?)?) == [inf,inf,inf,inf,inf,inf]
+  assert np.values(np.divide(a,np.array([inf],[])?)?) == [0.0,0.0,0.0,0.0,0.0,0.0]
   assert np.divide(a,np.transpose(a)?).is_err()
   assert np.values(np.matmul(r,np.transpose(a)?)?) == [10.0,28.0,28.0,73.0]
   assert np.values(np.matmul(r,b)?) == [12.0,30.0]
@@ -294,8 +295,8 @@ fn verify() -> Result[Unit, String] {
   assert np.at(np.sum(np.array([],[0,5])?,None)?,[])? == 0.0
   assert np.at(np.sum(r,None)?,[])? == 21.0
   assert np.at(np.sum(np.array([1.0e16,1.0,-1.0e16],[3])?,None)?,[])? == 0.0
-  assert np.sum(np.array([9999.0.exp()],[])?,None).is_err()
-  assert np.sum(np.array([1.0e308,1.0e308],[2])?,None).is_err()
+  assert np.at(np.sum(np.array([inf],[])?,None)?,[])? == inf
+  assert np.at(np.sum(np.array([1.0e308,1.0e308],[2])?,None)?,[])? == inf
   assert np.values(np.sum(r,Some(0))?) == [9.0,7.0,5.0]
   assert np.values(np.mean(r,Some(-1))?) == [2.0,5.0]
   assert np.values(np.max(r,Some(1))?) == [3.0,6.0]
@@ -308,7 +309,8 @@ fn verify() -> Result[Unit, String] {
   assert np.at(np.sum(cube,Some(1))?,[1,2])? == 6.0
   let neg = np.map(r,fn(x: F64) { -x })?
   assert np.values(np.abs(neg)?) == np.values(r)
-  assert np.sqrt(neg).is_err() && np.exp(np.array([1000.0],[1])?).is_err()
+  assert np.values(np.sqrt(neg)?).iter().all(fn(x) { x.is_nan() })
+  assert np.values(np.exp(np.array([1000.0,-1000.0],[2])?)?) == [inf,0.0]
   assert np.values(np.sqrt(np.multiply(a,a)?)?) == np.values(a)
   let z = np.array([],[2,0])?
   assert np.values(np.matmul(z,np.transpose(z)?)?) == [0.0,0.0,0.0,0.0]
@@ -329,7 +331,7 @@ fn main() { assert verify().is_ok() }
 fn broadcast_arithmetic_matches_scalar_reads() {
     assert_eq!(
         run(include_str!("fixtures/numpy_broadcast.shiki")),
-        "Ok(2485)\n"
+        "Ok(2800)\n"
     );
 }
 

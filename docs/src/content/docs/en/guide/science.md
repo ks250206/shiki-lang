@@ -419,6 +419,15 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 
 Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. `Ω` works as the letter U+03A9 and as the ohm sign U+2126. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
 
+## NaN and infinities in `std.numpy`
+
+Operations of `std.numpy` propagate NaN and infinities, as NumPy does. They never return `Err` because of a value. `Err` reports a wrong shape, axis or size.
+
+- Dividing a nonzero element by zero gives an infinity. `0 / 0` and the square root of a negative element give NaN. A result of `exp`, `sum` or `matmul` beyond the range of `F64` is an infinity.
+- `sum`, `mean`, `max` and `min` give NaN if the run has a NaN. `argmax` gives the position of the first NaN.
+- Check a result with `np.all_finite(a)` or `a.all_finite()`. It is `true` if every element is finite, also for an empty array.
+- `solve` and `least_squares` are the exception. They return `Err` for a NaN or an infinity in the input or in the solution.
+
 ## Scientific Standard Library Highlights
 
 - **Linear Algebra & Numerics**: [`std.linalg`](../../reference/std/linalg/), [`std.sparse`](../../reference/std/sparse/), [`std.numeric`](../../reference/std/numeric/), [`std.optimize`](../../reference/std/optimize/), [`std.interp`](../../reference/std/interp/), [`std.pde`](../../reference/std/pde/), [`std.stats`](../../reference/std/stats/), [`std.uncertain`](../../reference/std/uncertain/)

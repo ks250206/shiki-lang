@@ -206,6 +206,8 @@ Some(VList([VInt(-1), VInt(2)]))
 
 どちらも入れ子の深さ、宣言された長さ、要素数を割り当ての前に検査します。uint64 の 2⁶³ 以上の値は、ビットを保った負の `Int` になります。
 
+`Bytes` を扱うときは、`pb.encode_fields_bytes`・`pb.decode_fields_bytes`・`pb.encode_message_bytes`・`pb.decode_message_bytes`・`pb.bytes_field` と、`std.binary` の `reader_bytes`・`to_cbor_bytes`・`from_cbor_bytes` を使います。結果は `Array[Int]` の関数と同じです。`mp.object([("id", mp.Int(7))])` は文字列のキーを持つ `Dict` を作ります。`std.serde` の `Object` に当たる値です。
+
 ## 地図投影
 
 `std.geo` は WGS 84・GRS80 楕円体の上で、UTM、Web メルカトル、横メルカトル、ランベルト正角円錐、アルベルス正積円錐を順変換・逆変換します。`geo.epsg` は 4326、3857、3395、UTM（32601〜32660、32701〜32760）、平面直角座標系（6669〜6687）、2154、3112、5070、3005 を返します。横メルカトルは PROJ と同じ 6 次の Krüger 級数で、PROJ との差は 1 mm 未満です。

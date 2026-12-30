@@ -88,7 +88,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   integrate: 'Gaussian and Clenshaw–Curtis quadrature, double integrals over rectangles and Lebedev integration over a sphere. Sampled rules take coordinates before values.',
   autodiff: 'Forward differentiation with dual numbers, Jacobian-vector products, gradients and sparse Jacobians using graph coloring.',
   numeric: 'Cubic splines, Simpson & adaptive Gauss–Kronrod quadrature (`quad`), adaptive/stiff Rosenbrock ODEs, multivariate optimization, and nonlinear least squares (`curve_fit`).',
-  numpy: 'N-dimensional arrays with transpose, slicing, zero-copy axis selection, conversion to and from single-channel images, broadcasting, matrix multiplication, unary ops, and axis reductions.',
+  numpy: 'N-dimensional arrays with transpose, slicing, zero-copy axis selection, conversion to and from single-channel images, broadcasting, matrix multiplication, unary ops, and axis reductions. NaN and infinities propagate; check with `all_finite`.',
   stats: 'Descriptive statistics, continuous/discrete distribution traits, parametric & nonparametric hypothesis tests, KDE, bootstrap CIs, and MCMC (MH / HMC).',
   sparse: 'CSR/COO and banded matrices, RCM/AMD reorderings, sparse direct Cholesky/LU, Jacobi/IC preconditioners, and CG/BiCGSTAB iterative solvers.',
   pde: '2D/3D cell-centered grids, boundary conditions, Laplacians, Poisson solvers, matrix-free stencils, upwind advection, and explicit nonlinear time stepping.',

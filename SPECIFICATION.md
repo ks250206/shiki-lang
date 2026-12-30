@@ -1157,6 +1157,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0471](specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md) | クロージャの個数制限の廃止、標準ライブラリのインライン展開、ピボット判定の尺度 |
 | [ADR 0472](specification/0472-hostname-https-on-interpreter-and-native.md) | インタプリタと Native のホスト名限定 HTTPS 権限と社内アドレスの拒否 |
 | [ADR 0474](specification/0474-library-sql-policy.md) | ライブラリの SQL の配布（`[statements]`）、ポリシーの `statements_from`、`shiki policy bundle`、`main` から届く範囲の照合 |
+| [ADR 0475](specification/0475-non-finite-arrays-and-float-order.md) | `std.numpy` の NaN・無限大の伝播、浮動小数点の `cmp`、`to_exponential` と `repeat` の上限 |
 
 ## 15. 保留事項
 

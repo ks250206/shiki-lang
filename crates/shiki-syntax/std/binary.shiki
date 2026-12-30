@@ -471,3 +471,8 @@ pub fn from_cbor(data: Array[Int]) -> Result[serde.Value, String] {
   }
   Ok(val)
 }
+
+// The same operations for `Bytes`, which holds one byte per element.
+pub fn reader_bytes(data: bytes.Bytes) -> Result[Reader, String] { reader(data.to_array()) }
+pub fn to_cbor_bytes(v: serde.Value) -> Result[bytes.Bytes, String] { bytes.from_array(to_cbor(v)?) }
+pub fn from_cbor_bytes(data: bytes.Bytes) -> Result[serde.Value, String] { from_cbor(data.to_array()) }

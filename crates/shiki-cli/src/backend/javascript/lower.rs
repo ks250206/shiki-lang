@@ -3614,6 +3614,7 @@ impl Lower<'_> {
             | "log2"
             | "hypot"
             | "total_cmp"
+            | "cmp"
             | "signum"
             | "replace"
             | "to_lower"
