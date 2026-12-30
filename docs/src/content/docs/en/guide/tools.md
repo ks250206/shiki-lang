@@ -43,6 +43,8 @@ fn zero_input() {
 }
 ```
 
+Inside a package, pass a path such as `shiki test tests/foo.shiki` or `shiki test tests/` to [run only those tests](../../reference/cli/#test-part-of-a-package). Dependencies come from the enclosing `shiki.toml`.
+
 ## Run Stage 2 tests in CI
 
 The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.

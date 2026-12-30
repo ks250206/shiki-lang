@@ -143,7 +143,7 @@ All three Wasm targets support dense `Linear.solve`, `least_squares`, `svd` and 
 
 Most of this runs inside the module, including strings, math and columnar data. For the rest, `wasm` and `wasip2` link only the provider that a program reaches, and `wasm-gc` imports only the capability it uses, such as `shiki:compress` or `shiki:crypto`. One call to compression, cryptography, image or hash operations accepts up to 16 MiB. Native `std.compress` accepts 64 MiB.
 
-Features outside direct Wasm code generation (such as native-only builtins, `Simd`, `extern "C"`, or SQLite) report `SHK-B001` at their source location on `wasm-gc`, `wasm`, and `wasip2` under both `--pipeline auto` and `--pipeline core`. `--target wasm` never automatically bundles the interpreter; pass `--pipeline legacy` explicitly only as a temporary migration path (which emits the `SHK-B007` deprecation warning), or use `shiki run` during development.
+Features outside direct Wasm code generation (such as native-only builtins, `extern "C"`, or SQLite) report `SHK-B001` at their source location on `wasm-gc`, `wasm`, and `wasip2` under both `--pipeline auto` and `--pipeline core`. `--target wasm` never automatically bundles the interpreter; pass `--pipeline legacy` explicitly only as a temporary migration path (which emits the `SHK-B007` deprecation warning), or use `shiki run` during development.
 
 The optimizer can reuse a buffer across `push`, `extend`, `concat` and indexed writes. After copying a borrowed array, it grows capacity geometrically up to 2²⁴ elements. Single-element appends cost amortized O(1) while the buffer stays exclusive and within that limit. Retaining every intermediate value can still take quadratic space. String `join` calculates the final size before allocating.
 
@@ -291,7 +291,7 @@ Windows Native Core supports `Fs` operations, including `fs.write_at`, temporary
 
 `Task.select` starts branches in argument order. The first to finish without waiting wins, including a branch that calls `Task.sleep(0)`. Among branches that actually wait, the first to finish wins. A long computation may let a later branch start before it finishes.
 
-Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not `Simd` or generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
+Native AOT builds on the Core route run the children of `Task` combinators concurrently on several threads. The same route supports `Watch`, `Broadcast`, `std.sync` and `std.retry`, but not generators that return `Stream` or `AsyncStream`. The [async guide](../../guide/async/#native-through-the-core-pipeline) covers the worker limit and the remaining restrictions.
 
 On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combinators in turn. `Channel` and every function of `std.sync` work, and no operation is refused for lack of threads.
 
@@ -357,14 +357,15 @@ The reference lists 30 built-in types and 1,034 methods. Check each type for tar
 
 [`Simd[T, N]`](../../guide/science/#compute-in-simd-lanes) prints the same output and reports the same diagnostics on every target that supports it ([ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)).
 
-| Lane type | Interpreter | Native AOT (`build` / `run`) | JIT | WASM WASI P1 (`build` / `run`) | Wasm-GC | JavaScript |
+| Lane type | Interpreter | Native AOT | JIT | WASM (WASI P1 and P2) | Wasm-GC | JavaScript |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `F64`, `Int`, `I64`, `Bool` | ✅ (batch loops) | `build`: ❌ `SHK-B001` / `run`: ✅ (hardware SIMD in C runtime) | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
-| `F32` | ✅ (batch loops) | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
-| `I8` to `I32`, `U8` to `U64` | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ (runner fallback) | ❌ `SHK-B001` | `build`: ❌ `SHK-B001` / `run`: ✅ (runner fallback) | ❌ `SHK-B001` | ✅ |
+| `F64`, `Int`, `I64`, `Bool` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `F32` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `I8` to `I32`, `U8` to `U64` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-- **`shiki build` refusal vs `shiki run` fallback**: The distributed Stage 2 compiler does not lower `Simd` directly to Core IR, so `shiki build --target native` ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) and `shiki build --target wasm` ([ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)) reject `Simd` with `SHK-B001` under both default `--pipeline auto` and `--pipeline core` (only explicit, deprecated `--pipeline legacy` bundles the interpreter, emitting `SHK-B007`). By contrast, `shiki run --target native` and `shiki run --target wasm` under default `--pipeline auto` fall back to the host normalization / runner path and execute all lane types (using hardware SIMD batch loops in the C runtime for `F64`, `Int`, `I64`, and `Bool` on Native).
-- **JIT and Wasm-GC**: Both lower `F64`, `Int`, `I64`, `Bool`, and `F32` lanes through Core IR. Fixed-width integer lanes (`I8` to `I32`, `U8` to `U64`) remain outside Core IR and report `SHK-B001`.
+- **`build` and `run`**: Both accept every lane type. If Stage 2 cannot lower a program directly, the host first turns `Simd` into ordinary arrays and functions and then generates Core IR. This needs neither a bundled interpreter nor `--pipeline legacy`, and it also works with `--pipeline core`.
+- **With other features**: `Simd` works in one program with `Tensor` and with struct literals that use defaults (`Box { .. }`) on every target, including JIT and Wasm-GC.
+- **Tools**: `shiki check`, `test`, `lint`, `doc`, `show` and the language server accept `Simd[T, N]`.
 - **Trap locations**: An integer lane trap is reported at the line of `<simd>` that defines the lane operation. The caller appears in the backtrace.
 
 ## All 116 Standard Library Modules

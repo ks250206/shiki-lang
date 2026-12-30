@@ -39,6 +39,10 @@ fn main() effects { Console } {
 (12.56, 12)
 ```
 
+`Config { port: 9000, .. }` fills the other fields with their defaults. If you leave out the `..`, the error names a missing field and tells you how to fix it: `missing field 'host'; it has a default, add '..' to use it` (`SHK-T002`). A field without a default must always be written.
+
+A `match` must cover every case. If you remove the `Shape.Rect` arm, `shiki check`, `shiki lint` and the editor report `SHK-M001` with one missing case, ``missing `Rect { .. }` ``.
+
 ## Updating fields, elements and Map entries
 
 A `let mut` variable accepts assignments to a place inside it: `p.x = v`,

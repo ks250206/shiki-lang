@@ -24,6 +24,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki plot FILE.shiki\|- -o FILE.svg\|pdf\|eps\|png\|tiff [--dpi N] [--force]` | Export a plot scene to SVG, PDF, EPS, PNG, or TIFF (`--dpi N` sets raster resolution; `--force` overwrites an existing output file) |
 | `shiki wit-bindings FILE.wit\|directory [--world NAME] [-o FILE.shiki]` | [Generate typed calls from WIT](../../guide/wit/) on standard output or in a new file |
 | `shiki test [PATH] [--no-dbg] [--list] [--filter TEXT] [--failed] [-u\|--update-snapshots] [--watch] [--timeout-ms N] [--junit FILE] [--no-capture]` | [List and run Stage 2 tests with snapshots and JUnit XML](../../guide/tools/#run-stage-2-tests-in-ci). LCOV requires `--frontend stage0 --coverage-lcov FILE` |
+| `shiki test tests/foo.shiki` / `shiki test src/bar.shiki` / `shiki test tests/` | For a path inside a package, [find the enclosing `shiki.toml`, resolve its dependencies and run only the tests under that path](#test-part-of-a-package) |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki science [--seed N] [--target cpu\|gpu] [--format json]` | Measure numerical error across tensor operations on CPU or GPU |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
@@ -412,6 +413,21 @@ The CI selfhost job checks 16 cases per stage, including native trap spans and W
 
 Map and Set now use persistent AVL trees for O(log N) insertion and removal. On an Apple M4 Max running macOS 27.2.1, Stage 2 took 115.450 s and Stage 3 took 311.043 s including capture. Stage 3 was about 1.51× as fast as the 468.711 s run in ADR 0302. All four stages passed 16/16 cases. Both Core files, both objects and the 28,361,704-byte executable matched byte for byte. See [ADR 0303](https://github.com/ks250206/shiki-lang/blob/main/specification/0303-persistent-balanced-tree-map-set.md) for measurement conditions and hashes.
 
+## Test part of a package
+
+<span id="パッケージの一部をテストする"></span>
+
+```sh
+shiki test                    # every test in src/ and tests/
+shiki test tests/foo.shiki    # only the tests in this file
+shiki test src/bar.shiki
+shiki test tests/             # only the tests under tests/
+```
+
+Given a file or directory, `shiki test` looks for `shiki.toml` there and in the directories above. If it finds one, it resolves the dependencies of that package and runs only the tests under the path. A file in `tests/` can import its own package (`import req.m`) and the dependencies in `shiki.toml`. Tests of imported modules outside the path do not run. Pass `shiki.toml` itself or the package directory to test the whole package. This also works with `--target jit`, `--filter`, `--list` and `--watch`.
+
+Without a `shiki.toml`, the file or directory is tested on its own. If the manifest is broken or a dependency cannot be resolved, only a file without imports still runs on its own. Anything else reports the error, such as `SHK-I004`.
+
 ## Cranelift JIT
 
 `shiki run --target jit` and `shiki test --target jit` lower the whole checked program to Core IR, verify it, compile it to machine code with Cranelift and only then run it ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)). The default `shiki run` and `shiki test` are unchanged. The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Plain `@test` functions accept `--timeout-ms`. Exit codes, text and `--format json` diagnostics (code, message, UTF-8 byte span, and the `SHIKI_BACKTRACE` backtrace) and `shiki test` reports match the interpreter. The self-hosted compiler lowers tests with forms that the host lowering does not support, such as `Soa[T]` and struct literals with defaults (`Cfg { a: 10, .. }`).
@@ -448,7 +464,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-I005` | Runtime policy file (`--policy`) syntax, path, or disallowed operation |
 | `SHK-I006` | Static SQL policy mismatch in `shiki check --policy`: database name, statement name, parameter count, or row struct fields |
 | `SHK-T001` | Type mismatch between expected and inferred types (a trailing semicolon produces `Unit`) |
-| `SHK-T002` | Wrong argument count, missing required struct fields, or invalid `main` return type |
+| `SHK-T002` | Wrong argument count, missing struct fields, or invalid `main` return type. If an omitted field has a default, the message is `missing field 'c'; it has a default, add '..' to use it`. End the literal with `..`, as in `P { a: 1, .. }`. Defaults never apply without it |
 | `SHK-T003` | Ambiguous type inference; add an explicit type annotation (e.g. `let x: Option[Int] = None`) |
 | `SHK-T004` | Reassignment to an immutable binding; declare the variable `let mut` |
 | `SHK-T005` | Early exit (`return` / `?`) incompatible with enclosing return type or contract context |
@@ -462,7 +478,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-T014` | `@no_alloc` violation: the function or one of its callees may allocate on the heap |
 | `SHK-T015` | Pure value discarded as a statement (e.g. `xs.push(x)` returns a new value; assign `xs = xs.push(x)` or discard with `let _ = ...`) |
 | `SHK-T016` | A `local` value or borrowed view escapes its scope; copy it (`to_string()` / `to_array()`), mark the parameter `local`, or bind `let local mut` |
-| `SHK-M001` / `SHK-M002` | Non-exhaustive pattern match or refutable `let` (`SHK-M001`; use `let ... else`), or unreachable pattern arm (`SHK-M002`) |
+| `SHK-M001` / `SHK-M002` | Non-exhaustive pattern match or refutable `let` (`SHK-M001`; use `let ... else`), or unreachable pattern arm (`SHK-M002`). For a `match`, `SHK-M001` names one missing case when it can: ``non-exhaustive match: missing `C`; add the case or an unguarded wildcard``. Both Stage 0 and Stage 2 report it from `check`, `lint`, the language server, `run` and `build` |
 | `SHK-M003` | Pattern exhaustiveness analysis exceeded its complexity limit; simplify or split the `match` |
 | `SHK-M004` | Or-pattern alternatives must bind the same names with matching mutability |
 | `SHK-M005` | `shiki model` finite-state machine error: state names, transition targets, or temporal properties |

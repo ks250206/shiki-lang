@@ -143,7 +143,7 @@ Wasm 3 ターゲットでは密行列の `Linear.solve`、`least_squares`、`svd
 
 文字列処理、数学関数、列指向データなど大半の計算はモジュールの中で行います。`wasm` と `wasip2` は、残りの処理に必要な provider だけをモジュールに含めます。`wasm-gc` は `shiki:compress` や `shiki:crypto` のように、使う機能だけをホストから取り込みます。圧縮、暗号、画像、ハッシュなどに渡せるデータは 1 回の呼び出しにつき 16 MiB までです。ネイティブの `std.compress` は 64 MiB まで扱えます。
 
-直接生成の対象外となる機能（例: ネイティブ専用の組み込み操作や `Simd`、`extern "C"`、SQLite 等）は、`wasm-gc`・`wasm`・`wasip2` のいずれでも `--pipeline auto`・`--pipeline core` を問わず該当箇所を示す `SHK-B001` で失敗します。`--target wasm` でも自動的なインタプリタ同梱は行いません。移行用に同梱が必要な場合のみ `--target wasm --pipeline legacy` を明示してください（毎回 `SHK-B007` の非推奨警告が出ます）。開発中の実行には `shiki run` を使用してください。
+直接生成の対象外となる機能（例: ネイティブ専用の組み込み操作や `extern "C"`、SQLite 等）は、`wasm-gc`・`wasm`・`wasip2` のいずれでも `--pipeline auto`・`--pipeline core` を問わず該当箇所を示す `SHK-B001` で失敗します。`--target wasm` でも自動的なインタプリタ同梱は行いません。移行用に同梱が必要な場合のみ `--target wasm --pipeline legacy` を明示してください（毎回 `SHK-B007` の非推奨警告が出ます）。開発中の実行には `shiki run` を使用してください。
 
 最適化により `push`・`extend`・`concat`・添字への代入で同じバッファを再利用できます。借用した配列は初回にコピーし、要素数 2²⁴ までは容量を倍増させます。この範囲でバッファを単独で使い続ければ、1 要素の追加は償却 O(1) です。途中の値をすべて残すと、必要な記憶容量は要素数の 2 乗に比例する場合があります。文字列の `join` は完成時のサイズを計算してから領域を確保します。
 
@@ -287,7 +287,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 
 Windows の Native Core では、`Env.get`、`Env.list`、`Random.bytes`、`Uuid.v4`、`Sys.*` に加え、`fs.write_at`、一時ファイル・ディレクトリ、ストリーム圧縮・アーカイブのファイル出力を含む `Fs` 操作を利用できます。権限は `--policy` で指定します。読み取り専用のルートにはローカルの NTFS または ReFS、作成・変更・一時領域にはローカルの NTFS が必要です。`Process.*` と `Signal.*` は引き続き Core ビルドとオブジェクト出力で `SHK-B001` になります。
 
-ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。
+ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。
 
 `Task.select` は引数順に枝を開始し、待たずに完了した最初の枝を選びます。`Task.sleep(0)` は待ちに含めません。実際に待った枝どうしでは先に完了した枝が勝ちます。長い計算の途中では後続の枝が始まることがあります。
 
@@ -356,14 +356,15 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 [`Simd[T, N]`](../../guide/science/#simd-でまとめて計算する) は、対応する全ターゲットで同じ出力と同じ診断になります（[ADR 0328](https://github.com/ks250206/shiki-lang/blob/main/specification/0328-portable-explicit-simd-types.md)）。
 
-| レーン型 | インタプリタ | ネイティブ AOT（`build` / `run`） | JIT | WASM WASI P1（`build` / `run`） | Wasm-GC | JavaScript |
+| レーン型 | インタプリタ | ネイティブ AOT | JIT | WASM（WASI P1・P2） | Wasm-GC | JavaScript |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `F64`・`Int`・`I64`・`Bool` | ✅（一括ループ） | `build`: ❌ `SHK-B001` / `run`: ✅（C ランタイムのハードウェア SIMD） | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
-| `F32` | ✅（一括ループ） | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅ | ✅ | ✅ |
-| `I8`〜`I32`・`U8`〜`U64` | ✅ | `build`: ❌ `SHK-B001` / `run`: ✅（ランナーへフォールバック） | ❌ `SHK-B001` | `build`: ❌ `SHK-B001` / `run`: ✅（ランナーへフォールバック） | ❌ `SHK-B001` | ✅ |
+| `F64`・`Int`・`I64`・`Bool` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `F32` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `I8`〜`I32`・`U8`〜`U64` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-- **配布版 CLI での `shiki build` と `shiki run` の違い**: 配布版の Stage 2 コンパイラは `Simd` を直接 Core IR へ変換しないため、`shiki build --target native`（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）と `shiki build --target wasm`（[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）は既定（`--pipeline auto`）および `--pipeline core` で `SHK-B001` を返してビルドを拒否します（移行用に同梱ランナーが必要な場合のみ非推奨の `--pipeline legacy` を明示してください。`SHK-B007` 警告が出ます）。一方、`shiki run --target native` と `shiki run --target wasm` は既定の `--pipeline auto` でホスト側の正規化・ランナー経路へフォールバックして全レーン型を実行できます（`F64`・`Int`・`I64`・`Bool` のネイティブ実行では C ランタイムのハードウェア SIMD を使用します）。
-- **JIT と Wasm-GC**: Core IR を直接使うため `F64`・`Int`・`I64`・`Bool` に加えて `F32` レーンにも対応します。固定幅整数（`I8`〜`I32`・`U8`〜`U64`）は Core IR 未対応のため `SHK-B001` になります。
+- **`build` と `run`**: どちらも全レーン型に対応します。Stage 2 が直接変換できないプログラムでは、ホスト側で `Simd` を通常の配列と関数に変換してから Core IR を生成します。インタプリタの同梱も `--pipeline legacy` も不要で、`--pipeline core` でも動きます。
+- **ほかの機能との併用**: `Tensor` や既定値を使う構造体リテラル（`Box { .. }`）と同じプログラムでも、JIT と Wasm-GC を含む全ターゲットで使えます。
+- **開発ツール**: `shiki check`・`test`・`lint`・`doc`・`show` と LSP も `Simd[T, N]` を扱います。
 - **トラップ位置**: 整数レーンのトラップ位置は、レーン演算を定義する `<simd>` の行で報告されます。呼び出し元はバックトレースに表示されます。
 
 ## 全 116 標準モジュールのターゲット対応表

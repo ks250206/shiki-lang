@@ -220,7 +220,7 @@ Native and JIT support `grad`, `value_and_grad` and `hvp` on `F64`, `Array[F64]`
 
 Native and `--target jit`, for both `shiki run` and `shiki test`, support matrix factorizations, `solve` and `least_squares` on F32 and F64 tensors.
 
-`Simd`, row reductions, `softmax` and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
+Row reductions, `softmax` and test handlers are not supported. [`scripts/native_coverage.json`](https://github.com/ks250206/shiki-lang/blob/main/scripts/native_coverage.json) lists every documented example that does not run, with the reason.
 
 When an `assert` comparison of arrays, records, enums or maps fails, native AOT reports both values at the original comparison. Each preview shows up to 80 Unicode characters followed by `...` if truncated. The program evaluates each operand once, from left to right, and formats the values only on failure.
 

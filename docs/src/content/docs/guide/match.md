@@ -231,7 +231,7 @@ fn main() effects { Console } {
 not positive
 ```
 
-分岐を削除して値の扱いが漏れると `SHK-M001`、先頭に `_` を置くなどして後続の分岐に到達できなくなると `SHK-M002` が報告されます。
+分岐を削除して値の扱いが漏れると `SHK-M001`、先頭に `_` を置くなどして後続の分岐に到達できなくなると `SHK-M002` が報告されます。`SHK-M001` は足りない分岐の例を示します。上の例から `None` の分岐を消すと、``non-exhaustive match: missing `None`; add the case or an unguarded wildcard`` になります。`shiki check`、`shiki lint`、エディターでも、実行する前に報告されます。
 
 ## 一つのパターンに注目する
 
