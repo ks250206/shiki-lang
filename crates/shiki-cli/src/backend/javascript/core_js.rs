@@ -272,6 +272,36 @@ fn v(id: ValueId) -> String {
 fn list(ids: &[ValueId]) -> String {
     ids.iter().copied().map(v).collect::<Vec<_>>().join(",")
 }
+/// Assign every target at once (#1143). A target that another move still reads
+/// waits for it. Only a cycle has to save one register.
+fn parallel_moves(mut moves: Vec<(ValueId, Option<ValueId>, String)>) -> String {
+    moves.retain(|(to, from, part)| Some(*to) != *from || !part.is_empty());
+    let mut code = String::new();
+    let mut saved = false;
+    while !moves.is_empty() {
+        let free = (0..moves.len()).find(|&k| {
+            let mut others = moves.iter().enumerate().filter(|(j, _)| *j != k);
+            others.all(|(_, x)| x.1 != Some(moves[k].0))
+        });
+        let at = free.unwrap_or_else(|| {
+            let held = moves[0].0;
+            code += &format!("$t={};", v(held));
+            saved = true;
+            for x in moves.iter_mut().filter(|x| x.1 == Some(held)) {
+                x.1 = None;
+            }
+            0
+        });
+        let (to, from, part) = moves.remove(at);
+        let from = from.map_or_else(|| "$t".into(), v);
+        code += &format!("{}={from}{part};", v(to));
+    }
+    if saved {
+        format!("{{let $t;{code}}}")
+    } else {
+        code
+    }
+}
 impl Emitter<'_> {
     fn function(&self, m: &mut Module, id: usize) -> Result<(), Unsupported> {
         let item = &self.f.signature.item;
@@ -292,7 +322,13 @@ impl Emitter<'_> {
         ) {
             m.line(s, "benchSink.set(benchSink, args[0]);");
         }
-        self.copy(m, s, 0, "...args");
+        let params = self.f.blocks[0].params.iter().enumerate();
+        let entry: String = params
+            .map(|(k, d)| format!("{}=args[{k}];", v(d.id)))
+            .collect();
+        if !entry.is_empty() {
+            m.line(s, entry);
+        }
         m.line(s, "for (;;) { try {");
         m.line(
             s,
@@ -345,36 +381,45 @@ impl Emitter<'_> {
             }
             match &t.kind {
                 Exit::Return(x) => m.line(s, format!("return leave(parent,{});", v(*x))),
-                Exit::Jump(e) => self.edge(m, s, e, ""),
+                Exit::Jump(e) => self.edge(m, s, e, None),
                 Exit::Branch {
                     condition,
                     then_,
                     else_,
                 } => {
                     m.line(s, format!("if ({}) {{", v(*condition)));
-                    self.edge(m, s, then_, "");
+                    self.edge(m, s, then_, None);
                     m.line(s, "}");
-                    self.edge(m, s, else_, "");
+                    self.edge(m, s, else_, None);
                 }
                 Exit::Switch {
                     value,
                     cases,
                     default,
                 } => {
+                    // Every arm continues the dispatch loop.
+                    let table = cases.len() >= 3;
+                    if table {
+                        m.line(s, format!("switch ({}.tag) {{", v(*value)));
+                    }
                     for case in cases {
+                        let tag = self.tag(self.types[value], case.variant);
                         m.line(
                             s,
-                            format!(
-                                "if ({}.tag==={}) {{",
-                                v(*value),
-                                self.tag(self.types[value], case.variant)
-                            ),
+                            if table {
+                                format!("case {tag}: {{")
+                            } else {
+                                format!("if ({}.tag==={tag}) {{", v(*value))
+                            },
                         );
-                        self.edge(m, s, &case.edge, &format!("...{}.fields,", v(*value)));
+                        self.edge(m, s, &case.edge, Some(*value));
+                        m.line(s, "}");
+                    }
+                    if table {
                         m.line(s, "}");
                     }
                     if let Some(e) = default {
-                        self.edge(m, s, e, "")
+                        self.edge(m, s, e, None)
                     } else {
                         m.line(s, "throw Error('unreachable switch');")
                     }
@@ -407,16 +452,24 @@ impl Emitter<'_> {
         m.line(s, "} } }");
         Ok(())
     }
-    // Evaluate the entire RHS before assigning even the first parameter.
-    fn copy(&self, m: &mut Module, s: Span, n: usize, args: &str) {
+    /// The first parameters take the fields of the enum `payload`.
+    fn copy(&self, m: &mut Module, s: Span, n: usize, payload: Option<ValueId>, args: &[ValueId]) {
         let params = &self.f.blocks[n].params;
-        if !params.is_empty() {
-            let lhs = params.iter().map(|d| v(d.id)).collect::<Vec<_>>().join(",");
-            m.line(s, format!("[{lhs}]=[{args}];"));
+        let skip = params.len() - args.len();
+        let moves = params.iter().enumerate().map(|(k, d)| {
+            if k < skip {
+                (d.id, payload, format!(".fields[{k}]"))
+            } else {
+                (d.id, Some(args[k - skip]), String::new())
+            }
+        });
+        let code = parallel_moves(moves.collect());
+        if !code.is_empty() {
+            m.line(s, code);
         }
     }
-    fn edge(&self, m: &mut Module, s: Span, e: &Edge, prefix: &str) {
-        self.copy(m, s, e.target.0, &format!("{prefix}{}", list(&e.args)));
+    fn edge(&self, m: &mut Module, s: Span, e: &Edge, payload: Option<ValueId>) {
+        self.copy(m, s, e.target.0, payload, &e.args);
         m.line(s, format!("pc={}; continue;", e.target.0));
     }
     fn adt(&self, t: &IrTy) -> &ir::Adt {
@@ -795,5 +848,36 @@ impl Emitter<'_> {
                 )
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_are_parallel() {
+        let plain = |from: &[usize]| {
+            let one = |(k, r): (usize, &usize)| (ValueId(k), Some(ValueId(*r)), String::new());
+            parallel_moves(from.iter().enumerate().map(one).collect())
+        };
+        assert_eq!(plain(&[1, 0]), "{let $t;$t=r[0];r[0]=r[1];r[1]=$t;}");
+        let field = |to, from, k| (ValueId(to), Some(ValueId(from)), format!(".fields[{k}]"));
+        assert_eq!(
+            parallel_moves(vec![field(0, 0, 0), field(1, 0, 1)]),
+            "r[1]=r[0].fields[1];r[0]=r[0].fields[0];"
+        );
+        // Every choice of four sources among the four targets.
+        for k in 0..256 {
+            let from = [k % 4, k / 4 % 4, k / 16 % 4, k / 64];
+            let mut now: HashMap<String, usize> = (0..4).map(|r| (v(ValueId(r)), r)).collect();
+            let code = plain(&from).replace("{let $t;", "").replace('}', "");
+            for (to, x) in code.split(';').filter_map(|step| step.split_once('=')) {
+                now.insert(to.into(), now[x]);
+            }
+            for (r, x) in from.iter().enumerate() {
+                assert_eq!(now[&v(ValueId(r))], *x, "{from:?}: {code}");
+            }
+        }
     }
 }

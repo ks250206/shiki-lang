@@ -167,6 +167,68 @@ if(payload.version!==3 || entry.generatedLine!==line || !entry.originalSource.en
         ""
     );
 }
+/// #1143, #1144: swaps, rotations, chains and the payload of a value whose
+/// own register is a target keep the meaning of one parallel assignment.
+#[test]
+fn moves_and_jump_tables() {
+    let source = "enum List { Nil, Cons(Int, List), Skip(List), Two(Int, Int) }
+fn total(start: List) -> Int {
+  let mut at = start
+  let mut last = 0
+  let mut sum = 0
+  loop {
+    match at {
+      List.Nil => break,
+      List.Cons(n, rest) => { sum += n * last; last = n; at = rest },
+      List.Skip(rest) => { at = rest; last = sum },
+      List.Two(a, b) => return a * 100 + b,
+    }
+  }
+  sum * 10 + last
+}
+fn kind(x: List) -> Int { match x { List.Nil => 0, List.Skip(_) => 1, List.Cons(n, _) if n > 1 => n, _ => 9 } }
+fn permute(n: Int) -> Array[Int] {
+  let mut a = 1
+  let mut b = 2
+  let mut c = 3
+  let mut d = 4
+  let mut e = 5
+  let mut f = 6
+  let mut i = 0
+  while i < n {
+    let t = a
+    a = b
+    b = t
+    let u = c
+    c = d
+    d = e
+    e = u
+    f = a
+    i += 1
+  }
+  [a, b, c, d, e, f]
+}
+fn main() effects { Console } {
+  for n in 0..<4 { println(permute(n)) }
+  println(total(List.Cons(3, List.Skip(List.Cons(5, List.Cons(7, List.Nil))))))
+  println(total(List.Two(4, 2)))
+  for x in [List.Nil, List.Skip(List.Nil), List.Cons(5, List.Nil), List.Cons(1, List.Nil), List.Two(1, 2)] { println(kind(x)) }
+}
+";
+    compare(
+        source,
+        "[1, 2, 3, 4, 5, 6]\n[2, 1, 4, 5, 3, 2]\n[1, 2, 5, 3, 4, 1]\n[2, 1, 3, 4, 5, 2]\n357\n402\n0\n1\n5\n9\n9\n",
+        None,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let built = cli(tmp.path(), source, "js", "core", "build");
+    assert!(built.status.success(), "{built:?}");
+    let code = fs::read_to_string(tmp.path().join("case.js")).unwrap();
+    let code = &code[code.find("function $f0(").unwrap()..];
+    assert!(!code.contains("]=["));
+    assert!(!code.contains(".fields,"));
+    assert!(code.contains(".tag) {"));
+}
 #[test]
 fn parallel_copy_size_and_time() {
     let tmp = tempfile::tempdir().unwrap();

@@ -66,6 +66,17 @@ fn run(jit: &Jit) -> Seen {
     }
 }
 
+/// The evaluator and the parser recurse once per nested `else`. A debug build
+/// needs more than the 2 MiB of a test thread for a long chain.
+fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(test)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
 /// Compare every configuration with the evaluator and with the generic path.
 /// Returns the runs of optimized Core.
 fn agree(src: &str) -> [Seen; 4] {
@@ -976,4 +987,240 @@ fn main() effects { Console } {
         assert!(seen.error.is_some());
         assert_eq!(seen.output, "1\n2\n3\n雪12雪1:雪13\n雪1\n4\n0\n");
     }
+}
+
+/// #1144. The arms own their payloads and literals as after single tests.
+#[test]
+fn jump_tables_keep_ownership() {
+    let seen = agree(
+        "enum Shape { Dot, Line(Int), Named(String, Int), Many(Array[String]) }
+fn area(s: Shape) -> String { match s { Shape.Dot => \"dot\", Shape.Line(n) => if n > 2 { \"long\" } else { \"short\" }, Shape.Named(t, _) => t, Shape.Many(xs) => xs[1] } }
+fn some_arms(s: Shape, k: String) -> String { match s { Shape.Many(xs) => xs[0], Shape.Dot => k, Shape.Named(t, n) if n > 2 => t + k, _ => \"other\" } }
+fn table(n: Int, s: String) -> String {
+  match n { -5 => s, -4 => \"a\", -3 => s + s, -2 => \"c\", -1 => \"d\", 0 => \"e\", 1 => \"f\", 2 => \"g\", 3 => \"h\", 4 => s, 5 => \"i\", 6 => \"j\", 8 => \"k\", 9 => \"l\", 10 => \"m\", 11 => \"n\", 40 => \"o\", 7 if s == \"s\" => \"p\", _ => s + \"q\" }
+}
+fn early(n: Int, s: String, t: String) -> String { match n { 0 => s, 1 => t + s, 2 => t, 3 => \"d\", 4 => \"e\", 5 => \"f\", 6 => \"g\", 7 => \"h\", 8 => \"i\", 9 => \"j\", 10 => \"k\", 11 => \"l\", 12 => \"m\", 13 => \"n\", 14 => \"o\", 15 => \"p\", 16 => \"q\", 17 => \"r\", 18 => \"s\", 19 => \"t\", _ => \"z\" } }
+fn run(code: Array[Int]) -> Int {
+  let mut acc = 0
+  for op in code {
+    match op { 0 => continue, 1 => { acc += 1 }, 2 => { acc += 2 }, 3 => { acc *= 3 }, 4 => { acc -= 4 }, 5 => { acc += 5 }, 6 => break, 7 => { acc += 7 }, 8 => { acc += 8 }, 9 => return acc, 10 => {}, 11 => { acc += 11 }, 12 => { acc += 12 }, 13 => { acc += 13 }, 14 => { acc += 14 }, 15 => { acc += 15 }, 16 => { acc += 9 / (acc - 100) }, _ => { acc = -acc } }
+    acc += 100
+  }
+  acc + 1
+}
+fn main() effects { Console } {
+  for s in [Shape.Dot, Shape.Line(1), Shape.Line(3), Shape.Named(\"n\", 2), Shape.Named(\"m\", 3), Shape.Many([\"x\", \"y\"])] { println(area(s)); println(some_arms(s, \"k\")) }
+  for n in -7..<14 { println(table(n, \"s\")) }
+  for n in [39, 40, 41, 4294967296, 4294967301, 9223372036854775807, -9223372036854775807] { println(table(n, \"t\")) }
+  for n in 0..<22 { println(early(n, \"s\" + n.to_string(), \"t\" + n.to_string())) }
+  println(run([1, 0, 2, 3, 17, 6, 1]))
+  println(run([5, 4, -1, 9, 1]))
+  println(run([10, 16]))
+}\n",
+    );
+    assert_eq!(seen[0].error.as_ref().unwrap().code, "SHK-R002");
+}
+
+/// A literal dies on an ordinary edge, on a failure, in a handler and as an
+/// argument. Its owner is static, so no count may change.
+#[test]
+fn text_literals_die_on_every_path() {
+    let source = "struct Row { name: String, tags: Array[String] }
+fn pick(c: Bool, s: String) -> String { if c { \"left\" } else { s } }
+fn keep(xs: Array[String], i: Int) -> String effects { Console } {
+  let head = \"head\"
+  defer { println(head) }
+  let tail = \"tail\"
+  let x = xs[i]
+  if x == tail { return head }
+  tail + x
+}
+fn loops(n: Int) -> String {
+  let mut a = \"a\"
+  let mut b = \"b\"
+  for i in 0..<n {
+    let t = a
+    a = b
+    b = if i % 3 == 0 { \"c\" } else { t }
+  }
+  a + b
+}
+fn main() effects { Console } {
+  println(pick(true, \"x\") + pick(false, \"right\"))
+  for n in 0..<6 { println(loops(n)) }
+  let row = Row { name: \"\", tags: [\"p\", \"p\", pick(true, \"q\")] }
+  println(Row { name: \"new\", tags: row.tags })
+  println(Some(\"né\"))
+  println(keep([\"tail\", \"z\"], 0))
+  println(keep([\"tail\", \"z\"], 1))
+  println(keep([\"tail\", \"z\"], 2))
+}\n";
+    let seen = agree(source);
+    assert_eq!(seen[0].error.as_ref().unwrap().code, "SHK-R007");
+}
+
+/// A literal of a skipped test can have its only reader in an arm. The table
+/// has to define it, whatever its type and the side of the tested literal.
+#[test]
+fn literals_of_skipped_tests_reach_their_arms() {
+    on_a_deep_stack(|| {
+        // The test for `at` defines `k`, and only its own arm reads `k`.
+        let chain = |head: &str, at: usize, k: &str, read: &str, flip: bool, other: &str| {
+            let arm = |i: usize| match i == at {
+                true => read.to_string(),
+                false => other.replace('#', &i.to_string()),
+            };
+            let mut body = String::new();
+            for i in 0..20 {
+                let bind = if i == at {
+                    format!("let k = {k}\n")
+                } else {
+                    String::new()
+                };
+                let test = if flip {
+                    format!("{i} == n")
+                } else {
+                    format!("n == {i}")
+                };
+                body += &format!("{bind}if {test} {{ {} }} else {{\n", arm(i));
+            }
+            let last = other.replace('#', "99");
+            format!("{head} {{\n{body}{last}{}\n}}\n", "}".repeat(20))
+        };
+        let mut source = String::new();
+        let mut calls = String::new();
+        let mut expected = String::new();
+        for flip in [false, true] {
+            let side = usize::from(flip);
+            for (name, ty, k, read, other, shown) in [
+                // One reader in all.
+                ("int", "Int", "777", "k", "#", "777"),
+                ("float", "F64", "3.25", "k", "#.5", "3.25"),
+                ("flag", "Bool", "true", "k", "false", "true"),
+                ("char", "Char", "'k'", "k", "'z'", "k"),
+                // Folding `k + 1` leaves one of two readers.
+                (
+                    "folded",
+                    "Int",
+                    "777",
+                    "if m > 0 { k } else { k + 1 }",
+                    "#",
+                    "777",
+                ),
+                // The arm reads the literal that the test compares, too.
+                ("same", "Int", "5", "k + m", "#", "6"),
+                // A frame, because the function owns strings.
+                (
+                    "text",
+                    "String",
+                    "1001",
+                    "s + k.to_string()",
+                    "s + \"#\"",
+                    "y:1001",
+                ),
+                (
+                    "real",
+                    "String",
+                    "2.5",
+                    "s + k.to_string()",
+                    "s + \"#\"",
+                    "y:2.5",
+                ),
+            ] {
+                let head = format!("fn {name}{side}(n: Int, m: Int, s: String) -> {ty}");
+                source += &chain(&head, 5, k, read, flip, other);
+                calls += &format!("  println({name}{side}(5, 1, \"y:\"))\n");
+                calls += &format!("  println({name}{side}(4, 1, \"y:\"))\n");
+                expected += &format!("{shown}\n");
+                expected += match ty {
+                    "Int" => "4\n",
+                    "F64" => "4.5\n",
+                    "Bool" => "false\n",
+                    "Char" => "z\n",
+                    _ => "y:4\n",
+                };
+            }
+        }
+        source += &format!("fn main() effects {{ Console }} {{\n{calls}}}\n");
+        // With and without the optimizations of Core.
+        for seen in agree(&source) {
+            assert_eq!(seen.output, expected);
+        }
+        for compile in [compile, compile_raw] {
+            let clif = compile(&source, BOTH);
+            assert!(clif.clif().contains("br_table"), "no chain became a table");
+        }
+    });
+}
+
+/// The copy of a function that a gradient runs keeps `F64` out of registers.
+#[test]
+fn literals_of_skipped_tests_reach_their_arms_in_gradients() {
+    on_a_deep_stack(|| {
+        let mut source = String::new();
+        let mut calls = String::new();
+        let mut expected = String::new();
+        for (side, test) in ["n == #", "# == n"].into_iter().enumerate() {
+            for (name, k, read, shown) in [
+                ("float", "3.25", "x * k", "3.25"),
+                ("int", "777", "x * k.to_f64()", "777"),
+            ] {
+                source += &format!("fn {name}{side}(n: Int, x: F64) -> F64 {{\n");
+                for i in 0..18 {
+                    let (bind, arm) = match i {
+                        5 => (format!("let k = {k}\n"), read.to_string()),
+                        _ => (String::new(), format!("x * {i}.5")),
+                    };
+                    let test = test.replace('#', &i.to_string());
+                    source += &format!("{bind}if {test} {{ {arm} }} else {{\n");
+                }
+                source += &format!("x * 99.5{}\n}}\n", "}".repeat(18));
+                for n in [4, 5, 17, 30] {
+                    calls += &format!("  println({name}{side}({n}, 1.0))\n");
+                    calls +=
+                        &format!("  println(2.0.grad(fn(x: F64) {{ {name}{side}({n}, x) }}))\n");
+                }
+                for y in ["4.5", shown, "17.5", "99.5"] {
+                    expected += &format!("{y}\nOk({y})\n");
+                }
+            }
+        }
+        source += &format!("fn main() effects {{ Console }} {{\n{calls}}}\n");
+        for seen in agree(&source) {
+            assert_eq!(seen.output, expected);
+        }
+    });
+}
+
+#[test]
+fn a_dispatch_is_one_jump_and_a_literal_needs_no_call() {
+    let arms =
+        |n: usize, arm: &dyn Fn(usize) -> String| (0..n).map(arm).collect::<Vec<_>>().join(", ");
+    let literal = |n| {
+        let arms = arms(n, &|i| format!("{i} => k + {}", 3 * i));
+        format!("fn f(n: Int, k: Int) -> Int {{ match n {{ {arms}, _ => k }} }}\n")
+    };
+    let variant = |n| {
+        let names = arms(n, &|i| format!("V{i}(Int)"));
+        let arms = arms(n, &|i| format!("E.V{i}(x) => x + {}", 3 * i));
+        format!("enum E {{ {names} }}\nfn f(e: E) -> Int {{ match e {{ {arms} }} }}\n")
+    };
+    let tables = |f: String, call: &str| {
+        let source = format!("{f}fn main() effects {{ Console }} {{ println({call}) }}\n");
+        compile_raw(&source, BOTH)
+            .clif()
+            .matches("br_table")
+            .count()
+    };
+    assert_eq!(tables(literal(15), "f(3, 4)"), 0);
+    assert_eq!(tables(literal(16), "f(3, 4)"), 1);
+    assert_eq!(tables(variant(2), "f(E.V1(3))"), 0);
+    assert_eq!(tables(variant(3), "f(E.V1(3))"), 1);
+    let operations = |body: &str| {
+        let source = format!(
+            "fn f() -> Int {{ {body} }}\nfn main() effects {{ Console }} {{ println(f()) }}\n"
+        );
+        run(&compile_raw(&source, BOTH)).counts.opcode_count
+    };
+    assert_eq!(operations("\"text\".byte_len()"), operations("4"));
 }

@@ -449,7 +449,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
-        if h.pins.contains(&id) || self.fields.contains_key(&id) {
+        if h.pins.contains(&id) || self.fields.contains_key(&id) || self.literals.contains(&id) {
             return;
         }
         let owner = self.body.b.use_var(h.vars[&id].1[0]);
@@ -818,7 +818,9 @@ impl<M: Module> Slots<'_, '_, M> {
         // A consuming helper either took the operand (null) or left the
         // old reference to us, e.g. on the CoW copy path.
         for a in &step.args {
-            if let Action::Move(v) = *a {
+            if let Action::Move(v) = *a
+                && !self.literals.contains(&v)
+            {
                 let pos = args.iter().rposition(|&x| x == v).unwrap();
                 let src = self.temp(pos + 1);
                 let owner = self.body.b.ins().load(I64, MemFlagsData::new(), src, OWNER);
@@ -847,6 +849,7 @@ impl<M: Module> Slots<'_, '_, M> {
         for (j, d) in params.iter().enumerate() {
             let pass = self.heap.as_ref().unwrap().values[&d.id];
             let mut retain = true;
+            let mut literal = false;
             let values = if j < payload {
                 let src = selector.unwrap();
                 if let Some(&pair) = self.pairs.get(&src) {
@@ -856,6 +859,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 }
             } else {
                 let src = e.args[j - payload];
+                literal = self.literals.contains(&src);
                 if pass.owner() {
                     retain = actions.next() != Some(&Action::Move(src))
                         || self.heap.as_ref().unwrap().pins.contains(&src);
@@ -866,7 +870,11 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.lanes(src, pass)
                 }
             };
-            if pass.owner() && retain && !self.heap.as_ref().unwrap().pins.contains(&d.id) {
+            if pass.owner()
+                && retain
+                && !literal
+                && !self.heap.as_ref().unwrap().pins.contains(&d.id)
+            {
                 self.retain_owner(values[0]);
             }
             copies.push((d.id, pass, values));

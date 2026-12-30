@@ -212,6 +212,54 @@ fn control() {
 
 /// #931. Each join adds a block parameter live only through the next
 /// diamond. The saved value crosses all of them, including the loop edge.
+/// #1143, #1144, #1147: parallel moves, jump tables and fused strings. The
+/// JavaScript and native code of Stage 2 take the same programs.
+#[test]
+fn jumps_and_fused_strings() {
+    for name in ["jumps", "fused"] {
+        fixture(name);
+        let source = fixtures().join(format!("{name}.shiki"));
+        let expected = command(&source, "run", "interpreter", "").output().unwrap();
+        assert!(expected.status.success(), "{expected:?}");
+        for (target, disabled) in [("js", ""), ("js", "all"), ("native", ""), ("native", "all")] {
+            let out = command(&source, "run", target, disabled).output().unwrap();
+            let case = format!("{name} on {target} without [{disabled}]");
+            assert_eq!(text(&out.stderr), text(&expected.stderr), "{case}");
+            assert_eq!(text(&out.stdout), text(&expected.stdout), "{case}");
+        }
+    }
+}
+
+/// The JavaScript of moves and matches makes no array and tests a tag once.
+#[test]
+fn moves_and_matches_make_no_arrays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let emitted = |name: &str, disabled: &str| {
+        let out = tmp.path().join("out.mjs");
+        let source = fixtures().join(format!("{name}.shiki"));
+        let mut build = command(&source, "build", "js", disabled);
+        let built = build.arg("-o").arg(&out).output().unwrap();
+        assert!(built.status.success(), "{built:?}");
+        // Skip the shared runtime.
+        let code = fs::read_to_string(&out).unwrap();
+        code[code.find("function $f0(").unwrap()..].to_owned()
+    };
+    for disabled in ["", "all"] {
+        let code = emitted("jumps", disabled);
+        assert!(!code.contains("]=["), "an array of moves [{disabled}]");
+        assert!(!code.contains(".fields,"), "a spread payload [{disabled}]");
+        assert!(code.contains(".tag) {"), "no switch over tags [{disabled}]");
+        let literals = ["switch (Number(", ".codePointAt(0)) {"];
+        for literal in literals {
+            assert_eq!(code.contains(literal), disabled.is_empty(), "{literal}");
+        }
+        let fused = emitted("fused", disabled)
+            .lines()
+            .any(|l| l.contains("=\"<\"+") && l.ends_with("+\", and a longer tail>\";"));
+        assert_eq!(fused, disabled.is_empty(), "[{disabled}]");
+    }
+}
+
 #[test]
 fn many_short_live_ranges_share_wasm_locals() {
     if !available() {

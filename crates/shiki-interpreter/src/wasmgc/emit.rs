@@ -1406,20 +1406,43 @@ impl<'a> Body<'a> {
                     default,
                 } => {
                     let ty = s.locals[value].1;
-                    for c in cases {
-                        let variant = table.variant(ty, c.variant.0).unwrap();
+                    // One block per case around a `br_table`. The arm of the
+                    // first case is the innermost (#1144).
+                    let count = cases.len() as u32;
+                    let jumps = count >= 3;
+                    if jumps {
+                        let top = cases.iter().map(|c| c.variant.0 + 1).max().unwrap();
+                        let mut labels = vec![count; top];
+                        for (j, c) in cases.iter().enumerate() {
+                            labels[c.variant.0] = j as u32;
+                        }
+                        for _ in 0..=count {
+                            s.put([Block(Empty)]);
+                        }
                         s.put([
                             s.get(*value),
                             read(s.idx(*value), 0),
-                            I32Const(c.variant.0 as i32),
-                            I32Eq,
-                            If(Empty),
+                            BrTable(labels.into(), count),
+                            End,
                         ]);
+                    }
+                    for (j, c) in cases.iter().enumerate() {
+                        let variant = table.variant(ty, c.variant.0).unwrap();
+                        if !jumps {
+                            s.put([
+                                s.get(*value),
+                                read(s.idx(*value), 0),
+                                I32Const(c.variant.0 as i32),
+                                I32Eq,
+                                If(Empty),
+                            ]);
+                        }
                         let n = f.blocks[c.edge.target.0].params.len() - c.edge.args.len();
                         for j in 0..n {
                             s.put([s.get(*value), cast(variant), read(variant, j + 2)]);
                         }
-                        s.edge(&c.edge, loop_depth + 1);
+                        let nested = if jumps { count - j as u32 } else { 1 };
+                        s.edge(&c.edge, loop_depth + nested);
                         s.put([End]);
                     }
                     if let Some(e) = default {

@@ -622,7 +622,7 @@ impl<M: Module> Slots<'_, '_, M> {
                     deferred.push(v);
                 } else if moved {
                     self.forget(v);
-                } else {
+                } else if !self.literals.contains(&v) {
                     self.retain_owner(argv[at]);
                 }
             }

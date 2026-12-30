@@ -252,6 +252,9 @@ struct Emitter {
   raw: Bool,
   cooperative: Set[Int],
   cell_moves: Set[Int],
+  chains: Array[wasm_opt.Chain],
+  // Literals that are written into the one string that reads them.
+  texts: Map[Int, String],
 }
 
 pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
@@ -414,14 +417,16 @@ fn column_ops(p: ir.Program, f: ir.Function, ts: Map[Int, ir.Ty]) -> Set[Int] {
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool], transfers: Map[Int, Int]) -> Emitter {
   let ts = value_types(f)
   let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
-  let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), chains: [], texts: if !webgpu && tuning.scalars { wasm_opt.part_texts(f) } else { Map.new() }, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
   let g = wasm_opt.flow(f)
   let loops = g.header.contains(true)
   // Bound both emitter recursion and the nesting seen by the JS parser.
-  let structured = if tuning.structured && g.reducible && f.blocks.len() <= 128 { Some(g) } else { None }
+  let nested = tuning.structured && g.reducible && f.blocks.len() <= 128
+  let (h, chains) = if nested && tuning.scalars { wasm_opt.chains(f, g, false) } else { (g, []) }
+  let structured = if nested { Some(h) } else { None }
   let mut webs: Map[Int, Int] = Map.new()
   if tuning.growth && loops {
     let growth = wasm_opt.growth_with_calls(f, g, transfers, Set.new(), Map.new(), false, false)
@@ -450,7 +455,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning,
       }
     }
   }
-  Emitter { structured, webs, used, wide, scalars, ..plain }
+  Emitter { structured, chains, webs, used, wide, scalars, ..plain }
 }
 
 fn adt(e: Emitter, t: ir.Ty) -> ir.Adt {
@@ -478,29 +483,67 @@ fn type_of(e: Emitter, id: Int) -> ir.Ty {
   e.types.get(id).unwrap_or(ir.Ty.Unit)
 }
 
-// Evaluate the entire right-hand side before assigning the first parameter.
-fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, args: String) -> Module {
+// Assign the parameters of a block at once (#1143). A target that another
+// move still reads waits for it. Only a cycle has to save one register. The
+// first parameters take the fields of the enum in the register `payload`, or
+// the arguments of the function in `args`.
+fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, payload: String, args: Array[String]) -> Module {
   let params = e.f.blocks[n].params
-  if params.is_empty() {
+  let skip = params.len() - args.len()
+  let part = if payload == "args" { "[" } else { ".fields[" }
+  let mut to: Array[String] = []
+  let mut from: Array[String] = []
+  // The text around the source.
+  let mut open: Array[String] = []
+  let mut close: Array[String] = []
+  for (k, d) in params.iter().enumerate() {
+    let target = reg(e, d.id)
+    let source = if k < skip { payload } else { args[k - skip] }
+    if k >= skip && source == target { continue }
+    // As in an ordinary field read, a small Int becomes a Number.
+    let number = k < skip && e.scalars && d.ty == ir.Ty.Int
+    to = to.push(target)
+    from = from.push(source)
+    open = open.push(if number { "norm(" } else { "" })
+    close = close.push(if k >= skip { "" } else { part + ir.index_text(k) + if number { "])" } else { "]" } })
+  }
+  let mut code = ""
+  let mut saved = false
+  // An assigned target is "".
+  for _ in 0..<to.len() {
+    let mut at = -1
+    let mut held = -1
+    for k in 0..<to.len() {
+      if at >= 0 || to[k] == "" { continue }
+      if held < 0 { held = k }
+      at = k
+      for j in 0..<to.len() { if j != k && to[j] != "" && from[j] == to[k] { at = -1 } }
+    }
+    if at < 0 {
+      at = held
+      code += "$t=" + to[at] + ";"
+      saved = true
+      for j in 0..<to.len() { if from[j] == to[at] { from[j] = "$t" } }
+    }
+    code += to[at] + "=" + open[at] + from[at] + close[at] + ";"
+    to[at] = ""
+  }
+  if code == "" {
     return m
   }
-  let mut lhs: Array[String] = []
-  for d in params {
-    lhs = lhs.push(reg(e, d.id))
-  }
-  line(m, s, "[" + lhs.join(",") + "]=[" + args + "];")
+  line(m, s, if saved { "{let $t;" + code + "}" } else { code })
 }
 
 // Crossing a web boundary shares the buffer on both sides. Invalidate
 // after the parallel move, including duplicate arguments and switch payloads.
 // Nothing reads the buffer of an unused parameter, so it shares nothing:
 // `a[i] = if c { x } else { y }` passes the old `a` to such a parameter.
-fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: String) -> Result[Module, Unsupported] {
+fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, payload: String) -> Result[Module, Unsupported] {
   let params = e.f.blocks[to.target].params
   let skip = params.len() - to.args.len()
   let mut args: Array[String] = []
   for x in to.args { args = args.push(reg(e, x)) }
-  let mut copied = copy(e, m, s, to.target, prefix + args.join(","))
+  let mut copied = copy(e, m, s, to.target, payload, args)
   for (k, d) in params.iter().enumerate() {
     let src = if k < skip { None } else { e.webs.get(to.args[k - skip]) }
     let dst = e.webs.get(d.id)
@@ -749,6 +792,8 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("console.text", xs) => "$shown(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + "," + v(e, xs[1]) + ")",
+    ir.Op.Intrinsic("text.concat", xs) => xs.iter().map(fn(x: Int) { match e.texts.get(x) { Some(text) => quote(text), None => reg(e, x) } }).collect().join("+"),
+    ir.Op.Intrinsic("value.text", xs) if e.scalars && type_of(e, xs[0]) == ir.Ty.Int => "String(" + reg(e, xs[0]) + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(e, xs[0]) + ".codePointAt(0),1)",
@@ -1019,7 +1064,11 @@ fn tree(e: Emitter, start: Module, n: Int, g: wasm_opt.Flow) -> Result[Module, U
 fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
   let b = e.f.blocks[n]
   let mut m = start
+  // A back edge of a cooperative frame counts from its own block.
+  let chain = if e.cooperative.is_empty() { wasm_opt.chain_at(e.chains, n) } else { -1 }
+  let test = if chain < 0 { -1 } else { e.chains[chain].test }
   for i in b.instructions {
+    if i.result.id == test || e.texts.contains_key(i.result.id) { continue }
     let span = i.result.span
     match i.op {
       ir.Op.Call(target, _, _) => {
@@ -1066,6 +1115,17 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
     ir.Exit.Jump(to) => {
       m = edge(e, m, ts, n, to, "")?
     },
+    ir.Exit.Branch(_, _, _) if chain >= 0 => {
+      let c = e.chains[chain]
+      for i in c.kept { m = line(m, i.result.span, reg(e, i.result.id) + "=" + expr(e, i)? + ";") }
+      let x = reg(e, c.value)
+      m = line(m, ts, "switch (" + (if type_of(e, c.value) == ir.Ty.Int { "Number(" + x + ")" } else { x + ".codePointAt(0)" }) + ") {")
+      for (k, arm) in c.arms.iter().enumerate() {
+        m = edge(e, line(m, ts, "case " + c.keys[k].to_string() + ": {"), ts, n, arm, "")?
+        m = line(m, ts, "}")
+      }
+      m = edge(e, line(m, ts, "}"), ts, n, c.other, "")?
+    },
     ir.Exit.Branch(condition, yes, no) => {
       m = line(m, ts, "if (" + v(e, condition) + ") {")
       m = edge(e, m, ts, n, yes, "")?
@@ -1073,11 +1133,16 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
       m = edge(e, m, ts, n, no, "")?
     },
     ir.Exit.Switch(value, cases, default) => {
+      // Every arm leaves the frame, a labelled block or the dispatch loop.
+      let table = cases.len() >= 3
+      if table { m = line(m, ts, "switch (" + reg(e, value) + ".tag) {") }
       for c in cases {
-        m = line(m, ts, "if (" + v(e, value) + ".tag===" + tag(e, type_of(e, value), c.variant) + ") {")
-        m = edge(e, m, ts, n, c.edge, "..." + v(e, value) + ".fields,")?
+        let name = tag(e, type_of(e, value), c.variant)
+        m = line(m, ts, if table { "case " + name + ": {" } else { "if (" + reg(e, value) + ".tag===" + name + ") {" })
+        m = edge(e, m, ts, n, c.edge, reg(e, value))?
         m = line(m, ts, "}")
       }
+      if table { m = line(m, ts, "}") }
       match default {
         Some(d) => {
           m = edge(e, m, ts, n, d, "")?
@@ -1140,7 +1205,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
     let arg = if e.scalars { v(e, e.f.blocks[0].params[0].id) } else { "args[0]" }
     m = line(m, s, "benchSink.set(benchSink, " + arg + ");")
   }
-  if !e.scalars { m = copy(e, m, s, 0, "...args") }
+  if !e.scalars { m = copy(e, m, s, 0, "args", []) }
   if e.scalars {
     for d in e.f.blocks[0].params {
       if d.ty == ir.Ty.Int { m = line(m, s, reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
@@ -1674,7 +1739,8 @@ fn cell_moves(p: ir.Program) -> Map[Int, Set[Int]] {
   moves
 }
 
-fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
+fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
+  let p = if webgpu || !tuning.scalars { source } else { ir.Program { functions: source.functions.iter().map(fn(f: ir.Function) { wasm_opt.fuse_text(f, false) }).collect(), ..source } }
   let mut m = preamble(p)
   let moves = if webgpu || !tuning.growth { Map.new() } else { cell_moves(p) }
   let mirrors = if webgpu { Set.new() } else { cooperative(p) }
@@ -1739,8 +1805,8 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
     }
     expressions = expressions.push(ops)
     let t = b.terminator.unwrap()
-    let transfer = fn(to: ir.Edge, prefix: String) {
-      copy(e, empty, t.span, to.target, prefix + list(e, to.args)).code
+    let transfer = fn(to: ir.Edge, payload: String) {
+      copy(e, empty, t.span, to.target, payload, to.args.iter().map(fn(x: Int) { reg(e, x) }).collect()).code
     }
     let mut end: Array[String] = []
     match t.kind {
@@ -1749,7 +1815,7 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
       ir.Exit.Branch(x, yes, no) => { end = ["return " + v(e, x), transfer(yes, ""), transfer(no, "")] },
       ir.Exit.Switch(x, cases, other) => {
         for c in cases {
-          end = end.push("return " + v(e, x) + ".tag===" + tag(e, type_of(e, x), c.variant)).push(transfer(c.edge, "..." + v(e, x) + ".fields,"))
+          end = end.push("return " + v(e, x) + ".tag===" + tag(e, type_of(e, x), c.variant)).push(transfer(c.edge, reg(e, x)))
         }
         if let Some(to) = other { end = end.push(transfer(to, "")) }
       },
@@ -1758,7 +1824,7 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
     }
     exits = exits.push(end)
   }
-  Ok(WebFrame { init: copy(e, empty, f.signature.item.span, 0, "...args").code, expressions, exits })
+  Ok(WebFrame { init: copy(e, empty, f.signature.item.span, 0, "args", []).code, expressions, exits })
 }
 
 pub fn preamble(p: ir.Program) -> Module {
@@ -1778,6 +1844,30 @@ pub fn preamble(p: ir.Program) -> Module {
     m = line(m, a.item.span, debug_adt(id, a))
   }
   m
+}
+
+@test fn moves_are_parallel() {
+  let p = lower.package([("@", "enum E { A(Int, Int) }\nfn f(a: Int, b: Int, c: Int, d: Int) -> Int { a }\nfn main() { }")]).unwrap()
+  let e = emitter(p, p.functions[0], false, wasm_opt.raw(), Set.new(), None, Map.new())
+  let empty = Module { code: "", positions: [], exports: [], main: None, async_main: false }
+  let run = fn(payload: String, args: Array[String]) { copy(e, empty, ir.synthetic(), 0, payload, args).code.trim() }
+  assert run("", ["r[0]", "r[1]", "r[2]", "r[3]"]) == ""
+  assert run("", ["r[1]", "r[0]", "r[2]", "r[3]"]) == "{let $t;$t=r[0];r[0]=r[1];r[1]=$t;}"
+  assert run("r[1]", ["r[0]", "r[1]"]) == "r[2]=r[0];r[0]=r[1].fields[0];r[3]=r[1];r[1]=r[1].fields[1];"
+  assert run("r[0]", ["r[0]", "r[3]"]) == "r[1]=r[0].fields[1];r[2]=r[0];r[0]=r[0].fields[0];"
+  // Every choice of four sources among the four targets.
+  for k in 0..<256 {
+    let from = [k % 4, k / 4 % 4, k / 16 % 4, k / 64]
+    let mut now: Map[String, Int] = Map.new()
+    for r in 0..<4 { now = now.insert("r[" + r.to_string() + "]", r) }
+    let code = run("", from.iter().map(fn(r: Int) { "r[" + r.to_string() + "]" }).collect()).replace("{let $t;", "").replace("}", "")
+    for step in code.split(";") {
+      if let Some((to, x)) = step.split_once("=") { now = now.insert(to.to_string(), now.get(x.to_string()).unwrap()) }
+    }
+    for r in 0..<4 {
+      assert now.get("r[" + r.to_string() + "]") == Some(from[r])
+    }
+  }
 }
 
 @test fn web_helpers_are_only_used_in_the_worker() {

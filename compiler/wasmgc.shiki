@@ -641,9 +641,14 @@ struct Notes {
   types: Array[ir.Ty],
   // Bounds checks that report the overflow of the index at this span.
   late: Map[Int, ir.Span],
+  // Blocks that select among literals, their comparisons, and the literals
+  // that `text.concat` writes itself. None of the last two is emitted.
+  chains: Array[wasm_opt.Chain],
+  tests: Set[Int],
+  texts: Map[Int, String],
 }
 
-fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new(), entries: Map.new(), first: 0, types: [], late: Map.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new(), entries: Map.new(), first: 0, types: [], late: Map.new(), chains: [], tests: Set.new(), texts: Map.new() } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -2119,6 +2124,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       // ADR 0370. `ad.set` gets only buffers that the runtime allocated.
       match name {
         "ad.stop_gradient" => return Ok(get(b, xs[0])),
+        "text.concat" => return Ok(concat_text(b, xs, d)),
         // `rotations` runs only with the pass that keeps literals here.
         "int.rotl" => if let Some(ir.Literal.Int(k)) = b.notes.literals.get(xs[1]) {
           return Ok(put(get(b, xs[0]), [I32_WRAP, i32c(k), I32_ROTL, I64_EXTEND_U]))
@@ -3504,6 +3510,55 @@ fn flatten(start: Body, parts: Array[Int], d: ir.Definition) -> Body {
   for part in parts { b = put(get(lget(b, dst), part), [call(append)]) }
   lget(put(b, [DROP]), dst)
 }
+
+// Add the lengths of the parts, allocate once and write each part (#1147).
+// A 64-bit sum cannot wrap. The engine refuses any length above the last
+// page, as it refuses the result of a single `+`.
+fn concat_text(start: Body, parts: Array[Int], d: ir.Definition) -> Body {
+  let dst = slot(start, d.id)
+  let t = index_of(start.t, d.ty)
+  let mut b = start
+  let mut create = b.x.named.get("text.new").unwrap_or(-1)
+  if create < 0 {
+    let (x, sig) = add_type(b.x, func_type([Val.I64], [value_of(b.t, d.ty)]))
+    let code = flat([raw_get(0), i64c(0xffff0000), I64_GT_U, IF_I32, i32c(-65536), ELSE, raw_get(0), I32_WRAP, END, new_text(x, t), END])
+    let (next, index) = add_helper(x, sig, [], code)
+    create = index
+    b = Body { x: Extra { named: next.named.insert("text.new", index), ..next }, ..b }
+  }
+  let mut fixed = 0
+  let mut dynamic: Array[Int] = []
+  for x in parts {
+    match b.notes.texts.get(x) { Some(s) => { fixed += s.byte_len() }, None => { dynamic = dynamic.push(x) } }
+  }
+  b = put(b, [i64c(fixed)])
+  for x in dynamic { b = put(len_of(b, x), [I64_EXTEND_U, I64_ADD]) }
+  // Each part starts at the lengths of the dynamic parts so far, plus `fixed`.
+  let at = b.pc + 2
+  b = put(b, [call(create), lset(dst), i32c(0), lset(at)])
+  fixed = 0
+  for x in parts {
+    let target = if fixed == 0 { raw_get(at) } else { flat([raw_get(at), i32c(fixed), I32_ADD]) }
+    if let Some(s) = b.notes.texts.get(x) {
+      let raw = bytes(s)
+      if raw.len() > INLINE_TEXT {
+        let segment = b.x.data.len()
+        b = lget(Body { x: Extra { data: b.x.data.push(raw), ..b.x }, ..b }, dst)
+        b = put(b, [target, i32c(0), i32c(raw.len()), gc(0x12), uleb(t), uleb(segment)])
+      } else {
+        for (k, byte) in raw.iter().enumerate() { b = put(lget(b, dst), [raw_get(at), i32c(fixed + k), I32_ADD, i32c(byte), array_set(t)]) }
+      }
+      fixed += raw.len()
+      continue
+    }
+    b = len_of(start_of(data_of(put(lget(b, dst), [target]), x), x), x)
+    b = put(len_of(put(b, [copy_elements(b, t), raw_get(at)]), x), [I32_ADD, lset(at)])
+  }
+  lget(b, dst)
+}
+
+// Longer literals are copied from a data segment.
+const INLINE_TEXT: Int = 8
 
 fn bulk_arrays(p: ir.Program, source: ir.Function) -> ir.Function {
   // Only the emitter sees array Concat. The verified Core instruction is
@@ -4910,7 +4965,8 @@ fn tail_loop(b: ir.Block) -> Bool {
 }
 
 fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
-  if b.notes.literals.contains_key(i.result.id) {
+  let id = i.result.id
+  if b.notes.literals.contains_key(id) || b.notes.tests.contains(id) || b.notes.texts.contains_key(id) {
     return Ok(b)
   }
   if let Some(w) = b.notes.webs.get(i.result.id) {
@@ -5079,6 +5135,13 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
           work = work.push(Step { kind: ARM, to: e, ..s })
         },
         ir.Exit.Jump(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
+        ir.Exit.Branch(_, _, _) if wasm_opt.chain_at(b.notes.chains, s.node) >= 0 => {
+          let c = b.notes.chains[wasm_opt.chain_at(b.notes.chains, s.node)]
+          if s.item == 0 { b = literal_table(b, c) }
+          work = if s.item == c.arms.len() { work.push(Step { kind: ARM, to: c.other, ..s }) } else {
+            work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + c.arms.len() - s.item, next: -1, to: c.arms[s.item], ..s })
+          }
+        },
         ir.Exit.Branch(cond, yes, no) => {
           // An arm that only jumps needs no `if`.
           let jump = fn(e: ir.Edge) -> Int { if moves(Body { out: [], ..b }, e).out.is_empty() { label(g, l, s.node, e.target, s.depth) } else { -1 } }
@@ -5110,9 +5173,11 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
         ir.Exit.Switch(v, cases, default) => {
           if s.item < cases.len() {
             let case = cases[s.item]
-            b = payload(b, v, case)
+            let table = cases.len() > 2
+            if table && s.item == 0 { b = enum_table(b, v, cases) }
+            b = payload(b, v, case, table)
             // The next case follows this one, so nothing falls off its end.
-            work = work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + 1, next: -1, to: case.edge, ..s })
+            work = work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + if table { cases.len() - s.item } else { 1 }, next: -1, to: case.edge, ..s })
           } else {
             match default {
               Some(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
@@ -5127,15 +5192,51 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
   Ok((b, chunks))
 }
 
-// Open an `if` for one variant and read the fields that its block takes.
-fn payload(start: Body, v: Int, case: ir.SwitchCase) -> Body {
-  let ty = local_ty(start, v)
-  let variant = variant_index(start.t, ty, case.variant)
-  let mut b = put(get(start, v), [read_tag(idx(start, v)), i32c(case.variant), I32_EQ, IF])
-  let fields = b.f.blocks[case.edge.target].params.len() - case.edge.args.len()
-  for j in 0..<fields { b = put(get(b, v), [cast(variant), read(variant, j + 2)]) }
+// Read the fields that the block of one variant takes. Unless a jump table
+// has selected the variant, open an `if` for it first.
+fn payload(start: Body, v: Int, case: ir.SwitchCase, table: Bool) -> Body {
+  let mut b = if table { start } else { put(get(start, v), [read_tag(idx(start, v)), i32c(case.variant), I32_EQ, IF]) }
+  let variant = variant_index(b.t, local_ty(b, v), case.variant)
+  for j in 0..<b.f.blocks[case.edge.target].params.len() - case.edge.args.len() { b = put(get(b, v), [cast(variant), read(variant, j + 2)]) }
   b
 }
+
+// Open one block per key around a `br_table` (#1144). The arm of the first
+// key follows it directly, and each arm ends before the next one. Any other
+// `index` leaves the outermost block, which the default follows.
+fn jump_table(b: Body, keys: Array[Int], index: Array[Int]) -> Body {
+  let n = keys.len()
+  let mut labels: Array[Int] = []
+  for key in keys {
+    while labels.len() <= key { labels = labels.push(n) }
+  }
+  for (j, key) in keys.iter().enumerate() { labels[key] = j }
+  let mut out = BLOCK
+  for _ in keys { out = out.concat(BLOCK) }
+  out = out.concat(index).concat([0x0e]).concat(uleb(labels.len()))
+  for label in labels { out = out.concat(uleb(label)) }
+  put(b, [out, uleb(n), END])
+}
+
+fn enum_table(b: Body, v: Int, cases: Array[ir.SwitchCase]) -> Body {
+  jump_table(b, cases.iter().map(fn(c: ir.SwitchCase) { c.variant }).collect(), get(Body { out: [], ..b }, v).out.concat(read_tag(idx(b, v))))
+}
+
+fn literal_table(b: Body, c: wasm_opt.Chain) -> Body {
+  let mut low = c.keys[0]
+  let mut high = low
+  for key in c.keys {
+    low = low.min(key)
+    high = high.max(key)
+  }
+  let x = get(Body { out: [], ..b }, c.value).out
+  let index = if local_ty(b, c.value) == ir.Ty.Int {
+    let offset = if low == 0 { x } else { flat([x, i64c(low), I64_SUB]) }
+    flat([offset, i64c(high - low + 1), I64_GE_U, br_if(c.keys.len()), offset, I32_WRAP])
+  } else { flat([x, i32c(low), I32_SUB]) }
+  jump_table(b, c.keys.iter().map(fn(key: Int) { key - low }).collect(), index)
+}
+
 // `sink` is the global that keeps the argument of `black_box` or the result
 // of a table of the compute runtime, or -1.
 fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> Result[(Extra, Array[Int]), Unsupported] {
@@ -5147,7 +5248,8 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if name == "<prelude>::char_offset" && x.trailer > 0 {
     return Ok((x, char_offset(t, x)))
   }
-  let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
+  let f = if x.tune.scalars { wasm_opt.fuse_text(source, x.tune.growth) } else { source }
+  let f = if x.tune == wasm_opt.raw() { f } else { bulk_arrays(p, f) }
   let f = if x.tune.scalars { rotations(f) } else { f }
   let transfer = x.transfer.contains_key(me)
   let fields = x.fields.contains(me)
@@ -5200,6 +5302,8 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       first,
       types: grown.types,
       late: if tune.facts { facts.late } else { Map.new() },
+      texts: if tune.scalars { wasm_opt.part_texts(f) } else { Map.new() },
+      ..b.notes
     }, ..b
     }
   }
@@ -5247,7 +5351,11 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // The WasmGC module records the site of each `tail_jump` for the backtrace.
   // A WASI guest reports no callers, so a local can count the iterations.
   let looping = !internal && (has_self_tail || !b.x.wasi && f.blocks.iter().any(tail_loop))
-  if let Some(g) = flow && tune.structured && g.reducible && !has_self_tail {
+  if let Some(plain) = flow && tune.structured && plain.reducible && !has_self_tail {
+    let (g, chains) = if tune.scalars { wasm_opt.chains(f, plain, true) } else { (plain, []) }
+    let mut tests: Set[Int] = Set.new()
+    for c in chains { tests = tests.insert(c.test) }
+    b = Body { notes: Notes { chains, tests, ..b.notes }, ..b }
     let (done, chunks) = structured(b, g, if table { sink } else { -1 }, frame, looping, internal)?
     let mut code: Array[Int] = []
     for chunk in chunks.push(done.out) {
@@ -5320,7 +5428,11 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
         b = put(b, [END])
       },
       ir.Exit.Switch(v, cases, default) => {
-        for case in cases { b = put(edge(payload(b, v, case), case.edge, depth + 1), [END]) }
+        let table = cases.len() > 2
+        if table { b = enum_table(b, v, cases) }
+        for (j, case) in cases.iter().enumerate() {
+          b = put(edge(payload(b, v, case, table), case.edge, depth + if table { cases.len() - j } else { 1 }), [END])
+        }
         match default {
           Some(e) => {
             b = edge(b, e, depth)
