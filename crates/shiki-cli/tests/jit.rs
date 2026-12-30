@@ -454,6 +454,204 @@ fn stage2_env() -> Option<Option<String>> {
     }
 }
 
+/// `Soa[T]` and structs with defaults, which only the self-hosted compiler
+/// lowers (#1070), in helpers and in tests. Multi-byte text and rewritten
+/// forms come before the places of the failures.
+const COLUMNS: &str = r#"pub struct Pt { pub x: Int, pub y: Int = 4 }
+pub struct In { pub k: Int = 7, pub name: String = "é" }
+pub struct Cfg { pub a: Int = 1, pub b: Int = 2, pub inner: In = In { k: 9, .. } }
+
+fn points(n: Int) -> Soa[Pt] {
+  let mut s: Soa[Pt] = Soa.new()
+  let mut i = 0
+  while i < n { s = s.push(Pt { x: i, .. }); i += 1 }
+  s
+}
+fn deep(s: Soa[Pt], i: Int) -> Int { let é = i; s[é].x + 1 }
+
+@test fn soa_in_a_helper() { assert points(3).len() == 3 }
+@test fn soa_in_the_body() {
+  let mut s: Soa[Pt] = Soa.new()
+  s = s.push(Pt { x: 1, y: 2 })
+  assert s[0].y == 2
+}
+@test fn defaults() { let c = Cfg { a: 10, .. }; assert c.a + c.b + c.inner.k == 21 }
+@test fn both() effects { Console } {
+  let c = Cfg { b: 5, .. }
+  println("é kept until a failure")
+  assert points(c.b)[4].y == c.inner.k - 5
+}
+@test fn fails() effects { Console } {
+  let c = Cfg { a: 3, .. }; println("é"); assert c.a + points(2).len() == 6
+}
+@test fn traps() { let p = points(5); assert deep(p, 5) == 1 }
+@test fn result() -> Result[Unit, String] {
+  let c = Cfg { a: 1, .. }
+  if c.a == 1 { Err("bad") } else { Ok(()) }
+}
+fn main() effects { Console } { println("never") }
+"#;
+
+/// The interpreter of the seed and `--target jit` with `stage` agree. The
+/// seed runs its tests with a backtrace, the self-hosted runner without.
+fn agree_with_stage(dir: &Path, args: &[&str], stage: &[(&str, &str)]) -> Run {
+    let expected = shiki(dir, args, &[("SHIKI_FRONTEND", "stage0")]);
+    let jit = shiki(dir, &[args, &["--target", "jit"]].concat(), stage);
+    assert_eq!(
+        (expected.status, &expected.stdout, steady(&expected.stderr)),
+        (jit.status, &jit.stdout, steady(&jit.stderr)),
+        "{args:?}"
+    );
+    assert_eq!(route(&jit), ("test", "jit", "core", None), "{args:?}");
+    jit
+}
+
+#[test]
+fn soa_and_struct_defaults_run_as_jit_tests() {
+    let Some(stage) = stage2_env() else { return };
+    let env: Vec<_> = stage
+        .iter()
+        .map(|s| ("SHIKI_STAGE2_BIN", s.as_str()))
+        .collect();
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("columns.shiki"), COLUMNS).unwrap();
+    let run = agree_with_stage(dir.path(), &["test", "columns.shiki"], &env);
+    assert_eq!((run.status, run.stdout.as_str()), (1, "é\n"));
+    for line in [
+        "columns.shiki:26:50: error[SHK-R003]: assertion failed: left == right; left: 5, right: 6",
+        "columns.shiki:11:51: error[SHK-R007]: index 5 out of bounds for length 5",
+        "  0: deep at columns.shiki:11:51",
+        "  1: traps at columns.shiki:28:46",
+        "columns.shiki:29:10: error[SHK-R011]: the test returned Err(\"bad\")",
+        "4 test(s) passed, 3 failed: fails, traps, result",
+    ] {
+        assert!(run.stderr.contains(line), "{line}\n{}", run.stderr);
+    }
+    let args = ["test", "columns.shiki", "--format", "json"];
+    let run = agree_with_stage(dir.path(), &args, &env);
+    let first: Value = serde_json::from_str(run.stderr.lines().next().unwrap()).unwrap();
+    let start = COLUMNS.find("c.a + points(2)").unwrap();
+    assert_eq!(first["span"]["startByte"], start, "{first}");
+    let args = ["test", "columns.shiki", "--filter", "soa"];
+    let run = agree_with_stage(dir.path(), &args, &env);
+    assert_eq!(run.stderr, "2 test(s) passed; 5 skipped\n");
+
+    let tensors = include_str!("fixtures/tensor_linear.shiki");
+    let tensors = tensors.replace("fn main()", "@test fn solvers()");
+    fs::write(dir.path().join("tensors.shiki"), tensors).unwrap();
+    let args = ["test", "tensors.shiki", "--target", "jit"];
+    let run = shiki(dir.path(), &args, &env);
+    assert_eq!((run.status, &*run.stderr), (0, "1 test(s) passed\n"));
+
+    // The program with vectors is lowered twice, and its text is rewritten.
+    let vectors = "module deep.name\n\npub struct Pt { pub x: F64, pub y: F64 = 2.0 }\nfn sum(xs: Array[F64]) -> F64 { let a = Simd.load[F64, 4](xs, 0); Simd.fma(a, a, a).reduce_add() }\n@test fn lanes() {\n  let mut s: Soa[Pt] = Soa.new(); s = s.push(Pt { x: 1.0, .. }); assert s[0].y == 2.0\n  let v = Simd.splat[F64, 4](1.0); assert sum(v.to_array()) == 8.0\n  let w = Simd.splat[Int, 4](2); let k = dbg!(w[1]); assert f\"é {k}\" == \"é 3\"\n}\n";
+    fs::write(dir.path().join("vectors.shiki"), vectors).unwrap();
+    let all: Vec<_> = [("SHIKI_BACKTRACE", "0")]
+        .into_iter()
+        .chain(env.iter().copied())
+        .collect();
+    let expected = shiki(dir.path(), &["test", "vectors.shiki"], &all);
+    let args = ["test", "vectors.shiki", "--target", "jit"];
+    let run = shiki(dir.path(), &args, &all);
+    assert_eq!((run.status, &run.stderr), (1, &expected.stderr));
+    assert!(
+        run.stderr
+            .contains("vectors.shiki:8:61: error[SHK-R003]: assertion failed: left == right"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn package_jit_tests_reach_every_module_and_integration_test() {
+    let Some(stage) = stage2_env() else { return };
+    let env: Vec<_> = stage
+        .iter()
+        .map(|s| ("SHIKI_STAGE2_BIN", s.as_str()))
+        .collect();
+    let dir = tempdir().unwrap();
+    for (path, text) in [
+        (
+            "shiki.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ),
+        (
+            "src/main.shiki",
+            "import shapes.{total}\nfn main() effects { Console } { println(total(3)) }\n@test fn from_entry() { assert total(2) == 1 }\n",
+        ),
+        (
+            "src/shapes.shiki",
+            "module shapes\n\npub struct Pt { pub x: Int, pub y: Int = 4 }\n\npub fn total(n: Int) -> Int {\n  let mut s: Soa[Pt] = Soa.new()\n  let mut i = 0\n  while i < n { s = s.push(Pt { x: i, .. }); i += 1 }\n  let mut sum = 0\n  i = 0\n  while i < s.len() { sum += s[i].x; i += 1 }\n  sum\n}\n@test fn in_module() { assert total(4) == 6 }\n@test fn module_fails() { let n = total(4); assert n == 7 }\n",
+        ),
+        (
+            // No other module imports this one.
+            "src/other.shiki",
+            "module other\nimport shapes.{Pt}\n@test fn alone() { let p = Pt { x: 1, .. }; assert p.y == 4 }\n",
+        ),
+        (
+            "tests/it.shiki",
+            "import app.shapes.{total}\n@test fn integration() { assert total(5) == 11 }\n",
+        ),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let run = agree_with_stage(dir.path(), &["test"], &env);
+    for part in [
+        "src/shapes.shiki:15:52: error[SHK-R003]",
+        "tests/it.shiki:2:33: error[SHK-R003]",
+        "3 test(s) passed, 2 failed: ",
+    ] {
+        assert!(run.stderr.contains(part), "{part}\n{}", run.stderr);
+    }
+}
+
+#[test]
+fn jit_test_refusals_name_what_no_lowering_supports() {
+    let Some(stage) = stage2_env() else { return };
+    let env: Vec<_> = stage
+        .iter()
+        .map(|s| ("SHIKI_STAGE2_BIN", s.as_str()))
+        .collect();
+    let dir = tempdir().unwrap();
+    let run = |source: &str, args: &[&str]| {
+        fs::write(dir.path().join("no.shiki"), source).unwrap();
+        let args = [&["test", "no.shiki", "--target", "jit"][..], args].concat();
+        let run = shiki(dir.path(), &args, &env);
+        assert_eq!(run.status, 1, "{}", run.stderr);
+        assert_eq!(route(&run).2, "unsupported");
+        assert!(run.stderr.contains("SHK-B001"), "{}", run.stderr);
+        assert!(!run.stderr.contains("passed"), "{}", run.stderr);
+        run.stderr
+    };
+    let regex = "import std.regex as re\npub struct Cfg { pub a: Int = 1, pub b: Int = 2 }\n@test fn ok() { let c = Cfg { a: 1, .. }; assert c.b == 2 }\n@test fn no() { assert re.is_match(\"a+\", \"caat\").unwrap() }\n";
+    let text = run(regex, &[]);
+    assert!(text.starts_with("no.shiki:4:24: "), "{text}");
+    // Neither lowering makes a test of this target take case values.
+    let cases = "pub struct Cfg { pub a: Int = 1, pub b: Int = 2 }\n@test fn ok() { let c = Cfg { a: 1, .. }; assert c.b == 2 }\n@test(cases = [1, 2]) fn each(n: Int) { assert n > 0 }\n";
+    let text = run(cases, &[]);
+    assert!(text.starts_with("no.shiki:3:26: "), "{text}");
+    let text = run(COLUMNS, &["--pipeline", "legacy"]);
+    assert!(text.contains("--pipeline legacy"), "{text}");
+}
+
+/// The same on a plain Stage 0 build, which interprets the compiler in the
+/// source tree: some minutes without optimization.
+#[test]
+#[ignore = "interprets the self-hosted compiler"]
+fn soa_and_struct_defaults_run_as_jit_tests_on_a_stage0_build() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("columns.shiki"), COLUMNS).unwrap();
+    let env = [("SHIKI_FRONTEND", "stage0")];
+    let run = agree_with_stage(dir.path(), &["test", "columns.shiki"], &env);
+    assert!(
+        run.stderr.contains("4 test(s) passed, 3 failed"),
+        "{}",
+        run.stderr
+    );
+}
+
 #[test]
 fn tensor_linear_algebra_matches_and_releases_results() {
     let Some(stage) = stage2_env() else { return };

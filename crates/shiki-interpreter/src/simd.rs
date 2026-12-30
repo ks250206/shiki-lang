@@ -109,22 +109,25 @@ pub fn normalize_with_diagnostics(
     file: usize,
     additional: Option<&mut Vec<Diagnostic>>,
 ) -> Fallible<Option<String>> {
-    normalize_for_emitter(program, file, additional, None)
+    normalize_for_emitter(program, file, additional, None, None)
 }
 
 /// When a backend consumes source instead of the checked AST, record the
-/// very same lowering decisions in its package snapshot.
+/// very same lowering decisions in its package snapshot. `shown` receives
+/// the written type of every place whose type has a vector, for an editor:
+/// the program that this returns only knows the erased one.
 pub fn normalize_for_emitter(
     program: &mut Program,
     file: usize,
     additional: Option<&mut Vec<Diagnostic>>,
     mut snapshot: Option<&mut Snapshot<'_>>,
+    shown: Option<&mut HashMap<Span, String>>,
 ) -> Fallible<Option<String>> {
     if !uses(program) {
         return Ok(None);
     }
     resolve_static_calls(program);
-    let sites = typing_pass(program, file, additional)?;
+    let sites = typing_pass(program, file, additional, shown)?;
     if let Some(snapshot) = &mut snapshot {
         snapshot.types(program);
     }
@@ -209,6 +212,12 @@ fn validate_written(program: &Program) -> Fallible<()> {
         }
     }
     Ok(())
+}
+
+/// The error of a written `Simd[args]`, for a checker that has only the
+/// text. A name for the lane count that `consts` lacks is left unchecked.
+pub fn check_lanes(span: Span, args: &[Type], consts: &HashMap<&str, i64>) -> Fallible<()> {
+    check_written(span, args, consts)
 }
 
 fn check_written(span: Span, args: &[Type], consts: &HashMap<&str, i64>) -> Fallible<()> {
@@ -392,6 +401,7 @@ fn typing_pass(
     program: &mut Program,
     file: usize,
     additional: Option<&mut Vec<Diagnostic>>,
+    shown: Option<&mut HashMap<Span, String>>,
 ) -> Fallible<HashMap<Span, Site>> {
     let written = validate_written(program);
     let mut stub = shiki_syntax::parse_file(STUB, file)?;
@@ -417,6 +427,12 @@ fn typing_pass(
     let result = (|| {
         written?;
         let checked = crate::parallel_check::check_types(program)?;
+        if let Some(shown) = shown {
+            shown.extend(checked.types.iter().filter_map(|(span, ty)| {
+                let text = (span.file != file).then(|| ty.to_string())?;
+                text.contains("Simd[").then_some((*span, text))
+            }));
+        }
         let mut sites = HashMap::new();
         let user = program.functions[..functions].iter().chain(
             program.impls[..impls]
