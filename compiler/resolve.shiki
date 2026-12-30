@@ -1375,7 +1375,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     for imp in parsed.imports {
       if imp.alias.span.end == 0 { implicit = implicit.push((imp.alias.text, imp.path)) }
     }
-    let full = match parser.parse_units(source, implicit, path, measures) { Ok(tree) => tree, Err(d) => return Err(located(file, d)) }
+    let full = match parser.parse_units(source, parsed.cst.input, implicit, path, measures) { Ok(tree) => tree, Err(d) => return Err(located(file, d)) }
     Program { imports: program.imports, ..full }
   } else { program }
   if !program.dimensions.is_empty() || !program.unit_aliases.is_empty() || !measures.is_empty() {

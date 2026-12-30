@@ -20,6 +20,8 @@ struct Input {
   deriving: Bool,
   source: lexer.Source,
   ts: Array[Token],
+  // Binary searches during CST lowering need only these byte offsets.
+  starts: Array[Int],
   w: Array[String],
   // Whether each token is an identifier that is not a reserved word.
   names: Array[Bool],
@@ -87,6 +89,7 @@ fn prepare_units(l: Lexed, module_path: String, measures: Map[String, ast.UnitAl
 
 fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
   let mut ts: Array[Token] = []
+  let mut starts: Array[Int] = []
   let mut w: Array[String] = []
   let reserved = lexer.reserved()
   let mut names: Array[Bool] = []
@@ -113,6 +116,7 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
     }
     let i = ts.len()
     ts = ts.push(t)
+    starts = starts.push(t.start)
     w = w.push(s)
     names = names.push(t.kind == Kind.Ident && !reserved.contains(s))
     close = close.push(i)
@@ -232,7 +236,7 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, in_generator: false, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, in_generator: false, deriving: false, source: l.source, ts, starts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
   (p, dim_declarations, declarations)
 }
 
@@ -4308,7 +4312,7 @@ fn index(p: Input, offset: Int) -> Int {
   let mut hi = p.ts.len() - 1
   while lo < hi {
     let mid = (lo + hi) / 2
-    if p.ts[mid].start < offset { lo = mid + 1 } else { hi = mid }
+    if p.starts[mid] < offset { lo = mid + 1 } else { hi = mid }
   }
   lo
 }
@@ -6272,25 +6276,24 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
 
 // The standalone syntax API exposes the traditional built-in impl trees.
 // Package loading defers all method generation until imports are linked.
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_input(source, [], false, "@", Map.new(), true) }
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_input(source, lexer.lex(source), [], false, "@", Map.new(), true) }
 
 // `implicit` lists imports that the text does not write: (alias, path).
 // Context-free syntax parsing accepts well-formed unit paths structurally;
 // `resolve` validates and lowers unit expressions via `parse_units`.
 pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
-  parse_input(source, implicit, false, "@", Map.new(), false)
+  parse_input(source, lexer.lex(source), implicit, false, "@", Map.new(), false)
 }
 
 pub fn discover(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
   parse_with(source, implicit)
 }
 
-pub fn parse_units(source: String, implicit: Array[(String, String)], module_path: String, measures: Map[String, ast.UnitAlias]) -> Result[Program, Diagnostic] {
-  parse_input(source, implicit, true, module_path, measures, false)
+pub fn parse_units(source: String, l: Lexed, implicit: Array[(String, String)], module_path: String, measures: Map[String, ast.UnitAlias]) -> Result[Program, Diagnostic] {
+  parse_input(source, l, implicit, true, module_path, measures, false)
 }
 
-fn parse_input(source: String, implicit: Array[(String, String)], resolve_units: Bool, module_path: String, measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
-  let l = lexer.lex(source)
+fn parse_input(source: String, l: Lexed, implicit: Array[(String, String)], resolve_units: Bool, module_path: String, measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
   let mut initial = if resolve_units { prepare_units(l, module_path, measures) } else { prepare(l) }
   if !initial.errors.is_empty() && initial.errors[0].code == "SHK-T010" {
     return Err(initial.errors[0])
@@ -6769,10 +6772,14 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
   let mut deferred = !resolve_units && (!dimensions.is_empty() || !unit_aliases.is_empty())
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
-    // Only method calls can introduce a unit via `to` or `format_unit`.
-    // A local named `to` must not force a second parse of the entire file.
-    if !resolve_units && (p.w[i] == "Quantity" || (p.w[i] == "to" || p.w[i] == "format_unit") && i > 0 && p.w[i - 1] == "." && i + 1 < p.w.len() && p.w[i + 1] == "(") {
-      deferred = true
+    // A single built-in unit is already lowered by unit() in discovery.
+    // Compound units and prefixed constructors still need unit_syntax's
+    // validation. The resolver always reparses with any imported measures.
+    if resolve_units || deferred { continue }
+    if p.w[i] == "Quantity" {
+      deferred = !(i + 6 < p.w.len() && p.w[i + 1] == "[" && p.w[i + 3] == "," && p.w[i + 5] == "]" && p.w[i + 6] != "." && si.known(p.w[i + 4]))
+    } else if (p.w[i] == "to" || p.w[i] == "format_unit") && i > 0 && p.w[i - 1] == "." && i + 1 < p.w.len() && p.w[i + 1] == "(" {
+      deferred = !(i + 3 < p.w.len() && (p.w[i + 3] == ")" || p.w[i + 3] == ",") && si.known(p.w[i + 2]))
     }
   }
   Ok(Program { dimensions, unit_aliases, deferred_units: deferred, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
@@ -7257,6 +7264,32 @@ fn host_array(h: Host, a: Int) -> Host {
 }
 
 pub fn host_syntax(source: String) -> Result[String, Diagnostic] { host_syntax_marked(source, origin.unmarked()) }
+
+// A conservative filter for host_syntax_marked on an already parsed
+// module. Ignore all line breaks, including those the parser would keep.
+// A possible tuple assignment, spread or open range takes the full path.
+pub(pkg) fn may_need_host(l: Lexed) -> Bool {
+  let mut prev = ' '
+  let mut dots = false
+  for t in l.tokens {
+    if t.kind == Kind.Trivia || t.kind == Kind.Newline { continue }
+    if t.kind != Kind.Symbol {
+      prev = ' '
+      dots = false
+      continue
+    }
+    let c = l.source.chars[t.first]
+    if c == '=' && t.last == t.first + 1 && prev == ')' || c == ']' && dots {
+      return true
+    }
+    dots = c == '.' && t.last - t.first >= 2 && l.source.chars[t.first + 1] == '.'
+    if dots && (prev == '[' || prev == ',') {
+      return true
+    }
+    prev = c
+  }
+  false
+}
 
 // The result carries the marks `by`.
 pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] {

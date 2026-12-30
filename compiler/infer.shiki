@@ -6732,7 +6732,9 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
       if !seen.contains(f.name) { missing = missing.push(f.name) }
     }
     if !missing.is_empty() {
-      return Err(fail(st, e.span, "SHK-T002", (if columns { "missing column '" } else { "missing field '" }) + missing.sorted()[0] + "'"))
+      let field = missing.sorted()[0]
+      let hint = if !columns && !q.contains("@") && rec.source.fields.iter().any(fn(f: ast.Field) { f.name.text == field && f.default_value.is_some() }) { "; it has a default, add '..' to use it" } else { "" }
+      return Err(fail(st, e.span, "SHK-T002", (if columns { "missing column '" } else { "missing field '" }) + field + "'" + hint))
     }
   }
   Ok((st, if diverges { Ty.TyNever } else if columns { Ty.TyNamed("Soa", [res(st, owner)]) } else { res(st, owner) }))
@@ -7038,6 +7040,328 @@ fn record_pattern(st: St, e: Expr, n: Name, q: String, rest: Bool, keys: Array[S
   Ok((st, names))
 }
 
+// Pattern-matrix coverage (ADR 0118). Rows contain arena ids, with -1 for
+// a wildcard supplied by specialization. Only split the leading column:
+// expanding an entire product of or-patterns eagerly can be exponential.
+struct Constructor { tag: String, fields: Array[Ty] }
+
+fn constructors(st: St, t: Ty) -> Array[Constructor] {
+  match t {
+    Ty.TyBool => [Constructor { tag: "true", fields: [] }, Constructor { tag: "false", fields: [] }],
+    Ty.TyUnit => [Constructor { tag: "()", fields: [] }],
+    Ty.TyOption(a) => [Constructor { tag: "Some", fields: [a] }, Constructor { tag: "None", fields: [] }],
+    Ty.TyResult(a, b) => [Constructor { tag: "Ok", fields: [a] }, Constructor { tag: "Err", fields: [b] }],
+    Ty.TyNamed(q, args) => {
+      if q == types.TUPLE {
+        return [Constructor { tag: q, fields: args }]
+      }
+      if let Some(r) = st.g.records.get(q) {
+        return [Constructor { tag: "@record", fields: r.fields.iter().map(fn(f: resolve.FieldInfo) { specialize(st, t, f.ty) }).collect() }]
+      }
+      let mut cases: Array[Constructor] = []
+      if let Some(e) = st.g.enums.get(q) {
+        for tag in e.tags {
+          let v = st.g.variants.get(q + "." + tag).unwrap()
+          cases = cases.push(Constructor { tag, fields: v.fields.iter().map(fn(f: Ty) { specialize(st, t, f) }).collect() })
+        }
+      }
+      cases
+    },
+    _ => [],
+  }
+}
+
+fn empty_type(st: St, t: Ty, seen: Set[String]) -> Bool {
+  if t == Ty.TyNever {
+    return true
+  }
+  let mut seen = seen
+  if let Ty.TyNamed(q, _) = t {
+    if seen.contains(q) {
+      return false
+    }
+    if q != types.TUPLE { seen = seen.insert(q) }
+    if let Some(e) = st.g.enums.get(q) && e.tags.is_empty() {
+      return true
+    }
+  }
+  let cases = constructors(st, t)
+  !cases.is_empty() && cases.iter().all(fn(c: Constructor) { c.fields.iter().any(fn(f: Ty) { empty_type(st, f, seen) }) })
+}
+
+fn coverage_head(st: St, id: Int) -> Int {
+  if id < 0 {
+    return -1
+  }
+  match pattern_of(st, id) {
+    Pattern.Wild | Pattern.Bind(_) => -1,
+    Pattern.At(_) | Pattern.StrPrefix("") => coverage_head(st, st.arena[id].children[0]),
+    _ => id,
+  }
+}
+
+// Integer ranges partition the domain at every lower bound and just
+// beyond every inclusive upper bound. Keep even U128 endpoints exact.
+fn successor(s: String) -> String {
+  if let Some(n) = s.to_int() && n < Int.MAX {
+    return (n + 1).to_string()
+  }
+  let neg = s.starts_with("-")
+  let mut i = s.len()
+  let mut tail = ""
+  while i > 0 {
+    i -= 1
+    let digit = s[i..<i + 1].to_int().unwrap()
+    if digit != (if neg { 0 } else { 9 }) {
+      let d = if neg { digit - 1 } else { digit + 1 }
+      return s[0..<i] + (if i == 1 && neg && d == 0 { "" } else { d.to_string() }) + tail
+    }
+    tail += if neg { "9" } else { "0" }
+  }
+  "1" + tail
+}
+
+fn interval(st: St, id: Int) -> Option[(String, String)] {
+  match pattern_of(st, id) {
+    Pattern.Lit(l) => {
+      let a = decimal(l)?
+      Some((a, successor(a)))
+    },
+    Pattern.Range(inclusive) => {
+      let c = st.arena[id].children
+      let Pattern.Lit(lo) = pattern_of(st, c[0]) else {
+        return None
+      }
+      let Pattern.Lit(hi) = pattern_of(st, c[1]) else {
+        return None
+      }
+      let b = decimal(hi)?
+      Some((decimal(lo)?, if inclusive { successor(b) } else { b }))
+    },
+    _ => None,
+  }
+}
+
+fn short_tag(name: String) -> String {
+  name.split("::").last().unwrap().split(".").last().unwrap().split("@").last().unwrap()
+}
+
+// Like the seed, prefer an absent constructor in declaration order. If
+// every constructor occurs, search their payloads in first-use order.
+fn ordered_cases(st: St, t: Ty, rows: Array[Array[Int]]) -> Array[Constructor] {
+  let cases = constructors(st, t)
+  if cases.len() < 2 {
+    return cases
+  }
+  let mut order: Map[String, Int] = Map.new()
+  for row in rows {
+    if row[0] < 0 { continue }
+    let tag = match pattern_of(st, row[0]) {
+      Pattern.Lit(lexer.Literal.Bool(b)) => b.to_string(),
+      Pattern.Variant(name) | Pattern.Record(name, _, _) => short_tag(name.text),
+      _ => continue,
+    }
+    if !order.contains_key(tag) { order = order.insert(tag, order.len()) }
+  }
+  for c in cases {
+    if !order.contains_key(short_tag(c.tag)) {
+      return [c]
+    }
+  }
+  cases.sort_by_key(fn(c: Constructor) { order.get(short_tag(c.tag)).unwrap() })
+}
+
+fn splits(st: St, t: Ty, rows: Array[Array[Int]]) -> Array[Constructor] {
+  let mut cases: Array[Constructor] = []
+  if let Ty.TyArray(_) = t {
+    // Beyond this length, no prefix can overlap any other row's suffix.
+    let mut exact = 0
+    let mut left = 0
+    let mut right = 0
+    for row in rows {
+      if row[0] < 0 { continue }
+      if let Pattern.Slice(a, rest, b) = pattern_of(st, row[0]) {
+        if rest.is_none() { exact = exact.max(a.len() + b.len() + 1) }
+        else {
+          left = left.max(a.len())
+          right = right.max(b.len())
+        }
+      }
+    }
+    let last = exact.max(left + right)
+    for i in 0..=last {
+      cases = cases.push(Constructor { tag: if i == last { "[..]" } else { "[]" }, fields: [] })
+    }
+    return cases
+  }
+  // Literal Int patterns alone can never cover the entire domain.
+  if t == Ty.TyInt && !rows.iter().any(fn(r: Array[Int]) {
+    r[0] >= 0 && match pattern_of(st, r[0]) { Pattern.Range(_) => true, _ => false }
+  }) {
+    return []
+  }
+  let width = match t { Ty.TyInt => "I64", Ty.TyFixed(w) => w, _ => return ordered_cases(st, t, rows) }
+  let lo = if width == "I64" { Int.MIN.to_string() } else { decimal(lexer.fixed_bound(width, "MIN").unwrap()).unwrap() }
+  let hi = if width == "I64" { Int.MAX.to_string() } else { decimal(lexer.fixed_bound(width, "MAX").unwrap()).unwrap() }
+  let mut points: Set[String] = Set.new()
+  points = points.insert(lo)
+  for row in rows {
+    if row[0] < 0 { continue }
+    if let Some((a, b)) = interval(st, row[0]) {
+      points = points.insert(a)
+      if !below(hi, b) { points = points.insert(b) }
+    }
+  }
+  for point in points { cases = cases.push(Constructor { tag: point, fields: [] }) }
+  cases
+}
+
+fn specialize_pattern(st: St, id: Int, t: Ty, c: Constructor) -> Option[Array[Int]] {
+  let n = c.fields.len()
+  if id < 0 {
+    return Some(Array.filled(n, -1))
+  }
+  let children = st.arena[id].children
+  let short = short_tag(c.tag)
+  match pattern_of(st, id) {
+    Pattern.Tuple => Some(children),
+    Pattern.Lit(lexer.Literal.Bool(b)) => if c.tag == b.to_string() { Some([]) } else { None },
+    Pattern.Variant(name) => {
+      let tag = short_tag(name.text)
+      if tag == short { Some(children) } else { None }
+    },
+    Pattern.Record(name, _, keys) => {
+      // An implicit .V { .. } is the payload of the variant V.
+      if c.tag != "@record" {
+        return if name.text == "." + short { Some([id]) } else { None }
+      }
+      let Ty.TyNamed(q, _) = t else {
+        return None
+      }
+      let mut parts = Array.filled(n, -1)
+      for (i, f) in st.g.records.get(q).unwrap().fields.iter().enumerate() {
+        for (j, key) in keys.iter().enumerate() { if f.name == key { parts[i] = children[j] } }
+      }
+      Some(parts)
+    },
+    Pattern.Slice(a, rest, b) => {
+      let k = n - a.len() - b.len()
+      if k < 0 || k > 0 && rest.is_none() {
+        return None
+      }
+      Some(a.concat(Array.filled(k, -1)).concat(b))
+    },
+    _ => {
+      let (a, b) = interval(st, id)?
+      if !below(c.tag, a) && below(c.tag, b) { Some([]) } else { None }
+    },
+  }
+}
+
+fn case_witness(c: Constructor, args: Array[String]) -> String {
+  if c.tag == types.TUPLE {
+    return "(" + args.join(", ") + ")"
+  }
+  if c.tag == "[]" || c.tag == "[..]" {
+    let args = if c.tag == "[..]" { args.push("..") } else { args }
+    return "[" + args.join(", ") + "]"
+  }
+  if c.tag == "@record" || c.tag.to_int().is_some() {
+    return "_"
+  }
+  let name = c.tag.replace("@", ".")
+  if payload_record(c.fields) {
+    return name + " { .. }"
+  }
+  if args.is_empty() { name } else { name + "(" + args.join(", ") + ")" }
+}
+
+fn missing_case(st: St, rows: Array[Array[Int]], ts: Array[Ty], budget: Int, level: Int, at: Span) -> Result[(Option[Array[String]], Int), Problem] {
+  if rows.is_empty() {
+    return Ok((Some(Array.filled(ts.len(), "_")), budget))
+  }
+  if ts.is_empty() {
+    return Ok((None, budget))
+  }
+  let limit = fail(st, at, "SHK-M003", "pattern coverage analysis limit exceeded")
+  if level > 256 || budget < rows.len() {
+    return Err(limit)
+  }
+  let mut budget = budget - rows.len()
+  let mut expanded: Array[Array[Int]] = []
+  let mut defaults: Array[Array[Int]] = []
+  for row in rows {
+    let mut pending = [row[0]]
+    while !pending.is_empty() {
+      let head = coverage_head(st, pending.last().unwrap())
+      pending = pending[0..<pending.len() - 1]
+      if head >= 0 && pattern_of(st, head) == Pattern.Or {
+        pending = pending.concat(st.arena[head].children.reverse())
+        if pending.len() + expanded.len() > budget {
+          return Err(limit)
+        }
+        continue
+      }
+      let tail = row[1..<row.len()]
+      if head < 0 {
+        if tail.iter().all(fn(x: Int) { coverage_head(st, x) < 0 }) {
+          return Ok((None, budget))
+        }
+        defaults = defaults.push(tail)
+      }
+      expanded = expanded.push([head].concat(tail))
+    }
+  }
+  let rest = ts[1..<ts.len()]
+  // With no tests in this column, do not unfold recursive payloads.
+  let cases = if expanded.len() == defaults.len() { [] } else { splits(st, ts[0], expanded) }
+  if cases.is_empty() {
+    let (missing, left) = missing_case(st, defaults, rest, budget, level + 1, at)?
+    return Ok((missing.map(fn(w: Array[String]) { ["_"].concat(w) }), left))
+  }
+  for (i, case) in cases.iter().enumerate() {
+    // Materialize one slice length at a time, not a quadratic table.
+    let c = match ts[0] {
+      Ty.TyArray(item) => Constructor { fields: Array.filled(i, item), ..case },
+      _ => case,
+    }
+    let mut next: Array[Array[Int]] = []
+    for row in expanded {
+      if let Some(args) = specialize_pattern(st, row[0], ts[0], c) {
+        next = next.push(args.concat(row[1..<row.len()]))
+      }
+    }
+    let (missing, left) = missing_case(st, next, c.fields.concat(rest), budget, level + 1, at)?
+    budget = left
+    if let Some(w) = missing {
+      let n = c.fields.len()
+      return Ok((Some([case_witness(c, w[0..<n])].concat(w[n..<w.len()])), budget))
+    }
+  }
+  Ok((None, budget))
+}
+
+fn coverage(st: St, t: Ty, arms: Array[ast.Arm], at: Span) -> Result[Unit, Problem] {
+  if arms.is_empty() && empty_type(st, t, Set.new()) {
+    return Ok(())
+  }
+  let mut rows: Array[Array[Int]] = []
+  for arm in arms {
+    if arm.guard.is_some() { continue }
+    let id = coverage_head(st, arm.pattern)
+    if id < 0 {
+      return Ok(())
+    }
+    rows = rows.push([id])
+  }
+  let (missing, _) = missing_case(st, rows, [t], 100000, 0, at)?
+  if let Some(w) = missing {
+    let message = if w[0] == "_" { "non-exhaustive match; add a missing case or an unguarded wildcard" } else { "non-exhaustive match: missing `" + w[0] + "`; add the case or an unguarded wildcard" }
+    return Err(fail(st, at, "SHK-M001", message))
+  }
+  Ok(())
+}
+
 fn match_expr(st: St, value: Int, arms: Array[ast.Arm], hint: Option[Ty], s: Span) -> Out {
   let (st, t) = expr(st, value)?
   let mut st = st
@@ -7079,6 +7403,7 @@ fn match_expr(st: St, value: Int, arms: Array[ast.Arm], hint: Option[Ty], s: Spa
       result = res(st, result)
     }
   }
+  coverage(st, res(st, t), arms, s)?
   Ok((st, if t == Ty.TyNever { Ty.TyNever } else { result }))
 }
 

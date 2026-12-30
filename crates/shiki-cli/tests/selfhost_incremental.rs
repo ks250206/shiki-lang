@@ -62,6 +62,39 @@ fn trace(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn imported_unit_signatures_keep_private_body_and_unit_checks() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let dep = dir.join("dep.shiki");
+    let valid = "module dep
+@derive(Eq)
+pub struct S { a: Int }
+pub fn answer() -> Int { 7 }
+fn unused(q: Quantity[F64, One]) -> F64 { q.to(One) }
+";
+    let args = ["check", "main.shiki"];
+    fs::write(&dep, valid).unwrap();
+    trace(dir, &args);
+    trace(dir, &args);
+    for (source, code) in [
+        (valid.replace("q.to(One)", "true"), "SHK-T001"),
+        (valid.replace("One", "NoSuchUnit"), "SHK-T010"),
+    ] {
+        fs::write(&dep, source).unwrap();
+        let cached = cmd(dir, &args).output().unwrap();
+        let cold = cmd(dir, &args).arg("--no-cache").output().unwrap();
+        for output in [cached, cold] {
+            assert!(!output.status.success());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains(code) && stderr.contains("dep.shiki:5:"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cold_warm_body_edit_and_revert() {
     for (target, file) in [
         ("native", "app.exe"),

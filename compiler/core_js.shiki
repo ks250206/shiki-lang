@@ -13,6 +13,7 @@ import ir
 import shapes as layout
 import core_opt
 import wasm_opt
+import verify
 import features
 import hir
 import shapes as core_shapes
@@ -87,7 +88,7 @@ fn quote(text: String) -> String {
 
 fn reg(e: Emitter, id: Int) -> String {
   if e.scalars {
-    return "$r" + ir.index_text(id)
+    return "$r" + ir.index_text(e.slots.get(id).unwrap_or(id))
   }
   "r[" + ir.index_text(id) + "]"
 }
@@ -236,6 +237,7 @@ struct Emitter {
   // or through block parameters. Only filled for a function with webs.
   used: Set[Int],
   wide: Set[Int],
+  slots: Map[Int, Int],
   scalars: Bool,
   direct: Set[Int],
   raw: Bool,
@@ -252,27 +254,100 @@ pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
   ts
 }
 
-// None keeps the state machine. Some(true) also permits scalar registers.
-fn promotion(p: ir.Program, f: ir.Function) -> Option[Bool] {
-  // A promoted local consumes stack space in every active JS frame.
-  // Bound non-leaf frames even for indirect or mutually recursive calls.
-  let mut limit = 1024
+// A temporary whose only use is an instruction in the defining block
+// cannot be live on any edge. Recycle its slot after that read. Parameters,
+// escaping values and parallel edge moves retain distinct names.
+fn local_slots(f: ir.Function) -> Map[Int, Int] {
+  let uses = core_opt.uses(f)
+  let mut slots: Map[Int, Int] = Map.new()
+  let mut free: Array[Int] = []
+  for b in f.blocks {
+    let mut local: Set[Int] = Set.new()
+    for i in b.instructions {
+      for x in verify.operands(i.op) {
+        if uses.get(x) == Some(1) { local = local.insert(x) }
+      }
+    }
+    for i in b.instructions {
+      // JS evaluates the entire RHS before overwriting the destination.
+      for x in verify.operands(i.op) {
+        if local.contains(x) && slots.contains_key(x) { free = free.push(slots.get(x).unwrap()) }
+      }
+      let id = i.result.id
+      if local.contains(id) {
+        slots = slots.insert(id, free.last().unwrap_or(id))
+        if !free.is_empty() { free = free[0..<free.len() - 1] }
+      }
+    }
+  }
+  slots
+}
+
+// Bound the extra stack used by wide frames along *any* call path.
+// Peel the direct call graph from its roots. Cycles, indirect targets
+// (including function-item wrappers), cooperative frames and all their
+// descendants stay on the original small-frame budget.
+fn frame_budgets(p: ir.Program, mirrors: Set[Int], sizes: Array[Int]) -> Array[Int] {
+  let n = p.functions.len()
+  let mut incoming = Array.filled(n, 0)
+  let mut calls: Array[Array[Int]] = []
+  for (id, f) in p.functions.iter().enumerate() {
+    if mirrors.contains(id) { incoming[id] += 1 }
+    let mut targets: Array[Int] = []
+    for b in f.blocks {
+      for i in b.instructions {
+        match i.op {
+          ir.Op.Call(ir.Callee.Direct(k), _, _) => {
+            incoming[k] += 1
+            targets = targets.push(k)
+          },
+          ir.Op.Closure(k, _) => { incoming[k] += 1 },
+          ir.Op.MakeDyn(_, methods) => {
+            for k in methods { incoming[k] += 1 }
+          },
+          _ => {},
+        }
+      }
+    }
+    calls = calls.push(targets)
+  }
+  let mut ready: Array[Int] = []
+  for k in 0..<n { if incoming[k] == 0 { ready = ready.push(k) } }
+  let mut room = Array.filled(n, 1024)
+  let mut at = 0
+  while at < ready.len() {
+    let k = ready[at]
+    at += 1
+    let left = (room[k] - sizes[k].max(0)).max(64)
+    for target in calls[k] {
+      room[target] = room[target].min(left)
+      incoming[target] -= 1
+      if incoming[target] == 0 { ready = ready.push(target) }
+    }
+  }
+  for k in 0..<n { if incoming[k] != 0 { room[k] = 64 } }
+  room
+}
+
+// Negative keeps the state machine. Only non-leaves need a stack budget.
+fn promotion(p: ir.Program, f: ir.Function) -> (Int, Bool) {
+  let mut calls = false
   let mut count = 0
   for b in f.blocks {
     count += b.params.len() + b.instructions.len()
     if b.unwind.is_some() {
-      return None
+      return (-1, false)
     }
     for i in b.instructions {
       match i.op {
-        ir.Op.Call(_, _, _) => { limit = 64 },
-        ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return None,
-        ir.Op.Perform(id, _) if p.operations[id].signature.is_some() => return None,
+        ir.Op.Call(_, _, _) => { calls = true },
+        ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return (-1, false),
+        ir.Op.Perform(id, _) if p.operations[id].signature.is_some() => return (-1, false),
         _ => {},
       }
     }
   }
-  Some(count <= limit)
+  (count, calls)
 }
 
 fn soa_type(p: ir.Program, t: ir.Ty) -> Bool {
@@ -327,10 +402,10 @@ fn column_ops(p: ir.Program, f: ir.Function, ts: Map[Int, ir.Ty]) -> Set[Int] {
   columns
 }
 
-fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool]) -> Emitter {
+fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool], transfers: Map[Int, Int]) -> Emitter {
   let ts = value_types(f)
   let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
-  let plain = Emitter { p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
@@ -340,7 +415,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning,
   let structured = if tuning.structured && g.reducible && f.blocks.len() <= 128 { Some(g) } else { None }
   let mut webs: Map[Int, Int] = Map.new()
   if tuning.growth && loops {
-    let growth = wasm_opt.growth(f, g)
+    let growth = wasm_opt.growth_with_calls(f, g, transfers, Set.new(), Map.new(), false)
     for x in growth.webs {
       let w = growth.webs.get(x).unwrap()
       if let ir.Ty.Array(_) = growth.types[w] { webs = webs.insert(x, w) }
@@ -752,6 +827,14 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
           if name == "<prelude>::complex_real_fft" || name == "<prelude>::complex_f32_fft" {
             return Ok("fourierOp(" + v(e, args[0]) + "," + v(e, args[1]) + "?'rfft':'fft'," + s + ")")
           }
+          if name == "<prelude>::array_concat" && e.webs.contains_key(i.result.id) {
+            let w = e.webs.get(i.result.id).unwrap()
+            let same = e.webs.get(args[0]) == Some(w)
+            let first = if same { reg(e, args[0]) } else { v(e, args[0]) }
+            // Read the flag last. Evaluating the second argument can share it.
+            let take = if same { owned(w) + "===true" } else { "false" }
+            return Ok("$f" + ir.index_text(id) + "(ctx," + first + "," + v(e, args[1]) + "," + take + ")")
+          }
           // The trailing flag requests a local Int result. Indirect calls,
           // exports and unpromoted frames always retain the BigInt ABI.
           if e.scalars && e.direct.contains(id) && !e.cooperative.contains(id) {
@@ -1045,7 +1128,10 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
       if k != 0 {
         for d in b.params { locals = locals.push(reg(e, d.id)) }
       }
-      for i in b.instructions { locals = locals.push(reg(e, i.result.id)) }
+      for i in b.instructions {
+        let id = i.result.id
+        if e.slots.get(id).unwrap_or(id) == id { locals = locals.push(reg(e, id)) }
+      }
     }
     m = line(m, s, locals.join(",") + ";")
   } else {
@@ -1062,8 +1148,20 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
       if d.ty == ir.Ty.Int { m = line(m, s, reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
     }
   }
+  // Keep the helper's depth check, trap context and original push span.
+  // The caller marks a growth result private, even for an empty suffix.
+  // flattenArrays copies a shared receiver in that case too.
+  let mut concat = ""
+  if !e.webgpu && !e.raw && item.name == "<prelude>::array_concat" {
+    let mut at = s
+    for b in e.f.blocks {
+      for i in b.instructions { if let ir.Op.Push(_, _) = i.op { at = i.result.span } }
+    }
+    concat = "if(arguments.length===4)return leave(parent,flattenArrays([arguments[1],arguments[2]]," + site(at) + ",arguments[3]===true&&arguments[1]!==arguments[2]));"
+  }
   if let Some(g) = e.structured {
     m = line(m, s, "try { ctx=enter(parent," + site(s) + "); ctx.name=" + name + ";")
+    if concat != "" { m = line(m, s, concat) }
     // Keep the original frame and trap site. Fall through to the prelude
     // for byte offsets in non-ASCII text and exact replacement limits.
     if !e.raw && item.name.starts_with("<prelude>::") {
@@ -1090,6 +1188,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   }
   m = line(m, s, "for (;;) { try {")
   m = line(m, s, "if (!ctx) { ctx=enter(parent," + site(s) + "); ctx.name=" + name + "; }")
+  if concat != "" { m = line(m, s, concat) }
   m = line(m, s, "switch (pc) {")
   for (n, b) in e.f.blocks.iter().enumerate() {
     let handler = match b.unwind {
@@ -1576,10 +1675,30 @@ fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Mod
   let mut m = preamble(p)
   let moves = if webgpu || !tuning.growth { Map.new() } else { cell_moves(p) }
   let mirrors = if webgpu { Set.new() } else { cooperative(p) }
+  // Only the built-in array helper can accept a private receiver. The
+  // growth pass checks liveness and interference with every other argument.
+  let mut transfers: Map[Int, Int] = Map.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    if f.signature.item.name == "<prelude>::array_concat" { transfers = transfers.insert(id, 0) }
+  }
+  let mut sizes: Array[Int] = []
+  let mut calls: Array[Bool] = []
+  let mut slots: Array[Map[Int, Int]] = []
+  for f in p.functions {
+    let (count, nonleaf) = if webgpu { (-1, false) } else { promotion(p, f) }
+    let names = if tuning.scalars && nonleaf && count > 64 && count <= 1024 { local_slots(f) } else { Map.new() }
+    let mut size = count
+    for (id, slot) in names.iter() { if id != slot { size -= 1 } }
+    sizes = sizes.push(size)
+    calls = calls.push(nonleaf)
+    slots = slots.push(names)
+  }
+  let budgets = if tuning.scalars && !webgpu { frame_budgets(p, mirrors, sizes) } else { Array.filled(sizes.len(), 64) }
   let mut modes: Array[Option[Bool]] = []
   let mut direct: Set[Int] = Set.new()
-  for (id, f) in p.functions.iter().enumerate() {
-    let mode = if webgpu { None } else { promotion(p, f) }
+  for (id, size) in sizes.iter().enumerate() {
+    let limit = if calls[id] { budgets[id] } else { 1024 }
+    let mode = if size < 0 { None } else { Some(size <= limit) }
     modes = modes.push(mode)
     if tuning.scalars && mode == Some(true) { direct = direct.insert(id) }
   }
@@ -1587,7 +1706,7 @@ fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Mod
     if f.declaration.is_some() {
       continue
     }
-    let e = Emitter { cell_moves: moves.get(id).unwrap_or(Set.new()), ..emitter(p, f, webgpu, tuning, direct, modes[id]) }
+    let e = Emitter { slots: slots[id], cell_moves: moves.get(id).unwrap_or(Set.new()), ..emitter(p, f, webgpu, tuning, direct, modes[id], transfers) }
     m = function(e, m, id)?
     if mirrors.contains(id) {
       m = function(Emitter { cooperative: mirrors, ..e }, m, id)?
@@ -1606,7 +1725,7 @@ pub struct WebFrame {
 }
 
 pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Problem] {
-  let e = emitter(p, f, true, wasm_opt.raw(), Set.new(), None)
+  let e = emitter(p, f, true, wasm_opt.raw(), Set.new(), None, Map.new())
   let empty = Module { code: "", positions: [], exports: [], main: None, async_main: false }
   let mut expressions: Array[Array[String]] = []
   let mut exits: Array[Array[String]] = []

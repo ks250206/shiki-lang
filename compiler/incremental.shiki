@@ -600,8 +600,15 @@ pub async fn store_skipped(stage: String, reason: String, count: Int) -> Unit ef
 }
 
 pub async fn prepare_reported(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, report: Bool) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
+  await prepare_loaded(sources, parsed, scope, report, None)
+}
+
+// Stage 2 routing may already have loaded this exact package. Globals,
+// inference and both adaptation passes still run with their usual cache keys.
+pub(pkg) async fn prepare_loaded(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, report: Bool, loaded: Option[Array[resolve.Module]]) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
   if report { await phase("resolve") }
-  let g = resolve.globals(resolve.load_with(sources, parsed)?)?
+  let modules = match loaded { Some(ms) => ms, None => resolve.load_with(sources, parsed)? }
+  let g = resolve.globals(modules)?
   let mut c = await checked(g, sources, scope, "module", report)?
   let mut adapted = check.unchanged(sources)
   // A default call and a dyn upcast can each require a second program.

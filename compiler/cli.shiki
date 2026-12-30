@@ -212,9 +212,14 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
           if saved != "" { await incremental.invalid("import", "schema") }
           await incremental.phase("parse")
         }
-        let lex_s2 = stage2_req.lexical_reason(source)
+        let discovered = parser.discover(source, implicit)
+        // Lexical requirements must survive a syntax error too.
+        let lex_s2 = match discovered {
+          Ok(tree) => stage2_req.lexical_input(source, tree.cst.input),
+          Err(_) => stage2_req.lexical_reason(source),
+        }
         if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
-        let tree = match parser.discover(source, implicit) {
+        let tree = match discovered {
           Ok(t) => t,
           Err(_) => {
             if report { await incremental.phase("load") }
@@ -305,11 +310,17 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
 
 // Register all modules before any backend handoff. The host uses these
 // only when it must reparse a program, never to rewrite a file on disk.
-async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted) -> Result[Bool, String] effects { Async, FileSystem } {
+async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted, parsed: Map[String, ast.Program]) -> Result[Bool, String] effects { Async, FileSystem } {
   let mut changed = false
-  for (i, (_, source)) in sources.iter().enumerate() {
+  for (i, (key, source)) in sources.iter().enumerate() {
     // Leave malformed input to check_package for original byte spans and JSON.
     let text = adapted.files[i].1
+    // Only discovery trees for the original, unchanged text are eligible.
+    if text == source && !text.contains("f\"") {
+      if let Some(tree) = parsed.get(key.split("\0")[0]) {
+        if !parser.may_need_host(tree.cst.input) { continue }
+      }
+    }
     let (plain, first) = match parser.host_syntax_marked(text, origin.marks(text)) { Ok(s) => origin.collect(text, s), Err(_) => continue }
     let (translated, second) = match lexer.host_source_marked(plain, origin.marks(plain)) { Ok(s) => origin.collect(plain, s), Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() {
@@ -368,13 +379,13 @@ pub async fn requires_stage2_request() -> Result[Unit, String] effects { Async, 
   await Fs.write_text("\0host-diagnostics", reason)
 }
 
-fn confirm_stage2(pkg: Package) -> Package {
+fn confirm_stage2(pkg: Package) -> (Package, Option[Array[resolve.Module]]) {
   if pkg.stage2_reason != "" || !pkg.has_dynamic {
-    return pkg
+    return (pkg, None)
   }
   match resolve.load_with(pkg.sources, pkg.parsed) {
-    Ok(modules) => Package { stage2_reason: stage2_req.after_lexing(pkg.sources, modules), ..pkg },
-    Err(_) => pkg,
+    Ok(modules) => (Package { stage2_reason: stage2_req.after_lexing(pkg.sources, modules), ..pkg }, Some(modules)),
+    Err(_) => (pkg, None),
   }
 }
 
@@ -410,7 +421,7 @@ async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String
 }
 
 async fn register_host(sources: Array[(String, String)], adapted: check.Adapted) -> Result[Bool, String] effects { Async, FileSystem } {
-  let changed = await prepare_host(sources, adapted)?
+  let changed = await prepare_host(sources, adapted, Map.new())?
   if !adapted.problems.is_empty() {
     let mut lines: Array[String] = []
     for p in adapted.problems {
@@ -1310,7 +1321,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       if result.code != 0 { await Cli.exit(result.code) }
       return Ok(())
     }
-    let package = confirm_stage2(package)
+    let (package, loaded) = confirm_stage2(package)
     await mark_no_handoff(package)
     if package.stage2_reason != "" {
       if for_host != "" {
@@ -1332,7 +1343,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = ("<prelude>", await full_prelude()? + compute_prelude.native_wide(package.sources))
       Package { sources: package.sources.push(lib), files: package.files.push(lib), trace_files: package.trace_files.push(lib), ..package }
     } else { package }
-    let (checked, normalized) = match await incremental.prepare_reported(package.sources, package.parsed, if package.cache { action } else { "" }, report) {
+    let (checked, normalized) = match await incremental.prepare_loaded(package.sources, package.parsed, if package.cache { action } else { "" }, report, if with_prelude { None } else { loaded }) {
       Ok(c) => c,
       Err(d) => {
         let test_error = action == "test" && (d.message.starts_with("@") || d.message.starts_with("duplicate @"))
@@ -1355,7 +1366,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
     }
     if for_host != "" {
-      await prepare_host(package.sources, check.hosted(normalized, checked))?
+      await prepare_host(package.sources, check.hosted(normalized, checked), package.parsed)?
       return Ok(())
     }
     if targets != "native" {
@@ -1419,7 +1430,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       return Ok(())
     }
-    await prepare_host(package.sources, check.hosted(normalized, checked))?
+    await prepare_host(package.sources, check.hosted(normalized, checked), package.parsed)?
     let suite = await suite_codecs(package, checked, normalized, path, json, action, [])?
     let package = suite.pkg
     let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed, check_budget) {
@@ -1644,7 +1655,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       if let Err(d) = check.check_package(expanded.files) {
         return Err(await refused(origins.problem(origins.from_adapted(expanded.origins), d), pkg, entry, json))
       }
-      let _ = await prepare_host(pkg.sources, expanded)?
+      let _ = await prepare_host(pkg.sources, expanded, Map.new())?
       if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(())
       }
@@ -1659,7 +1670,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await incremental.graph(pkg.sources, pkg.files, [], [if native_run { "native-requirement" } else { "wasm-requirement" }, backend])
   } else { "" }
   let confirmed = await incremental.read(if native_run { "native requirement" } else { "wasm requirement" }, reason_key) == "clear"
-  let pkg = if confirmed { pkg } else { confirm_stage2(pkg) }
+  let (pkg, loaded) = if confirmed { (pkg, None) } else { confirm_stage2(pkg) }
   if !confirmed && pkg.stage2_reason == "" { await incremental.write(reason_key, "clear") }
   await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" && for_host != "" {
@@ -1803,16 +1814,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // (ADR 0393) need the copies on every target. There a blanket impl is
   // selected like any other, and needs none.
   let copied = native || pkg.stage2_reason != ""
+  let original_sources = pkg.sources
   let pkg = if copied { instantiated(pkg) } else { pkg }
+  // Copied default bodies change spans. Never reuse a graph across a rewrite.
+  let loaded = if copied && pkg.sources != original_sources { None } else { loaded }
   let mut translated = false
   let mut bound = pkg.sources
   // The way from the text that `checked` counts in to the files as written.
   let cli_origins = match typed { Some(adapted) => origins.from_adapted(adapted.origins), None => origins.none() }
   let mut rewritten = cli_origins
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
-    match await incremental.prepare_reported(pkg.sources, pkg.parsed, scope, report) {
+    match await incremental.prepare_loaded(pkg.sources, pkg.parsed, scope, report, loaded) {
       Ok((checked, normalized)) => {
-        if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
+        if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked), pkg.parsed)? }
         bound = normalized.files
         rewritten = origins.then(cli_origins, origins.from_adapted(normalized.origins))
         if backend == "jit" && action == "run" {

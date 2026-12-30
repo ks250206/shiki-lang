@@ -518,6 +518,146 @@ fn main() {
     ]);
 }
 
+#[test]
+fn match_coverage_in_check_lint_and_editor() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let cases = [
+        ("E", "E.A | E.B => 1", "E.C => 0"),
+        ("Bool", "true => 1", "false => 0"),
+        ("Option[Int]", "Some(n) => n", "None => 0"),
+        ("Result[Int, String]", "Ok(n) => n", "Err(_) => 0"),
+        ("E", "E.A if _y > 0 => 1, E.B => 2, E.C => 3", "E.A => 0"),
+        ("Int", "0 => 0, 1 => 1", "_ => 2"),
+        (
+            "(Bool, Bool)",
+            "(true, true) | (false, false) => 1",
+            "(true, false) | (false, true) => 0",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let stage =
+        std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"));
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.current_dir(dir.path()).env_remove("SHIKI_FRONTEND");
+        if let Some(exe) = &stage {
+            cmd.env("SHIKI_STAGE2_BIN", exe);
+        }
+        cmd
+    };
+    let mut sources = vec![];
+    for (ty, arms, extra) in cases {
+        for valid in [false, true] {
+            let more = if valid {
+                format!(", {extra}")
+            } else {
+                String::new()
+            };
+            let source = format!(
+                "pub enum E {{ A, B, C }}\npub fn f(x: {ty}, _y: Int) -> Int {{ match x {{ {arms}{more} }} }}\nfn main() {{}}\n"
+            );
+            sources.push(source.clone());
+            if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+                continue;
+            }
+            std::fs::write(dir.path().join("main.shiki"), &source).unwrap();
+            assert!(
+                cli()
+                    .args(["fmt", "main.shiki"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let source = std::fs::read_to_string(dir.path().join("main.shiki")).unwrap();
+            let program = shiki_syntax::load(&source, |_, _| unreachable!()).unwrap();
+            let expected = shiki_interpreter::check(&program).err();
+            assert_eq!(expected.is_none(), valid, "{source}");
+            for action in ["check", "lint"] {
+                let out = cli()
+                    .args([action, "main.shiki", "--format=json"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.success(), valid, "{action} {source} {out:?}");
+                if let Some(d) = &expected {
+                    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+                    assert_eq!(diag["code"], "SHK-M001");
+                    assert_eq!(diag["message"], d.message);
+                    assert_eq!(diag["span"]["startByte"], d.span.start);
+                    assert_eq!(diag["span"]["endByte"], d.span.end);
+                }
+            }
+            let request = json!({"schemaVersion":1,"documentVersion":1,"graphGeneration":1,
+                "modules":[{"key":"@","path":"main.shiki","source":source}]});
+            let mut child = cli()
+                .arg("analysis")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(request.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let errors: Vec<_> = reply["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["severity"] == "error")
+                .collect();
+            assert_eq!(errors.len(), usize::from(!valid), "{reply}");
+            if let Some(d) = expected {
+                assert_eq!(errors[0]["code"], "SHK-M001");
+                assert_eq!(errors[0]["message"], d.message);
+                assert_eq!(errors[0]["span"]["start"], d.span.start);
+                assert_eq!(errors[0]["span"]["end"], d.span.end);
+            }
+        }
+    }
+    // Check specialization of products, payloads, ranges and slice lengths
+    // against the seed, including the order used to select a witness.
+    sources.extend([
+        "fn f(x: (Bool, Bool)) -> Int { match x { (false, false) | (true, true) => 1 } }",
+        "fn f(x: Result[Option[Bool], Int]) -> Int { match x { Ok(Some(true)) => 1, Err(_) => 2 } }",
+        "fn f(x: U8) -> Int { match x { 0..=127 => 0, 128..=255 => 1 } }",
+        "fn f(x: Array[Int]) -> Int { match x { [] => 0, [_, ..] => 1 } }",
+        "enum Empty {}\nfn f(x: Empty) -> Int { match x {} }",
+        "struct S { a: Bool, b: Int }\nfn f(x: S) -> Int { match x { S { a: true, .. } => 1, S { a: false, .. } => 2 } }",
+    ].map(String::from));
+    assert_same(&sources.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+#[test]
+fn missing_field_defaults() {
+    let cases = [
+        (
+            "P { a: 1, b: 2 }",
+            "missing field 'c'; it has a default, add '..' to use it",
+        ),
+        ("P { b: 2 }", "missing field 'a'"),
+        ("Q { a: 1 }", "missing field 'c'"),
+    ];
+    let mut sources = vec![];
+    for (literal, message) in cases {
+        let source = format!(
+            "struct P {{ a: Int, b: Int = 0, c: Int = 0 }}\nstruct Q {{ a: Int, c: Int }}\nfn main() {{ let x = {literal} }}"
+        );
+        let program = shiki_syntax::load(&source, |_, _| unreachable!()).unwrap();
+        let d = shiki_interpreter::check(&program).err().unwrap();
+        assert_eq!((d.code, d.message.as_str()), ("SHK-T002", message));
+        assert_eq!(shiki_interpreter::diagnostics(&program)[0].message, message);
+        sources.push(source);
+    }
+    assert_same(&sources.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 /// The first diagnostic of a rejected program: its code, span and message,
 /// including the occurs check and "did you mean" hints.
 #[test]
