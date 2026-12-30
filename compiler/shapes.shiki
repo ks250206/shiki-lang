@@ -245,6 +245,10 @@ fn reserve(table: Table, g: resolve.Globals, t: Ty) -> Table {
       return reserve(table, g, types.tuple([Ty.TyInt, Ty.TyInt]))
     }
   }
+  if types.argument_row(t) != None {
+    for a in types.row_arguments(t) { table = reserve(table, g, a) }
+    return table
+  }
   for a in types.parts(t).concat(types.row_arguments(t)) { table = reserve(table, g, a) }
   if let Ty.TyDyn(r) = t {
     // No module declares the standard trait `Error`. Its objects get a table of
@@ -573,6 +577,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyDeque(a) if !table.wasm && !table.language.collections && !heap_key(table, a).starts_with(SOA) => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
     Ty.TyArray(a) => return Ok(ir.Ty.Array(lower(table, a, generics, at)?)),
     Ty.TySlice(a) => return Ok(ir.Ty.Slice(lower(table, a, generics, at)?)),
+    // Core has no kind of effects. A function type keeps the instances apart.
+    Ty.TyFn(_, Ty.TyNamed("@effects", _), eff) => return Ok(ir.Ty.Function([], ir.Ty.Unit, row(table, eff, at)?)),
     Ty.TyFn(ps, r, eff) if eff.tail.is_none() => {
       let mut inputs: Array[ir.Ty] = []
       for a in ps { inputs = inputs.push(lower(table, a, generics, at)?) }

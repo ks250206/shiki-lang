@@ -104,6 +104,22 @@ fn exact(cx: Context, n: ast.Name) -> Array[(String, types.Ty)] {
   found.iter().map(fn(e: (String, types.Ty)) { (e.0, instance_type(cx, e.1)) }).collect()
 }
 
+// ADR 0470. `exact` with the types that brackets give the parameters of `f`
+// from `first` on. Brackets never give the effects.
+fn bracketed(cx: Context, n: ast.Name, f: resolve.FnSig, first: Int, written: Array[ast.TypeExpr]) -> Result[Array[(String, types.Ty)], Problem] {
+  let mut out = exact(cx, n)
+  let mut k = 0
+  for name in f.generics[first..<f.generics.len()] {
+    if k >= written.len() { break }
+    if name.starts_with("!") { continue }
+    let home = cx.p.functions[cx.source].home
+    let t = if name.starts_with("$") { resolve.axis(cx.p.g, home, cx.names, written[k])? } else { resolve.lower(cx.p.g, home, cx.names, written[k])? }
+    out = out.push((name, instance_type(cx, t)))
+    k += 1
+  }
+  Ok(out)
+}
+
 fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   for (node, _, t) in cx.given { if node == id {
     return Ok(t)
@@ -5501,7 +5517,7 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
   let (m, outer) = choose_method(cx, found, pick, name.text, at)?
   let f = cx.p.functions[m.source]
   let (jobs, index) = match explicit {
-    Some(written) if outer.len() + written.len() == mono.parameters(f).len() => {
+    Some(written) if outer.len() + written.len() == mono.parameters(f).len() && !mono.open_effects(f) => {
       let home = cx.p.functions[cx.source].home
       let all_params = mono.parameters(f)
       let mut values = outer
@@ -5512,7 +5528,7 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
       }
       mono.request_call(s.jobs, m.source, f, pick.given, values, at)?
     },
-    _ => mono.request_within(s.jobs, m.source, f, outer, pick.given, inferred(cx, id)?, exact(cx, name), at)?,
+    _ => mono.request_within(s.jobs, m.source, f, outer, pick.given, inferred(cx, id)?, bracketed(cx, name, f, outer.len(), if mono.open_effects(f) { explicit.unwrap_or([]) } else { [] })?, at)?,
   }
   let row = mono.row(cx.p, f, jobs.items[index], at)?
   Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
@@ -5632,7 +5648,7 @@ fn project(cx: Context, s: State, id: Int, v: Int, from: Int, tr: Int) -> Out {
   for slot in cx.p.slots[tr] {
     let mut found = -1
     for (j, have) in cx.p.slots[from].iter().enumerate() {
-      if have.method.name.text == slot.method.name.text && have.name == slot.name && have.arguments == slot.arguments { found = j }
+      if have.method.name.text == slot.method.name.text && have.name == slot.name && types.same_instance(have.arguments, slot.arguments) { found = j }
     }
     if found < 0 {
       return Err(hir.reject(at, "method " + slot.method.name.text + " of " + types.show_instance(slot.name, slot.arguments)))
@@ -7904,8 +7920,13 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     }
     let mut args: Array[types.Ty] = []
     let mut written: Array[types.Ty] = []
+    let mut brackets: Array[ast.TypeExpr] = []
     for child in cx.arena[id].children {
       if let Syntax.Annotation(a) = cx.arena[child].kind {
+        if mono.open_effects(f) {
+          brackets = brackets.push(a)
+          continue
+        }
         // Keep Nat values in the job key, including dimensions forwarded
         // through a generic caller. Only ordinary arguments denote types.
         let home = cx.p.functions[cx.source].home
@@ -7913,7 +7934,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         written = written.push(instance_type(cx, t))
       } else { args = args.push(inferred(cx, child)?) }
     }
-    let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, exact(cx, n), at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
+    let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, bracketed(cx, n, f, 0, brackets)?, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
     let row = mono.row(cx.p, f, jobs.items[index], at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
   }
@@ -9154,6 +9175,21 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
   emit(cx, next, at, t, Op.Closure(index, env))
 }
 
+// ADR 0470. The function `v` where one with the effects of `target` is
+// expected. Core types are equal or not, so a closure with these calls `v`.
+fn widened(cx: Context, s: State, id: Int, v: Int, target: types.Ty) -> Out {
+  let at = site(cx, id)
+  let have = mono.close(cx.p, inferred(cx, id)?, at)?
+  let t = mono.close(cx.p, target, at)?
+  if have == t {
+    return Ok((s, v))
+  }
+  let info = mono.Lift { id, target: mono.Target.Widen, captures: [(-1, have, at)], output: target, row: ir.pure() }
+  let (jobs, index) = mono.push_checked(s.jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.own, lifted: Some(info) }, at)?
+  let (s, env) = emit(cx, State { jobs, ..s }, at, Ty.Environment(index), Op.Environment(index, [v]))?
+  emit(cx, s, at, t, Op.Closure(index, env))
+}
+
 fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[(ir.Function, mono.Queue), Problem] {
   let at = site(cx, info.id)
   let e = cx.arena[info.id]
@@ -9211,6 +9247,10 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   let (next, v) = match info.target {
     mono.Target.Operation(op) => emit(child, s, at, result, Op.Perform(op, args))?,
     mono.Target.Variant(tag) => emit(child, s, at, result, Op.Variant(tag, args))?,
+    mono.Target.Widen => {
+      let own = match captures[0] { Ty.Function(_, _, r) => r, _ => row }
+      emit(child, s, at, result, Op.Call(ir.Callee.Closure(s.locals[s.locals.len() - 1].value), args, own))?
+    },
     mono.Target.Function(f) if owns_frame(cx.plan, s.jobs.items[f]) && !cx.plan.generators.contains(s.jobs.items[f].source) => {
       // A coroutine as a function value: its caller cannot suspend, so the
       // thread waits for one child task.
@@ -9233,7 +9273,7 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   }
   let name = if lambda { "<closure>" } else { "<function item>" }
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
-  let kind = if lambda { ir.FunctionKind.Lambda } else { ir.FunctionKind.FunctionItem }
+  let kind = if lambda || info.target == mono.Target.Widen { ir.FunctionKind.Lambda } else { ir.FunctionKind.FunctionItem }
   Ok((ir.Function { constructor: false, kind, captures, signature, blocks: end.blocks, declaration: None, instance: None }, end.jobs))
 }
 
@@ -11343,6 +11383,9 @@ fn expr(cx: Context, initial: State, id: Int) -> Out {
         if n.text.contains("@") {
           return Ok((s, v))
         }
+      }
+      if let types.Ty.TyFn(_, _, _) = target {
+        return widened(cx, s, id, v, instance_type(cx, target))
       }
       return coerce(cx, s, id, v, mono.close(cx.p, target, at)?)
     }

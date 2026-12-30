@@ -104,6 +104,10 @@ fn spell_type(c: infer.Checked, s: Scope, t: Ty) -> (Scope, String) {
       let (scope, text) = spell_dyn(c, s, r)
       (scope, "dyn " + text)
     },
+    Ty.TyFn(_, Ty.TyNamed("@effects", _), row) => {
+      let (scope, performed) = spell_row(c, s, row)
+      (scope, if performed == "" { "{}" } else { performed.strip_prefix(" effects ").unwrap_or("") })
+    },
     Ty.TyFn(params, result, row) => {
       let (scope, texts) = spell_types(c, s, params)
       let (scope, last) = spell_type(c, scope, result)

@@ -443,7 +443,7 @@ async fn get_data(address: String) -> Result[String, String]
 
 Effect は何をするかを示す静的契約であり権限そのものではない。実行は capability token とホスト policy によって制限する。ファイルは root/path、ネットワークは host/port、プロセスは executable/args 等に限定できる。デフォルト拒否。外部入力は検査し、制約付き型へ変換する。決定論的 seeded RNG は値として扱えば純粋に実装可能。外部 RNG は Random effect。
 
-開発版の多相効果行と同期の Console 操作は [ADR 0050](specification/0050-effects.md)、型付きの独自操作と非同期タスクのハンドラーは [ADR 0060](specification/0060-host-effects.md) に従う。捕捉した操作だけを処理し、残る操作の効果と権限を検査する。継続は値として公開しない。同期の独自操作はネイティブ・WASM・JavaScript でも実行する（[ADR 0154](specification/0154-user-effects-on-every-backend.md)）。タスクを囲むハンドラーとホスト操作の差し替え、ポリシーで権限を渡すファイル操作はネイティブでも実行し、ハンドラーは WASM でも実行する（[ADR 0183](specification/0183-aot-files-and-task-handlers.md)）。ネイティブは `Cli.args`・`Cli.stderr`・`Cli.exit` と、ポリシーの `environment` で許可した `Env.get`・`Env.list` も実行し、`Cli.exit` の終了コードで終わる（[ADR 0209](specification/0209-native-cli-and-environment.md)）。`shiki check --policy` は名前をリテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合する（[ADR 0210](specification/0210-database-policy-check.md)）。
+開発版の多相効果行と同期の Console 操作は [ADR 0050](specification/0050-effects.md)、型付きの独自操作と非同期タスクのハンドラーは [ADR 0060](specification/0060-host-effects.md) に従う。捕捉した操作だけを処理し、残る操作の効果と権限を検査する。継続は値として公開しない。同期の独自操作はネイティブ・WASM・JavaScript でも実行する（[ADR 0154](specification/0154-user-effects-on-every-backend.md)）。タスクを囲むハンドラーとホスト操作の差し替え、ポリシーで権限を渡すファイル操作はネイティブでも実行し、ハンドラーは WASM でも実行する（[ADR 0183](specification/0183-aot-files-and-task-handlers.md)）。ネイティブは `Cli.args`・`Cli.stderr`・`Cli.exit` と、ポリシーの `environment` で許可した `Env.get`・`Env.list` も実行し、`Cli.exit` の終了コードで終わる（[ADR 0209](specification/0209-native-cli-and-environment.md)）。`shiki check --policy` は名前をリテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合する（[ADR 0210](specification/0210-database-policy-check.md)）。トレイトは `trait Handler[effect e]` のようにエフェクトパラメータを持てる。`impl Handler[Database] for App`、`dyn Handler[Database]`、`H: Handler[e]` が具体的なエフェクトを渡し、動的な呼び出しも引数のエフェクトを呼び出し元に求める。引数を省くとエフェクトなしになり、エフェクトの少ない実装は多い側のオブジェクトと制約に使える（[ADR 0470](specification/0470-trait-effect-parameters.md)）。
 
 ### 6.3 非同期・並行性
 
@@ -1153,6 +1153,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0464](specification/0464-v015-js-core-unification-and-core-budget.md) | v0.14.0 の最終検証と v0.15.0 の JS バックエンドの Core IR 統合・インスタンス削減案 |
 | [ADR 0465](specification/0465-constructor-values-package-views-and-run-policy.md) | 関数値としての列挙子、パッケージ単位の lint・doc、Core 実行での `run --policy`、同名の列挙子の codec |
 | [ADR 0469](specification/0469-postfix-await-expressions.md) | 式のどこでも使える後置の `.await` と、入れ子の前置 `await` を案内する lint（`SHK-W013`） |
+| [ADR 0470](specification/0470-trait-effect-parameters.md) | トレイトのエフェクトパラメータ（`trait Handler[effect e]`・`dyn Handler[Database]`） |
 
 ## 15. 保留事項
 

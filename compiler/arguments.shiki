@@ -147,6 +147,18 @@ fn call_pair(pairs: Array[(Int, Int)], from: Int, end: Int) -> (Int, Int) {
   (-1, -1)
 }
 
+// Whether a token inside `at` is `name`.
+fn mentions(l: lexer.Lexed, at: Span, name: String) -> Bool {
+  let mut k = token_at(l.tokens, at.start)
+  while k < l.tokens.len() && l.tokens[k].end <= at.end {
+    if lexer.text(l.source, l.tokens[k]) == name {
+      return true
+    }
+    k += 1
+  }
+  false
+}
+
 // The edits between two offsets, which is all that `render` reads there.
 fn window(input: Input, start: Int, end: Int) -> Input {
   let mut lo = 0
@@ -523,7 +535,9 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
             k += 1
           }
         }
-        let annotation = render(body, ty.start, ty.end)
+        // The row of a function type stays with it; the default has no effects.
+        let shown = render(body, ty.start, ty.end)
+        let annotation = if ["fn", "async"].contains(lexer.text(l.source, l.tokens[token_at(l.tokens, ty.start)])) { "(" + shown + ")" } else { shown }
         let mut names: Array[String] = []
         for g in f.signature.generics {
           let mut bounds: Array[String] = []
@@ -531,7 +545,9 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
           for w in f.signature.bounds {
             if w.param.text == g.name.text { bounds = bounds.push(render(input, w.bound.span.start, w.bound.span.end)) }
           }
-          let label = if g.constant { "const " + g.name.text } else { g.name.text }
+          // No argument tells effects that the default value does not mention.
+          if g.row && !mentions(l, Span { start: ty.start, end: value.end }, g.name.text) && !f.signature.generics.iter().any(fn(q: ast.TypeParam) { q.bounds.iter().any(fn(b: ast.TypeExpr) { mentions(l, b.span, g.name.text) }) }) && !f.signature.bounds.iter().any(fn(w: ast.WhereBound) { mentions(l, w.bound.span, g.name.text) }) { continue }
+          let label = (if g.constant { "const " } else if g.row { "effect " } else { "" }) + g.name.text
           names = names.push(label + if bounds.is_empty() { "" } else { ": " + bounds.join(" + ") })
         }
         let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }

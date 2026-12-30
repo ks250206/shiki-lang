@@ -2612,7 +2612,7 @@ fn show_generics(params: Array[ast.TypeParam], extra: Array[ast.WhereBound], sup
   let mut generics: Array[String] = []
   let mut bounds: Array[String] = []
   for g in params {
-    generics = generics.push(quote((if g.constant { "const " } else { "" }) + g.name.text))
+    generics = generics.push(quote((if g.constant { "const " } else if g.row { "effect " } else { "" }) + g.name.text))
     for t in g.bounds { bounds = bounds.push(quote(g.name.text + ": " + ast.type_source(t))) }
     for eq in g.equations { bounds = bounds.push(quote(g.name.text + "." + eq.item.text + " = " + ast.type_source(eq.ty))) }
   }

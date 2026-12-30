@@ -435,6 +435,29 @@ pub fn effect_label(name: String, args: Array[Ty]) -> String {
 
 pub fn applied(label: String) -> Bool { label.contains("<") }
 
+// ADR 0470. The type argument that an effect parameter takes is a function
+// type with this result, whose row holds the effects. No source type has it.
+pub const EFFECTS: String = "@effects"
+
+// The label that stands for the effects of the parameter in its argument.
+const ROW: String = "@row<"
+
+pub fn effects_argument(row: Row) -> Ty { Ty.TyFn([], Ty.TyNamed(EFFECTS, []), row) }
+
+pub fn argument_row(t: Ty) -> Option[Row] {
+  match t { Ty.TyFn(_, Ty.TyNamed("@effects", _), row) => Some(row), _ => None }
+}
+
+pub fn row_label(t: Ty) -> String { ROW + key(t) + ">" }
+
+pub fn open_row(label: String) -> Bool { label.starts_with(ROW) }
+
+// Whether two instances of a trait differ at most in their effects. One type
+// implements at most one of them.
+pub fn same_instance(a: Array[Ty], b: Array[Ty]) -> Bool {
+  a.len() == b.len() && a.iter().enumerate().all(fn(e: (Int, Ty)) { e.1 == b[e.0] || argument_row(e.1) != None || argument_row(b[e.0]) != None })
+}
+
 // The declared name and the type arguments of a label.
 pub fn label_parts(label: String) -> (String, Array[Ty]) {
   let (name, rest) = match label.split_once("<") { Some(pair) => pair, None => return (label, []) }
@@ -444,7 +467,7 @@ pub fn label_parts(label: String) -> (String, Array[Ty]) {
 
 pub fn show_label(label: String) -> String {
   let (name, args) = label_parts(label)
-  if args.is_empty() { name } else { name + "[" + show_list(args) + "]" }
+  if args.is_empty() { name } else if open_row(label) { show_list(args) } else { name + "[" + show_list(args) + "]" }
 }
 
 pub fn applied_row(row: Row) -> Bool { row.labels.iter().any(fn(l: String) { applied(l) }) }
@@ -456,12 +479,19 @@ pub fn label_set(labels: Array[String]) -> Array[String] {
   out
 }
 
-fn map_label(label: String, change: fn(Ty) -> Ty) -> String {
+// A known effect argument gives its own labels (ADR 0470).
+fn map_label(label: String, change: fn(Ty) -> Ty) -> Array[String] {
   if !applied(label) {
-    return label
+    return [label]
   }
   let (name, args) = label_parts(label)
-  effect_label(name, args.iter().map(change).collect())
+  let args = args.iter().map(change).collect()
+  if open_row(label) {
+    if let Some(row) = argument_row(args[0]) {
+      return row.labels
+    }
+  }
+  [effect_label(name, args)]
 }
 
 // `row` with the type arguments of its labels replaced.
@@ -469,7 +499,7 @@ pub fn map_row(row: Row, change: fn(Ty) -> Ty) -> Row {
   if !applied_row(row) {
     return row
   }
-  Row { labels: label_set(row.labels.iter().map(fn(l: String) { map_label(l, change) }).collect()), ..row }
+  Row { labels: label_set(row.labels.iter().flat_map(fn(l: String) { map_label(l, change) }).collect()), ..row }
 }
 
 // Whether a function type in `t` performs an instance of a generic effect.
@@ -721,15 +751,15 @@ pub fn show_row(row: Row) -> String {
   if is_empty_row(row) {
     return ""
   }
-  let mut out = " effects { " + row.labels.iter().map(fn(l: String) { show_label(l) }).collect().join(", ")
-  match row.tail {
-    Some(name) => {
-      if !row.labels.is_empty() { out += " " }
-      out += "| " + name
-    },
-    None => (),
-  }
-  out + " }"
+  let labels = row.labels.iter().filter(fn(l: String) { !open_row(l) }).map(fn(l: String) { show_label(l) }).collect().join(", ")
+  let tails = row.labels.iter().filter(open_row).map(fn(l: String) { show_label(l) }).collect().concat(match row.tail { Some(name) => [name], None => [] })
+  " effects { " + labels + (if tails.is_empty() { "" } else { (if labels == "" { "" } else { " " }) + "| " + tails.join(", ") }) + " }"
+}
+
+// An effect argument as the source writes it: `Database`, `{ Database, Clock }`
+// or `{}`.
+fn show_effects(row: Row) -> String {
+  if row.labels.len() == 1 && row.tail == None { show_label(row.labels[0]) } else if is_empty_row(row) { "{}" } else { show_row(row).strip_prefix(" effects ").unwrap_or("") }
 }
 
 fn seg(text: String) -> String { text.byte_len().to_string() + ":" + text }
@@ -821,7 +851,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyStrView => "StrView",
     Ty.TyFixed(n) => n,
     Ty.TyNarrow(n) => n,
-    Ty.TyParam(n) => n.replace("$", ""),
+    Ty.TyParam(n) => n.replace("$", "").replace("!", ""),
     Ty.TyNamed(n, args) => {
       if args.is_empty() {
         n.strip_prefix("@host::").unwrap_or(n)
@@ -843,6 +873,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyMap(k, v) => "Map[" + show(k) + ", " + show(v) + "]",
     Ty.TyResult(a, e) => "Result[" + show(a) + ", " + show(e) + "]",
     Ty.TyEnumMap(k, v) => "EnumMap[" + show(k) + ", " + show(v) + "]",
+    Ty.TyFn(_, Ty.TyNamed("@effects", _), row) => show_effects(row),
     Ty.TyFn(params, result, row) => {
       let prefix = if row.callback { "async fn(" } else { "fn(" }
       let inner = match result {
@@ -1054,12 +1085,14 @@ pub fn resolve_row(inf: Inf, row: Row) -> Row { map_row(row, fn(t: Ty) { resolve
 // Bind the variables in the type arguments of `limit` to those of the one
 // label of `supplied` that has the same effect. Several candidates bind none.
 pub fn unify_rows(inf: Inf, limit: Row, supplied: Row) -> Inf {
-  if !applied_row(limit) || !applied_row(supplied) {
+  let opens = limit.labels.iter().any(open_row)
+  if !applied_row(limit) || !applied_row(supplied) && !opens {
     return inf
   }
   let mut out = inf
   for label in limit.labels {
-    let label = map_label(label, fn(t: Ty) { resolve(out, t) })
+    if open_row(label) { continue }
+    let label = map_label(label, fn(t: Ty) { resolve(out, t) })[0]
     let given = resolve_row(out, supplied)
     if !applied(label) || given.labels.contains(label) { continue }
     let (name, args) = label_parts(label)
@@ -1068,7 +1101,32 @@ pub fn unify_rows(inf: Inf, limit: Row, supplied: Row) -> Inf {
     if found.len() != 1 { continue }
     if let Ok(next) = solve(out, tuple(args), tuple(label_parts(found[0]).1)) { out = next }
   }
+  // An unknown effect argument is what the other labels leave (ADR 0470).
+  if opens {
+    let known = resolve_row(out, limit).labels
+    let open = known.iter().filter(fn(l: String) { open_row(l) && label_parts(l).1.iter().any(has_var) }).collect()
+    if open.len() == 1 {
+      let rest = resolve_row(out, supplied).labels.iter().filter(fn(l: String) { !known.contains(l) }).collect()
+      if let Ok(next) = solve(out, label_parts(open[0]).1[0], effects_argument(Row { labels: rest, ..pure() })) { out = next }
+    }
+  }
   out
+}
+
+// ADR 0470. The effect parameter of a call stands for the effects of all its
+// callbacks and bounds: add those of `supplied` that `limit` lacks to it.
+pub fn widen(inf: Inf, limit: Row, supplied: Row) -> Inf {
+  for label in limit.labels {
+    if !open_row(label) { continue }
+    if let Ty.TyVar(i) = label_parts(label).1[0] {
+      let known = resolve_row(inf, limit).labels
+      let added = resolve_row(inf, supplied).labels.iter().filter(fn(l: String) { !known.contains(l) }).collect()
+      let own = argument_row(resolve(inf, Ty.TyVar(i)))
+      if own != None && added.is_empty() { continue }
+      return assign(inf, i, effects_argument(Row { labels: label_set(own.unwrap_or(pure()).labels.concat(added)), ..pure() }))
+    }
+  }
+  inf
 }
 
 // A label of `limit` whose type arguments are open although `supplied` has
@@ -1079,6 +1137,7 @@ pub fn ambiguous_label(limit: Row, supplied: Row) -> Option[String] {
   }
   for label in limit.labels {
     if supplied.labels.contains(label) { continue }
+    if open_row(label) { continue }
     let (name, args) = label_parts(label)
     let count = supplied.labels.iter().filter(fn(l: String) { applied(l) && label_parts(l).0 == name }).count()
     if args.iter().any(fn(t: Ty) { has_var(t) }) && count > 1 {
@@ -1086,6 +1145,25 @@ pub fn ambiguous_label(limit: Row, supplied: Row) -> Option[String] {
     }
   }
   None
+}
+
+@test
+fn an_effect_parameter_is_the_union_of_its_uses() {
+  let row = fn(labels: Array[String]) { Row { labels, ..pure() } }
+  let param = Ty.TyParam("!e")
+  let declared = row([row_label(param), "Async"])
+  let given = effects_argument(row(["Clock", "Database"]))
+  assert substitute_row(declared, ["!e"], [given]).labels == ["Async", "Clock", "Database"]
+  assert substitute_row(declared, ["!e"], [effects_argument(pure())]).labels == ["Async"]
+  assert show_row(declared) == " effects { Async | e }"
+  assert [show(given), show(effects_argument(row(["Clock"]))), show(effects_argument(pure()))] == ["{ Clock, Database }", "Clock", "{}"]
+  let (inf, v) = fresh(new_inf())
+  let open = row(["Async", row_label(v)])
+  let inf = widen(widen(inf, open, row(["Async", "Clock"])), open, pure())
+  assert resolve_row(inf, open).labels == ["Async", "Clock"]
+  assert resolve_row(widen(inf, open, row(["Database"])), open).labels == ["Async", "Clock", "Database"]
+  assert same_instance([Ty.TyInt, given], [Ty.TyInt, effects_argument(pure())])
+  assert !same_instance([Ty.TyInt, given], [Ty.TyString, given])
 }
 
 fn occurs(inf: Inf, var: Int, t: Ty) -> Bool {

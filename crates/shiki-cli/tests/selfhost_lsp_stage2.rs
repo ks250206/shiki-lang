@@ -1306,3 +1306,42 @@ fn postfix_await_keeps_editor_positions() {
         c.finish();
     }
 }
+
+/// ADR 0470: the editor reads `effect e` and the effects of a dynamic call.
+#[test]
+fn effect_parameters_of_traits() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    let src = "trait Handler[effect e] { fn handle(self: Self) -> Int effects { Console | e } }
+struct App {}
+impl Handler[Clock] for App { fn handle(self: Self) -> Int effects { Console, Clock } { println(1)
+ 2 } }
+fn call(h: dyn Handler[Clock]) -> Int effects { Console, Clock } { h.handle() }
+fn main() effects { Console, Clock } { let n = call(App {})
+ println(n) }
+";
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let def = c.query("definition", src, "handle() }");
+    assert_eq!(def["range"]["start"], pos(src, "handle(self"), "{def}");
+    let hover = c.query("hover", src, "h: dyn");
+    assert_eq!(
+        hover["contents"]["value"], "h: dyn Handler[Clock]",
+        "{hover}"
+    );
+    let hover = c.query("hover", src, "Handler[effect");
+    let text = hover["contents"]["value"].as_str().unwrap();
+    assert!(text.contains("Handler[effect e]"), "{hover}");
+    let tokens = c.query("semanticTokens/full", src, "");
+    assert!(tokens["data"].as_array().unwrap().len() > 30, "{tokens}");
+    c.change(
+        2,
+        &src.replace(
+            "-> Int effects { Console, Clock } { h.",
+            "-> Int effects { Console } { h.",
+        ),
+    );
+    let report = c.report(2);
+    assert_eq!(report["diagnostics"][0]["code"], "SHK-E001", "{report}");
+    c.finish();
+}

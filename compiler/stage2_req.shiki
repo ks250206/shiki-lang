@@ -293,6 +293,9 @@ pub(pkg) fn lexical_input(source: String, lexed: lexer.Lexed) -> String {
     if w == "local" && i + 3 < n && words[i + 1] == "once" && kinds[i + 2] == lexer.Kind.Ident && words[i + 3] == ":" {
       return "local once callback"
     }
+    if w == "effect" && i > 0 && i + 1 < n && (words[i - 1] == "[" || words[i - 1] == ",") && kinds[i + 1] == lexer.Kind.Ident {
+      return "effect parameter"
+    }
     if w == "effect" && i + 1 < n {
       let next = words.get(i + 2).unwrap_or("")
       // `effect group() -> Int` is an operation with an invalid name.
@@ -1178,6 +1181,9 @@ pub fn program_reason(p: Program) -> String {
     }
   }
   for tr in p.traits {
+    if tr.generics.iter().any(fn(g: TypeParam) { g.row }) {
+      return "effect parameter"
+    }
     let outer = const_param_names(tr.generics)
     if has_bounds(tr.generics) {
       return "bounded trait type parameter"
@@ -2058,6 +2064,7 @@ fn trait_forms_of_adr_0393_need_stage_2() {
   for special in ["impl Tag for Box[Int]", "impl[T] Tag for Box[Array[T]]", "impl[A, B] Tag for Pair[B, A]", "impl[A] Tag for Pair[A, A]", "impl[A] Tag for Pair[A, Int]", "impl Tag for (Int, Int)", "impl Tag for Array[Int]"] {
     assert of(head + special + body) == both("specialized trait impl")
   }
+  assert of("trait Handler[effect e] { fn run(self: Self) effects { e } }") == both("effect parameter")
   assert of("trait P[T: Eq] { fn p(self: Self) -> T }") == both("bounded trait type parameter")
   assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U: Eq](self: Self, u: U) -> U }") == both("bounded trait method type parameter")
   assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U](self: Self, u: U) -> U { u } }") == both("")
