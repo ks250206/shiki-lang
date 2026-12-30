@@ -415,7 +415,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning,
   let structured = if tuning.structured && g.reducible && f.blocks.len() <= 128 { Some(g) } else { None }
   let mut webs: Map[Int, Int] = Map.new()
   if tuning.growth && loops {
-    let growth = wasm_opt.growth_with_calls(f, g, transfers, Set.new(), Map.new(), false)
+    let growth = wasm_opt.growth_with_calls(f, g, transfers, Set.new(), Map.new(), false, false)
     for x in growth.webs {
       let w = growth.webs.get(x).unwrap()
       if let ir.Ty.Array(_) = growth.types[w] { webs = webs.insert(x, w) }
