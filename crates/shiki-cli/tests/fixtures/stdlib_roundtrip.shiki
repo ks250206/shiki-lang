@@ -1,0 +1,143 @@
+import std.cache
+import std.cron
+import std.serde
+import std.template
+import std.time
+import std.vector
+import std.xml
+
+fn next(expr: String, start: String, zone: String, expected: String) -> Result[Unit, String] {
+  let t = time.parse(start)?
+  assert cron.parse(expr)?.next_after(t, zone, 1)? == Some(time.parse(expected)?)
+  Ok(())
+}
+
+fn transitions() -> Result[Unit, String] {
+  let chatham = "Pacific/Chatham"
+  next("50 3 27 9 *", "2026-09-26T13:00:00Z", chatham, "2026-09-26T14:05:00Z")?
+  next("50 2 5 4 *", "2026-04-04T13:05:00Z", chatham, "2026-04-04T14:05:00Z")?
+  // A longer jump and a transition in the final partial hour of the horizon.
+  next("50 3 27 9 *", "2026-09-25T14:05:00Z", chatham, "2026-09-26T14:05:00Z")?
+  let st = "America/St_Johns"
+  next("2 1 14 3 *", "2010-03-14T03:29:00Z", st, "2010-03-14T03:32:00Z")?
+  next("2 23 6 11 *", "2010-11-07T01:32:00Z", st, "2010-11-07T02:32:00Z")?
+  let ny = "America/New_York"
+  next("0 3 * * *", "2026-03-08T05:01:00Z", ny, "2026-03-08T07:00:00Z")?
+  next("30 1 * * *", "2026-11-01T05:30:00Z", ny, "2026-11-01T06:30:00Z")
+}
+
+fn retrieval() -> Result[Unit, String] {
+  let cfg = vector.HnswConfig { m: 2, ef_construction: 4, ef_search: 2, seed: 17 }
+  let mut ids: Array[String] = []
+  let mut vs: Array[Array[F64]] = []
+  for i in 0..<20 {
+    ids = ids.push(i.to_string())
+    vs = vs.push([(i % 3).to_f64(), (i % 4).to_f64()])
+  }
+  let ix = vector.hnsw(2, vector.L2, cfg)?.add_batch(ids, vs)?
+  // The original stable distance heaps yield this exact graph and tie order.
+  let saved = ix.to_json()?
+  assert saved.contains("\"links\":[[12,4,9,1],[12,4],[18,3]")
+  let hits = ix.search([1.0, 1.0], 4)?
+  assert hits.iter().map(fn(h: vector.SearchHit) { h.id }).collect() == ["1", "13", "16", "4"]
+  let larger = ix.add("more", [0.0, 0.0])?
+  assert larger.len() == 21 && ix.to_json()? == saved
+  assert vector.texts(vector.chunk_chars("🍁a𠮟", 1, 0)?) == ["🍁", "a", "𠮟"]
+  let t = "🍁a𠮟日。 café"
+  let chunks = vector.chunk_chars(t, 4, 1)?
+  assert chunks[1].start == 3 && chunks[1].end == 7 && chunks[1].text == "日。 c"
+  assert vector.texts(vector.chunk_separator(t, "。", 5, 0)?) == ["🍁a𠮟日", "café"]
+  assert vector.texts(vector.chunk_words(t, 1, 0)?) == ["🍁a𠮟日。", "café"]
+  assert vector.texts(vector.sentences(t)?) == ["🍁a𠮟日。", "café"]
+  let short = vector.sentences("a。🍁!".repeat(513))?
+  assert short.len() == 1026 && short[1025].text == "🍁!" && short[1025].start == 2050
+  assert vector.tokenize("AB𠮟日あ！東京z", vector.Bigram) == ["ab", "𠮟", "𠮟日", "日", "日あ", "あ", "東", "東京", "京", "z"]
+  assert vector.tokenize("《CAFÉ》", vector.Whitespace) == ["café"]
+  Ok(())
+}
+
+fn cache_and_template() -> Result[Unit, String] {
+  let ctx = serde.parse_json("{\"x\":\"<&\"}")?
+  assert template.render_html("🍁é{{ x }}𠮟{% if x %}日本{% endif %}!", ctx)? == "🍁é&lt;&amp;𠮟日本!"
+  assert template.render_text("é{{x}}".repeat(1024), ctx)? == "é<&".repeat(1024)
+  let nested = serde.parse_json("{\"x\":\"a\",\"items\":[1,2]}")?
+  assert template.render_text("{{x}}{% for x in items %}{{x}}{{x}}{% endfor %}{{x}}", nested)? == "a1122a"
+  let a = cache.ttl_cache[Int](2)?.put("a", 1, 10, 0)?.put("b", 2, 10, 0)?
+  let (hit, b) = a.get("a", 1)
+  assert hit == Some(1) && b.keys(1) == ["b", "a"]
+  assert b.get("a", 1).1 == b && b.get("missing", 1).1 == b
+  let c = b.put("c", 3, 30, 1)?
+  assert c.prune(10).keys(10) == ["c"] && c.remove("c").keys(1) == ["a"]
+  assert a.keys(1) == ["a", "b"] && b.keys(1) == ["b", "a"]
+  assert a.put("b", 4, 20, 1)?.prune(10).peek("b", 10) == Some(4)
+  Ok(())
+}
+
+fn lossless() -> Result[Unit, String] {
+  let src = "<?xml version=\"1.0\"?>\n<!--前--><?p?><根 a=\"&amp;\">A&amp;<!--内--><?q α?><b><![CDATA[1 < 2 &amp;]]></b>尾</根><?end?><!--後-->\n"
+  let doc = xml.parse_lossless(src)?
+  assert doc.to_string()? == src
+  assert doc.prolog[0] == xml.Declaration("version=\"1.0\"")
+  assert doc.prolog[2] == xml.Comment("前") && doc.epilog[0] == xml.ProcessingInstruction("end", "")
+  assert doc.root.children[0] == xml.LosslessText("A&")
+  assert doc.root.children[2] == xml.ProcessingInstruction("q", "α")
+  match doc.root.children[3] {
+    xml.LosslessEl(child) => {
+      assert child.children == [xml.Cdata("1 < 2 &amp;")]
+    },
+    _ => {
+      assert false
+    },
+  }
+  let old = xml.parse(src)?
+  assert old.children.len() == 3
+  match old.children[0] {
+    xml.Text(body) => {
+      assert body == "A&"
+    },
+    xml.El(_) => {
+      assert false
+    },
+  }
+  let shallow = xml.ParseOptions { max_bytes: 12, max_depth: 1 }
+  assert xml.parse_lossless_with("<r><x/></r>", shallow).is_ok()
+  assert xml.parse_lossless_with("<r>根根</r>", shallow) == Err("XML input exceeds 12 bytes")
+  let opts = xml.ParseOptions { max_bytes: 65536, max_depth: 1 }
+  assert xml.parse_lossless_with("<r><a><b/></a></r>", opts) == Err("XML nesting depth exceeded")
+  let deep = "<r>".repeat(256) + "<leaf/>" + "</r>".repeat(256)
+  let upper = xml.ParseOptions { max_bytes: 65536, max_depth: 256 }
+  assert xml.parse_lossless_with(deep, upper)?.to_string()? == deep
+  let wide = "<r>" + "<x/>".repeat(1023) + "<!--c--><![CDATA[]]><?p?></r>"
+  assert xml.parse_lossless_with(wide, opts)?.to_string()? == wide
+  let decl = "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><r/>"
+  assert xml.parse_lossless(decl)?.to_string()? == decl
+  let misc = "<!--x--><?p?>".repeat(525)
+  let sides = misc + "<r/>" + misc
+  assert xml.parse_lossless(sides)?.to_string()? == sides
+  for bad in ["<?xml bad?><r/>", "<?XmL version='1.0'?><r/>", "<r><!--\u{1}--></r>", "<!--a--b--><r/>", "<r><!--a---></r>", "<r/><!--", "<?p<r/>", "<r><??></r>", "<r><?p!?></r>", "<r><![CDATA[x</r>", "<r/>text", "<r><?XML bad?></r>"] {
+    assert xml.parse_lossless(bad).is_err()
+  }
+  let empty = xml.LosslessElement { name: "r", attrs: [], children: [] }
+  for bad_pi in [xml.ProcessingInstruction("xml", "version='1.0'"), xml.ProcessingInstruction("Xml", "x")] {
+    let invalid = xml.LosslessDocument { prolog: [bad_pi], root: empty, epilog: [] }
+    assert invalid.to_string().is_err()
+  }
+  let invalid_name = xml.LosslessElement { name: "x y", attrs: [], children: [] }
+  let invalid = xml.LosslessDocument { prolog: [], root: invalid_name, epilog: [] }
+  assert invalid.to_string().is_err()
+  for node in [xml.Comment("\u{1}"), xml.Cdata("\u{1}"), xml.Cdata("\u{FFFF}"), xml.Declaration("version='1.0'"), xml.Comment("x-"), xml.Comment("a--b"), xml.ProcessingInstruction("p", "?>"), xml.ProcessingInstruction("1", ""), xml.Cdata("x]]>y")] {
+    let el = xml.LosslessElement { name: "r", attrs: [], children: [node] }
+    let bad = xml.LosslessDocument { prolog: [], root: el, epilog: [] }
+    assert bad.to_string().is_err()
+  }
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  transitions()?
+  retrieval()?
+  cache_and_template()?
+  lossless()?
+  println("ok")
+  Ok(())
+}

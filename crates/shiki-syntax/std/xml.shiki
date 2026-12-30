@@ -23,6 +23,29 @@ pub enum Node {
   Text(String),
 }
 
+// Separate node type so exhaustive matches on Node remain valid. Outside
+// the root only whitespace, comments and processing instructions are legal.
+pub struct LosslessDocument {
+  pub prolog: Array[LosslessNode],
+  pub root: LosslessElement,
+  pub epilog: Array[LosslessNode],
+}
+
+pub struct LosslessElement {
+  pub name: String,
+  pub attrs: Array[(String, String)],
+  pub children: Array[LosslessNode],
+}
+
+pub enum LosslessNode {
+  LosslessEl(LosslessElement),
+  LosslessText(String),
+  Comment(String),
+  Declaration(String),
+  ProcessingInstruction(String, String),
+  Cdata(String),
+}
+
 // Only short ASCII spans use scalar-indexed substring. The parser and
 // the entity decoder otherwise slice UTF-8 at ASCII delimiters.
 struct Source {
@@ -324,6 +347,182 @@ fn collect_xml(el: Element, acc: Deque[String]) -> Deque[String] {
   out.push_back("</").push_back(tag).push_back(">")
 }
 
+// Strings already contain valid Unicode scalars. XML 1.0 also excludes
+// most C0 controls and U+FFFE/U+FFFF. Scan bytes without an iterator.
+fn check_xml_chars(data: Array[Int]) -> Result[Unit, String] {
+  for i in 0..<data.len() {
+    let b = data[i]
+    if (b < 32 && b != 9 && b != 10 && b != 13) ||
+      (b == 239 && data[i + 1] == 191 && data[i + 2] >= 190) {
+        return Err("invalid XML character")
+      }
+  }
+  Ok(())
+}
+
+fn check_name(name: String) -> Result[Unit, String] {
+  let src = scan(name)
+  let (_, end) = parse_name(src, 0)?
+  if end != src.data.len() {
+    return Err("invalid XML name")
+  }
+  Ok(())
+}
+
+fn check_pi(target: String, data: String) -> Result[Unit, String] {
+  if target.to_lower() == "xml" {
+    return Err("reserved XML processing instruction target")
+  }
+  if data.contains("?>") {
+    return Err("XML processing instruction cannot contain '?>'")
+  }
+  Ok(())
+}
+
+// A declaration is not a PI. Reuse the attribute scanner for its ordered
+// pseudo-attributes, retaining their original quotes and spacing.
+fn check_declaration(data: String) -> Result[Unit, String] {
+  if data.contains("&") || data.contains("?>") {
+    return Err("invalid XML declaration")
+  }
+  let src = scan("<xml " + data + "/>")
+  let (_, attrs, closed, end) = parse_start_tag(src, 0, 0)?
+  if !closed || end != src.data.len() || attrs.is_empty() || attrs[0] != ("version", "1.0") {
+    return Err("expected XML 1.0 declaration")
+  }
+  let mut i = 1
+  if i < attrs.len() && attrs[i].0 == "encoding" {
+    let enc = utf8_data(attrs[i].1)
+    if enc.is_empty() {
+      return Err("empty XML encoding")
+    }
+    for j in 0..<enc.len() {
+      let b = enc[j]
+      if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+      if j == 0 || !((b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95) {
+        return Err("invalid XML encoding")
+      }
+    }
+    i += 1
+  }
+  if i < attrs.len() && attrs[i].0 == "standalone" && (attrs[i].1 == "yes" || attrs[i].1 == "no") {
+    i += 1
+  }
+  if i != attrs.len() {
+    return Err("invalid XML declaration")
+  }
+  Ok(())
+}
+
+fn collect_lossless(nodes: Array[LosslessNode], outside: Bool, prolog: Bool) -> Result[String, String] {
+  let mut out: Array[String] = []
+  let mut blocks: Array[String] = []
+  let mut first = prolog
+  // Keep the traversal on an explicit stack for WASI at depth 256. Join
+  // bounded blocks directly to avoid capturing an iterator per document.
+  let mut parents: Array[(Array[LosslessNode], Int, String)] = []
+  let mut depth = 0
+  let mut siblings = nodes
+  let mut i = 0
+  loop {
+    if out.len() >= 1024 {
+      blocks = blocks.push(out.join(""))
+      out = []
+    }
+    if i == siblings.len() {
+      if depth == 0 { break }
+      depth -= 1
+      let (outer, next, tag) = parents[depth]
+      out = out.push("</").push(tag).push(">")
+      siblings = outer
+      i = next
+      continue
+    }
+    let node = siblings[i]
+    i += 1
+    match node {
+      LosslessEl(el) => {
+        if outside {
+          return Err("unexpected element outside XML root")
+        }
+        let tag = el.name
+        check_name(tag)?
+        check_attributes(el.attrs)?
+        out = out.push("<").push(tag)
+        for pair in el.attrs {
+          check_name(pair.0)?
+          check_xml_chars(utf8_data(pair.1))?
+          out = out.push(" ").push(pair.0).push("=\"").push(escape(pair.1)).push("\"")
+        }
+        if el.children.is_empty() {
+          out = out.push("/>")
+        } else {
+          out = out.push(">")
+          let parent = (siblings, i, tag)
+          if depth == parents.len() { parents = parents.push(parent) } else { parents[depth] = parent }
+          depth += 1
+          siblings = el.children
+          i = 0
+        }
+      }
+      LosslessText(t) => {
+        let data = utf8_data(t)
+        check_xml_chars(data)?
+        if outside && skip_ws(data, 0) != t.byte_len() {
+          return Err("unexpected text outside XML root")
+        }
+        out = out.push(escape(t))
+      }
+      Comment(body) => {
+        check_xml_chars(utf8_data(body))?
+        if body.contains("--") || body.ends_with("-") {
+          return Err("invalid XML comment")
+        }
+        out = out.push("<!--").push(body).push("-->")
+      }
+      Declaration(data) => {
+        if !first {
+          return Err("misplaced XML declaration")
+        }
+        check_declaration(data)?
+        out = out.push("<?xml ").push(data).push("?>")
+      }
+      ProcessingInstruction(target, data) => {
+        check_name(target)?
+        check_pi(target, data)?
+        check_xml_chars(utf8_data(data))?
+        out = out.push("<?").push(target)
+        if !data.is_empty() { out = out.push(" ").push(data) }
+        out = out.push("?>")
+      }
+      Cdata(body) => {
+        if outside {
+          return Err("unexpected CDATA outside XML root")
+        }
+        check_xml_chars(utf8_data(body))?
+        if body.contains("]]>") {
+          return Err("XML CDATA cannot contain ']]>'")
+        }
+        out = out.push("<![CDATA[").push(body).push("]]>")
+      }
+    }
+    first = false
+  }
+  if blocks.is_empty() {
+    return Ok(out.join(""))
+  }
+  Ok(blocks.push(out.join("")).join(""))
+}
+
+impl LosslessDocument {
+  pub fn to_string(self: Self) -> Result[String, String] {
+    let before = collect_lossless(self.prolog, true, true)?
+    let body = collect_lossless([LosslessEl(self.root)], false, false)?
+    let after = collect_lossless(self.epilog, true, false)?
+    Ok(before + body + after)
+  }
+}
+
 // XML 1.0 (5th ed.) NameStartChar.
 fn is_name_start_char(c: Char) -> Bool {
   if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' {
@@ -450,7 +649,7 @@ fn parse_name(src: Source, pos: Int) -> Result[(String, Int), String] {
   Ok((span(src, pos, end), end))
 }
 
-fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Element, Int), String] {
+fn parse_start_tag(src: Source, start: Int, remaining_depth: Int) -> Result[(String, Array[(String, String)], Bool, Int), String] {
   if remaining_depth < 0 {
     return Err("XML nesting depth exceeded")
   }
@@ -510,6 +709,11 @@ fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Eleme
     attrs = attrs.push((aname, val))
     i += 1
   }
+  check_attributes(attrs)?
+  Ok((name, attrs, self_closing, i))
+}
+
+fn check_attributes(attrs: Array[(String, String)]) -> Result[Unit, String] {
   let na = attrs.len()
   if na > 1 {
     if na <= 8 {
@@ -531,6 +735,47 @@ fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Eleme
       }
     }
   }
+  Ok(())
+}
+
+fn parse_end_tag(src: Source, i: Int, name: String) -> Result[Int, String] {
+  let (close_name, after_close) = parse_name(src, i + 2)?
+  if close_name != name {
+    return Err("mismatched XML closing tag: expected </" + name + ">")
+  }
+  let end = skip_ws(src.data, after_close)
+  if end >= src.data.len() || src.data[end] != 62 {
+    return Err("expected '>' in closing tag")
+  }
+  Ok(end + 1)
+}
+
+fn parse_content(src: Source, start: Int, cdata: Bool) -> Result[(String, Int), String] {
+  let cs = src.data
+  let n = cs.len()
+  if cdata {
+    let body = start + 9
+    let mut j = body
+    while j + 2 < n && !(cs[j] == 93 && cs[j + 1] == 93 && cs[j + 2] == 62) { j += 1 }
+    if j + 2 >= n {
+      return Err("unterminated XML CDATA section")
+    }
+    return Ok((span(src, body, j), j + 3))
+  }
+  let mut i = start
+  while i < n && cs[i] != 60 { i += 1 }
+  let raw = span(src, start, i)
+  if raw.contains("]]>") {
+    return Err("']]>' is not allowed in XML character data")
+  }
+  Ok((decode_references(raw, true)?, i))
+}
+
+fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Element, Int), String] {
+  let (name, attrs, self_closing, after) = parse_start_tag(src, start, remaining_depth)?
+  let cs = src.data
+  let n = cs.len()
+  let mut i = after
   if self_closing {
     return Ok((Element { name: name, attrs: attrs, children: [] }, i))
   }
@@ -542,45 +787,25 @@ fn parse_element(src: Source, start: Int, remaining_depth: Int) -> Result[(Eleme
       return Err("unclosed XML element: " + name)
     }
     if is_close_tag(cs, i) {
-      let (close_name, after_close) = parse_name(src, i + 2)?
-      if close_name != name {
-        return Err("mismatched XML closing tag: expected </" + name + ">")
-      }
-      let end = skip_ws(cs, after_close)
-      if end >= n || cs[end] != 62 {
-        return Err("expected '>' in closing tag")
-      }
+      let end = parse_end_tag(src, i, name)?
       if !blocks.is_empty() {
         children = blocks.push(children).flatten()
       }
-      return Ok((Element { name: name, attrs: attrs, children: children }, end + 1))
+      return Ok((Element { name: name, attrs: attrs, children: children }, end))
     }
     if is_comment_start(cs, i) || is_pi_start(cs, i) {
       i = skip_comment_or_pi(cs, i)?
       continue
     }
-    let node = if is_cdata_start(cs, i) {
-      let body = i + 9
-      let mut j = body
-      while j + 2 < n && !(cs[j] == 93 && cs[j + 1] == 93 && cs[j + 2] == 62) { j += 1 }
-      if j + 2 >= n {
-        return Err("unterminated XML CDATA section")
-      }
-      // CDATA content is literal: no entity decoding.
-      i = j + 3
-      Text(span(src, body, j))
-    } else if cs[i] == 60 {
+    let cdata = is_cdata_start(cs, i)
+    let node = if cs[i] == 60 && !cdata {
       let (child, next) = parse_element(src, i, remaining_depth - 1)?
       i = next
       El(child)
     } else {
-      let text_start = i
-      while i < n && cs[i] != 60 { i += 1 }
-      let raw = span(src, text_start, i)
-      if raw.contains("]]>") {
-        return Err("']]>' is not allowed in XML character data")
-      }
-      Text(decode_references(raw, true)?)
+      let (body, next) = parse_content(src, i, cdata)?
+      i = next
+      Text(body)
     }
     if children.len() == 1024 {
       blocks = blocks.push(children)
@@ -595,13 +820,7 @@ pub fn parse(text: String) -> Result[Element, String] {
 }
 
 pub fn parse_with(text: String, opts: ParseOptions) -> Result[Element, String] {
-  if text.byte_len() > opts.max_bytes {
-    if opts.max_bytes == 262144 {
-      return Err("XML input exceeds 256 KiB")
-    }
-    return Err("XML input exceeds " + opts.max_bytes.to_string() + " bytes")
-  }
-  let src = scan(text)
+  let src = checked_source(text, opts)?
   let cs = src.data
   let start = skip_misc(cs, 0)?
   let (root, after) = parse_element(src, start, opts.max_depth)?
@@ -610,4 +829,112 @@ pub fn parse_with(text: String, opts: ParseOptions) -> Result[Element, String] {
     return Err("trailing content after root XML element")
   }
   Ok(root)
+}
+
+fn checked_source(text: String, opts: ParseOptions) -> Result[Source, String] {
+  if text.byte_len() > opts.max_bytes {
+    if opts.max_bytes == 262144 {
+      return Err("XML input exceeds 256 KiB")
+    }
+    return Err("XML input exceeds " + opts.max_bytes.to_string() + " bytes")
+  }
+  Ok(scan(text))
+}
+
+fn parse_misc_node(src: Source, start: Int) -> Result[(LosslessNode, Int), String] {
+  let end = skip_comment_or_pi(src.data, start)?
+  if is_comment_start(src.data, start) {
+    return Ok((Comment(span(src, start + 4, end - 3)), end))
+  }
+  let (target, after) = parse_name(src, start + 2)?
+  if after < end - 2 && skip_ws(src.data, after) == after {
+    return Err("expected whitespace after XML processing instruction target")
+  }
+  let data = if after == end - 2 { "" } else { span(src, after + 1, end - 2) }
+  if start == 0 && target == "xml" {
+    check_declaration(data)?
+    return Ok((Declaration(data), end))
+  }
+  check_pi(target, data)?
+  Ok((ProcessingInstruction(target, data), end))
+}
+
+// Preserve whitespace as well as comments and PIs on each side of the root.
+fn parse_misc_nodes(src: Source, start: Int) -> Result[(Array[LosslessNode], Int), String] {
+  let cs = src.data
+  let mut i = start
+  let mut blocks: Array[Array[LosslessNode]] = []
+  let mut nodes: Array[LosslessNode] = []
+  while i < cs.len() {
+    if nodes.len() >= 1024 {
+      blocks = blocks.push(nodes)
+      nodes = []
+    }
+    let after = skip_ws(cs, i)
+    if after > i {
+      nodes = nodes.push(LosslessText(span(src, i, after)))
+      i = after
+    }
+    if !is_comment_start(cs, i) && !is_pi_start(cs, i) { break }
+    let (node, next) = parse_misc_node(src, i)?
+    nodes = nodes.push(node)
+    i = next
+  }
+  if !blocks.is_empty() { nodes = blocks.push(nodes).flatten() }
+  Ok((nodes, i))
+}
+
+// Keep one recursive frame per element to support depth 256 on WASI.
+fn parse_lossless_element(src: Source, start: Int, depth: Int) -> Result[(LosslessElement, Int), String] {
+  let (name, attrs, closed, after) = parse_start_tag(src, start, depth)?
+  if closed {
+    return Ok((LosslessElement { name: name, attrs: attrs, children: [] }, after))
+  }
+  let cs = src.data
+  let mut i = after
+  let mut blocks: Array[Array[LosslessNode]] = []
+  let mut nodes: Array[LosslessNode] = []
+  while i < cs.len() && !is_close_tag(cs, i) {
+    let node = if is_comment_start(cs, i) || is_pi_start(cs, i) {
+      let (misc, next) = parse_misc_node(src, i)?
+      i = next
+      misc
+    } else if cs[i] != 60 || is_cdata_start(cs, i) {
+      let cdata = cs[i] == 60
+      let (body, next) = parse_content(src, i, cdata)?
+      i = next
+      if cdata { Cdata(body) } else { LosslessText(body) }
+    } else {
+      let (child, next) = parse_lossless_element(src, i, depth - 1)?
+      i = next
+      LosslessEl(child)
+    }
+    if nodes.len() == 1024 {
+      blocks = blocks.push(nodes)
+      nodes = []
+    }
+    nodes = nodes.push(node)
+  }
+  if i == cs.len() {
+    return Err("unclosed XML element: " + name)
+  }
+  let end = parse_end_tag(src, i, name)?
+  if !blocks.is_empty() { nodes = blocks.push(nodes).flatten() }
+  Ok((LosslessElement { name: name, attrs: attrs, children: nodes }, end))
+}
+
+pub fn parse_lossless(text: String) -> Result[LosslessDocument, String] {
+  parse_lossless_with(text, default_parse_options())
+}
+
+pub fn parse_lossless_with(text: String, opts: ParseOptions) -> Result[LosslessDocument, String] {
+  let src = checked_source(text, opts)?
+  check_xml_chars(src.data)?
+  let (prolog, start) = parse_misc_nodes(src, 0)?
+  let (root, after) = parse_lossless_element(src, start, opts.max_depth)?
+  let (epilog, end) = parse_misc_nodes(src, after)?
+  if end != src.data.len() {
+    return Err("trailing content after root XML element")
+  }
+  Ok(LosslessDocument { prolog: prolog, root: root, epilog: epilog })
 }

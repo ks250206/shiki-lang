@@ -177,6 +177,31 @@ fn main() {
 }
 
 #[test]
+fn hnsw_sparse_visits_survive_collisions_and_growth() {
+    // Stride 128 collides in the initial table. A cycle visits every row,
+    // crossing multiple growth thresholds before returning to the entry.
+    let n = 1025;
+    let doc = json!({
+        "format": "shiki-vector", "version": 1, "kind": "hnsw", "metric": "l2",
+        "dim": 1, "m": 4, "ef_construction": 8, "ef_search": n,
+        "seed": 1, "state": 1, "entry": 0, "top": 0,
+        "ids": (0..n).map(|i| i.to_string()).collect::<Vec<_>>(),
+        "vectors": vec![1.0; n], "levels": vec![0; n], "deleted": vec![false; n],
+        "links": (0..n).map(|i| [(i + 128) % n]).collect::<Vec<_>>(),
+    });
+    verify(&format!(
+        r#"import std.vector
+fn main() {{
+  let ix = vector.hnsw_from_json({:?}).unwrap()
+  let hits = ix.search([1.0], 1025).unwrap()
+  assert hits.len() == 1025 && hits[0].id == "0"
+  for i in 1..<hits.len() {{ assert hits[i - 1].id < hits[i].id }}
+}}"#,
+        doc.to_string()
+    ));
+}
+
+#[test]
 fn hnsw_matches_exact_search_with_high_recall_and_is_reproducible() {
     verify(
         r#"

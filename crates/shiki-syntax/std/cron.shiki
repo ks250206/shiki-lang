@@ -120,16 +120,9 @@ pub fn parse(expr: String) -> Result[CronExpr, String] {
   CronExpr.try_from(minutes, hours, days, months, weekdays, fields[2] == "*", fields[4] == "*")
 }
 
-// Calendar distances are exact in UTC. Elsewhere, probe up to one day
-// ahead for a change of offset. Across a transition keep the original
-// hour-boundary scan so folds, gaps and fractional-hour shifts are seen.
-// For long month jumps leave two days for any net change of UTC offset.
-fn zone_step(cand: time.Timestamp, zone: String, p: time.DateTimeParts, step: Int, remaining: Int) -> Result[Int, String] {
-  let hour_step = 60 - p.minute
-  if zone == "UTC" || step <= hour_step || remaining <= hour_step {
-    return Ok(step)
-  }
-  let probe = step.min(1440).min(remaining - 1)
+// Compare local calendar time with the expected advance (at most one
+// day). Checking the date too catches changes of a whole day.
+fn offset_changed(cand: time.Timestamp, zone: String, p: time.DateTimeParts, probe: Int) -> Result[Bool, String] {
   let later = time.from_millis(cand.millis + probe * 60000)?
   let q = time.parts_in_zone(later, zone)?
   let expected = p.hour * 60 + p.minute + probe
@@ -137,9 +130,24 @@ fn zone_step(cand: time.Timestamp, zone: String, p: time.DateTimeParts, step: In
   if expected >= 1440 {
     day = if day == time.days_in_month(p.year, p.month)? { 1 } else { day + 1 }
   }
-  if q.day != day || q.hour * 60 + q.minute != expected % 1440 || q.second != p.second {
+  Ok(q.day != day || q.hour * 60 + q.minute != expected % 1440 || q.second != p.second)
+}
+
+fn zone_step(cand: time.Timestamp, zone: String, p: time.DateTimeParts, step: Int, remaining: Int) -> Result[Int, String] {
+  if zone == "UTC" || step == 1 || remaining == 1 {
+    return Ok(step)
+  }
+  let probe = step.min(1440).min(remaining - 1)
+  if offset_changed(cand, zone, p, probe)? {
+    // A fold or gap can start partway through the hour (e.g. Chatham
+    // at :45). Only skip to the next hour if that interval is safe too.
+    let hour_step = 60 - p.minute
+    if probe <= hour_step || offset_changed(cand, zone, p, hour_step)? {
+      return Ok(1)
+    }
     return Ok(hour_step)
   }
+  // Leave two days for any net change of offset on long calendar jumps.
   if step <= 1440 { Ok(step) } else { Ok((step - 2880).max(1440)) }
 }
 

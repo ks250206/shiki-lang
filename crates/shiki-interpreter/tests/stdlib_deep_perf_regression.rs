@@ -1211,6 +1211,13 @@ fn main() {
   check_next("30 1 * * *", "2026-11-01T04:01:00Z", ny, 1, "2026-11-01T05:30:00Z")
   check_next("30 1 * * *", "2026-11-01T05:30:00Z", ny, 1, "2026-11-01T06:30:00Z")
   check_next("0 0 2 11 *", "2026-10-01T00:00:00Z", ny, 35, "2026-11-02T05:00:00Z")
+  // The last day of a long calendar jump can contain a partial-hour gap.
+  let chatham = "Pacific/Chatham"
+  check_next("50 3 27 9 *", "2026-01-01T00:00:00Z", chatham, 300, "2026-09-26T14:05:00Z")
+  let until = time.parse("2026-09-25T14:04:00Z").unwrap()
+  assert cron.parse("50 3 27 9 *").unwrap().next_after(until, chatham, 1).unwrap() == None
+  // At 00:01 the clock folds back onto the previous calendar day.
+  check_next("2 23 6 11 *", "2010-11-07T02:29:00Z", "America/St_Johns", 366, "2010-11-07T02:32:00Z")
 }
 "#,
     );

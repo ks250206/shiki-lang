@@ -38,6 +38,10 @@ fn main() -> Result[Unit, String] effects { Console } {
   assert xml.parse_with("<根/>", opts)?.name == "根"
   assert xml.parse_with("<根/> ", opts) == Err("XML input exceeds 6 bytes")
   assert xml.parse("<r/>") == xml.parse_with("<r/>", xml.default_parse_options())
+  let rich = "<!--a--><r a=\"x\"><?p q?><![CDATA[<b>]]></r><?end?>"
+  for _ in 0..<80001 {
+    assert xml.parse_lossless(rich)?.to_string()? == rich
+  }
   let mut n = 0
   for _ in 0..<140000 {
     n += xml.escape("a<b").len()
