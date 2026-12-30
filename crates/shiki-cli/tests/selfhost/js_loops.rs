@@ -339,17 +339,23 @@ fn large_recursive_loop_uses_a_register_array_on_the_default_node_stack() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
+    // More than 64 values stay live across the loop and the recursive call, so
+    // register recycling cannot bring the frame under the local-variable limit.
+    let lets: String = (0..70).map(|i| format!("  let v{i} = n + {i}\n")).collect();
+    let sum = (0..70)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(" + ");
     let src = format!(
         "pub fn recurse(n: Int) -> Int {{
-  let mut x = 0
-  for i in 0..<1 {{
-    {}
+{lets}  let mut x = 0
+  for i in 0..<2 {{
+    x += n + i
   }}
-  if n == 0 {{ return x }}
-  recurse(n - 1) + x
+  if n == 0 {{ return x + {sum} }}
+  recurse(n - 1) + x + {sum}
 }}
-fn main() effects {{ Console }} {{ println(recurse(3)) }}",
-        "x += n + i\n    ".repeat(60)
+fn main() effects {{ Console }} {{ println(recurse(3)) }}"
     );
     let code = compare(tmp.path(), &src, None);
     let body = code.split_once("function $f0(").unwrap().1;
@@ -367,7 +373,8 @@ fn main() effects {{ Console }} {{ println(recurse(3)) }}",
             r#"
 import assert from 'node:assert/strict';
 import { recurse } from './loops.mjs';
-assert.equal(await recurse(1500n), 60n * 1500n * 1501n / 2n);
+// Each frame adds 2n + 1 from the loop and 70n + (0 + ... + 69) from the locals.
+assert.equal(await recurse(1500n), 72n * 1500n * 1501n / 2n + 1501n * (1n + 2415n));
 "#,
         ])
         .output()
@@ -588,7 +595,8 @@ fn main() effects { Console } {
 }"#,
         None,
     );
-    // Count full-size copies, excluding the small literal suffix buffers.
+    // Count full-size copies, excluding the small literal suffix buffers. A
+    // shared prefix is cloned once at its own length, then extended in place.
     let counted = r#"
 const sizes = [], buffer = coreBuffer, make = array;
 coreBuffer = a => { if (a.length >= 128) sizes.push(a.length); return buffer(a); };
@@ -607,7 +615,7 @@ assert.equal(work(8000n),32000n);
 assert.equal(logged(8000n),32004000n);
 assert.deepEqual(sizes, []);
 assert.equal(shared(20000n),60040n);
-assert.deepEqual(sizes, [20004, 20016]);"#,
+assert.deepEqual(sizes, [20000, 20000]);"#,
         ])
         .output()
         .unwrap();
