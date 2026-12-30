@@ -589,3 +589,134 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn ipv6_ascii_scans_preserve_diagnostics_and_mixed_forms() {
+    verify(
+        r#"
+import std.ip
+
+fn main() {
+  for addr in ["::", "::1", "f::", "1:2:3:4:5:6:7:0", "1:0:2:3:4:5:6:7", "1::2:0:0:3:4"] {
+    let parsed = ip.parse_v6(addr).unwrap()
+    assert parsed.to_string() == addr
+    assert ip.parse_v6(parsed.to_expanded_string()) == Ok(parsed)
+  }
+  assert ip.parse_v6("  ::FFFF:c000:0201 ").unwrap().to_string() == "::ffff:192.0.2.1"
+  assert ip.parse_v6("1:2:3:4:5:6:192.0.2.1").unwrap().to_string() == "1:2:3:4:5:6:c000:201"
+  assert ip.parse_v6("::ffff:01.2.3.4") == Err("leading zero in IPv4 octet: 01")
+  assert ip.parse_v6("z::1::2") == Err("multiple '::' compressions in IPv6 address")
+  assert ip.parse_v6("1:::2") == Err("invalid IPv6 hextet: ")
+  assert ip.parse_v6("1:2:3:4:5:6:7:8:") == Err("invalid IPv6 hextet: ")
+  assert ip.parse_v6("::a山bc") == Err("invalid hex digit in IPv6 hextet: a山bc")
+  assert ip.parse_v6("::a山bcd") == Err("invalid IPv6 hextet: a山bcd")
+  assert ip.parse_v6("1:2:3:4:5:6::192.0.2.1") == Err("too many hextets in compressed IPv6 address")
+}
+"#,
+    );
+}
+
+#[test]
+fn hex_colors_and_geohash_cover_the_full_alphabets() {
+    verify(
+        r###"
+import std.color
+import std.geo
+
+fn main() {
+  assert color.from_hex("Ab9").unwrap().to_hex() == "#aabb99"
+  assert color.Rgba.from_hex("#aB09").unwrap().to_hex() == "#aabb0099"
+  assert color.Rgba.from_hex("123456").unwrap().to_hex() == "#123456ff"
+  assert color.Rgba.from_hex("#0102fe00").unwrap().to_hex() == "#0102fe00"
+  assert color.from_hex("#山00") == Err("invalid hex digit in color")
+  assert color.from_hex("#山") == Err("expected #RGB or #RRGGBB hex color")
+  assert color.Rgba.from_hex("##abc") == Err("expected #RGB or #RRGGBB hex color")
+  assert color.Rgba.from_hex("#fffz") == Err("invalid hex digit in color")
+  assert color.viridis(0.125).unwrap() == color.rgb(0.2788, 0.1755, 0.4834).unwrap()
+  assert color.plasma(1.0).unwrap() == color.rgb(0.9400, 0.9752, 0.1313).unwrap()
+  assert color.inferno(-0.01) == Err("colormap parameter t must be in 0..=1")
+  assert color.cividis(F64.NAN) == Err("colormap parameter t must be in 0..=1")
+  assert color.coolwarm(1.01) == Err("colormap parameter t must be in 0..=1")
+  for digit in "0123456789bcdefghjkmnpqrstuvwxyz".chars() {
+    let hash = digit.to_string()
+    assert geo.from_geohash(hash).unwrap().center.to_geohash(1) == Ok(hash)
+  }
+}
+"###,
+    );
+}
+
+#[test]
+fn modbus_crc_matches_bit_recurrence_for_every_byte_and_prefix() {
+    verify(
+        r#"
+import std.modbus
+
+fn step(initial: Int, byte: Int) -> Int {
+  let mut crc = initial ^ byte
+  for _ in 0..<8 {
+    crc = if (crc & 1) == 1 { (crc >> 1) ^ 40961 } else { crc >> 1 }
+  }
+  crc
+}
+
+fn main() {
+  assert modbus.crc16([]) == Ok(65535)
+  let mut frame: Array[Int] = []
+  let mut crc = 65535
+  for byte in 0..<256 {
+    assert modbus.crc16([byte]) == Ok(step(65535, byte))
+    frame = frame.push(byte)
+    crc = step(crc, byte)
+    assert modbus.crc16(frame) == Ok(crc)
+  }
+  assert modbus.verify_crc16(frame.push(crc & 255).push(crc >> 8)) == Ok(true)
+  assert modbus.verify_crc16(frame.push(crc & 255).push((crc >> 8) ^ 1)) == Ok(false)
+  assert modbus.crc16([256]) == Err("byte outside 0..255")
+}
+"#,
+    );
+}
+
+#[test]
+fn scalar_recurrences_match_legendre_history_and_reject_invalid_inputs() {
+    verify(
+        r#"
+import std.special
+
+fn main() {
+  let r = special.wofz(Complex(10.0, -0.0)).real()
+  assert r == 0.0 && 1.0 / r > 0.0
+  // The continued fraction starts strictly above |z| = 8.
+  let below = special.wofz(Complex(7.999999999999999, 0.0))
+  let at = special.wofz(Complex(8.0, 0.0))
+  let above = special.wofz(Complex(8.000000000000002, 0.0))
+  assert below.real().to_bits() == 4350477240039899136
+  assert at.real().to_bits() == 4350477240039899136
+  assert above.real().to_bits() == 0
+  assert below.imag() > at.imag() && at.imag() > above.imag()
+  let w = special.wofz(Complex(8.01, 0.5))
+  assert (w - Complex(0.004485255683265784, 0.0707110301884078)).abs() < 1e-15
+  assert (special.erfcx(4.5) - 0.1224848042738414).abs() < 1e-15
+  assert (special.bessel_j0(4.5) + 0.3205425089851216).abs() < 1e-15
+  assert (special.bessel_k0(17.0).unwrap() - 1.2494664026317733e-8).abs() < 1e-21
+  let xs = [0.0, 1.0, 4.5, 17.0]
+  let ys = special.voigt_profile_array(xs, 0.5, 0.125).unwrap()
+  for i in 0..<xs.len() { assert special.voigt_profile(xs[i], 0.5, 0.125) == Ok(ys[i]) }
+  assert special.voigt_profile_array([], 0.0, 0.0).unwrap().is_empty()
+  assert special.voigt_profile_array([1.0, F64.NAN], 0.5, 0.125) == Err("invalid Voigt parameters")
+  for x in [-1.0, -0.125, 0.0, 0.75, 1.0] {
+    let all = special.legendre_p_all(15, x).unwrap()
+    for i in 0..<16 { assert special.legendre_p(i, x) == Ok(all[i]) }
+  }
+  assert special.chebyshev_t(0, 0.25) == Ok(1.0)
+  assert special.chebyshev_u(1, 0.25) == Ok(0.5)
+  assert special.hermite_h(3, 1.0) == Ok(-4.0)
+  assert special.assoc_laguerre_l(2, 1.0, 1.0) == Ok(0.5)
+  assert special.legendre_p(-1, 1.0) == Err("invalid polynomial degree or argument")
+  assert special.legendre_p_all(0, F64.NAN) == Err("invalid polynomial degree or argument")
+  assert special.assoc_laguerre_l(0, F64.INFINITY, 0.0).is_err()
+}
+"#,
+    );
+}

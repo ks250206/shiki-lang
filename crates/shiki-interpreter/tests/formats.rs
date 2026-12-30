@@ -775,6 +775,16 @@ fn msgpack_uses_minimal_forms_and_enforces_limits() {
     assert mp.encode(c.0)? == c.1
     assert mp.decode(c.1)? == c.0
   }
+  assert mp.encode(mp.Str("山".repeat(11)))?.take(2) == [217, 33]
+  let a = mp.Str("色".repeat(10) + "ab")
+  let b = mp.Str("π".repeat(250))
+  let strings = mp.List([mp.Str("x".repeat(31)), a, b, b, mp.Str(""), b, mp.Str("π".repeat(249) + "ab"), a])
+  assert mp.decode(mp.encode(strings)?)? == strings
+  assert mp.encode(mp.Bin(Array.filled(256, 1)))?.take(3) == [197, 1, 0]
+  assert mp.encode(mp.Ext(-1, Array.filled(256, 0)))?.take(4) == [200, 1, 0, 255]
+  assert mp.encode(mp.Dict(Array.filled(16, (mp.Nil, mp.Bool(true)))))?.take(3) == [222, 0, 16]
+  assert mp.encode(mp.Ext(128, [-1])) == Err("MessagePack ext type outside -128..127")
+  assert mp.encode(mp.List([mp.Int(0), mp.Bin([256])])) == Err("byte outside 0..255")
   let long = "x".repeat(40)
   assert mp.encode(mp.Str(long))?.take(2) == [217, 40]
   assert mp.encode(mp.Str("y".repeat(300)))?.take(3) == [218, 1, 44]
