@@ -469,7 +469,23 @@ fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, Strin
   array(output, shape)
 }
 
-pub fn sum(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Sum) }
+pub fn sum(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] {
+  if axis.is_some() || !contiguous(a) {
+    return reduce(a, axis, Sum)
+  }
+  // Walk the view in logical order without materializing an offset slice.
+  let data = a.storage
+  let start = a.offset
+  let mut total = 0.0
+  for i in 0..<a.size {
+    let x = data[start + i]
+    if !x.is_finite() {
+      return Err("non-finite element")
+    }
+    total += x
+  }
+  array([checked(total)?], [])
+}
 pub fn mean(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Mean) }
 pub fn max(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Largest) }
 pub fn min(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Smallest) }

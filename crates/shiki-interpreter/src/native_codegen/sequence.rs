@@ -28,6 +28,9 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
         }
     }
+    if !super::ad::present(p) {
+        prefix.push_str("#define SHIKI_NO_AD_PRODUCT 1\n");
+    }
     if !super::columnar::uses_csv_reader(p) {
         prefix.push_str("#define SHIKI_NO_CSV_READER 1\n");
     }

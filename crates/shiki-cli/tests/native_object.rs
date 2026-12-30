@@ -1407,6 +1407,72 @@ Err("non-finite value or derivative")
 }
 
 #[test]
+fn ad_matmul_tracks_output_lanes_and_preserves_shared_parents() {
+    check_ad_backends(
+        r#"
+fn square(p: Tensor[F64, 2, 2]) -> F64 { p.matmul(p).sum() }
+fn main() effects { Console } {
+  let p = Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  assert p.grad(square).unwrap().data() == [7.0, 11.0, 9.0, 13.0]
+  assert p.hvp(square, p).unwrap().data() == [7.0, 11.0, 9.0, 13.0]
+  let cube = p.grad(fn(x: Tensor[F64, 2, 2]) { x.matmul(x).matmul(x).sum() })
+  assert cube.unwrap().data() == [51.0, 87.0, 67.0, 111.0]
+  let row = Tensor[F64, 1, 2]([2.0, 3.0])
+  let g = p.grad(fn(x: Tensor[F64, 2, 2]) { row.matmul(x).data()[1] })
+  assert g.unwrap().data() == [0.0, 2.0, 0.0, 3.0]
+  // Only the second output contributes. The first has a singular parent.
+  assert 0.0.grad(fn(x: F64) {
+    Tensor[F64, 2, 1]([x.sqrt(), x]).matmul(Tensor[F64, 1, 1]([2.0])).data()[1]
+  }) == Ok(2.0)
+  assert 0.0.grad(fn(x: F64) {
+    Tensor[F64, 2, 1]([x.sqrt(), x]).matmul(Tensor[F64, 1, 1]([2.0])).data()[0] * 0.0
+  }).is_err()
+  let large = Tensor[F32, 1, 1]([1.0e30])
+  assert large.grad(fn(x: Tensor[F32, 1, 1]) { x.matmul(x).tanh().sum() }).is_err()
+  // Each pullback dot must finish in F64 before adding the two contributions.
+  let cancel = Tensor[F32, 2, 2]([18014398509481984.0, -36028797018963968.0, 1.0, 0.0])
+  assert cancel.grad(fn(x: Tensor[F32, 2, 2]) { x.matmul(x).sum() }).unwrap().data()[0] == 0.0
+  // Round the primal on store, but preserve the scalar parent's F64 adjoint.
+  assert 1.0.value_and_grad(fn(x: F64) {
+    Tensor[F16, 1, 2]([x, x]).matmul(Tensor[F16, 2, 1]([1.0, 0.00048828125])).sum()
+  }) == Ok((1.0, 1.00048828125))
+  assert 1.0.value_and_grad(fn(x: F64) {
+    Tensor[BF16, 1, 2]([x, x]).matmul(Tensor[BF16, 2, 1]([1.0, 0.00390625])).sum()
+  }) == Ok((1.0, 1.00390625))
+  // Only the second column contributes to the loss.
+  assert 0.0.grad(fn(x: F64) {
+    Tensor[F64, 1, 1]([3.0]).matmul(Tensor[F64, 1, 2]([x.sqrt(), x])).data()[1]
+  }) == Ok(3.0)
+  // A product before and after a nested tape must not hide its pullback.
+  assert 2.0.grad(fn(x: F64) {
+    let a = Tensor[F64, 1, 1]([x])
+    let y = a.matmul(a).data()[0]
+    let z = y.grad(fn(t: F64) {
+      let b = Tensor[F64, 1, 1]([t])
+      b.matmul(b).sum()
+    }).unwrap()
+    a.matmul(Tensor[F64, 1, 1]([z])).sum()
+  }) == Ok(24.0)
+  // 128 pairs of 4096-element operands exhaust the saved-value budget.
+  let v = Tensor[F64, 1, 4096](Array.filled(4096, 1.0))
+  let b = Tensor[F64, 4096, 1](Array.filled(4096, 1.0))
+  assert v.grad(fn(a: Tensor[F64, 1, 4096]) {
+    let mut total = 0.0
+    for _ in 0..<129 { total += a.matmul(b).sum() }
+    total
+  }) == Err("gradient tape limit exceeded")
+  let big = Tensor[F32, 128, 128](Array.filled(16384, 1.0))
+  let pair = big.value_and_grad(fn(x: Tensor[F32, 128, 128]) { x.matmul(x).sum() }).unwrap()
+  assert pair.0 == 2097152.0
+  assert pair.1.data() == Array.filled(16384, 256.0)
+  println("ok")
+}
+"#,
+        b"ok\n",
+    );
+}
+
+#[test]
 fn ad_unique_uses_the_same_keys_across_the_tape_boundary() {
     // A Map assertion links the full Stage 0 collection prelude, including
     // array_unique. Exercise both insertion orders and a live tape index.
