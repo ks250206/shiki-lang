@@ -1,0 +1,150 @@
+import std.bytes
+import std.image as im
+
+// Reference files from Pillow 13.0.0 (libwebp 1.6.0). `sum` covers the
+// pixels Pillow decodes, except that clear GIF pixels count as zero.
+struct Case { name: String, width: Int, height: Int, channels: Int, sum: Int, file: String }
+
+// Encoder output that Pillow has decoded back: pixels for the lossless files,
+// alpha for all.
+const LOSSLESS: String = "5249464690000000574542505650384c830000002f08800110cd752122021ed22600000000801578ffbe821d3c0209000000000003e42fba8027036c0401000060b4365a5b42ffffcb9cc2305e0289090000008043bea60716bbfe81a61ba073385d0b19b9a49143d6026a03800e4017500b5d5b5fb40eb42e742d4c6d8c7e3a30ba30b5c0da20a803d405d6c2d6be6c6c1dafbfcfd63f00"
+const LOSSY: String = "52494646a800000057454250565038580a00000010000000080000060000414c50483100000001b92e4444c04f042500000000f0abb385ecdfc5121c2c242840010ae021490000000000a001b68389e05127bb43afed0200565038204f0000001001009d012a0900070001802808002b0aa0fef59affe87ffc3cfff2125ffa8ff4a7ffff20d97fdf157f3e0e4f9cbbc765a373176e5a772b83d89cf53292b1b961fed9c958dfb0ed3e15b903dbbf9800"
+const GIF: String = "47494638396109000700f500000000000c00001800002400003000003c0000480000540000600000000d000c0d03180d06240d09300d0c3c0d0f480d12540d15600d18001a000c1a06181a0c241a12301a183c1a1e481a24541a2a601a300027000c270918271224271b3027243c272d48273654273f6027480034000c340c1834182434243034303c343c4834485434546034600041000c410f18411e24412d30413c3c414b48415a544169604178004e000c4e12184e24244e36304e483c4e5a484e6c544e7e604e900000002c00000000090007000006394040403020140c074442b160341c0f484432a1542c174c46b3e1743c1f50483422954c27544ab562b55c2f584c36a3d56c375c4eb7e3f57c41003b"
+const GIF_CLEAR: String = "47494638396109000700f2000024140e3c23273c343a1b311940111528382b443d4f00000021f90401000007002c000000000900070000031478ba7cf084b0074860638420702982e18562d324003b"
+
+// Wasm-GC without Stage 2 has no hex built-in.
+fn hex(text: String) -> Array[Int] {
+  let digits = Bytes.utf8(text).unwrap()
+  let mut out = Array.filled(digits.len() / 2, 0)
+  for i in 0..<out.len() { out[i] = digit(digits[2 * i]) * 16 + digit(digits[2 * i + 1]) }
+  out
+}
+
+fn digit(c: Int) -> Int { if c < 58 { c - 48 } else { c - 87 } }
+
+fn webp_cases() -> Array[Case] {
+  [
+    Case { name: "webp lossless rgb", width: 20, height: 18, channels: 3, sum: 836304, file: "5249464688000000574542505650384c7c0000002f13400400b93244f43f7651fce87f8041db46924c60f9039e77f70ec030308d6c5badae3f73d4573f89e7282a809941b14d4c0042360f019b7f839aa100182618400e003d249040da411140d94011438e495621092045074ea84a4c1a800a8324c167854e8ecf0100809da1c803262b0000115f96a2d340e4875613" },
+    Case { name: "webp lossless rgba", width: 20, height: 18, channels: 4, sum: 133525, file: "52494646e0000000574542505650384cd30000002f13400410b93244f43f7651fce87f0041dbb63181f107fc763b8461701a49b66acbba55ad9e22cf4f51009f99ff576c3fd36cdb6edce2b783aa9ac10c86f89343954e23b834555755555555834c002153fc1c01fc5ce004407bc10d00800d306df042c50258db9158c0b721861e3b07614906980380077f21024c0000128ea712a30375418c116472cc8c0000397e002042072229ec3c138c008ee4d8000828f0011926022daeb0a24f4b5a3c0000500a288983f9f390e30a13020330e02700a042e002526c5a044600e00f0a006a04020d6400" },
+    Case { name: "webp palette", width: 20, height: 18, channels: 3, sum: 103170, file: "52494646cc000000574542505650384cbf0000002f134004005f602600190574e0f2e95f60df0a6866988da492ec6b0116efe88e4d4d00200d706f022c0d6c504bcc7f70dc8a94ba0204c2b521f35d023e7d1fb8c9b6376e022182108d1d6d063920a40c6a047d1e75be7310883ad69ba676accd4eb68321a2ff0ad3b661e48e5faa544c25df12fc1473059a0833d700f811793303208a887084267d0991018d1709ebc60d5a2f619a3646a3aeea8fd6fac334114d89493bb57d7fee2ff49aa84f114da4c6a1a797a3d7a89d5c2a734c768e0300" },
+    Case { name: "webp lossy rgb", width: 20, height: 18, channels: 3, sum: 202053, file: "52494646e00000005745425056503820d40000001007009d012a140012003e85309547a522a22137faa800a010896c009d32847f80dfac24004b26fa007e8075a4018c97a7992498f257a107f0319510f39ab286c800fefc03648d101d5f5170021db25ed3772eeaa78729568c0c0fa787449f6ef7b66ea6a5e4b259a9e5347f61a48a7b06e5cceff11ff1d806f5f80674cf5c0a45154effe4e8f02251f012e336b1dc2f2fa3404cfe8dfd2b4274627598c21b658d009e2332236847f8017992fc2873a9afd37fe149b8d077480e5fe7df33754235002f8eba55fcca58656bb2efcca5d02f5f6000" },
+    Case { name: "webp lossy rgba", width: 20, height: 18, channels: 4, sum: 49780, file: "524946461a01000057454250565038580a00000010000000130000110000414c50484b000000055f60a66ddb5c5fbfd1202e2262beb8028a22496af67d2fb22eac2001094841e35e9210d17fb56ddb30d2ead4334ab5461c34cd05d0c9031d01a2d83e1fda952315c95de4dc1bfdc058010056503820a80000007006009d012a140012003ee156a64da8a4a3a237faa801101c096c009d3284773792db8672bc155b34b031937704acaa6b04a1d592c8081573a180f000fef14e6946dec595fcf2dee26b0d030b47bcaeb74b95d93a2640f29c867db3710be015f9c186f8562d302ba59f0072a361022f56220bc0a8186b12f5eb5a44436844cb396b2247b95fff81003f1f57ffe0401a00374fe0d738a5ae1bbc01c1ce8f29bd462c029da4000000" },
+  ]
+}
+
+fn gif_cases() -> Array[Case] {
+  [
+    Case { name: "gif opaque", width: 20, height: 18, channels: 3, sum: 103170, file: "47494638376114001200830000a8ca8ba8a38da87c7830ca6c30a36b307c6bc6418984419ba80d2a304e48302e2a300d0c0000000000000000000000002c000000001400120000089c0017081c481081c18308092a44c8d0a0c2050a22364460a0a201811133663cc0f180458b10352618d9b1e347032247262859b2a2c18c2a57b2e478b0624495050acc34284080450538739644d0b3a8c5a0423926286ad400829139a32a651aa06a809e50a3ea4c50a0a7d5ab451310184b36c058015f8b5625cbb6ac55af56d90e98ebf62a00006fe7eadd7bb7afdfbb7b0303fedb37305fc27e0302003b" },
+    Case { name: "gif interlaced", width: 20, height: 18, channels: 3, sum: 103170, file: "47494638376114001200830000a8ca8ba8a38da87c7830ca6c30a36b307c6bc6418984419ba80d2a304e48302e2a300d0c0000000000000000000000002c000000001400120040089f0017081c481081c1830815245858a0e181870710089838d180c50118336604006000c78f1f1728183972610288102daa4c40a0a5cb002d0504981980e24c820249223ca8d2004993275142e46980614387071250944973a24b02195fce14c0b129ce823b77e624c915654f8b5c810a4d69c06049a3630d56b468f26801884a970ab088c0e8d1a40526d2ac49f1a95f027bf5d2d44818a4618e84351e361c10003b" },
+    Case { name: "gif transparent", width: 20, height: 18, channels: 4, sum: 824444, file: "474946383961140012008400000000005050005050a05000500050505050500050a05000a000000050a00050a0a0a05000a050a000005050000000500050a050a0505000a00000a0a0a00000a000a0a0a05000000000000000000000000000000000000000000000000000000021f90401000000002c00000000140012004008900001081c48b0a041810f08282420a06180870122483c4850818204140b22d838a0a3c7011528123040f26181020d052c589071a083972d05226840b3e3819b37295030b890a40088270b30187a70c20409092040b0982081859850292278f931e6cc061f71863c985021ca940f571aec3ad2a1c9021188165458f26c43062c0f927c10e024d8b8192528658a312ad480003b" },
+  ]
+}
+
+fn animated() -> Array[Case] {
+  [
+    Case { name: "gif animated", width: 9, height: 7, channels: 3, sum: 404664, file: "4749463839610900070082000048486348344848273612411712270e48141b480000120d0521f90400040000002c0000000009000700000830000f083c60a060c181070a285428900081850504387428a0a280000e070cb8182000008d1a3b0218097280c7910002020021f90401040008002c00000000090007008248486348344848273612411712270e48141b480000120d05082d000d20187860e0c002060b1a1480a02001830502187c38500000040f07304410e0e2c0011c077a443040e2c080003b" },
+    Case { name: "webp animated", width: 9, height: 7, channels: 4, sum: 672910, file: "524946465401000057454250565038580a00000012000000080000060000414e494d06000000000000000000414e4d4690000000000000000000080000060000280000025650384c770000002f08800100f72110200cf8ffd028621814040088e8eede6b830d36d860830d36cc7f0214b002c2d64fccfa485a2f19eb216fdd94ac8baa75d230300c00b06876d9b66ddb45f43f00c16b6e524f27440aba9736f30553a2e167ed7223b4640679b73e28235b61d16f2fc62a76540efb8773aa1357e3f10300414e4d4690000000000000000000080000060000280000025650384c770000002f08800110f72110200cf8ffd028621814040088e8eede6b830d36d860830d364c690214b002c2d64fccfa485a2f19eb216fdd94ac8baa75d230300c00b06876d9b66ddb45f43f4e40f09a9bd4d3059182eea5cd7cc39468f859bb3c082d9941dead2fcac85658f4db87b18a1d95c3fee39ceac4d5780000" },
+  ]
+}
+
+fn mix(data: Array[Int], clear: Bool) -> Int {
+  let mut h = 7
+  for i in 0..<data.len() {
+    h = (h * 31 + if clear && data[i - i % 4 + 3] == 0 { 0 } else { data[i] }) % 1000003
+  }
+  h
+}
+
+fn check(case: Case, a: im.Image, clear: Bool) {
+  assert a.width == case.width && a.height == case.height
+  assert im.bytes_per_pixel(a.format) == case.channels
+  assert a.data.to_array() == a.pixels
+  if mix(a.pixels, clear && case.channels == 4) != case.sum { panic(case.name) }
+}
+
+fn picture(channels: Int) -> Result[im.Image, String] {
+  let mut out = []
+  for y in 0..<7 {
+    for x in 0..<9 {
+      out = out.push(x * 12)
+      out = out.push(y * 13)
+      out = out.push(x * y * 3)
+      if channels == 4 {
+        let d = (x - 4) * (x - 4) + (y - 3) * (y - 3)
+        out = out.push(if d < 9 { 255 } else { x * 9 })
+      }
+    }
+  }
+  im.from_bytes(9, 7, if channels == 4 { im.Rgba8 } else { im.Rgb8 }, bytes.from_array(out)?)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let plain = im.decode_options()
+  let encode = im.encode_options()
+  for case in webp_cases() {
+    let file = hex(case.file)
+    assert im.detect_format_bytes(file)? == im.Webp
+    check(case, im.decode_webp(file, plain)?, false)
+    assert im.decode_gif(file, plain).is_err()
+    for cut in [0, 11, 19, 25, file.len() / 2, file.len() - 2] {
+      assert im.decode_webp(file[0..<cut], plain).is_err()
+    }
+  }
+  for case in gif_cases() {
+    let file = hex(case.file)
+    assert im.detect_format_bytes(file)? == im.Gif
+    check(case, im.decode_gif(file, plain)?, true)
+    assert im.decode_webp(file, plain).is_err()
+    for cut in [0, 5, 12, 40, file.len() / 2, file.len() - 3] {
+      assert im.decode_gif(file[0..<cut], plain).is_err()
+    }
+  }
+  for case in animated() {
+    let file = hex(case.file)
+    let first = im.DecodeOptions { first_frame: true, max_pixels: 63 }
+    let small = im.DecodeOptions { first_frame: true, max_pixels: 62 }
+    if im.detect_format_bytes(file)? == im.Gif {
+      assert im.decode_gif(file, plain).is_err() && im.decode_gif(file, small).is_err()
+      check(case, im.decode_gif(file, first)?, true)
+      assert im.decode_gif_first_frame(file)?.frames == 2
+    } else {
+      assert im.decode_webp(file, plain).is_err() && im.decode_webp(file, small).is_err()
+      check(case, im.decode_webp(file, first)?, false)
+      assert im.decode_webp_first_frame(file)?.frames == 2
+    }
+  }
+  let rgb = picture(3)?
+  let rgba = picture(4)?
+  let lossless = im.encode_webp(rgba, encode)?
+  assert lossless == hex(LOSSLESS)
+  assert im.decode_webp(lossless, plain)? == rgba
+  let lossy = im.encode_webp(rgba, im.EncodeOptions { quality: Some(80), colors: None, alpha_threshold: None })?
+  assert lossy == hex(LOSSY)
+  let near = im.decode_webp(lossy, plain)?
+  for i in 0..<63 {
+    assert near.pixels[i * 4 + 3] == rgba.pixels[i * 4 + 3]
+  }
+  // Wasm-GC allows 65536 closures per run. Building the tables makes none.
+  for _ in 0..<16 {
+    assert im.decode_webp(lossy, plain)? == near
+  }
+  let gif = im.encode_gif(rgb, encode)?
+  assert gif == hex(GIF)
+  assert im.decode_gif(gif, plain)? == rgb
+  // Partial alpha and more than 256 colors need an explicit option.
+  assert im.encode_gif(rgba, encode).is_err()
+  let clear = im.encode_gif(rgba, im.EncodeOptions { quality: None, colors: Some(8), alpha_threshold: Some(128) })?
+  assert clear == hex(GIF_CLEAR)
+  let cut = im.decode_gif(clear, plain)?
+  for i in 0..<63 {
+    assert cut.pixels[i * 4 + 3] == if rgba.pixels[i * 4 + 3] >= 128 { 255 } else { 0 }
+  }
+  for q in [-1, 101] {
+    assert im.encode_webp(rgb, im.EncodeOptions { quality: Some(q), colors: None, alpha_threshold: None }).is_err()
+  }
+  for n in [1, 257] {
+    assert im.encode_gif(rgb, im.EncodeOptions { quality: None, colors: Some(n), alpha_threshold: None }).is_err()
+  }
+  println("webp and gif ok")
+  Ok(())
+}

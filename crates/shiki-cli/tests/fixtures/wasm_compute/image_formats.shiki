@@ -1,0 +1,61 @@
+import std.bytes
+import std.image as im
+
+// Written by Pillow 13.0.0 (libavif 1.4.2): 20 x 18, without and with alpha.
+const AVIF: String = "00000020667479706176696600000000617669666d6966316d6961664d413142000000eb6d657461000000000000002168646c72000000000000000070696374000000000000000000000000000000000e7069746d0000000000010000001e696c6f63000000004400000100010000000100000113000000e40000002869696e660000000000010000001a696e6665020000000001000061763031436f6c6f72000000006a697072700000004b6970636f0000001469737065000000000000001400000012000000107069786900000000030808080000000c6176314381000c0000000013636f6c726e636c780001000d0006800000001769706d61000000000000000100010401028304000000ec6d64617412000a0918112716880868342032d40114c78786650208209e55000000cfb120f9002fcf9daeb7ff82e7b439a3c24fcafe5e6e73674f3fbf043bf9acd77bb78d9f2a99ace396c22d83f28795ea60b95383b2118a357ceb7386520fcf2a31921a3151098ab4715dca4f781d708252839d5c24b65c2169468c110594fd15e668a32fe092daeb9860b4f737f8e243ac1c921bf7a385abb9497181f97cbee716716ffac368a7e1d6b461e41bf8f5ee8342c2ae324b9128ec968eeba700cb95952a574183bf001255c72893b4c94dc84f644357354b3f623146828fbd9bb340b381e87efdd05d"
+const AVIF_ALPHA: String = "00000020667479706176696600000000617669666d6966316d6961664d413142000001866d657461000000000000002168646c72000000000000000070696374000000000000000000000000000000000e7069746d0000000000010000002c696c6f63000000004400000200010000000100000245000000e4000200000001000001ae000000970000004269696e660000000000020000001a696e6665020000000001000061763031436f6c6f72000000001a696e6665020000000002000061763031416c706861000000001a69726566000000000000000e6175786c000200010001000000c3697072700000009d6970636f0000001469737065000000000000001400000012000000107069786900000000030808080000000c6176314381000c0000000013636f6c726e636c780001000d0006800000000e706978690000000001080000000c6176314381001c0000000038617578430000000075726e3a6d7065673a6d706567423a636963703a73797374656d733a617578696c696172793a616c706861000000001e69706d6100000000000000020001040102830400020401058607000001836d64617412000a051811271615328b0114000c3140cf20d2e0c94fcd3d9db7e95aa8aa31aee980bc2c76ea568d44b9b0c5652d0adec226b9e6df2e44ab75fc1bb5c37c59af1f4a4e32be57a5d13021e6b1ed995e4edfb31d21f4839c849cc573eeba0a6801a9e73a45c70384b4eca55b509216265fba8f16f51f838bb64746f5438144c33567872f78188eb0926808125c52f7321be84980a8398e12000a0918112716880868342032d40114c78786650208209e55000000cfb120f9002fcf9daeb7ff82e7b439a3c24fcafe5e6e73674f3fbf043bf9acd77bb78d9f2a99ace396c22d83f28795ea60b95383b2118a357ceb7386520fcf2a31921a3151098ab4715dca4f781d708252839d5c24b65c2169468c110594fd15e668a32fe092daeb9860b4f737f8e243ac1c921bf7a385abb9497181f97cbee716716ffac368a7e1d6b461e41bf8f5ee8342c2ae324b9128ec968eeba700cb95952a574183bf001255c72893b4c94dc84f644357354b3f623146828fbd9bb340b381e87efdd05d"
+
+fn header(name: String, sizes: Array[Int]) -> Result[Array[Int], String] { Ok(bytes.utf8(name)?.concat(sizes)) }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let plain = im.decode_options()
+  let encode = im.encode_options()
+  let a = im.from_bytes(2, 1, im.Rgb8, bytes.from_array([1, 2, 3, 250, 128, 0])?)?
+  // Every format either works as `codec_support` says or returns an error,
+  // and an encoder never writes another format.
+  for format in [im.Png, im.Jpeg, im.Webp, im.Gif, im.Avif] {
+    let caps = im.codec_support(format)
+    assert caps.format == format && caps.can_inspect
+    let made = im.encode_format(a, format, encode)
+    assert made.is_ok() == caps.can_encode
+    assert caps.can_encode == caps.can_decode && !caps.reason.is_empty()
+    match made {
+      Ok(file) => {
+        assert im.detect_format_bytes(file)? == format
+        assert im.detect_format(bytes.from_array(file)?)? == format
+        let info = im.inspect(file)?
+        assert info.format == format && info.width == 2 && info.height == 1 && info.frames == 1
+        let back = im.decode_format(file, format, plain)?
+        assert back.width == 2 && back.height == 1
+        assert !caps.lossless || back == a
+        assert im.decode_format(file, if format == im.Gif { im.Png } else { im.Gif }, plain).is_err()
+        assert im.encode_format_bytes(a, format, encode)?.to_array() == file
+        assert im.decode_format_bytes(bytes.from_array(file)?, format, plain)? == back
+      },
+      Err(e) => {
+        assert e == caps.reason
+      },
+    }
+  }
+  assert !im.codec_support(im.Avif).can_decode
+  for (text, alpha) in [(AVIF, false), (AVIF_ALPHA, true)] {
+    let file = bytes.from_hex(text)?
+    let info = im.probe_avif(file)?
+    assert im.detect_format_bytes(file)? == im.Avif && im.inspect(file)? == info
+    assert info.width == 20 && info.height == 18 && info.bit_depth == 8 && info.alpha == alpha && !info.animated
+    assert im.decode_format(file, im.Avif, plain).is_err() && im.decode_avif(file, plain).is_err()
+    for cut in [0, 7, 16, 60] {
+      assert im.probe_avif(file[0..<cut]).is_err()
+    }
+  }
+  // Size limits are checked from the header, before any pixels.
+  let huge = header("GIF89a", [255, 255, 255, 255, 0, 0, 0])?
+  assert im.inspect(huge).is_err() && im.decode_gif(huge, plain).is_err()
+  let wide = header("RIFF", [22, 0, 0, 0])?.concat(header("WEBPVP8X", [10, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255])?)
+  assert im.inspect(wide).is_err() && im.decode_webp(wide, plain).is_err()
+  for data in [[], [71, 73], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], [300, -1]] {
+    assert im.detect_format_bytes(data).is_err() && im.inspect(data).is_err()
+  }
+  println("formats ok")
+  Ok(())
+}

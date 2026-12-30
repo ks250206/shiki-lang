@@ -1,6 +1,6 @@
 ---
 title: 画像をテンソルに変換する
-description: PNG と JPEG のバイト列、画素、座標を区別しながら画像を加工し、学習用に正規化します。
+description: PNG、JPEG、WebP、GIF のバイト列、画素、座標を区別しながら画像を加工し、学習用に正規化します。
 ---
 
 [Playground で実行](../../playground/?example=images)するか、`shiki run examples/images.shiki` を実行します。2 行 2 列の画像に、左上から赤、緑、青、白を置きます。1 画素は RGB の 3 個の整数で、それぞれ 0〜255 です。
@@ -130,6 +130,31 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```text title="実行結果"
 [0, 128, 1, 128]
 ```
+
+## WebP、GIF、AVIF を形式を指定して扱う
+
+`detect_format`（`Bytes`）と `detect_format_bytes`（`Array[Int]`）は、先頭のバイト列から PNG、JPEG、WebP、GIF、AVIF を判別します。
+`inspect` は画素を復号せずに、寸法、ビット深度、アルファの有無、フレーム数を返します。
+
+`decode_format(data, img.Webp, img.decode_options())?` で読み、`encode_format(image, img.Webp, img.encode_options())?` で書き出します。
+内容が指定した形式と違う場合や、その形式で表せない画像は `Err` になります。別の形式で代用することはありません。
+`Bytes` を扱う `decode_format_bytes` と `encode_format_bytes`、形式ごとの `decode_webp`・`encode_webp`・`decode_gif`・`encode_gif` もあります。
+
+| 形式 | 復号 | 符号化 | 指定できるオプション |
+| --- | --- | --- | --- |
+| PNG | 可 | 可 | なし。上の「画素値をそのまま読み書きする」と同じ |
+| JPEG | 可（JS は不可） | 可（JS は不可） | `quality: Some(75)` |
+| WebP | 可逆・非可逆、アルファ付き | 可逆・非可逆、アルファ付き | `quality: Some(0..=100)` で非可逆。省略すると可逆 |
+| GIF | GIF87a・GIF89a、透明色、インターレース | 静止画の GIF89a | `colors: Some(2..=256)` で減色、`alpha_threshold` で半透明を 2 値化 |
+| AVIF | 不可。`probe_avif` で寸法などを確認 | 不可 | なし |
+
+実行中のターゲットでの対応状況は `codec_support(img.Jpeg)` の `can_decode`・`can_encode` で、できない理由や制限は `reason` で確認できます。
+256 色を超える画像を `colors` なしで GIF にすると `Err` です。半透明の画素も `alpha_threshold` なしでは `Err` です。
+
+アニメーションは既定で `Err` です。先頭のフレームだけを使う場合は、`img.DecodeOptions { first_frame: true, ..img.decode_options() }` を渡します。
+画面より小さい GIF のフレームは、周囲を背景色で塗ります。透明色を使うフレームでは透明になります。
+WebP と GIF の上限は各辺 16384、16777216 画素、64 MiB です。`max_pixels` でさらに小さくできます。
+設計の理由と AVIF の扱いは [ADR 0467](https://github.com/ks250206/shiki-lang/blob/main/specification/0467-image-format-codecs.md) にあります。
 
 ## 画像をタイルに分けて処理する
 

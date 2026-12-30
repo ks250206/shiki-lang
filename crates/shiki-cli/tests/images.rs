@@ -83,7 +83,13 @@ async fn main() -> Result[Unit,String] effects { Async, FileSystem } {
 
 #[test]
 fn image_formats_and_halo_filters() {
-    for (name, expected) in [("image_tiles", "tiles ok\n"), ("image_png", "png ok\n")] {
+    for (name, expected) in [
+        ("image_tiles", "tiles ok\n"),
+        ("image_png", "png ok\n"),
+        ("image_webp_gif", "webp and gif ok\n"),
+        ("image_formats", "formats ok\n"),
+        ("image_edges", "edges ok\n"),
+    ] {
         let file = format!("tests/fixtures/wasm_compute/{name}.shiki");
         for target in ["interpreter", "native", "js", "wasm-gc"] {
             if matches!(target, "js" | "wasm-gc")
@@ -92,8 +98,9 @@ fn image_formats_and_halo_filters() {
                 continue;
             }
             // The Stage 0 WasmGC emitter has no zlib builtin. The direct
-            // Wasm suite runs both fixtures on all three Wasm targets.
-            if target == "wasm-gc" && name == "image_png" {
+            // Wasm suite runs every fixture on all three Wasm targets.
+            if target == "wasm-gc" && matches!(name, "image_png" | "image_formats" | "image_edges")
+            {
                 continue;
             }
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
@@ -106,6 +113,105 @@ fn image_formats_and_halo_filters() {
             assert!(result.status.success(), "{name} {target}: {result:?}");
             assert_eq!(result.stdout, expected.as_bytes(), "{name} {target}");
         }
+    }
+}
+
+/// ADR 0467. JavaScript has no JPEG codec. `codec_support` says so there, and
+/// the explicit functions return its reason and never another format.
+#[test]
+fn jpeg_support_is_reported_per_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.shiki");
+    fs::write(
+        &file,
+        r#"
+import std.image as im
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let caps = im.codec_support(im.Jpeg)
+  println(caps.can_decode.to_string() + " " + caps.can_encode.to_string())
+  let a = im.from_bytes(1, 1, im.Rgb8, Bytes.from_array([5, 10, 15])?)?
+  match im.encode_format(a, im.Jpeg, im.encode_options()) {
+    Ok(data) => println(im.detect_format_bytes(data)? == im.Jpeg),
+    Err(e) => println(e == caps.reason),
+  }
+  println(im.decode_format([255, 216, 255, 224], im.Jpeg, im.decode_options()).is_err())
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    for (target, expected) in [
+        ("interpreter", "true true\ntrue\ntrue\n"),
+        ("native", "true true\ntrue\ntrue\n"),
+        ("js", "false false\ntrue\ntrue\n"),
+    ] {
+        if target == "js" && Command::new("node").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .arg("run")
+            .arg(&file)
+            .args(["--target", target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, expected.as_bytes(), "{target}");
+    }
+}
+
+/// Every pixel loop must stay linear on the host Core route, which has no
+/// Stage 2 optimizer. A copy per write needs minutes at this size.
+#[test]
+fn core_js_round_trips_256_pixel_images_without_copying_per_pixel() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let gray =
+        "let a = im.from_bytes(256, 256, im.Gray8, Bytes.from_array(Array.filled(65536, 127))?)?
+  let g = im.encode_gif(a, im.encode_options())?
+  println(im.decode_gif(g, im.decode_options())?.pixels.len())";
+    let webp = |quality: &str| {
+        format!(
+            "let mut buf = ByteBuf.with_capacity(196608)
+  for y in 0..<256 {{
+    for x in 0..<256 {{ buf = buf.push(x)?.push(y)?.push(x * y / 7 & 255)? }}
+  }}
+  let a = im.from_bytes(256, 256, im.Rgb8, buf.to_bytes())?
+  let o = im.EncodeOptions {{ quality: {quality}, colors: None, alpha_threshold: None }}
+  println(im.decode_webp(im.encode_webp(a, o)?, im.decode_options())?.pixels.len())"
+        )
+    };
+    for (name, body) in [
+        ("gif", gray.to_owned()),
+        ("lossless", webp("None")),
+        ("lossy", webp("Some(75)")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, js) = (dir.path().join("a.shiki"), dir.path().join("a.mjs"));
+        let text = format!(
+            "import std.image as im\nfn main() -> Result[Unit, String] effects {{ Console }} {{\n  {body}\n  Ok(())\n}}\n"
+        );
+        fs::write(&src, text).unwrap();
+        let build = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env_remove("SHIKI_STAGE2_BIN")
+            .arg("build")
+            .arg(&src)
+            .args(["--target", "js", "--pipeline", "core", "-o"])
+            .arg(&js)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{name}: {build:?}");
+        let run = Command::new("node")
+            .args([
+                "-e",
+                "require('node:child_process').execFileSync(process.execPath, [process.argv[1]], {stdio:'inherit', timeout:30000})",
+            ])
+            .arg(&js)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{name}: {run:?}");
+        assert_eq!(run.stdout, b"196608\n", "{name}");
     }
 }
 

@@ -108,7 +108,7 @@ fn fixture(name: &str) {
 macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
-fixtures! { linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster image_png image_tiles columns interval_elementary }
+fixtures! { linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster image_png image_tiles image_webp_gif image_formats image_edges columns interval_elementary }
 
 /// Keep the model, hash check and generation from the example. Wasm-GC
 /// cannot read a file, so supply the same bytes without FileSystem.

@@ -339,6 +339,13 @@ impl Project {
         } else {
             fallback()
         };
+        #[cfg(not(target_family = "wasm"))]
+        if JS_TARGET.get().is_some()
+            && matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound)
+            && let Some(source) = shiki_compiler::compiler_host::js_source(module)
+        {
+            return Ok(source.to_owned());
+        }
         shiki_interpreter::with_standard_module(module, result)
     }
 
@@ -498,6 +505,9 @@ use origin::Origin;
 static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 #[cfg(not(target_family = "wasm"))]
 static CURRENT_COMMAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Set for `--target js`, whose loader uses `compiler_host::js_source`.
+#[cfg(not(target_family = "wasm"))]
+static JS_TARGET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 #[cfg(not(target_family = "wasm"))]
 fn current_command() -> &'static str {
@@ -1097,6 +1107,10 @@ fn command() -> ExitCode {
         return usage_error(
             "--json is only supported with --version (use --format json for commands)",
         );
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if target.as_deref() == Some("js") {
+        let _ = JS_TARGET.set(());
     }
     #[cfg(not(target_family = "wasm"))]
     if input.stdin
@@ -3439,6 +3453,9 @@ fn load_snapshot(
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
             let bundled = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            #[cfg(not(target_family = "wasm"))]
+            let bundled = bundled
+                || shiki_compiler::compiler_host::js_source(module) == Some(content.as_str());
             // The frozen syntax library must also load these modules on its
             // own. Link the wrappers that require the extended prelude here.
             if bundled && let Some(extension) = shiki_interpreter::standard_extension(module) {
