@@ -25,6 +25,7 @@ use std::{
 mod pool;
 #[path = "statements.rs"]
 mod statements;
+pub(in crate::host) use pool::{Idle, Owner, checkout};
 use statements::Statements;
 
 #[cfg(test)]
@@ -46,7 +47,7 @@ pub(super) fn execute<T>(
 #[serde(deny_unknown_fields)]
 pub(in crate::host) struct Database {
     #[serde(skip)]
-    idle: Mutex<Vec<pool::Session>>,
+    idle: Idle,
     path: PathBuf,
     transactions: BTreeMap<String, Vec<String>>,
 }
@@ -62,6 +63,13 @@ impl Database {
         Ok(plan.ok_or("permission denied: Sql.transaction")?)
     }
 
+    fn owner(&self) -> Owner<'_> {
+        Owner {
+            path: &self.path,
+            idle: &self.idle,
+        }
+    }
+
     /// Run one approved plan. `read` decodes the final query's rows before
     /// the commit.
     pub(in crate::host) fn transact<T>(
@@ -75,7 +83,7 @@ impl Database {
         let limit = Instant::now() + Duration::from_secs(10);
         bounded.deadlines.push(Deadline::new(limit));
         let read_only = plan.len() == 1;
-        let lease = pool::checkout(self, read_only, &bounded)
+        let lease = checkout(self.owner(), read_only, &bounded)
             .map_err(|_| "cannot open approved SQLite database")?;
         let result = lease.run(plan, params, &bounded, read);
         // SQLite diagnostics can contain schema text. Preserve our typed

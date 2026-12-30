@@ -263,8 +263,7 @@ impl super::Policy {
             "Db.query" | "Db.execute" => {
                 let (driver, sql) = self.statement(op, text(&a[0]), text(&a[1]))?;
                 let params = params(&a[2])?;
-                let mut session = driver.open(ctrl, false)?;
-                reply(session.run(ctrl, sql, &params, kind, driver.limits())?)
+                reply(driver.once(ctrl, sql, &params, kind)?)
             }
             "Db.begin" => {
                 let database = text(&a[0]);

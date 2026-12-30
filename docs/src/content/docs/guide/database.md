@@ -159,7 +159,7 @@ async fn save() -> Result[Array[Sample], String] effects { Async, Database } {
 
 ## ドライバー共通の Db 操作（SQLite・PostgreSQL）
 
-`Db.query`、`Db.execute`、`Db.begin`、`Db.query_in`、`Db.execute_in`、`Db.commit`、`Db.rollback` は、ポリシーの `databases` に登録したデータベースと文名だけを受け付けます。ドライバーは SQLite と PostgreSQL です。どのドライバーでも任意の SQL 文字列は実行できません。パラメータには `Int`、`F64`、`Bool`、`String`、バイト列の `Array[Int]`、`std.time.Timestamp`、NULL を表す `Option[T]` を使えます。結果の行は構造体の各フィールドに列名で対応づけて復号します。PostgreSQL は TLS、SCRAM-SHA-256 認証、上限付きの接続プールを使います。ポリシーの書式は [ADR 0102](https://github.com/ks250206/shiki-lang/blob/main/specification/0102-database-trait-and-drivers.md) を参照してください。
+`Db.query`、`Db.execute`、`Db.begin`、`Db.query_in`、`Db.execute_in`、`Db.commit`、`Db.rollback` は、ポリシーの `databases` に登録したデータベースと文名だけを受け付けます。ドライバーは SQLite と PostgreSQL です。どのドライバーでも任意の SQL 文字列は実行できません。パラメータには `Int`、`F64`、`Bool`、`String`、バイト列の `Array[Int]`、`std.time.Timestamp`、NULL を表す `Option[T]` を使えます。結果の行は構造体の各フィールドに列名で対応づけて復号します。PostgreSQL は TLS、SCRAM-SHA-256 認証、上限付きの接続プールを使います。macOS と Linux の SQLite でも、`Db.query` と `Db.execute` は接続と準備済みの文を再利用します。実行中にファイルを差し替えるときは、別名で用意してから改名します。同じファイルへの上書きには対応しません。WAL モードのファイルは、使用中のプログラムを止めてから差し替えます。ポリシーの書式は [ADR 0102](https://github.com/ks250206/shiki-lang/blob/main/specification/0102-database-trait-and-drivers.md) を参照してください。
 
 `Db.handle` を使うと、サーバーを用意せずにメモリ内のハンドラーが各操作に答えます。`std.db` の `classify` は、失敗を `DbError` の種類（`Constraint`、`Conflict` など）に分けます。
 

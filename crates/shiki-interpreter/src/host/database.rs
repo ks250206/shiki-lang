@@ -2,7 +2,9 @@
 //! supply only typed positional values. No path or SQL comes from the guest.
 mod guard;
 use super::{Control, LIMIT, Result, Shape, Value, array, array_buffer, structured};
-pub(super) use guard::{Database, authorize, interruptible, memory, open, readable, single};
+pub(super) use guard::{
+    Database, Idle, Owner, authorize, checkout, interruptible, memory, open, readable, single,
+};
 use rusqlite::types::Value as Sql;
 use shiki_syntax::{Literal, TUPLE};
 

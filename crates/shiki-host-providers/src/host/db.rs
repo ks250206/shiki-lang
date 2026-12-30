@@ -160,22 +160,13 @@ fn decode(reply: &Reply, schema: &Schema) -> Result<Answer> {
     Ok(rows.seal())
 }
 
-/// Run an approved statement in `session`. A query has a schema argument.
-fn run(
-    args: &Args<'_>,
-    control: &Control,
-    session: &mut dyn Session,
-    sql: &str,
-    limits: Limits,
-    params: &[Param],
-) -> Result<Answer> {
+/// Run an approved statement with `run`. A query has a schema argument.
+fn answer(args: &Args<'_>, run: impl FnOnce(Kind) -> Result<Reply>) -> Result<Answer> {
     if !args.has(3) {
-        let reply = session.run(control, sql, params, Kind::Execute, limits)?;
-        return Ok(Answer::number(i64::try_from(reply.affected)?));
+        return Ok(Answer::number(i64::try_from(run(Kind::Execute)?.affected)?));
     }
     let schema = Schema::parse(args.text(3)?)?;
-    let reply = session.run(control, sql, params, Kind::Query, limits)?;
-    decode(&reply, &schema)
+    decode(&run(Kind::Query)?, &schema)
 }
 
 fn once(args: &Args<'_>, op: &str) -> Result<Work> {
@@ -183,8 +174,7 @@ fn once(args: &Args<'_>, op: &str) -> Result<Work> {
     let sql = statement(op, driver, args.text(1)?)?;
     let params = params(args, 2)?;
     let control = control(args);
-    let mut session = driver.open(&control, false)?;
-    run(args, &control, &mut *session, sql, driver.limits(), &params).map(Work::Ready)
+    answer(args, |kind| driver.once(&control, sql, &params, kind)).map(Work::Ready)
 }
 
 /// A `DbTransaction` handle. Dropping a live one rolls it back.
@@ -236,8 +226,11 @@ fn inside(args: &Args<'_>, op: &str) -> Result<Work> {
     let driver = transaction.driver;
     let sql = statement(op, driver, args.text(1)?)?;
     let control = control(args);
-    let result =
-        params(args, 2).and_then(|p| run(args, &control, &mut **session, sql, driver.limits(), &p));
+    let result = params(args, 2).and_then(|p| {
+        answer(args, |kind| {
+            session.run(&control, sql, &p, kind, driver.limits())
+        })
+    });
     if result.is_err() {
         // All or nothing: one failed statement ends the transaction. Roll
         // back now so a pooled connection can be reused.

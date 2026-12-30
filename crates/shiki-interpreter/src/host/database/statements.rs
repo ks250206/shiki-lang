@@ -67,6 +67,16 @@ impl Statements {
             ok
         }
     }
+
+    pub(super) fn single<T>(
+        &mut self,
+        sql: &str,
+        run: impl FnOnce(&Connection, &mut Statement<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let slot = self.cache(sql)?;
+        run(&self.db, &mut self.statements[slot].1)
+    }
+
     pub(super) fn execute<T>(
         &mut self,
         plan: &[String],

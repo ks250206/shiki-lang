@@ -2,7 +2,15 @@
 //! optional. Neither a failed write nor an incomplete entry affects a build.
 use sha2::{Digest, Sha256};
 use shiki_interpreter::wit_schema::SourceFile;
-use std::{env, ffi::OsString, fs, io::Write, path::PathBuf, sync::OnceLock};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Duration, SystemTime},
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -106,32 +114,109 @@ fn setting(name: &str, value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| name != "SHIKI_PIPELINE" || !v.is_empty() && v != "auto")
 }
 
-fn producer_identity(version: &str, executable: &std::path::Path) -> Option<Sha256> {
+/// Metadata that changes whenever a file is written or replaced, and the time
+/// of its last change. Unix takes that time from the inode's ctime: unlike the
+/// mtime, no tool can set it back after it edits a file.
+#[cfg(unix)]
+fn stamp(info: &fs::Metadata) -> Option<(String, SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let changed = Duration::new(
+        info.ctime().try_into().ok()?,
+        info.ctime_nsec().try_into().ok()?,
+    );
+    let stamp = format!(
+        "{} {} {} {}.{} {}.{}",
+        info.len(),
+        info.dev(),
+        info.ino(),
+        info.mtime(),
+        info.mtime_nsec(),
+        info.ctime(),
+        info.ctime_nsec()
+    );
+    Some((stamp, SystemTime::UNIX_EPOCH.checked_add(changed)?))
+}
+
+#[cfg(windows)]
+fn stamp(info: &fs::Metadata) -> Option<(String, SystemTime)> {
+    use std::os::windows::fs::MetadataExt;
+    let stamp = format!(
+        "{} {} {}",
+        info.len(),
+        info.creation_time(),
+        info.last_write_time()
+    );
+    Some((stamp, info.modified().ok()?))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stamp(_: &fs::Metadata) -> Option<(String, SystemTime)> {
+    None
+}
+
+/// A second write within the clock tick of the last one leaves the stamp as
+/// it is. Remember only files older than the coarsest tick (2 s on FAT).
+fn settled(changed: SystemTime) -> bool {
+    changed
+        .elapsed()
+        .is_ok_and(|age| age > Duration::from_secs(2))
+}
+
+/// The SHA-256 of a compiler binary, in hex. These have hundreds of MB, so
+/// `cache` remembers the digest of each path for as long as its stamp stays
+/// the same (#1102). The entry has the format and the checks of the others.
+fn digest(path: &Path, cache: Option<&Path>) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    let info = fs::metadata(&path).ok()?;
+    if !info.is_file() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    field(&mut h, b"producer-digest-1");
+    field(&mut h, path.as_os_str().as_encoded_bytes());
+    let key = format!("{:x}", h.finalize());
+    let slot = cache.map(|dir| dir.join(&key)).zip(stamp(&info));
+    if let Some((entry, (stamp, _))) = &slot
+        && let Ok(data) = load_from(entry, &key)
+        && let Some((known, digest)) = data.split_once('\n')
+        && known == stamp
+        && is_digest(digest)
+    {
+        return Some(digest.to_owned());
+    }
+    // Stream the producer instead of allocating a second copy of the compiler.
+    let mut file = fs::File::open(&path).ok()?;
+    let mut h = Sha256::new();
+    if std::io::copy(&mut file, &mut h).ok()? != info.len() {
+        return None;
+    }
+    let digest = format!("{:x}", h.finalize());
+    // Ask the open file, in case the path was replaced in the meantime.
+    if let Some((entry, before)) = slot
+        && settled(before.1)
+        && file.metadata().ok().and_then(|info| stamp(&info)).as_ref() == Some(&before)
+    {
+        let _ = save_to(&entry, &key, &format!("{}\n{digest}", before.0));
+    }
+    Some(digest)
+}
+
+fn producer_identity(version: &str, executable: &Path, cache: Option<&Path>) -> Option<Sha256> {
     let mut h = Sha256::new();
     field(&mut h, b"stage2-v1/SHKC-2/rt-4/slot-4/provider-1/host-2");
     field(&mut h, version.as_bytes());
     field(&mut h, env!("SHIKI_TARGET").as_bytes());
-    // Stream the producer instead of allocating a second copy of the compiler.
     // Standalone native stages ship a replaceable compiler host beside them.
     let companion = executable.with_file_name(format!(
         "{}shiki_compiler{}",
         env::consts::DLL_PREFIX,
         env::consts::DLL_SUFFIX
     ));
-    for path in [executable, &companion] {
-        if path == companion && !path.try_exists().ok()? {
-            field(&mut h, b"static");
-            break;
-        }
-        let metadata = fs::metadata(path).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        let mut producer = fs::File::open(path).ok()?;
-        h.update(metadata.len().to_le_bytes());
-        if std::io::copy(&mut producer, &mut h).ok()? != metadata.len() {
-            return None;
-        }
+    field(&mut h, digest(executable, cache)?.as_bytes());
+    if companion.try_exists().ok()? {
+        field(&mut h, digest(&companion, cache)?.as_bytes());
+    } else {
+        field(&mut h, b"static");
     }
     Some(h)
 }
@@ -139,7 +224,11 @@ fn producer_identity(version: &str, executable: &std::path::Path) -> Option<Sha2
 fn identity() -> Option<&'static Sha256> {
     static ID: OnceLock<Option<Sha256>> = OnceLock::new();
     ID.get_or_init(|| {
-        let mut h = producer_identity(env!("CARGO_PKG_VERSION"), &env::current_exe().ok()?)?;
+        let mut h = producer_identity(
+            env!("CARGO_PKG_VERSION"),
+            &env::current_exe().ok()?,
+            root().as_deref(),
+        )?;
         field(&mut h, crate::compiler_host::PRELUDE.as_bytes());
         field(&mut h, shiki_interpreter::ir::prelude::BASIC.as_bytes());
         field(&mut h, shiki_interpreter::ir::prelude::COMPLEX.as_bytes());
@@ -249,8 +338,12 @@ fn interface(source: &str, spans: &[&str]) -> Option<String> {
     key(&parts)
 }
 
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn path(key: &str) -> Option<PathBuf> {
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_digest(key) {
         return None;
     }
     Some(root()?.join(key))
@@ -268,8 +361,11 @@ pub fn read(key: &str) -> Option<String> {
 }
 
 fn load(key: &str) -> Result<String, &'static str> {
-    let path = path(key).ok_or("cache_unavailable")?;
-    let metadata = fs::symlink_metadata(&path).map_err(|error| match error.kind() {
+    load_from(&path(key).ok_or("cache_unavailable")?, key)
+}
+
+fn load_from(path: &Path, key: &str) -> Result<String, &'static str> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "unknown",
         _ => "read_failed",
     })?;
@@ -287,7 +383,10 @@ fn load(key: &str) -> Result<String, &'static str> {
 }
 
 pub fn save(key: &str, data: &str) -> Option<()> {
-    let path = path(key)?;
+    save_to(&path(key)?, key, data)
+}
+
+fn save_to(path: &Path, key: &str, data: &str) -> Option<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
     file.write_all(&checksum(key, data.as_bytes())).ok()?;
     file.write_all(data.as_bytes()).ok()?;
@@ -332,7 +431,6 @@ pub(super) fn request(args: &[&str]) -> String {
 mod tests {
     use super::*;
     use shiki_interpreter::wit_schema::{Limits, Schema};
-    use std::path::Path;
 
     #[test]
     fn version_executable_and_companion_change_identity() {
@@ -343,7 +441,13 @@ mod tests {
             env::consts::DLL_PREFIX,
             env::consts::DLL_SUFFIX
         ));
-        let hash = |version| producer_identity(version, &exe).unwrap().finalize();
+        let cache = tempfile::tempdir().unwrap();
+        let hash = |version| {
+            let identity = |cache| producer_identity(version, &exe, cache).unwrap().finalize();
+            let cached = identity(Some(cache.path()));
+            assert_eq!(cached, identity(None));
+            cached
+        };
         fs::write(&exe, b"first").unwrap();
         let first = hash("1");
         assert_ne!(first, hash("2"));
@@ -355,6 +459,176 @@ mod tests {
         assert_ne!(second, third);
         fs::write(&companion, b"xyz").unwrap();
         assert_ne!(third, hash("1"));
+    }
+
+    fn sha256(data: &[u8]) -> Option<String> {
+        Some(format!("{:x}", Sha256::digest(data)))
+    }
+
+    fn entries(cache: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(cache).unwrap();
+        entries.map(|e| e.unwrap().path()).collect()
+    }
+
+    /// Wait until the last change of a file is old enough to be remembered.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(2100));
+    }
+
+    /// Replace the digest in the only entry, keeping its checksum valid. A
+    /// later lookup returns it only if it did not read the binary.
+    fn plant(cache: &Path) -> String {
+        let [entry] = &entries(cache)[..] else {
+            panic!("expected one entry");
+        };
+        let key = entry.file_name().unwrap().to_str().unwrap();
+        let data = load_from(entry, key).unwrap();
+        let planted = "0".repeat(64);
+        let stamp = data.split_once('\n').unwrap().0;
+        save_to(entry, key, &format!("{stamp}\n{planted}")).unwrap();
+        planted
+    }
+
+    #[test]
+    fn digests_are_remembered_until_the_binary_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("compiler");
+        let get = || digest(&exe, Some(cache.path()));
+        fs::write(&exe, b"first").unwrap();
+        // The next write could still fall into the same clock tick.
+        assert_eq!(get(), sha256(b"first"));
+        assert_eq!(entries(cache.path()), [] as [PathBuf; 0]);
+
+        // Rewrites of the same length with the same mtime, as `cp -p`, `tar`
+        // and reproducible builds make them, and a file moved over the path.
+        let time = fs::metadata(&exe).unwrap().modified().unwrap();
+        let edits: [(&[u8], bool); 3] = [(b"other", false), (b"moved", true), (b"longer", false)];
+        for (data, replace) in edits {
+            settle();
+            let before = get();
+            let planted = plant(cache.path());
+            assert_eq!(get().as_ref(), Some(&planted));
+            let target = if replace {
+                dir.path().join("next")
+            } else {
+                exe.clone()
+            };
+            fs::write(&target, data).unwrap();
+            // Windows has no ctime: there the mtime has to differ.
+            if cfg!(unix) {
+                let file = fs::File::options().write(true).open(&target).unwrap();
+                file.set_modified(time).unwrap();
+            }
+            if replace {
+                fs::rename(&target, &exe).unwrap();
+            }
+            assert_eq!(get(), sha256(data));
+            assert_ne!(get(), before);
+        }
+        settle();
+        assert_eq!(get(), sha256(b"longer"));
+        // One entry per path, whatever happened to the file.
+        assert_eq!(entries(cache.path()).len(), 1);
+
+        // The same contents elsewhere have the same digest, not the same entry.
+        let copy = dir.path().join("copy");
+        fs::copy(&exe, &copy).unwrap();
+        plant(cache.path());
+        assert_eq!(digest(&copy, Some(cache.path())), sha256(b"longer"));
+        fs::remove_file(&exe).unwrap();
+        assert_eq!(get(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_link_has_the_digest_of_its_new_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let link = dir.path().join("shiki");
+        for name in ["one", "two"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        settle();
+        for name in ["one", "two", "one"] {
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(name, &link).unwrap();
+            let found = digest(&link, Some(cache.path()));
+            assert_eq!(found, sha256(name.as_bytes()));
+        }
+        assert_eq!(entries(cache.path()).len(), 2);
+    }
+
+    #[test]
+    fn bad_digest_entries_are_recomputed_and_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("compiler");
+        fs::write(&exe, b"binary").unwrap();
+        settle();
+        let get = || digest(&exe, Some(cache.path()));
+        let expected = sha256(b"binary");
+        assert_eq!(get(), expected);
+        let [entry] = &entries(cache.path())[..] else {
+            panic!("expected one entry");
+        };
+        let key = entry.file_name().unwrap().to_str().unwrap();
+        let good = fs::read(entry).unwrap();
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        for bad in [&b""[..], b"torn", &good[..good.len() - 1], &flipped] {
+            fs::write(entry, bad).unwrap();
+            assert_eq!(get(), expected);
+            assert_eq!(fs::read(entry).unwrap(), good);
+        }
+        // A valid checksum over something that is not a digest.
+        let stamp = stamp(&fs::metadata(&exe).unwrap()).unwrap().0;
+        for bad in [stamp.clone(), format!("{stamp}\nshort"), String::new()] {
+            save_to(entry, key, &bad).unwrap();
+            assert_eq!(get(), expected);
+            assert_eq!(fs::read(entry).unwrap(), good);
+        }
+        // Neither a directory in place of the entry nor a missing cache
+        // directory matters.
+        fs::remove_file(entry).unwrap();
+        fs::create_dir(entry).unwrap();
+        assert_eq!(get(), expected);
+        assert_eq!(digest(&exe, Some(&dir.path().join("missing"))), expected);
+    }
+
+    #[test]
+    fn concurrent_lookups_and_replacements_never_mix_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("compiler");
+        let versions: Vec<_> = (0..4).map(|n| vec![n; 100_000]).collect();
+        for (n, data) in versions.iter().enumerate() {
+            fs::write(dir.path().join(format!("v{n}")), data).unwrap();
+        }
+        fs::copy(dir.path().join("v0"), &exe).unwrap();
+        settle();
+        let known: Vec<_> = versions.iter().map(|v| sha256(v)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        // Windows may refuse to open a path being replaced.
+                        let found = digest(&exe, Some(cache.path()));
+                        assert!(known.contains(&found) || cfg!(windows) && found.is_none());
+                    }
+                });
+            }
+            for n in 1..4 {
+                std::thread::sleep(Duration::from_millis(3));
+                let _ = fs::rename(dir.path().join(format!("v{n}")), &exe);
+            }
+        });
+        let last = sha256(&fs::read(&exe).unwrap());
+        assert_eq!(digest(&exe, Some(cache.path())), last);
+        settle();
+        assert_eq!(digest(&exe, Some(cache.path())), last);
+        plant(cache.path());
+        assert_ne!(digest(&exe, Some(cache.path())), last);
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub(crate) const AI_STREAMS: usize = 32;
 
 #[cfg(feature = "sql")]
 pub(crate) mod database {
-    pub(in crate::host) use super::guard::{authorize, interruptible, open};
+    pub(in crate::host) use super::guard::{Idle, Owner, authorize, checkout, interruptible, open};
     pub(crate) use super::guard::{memory, readable, single};
 }
 #[cfg(feature = "db")]
