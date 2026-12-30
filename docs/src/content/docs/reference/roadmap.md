@@ -17,7 +17,7 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 
 ### リリース予定: `0.14.3`
 
-科学計算の核の改善が入る予定です（[ADR 0469](https://github.com/ks250206/shiki-lang/blob/main/specification/0469-closure-lifetime-library-inlining-and-pivot-scales.md)）。
+科学計算の核の改善が入る予定です（[ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)）。
 
 - Native で、`std.numpy` の軸方向の集計と `np.map` が 16〜30 倍速くなります。
 - クロージャを累計 65,536 個作ると止まる制限を、Wasm-GC、WASI、インタープリタの Core VM からなくします。

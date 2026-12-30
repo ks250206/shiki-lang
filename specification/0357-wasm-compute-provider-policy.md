@@ -193,7 +193,7 @@ interpreter. A new operation is one line in each table.
   the source. Clauses with a quantifier or a ghost call are not executed.
   Native still rejects them.
 - A program can create any number of closures, as on the other targets
-  ([ADR 0469](0469-closure-lifetime-library-inlining-and-pivot-scales.md)).
+  ([ADR 0471](0471-closure-lifetime-library-inlining-and-pivot-scales.md)).
 - `WebFormat.*` and `Ident.*` stand for `std.webformat` and `std.ident` (ADR
   0291). A user file that names one without an import gets the import when the
   target is Wasm, and no source position changes. A file that declares or

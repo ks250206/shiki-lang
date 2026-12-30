@@ -852,7 +852,7 @@ fn fused_chains_count_like_loops() {
     );
 }
 
-/// ADR 0469: neither the closures that a program keeps nor those that it made
+/// ADR 0471: neither the closures that a program keeps nor those that it made
 /// and dropped have a limit of their own.
 #[test]
 fn closures_have_no_limit_of_their_own() {

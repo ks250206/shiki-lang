@@ -284,7 +284,7 @@ end f2
     );
 }
 
-/// ADR 0469: the VM collects the environments that no register reaches.
+/// ADR 0471: the VM collects the environments that no register reaches.
 #[test]
 fn dropped_environments_have_no_limit() {
     // A shallow tree constructs 2^17 closures in a single outer call.

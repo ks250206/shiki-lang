@@ -21,7 +21,7 @@ Views hold backing storage, absolute start and length in elements or bytes. Stri
 
 ### Calls and cleanup
 
-Declare adapter references in a declarative element segment. A closure stores its typed function and capture struct. A trait object pairs a boxed receiver with a typed vtable in declaration order. Dispatch uses `call_ref`. Adapters cast the environment or unbox the receiver and tail-call the target. The VM and emitter share the complete function-item forwarding check, so a named function value incurs one call and one frame. The number of environments has no limit of its own ([ADR 0469](0469-closure-lifetime-library-inlining-and-pivot-scales.md)).
+Declare adapter references in a declarative element segment. A closure stores its typed function and capture struct. A trait object pairs a boxed receiver with a typed vtable in declaration order. Dispatch uses `call_ref`. Adapters cast the environment or unbox the receiver and tail-call the target. The VM and emitter share the complete function-item forwarding check, so a named function value incurs one call and one frame. The number of environments has no limit of its own ([ADR 0471](0471-closure-lifetime-library-inlining-and-pivot-scales.md)).
 
 Wrap each protected block in `try_table` for a private empty tag. A failed check records the first diagnostic and throws. Catch restores caller depth and selects the cleanup block. Resume throws the same tag again. A second failure during cleanup keeps the original diagnostic. Normal exits including `?` use the Core cleanup edges.
 
