@@ -1155,6 +1155,10 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0469](specification/0469-postfix-await-expressions.md) | 式のどこでも使える後置の `.await` と、入れ子の前置 `await` を案内する lint（`SHK-W013`） |
 | [ADR 0470](specification/0470-trait-effect-parameters.md) | トレイトのエフェクトパラメータ（`trait Handler[effect e]`・`dyn Handler[Database]`） |
 | [ADR 0471](specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md) | クロージャの個数制限の廃止、標準ライブラリのインライン展開、ピボット判定の尺度 |
+| [ADR 0477](specification/0477-wasm-map-tree-and-hash-table.md) | Wasm の `Map` を、16 件からハッシュ表で表す |
+| [ADR 0478](specification/0478-wasm-call-depth-and-heap-growth.md) | Wasm の呼び出しの深さ、小さな関数の展開、ヒープの伸長 |
+| [ADR 0479](specification/0479-wasi-bigint-guest-words.md) | WASI の `BigInt` の語をゲストに置き、和差と 1 語の積商を provider なしで計算する |
+| [ADR 0480](specification/0480-native-packed-map-rows-and-small-prelude-calls.md) | Native の `Map` の行と短いキーの詰め込み、prelude の小さな関数の展開 |
 
 ## 15. 保留事項
 

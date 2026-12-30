@@ -766,10 +766,6 @@ fn pop_site(x: Extra) -> Array[Int] {
   if x.wasi || x.library { flat([gget(depth_global(x)), i32c(1), I32_SUB, gset(depth_global(x))]) } else { call(x.runtime + POP) }
 }
 
-fn frame_depth_get(x: Extra) -> Array[Int] { gget(depth_global(x)) }
-
-fn restore_depth(x: Extra, saved: Int) -> Array[Int] { raw_get(saved).concat(gset(depth_global(x))) }
-
 // Whether the budget cannot pay `bytes` more.
 fn exhausted(x: Extra, bytes: Int) -> Array[Int] {
   let g = budget(x)
@@ -799,15 +795,19 @@ fn frame_bytes(x: Extra, f: ir.Function, shared: Int, locals: Int) -> Int {
 // A function that enters no other one can leave the budget alone: its frame
 // fits in the part of the stack that is kept in reserve for such a frame.
 fn enters_nothing(f: ir.Function) -> Bool {
-  f.blocks.iter().all(fn(block: ir.Block) {
-    block.unwind.is_none() && block.instructions.iter().all(fn(i: ir.Instruction) {
+  for block in f.blocks {
+    if block.unwind.is_some() { return false }
+    for i in block.instructions {
       match i.op {
-        ir.Op.Call(_, _, _) | ir.Op.Perform(_, _) | ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => false,
-        ir.Op.Intrinsic(name, _) => ["int.", "f64.", "char.", "compute."].iter().any(fn(prefix: String) { name.starts_with(prefix) }),
-        _ => true,
+        ir.Op.Call(_, _, _) | ir.Op.Perform(_, _) | ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => return false,
+        ir.Op.Intrinsic(name, _) => {
+          if !name.starts_with("int.") && !name.starts_with("f64.") && !name.starts_with("char.") && !name.starts_with("compute.") { return false }
+        },
+        _ => {},
       }
-    })
-  })
+    }
+  }
+  true
 }
 
 // The optimizer turns a closure used once into an ordinary function. It
@@ -5209,7 +5209,7 @@ fn leave(start: Body, term: ir.Terminator, table: Int, frame: Int, looping: Bool
     ir.Exit.Return(v) => {
       let mut b = start
       if looping {
-        b = put(b, [restore_depth(b.x, b.pc + 1)])
+        b = put(b, [raw_get(b.pc + 1), gset(depth_global(b.x))])
       }
       if b.notes.transfer {
         b = match b.notes.webs.get(v) {
@@ -5307,7 +5307,7 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
       }
       if last { b = leave(b, term, table, frame, looping, internal) }
       if block.unwind.is_some() {
-        b = put(b, [END, if last { UNREACHABLE } else { br(1) }, END, restore_depth(b.x, b.pc + 1)])
+        b = put(b, [END, if last { UNREACHABLE } else { br(1) }, END, raw_get(b.pc + 1), gset(depth_global(b.x))])
         if !internal {
           let left = budget(b.x)
           b = put(b, [raw_get(b.pc + 8), gset(left), i32c(-CLEANUP), gset(left + 2)])
@@ -5482,7 +5482,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // The compute and AD runtimes call only themselves, never the program. They
   // take no frame, so a trap inside them reports the call that entered them.
   if !internal {
-    b = put(b, [frame_depth_get(b.x), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END])
+    b = put(b, [gget(depth_global(b.x)), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END])
     b = data_kernel(b)
     if paid > 0 { b = put(b, [gget(left), i32c(paid), I32_SUB, if unwinds { ltee(pc + 8) } else { [] }, gset(left)]) }
   }
@@ -5590,7 +5590,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       },
     }
     if let Some(h) = block.unwind {
-      b = put(b, [END, UNREACHABLE, END, restore_depth(b.x, pc + 1)])
+      b = put(b, [END, UNREACHABLE, END, raw_get(pc + 1), gset(depth_global(b.x))])
       // Only a trap reaches a handler, and it always ends the entry. Its
       // cleanups may use the bytes below the exhausted budget.
       b = put(b, [raw_get(pc + 8), gset(left), i32c(-CLEANUP), gset(left + 2), i32c(h), lset(pc), br(depth)])

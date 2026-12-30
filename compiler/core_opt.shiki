@@ -1140,9 +1140,6 @@ fn flat_payload(t: ir.Ty, adts: Array[ir.Adt]) -> Bool {
   shallow(t)
 }
 
-// The library checks the depth of no WgOr.
-fn fallible(t: ir.Ty, adts: Array[ir.Adt]) -> Bool { match t { ir.Ty.Adt(a, _) => adts[a].item.name == "<prelude>::WgOr", _ => false } }
-
 fn scalarize(f: Function, adts: Array[ir.Adt], retry: Bool) -> Function {
   if f.blocks.is_empty() || verify.reach(f.blocks, [0], true).contains(false) {
     return f
@@ -1215,8 +1212,10 @@ fn scalarize(f: Function, adts: Array[ir.Adt], retry: Bool) -> Function {
       if blocked.contains(v) { ok = false }
       if let Some(pair) = constructors.get(v) {
         if pair.0 != first.0 { ok = false }
+        // The library checks the depth of no WgOr.
+        let free = match ts.get(v) { Some(ir.Ty.Adt(a, _)) => adts[a].item.name == "<prelude>::WgOr", _ => false }
         // One level of known constructors also covers Ok(record).
-        for x in pair.1 { if !leaves.contains(x) && !flat_payload(ts.get(x).unwrap(), adts) && !fallible(ts.get(v).unwrap(), adts) { ok = false } }
+        for x in pair.1 { if !free && !leaves.contains(x) && !flat_payload(ts.get(x).unwrap(), adts) { ok = false } }
       }
       for x in links.get(v).unwrap_or([]) {
         if !seen.contains(x) {

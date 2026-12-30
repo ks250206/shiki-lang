@@ -1064,7 +1064,8 @@ fn checks(module: &[u8]) -> [usize; 3] {
 }
 
 /// #903. The bounds checks and ownership tests that stay in the two loops.
-/// An array from another function may have other holders. Then the first
+/// An array from another function may have other holders, unless that function
+/// is expanded here, so `made` calls itself. Then the first
 /// update in front of the sieve tests the flag. The product has none, so each
 /// of its two loops tests it once before the first pass.
 #[test]
@@ -1080,7 +1081,7 @@ fn dominated_checks_leave_the_module() {
             fs::read_to_string(fixtures().join(format!("dominated_{name}.shiki"))).unwrap();
         let (head, main) = program.split_once("fn main()").unwrap();
         let other = format!(
-            "{}fn made[T](n: Int, x: T) -> Array[T] {{ Array.filled(n, x) }}\nfn main(){main}",
+            "{}fn made[T](n: Int, x: T) -> Array[T] {{ if n < 0 {{ made(-n, x) }} else {{ Array.filled(n, x) }} }}\nfn main(){main}",
             head.replace("Array.filled(", "made(")
         );
         for (text, disabled, expected) in [

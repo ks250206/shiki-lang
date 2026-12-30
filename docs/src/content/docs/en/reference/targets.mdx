@@ -149,7 +149,9 @@ The optimizer can reuse a buffer across `push`, `extend`, `concat` and indexed w
 
 In optimized programs, `char_offset` caches the length of the initial ASCII run per string. Literals already have it. Computed strings measure it on the first in-range lookup. Offsets through the end of that prefix then take O(1) time. Later offsets require a UTF-8 scan from the first non-ASCII byte. Component libraries omit this metadata. See [ADR 0427](https://github.com/ks250206/shiki-lang/blob/main/specification/0427-wasm-linear-array-growth-and-char-offset.md).
 
-For `std.exact.BigInt`, both WASI targets transfer packed bytes to the exact provider. Small signed 64-bit values use decimal ASCII. Larger values use a sign and little-endian 64-bit words. On `wasm-gc`, arithmetic keeps values as JavaScript `bigint` references passed through `externref` ([ADR 0440](https://github.com/ks250206/shiki-lang/blob/main/specification/0440-wasmgc-exact-bigint.md)).
+In optimized programs a `Map` with `Int`, `Char`, or `String` keys moves to a hash table when it reaches 16 entries, and `get` and `insert` then take constant time on average. Reading it in order, removing a key, or using an older value again turns it back into a balanced tree, whose operations take O(log n) ([ADR 0477](https://github.com/ks250206/shiki-lang/blob/main/specification/0477-wasm-map-tree-and-hash-table.md)).
+
+Both WASI targets keep a `std.exact.BigInt` as a plain integer when it fits in signed 64 bits, and as a sign with 64-bit words otherwise. The module itself adds, subtracts, and compares, and multiplies or divides by a number of 64 bits. The exact provider multiplies and divides longer numbers and converts them to and from text ([ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-wasi-bigint-guest-words.md)). On `wasm-gc`, arithmetic keeps values as JavaScript `bigint` references passed through `externref` ([ADR 0440](https://github.com/ks250206/shiki-lang/blob/main/specification/0440-wasmgc-exact-bigint.md)).
 
 [ADR 0357](https://github.com/ks250206/shiki-lang/blob/main/specification/0357-wasm-compute-provider-policy.md) lists where each operation runs.
 

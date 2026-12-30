@@ -334,7 +334,8 @@ fn reserved(p: &Program<Function>, f: &Function) -> bool {
             .any(|kind| name.starts_with(kind))
             || matches!(
                 name,
-                "array_slice"
+                "checked"
+                    | "array_slice"
                     | "array_get"
                     | "array_first"
                     | "array_last"
