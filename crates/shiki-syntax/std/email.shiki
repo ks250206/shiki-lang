@@ -43,27 +43,24 @@ fn hex_value(b: Int) -> Int {
   -1
 }
 
-// Each Bytes.* call accepts at most 1 MiB on Wasm (16 MiB natively), so
-// every conversion that can see message-sized data goes through the chunked
-// helpers below.
+// The decoders below pass at most this many bytes to one Bytes.* call.
 fn chunk_limit() -> Int { 60000 }
 
-// UTF-8 bytes of text, encoded in slices of at most 15000 characters
-// (at most 60000 bytes each).
+// UTF-8 bytes of text. One Bytes.* call takes 16 MiB; a longer text is
+// encoded in pieces of 4194304 characters (at most 16 MiB each).
 fn utf8(text: String) -> Result[Array[Int], String] {
-  if text.byte_len() <= chunk_limit() {
+  if text.byte_len() <= 16777216 {
     return Bytes.utf8(text)
   }
   let n = text.len()
-  let mut out: Array[Int] = []
+  let mut pieces: Array[Array[Int]] = []
   let mut i = 0
   while i < n {
-    let end = (i + 15000).min(n)
-    let piece = text.substring(i, end).unwrap_or("")
-    out = out.concat(Bytes.utf8(piece)?)
+    let end = (i + 4194304).min(n)
+    pieces = pieces.push(Bytes.utf8(text.substring(i, end).unwrap_or(""))?)
     i = end
   }
-  Ok(out)
+  Ok(pieces.flatten())
 }
 
 fn ascii(data: Array[Int]) -> Result[String, String] {
@@ -1131,90 +1128,71 @@ pub fn base64_lines(data: Array[Int]) -> Result[String, String] {
   Ok(lines.join("\r\n"))
 }
 
+// Decodes text that is one base64 stream; the final padding is optional.
+fn b64_stream(text: String) -> Option[Array[Int]] { Bytes.from_base64(pad_base64(text)).ok() }
+
 fn b64_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
-  let mut out: Array[Int] = []
-  let mut buf_parts: Array[String] = []
-  let mut buf_len = 0
-  // Batch cleaned lines into chunks of up to 60000 chars before calling Bytes.from_base64.
-  for i in s..<e {
-    let line = lines[i].trim().replace(" ", "").replace("\t", "")
-    if line.is_empty() { continue }
-    let line_len = line.len()
-    if buf_len + line_len > chunk_limit() && buf_len >= 4 {
-      let text = buf_parts.join("")
-      let whole = text.len() - text.len() % 4
-      let mut j = 0
-      while j < whole {
-        let end = (j + chunk_limit()).min(whole)
-        let slice = if j == 0 && end == text.len() { text } else { text.substring(j, end).unwrap_or("") }
-        let piece = match Bytes.from_base64(slice) {
-          Ok(p) => p,
-          Err(_) => {
-            return Err("invalid base64 in MIME body")
-          },
-        }
-        out = out.concat(piece)
-        j = end
-      }
-      let rem = text.substring(whole, text.len()).unwrap_or("")
-      buf_parts = if rem.is_empty() { [] } else { [rem] }
-      buf_len = rem.len()
-    }
-    buf_parts = buf_parts.push(line)
-    buf_len += line_len
-    if line.contains("=") && buf_len >= 4 {
-      let text = buf_parts.join("")
-      let whole = text.len() - text.len() % 4
-      let mut j = 0
-      while j < whole {
-        let end = (j + chunk_limit()).min(whole)
-        let slice = if j == 0 && end == text.len() { text } else { text.substring(j, end).unwrap_or("") }
-        let piece = match Bytes.from_base64(slice) {
-          Ok(p) => p,
-          Err(_) => {
-            return Err("invalid base64 in MIME body")
-          },
-        }
-        out = out.concat(piece)
-        j = end
-      }
-      let rem = text.substring(whole, text.len()).unwrap_or("")
-      buf_parts = if rem.is_empty() { [] } else { [rem] }
-      buf_len = rem.len()
-    }
+  // Most bodies have no whitespace inside a line. They decode in one call,
+  // without a new string per line (issue #1085).
+  let body = lines.slice(s, e).unwrap_or([])
+  match b64_stream(body.join("")) {
+    Some(data) => {
+      return Ok(data)
+    },
+    None => (),
   }
-  if buf_len > 0 {
-    let text = buf_parts.join("")
-    let n = text.len()
-    let whole = n - n % 4
-    let mut j = 0
-    while j < whole {
-      let end = (j + chunk_limit()).min(whole)
-      let slice = if j == 0 && end == n { text } else { text.substring(j, end).unwrap_or("") }
-      let piece = match Bytes.from_base64(slice) {
-        Ok(p) => p,
-        Err(_) => {
-          return Err("invalid base64 in MIME body")
-        },
-      }
-      out = out.concat(piece)
-      j = end
+  let mut clean: Array[String] = []
+  for raw in body {
+    let trimmed = raw.trim()
+    let line = if trimmed.contains(" ") || trimmed.contains("\t") { trimmed.replace(" ", "").replace("\t", "") } else { trimmed }
+    // From here on, bytes and characters are the same.
+    if !line.is_ascii() {
+      return Err("invalid base64 in MIME body")
     }
-    let carry = text.substring(whole, n).unwrap_or("")
-    if !carry.is_empty() {
-      if carry.len() == 1 {
-        return Err("invalid base64 in MIME body")
-      }
-      let piece = match Bytes.from_base64(pad_base64(carry)) {
-        Ok(p) => p,
-        Err(_) => {
-          return Err("invalid base64 in MIME body")
-        },
-      }
-      out = out.concat(piece)
-    }
+    if !line.is_empty() { clean = clean.push(line) }
   }
-  Ok(out)
+  match b64_stream(clean.join("")) {
+    Some(data) => {
+      return Ok(data)
+    },
+    None => (),
+  }
+  b64_batches(clean).ok_or("invalid base64 in MIME body")
+}
+
+// Padding may also end any line, or any chunk_limit() characters of a batch.
+fn b64_batches(lines: Array[String]) -> Option[Array[Int]] {
+  let mut pieces: Array[Array[Int]] = []
+  let mut parts: Array[String] = []
+  let mut size = 0
+  let mut padded = false
+  for line in lines {
+    if size >= 4 && (padded || size + line.byte_len() > chunk_limit()) {
+      let text = parts.join("")
+      pieces = pieces.push(b64_groups(text, size - size % 4)?)
+      parts = [text.substring(size - size % 4, size).unwrap_or("")]
+      size = size % 4
+    }
+    padded = line.contains("=")
+    size += line.byte_len()
+    parts = parts.push(line)
+  }
+  let text = parts.join("")
+  let whole = size - size % 4
+  pieces = pieces.push(b64_groups(text, whole)?)
+  pieces = pieces.push(b64_stream(text.substring(whole, size).unwrap_or(""))?)
+  Some(pieces.flatten())
+}
+
+fn b64_groups(text: String, whole: Int) -> Option[Array[Int]] {
+  let mut pieces: Array[Array[Int]] = []
+  let mut j = 0
+  while j < whole {
+    let end = (j + chunk_limit()).min(whole)
+    pieces = pieces.push(Bytes.from_base64(text.substring(j, end).unwrap_or("")).ok()?)
+    j = end
+  }
+  Some(pieces.flatten())
 }
 
 // Decodes base64 text, ignoring line breaks and whitespace.
@@ -1924,12 +1902,7 @@ fn param(params: Array[(String, String)], name: String) -> Option[String] {
 }
 
 fn identity_bytes(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
-  let mut out: Array[Int] = []
-  for i in s..<e {
-    out = out.concat(utf8(lines[i])?)
-    if i + 1 < e { out = out.concat([13, 10]) }
-  }
-  Ok(out)
+  utf8(lines.slice(s, e).unwrap_or([]).join("\r\n"))
 }
 
 fn leaf(lines: Array[String], s: Int, e: Int, headers: Array[(String, String)], content_type: String, params: Array[(String, String)]) -> Result[Part, String] {

@@ -60,6 +60,21 @@ fn check_byte(b: Int) -> Result[Int, String] {
   if b < 0 || b > 255 { Err("byte outside 0..255") } else { Ok(b) }
 }
 
+// Appends in nested groups of 64. Native and WasmGC append in bulk, but Core JS
+// copies `out` on every `concat`. Nesting bounds those copies to O(n log k) and
+// costs the others at most one more bulk copy per level (issue #1085).
+fn join_chunks(chunks: Array[Array[Int]], start: Int, end: Int) -> Array[Int] {
+  let mut step = 1
+  while step * 64 < end - start { step *= 64 }
+  let mut out: Array[Int] = []
+  let mut i = start
+  while i < end {
+    out = out.concat(if step == 1 { chunks[i] } else { join_chunks(chunks, i, (i + step).min(end)) })
+    i += step
+  }
+  out
+}
+
 pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
   let mut total = 0
   for chunk in chunks {
@@ -76,13 +91,7 @@ pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
   if total == 0 {
     return Ok([])
   }
-  let mut out: Array[Int] = []
-  for chunk in chunks {
-    if !chunk.is_empty() {
-      out = out.concat(chunk)
-    }
-  }
-  Ok(out)
+  Ok(join_chunks(chunks, 0, chunks.len()))
 }
 
 pub fn slice(data: Array[Int], start: Int, end: Int) -> Result[Array[Int], String] {
