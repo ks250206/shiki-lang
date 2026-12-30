@@ -97,7 +97,7 @@ const descriptions = {
   hash: ['crypto', 'SHA-2、SHA-3、BLAKE3、xxHash、SipHash と互換性専用の MD5・SHA-1。方式を選ぶ digest、逐次処理の Hasher、HMAC も使えます。'],
   hdf5: ['scientific-formats', 'Python なしの HDF5 読み込み。グループ・データセット・属性の一覧と、数値・文字列データセットの読み出し（gzip・shuffle）。等間隔の信号の保存だけは、許可した Python と h5py を使います。'],
   i18n: ['localization', 'ロケールの選択、複数形を含む翻訳、数値・通貨・日時の地域別表示。'],
-  image: ['images', 'Image は画素形式、Bytes、DPI を保持します。Gray8、Gray16、Rgb8、Rgba8、F32 の切り出し・反転・回転、Gray16 を保つ PNG、周辺画素を含むタイル分割、WebP・GIF の読み書きと AVIF のヘッダー確認に対応します。'],
+  image: ['images', 'Image は画素形式、Bytes、DPI を保持します。Gray8、Gray16、Rgb8、Rgba8、F32 画像の切り出し・反転・回転、Gray16 を保つ PNG、周辺画素を含むタイル分割、WebP・GIF の読み書きと AVIF のヘッダー確認に対応します。'],
   ml: ['classification', '訓練と評価の分割、標準化、回帰と多クラス分類、元の単位の係数、評価指標とモデル保存。'],
   learn: ['classification', 'k-means++ と DBSCAN のクラスタリング、主成分分析、決定木・ランダムフォレスト・勾配ブースティングの回帰と分類、k 近傍法、混同行列・適合率・再現率・F1・ROC AUC。乱数は std.random の Rng で、全環境でビット単位に一致します。'],
   nn: ['neural', 'ニューラルネットワークの全結合層、ドロップアウト、損失、SGD・Adam・AdamW、畳み込みモデルの分類と平均二乗誤差による回帰の学習。uniform はシードから再現できる擬似乱数です。'],
