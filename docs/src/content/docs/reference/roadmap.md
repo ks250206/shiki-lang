@@ -24,6 +24,8 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - `linalg.det` などの特異判定が、行や列の単位の違いに影響されなくなります。
 - `.abs()`、`.min(y)`、`Option` の `.map(f)` のような prelude の小さなメソッドを、Native と Wasm-GC では呼び出しなしで実行します。Native では、これらを使うループが 1.8〜39 倍速くなります。
 - ループで小さな構造体やタプルを更新しても、反復ごとに割り当てなくなります。このようなループは、Native で 34〜38 倍、JavaScript で 3〜5 倍、Wasm-GC で約 1.2 倍速くなります。
+- Wasm-GC と WASI で、`mut` 引数のレコードが持つ配列の更新と `a[i][j]` の更新が、書き込みのたびに配列をコピーしなくなり、ループが線形時間で終わります。整数演算、小さな関数、`Map.insert` のコードも短くなります（[ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)）。
+- JavaScript で、`Array`、`Map`、`Option` など型の決まった値のメソッドを直接呼び出します。
 
 ### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 

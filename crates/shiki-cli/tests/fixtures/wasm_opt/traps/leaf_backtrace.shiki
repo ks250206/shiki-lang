@@ -1,0 +1,10 @@
+fn pick(xs: Array[Int], n: Int) -> Int {
+  let mut t = 0
+  for i in 0..<n { t += xs[i] / (3 - i) }
+  t
+}
+fn outer(n: Int) -> Int { pick([1, 2, 3, 4], n) + 1 }
+fn main() effects { Console } {
+  println(outer(3))
+  println(outer(4))
+}

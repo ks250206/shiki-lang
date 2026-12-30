@@ -1607,12 +1607,14 @@ impl<'a> Body<'a> {
             }
             Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) => {
                 // Signed overflow iff the result crossed x in the wrong direction.
+                // Compute the result once, in its own local.
                 let add = matches!(op, Op::CheckedAdd(..));
-                let calc = || if add { I64Add } else { I64Sub };
+                let dst = self.locals[&d.id].0;
                 self.put([
                     self.get(x),
                     self.get(y),
-                    calc(),
+                    if add { I64Add } else { I64Sub },
+                    LocalTee(dst),
                     self.get(x),
                     if add { I64LtS } else { I64GtS },
                     self.get(y),
@@ -1621,7 +1623,7 @@ impl<'a> Body<'a> {
                     I32Ne,
                 ]);
                 self.guard(span);
-                self.put([self.get(x), self.get(y), calc()]);
+                self.put([LocalGet(dst)]);
             }
             Op::CheckedMul(x, y) => {
                 // Avoid a trapping division in the inverse check, even when the
@@ -1897,37 +1899,46 @@ impl<'a> Body<'a> {
         t: u32,
         nest: Nest,
     ) {
+        // Without a field that nests, the depth is a constant below the limit.
         let max = self.pc + 7;
-        self.put([I32Const(0), LocalSet(max)]);
+        let mut deep = false;
         for (i, x) in xs.clone().enumerate() {
             let ty = self.locals[&x].1;
             if self.has_depth(ty)
                 && (nest == Nest::Fields || matches!(nest, Nest::Tree(first) if i >= first))
             {
                 let depth = self.depth_fn(ty);
-                self.put([
-                    self.get(x),
-                    Call(depth),
-                    LocalTee(self.pc + 6),
-                    LocalGet(max),
-                    I32GtU,
-                    If(Empty),
-                    LocalGet(self.pc + 6),
-                    LocalSet(max),
-                    End,
-                ]);
+                self.put([self.get(x), Call(depth)]);
+                if deep {
+                    self.put([
+                        LocalTee(self.pc + 6),
+                        LocalGet(max),
+                        I32GtU,
+                        If(Empty),
+                        LocalGet(self.pc + 6),
+                        LocalSet(max),
+                        End,
+                    ]);
+                } else {
+                    self.put([LocalSet(max)]);
+                }
+                deep = true;
             }
         }
-        match nest {
-            Nest::Fields => self.put([LocalGet(max), I32Const(1), I32Add, LocalSet(max)]),
-            Nest::Tree(_) => {}
-            Nest::One => self.put([I32Const(1), LocalSet(max)]),
-        }
-        if !self.in_prelude() {
+        let levels = i32::from(!matches!(nest, Nest::Tree(_)));
+        if deep {
             self.put([LocalGet(max)]);
-            self.check_depth(span);
+            if levels > 0 {
+                self.put([I32Const(levels), I32Add]);
+            }
+            if !self.in_prelude() {
+                self.put([LocalTee(max)]);
+                self.check_depth(span);
+                self.put([LocalGet(max)]);
+            }
+        } else {
+            self.put([I32Const(levels)]);
         }
-        self.put([LocalGet(max)]);
         for x in xs {
             self.put([self.get(x)])
         }

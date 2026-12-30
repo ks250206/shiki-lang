@@ -4703,3 +4703,88 @@ fn main() -> Result[Unit, String] effects { Console } {
     assert!(reference.contains("9223372036854775807"));
     assert_eq!(run("js"), reference);
 }
+
+/// Basic methods of a known builtin type need no dispatch by name (#1149).
+/// Receivers and arguments run once and in order, also those that the result
+/// ignores. A missing value stays apart from `()`, and keys keep their
+/// equality.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn known_builtin_methods_are_direct_and_keep_their_order() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = r#"@derive(Eq, Hash)
+struct Key { a: Int, b: String }
+fn say[T](x: T, s: String) -> T effects { Console } { println(s); x }
+fn half(n: Int) -> Result[Int, String] { if n % 2 == 0 { Ok(n / 2) } else { Err("odd " + n.to_string()) } }
+fn order() effects { Console } {
+  let m = Map.from([(1, "one"), (2, "two")])
+  println(say(m, "map").get(say(1, "key")).unwrap_or(say("none", "default")))
+  println(say(m, "map").get(say(3, "key")).unwrap_or(say("none", "default")))
+  println(say([4, 5], "array").get(say(1, "index")).unwrap_or(say(0, "default")))
+  println((say([4, 5], "array").len(), say(m, "map").is_empty(), say(m, "map").contains_key(say(2, "key"))))
+  println((half(say(4, "half")).unwrap_or(say(9, "default")), half(3).unwrap_or(say(9, "default"))))
+  println((half(4).is_ok(), half(3).is_err(), m.get(1).is_some(), m.get(9).is_none()))
+}
+fn loops(n: Int) -> (Int, Int, Int) {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<n { m = m.insert(i % 7, m.get(i % 7).unwrap_or(0) + i) }
+  let xs = m.values().collect()
+  let mut t = 0
+  for i in 0..<xs.len() + 3 { t = t * 3 + xs.get(i).unwrap_or(-1) }
+  let old = m
+  m = m.insert(0, -1)
+  (t, m.get(0).unwrap(), old.get(0).unwrap())
+}
+fn main() effects { Console } {
+  order()
+  println(loops(50))
+  let units = Map.from([("a", ())])
+  println((units.get("a"), units.get("b"), units.get("a").is_some(), units.get("a").unwrap_or(()), units.get("b").unwrap_or(())))
+  let flags = Map.from([(true, 'a'), (false, 'b')])
+  let words = Map.from([("1", 1), ("a", 2)])
+  println((flags.get(1 > 2).unwrap_or('c'), words.get("1").unwrap_or(0), words.get("b").unwrap_or(0), words.contains_key("a")))
+  let keys = Map.from([(Key { a: 1, b: "x" }, Some(1)), (Key { a: 2, b: "y" }, None)])
+  println((keys.get(Key { a: 1, b: "x" }), keys.get(Key { a: 2, b: "y" }), keys.get(Key { a: 2, b: "z" }).unwrap_or(Some(5))))
+  println((Set.from([(1, "a"), (2, "b")]).contains((2, "b")), Set.from([1, 2]).contains(3), Set.from([1, 1]).len()))
+  let xs = [10, 20, 30]
+  println((xs.get(-1), xs.get(3), xs.get(9007199254740993), xs.get(Int.MIN).unwrap_or(7), xs.get(2).unwrap()))
+  println(([1].len() + [2, 3].len(), Map.from([(1, [1, 2])]).get(1).unwrap_or([]).len()))
+  println(half(5).unwrap_or(1))
+  println(xs.get(3).unwrap())
+}
+"#;
+    fs::write(dir.join("known.shiki"), source).unwrap();
+    let expected = cli(dir, &["run", "--target", "interpreter", "known.shiki"]);
+    let actual = cli(
+        dir,
+        &[
+            "run",
+            "--target",
+            "js",
+            "--pipeline",
+            "legacy",
+            "known.shiki",
+        ],
+    );
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    assert!(text(&expected.stdout).lines().count() >= 30, "{expected:?}");
+    assert_eq!(text(&actual.stdout), text(&expected.stdout));
+    assert_eq!(text(&actual.stderr), text(&expected.stderr));
+    assert_eq!(actual.status.code(), expected.status.code());
+    let code = emitted(dir, source, "legacy");
+    for name in [
+        "len",
+        "get",
+        "contains_key",
+        "contains",
+        "unwrap_or",
+        "is_some",
+        "is_empty",
+    ] {
+        assert!(
+            !code.contains(&format!(", \"{name}\", [")),
+            "{name}\n{code}"
+        );
+    }
+}

@@ -533,6 +533,11 @@ pub struct Growth {
   pub owned: Set[Int],
   // Loops that take the ownership before the first pass, by their header.
   pub entries: Map[Int, Entry],
+  // `a[i][j] = v` of an array in a web: the update of the row, the update of
+  // `a` right after it, and the reads of a row that can outlive the next one.
+  pub rows: Set[Int],
+  // The webs that record which of their rows nothing else can reach.
+  pub flagged: Set[Int],
 }
 
 // A loop that updates `webs` on every pass, if its first test lets it run.
@@ -594,6 +599,44 @@ pub fn read_values(f: Function) -> Set[Int] {
     }
   }
   used
+}
+
+// The updates of a row that only the next instruction reads, to put the row
+// back where it came from. The emitter writes such a row in place once its web
+// owns it. The items of the row are flat, so no depth can change.
+fn row_updates(f: Function, uses: Map[Int, Int], copies: Map[Int, Int]) -> Set[Int] {
+  let mut rows: Set[Int] = Set.new()
+  for b in f.blocks {
+    let mut from: Map[Int, (Int, Int)] = Map.new()
+    for (at, i) in b.instructions.iter().enumerate() {
+      if let Op.Index(a, k) = i.op { from = from.insert(i.result.id, (resolve(copies, a), k)) }
+      if at == 0 { continue }
+      let inner = b.instructions[at - 1]
+      if let Op.Update(a, k, r) = i.op && let Op.Update(row, _, _) = inner.op {
+        if inner.result.id != r || uses.get(r) != Some(1) || from.get(row) != Some((resolve(copies, a), k)) { continue }
+        if let ir.Ty.Array(item) = inner.result.ty { if core_opt.depth_leaf(item) { rows = rows.insert(r) } }
+      }
+    }
+  }
+  rows
+}
+
+// Whether every use of the row that `b.instructions[at]` reads comes before the
+// next write to a row of the same web, which can be the same row.
+fn lent(b: ir.Block, at: Int, uses: Int, rows: Set[Int], webs: Map[Int, Int]) -> Bool {
+  let row = b.instructions[at].result.id
+  let web = webs.get(verify.operands(b.instructions[at].op)[0])
+  let mut seen = 0
+  for i in b.instructions[at + 1..<b.instructions.len()] {
+    if seen == uses { break }
+    match i.op {
+      Op.Index(x, _) | Op.Length(x) if x == row => { seen += 1 },
+      Op.Update(x, _, _) if x == row && rows.contains(i.result.id) => { seen += 1 },
+      Op.Update(_, _, _) if webs.get(i.result.id) == web => { break },
+      _ => {},
+    }
+  }
+  seen == uses
 }
 
 struct Live { live_in: Array[Array[Bool]], live_out: Array[Array[Bool]], last: Array[Map[Int, Int]] }
@@ -831,7 +874,7 @@ pub fn field_moves(p: ir.Program, f: Function, g: Flow, fields: Set[Int]) -> Set
 }
 
 pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int], sizes: Map[Int, Int], fields: Bool, early: Bool) -> Growth {
-  let none = Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new() }
+  let none = Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new(), rows: Set.new(), flagged: Set.new() }
   let mut tys: Map[Int, ir.Ty] = Map.new()
   let mut grows = false
   for b in f.blocks {
@@ -859,6 +902,8 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
     }
   }
   let copies = settle(incoming, params, Map.new())
+  let uses = core_opt.uses(f)
+  let inner = row_updates(f, uses, copies)
   let mut values: Array[Value] = []
   let mut index: Map[Int, Int] = Map.new()
   let mut sources: Array[Int] = []
@@ -879,6 +924,7 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
         Op.Field(0, _) if fields && i.result.ty == ir.Ty.Array(ir.Ty.Int) => Some(-1),
         Op.Call(Callee.Direct(g), xs, _) if transfer.contains_key(g) => Some(xs[transfer.get(g).unwrap()]),
         Op.Call(Callee.Direct(g), _, _) if reserve.contains(g) => Some(-1),
+        _ if inner.contains(i.result.id) => None,
         _ => growing(i.op),
       }
       if let Some(x) = source {
@@ -997,7 +1043,28 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
     for w in e.webs { if owned.1.contains(h * types.len() + w) { shared = shared.push(w) } }
     if !shared.is_empty() { needed = needed.insert(h, Entry { webs: shared, ..e }) }
   }
-  Growth { webs, types, owned: owned.0, entries: needed }
+  let mut rows: Set[Int] = Set.new()
+  let mut flagged: Set[Int] = Set.new()
+  for b in if inner.is_empty() { [] } else { f.blocks } {
+    for i in b.instructions {
+      if let Op.Update(a, _, r) = i.op && inner.contains(r) {
+        if let Some(w) = webs.get(i.result.id) {
+          if webs.get(a) == Some(w) {
+            rows = rows.insert(r).insert(i.result.id)
+            flagged = flagged.insert(w)
+          }
+        }
+      }
+    }
+  }
+  for b in if flagged.is_empty() { [] } else { f.blocks } {
+    for (at, i) in b.instructions.iter().enumerate() {
+      if let Op.Index(a, _) = i.op {
+        if webs.contains_key(a) && flagged.contains(webs.get(a).unwrap()) && !lent(b, at, uses.get(i.result.id).unwrap_or(0), rows, webs) { rows = rows.insert(i.result.id) }
+      }
+    }
+  }
+  Growth { webs, types, owned: owned.0, entries: needed, rows, flagged }
 }
 
 // The first test of a loop decides whether the body runs. If the body then

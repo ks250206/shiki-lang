@@ -1768,6 +1768,13 @@ impl Lower<'_> {
             let values = self.int_operands(&operands)?.join(", ");
             return Ok(self.plain(e.span, format!("{f}({values}, {})", site(e.span))));
         }
+        if let ExprKind::Method(base, name, args) = &e.kind
+            && name.text == "len"
+            && self.checked.rewrite(e).is_none()
+            && let Some(length) = self.length(base, "len", args)?
+        {
+            return Ok(self.plain(e.span, length));
+        }
         match &e.kind {
             ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() < (1 << 53) => {
                 return Ok(n.to_string());
@@ -3131,6 +3138,165 @@ impl Lower<'_> {
         )))
     }
 
+    /// `len()` of an array, map or set as a JavaScript number, without the
+    /// dispatch by name of the runtime's `method` (#1149).
+    fn length(&mut self, base: &Expr, op: &str, args: &[Expr]) -> Fallible<Option<String>> {
+        if self.autodiff || !args.is_empty() || self.checked.rewrite(base).is_some() {
+            return Ok(None);
+        }
+        let field = match self.checked.type_at(base.span) {
+            Some(Ty::Array(_)) => "length",
+            Some(Ty::Map(..) | Ty::Set(_)) => "size",
+            _ => return Ok(None),
+        };
+        let zero = match op {
+            "len" => "",
+            "is_empty" => " === 0",
+            _ => return Ok(None),
+        };
+        Ok(Some(format!("{}.{field}{zero}", self.unshared(base, &[])?)))
+    }
+
+    /// The key of a `Map` or `Set` as the runtime stores it. Scalars and text
+    /// stand for themselves, and `keyOf` interns the other values.
+    fn key(&mut self, e: &Expr) -> Fallible<String> {
+        let value = self.expr(e)?;
+        Ok(if primitive(self.checked.type_at(e.span)) {
+            value
+        } else {
+            self.temp(e.span, format!("keyOf({value})"))
+        })
+    }
+
+    /// `base.get(key)` on a `Map` or an `Array`: whether the item exists, and
+    /// the expression that reads it. Nothing may run between the two.
+    fn lookup(&mut self, base: &Expr, key: &Expr) -> Fallible<Option<(String, String)>> {
+        if self.checked.rewrite(base).is_some() {
+            return Ok(None);
+        }
+        let later = std::slice::from_ref(key);
+        match self.checked.type_at(base.span) {
+            Some(Ty::Map(..)) => {
+                let v = self.unshared(base, later)?;
+                let k = self.key(key)?;
+                Ok(Some((format!("{v}.has({k})"), format!("{v}.get({k})"))))
+            }
+            Some(Ty::Array(_)) => {
+                let v = self.unshared(base, later)?;
+                let i = self.int(key)?;
+                let found = format!("{i} >= 0 && {i} < {v}.length");
+                Ok(Some((found, format!("{v}[{i}]"))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The lookup of an `Option` that its only reader takes apart at once: a
+    /// name for whether the item exists, and one for the item. A deeper item
+    /// needs the value, whose depth the runtime checks.
+    fn found(&mut self, option: &Expr) -> Fallible<Option<(String, String)>> {
+        let ExprKind::Method(base, name, args) = &option.kind else {
+            return Ok(None);
+        };
+        let shallow = match self.checked.type_at(option.span) {
+            Some(Ty::Option(item)) => primitive(Some(item)),
+            _ => false,
+        };
+        if !shallow || name.text != "get" || self.checked.rewrite(option).is_some() {
+            return Ok(None);
+        }
+        let [key] = args.as_slice() else {
+            return Ok(None);
+        };
+        let Some((found, item)) = self.lookup(base, key)? else {
+            return Ok(None);
+        };
+        let found = self.plain(option.span, found);
+        let item = self.plain(option.span, format!("{found} ? {item} : undefined"));
+        Ok(Some((found, item)))
+    }
+
+    /// A basic method of a builtin type that is known here (#1149). `expr`
+    /// has given the receiver and every argument a name, so they run in order
+    /// and before the result, whether it reads them or not. The runtime of
+    /// derivatives replaces `method`, so its programs keep the call.
+    fn known_method(
+        &mut self,
+        base: &Expr,
+        op: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Fallible<Option<String>> {
+        if self.autodiff || self.checked.rewrite(base).is_some() {
+            return Ok(None);
+        }
+        if let Some(length) = self.length(base, op, args)? {
+            return Ok(Some(if op == "len" {
+                format!("BigInt({length})")
+            } else {
+                length
+            }));
+        }
+        let ty = self.checked.type_at(base.span);
+        let good = match ty {
+            Some(Ty::Option(_)) => "Some",
+            Some(Ty::Result(..)) => "Ok",
+            _ => "",
+        };
+        let pos = site(span);
+        let code = match (ty, op, args) {
+            (Some(Ty::Map(..) | Ty::Array(_)), "get", [key]) => {
+                let Some((found, item)) = self.lookup(base, key)? else {
+                    return Ok(None);
+                };
+                format!(
+                    "{found} ? variant(\"Some\", [{item}], {pos}) : variant(\"None\", [], {pos})"
+                )
+            }
+            (Some(Ty::Map(..)), "contains_key", [key]) | (Some(Ty::Set(_)), "contains", [key]) => {
+                let v = self.unshared(base, args)?;
+                format!("{v}.has({})", self.key(key)?)
+            }
+            (Some(Ty::Option(_) | Ty::Result(..)), "unwrap_or", [other]) => {
+                let (found, item) = match self.found(base)? {
+                    Some(found) => found,
+                    None => {
+                        let v = self.expr(base)?;
+                        (format!("{v}.tag === \"{good}\""), format!("{v}.fields[0]"))
+                    }
+                };
+                format!("{found} ? {item} : {}", self.expr(other)?)
+            }
+            (Some(Ty::Option(_) | Ty::Result(..)), "unwrap", []) => {
+                let (found, item, v) = match self.found(base)? {
+                    Some((found, item)) => {
+                        let none = format!("variant(\"None\", [], {})", site(base.span));
+                        (found, item, none)
+                    }
+                    None => {
+                        let v = self.expr(base)?;
+                        let found = format!("{v}.tag === \"{good}\"");
+                        (found, format!("{v}.fields[0]"), v)
+                    }
+                };
+                let bits = width(ty);
+                format!("{found} ? {item} : method($ctx, {v}, \"unwrap\", [], {bits}, {pos})")
+            }
+            (Some(Ty::Option(_)), "is_some" | "is_none", [])
+            | (Some(Ty::Result(..)), "is_ok" | "is_err", []) => {
+                let v = self.expr(base)?;
+                let test = if matches!(op, "is_some" | "is_ok") {
+                    "==="
+                } else {
+                    "!=="
+                };
+                format!("{v}.tag {test} \"{good}\"")
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(code))
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
         if name.text == "concat"
             && let [last] = args
@@ -3204,6 +3370,9 @@ impl Lower<'_> {
         if let Some(id) = &target {
             let parts: Vec<&Expr> = std::iter::once(base).chain(args).collect();
             self.hand_args(id, &parts);
+        }
+        if let Some(code) = self.known_method(base, &name.text, args, span)? {
+            return Ok(code);
         }
         // These builtin queries return no reference to their receiver.
         let query = query(self.checked.type_at(base.span), &name.text);

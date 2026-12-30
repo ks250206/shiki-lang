@@ -1,0 +1,9 @@
+fn add(x: Int, y: Int) -> Int {
+  let mut t = x
+  for i in 0..<2 { t += y - i }
+  t
+}
+fn main() effects { Console } {
+  println(add(9223372036854775804, 2))
+  println(add(9223372036854775804, 3))
+}

@@ -263,6 +263,74 @@ slightly smaller:
 Of what is left in the matrix product on `wasm-gc`, the canonical NaN of
 ADR 0420 takes 18% and the bounds checks 16%. Both stay.
 
+## Rows, record parameters and frames (#1145, #1149, #1154)
+
+2026-12-30, planned for v0.14.3.
+
+**Records of arrays.** Core splits a record that a loop carries into its fields,
+so `g.data[i] += x` updates the array and not the record. A record that came in
+as a parameter was left out, and so was a field such as `Array[Array[F64]]`.
+Each write then copied the array. The function now reads the fields once at its
+start. A parameter is a value of its own, so the caller never sees a write. The
+Native route keeps the old rule.
+
+**Rows.** `a[i][j] = v` updates the row and puts it back into `a`. `array-growth`
+owned the outer array only, so each write copied a whole row. A web of nested
+arrays now has one more local with a flag for each row. The flag says that this
+web has copied the row and that nothing has read it since in a way that keeps a
+reference. The first write copies the row and sets the flag. Later writes
+change it in place. These clear the flag of one row: reading the row, unless
+every use comes before the next write to a row, and storing another row at its
+place. These clear all flags: every use of the whole array, a new array in the
+web, and a copy of its rows into another array. Both bounds checks still come
+before the write.
+
+**Frames.** A function of at most 128 instructions that calls nothing, runs no
+closure and is at most four calls away from a root cannot reach the call depth
+limit or the end of the stack. It takes no frame. If it cannot trap either, its
+call needs no site. The runtime of derivatives has the same treatment, and is
+now known by its functions and not by their names.
+
+**Smaller code.** A record or a variant without a field that nests has the depth
+1 as a constant, without a check against the limit. `+` and `-` compute the sum
+once and compare it. An argument is never null. A condition stays on the operand
+stack. A value that is already in the right local is not copied, and a pattern
+reads only the fields that its arm uses.
+
+**`Map.insert`** returned the new map in an enum, because a value that nests too
+deep is refused. The call now tests the value and calls the insertion itself.
+The tree reads the height and the size of its subtrees in place. An insertion
+takes one frame less than before. `Map.remove` never had a wrapper.
+
+**JavaScript.** The legacy route called every method through one function that
+tests the type of its receiver. Where the checker knows the type, the code now
+calls the method itself. The receiver and the arguments are still evaluated
+once and in order.
+
+Medians of 5 to 9 alternating runs on Linux x86_64, `d818abb2` and this change.
+All results are equal. The first group is time inside the program on Node, the
+others are whole processes:
+
+| Program | Before | After |
+| --- | ---: | ---: |
+| `wasm-gc`, `g.data[i] += x`, parameter, n = 1,000 | 266 ns per write | 2.1 ns |
+| the same, n = 16,000 | 5,028 ns per write | 2.1 ns |
+| `wasm-gc`, `a[i][j] += x`, n = 1,000 | 81 ns per write | 5.3 ns |
+| the same, n = 16,000 | 276 ns per write | 5.7 ns |
+| `wasm-gc`, `Map.insert` | 31.7 ms | 17.0 ms |
+| `wasm-gc`, `Map.remove` | 28.2 ms | 18.4 ms |
+| `wasm-gc`, sums, pairs and options of integers | 5.3 to 13.1 ms | 5.0 to 12.8 ms |
+| `wasm`, parameter, n = 16,000 | 364 ms, 13,898 B | 5 ms, 13,147 B |
+| `wasm`, rows | 410 ms, 19,288 B | 5 ms, 18,194 B |
+| `wasm`, `Map` | 1,310 ms, 28,392 B | 534 ms, 26,064 B |
+| `wasm`, small calls | 231 ms, 9,883 B | 189 ms, 8,229 B |
+| `js`, sum of a small array | 238 ms | 175 ms |
+| `js`, `Map.get` | 235 ms | 115 ms |
+| `js`, `Array.get` and `Option` | 282 ms | 68 ms |
+
+V8 already removed most of the redundant integer code by itself, so the integer
+programs on `wasm-gc` stay within the noise.
+
 ## Rejected or deferred
 
 - **Wasm SIMD: deferred.** V8, SpiderMonkey, JavaScriptCore and Wasmtime all
@@ -308,6 +376,12 @@ generated programs that mix aliases, loops, early exits and `defer`, run with
 and without the four. One test pushes shallow items to an array at the depth
 limit of each target. Two tests keep an append loop of 1,000,000 items and a
 traversal of 200,000 items possible.
+
+`rows.shiki` and `leaves.shiki` cover rows, record parameters and functions
+without a frame, with ten more programs that stop with an error. They keep a
+copy of an array, a row or a record and print it after the write. Other tests
+count the depth checks in the module, give 3,200,000 writes to arrays of 160,000
+items a time limit, and insert a value at the depth limit.
 
 Each run in `wasm_opt.rs` and `wasm_compute.rs` also checks its route record.
 `--pipeline core` permits the Core emitter of the host, so a test fails if

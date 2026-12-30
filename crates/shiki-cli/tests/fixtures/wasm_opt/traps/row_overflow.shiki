@@ -1,0 +1,8 @@
+fn change(n: Int) -> Array[Array[Int]] {
+  let mut a = [[1, 2], [3, 9223372036854775800]]
+  for i in 0..<n { a[1][1] += i }
+  a
+}
+fn main() effects { Console } { println(change(4));
+  println(change(5))
+}

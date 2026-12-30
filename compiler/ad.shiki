@@ -46,6 +46,8 @@ pub struct Output {
   pub program: ir.Program,
   pub lifts: Map[String, Ty],
   pub lifters: Map[String, Int],
+  // The functions of the runtime. They call only each other and never trap.
+  pub runtime: Set[Int],
 }
 
 pub fn lifter_key(function: Int, ty: Ty) -> String { function.to_string() + "#" + dump.ty(ty) }
@@ -1379,7 +1381,7 @@ fn with_plain_math(cx: Cx) -> Cx {
   Cx { p: ir.Program { functions, ..cx.p }, ..cx }
 }
 
-fn unchanged(p: ir.Program) -> Output { Output { program: p, lifts: Map.new(), lifters: Map.new() } }
+fn unchanged(p: ir.Program) -> Output { Output { program: p, lifts: Map.new(), lifters: Map.new(), runtime: Set.new() } }
 
 // `roots` are the functions that the target enters, or empty when it can enter
 // any function of the program.
@@ -1420,7 +1422,9 @@ pub fn transform(p: ir.Program, roots: Array[Int]) -> Result[Output, Failure] {
     for id in batch { cx = complete(cx, id)? }
   }
   cx = with_plain_math(cx)
-  Ok(Output { program: if roots.is_empty() { cx.p } else { sealed(cx, roots) }, lifts: cx.lifts, lifters: cx.lifters })
+  let mut runtime: Set[Int] = Set.new()
+  for (_, id) in cx.runtime.entries() { runtime = runtime.insert(id) }
+  Ok(Output { program: if roots.is_empty() { cx.p } else { sealed(cx, roots) }, lifts: cx.lifts, lifters: cx.lifters, runtime })
 }
 
 fn sample(callback: String) -> ir.Program {
