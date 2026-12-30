@@ -19,6 +19,16 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 pub(in crate::native_codegen) struct Stubs {
     poll: Option<FuncId>,
     check: Option<FuncId>,
+    enter: Option<FuncId>,
+    leave: Option<FuncId>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Poll,
+    Check,
+    Enter,
+    Leave,
 }
 
 /// The parameters are the context, the address of the status and `extra`.
@@ -98,6 +108,35 @@ impl<M: Module> Body<'_, '_, M> {
         let ids = self.b.ins().iconst(I64, ids);
         Ok(self.stub(id, &[ids]))
     }
+
+    /// The status of an entry of `callee`, an index of the frame table.
+    pub(super) fn cold_enter(&mut self, callee: usize) -> Result<Value, Error> {
+        let id = match self.rt.stubs.enter {
+            Some(id) => id,
+            None => *self
+                .rt
+                .stubs
+                .enter
+                .insert(declare(self.m, "shiki_stub_enter", &[I32])?),
+        };
+        let callee = self.number(callee);
+        Ok(self.stub(id, &[callee]))
+    }
+
+    /// Leave the current logical frame and return to `previous`.
+    pub(super) fn cold_leave(&mut self, previous: usize) -> Result<(), Error> {
+        let id = match self.rt.stubs.leave {
+            Some(id) => id,
+            None => *self
+                .rt
+                .stubs
+                .leave
+                .insert(declare(self.m, "shiki_stub_leave", &[I32])?),
+        };
+        let previous = self.number(previous);
+        self.stub(id, &[previous]);
+        Ok(())
+    }
 }
 
 /// Define the stubs that the functions of this module call.
@@ -107,7 +146,12 @@ pub(in crate::native_codegen) fn define<M: Module>(
 ) -> Result<(), Error> {
     let mut ctx = m.make_context();
     let mut fb = FunctionBuilderContext::new();
-    for (id, check) in [(rt.stubs.poll, false), (rt.stubs.check, true)] {
+    for (id, kind) in [
+        (rt.stubs.poll, Kind::Poll),
+        (rt.stubs.check, Kind::Check),
+        (rt.stubs.enter, Kind::Enter),
+        (rt.stubs.leave, Kind::Leave),
+    ] {
         let Some(id) = id else { continue };
         ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
         ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -117,7 +161,7 @@ pub(in crate::native_codegen) fn define<M: Module>(
         b.switch_to_block(block);
         let args = b.block_params(block).to_vec();
         let flags = MemFlagsData::trusted();
-        if check {
+        if kind == Kind::Check {
             let callee = b.ins().ireduce(I32, args[2]);
             let enter = m.declare_func_in_func(rt.enter, b.func);
             let call = b.ins().call(enter, &[args[0], callee]);
@@ -133,6 +177,16 @@ pub(in crate::native_codegen) fn define<M: Module>(
             let frame = b.ins().ireduce(I32, frame);
             let leave = m.declare_func_in_func(rt.leave, b.func);
             b.ins().call(leave, &[args[0], frame]);
+        } else if kind == Kind::Enter {
+            let enter = m.declare_func_in_func(rt.enter, b.func);
+            let call = b.ins().call(enter, &[args[0], args[2]]);
+            let status = b.inst_results(call)[0];
+            b.ins().store(flags, status, args[1], 0);
+        } else if kind == Kind::Leave {
+            let leave = m.declare_func_in_func(rt.leave, b.func);
+            b.ins().call(leave, &[args[0], args[2]]);
+            let status = b.ins().iconst(I32, 0);
+            b.ins().store(flags, status, args[1], 0);
         } else {
             let poll = match rt.poll {
                 Some(id) => id,

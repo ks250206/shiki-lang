@@ -22,6 +22,9 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
                 IrTy::Unit => 0,
                 IrTy::Int => 1,
                 IrTy::Bool => 2,
+                IrTy::Char => 35,
+                IrTy::F64 => 79,
+                IrTy::F32 => 122,
                 _ => unreachable!(),
             };
             Pass::Result([kind(&args[0]), kind(&args[1])])
@@ -29,7 +32,8 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
         (IrTy::Adt(id, _), Repr::BoxedAdt) => {
             let adt = &p.adts[id.0];
             // A packed complex number, a table cursor, a Cell, a provider
-            // handle and inline Option[F64] cannot be rebuilt from Header.
+            // handle and the Option[F64] of an AD module cannot be rebuilt
+            // from Header.
             let name = &adt.item.name;
             if (name.starts_with('@') && name != shiki_syntax::TUPLE)
                 || name.starts_with(['$', '<'])
@@ -66,6 +70,7 @@ pub(super) fn convention(
     f: &Function,
     plan: &abi::Frame,
     adapter: bool,
+    loops: bool,
 ) -> Option<DirectCall> {
     if adapter
         || !plan.rc_elision
@@ -93,7 +98,9 @@ pub(super) fn convention(
     // Keep the existing versioned/SIMD array loop ABI. Its clones share
     // owner slots, including the CoW redispatch and cold polling edges.
     // This includes read-only loops over scalar records. Otherwise the
-    // frameless convention would preempt invariant field promotion.
+    // frameless convention would preempt invariant field promotion. Loops that
+    // only read scalars have their copies here too, and a small function then
+    // spends more on its frame than on its elements (Issue #1142).
     let specialized_buffer = f.blocks.iter().any(|b| {
         b.params
             .iter()
@@ -112,6 +119,7 @@ pub(super) fn convention(
                 Exit::TailJump(_)
             )
         })
+        && !(loops && version::reads_only(p, f, plan))
     {
         return None;
     }
@@ -836,12 +844,8 @@ impl<M: Module> Slots<'_, '_, M> {
             let mut retain = true;
             let values = if j < payload {
                 let src = selector.unwrap();
-                if let Some(pair) = self.pairs.get(&src) {
-                    let b = &mut self.body.b;
-                    vec![match pair.payload {
-                        Some(v) => b.use_var(v),
-                        None => b.ins().iconst(I64, 0),
-                    }]
+                if let Some(&pair) = self.pairs.get(&src) {
+                    vec![self.payload(d.id, pair)]
                 } else {
                     self.heap_field(src, j, pass)
                 }

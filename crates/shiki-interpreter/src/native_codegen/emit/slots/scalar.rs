@@ -34,6 +34,18 @@ pub(super) fn registers(
     b: &mut FunctionBuilder<'_>,
     plan: &abi::Frame,
 ) -> BTreeMap<ValueId, Register> {
+    allocate(plan, |ty| b.declare_var(ty))
+}
+
+/// The registers that the function will have, before it has a body.
+pub(super) fn phantoms(plan: &abi::Frame) -> BTreeMap<ValueId, Register> {
+    allocate(plan, |_| Variable::from_u32(0))
+}
+
+fn allocate(
+    plan: &abi::Frame,
+    mut declare: impl FnMut(Type) -> Variable,
+) -> BTreeMap<ValueId, Register> {
     plan.values
         .iter()
         .filter_map(|(&id, repr)| {
@@ -50,7 +62,7 @@ pub(super) fn registers(
             Some((
                 id,
                 Register {
-                    var: b.declare_var(ty),
+                    var: declare(ty),
                     ty,
                     kind,
                 },
@@ -829,13 +841,15 @@ impl<M: Module> Slots<'_, '_, M> {
             let fits = b.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
             let valid = b.ins().band(positive, fits);
             self.require(valid, fallback);
-            if let Some(chunk) = &l.chunk {
-                self.open_chunk(chunk, budget);
-            }
             self.body.b.ins().iadd_imm_s(bound, 1)
         } else {
             bound
         };
+        if let Some(chunk) = &l.chunk {
+            self.open_chunk(chunk, budget);
+        }
+        // The copy of an iteration without the test of its header.
+        let start = l.chunk.as_ref().map_or(l.blocks[&l.first], |c| c.again);
         promotion.rows = self.declare_rows(&l.arrays.rows);
         for &id in l.arrays.carried.keys() {
             let data = self.load(id, PTR, I64);
@@ -897,7 +911,7 @@ impl<M: Module> Slots<'_, '_, M> {
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
             let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
             if last && l.axpy.is_none() {
-                b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
+                b.ins().brif(hit, start, &[], fallback, &[]);
             } else {
                 self.require(hit, fallback);
             }
@@ -918,7 +932,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.load_row(&promotion.rows[&id], row);
                 promotion.invariants.insert(id);
             }
-            self.body.b.ins().jump(l.blocks[&l.first], &[]);
+            self.body.b.ins().jump(start, &[]);
         } else if let Some(a) = &l.axpy {
             // AXPY consumes a prefix before the cloned header test.
             promotion.pairs = Some(self.axpy_guard(a, &promotion));

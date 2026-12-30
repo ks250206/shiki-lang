@@ -1290,6 +1290,7 @@ fn main() effects { Console } {
                     4,
                     &plan.functions,
                     option_repr,
+                    true,
                     |_| false,
                 )
                 .into_iter()

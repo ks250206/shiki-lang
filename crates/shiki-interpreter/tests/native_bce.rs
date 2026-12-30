@@ -115,19 +115,17 @@ fn parity(src: &str) -> (Option<Diagnostic>, Modes) {
 
 /// The hot CLIF difference is exactly the omitted checks, and each removes
 /// one cold block. These fixtures emit exactly two copies per index site,
-/// one dense and one generic. Both lose `icmp uge` and `brif`, but only the
-/// k/2 generic copies compute the length Slot address (iconst, iadd) and
-/// load it. The dense copies already have the length in SSA. An increment
-/// trades `sadd_overflow` and `brif` for `iadd`. Counts are emitted sites.
+/// one dense and one generic. Both lose `icmp uge` and `brif`. These leaves
+/// have the length in a register from the start (#1142), so no copy loads it.
+/// An increment trades `sadd_overflow` and `brif` for `iadd`. Counts are
+/// emitted sites. Constants are left out: they are no work of a check.
 fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
     let [(on, elided), (off, none)] = shapes;
     assert_eq!(*none, (0, 0), "bce disables every elision");
     assert_eq!(*elided, (index, increments));
     let (k, m) = (index as i64, increments as i64);
     let mut expected: BTreeMap<String, i64> = [
-        ("iconst", k / 2),
-        ("iadd", k / 2 - m),
-        ("load", k / 2),
+        ("iadd", -m),
         ("icmp uge", k),
         ("brif", k + m),
         ("sadd_overflow", m),
@@ -136,7 +134,9 @@ fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
     .map(|(op, n)| (op.to_owned(), n))
     .collect();
     expected.retain(|_, n| *n != 0);
-    assert_eq!(delta(on, off), (expected, k + m));
+    let (mut ops, cold) = delta(on, off);
+    ops.remove("iconst");
+    assert_eq!((ops, cold), (expected, k + m));
 }
 
 const SUM: &str = "fn sum(a: Array[Int]) -> Int {\n  let mut s = 0\n  for i in 0..<a.len() { s = s + a[i] }\n  s\n}\n";

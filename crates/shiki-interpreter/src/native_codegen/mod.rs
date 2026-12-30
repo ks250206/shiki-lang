@@ -1145,6 +1145,9 @@ struct Runtime {
     /// For the audit only: why the others need a Slot frame.
     exclusions: Vec<Option<Exclusion>>,
     instrument: bool,
+    /// A root of this module may publish a depth limit (`shiki_rt_enter`). The
+    /// JIT never does, and there every entry is also an observation point.
+    limits: bool,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
     shapes: BTreeMap<Vec<u8>, i64>,
@@ -1198,6 +1201,7 @@ pub fn generate_with_config<M: Module>(
         } else {
             emit::slots::LoopMode::SlotBaseline
         },
+        false,
     )
 }
 
@@ -1208,6 +1212,7 @@ fn generate_internal<M: Module>(
     policy: Policy,
     bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
+    limits: bool,
 ) -> Result<Generated, Error> {
     let parallel = parallel_execution(
         m.get_name("shiki_rt_parallel").is_some(),
@@ -1296,6 +1301,7 @@ fn generate_internal<M: Module>(
         direct: vec![],
         exclusions: vec![],
         share_results: policy.composite_calls,
+        limits,
         instrument: !bootstrap && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1"),
         shapes: BTreeMap::new(),
         slot_pool: None,
@@ -1350,6 +1356,10 @@ fn generate_internal<M: Module>(
             direct_result_limit(&m.isa().triple().to_string()),
             &plan.functions,
             policy.composite_calls,
+            matches!(
+                loop_mode,
+                emit::slots::LoopMode::SlotBaseline | emit::slots::LoopMode::DotF64x2
+            ),
             |n| rt.adapters.contains_key(&n),
         ) {
             rt.exclusions.push(call.as_ref().err().cloned());
@@ -1845,7 +1855,8 @@ fn emit_verified_object(
             m.declare_function(name, Linkage::Import, &sig)?;
         }
     }
-    let generated = generate_internal(&mut m, verified, config, policy, bootstrap, loop_mode)?;
+    let generated =
+        generate_internal(&mut m, verified, config, policy, bootstrap, loop_mode, true)?;
     if let Some(text) = clif {
         text.push_str(&generated.clif);
     }

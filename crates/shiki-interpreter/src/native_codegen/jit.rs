@@ -439,7 +439,15 @@ fn compile_verified_internal(
     let generated = policy
         .map_or_else(super::ambient, Ok)
         .and_then(|policy| {
-            generate_internal(&mut module, verified, config, policy, false, loop_mode)
+            generate_internal(
+                &mut module,
+                verified,
+                config,
+                policy,
+                false,
+                loop_mode,
+                false,
+            )
         })
         .map_err(|e| match e {
             Error::Unsupported(u) => Rejection::Unsupported(u),

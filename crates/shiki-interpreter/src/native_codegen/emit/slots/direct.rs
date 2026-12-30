@@ -52,13 +52,17 @@ impl Pass {
     pub(super) fn of(ty: &IrTy, repr: Option<Repr>, composite: bool) -> Option<Self> {
         Some(match (ty, repr) {
             (IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::Char, _) => Self::Scalar(I64),
-            (IrTy::F64, _) => Self::Scalar(F64),
+            // An F32 register holds the F64 of the same value, as its Slot does.
+            (IrTy::F64 | IrTy::F32, _) => Self::Scalar(F64),
             (_, Some(Repr::EnumTag)) => Self::Scalar(I64),
             (_, Some(Repr::InlineOption(lane))) if composite => {
                 let kind = match lane {
                     None => 0,
                     Some(Scalar::I64) => 1,
                     Some(Scalar::U8) => 2,
+                    Some(Scalar::U32) => 35,
+                    Some(Scalar::F64) => 79,
+                    Some(Scalar::F32) => 122,
                     _ => return None,
                 };
                 Self::Option {
@@ -304,12 +308,14 @@ fn convention(
 /// Compute the closed subset of functions that can run without a Slot frame.
 /// Exclusions propagate to callers, so a recursive group stays or falls as a
 /// whole. Mixed-use methods get a separate uniform entry for the vtable.
+/// `loops` tells whether array loops have versioned copies in this module.
 pub(in crate::native_codegen) fn direct_calls(
     p: &Program<Function>,
     heap_calls: bool,
     max_results: usize,
     plans: &[abi::Frame],
     composite: bool,
+    loops: bool,
     is_adapter: impl Fn(usize) -> bool,
 ) -> Vec<Result<DirectCall, Exclusion>> {
     let funcs = &p.functions;
@@ -323,7 +329,7 @@ pub(in crate::native_codegen) fn direct_calls(
             convention(f, plan, composite, adapter).or_else(|(why, r)| {
                 if heap_calls
                     && composite
-                    && let Some(call) = heap::convention(p, f, plan, adapter)
+                    && let Some(call) = heap::convention(p, f, plan, adapter, loops)
                 {
                     return Ok(call);
                 }
@@ -362,7 +368,7 @@ pub(in crate::native_codegen) fn direct_calls(
     while let Some(id) = heap_work.pop() {
         for &n in &callers[id] {
             if out[n].as_ref().is_ok_and(|c| c.heap.is_none()) {
-                out[n] = heap::convention(p, &funcs[n], &plans[n], is_adapter(n))
+                out[n] = heap::convention(p, &funcs[n], &plans[n], is_adapter(n), loops)
                     .ok_or_else(|| Exclusion::Callee(funcs[id].signature.item.name.clone()));
                 if out[n].is_ok() {
                     heap_work.push(n);
@@ -476,6 +482,35 @@ impl<M: Module> Slots<'_, '_, M> {
         Some(self.body.b.use_var(p.tag))
     }
 
+    /// The payload word of an option or result which holds `id`.
+    fn bits(&mut self, id: ValueId) -> Value {
+        let value = self.read(id);
+        let b = &mut self.body.b;
+        if b.func.dfg.value_type(value) == F64 {
+            b.ins().bitcast(I64, MemFlagsData::new(), value)
+        } else {
+            value
+        }
+    }
+
+    /// The register value of the payload `id`, from the word of its pair. A
+    /// `Unit` payload has no word.
+    pub(super) fn payload(&mut self, id: ValueId, pair: Pair) -> Value {
+        let float = self.regs[&id].ty == F64;
+        let b = &mut self.body.b;
+        match pair.payload {
+            Some(var) => {
+                let word = b.use_var(var);
+                if float {
+                    b.ins().bitcast(F64, MemFlagsData::new(), word)
+                } else {
+                    word
+                }
+            }
+            None => b.ins().iconst(I64, 0),
+        }
+    }
+
     /// `None` or `Some(scalar)` in registers. False for anything else.
     pub(super) fn pair_variant(&mut self, i: &Instruction) -> bool {
         let Op::Variant(tag, args) = &i.op else {
@@ -486,7 +521,7 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         let payload = p.payload.map(|_| match args.as_slice() {
             [] => self.body.b.ins().iconst(I64, 0),
-            [v] => self.read(*v),
+            [v] => self.bits(*v),
             _ => unreachable!("verified option"),
         });
         let tag = self.body.b.ins().iconst(I64, tag.0 as i64);
@@ -698,12 +733,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 continue;
             }
             // `Some` has one field. A `Unit` payload has no lane.
-            let var = self.pairs[&selector.unwrap()].payload;
-            let b = &mut self.body.b;
-            let value = match var {
-                Some(var) => b.use_var(var),
-                None => b.ins().iconst(I64, 0),
-            };
+            let value = self.payload(d.id, self.pairs[&selector.unwrap()]);
             copies.push((d.id, (value, None)));
         }
         for (d, &v) in params[payload..].iter().zip(&e.args) {
@@ -745,7 +775,7 @@ fn main() effects { Console } { println(flip(Dir.Up)) }
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let calls = direct_calls(&p, true, 1, &plan.functions, true, |_| false);
+        let calls = direct_calls(&p, true, 1, &plan.functions, true, true, |_| false);
         let flip = p
             .functions
             .iter()
@@ -785,6 +815,7 @@ fn main() effects { Console } {
                 direct_result_limit(target),
                 &plan.functions,
                 true,
+                true,
                 |_| false,
             );
             for (name, lanes) in [("one", 1), ("two", 2), ("four", 4), ("five", 5)] {
@@ -814,10 +845,10 @@ fn main() {}
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let calls = direct_calls(&p, true, 4, &plan.functions, true, |_| false);
+        let calls = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
         assert!(calls[0].as_ref().unwrap().heap.is_none());
         assert!(calls[1].as_ref().unwrap().heap.is_some());
-        let adapters = direct_calls(&p, true, 4, &plan.functions, true, |n| n < 2);
+        let adapters = direct_calls(&p, true, 4, &plan.functions, true, true, |n| n < 2);
         for call in &adapters[..2] {
             assert!(matches!(call, Err(Exclusion::Root("ad-adapter", None))));
         }
@@ -837,7 +868,7 @@ fn main() {}
             for (f, name) in p.functions.iter_mut().zip(["char_offset", "array_join"]) {
                 f.signature.item.name = format!("{module}::{name}");
             }
-            let calls = direct_calls(&p, true, 4, &plan.functions, true, |_| false);
+            let calls = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
             let builtin = module != "user";
             assert_eq!(
                 prelude_kernel(&p, &p.functions[0], Repr::Number(Scalar::I64)),

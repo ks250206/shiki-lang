@@ -85,6 +85,10 @@ name = "native_bce"
 path = "tests/native_bce.rs"
 
 [[test]]
+name = "native_leaf"
+path = "tests/native_leaf.rs"
+
+[[test]]
 name = "selfhost_frontend_scaling"
 path = "tests/selfhost_frontend_scaling.rs"
 
