@@ -440,14 +440,49 @@ async fn native_upgrade_websocket(exchange: HttpExchange, headers: Array[(String
 // The bounds of one streamed body. limit is its size in bytes and idle_ms the
 // longest wait for one step of it: for the next bytes to arrive, or for the
 // peer to take more. 0 stands for the policy's stream_limit and
-// idle_timeout_ms, which are also the largest values.
+// idle_timeout_ms, which are also the largest values. length declares the
+// exact size of an upload (start_upload and upload only): HTTP/1.1 then sends
+// content-length instead of chunks.
 pub struct StreamOptions {
   pub limit: Int = 0,
   pub idle_ms: Int = 0,
+  pub length: Option[Int] = None,
 }
 
 pub fn stream_options() -> StreamOptions {
   StreamOptions { .. }
+}
+
+// The limit of a body whose length nobody declares.
+fn stream_limit(options: StreamOptions) -> Result[Int, String] {
+  match options.length {
+    None => Ok(options.limit),
+    Some(_) => Err("StreamOptions.length applies to uploads only"),
+  }
+}
+
+// The host takes the limit of an upload in the low 32 bits and its length
+// plus one in the high ones (#1128). No policy allows a limit beyond 1 GiB, so
+// a larger number never needs its value, only the host's error.
+fn upload_limit(options: StreamOptions) -> Result[Int, String] {
+  let limit = if options.limit > 4294967295 { -1 } else { options.limit }
+  match options.length {
+    None => Ok(limit),
+    Some(length) => {
+      if length < 0 {
+        return Err("expected an HTTP upload length of 0 or more")
+      }
+      if limit < 0 {
+        return Ok(limit)
+      }
+      if limit > 0 && length > limit {
+        return Err("HTTP stream exceeds " + limit.to_string() + " bytes")
+      }
+      let most = 1073741825
+      let known = if length > most { most } else { length }
+      Ok(limit + (known + 1) * 4294967296)
+    }
+  }
 }
 
 // A response whose body is still arriving. Read it with `Io` or std.io until
@@ -466,7 +501,7 @@ impl StreamResponse {
 // Send a request and return as soon as the status and headers of its
 // response are here.
 pub async fn send_stream(client: HttpClient, req: http.Request, options: StreamOptions) -> Result[StreamResponse, String] effects { Async, Network } {
-  let (status, headers, body) = await native_stream_send(client, req.method, req.path, req.headers, req.body, options.limit, options.idle_ms)?
+  let (status, headers, body) = await native_stream_send(client, req.method, req.path, req.headers, req.body, stream_limit(options)?, options.idle_ms)?
   Ok(StreamResponse { status: status, headers: headers, body: body })
 }
 
@@ -484,8 +519,10 @@ pub async fn https_stream(name: String, address: String, req: http.Request, opti
 // The response can be read only after finish_upload. A server that sends a
 // large one while the upload still runs waits, and so does the upload once the
 // server no longer reads.
+// With options.length, a write past it is an error, and so is finish_upload
+// before it is reached. Both reset the request.
 pub async fn start_upload(client: HttpClient, method: String, path: String, headers: Array[(String, String)], options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
-  await native_stream_start(client, method, path, headers, options.limit, options.idle_ms)
+  await native_stream_start(client, method, path, headers, upload_limit(options)?, options.idle_ms)
 }
 
 pub async fn finish_upload(body: TcpStream) -> Result[StreamResponse, String] effects { Async, Network } {
@@ -526,11 +563,11 @@ pub async fn abort_stream(body: TcpStream) -> Result[Unit, String] effects { Asy
 // A server that hands out each request when its headers are here. Accept from
 // it with accept_stream or the serve_stream functions.
 pub async fn listen_stream(address: String, options: StreamOptions) -> Result[HttpServer, String] effects { Async, Network } {
-  await native_stream_listen(address, options.limit, options.idle_ms)
+  await native_stream_listen(address, stream_limit(options)?, options.idle_ms)
 }
 
 pub async fn listen_stream_tls(address: String, options: StreamOptions) -> Result[HttpServer, String] effects { Async, Network } {
-  await native_stream_listen_tls(address, options.limit, options.idle_ms)
+  await native_stream_listen_tls(address, stream_limit(options)?, options.idle_ms)
 }
 
 pub struct StreamIncoming {
@@ -572,7 +609,7 @@ pub async fn read_request(item: StreamIncoming, limit: Int) -> Result[http.Reque
 // before that resets it, also while `item` is still in use: the status has
 // left, so a later failure cannot become a 500.
 pub async fn respond_stream(item: StreamIncoming, status: Int, headers: Array[(String, String)], options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
-  await native_stream_respond(item.exchange, status, headers, options.limit, options.idle_ms)
+  await native_stream_respond(item.exchange, status, headers, stream_limit(options)?, options.idle_ms)
 }
 
 // Answer with a complete response.
@@ -1467,11 +1504,20 @@ async fn send_single_hop(options: ClientOptions, current_url: url.Url, pinned_ad
     if is_ip_host(current_url.host) {
       return Err("HTTPS requires a DNS hostname")
     }
+    let req = http.Request { method: method, path: target, headers: headers, body: body }
     let addr = match pinned_addr {
       Some(a) => a,
-      None => await resolve_socket_addr(current_url.host, port)?,
+      None => {
+        // A hostname grant (https_hosts, ADR 0472) comes first: the host then
+        // resolves, connects and checks the name itself. Without one nothing
+        // was sent, and the network and tls grants decide.
+        match await request("https://" + url_authority(current_url), req) {
+          Err("permission denied: Http.request") | Err("expected an HTTPS hostname[:port]") => (),
+          reply => return reply,
+        }
+        await resolve_socket_addr(current_url.host, port)?
+      }
     }
-    let req = http.Request { method: method, path: target, headers: headers, body: body }
     return await https(current_url.host, addr, req)
   }
   let addr = match pinned_addr {

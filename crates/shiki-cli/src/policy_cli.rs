@@ -69,6 +69,12 @@ impl TargetKind {
         matches!(self, Self::Wasip2)
     }
 
+    /// Targets whose host resolves the names of `https_hosts` itself (ADR
+    /// 0459 and ADR 0472).
+    fn grants_https_hosts(self) -> bool {
+        matches!(self, Self::Interpreter | Self::Native | Self::Wasip2)
+    }
+
     fn clock_defaults_allowed(self) -> bool {
         matches!(self, Self::Interpreter)
     }
@@ -894,18 +900,27 @@ fn run_check(args: &[String]) -> ExitCode {
     };
 
     for req in &mut analysis.requirements {
-        if target.is_wasip2() && req.capability == "network.connect" {
+        if target.grants_https_hosts() && req.capability == "network.connect" {
+            // Only wasip2 grants plain HTTP by hostname too (ADR 0459).
             req.policy_fields = web_fields(req, true)
                 .iter()
+                .filter(|f| target.is_wasip2() || **f != "http")
                 .map(|s| (*s).to_owned())
                 .collect();
-        } else if !target.is_wasip2() {
-            req.policy_fields.retain(|f| f != "https_hosts");
+        }
+        if !target.is_wasip2() {
+            if !target.grants_https_hosts() {
+                req.policy_fields.retain(|f| f != "https_hosts");
+            }
             // A native URL is resolved dynamically and may need DNS and
             // pinned TLS. It is never a literal socket address.
+            // On those with hostname grants, one of them is enough.
             if req.operation.starts_with("std.web.fetch") {
                 req.capability = "effect.Network".into();
                 req.policy_fields = ["network", "dns", "tls"].map(String::from).into();
+                if target.grants_https_hosts() {
+                    req.policy_fields.push("https_hosts".into());
+                }
                 req.target = TargetValue::Unknown {
                     reason: "host-resolved URL".into(),
                 };
@@ -3898,7 +3913,7 @@ impl PolicyGrants {
                 }
             }
         }
-        if target.is_wasip2()
+        if target.grants_https_hosts()
             && let Some(arr) = map.get("https_hosts").and_then(Value::as_array)
         {
             g.https_hosts.extend(
@@ -4216,6 +4231,24 @@ struct GrantUsage {
     wit_modules: BTreeSet<String>,
 }
 
+impl GrantUsage {
+    /// A hostname destination also uses what lets it reach an internal
+    /// address or trust a private CA (ADR 0472): the `network` entries of its
+    /// port, and the `tls` entries of its name and port.
+    fn hostname(&mut self, key: &str, grants: &PolicyGrants) {
+        let Some((name, port)) = key.rsplit_once(':') else {
+            return;
+        };
+        self.network_ports.extend(port.parse::<u16>());
+        for (host, address) in &grants.tls {
+            let same = address.rsplit_once(':').is_some_and(|(_, p)| p == port);
+            if same && host.eq_ignore_ascii_case(name) {
+                self.tls_endpoints.insert((host.clone(), address.clone()));
+            }
+        }
+    }
+}
+
 fn evaluate_policy(
     analysis: &AnalysisResult,
     grants: &PolicyGrants,
@@ -4457,13 +4490,16 @@ fn evaluate_policy(
             "network.connect" => {
                 let fields = web_fields(req, true);
                 let http = target.is_wasip2() && fields.contains(&"http");
-                let https = target.is_wasip2() && fields.contains(&"https_hosts");
+                let https = target.grants_https_hosts() && fields.contains(&"https_hosts");
                 let fetch = req.operation.starts_with("std.web.fetch");
                 match &req.target {
                     TargetValue::Literal(raw_addr) => {
                         let granted = if https {
                             let (_, authority) = web_destination(raw_addr, fetch);
                             compiler_host::wasi_policy::https_key(&authority).is_some_and(|key| {
+                                if !target.is_wasip2() {
+                                    usage.hostname(&key, grants);
+                                }
                                 usage.https_hosts.insert(key.clone());
                                 grants.https_hosts.contains(&key)
                             })
@@ -4513,6 +4549,7 @@ fn evaluate_policy(
                         usage.network_all = true;
                         usage.http_all |= http;
                         usage.https_all |= https;
+                        usage.tls_all |= https && !target.is_wasip2();
                         let any_granted = !grants.network.is_empty()
                             || (http && !grants.http.is_empty())
                             || (https && !grants.https_hosts.is_empty());

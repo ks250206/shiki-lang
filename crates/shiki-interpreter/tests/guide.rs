@@ -35,6 +35,8 @@ fn verify_page(path: &Path, fence: &str) -> usize {
         // `selfhost_phase17_linear` (ADR 0405) and `selfhost_postfix_await`
         // (ADR 0469) run such examples.
         let stage2 = opener.split_whitespace().any(|word| word == "stage2");
+        // Tests that need a policy (#1164) are checked here but not run.
+        let policy = opener.split_whitespace().any(|word| word == "policy");
         let location = format!("{}:{}", path.display(), line + 1);
         let mut source = String::new();
         loop {
@@ -70,9 +72,11 @@ fn verify_page(path: &Path, fence: &str) -> usize {
                 .run(&mut output)
                 .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         }
-        checked
-            .tests(&mut output)
-            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        if !policy {
+            checked
+                .tests(&mut output)
+                .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        }
         while lines.next_if(|(_, s)| s.trim().is_empty()).is_some() {}
         if lines
             .next_if(|(_, s)| *s == output_tag || *s == output_tag_en)

@@ -3,6 +3,7 @@
 承認済み（2026-12-27）。[#831](https://github.com/ks250206/shiki-lang/issues/831)（14.9b）、
 [Epic #818](https://github.com/ks250206/shiki-lang/issues/818) 判断 1。
 [ADR 0337](0337-wasi-http-and-sockets-components.md) の送信権限を拡張する。
+インタプリタと Native には [ADR 0472](0472-hostname-https-on-interpreter-and-native.md) が同じ権限を加えた。
 Opus 5.6 の承認後、[#830](https://github.com/ks250206/shiki-lang/issues/830)
 （14.9a）の承認済みステージング版を基点に実装した。
 
@@ -252,7 +253,7 @@ WebSocket upgrade、`Http.stream_*`、`Https.stream_listen`、`Tcp.listen`、
 
 | ターゲット | 契約 |
 | --- | --- |
-| インタプリタ、Native Core | [web_connect](../crates/shiki-interpreter/src/host/web.rs) の数値接続と IP 固定 TLS を維持。`Http.request`、`Http.connect`、`web.request` の address に `https://` を渡しても数値解析で失敗。URL の `web.fetch` は [ADR 0384](0384-http-client-extensions.md) の DNS 許可・数値アドレス選択・TLS 照合を維持する。 |
+| インタプリタ、Native Core | [web_connect](../crates/shiki-interpreter/src/host/web.rs) の数値接続と IP 固定 TLS を維持。`Http.request`、`Http.connect`、`web.request` の address に `https://` を渡しても数値解析で失敗（[ADR 0472](0472-hostname-https-on-interpreter-and-native.md) で変更し、`https_hosts` で許可できる）。URL の `web.fetch` は [ADR 0384](0384-http-client-extensions.md) の DNS 許可・数値アドレス選択・TLS 照合を維持する。 |
 | JS | P2 のキー・接頭辞を解釈しない。IP 固定 HTTPS、接続型クライアントは未対応（SHK-B001）。基点の [JS ホスト](../crates/shiki-cli/src/backend/javascript/host.mjs) は Http.get と Http.request の宛先を数値に限定し、`https://` は `permission denied: OP`。Http.request の許可時のハンドラー要件は #820 の範囲。 |
 | `wasm`（P1） | すべての到達可能なネットワーク操作をビルド時 SHK-B001。通常の P1 設定で検証する。先に不正な P1 ポリシーを与えた場合の SHK-I005 とは区別する。 |
 | `wasm-gc`、WIT ライブラリ `component` | HTTPS 機能を追加しない。後者の既存の同期 HTTP と [ADR 0364](0364-component-model-wit-first-and-interop-boundaries.md) の世界ごとの制限を維持する。 |

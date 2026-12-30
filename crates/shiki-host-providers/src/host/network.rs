@@ -1,6 +1,9 @@
 //! The network grants of a policy.
 #[path = "../../../shiki-interpreter/src/host/network/datagram.rs"]
 mod datagram;
+#[path = "../../../shiki-interpreter/src/host/network/https_hosts.rs"]
+#[cfg_attr(not(feature = "https"), allow(dead_code))]
+mod https_hosts;
 #[path = "../../../shiki-interpreter/src/host/network/peers.rs"]
 mod peers;
 #[cfg(feature = "http3")]
@@ -15,6 +18,9 @@ mod tls;
 
 use super::{Bound, LIMIT, Result};
 use datagram::Grants;
+use https_hosts::HttpsHosts;
+#[cfg(feature = "https")]
+pub(crate) use https_hosts::Target;
 pub(crate) use peers::Peers;
 use peers::{HttpClients, TcpListeners};
 use std::{net::SocketAddr, sync::OnceLock, time::Duration};
@@ -33,6 +39,7 @@ pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
 #[serde(default)]
 pub(crate) struct Policy {
     pub network: Vec<SocketAddr>,
+    https_hosts: HttpsHosts,
     pub dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: HttpClients,
@@ -96,6 +103,11 @@ impl Policy {
             .as_ref()
             .map_or(self.timeout_ms.0, |b| b.0)
     }
+    /// A destination that is granted by host name, or None for a numeric one.
+    #[cfg(feature = "https")]
+    pub fn https_target(&self, op: &str, address: &str) -> Option<Result<Target>> {
+        self.https_hosts.target(op, address)
+    }
     /// A granted destination, parsed from the program's text.
     pub fn target(&self, op: &str, address: &str) -> Result<SocketAddr> {
         let address = address.parse()?;
@@ -151,6 +163,18 @@ impl TlsPolicy {
             return Ok(None);
         };
         Ok(Some((dns_name(name)?, endpoint.config()?)))
+    }
+    /// The configuration for a host that `https_hosts` names, and its name.
+    #[cfg(feature = "https")]
+    pub fn host(
+        &self,
+        name: &str,
+        address: SocketAddr,
+    ) -> Result<(
+        rustls_pki_types::ServerName<'static>,
+        tokio_rustls::rustls::ClientConfig,
+    )> {
+        Ok((dns_name(name)?, tls::host_config(&self.tls, name, address)?))
     }
     pub fn server(
         &self,

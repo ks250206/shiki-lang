@@ -1,19 +1,22 @@
 //! `Https`: the HTTP of `http.rs` over TLS, with HTTP/2 by ALPN.
 use crate::{
-    host::{LIMIT, network::policy},
+    host::{
+        LIMIT,
+        network::{Target, policy},
+    },
     http::{
         Answer, Body, Boxed, Client, Link, Secure, Sender, answer, body::Streams, get, listen,
-        listen_with, outgoing, serve, target,
+        listen_with, outgoing, plain_connect, plain_get, plain_request, serve, target,
     },
     net::later,
     op::{Args, Error, Reply, Result, Work, entries},
-    tls::{Endpoint, acceptor},
+    tls::{self, Endpoint, acceptor},
 };
 use hyper::{Request, client::conn::http2::SendRequest, server::conn::http2};
 use hyper_util::rt::TokioIo;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{net::TcpStream, sync::watch, time::timeout};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, client::TlsStream};
 
 struct Two(SendRequest<Body>);
 
@@ -34,7 +37,7 @@ impl Sender for Two {
 fn endpoint(args: &Args<'_>, what: &'static str, h2: bool) -> Result<(Endpoint, String)> {
     let denied = || -> Error { format!("permission denied: {what}").into() };
     let name = args.text(0)?;
-    let protocols: &[&[u8]] = if h2 { &[b"h2", b"http/1.1"] } else { &[] };
+    let protocols = if h2 { PROTOCOLS } else { &[] };
     let endpoint = Endpoint::granted(name, args.text(1)?, denied, protocols)?;
     let authority = match endpoint.address().port() {
         443 => name.to_owned(),
@@ -43,8 +46,18 @@ fn endpoint(args: &Args<'_>, what: &'static str, h2: bool) -> Result<(Endpoint, 
     Ok((endpoint, authority))
 }
 
+const PROTOCOLS: &[&[u8]] = &[b"h2", b"http/1.1"];
+
 async fn connect(endpoint: Endpoint, authority: String) -> Result<Client> {
-    let stream = endpoint.connect().await?;
+    negotiated(endpoint.connect().await?, authority).await
+}
+
+async fn connect_host(op: &'static str, target: &Target) -> Result<Client> {
+    let stream = tls::connect_host(op, target, PROTOCOLS).await?;
+    negotiated(stream, target.authority()).await
+}
+
+async fn negotiated(stream: TlsStream<TcpStream>, authority: String) -> Result<Client> {
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Client::handshake(Box::new(stream), authority).await;
     }
@@ -108,28 +121,72 @@ fn listen_tls_with(args: &Args<'_>, op: &str) -> Result<Work> {
     listen_with(args, op, Some(Arc::new(Tls(tls))))
 }
 
+/// The requests that a server's choice of protocol leaves: HTTP/1.1 and
+/// HTTP/2 name their target differently.
+fn either(args: &Args<'_>, at: usize, authority: &str) -> Result<[Request<Body>; 2]> {
+    Ok([
+        outgoing(args, at, authority, false)?,
+        outgoing(args, at, authority, true)?,
+    ])
+}
+
+async fn exchange(client: Client, [one, two]: [Request<Body>; 2]) -> Result<Reply> {
+    let h2 = client.protocol() == "HTTP/2";
+    client.send(if h2 { two } else { one }).await
+}
+
+fn path(args: &Args<'_>, i: usize) -> Result<hyper::Uri> {
+    let path = args.text(i)?;
+    if !path.starts_with('/') || path.len() > LIMIT {
+        return Err("invalid HTTPS path".into());
+    }
+    target(path)
+}
+
+// `Http.get`, `Http.request` and `Http.connect` use these entry points as
+// well, with one argument less: their address may be a host name behind
+// `https://` (ADR 0472). Only such a program links TLS for them.
 entries! {
     shiki_host_v2_https_get => |args| {
-        let (endpoint, authority) = endpoint(args, "Https.get", false)?;
-        let path = args.text(2)?;
-        if !path.starts_with('/') || path.len() > LIMIT {
-            return Err("invalid HTTPS path".into());
+        if !args.has(2) {
+            let Some(host) = policy().https_target("Http.get", args.text(0)?) else {
+                return plain_get(args);
+            };
+            let (host, path) = (host?, path(args, 1)?);
+            return later(async move {
+                let stream = tls::connect_host("Http.get", &host, &[]).await?;
+                get(Box::new(stream), host.authority(), path).await
+            });
         }
-        let path = target(path)?;
+        let (endpoint, authority) = endpoint(args, "Https.get", false)?;
+        let path = path(args, 2)?;
         later(async move { get(Box::new(endpoint.connect().await?), authority, path).await })
     };
     shiki_host_v2_https_request => |args| {
+        if !args.has(5) {
+            let Some(host) = policy().https_target("Http.request", args.text(0)?) else {
+                return plain_request(args);
+            };
+            let host = host?;
+            let requests = either(args, 1, &host.authority())?;
+            return later(async move {
+                exchange(connect_host("Http.request", &host).await?, requests).await
+            });
+        }
         let (endpoint, authority) = endpoint(args, "TLS connection", true)?;
-        // The server chooses the protocol, and the two name their target
-        // differently.
-        let one = outgoing(args, 2, &authority, false)?;
-        let two = outgoing(args, 2, &authority, true)?;
-        later(async move {
-            let client = connect(endpoint, authority).await?;
-            client.send(if client.protocol() == "HTTP/2" { two } else { one }).await
-        })
+        let requests = either(args, 2, &authority)?;
+        later(async move { exchange(connect(endpoint, authority).await?, requests).await })
     };
     shiki_host_v2_https_connect => |args| {
+        if !args.has(1) {
+            let Some(host) = policy().https_target("Http.connect", args.text(0)?) else {
+                return plain_connect(args);
+            };
+            let host = host?;
+            return later(async move {
+                Ok(Reply::handle(connect_host("Http.connect", &host).await?))
+            });
+        }
         let (endpoint, authority) = endpoint(args, "TLS connection", true)?;
         later(async move { Ok(Reply::handle(connect(endpoint, authority).await?)) })
     };

@@ -1187,10 +1187,11 @@ fn command() -> ExitCode {
                 | (Some("run"), Some("native" | "wasm"))
                 | (Some("run" | "build"), Some("wasip2"))
                 | (Some("check"), None)
+                | (Some("test"), None)
         )
     {
         return usage_error(
-            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native, wasm or wasm-gc, by shiki run or build --target wasip2, and by shiki build --target component with --wit",
+            "--policy is only supported by shiki check, by shiki test on the interpreter, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native, wasm or wasm-gc, by shiki run or build --target wasip2, and by shiki build --target component with --wit",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -1834,7 +1835,10 @@ fn command() -> ExitCode {
             let loose_dir = rest.first().is_some_and(|dir| {
                 Path::new(dir).is_dir() && !Path::new(dir).join("shiki.toml").is_file()
             });
-            project.watched(&sources, scope.is_some() || !project.loose && !loose_dir)
+            let mut files =
+                project.watched(&sources, scope.is_some() || !project.loose && !loose_dir);
+            files.extend(policy_file.iter().map(|p| (PathBuf::from(p), None)));
+            files
         });
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2172,7 +2176,8 @@ fn permission_hint(message: &str) -> Option<&'static str> {
         "Env" => "pass --policy FILE with environment",
         "Process" => "pass --policy FILE with processes",
         "Tcp" if operation.starts_with("Tcp.listen") => "pass --policy FILE with tcp_listen",
-        "Http" | "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
+        "Http" => "pass --policy FILE with network, or https_hosts for https:// destinations",
+        "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
             "pass --policy FILE with network"
         }
         _ => "grant it with --policy FILE",
@@ -2523,6 +2528,12 @@ fn report_inner(
     }
     if let Some(hint) = permission_hint(&d.message) {
         d.message = format!("{}; {hint}", d.message);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if d.code == "SHK-T001"
+        && let Some(note) = package::mismatched_packages(Path::new(path), &d.message)
+    {
+        d.message = format!("{}; {note}", d.message);
     }
     if json {
         let mut value = located_json_in(path, lines, &d);
@@ -4139,9 +4150,9 @@ fn execute(
             Ok(None) => {
                 pipeline::enter_legacy(cmd, "jit");
                 if cmd == "test" {
-                    return testing::run(&checked, sources, &project.entry, json, tests, &|name| {
-                        project.user_names(name)
-                    });
+                    let names = |name: &str| project.user_names(name);
+                    let entry = &project.entry;
+                    return testing::run(&checked, sources, entry, json, tests, None, &names);
                 }
                 checked.run(&mut io::stdout().lock()).map_err(located)?;
                 return Ok(ExitCode::SUCCESS);
@@ -4734,9 +4745,17 @@ fn execute(
                 .map_err(located)?;
         }
         "test" => {
-            return testing::run(&checked, sources, &project.entry, json, tests, &|name| {
-                project.user_names(name)
-            });
+            #[cfg(not(target_family = "wasm"))]
+            let policy = match policy_file.map(|p| load_policy_for_check(p).map_err(|d| (p, d))) {
+                Some(Ok(policy)) => Some(testing::Policy::new(policy)),
+                Some(Err((p, d))) => return Ok(report(p, "", d, json)),
+                None => None,
+            };
+            #[cfg(target_family = "wasm")]
+            let policy = None;
+            let names = |name: &str| project.user_names(name);
+            let entry = &project.entry;
+            return testing::run(&checked, sources, entry, json, tests, policy, &names);
         }
         // The program's Db calls against the policy's databases (ADR 0210).
         #[cfg(not(target_family = "wasm"))]

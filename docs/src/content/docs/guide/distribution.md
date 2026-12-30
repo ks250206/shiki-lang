@@ -126,6 +126,7 @@ shiki add sub  --git github.com/owner/monorepo --tag v1.2.0 --subdir packages/su
 
 - `shiki add` は取得したパッケージ（および間接依存）の宣言された `effects` と `[capabilities]` / `[permissions]` の要約を表示し、`shiki.toml` と `shiki.lock` を更新します。なお、`[capabilities]` / `[permissions]` は**自己申告のメタデータ専用**であり、**実行時権限を一切付与しません**（実行時のアクセス制御は厳密に `--policy` だけで行われます）。
 - `shiki.lock` には解決された **40 桁のコミットハッシュ (`rev`)** と **パッケージ内容の SHA-256 (`sha256`)** の両方を記録します。リモート側でタグが強制移動（リタグ）された場合、`shiki check --locked` や `shiki lock` は改ざんとして即座に拒否します。
+- URL の末尾の `.git` や `/`、ホスト名の大文字と小文字だけが違う依存は、同じリポジトリとして扱います。同じコミットなら 1 つのパッケージにまとまり、互いの型をそのまま受け渡せます。以前の `shiki.lock` に別々に記録されている場合は、`shiki lock` を実行するとまとまります。
 - ローカルキャッシュ（`$SHIKI_CACHE_DIR/git`、未指定時は `~/.shiki/cache/git`）にベアミラーと検証済みバンドルを保存するため、`shiki run --offline` はネットワークやリモート Git へ一切接続せずに実行できます。
 - プライベートな GitHub リポジトリは `GITHUB_TOKEN`（または利用可能な場合の `gh auth token`）を Git の環境変数スコープ付きヘッダーで認証します。トークンは `shiki.toml`・`shiki.lock`・キャッシュ・ログへ一切書き出されません。
 - 中央レジストリなしでのパッケージ発見には、GitHub リポジトリトピック `shiki-package` の付与を推奨します。

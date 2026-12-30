@@ -45,6 +45,58 @@ fn zero_input() {
 
 Inside a package, pass a path such as `shiki test tests/foo.shiki` or `shiki test tests/` to [run only those tests](../../reference/cli/#test-part-of-a-package). Dependencies come from the enclosing `shiki.toml`.
 
+## Test code that uses a database or the network
+
+Tests may not touch the host by default: `Db.query`, for example, returns `Err("permission denied: Db.query")`. Pass a policy with `--policy` to allow what they need. It is read like the one of `shiki run`.
+
+```shiki policy title="jobs.shiki"
+struct Job { name: String }
+
+@before_each
+async fn clear() effects { Async, Database } {
+  let cleared = await Db.execute("app", "clear", ())
+  assert cleared.is_ok()
+}
+
+@test
+async fn stores_a_job_once() effects { Async, Database } {
+  assert await Db.execute("app", "add", "mail") == Ok(1)
+  assert (await Db.execute("app", "add", "mail")).is_err()
+  let jobs: Result[Array[Job], String] = await Db.query("app", "all", ())
+  assert jobs == Ok([Job { name: "mail" }])
+}
+```
+
+```json title="test-policy.json"
+{
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "test.db",
+      "statements": {
+        "clear": "DELETE FROM job",
+        "add": "INSERT INTO job VALUES (?)",
+        "all": "SELECT name FROM job"
+      }
+    }
+  }
+}
+```
+
+```sh
+python3 -c 'import sqlite3; sqlite3.connect("test.db").execute("CREATE TABLE job (name TEXT PRIMARY KEY)")'
+shiki test jobs.shiki --policy test-policy.json
+```
+
+```text title="Output"
+1 test(s) passed
+```
+
+- Tests run one after another, in the order they are written. What one leaves in a database or file is there for the next, so clear it in `@before_each`. Use a database made for tests.
+- Files made by `Fs.create_temp_file` or `Fs.create_temp_dir`, also in `@before_each`, last until the `@after_each` of that test has run.
+- With `--workspace`, every member gets the same policy. Test a member with `-p NAME` to give it one of its own.
+- Such tests run on the interpreter. `--target jit` does not take a policy. `--filter`, `--failed`, `--watch` and `--junit` work as usual.
+
 ## Run Stage 2 tests in CI
 
 The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.

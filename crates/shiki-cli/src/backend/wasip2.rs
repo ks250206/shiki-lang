@@ -329,6 +329,7 @@ fn body_table(source: &mut String, network: &Network) {
             "b-mode",
             "b-limit",
             "b-count",
+            "b-length",
             "b-idle",
             "b-by",
             "b-eof",

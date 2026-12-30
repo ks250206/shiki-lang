@@ -14,7 +14,7 @@ struct Peers {
 }
 
 fn options(limit: Int, idle_ms: Int) -> web.StreamOptions {
-  web.StreamOptions { limit: limit, idle_ms: idle_ms }
+  web.StreamOptions { limit: limit, idle_ms: idle_ms, .. }
 }
 
 // The size of a body whose bytes count up from 0 to 250, without holding it.

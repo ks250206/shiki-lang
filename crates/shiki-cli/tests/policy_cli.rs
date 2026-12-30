@@ -1834,6 +1834,101 @@ async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
     }
 }
 
+/// ADR 0472. `shiki run` and native programs grant HTTPS by hostname too, but
+/// plain HTTP and every other socket still by address.
+#[test]
+fn hostname_https_grants_apply_to_the_interpreter_and_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for target in ["interpreter", "native"] {
+        let check = |call: &str, policy: &str, success: bool| {
+            fs::write(
+                d.join("main.shiki"),
+                format!(
+                    r#"import std.web
+import std.http
+async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
+  let c = web.client(web.client_options())?
+  let a = "https://api.test"
+  let _ = await {call}?
+  Ok(())
+}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(d.join("policy.json"), policy).unwrap();
+            let mut args = vec!["policy", "check", "main.shiki", "--target", target];
+            args.extend(["--policy", "policy.json", "--json"]);
+            let out = run(d, &args);
+            assert_eq!(
+                out.status.success(),
+                success,
+                "{target} {call} {policy}: {out:?}"
+            );
+            parse_json(&out.stdout)
+        };
+        // `network` and `tls` let the second host be internal.
+        let grants = r#"{"https_hosts":["Api.Test","api.test:8443"],
+            "network":["10.0.0.5:8443","10.0.0.5:80"],
+            "tls":[{"address":"10.0.0.5:8443","name":"api.test","ca_der":null}]}"#;
+        for (call, unused) in [
+            (r#"Http.get("https://API.test:443","/")"#, 4),
+            (r#"Http.connect("https://api.test:8443")"#, 2),
+            (r#"web.request("https://api.test", http.get("/"))"#, 4),
+            (
+                r#"web.request_stream("https://api.test:8443", http.get("/"), web.stream_options())"#,
+                2,
+            ),
+        ] {
+            let r = check(call, grants, true);
+            assert_eq!(
+                r["requirements"][0]["policyFields"],
+                serde_json::json!(["https_hosts"]),
+                "{r}"
+            );
+            assert_eq!(r["unusedGrants"].as_array().unwrap().len(), unused, "{r}");
+        }
+        for call in [
+            r#"Http.get("https://api.test:444","/")"#,
+            r#"Http.get("https://other.test","/")"#,
+            r#"Http.get("https://10.0.0.5:8443","/")"#,
+            r#"Http.get("api.test:443","/")"#,
+            r#"Tcp.connect("https://api.test")"#,
+            r#"Tcp.connect_tls("api.test","10.0.0.5:443")"#,
+        ] {
+            let r = check(call, grants, false);
+            assert_eq!(r["errors"][0]["kind"], "denied_target", "{r}");
+        }
+        let hosts = r#"{"https_hosts":["api.test"]}"#;
+        for call in [r#"Http.get(a,"/")"#, r#"web.fetch_at(c,a,http.get("/"),0)"#] {
+            let r = check(call, hosts, true);
+            assert_eq!(r["unusedGrants"], serde_json::json!([]), "{r}");
+            let fields = r["requirements"][0]["policyFields"].to_string();
+            assert!(fields.contains("https_hosts") && !fields.contains("\"http\""));
+            let r = check(call, "{}", false);
+            assert_eq!(r["errors"][0]["kind"], "missing_capability", "{r}");
+        }
+        // Plain HTTP by hostname stays a grant of wasip2.
+        check(
+            r#"Http.get("api.test:80","/")"#,
+            r#"{"http":["api.test:80"]}"#,
+            false,
+        );
+        for hosts in [
+            r#"["*.test"]"#,
+            r#"["10.0.0.5"]"#,
+            r#"["a.test","A.test:443"]"#,
+        ] {
+            let r = check(
+                r#"Http.get(a,"/")"#,
+                &format!(r#"{{"https_hosts":{hosts}}}"#),
+                false,
+            );
+            assert_eq!(r["errors"][0]["kind"], "target_policy_invalid", "{r}");
+        }
+    }
+}
+
 #[test]
 fn wasip2_rejects_web_server_wrappers_even_with_outbound_grants() {
     let dir = tempfile::tempdir().unwrap();

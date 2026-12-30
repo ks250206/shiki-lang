@@ -15,6 +15,7 @@ mod jobs;
 pub(crate) use io::stdout as io_stdout;
 pub(crate) use stream::wraps;
 mod network;
+pub use network::https_key;
 mod process;
 mod rpc;
 mod serial;
@@ -82,6 +83,8 @@ pub struct Policy {
     #[serde(skip)]
     websocket_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     network: Vec<SocketAddr>,
+    /// HTTPS servers by name, whose addresses the host resolves (ADR 0472).
+    https_hosts: network::HttpsHosts,
     http3: Vec<SocketAddr>,
     // Separate from network/listen: a grant covers exactly one ordered UDP pair.
     webrtc: Vec<[SocketAddr; 2]>,
@@ -1256,6 +1259,11 @@ impl Policy {
         }
         if matches!(name, "Ai.generate_int" | "Ai.generate" | "Ai.chat") {
             return self.generate(name, a, schema).await;
+        }
+        if name == "Http.get"
+            && let Some(target) = self.https_hosts.target(name, text(&a[0]))
+        {
+            return self.https_host_get(target?, text(&a[1])).await;
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {

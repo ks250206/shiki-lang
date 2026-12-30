@@ -1258,6 +1258,10 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         host = true;
         host_reasons.push("--timeout-ms".into());
     }
+    // Compiled tests get no grants. The host runs them on the interpreter.
+    if cmd == "test" && policy {
+        test_host_flags.push("--policy".into());
+    }
     if cmd == "test"
         && let Some(t) = target
     {

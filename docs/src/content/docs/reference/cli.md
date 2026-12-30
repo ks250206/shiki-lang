@@ -67,6 +67,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki test --no-capture` | 成功したテストの出力も表示（既定では失敗したテストの出力だけを表示） |
 | `shiki test -u` / `--update-snapshots` | [一致しないスナップショットを書き換える](../../guide/contracts/#スナップショットテスト) |
 | `shiki test --timeout-ms N` | [各テストと前後処理の実行時間の上限を変える（既定は 10000 ms）](../../guide/contracts/#非同期テストとタイムアウト) |
+| `shiki test --policy FILE` | [データベースや通信など、ホストの操作を許可してインタプリタで実行](../../guide/contracts/#データベースや通信を使うテスト) |
 | `shiki test --watch` | ファイルの変更を監視してテストを再実行 |
 | `shiki check --watch` / `shiki run --watch` | 変更のたびに検査（成功すると `checked FILE`）またはインタプリタでの実行をやり直す。`--target` で別の実行先を選んだ `run` と `--stdin` には使えない |
 | `shiki test --frontend stage0 --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |

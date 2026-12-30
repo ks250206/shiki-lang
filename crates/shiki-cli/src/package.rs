@@ -7,7 +7,9 @@ mod manifest;
 mod mirror;
 pub mod workspace;
 use super::Project;
-pub use graph::{LOCK_SCHEMA, Options, open, open_readonly, resolve, resolve_file};
+pub use graph::{
+    LOCK_SCHEMA, Options, mismatched_packages, open, open_readonly, resolve, resolve_file,
+};
 pub use manifest::{LintConfig, LintSeverity, ManifestWarning, dedup_warnings, emit_warnings};
 pub use mirror::mirror;
 use semver::Version;

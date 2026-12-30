@@ -82,14 +82,23 @@ impl Write for Tee<'_> {
     }
 }
 
+/// What the tests may do on the host (#1164). Without a policy that is
+/// nothing, as the portable runner has it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type Policy = std::sync::Arc<shiki_interpreter::Policy>;
+#[cfg(target_family = "wasm")]
+pub(crate) type Policy = std::convert::Infallible;
+
 /// Run the selected tests and report them. `Err` is a load-time problem of
 /// the run itself, such as an unwritable report file.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     checked: &Checked<'_>,
     sources: &[(String, String)],
     entry: &Path,
     json: bool,
     options: &Options,
+    policy: Option<Policy>,
     rename: &dyn Fn(&str) -> String,
 ) -> Fallible<ExitCode> {
     let mut execution = Duration::ZERO;
@@ -100,6 +109,7 @@ pub(crate) fn run(
         entry,
         json,
         options,
+        policy,
         rename,
         &mut execution,
     )
@@ -128,6 +138,7 @@ pub(crate) fn run_jit(
         entry,
         json,
         options,
+        None,
         rename,
         execution,
     )
@@ -202,6 +213,7 @@ fn run_on(
     entry: &Path,
     json: bool,
     options: &Options,
+    policy: Option<Policy>,
     rename: &dyn Fn(&str) -> String,
     execution: &mut Duration,
 ) -> Fallible<ExitCode> {
@@ -319,6 +331,7 @@ fn run_on(
     });
     #[cfg(not(target_family = "wasm"))]
     {
+        run_options.policy = policy;
         run_options.coverage = probes
             .as_ref()
             .map(|p| shiki_interpreter::Probes::new(p.iter().map(|(span, _)| *span)));
@@ -416,13 +429,18 @@ fn run_on(
                 }
             }
             Ok(None) => (None, None),
-            Err(diagnostic) => (
-                None,
-                Some(Failure {
-                    diagnostic,
-                    diff: vec![],
-                }),
-            ),
+            Err(mut diagnostic) => {
+                if let Some(hint) = permission_hint(&diagnostic.message) {
+                    diagnostic.message = format!("{}; {hint}", diagnostic.message);
+                }
+                (
+                    None,
+                    Some(Failure {
+                        diagnostic,
+                        diff: vec![],
+                    }),
+                )
+            }
         };
         if let Some(failure) = &failure {
             if !options.no_capture && !output.is_empty() {
@@ -487,6 +505,15 @@ fn run_on(
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// How to allow an operation that a test was denied.
+fn permission_hint(message: &str) -> Option<&'static str> {
+    // `shiki test` has no option for the input of a program.
+    if message.contains("permission denied: Cli.") {
+        return Some("a test has no program arguments or standard input");
+    }
+    super::permission_hint(message)
 }
 
 fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)], json: bool) {

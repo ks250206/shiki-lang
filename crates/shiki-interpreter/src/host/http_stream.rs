@@ -69,6 +69,27 @@ impl Limits {
         })
     }
 
+    /// The limits of an upload, and the length it declares (#1128). std.web
+    /// packs the two into one argument, so that the operation keeps its
+    /// signature: the low half is the limit, which never needs more than 31
+    /// bits, and the high half the length plus one. Zero there declares none.
+    pub fn upload(
+        bytes: i64,
+        idle_ms: i64,
+        most: usize,
+        longest: usize,
+    ) -> Fallible<(Self, Option<u64>)> {
+        let (bytes, length) = match bytes >> 32 {
+            high @ 1.. => (bytes & 0xffff_ffff, Some(high as u64 - 1)),
+            _ => (bytes, None),
+        };
+        let limits = Self::new(bytes, idle_ms, most, longest)?;
+        if length.is_some_and(|n| n > limits.bytes) {
+            return Err(limits.exceeded());
+        }
+        Ok((limits, length))
+    }
+
     fn exceeded(&self) -> String {
         format!("HTTP stream exceeds {} bytes", self.bytes)
     }
@@ -470,7 +491,11 @@ impl HttpBody for Body {
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Full(body) => body.size_hint(),
-            Self::Stream(_) => SizeHint::default(),
+            // An exact size makes hyper send content-length, in both versions
+            // of HTTP, and no chunks in HTTP/1.1.
+            Self::Stream(body) => body
+                .owed
+                .map_or_else(SizeHint::default, SizeHint::with_exact),
         }
     }
 }
@@ -479,6 +504,9 @@ impl HttpBody for Body {
 struct Pipe {
     /// The program ended the body. Without it, the end is an abort.
     finished: AtomicBool,
+    /// The transport has taken every byte of a declared length. HTTP/1.1
+    /// drops the body then, before the program ends it.
+    complete: AtomicBool,
     /// Ends the connection or HTTP/2 stream that last polled the body.
     kill: Mutex<Option<Arc<Notify>>>,
 }
@@ -487,6 +515,8 @@ struct Pipe {
 pub struct Outgoing {
     chunks: mpsc::Receiver<Bytes>,
     pipe: Arc<Pipe>,
+    /// What the transport still has to take of a declared length.
+    owed: Option<u64>,
     yielded: bool,
     _guard: Option<Guard>,
 }
@@ -501,6 +531,10 @@ impl Outgoing {
         });
         if let Some(data) = ready!(self.chunks.poll_recv(cx)) {
             self.yielded = false;
+            if let Some(owed) = &mut self.owed {
+                *owed -= data.len() as u64;
+                self.pipe.complete.store(*owed == 0, SeqCst);
+            }
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         if self.pipe.finished.load(SeqCst) {
@@ -525,6 +559,8 @@ pub struct Output {
     discard: bool,
     pipe: Arc<Pipe>,
     left: u64,
+    /// The declared length, and what the program still has to write of it.
+    length: Option<(u64, u64)>,
     limits: Limits,
     _guard: Option<Guard>,
 }
@@ -532,11 +568,29 @@ pub struct Output {
 /// A streamed body. `sent` lives until the transport is done with it, and
 /// `open` until the program is.
 pub fn channel(limits: Limits, sent: Option<Guard>, open: Option<Guard>) -> (Output, Body) {
+    connect(limits, None, sent, open)
+}
+
+/// The body of an upload. With a length, exactly that many bytes complete it.
+pub fn upload(limits: Limits, length: Option<u64>) -> (Output, Body) {
+    connect(limits, length, None, None)
+}
+
+fn connect(
+    limits: Limits,
+    length: Option<u64>,
+    sent: Option<Guard>,
+    open: Option<Guard>,
+) -> (Output, Body) {
     let (tx, chunks) = mpsc::channel(1);
-    let pipe = Arc::<Pipe>::default();
+    let pipe = Arc::new(Pipe {
+        complete: AtomicBool::new(length == Some(0)),
+        ..Pipe::default()
+    });
     let body = Outgoing {
         chunks,
         pipe: pipe.clone(),
+        owed: length,
         yielded: false,
         _guard: sent,
     };
@@ -545,6 +599,7 @@ pub fn channel(limits: Limits, sent: Option<Guard>, open: Option<Guard>) -> (Out
         discard: false,
         pipe,
         left: limits.bytes,
+        length: length.map(|n| (n, n)),
         limits,
         _guard: open,
     };
@@ -558,6 +613,7 @@ pub fn discard(limits: Limits, open: Option<Guard>) -> Output {
         discard: true,
         pipe: Arc::default(),
         left: limits.bytes,
+        length: None,
         limits,
         _guard: open,
     }
@@ -571,6 +627,12 @@ impl Output {
             return Ok(());
         }
         let chunks = self.chunks.as_ref().ok_or(INTERRUPTED)?;
+        if let Some((length, owed)) = &mut self.length {
+            // Nothing of a chunk that goes past the end is sent.
+            *owed = owed
+                .checked_sub(data.len() as u64)
+                .ok_or_else(|| format!("HTTP stream exceeds {length} bytes"))?;
+        }
         match timeout(self.limits.idle, chunks.send(data)).await {
             Err(_) => Err(IDLE.into()),
             Ok(Ok(())) => Ok(()),
@@ -590,6 +652,7 @@ impl Output {
         match timeout(self.limits.idle, chunks.reserve()).await {
             Err(_) => return Err(IDLE.into()),
             Ok(Ok(_)) => return Ok(()),
+            Ok(Err(_)) if self.pipe.complete.load(SeqCst) => return Ok(()),
             Ok(Err(_)) => {}
         }
         self.chunks = None;
@@ -599,6 +662,14 @@ impl Output {
     async fn finish(&mut self) -> Fallible<()> {
         if self.pipe.finished.load(SeqCst) {
             return Ok(());
+        }
+        // The caller drops the body after an error, which aborts the request.
+        // After an early answer there is nothing left to abort.
+        if self.chunks.is_some()
+            && let Some((length, owed @ 1..)) = self.length
+        {
+            let sent = length - owed;
+            return Err(format!("HTTP upload ended after {sent} of {length} bytes"));
         }
         self.flush().await?;
         self.pipe.finished.store(true, SeqCst);
@@ -1090,6 +1161,104 @@ mod tests {
                 let (result, ()) = tokio::join!(stream.finish(HEAD), peer);
                 assert_eq!(result.err().unwrap(), error);
                 assert!(start.elapsed() >= taken);
+            });
+        }
+    }
+
+    #[test]
+    fn a_length_travels_beside_the_limit() {
+        let parse = |bytes| {
+            Limits::upload(bytes, 0, 1000, 50).map(|(limits, length)| (limits.bytes, length))
+        };
+        let packed = |limit: i64, length: i64| limit | (length + 1) << 32;
+        assert_eq!(parse(0), Ok((1000, None)));
+        assert_eq!(parse(7), Ok((7, None)));
+        assert_eq!(parse(packed(0, 0)), Ok((1000, Some(0))));
+        assert_eq!(parse(packed(7, 7)), Ok((7, Some(7))));
+        assert_eq!(
+            parse(packed(7, 8)),
+            Err("HTTP stream exceeds 7 bytes".into())
+        );
+        assert_eq!(
+            parse(packed(0, (1 << 30) + 1)),
+            Err("HTTP stream exceeds 1000 bytes".into())
+        );
+        for bad in [-1, i64::MIN, 1001, packed(1001, 1)] {
+            let error = parse(bad).unwrap_err();
+            assert_eq!(error, "expected an HTTP stream limit of 0..1000");
+        }
+    }
+
+    /// Exactly the declared bytes complete an upload. More are not sent, and
+    /// fewer abort it. The transport may drop a complete body early.
+    #[test]
+    fn a_declared_length_is_exact() {
+        for (length, writes, closing, error) in [
+            (4, vec![2, 2], true, None),
+            (4, vec![2, 2], false, None),
+            (0, vec![], true, None),
+            (0, vec![1], true, Some("HTTP stream exceeds 0 bytes")),
+            (4, vec![2, 3], true, Some("HTTP stream exceeds 4 bytes")),
+            (4, vec![2, 2, 1], false, Some("HTTP stream exceeds 4 bytes")),
+            (
+                4,
+                vec![2, 1],
+                true,
+                Some("HTTP upload ended after 3 of 4 bytes"),
+            ),
+            (
+                4,
+                vec![],
+                false,
+                Some("HTTP upload ended after 0 of 4 bytes"),
+            ),
+        ] {
+            run(async {
+                let (output, mut body) = upload(limits(1000), Some(length));
+                assert_eq!(body.size_hint().exact(), Some(length));
+                assert!(!body.is_end_stream());
+                let reply = Box::pin(std::future::pending());
+                let stream = HttpStream::upload(output, reply, Box::new(()));
+                let program = async {
+                    for &size in &writes {
+                        stream.write(vec![1; size]).await?;
+                        stream.flush().await?;
+                    }
+                    stream.close().await
+                };
+                // Like HTTP/1.1 (`early`), or like HTTP/2.
+                let early = closing;
+                let peer = async {
+                    let mut got = 0;
+                    let end = loop {
+                        if early && got == length {
+                            break Ok(());
+                        }
+                        match poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                            Some(Ok(frame)) => got += frame.into_data().unwrap().len() as u64,
+                            Some(Err(_)) => break Err(()),
+                            None => break Ok(()),
+                        }
+                    };
+                    drop(body);
+                    (got, end)
+                };
+                let program = async {
+                    let result = program.await;
+                    if result.is_err() {
+                        // The failure closed the stream.
+                        assert_eq!(stream.write(vec![1]).await.unwrap_err(), CLOSED);
+                    }
+                    result
+                };
+                let (result, (got, end)) = tokio::join!(program, peer);
+                assert_eq!(result.err().as_deref(), error);
+                assert!(got <= length);
+                if error.is_none() {
+                    assert_eq!((got, end), (length, Ok(())));
+                } else if got < length || !early {
+                    assert_eq!(end, Err(()), "{length} {writes:?}");
+                }
             });
         }
     }

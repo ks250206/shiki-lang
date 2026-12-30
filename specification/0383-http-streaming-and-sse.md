@@ -118,6 +118,43 @@ both sides wait, and the idle timeout of either ends the exchange with an
 error. A program must not rely on large bodies that travel in both directions
 at once. It can send the body in several requests, or use a WebSocket.
 
+## An upload of known length
+
+Added for [#1128](https://github.com/ks250206/shiki-lang/issues/1128), v0.14.3.
+A server that accepts no chunked body, such as an object store behind a signed
+URL, needs `content-length`. `StreamOptions { length: Some(n), .. }` declares it
+for `start_upload` and `upload`. A program cannot send the header itself: it
+stays a `reserved HTTP header`, as the transport and not the program has to
+keep the promise.
+
+| Case | Result |
+| --- | --- |
+| `length: Some(n)` | HTTP/1.1 sends `content-length: n` and no `transfer-encoding`. HTTP/2 sends the header beside its frames |
+| `length: None`, the default | As before, chunks over HTTP/1.1 |
+| A write that passes `n` | `HTTP stream exceeds n bytes`. Nothing of that write is sent, and the request is reset |
+| `finish_upload` before `n` | `HTTP upload ended after k of n bytes`, and the request is reset. The same for `upload` when its source ends early |
+| `Io.close` before `n` | The same error and reset |
+| `n` below 0 | `expected an HTTP upload length of 0 or more`, before anything is sent |
+| `n` above `limit` or `stream_limit` | `HTTP stream exceeds N bytes` with that limit, before anything is sent |
+| `length` for a response, a listener or a buffered request | `StreamOptions.length applies to uploads only` |
+
+A request that is short of its length is never presented as complete: HTTP/1.1
+closes the connection, and HTTP/2 resets the stream. The declared size is a
+number only. The body still travels in chunks of at most 64 KiB, and `idle_ms`
+bounds each step.
+
+A server may answer and close as soon as the last declared byte is there. The
+body is complete then, so `finish_upload` does not report a lost connection
+for the end that the peer no longer reads.
+
+The nine host entries keep their layout. `limit` never exceeds 1 GiB, so the
+length travels beside it in one 64-bit number: the limit in the low half, the
+length plus one in the high half, and zero there for none.
+
+`length` is a new field of a public struct. A literal that names `limit` and
+`idle_ms` now ends with `..`, as after [ADR 0392](0392-http-server-extensions.md)
+added fields. `web.stream_options()` stays as it is.
+
 ## After the headers have left
 
 A status that was sent cannot be taken back. A response that cannot be

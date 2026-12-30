@@ -34,6 +34,8 @@ shiki run --offline
 shiki sbom --offline
 ```
 
+Git URLs that differ only in a trailing `.git` or `/`, or in the case of the host, name the same repository. At one commit they are one package, so its types are interchangeable. If an older `shiki.lock` lists such a package twice, `shiki lock` merges the entries.
+
 ## Manifest Validation, Minimum Shiki Version, `[lint]`, and `[capabilities]`
 
 - **Unknown section & key validation**: Unknown top-level sections (such as `[dev-dependencies]`) and unknown keys in `[package]`, `[workspace]`, `[build]`, `[capabilities]`, `[permissions]`, and `[lint]` emit structured warnings to stderr naming the manifest path and exact section/key (suppressed in `--format json` mode so JSON stderr remains valid). Unknown or conflicting fields inside `[dependencies]` entries are rejected with `SHK-I004` per [ADR 0098](https://github.com/ks250206/shiki-lang/blob/main/specification/0098-git-dependencies.md).

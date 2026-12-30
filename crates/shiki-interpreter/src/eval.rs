@@ -616,16 +616,43 @@ impl Checked<'_> {
         out: &mut dyn Write,
         options: &TestOptions,
     ) -> Fallible<Option<String>> {
-        let functions = &self.program.functions;
         let timeout = case.timeout_ms.or(options.timeout_ms);
+        // A fixture may hold a temporary file or a child process of its hook,
+        // so what the policy let the hooks and the test create lives for the
+        // whole case, and ends with it however the case ends.
+        #[cfg(not(target_family = "wasm"))]
+        let control = crate::host::Control {
+            coverage: options.coverage.clone(),
+            ..Default::default()
+        };
+        #[cfg(target_family = "wasm")]
+        let control = ();
+        let result = self.run_test_levels(case, out, options, timeout, &control);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            control.jobs.release();
+            control.temporaries.release();
+        }
+        result
+    }
+
+    fn run_test_levels(
+        &self,
+        case: &crate::TestCase,
+        out: &mut dyn Write,
+        options: &TestOptions,
+        timeout: Option<u32>,
+        control: &TestControl,
+    ) -> Fallible<Option<String>> {
+        let functions = &self.program.functions;
         let mut fixture: Option<Value> = None;
         let mut fixtures = vec![];
         let mut result = Ok(None);
         for &(before, _) in &case.levels {
             if let Some(b) = before {
                 let f = &functions[b];
-                match self.invoke_test(f, fixture.iter().cloned().collect(), out, timeout, options)
-                {
+                let args = fixture.iter().cloned().collect();
+                match self.invoke_test(f, args, out, timeout, options, control) {
                     Ok(value) if self.globals.functions[&f.name.text].result != crate::Ty::Unit => {
                         fixture = Some(value)
                     }
@@ -643,7 +670,7 @@ impl Checked<'_> {
             args.extend(case.args.iter().cloned());
             let test = &functions[case.index];
             result = self
-                .invoke_test(test, args, out, timeout, options)
+                .invoke_test(test, args, out, timeout, options, control)
                 .and_then(|value| match value {
                     Value::Lit(Literal::String(text)) if case.snapshot => {
                         Ok(Some(text.into_string()))
@@ -668,6 +695,7 @@ impl Checked<'_> {
                     out,
                     timeout,
                     options,
+                    control,
                 );
                 result = match (result, cleanup) {
                     (Err(d), _) => Err(d),
@@ -686,6 +714,7 @@ impl Checked<'_> {
         out: &mut dyn Write,
         timeout: Option<u32>,
         options: &TestOptions,
+        control: &TestControl,
     ) -> Fallible<Value> {
         #[cfg(target_family = "wasm")]
         if timeout.is_some() {
@@ -696,6 +725,10 @@ impl Checked<'_> {
             ));
         }
         #[cfg(not(target_family = "wasm"))]
+        let denied = crate::Policy::default();
+        #[cfg(not(target_family = "wasm"))]
+        let policy = options.policy.as_deref().unwrap_or(&denied);
+        #[cfg(not(target_family = "wasm"))]
         let end = timeout
             .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms)));
         let result = Vm {
@@ -704,7 +737,10 @@ impl Checked<'_> {
             #[cfg(not(target_family = "wasm"))]
             control: crate::host::Control {
                 deadlines: end.map(crate::host::Deadline::new).into_iter().collect(),
-                coverage: options.coverage.clone(),
+                coverage: control.coverage.clone(),
+                temporaries: control.temporaries.clone(),
+                jobs: control.jobs.clone(),
+                waits: std::sync::Arc::new(crate::host::Waits::new(policy.wait_limit())),
                 ..Default::default()
             },
             cells: None,
@@ -712,7 +748,7 @@ impl Checked<'_> {
             captures: &self.captures,
             out,
             #[cfg(not(target_family = "wasm"))]
-            policy: &crate::Policy::default(),
+            policy,
             depth: 0,
             expr_depth: 0,
             console: vec![],
@@ -730,7 +766,7 @@ impl Checked<'_> {
         }
         .invoke(f, args);
         #[cfg(target_family = "wasm")]
-        let _ = options;
+        let _ = (options, control);
         // Where cooperative cancellation was noticed depends on timing, so
         // report the timed-out function to keep the output deterministic. A
         // call that returns only after its deadline, for example because a
@@ -1431,6 +1467,12 @@ impl Checked<'_> {
     }
 }
 
+/// What the hooks and the test of one case share.
+#[cfg(not(target_family = "wasm"))]
+type TestControl = crate::host::Control;
+#[cfg(target_family = "wasm")]
+type TestControl = ();
+
 /// Options for running tests (ADR 0087).
 #[derive(Clone, Default)]
 pub struct TestOptions {
@@ -1440,6 +1482,9 @@ pub struct TestOptions {
     /// Count evaluations of these line probes.
     #[cfg(not(target_family = "wasm"))]
     pub coverage: Option<crate::testing::Probes>,
+    /// What the tests and hooks may do on the host. None denies it all.
+    #[cfg(not(target_family = "wasm"))]
+    pub policy: Option<std::sync::Arc<crate::Policy>>,
 }
 
 /// Any `Err(e)` or `None` that main returns fails the run with SHK-R011 and

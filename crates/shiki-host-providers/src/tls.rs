@@ -63,6 +63,23 @@ impl Endpoint {
     }
 }
 
+/// Verified TLS to a host that `https_hosts` names (ADR 0472).
+#[cfg(feature = "https")]
+pub async fn connect_host(
+    op: &str,
+    target: &crate::host::network::Target,
+    protocols: &[&[u8]],
+) -> Result<client::TlsStream<TcpStream>> {
+    let policy = policy();
+    let (socket, address) = target
+        .connect(op, &policy.network, policy.timeout())
+        .await?;
+    let (name, mut config) = grants().host(&target.name, address)?;
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    let connector = TlsConnector::from(Arc::new(config));
+    Ok(connector.connect(name, socket).await?)
+}
+
 /// The certificate of a listener, when `tls_listen` grants the address.
 pub fn acceptor(address: SocketAddr, h2: bool) -> Option<TlsAcceptor> {
     let config = grants().server(address, h2)?;

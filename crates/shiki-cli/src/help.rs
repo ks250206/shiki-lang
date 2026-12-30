@@ -372,7 +372,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Run tests with filters, snapshots, watch, and JUnit/LCOV",
         description: "Discover and execute `@test` functions in a file, directory, package, or workspace.",
         usage: &[
-            "shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--list] [--failed] [-u|--update-snapshots] [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture] [--format json]",
+            "shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--list] [--failed] [-u|--update-snapshots] [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture] [--policy FILE] [--format json]",
             "shiki test [file.shiki|directory] --target jit [--pipeline auto|core] [--profile typed|checked]",
             "shiki test [file.shiki|directory] --profile typed|checked",
         ],
@@ -400,6 +400,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--timeout-ms N",
                 description: "Per-test timeout in milliseconds",
+            },
+            OptionSpec {
+                flags: "--policy FILE",
+                description: "Grant host operations to the tests, on the interpreter; all are denied without it",
             },
             OptionSpec {
                 flags: "--no-capture",

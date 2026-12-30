@@ -644,6 +644,190 @@ fn transitive_git_deps_deduplicate_diamonds_allow_multi_major_and_reject_conflic
     );
 }
 
+/// #1163. `common` and `common.git` are one repository, whoever writes which.
+#[test]
+fn url_spellings_of_one_repository_share_a_package() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache");
+    let common = BareRepo::new(root, "common");
+    let manifest = |name: &str, dependency: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{dependency}"
+        )
+    };
+    common.write_file("shiki.toml", &manifest("common", ""));
+    common.write_file("src/lib.shiki", "pub struct Token { pub n: Int }\n");
+    let first = common.commit_and_push("first");
+    common.write_file(
+        "src/lib.shiki",
+        "pub struct Token { pub n: Int }\npub fn more() -> Int { 1 }\n",
+    );
+    let second = common.commit_and_push("second");
+
+    let bare = common.url.strip_suffix(".git").unwrap();
+    let user = |name: &str, url: &str, rev: &str, source: &str| {
+        let repo = BareRepo::new(root, name);
+        let dependency = format!("common = {{ git = \"{url}\", rev = \"{rev}\" }}\n");
+        repo.write_file("shiki.toml", &manifest(name, &dependency));
+        repo.write_file("src/lib.shiki", &format!("import common\n{source}\n"));
+        repo.commit_and_push(name);
+        repo.url
+    };
+    let left = user(
+        "left",
+        bare,
+        &first,
+        "pub fn make() -> common.Token { common.Token { n: 21 } }",
+    );
+    let double = "pub fn dbl(t: common.Token) -> Int { t.n * 2 }\npub fn two() -> Int { 2 }";
+    let right = user("right", &format!("{}/", common.url), &first, double);
+    let moved = user("moved", &common.url, &second, double);
+
+    let app = |name: &str, other: &str, body: &str| {
+        shiki(root, &cache, &["new", name], &[], true);
+        let dir = root.join(name);
+        let dependencies = format!(
+            "left = {{ git = \"{left}\", branch = \"main\" }}\nother = {{ git = \"{other}\", branch = \"main\" }}\n"
+        );
+        fs::write(dir.join("shiki.toml"), manifest(name, &dependencies)).unwrap();
+        fs::write(
+            dir.join("src/main.shiki"),
+            format!(
+                "import left\nimport other\nfn main() effects {{ Console }} {{ println({body}) }}\n"
+            ),
+        )
+        .unwrap();
+        dir
+    };
+    let packages = |dir: &Path| -> Vec<Value> {
+        let lock: Value =
+            serde_json::from_slice(&fs::read(dir.join("shiki.lock")).unwrap()).unwrap();
+        lock["packages"].as_array().unwrap().clone()
+    };
+    let commons = |dir: &Path| -> Vec<Value> {
+        let all = packages(dir).into_iter();
+        all.filter(|p| p["name"] == "common").collect()
+    };
+
+    // The value of one crosses into the other: both name the same type.
+    let shared = app("shared", &right, "other.dbl(left.make())");
+    shiki(&shared, &cache, &["lock"], &[], true);
+    for mode in ["--locked", "--offline"] {
+        let out = shiki(&shared, &cache, &["run", mode], &[], true);
+        assert_eq!(out.stdout, b"42\n");
+    }
+    let locked = commons(&shared);
+    assert_eq!(locked.len(), 1, "{locked:?}");
+    // The lock keeps the URL as the first dependency wrote it.
+    assert_eq!(locked[0]["git"], bare);
+
+    // The lock may have another spelling than the first dependency that
+    // reaches the package. It is not stale, and nothing rewrites it.
+    let path = shared.join("shiki.lock");
+    let written = fs::read_to_string(&path).unwrap();
+    let respelled = |url: &str| {
+        let edited = written.replace(&format!("\"{bare}\""), &format!("\"{url}\""));
+        assert_ne!(edited, written);
+        fs::write(&path, &edited).unwrap();
+        edited
+    };
+    let edited = respelled(&common.url);
+    let cold = root.join("cold");
+    for (cache, mode) in [
+        (&cold, &["run", "--locked"][..]),
+        (&cold, &["run", "--offline"]),
+        (&cache, &["run", "--locked", "--offline"]),
+        (&cache, &["run"]),
+        (&cache, &["check", "--locked"]),
+    ] {
+        let out = shiki(&shared, cache, mode, &[], true);
+        if mode[0] == "run" {
+            assert_eq!(out.stdout, b"42\n", "{mode:?}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited, "{mode:?}");
+    }
+    // Another repository is not another spelling.
+    respelled(&left);
+    for mode in ["--locked", "--offline"] {
+        shiki(&shared, &cache, &["run", mode], &[], false);
+    }
+    // A changed path dependency refreshes only its own entry.
+    fs::write(&path, &edited).unwrap();
+    shiki(root, &cache, &["new", "local", "--lib"], &[], true);
+    let args = ["add", "local", "--path", "../local"];
+    shiki(&shared, &cache, &args, &[], true);
+    assert_eq!(commons(&shared)[0]["git"], common.url);
+    let before = fs::read(&path).unwrap();
+    fs::write(
+        root.join("local/src/lib.shiki"),
+        "pub fn n() -> Int { 1 }\n",
+    )
+    .unwrap();
+    shiki(&shared, &cache, &["run"], &[], true);
+    assert_ne!(fs::read(&path).unwrap(), before);
+    assert_eq!(commons(&shared)[0]["git"], common.url);
+
+    // Two commits of one version stay a conflict.
+    let conflict = app("conflict", &moved, "other.dbl(left.make())");
+    let out = shiki(&conflict, &cache, &["lock"], &[], false);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("conflicting versions"), "{text}");
+    assert!(!conflict.join("shiki.lock").exists());
+
+    // Two majors live side by side, and mixing their types says so.
+    common.write_file(
+        "shiki.toml",
+        &manifest("common", "").replace("0.1.0", "2.0.0"),
+    );
+    let major = common.commit_and_push("major");
+    let newer = user("newer", &common.url, &major, double);
+    let mixed = app("mixed", &newer, "other.dbl(left.make())");
+    shiki(&mixed, &cache, &["lock"], &[], true);
+    let out = shiki(&mixed, &cache, &["check"], &[], false);
+    let text = String::from_utf8_lossy(&out.stderr);
+    for (version, url, rev) in [("0.1.0", bare, &first), ("2.0.0", &common.url, &major)] {
+        let origin = format!("common {version} ({url} at {})", &rev[..12]);
+        assert!(text.contains(&origin), "{origin}: {text}");
+    }
+    assert!(
+        text.contains("Token comes from different packages: "),
+        "{text}"
+    );
+
+    // A lock from before holds the package once for each spelling. It is read
+    // as it is, and the next `shiki lock` merges the two.
+    let old = app("old", &right, "other.two() + left.make().n");
+    shiki(&old, &cache, &["lock"], &[], true);
+    let merged = fs::read(old.join("shiki.lock")).unwrap();
+    let mut lock: Value = serde_json::from_slice(&merged).unwrap();
+    let all = lock["packages"].as_array_mut().unwrap();
+    let mut again = all.iter().find(|p| p["name"] == "common").unwrap().clone();
+    again["git"] = Value::from(common.url.clone());
+    let id = all.len();
+    let other = all.iter_mut().find(|p| p["name"] == "right").unwrap();
+    other["dependencies"]["common"] = Value::from(id);
+    all.push(again);
+    let split = serde_json::to_string_pretty(&lock).unwrap() + "\n";
+    for mode in [&["run", "--locked"][..], &["run", "--offline"], &["run"]] {
+        fs::write(old.join("shiki.lock"), &split).unwrap();
+        assert_eq!(shiki(&old, &cache, mode, &[], true).stdout, b"23\n");
+        assert_eq!(
+            fs::read_to_string(old.join("shiki.lock")).unwrap(),
+            split,
+            "{mode:?}"
+        );
+    }
+    shiki(&old, &cache, &["lock"], &[], true);
+    assert_eq!(fs::read(old.join("shiki.lock")).unwrap(), merged);
+
+    // A lock cannot pass another package off as the one that is shared.
+    let forged = split.replace(&format!("\"common\": {id}"), "\"common\": 1");
+    assert_ne!(forged, split);
+    fs::write(old.join("shiki.lock"), forged).unwrap();
+    shiki(&old, &cache, &["run", "--locked"], &[], false);
+}
+
 #[test]
 fn retagged_release_and_cache_tampering_are_rejected_under_locked() {
     let tmp = TempDir::new().unwrap();

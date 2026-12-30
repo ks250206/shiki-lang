@@ -16,7 +16,7 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 | `Random` | `Random.bytes`, `Uuid.v4` | `"random": true` *(denied without it)* |
 | `FileSystem` | `Fs.*`, `Io.*` (files) | [`"files": { "root": "data", "allow": ["read", "create", "modify"], "temp": "tmp" }`](../../guide/files/) *(or legacy `read_root`, `create_root`, `modify_root`)* |
 | `Environment` | `Env.get`, `Env.list`, `Sys.*` | `"environment": ["VAR_NAME"]`, `"system": ["platform"]` |
-| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | [`"network": ["127.0.0.1:8080"]`](../http/), `"listen": ["127.0.0.1:8080"]`, `"http_clients": [{ "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }]`, `"tcp_listen"`, `"tls"`, `"tls_listen"`, `"dns": ["example.com"]`, `"udp"`, `"http3"`, `"smtp"` |
+| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | [`"network": ["127.0.0.1:8080"]`](../http/), `"listen": ["127.0.0.1:8080"]`, `"http_clients": [{ "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }]`, `"tcp_listen"`, `"tls"`, `"tls_listen"`, `"dns": ["example.com"]`, [`"https_hosts": ["api.example.com"]`](../http/#https-by-hostname), `"udp"`, `"http3"`, `"smtp"` |
 | `Database` | `Sql.*`, `Db.*`, `EventStore.*` | `"databases": { "app": { "driver": "sqlite", "path": "app.sqlite3", "statements": { "list": "SELECT 1" } } }`, `"sqlite": true`, `"database"`, `"event_store": "events.sqlite3"` |
 | `Process` | `Process.*`, `std.process`, `Signal.*` | `"processes": [["/bin/echo", "hi"]]`, `"spawns": [{ "argv": ["/bin/echo", "hi"] }]`, [`"starts"`](../../guide/process/), `"signals": ["interrupt"]` |
 | `Serial` | `Serial.*` | `"serial_ports": ["/dev/ttyUSB0"]` |

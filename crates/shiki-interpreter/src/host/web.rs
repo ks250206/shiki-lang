@@ -375,7 +375,17 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime> {
 
 impl Policy {
     async fn web_connect(&self, op: &str, args: &[Value]) -> Result<Client> {
-        if op.starts_with("Http.") {
+        if op.starts_with("Http.")
+            && let Some(target) = self.https_hosts.target(op, text(&args[0]))
+        {
+            let target = target?;
+            let stream = self
+                .tls_connect_host(op, &target, &[b"h2", b"http/1.1"])
+                .await?;
+            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            // The Host header stays with the transport, as for other HTTPS.
+            Client::handshake(stream, target.authority(), h2, false).await
+        } else if op.starts_with("Http.") {
             let addr = text(&args[0]).parse::<SocketAddr>()?;
             if !self.network.contains(&addr) {
                 return Err(format!("permission denied: {op}").into());
@@ -633,8 +643,13 @@ impl Policy {
             }
             "Http.stream_start" => {
                 let client = handle::<Client>(&args[0]);
-                let limits = self.stream_limits(&args[4], &args[5])?;
-                let (output, body) = http_stream::channel(limits, None, None);
+                let (limits, length) = Limits::upload(
+                    args[4].integer(),
+                    args[5].integer(),
+                    self.stream_limit.0,
+                    self.idle_timeout_ms.0,
+                )?;
+                let (output, body) = http_stream::upload(limits, length);
                 let scheme = client.scheme()?;
                 let request = outgoing(&client.authority, &args[1..], scheme, || {
                     http_stream::streams_body(text(&args[1]))?;

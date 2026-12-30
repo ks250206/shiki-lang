@@ -118,6 +118,23 @@ the chunk. Idle expiry returns `HTTP stream idle timeout`, head expiry
 deadline with task timers and socket deadlines. The overdue sentinel wakes
 waiters even on nonblocking turns while siblings are runnable.
 
+## Declared length of an upload
+
+`StreamOptions.length` of ADR 0383 also works here (#1128). The adapter sets
+`content-length` on the outgoing headers before it hands over the request, and
+the host then sends no `transfer-encoding`. It counts the written bytes itself.
+A write past the length aborts the request before the chunk is sent. A host may
+stop taking the body once the last declared byte is there. The adapter treats
+such a body as flushed.
+
+Two texts differ from the interpreter and Native, because the compiler holds
+the texts of this target and does not change for this. The outcome is the same.
+
+| Case | Interpreter, Native | WASI 0.2 |
+| --- | --- | --- |
+| Ended short of the length | `HTTP upload ended after k of n bytes` | `HTTP stream interrupted` |
+| Length above the policy's `stream_limit` | `HTTP stream exceeds N bytes` | `expected an HTTP stream limit of 0..N` |
+
 ## Memory and verification
 
 One write takes at most 64 KiB. The nonblocking output pump observes the

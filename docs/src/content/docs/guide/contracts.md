@@ -231,6 +231,58 @@ async fn answers_in_time() effects { Async, Clock } {
 }
 ```
 
+## データベースや通信を使うテスト
+
+テストからホストの操作は使えません。たとえば `Db.query` は `Err("permission denied: Db.query")` を返します。必要な操作は `--policy` にポリシーを渡して許可します。読み方は `shiki run` と同じです。
+
+```shiki policy title="jobs.shiki"
+struct Job { name: String }
+
+@before_each
+async fn clear() effects { Async, Database } {
+  let cleared = await Db.execute("app", "clear", ())
+  assert cleared.is_ok()
+}
+
+@test
+async fn stores_a_job_once() effects { Async, Database } {
+  assert await Db.execute("app", "add", "mail") == Ok(1)
+  assert (await Db.execute("app", "add", "mail")).is_err()
+  let jobs: Result[Array[Job], String] = await Db.query("app", "all", ())
+  assert jobs == Ok([Job { name: "mail" }])
+}
+```
+
+```json title="test-policy.json"
+{
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "test.db",
+      "statements": {
+        "clear": "DELETE FROM job",
+        "add": "INSERT INTO job VALUES (?)",
+        "all": "SELECT name FROM job"
+      }
+    }
+  }
+}
+```
+
+```sh
+python3 -c 'import sqlite3; sqlite3.connect("test.db").execute("CREATE TABLE job (name TEXT PRIMARY KEY)")'
+shiki test jobs.shiki --policy test-policy.json
+```
+
+```text title="実行結果"
+1 test(s) passed
+```
+
+- テストは書いた順に 1 つずつ実行します。データベースやファイルに残した内容は次のテストからも見えるので、`@before_each` で空にしてください。テスト専用のデータベースを使います。
+- `Fs.create_temp_file` や `Fs.create_temp_dir` で作った一時項目は、`@before_each` で作ったものも含めて、そのテストの `@after_each` が終わるまで残ります。
+- `--workspace` では、すべてのメンバーに同じポリシーを使います。メンバーごとに変えるときは `-p NAME` で 1 つずつ実行します。
+- ポリシーを渡したテストはインタプリタで実行します。`--target jit` とは併用できません。`--filter`、`--failed`、`--watch`、`--junit` はそのまま使えます。
+
 ## カバレッジと CI 向けの出力
 
 Stage 2 はケースごとに標準出力と標準エラーをそれぞれ最大 1 MiB 記録します。上限を超えると先頭と末尾を残し、省略した箇所に印を付けます。スナップショットの値が欠けた場合は、保存済みの値を上書きせずに失敗を報告します。失敗したケースは JUnit やスナップショットの書き出しより先に記録するため、書き出しに失敗しても `--failed` で再実行できます。

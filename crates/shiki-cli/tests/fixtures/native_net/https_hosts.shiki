@@ -1,0 +1,85 @@
+module main
+import std.bytes
+import std.http
+import std.io
+import std.web
+
+// ADR 0472: HTTPS by hostname. Arguments: the numeric address to serve, its
+// granted authority, one with a port that is not granted, and the authority
+// and the address of a server whose certificate has another name.
+async fn reply(req: http.Request, elsewhere: String) -> Result[http.Response, String] effects { Async } {
+  match req.path {
+    "/here" => Ok(http.Response { status: 302, headers: [("location", "/end")], body: [] }),
+    "/elsewhere" => Ok(http.Response { status: 302, headers: [("location", "https://" + elsewhere + "/end")], body: [] }),
+    "/downgrade" => Ok(http.Response { status: 302, headers: [("location", "http://" + elsewhere + "/end")], body: [] }),
+    _ => http.text(200, req.method + " " + req.path + " " + req.body.len().to_string()),
+  }
+}
+
+async fn serving(server: HttpServer, elsewhere: String) -> Result[Unit, String] effects { Async, Clock, Network } {
+  await web.serve_concurrent(server, async fn(req: http.Request) -> Result[http.Response, String] effects { Async } {
+    await reply(req, elsewhere)
+  }, web.ServeOptions { limit: 8, .. })
+}
+
+fn show(result: Result[http.Response, String]) -> String {
+  match result {
+    Ok(res) => res.status.to_string() + " " + bytes.from_utf8(res.body).unwrap_or("?"),
+    Err(message) => message,
+  }
+}
+
+async fn get(address: String) -> String effects { Async, Network } {
+  show(await web.request(address, http.get("/x")))
+}
+
+async fn fetch(url: String) -> Result[String, String] effects { Async, Clock, Network } {
+  let client = web.client(web.ClientOptions { max_redirects: 2, .. })?
+  Ok(match await web.fetch(client, url, http.get("/")) {
+    Ok(done) => show(Ok(done.response)),
+    Err(message) => message,
+  })
+}
+
+async fn granted(at: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let url = "https://" + at
+  println(await Http.get(url, "/get"))
+  println(show(await web.request(url, http.Request { method: "POST", path: "/post", headers: [], body: [1, 2] })))
+  // The scheme is exact, and the name is not case-sensitive.
+  println(await get("https://" + at.to_upper()))
+  let client = await Http.connect(url)?
+  println(await Http.protocol(client)?)
+  for path in ["/1", "/2"] { println(show(await web.send(client, http.get(path)))) }
+  let source = await Io.buffer()?
+  (await Io.write(source, "streamed"))?
+  let up = await web.upload(client, "PUT", "/up", [], source, web.StreamOptions { length: Some(8), .. })?
+  println(bytes.from_utf8(await io.read_to_end(up.body, 100)?)?)
+  let down = await web.request_stream(url, http.get("/down"), web.stream_options())?
+  println(bytes.from_utf8(await io.read_to_end(down.body, 100)?)?)
+  for path in ["/plain", "/here", "/elsewhere", "/downgrade"] { println(await fetch(url + path)?) }
+  Ok(())
+}
+
+async fn client(server: HttpServer, args: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let out = await granted(args[1])
+  println(out)
+  for address in ["https://" + args[2], "https://other.test", "https://" + args[0], "https://" + args[1] + "/", "HTTPS://" + args[1], "https://*.test", "https://user@" + args[1]] {
+    println(await get(address))
+  }
+  let wrong = await Https.listen(args[4])?
+  println(await get("https://" + args[3]))
+  (await Http.close(wrong))?
+  println((await Tcp.connect("https://" + args[1])).err())
+  await Http.close(server)
+}
+
+async fn main() -> Unit effects { Async, Clock, Console, Network } {
+  let args = (await Cli.args()).unwrap_or([])
+  match await Https.listen(args[0]) {
+    Err(message) => println(message),
+    Ok(server) => {
+      let (served, out) = await Task.zip(serving(server, args[2]), client(server, args))
+      println(out)
+    }
+  }
+}

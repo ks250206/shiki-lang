@@ -1443,8 +1443,8 @@ fn the_policy_bounds_streams() {
 import std.web
 async fn main() effects { Async, Console, Network } {
   println((await web.listen_stream("ADDR", web.stream_options())).is_ok())
-  println((await web.listen_stream("ADDR", web.StreamOptions { limit: 1001, idle_ms: 0 })).err())
-  println((await web.listen_stream("ADDR", web.StreamOptions { limit: 0, idle_ms: 51 })).err())
+  println((await web.listen_stream("ADDR", web.StreamOptions { limit: 1001, .. })).err())
+  println((await web.listen_stream("ADDR", web.StreamOptions { idle_ms: 51, .. })).err())
   println((await web.listen_stream("127.0.0.1:1", web.stream_options())).err())
 }"#
         .replace("ADDR", &addr),

@@ -137,9 +137,34 @@ Ok(())
 The `tick` lines appear one by one, half a second apart. `curl -N http://127.0.0.1:8080/ticks` shows the same events.
 
 - `web.upload` sends what a `Reader` holds as the body of a request. To write the body yourself, get its writer from `web.start_upload`. `web.finish_upload` ends the body and waits for the response. GET and HEAD cannot stream a body and are an `Err` before anything is sent.
+- When the size is known, declare it with `length` ([below](#declare-the-size-of-an-upload)). Some servers accept nothing else.
 - After `web.start_upload`, the response can only be read once `web.finish_upload` has returned. Do not rely on large bodies in both directions at once: if the server sends a large response while it still reads the request, the flow-control windows of both sides fill up, both wait, and the exchange fails after `idle_timeout_ms`.
 - For a single request, use `web.request_stream(address, req, options)` or `web.https_stream(name, address, req, options)`.
 - An HTTP/1.1 connection takes its next request once the body was read to its end. Closing or dropping the body earlier closes the connection. HTTP/2 ends only that stream.
+
+## Declare the size of an upload
+
+HTTP/1.1 sends an upload in chunks, without a total size. An object store behind a signed URL often refuses that and wants `content-length`. Pass the size as `length`.
+
+```shiki title="put.shiki"
+import std.web
+
+async fn put(client: HttpClient, path: String, file: String) -> Result[Int, String] effects { Async, FileSystem, Network } {
+  let source = await Fs.open_reader(file)?
+  let size = (await Fs.metadata(file)?).size
+  let options = web.StreamOptions { length: Some(size), .. }
+  let sent = await web.upload(client, "PUT", path, [], source, options)?
+  await web.abort_stream(sent.body)?
+  Ok(sent.status)
+}
+```
+
+- HTTP/1.1 then sends `content-length` and no `transfer-encoding`. The body is still read and sent piece by piece.
+- A write past the size returns `Err("HTTP stream exceeds N bytes")` and sends nothing of that piece. Ending the body early returns `Err("HTTP upload ended after K of N bytes")`. Both reset the request, so the server never takes it for complete.
+- A negative size, and one above `limit` or `stream_limit`, is an `Err` before anything is sent.
+- `length` applies to `web.start_upload` and `web.upload`. Elsewhere it is an `Err`. A `content-length` header of your own stays refused.
+
+WASI 0.2 supports it too. It reports a body that ended early as `HTTP stream interrupted`.
 
 ## Server-sent events
 
@@ -180,7 +205,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 | `idle_timeout_ms` | 30000 | 600000 | The wait for the next bytes, or for the peer to take more |
 | `timeout_ms` | 10000 | 600000 | Connecting, and the wait for the headers of a response. After an upload it starts when the body was sent |
 
-`web.StreamOptions { limit: 1048576, idle_ms: 5000 }` lowers the bounds of one body. `0` stands for the policy's value, and a larger value is an `Err`.
+`web.StreamOptions { limit: 1048576, idle_ms: 5000, .. }` lowers the bounds of one body. `0` stands for the policy's value, and a larger value is an `Err`.
 
 The time for a whole body is not limited: a long response is fine while something arrives within every `idle_timeout_ms`. A slow reader makes the sender's `Io.write` wait. Nothing is read ahead into memory.
 
@@ -200,4 +225,4 @@ Once the status and headers have left, a response cannot become a 500. It is cut
 
 A handler that returns `Err` before it responds is answered with an empty 500. Cancelling a read or write, for example with `Task.timeout`, closes the body. `web.abort_stream(body)` cuts off a body at once.
 
-HTTP/3 and WASI 0.2 output do not support streaming. [ADR 0383](https://github.com/ks250206/shiki-lang/blob/main/specification/0383-http-streaming-and-sse.md) explains the design.
+HTTP/3 does not support streaming. On WASI 0.2, clients and the HTTP handler can stream, but a program cannot listen by itself. [ADR 0383](https://github.com/ks250206/shiki-lang/blob/main/specification/0383-http-streaming-and-sse.md) explains the design.
