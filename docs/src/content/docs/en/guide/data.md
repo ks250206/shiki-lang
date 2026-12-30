@@ -208,6 +208,23 @@ must be reusable and `Send`. No `await` is needed.
 The equivalent calls are `Parallel.map(xs, f)`, `Parallel.filter(xs, p)`
 and `Parallel.reduce(xs, init, op)`.
 
+To compute over contiguous ranges, such as the rows of an image, use
+`collections.par_flat_map_chunks(count, size, f)` from `std.collections`.
+It splits the indices from 0 up to `count` into chunks of `size` and
+concatenates the arrays returned by `f(start, end)` in increasing order of
+`start`. The number of threads and the order in which they finish do not
+change the result. Both bounds are positions in the whole input, and `end`
+is exclusive. The last chunk may be shorter than `size`. The returned arrays
+may differ in length or be empty.
+
+A `count` or `size` of zero or less is not an error: the result is an empty
+array and `f` is never called. Check a computed `size` first. The callback
+follows the rules of `par_map`. Pass the name of a pure function or an inline
+closure directly. Result elements and captures must be reusable and `Send`.
+Captures are copied, so `Sync` is not required. Capturing a `Cell` is
+`SHK-T007`. The [module reference](../../reference/std/collections/) has an
+example that thresholds an image row by row.
+
 Reduction left-folds blocks of 256 items, then combines neighboring
 partials in pairs, carrying an odd last item to the next level. It calls
 `op(init, root)` once at the end and returns `init` for empty input.

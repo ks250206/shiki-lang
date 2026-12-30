@@ -455,7 +455,7 @@ async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn 
 
 `Channel.try_send` と `Channel.try_recv` は空きや値を待たない。`Channel.select_from` は指定位置から巡回し、受信した元の添字を返す。`Watch[T]` は最新の値と世代を保持し、`Broadcast[T]` は購読ごとに読み取り位置を管理して、上書きで失った件数を `Lagged(k)` で通知する（[ADR 0326](specification/0326-nonblocking-channels-fair-select-watch-and-broadcast.md)）。
 
-`Array[T]` の `par_map` と `par_filter` は入力順を保つ。`par_reduce` は 256 要素ごとに左から畳み込み、隣り合う部分結果を対にして結合し、最後に初期値と結合する。空配列では初期値を返す。コールバックは同期かつ純粋で、要素・結果・捕捉する値には `Send` と再利用可能性を要求する（[ADR 0327](specification/0327-deterministic-data-parallel-array-operations.md)）。
+`Array[T]` の `par_map` と `par_filter` は入力順を保つ。`par_reduce` は 256 要素ごとに左から畳み込み、隣り合う部分結果を対にして結合し、最後に初期値と結合する。空配列では初期値を返す。コールバックは同期かつ純粋で、要素・結果・捕捉する値には `Send` と再利用可能性を要求する。`std.collections` の `collections.par_flat_map_chunks(count, size, f)` は `[0, count)` を `size` の倍数で区切り、`f(start, end)` が返す配列を `start` の昇順に連結する。境界は絶対位置で `end` を含まず、最後の範囲は短くてよい。`count` か `size` が 0 以下なら `f` を呼ばずに空配列を返す。コールバックの条件は `par_map` と同じで、`Sync` は要求しない（[ADR 0327](specification/0327-deterministic-data-parallel-array-operations.md)）。
 
 共有可変値へのデータ競合を safe code で禁止し、Send/Sync 相当の trait と検査済み同期プリミティブを用いる。同期メモリモデルは初期版 sequential consistency の Atomics を既定とし、弱い順序は後期 RFC。await を跨ぐ排他借用・lock 保持は静的制限または lint。キャンセルは協調的、任意の瞬間の強制割り込みではない。ブラウザ・WASI の並列機能の有無によりシングルスレッド scheduler にフォールバック可能。デッドロック自由性は一般には保証せず、別の検証対象とする。
 
