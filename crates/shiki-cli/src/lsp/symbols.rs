@@ -94,7 +94,9 @@ impl Server {
             None => {
                 let file = [("@".to_owned(), text.clone())];
                 crate::frontend::prepare_host(&file, &[]).ok()?;
-                rewritten = shiki_compiler::compiler_host::host_source(text.clone());
+                rewritten = crate::host_source::seed_text(
+                    &shiki_compiler::compiler_host::host_source(text.clone()),
+                );
                 let program = parse(&rewritten)?;
                 (&rewritten, Positions::new(&rewritten), program)
             }

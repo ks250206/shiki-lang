@@ -189,3 +189,74 @@ fn audited(n: Int) -> Int effects { Audit } {
 The name does not survive in the type of `audited`: it declares `Console` and `Store[Int]`. `shiki.lock`, the SBOM and `shiki add` show the expanded names too, so a dependency that uses a group with `Network` is listed with `Network`.
 
 See [ADR 0398](https://github.com/ks250206/shiki-lang/blob/main/specification/0398-generic-effects-and-effect-groups.md) for the design.
+
+## Give a trait an effect parameter
+
+The syntax below needs the distributed CLI, which includes Stage 2.
+
+A router accepts handlers that it does not know. One reads a database, another only returns a constant. `trait Handler[effect e]` leaves the effects to each implementation, and `dyn Handler[Database]` states what the handlers in one list may do.
+
+```text title="routes.shiki"
+struct Context { path: String }
+struct Response { status: Int, body: String }
+
+trait Handler[effect e] {
+  async fn handle(self: Self, ctx: Context) -> Response effects { Async | e }
+}
+
+// Stands for a query of your database library.
+fn find_user(id: Int) -> String effects { Database } { "user " + id.to_string() }
+
+struct User { id: Int }
+impl Handler[Database] for User {
+  async fn handle(self: Self, ctx: Context) -> Response effects { Async, Database } {
+    Response { status: 200, body: find_user(self.id) }
+  }
+}
+
+struct Health {}
+impl Handler for Health {
+  async fn handle(self: Self, ctx: Context) -> Response effects { Async } {
+    Response { status: 200, body: "up" }
+  }
+}
+
+async fn serve(routes: Array[dyn Handler[Database]], ctx: Context) effects { Async, Database, Console } {
+  for r in routes {
+    let response = await r.handle(ctx)
+    println(response.status.to_string() + " " + response.body)
+  }
+}
+
+async fn count[effect e, H: Handler[e]](routes: Array[H], ctx: Context) -> Int effects { Async | e } {
+  let mut ok = 0
+  for r in routes {
+    if (await r.handle(ctx)).status == 200 { ok += 1 }
+  }
+  ok
+}
+
+async fn main() effects { Async, Database, Console } {
+  let ctx = Context { path: "/" }
+  let routes: Array[dyn Handler[Database]] = [User { id: 7 }, Health {}]
+  await serve(routes, ctx)
+  println(await count(routes, ctx))
+}
+```
+
+```text title="Output"
+200 user 7
+200 up
+2
+```
+
+`serve` calls `r.handle(ctx)` on a `dyn Handler[Database]`, so it must declare `Async` and `Database`. If you remove `Database` from its row, the program stops with `SHK-E001`, although `Health` needs no database.
+
+- `Handler[Database, Clock]` and `Handler[{ Database, Clock }]` mean the same. Without an argument, `Handler` means `Handler[{}]`: no effects. `Async` is never an argument, because the `async fn` in the trait already declares it.
+- An implementation may use fewer effects than its argument. One that uses more is `SHK-E001`.
+- A handler with fewer effects fits where more are allowed. That is why `Health` can stand in the list of `dyn Handler[Database]`. The rule does not apply to a trait that uses `e` in a parameter or result, such as `next: dyn Handler[e]`: there the effects must be equal.
+- `[effect e, H: Handler[e]]` takes `e` from `H`. In `count`, `H` is `dyn Handler[Database]`, so the call needs `Database`. With several bounds or callbacks, `e` is the union of their effects.
+- The name of an effect parameter starts with a lower case letter. A trait has at most one, after its type parameters: `trait Service[Req, Res, effect e]`.
+- Write `H: Handler[e]` in a function instead of `dyn Handler[e]`. An object needs known effects.
+
+See [ADR 0470](https://github.com/ks250206/shiki-lang/blob/main/specification/0470-trait-effect-parameters.md) for the full rules.

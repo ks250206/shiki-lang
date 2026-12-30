@@ -882,11 +882,15 @@ pub fn host_source(source: String) -> Result[String, Diagnostic] { host_source_m
 
 // The result carries the marks `by`.
 pub fn host_source_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] {
-  let same = origin.copied(by, 0, source)
   if !source.contains("f\"") {
-    return Ok(same)
+    return Ok(origin.copied(by, 0, source))
   }
-  let l = lex(source)
+  host_input_marked(source, lex(source), by)
+}
+
+// `l` holds the tokens of `source`.
+pub(pkg) fn host_input_marked(source: String, l: Lexed, by: origin.Marks) -> Result[String, Diagnostic] {
+  let same = origin.copied(by, 0, source)
   if !l.diagnostics.is_empty() {
     return Err(l.diagnostics[0])
   }
@@ -1059,6 +1063,10 @@ fn signed(negative: Bool, value: String) -> String {
 
 fn decode_number(token: Token, s: String, negative: Bool) -> Result[Literal, String] {
   let invalid = "invalid or out-of-range literal"
+  // Most literals are a few decimal digits, which always fit.
+  if token.kind == Kind.Int && !negative && s.byte_len() < 18 && s.chars().all(fn(c: Char) { c >= '0' && c <= '9' }) {
+    return Ok(Literal.Int(s.to_int().ok_or(invalid)?))
+  }
   let mut base = 10
   let mut digits = s
   if s.starts_with("0x") {
@@ -1273,6 +1281,12 @@ pub fn describe(text: String) -> Array[String] {
   assert decode(src, lexed.tokens[5], false).unwrap() == Literal.Character('x')
   assert decode(src, lexed.tokens[7], false).unwrap() == Literal.Text("a🍎")
   assert decode(src, lexed.tokens[11], false).is_err()
+  for (text, value) in [("0", 0), ("007", 7), ("12345678901234567", 12345678901234567), ("9223372036854775807", 9223372036854775807), ("1_000", 1000), ("0x10", 16), ("12i64", 12)] {
+    let one = lex(text)
+    assert (text, decode(one.source, one.tokens[0], false).unwrap()) == (text, Literal.Int(value))
+  }
+  let large = lex("9223372036854775808")
+  assert decode(large.source, large.tokens[0], false).is_err()
   let words = lex("true false foo")
   assert decode(words.source, words.tokens[0], false).unwrap() == Literal.Bool(true)
   assert decode(words.source, words.tokens[2], false).unwrap() == Literal.Bool(false)

@@ -312,7 +312,7 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             if crate::current_command() == "lsp" || marker.with_extension("inputs").is_file() {
                 cmd.stdin(std::process::Stdio::null());
             }
-            if shiki_compiler::incremental::disabled() {
+            if shiki_compiler::incremental::disabled_for_children() {
                 cmd.env("SHIKI_NO_CACHE", "1");
             }
             let (graph_offline, graph_registry) =

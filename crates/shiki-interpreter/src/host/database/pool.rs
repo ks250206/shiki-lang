@@ -2,6 +2,11 @@
 use super::*;
 
 const IDLE_PER_MODE: usize = 4;
+const IDLE_TIME: Duration = Duration::from_secs(60);
+
+/// The idle sessions of one grant. Another grant never sees them, even if it
+/// names the same file.
+pub(in crate::host) type Idle = Mutex<Vec<Session>>;
 
 #[derive(PartialEq)]
 struct File {
@@ -32,7 +37,7 @@ fn identify(path: &Path) -> Result<File> {
     })
 }
 
-pub(super) struct Session {
+pub(in crate::host) struct Session {
     // Non-owning registration view drops before the owning cache.
     hooks: Connection,
     cache: Statements,
@@ -40,6 +45,8 @@ pub(super) struct Session {
     file: File,
     read_only: bool,
     version: Option<i64>,
+    /// When the last call returned the session.
+    pub(in crate::host) since: Instant,
 }
 
 impl Session {
@@ -73,6 +80,7 @@ impl Session {
             file,
             read_only,
             version: None,
+            since: Instant::now(),
         })
     }
 
@@ -100,22 +108,55 @@ impl Session {
     }
 }
 
-pub(super) struct Lease<'a> {
-    owner: &'a Database,
+impl Drop for Session {
+    fn drop(&mut self) {
+        // An idle session keeps changes in the write-ahead log. If the file
+        // has moved, SQLite closes without writing them back, and the file
+        // now at the path would get the log of the old one. The open
+        // descriptors still belong together, so do it here.
+        if self.read_only || self.descriptor_matches() {
+            return;
+        }
+        let none = std::ptr::null_mut();
+        // SAFETY: live exclusive handle, main database, no counters wanted.
+        // It fails while others read, and does nothing without a log.
+        unsafe {
+            ffi::sqlite3_wal_checkpoint_v2(
+                self.cache.db().handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_CHECKPOINT_TRUNCATE,
+                none,
+                none,
+            );
+        }
+    }
+}
+
+/// A policy's file and its idle sessions.
+#[derive(Clone, Copy)]
+pub(in crate::host) struct Owner<'a> {
+    pub path: &'a Path,
+    pub idle: &'a Idle,
+}
+
+pub(in crate::host) struct Lease<'a> {
+    owner: Owner<'a>,
     session: Option<Session>,
     reusable: bool,
 }
 
-pub(super) fn checkout<'a>(
-    owner: &'a Database,
+pub(in crate::host) fn checkout<'a>(
+    owner: Owner<'a>,
     read_only: bool,
     control: &Control,
 ) -> Result<Lease<'a>> {
-    let file = identify(&owner.path);
+    let file = identify(owner.path);
     let mut stale = Vec::new();
     let cached = {
         let mut idle = owner.idle.lock().unwrap();
-        stale.extend(idle.extract_if(.., |s| Some(&s.file) != file.as_ref().ok()));
+        stale.extend(idle.extract_if(.., |s| {
+            Some(&s.file) != file.as_ref().ok() || s.since.elapsed() > IDLE_TIME
+        }));
         idle.iter()
             .position(|s| s.read_only == read_only)
             .map(|i| idle.swap_remove(i))
@@ -123,26 +164,30 @@ pub(super) fn checkout<'a>(
     // Closing an old connection may perform checkpoint I/O.
     drop(stale);
     let file = file?;
-    match cached {
-        Some(s) if s.descriptor_matches() => bind(owner, s, control),
-        _ => fresh(owner, file, read_only, control),
+    if let Some(s) = cached {
+        if s.descriptor_matches() {
+            return bind(owner, s, control);
+        }
+        // Write its log back before opening the file now at the path.
+        drop(s);
     }
+    fresh(owner, file, read_only, control)
 }
 
 fn fresh<'a>(
-    owner: &'a Database,
+    owner: Owner<'a>,
     file: File,
     read_only: bool,
     control: &Control,
 ) -> Result<Lease<'a>> {
     let session = Session::new(file, read_only)?;
-    if identify(&owner.path)? != session.file || !session.descriptor_matches() {
+    if identify(owner.path)? != session.file || !session.descriptor_matches() {
         return Err("database changed during open".into());
     }
     bind(owner, session, control)
 }
 
-fn bind<'a>(owner: &'a Database, session: Session, control: &Control) -> Result<Lease<'a>> {
+fn bind<'a>(owner: Owner<'a>, session: Session, control: &Control) -> Result<Lease<'a>> {
     let mut lease = Lease {
         owner,
         session: Some(session),
@@ -186,7 +231,7 @@ impl Lease<'_> {
             let owner = self.owner;
             let read_only = s.read_only;
             drop(self);
-            self = identify(&owner.path)
+            self = identify(owner.path)
                 .and_then(|file| fresh(owner, file, read_only, control))
                 .map_err(|_| "cannot open approved SQLite database")?;
             version = self.begin()?;
@@ -205,6 +250,22 @@ impl Lease<'_> {
             .map_err(|_| "SQLite commit failed")?;
         self.reusable = true;
         Ok(rows)
+    }
+
+    /// Run one statement in SQLite's autocommit mode. There is no transaction
+    /// around it to read the schema cookie in, but SQLite compares the cookie
+    /// at the first step and prepares an outdated statement again, with the
+    /// same flags and authorizer. So `run` must read column names after it.
+    pub(in crate::host) fn single<T>(
+        mut self,
+        sql: &str,
+        run: impl FnOnce(&Connection, &mut Statement<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let s = self.session.as_mut().unwrap();
+        s.host.store(false, Ordering::Relaxed);
+        let result = s.cache.single(sql, run)?;
+        self.reusable = true;
+        Ok(result)
     }
 }
 
@@ -231,7 +292,7 @@ impl Drop for Lease<'_> {
             && reset
             && rollback
             && s.cache.db().is_autocommit()
-            && identify(&self.owner.path).ok().as_ref() == Some(&s.file)
+            && identify(self.owner.path).ok().as_ref() == Some(&s.file)
             && s.descriptor_matches()
             && let Ok(mut idle) = self.owner.idle.lock()
             && idle
@@ -240,6 +301,7 @@ impl Drop for Lease<'_> {
                 .count()
                 < IDLE_PER_MODE
         {
+            s.since = Instant::now();
             idle.push(s);
         }
     }

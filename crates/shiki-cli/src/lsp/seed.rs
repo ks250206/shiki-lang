@@ -30,7 +30,9 @@ impl Server {
                         self.workspace
                             .as_ref()
                             .and_then(|w| w.sources.get(path))
-                            .and_then(|text| shiki_syntax::module_info(text).ok())
+                            .and_then(|text| {
+                                shiki_syntax::module_info(&crate::host_source::seed_text(text)).ok()
+                            })
                             .is_some_and(|info| {
                                 info.types
                                     .iter()

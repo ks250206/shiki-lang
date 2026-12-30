@@ -607,8 +607,10 @@ fn walk_expr(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) ->
   }
   if facts.local.is_none() {
     if let Some((_, source, target)) = cx.coercions.get(resolve.packed(loc_of(u.file, e.span))) {
-      if let Ty.TyDyn(_) = target {
-        facts = fail_facts(facts, loc_of(u.file, e.span), "converting " + types.show(source) + " to the trait object " + types.show(target) + " boxes the value")
+      match target {
+        Ty.TyDyn(_) => { facts = fail_facts(facts, loc_of(u.file, e.span), "converting " + types.show(source) + " to the trait object " + types.show(target) + " boxes the value") },
+        Ty.TyFn(_, _, _) => { facts = fail_facts(facts, loc_of(u.file, e.span), "passing " + types.show(source) + " as " + types.show(target) + " allocates a function value") },
+        _ => (),
       }
     }
   }

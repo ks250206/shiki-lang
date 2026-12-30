@@ -163,7 +163,8 @@ pub struct Attribute { pub options: Array[DeriveOption], pub span: Span, pub nam
 // `Out = Int` in the bound `Swap[Int, Out = Int]`. `arguments` tell which
 // instance of a generic trait the equation is about.
 pub struct Equation { pub interface: Name, pub arguments: Array[TypeExpr], pub item: Name, pub ty: TypeExpr }
-pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
+// `row`: an effect parameter, `effect e` (ADR 0470).
+pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub row: Bool, pub bounds: Array[TypeExpr] }
 // `inherited`: a supertrait of a bound that the source writes (ADR 0395).
 pub struct WhereBound { pub param: Name, pub bound: TypeExpr, pub inherited: Bool }
 // `arguments` are the type arguments of each label (ADR 0398), or empty if no
@@ -329,6 +330,70 @@ fn named(kind: String, n: Name) -> String {
   format("{} {} {} {}", kind, n.text, n.span.start, n.span.end)
 }
 
+// ADR 0470. The effects `row` as a type argument, `{ Database, Clock }`: a
+// function type with a result that no source type names.
+pub fn row_type(row: Effects, span: Span) -> TypeExpr {
+  TypeExpr { span, kind: TypeKind.Function([], TypeExpr { span, kind: TypeKind.Named(Name { text: "@effects", span }, []) }, row, false) }
+}
+
+pub fn row_argument(t: TypeExpr) -> Option[Effects] {
+  match t.kind {
+    TypeKind.Function(_, result, row, _) => if trait_of(result).0.text == "@effects" { Some(row) } else { None },
+    _ => None,
+  }
+}
+
+// A type parameter as the argument that stands for itself.
+pub fn own_argument(p: TypeParam) -> TypeExpr {
+  if p.row { row_type(Effects { tail: Some(p.name), ..no_effects() }, p.name.span) } else { TypeExpr { span: p.name.span, kind: TypeKind.Named(p.name, []) } }
+}
+
+// The name of an effect parameter. Effects usually start with an upper case
+// letter, but one that a module declares or imports may not.
+pub fn row_name(text: String) -> Bool { text.get(0).is_some_and(fn(c: Char) { c.is_lowercase() }) && !text.contains("::") }
+
+// `row` with the effects of the type argument `t`: a row in braces, one effect
+// or an effect parameter. What is no effect keeps its text for the diagnostic.
+pub fn joined(row: Effects, t: TypeExpr) -> Effects {
+  let given = match row_argument(t) {
+    Some(r) => r,
+    None => match t.kind {
+      TypeKind.Named(n, args) => if args.is_empty() && row_name(n.text) { Effects { tail: Some(n), ..no_effects() } } else { Effects { labels: [n], arguments: [args], tail: None } },
+      _ => Effects { labels: [Name { text: type_source(t), span: t.span }], ..no_effects() },
+    },
+  }
+  let mut labels = row.labels
+  let mut arguments: Array[Array[TypeExpr]] = []
+  for i in 0..<labels.len() { arguments = arguments.push(label_arguments(row, i)) }
+  for (i, n) in given.labels.iter().enumerate() {
+    let args = label_arguments(given, i)
+    if args.is_empty() && labels.iter().any(fn(known: Name) { known.text == n.text }) { continue }
+    labels = labels.push(n)
+    arguments = arguments.push(args)
+  }
+  // One parameter is in scope at most, so the resolver reports the others.
+  if let Some(n) = row.tail && given.tail.is_some_and(fn(t: Name) { t.text != n.text }) {
+    labels = labels.push(n)
+    arguments = arguments.push([])
+  }
+  Effects { labels, arguments: if arguments.iter().all(fn(xs: Array[TypeExpr]) { xs.is_empty() }) { [] } else { arguments }, tail: if given.tail == None { row.tail } else { given.tail } }
+}
+
+// The type arguments of the trait with the parameters `params`, one for each
+// of them. The effect parameter is the last one and takes all that remain:
+// `Handler[Database, Clock]` is `Handler[{ Database, Clock }]`, and `Handler`
+// is `Handler[{}]`.
+pub fn trait_arguments(params: Array[TypeParam], args: Array[TypeExpr], span: Span) -> Array[TypeExpr] {
+  let last = params.len() - 1
+  if last < 0 || !params[last].row || args.len() < last {
+    return args
+  }
+  let mut row = no_effects()
+  for t in args[last..<args.len()] { row = joined(row, t) }
+  let at = if args.len() > last { Span { start: args[last].span.start, end: args[args.len() - 1].span.end } } else { span }
+  args[0..<last].push(row_type(row, at))
+}
+
 pub fn no_effects() -> Effects { Effects { labels: [], arguments: [], tail: None } }
 
 pub fn label_arguments(row: Effects, i: Int) -> Array[TypeExpr] { row.arguments.get(i).unwrap_or([]) }
@@ -345,6 +410,9 @@ pub fn type_source(t: TypeExpr) -> String {
     TypeKind.Function(params, result, row, asynchronous) => {
       let mut labels = label_texts(row)
       if let Some(tail) = row.tail { labels = labels.push("| " + tail.text) }
+      if row_argument(t) != None {
+        return if labels.is_empty() { "{}" } else { "{ " + labels.join(", ").replace(", |", " |") + " }" }
+      }
       let suffix = if labels.is_empty() { "" } else { " effects { " + labels.join(", ").replace(", |", " |") + " }" }
       (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ") -> " + type_source(result) + suffix
     },
@@ -405,7 +473,7 @@ pub fn plain_type(t: TypeExpr) -> String {
     TypeKind.Tuple(args) => "(" + list(args) + ")",
     TypeKind.Const(n) => n.text,
     TypeKind.Projection(a, b) => a.text + "." + b.text,
-    TypeKind.Function(params, result, row, asynchronous) => (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ")->" + plain_type(result) + "!" + row.labels.iter().map(fn(n: Name) { n.text }).collect().join(",") + (match row.tail { Some(n) => "|" + n.text, None => "" }),
+    TypeKind.Function(params, result, row, asynchronous) => (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ")->" + plain_type(result) + "!" + (if row_argument(t) == None { row.labels.iter().map(fn(n: Name) { n.text }).collect() } else { label_texts(row) }).join(",") + (match row.tail { Some(n) => "|" + n.text, None => "" }),
     TypeKind.Dyn(bounds) => "dyn " + bounds.iter().map(plain_type).collect().join("+"),
   }
 }
@@ -473,7 +541,7 @@ fn optional_type(t: Option[TypeExpr]) -> String {
 
 fn generic_lines(params: Array[TypeParam]) -> Array[String] {
   let mut lines: Array[String] = []
-  for g in params { lines = lines.push(named(if g.constant { "const" } else { "generic" }, g.name)) }
+  for g in params { lines = lines.push(named(if g.constant { "const" } else if g.row { "effect" } else { "generic" }, g.name)) }
   lines
 }
 

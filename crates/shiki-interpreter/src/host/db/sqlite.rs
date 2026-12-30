@@ -1,14 +1,16 @@
 //! The SQLite driver of ADR 0102. It opens the policy's existing file with
 //! the hardening of ADR 0055 and the same authorizer: the main database's
 //! tables only, data statements only, transaction control by the runtime.
+//! A call outside a transaction reuses an idle connection and its prepared
+//! statements under the rules of ADR 0413.
 use super::{Cell, Driver, Kind, Limits, Param, Reply, Session, approved};
 use crate::host::{
     Bound, Control, Deadline, Result,
-    database::{authorize, interruptible, open},
+    database::{Idle, Owner, authorize, checkout, interruptible, open},
 };
 use rusqlite::{
-    Connection, ErrorCode, PrepFlags, hooks::AuthAction, hooks::AuthContext, hooks::Authorization,
-    params_from_iter, types::Value as Sql, types::ValueRef,
+    Connection, ErrorCode, PrepFlags, Statement, hooks::AuthAction, hooks::AuthContext,
+    hooks::Authorization, params_from_iter, types::Value as Sql, types::ValueRef,
 };
 use serde::Deserialize;
 use std::{
@@ -32,6 +34,8 @@ pub(in crate::host) struct Config {
     #[serde(default)]
     result_limit: Bound<{ crate::host::LIMIT }, 1_048_576>,
     statements: BTreeMap<String, String>,
+    #[serde(skip)]
+    idle: Idle,
 }
 
 impl Config {
@@ -85,8 +89,7 @@ impl Driver for Config {
 
     fn open(&self, ctrl: &Control, transaction: bool) -> Result<Box<dyn Session>> {
         let read_only = self.read_only;
-        let mut db = open(&self.path, read_only, &bounded(ctrl))
-            .map_err(|_| "connect: cannot open approved SQLite database")?;
+        let mut db = open(&self.path, read_only, &bounded(ctrl)).map_err(|_| CONNECT)?;
         // Only the runtime may issue BEGIN/COMMIT/ROLLBACK.
         let host = Arc::new(AtomicBool::new(true));
         let guard = host.clone();
@@ -115,7 +118,32 @@ impl Driver for Config {
             open: transaction,
         }))
     }
+
+    fn once(&self, ctrl: &Control, sql: &str, params: &[Param], kind: Kind) -> Result<Reply> {
+        approved(sql)?;
+        let args = params.iter().map(value).collect::<Result<Vec<_>>>()?;
+        let ctrl = bounded(ctrl);
+        let owner = Owner {
+            path: &self.path,
+            idle: &self.idle,
+        };
+        let lease = checkout(owner, self.read_only, &ctrl).map_err(|_| CONNECT)?;
+        let mut prepared = false;
+        let result = lease.single(sql, |db, stmt| {
+            prepared = true;
+            execute(db, stmt, &ctrl, sql, args, kind, self.limits())
+        });
+        if prepared {
+            result
+        } else {
+            Err(INVALID.into())
+        }
+    }
 }
+
+const CONNECT: &str = "connect: cannot open approved SQLite database";
+const INVALID: &str = "query: invalid or disallowed statement";
+const FAILED: &str = "query: SQLite statement failed";
 
 /// A deadline of at most 10 seconds per call, as in ADR 0055.
 fn bounded(ctrl: &Control) -> Control {
@@ -141,7 +169,7 @@ fn failure(e: rusqlite::Error) -> crate::host::Error {
             "conflict: SQLite database is busy".into()
         }
         Some(ErrorCode::OperationInterrupted) => "timeout: SQLite statement interrupted".into(),
-        _ => "query: SQLite statement failed".into(),
+        _ => FAILED.into(),
     }
 }
 
@@ -168,6 +196,77 @@ fn cell(v: ValueRef<'_>) -> Result<Cell> {
     })
 }
 
+/// Check a prepared statement against the call and run it.
+fn execute(
+    db: &Connection,
+    stmt: &mut Statement<'_>,
+    ctrl: &Control,
+    sql: &str,
+    args: Vec<Sql>,
+    kind: Kind,
+    limits: Limits,
+) -> Result<Reply> {
+    if stmt.is_explain() != 0
+        || stmt.parameter_count() != args.len()
+        || (1..=args.len()).any(|i| stmt.parameter_name(i).is_some_and(|s| !s.starts_with('?')))
+    {
+        return Err("query: expected positional parameters matching the statement".into());
+    }
+    match kind {
+        Kind::Query if stmt.column_count() == 0 => {
+            return Err("query: statement returns no rows; use Db.execute".into());
+        }
+        Kind::Execute if stmt.column_count() != 0 => {
+            return Err("query: statement returns rows; use Db.query".into());
+        }
+        _ => {}
+    }
+    // The first step prepares the statement again if the schema has changed.
+    // Report what no longer prepares as if it had been new.
+    let first = |e| match failure(e) {
+        e if e.to_string() == FAILED
+            && db
+                .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
+                .is_err() =>
+        {
+            INVALID.into()
+        }
+        e => e,
+    };
+    let mut reply = Reply::default();
+    if kind == Kind::Execute {
+        reply.affected = stmt.execute(params_from_iter(args)).map_err(first)? as u64;
+        return Ok(reply);
+    }
+    let mut rows = stmt.query(params_from_iter(args)).map_err(failure)?;
+    let mut row = rows.next().map_err(first)?;
+    let mut used = 0;
+    while let Some(cells) = row {
+        // Only a step makes the names and the number of the columns current.
+        let stmt: &Statement<'_> = cells.as_ref();
+        if reply.rows.is_empty() {
+            reply.columns = names(stmt);
+        }
+        if ctrl.cancelled() {
+            return Err("timeout: SQL query cancelled".into());
+        }
+        let cells = (0..reply.columns.len())
+            .map(|i| cell(cells.get_ref(i)?))
+            .collect::<Result<Vec<_>>>()?;
+        reply.push(cells, limits, &mut used)?;
+        row = rows.next().map_err(failure)?;
+    }
+    drop(rows);
+    if reply.rows.is_empty() {
+        reply.columns = names(stmt);
+    }
+    Ok(reply)
+}
+
+fn names(stmt: &Statement<'_>) -> Vec<String> {
+    stmt.column_names().map(String::from).collect()
+}
+
 impl Session for Sqlite {
     fn run(
         &mut self,
@@ -185,43 +284,8 @@ impl Session for Sqlite {
         let mut stmt = self
             .db
             .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
-            .map_err(|_| "query: invalid or disallowed statement")?;
-        if stmt.is_explain() != 0
-            || stmt.parameter_count() != args.len()
-            || (1..=args.len()).any(|i| stmt.parameter_name(i).is_some_and(|s| !s.starts_with('?')))
-        {
-            return Err("query: expected positional parameters matching the statement".into());
-        }
-        let columns = stmt.column_count();
-        match kind {
-            Kind::Query if columns == 0 => {
-                return Err("query: statement returns no rows; use Db.execute".into());
-            }
-            Kind::Execute if columns != 0 => {
-                return Err("query: statement returns rows; use Db.query".into());
-            }
-            _ => {}
-        }
-        let mut reply = Reply {
-            columns: stmt.column_names().map(String::from).collect(),
-            ..Reply::default()
-        };
-        if kind == Kind::Execute {
-            reply.affected = stmt.execute(params_from_iter(args)).map_err(failure)? as u64;
-            return Ok(reply);
-        }
-        let mut rows = stmt.query(params_from_iter(args)).map_err(failure)?;
-        let mut used = 0;
-        while let Some(row) = rows.next().map_err(failure)? {
-            if ctrl.cancelled() {
-                return Err("timeout: SQL query cancelled".into());
-            }
-            let cells = (0..columns)
-                .map(|i| cell(row.get_ref(i)?))
-                .collect::<Result<Vec<_>>>()?;
-            reply.push(cells, limits, &mut used)?;
-        }
-        Ok(reply)
+            .map_err(|_| INVALID)?;
+        execute(&self.db, &mut stmt, &ctrl, sql, args, kind, limits)
     }
 
     fn finish(&mut self, ctrl: &Control, commit: bool) -> Result<()> {
@@ -254,3 +318,7 @@ impl Drop for Sqlite {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "sqlite_tests.rs"]
+mod tests;

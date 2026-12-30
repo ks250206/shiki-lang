@@ -41,6 +41,8 @@ struct Input {
   operation_names: Set[String],
   // The names of `import m.{A, B}`. The resolver checks what they declare.
   imported: Set[String],
+  // The effect parameters in scope (ADR 0470).
+  rows: Set[String],
   const_names: Set[String],
   units: Set[String],
   measures: Map[String, ast.UnitAlias],
@@ -219,7 +221,7 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
         }
       }
     }
-    if word == "effect" && ts[i + 1].kind == Kind.Ident { operation_names = operation_names.insert(if group_alias(ts, w, i) { w[i + 2] } else { w[i + 1] }) }
+    if word == "effect" && ts[i + 1].kind == Kind.Ident && !(i > 0 && (w[i - 1] == "[" || w[i - 1] == ",")) { operation_names = operation_names.insert(if group_alias(ts, w, i) { w[i + 2] } else { w[i + 1] }) }
     if word == "const" && level == 0 {
       let mut j = i + 1
       while w[j] == "\n" { j += 1 }
@@ -236,7 +238,7 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, in_generator: false, deriving: false, source: l.source, ts, starts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, in_generator: false, deriving: false, source: l.source, ts, starts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, rows: Set.new(), const_names, units, owner: "", owner_args: [], breaks }
   (p, dim_declarations, declarations)
 }
 
@@ -709,7 +711,7 @@ fn effect_clause(p: Input, i: Int, allow_tail: Bool) -> Parsed {
       if !ident(p, j) {
         return invalid(p, j, "expected identifier")
       }
-      if !allow_tail || EFFECT_NAMES.contains(p.w[j]) || p.operation_names.contains(p.w[j]) {
+      if !allow_tail && !p.rows.contains(p.w[j]) || EFFECT_NAMES.contains(p.w[j]) || p.operation_names.contains(p.w[j]) {
         return effect_failure(p, j, j + 1, "expected a fresh effect row variable on a callback or its declaration")
       }
       j = nl(p, j + 1)
@@ -742,6 +744,13 @@ fn effect_clause(p: Input, i: Int, allow_tail: Bool) -> Parsed {
       }
       key += p.w[j..=p.close[j]].join(" ")
       j = p.close[j] + 1
+    }
+    if !imported && key == text && p.rows.contains(text) {
+      j = nl(p, j)
+      if !(j == stop && p.w[j] == "}") {
+        return effect_failure(p, at, end, "the effect parameter '" + text + "' comes last, as in effects { Async | " + text + " } (ADR 0470)")
+      }
+      break
     }
     if !imported && !EFFECT_NAMES.contains(text) && !p.operation_names.contains(text) && !p.imported.contains(text) {
       let mut operations: Array[String] = []
@@ -878,8 +887,17 @@ fn read_nat_sum(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
 
 // Read one argument of a type argument list, which may be Nat arithmetic.
 fn read_argument(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  if a < b && p.w[a] == "{" {
+    return effect_failure(p, a, closing(p, a) + 1, "effects in braces are no type; only the effect parameter of a trait takes them, as in dyn Handler[{ Database }] (ADR 0470)")
+  }
   let end = until(p, a, b, [","])
   if nat_arithmetic(p, a, end) { read_nat(p, a, end, depth) } else { read_type(p, a, b, depth) }
+}
+
+// The effects of a trait argument, `{ Database, Clock }` or `{}` (ADR 0470).
+fn read_row(p: Input, open: Int) -> Parsed {
+  let clause = effect_clause(p, open - 1, false)
+  if has_failure(clause.nodes) { clause } else { Parsed { nodes: [node(p, "EffectRow", open, clause.pos)], pos: clause.pos } }
 }
 
 // The tree of an expression that `read_nat` accepts: it splits at the last
@@ -948,7 +966,10 @@ fn where_clause(p: Input, a: Int, b: Int) -> (Array[ast.NatBound], Parsed) {
   }
 }
 
-fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
+fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] { argument_nodes(p, open, depth, false) }
+
+// `rows`: the arguments of a trait, which can be effects (ADR 0470).
+fn argument_nodes(p: Input, open: Int, depth: Int, rows: Bool) -> Array[Node] {
   let stop = closing(p, open)
   let mut i = open + 1
   let mut nodes: Array[Node] = []
@@ -956,7 +977,7 @@ fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
     return [failure(p, i, "expected type argument")]
   }
   while !(i == stop && p.w[i] == closer(p.w[open])) {
-    let t = read_argument(p, i, stop, depth + 1)
+    let t = if rows && p.w[i] == "{" { read_row(p, i) } else { read_argument(p, i, stop, depth + 1) }
     nodes = nodes.concat(t.nodes)
     if has_failure(t.nodes) {
       return nodes
@@ -1521,7 +1542,7 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
       }
       // The arguments of a generic trait (ADR 0395). A marker takes none.
       if first && p.w[i] == "[" {
-        nodes = type_list_nodes(p, i, depth)
+        nodes = argument_nodes(p, i, depth, true)
         if has_failure(nodes) {
           return Parsed { nodes, pos: i }
         }
@@ -2060,6 +2081,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     "break" => "Break",
     "(" if until(p, a + 1, i - 1, [","]) < i - 1 => "Tuple",
     "-" if i == a + 2 && p.ts[a + 1].kind == Kind.Int => "Lit",
+    "await" if awaits(nodes, "Expression") => MIXED_AWAIT,
     "-" | "!" | "~" | "await" => "Unary " + w,
     "return" => "Return",
     "match" => "Match",
@@ -2080,6 +2102,17 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   }
   nodes = nodes.push(tagged(p, "Primary", a, i, tag))
   suffix(p, a, i, b, min, depth, records, nodes)
+}
+
+// `await e.await` and `(await e).await` (ADR 0469). The checker rejects both.
+const MIXED_AWAIT: String = "Unary mixed await"
+
+// Whether the last expression is an await. A prefix await is a `Primary` and
+// a postfix one an `Expression`.
+fn awaits(nodes: Array[Node], kind: String) -> Bool {
+  let mut i = nodes.len() - 1
+  while i > 0 && (nodes[i].tag == "" || nodes[i].tag == "Group") { i -= 1 }
+  i >= 0 && nodes[i].kind == kind && nodes[i].tag == "Unary await"
 }
 
 fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bool, initial: Array[Node]) -> Parsed {
@@ -2107,7 +2140,7 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       "?" => "Try",
       "(" => "Apply",
       "[" => "Index",
-      "." if p.w[a] == ".=" && p.w[i + 1] == "await" => "Unary await",
+      "." if p.w[i + 1] == "await" => if awaits(nodes, "Primary") { MIXED_AWAIT } else { "Unary await" },
       "." => "Field " + p.w[i + 1],
       _ => "Binary " + op,
     }
@@ -2127,6 +2160,11 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       }
       nodes = nodes.concat(if op == "[" { subscript(p, i + 1, p.close[i], depth) } else { arguments(p, i + 1, p.close[i], depth) })
       i = p.close[i] + 1
+    } else if op == "." && i + 1 < b && p.w[i + 1] == "await" {
+      i += 2
+      if i < b && p.w[i] == "(" {
+        return Parsed { nodes: nodes.push(failure(p, i, "'.await' takes no arguments")), pos: i }
+      }
     } else if op == "." && i + 1 < b {
       i += 2
       if i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" && ["parse", "into", "try_into"].contains(p.w[i - 1]) {
@@ -2854,12 +2892,32 @@ fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
   let bounded = ["Struct", "Newtype", "Impl", "Function", "Trait"].contains(kind)
   let mut nodes: Array[Node] = []
   let mut i = open + 1
+  let mut rows = 0
   if i == stop {
     return invalid(p, i, if bounded { "expected type parameter" } else { "expected a type parameter" })
   }
   while i < stop {
     let constant = p.w[i] == "const"
-    if constant { i += 1 }
+    let row = effect_parameter(p, i)
+    if row {
+      if kind != "Trait" && kind != "Function" {
+        return effect_failure(p, i, i + 2, "an effect parameter belongs to a trait or a function; an impl names the effects, as in impl Handler[Database] for App (ADR 0470)")
+      }
+      rows += 1
+      if rows > 1 {
+        return effect_failure(p, i, i + 2, "a declaration has at most one effect parameter, which can stand for several effects (ADR 0470)")
+      }
+      if !ast.row_name(p.w[i + 1]) {
+        return effect_failure(p, i + 1, i + 2, "an effect parameter starts with a lower case letter, as in `effect e` (ADR 0470)")
+      }
+      if p.w[i + 2] == ":" {
+        return effect_failure(p, i, i + 2, "an effect parameter takes no bound (ADR 0470)")
+      }
+      if kind == "Trait" && i + 2 != stop && !(p.w[i + 2] == "," && i + 3 == stop) {
+        return effect_failure(p, i, i + 2, "the effect parameter of a trait comes last (ADR 0470)")
+      }
+    }
+    if constant || row { i += 1 }
     if !ident(p, i) {
       return invalid(p, i, "expected identifier")
     }
@@ -2893,7 +2951,7 @@ fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
               }
               i += 2
             }
-            let arg = read_type(p, i, end, 0)
+            let arg = if p.w[i] == "{" { read_row(p, i) } else { read_type(p, i, end, 0) }
             nodes = nodes.concat(arg.nodes)
             i = arg.pos
             if i < end && p.w[i] != "," {
@@ -2935,8 +2993,9 @@ fn read_where(p: Input, h: Prefix, a: Int, b: Int, prototype: Bool) -> Parsed {
   clause
 }
 
-fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool, interface: Bool) -> Parsed {
+fn read_function(outer: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool, interface: Bool) -> Parsed {
   let key = h.next + 1
+  let p = with_rows(outer, key + 1)
   let mut i = key + 1
   let mut nodes: Array[Node] = []
   if !ident(p, key) {
@@ -2998,11 +3057,11 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     if p.w[colon + 1] == "fn" || p.w[colon + 1] == "async" {
       let effects_at = until(p, colon + 1, stop, ["effects", ","])
       match row(p, effects_at).tail {
-        Some(n) => {
+        Some(n) if !p.rows.contains(n.text) => {
           callbacks = callbacks.push(i)
           tails = tails.push(n.text)
         },
-        None => (),
+        _ => (),
       }
     }
     let t = type_at(p, colon + 1, stop, 0, "Callback")
@@ -3073,7 +3132,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
         return Parsed { nodes: nodes.push(late(p, "SHK-E001", callbacks[k], i, "callback row '| " + tails[k] + "' must match the function effect row")), pos: i }
       }
     }
-    if tail != None && callbacks.is_empty() {
+    if tail.is_some_and(fn(n: Name) { !p.rows.contains(n.text) }) && callbacks.is_empty() {
       return Parsed { nodes: nodes.push(late(p, "SHK-E001", key, i, "unbound effect row: expected a matching callback parameter")), pos: i }
     }
   }
@@ -3180,6 +3239,9 @@ fn read_members(p: Input, open: Int, prototype: Bool, outer: Array[String], inte
       if prototype && !own.is_empty() {
         let end = p.close[key + 1] + 1
         for g in own {
+          if g.row {
+            return Parsed { nodes: nodes.push(late(p, "SHK-E001", index(p, g.name.span.start), end, "a trait method has no effect parameter of its own; declare it on the trait, as in trait Handler[effect e] (ADR 0470)")), pos: end }
+          }
           if g.constant || g.name.text == "Self" || outer.contains(g.name.text) {
             return Parsed { nodes: nodes.push(late(p, "SHK-P001", index(p, g.name.span.start), end, "a trait method's type parameter is a type with a name of its own, other than Self and the trait's parameters (ADR 0162)")), pos: end }
           }
@@ -3672,7 +3734,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
       if p.w[i + 1] == "]" {
         return Parsed { nodes: nodes.push(failure(p, i + 1, "expected receiver argument")), pos: i + 1 }
       }
-      nodes = nodes.concat(type_list_nodes(p, i, 0))
+      nodes = nodes.concat(argument_nodes(p, i, 0, true))
       if has_failure(nodes) {
         return Parsed { nodes, pos: i }
       }
@@ -3945,7 +4007,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
       }
       i = bound.pos
       if p.w[i] == "[" {
-        let args = type_list_nodes(p, i, 0)
+        let args = argument_nodes(p, i, 0, true)
         if has_failure(args) {
           return Parsed { nodes: args, pos: i }
         }
@@ -3962,7 +4024,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   if kind == "Trait" {
     let at = h.next + 2
     let outer: Array[String] = if p.w[at] == "[" { generics(p, at).iter().map(fn(g: TypeParam) { g.name.text }).collect() } else { [] }
-    let items = read_members(p, i, true, outer, true)
+    let items = read_members(with_rows(p, at), i, true, outer, true)
     return Parsed { nodes: nodes.concat(items.nodes), pos: items.pos }
   }
   let mut layout = ""
@@ -4307,6 +4369,36 @@ fn precedence() {
   assert tree.nodes[4] == Node { issue: None, kind: "Expression", tag: "Binary +", span_end: 12, start: 7, end: 12 }
 }
 
+// ADR 0469. Each postfix form reads as the prefix form beside it.
+@test
+fn postfix_await_reads_as_prefix() {
+  // The nodes without their positions.
+  let read = fn(text: String) -> Array[String] {
+    ast.expressions(parse_syntax("fn f() {\n" + text + "\n}").unwrap()).iter().map(fn(line: String) { line.split(" ").iter().filter(fn(w: String) { !w.starts_with("0") && w.parse[Int]().is_err() }).collect().join(" ") }).collect()
+  }
+  for (postfix, prefix) in [
+    ("make(1)?.go().await?", "(await (make(1)?.go()))?"),
+    ("fetch(1).await?.go().await?", "(await ((await fetch(1))?.go()))?"),
+    ("-f().await", "-(await f())"),
+    ("!f().await", "!(await f())"),
+    ("f()\n\n  .await\n  .n", "(await f()).n"),
+    ("f().await[0].g()", "(await f())[0].g()"),
+    ("await f()?.g().await", "await ((await f())?.g())"),
+    ("await fetch(1)?.get()", "(await fetch(1))?.get()"),
+    ("x.await\nM.await", "(await x)\n(await M)"),
+    ("a + f().await |> g.await", "await (a + (await f()) |> g)"),
+    ("f(g().await, h(1).await)", "f((await g()), (await h(1)))"),
+  ] {
+    assert read(postfix) == read(prefix)
+  }
+  for text in ["await f().await", "(await f()).await?", "await (f().await)"] {
+    assert read(text).contains("Unary mixed await")
+  }
+  for text in ["await f().await.g()", "f().await.await", "await await f()", "(await f()?).await"] {
+    assert !read(text).contains("Unary mixed await")
+  }
+}
+
 fn index(p: Input, offset: Int) -> Int {
   let mut lo = 0
   let mut hi = p.ts.len() - 1
@@ -4339,6 +4431,21 @@ fn until(p: Input, a: Int, b: Int, stops: Array[String]) -> Int {
   i
 }
 
+// `effect e` in a list of type parameters (ADR 0470).
+fn effect_parameter(p: Input, i: Int) -> Bool { p.w[i] == "effect" && i + 1 < p.w.len() && ident(p, i + 1) }
+
+// The scope of a declaration whose type parameters open at `open`.
+fn with_rows(p: Input, open: Int) -> Input {
+  if p.w[open] != "[" {
+    return p
+  }
+  let mut rows = p.rows
+  for i in open + 1..<p.close[open] {
+    if ["[", ","].contains(p.w[i - 1]) && effect_parameter(p, i) { rows = rows.insert(p.w[i + 1]) }
+  }
+  Input { rows, ..p }
+}
+
 fn row(p: Input, i: Int) -> Effects {
   if i >= 0 && i < p.w.len() && p.w[i] == "effects" && i + 1 < p.w.len() { row_at(p, nl(p, i + 1)) } else { ast.no_effects() }
 }
@@ -4363,6 +4470,12 @@ fn row_at(p: Input, open: Int) -> Effects {
       j = if next < bar && p.w[next] == "[" { p.close[next] + 1 } else { next }
     }
     if bar + 1 < end { tail = Some(name(p, bar + 1)) }
+    // `effects { e }` is `effects { | e }`, unless `e` names an effect or import.
+    if let Some(n) = labels.last() && tail == None && arguments.last() == Some([]) && ast.row_name(n.text) && (p.rows.contains(n.text) || !p.operation_names.contains(n.text) && !p.imported.contains(n.text)) {
+      tail = Some(n)
+      labels = labels[0..<labels.len() - 1]
+      arguments = arguments[0..<labels.len()]
+    }
   }
   Effects { labels, arguments: if arguments.iter().all(fn(xs: Array[TypeExpr]) { xs.is_empty() }) { [] } else { arguments }, tail }
 }
@@ -4464,6 +4577,9 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
   while i < b && p.w[i] == "\n" { i += 1 }
   let async_callback = i + 1 < b && p.w[i] == "async" && p.w[i + 1] == "fn"
   if async_callback { i += 1 }
+  if i < b && p.w[i] == "{" {
+    return ast.row_type(row_at(p, i), span(p, i, p.close[i] + 1))
+  }
   let first = name(p, i)
   let kind = if i + 1 < b && p.w[i] == "fn" && p.w[i + 1] == "(" && p.close[i + 1] + 2 < b {
     let start = p.close[i + 1] + 2
@@ -4532,7 +4648,8 @@ fn generics(p: Input, open: Int) -> Array[TypeParam] {
   while i < p.close[open] {
     let end = until(p, i, p.close[open], [","])
     let constant = p.w[i] == "const"
-    if constant { i += 1 }
+    let row = effect_parameter(p, i)
+    if constant || row { i += 1 }
     let mut bounds: Array[TypeExpr] = []
     let mut equations: Array[ast.Equation] = []
     let mut j = i + 2
@@ -4569,7 +4686,7 @@ fn generics(p: Input, open: Int) -> Array[TypeParam] {
       bounds = bounds.push(interface)
       j = stop + 1
     }
-    if i < end { out = out.push(TypeParam { equations, name: name(p, i), constant, bounds }) }
+    if i < end { out = out.push(TypeParam { equations, name: name(p, i), constant, row, bounds }) }
     i = end + 1
   }
   out
@@ -4687,6 +4804,10 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
         return Name { text: path, span: span(p, a, dot + 2) }
       }
     }
+  }
+  // `.await` follows a whole operand. It is no member of a path.
+  if i + 1 < b && p.w[i] == "." && p.w[i + 1] == "await" {
+    return n
   }
   if i + 1 < b && p.w[i] == "." && p.aliases.contains(n.text) {
     n = Name { text: n.text + "::" + p.w[i + 1], span: span(p, a, i + 2) }
@@ -5990,9 +6111,10 @@ fn specialize_type(t: Option[TypeExpr], target: TypeExpr) -> Option[TypeExpr] {
 // a plain name when it is the parameter itself.
 fn once_at(p: Input, i: Int, end: Int) -> Bool { p.w[i] == "once" && i + 1 < end && ident(p, i + 1) }
 
-fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Result[Method, Diagnostic] {
+fn method(l: Lexed, outer: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Result[Method, Diagnostic] {
   let mut arena = previous
   let key = head.next + 1
+  let p = with_rows(outer, key + 1)
   let params_start = until(p, key + 1, b, ["("])
   let mut params: Array[Param] = []
   let mut bindings: Array[Int] = []
@@ -6599,7 +6721,7 @@ fn parse_input(source: String, l: Lexed, implicit: Array[(String, String)], reso
             if p.w[a] == "[" && !pattern {
               for g in generics(p, a) { owner_args = owner_args.push(TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) }) }
             } else if p.w[path(p, target_at).pos] == "[" { owner_args = types(p, path(p, target_at).pos) }
-            let m = method(l, Input { owner, owner_args, ..p }, member, p.close[open], arena)?
+            let m = method(l, Input { owner, owner_args, ..if n.kind == "Trait" { with_rows(p, a + 1) } else { p } }, member, p.close[open], arena)?
             arena = m.arena
             methods = methods.push(m.signature)
             match m.implementation { Some(f) => { bodies = bodies.push(f) }, None => () }
@@ -6635,9 +6757,11 @@ fn parse_input(source: String, l: Lexed, implicit: Array[(String, String)], reso
             j += 1
           }
           let mut defaults: Array[Function] = []
+          // Without arguments an effect parameter would be `{}` (ADR 0470).
+          let own: Array[TypeExpr] = if params.iter().any(fn(g: TypeParam) { g.row }) { params.iter().map(ast.own_argument).collect() } else { [] }
           for f in bodies {
             let s = f.signature
-            let self_param = TypeParam { equations: [], name: Name { text: "Self", span: s.name.span }, constant: false, bounds: [TypeExpr { kind: TypeKind.Named(key, []), span: key.span }] }
+            let self_param = TypeParam { equations: [], name: Name { text: "Self", span: s.name.span }, constant: false, row: false, bounds: [TypeExpr { kind: TypeKind.Named(key, own), span: key.span }] }
             defaults = defaults.push(Function { signature: Prototype { generics: [self_param].concat(s.generics), ..s }, ..f })
           }
           traits = traits.push(ast.Trait { name: key, generics: params, supers, associated, methods, defaults, visibility })
@@ -6661,7 +6785,7 @@ fn parse_input(source: String, l: Lexed, implicit: Array[(String, String)], reso
             TypeKind.Named(owner, args) if !args.is_empty() && !pattern => {
               if inherited.is_empty() && interface == None {
                 for k in 0..<args.len() {
-                  declared = declared.push(TypeParam { equations: [], name: Name { text: "%S" + k.to_string(), span: owner.span }, constant: false, bounds: [] })
+                  declared = declared.push(TypeParam { equations: [], name: Name { text: "%S" + k.to_string(), span: owner.span }, constant: false, row: false, bounds: [] })
                 }
               } else {
                 let mut actual: Array[TypeExpr] = []
@@ -6829,13 +6953,14 @@ fn inspect_comptime() {
 // A supertrait of `item` for the type arguments `args` of `item`. A default
 // body names its own trait without arguments and keeps the parameters.
 fn supertrait(item: ast.Trait, parent: TypeExpr, args: Array[TypeExpr]) -> TypeExpr {
+  let args = ast.trait_arguments(item.generics, args, parent.span)
   if args.is_empty() || args.len() != item.generics.len() {
     return parent
   }
   replaced(parent, item.generics.iter().map(fn(g: TypeParam) { g.name.text }).collect(), args)
 }
 
-fn replaced(t: TypeExpr, names: Array[String], values: Array[TypeExpr]) -> TypeExpr {
+pub fn replaced(t: TypeExpr, names: Array[String], values: Array[TypeExpr]) -> TypeExpr {
   let each = fn(items: Array[TypeExpr]) { items.iter().map(fn(a: TypeExpr) { replaced(a, names, values) }).collect() }
   match t.kind {
     TypeKind.Named(n, args) => match names.index_of(n.text) {
@@ -6844,7 +6969,8 @@ fn replaced(t: TypeExpr, names: Array[String], values: Array[TypeExpr]) -> TypeE
     },
     TypeKind.Tuple(args) => TypeExpr { kind: TypeKind.Tuple(each(args)), ..t },
     TypeKind.Function(args, result, effects_row, asynchronous) => {
-      let labels = Effects { arguments: effects_row.arguments.iter().map(each).collect(), ..effects_row }
+      let mut labels = Effects { arguments: effects_row.arguments.iter().map(each).collect(), ..effects_row }
+      if let Some(n) = effects_row.tail { if let Some(i) = names.index_of(n.text) { labels = ast.joined(Effects { tail: None, ..labels }, values[i]) } }
       TypeExpr { kind: TypeKind.Function(each(args), replaced(result, names, values), labels, asynchronous), ..t }
     },
     TypeKind.Dyn(args) => TypeExpr { kind: TypeKind.Dyn(each(args)), ..t },
@@ -6858,7 +6984,7 @@ fn replaced(t: TypeExpr, names: Array[String], values: Array[TypeExpr]) -> TypeE
 fn bounded(parents: Map[String, ast.Trait]) -> Map[String, ast.Trait] {
   let mut out: Map[String, ast.Trait] = Map.new()
   for (name, item) in parents.entries() {
-    let own = item.generics.iter().map(fn(g: TypeParam) { TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) } }).collect()
+    let own = item.generics.iter().map(ast.own_argument).collect()
     if ends(parents, TypeExpr { span: item.name.span, kind: TypeKind.Named(item.name, own) }) { out = out.insert(name, item) }
   }
   out
@@ -7108,7 +7234,7 @@ fn parameter_names(p: Input, open: Int) -> Array[String] {
   for (from, to) in segments(p, open) {
     let mut found = ""
     for word in p.w[from..<to] {
-      if found == "" && word != "const" && word != "\n" && word != "" { found = word }
+      if found == "" && word != "const" && word != "effect" && word != "\n" && word != "" { found = word }
     }
     out = out.push(found)
   }
@@ -7292,8 +7418,12 @@ pub(pkg) fn may_need_host(l: Lexed) -> Bool {
 }
 
 // The result carries the marks `by`.
-pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] {
-  let l = lexer.lex(source)
+pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] { host_syntax_in(source, lexer.lex(source), None, by) }
+
+// `tree` is the syntax tree of `source`.
+pub(pkg) fn host_tree_marked(source: String, tree: Tree, by: origin.Marks) -> Result[String, Diagnostic] { host_syntax_in(source, tree.input, Some(tree), by) }
+
+fn host_syntax_in(source: String, l: Lexed, known: Option[Tree], by: origin.Marks) -> Result[String, Diagnostic] {
   let p = prepare(l)
   let mut used = false
   for i in 1..<p.w.len() {
@@ -7307,7 +7437,7 @@ pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Di
   if !used {
     return Ok(origin.copied(by, 0, source))
   }
-  let tree = checked(inspect_input(l, p))?
+  let tree = match known { Some(tree) => tree, None => checked(inspect_input(l, p))? }
   let mut prefix = "__shikiSet"
   while source.contains(prefix) { prefix += "_" }
   let mut h = Host { p, edits: [], prefix, serial: 0, by }
@@ -7547,6 +7677,11 @@ fn defaults(p: Input, outer: Array[Piece]) -> String {
   while i < end {
     if p.w[i] == "trait" && i + 2 < end && p.w[i + 2] == "[" {
       let open = until(p, p.close[i + 2] + 1, end, ["{"])
+      // A default body that mentions effects as a parameter is checked once.
+      if with_rows(p, i + 2).rows.len() > 0 {
+        i = open
+        continue
+      }
       let params = parameter_names(p, i + 2)
       let users = sites.iter().enumerate().filter(fn(e: (Int, Site)) { p.w[e.1.interface] == p.w[i + 1] && p.w[e.1.interface + 1] == "[" }).collect()
       for (start, after) in members(p, open) {

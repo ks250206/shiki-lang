@@ -453,6 +453,15 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
         {
             return Some("local once callback");
         }
+        // `trait Handler[effect e]` or `fn dispatch[effect e, H: Handler[e]]`.
+        if w == "effect"
+            && i > 0
+            && i + 1 < n
+            && matches!(tokens[i - 1].text, "[" | ",")
+            && tokens[i + 1].kind == Kind::Ident
+        {
+            return Some("effect parameter");
+        }
         if w == "effect" && i + 1 < n {
             let next = tokens.get(i + 2).map_or("", |t| t.text);
             // `effect group() -> Int` is an operation with an invalid name.
@@ -3464,6 +3473,38 @@ fn convert[T, X: Conv[T]](x: X) -> T {
         ] {
             assert_eq!(stage0_only_reason(src, Guidance::Syntax), reason, "{src}");
             assert_eq!(shiki_syntax::parse_syntax(src).is_err(), reason.is_some());
+        }
+    }
+
+    /// ADR 0470. `effect` before a name is a parameter only after `[` or `,`.
+    #[test]
+    fn effect_parameters_require_stage2() {
+        let some = Some("effect parameter");
+        for (src, expected) in [
+            (
+                "trait Run[effect e] { fn run(self: Self) -> Int effects { e } }",
+                some,
+            ),
+            (
+                "trait Serve[Req, Res, effect e] { fn serve(self: Self, r: Req) -> Res effects { e } }",
+                some,
+            ),
+            (
+                "fn go[effect e](f: fn() -> Int effects { e }) -> Int effects { e } { f() }",
+                some,
+            ),
+            ("effect Ask(q: String) -> String\nfn main() {}", None),
+            (
+                "fn go(f: fn() -> Int effects { | e }) -> Int effects { | e } { f() }",
+                None,
+            ),
+            (
+                "// trait Run[effect e] {}\nfn main() { let s = \"[effect e]\" }",
+                None,
+            ),
+        ] {
+            assert_eq!(lexical_requires_stage2(src), expected, "{src}");
+            assert_eq!(stage0_only_reason(src, Guidance::Syntax), expected, "{src}");
         }
     }
 

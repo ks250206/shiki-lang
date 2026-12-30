@@ -466,6 +466,18 @@ fn main() effects { Console } {
 }
 
 const REPORT_MAIN: &str = "import dep\n@test fn selected() { assert dep.answer() > 0 }\n@test fn other() { assert false }\n";
+const REPORT_PHASES: [&str; 10] = [
+    "load",
+    "parse",
+    "route",
+    "resolve",
+    "typecheck",
+    "restore",
+    "key",
+    "host",
+    "store",
+    "other",
+];
 const REPORT_COMMANDS: [&[&str]; 2] = [
     &["check", "main.shiki"],
     &["test", "main.shiki", "--filter", "selected"],
@@ -481,17 +493,19 @@ fn report(log: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("missing report: {log}"));
     assert!(reports.next().is_none(), "{log}");
     assert_eq!(row["schemaVersion"], 1);
-    for phase in [
-        "load",
-        "parse",
-        "resolve",
-        "typecheck",
-        "restore",
-        "key",
-        "total",
-    ] {
-        assert!(row["timings_us"][phase].is_u64(), "{row}");
-    }
+    // The phases divide the whole time. Each one loses less than a microsecond
+    // to rounding, so nothing can go missing from the report.
+    let time = |phase: &str| row["timings_us"][phase].as_u64().unwrap();
+    let sum: u64 = REPORT_PHASES.iter().map(|p| time(p)).sum();
+    let total = time("total");
+    assert!(
+        sum <= total && total - sum <= REPORT_PHASES.len() as u64,
+        "{row}"
+    );
+    assert_eq!(
+        row["timings_us"].as_object().unwrap().len(),
+        REPORT_PHASES.len() + 1
+    );
     for stage in ["import", "graph", "module", "adapted"] {
         for outcome in [
             "hit",
@@ -672,6 +686,11 @@ fn cache_report_reuses_specialized_tables_and_checks_borrows() {
     assert_eq!(row["module"]["miss"], 2);
     let replay = reported(dir, args);
     assert_eq!(replay["graph"]["reasons"]["hit"]["host_replay"], 1);
+    assert_eq!(replay["module"]["reasons"]["not_queried"]["graph_hit"], 2);
+    assert_eq!(replay["timings_us"]["typecheck"], 0);
+    // Without the entry for the whole check, both passes use their tables.
+    fs::remove_file(hit_entry(dir, &trace(dir, args), "graph check")).unwrap();
+    let replay = reported(dir, args);
     assert_eq!(replay["module"]["hit"], 2);
     assert_eq!(replay["adapted"]["hit"], 2);
     assert_eq!(replay["adapted"]["not_queried"], 0);
@@ -722,7 +741,15 @@ fn cache_report_reuses_specialized_tables_and_checks_borrows() {
 }
 
 fn cache_entry(dir: &Path, trace: &str, kind: &str) -> PathBuf {
-    let prefix = format!("shiki cache miss {kind} ");
+    entry_of(dir, trace, &format!("miss {kind}"))
+}
+
+fn hit_entry(dir: &Path, trace: &str, kind: &str) -> PathBuf {
+    entry_of(dir, trace, &format!("hit {kind}"))
+}
+
+fn entry_of(dir: &Path, trace: &str, event: &str) -> PathBuf {
+    let prefix = format!("shiki cache {event} ");
     let key = trace.lines().find_map(|s| s.strip_prefix(&prefix)).unwrap();
     dir.join("cache/stage2-v1").join(key)
 }
@@ -1279,7 +1306,7 @@ fn main() effects { Console } { println(value()) }
         let cold = reported(dir, args);
         assert_eq!(cold["module"]["store_skipped"], 0, "{cold}");
         let (row, _) = parity(dir, args, true);
-        if args != run {
+        if args == REPORT_COMMANDS[1] {
             assert_eq!(row["module"]["hit"], 2, "{row}");
             assert_eq!(row["adapted"]["miss"], 0, "{row}");
         } else {
@@ -1648,4 +1675,135 @@ fn wasm_build_cache_replays_preview1_link_diagnostics() {
         "{error}"
     );
     assert!(!dir.join("out.wasm").exists());
+}
+
+/// The phases of a `check` that a hit in the graph makes redundant (#1103).
+const REDUNDANT: [&str; 6] = ["parse", "route", "resolve", "typecheck", "host", "store"];
+
+fn assert_restored(row: &serde_json::Value, modules: usize) {
+    assert_eq!(row["graph"]["hit"], 1, "{row}");
+    assert_eq!(row["module"]["not_queried"], modules, "{row}");
+    assert_eq!(row["module"]["hit"], 0, "{row}");
+    assert_eq!(row["full_check"], serde_json::json!({}));
+    for phase in REDUNDANT {
+        assert_eq!(row["timings_us"][phase], 0, "{phase}: {row}");
+    }
+}
+
+/// `parse` made the driver look for typed CLI calls, and `std.bytes` has
+/// dynamic declarations. Each repeated a pass over the whole package after a
+/// hit, outside every phase of the report.
+#[test]
+fn a_graph_hit_repeats_no_pass_over_the_package() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "import dep\nimport std.cli\nimport std.bytes\nimport std.url\n\
+         fn host(raw: String) -> Result[String, String] { let u = url.parse(raw)?; Ok(u.host) }\n\
+         fn main() effects { Console } { println(dep.answer()) }\n",
+    )
+    .unwrap();
+    let args = REPORT_COMMANDS[0];
+    let cold = reported(dir, args);
+    assert_eq!(cold["graph"]["miss"], 1);
+    assert!(cold["timings_us"]["typecheck"].as_u64() > Some(0), "{cold}");
+    let modules = cold["module"]["miss"].as_u64().unwrap() as usize;
+    assert!(modules > 4, "{cold}");
+    assert_restored(&reported(dir, args), modules);
+
+    // An error in a dependency has the text and the status of a fresh check.
+    let good = fs::read_to_string(dir.join("dep.shiki")).unwrap();
+    fs::write(dir.join("dep.shiki"), good.replace("{ 7 }", "{ true }")).unwrap();
+    let run = |extra: &[&str]| {
+        let out = cmd(dir, args)
+            .env_remove("SHIKI_CACHE_TRACE")
+            .args(extra)
+            .output()
+            .unwrap();
+        (out.status.code(), out.stdout, out.stderr)
+    };
+    let fresh = run(&["--no-cache"]);
+    assert_eq!(fresh.0, Some(1));
+    assert!(String::from_utf8_lossy(&fresh.2).contains("SHK-T001"));
+    // A failed check has no entry, so the second one reports it again.
+    assert_eq!(run(&[]), fresh);
+    assert_eq!(run(&[]), fresh);
+    fs::write(dir.join("dep.shiki"), good).unwrap();
+    assert_restored(&reported(dir, args), modules);
+    // Options that a pass reads have entries of their own.
+    let row = reported(dir, &["check", "main.shiki", "--no-dbg"]);
+    assert_eq!(row["graph"]["miss"], 1, "{row}");
+    let row = reported(dir, &["check", "main.shiki", "--for-host-meta", "run:js"]);
+    assert_eq!(row["graph"]["miss"], 1, "{row}");
+}
+
+/// A preflight for the host gets the same translations and the same refusal
+/// from the entry as from the passes.
+#[test]
+fn a_graph_hit_restores_what_the_host_needs() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let args = REPORT_COMMANDS[0];
+    fs::write(
+        dir.join("dep.shiki"),
+        "module dep\npub fn answer(x: Int = 7) -> Int { x }\npub fn name(n: Int) -> String { f\"n{n}\" }\n",
+    )
+    .unwrap();
+    let sources = |name: &str| {
+        let marker = dir.join(name);
+        ok(cmd(dir, args)
+            .env("SHIKI_STAGE2_HANDOFF", &marker)
+            .output()
+            .unwrap());
+        fs::read_to_string(marker.with_extension("sources")).unwrap()
+    };
+    let first = sources("first");
+    assert!(
+        first.contains("answer") && first.lines().count() == 2,
+        "{first}"
+    );
+    let row = reported(dir, args);
+    assert_eq!(row["graph"]["reasons"]["hit"]["host_replay"], 1);
+    assert_restored(&row, 2);
+    assert_eq!(sources("second"), first);
+
+    // The host cannot run a package that needs Stage 2.
+    fs::write(
+        dir.join("main.shiki"),
+        "trait Src[T] { fn get(self: Self) -> T }\nstruct One { n: Int }\n\
+         impl Src[Int] for One { fn get(self: Self) -> Int { self.n } }\n\
+         fn read(s: dyn Src[Int]) -> Int { s.get() }\nfn main() { let _n = read(One { n: 1 }) }\n",
+    )
+    .unwrap();
+    let preflight = |cache: bool| {
+        let mut c = cmd(
+            dir,
+            &["check", "--for-host", "--target wasm32", "main.shiki"],
+        );
+        c.env_remove("SHIKI_CACHE_TRACE");
+        if !cache {
+            c.env("SHIKI_NO_CACHE", "1");
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let refused = preflight(false);
+    assert!(refused.contains("requiring Stage 2"), "{refused}");
+    trace(dir, args);
+    assert_restored(&reported(dir, args), 1);
+    assert_eq!(preflight(true), refused);
+}
+
+/// A policy turns the cache off, also after a check without one has passed.
+#[test]
+fn a_policy_never_uses_the_entry_of_a_check() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    trace(dir, REPORT_COMMANDS[0]);
+    fs::write(dir.join("policy.json"), "{}").unwrap();
+    let row = reported(dir, &["check", "main.shiki", "--policy", "policy.json"]);
+    assert_eq!(row["graph"]["hit"], 0, "{row}");
+    assert_eq!(row["full_check"]["policy"], 1, "{row}");
 }

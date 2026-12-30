@@ -1,6 +1,6 @@
 ---
 title: Roadmap & Development Plan
-description: Completed milestones through v0.14.1, the v0.15.0 plan (ADR 0464), and future work across scientific computing, ML, plotting, and standard libraries.
+description: Completed milestones through v0.14.2, the v0.15.0 plan (ADR 0464), and future work across scientific computing, ML, plotting, and standard libraries.
 ---
 
 ## Current Status and the v0.15.0 Plan
@@ -13,6 +13,7 @@ Following ADR 0317's transition to SemVer 0.x, the following milestones are comp
 - **`0.13.0`**: WasmGC/WASI speedups, BigInt interop, Native static borrow RC elimination, `Array[Struct]` loop specialization, and the Stage 2 Core operational gate
 - **`0.14.0` (Completed — Epic #818)**: Cross-target standard library reliability and practicality. Passed all **57/57** required v0.14 Wasm matrix entries (zero automatic fallbacks, zero regressions; 1,549/1,819 total rows), Linux x86-64 byte-identical Stage 2 / Stage 3 self-hosted bootstrap (**6,678 / 7,000** Core functions, **16/16** conformance cases agreeing across Stages 0–3), and Native/Wasm performance budget gates. See [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) §1 for full release-gate measurements.
 - **`0.14.1`** improved performance and consistency across targets in the standard library, compiler, and runtime.
+- **`0.14.2`** extended scientific computing and data formats on JavaScript and WasmGC, added postfix `.await` and trait effect parameters, and sped up startup, `shiki check`, and SQLite.
 
 ### Planned for `0.14.3`
 

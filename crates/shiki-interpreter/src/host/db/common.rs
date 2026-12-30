@@ -102,6 +102,11 @@ pub(super) trait Driver: Send + Sync {
     /// Open a session. With `transaction`, the session has begun a
     /// transaction that only [`Session::finish`] or dropping ends.
     fn open(&self, ctrl: &Control, transaction: bool) -> Result<Box<dyn Session>>;
+    /// Run one approved statement outside a transaction.
+    fn once(&self, ctrl: &Control, sql: &str, params: &[Param], kind: Kind) -> Result<Reply> {
+        let mut session = self.open(ctrl, false)?;
+        session.run(ctrl, sql, params, kind, self.limits())
+    }
 }
 
 pub(super) trait Session: Send {

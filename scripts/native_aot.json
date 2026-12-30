@@ -225,7 +225,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":4,\"backend\":\"native\",\"compilerVersion\":\"0.14.1\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stdout": "{\"abiVersion\":4,\"backend\":\"native\",\"compilerVersion\":\"0.14.2\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },

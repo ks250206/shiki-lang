@@ -42,6 +42,44 @@ shiki run examples/portable_async.shiki --target wasm
 
 ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.all`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos`、`Channel` が使えます。`Mutex`・`Semaphore`・`Atomic` も使えます。チャネルの容量と 64 KiB の上限、10 秒の待ちの上限、ロックを来た順に渡すこと、すべてのタスクが待って進めないときの `Err("deadlock: …")` もインタプリタと同じです（[ADR 0181](https://github.com/ks250206/shiki-lang/blob/main/specification/0181-aot-channels.md)、[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)）。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。値を取り込む[非同期クロージャー](../concurrency/#値を取り込む非同期の関数)と、`impl`・`trait` の[非同期のメソッド](../concurrency/#メソッドを非同期にする)もすべての実行先で使えます。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
 
+## 後置の `.await` でつなぐ
+
+`await` は式の後にも書けます。`e.await` は、直前までの呼び出し、メンバー、添字、`?` の連なり `e` を待ちます。`?` の後に非同期の呼び出しが続く式を、括弧なしで左から右へ読めます。
+
+```shiki stage2
+struct Wallet { n: Int }
+
+impl Wallet {
+  async fn go(self: Self) -> Result[Int, String] effects { Async } { Ok(self.n) }
+}
+
+fn make(n: Int) -> Result[Wallet, String] { Ok(Wallet { n }) }
+
+async fn fetch(n: Int) -> Result[Wallet, String] effects { Async } { Ok(Wallet { n }) }
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(make(1)?.go().await?)
+  println(fetch(2).await?.go().await?)
+  let n = fetch(3)
+    .await?
+    .go()
+    .await?
+  println(-n)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+1
+2
+-3
+```
+
+- `.await` は `?` と同じ強さで結び付きます。`-f().await` は `-(f().await)` と読み、後に `?`、`.field`、`.method()`、`[i]` を続けられます。行頭にも置けます。
+- 前置の `await` は最初の `?` の手前までを待ちます。`await fetch(1)?.go()` は `(await fetch(1))?.go()` と読むので、`go` の結果も待つなら `fetch(1).await?.go().await?` と書きます。
+- 1 つの値に両方は付けられません。`await f().await` は `SHK-E002` です。
+- `shiki fmt` は前置と後置を互いに変換しません。`await (await fetch(1)?).go()?` のように括弧が要る前置の入れ子には、`shiki lint` が `SHK-W013` で後置の書き方を案内し、`--fix` で書き換えます。
+
 ## CLI でデータベースを使う
 
 次の例は [CLI](../start/) の標準インタプリタで実行します。データベースやネットワークなどの外部アクセスはネイティブと WASI の生成コードや Playground では利用できません。ファイルと子プロセスは[ネイティブビルド](../build/#ホスト操作とポリシー)でも、ファイルは [WASI](../../reference/targets/#wasi-のファイルストリーム端末) でも使えます。未対応の操作には、呼び出し位置を示す `SHK-B001` が出ます。

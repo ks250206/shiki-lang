@@ -16,6 +16,8 @@ with `?`. A postfix `.await` awaits the chain up to that point, subject
 to the same async and effect checks as prefix `await`. For example,
 `x .= a().await.b()` expands to `x = (await x.a()).b()`. Type checking and
 method lookup still determine which methods are available.
+[ADR 0469](0469-postfix-await-expressions.md) later allowed a postfix
+`.await` in every expression, not only after `.=`.
 
 ```shiki
 let mut xs = [0]

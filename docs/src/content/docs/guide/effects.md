@@ -176,3 +176,74 @@ fn audited(n: Int) -> Int effects { Audit } {
 `audited` の型に `Audit` は残らず、`Console` と `Store[Int]` を宣言したのと同じ扱いになります。`shiki.lock`、SBOM、`shiki add` も展開した名前を示すので、`Network` を含む別名を使う依存パッケージには `Network` と表示されます。
 
 設計は [ADR 0398](https://github.com/ks250206/shiki-lang/blob/main/specification/0398-generic-effects-and-effect-groups.md) にあります。
+
+## トレイトにエフェクトのパラメータを付ける
+
+この節の構文には、Stage 2 を含む配布版の CLI が必要です。
+
+ルーターは、中身を知らないハンドラーを受け取ります。データベースを読むものも、定数を返すだけのものもあります。`trait Handler[effect e]` と書くと、エフェクトを実装ごとに決められます。`dyn Handler[Database]` は、一覧に入れたハンドラーが使えるエフェクトを表します。
+
+```text title="routes.shiki"
+struct Context { path: String }
+struct Response { status: Int, body: String }
+
+trait Handler[effect e] {
+  async fn handle(self: Self, ctx: Context) -> Response effects { Async | e }
+}
+
+// Stands for a query of your database library.
+fn find_user(id: Int) -> String effects { Database } { "user " + id.to_string() }
+
+struct User { id: Int }
+impl Handler[Database] for User {
+  async fn handle(self: Self, ctx: Context) -> Response effects { Async, Database } {
+    Response { status: 200, body: find_user(self.id) }
+  }
+}
+
+struct Health {}
+impl Handler for Health {
+  async fn handle(self: Self, ctx: Context) -> Response effects { Async } {
+    Response { status: 200, body: "up" }
+  }
+}
+
+async fn serve(routes: Array[dyn Handler[Database]], ctx: Context) effects { Async, Database, Console } {
+  for r in routes {
+    let response = await r.handle(ctx)
+    println(response.status.to_string() + " " + response.body)
+  }
+}
+
+async fn count[effect e, H: Handler[e]](routes: Array[H], ctx: Context) -> Int effects { Async | e } {
+  let mut ok = 0
+  for r in routes {
+    if (await r.handle(ctx)).status == 200 { ok += 1 }
+  }
+  ok
+}
+
+async fn main() effects { Async, Database, Console } {
+  let ctx = Context { path: "/" }
+  let routes: Array[dyn Handler[Database]] = [User { id: 7 }, Health {}]
+  await serve(routes, ctx)
+  println(await count(routes, ctx))
+}
+```
+
+```text title="実行結果"
+200 user 7
+200 up
+2
+```
+
+`serve` は `dyn Handler[Database]` の `r.handle(ctx)` を呼ぶので、`Async` と `Database` を宣言します。`Health` はデータベースを使いませんが、`serve` の行から `Database` を消すと `SHK-E001` になります。
+
+- `Handler[Database, Clock]` と `Handler[{ Database, Clock }]` は同じ意味です。引数を省いた `Handler` は `Handler[{}]`、つまりエフェクトなしです。`Async` は引数に書けません。トレイトの `async fn` がすでに宣言しているからです。
+- 実装が使うエフェクトは、引数より少なくてもかまいません。多ければ `SHK-E001` になります。
+- エフェクトの少ないハンドラーは、多いエフェクトを許す場所で使えます。`Health` を `dyn Handler[Database]` の一覧に入れられるのはこのためです。ただし `next: dyn Handler[e]` のように、`e` を引数や戻り値に使うトレイトでは、エフェクトが等しくなければなりません。
+- `[effect e, H: Handler[e]]` の `e` は `H` から決まります。`count` では `H` が `dyn Handler[Database]` なので、呼び出し元に `Database` が必要です。制約やコールバックが複数あれば、`e` はその和集合になります。
+- エフェクトのパラメータは小文字で始めます。トレイトには 1 つだけ、型引数の後に書けます（`trait Service[Req, Res, effect e]`）。
+- 関数では `dyn Handler[e]` の代わりに `H: Handler[e]` と書きます。オブジェクトのエフェクトは具体的に決まっている必要があります。
+
+詳しい規則は [ADR 0470](https://github.com/ks250206/shiki-lang/blob/main/specification/0470-trait-effect-parameters.md) にあります。

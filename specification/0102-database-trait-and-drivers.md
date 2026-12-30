@@ -75,7 +75,7 @@
 
 ランタイム内部の `Driver` と `Session`（[db.rs](../crates/shiki-interpreter/src/host/db.rs)）で各ドライバーを抽象化する。
 
-- `Driver::open(ctrl, transaction)` はセッションを開く。`transaction` なら開始済みのトランザクションを持つ。`statements()` と `limits()` はポリシーの内容を返す。
+- `Driver::open(ctrl, transaction)` はセッションを開く。`transaction` なら開始済みのトランザクションを持つ。`Driver::once(ctrl, sql, params, kind)` はトランザクション外の 1 文を実行する。`statements()` と `limits()` はポリシーの内容を返す。
 - `Session::run(ctrl, sql, params, kind, limits)` は承認済みの 1 文を実行し、列名と `Cell`（NULL、整数、実数、真偽、文字列、バイト列、時刻、未型付きテキスト）の行を返す。`finish(ctrl, commit)` が確定か取り消しを行う。未完了のまま破棄したセッションはロールバックする。
 - 型への変換（`decode`）と上限の検査は全ドライバーで共有する。ドライバーが返す誤りは次の安定した接頭辞を持つ: `permission denied:`、`connect:`、`tls:`、`auth:`、`query:`、`constraint:`、`conflict:`、`decode:`、`limit:`、`timeout`、`transaction:`、`protocol:`。サーバーやドライバーの本文（値やスキーマ名を含み得る）は返さず、PostgreSQL では `SQLSTATE` の 5 文字だけを含める（例 `constraint: SQLSTATE 23505`）。
 
@@ -83,7 +83,7 @@
 
 ## SQLite ドライバー
 
-ADR 0055 と同じ強化を行う。既存の通常ファイルだけを URI 解釈・自動作成・末尾のシンボリックリンク追跡なしで開き、`DEFENSIVE`、`TRUSTED_SCHEMA` 無効、外部キー有効、長さと添付数の上限を設定する。許可フックで主データベースのテーブル読み書きと集計関数だけを許し、トランザクション制御はランタイムの `BEGIN IMMEDIATE`（`read_only` では読み取り専用で開き `BEGIN DEFERRED`）・`COMMIT`・`ROLLBACK` に限る。位置パラメータ（`?`、`?1`）の数を文と照合する。呼び出しごとに 10 秒以内の期限を付け、トランザクションが複数の呼び出しにまたがっても各呼び出しの期限と中止で割り込む。制約違反は `constraint:`、ロック待ちは `conflict:` とする。
+ADR 0055 と同じ強化を行う。既存の通常ファイルだけを URI 解釈・自動作成・末尾のシンボリックリンク追跡なしで開き、`DEFENSIVE`、`TRUSTED_SCHEMA` 無効、外部キー有効、長さと添付数の上限を設定する。許可フックで主データベースのテーブル読み書きと集計関数だけを許し、トランザクション制御はランタイムの `BEGIN IMMEDIATE`（`read_only` では読み取り専用で開き `BEGIN DEFERRED`）・`COMMIT`・`ROLLBACK` に限る。位置パラメータ（`?`、`?1`）の数を文と照合する。トランザクション外の `Db.query` と `Db.execute` は、[ADR 0413](0413-sqlite-connection-pool-and-caches.md) の規則で待機接続と準備済みの文を再利用する。呼び出しごとに 10 秒以内の期限を付け、トランザクションが複数の呼び出しにまたがっても各呼び出しの期限と中止で割り込む。制約違反は `constraint:`、ロック待ちは `conflict:` とする。
 
 ## PostgreSQL ドライバー
 

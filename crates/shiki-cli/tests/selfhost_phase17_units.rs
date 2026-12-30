@@ -416,7 +416,14 @@ fn imported_scale_invalidates_the_consumer() {
                 .unwrap(),
         );
         let log = String::from_utf8_lossy(&out.stderr);
-        assert!(log.contains(&format!("{cache} module @ ")), "{log}");
+        if cache == "hit" {
+            assert!(
+                log.contains("hit graph check") || log.contains("hit module @ "),
+                "{log}"
+            );
+        } else {
+            assert!(log.contains("miss module @ "), "{log}");
+        }
         assert_eq!(
             direct(dir, "interpreter", "none").stdout,
             expected.as_bytes()

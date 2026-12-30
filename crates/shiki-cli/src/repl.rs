@@ -297,7 +297,7 @@ fn check_stage2_eval_guard(decls: &[String], stmts: &[String], code: &str) -> Re
     }
     // Fail closed if the wrapped snippet does not parse under Stage 0: never
     // silently bypass Stage 2 when the wrapper cannot be analyzed by Stage 0.
-    if shiki_syntax::parse_syntax(&wrapped).is_err() {
+    if shiki_syntax::parse_syntax(&crate::host_source::seed_text(&wrapped)).is_err() {
         let req = AnalysisRequest {
             document_version: 1,
             graph_generation: 1,
