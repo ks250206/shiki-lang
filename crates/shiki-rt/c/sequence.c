@@ -984,13 +984,13 @@ static int seq_fft_axes(Frame *f, const Site *s, Slot shape, Slot xs, U op) {
     size_t rows = rank > 1 ? dims[rank-2] : 1, planes = total/w/rows;
     for (size_t p = 0; p < planes; ++p)
       for (size_t i = 0; i < rows; ++i) {
-        const double *near = x + 2*(p*rows + i)*half;
-        const double *far = x + 2*((planes - p) % planes * rows + (rows - i) % rows)*half;
+        const double *direct = x + 2*(p*rows + i)*half;
+        const double *mirror = x + 2*((planes - p) % planes * rows + (rows - i) % rows)*half;
         double *row = out + 2*(p*rows + i)*w;
-        memcpy(row, near, 2*half*sizeof(double));
+        memcpy(row, direct, 2*half*sizeof(double));
         for (size_t j = half; j < w; ++j) {
-          row[2*j] = far[2*(w-j)];
-          row[2*j+1] = 0.0 - far[2*(w-j)+1];
+          row[2*j] = mirror[2*(w-j)];
+          row[2*j+1] = 0.0 - mirror[2*(w-j)+1];
         }
       }
   }

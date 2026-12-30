@@ -366,6 +366,10 @@ fn packed_pivots(packed: Array[F64], n: Int) -> Result[Array[Int], String] {
   Ok(pivots)
 }
 
+// Below the smallest normal number the spacing of F64 is constant, so rounding
+// error no longer shrinks with the numbers.
+const LEAST_NORMAL: F64 = 2.2250738585072014e-308
+
 // L below the diagonal and U on and above it, then the n pivots and the sign
 // of the permutation. `scales` holds the n row scales, then the n column
 // scales. Empty when a column has no pivot above rounding error at the scales
@@ -389,7 +393,8 @@ fn eliminate(a: Array[F64], n: Int, scales: Array[F64]) -> Array[F64] {
         piv = i
       }
     }
-    if max_val <= limits[piv] * limits[n + k] * n.to_f64() * 1e-15 || max_val == 0.0 {
+    // Column scales are at most 1, and n * 1e-15 is small, so nothing overflows.
+    if max_val <= (limits[piv] * limits[n + k]).max(LEAST_NORMAL) * (n.to_f64() * 1e-15) {
       return []
     }
     if piv != k {
@@ -843,9 +848,24 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if !all_finite(b) {
     return Err("RHS contains non-finite value")
   }
-  let f = qr(a)?
   let m = a.rows
   let n = a.cols
+  let mut ad = a.data
+  let mut scales = Array.filled(n, 0.0)
+  for i in 0..<m {
+    for j in 0..<n { scales[j] = scales[j].max(ad[i * n + j].abs()) }
+  }
+  // A reflection doubles entries, so a column near the largest F64 is solved in
+  // a larger unit. A power of two changes no digit.
+  let mut units = Array.filled(n, 1.0)
+  for j in 0..<n {
+    if scales[j] > 1e300 {
+      units[j] = 1.0 / 1048576.0
+      scales[j] = scales[j] * units[j]
+      for i in 0..<m { ad[i * n + j] = ad[i * n + j] * units[j] }
+    }
+  }
+  let f = qr(Matrix.try_from(m, n, ad)?)?
   let qd = f.q.data
   let rd = f.r.data
   // Compute Q^T * b directly without materializing Q^T.
@@ -854,12 +874,6 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     let mut s = 0.0
     for i in 0..<m { s += qd[i * n + j] * b[i] }
     rhs = rhs.push(s)
-  }
-  // The rank does not depend on the unit of any unknown.
-  let ad = a.data
-  let mut scales = Array.filled(n, 0.0)
-  for i in 0..<m {
-    for j in 0..<n { scales[j] = scales[j].max(ad[i * n + j].abs()) }
   }
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
@@ -870,7 +884,8 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     let mut sum = rhs[i]
     for j in (i + 1)..<n { sum -= rd[row + j] * x[j] }
     let diag = rd[row + i]
-    if diag.abs() <= scales[i] * m.to_f64() * 1e-15 || diag == 0.0 {
+    // The rank does not depend on the unit of any unknown.
+    if diag.abs() <= scales[i].max(LEAST_NORMAL) * (m.to_f64() * 1e-15) {
       rank_def = true
       break
     }
@@ -880,6 +895,7 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if rank_def {
     return Err("rank-deficient matrix in least_squares")
   }
+  for j in 0..<n { x[j] = x[j] * units[j] }
   Ok(x)
 }
 
@@ -1862,7 +1878,9 @@ pub fn complex_from_rows(rows: Array[Array[Complex[F64]]]) -> Result[ComplexMatr
     return Err("empty matrix")
   }
   let n = rows[0].len()
-  if rows.len() > MAX_ELEMENTS / n { return Err("complex matrix too large") }
+  if rows.len() > MAX_ELEMENTS / n {
+    return Err("complex matrix too large")
+  }
   let mut data: Array[Complex[F64]] = []
   for r in rows {
     if r.len() != n {
@@ -1979,7 +1997,9 @@ impl ComplexMatrix {
     if self.n != b.m {
       return Err("shape mismatch")
     }
-    if self.m > MAX_ELEMENTS / b.n { return Err("complex matrix too large") }
+    if self.m > MAX_ELEMENTS / b.n {
+      return Err("complex matrix too large")
+    }
     let t = b.transpose()
     let mut cols: Array[Array[Complex[F64]]] = []
     for i in 0..<t.m { cols = cols.push(self.mul_vec(t.data.slice(i * t.n, (i + 1) * t.n).unwrap_or([]))?) }
@@ -1998,7 +2018,9 @@ pub fn solve_matrix(a: Matrix, b: Matrix) -> Result[Matrix, String] {
 /// Scaling and squaring with a diagonal [13/13] Padé approximant.
 /// Evaluate the even and odd polynomials in A², A⁴ and A⁶.
 pub fn expm(a: Matrix) -> Result[Matrix, String] {
-  if !a.is_square() || !all_finite(a.data) { return Err("expected a finite square matrix") }
+  if !a.is_square() || !all_finite(a.data) {
+    return Err("expected a finite square matrix")
+  }
   let mut x = a
   let mut count = 0
   while x.frobenius_norm() > 5.371920351148152 {
@@ -2012,14 +2034,16 @@ pub fn expm(a: Matrix) -> Result[Matrix, String] {
   let odd = x6.add(x4.scale(16380.0)?)?.add(x2.scale(40840800.0)?)?
   let even = x6.scale(182.0)?.add(x4.scale(960960.0)?)?.add(x2.scale(1323241920.0)?)?
   let u = x.matmul(x6.matmul(odd)?.add(x6.scale(33522128640.0)?)?
-    .add(x4.scale(10559470521600.0)?)?.add(x2.scale(1187353796428800.0)?)?
-    .add(eye.scale(32382376266240000.0)?)?)?
+      .add(x4.scale(10559470521600.0)?)?.add(x2.scale(1187353796428800.0)?)?
+      .add(eye.scale(32382376266240000.0)?)?)?
   let v = x6.matmul(even)?.add(x6.scale(670442572800.0)?)?
     .add(x4.scale(129060195264000.0)?)?.add(x2.scale(7771770303897600.0)?)?
     .add(eye.scale(64764752532480000.0)?)?
   let mut result = solve_matrix(v.sub(u)?, v.add(u)?)?
   for _ in 0..<count { result = result.matmul(result)? }
-  if !all_finite(result.data) { return Err("matrix exponential overflow") }
+  if !all_finite(result.data) {
+    return Err("matrix exponential overflow")
+  }
   Ok(result)
 }
 
@@ -2033,7 +2057,9 @@ pub fn polar(a: Matrix) -> Result[(Matrix, Matrix), String] {
 // A+iB acts on [x,y] by [[A,-B],[B,A]]. Use this isometry to reuse
 // the standard real solvers, preserving singular values in equal pairs.
 fn block(a: ComplexMatrix) -> Result[Matrix, String] {
-  if a.data.len() > MAX_ELEMENTS / 4 { return Err("complex block matrix too large") }
+  if a.data.len() > MAX_ELEMENTS / 4 {
+    return Err("complex block matrix too large")
+  }
   let m = a.rows()
   let n = a.cols()
   let mut entries: Array[F64] = []

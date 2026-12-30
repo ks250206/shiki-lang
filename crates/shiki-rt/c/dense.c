@@ -434,8 +434,8 @@ static int dense_matmul(Counts *counts, Header *h, int narrow, Slot a, Slot b,
   DenseRoom parts = dense_room(m, k, n);
   size_t cells = m * n;
   size_t room = parts.left + parts.right + parts.line + (narrow ? cells : 0);
-  double small[4 * DENSE_CHUNK], *scratch = small;
-  if (room > sizeof small / sizeof *small) {
+  double fixed[4 * DENSE_CHUNK], *scratch = fixed;
+  if (room > sizeof fixed / sizeof *fixed) {
     scratch = room <= SIZE_MAX / sizeof(double) ? rt_malloc(counts, room * sizeof(double)) : NULL;
     if (!scratch) return 0;
   }
@@ -450,7 +450,7 @@ static int dense_matmul(Counts *counts, Header *h, int narrow, Slot a, Slot b,
     for (size_t i = 0; nan && i < cells; ++i)
       if (isnan(out[i])) out[i] = dense_nan_cell(a, i / n * k, b, i % n, n, k);
   }
-  if (scratch != small) free(scratch);
+  if (scratch != fixed) free(scratch);
   return 1;
 }
 
@@ -590,7 +590,9 @@ static int dense_lu(double *a, double *DENSE_RESTRICT minus, size_t n, const dou
         if (x > peak) peak = x, at = i;
       }
       /* The pivot is still at `at`, and its own row is pivots[at]. */
-      if (peak <= scales[(size_t)pivots[at]] * scales[n + k] * (double)n * 1e-15 || peak == 0.0) return 0;
+      /* The spacing of subnormal numbers is constant, hence the second limit. */
+      double limit = (double)n * 1e-15;
+      if (peak <= scales[(size_t)pivots[at]] * scales[n + k] * limit || peak <= 0x1p-1022 * limit) return 0;
       if (at != k) {
         double *other = a + at * n, x = pivots[k];
         sign = -sign;

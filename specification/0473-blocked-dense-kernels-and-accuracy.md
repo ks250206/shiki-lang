@@ -47,6 +47,13 @@ changes.
 `eliminate` takes the row and column scales of ADR 0471 and compares each pivot
 in the same order of operations. The native kernel therefore accepts and rejects
 the same matrices as the Shiki body, whatever the units of the rows and columns.
+A pivot is refused at or below max(r * c, 2^-1022) * (n * 1e-15), where r and c
+are its scales. The product cannot overflow, since c is at most 1. The lower
+bound is the smallest normal number: below it the spacing of F64 is constant,
+so rounding error does not shrink with the scale. A pivot that small is refused
+even when it is exact. `least_squares` uses the same bound, and solves a column
+with entries above 1e300 in a unit 2^20 times larger, since a reflection
+doubles entries.
 
 The matrix product packs `b` into panels of 256 x 8 and `a` into strips of 6
 rows. An F32 product accumulates in F64 and rounds once at the end, as before.

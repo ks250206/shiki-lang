@@ -493,8 +493,8 @@ static int written_lu(double *a, size_t n, const double *scales) {
   for (size_t k = 0; k < n; ++k) {
     size_t at = k;
     for (size_t i = k + 1; i < n; ++i) if (fabs(a[i * n + k]) > fabs(a[at * n + k])) at = i;
-    double limit = scales[(size_t)pivots[at]] * scales[n + k] * (double)n * 1e-15;
-    if (fabs(a[at * n + k]) <= limit || a[at * n + k] == 0.0) return 0;
+    double limit = fmax(scales[(size_t)pivots[at]] * scales[n + k], 0x1p-1022) * ((double)n * 1e-15);
+    if (fabs(a[at * n + k]) <= limit) return 0;
     if (at != k) {
       double x = pivots[k];
       sign = -sign, pivots[k] = pivots[at], pivots[at] = x;
@@ -584,6 +584,35 @@ static void factorizations(Context *ctx, Frame *f) {
     }
     free(a), free(got), free(want), free(work), free(r), free(scales);
   }
+}
+
+// The pivot limit neither overflows nor vanishes at the ends of F64.
+static void extreme_pivots(Context *ctx, Frame *f) {
+  (void)ctx, (void)f;
+  static const struct { double a[4]; int found; } cases[] = {
+    {{1e308, 0.0, 0.0, 1e-308}, 1},
+    {{0.0, 1e-308, 1e308, 0.0}, 1},
+    {{1e-310, 3e-310, 1e-310 / 3.0, 1e-310}, 0},
+    {{1e-310, 3e-310, -1e-310, 3e-310}, 1},
+    {{1.0, 1e-310, 1.0 / 3.0, 1e-310 / 3.0}, 0},
+    {{1e308, 1.5e308, 5e307, 7.5e307}, 0},
+    {{0.0, 0.0, 0.0, 0.0}, 0},
+  };
+  for (size_t c = 0; c < COUNT(cases); ++c) {
+    double got[7], want[7], scales[4], work[2];
+    memcpy(got, cases[c].a, sizeof cases[c].a), memcpy(want, got, sizeof cases[c].a);
+    written_scales(scales, got, 2);
+    CHECK(dense_lu(got, work, 2, scales) == cases[c].found);
+    CHECK(written_lu(want, 2, scales) == cases[c].found);
+    if (cases[c].found) same(got, want, 7);
+  }
+  enum { N = 200 };
+  double *a = numbers(N * N + N + 1, 0.0), *scales = numbers(2 * N, 0.0), *work = numbers(N, 0.0);
+  for (size_t i = 0; i < N * N; ++i) a[i] = i % (N + 1) ? 0.0 : 1e306;
+  written_scales(scales, a, N);
+  CHECK(dense_lu(a, work, N, scales));
+  for (size_t i = 0; i < N; ++i) CHECK(a[i * (N + 1)] == 1e306 && a[N * N + i] == (double)i);
+  free(a), free(scales), free(work);
 }
 
 // Both forms of each loop, whichever the machine would choose.
@@ -962,7 +991,7 @@ int main(void) {
   rounding();
   static void (*const sections[])(Context *, Frame *) = {
       elementwise, maxima, nan_sums, reductions, matrices, checked_integers, vectors, moves,
-      large_products, factorizations, tall_qr, clones};
+      large_products, factorizations, extreme_pivots, tall_qr, clones};
   for (size_t i = 0; i < COUNT(sections); ++i) {
     sections[i](&ctx, f);
     CHECK(counts.alloc_count == counts.free_count);  // Nothing outlives a section.

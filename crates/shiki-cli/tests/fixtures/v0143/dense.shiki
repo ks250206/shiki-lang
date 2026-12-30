@@ -84,6 +84,21 @@ fn main() -> Result[Unit, String] effects { Console } {
     println(linalg.det(linalg.from_flat(n, n, units)?)?)
   }
   println(linalg.det(linalg.from_flat(2, 2, [1.0e10, 0.0, 0.0, 1.0e-10])?)?)
+  // The limit of a pivot neither overflows nor vanishes at the ends of F64.
+  let mut huge = Array.filled(40000, 0.0)
+  for i in 0..<200 { huge[i * 201] = 1.0e306 }
+  println(linalg.solve(linalg.from_flat(200, 200, huge)?, Array.filled(200, 1.0e306))? == Array.filled(200, 1.0))
+  for a in [[1.0e308, 0.0, 0.0, 1.0e-308], [1.0e-310, 3.0e-310, 1.0e-310 / 3.0, 1.0e-310]] {
+    let m = linalg.from_flat(2, 2, a)?
+    let b = [a[0], a[3]]
+    println(linalg.det(m)?)
+    for r in [linalg.solve(m, b), linalg.least_squares(m, b), linalg.inv(m).map(fn(i: linalg.Matrix) { i.to_flat() })] {
+      match r {
+        Ok(x) => println("extreme " + digest(x).to_string() + " " + (x == [1.0, 1.0]).to_string()),
+        Err(e) => println("extreme " + e),
+      }
+    }
+  }
   // Q is formed with m x m entries, so m has a limit of its own.
   for (m, n) in [(1024, 1), (1025, 1), (4097, 1), (1100, 59), (65536, 1)] {
     match linalg.qr(linalg.from_flat(m, n, random(m * n, 6))?) {

@@ -75,6 +75,15 @@ units 372728938 1706614292 1723170429 1942330944
 units 193477321 150795795 25859172 1140608540
 0
 1
+true
+0.9999999999999999
+extreme 177445358 true
+extreme 177445358 true
+extreme 579153367 false
+0
+extreme matrix is singular
+extreme rank-deficient matrix in least_squares
+extreme matrix is singular
 tall 657748197 314252929
 tall error QR requires at most 1024 rows
 tall error QR requires at most 1024 rows
