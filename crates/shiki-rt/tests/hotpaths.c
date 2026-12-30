@@ -1422,6 +1422,77 @@ static void substring_probes(Frame *f) {
   release(f, &root);
 }
 
+// ADR 0480. Short keys cut from a long text share blocks. An append to a key
+// and a second table that holds the block must leave the other keys alone, and
+// a removed row must be ready for a new key.
+static void packed_keys(Context *ctx, Frame *f) {
+  enum { N = 400 };
+  char data[8192], want[N][8];
+  for (size_t i = 0; i < sizeof data; ++i) data[i] = (char)('a' + i * i / 7 % 26);
+  Slot src = bytes(f, data, sizeof data), one = number(1);
+  Header *h = allocate_fixed(f, 1);
+  assert(h);
+  h->desc->name = "WgMap";
+  h->len = 1;
+  h->depth = 1;
+  Slot map = {.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1}, out;
+  h->fields[0] = (Slot){0};
+  size_t blocks = 0;
+  Slot last = {0};
+  for (int i = 0; i < N; ++i) {
+    memcpy(data, "00000", 5);
+    for (int d = 4, v = i; v; v /= 10) data[d--] = (char)('0' + v % 10);
+    memcpy(((char *)src.owner->fields) + 5 * i, data, 5);
+    memcpy(want[i], data, 5);
+    Slot key = {.kind = TEXT, .owner = src.owner, .ptr = (char *)src.owner->fields + 5 * i, .u.len = 5};
+    assert(text_detached(key));
+    assert(edit_collection(f, &map, 1, &key, &one, 6, NULL, &out) == 1);
+    map = out;
+    assert(unique(src.owner));
+    const Flat *a = flat_of((Table *)map.owner->fields[0].owner);
+    Slot stored = flat_read(a->keys, a->used - 1);
+    assert(stored.owner != src.owner && buffer(stored.owner)->capacity <= PACKED_BLOCK);
+    if (!last.owner || last.owner != stored.owner) ++blocks;
+    release(f, &last);
+    last = retain(f, stored);
+  }
+  assert(blocks < N / 40);
+  // `last` ends the open block, but its neighbours forbid an append in place.
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  *s = (Site){.n = 2, .dst = 2, .imm = 1};
+  s->ids[1] = 1;
+  f->slots[0] = take(&last);
+  f->slots[1] = text(f, "tail");
+  assert(!shiki_rt_value(ctx, f, s, 20));
+  Slot longer = take(&f->slots[2]);
+  assert(longer.u.len == 9 && !memcmp(longer.ptr, "00399tail", 9));
+  Table *t = (Table *)map.owner->fields[0].owner;
+  size_t cap = flat_of(t)->capacity;
+  for (int round = 0; round < 4 * N; ++round) {
+    int i = round * 7 % N;
+    Slot key = {.kind = TEXT, .owner = src.owner, .ptr = (char *)src.owner->fields + 5 * i, .u.len = 5};
+    assert(edit_collection(f, &map, 1, &key, &one, 8, NULL, &out) == 1);
+    map = out;
+    assert(t->count == N - 1);
+    assert(edit_collection(f, &map, 1, &key, &one, 6, NULL, &out) == 1);
+    map = out;
+    assert(t->count == N && flat_of(t)->capacity == cap);
+  }
+  assert(longer.u.len == 9 && !memcmp(longer.ptr, "00399tail", 9));
+  assert(prepare_order(f->counts, map.owner->fields[0]));
+  for (int i = 0; i < N; ++i) {
+    Slot root = map.owner->fields[0], key = ordered_field(root, tree_order(root)[i], 0);
+    assert(key.u.len == 5 && !memcmp(key.ptr, want[i], 5));
+  }
+  release(f, &f->slots[0]);
+  release(f, &f->slots[1]);
+  release(f, &longer);
+  release(f, &map);
+  release(f, &src);
+  free(s);
+}
+
 // ADR 0444: the key and the niche result have different parents. Releasing
 // either loan must leave its parent alone, including on the bounds trap.
 static void static_borrows(Context *ctx, Frame *f) {
@@ -1637,6 +1708,7 @@ int main(void) {
   maps(root);
   bounded_probes(root);
   substring_probes(root);
+  packed_keys(&ctx, root);
   static_borrows(&ctx, root);
   map_ends(root);
   flat_cycles(root);
