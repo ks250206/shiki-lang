@@ -425,14 +425,16 @@ fn main() { assert mark(0, 4, 2) }
     assert!(error.is_none());
     assert_eq!(disabled, (0, 0));
     // The assignment lowers to an Index and an Update at the same index. In
-    // the ordinary loop the Update follows that Index (Issue #894).
-    assert_eq!(checks, (3, 1));
+    // the ordinary loop the Update follows that Index (Issue #894). The
+    // array keeps its five elements, so bits[4] needs no check (#1148).
+    assert_eq!(checks, (4, 1));
     assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
     // An increment depending on the current counter cannot be hoisted. The
     // original loop (#894) and its general copy (#900) both keep the check of
     // the Index, and the Update at the same index does not repeat it.
+    // As above, bits[4] is in bounds.
     let varying = src.replace("i += step", "i += i + step");
-    assert_eq!(jit_of(&varying, "none").elided_checks(), (2, 0));
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (3, 0));
 
     // A zero stride at a valid index never exits. The ordinary loop must
     // remain interruptible, even though it keeps writing the same byte.
@@ -544,7 +546,13 @@ fn inclusive_loop_checks_the_lower_bound_on_reentry() {
         let p = inclusive_reentry(q);
         for disable in MODES {
             let jit = native(&p, disable);
-            let expected = if disable == "none" { (1, 1) } else { (0, 0) };
+            // The guard bounds i on both of its arms, so neither the step
+            // nor the restart overflows. The loop leaves with i > 4, so
+            // i - 4 is an index of the five elements (#1148).
+            let expected = match disable {
+                "none" => (1 + usize::from(q == -4), 3),
+                _ => (0, 0),
+            };
             assert_eq!(jit.elided_checks(), expected, "q={q}, {disable}");
             let result = jit.call(jit.function("main").unwrap(), None);
             if q >= -6 {
@@ -801,9 +809,9 @@ fn carried_proof_rejects_rebinding_and_accepts_a_shorter_bound() {
     let rebound = src.replace("a[i] = a[i] + 2", "a[i] = a[i] + 2; a = [0]");
     let (err, [(_, (on, _)), _]) = parity(&rebound);
     assert_eq!(err.unwrap().code, "SHK-R007");
-    // The failing first read is checked. The Index and the Update of the
-    // assignment repeat it on an array of the same length (Issue #894).
-    assert_eq!(on, 2);
+    // The failing first read is checked. The Index of the assignment is the
+    // same value (#1148), and its Update repeats the index (#894).
+    assert_eq!(on, 1);
 }
 
 #[test]

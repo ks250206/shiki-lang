@@ -340,9 +340,10 @@ fn main() {
 "#;
     for case in compile(src, None) {
         let step = case.clif.split("\n}").next().unwrap();
-        // Four dispatch guards, eight generic reads and two width
-        // checks per generic write (source and destination).
-        assert_eq!(stride_loads(step), 20);
+        // Four dispatch guards, four generic reads (the assignments repeat
+        // them) and two width checks per generic write (source and
+        // destination).
+        assert_eq!(stride_loads(step), 16);
     }
 }
 
@@ -365,5 +366,50 @@ fn main() {
     for case in compile(src, None) {
         let apply = case.clif.split("\n}").next().unwrap();
         assert_eq!(stride_loads(apply), 1);
+    }
+}
+
+/// Issue #1148: a scalar record of the program has one layout, so its fields
+/// need no look at the descriptor. Anything else keeps the look.
+#[test]
+fn only_program_records_have_static_field_offsets() {
+    let looks = |clif: &str| clif.matches("uload8.i32").count();
+    let read = |fields: usize, ty: &str, extra: &str, use_: &str| {
+        let decl: Vec<_> = (0..fields).map(|k| format!("f{k}: Int")).collect();
+        let init: Vec<_> = (0..fields).map(|k| format!("f{k}: n + {k}")).collect();
+        let last = fields - 1;
+        format!(
+            "struct P {{ {}, last: {ty} }}
+fn make(n: Int) -> P {{ if n < 0 {{ make(n + 1) }} else {{ P {{ {}, last: {extra} }} }} }}
+fn read(p: P, n: Int) -> Int {{ if n == 0 {{ 0 }} else {{ p.f{last} + p.f1 + read(p, n - 1) }} }}
+fn main() {{
+  let mut ps = [make(1), make(-2)]
+  ps[1] = make(7)
+  ps = ps.push(ps[0])
+  let mut s = 0
+  for p in ps {{ s += read(p, 2) }}
+  assert s == {use_}
+}}
+",
+            decl.join(", "),
+            init.join(", ")
+        )
+    };
+    let sum = |last: usize| 2 * (2 * (1 + last as i64 + 2) + (7 + last as i64 + 8));
+    for (fields, ty, extra, looked) in [
+        (2, "F64", "0.5", false),
+        (7, "Char", "'x'", false),
+        (8, "Bool", "true", true), // nine fields
+        (2, "String", "\"s\"", true),
+        (2, "(Int, Int)", "(n, n)", true),
+    ] {
+        for case in compile(&read(fields, ty, extra, &sum(fields - 1).to_string()), None) {
+            assert_eq!(
+                looks(&case.clif) > 0,
+                looked,
+                "{fields} {ty}\n{}",
+                case.clif
+            );
+        }
     }
 }

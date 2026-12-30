@@ -663,27 +663,12 @@ fn operation(p: ir.Program, id: Int) -> String {
   ir.index_text(id - first + 3)
 }
 
-// Bootstrap Core has no Int.to_u64 conversion for F64.from_bits. The
-// significand fits exactly in 53 bits. Scaling by powers of two stays
-// exact down to the final subnormal. Display supplies round-trip digits.
+// Display supplies round-trip digits.
 fn float_literal(bits: Int) -> String {
-  let sign = if bits < 0 { "-" } else { "" }
-  let n = if bits < 0 { bits - Int.MIN } else { bits }
-  let base = 4503599627370496
-  let exp = n / base
-  let frac = n % base
-  if exp == 2047 {
-    return if frac == 0 { sign + "Infinity" } else { "NaN" }
+  match core_opt.float(bits) {
+    Some(x) => x.to_string(),
+    None => if bits == 9218868437227405312 { "Infinity" } else if bits == -4503599627370496 { "-Infinity" } else { "NaN" },
   }
-  let mut x = (if exp == 0 { frac } else { frac + base }).to_f64()
-  let mut k = if exp == 0 { -1074 } else { exp - 1075 }
-  let mut scale = if k < 0 { 0.5 } else { 2.0 }
-  while k != 0 {
-    if k % 2 != 0 { x *= scale }
-    k = k / 2
-    scale *= scale
-  }
-  sign + x.to_string()
 }
 
 // Keep the shared fdlibm routines (ADR 0135) and the runtime's signed

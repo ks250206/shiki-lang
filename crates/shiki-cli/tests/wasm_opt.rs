@@ -300,7 +300,41 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 70);
+    assert_eq!(count, 73);
+}
+
+/// #1140, #1141 and #1148 change the shared optimizer, so Native and Core JS
+/// have to agree as well, also where the program stops.
+#[test]
+fn scalars() {
+    fixture("scalars");
+    fixture("cells");
+    if !available() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for name in [
+            "scalars",
+            "cells",
+            "traps/carried_record_overflow",
+            "traps/repeated_division_order",
+            "traps/guarded_step_overflow",
+        ] {
+            s.spawn(move || {
+                let source = fixtures().join(format!("{name}.shiki"));
+                let expected = command(&source, "run", "interpreter", "").output().unwrap();
+                for (target, disabled) in
+                    [("native", ""), ("native", "all"), ("js", ""), ("js", "all")]
+                {
+                    let out = command(&source, "run", target, disabled).output().unwrap();
+                    let case = format!("{name} on {target} without [{disabled}]");
+                    assert_eq!(text(&out.stderr), text(&expected.stderr), "{case}");
+                    assert_eq!(text(&out.stdout), text(&expected.stdout), "{case}");
+                    assert_eq!(out.status.code(), expected.status.code(), "{case}");
+                }
+            });
+        }
+    });
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -781,7 +815,7 @@ fn sums_of_rotations_are_not_checked() {
     let tmp = tempfile::tempdir().unwrap();
     let module = tmp.path().join("chacha20.wasm");
     for target in TARGETS {
-        for (disabled, expected) in [("", (67, 4)), ("range-facts", (131, 100))] {
+        for (disabled, expected) in [("", (66, 4)), ("range-facts", (130, 100))] {
             let source = fixtures().join("chacha20.shiki");
             let mut build = command(&source, "build", target, disabled);
             let out = direct(build.arg("-o").arg(&module), target);
@@ -1073,7 +1107,7 @@ fn dominated_checks_leave_the_module() {
     let source = tmp.path().join("app.shiki");
     let path = tmp.path().join("app.wasm");
     for (name, on, off, borrowed) in [
-        ("matmul", [6, 0, 0], [10, 0, 0], [6, 0, 2]),
+        ("matmul", [6, 0, 0], [9, 0, 0], [6, 0, 2]),
         ("sieve", [3, 0, 0], [8, 0, 0], [5, 1, 0]),
     ] {
         let program =

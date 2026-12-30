@@ -695,6 +695,11 @@ impl<M: Module> Slots<'_, '_, M> {
         use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, H_DESC, ROWS, STORAGE, TYPED};
         let ptr = self.load(source, PTR, I64);
         let flags = MemFlagsData::new();
+        if let Pass::Scalar(ty) = pass
+            && self.packed.contains(&source)
+        {
+            return vec![self.body.b.ins().load(ty, flags, ptr, 8 * k as i32)];
+        }
         if k >= 8
             || !matches!(
                 pass,

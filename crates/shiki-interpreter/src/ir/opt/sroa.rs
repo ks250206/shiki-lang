@@ -7,8 +7,8 @@ use super::{
     visit_op_values_mut,
 };
 use crate::ir::{
-    Adt, IrTy, Literal, Shape, ValueId, VariantId,
-    core::{Definition, Edge, Exit, Function, Op, SwitchCase},
+    Adt, FieldId, IrTy, Literal, Shape, ValueId, VariantId,
+    core::{Definition, Edge, Exit, Function, Instruction, Op, SwitchCase},
 };
 use std::collections::BTreeMap;
 
@@ -44,9 +44,11 @@ struct Plan {
     nested: bool,
     split: BTreeMap<ValueId, Parts>,
     params: BTreeMap<ValueId, Vec<Definition>>,
+    /// Definitions of loop-carried values that escape after the loop (#1141).
+    escaping: BTreeMap<ValueId, Definition>,
 }
 
-pub(super) fn run(f: &mut Function, unwraps: &[bool], adts: &[Adt]) -> bool {
+pub(super) fn run(f: &mut Function, matches: &[bool], adts: &[Adt]) -> bool {
     if !f
         .blocks
         .iter()
@@ -61,7 +63,7 @@ pub(super) fn run(f: &mut Function, unwraps: &[bool], adts: &[Adt]) -> bool {
         return false;
     }
     // A known switch can expose the inner record of e.g. Ok(record).
-    let mut changed = !f.inline_paths.is_empty() && specialize_switches(f, unwraps);
+    let mut changed = !f.inline_paths.is_empty() && specialize_switches(f, matches);
     for _ in 0..3 {
         let plan = analyze(f, adts);
         if plan.split.is_empty() && plan.known.is_empty() {
@@ -83,7 +85,7 @@ pub(super) fn run(f: &mut Function, unwraps: &[bool], adts: &[Adt]) -> bool {
 // each logical frame entry/return, span and unwind edge. No dummy payloads
 // are needed for the inactive arm. Keep the original constructor until
 // normal escape and depth analysis proves it removable.
-fn specialize_switches(f: &mut Function, unwraps: &[bool]) -> bool {
+fn specialize_switches(f: &mut Function, matches: &[bool]) -> bool {
     use crate::ir::BlockId;
     let uses = dce::compute_use_counts(&f.blocks);
     let mut variants = BTreeMap::new();
@@ -120,12 +122,13 @@ fn specialize_switches(f: &mut Function, unwraps: &[bool]) -> bool {
                 }
                 Exit::Switch { value, cases, .. } if *value == selector => {
                     // Limit code duplication to entering or returning from
-                    // the prelude unwrap. Ordinary mixed-tag joins stay boxed.
+                    // a small match of the prelude. Ordinary mixed-tag joins
+                    // stay boxed.
                     if !f
                         .inline_path(bi)
                         .iter()
                         .chain(f.inline_path(chain.last().unwrap().0))
-                        .any(|id| unwraps[id.0])
+                        .any(|id| matches[id.0])
                     {
                         break;
                     }
@@ -242,6 +245,29 @@ pub(super) fn unit_enum_len(ty: &IrTy, adts: &[Adt]) -> Option<usize> {
         .then_some(tags.len())
 }
 
+/// Values with an owner or an identity of their own. A copy of a cell would
+/// miss later writes, and a rebuilt handle would lose its owner outside the
+/// visible fields. `host_record` in core_opt.shiki has the same names.
+fn pinned(ty: &IrTy, adts: &[Adt]) -> bool {
+    let IrTy::Adt(id, _) = ty else { return false };
+    let adt = &adts[id.0];
+    let name = adt.item.name.as_str();
+    adt.affine || matches!(name, "$Cell" | "@Handle") || name.starts_with("@host::")
+}
+
+/// Blocks that no loop can follow, themselves included.
+fn terminal_blocks(f: &Function, cyclic: &[bool]) -> Vec<bool> {
+    let from = super::bounds::predecessors(f);
+    let mut terminal = vec![true; cyclic.len()];
+    let mut work: Vec<_> = (0..cyclic.len()).filter(|&b| cyclic[b]).collect();
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut terminal[b], false) {
+            work.extend(&from[b]);
+        }
+    }
+    terminal
+}
+
 fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     // EnumMap keys are an array of unit tags. Like an Int array, this
     // cannot hide an arbitrarily deep payload behind an aggregate field.
@@ -254,6 +280,7 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
         .map(|b| b.params.len() + b.instructions.len())
         .sum();
     let mut types = vec![&IrTy::Never; size];
+    let mut spans = vec![f.blocks[0].terminator.as_ref().unwrap().span; size];
     for b in &f.blocks {
         for d in b
             .params
@@ -261,6 +288,7 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
             .chain(b.instructions.iter().map(|i| &i.result))
         {
             types[d.id.0] = &d.ty;
+            spans[d.id.0] = d.span;
         }
     }
     // A constructor and every parameter it may flow through must agree on
@@ -272,18 +300,42 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     let mut selectors = Vec::new();
     let mut params = BTreeMap::new();
     let mut leaves = vec![false; size];
+    // A block that no loop follows runs at most once in each call. If the
+    // loops before it carry an aggregate as scalars, it can build the aggregate
+    // for its own use. That replaces the one allocation of each iteration.
+    let cyclic = super::inline::cyclic_blocks(f);
+    let terminal = terminal_blocks(f, &cyclic);
+    let mut carried = vec![false; size];
+    let mut escapes = vec![false; size];
+    let mut within = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let escape = if terminal[bi] {
+            &mut escapes
+        } else {
+            &mut blocked
+        };
+        for i in &b.instructions {
+            if !matches!(i.op, Op::Field(..) | Op::IsVariant(..)) {
+                visit_op_values(&i.op, |v| escape[v.0] = true);
+            }
+            if let Op::Record(_) | Op::Variant(..) = i.op {
+                visit_op_values(&i.op, |v| within.push((v, i.result.id)));
+            }
+        }
+        if let Exit::Return(v) = &b.terminator.as_ref().unwrap().kind {
+            escape[v.0] = true;
+        }
+    }
     for (bi, b) in f.blocks.iter().enumerate() {
         for p in &b.params {
             if bi == 0 {
                 blocked[p.id.0] = true;
             } else {
                 params.insert(p.id, p.span);
+                carried[p.id.0] = cyclic[bi];
             }
         }
         for i in &b.instructions {
-            if !matches!(i.op, Op::Field(..) | Op::IsVariant(..)) {
-                visit_op_values(&i.op, |v| blocked[v.0] = true);
-            }
             let parts = match &i.op {
                 Op::Record(fs) => {
                     // Core stores operands in evaluation order, not field order.
@@ -302,7 +354,12 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
                     continue;
                 }
             };
-            leaves[i.result.id.0] = parts.fields.iter().all(|v| flat(types[v.0]));
+            // A switch on a pinned variant can still select its case.
+            if pinned(&i.result.ty, adts) {
+                blocked[i.result.id.0] = true;
+            } else {
+                leaves[i.result.id.0] = parts.fields.iter().all(|v| flat(types[v.0]));
+            }
             candidates.insert(i.result.id, parts);
         }
         let exit = &b.terminator.as_ref().unwrap().kind;
@@ -337,6 +394,7 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
                     }
                 }
             }
+            Exit::Return(_) => {}
             _ => visit_exit_values(exit, |v| blocked[v.0] = true),
         }
     }
@@ -351,12 +409,21 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
             blocked[v.0] = true;
         }
     }
+    // Do not split both an aggregate and its container. A container stays if
+    // it escapes itself and neither an edge nor a switch reads it.
+    for (v, container) in within {
+        if !escapes[container.0] || !links[container.0].is_empty() || selectors.contains(&container)
+        {
+            blocked[v.0] = true;
+        }
+    }
     let mut next = size;
     let mut plan = Plan {
         known: BTreeMap::new(),
         nested: false,
         split: BTreeMap::new(),
         params: BTreeMap::new(),
+        escaping: BTreeMap::new(),
     };
     let mut seen = vec![false; size];
     for (&root, first) in &candidates {
@@ -380,7 +447,15 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
         {
             continue;
         }
+        if group.iter().any(|v| escapes[v.0]) && !group.iter().any(|v| carried[v.0]) {
+            continue;
+        }
         for v in group {
+            if escapes[v.0] {
+                let ty = types[v.0].clone();
+                let span = spans[v.0];
+                plan.escaping.insert(v, Definition { id: v, ty, span });
+            }
             if let Some(&span) = params.get(&v) {
                 let mut defs = Vec::new();
                 for x in &first.fields {
@@ -423,7 +498,7 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
 
 // A selected case receives its payload before its explicit arguments.
 // A default edge has no implicit arguments.
-fn selected_edge(
+pub(super) fn selected_edge(
     tag: VariantId,
     fields: &[ValueId],
     cases: &[SwitchCase],
@@ -439,13 +514,80 @@ fn selected_edge(
     }
 }
 
+/// Construct each escaping aggregate in front of the first use in its block.
+fn rebuild(
+    f: &mut Function,
+    split: &BTreeMap<ValueId, Parts>,
+    escaping: &BTreeMap<ValueId, Definition>,
+) {
+    if escaping.is_empty() {
+        return;
+    }
+    // Every ID of the plan is above those of the function.
+    let mut next = split
+        .iter()
+        .flat_map(|(v, p)| p.fields.iter().chain([v]))
+        .map(|v| v.0 + 1)
+        .chain([f
+            .blocks
+            .iter()
+            .map(|b| b.params.len() + b.instructions.len())
+            .sum()])
+        .max()
+        .unwrap();
+    for b in &mut f.blocks {
+        let mut built: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        let mut out = Vec::with_capacity(b.instructions.len());
+        let mut use_of = |v: &mut ValueId, out: &mut Vec<Instruction>| {
+            let Some(d) = escaping.get(v) else { return };
+            *v = *built.entry(*v).or_insert_with(|| {
+                let parts = &split[v];
+                let id = ValueId(next);
+                next += 1;
+                let fields = &parts.fields;
+                out.push(Instruction {
+                    result: Definition {
+                        id,
+                        ty: d.ty.clone(),
+                        span: d.span,
+                    },
+                    op: match parts.tag {
+                        Some(tag) => Op::Variant(tag, fields.clone()),
+                        None => Op::Record(fields.iter().copied().enumerate().map(field).collect()),
+                    },
+                });
+                id
+            });
+        };
+        for mut i in std::mem::take(&mut b.instructions) {
+            // The constructor itself goes away.
+            if !split.contains_key(&i.result.id)
+                && !matches!(i.op, Op::Field(..) | Op::IsVariant(..))
+            {
+                visit_op_values_mut(&mut i.op, |v| use_of(v, &mut out));
+            }
+            out.push(i);
+        }
+        if let Exit::Return(v) = &mut b.terminator.as_mut().unwrap().kind {
+            use_of(v, &mut out);
+        }
+        b.instructions = out;
+    }
+}
+
+fn field((k, v): (usize, ValueId)) -> (FieldId, ValueId) {
+    (FieldId(k), v)
+}
+
 fn rewrite(f: &mut Function, plan: Plan) -> bool {
     let Plan {
         split,
         known,
         mut params,
         nested,
+        escaping,
     } = plan;
+    rebuild(f, &split, &escaping);
     let expand = |e: &mut Edge| {
         e.args = e
             .args

@@ -1564,3 +1564,191 @@ fn repeated_read_elimination_ends_on_an_unreachable_cycle() {
         assert_eq!(reads.count(), 1);
     }
 }
+
+/// Issue #1148: constants fold to exactly what the operation computes, and an
+/// operation that can fail, or whose result is not finite, stays.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn constants_fold_to_the_value_of_the_operation() {
+    use shiki_interpreter::native_codegen::jit;
+    let native = |src: &str| {
+        let ast = parse(src).unwrap();
+        let checked = check(&ast).unwrap();
+        lower_checked_to_core_with(&checked, Extensions::NATIVE).unwrap()
+    };
+    let call = |p: &Program<core::Function>| {
+        let jit = jit::compile_verified(&verify(p).unwrap()).unwrap();
+        jit.call(jit.function("run").unwrap(), None)
+    };
+    // (expression of a: Int = 5, b: Bool = true; left alone)
+    for (expr, ty, stays) in [
+        ("'a' < 'b'", "Bool", false),
+        ("'é' == 'e'", "Bool", false),
+        ("a + 0 - 0", "Int", false),
+        ("0 + a * 1 / 1", "Int", false),
+        ("a * 0", "Int", false),
+        ("0 - a", "Int", true),
+        ("a / 5", "Int", true),
+        ("!(!b)", "Bool", false),
+        ("\"ab\" + (\"\" + \"é\")", "String", false),
+        ("match Some(3) { Some(n) => n, None => 9 }", "Int", false),
+    ] {
+        let raw = native(&format!(
+            "fn f(a: Int, b: Bool) -> {ty} {{ {expr} }}\nfn run() -> {ty} {{ f(5, true) }}"
+        ));
+        let config = OptConfig::none()
+            .enable(OptPass::ConstFold)
+            .enable(OptPass::UnreachableBlocks)
+            .enable(OptPass::DeadValueElim);
+        let (p, _) = optimize_program(&raw, &config).unwrap();
+        let left = p.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| !matches!(i.op, Op::Literal(_) | Op::Text(_) | Op::Variant(..)));
+        assert_eq!(left, stays, "{expr}\n{}", dump_core(&p));
+        if ty != "String" {
+            assert_eq!(call(&raw).unwrap(), call(&p).unwrap(), "{expr}");
+        }
+    }
+    // An overflow and a division by zero still fail.
+    for (expr, code) in [
+        ("Int.MAX + 1", "SHK-R001"),
+        ("0 / 0", "SHK-R002"),
+        ("Int.MIN / -1", "SHK-R001"),
+        ("(1 / 0) * 0", "SHK-R002"),
+    ] {
+        let raw = native(&format!("fn run() -> Int {{ {expr} }}"));
+        let (p, _) = optimize_program(&raw, &OptConfig::all()).unwrap();
+        let [before, after] = [&raw, &p].map(|p| call(p).unwrap_err());
+        assert_eq!(after.code, code, "{expr}");
+        assert_same_diagnostic(&before, &after);
+    }
+}
+
+/// The same for F64 and the bit operations, whose operators the seed frontend
+/// does not lower. The folded bits must be those that the backend computes.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn float_constants_fold_bit_for_bit() {
+    use intrinsic::Intrinsic;
+    use shiki_interpreter::native_codegen::jit;
+    let s = Span::default();
+    let run = |ty: &IrTy, op: &dyn Fn(ValueId, ValueId) -> Op, x: f64, y: f64, fold: bool| {
+        let mut p = lowered("fn main() {}");
+        let mut f = core::Function::new(signature(
+            "test",
+            &[],
+            if *ty == IrTy::F64 {
+                IrTy::Int
+            } else {
+                ty.clone()
+            },
+        ));
+        let b = f.block(s, []);
+        let mut float = |x: f64| f.emit(b, s, IrTy::F64, Op::Literal(Literal::F64(x.to_bits())));
+        let (x, y) = (float(x), float(y));
+        let mut v = f.emit(b, s, ty.clone(), op(x, y));
+        // The entry of the JIT returns no F64.
+        if *ty == IrTy::F64 {
+            v = f.emit(b, s, IrTy::Int, Op::Intrinsic(Intrinsic::F64Bits, vec![v]));
+        }
+        f.finish(b, s, Exit::Return(v));
+        p.functions.push(f);
+        if fold {
+            let config = OptConfig::none().enable(OptPass::ConstFold);
+            p = optimize_program(&p, &config).unwrap().0;
+        }
+        let folded = matches!(p.functions[1].blocks[0].instructions[2].op, Op::Literal(_));
+        let jit = jit::compile_verified(&verify(&p).unwrap()).unwrap();
+        (
+            folded,
+            jit.call(jit.function("test").unwrap(), None).unwrap(),
+        )
+    };
+    let values = [
+        0.0,
+        -0.0,
+        1.5,
+        -3.0,
+        0.1,
+        f64::MIN_POSITIVE / 8.0,
+        -5.0e-324,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    for x in values {
+        for y in values {
+            for op in [
+                Intrinsic::F64Add,
+                Intrinsic::F64Sub,
+                Intrinsic::F64Mul,
+                Intrinsic::F64Div,
+            ] {
+                let make = |x, y| Op::Intrinsic(op, vec![x, y]);
+                let (_, plain) = run(&IrTy::F64, &make, x, y, false);
+                let (folded, value) = run(&IrTy::F64, &make, x, y, true);
+                assert_eq!(value, plain, "{x:?} {op:?} {y:?}");
+                let Literal::Int(bits) = plain else {
+                    panic!("{plain:?}")
+                };
+                assert_eq!(
+                    folded,
+                    f64::from_bits(bits as u64).is_finite(),
+                    "{x:?} {op:?} {y:?}"
+                );
+            }
+            for (op, holds) in [
+                (Compare::Eq, x == y),
+                (Compare::Ne, x != y),
+                (Compare::Lt, x < y),
+                (Compare::Le, x <= y),
+                (Compare::Gt, x > y),
+                (Compare::Ge, x >= y),
+            ] {
+                let make = |x, y| Op::Compare(op, x, y);
+                let (_, plain) = run(&IrTy::Bool, &make, x, y, false);
+                let (folded, value) = run(&IrTy::Bool, &make, x, y, true);
+                assert_eq!((folded, &value), (true, &plain), "{x:?} {op:?} {y:?}");
+                assert_eq!(value, Literal::Bool(holds));
+            }
+        }
+    }
+    let words = [0, 1, -1, 12, 63, 64, i64::MIN, i64::MAX];
+    for x in words {
+        for y in words {
+            for op in [
+                Intrinsic::IntBitAnd,
+                Intrinsic::IntBitOr,
+                Intrinsic::IntBitXor,
+                Intrinsic::IntShl,
+                Intrinsic::IntShr,
+            ] {
+                if matches!(op, Intrinsic::IntShl | Intrinsic::IntShr) && !(0..64).contains(&y) {
+                    continue;
+                }
+                let [(_, plain), (folded, value)] = [false, true].map(|fold| {
+                    let mut p = lowered("fn main() {}");
+                    let mut f = core::Function::new(signature("test", &[], IrTy::Int));
+                    let b = f.block(s, []);
+                    let mut int = |x| f.emit(b, s, IrTy::Int, Op::Literal(Literal::Int(x)));
+                    let args = vec![int(x), int(y)];
+                    let v = f.emit(b, s, IrTy::Int, Op::Intrinsic(op, args));
+                    f.finish(b, s, Exit::Return(v));
+                    p.functions.push(f);
+                    if fold {
+                        let config = OptConfig::none().enable(OptPass::ConstFold);
+                        p = optimize_program(&p, &config).unwrap().0;
+                    }
+                    let last = &p.functions[1].blocks[0].instructions[2].op;
+                    let folded = matches!(last, Op::Literal(_));
+                    let jit = jit::compile_verified(&verify(&p).unwrap()).unwrap();
+                    let value = jit.call(jit.function("test").unwrap(), None);
+                    (folded, value.unwrap())
+                });
+                assert_eq!((folded, value), (true, plain), "{x} {op:?} {y}");
+            }
+        }
+    }
+}

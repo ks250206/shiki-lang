@@ -248,6 +248,7 @@ fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
           // Core shifts right by 0..63.
           Op.Intrinsic("int.shr", xs) => high.get(xs[0]).unwrap_or(-1),
           Op.CheckedAdd(x, y) => total(high, x, y),
+          Op.CheckedMul(x, y) => product(high, x, y),
           // Neither `|` nor `^` exceeds the sum.
           Op.Intrinsic("int.bit_or", xs) => total(high, xs[0], xs[1]),
           Op.Intrinsic("int.bit_xor", xs) => total(high, xs[0], xs[1]),
@@ -278,6 +279,11 @@ fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
 
 fn total(high: Map[Int, Int], x: Int, y: Int) -> Int {
   match high.get(x) { Some(a) => match high.get(y) { Some(b) => a + b, None => -1 }, None => -1 }
+}
+
+// The largest product, or -1 if it can reach 2^63 or a limit is unknown.
+fn product(high: Map[Int, Int], x: Int, y: Int) -> Int {
+  match high.get(x) { Some(a) => match high.get(y) { Some(b) => if a > 0 && b > Int.MAX / a { -1 } else { a * b }, None => -1 }, None => -1 }
 }
 
 pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
@@ -462,7 +468,18 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
           }
           found
         },
+        // i < n or i <= n, where neither n nor the step reaches 2^62. The
+        // engine limits every array to fewer elements.
+        Op.CheckedAdd(x, y) if some(y) && constants.get(y).unwrap_or(0) < 1 << 62 => {
+          let mut found = false
+          for g in holds(below.get(resolve(copies, x)).unwrap_or([])) {
+            let near = match ops.get(g.high) { Some(Op.Length(_)) => true, Some(Op.Literal(Literal.Int(n))) => n < 1 << 62, _ => high.contains_key(g.high), }
+            if g.kind != 2 && near { found = true }
+          }
+          found
+        },
         Op.CheckedAdd(_, _) => false,
+        Op.CheckedMul(x, y) => product(high, x, y) >= 0,
         Op.CheckedSub(x, y) => one(y) && !holds(above.get(resolve(copies, x)).unwrap_or([])).is_empty(),
         Op.Index(a, k) | Op.Update(a, k, _) => {
           let index = resolve(copies, k)

@@ -1519,6 +1519,11 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.guard(bad, Overflow, d.span, failure)?;
                 v
             }
+            Op::CheckedNeg(x) if self.proofs.no_overflow.contains(&d.id) => {
+                let x = self.read(x);
+                self.elided.1 += 1;
+                self.body.b.ins().ineg(x)
+            }
             Op::CheckedNeg(x) => {
                 let x = self.read(x);
                 let bad = self.body.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
@@ -1530,6 +1535,14 @@ impl<M: Module> Slots<'_, '_, M> {
                 let x = self.read(x);
                 if let Some(&n) = self.integers.get(&y).filter(|&&n| n != 0 && n != -1) {
                     constant_division(&mut self.body.b, x, n, rem)
+                } else if self.proofs.no_overflow.contains(&d.id) {
+                    let y = self.read(y);
+                    self.elided.1 += 1;
+                    if rem {
+                        self.body.b.ins().srem(x, y)
+                    } else {
+                        self.body.b.ins().sdiv(x, y)
+                    }
                 } else {
                     let y = self.read(y);
                     let zero = self.body.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
@@ -1597,7 +1610,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 let fields = self.load(x, PTR, I64);
                 let field = if k.0 == 0 {
                     fields
-                } else if self.complex.contains(&x) {
+                } else if self.complex.contains(&x) || self.packed.contains(&x) {
                     self.body.b.ins().iadd_imm_s(fields, 8 * k.0 as i64)
                 } else if matches!(i.op, Op::Capture(..)) {
                     self.body.b.ins().iadd_imm_s(fields, STRIDE * k.0 as i64)

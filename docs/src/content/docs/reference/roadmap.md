@@ -17,11 +17,13 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 
 ### リリース予定: `0.14.3`
 
-科学計算の核の改善が入る予定です（[ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)）。
+科学計算の核（[ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)）と、ループの中の小さな値（[ADR 0472](https://github.com/ks250206/shiki-lang/blob/main/specification/0472-prelude-inlining-carried-records-and-scalar-facts.md)）の改善が入る予定です。
 
 - Native で、`std.numpy` の軸方向の集計と `np.map` が 16〜30 倍速くなります。
 - クロージャを累計 65,536 個作ると止まる制限を、Wasm-GC、WASI、インタープリタの Core VM からなくします。
 - `linalg.det` などの特異判定が、行や列の単位の違いに影響されなくなります。
+- `.abs()`、`.min(y)`、`Option` の `.map(f)` のような prelude の小さなメソッドを、Native と Wasm-GC では呼び出しなしで実行します。Native では、これらを使うループが 1.8〜39 倍速くなります。
+- ループで小さな構造体やタプルを更新しても、反復ごとに割り当てなくなります。このようなループは、Native で 34〜38 倍、JavaScript で 3〜5 倍、Wasm-GC で約 1.2 倍速くなります。
 
 ### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 

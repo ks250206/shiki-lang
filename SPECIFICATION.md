@@ -1160,6 +1160,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0474](specification/0474-library-sql-policy.md) | ライブラリの SQL の配布（`[statements]`）、ポリシーの `statements_from`、`shiki policy bundle`、`main` から届く範囲の照合 |
 | [ADR 0475](specification/0475-non-finite-arrays-and-float-order.md) | `std.numpy` の NaN・無限大の伝播、浮動小数点の `cmp`、`to_exponential` と `repeat` の上限 |
 | [ADR 0476](specification/0476-native-distinct-heaps-and-iterator-positions.md) | Native の `unique`・`BinaryHeap`・融合しない `Iterator` の高速化（ハッシュ表、二分ヒープ、位置で進む段） |
+| [ADR 0472](specification/0472-prelude-inlining-carried-records-and-scalar-facts.md) | prelude の小さな関数の展開、ループが運ぶレコードの分解、定数・値域・静的オフセット |
 
 ## 15. 保留事項
 

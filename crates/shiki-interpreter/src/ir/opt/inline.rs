@@ -320,32 +320,84 @@ pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<u
     (post, recursive)
 }
 
+// Small scalar functions and matches of the prelude (#1140). The list is
+// closed: the emitter selects kernels and probes by the names of the others.
+// A WgOr result keeps the failure handling of the caller, including its
+// diagnostic span. SITE still limits the body, so a callback that was expanded
+// into one of these first can keep the call.
+pub(super) fn combinator(f: &Function) -> bool {
+    let Some((_, name)) = f.prelude_item() else {
+        return false;
+    };
+    matches!(
+        name,
+        "checked"
+            | "code_in"
+            | "int_abs"
+            | "int_abs_checked"
+            | "int_checked_abs"
+            | "int_checked_neg"
+            | "int_min"
+            | "int_max"
+            | "int_signum"
+            | "order_clamp"
+            | "overflowed"
+            | "f64_clamp"
+            | "f64_clamp_checked"
+            | "f64_is_infinite"
+            | "char_is_ascii"
+            | "char_is_ascii_digit"
+            | "char_is_ascii_uppercase"
+            | "char_is_ascii_lowercase"
+            | "char_is_ascii_alphabetic"
+            | "char_is_ascii_alphanumeric"
+            | "char_is_ascii_hexdigit"
+            | "char_is_ascii_control"
+            | "char_is_ascii_graphic"
+            | "char_is_ascii_punctuation"
+            | "char_is_ascii_whitespace"
+            | "option_is_some"
+            | "option_is_none"
+            | "option_is_some_and"
+            | "option_unwrap"
+            | "option_unwrap_or"
+            | "option_unwrap_or_else"
+            | "option_unwrap_or_default"
+            | "option_ok_or"
+            | "option_map"
+            | "option_map_or"
+            | "option_and_then"
+            | "option_filter"
+            | "option_or"
+            | "option_or_else"
+            | "result_is_ok"
+            | "result_is_err"
+            | "result_is_ok_and"
+            | "result_is_err_and"
+            | "result_ok"
+            | "result_err"
+            | "result_unwrap"
+            | "result_unwrap_err"
+            | "result_unwrap_or"
+            | "result_unwrap_or_else"
+            | "result_unwrap_or_default"
+            | "result_map"
+            | "result_map_err"
+            | "result_map_or"
+            | "result_and_then"
+            | "result_or_else"
+    )
+}
+
 // The native emitter recognizes these by identity (including parallel leaves,
 // sequence kernels, map probes, AD/FFI bridges and the optimization barrier).
 // Other functions of the standard library expand like those of a program.
 fn reserved(p: &Program<Function>, f: &Function) -> bool {
     let name = &f.signature.item.name;
-    // Expand only the prelude's small matches. Keep the caller's WgOr
-    // failure handling (including its diagnostic span) intact.
-    let unwrap = matches!(
-        f.prelude_item(),
-        Some((
-            _,
-            "option_unwrap"
-                | "result_unwrap"
-                | "result_unwrap_err"
-                | "option_unwrap_or"
-                | "result_unwrap_or"
-                | "option_unwrap_or_else"
-                | "result_unwrap_or_else"
-                | "option_unwrap_or_default"
-                | "result_unwrap_or_default"
-        ))
-    );
     f.blocks.is_empty()
         || f.lifted == Some(LiftedKind::FunctionItem)
         || f.signature.params.iter().any(|p| p.local)
-        || (!unwrap
+        || (!combinator(f)
             && !control(f)
             && (name.starts_with("<prelude>::")
                 || name.starts_with("std::")
@@ -774,7 +826,7 @@ fn simplify_closures(f: &mut Function, known: &Known, p: &Program<Function>) {
     }
 }
 
-fn cyclic_blocks(f: &Function) -> Vec<bool> {
+pub(super) fn cyclic_blocks(f: &Function) -> Vec<bool> {
     let successors: Vec<Vec<usize>> = f
         .blocks
         .iter()
@@ -790,8 +842,8 @@ fn cyclic_blocks(f: &Function) -> Vec<bool> {
 
 pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
     let (post, recursive) = order(p);
-    // The standard library comes first in the order. Its own budget leaves
-    // that of the program alone.
+    // The standard library and the prelude come first in the order. Their own
+    // budget leaves that of the program alone.
     let mut budgets = [MODULE; 2];
     let mut changed = false;
     let mut costs: Vec<_> = p
@@ -809,7 +861,8 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
     for caller in post {
         let original = &p.functions[caller];
         let library = original.signature.item.name.starts_with("std.");
-        let remaining = &mut budgets[usize::from(library)];
+        let shared = library || original.prelude_item().is_some();
+        let remaining = &mut budgets[usize::from(shared)];
         if *remaining == 0
             || reserved(p, original)
             || !original.blocks.iter().any(|b| {

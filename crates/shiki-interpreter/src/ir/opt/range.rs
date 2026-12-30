@@ -15,8 +15,16 @@
 //!   point it dominates. A trap can leave a block before its last
 //!   instruction, so the fact starts after the instruction and never reaches
 //!   the handler of the same block.
+//! - A block that only one arm of a comparison enters knows its outcome
+//!   (#1148). This narrows a read below it, never the state of the value, so a
+//!   widened loop counter is still bounded inside the loop.
+use super::cse::{Dominance, order};
 use super::*;
-use crate::ir::{IrTy, Literal, core::Function, intrinsic::Intrinsic, split_dominators_with};
+use crate::ir::{
+    IrTy, Literal,
+    core::{Compare, Function},
+    intrinsic::Intrinsic,
+};
 use std::collections::BTreeSet;
 
 /// Growth steps of one loop parameter before its moving bound is dropped.
@@ -25,16 +33,19 @@ const WIDEN: u8 = 3;
 const SWEEPS: usize = 8;
 /// Accesses remembered per sequence and index, none dominating another.
 const SITES: usize = 32;
+/// Comparisons remembered per value.
+const GUARDS: usize = 32;
 
 /// Results of instructions whose check never fires.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct RangeFacts {
     /// `Index`, `Update` and `StrByte` after an access of a sequence with the
-    /// same length at the same index.
+    /// same length at the same index. `Index` and `Update` whose index lies
+    /// inside an array of known length, or is a remainder by its length.
     pub in_bounds: BTreeSet<ValueId>,
-    /// `CheckedAdd`, `CheckedSub` and `CheckedMul` whose whole mathematical
-    /// result interval fits `i64`. What later reads the result (a mask, for
-    /// example) proves nothing about it.
+    /// Checked arithmetic whose whole mathematical result interval fits `i64`.
+    /// What later reads the result (a mask, for example) proves nothing about
+    /// it. A division is a member only if its divisor cannot be zero either.
     pub no_overflow: BTreeSet<ValueId>,
 }
 
@@ -95,6 +106,7 @@ fn exact(op: &Op, x: Interval, y: Interval) -> (i128, i128) {
     match op {
         Op::CheckedAdd(..) => (a + c, b + d),
         Op::CheckedSub(..) => (a - d, b - c),
+        Op::CheckedNeg(_) => (-b, -a),
         _ => {
             let ends = [a * c, a * d, b * c, b * d];
             (*ends.iter().min().unwrap(), *ends.iter().max().unwrap())
@@ -114,6 +126,80 @@ fn clamp((lo, hi): (i128, i128)) -> Option<Interval> {
         lo: lo as i64,
         hi: hi as i64,
     })
+}
+
+/// The exact quotients by the nonzero part of `y`, or None if there is none.
+/// Truncation is monotone in each operand while the divisor keeps its sign.
+fn quotient(x: Interval, y: Interval) -> Option<(i128, i128)> {
+    let parts = [(y.lo, y.hi.min(-1)), (y.lo.max(1), y.hi)];
+    let ends: Vec<i128> = parts
+        .into_iter()
+        .filter(|(lo, hi)| lo <= hi)
+        .flat_map(|(lo, hi)| [(x.lo, lo), (x.lo, hi), (x.hi, lo), (x.hi, hi)])
+        .map(|(x, y)| i128::from(x) / i128::from(y))
+        .collect();
+    Some((*ends.iter().min()?, *ends.iter().max()?))
+}
+
+/// A remainder has the sign of the dividend, and is smaller than the divisor.
+fn remainder(x: Interval, y: Interval) -> Option<Interval> {
+    let most = i128::from(y.lo).abs().max(i128::from(y.hi).abs()) - 1;
+    let ends = (
+        i128::from(x.lo.min(0)).max(-most),
+        i128::from(x.hi.max(0)).min(most),
+    );
+    (most >= 0).then(|| clamp(ends)).flatten()
+}
+
+/// Whether neither check of `x / y` and `x % y` fires.
+fn divides(x: Interval, y: Interval) -> bool {
+    let has = |n: i64| y.lo <= n && n <= y.hi;
+    !has(0) && (x.lo > i64::MIN || !has(-1))
+}
+
+/// The comparison of the exchanged operands.
+fn flip(op: Compare) -> Compare {
+    match op {
+        Compare::Lt => Compare::Gt,
+        Compare::Le => Compare::Ge,
+        Compare::Gt => Compare::Lt,
+        Compare::Ge => Compare::Le,
+        op => op,
+    }
+}
+
+fn negate(op: Compare) -> Compare {
+    match op {
+        Compare::Eq => Compare::Ne,
+        Compare::Ne => Compare::Eq,
+        Compare::Lt => Compare::Ge,
+        Compare::Le => Compare::Gt,
+        Compare::Gt => Compare::Le,
+        Compare::Ge => Compare::Lt,
+    }
+}
+
+/// The part of `x` where `x op y` holds for some `y`. Grows with both.
+fn narrowed(x: Interval, op: Compare, y: Interval) -> Option<Interval> {
+    let (mut lo, mut hi) = (x.lo, x.hi);
+    match op {
+        Compare::Eq => return x.meet(y),
+        Compare::Ne => {
+            if let Some(n) = y.exactly() {
+                if lo == n {
+                    lo = lo.checked_add(1)?;
+                }
+                if hi == n {
+                    hi = hi.checked_sub(1)?;
+                }
+            }
+        }
+        Compare::Lt => hi = hi.min(y.hi.checked_sub(1)?),
+        Compare::Le => hi = hi.min(y.hi),
+        Compare::Gt => lo = lo.max(y.lo.checked_add(1)?),
+        Compare::Ge => lo = lo.max(y.lo),
+    }
+    (lo <= hi).then_some(Interval { lo, hi })
 }
 
 fn shift(op: Intrinsic, x: Interval, count: Interval) -> Interval {
@@ -149,71 +235,72 @@ fn mask(x: Interval, y: Interval) -> Interval {
     }
 }
 
-/// Dominance over the split graph of the verifier: block `b` is node `2b`
-/// before its first and node `2b + 1` after its last instruction. The handler
-/// edge leaves the first one.
-struct Dominance {
-    span: Vec<Option<(usize, usize)>>,
+/// `value op other` on entry to `block`.
+struct Guard {
+    block: usize,
+    op: Compare,
+    other: ValueId,
 }
 
-impl Dominance {
-    fn new(f: &Function) -> Self {
-        let idom = split_dominators_with(&f.blocks, &[]);
-        let mut children = vec![Vec::new(); idom.len()];
-        for (n, parent) in idom.iter().enumerate().skip(1) {
-            if let Some(parent) = parent {
-                children[*parent].push(n);
+/// Comparisons of two `Int` values by the class of the left one. A block
+/// counts only if one arm of the branch is its single entry.
+fn guards(f: &Function, order: &[usize], rep: &[ValueId]) -> BTreeMap<ValueId, Vec<Guard>> {
+    let mut entries = vec![0usize; f.blocks.len()];
+    let mut ints = vec![false; rep.len()];
+    let mut tests = BTreeMap::new();
+    for &b in order {
+        let block = &f.blocks[b];
+        for d in &block.params {
+            ints[d.id.0] = d.ty == IrTy::Int;
+        }
+        for i in &block.instructions {
+            ints[i.result.id.0] = i.result.ty == IrTy::Int;
+            if let Op::Compare(..) | Op::Not(_) = i.op {
+                tests.insert(i.result.id, &i.op);
             }
         }
-        let mut span = vec![None; idom.len()];
-        let mut clock = 0;
-        let mut stack = vec![(0, false)];
-        while let Some((n, done)) = stack.pop() {
-            if done {
-                span[n] = span[n].map(|(start, _)| (start, clock));
+        for t in dce::block_successors(block) {
+            entries[t.0] += 1;
+        }
+    }
+    let mut out: BTreeMap<ValueId, Vec<Guard>> = BTreeMap::new();
+    for &b in order {
+        let Exit::Branch {
+            condition,
+            then_,
+            else_,
+        } = &f.blocks[b].terminator.as_ref().unwrap().kind
+        else {
+            continue;
+        };
+        if then_.target == else_.target {
+            continue;
+        }
+        for (edge, mut holds) in [(then_, true), (else_, false)] {
+            let block = edge.target.0;
+            if block == 0 || entries[block] != 1 {
                 continue;
             }
-            clock += 1;
-            span[n] = Some((clock, clock));
-            stack.push((n, true));
-            stack.extend(children[n].iter().map(|&c| (c, false)));
-        }
-        Self { span }
-    }
-
-    /// Whether instruction `from` has completed on every path to the point
-    /// before instruction `to`.
-    fn after(&self, from: (usize, usize), to: (usize, usize)) -> bool {
-        if from.0 == to.0 {
-            return from.1 < to.1;
-        }
-        match (self.span[2 * from.0 + 1], self.span[2 * to.0]) {
-            (Some((start, end)), Some((at, _))) => start <= at && at <= end,
-            _ => false,
-        }
-    }
-}
-
-/// Reachable blocks, dominators first. Handler edges count.
-fn order(f: &Function) -> Vec<usize> {
-    let mut out = Vec::with_capacity(f.blocks.len());
-    let mut seen = vec![false; f.blocks.len()];
-    seen[0] = true;
-    let mut stack = vec![(0, dce::block_successors(&f.blocks[0]))];
-    while let Some((b, next)) = stack.last_mut() {
-        match next.pop() {
-            Some(t) if !seen[t.0] => {
-                seen[t.0] = true;
-                stack.push((t.0, dce::block_successors(&f.blocks[t.0])));
+            let mut test = tests.get(condition);
+            while let Some(Op::Not(v)) = test {
+                holds = !holds;
+                test = tests.get(v);
             }
-            Some(_) => {}
-            None => {
-                out.push(*b);
-                stack.pop();
+            let Some(&&Op::Compare(op, x, y)) = test else {
+                continue;
+            };
+            if !ints[x.0] || !ints[y.0] {
+                continue;
+            }
+            let op = if holds { op } else { negate(op) };
+            for (v, op, other) in [(x, op, y), (y, flip(op), x)] {
+                let list = out.entry(rep[v.0]).or_default();
+                if list.len() < GUARDS {
+                    list.push(Guard { block, op, other });
+                }
             }
         }
     }
-    out.reverse();
     out
 }
 
@@ -311,6 +398,7 @@ struct Ranges<'a> {
     dom: Dominance,
     rep: Vec<ValueId>,
     indices: Sites<ValueId>,
+    guards: BTreeMap<ValueId, Vec<Guard>>,
     /// None is Bottom.
     state: Vec<Option<Interval>>,
 }
@@ -318,12 +406,17 @@ struct Ranges<'a> {
 impl Ranges<'_> {
     /// The interval of `v` before instruction `at`.
     fn read(&self, v: ValueId, at: (usize, usize)) -> Option<Interval> {
-        let x = self.state[v.0]?;
-        if covered(&self.indices, &self.dom, &self.rep[v.0], at) {
-            x.meet(INDEX)
-        } else {
-            Some(x)
+        let mut x = self.state[v.0]?;
+        let rep = self.rep[v.0];
+        if covered(&self.indices, &self.dom, &rep, at) {
+            x = x.meet(INDEX)?;
         }
+        for g in self.guards.get(&rep).into_iter().flatten() {
+            if self.dom.entered(g.block, at.0) {
+                x = narrowed(x, g.op, self.state[g.other.0]?)?;
+            }
+        }
+        Some(x)
     }
 
     fn transfer(&self, op: &Op, at: (usize, usize)) -> Option<Interval> {
@@ -334,6 +427,11 @@ impl Ranges<'_> {
             Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) => {
                 return clamp(exact(op, self.read(*x, at)?, self.read(*y, at)?));
             }
+            Op::CheckedNeg(x) => return clamp(exact(op, self.read(*x, at)?, LENGTH)),
+            Op::CheckedDiv(x, y) => {
+                return clamp(quotient(self.read(*x, at)?, self.read(*y, at)?)?);
+            }
+            Op::CheckedRem(x, y) => return remainder(self.read(*x, at)?, self.read(*y, at)?),
             Op::Intrinsic(StrByte, _) => Interval { lo: 0, hi: 255 },
             Op::Intrinsic(kind @ (IntBitAnd | IntBitOr | IntBitXor | IntShl | IntShr), args) => {
                 let (x, y) = (self.read(args[0], at)?, self.read(args[1], at)?);
@@ -366,6 +464,23 @@ impl Ranges<'_> {
                 visit_op_values(&i.op, &mut add);
             }
             visit_exit_values(&f.blocks[b].terminator.as_ref().unwrap().kind, &mut add);
+        }
+        // A guard reads the state of its other operand wherever the value is
+        // read.
+        let mut readers: BTreeMap<ValueId, BTreeSet<usize>> = BTreeMap::new();
+        for (v, blocks) in users.iter().enumerate() {
+            if self.guards.contains_key(&self.rep[v]) {
+                readers.entry(self.rep[v]).or_default().extend(blocks);
+            }
+        }
+        for (rep, list) in &self.guards {
+            for g in list {
+                users[g.other.0].extend(readers.get(rep).into_iter().flatten());
+            }
+        }
+        for blocks in &mut users {
+            blocks.sort_unstable();
+            blocks.dedup();
         }
         for d in &f.blocks[0].params {
             self.state[d.id.0] = Some(TOP);
@@ -440,7 +555,12 @@ pub fn analyze(f: &Function) -> RangeFacts {
     let checked = |op: &Op| {
         matches!(
             op,
-            Op::CheckedAdd(..) | Op::CheckedSub(..) | Op::CheckedMul(..)
+            Op::CheckedAdd(..)
+                | Op::CheckedSub(..)
+                | Op::CheckedMul(..)
+                | Op::CheckedDiv(..)
+                | Op::CheckedRem(..)
+                | Op::CheckedNeg(_)
         )
     };
     let ops = || f.blocks.iter().flat_map(|b| &b.instructions);
@@ -480,21 +600,47 @@ pub fn analyze(f: &Function) -> RangeFacts {
     if !ops().any(|i| checked(&i.op)) {
         return facts;
     }
+    let guards = guards(f, &order, &rep);
     let mut ranges = Ranges {
         f,
         dom,
         rep,
         indices,
+        guards,
         state: vec![None; count],
     };
     ranges.solve(&order);
+    let defs: BTreeMap<_, _> = ops().map(|i| (i.result.id, &i.op)).collect();
     for &b in &order {
         for (at, i) in f.blocks[b].instructions.iter().enumerate() {
-            if let Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) = i.op
-                && let (Some(x), Some(y)) = (ranges.read(x, (b, at)), ranges.read(y, (b, at)))
-                && fits(exact(&i.op, x, y))
-            {
-                facts.no_overflow.insert(i.result.id);
+            let read = |v: ValueId| ranges.read(v, (b, at));
+            let id = i.result.id;
+            let safe = match i.op {
+                Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) => {
+                    matches!((read(x), read(y)), (Some(x), Some(y)) if fits(exact(&i.op, x, y)))
+                }
+                Op::CheckedNeg(x) => read(x).is_some_and(|x| x.lo > i64::MIN),
+                Op::CheckedDiv(x, y) | Op::CheckedRem(x, y) => {
+                    matches!((read(x), read(y)), (Some(x), Some(y)) if divides(x, y))
+                }
+                _ => false,
+            };
+            if safe {
+                facts.no_overflow.insert(id);
+            }
+            let Some((a, k, false)) = access(&i.op) else {
+                continue;
+            };
+            let Some(index) = read(k).filter(|k| k.lo >= 0) else {
+                continue;
+            };
+            let a = ranges.rep[a.0];
+            let known = matches!(defs.get(&a), Some(Op::Array(xs)) if index.hi < xs.len() as i64);
+            // `k` exists, so the length was not zero.
+            let wrapped = matches!(defs.get(&ranges.rep[k.0]), Some(Op::CheckedRem(_, n))
+                if matches!(defs.get(&ranges.rep[n.0]), Some(Op::Length(s)) if ranges.rep[s.0] == a));
+            if known || wrapped {
+                facts.in_bounds.insert(id);
             }
         }
     }
@@ -549,7 +695,36 @@ mod tests {
                 assert_eq!(shift(Intrinsic::IntShl, x, count), TOP);
                 assert_eq!(shift(Intrinsic::IntShr, x, count), TOP);
             }
+            assert_eq!(fits(exact(&Op::CheckedNeg(id), x, LENGTH)), x.lo > i64::MIN);
             for &y in &intervals {
+                for a in inside(x) {
+                    for b in inside(y) {
+                        // The checks of both operations fail for the same operands.
+                        assert!(!divides(x, y) || a.checked_div(b).is_some());
+                        if let Some(n) = a.checked_div(b) {
+                            assert!(has(clamp(quotient(x, y).unwrap()).unwrap(), n));
+                        }
+                        if let Some(n) = a.checked_rem(b) {
+                            assert!(has(remainder(x, y).unwrap(), n));
+                        }
+                        for (op, holds) in [
+                            (Compare::Eq, a == b),
+                            (Compare::Ne, a != b),
+                            (Compare::Lt, a < b),
+                            (Compare::Le, a <= b),
+                            (Compare::Gt, a > b),
+                            (Compare::Ge, a >= b),
+                        ] {
+                            let (op, back) = if holds {
+                                (op, flip(op))
+                            } else {
+                                (negate(op), flip(negate(op)))
+                            };
+                            assert!(has(narrowed(x, op, y).unwrap(), a));
+                            assert!(has(narrowed(y, back, x).unwrap(), b));
+                        }
+                    }
+                }
                 let ops: [(Op, Eval); 3] = [
                     (Op::CheckedAdd(id, id), i64::checked_add),
                     (Op::CheckedSub(id, id), i64::checked_sub),

@@ -181,7 +181,7 @@ fn main() effects { Console } { println(work(3)) }
 "#;
     let run = compare(src, |p| {
         let work = named(p, "work");
-        assert_eq!(calls(work), 0);
+        assert_eq!(calls(work), 0, "{}", ir::dump_core(p));
         for i in work.blocks.iter().flat_map(|b| &b.instructions) {
             assert!(
                 !matches!(
@@ -649,7 +649,7 @@ fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Fu
     p
 }
 
-/// ADR 0471: a name keeps its calls only if the code generator reads it.
+/// ADR 0471 and 0472: a name keeps its calls only if the code generator reads it.
 #[test]
 fn standard_library_functions_expand_unless_their_name_selects_a_lowering() {
     let src = "fn checked(x: Int) -> Result[Int, String] {
@@ -666,7 +666,8 @@ fn main() effects { Console } { println(total(4)) }
         ("std.numpy::checked", 0),
         ("std.bench::black_box", 1),
         ("std.ffi::checked", 1),
-        ("<prelude>::checked", 1),
+        ("<prelude>::checked", 0),
+        ("<prelude>::array_map", 1),
     ] {
         let p = renamed(src, |f| match f {
             "checked" => Some(name.into()),
@@ -711,4 +712,64 @@ fn the_standard_library_leaves_the_budget_of_the_program_alone() {
         calls(named(&p, "later"))
     };
     assert_eq!((later(false), later(true)), (2, 0));
+}
+
+/// Issue #1140: the prelude's scalar functions and tag matches leave neither
+/// a call nor an aggregate in the loop of their caller. The seed frontend has
+/// no builtin methods, so the test gives its own copies the names.
+#[test]
+fn small_prelude_matches_expand_without_aggregates() {
+    let src = "enum Wg { WgOk(Int), WgFail(String) }
+fn overflowed() -> Wg { WgFail(\"SHK-R001 integer overflow\") }
+fn int_checked_neg(n: Int) -> Option[Int] { if n == Int.MIN { None } else { Some(0 - n) } }
+fn int_checked_abs(n: Int) -> Option[Int] { if n < 0 { int_checked_neg(n) } else { Some(n) } }
+fn checked(o: Option[Int]) -> Wg { match o { Some(n) => WgOk(n), None => overflowed() } }
+fn int_abs_checked(n: Int) -> Wg { checked(int_checked_abs(n)) }
+fn int_min(a: Int, b: Int) -> Int { if b < a { b } else { a } }
+fn option_map(o: Option[Int], f: fn(Int) -> Int) -> Option[Int] { match o { Some(x) => Some(f(x)), None => None } }
+fn option_unwrap_or(o: Option[Int], d: Int) -> Int { match o { Some(x) => x, None => d } }
+fn abs(n: Int) -> Int { match int_abs_checked(n) { WgOk(x) => x, WgFail(_) => { assert false; 0 } } }
+fn work(n: Int, low: Int) -> Int {
+  let mut s = 0
+  for i in 0..<n { s += int_min(abs(i * low), 5) }
+  s
+}
+fn maps(n: Int) -> Int {
+  let mut s = 0
+  for i in 0..<n {
+    let o = if i > 1 { Some(i) } else { None }
+    s += option_unwrap_or(option_map(o, fn(x: Int) { x * 2 }), 1)
+  }
+  s
+}
+fn main() effects { Console } { println(work(4, -2) + maps(4)); println(work(2, Int.MIN)) }
+";
+    let p = renamed(src, |f| {
+        ["int_", "option_", "checked", "overflowed"]
+            .iter()
+            .any(|prefix| f.starts_with(prefix))
+            .then(|| format!("<prelude>::{f}"))
+    });
+    for (name, boxed) in [("work", 0), ("maps", 2)] {
+        let f = named(&p, name);
+        assert_eq!(calls(f), 0, "{}", ir::dump_core(&p));
+        let aggregates = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i.op, Op::Variant(..) | Op::Record(_) | Op::Closure(..)))
+            .count();
+        // The caller joins its own two tags before the first match.
+        assert_eq!(aggregates, boxed, "{}", ir::dump_core(&p));
+    }
+    // The names never change a result, or where the overflow is reported.
+    let run = compare(src, |_| {});
+    assert_eq!(run.output, b"23\n");
+    assert_eq!(run.result.unwrap_err().code, "SHK-R003");
+    // Kernels and probes that the emitter finds by name keep their calls.
+    let p = renamed(
+        "fn array_len(n: Int) -> Int { n } fn f(n: Int) -> Int { array_len(n) }",
+        |f| (f == "array_len").then(|| "<prelude>::array_len".into()),
+    );
+    assert_eq!(calls(named(&p, "f")), 1);
 }

@@ -14,11 +14,20 @@
 //!   cleanup bodies are analyzed and folded soundly.
 //! - `Exit::Branch` with a known `Literal::Bool(b)` condition simplifies
 //!   in-place to `Exit::Jump` on the selected edge while preserving the
-//!   terminator's `Span`.
+//!   terminator's `Span`. `Exit::Switch` on a variant built in this function
+//!   becomes a jump to its case, with the payload as explicit arguments.
+//! - Floating-point results fold only when they are finite (#1148). A NaN has
+//!   no portable payload, and an overflow is an event of the AD tape.
 use crate::ir::{
     FieldId, IrTy, Literal, Program, ValueId, VariantId,
     core::{self, BasicBlock, Compare, Edge, Exit, Op},
+    intrinsic::Intrinsic,
 };
+use std::collections::BTreeMap;
+
+/// Bytes of a text that two constant texts may become (#1148). Longer results
+/// would trade a short concatenation for data in every copy of the function.
+const TEXT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lattice {
@@ -42,7 +51,7 @@ fn meet(a: Lattice, b: Lattice) -> Lattice {
 enum DefShape {
     None,
     Record(Vec<(FieldId, ValueId)>),
-    Variant(VariantId),
+    Variant(VariantId, Vec<ValueId>),
     ArrayLen(usize),
     Text { char_len: usize, byte_len: usize },
     Environment(Vec<ValueId>),
@@ -91,7 +100,7 @@ pub(super) fn fold_with_args(
             let slot = inst.result.id.0;
             shapes[slot] = match &inst.op {
                 Op::Record(fields) => DefShape::Record(fields.clone()),
-                Op::Variant(variant, _) => DefShape::Variant(*variant),
+                Op::Variant(variant, fields) => DefShape::Variant(*variant, fields.clone()),
                 Op::Array(elems) => DefShape::ArrayLen(elems.len()),
                 Op::Text(text) => DefShape::Text {
                     char_len: text.chars().count(),
@@ -128,16 +137,7 @@ pub(super) fn fold_with_args(
                 progress = true;
             }
             for inst in &block.instructions {
-                // Source shift guards test (count & -64) == 0. Only the
-                // call-site specializer needs this extra transfer function.
-                let next = match &inst.op {
-                    Op::Intrinsic(crate::ir::intrinsic::Intrinsic::IntBitAnd, xs)
-                        if !args.is_empty() =>
-                    {
-                        eval_int_binop(&state, xs[0], xs[1], |x, y| Some(x & y))
-                    }
-                    op => eval_op(op, &state, &shapes),
-                };
+                let next = eval_op(&inst.op, &state, &shapes);
                 let slot = inst.result.id.0;
                 let merged = meet(state[slot], next);
                 if merged != state[slot] {
@@ -204,6 +204,16 @@ pub(super) fn fold_with_args(
                         );
                     }
                 },
+                exit @ Exit::Switch { .. } if let Some(edge) = selected(exit, &shapes) => {
+                    propagate_edge(
+                        &edge,
+                        false,
+                        &function.blocks,
+                        &mut reachable,
+                        &mut state,
+                        &mut progress,
+                    );
+                }
                 Exit::Switch {
                     value: _,
                     cases,
@@ -254,6 +264,17 @@ pub(super) fn fold_with_args(
             }
         }
     }
+    let mut texts: BTreeMap<ValueId, String> = BTreeMap::new();
+    let mut aliases: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let nots: BTreeMap<ValueId, ValueId> = function
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i.op {
+            Op::Not(v) => Some((i.result.id, v)),
+            _ => None,
+        })
+        .collect();
     for (bi, block) in function.blocks.iter_mut().enumerate() {
         if !reachable[bi] {
             continue;
@@ -262,10 +283,37 @@ pub(super) fn fold_with_args(
             if assertions.contains(&inst.result.id) || matches!(inst.op, Op::Literal(_)) {
                 continue;
             }
+            match &inst.op {
+                Op::Text(text) if text.len() <= TEXT => {
+                    texts.insert(inst.result.id, text.clone());
+                    continue;
+                }
+                Op::Concat(a, b) => {
+                    if let (Some(a), Some(b)) = (texts.get(a), texts.get(b))
+                        && a.len() + b.len() <= TEXT
+                    {
+                        let text = format!("{a}{b}");
+                        texts.insert(inst.result.id, text.clone());
+                        inst.op = Op::Text(text);
+                        changed = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if let Lattice::Const(lit) = value_state(&state, inst.result.id)
                 && literal_matches_ty(lit, &inst.result.ty)
             {
                 inst.op = Op::Literal(lit);
+                changed = true;
+            } else if let Some(v) = identity(&inst.op, &state, &nots) {
+                // The check of the original operation never fires. Leave a
+                // literal without uses, so every value keeps its number.
+                aliases.insert(inst.result.id, v);
+                inst.op = Op::Literal(match inst.result.ty {
+                    IrTy::Bool => Literal::Bool(false),
+                    _ => Literal::Int(0),
+                });
                 changed = true;
             }
         }
@@ -285,6 +333,32 @@ pub(super) fn fold_with_args(
             };
             term.kind = Exit::Jump(chosen);
             changed = true;
+        }
+        if let Some(term) = &mut block.terminator
+            && let Some(edge) = selected(&term.kind, &shapes)
+        {
+            term.kind = Exit::Jump(edge);
+            changed = true;
+        }
+    }
+    if !aliases.is_empty() {
+        // An operand is defined before the result on every path that reaches
+        // it, so a chain of aliases ends.
+        let resolve = |v: &mut ValueId| {
+            while let Some(&next) = aliases.get(v) {
+                *v = next;
+            }
+        };
+        for (block, live) in function.blocks.iter_mut().zip(&reachable) {
+            if !live {
+                continue;
+            }
+            for inst in &mut block.instructions {
+                super::visit_op_values_mut(&mut inst.op, resolve);
+            }
+            if let Some(term) = &mut block.terminator {
+                super::visit_exit_values_mut(&mut term.kind, resolve);
+            }
         }
     }
     if changed && stranded(function) {
@@ -311,6 +385,128 @@ fn stranded(function: &core::Function) -> bool {
             .any(|(b, live)| !live && resumes(b))
 }
 
+/// The edge that a switch on a variant of this function takes. Its payload
+/// precedes the explicit arguments of a case, and a default takes none.
+fn selected(exit: &Exit, shapes: &[DefShape]) -> Option<Edge> {
+    let Exit::Switch {
+        value,
+        cases,
+        default,
+    } = exit
+    else {
+        return None;
+    };
+    let DefShape::Variant(tag, fields) = shapes.get(value.0)? else {
+        return None;
+    };
+    (default.is_some() || cases.iter().any(|c| c.variant == *tag))
+        .then(|| super::sroa::selected_edge(*tag, fields, cases, default))
+}
+
+/// The operand that an operation always returns, without any trap.
+fn identity(op: &Op, state: &[Lattice], nots: &BTreeMap<ValueId, ValueId>) -> Option<ValueId> {
+    let is = |v: &ValueId, n: i64| value_state(state, *v) == Lattice::Const(Literal::Int(n));
+    let both = |x: &ValueId, y: &ValueId, n: i64| {
+        if is(y, n) {
+            Some(*x)
+        } else {
+            is(x, n).then_some(*y)
+        }
+    };
+    match op {
+        Op::CheckedAdd(x, y) => both(x, y, 0),
+        Op::CheckedMul(x, y) => both(x, y, 1),
+        Op::CheckedSub(x, y) => is(y, 0).then_some(*x),
+        Op::CheckedDiv(x, y) => is(y, 1).then_some(*x),
+        Op::Not(x) => nots.get(x).copied(),
+        Op::Intrinsic(i, xs) => match i {
+            Intrinsic::IntBitOr | Intrinsic::IntBitXor => both(&xs[0], &xs[1], 0),
+            Intrinsic::IntBitAnd => both(&xs[0], &xs[1], -1),
+            Intrinsic::IntShl | Intrinsic::IntShr => is(&xs[1], 0).then_some(xs[0]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A primitive of known operands, and `x & 0`.
+fn eval_intrinsic(i: Intrinsic, xs: &[ValueId], state: &[Lattice]) -> Lattice {
+    use Intrinsic::*;
+    let float = |x: f64| {
+        if x.is_finite() {
+            Lattice::Const(Literal::F64(x.to_bits()))
+        } else {
+            Lattice::Bottom
+        }
+    };
+    let bit = |b: bool| Lattice::Const(Literal::Bool(b));
+    match (i, xs) {
+        (IntBitAnd, &[x, y]) => absorb(state, x, y, |x, y| Some(x & y)),
+        (IntBitOr, &[x, y]) => eval_int_binop(state, x, y, |x, y| Some(x | y)),
+        (IntBitXor, &[x, y]) => eval_int_binop(state, x, y, |x, y| Some(x ^ y)),
+        // The callers guard the count. Other counts have no meaning in Core.
+        (IntShl, &[x, y]) => eval_int_binop(state, x, y, |x, y| {
+            (0..64).contains(&y).then(|| x.wrapping_shl(y as u32))
+        }),
+        (IntShr, &[x, y]) => eval_int_binop(state, x, y, |x, y| {
+            (0..64).contains(&y).then(|| x.wrapping_shr(y as u32))
+        }),
+        (F64Add | F64Sub | F64Mul | F64Div, &[x, y]) => {
+            match (value_state(state, x), value_state(state, y)) {
+                (Lattice::Const(Literal::F64(x)), Lattice::Const(Literal::F64(y))) => {
+                    let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+                    float(match i {
+                        F64Add => x + y,
+                        F64Sub => x - y,
+                        F64Mul => x * y,
+                        _ => x / y,
+                    })
+                }
+                (Lattice::Top, Lattice::Top | Lattice::Const(_))
+                | (Lattice::Const(_), Lattice::Top) => Lattice::Top,
+                _ => Lattice::Bottom,
+            }
+        }
+        (
+            F64Neg | F64ToF32 | F64IsNan | F64IsFinite | F64IsInfinite | IntToF64 | CharCode,
+            &[x],
+        ) => match (i, value_state(state, x)) {
+            (_, Lattice::Top) => Lattice::Top,
+            (IntToF64, Lattice::Const(Literal::Int(n))) => float(n as f64),
+            (CharCode, Lattice::Const(Literal::Char(c))) => {
+                Lattice::Const(Literal::Int(i64::from(u32::from(c))))
+            }
+            (_, Lattice::Const(Literal::F64(x))) => {
+                let x = f64::from_bits(x);
+                match i {
+                    F64Neg => float(-x),
+                    F64ToF32 => float(f64::from(x as f32)),
+                    F64IsNan => bit(x.is_nan()),
+                    F64IsFinite => bit(x.is_finite()),
+                    F64IsInfinite => bit(x.is_infinite()),
+                    _ => Lattice::Bottom,
+                }
+            }
+            _ => Lattice::Bottom,
+        },
+        _ => Lattice::Bottom,
+    }
+}
+
+/// `x * 0` and `x & 0` are 0 for every `Int`, and neither can trap.
+fn absorb(
+    state: &[Lattice],
+    lhs: ValueId,
+    rhs: ValueId,
+    op: impl FnOnce(i64, i64) -> Option<i64>,
+) -> Lattice {
+    let zero = Lattice::Const(Literal::Int(0));
+    if value_state(state, lhs) == zero || value_state(state, rhs) == zero {
+        return zero;
+    }
+    eval_int_binop(state, lhs, rhs, op)
+}
+
 fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {
     match op {
         Op::Literal(lit) => Lattice::Const(*lit),
@@ -318,7 +514,7 @@ fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {
         // so it traps at its original Span only if control flow reaches it.
         Op::CheckedAdd(lhs, rhs) => eval_int_binop(state, *lhs, *rhs, i64::checked_add),
         Op::CheckedSub(lhs, rhs) => eval_int_binop(state, *lhs, *rhs, i64::checked_sub),
-        Op::CheckedMul(lhs, rhs) => eval_int_binop(state, *lhs, *rhs, i64::checked_mul),
+        Op::CheckedMul(lhs, rhs) => absorb(state, *lhs, *rhs, i64::checked_mul),
         Op::CheckedDiv(lhs, rhs) => eval_int_binop(state, *lhs, *rhs, |a, b| {
             if b != 0 { a.checked_div(b) } else { None }
         }),
@@ -346,7 +542,7 @@ fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {
             _ => Lattice::Bottom,
         },
         Op::IsVariant(value, variant) => match shapes.get(value.0) {
-            Some(DefShape::Variant(known)) => Lattice::Const(Literal::Bool(known == variant)),
+            Some(DefShape::Variant(known, _)) => Lattice::Const(Literal::Bool(known == variant)),
             _ => Lattice::Bottom,
         },
         Op::Length(value) => match shapes.get(value.0) {
@@ -369,8 +565,8 @@ fn eval_op(op: &Op, state: &[Lattice], shapes: &[DefShape]) -> Lattice {
                 .map_or(Lattice::Bottom, |&val| value_state(state, val)),
             _ => Lattice::Bottom,
         },
+        Op::Intrinsic(i, xs) => eval_intrinsic(*i, xs, state),
         Op::Call { .. }
-        | Op::Intrinsic(..)
         | Op::Handle(..)
         | Op::HandleGroup(..)
         | Op::Perform(..)
@@ -410,17 +606,7 @@ fn eval_int_binop(
 
 fn eval_compare(state: &[Lattice], cmp: Compare, lhs: ValueId, rhs: ValueId) -> Lattice {
     match (value_state(state, lhs), value_state(state, rhs)) {
-        (Lattice::Const(Literal::Int(a)), Lattice::Const(Literal::Int(b))) => {
-            let res = match cmp {
-                Compare::Eq => a == b,
-                Compare::Ne => a != b,
-                Compare::Lt => a < b,
-                Compare::Le => a <= b,
-                Compare::Gt => a > b,
-                Compare::Ge => a >= b,
-            };
-            Lattice::Const(Literal::Bool(res))
-        }
+        (Lattice::Const(Literal::Int(a)), Lattice::Const(Literal::Int(b))) => compared(cmp, &a, &b),
         (Lattice::Const(Literal::Bool(a)), Lattice::Const(Literal::Bool(b))) => match cmp {
             Compare::Eq => Lattice::Const(Literal::Bool(a == b)),
             Compare::Ne => Lattice::Const(Literal::Bool(a != b)),
@@ -431,10 +617,28 @@ fn eval_compare(state: &[Lattice], cmp: Compare, lhs: ValueId, rhs: ValueId) -> 
             Compare::Ne => Lattice::Const(Literal::Bool(false)),
             _ => Lattice::Bottom,
         },
+        // IEEE 754: a NaN is unordered and unequal, and both zeros are equal.
+        (Lattice::Const(Literal::F64(a)), Lattice::Const(Literal::F64(b))) => {
+            compared(cmp, &f64::from_bits(a), &f64::from_bits(b))
+        }
+        (Lattice::Const(Literal::Char(a)), Lattice::Const(Literal::Char(b))) => {
+            compared(cmp, &a, &b)
+        }
         (Lattice::Bottom, _) | (_, Lattice::Bottom) => Lattice::Bottom,
         (Lattice::Const(_), Lattice::Const(_)) => Lattice::Bottom,
         _ => Lattice::Top,
     }
+}
+
+fn compared<T: PartialOrd>(cmp: Compare, a: &T, b: &T) -> Lattice {
+    Lattice::Const(Literal::Bool(match cmp {
+        Compare::Eq => a == b,
+        Compare::Ne => a != b,
+        Compare::Lt => a < b,
+        Compare::Le => a <= b,
+        Compare::Gt => a > b,
+        Compare::Ge => a >= b,
+    }))
 }
 
 fn propagate_edge(
@@ -483,7 +687,11 @@ fn value_state(state: &[Lattice], v: ValueId) -> Lattice {
 fn literal_matches_ty(lit: Literal, ty: &IrTy) -> bool {
     matches!(
         (lit, ty),
-        (Literal::Unit, IrTy::Unit) | (Literal::Int(_), IrTy::Int) | (Literal::Bool(_), IrTy::Bool)
+        (Literal::Unit, IrTy::Unit)
+            | (Literal::Int(_), IrTy::Int)
+            | (Literal::Bool(_), IrTy::Bool)
+            | (Literal::F64(_), IrTy::F64)
+            | (Literal::Char(_), IrTy::Char)
     )
 }
 

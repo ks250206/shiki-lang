@@ -8,12 +8,22 @@
 //! Only reads with a heap result merge. The source outlives the second read in
 //! any case, so the first result does not keep a child alive any longer. A
 //! repeated `Index` cannot fail where the first one succeeded.
+//!
+//! Scalars merge wherever the first operation has completed on every path to
+//! the second (#1148). The second check could never fire, so the first trap,
+//! its span and its handler stay the same.
 use super::*;
 use crate::ir::{
-    IrTy, Literal,
+    AdtId, IrTy, Literal,
     core::{Compare, Function},
+    split_dominators_with,
 };
 use std::collections::{HashMap, HashSet};
+
+/// Operations remembered per value, none dominating another.
+const SITES: usize = 32;
+/// The block, the position and the result of an operation.
+type Site = (usize, usize, ValueId);
 
 /// The identity of a deterministic operation without its operands. SSA values
 /// never change, so equal operands give an equal result.
@@ -74,9 +84,17 @@ fn heap(ty: &IrTy) -> bool {
 
 pub(super) fn run(p: &mut Program<Function>) {
     // A declaration has no blocks.
+    let cells: HashSet<_> = p
+        .adts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.item.name == "$Cell")
+        .map(|(n, _)| AdtId(n))
+        .collect();
     for f in p.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
         forward(f);
         merge(f);
+        scalars(f, &cells);
     }
 }
 
@@ -292,6 +310,163 @@ fn merge(f: &mut Function) {
     };
     for b in &mut f.blocks {
         b.instructions.retain(|i| !gone.contains(&i.result.id));
+        for i in &mut b.instructions {
+            visit_op_values_mut(&mut i.op, resolve);
+        }
+        if let Some(t) = &mut b.terminator {
+            visit_exit_values_mut(&mut t.kind, resolve);
+        }
+    }
+    compact_function(f);
+}
+
+/// Dominance over the split graph of the verifier: block `b` is node `2b`
+/// before its first and node `2b + 1` after its last instruction. The handler
+/// edge leaves the first one.
+pub(super) struct Dominance {
+    span: Vec<Option<(usize, usize)>>,
+}
+
+impl Dominance {
+    pub(super) fn new(f: &Function) -> Self {
+        let idom = split_dominators_with(&f.blocks, &[]);
+        let mut children = vec![Vec::new(); idom.len()];
+        for (n, parent) in idom.iter().enumerate().skip(1) {
+            if let Some(parent) = parent {
+                children[*parent].push(n);
+            }
+        }
+        let mut span = vec![None; idom.len()];
+        let mut clock = 0;
+        let mut stack = vec![(0, false)];
+        while let Some((n, done)) = stack.pop() {
+            if done {
+                span[n] = span[n].map(|(start, _)| (start, clock));
+                continue;
+            }
+            clock += 1;
+            span[n] = Some((clock, clock));
+            stack.push((n, true));
+            stack.extend(children[n].iter().map(|&c| (c, false)));
+        }
+        Self { span }
+    }
+
+    /// Whether instruction `from` has completed on every path to the point
+    /// before instruction `to`.
+    pub(super) fn after(&self, from: (usize, usize), to: (usize, usize)) -> bool {
+        if from.0 == to.0 {
+            return from.1 < to.1;
+        }
+        match (self.span[2 * from.0 + 1], self.span[2 * to.0]) {
+            (Some((start, end)), Some((at, _))) => start <= at && at <= end,
+            _ => false,
+        }
+    }
+
+    /// Whether every path to a point of block `to` has entered block `from`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn entered(&self, from: usize, to: usize) -> bool {
+        match (self.span[2 * from], self.span[2 * to]) {
+            (Some((start, end)), Some((at, _))) => start <= at && at <= end,
+            _ => false,
+        }
+    }
+}
+
+/// Reachable blocks, dominators first. Handler edges count.
+pub(super) fn order(f: &Function) -> Vec<usize> {
+    let mut out = Vec::with_capacity(f.blocks.len());
+    let mut seen = vec![false; f.blocks.len()];
+    seen[0] = true;
+    let mut stack = vec![(0, dce::block_successors(&f.blocks[0]))];
+    while let Some((b, next)) = stack.last_mut() {
+        match next.pop() {
+            Some(t) if !seen[t.0] => {
+                seen[t.0] = true;
+                stack.push((t.0, dce::block_successors(&f.blocks[t.0])));
+            }
+            Some(_) => {}
+            None => {
+                out.push(*b);
+                stack.pop();
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Merge repeated checked arithmetic, scalar reads and text comparisons.
+/// Other comparisons and literals are cheaper to repeat than to keep. A field
+/// of a cell can change between two reads.
+fn scalars(f: &mut Function, cells: &HashSet<AdtId>) {
+    let order = order(f);
+    let mut types: HashMap<ValueId, &IrTy> = HashMap::new();
+    for b in &f.blocks {
+        let results = b.instructions.iter().map(|i| &i.result);
+        types.extend(b.params.iter().chain(results).map(|d| (d.id, &d.ty)));
+    }
+    let candidate = |i: &Instruction| match &i.op {
+        Op::CheckedAdd(..)
+        | Op::CheckedSub(..)
+        | Op::CheckedMul(..)
+        | Op::CheckedDiv(..)
+        | Op::CheckedRem(..)
+        | Op::CheckedNeg(_)
+        | Op::Length(_)
+        | Op::ByteLength(_) => true,
+        Op::Index(..) => !heap(&i.result.ty),
+        Op::Field(v, _) => {
+            !heap(&i.result.ty) && !matches!(types[v], IrTy::Adt(id, _) if cells.contains(id))
+        }
+        Op::Compare(_, x, _) => *types[x] == IrTy::String,
+        _ => false,
+    };
+    // Literals only name their value here.
+    let mut literals: HashMap<Pure, ValueId> = HashMap::new();
+    let mut names: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut table: HashMap<(Pure, Vec<ValueId>), Vec<Site>> = HashMap::new();
+    let mut same: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut dominance = None;
+    for &b in &order {
+        for (at, i) in f.blocks[b].instructions.iter().enumerate() {
+            if let Op::Literal(_) = i.op {
+                let name = pure(&i.op).expect("a literal is pure");
+                let first = *literals.entry(name).or_insert(i.result.id);
+                names.insert(i.result.id, first);
+                continue;
+            }
+            if !candidate(i) {
+                continue;
+            }
+            let mut key = (pure(&i.op).expect("a candidate is pure"), vec![]);
+            visit_op_values(&i.op, |v| {
+                let v = same.get(&v).unwrap_or(&v);
+                key.1.push(*names.get(v).unwrap_or(v));
+            });
+            let sites = table.entry(key).or_default();
+            if !sites.is_empty() {
+                let dom = dominance.get_or_insert_with(|| Dominance::new(f));
+                if let Some(&(.., v)) = sites
+                    .iter()
+                    .find(|&&(from, k, _)| dom.after((from, k), (b, at)))
+                {
+                    same.insert(i.result.id, v);
+                    continue;
+                }
+            }
+            if sites.len() < SITES {
+                sites.push((b, at, i.result.id));
+            }
+        }
+    }
+    if same.is_empty() {
+        return;
+    }
+    let resolve = |v: &mut ValueId| *v = same.get(v).copied().unwrap_or(*v);
+    for b in &mut f.blocks {
+        b.instructions.retain(|i| !same.contains_key(&i.result.id));
         for i in &mut b.instructions {
             visit_op_values_mut(&mut i.op, resolve);
         }

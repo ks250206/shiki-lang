@@ -941,21 +941,23 @@ fn main() effects { Console } {
 
 #[test]
 fn fused_text_allocates_one_result_and_copies_each_byte_once() {
-    for (expr, expected) in [
-        (r#""id" + (0 - 1).to_string()"#, "id-1"),
-        (r#"Int.MIN.to_string() + "雪""#, "-9223372036854775808雪"),
-        (r#""" + ("" + "")"#, ""),
-        (r#""ab" + ("中" + "🐇") + "e""#, "ab中🐇e"),
+    for (expr, expected, allocs) in [
+        (r#""id" + (0 - 1).to_string()"#, "id-1", 1),
+        (r#"Int.MIN.to_string() + "雪""#, "-9223372036854775808雪", 1),
+        // Literals join at compile time (#1148).
+        (r#""" + ("" + "")"#, "", 0),
+        (r#""ab" + ("中" + "🐇") + "e""#, "ab中🐇e", 0),
         (
             r#"Int.MAX.to_string() + ":" + 0.to_string() + ":" + 0.25.to_string()"#,
             "9223372036854775807:0:0.25",
+            1,
         ),
     ] {
         let src = format!("fn main() effects {{ Console }} {{ println({expr}) }}");
         for seen in agree(&src) {
             assert_eq!(seen.output, format!("{expected}\n"));
-            assert_eq!(seen.counts.alloc_count, 1, "{expr}");
-            assert_eq!(seen.counts.copy_bytes, expected.len(), "{expr}");
+            assert_eq!(seen.counts.alloc_count, allocs, "{expr}");
+            assert_eq!(seen.counts.copy_bytes, allocs * expected.len(), "{expr}");
         }
     }
 }

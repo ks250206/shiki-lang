@@ -157,7 +157,12 @@ fn the_whole_result_interval_decides() {
             "fn f(a: Int, b: Int) -> Int {{ (a & {l}) {op} (b & {r}) }}\nfn main() {{ let x = f(-1, -1) }}\n"
         );
         let run = parity(&src);
-        assert_eq!(run.checks, (usize::from(!proven), 1), "{src}");
+        // Constant folding removes the addition of zero by itself.
+        assert_eq!(
+            run.checks,
+            (usize::from(!proven), usize::from(r != 0)),
+            "{src}"
+        );
         match run.error {
             None => assert!(proven, "{src}"),
             Some(d) => {
@@ -235,7 +240,8 @@ fn main() { assert f([4, 5, 6], INDEX) >= 0 }
 ";
     let run = passes(&step.replace("INDEX", "1"));
     assert_eq!(run.checks, (0, 2));
-    assert_eq!(run.elided, (1, 2));
+    // The second read is the first one, not another access.
+    assert_eq!(run.elided, (0, 2));
     for i in ["3", "-1", "Int.MAX", "Int.MIN"] {
         traps(&step.replace("INDEX", i), "SHK-R007", "i");
     }
@@ -807,5 +813,186 @@ fn random_word_loops_match_the_reference() {
     assert!(
         passed > 100 && passed < 300 && proven > 200,
         "{passed} {proven}"
+    );
+}
+
+/// Issue #1148: the arm of a comparison bounds what it reads.
+#[test]
+fn a_branch_bounds_its_own_arm_only() {
+    // (condition, then, else, checks left)
+    for (test, then_, else_, checks) in [
+        ("x < n", "x + 1", "x", 0),
+        ("n > x", "x + 1", "x", 0),
+        ("!(x >= n)", "x + 1", "x", 0),
+        ("x >= n", "x", "x + 1", 0),
+        ("x > n", "x - 1", "x", 0),
+        ("x == 7", "x * x", "x", 0),
+        ("x <= n", "x + 1", "x", 1),
+        ("x < n", "x", "x + 1", 1),
+        ("x != 7", "x * x", "x", 1),
+    ] {
+        let src = format!(
+            "fn f(x: Int, n: Int) -> Int {{ if {test} {{ {then_} }} else {{ {else_} }} }}\n\
+             fn main() {{\n  assert f(3, 5) > -99\n  assert f(7, 5) > -99\n  assert f(5, 5) > -99\n}}\n"
+        );
+        assert_eq!(passes(&src).checks, (checks, 1), "{src}");
+    }
+    // After the join both arms count again.
+    let join = "fn f(x: Int, n: Int) -> Int {
+  let y = if x < n { x } else { n }
+  x + 1 + y - y
+}
+fn main() { let x = f(Int.MAX, 0) }
+";
+    assert!(traps(join, "SHK-R001", "x + 1").checks.0 > 0);
+    // A block with a second entry learns nothing.
+    let shared = "fn f(x: Int, n: Int, b: Bool) -> Int {
+  if b || x < n { x + 1 } else { x }
+}
+fn main() { let x = f(Int.MAX, 0, true) }
+";
+    assert_eq!(traps(shared, "SHK-R001", "x + 1").checks.0, 1);
+    // A guard on the old value says nothing about the next one.
+    let carried = "fn f(mut x: Int, n: Int) -> Int {
+  while x < n {
+    x = x + 1
+    x = x + 1
+  }
+  x
+}
+fn main() {
+  assert f(0, 7) == 8
+  let x = f(Int.MAX - 1, Int.MAX)
+}
+";
+    assert_eq!(traps(carried, "SHK-R001", "x + 1").checks.0, 1);
+}
+
+#[test]
+fn division_and_negation_drop_checks_that_cannot_fire() {
+    for (body, proven) in [
+        ("if d > 0 { x / d } else { 0 }", true),
+        ("if d > 0 { x % d } else { 0 }", true),
+        ("if d < -1 { x / d } else { 0 }", true),
+        ("if d < 0 { (x & 255) / d } else { 0 }", true),
+        ("(x & 255) / (d | 1)", false),
+        ("(x & 255) % ((d & 15) + 1)", true),
+        ("if x > 0 { -x } else { x }", true),
+        ("-(x & 1023)", true),
+        ("if d >= 0 { x / d } else { 0 }", false),
+        ("if d < 0 { x / d } else { 0 }", false),
+        ("if d != 0 { x / d } else { 0 }", false),
+        ("-x", false),
+    ] {
+        let src = format!(
+            "fn f(x: Int, d: Int) -> Int {{ {body} }}\nfn main() {{\n  {}\n}}\n",
+            [(-7, 5), (0, -3), (9, 2), (9, -3)]
+                .map(|(x, d)| format!("assert f({x}, {d}) > -9999"))
+                .join("\n  ")
+        );
+        let run = passes(&src);
+        assert_eq!(run.elided.1 > 0, proven, "{src}");
+    }
+    // The unproven ones still trap like the evaluator.
+    for (body, x, d, code, at) in [
+        (
+            "if d >= 0 { x / d } else { 0 }",
+            "1",
+            "0",
+            "SHK-R002",
+            "x / d",
+        ),
+        (
+            "if d >= 0 { x % d } else { 0 }",
+            "1",
+            "0",
+            "SHK-R002",
+            "x % d",
+        ),
+        (
+            "if d < 0 { x / d } else { 0 }",
+            "Int.MIN",
+            "-1",
+            "SHK-R001",
+            "x / d",
+        ),
+        (
+            "if d != 0 { x / d } else { 0 }",
+            "Int.MIN",
+            "-1",
+            "SHK-R001",
+            "x / d",
+        ),
+        (
+            "if x < 5 { -x } else { x }",
+            "Int.MIN",
+            "0",
+            "SHK-R001",
+            "-x",
+        ),
+    ] {
+        traps(
+            &format!(
+                "fn f(x: Int, d: Int) -> Int {{ {body} }}\nfn main() {{ let y = f({x}, {d}) }}\n"
+            ),
+            code,
+            at,
+        );
+    }
+}
+
+/// A repeated operation shares the first check. The first trap stays first.
+#[test]
+fn repeated_scalars_keep_the_first_trap() {
+    let twice = "fn f(a: Int, b: Int) -> Int { (a * b) ^ (a * b) ^ (a * b) }
+fn main() { assert f(6, 7) == 42 }
+";
+    assert_eq!(passes(twice).checks, (1, 1));
+    let order = |a: &str, b: &str| {
+        format!(
+            "fn f(a: Int, b: Int) -> Int {{\n  let x = a + 1\n  let y = a / b\n  let z = a + 1\n  \
+             x ^ y ^ z ^ (a / b)\n}}\nfn main() {{ let x = f({a}, {b}) }}\n"
+        )
+    };
+    traps(&order("Int.MAX", "0"), "SHK-R001", "a + 1");
+    traps(&order("1", "0"), "SHK-R002", "a / b");
+    // Neither arm runs before the other one.
+    let arms = "fn f(a: Int, b: Bool) -> Int {
+  let x = if b { a + 1 } else { 0 }
+  let y = a + 1
+  x ^ y
+}
+fn main() {
+  assert f(1, true) == 0
+  let x = f(Int.MAX, false)
+}
+";
+    assert_eq!(traps(arms, "SHK-R001", "a + 1").checks.1, 2);
+}
+
+#[test]
+fn a_known_length_or_a_remainder_bounds_an_index() {
+    let run = passes(
+        "fn f(xs: Array[Int], n: Int) -> Int {
+  let mut s = 0
+  for i in 0..<n {
+    s += xs[i % xs.len()]
+    s += [3, 5, 7, 11][i & 3]
+  }
+  s
+}
+fn main() { assert f([1, 2, 4], 4) == 34 }
+",
+    );
+    assert!(run.elided.0 >= 2, "{:?}", run.elided);
+    traps(
+        "fn f(i: Int) -> Int { [3, 5, 7][i & 3] }\nfn main() { let x = f(3) }\n",
+        "SHK-R007",
+        "i & 3",
+    );
+    traps(
+        "fn f(xs: Array[Int], i: Int) -> Int { xs[i % xs.len()] }\nfn main() { let x = f([1, 2], -1) }\n",
+        "SHK-R007",
+        "i % xs.len()",
     );
 }

@@ -355,9 +355,9 @@ fn check(o: Option[String], p: Option[Array[Int]], n: Int) -> Option[Int] {{
   let a = match o {{ Some(_) => 100 / n, None => 1 }}
   match p {{ Some(_) => Some(a), None => None }}
 }}
-fn make(n: Int) -> Option[String] {{ if n % 2 == 0 {{ Some("m" + "n") }} else {{ None }} }}
+fn make(n: Int) -> Option[String] {{ if n % 2 == 0 {{ Some("m" + n.to_string()) }} else {{ None }} }}
 fn work(n: Int, shared: Array[Int]) effects {{ Console }} {{
-  let kept = "kept" + ""
+  let kept = "kept" + n.to_string()
   defer {{ println(kept) }}
   let o = make(n)
   println(some(o))

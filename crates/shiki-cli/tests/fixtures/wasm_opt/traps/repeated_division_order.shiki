@@ -1,0 +1,12 @@
+// #1148: the division fails before the sum that overflows, and its second
+// copy never runs.
+fn f(a: Int, b: Int) -> Int {
+  let x = a / b
+  let y = a + 1
+  x + y + a / b + (a + 1)
+}
+
+fn main() effects { Console } {
+  println(f(6, 3))
+  println(f(Int.MAX, 0))
+}

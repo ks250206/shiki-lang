@@ -115,8 +115,8 @@ pub(in crate::native_codegen) struct Proofs {
     pub enabled: bool,
     /// Access results whose offset is below the length of the same sequence.
     pub in_bounds: BTreeSet<ValueId>,
-    /// Checked additions, subtractions and multiplications that cannot
-    /// overflow: loop increments, and results of the interval analysis.
+    /// Checked arithmetic that cannot trap: loop increments, and results of
+    /// the interval analysis. A division here has a nonzero divisor.
     pub no_overflow: BTreeSet<ValueId>,
 }
 
@@ -308,6 +308,8 @@ struct Slots<'a, 'b, M> {
     flow: Option<flow::Flow>,
     elided_syncs: usize,
     complex: BTreeSet<ValueId>,
+    /// Values of the types in [`super::packed_records`].
+    packed: BTreeSet<ValueId>,
     proofs: Proofs,
     promoted: version::Promotion,
     /// Emitted (bounds, overflow) checks actually omitted.
@@ -2193,6 +2195,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .then_some(d.id)
         })
         .collect();
+    let packed: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter_map(|d| {
+            matches!(&d.ty, IrTy::Adt(id, _) if body.rt.packed.contains(id)).then_some(d.id)
+        })
+        .collect();
     let routes = if config.value_ops && !frameless {
         project::routes(p, f, plan, &regs, &complex)
     } else {
@@ -2543,6 +2557,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         region: map::frame_region(f),
         elided_syncs: 0,
         complex,
+        packed,
         body,
         frame: local,
         pinned_args: BTreeMap::new(),

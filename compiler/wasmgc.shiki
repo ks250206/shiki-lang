@@ -1765,6 +1765,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     match o {
       ir.Op.CheckedAdd(x, y) => return Ok(put(get(get(b, x), y), [I64_ADD])),
       ir.Op.CheckedSub(x, y) => return Ok(put(get(get(b, x), y), [I64_SUB])),
+      ir.Op.CheckedMul(x, y) => return Ok(put(get(get(b, x), y), [I64_MUL])),
       _ => {},
     }
   }
