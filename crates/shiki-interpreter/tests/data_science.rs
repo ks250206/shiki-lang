@@ -323,6 +323,35 @@ fn main() { assert verify().is_ok() }
 "#);
 }
 
+/// Issue #1088. Every pair of 20 views, with and without zeros, NaN and
+/// infinities, against element reads that do not share the traversal.
+#[test]
+fn broadcast_arithmetic_matches_scalar_reads() {
+    assert_eq!(
+        run(include_str!("fixtures/numpy_broadcast.shiki")),
+        "Ok(2485)\n"
+    );
+}
+
+/// The result buffer may start as a copy of an operand. Binary32 lanes
+/// must widen on the first write, and the operand must keep its elements.
+#[test]
+fn arithmetic_widens_binary32_storage_and_keeps_operands() {
+    run(r#"
+import std.numpy as np
+fn verify() -> Result[Unit, String] {
+  let a = np.NDArray.from_tensor_f32(Tensor[F32, 2, 2]([0.5, 1.5, 2.5, 3.5]))?
+  let threes = np.array([3.0, 3.0, 3.0, 3.0], [2, 2])?
+  assert np.values(np.add(a, np.array([0.1], [])?)?) == [0.6, 1.6, 2.6, 3.6]
+  assert np.values(np.subtract(np.transpose(a)?, np.array([0.1, 0.1], [2])?)?) == [0.4, 2.4, 1.4, 3.4]
+  assert np.values(np.divide(a, threes)?) == [0.5 / 3.0, 1.5 / 3.0, 2.5 / 3.0, 3.5 / 3.0]
+  assert np.values(a) == [0.5, 1.5, 2.5, 3.5] && np.values(threes) == [3.0, 3.0, 3.0, 3.0]
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
+
 #[test]
 fn stable_sort_edit_group_and_nullable_many_to_many_join() {
     run(r#"
