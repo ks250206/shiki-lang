@@ -75,51 +75,65 @@ const DG_SHA256_K = [
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 const DG_SHA256_IV = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+// The compression functions call no user code, so they never overlap and can
+// share one message schedule. A round allocates nothing (issue #1073).
+const DG_W = new Uint32Array(80);
 function dgMd5(h, block) {
-  const m = Array.from({ length: 16 }, (_, k) => dgLe32(block, 4 * k));
-  let [a, b, c, d] = h;
+  const m = DG_W;
+  for (let k = 0; k < 16; k++) m[k] = dgLe32(block, 4 * k);
+  let a = h[0], b = h[1], c = h[2], d = h[3];
   for (let i = 0; i < 64; i++) {
     const r = i >> 4;
-    const [f, g] = r === 0 ? [(b & c) | (~b & d), i] : r === 1 ? [(d & b) | (~d & c), (5 * i + 1) % 16]
-      : r === 2 ? [b ^ c ^ d, (3 * i + 5) % 16] : [c ^ (b | ~d), (7 * i) % 16];
-    const rotated = dgRotl((a + (f >>> 0) + DG_MD5_K[i] + m[g]) >>> 0, DG_MD5_S[r * 4 + i % 4]);
-    a = d; d = c; c = b; b = (b + rotated) >>> 0;
+    let f, g;
+    if (r === 0) { f = (b & c) | (~b & d); g = i; }
+    else if (r === 1) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+    else if (r === 2) { f = b ^ c ^ d; g = (3 * i + 5) & 15; }
+    else { f = c ^ (b | ~d); g = (7 * i) & 15; }
+    const x = (a + f + DG_MD5_K[i] + m[g]) | 0, n = DG_MD5_S[r * 4 + (i & 3)];
+    a = d; d = c; c = b; b = (b + ((x << n) | (x >>> (32 - n)))) | 0;
   }
-  [a, b, c, d].forEach((y, k) => { h[k] = (h[k] + y) >>> 0; });
+  h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
 }
 function dgSha1(h, block) {
-  const w = new Array(80);
+  const w = DG_W;
   for (let k = 0; k < 16; k++) w[k] = dgBe32(block, 4 * k);
-  for (let k = 16; k < 80; k++) w[k] = dgRotl((w[k - 3] ^ w[k - 8] ^ w[k - 14] ^ w[k - 16]) >>> 0, 1);
-  let [a, b, c, d, e] = h;
-  for (let i = 0; i < 80; i++) {
-    const r = Math.floor(i / 20);
-    const [f, k] = r === 0 ? [(b & c) | (~b & d), 0x5a827999] : r === 1 ? [b ^ c ^ d, 0x6ed9eba1]
-      : r === 2 ? [(b & c) | (b & d) | (c & d), 0x8f1bbcdc] : [b ^ c ^ d, 0xca62c1d6];
-    const t = (dgRotl(a, 5) + (f >>> 0) + e + k + w[i]) >>> 0;
-    e = d; d = c; c = dgRotl(b, 30); b = a; a = t;
+  for (let k = 16; k < 80; k++) {
+    const x = w[k - 3] ^ w[k - 8] ^ w[k - 14] ^ w[k - 16];
+    w[k] = (x << 1) | (x >>> 31);
   }
-  [a, b, c, d, e].forEach((y, k) => { h[k] = (h[k] + y) >>> 0; });
+  let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+  for (let i = 0; i < 80; i++) {
+    let f, k;
+    if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+    else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+    else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+    else { f = b ^ c ^ d; k = 0xca62c1d6; }
+    const t = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) | 0;
+    e = d; d = c; c = (b << 30) | (b >>> 2); b = a; a = t;
+  }
+  h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+  h[4] = (h[4] + e) >>> 0;
 }
 function dgSha256(h, block) {
-  const w = new Array(64);
+  const w = DG_W;
   for (let k = 0; k < 16; k++) w[k] = dgBe32(block, 4 * k);
   for (let i = 16; i < 64; i++) {
-    const s0 = dgRotr(w[i - 15], 7) ^ dgRotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-    const s1 = dgRotr(w[i - 2], 17) ^ dgRotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-    w[i] = (w[i - 16] + (s0 >>> 0) + w[i - 7] + (s1 >>> 0)) >>> 0;
+    const x = w[i - 15], y = w[i - 2];
+    const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+    const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
   }
-  let s = h.slice(0, 8);
+  let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
   for (let i = 0; i < 64; i++) {
-    const s1 = dgRotr(s[4], 6) ^ dgRotr(s[4], 11) ^ dgRotr(s[4], 25);
-    const ch = (s[4] & s[5]) ^ (~s[4] & s[6]);
-    const t1 = (s[7] + (s1 >>> 0) + (ch >>> 0) + DG_SHA256_K[i] + w[i]) >>> 0;
-    const s0 = dgRotr(s[0], 2) ^ dgRotr(s[0], 13) ^ dgRotr(s[0], 22);
-    const maj = (s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]);
-    const t2 = ((s0 >>> 0) + (maj >>> 0)) >>> 0;
-    s = [(t1 + t2) >>> 0, s[0], s[1], s[2], (s[3] + t1) >>> 0, s[4], s[5], s[6]];
+    const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (hh + s1 + ch + DG_SHA256_K[i] + w[i]) | 0;
+    const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + s0 + maj) | 0;
   }
-  s.forEach((y, k) => { h[k] = (h[k] + y) >>> 0; });
+  h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+  h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
 }
 
 // ---- SHA-512 ---------------------------------------------------------------

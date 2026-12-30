@@ -331,6 +331,33 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
+fn portable_cron_vector_cache_template_and_lossless_xml_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        include_str!("fixtures/stdlib_roundtrip.shiki"),
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm-gc", "wasm", "js"] {
+        // The generic TtlCache impl needs Stage 2 on WasmGC.
+        if !stage2_available() && target != "interpreter" {
+            continue;
+        }
+        let output = shiki_command()
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"ok\n", "{target}");
+    }
+}
+
+#[test]
 fn portable_xml_parse_options_agree() {
     let dir = tempdir().unwrap();
     fs::write(
@@ -1263,6 +1290,60 @@ fn main() effects { Console } { println(run()) }
         "01ARYZ6S41YYYYYYYYYYYYYYYY 01ARYZ6S41YYYYYYYYYYYYYYYZ 1469918176385\n",
         "adca",
     )) + "\n";
+    for target in ["interpreter", "native", "wasm"] {
+        let output = shiki_command()
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn portable_byte_chunks_join_in_order_and_keep_their_errors() {
+    // Issue #1085: chunks join in nested groups, so cross every group size.
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import std.bytes
+
+fn main() effects { Console } {
+  for count in [0, 1, 2, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097] {
+    let mut chunks: Array[Array[Int]] = []
+    let mut expected: Array[Int] = []
+    for i in 0..<count {
+      let mut chunk: Array[Int] = []
+      for k in 0..<i % 4 {
+        chunk = chunk.push((i + k) % 256)
+        expected = expected.push((i + k) % 256)
+      }
+      chunks = chunks.push(chunk)
+    }
+    println(count.to_string() + " " + (bytes.concat(chunks).unwrap() == expected).to_string())
+  }
+  let shared = [1, 2]
+  println(bytes.concat([shared, [], shared]).unwrap().push(3).to_string() + shared.to_string())
+  println(bytes.concat([[0], [255, 256]]).to_string() + bytes.concat([[-1]]).to_string())
+}
+"#,
+    )
+    .unwrap();
+    let mut expected = String::new();
+    for count in [0, 1, 2, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097] {
+        expected += &format!("{count} true\n");
+    }
+    expected += "[1, 2, 1, 2, 3][1, 2]\n";
+    expected += "Err(\"byte outside 0..255\")Err(\"byte outside 0..255\")\n";
     for target in ["interpreter", "native", "wasm"] {
         let output = shiki_command()
             .current_dir(dir.path())

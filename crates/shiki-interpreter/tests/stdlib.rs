@@ -303,6 +303,81 @@ fn main() {{
 }
 
 #[test]
+fn rgb_edits_are_visible_to_transforms_png_and_tile_io() {
+    verify(
+        r#"
+import std.image as im
+fn run() -> Result[Unit, String] {
+  let mut m = im.rgb(2, 1, [1, 2, 3, 4, 5, 6])?
+  m.pixels[0] = 200
+  let expected = im.rgb(2, 1, [200, 2, 3, 4, 5, 6])?
+  assert m.flip_vertical()? == expected
+  assert m.flip_horizontal()?.pixels == [4, 5, 6, 200, 2, 3]
+  assert m.rotate90()?.data == expected.data
+  assert im.crop(m, 0, 0, 1, 1)?.pixels == [200, 2, 3]
+  assert im.decode_exact(im.png_exact(m)?)? == expected
+  let grid = im.tiles(2, 1, 1, 1, 0)?
+  let t = grid.window(0)?
+  let p = im.extract_tile(m, t, im.Replicate)?
+  assert p.pixels == [200, 2, 3]
+  let changed = im.Image { pixels: [9, 8, 7], ..p }
+  assert changed.flip_horizontal()?.data.to_array() == [9, 8, 7]
+  assert t.writeback_row(changed, 0)?.1.to_array() == [9, 8, 7]
+  let out = im.map_tiles(m, grid, im.Replicate, fn(tile: im.Image) {
+    Ok(im.Image { pixels: [tile.pixels[0], 8, 7], ..tile })
+  })?
+  assert out.pixels == [200, 8, 7, 4, 8, 7] && out.data.to_array() == out.pixels
+  let bad = im.Image { pixels: [256, 1, 2], ..p }
+  let msg = "byte outside 0..255"
+  assert bad.flip_vertical() == Err(msg) && bad.rotate90() == Err(msg)
+  assert im.crop(bad, 0, 0, 1, 1) == Err(msg) && im.png_exact(bad) == Err(msg)
+  assert im.extract_tile(bad, im.tiles(1, 1, 1, 1, 0)?.window(0)?, im.Reflect) == Err(msg)
+  assert t.writeback_row(bad, 0) == Err(msg)
+  Ok(())
+}
+fn main() { run().unwrap() }
+"#,
+    );
+}
+
+#[test]
+fn exact_png_preserves_gray16_in_both_directions() {
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Luma};
+    let samples = vec![0u16, 1, 255, 256, 32767, 32768, 32769, 65535];
+    let gray = ImageBuffer::<Luma<u16>, _>::from_raw(4, 2, samples.clone()).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    gray.write_to(&mut file, ImageFormat::Png).unwrap();
+    let little: Vec<_> = samples.iter().flat_map(|n| n.to_le_bytes()).collect();
+    let src = format!(
+        r#"
+import std.image as im
+fn main() -> Result[Unit, String] effects {{ Console }} {{
+  let file = {:?}
+  let exact = im.decode_exact(file)?
+  assert exact.format == im.Gray16 && exact.pixels == {little:?}
+  assert exact.data.to_array() == exact.pixels
+  let legacy = im.decode(file)?
+  assert legacy.format == im.Rgb8 && legacy.pixels[15..<21] == [128, 128, 128, 128, 128, 128]
+  let encoded = im.png_bytes(exact)?
+  assert im.decode_exact_bytes(encoded)? == exact
+  println(encoded.to_array())
+  Ok(())
+}}
+"#,
+        file.into_inner()
+    );
+    let program = load(&src, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let mut output = vec![];
+    check(&program).unwrap().run(&mut output).unwrap();
+    let encoded: Vec<u8> = serde_json::from_slice(&output).unwrap();
+    assert_eq!(&encoded[24..26], &[16, 0]);
+    let DynamicImage::ImageLuma16(decoded) = image::load_from_memory(&encoded).unwrap() else {
+        panic!("expected a 16-bit grayscale PNG");
+    };
+    assert_eq!(decoded, gray);
+}
+
+#[test]
 fn plots_check_quantities_lengths_bins_and_svg_text() {
     verify(
         r#"
@@ -656,6 +731,18 @@ fn publication_only_adds_portable_dependencies_when_referenced() {
     let checked = check(&basic).unwrap();
     assert!(checked.runtime_features().is_empty());
     assert!(!checked.lower().unwrap().contains("mod plot {"));
+    // A plot program that really encodes PNG still needs compression.
+    let png = load(
+        "import std.plot as p\nimport std.image as im\nfn main() { let a = p.okabe_ito(); let file = im.png_exact(im.rgb(1, 1, [0, 1, 2]).unwrap()) }",
+        |_, _| Err(ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    assert!(
+        check(&png)
+            .unwrap()
+            .runtime_features()
+            .contains(&"compress")
+    );
     let source = include_str!("../../../examples/plot/publication.shiki");
     let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
     let checked = check(&program).unwrap();

@@ -847,3 +847,53 @@ fn main() {
 "#,
     );
 }
+
+// Issue #1085: a body decodes in one call when it is one base64 stream. The
+// other forms keep the meaning they had when every line was cleaned first.
+#[test]
+fn base64_decode_keeps_whitespace_padding_and_batch_rules() {
+    verify(
+        r#"
+import std.email
+
+fn main() {
+  for text in ["QUJDRA==", "QUJDRA", "QUJD\r\nRA", "QUJDRA=\r\n=", " Q U\tJD \r\r\nRA==\t", "\u{3000}QUJD\u{b}\nRA=", "\n\nQU\nJD\nR\nA\n=\n=\n"] {
+    assert email.decode_base64(text) == Ok([65, 66, 67, 68])
+  }
+  for text in ["", " ", "\r\n\t\r\n", "\u{3000}"] {
+    assert email.decode_base64(text) == Ok([])
+  }
+  // Padding may end a line, but not stand inside one.
+  assert email.decode_base64("QQ==\nQUJD\nQg") == Ok([65, 65, 66, 67, 66])
+  for text in ["QQ==QUJD", "QUJDR", "QR==", "=", "QUJD*", "QUJDé", "QU\rJD", "QU\u{3000}JD", "QQ=\nQUJD"] {
+    assert email.decode_base64(text) == Err("invalid base64 in MIME body")
+  }
+  // A long line is one batch per 60000 characters.
+  let line = "A".repeat(59998)
+  assert email.decode_base64(line + "==AAAA").unwrap().len() == 45001
+  assert email.decode_base64("A" + line + "=AAAA").unwrap().len() == 45002
+  assert email.decode_base64("AA" + line + "=AAA").is_err()
+}
+"#,
+    );
+}
+
+#[test]
+fn unencoded_bodies_keep_their_lines_and_long_utf8() {
+    verify(
+        r#"
+import std.email
+
+fn body(text: String) -> Array[Int] {
+  email.parse_message("Subject: s\nContent-Type: text/plain; charset=utf-8\n\n" + text).unwrap().parts[0].data
+}
+
+fn main() {
+  assert body("") == []
+  assert body("a\r\nb\n\nc\r\r\n") == Bytes.utf8("a\r\nb\r\n\r\nc\r\r\n").unwrap()
+  let long = "aé山😀".repeat(20000)
+  assert body(long + "\n" + long) == Bytes.utf8(long + "\r\n" + long).unwrap()
+}
+"#,
+    );
+}

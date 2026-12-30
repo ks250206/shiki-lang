@@ -1425,6 +1425,19 @@ fn main() -> Result[Unit, String] effects { Console } {
       output: `(Some("ja"), "式入門")`,
       runnable: true,
     },
+    {
+      title: 'コメント・処理命令・CDATA を残す',
+      code: `import std.xml
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let doc = xml.parse_lossless("<!--a--><x><![CDATA[1 < 2]]></x><?end?>")?
+  assert doc.root.children == [xml.Cdata("1 < 2")]
+  println(doc.to_string()?)
+  Ok(())
+}`,
+      output: `<!--a--><x><![CDATA[1 < 2]]></x><?end?>`,
+      runnable: true,
+    },
   ],
   fs: [
     {

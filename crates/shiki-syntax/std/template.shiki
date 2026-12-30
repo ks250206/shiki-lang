@@ -13,6 +13,9 @@ fn resolve_path(ctx: serde.Value, path: String) -> Option[serde.Value] {
   if trimmed.is_empty() {
     return None
   }
+  if !trimmed.contains(".") {
+    return serde.get_field(ctx, trimmed)
+  }
   let mut cur = ctx
   for seg in trimmed.split(".") {
     match serde.get_field(cur, seg.trim()) {
@@ -73,40 +76,57 @@ enum Token {
   EndFor,
 }
 
-fn slice_text(src: String, is_ascii: Bool, cs: Array[Char], start: Int, end: Int) -> String {
-  if start >= end {
+fn token_text(data: Array[Int], start: Int, end: Int) -> String {
+  // Avoid allocating a slice and a decoder for a single scalar. Both
+  // endpoints are known boundaries in the original valid UTF-8 string.
+  let n = end - start
+  if n == 0 {
     return ""
   }
-  if is_ascii {
-    return src.substring(start, end).unwrap_or("")
+  if n == 1 {
+    return data[start].to_char().unwrap().to_string()
   }
-  let mut out = ""
-  for k in start..<end { out = out + cs[k].to_string() }
-  out
+  if n <= 4 {
+    let lead = data[start]
+    let width = if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 } else { 4 }
+    if width == n {
+      let mut code = lead - (if n == 2 { 192 } else if n == 3 { 224 } else { 240 })
+      for i in (start + 1)..<end { code = code * 64 + data[i] - 128 }
+      return code.to_char().unwrap().to_string()
+    }
+  }
+  Bytes.from_utf8(data.slice(start, end).unwrap()).unwrap()
 }
 
 fn tokenize(src: String) -> Result[Array[Token], String] {
   if src.byte_len() > 65536 {
     return Err("template exceeds 64 KiB")
   }
-  let is_ascii = src.len() == src.byte_len()
-  let cs = src.chars().collect()
+  // ASCII delimiters cannot split a UTF-8 scalar. Slice only the bytes
+  // of each token, without rescanning the prefix for scalar offsets.
+  let cs = Bytes.utf8(src)?
   let n = cs.len()
   let mut pos = 0
   let mut lit_start = 0
+  let mut blocks: Array[Array[Token]] = []
   let mut out: Array[Token] = []
   while pos < n {
-    if cs[pos] == '{' && pos + 1 < n && (cs[pos + 1] == '{' || cs[pos + 1] == '%') {
-      if pos > lit_start {
-        out = out.push(Lit(slice_text(src, is_ascii, cs, lit_start, pos)))
+    if cs[pos] == 123 && pos + 1 < n && (cs[pos + 1] == 123 || cs[pos + 1] == 37) {
+      // Bound persistent-array copies on backends without in-place push.
+      if out.len() >= 1024 {
+        blocks = blocks.push(out)
+        out = []
       }
-      let is_var = cs[pos + 1] == '{'
-      let close0 = if is_var { '}' } else { '%' }
+      if pos > lit_start {
+        out = out.push(Lit(token_text(cs, lit_start, pos)))
+      }
+      let is_var = cs[pos + 1] == 123
+      let close0 = if is_var { 125 } else { 37 }
       let inner_start = pos + 2
       let mut j = inner_start
       let mut found_end = -1
       while j + 1 < n {
-        if cs[j] == close0 && cs[j + 1] == '}' {
+        if cs[j] == close0 && cs[j + 1] == 125 {
           found_end = j
           break
         }
@@ -115,7 +135,7 @@ fn tokenize(src: String) -> Result[Array[Token], String] {
       if found_end < 0 {
         return Err("unterminated template tag")
       }
-      let inner = slice_text(src, is_ascii, cs, inner_start, found_end).trim()
+      let inner = token_text(cs, inner_start, found_end).trim()
       pos = found_end + 2
       lit_start = pos
       if is_var {
@@ -148,9 +168,12 @@ fn tokenize(src: String) -> Result[Array[Token], String] {
     }
   }
   if lit_start < n {
-    out = out.push(Lit(slice_text(src, is_ascii, cs, lit_start, n)))
+    out = out.push(Lit(token_text(cs, lit_start, n)))
   }
-  Ok(out)
+  if blocks.is_empty() {
+    return Ok(out)
+  }
+  Ok(blocks.push(out).flatten())
 }
 
 fn find_matching_if(tokens: Array[Token], start: Int) -> Result[(Option[Int], Int), String] {
@@ -196,11 +219,17 @@ fn find_matching_for(tokens: Array[Token], start: Int) -> Result[Int, String] {
 
 // Every token visit spends one step. Nested loops with empty bodies would
 // otherwise run 1024^depth times without ever hitting the output limit.
-fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, escape_html: Bool, depth: Int, budget: Int, acc: Deque[String], acc_bytes: Int) -> Result[(Deque[String], Int, Int), String] {
+fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, escape_html: Bool, depth: Int, budget: Int, acc_bytes: Int) -> Result[(String, Int, Int), String] {
   if depth > 32 {
     return Err("template nesting depth exceeded")
   }
-  let mut out = acc
+  // Each recursive frame owns its output. Appending a branch must not
+  // copy the entire prefix accumulated by the enclosing loop.
+  let mut blocks: Array[String] = []
+  let mut out: Array[String] = []
+  // The context and escaping mode are fixed within this frame.
+  let mut last_path = ""
+  let mut last_value = ""
   let mut out_bytes = acc_bytes
   let mut left = budget
   let mut i = start
@@ -209,26 +238,33 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
       return Err("template evaluation exceeds 100000 steps")
     }
     left -= 1
+    if out.len() == 1024 {
+      blocks = blocks.push(out.join(""))
+      out = []
+    }
     match tokens[i] {
       Lit(s) => {
         out_bytes += s.byte_len()
         if out_bytes > 524288 {
           return Err("template output exceeds 512 KiB")
         }
-        out = out.push_back(s)
+        out = out.push(s)
         i += 1
       }
       Var(path) => {
-        let raw = match resolve_path(ctx, path) {
-          Some(v) => value_to_string(v),
-          None => return Err("missing template variable: " + path),
+        if path != last_path {
+          let raw = match resolve_path(ctx, path) {
+            Some(v) => value_to_string(v),
+            None => return Err("missing template variable: " + path),
+          }
+          last_value = if escape_html { html.escape(raw) } else { raw }
+          last_path = path
         }
-        let piece = if escape_html { html.escape(raw) } else { raw }
-        out_bytes += piece.byte_len()
+        out_bytes += last_value.byte_len()
         if out_bytes > 524288 {
           return Err("template output exceeds 512 KiB")
         }
-        out = out.push_back(piece)
+        out = out.push(last_value)
         i += 1
       }
       IfStart(cond) => {
@@ -238,15 +274,15 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
         }
         if is_truthy(resolve_path(ctx, cond)) {
           let branch_end = else_idx.unwrap_or(endif_idx)
-          let (next_out, next_bytes, rest) = eval_tokens(tokens, i + 1, branch_end, ctx, escape_html, depth + 1, left, out, out_bytes)?
-          out = next_out
+          let (next_out, next_bytes, rest) = eval_tokens(tokens, i + 1, branch_end, ctx, escape_html, depth + 1, left, out_bytes)?
+          out = out.push(next_out)
           out_bytes = next_bytes
           left = rest
         } else {
           match else_idx {
             Some(e_idx) => {
-              let (next_out, next_bytes, rest) = eval_tokens(tokens, e_idx + 1, endif_idx, ctx, escape_html, depth + 1, left, out, out_bytes)?
-              out = next_out
+              let (next_out, next_bytes, rest) = eval_tokens(tokens, e_idx + 1, endif_idx, ctx, escape_html, depth + 1, left, out_bytes)?
+              out = out.push(next_out)
               out_bytes = next_bytes
               left = rest
             }
@@ -274,8 +310,8 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
           }
           left -= 1
           let child_ctx = extend_context(ctx, var_name, item)
-          let (next_out, next_bytes, rest) = eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1, left, out, out_bytes)?
-          out = next_out
+          let (next_out, next_bytes, rest) = eval_tokens(tokens, i + 1, endfor_idx, child_ctx, escape_html, depth + 1, left, out_bytes)?
+          out = out.push(next_out)
           out_bytes = next_bytes
           left = rest
         }
@@ -284,7 +320,8 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
       _ => return Err("unexpected template closing tag"),
     }
   }
-  Ok((out, out_bytes, left))
+  let tail = out.join("")
+  Ok((if blocks.is_empty() { tail } else { blocks.push(tail).join("") }, out_bytes, left))
 }
 
 // Validate block nesting across both taken and untaken branches before evaluation (#359).
@@ -328,8 +365,8 @@ fn validate_tokens(tokens: Array[Token]) -> Result[Unit, String] {
 fn render(template: String, ctx: serde.Value, escape_html: Bool) -> Result[String, String] {
   let tokens = tokenize(template)?
   validate_tokens(tokens)?
-  let (chunks, _, _) = eval_tokens(tokens, 0, tokens.len(), ctx, escape_html, 0, 100000, Deque.new(), 0)?
-  Ok(chunks.iter().collect().join(""))
+  let (output, _, _) = eval_tokens(tokens, 0, tokens.len(), ctx, escape_html, 0, 100000, 0)?
+  Ok(output)
 }
 
 pub fn render_html(template: String, ctx: serde.Value) -> Result[String, String] {

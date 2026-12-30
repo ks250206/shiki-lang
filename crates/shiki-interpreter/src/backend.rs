@@ -1318,8 +1318,10 @@ impl Checked<'_> {
         {
             standard.remove("binary");
             standard.remove("raster");
+            standard.remove("compress");
             compute_always_answered(self.program, self, |name, _| {
-                if let Some(feature @ ("binary" | "raster")) = crate::standard::runtime(&name.text)
+                if let Some(feature @ ("binary" | "raster" | "compress")) =
+                    crate::standard::runtime(&name.text)
                 {
                     standard.insert(feature);
                 }

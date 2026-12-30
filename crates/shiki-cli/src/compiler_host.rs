@@ -392,6 +392,13 @@ pub fn wasip2_source(key: &str) -> Option<&'static str> {
     }))
 }
 
+// Keep the portable scanline implementation for JS and the Stage 0
+// emitter. The native and direct Wasm facades can call Raster.crop.
+const RGB_CROP: (&str, &str) = (
+    "if im.format == Rgb8 { raster_size(width, height)? }",
+    "if im.format == Rgb8 { return scaled(im, unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))?) }",
+);
+
 /// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
 /// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
 /// with the checks and errors of the interpreter; the others are as on native.
@@ -558,7 +565,11 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
         // Keep BigInt intermediates packed on WASI, as on native. The
         // JavaScript host on wasm-gc still expects the textual builtins.
         "std.exact" if wasi => provider_source(key),
-        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image" | "std.netcdf"
+        "std.image" => {
+            static IMAGE: Slot = Slot::new();
+            Some(IMAGE.get_or_init(|| patched(key, "", &[RGB_CROP], "")))
+        }
+        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.netcdf"
         | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time" | "std.zarr" => {
             shiki_interpreter::standard_module(key)
         }
@@ -790,13 +801,20 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         ),
         // Keep the dependency-free Bytes namespace in the interpreter.
         // Native Core needs the byte provider for these two primitives.
-        "std.xml" | "std.ini" | "std.expr" | "std.markdown" => {
+        "std.xml" | "std.ini" | "std.expr" | "std.markdown" | "std.vector" | "std.template" => {
             type Slot = std::sync::OnceLock<String>;
-            static SOURCES: [Slot; 4] = [const { Slot::new() }; 4];
-            let slot = ["std.xml", "std.ini", "std.expr", "std.markdown"]
-                .iter()
-                .position(|name| *name == key)
-                .unwrap();
+            static SOURCES: [Slot; 6] = [const { Slot::new() }; 6];
+            let slot = [
+                "std.xml",
+                "std.ini",
+                "std.expr",
+                "std.markdown",
+                "std.vector",
+                "std.template",
+            ]
+            .iter()
+            .position(|name| *name == key)
+            .unwrap();
             SOURCES[slot].get_or_init(|| {
                 patched(
                     key,
@@ -873,9 +891,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         // The provider runs the interpreter's own code, with its limits.
         "std.image" => patched!(
             key,
-            SCIENCE,
+            "import std.science\nimport std.compress as native_codecs\nimport std.hash as native_hash\n",
             &[
+                RGB_CROP,
                 ("Raster.", "science.raster_"),
+                (
+                    "Compress.zlib_decompress(",
+                    "native_codecs.zlib_decompress_limit("
+                ),
+                ("Compress.zlib_compress(", "native_codecs.zlib_compress("),
+                ("Hash.crc32(", "native_hash.crc32("),
                 (
                     "Cnn.batch(limit, s, images.values)?",
                     "let checked = nn.batch_with_limit(s, images.values, limit)?",
@@ -3075,6 +3100,7 @@ mod tests {
         "std.serde",
         "std.sparse",
         "std.sync",
+        "std.template",
         "std.text",
         "std.tiff",
         "std.time",
@@ -3082,6 +3108,7 @@ mod tests {
         "std.ulid",
         "std.url",
         "std.uuid",
+        "std.vector",
         "std.web",
         "std.webformat",
         "std.xml",

@@ -21,6 +21,9 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Options {
     pub list: bool,
+    /// Canonical file or subtree selected within a package.
+    #[cfg(not(target_family = "wasm"))]
+    pub scope: Option<PathBuf>,
     /// Run tests whose reported name contains this text.
     pub filter: Option<String>,
     /// Accept new snapshot text instead of failing on a mismatch.
@@ -192,6 +195,19 @@ fn run_on(
     execution: &mut Duration,
 ) -> Fallible<ExitCode> {
     let mut plan = checked.test_plan()?;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(path) = &options.scope {
+        // Imports may carry their own tests. Exclude those before applying
+        // --filter, --list, --failed, or compiling selected JIT entries.
+        let selected: Vec<_> = sources
+            .iter()
+            .map(|(file, _)| {
+                Path::new(file).starts_with(path)
+                    && fs::canonicalize(file).is_ok_and(|file| file.starts_with(path))
+            })
+            .collect();
+        plan.retain(|case| selected[case.span.file]);
+    }
     // Integration tests in a package's tests/ come from an internal
     // package; name them `tests.file...` as the user wrote the path.
     for case in &mut plan {

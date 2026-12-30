@@ -258,6 +258,14 @@ fn verify() -> Result[Unit, String] {
   assert np.values(np.matmul(b,np.transpose(r)?)?) == [12.0,30.0]
   assert np.at(np.matmul(b,b)?,[])? == 12.0
   assert np.matmul(a,a).is_err() && np.matmul(a,np.array([1.0],[])?).is_err()
+  let tail = np.sum(np.slice(a,0,1,2,1)?,None)?
+  assert tail.shape.len() == 0 && np.at(tail,[])? == 15.0
+  assert np.at(np.sum(np.array([3.0],[])?,None)?,[])? == 3.0
+  assert np.at(np.sum(np.array([],[0,5])?,None)?,[])? == 0.0
+  assert np.at(np.sum(r,None)?,[])? == 21.0
+  assert np.at(np.sum(np.array([1.0e16,1.0,-1.0e16],[3])?,None)?,[])? == 0.0
+  assert np.sum(np.array([9999.0.exp()],[])?,None).is_err()
+  assert np.sum(np.array([1.0e308,1.0e308],[2])?,None).is_err()
   assert np.values(np.sum(r,Some(0))?) == [9.0,7.0,5.0]
   assert np.values(np.mean(r,Some(-1))?) == [2.0,5.0]
   assert np.values(np.max(r,Some(1))?) == [3.0,6.0]
@@ -274,6 +282,7 @@ fn verify() -> Result[Unit, String] {
   assert np.values(np.sqrt(np.multiply(a,a)?)?) == np.values(a)
   let z = np.array([],[2,0])?
   assert np.values(np.matmul(z,np.transpose(z)?)?) == [0.0,0.0,0.0,0.0]
+  assert np.at(np.sum(z,None)?,[])? == 0.0
   assert np.values(np.sum(z,Some(1))?) == [0.0,0.0]
   assert np.max(z,Some(0))?.size == 0
   assert np.argmax(z,None).is_err() && np.mean(z,Some(1)).is_err()

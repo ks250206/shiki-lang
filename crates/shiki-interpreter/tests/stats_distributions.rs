@@ -595,6 +595,9 @@ fn main() {{
   assert stats.wilcoxon([2.0, 3.0], [2.0, 3.0]).is_err()
   assert stats.kruskal_wallis([[1.0]]).is_err()
   assert stats.kruskal_wallis([[5.0, 5.0], [5.0, 5.0]]).is_err()
+  assert stats.kruskal_wallis([[1.0], []]).unwrap_err() == "expected 1 to 1048576 samples"
+  let half = Array.filled(524289, 1.0)
+  assert stats.kruskal_wallis([half, half]).unwrap_err() == "total sample count exceeds 1048576"
   assert stats.ks_1samp([], n).is_err()
   assert stats.ks_1samp([nan], n).is_err()
   assert stats.ks_2samp([], [1.0]).is_err()

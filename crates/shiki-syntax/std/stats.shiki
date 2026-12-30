@@ -2437,18 +2437,16 @@ pub fn kruskal_wallis(groups: Array[Array[F64]]) -> Result[Test, String] {
   if k < 2 {
     return Err("kruskal_wallis requires at least 2 groups")
   }
-  let mut pooled: Array[F64] = []
-  for g in 0..<k {
-    let xs = groups[g]
+  let mut n = 0
+  for xs in groups {
     sample(xs, 1)?
-    if pooled.len() + xs.len() > 1048576 {
+    n += xs.len()
+    if n > 1048576 {
       return Err("total sample count exceeds 1048576")
     }
-    pooled = pooled.concat(xs)
   }
-  let n = pooled.len()
   let nf = n.to_f64()
-  let (ranks, tie_sum, _) = ranks_and_tie_sum(pooled)?
+  let (ranks, tie_sum, _) = ranks_and_tie_sum(groups.flatten())?
   let tie_denom = nf * nf * nf - nf
   let c_tie = 1.0 - tie_sum / tie_denom
   if c_tie <= 0.0 {

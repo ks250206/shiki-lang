@@ -121,7 +121,7 @@ pub use eval::{
     WidgetInput,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use eval::{CliOutcome, Debugger, FunctionStats};
+pub use eval::{CliOutcome, Debugger, FunctionStats, LoopProfile, LoopStats};
 #[cfg(not(target_family = "wasm"))]
 pub use shiki_wit::wit_schema;
 
