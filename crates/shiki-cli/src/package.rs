@@ -294,7 +294,7 @@ pub struct IntegrationTests {
 
 /// The first of `tests`, `__shiki_tests`, `__shiki_tests_1`, ... that names
 /// neither a module of `src` nor a dependency: a mount hides both (ADR 0389).
-fn tests_mount(src: &Path, deps: &BTreeMap<String, usize>) -> String {
+pub(super) fn tests_mount(src: &Path, deps: &BTreeMap<String, usize>) -> String {
     let taken = |name: &String| {
         deps.contains_key(name)
             || src.join(format!("{name}.shiki")).exists()

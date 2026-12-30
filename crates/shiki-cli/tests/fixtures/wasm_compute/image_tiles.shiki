@@ -1,0 +1,141 @@
+import std.image as im
+
+fn check_pixels(a: im.Image, b: im.Image, w: Int, h: Int, order: Array[Int]) {
+  assert b.width == w && b.height == h && b.format == a.format
+  assert b.pixels == b.data.to_array()
+  let stride = im.bytes_per_pixel(a.format)
+  for i in 0..<order.len() {
+    for c in 0..<stride {
+      assert b.pixels[i * stride + c] == a.pixels[order[i] * stride + c]
+    }
+  }
+}
+
+fn geometry(format: im.PixelFormat, data: Array[Int]) -> Result[Unit, String] {
+  let a = im.from_bytes(3, 2, format, Bytes.from_array(data)?)?.with_dpi(300.0, 150.0)?
+  let crop = im.crop(a, 1, 0, 2, 2)?
+  check_pixels(a, crop, 2, 2, [1, 2, 4, 5])
+  assert crop.dpi_x == 300.0 && crop.dpi_y == 150.0
+  assert im.crop(a, 2, 1, 2, 1).is_err() && im.crop(a, -1, 0, 1, 1).is_err()
+  let h = a.flip_horizontal()?
+  let v = a.flip_vertical()?
+  let r = a.rotate90()?
+  check_pixels(a, h, 3, 2, [2, 1, 0, 5, 4, 3])
+  check_pixels(a, v, 3, 2, [3, 4, 5, 0, 1, 2])
+  check_pixels(a, r, 2, 3, [3, 0, 4, 1, 5, 2])
+  assert r.dpi_x == 150.0 && r.dpi_y == 300.0
+  assert h.flip_horizontal()? == a && v.flip_vertical()? == a
+  assert r.rotate90()?.rotate90()?.rotate90()? == a
+  let grid = im.tiles(3, 2, 2, 1, 2)?
+  assert im.map_tiles(a, grid, im.Reflect, fn(t: im.Image) { Ok(t) })? == a
+  Ok(())
+}
+
+// Independent whole-image oracle: the same filter can read past the
+// original edges, but no padding logic is needed inside a tile's core.
+fn sample(a: im.Image, x: Int, y: Int, op: Int) -> Int {
+  let w = a.width
+  let h = a.height
+  if x >= 0 && x < w && y >= 0 && y < h {
+    return a.pixels[y * w + x]
+  }
+  if op == 0 {
+    return 17
+  }
+  if op == 1 {
+    return a.pixels[y.max(0).min(h - 1) * w + x.max(0).min(w - 1)]
+  }
+  let mut u = x
+  let mut v = if h == 1 { 0 } else { y }
+  while u < 0 || u >= w { u = if u < 0 { -u } else { 2 * w - 2 - u } }
+  while v < 0 || v >= h { v = if v < 0 { -v } else { 2 * h - 2 - v } }
+  a.pixels[v * w + u]
+}
+
+fn apply(a: im.Image, op: Int, radius: Int) -> Result[im.Image, String] {
+  let mut out: Array[Int] = []
+  let size = (2 * radius + 1) * (2 * radius + 1)
+  for y in 0..<a.height {
+    for x in 0..<a.width {
+      let mut sum = 0
+      if op == 0 {
+        let mut gx = 0
+        let mut gy = 0
+        for j in -1..=1 {
+          for i in -1..=1 {
+            let p = sample(a, x + i, y + j, op)
+            gx += p * i * (2 - j.abs())
+            gy += p * j * (2 - i.abs())
+          }
+        }
+        sum = (gx.abs() + gy.abs()) / 8
+      } else {
+        for j in -radius..=radius {
+          for i in -radius..=radius { sum += sample(a, x + i, y + j, op) }
+        }
+        if op == 1 {
+          sum = sum / size
+        } else {
+          sum = if a.pixels[y * a.width + x] * size > sum { 255 } else { 0 }
+        }
+      }
+      out = out.push(sum)
+    }
+  }
+  im.from_bytes(a.width, a.height, im.Gray8, Bytes.from_array(out)?)
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  geometry(im.Gray8, [0, 1, 2, 3, 4, 255])?
+  geometry(im.Gray16, [0, 0, 255, 127, 0, 128, 1, 128, 255, 255, 1, 0])?
+  geometry(im.Rgb8, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])?
+  geometry(im.Rgba8, [0, 1, 2, 0, 3, 4, 5, 16, 6, 7, 8, 32, 9, 10, 11, 64, 12, 13, 14, 128, 15, 16, 17, 255])?
+  // -1.5, 0.25, -0, signaling NaN, 1, and a subnormal.
+  geometry(im.F32, [0, 0, 192, 191, 0, 0, 128, 62, 0, 0, 0, 128, 1, 0, 128, 127, 0, 0, 128, 63, 1, 0, 0, 0])?
+  let line = im.from_bytes(2, 1, im.Gray16, Bytes.from_array([0, 128, 1, 128])?)?
+  let small = im.tiles(2, 1, 1, 1, 2)?
+  let edge = small.window(1)?
+  assert edge.oob_left == 1 && edge.oob_right == 2 && edge.oob_top == 2 && edge.oob_bottom == 2
+  let padded = im.extract_tile(line, edge, im.Constant([254, 255]))?
+  assert padded.pixels[20..<30] == [254, 255, 0, 128, 1, 128, 254, 255, 254, 255]
+  let (offset, row) = edge.writeback_row(padded, 0)?
+  assert offset == 2 && row.to_array() == [1, 128]
+  assert edge.writeback_row(padded, 1).is_err() && edge.writeback_row(line, 0).is_err()
+  assert im.map_tiles(line, small, im.Reflect, fn(tile: im.Image) { Ok(line) }).is_err()
+  assert im.extract_tile(line, edge, im.Reflect)?.pixels[0..<10] == [1, 128, 0, 128, 1, 128, 0, 128, 1, 128]
+  assert im.tiles(9, 5, 0, 1, 1).is_err() && im.tiles(9, 5, 2, 1, -1).is_err()
+  let grid = im.tiles(9, 5, 4, 3, 1)?
+  assert grid.cols == 3 && grid.rows == 2 && grid.window(6).is_err()
+  let last = grid.window(5)?
+  assert (last.out_x, last.out_y, last.out_w, last.out_h) == (8, 3, 1, 2)
+  assert (last.in_x, last.in_y, last.in_w, last.in_h) == (7, 2, 2, 3)
+  assert (last.out_offset_x, last.out_offset_y) == (1, 1)
+  assert (last.oob_left, last.oob_top, last.oob_right, last.oob_bottom) == (0, 0, 1, 1)
+  for (height, tw, radius) in [(5, 4, 1), (1, 4, 1), (5, 2, 3)] {
+    let mut src: Array[Int] = []
+    for i in 0..<(9 * height) { src = src.push((37 * i + 3 * i * i + 11) % 256) }
+    let a = im.from_bytes(9, height, im.Gray8, Bytes.from_array(src)?)?
+    let g = im.tiles(9, height, tw, 3, radius)?
+    assert im.extract_tile(a, g.window(0)?, im.Constant([256])).is_err()
+    assert im.extract_tile(a, g.window(0)?, im.Constant([])).is_err()
+    let mut visits = Array.filled(9 * height, 0)
+    for i in 0..<g.len() {
+      let t = g.window(i)?
+      for y in 0..<t.out_h {
+        for x in 0..<t.out_w {
+          let index = (t.out_y + y) * 9 + t.out_x + x
+          visits[index] = visits[index] + 1
+        }
+      }
+    }
+    assert visits == Array.filled(9 * height, 1)
+    let borders = [im.Constant([17]), im.Replicate, im.Reflect]
+    for op in 0..<3 {
+      let whole = apply(a, op, radius)?
+      let tiled = im.map_tiles(a, g, borders[op], fn(tile: im.Image) { apply(tile, op, radius) })?
+      assert tiled == whole
+    }
+  }
+  println("tiles ok")
+  Ok(())
+}

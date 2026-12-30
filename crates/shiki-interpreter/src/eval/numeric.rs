@@ -184,6 +184,7 @@ enum Op {
     MulF64(usize, usize, usize),
     DivF64(usize, usize, usize),
     RemF64(usize, usize, usize),
+    HypotF64(usize, usize, usize),
     MinF64(usize, usize, usize),
     MaxF64(usize, usize, usize),
     LtF64(usize, usize, usize),
@@ -268,7 +269,8 @@ enum Op {
     /// as the empty default of a checked exhaustive `match` (#465).
     Unreachable(Span),
     /// An action of the running Core code's host table: a `Console` write,
-    /// a contract trap or a `resume` (`core_ir`, #468).
+    /// a contract trap or a `resume` (`core_ir`, #468). Profiled loop
+    /// templates use the same host hook for loop boundaries.
     Host(u32),
 }
 
@@ -975,6 +977,25 @@ fn execute_ops_from(
     t: &Tables,
     poll: Poll,
 ) -> Fallible<StepExit> {
+    // Specialize the uninstrumented dispatch to the original host exit.
+    // There is no recorder argument or dynamic probe check in that VM.
+    execute_with_host(code, pc, w, a, rows, v, t, poll, |action, _| {
+        Some(StepExit::Host(action))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_host(
+    code: &[Op],
+    pc: &mut usize,
+    w: &mut [u64],
+    a: &mut [Option<Arc<Packed>>],
+    rows: &[Option<RowsReg>],
+    v: &mut [Value],
+    t: &Tables,
+    poll: Poll,
+    mut host: impl FnMut(u32, &mut [u64]) -> Option<StepExit>,
+) -> Fallible<StepExit> {
     use Op::*;
     let mut ticks: u8 = 0;
     while *pc < code.len() {
@@ -1012,7 +1033,11 @@ fn execute_ops_from(
                 }
             }
             CallSelf(site, span) => return Ok(StepExit::CallSelf(site, *pc, span)),
-            Host(action) => return Ok(StepExit::Host(action)),
+            Host(action) => {
+                if let Some(exit) = host(action, w) {
+                    return Ok(exit);
+                }
+            }
             Unreachable(span) => {
                 return Err(Diagnostic::new(
                     "SHK-T001",
@@ -1186,6 +1211,7 @@ fn execute_ops_from(
                     r.to_bits()
                 };
             }
+            HypotF64(d, x, y) => w[d] = crate::fmath::hypot(f(w[x]), f(w[y])).to_bits(),
             MinF64(d, x, y) => {
                 let (a, b) = (f(w[x]), f(w[y]));
                 w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
@@ -1296,15 +1322,23 @@ enum Guard {
     Named(String),
 }
 
-/// A `return` in the loop nest needs its locals for the evaluator
-/// (ADR 0224). A `?` already has the value to propagate in a register.
+/// Out-of-line data for returns and optional loop boundary probes.
+/// A `return` needs its locals for the evaluator (ADR 0224), while a
+/// `?` already has the value to propagate in a register.
 #[derive(Clone)]
-enum ReturnSite {
+enum Site {
     Expression {
         span: Span,
         locals: Vec<(String, Reg)>,
     },
     Propagate(usize),
+    #[cfg_attr(target_family = "wasm", allow(dead_code))] // Native CLI probes only.
+    Loop {
+        span: Span,
+        kind: &'static str,
+        counter: usize,
+    },
+    EndLoop,
 }
 
 /// How a compiled loop nest ended.
@@ -1336,7 +1370,7 @@ pub(super) struct Template {
     guards: Vec<(Vec<String>, Guard)>,
     /// Named functions inlined by name: no local may shadow them.
     unbound: Vec<String>,
-    returns: Vec<ReturnSite>,
+    sites: Vec<Site>,
     /// Nesting of inlined calls: the evaluator's depth limit still applies.
     calls: usize,
     /// The initial value registers: constants, otherwise unit.
@@ -1577,11 +1611,12 @@ struct Compiler<'e> {
     /// Whether calls of named functions may be inlined: not while a
     /// profile counts calls or a notebook replaces functions.
     functions: bool,
+    profile_loops: bool,
     locals: Vec<(&'e str, Reg)>,
     captures: Vec<(Source, Reg)>,
     guards: Vec<(Vec<String>, Guard)>,
     unbound: Vec<String>,
-    returns: Vec<ReturnSite>,
+    sites: Vec<Site>,
     /// The array and value registers of `for x in xs` snapshots in scope.
     snapshots: Vec<Reg>,
     inlines: Vec<Inline<'e>>,
@@ -1659,12 +1694,72 @@ fn may_compile(value: &Value) -> bool {
     }
 }
 
+/// Only templates compiled with --loops contain host instructions. They
+/// share the regular VM dispatch and its cancellation polling cadence.
+fn execute_loop(
+    tmpl: &Template,
+    words: &mut [u64],
+    arrays: &mut [Option<Arc<Packed>>],
+    rows: &[Option<RowsReg>],
+    vals: &mut [Value],
+    options: &mut Options,
+) -> Fallible<Option<usize>> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(loops) = options.loops.as_deref_mut() {
+        let base = loops.depth();
+        let observe = |action: u32, words: &mut [u64]| {
+            match tmpl.sites[action as usize] {
+                Site::Loop {
+                    span,
+                    kind,
+                    counter,
+                } => {
+                    words[counter] = 0;
+                    loops.enter_packed(span, kind, counter);
+                }
+                Site::EndLoop => loops.exit_packed(words),
+                _ => unreachable!("loop probe"),
+            }
+            None
+        };
+        let result = execute_with_host(
+            &tmpl.code,
+            &mut 0,
+            words,
+            arrays,
+            rows,
+            vals,
+            &tmpl.tables,
+            options.poll,
+            observe,
+        );
+        // Returns, propagation and traps bypass the normal end instructions.
+        while loops.depth() > base {
+            loops.exit_packed(words);
+        }
+        return match result? {
+            StepExit::Done => Ok(None),
+            StepExit::Return(site) => Ok(Some(site)),
+            _ => unreachable!("loop template"),
+        };
+    }
+    execute_ops(
+        &tmpl.code,
+        words,
+        arrays,
+        rows,
+        vals,
+        &tmpl.tables,
+        options.poll,
+    )
+}
+
 fn execute_template(
     tmpl: &Template,
     env: &mut Env,
     globals: &Globals,
     depth: usize,
-    poll: Poll,
+    options: &mut Options,
 ) -> Option<Fallible<Outcome>> {
     // A call at the evaluator's depth limit must trap as it would there.
     if depth + tmpl.calls > MAX_DEPTH {
@@ -1814,24 +1909,17 @@ fn execute_template(
             _ => {}
         }
     }
-    let result = execute_ops(
-        &tmpl.code,
-        &mut words,
-        &mut arrays,
-        &rows,
-        &mut vals,
-        &tmpl.tables,
-        poll,
-    );
+    let result = execute_loop(tmpl, &mut words, &mut arrays, &rows, &mut vals, options);
     // The locals a `return` sees, before the arrays go back to their bindings.
     let result = result.map(|exit| match exit {
         None => Outcome::Done,
         Some(site) => {
-            let (span, locals) = match &tmpl.returns[site] {
-                ReturnSite::Propagate(r) => {
+            let (span, locals) = match &tmpl.sites[site] {
+                Site::Propagate(r) => {
                     return Outcome::Propagate(std::mem::replace(&mut vals[*r], UNIT));
                 }
-                ReturnSite::Expression { span, locals } => (*span, locals),
+                Site::Expression { span, locals } => (*span, locals),
+                Site::Loop { .. } | Site::EndLoop => unreachable!("return site"),
             };
             let locals = locals
                 .iter()
@@ -1896,6 +1984,8 @@ fn execute_template(
 pub(super) struct Options<'p> {
     /// Inline calls of named functions (ADR 0224).
     pub functions: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub loops: Option<&'p mut super::loop_profile::Recorder>,
     pub poll: Poll<'p>,
     pub types: &'p crate::types::SpanMap<crate::Ty>,
 }
@@ -1907,16 +1997,15 @@ pub(super) fn run(
     constants: &mut crate::types::SpanMap<Value>,
     cache: &mut Cache,
     depth: usize,
-    options: Options,
+    mut options: Options,
 ) -> Option<Fallible<Outcome>> {
     let key = (expr as *const Expr as usize, expr.span);
-    let poll = options.poll;
     if let Some(entry) = cache.loops.get_mut(&key) {
         match entry {
             CacheEntry::Reject => return None,
             CacheEntry::Compiled(tmpls, failures) => {
                 for tmpl in tmpls.iter() {
-                    if let Some(res) = execute_template(tmpl, env, globals, depth, poll) {
+                    if let Some(res) = execute_template(tmpl, env, globals, depth, &mut options) {
                         return Some(res);
                     }
                 }
@@ -1976,7 +2065,7 @@ pub(super) fn run(
     tests::TEMPLATES.with(|c| c.set(c.get() + 1));
     // A fresh template fails only at the call depth limit. Keep the first
     // one for shallower calls, but never evict a working one for it.
-    let result = execute_template(&tmpl, env, globals, depth, poll);
+    let result = execute_template(&tmpl, env, globals, depth, &mut options);
     match cache.loops.get_mut(&key) {
         Some(CacheEntry::Compiled(tmpls, _)) => {
             if result.is_some() {
@@ -2015,12 +2104,16 @@ fn compile(
         constant_arrays: &globals.constant_arrays,
         constants,
         functions: options.functions,
+        #[cfg(not(target_family = "wasm"))]
+        profile_loops: options.loops.is_some(),
+        #[cfg(target_family = "wasm")]
+        profile_loops: false,
         types: Some(options.types),
         locals: vec![],
         captures: vec![],
         guards: vec![],
         unbound: vec![],
-        returns: vec![],
+        sites: vec![],
         snapshots: vec![],
         inlines: vec![],
         calls: 0,
@@ -2049,7 +2142,7 @@ fn compile(
         captures,
         guards,
         unbound,
-        returns,
+        sites,
         calls,
         frame,
         shapes,
@@ -2064,7 +2157,7 @@ fn compile(
         captures,
         guards,
         unbound,
-        returns,
+        sites,
         calls,
         init_vals: frame.vals,
         shapes,
@@ -3737,6 +3830,38 @@ impl<'e> Compiler<'e> {
         let rewrites = &self.globals.rewrites;
         !rewrites.is_empty() && rewrites.contains_key(&(std::ptr::from_ref(e) as usize))
     }
+    // Count body entries in a word register, so even the instrumented
+    // inner loop needs no clock, allocation sample or host call per item.
+    fn loop_start(&mut self, span: Span, kind: &'static str) -> Option<usize> {
+        if !self.profile_loops {
+            return None;
+        }
+        let counter = self.reg(Scalar(Int)).id;
+        self.emit(Op::Host(self.sites.len() as u32));
+        self.sites.push(Site::Loop {
+            span,
+            kind,
+            counter,
+        });
+        Some(counter)
+    }
+
+    fn loop_body(&mut self, counter: Option<usize>, body: &'e Expr) -> Option<()> {
+        if let Some(counter) = counter {
+            self.emit(Op::IncI64(counter));
+        }
+        self.statement_expr(body)
+    }
+
+    fn end_loops(&mut self, count: usize) {
+        if self.profile_loops {
+            for _ in 0..count {
+                self.emit(Op::Host(self.sites.len() as u32));
+                self.sites.push(Site::EndLoop);
+            }
+        }
+    }
+
     fn control(&mut self, e: &'e Expr) -> Option<()> {
         use ExprKind::*;
         let depth = self.locals.len();
@@ -3764,21 +3889,19 @@ impl<'e> Compiler<'e> {
             }
             // A labeled exit to a loop outside this compiled region keeps
             // the general evaluator.
-            Break(label, None) => {
+            Break(label, None) | Continue(label) => {
                 let target = self.loop_index(label.as_ref())?;
-                let loop_depth = self.loops[target].local_depth;
-                self.release_since(loop_depth);
+                // A labeled jump skips the ends of inner loops. The
+                // target's own end is reached only on break.
+                self.end_loops(self.loops.len() - target - 1);
+                self.release_since(self.loops[target].local_depth);
                 let j = self.pc();
                 self.emit(Op::Jump(0, e.span));
-                self.loops[target].breaks.push(j);
-            }
-            Continue(label) => {
-                let target = self.loop_index(label.as_ref())?;
-                let loop_depth = self.loops[target].local_depth;
-                self.release_since(loop_depth);
-                let j = self.pc();
-                self.emit(Op::Jump(0, e.span));
-                self.loops[target].continues.push(j);
+                if matches!(e.kind, Continue(_)) {
+                    self.loops[target].continues.push(j);
+                } else {
+                    self.loops[target].breaks.push(j);
+                }
             }
             For(p, items, s, body)
                 if s.form == LoopForm::Ordinary
@@ -3791,6 +3914,7 @@ impl<'e> Compiler<'e> {
                 if op != "..<" && op != "..=" {
                     return None;
                 }
+                let probe = self.loop_start(e.span, "for");
                 let inclusive = op == "..=";
                 let counter = self.snapshot(lo)?;
                 let limit = self.snapshot(hi)?;
@@ -3818,7 +3942,7 @@ impl<'e> Compiler<'e> {
                 )?;
                 let branch = self.pc();
                 self.emit(Op::Branch(test.id, false, 0));
-                self.statement_expr(body)?;
+                self.loop_body(probe, body)?;
                 let cont_target = self.pc();
                 if inclusive {
                     // Stop before incrementing when counter == limit (prevents i64::MAX wrap).
@@ -3841,6 +3965,7 @@ impl<'e> Compiler<'e> {
                 for c in ctx.continues {
                     self.patch_to(c, cont_target);
                 }
+                self.end_loops(1);
             }
             // `loop` in statement position is `while true` (ADR 0236).
             While(c, s, body)
@@ -3848,6 +3973,7 @@ impl<'e> Compiler<'e> {
                     && s.invariants.is_empty()
                     && s.decreases.is_none() =>
             {
+                let probe = self.loop_start(e.span, "while");
                 let loop_local_depth = self.locals.len();
                 self.loops.push(LoopCtx {
                     label: s.label.as_ref().map(|l| l.text.clone()),
@@ -3857,7 +3983,7 @@ impl<'e> Compiler<'e> {
                 });
                 let start = self.pc();
                 let branch = self.condition(c)?;
-                self.statement_expr(body)?;
+                self.loop_body(probe, body)?;
                 self.emit(Op::Jump(start, e.span));
                 self.patch(branch);
                 let ctx = self.loops.pop().unwrap();
@@ -3868,6 +3994,7 @@ impl<'e> Compiler<'e> {
                 for c_pc in ctx.continues {
                     self.patch_to(c_pc, start);
                 }
+                self.end_loops(1);
             }
             Match(value, arms) => {
                 let scrutinee = self.expr(value)?;
@@ -3893,6 +4020,7 @@ impl<'e> Compiler<'e> {
                     let r = self.snapshots[i];
                     self.release(r);
                 }
+                self.end_loops(self.loops.len());
                 let j = self.pc();
                 self.emit(Op::Jump(0, e.span));
                 self.inlines.last_mut().unwrap().returns.push(j);
@@ -3905,8 +4033,8 @@ impl<'e> Compiler<'e> {
                     .iter()
                     .map(|(name, reg)| (name.to_string(), *reg))
                     .collect();
-                self.emit(Op::Return(self.returns.len()));
-                self.returns.push(ReturnSite::Expression {
+                self.emit(Op::Return(self.sites.len()));
+                self.sites.push(Site::Expression {
                     span: e.span,
                     locals,
                 });
@@ -3935,6 +4063,7 @@ impl<'e> Compiler<'e> {
         body: &'e Expr,
         span: Span,
     ) -> Option<()> {
+        let probe = self.loop_start(span, "for");
         // `for c in s.chars()` walks a String's UTF-8 directly in registers (#268).
         if let ExprKind::Method(s_expr, m, m_args) = &items.kind
             && m.text == "chars"
@@ -3984,7 +4113,7 @@ impl<'e> Compiler<'e> {
                     breaks: vec![],
                     continues: vec![],
                 });
-                self.statement_expr(body)?;
+                self.loop_body(probe, body)?;
                 while self.locals.len() > depth {
                     let (_, r) = self.locals.pop().unwrap();
                     self.release(r);
@@ -3999,6 +4128,7 @@ impl<'e> Compiler<'e> {
                 for c_pc in ctx.continues {
                     self.patch_to(c_pc, start);
                 }
+                self.end_loops(1);
                 self.snapshots.pop();
                 self.release(snap);
                 return Some(());
@@ -4072,7 +4202,7 @@ impl<'e> Compiler<'e> {
             breaks: vec![],
             continues: vec![],
         });
-        self.statement_expr(body)?;
+        self.loop_body(probe, body)?;
         let ctx = self.loops.pop().unwrap();
         let next = self.pc();
         self.emit(Op::IncI64(counter.id));
@@ -4085,6 +4215,7 @@ impl<'e> Compiler<'e> {
         for c in ctx.continues {
             self.patch_to(c, next);
         }
+        self.end_loops(1);
         // The loop variable and the snapshot end with the loop.
         self.locals.truncate(depth);
         self.release(item);
@@ -4375,8 +4506,8 @@ impl<'e> Compiler<'e> {
         }
         let ty = self.shape(Shape::Str);
         let d = self.fresh(ty);
-        let site = self.returns.len();
-        self.returns.push(ReturnSite::Propagate(d.id));
+        let site = self.sites.len();
+        self.sites.push(Site::Propagate(d.id));
         self.emit_range(xs, bounds, arg.span, RangeDest::Utf8(d.id, site));
         Some(d)
     }
@@ -4845,6 +4976,11 @@ impl<'e> Compiler<'e> {
     }
     fn binary_method(&mut self, e: &'e Expr, x: Reg, y: Reg, n: &'e Name) -> Option<Reg> {
         match (x.ty, y.ty, n.text.as_str()) {
+            (Scalar(Float), Scalar(Float), "hypot") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::HypotF64(d.id, x.id, y.id));
+                Some(d)
+            }
             (Scalar(Float), Scalar(Float), "min") => {
                 let d = self.reg(Scalar(Float));
                 self.emit(Op::MinF64(d.id, x.id, y.id));
@@ -5327,12 +5463,13 @@ fn compile_callable_inner(
         constant_arrays: &globals.constant_arrays,
         constants,
         functions: true,
+        profile_loops: false,
         types: None,
         locals: vec![],
         captures: vec![],
         guards: vec![],
         unbound: vec![],
-        returns: vec![],
+        sites: vec![],
         snapshots: vec![],
         inlines: vec![],
         calls: 0,
@@ -5377,7 +5514,7 @@ fn compile_callable_inner(
     let Some(ret) = compiler.inline_body(callee, params.clone(), None) else {
         return Err(compiler.dynamic_reject);
     };
-    if !compiler.returns.is_empty()
+    if !compiler.sites.is_empty()
         || !compiler.unbound.is_empty()
         || matches!(ret.ty, Rows(_))
         || compiler
@@ -6952,6 +7089,32 @@ fn main() -> Result[Unit, String] {
             assert_eq!(TEMPLATES.with(Cell::get), templates, "{src}");
             assert_eq!(String::from_utf8(out).unwrap(), expected, "{src}");
         }
+    }
+
+    #[test]
+    fn packed_hypot_preserves_extremes_and_special_values() {
+        check_one_loop(
+            r#"
+fn main() effects { Console } {
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  let xs = [3.0, 1e308, 1e-308, -0.0, -0.0, inf, -inf, nan, inf, nan]
+  let ys = [4.0, 1e308, 1e-308, 0.0, -0.0, 1.0, 0.0, 2.0, nan, -inf]
+  let mut out: Array[F64] = []
+  for i in 0..<xs.len() {
+    // evaluator
+    out = out.push(xs[i].hypot(ys[i]))
+  }
+  assert out[0] == 5.0
+  assert (out[1] / 1e308 - 2.0.sqrt()).abs() < 1e-15
+  assert (out[2] / 1e-308 - 2.0.sqrt()).abs() < 1e-15
+  assert out[3].to_bits() == 0 && out[4].to_bits() == 0
+  assert out[5] == inf && out[6] == inf && out[7].is_nan()
+  assert out[8] == inf && out[9] == inf
+}
+"#,
+            "",
+        );
     }
 
     #[test]

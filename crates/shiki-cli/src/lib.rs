@@ -355,10 +355,14 @@ fn emit_input_at(
     // ADR 0382. The codecs of wrapped streams live in the provider archive.
     let streams = host.is_none() && native_codegen::uses_streams(&input.core);
     let mut needs_archive = streams || !adapter.is_empty();
+    let mut pattern = false;
     if providers {
         let domains = input.core.provider_domains();
         dispatch.push_str("\nstatic U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuffer *out) {\n");
         for domain in &domains {
+            if *domain == "pattern" {
+                pattern = true;
+            }
             if *domain == "exact" {
                 prefix.push_str("#define SHIKI_EXACT 1\n");
             }
@@ -421,7 +425,14 @@ fn emit_input_at(
             .into();
     }
     if needs_archive {
-        stage_providers(dir, target, providers, &mut prefix, provider_link::native())?;
+        stage_providers(
+            dir,
+            target,
+            providers,
+            pattern,
+            &mut prefix,
+            provider_link::native(),
+        )?;
     }
     if tasks || net.is_some() {
         source = source
@@ -472,18 +483,24 @@ fn stage_providers(
     dir: &Path,
     target: &str,
     providers: bool,
+    pattern: bool,
     prefix: &mut String,
     archive: std::io::Result<Vec<u8>>,
 ) -> Result<(), Failure> {
-    if providers && archive.as_deref().is_ok_and(has_bigint_binary) {
-        prefix.push_str("#define SHIKI_BIGINT_BINARY 1\n");
+    if providers && let Ok(bytes) = &archive {
+        if has_symbol(bytes, b"shiki_bigint_binary") {
+            prefix.push_str("#define SHIKI_BIGINT_BINARY 1\n");
+        }
+        if pattern && has_symbol(bytes, b"shiki_regex_native") {
+            prefix.push_str("#define SHIKI_REGEX_NATIVE 1\n");
+        }
     }
     stage_archive(dir, target, "providers", archive)
 }
 
 // An older v1 archive (or one without an index) can still serve the
 // facade through dense.exchange. Never require the optional native symbol.
-fn has_bigint_binary(archive: &[u8]) -> bool {
+fn has_symbol(archive: &[u8], name: &[u8]) -> bool {
     object::read::archive::ArchiveFile::parse(archive)
         .and_then(|file| file.symbols())
         .ok()
@@ -491,10 +508,7 @@ fn has_bigint_binary(archive: &[u8]) -> bool {
         .is_some_and(|mut symbols| {
             symbols.any(|symbol| {
                 symbol.is_ok_and(|symbol| {
-                    matches!(
-                        symbol.name(),
-                        b"shiki_bigint_binary" | b"_shiki_bigint_binary"
-                    )
+                    symbol.name() == name || symbol.name().strip_prefix(b"_") == Some(name)
                 })
             })
         })
@@ -570,7 +584,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn bigint_v1_archive_keeps_packet_fallback() {
+    fn v1_archive_keeps_packet_fallback() {
         use std::process::Command;
 
         // Build a real indexed archive. A failed parse must not be the
@@ -579,7 +593,7 @@ mod tests {
         let dir = tmp.path();
         for direct in [false, true] {
             let source = if direct {
-                "void shiki_bigint_binary(void) {}"
+                "void shiki_bigint_binary(void) {} void shiki_regex_native(void) {}"
             } else {
                 "void shiki_provider_v1_packet_exact(void) {}"
             };
@@ -604,12 +618,14 @@ mod tests {
                 stage.path(),
                 "linux",
                 true,
+                true,
                 &mut prefix,
                 Ok(archive.clone()),
             )
             .unwrap();
             assert_eq!(fs::read(stage.path().join("providers.a")).unwrap(), archive);
             assert_eq!(prefix.contains("SHIKI_BIGINT_BINARY"), direct);
+            assert_eq!(prefix.contains("SHIKI_REGEX_NATIVE"), direct);
         }
     }
 

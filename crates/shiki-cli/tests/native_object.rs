@@ -1732,6 +1732,24 @@ fn main() effects { Console } {
   let sign = -1
   let sorted = rows.sort_by(fn(a: Row, b: Row) { sign * (a.key - b.key) })
   println((sorted[0].value, sorted[1].value, sorted[2].value, rows[1].value))
+  let extremes = [Row {key: Int.MAX, value: "雪"}, Row {key: Int.MIN, value: "b"}, Row {key: Int.MAX, value: "a"}]
+  let asc = extremes.sort_by(fn(a: Row, b: Row) {
+    if a.key < b.key { -1 } else if b.key < a.key { 1 } else { 0 }
+  })
+  assert asc == [extremes[1], extremes[0], extremes[2]]
+  let desc = extremes.sort_by(fn(a: Row, b: Row) {
+    if b.key <= a.key { if a.key == b.key { 0 } else { -1 } } else { 1 }
+  })
+  assert desc == [extremes[0], extremes[2], extremes[1]]
+  let by_name = extremes.sort_by(fn(a: Row, b: Row) {
+    if a.value > b.value { -1 } else if a.value < b.value { 1 } else { 0 }
+  })
+  assert by_name == extremes
+  let ties = [(1,2), (0,1), (1,1)]
+  let multi = ties.sort_by(fn(a: (Int,Int), b: (Int,Int)) {
+    if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { a.1 - b.1 }
+  })
+  assert multi == [(0,1), (1,1), (1,2)]
   let words = ["a", "bbb", "cc", "d"]
   println(words.sort_by(fn(a: String, b: String) { a.byte_len() - b.byte_len() }))
   let mut input: Array[Int] = []
@@ -1810,6 +1828,15 @@ fn main() effects { Console } {
         (
             r#"fn main() effects { Console } {
   println([Int.MAX, -1].sort_by(fn(a: Int, b: Int) { a - b }))
+}
+"#,
+            "SHK-R001",
+        ),
+        (
+            r#"fn main() effects { Console } {
+  println([(Int.MIN, "a"), (Int.MAX, "b")].sort_by(fn(a: (Int,String), b: (Int,String)) {
+    if a.0 == b.0 { 0 } else { b.0 - a.0 }
+  }))
 }
 "#,
             "SHK-R001",

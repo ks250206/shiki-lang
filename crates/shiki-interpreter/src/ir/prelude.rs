@@ -42,13 +42,19 @@ pub fn wasm_source() -> String {
     )
 }
 
+/// Shared by the Stage 0 WasmGC prelude and the std.bytes provider.
+pub const FLOAT_BYTES: &str = include_str!("float_bytes.shiki");
+
 /// `stage0()` with the Wasm text limit for Stage 0 Wasm builds.
 pub fn stage0_wasm() -> String {
-    stage0().replacen(
+    let mut source = stage0().replacen(
         "fn text_limit() -> Int { 16777216 }",
         "fn text_limit() -> Int { 1048576  }",
         1,
-    )
+    );
+    source.push_str("\nfn intrinsic_f64_bits(x: F64) -> Int { 0 }\nfn intrinsic_f64_from_bits(x: Int) -> F64 { 0.0 }\n");
+    source.push_str(FLOAT_BYTES);
+    source
 }
 
 /// `text`, a prelude linked beside `entry`, with fresh names for the type

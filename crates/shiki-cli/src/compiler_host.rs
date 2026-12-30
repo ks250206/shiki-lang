@@ -392,6 +392,13 @@ pub fn wasip2_source(key: &str) -> Option<&'static str> {
     }))
 }
 
+// Keep the portable scanline implementation for JS and the Stage 0
+// emitter. The native and direct Wasm facades can call Raster.crop.
+const RGB_CROP: (&str, &str) = (
+    "if im.format == Rgb8 { raster_size(width, height)? }",
+    "if im.format == Rgb8 { return scaled(im, unpack(Raster.crop(im.width, im.height, im.pixels, x, y, width, height))?) }",
+);
+
 /// The standard module for `wasm`, `wasip2` and `wasm-gc` (#643). A module
 /// whose built-ins `compiler/compute_std.shiki` lowers keeps its own source,
 /// with the checks and errors of the interpreter; the others are as on native.
@@ -568,7 +575,11 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
         // Keep BigInt intermediates packed on WASI, as on native. The
         // JavaScript host on wasm-gc still expects the textual builtins.
         "std.exact" if wasi => provider_source(key),
-        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image" | "std.netcdf"
+        "std.image" => {
+            static IMAGE: Slot = Slot::new();
+            Some(IMAGE.get_or_init(|| patched(key, "", &[RGB_CROP], "")))
+        }
+        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.netcdf"
         | "std.parquet" | "std.random" | "std.regex" | "std.time" | "std.zarr" => {
             shiki_interpreter::standard_module(key)
         }
@@ -850,7 +861,17 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 let (algorithms, _) = dense
                     .split_once("// ADR 0342. Shared byte prelude.")
                     .unwrap();
-                format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
+                // Stage 0 maps Bytes methods to bytes_* prelude functions.
+                // The provider exposes the methods directly and std.wire
+                // supplies the same verified bit reinterpretations.
+                let floats = shiki_interpreter::ir::prelude::FLOAT_BYTES
+                    .replace("pub fn bytes_", "pub fn ")
+                    .replace("intrinsic_f64_bits", "wire.to_word")
+                    .replace("intrinsic_f64_from_bits", "wire.from_word");
+                format!(
+                    "{}{algorithms}\n{floats}",
+                    include_str!("providers/bytes.shiki")
+                )
             })
         }
         "std.compress" => {
@@ -884,9 +905,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         // The provider runs the interpreter's own code, with its limits.
         "std.image" => patched!(
             key,
-            SCIENCE,
+            "import std.science\nimport std.compress as native_codecs\nimport std.hash as native_hash\n",
             &[
+                RGB_CROP,
                 ("Raster.", "science.raster_"),
+                (
+                    "Compress.zlib_decompress(",
+                    "native_codecs.zlib_decompress_limit("
+                ),
+                ("Compress.zlib_compress(", "native_codecs.zlib_compress("),
+                ("Hash.crc32(", "native_hash.crc32("),
                 (
                     "Cnn.batch(limit, s, images.values)?",
                     "let checked = nn.batch_with_limit(s, images.values, limit)?",

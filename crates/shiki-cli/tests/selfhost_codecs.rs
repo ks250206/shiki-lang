@@ -1840,6 +1840,70 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn float_bytes_round_once_and_preserve_signed_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "float_bytes",
+        r#"
+import std.bytes
+fn main() effects { Console } {
+  for sign in [0, Int.MIN] {
+    // Half the minimum subnormal, minimum normal, halfway points at
+    // 1.0 (even/odd), maximum finite F32, overflow and nonfinite values.
+    for exp in [0, 873, 874, 896, 897, 1023, 1150, 1151, 2047] {
+      for frac in [0, 1, 268435456, 805306368, 4503599358935039, 4503599358935040] {
+        let bits = sign | (exp << 52) | frac
+        let x = bytes.f64_from_le(bytes.i64_to_le(bits)).unwrap()
+        let y = bytes.f64_from_be(bytes.i64_to_be(bits)).unwrap()
+        println((x.to_bits(), y.to_bits(), bytes.f64_to_be(x), bytes.f64_to_le(y)))
+        println((bytes.f32_to_be(x), bytes.f32_to_le(y)))
+      }
+    }
+    for word in [0, 1, 8388607, 8388608, 2139095039, 2139095040, 2139095041] {
+      let bits = word | ((sign >> 32) & 2147483648)
+      println(bytes.f32_from_le(bytes.u32_to_le(bits).unwrap()).unwrap().to_bits())
+      println(bytes.f32_from_be(bytes.u32_to_be(bits).unwrap()).unwrap().to_bits())
+    }
+  }
+  println((bytes.f32_from_le([256]), bytes.f64_from_be([0])))
+}
+"#,
+    );
+}
+
+#[test]
+fn regex_direct_results_preserve_utf8_empty_matches_and_errors() {
+    if !has_providers_archive() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "regex_direct",
+        r#"
+import std.regex
+fn main() effects { Console } {
+  for pattern in ["", "a*", "雪|é", "(a)", "[", "x"] {
+    for text in ["", "雪aéab𐀀", "a\u{0}abc"] {
+      println((regex.is_match(pattern, text), regex.find(pattern, text)))
+      println((regex.find_all(pattern, text), regex.find_all_spans(pattern, text)))
+      println((regex.replace_all(pattern, text, "$1雪"), regex.replace_all(pattern, text, "")))
+    }
+  }
+  // The original buffer goes out of scope before these parts are read.
+  let parts = regex.find_all("雪|a+", "a".repeat(5000) + "雪").unwrap()
+  println((parts[0].len(), parts[1]))
+}
+"#,
+    );
+}
+
+#[test]
 fn csv_reader_streams_without_per_cell_frames() {
     let dir = tempfile::tempdir().unwrap();
     let stage = resolve_stage2(dir.path());
