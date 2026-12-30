@@ -25,6 +25,19 @@ pub(super) fn supported(op: N) -> bool {
     ) && (!cfg!(target_family = "wasm") || !matches!(op, JsonEncode | JsonDecode))
 }
 
+/// Text of a capture, until it is longer than `Console.collect` accepts.
+struct Short(String);
+
+impl std::fmt::Write for Short {
+    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+        self.0.push_str(part);
+        if self.0.len() > 65536 {
+            return Err(std::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run(
     op: N,
     args: &[V],
@@ -282,6 +295,13 @@ pub(super) fn run(
         ValueCmp => int(declared_order(shapes, ty, &[], a, &args[1]) as i64),
         ValueKey => int(crate::hooks::structural(a, &args[1]) as i64),
         ValueText => text(a.to_string()),
+        ConsoleText if args[1].integer() == 2 => {
+            let mut short = Short(String::new());
+            // An error only ends the rendering.
+            let _ = std::fmt::Write::write_fmt(&mut short, format_args!("{a}"));
+            text(short.0)
+        }
+        ConsoleText => text(a.to_string()),
         ValueNests => boolean(a.shallow_depth() < crate::value::VALUE_DEPTH_LIMIT),
         TrapText => {
             let (code, message) = s().split_once(' ').unwrap_or(("SHK-R001", s()));
@@ -303,7 +323,14 @@ pub(super) fn run(
         F64IsInfinite => boolean(x().is_infinite()),
         IntToF64 => float(a.integer() as f64),
         F64ToInt => int(x() as i64),
-        F64Bits => int(x().to_bits() as i64),
+        F64Bits => {
+            // The bits leave the tape, as in `to_bits` of the evaluator. A
+            // provider packet of `std.science` packs its floats this way.
+            if matches!(a, V::Tracked(..)) {
+                ad::unsupported();
+            }
+            int(x().to_bits() as i64)
+        }
         F64FromBits => float(f64::from_bits(a.integer() as u64)),
         F64ToF32 if *ty == IrTy::F32 => V::Lit(L::Narrow(
             shiki_syntax::Dtype::F32,

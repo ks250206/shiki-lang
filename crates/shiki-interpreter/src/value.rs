@@ -1311,7 +1311,9 @@ impl Value {
                 !a.is_heap() && !b.is_heap() && a.len() == b.len() && a.items() == b.items()
             }
             (Self::Soa(a, _), Self::Soa(b, _)) => a.same(b),
-            (Self::Record(n, a, _), Self::Record(m, b, _)) => n == m && a == b,
+            (Self::Record(n, a, _), Self::Record(m, b, _)) => {
+                n == m && (a == b || is_tree(n) && tree_entries(a) == tree_entries(b))
+            }
             (Self::Variant(n, a, _), Self::Variant(m, b, _)) => n == m && a == b,
             _ => false,
         }
@@ -1670,12 +1672,33 @@ impl Value {
                         | "std::wasmgc_prelude::WgMap"
                         | "<prelude>::WgSet"
                         | "std::wasmgc_prelude::WgSet"
+                        | "<prelude>::WgEnumSet"
                 ) =>
             {
                 let map = name.ends_with("WgMap");
-                f.write_str(if map { "Map{" } else { "Set{" })?;
+                f.write_str(if map {
+                    "Map{"
+                } else if name.ends_with("WgEnumSet") {
+                    "EnumSet{"
+                } else {
+                    "Set{"
+                })?;
                 let mut first = true;
                 show_tree(f, &fields["root"], map, &mut first)?;
+                f.write_str("}")
+            }
+            Self::Record(name, fields, _) if name.as_ref() == "<prelude>::WgEnumMap" => {
+                f.write_str("EnumMap{")?;
+                if let (Self::Array(keys, _), Self::Array(items, _)) =
+                    (&fields["keys"], &fields["items"])
+                {
+                    for i in 0..keys.len() {
+                        if i != 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{}: {}", Nested(&keys.item(i)), Nested(&items.item(i)))?;
+                    }
+                }
                 f.write_str("}")
             }
             // The Core prelude's iterator holds two closures.
@@ -1773,6 +1796,30 @@ fn show_tree(f: &mut fmt::Formatter<'_>, tree: &Value, map: bool, first: &mut bo
         write!(f, ": {}", Nested(value))?;
     }
     show_tree(f, right, map, first)
+}
+
+/// The collections that the Core prelude keeps in a balanced tree. Its shape
+/// depends on the order of the insertions, so equality compares the entries.
+fn is_tree(name: &str) -> bool {
+    matches!(
+        name,
+        "<prelude>::WgMap" | "<prelude>::WgSet" | "<prelude>::WgEnumSet"
+    )
+}
+
+fn tree_entries(fields: &Fields) -> Vec<(&Value, &Value)> {
+    fn walk<'a>(tree: &'a Value, out: &mut Vec<(&'a Value, &'a Value)>) {
+        if let Value::Variant(_, args, _) = tree
+            && let [_, _, key, value, left, right] = &args[..]
+        {
+            walk(left, out);
+            out.push((key, value));
+            walk(right, out);
+        }
+    }
+    let mut out = vec![];
+    walk(&fields["root"], &mut out);
+    out
 }
 
 fn overflow(span: Span) -> Diagnostic {

@@ -1398,7 +1398,7 @@ function denseBytes(op, [a, b, c], span) {
     case "dense.text": return UTF8_FATAL.decode(a);
     case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);
-    case "dense.exchange": return exchangePacket(a);
+    case "dense.exchange": return (isScience(a) ? $science.run ??= $science() : exchangePacket)(a);
     case "dense.formats": return ($formats.run ??= $formats())(a);
     default: throw new Error("unsupported byte operation " + op);
   }
@@ -1489,7 +1489,7 @@ function equal(a, b) {
   if (a instanceof ShikiSlice) return sliceEqual(a, b);
   // WgBraun has one shape per length, so ordinary recursive equality
   // below compares exactly the deque items. Map and Set can differ in shape.
-  if (a.fields?.root && a.name === b.name && ["Map", "Set"].includes(CORE_COLLECTIONS.get(a.name))) {
+  if (a.fields?.root && a.name === b.name && ["Map", "Set", "EnumSet"].includes(CORE_COLLECTIONS.get(a.name))) {
     const x = Array.from(treeNodes(a.fields.root)), y = Array.from(treeNodes(b.fields.root));
     return x.length === y.length && x.every((n, i) => equal(n[2], y[i][2]) && equal(n[3], y[i][3]));
   }
@@ -1908,7 +1908,7 @@ const dynValue = Symbol("dyn");
 // Core programs keep collections in the types of ir/prelude.shiki. A tree
 // node holds its height, size, key, value and two subtrees.
 const CORE_COLLECTIONS = new Map(["<prelude>", "std::wasmgc_prelude"].flatMap(m =>
-  ["Map", "Set", "Deque"].map(kind => [m + "::Wg" + kind, kind])));
+  ["Map", "Set", "Deque", "EnumSet"].map(kind => [m + "::Wg" + kind, kind])));
 function* treeNodes(tree) {
   const parents = [];
   while (parents.length || tree.fields.length) {

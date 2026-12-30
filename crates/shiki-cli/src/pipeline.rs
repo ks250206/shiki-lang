@@ -626,6 +626,7 @@ pub fn native_result(rejection: Option<&Rejection>, refused: bool, explain: bool
         rejection,
         explain,
         json,
+        true,
     );
 }
 

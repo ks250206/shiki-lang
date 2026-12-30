@@ -1072,6 +1072,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 ir::intrinsic::Intrinsic::ValueText | ir::intrinsic::Intrinsic::F64Text,
                 _,
             ) => 48,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ConsoleText, _) => {
+                imm = 1;
+                48
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ExpFixed, _) => {
                 imm = 1;
@@ -1192,6 +1196,19 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.get" => 256,
             Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.set" => 257,
             Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.take" => 258,
+            Op::Perform(k, _) if let Some(first) = ir::routed(p, *k) => {
+                let dst = self.map.slot(i.result.id);
+                let site = self.site(i.result.span, dst, first.0 as i64, &args, &[])?;
+                let none = self.body.b.ins().iconst(I64, 0);
+                let action = self.body.number(4);
+                return Ok(self
+                    .body
+                    .helper(
+                        "shiki_rt_effect",
+                        &[self.body.ctx, self.frame, site, none, action],
+                    )
+                    .unwrap());
+            }
             Op::Perform(k, _) => {
                 let name = &p.operations[k.0].item.name;
                 if self.body.m.get_name("shiki_rt_perform").is_some()
@@ -2733,7 +2750,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let effect = match inst.op {
                 Op::Handle(id, ..) => Some((id, 0)),
                 Op::HandleGroup(g, ..) => Some((p.groups[g.0].first, 3)),
-                Op::Perform(id, _) if p.operations[id.0].handleable() => Some((id, 1)),
+                Op::Perform(id, _)
+                    if p.operations[id.0].handleable() && ir::routed(p, id).is_none() =>
+                {
+                    Some((id, 1))
+                }
                 _ => None,
             };
             if effect.is_some() || matches!(inst.op, Op::Call { .. } | Op::NativeCallCheck(_)) {

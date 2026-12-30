@@ -51,6 +51,8 @@ pub enum ViolationKind {
   UnknownTrait(Int),
   UnknownEffect(Int),
   HostOperationHandled(Int),
+  // `Console.route` without its two operations before it.
+  InvalidRoute(Int),
   // ADR 0398. A group that is no range of declared user operations of its
   // own, a handler of one operation of a group, and the clauses of a group
   // handler: one outside the group or out of order, twice, or absent.
@@ -263,6 +265,9 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
       },
       None => {},
     }
+    if e.item.name == "Console.route" && !ir.routed(p, i) {
+      out = out.push(at_declaration(d, e.item.span, ViolationKind.InvalidRoute(i)))
+    }
   }
   let mut from = 0
   for (i, g) in p.groups.iter().enumerate() {
@@ -272,7 +277,7 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
     // starts after the end of this one, which can be out of range.
     let after = from
     from = if g.first > p.operations.len() || g.count > p.operations.len() { p.operations.len() + 1 } else { g.first + g.count }
-    if g.count < 1 || g.first < after || g.first > p.operations.len() - g.count || p.operations[g.first..<g.first + g.count].iter().any(fn(o: ir.Operation) { !ir.handleable(o) }) {
+    if g.count < 1 || g.first < after || g.first > p.operations.len() - g.count || p.operations[g.first..<g.first + g.count].iter().any(fn(o: ir.Operation) { !ir.handleable(o) || o.item.name == "Console.route" }) {
       out = out.push(at_declaration(d, g.item.span, ViolationKind.InvalidGroup(i)))
     }
   }
@@ -757,14 +762,14 @@ fn performed(c: Check, op: Int) -> Array[Report] {
 }
 
 // The body of a handler for the operations `first..first + count`. The caller
-// needs every other operation of its row.
-fn handled_body(c: Check, b: Int, position: Int, v: Int, t: ir.Ty, r: Option[Int], first: Int, count: Int) -> Array[Report] {
+// needs every other operation of its row, unless `label` takes the console.
+fn handled_body(c: Check, b: Int, position: Int, v: Int, t: ir.Ty, r: Option[Int], first: Int, count: Int, label: Bool) -> Array[Report] {
   let (found, reports) = use_value(c, b, position, v)
   match found {
     Some(ir.Ty.Function(params, res, row)) => {
       let mut out = reports.concat(arity(r, 0, params.len())).concat(same(r, res, t))
       for op in ir.ascending(row.operations) {
-        if op < first || op - first >= count { out = out.concat(declared_by_caller(c, op)) }
+        if (op < first || op - first >= count) && !(label && console_label(c, op)) { out = out.concat(declared_by_caller(c, op)) }
       }
       out
     },
@@ -774,8 +779,9 @@ fn handled_body(c: Check, b: Int, position: Int, v: Int, t: ir.Ty, r: Option[Int
 }
 
 // A clause has the signature of its operation. It runs without the handler,
-// so the caller needs its whole row.
-fn handler_clause(c: Check, b: Int, position: Int, v: Int, sig: Option[(Array[ir.Ty], ir.Ty)]) -> Array[Report] {
+// so the caller needs its whole row, but for `own` not the access to the one
+// cell that a capture owns.
+fn handler_clause(c: Check, b: Int, position: Int, v: Int, sig: Option[(Array[ir.Ty], ir.Ty)], own: Bool) -> Array[Report] {
   let (found, reports) = use_value(c, b, position, v)
   match found {
     Some(ir.Ty.Function(params, res, row)) => {
@@ -787,7 +793,9 @@ fn handler_clause(c: Check, b: Int, position: Int, v: Int, sig: Option[(Array[ir
         }
         out = out.concat(same(Some(v), ret, res))
       }
-      for op in ir.ascending(row.operations) { out = out.concat(declared_by_caller(c, op)) }
+      for op in ir.ascending(row.operations) {
+        if !(own && ir.below(op, c.program.operations.len()) && ["$cell.get", "$cell.set", "$cell.take"].contains(c.program.operations[op].item.name)) { out = out.concat(declared_by_caller(c, op)) }
+      }
       out
     },
     Some(other) => reports.concat(shape(Some(v), "function", other)),
@@ -844,7 +852,52 @@ fn console_label(c: Check, op: Int) -> Bool {
     return false
   }
   let o = c.program.operations[op]
-  o.signature.is_none() && (o.item.name.starts_with("Console.") || o.item.name.starts_with("Cli."))
+  let host = o.signature.is_none() && ["Console.", "Cli.", "Io.std"].iter().any(fn(p: String) { o.item.name.starts_with(p) })
+  host || ["Console.write", "Console.collect", "Console.route"].contains(o.item.name)
+}
+
+// The instruction that defines `v`. A block parameter has none.
+fn definition(c: Check, v: Int) -> Option[ir.Op] {
+  match c.defs.get(v) {
+    Some((site, _)) if site.position > 0 => Some(c.function.blocks[site.block].instructions[site.position - 1].op),
+    _ => None,
+  }
+}
+
+// The buffer of a `Console.capture`: a new `Cell[String]` of this function
+// that is all that its clause can reach. The clause is the closure over the
+// cell, or the result of a call with only the cell. State elsewhere cannot
+// observe such a cell, so its use needs no effect.
+fn own_buffer(c: Check, clause: Int) -> Option[Int] {
+  let made = match definition(c, clause) {
+    Some(ir.Op.Closure(_, env)) => definition(c, env),
+    other => other,
+  }
+  let cell = match made {
+    Some(ir.Op.Environment(_, xs)) | Some(ir.Op.Call(ir.Callee.Direct(_), xs, _)) if xs.len() == 1 => xs[0],
+    _ => return None,
+  }
+  match (peek(c, cell), definition(c, cell)) {
+    (Some(ir.Ty.Adt(a, _)), Some(ir.Op.Record(fields))) if ir.below(a, c.program.adts.len()) && c.program.adts[a].item.name == "$Cell" && fields.len() == 1 && peek(c, fields[0].1) == Some(ir.Ty.String) => Some(cell),
+    _ => None,
+  }
+}
+
+// Whether `$cell.get` reads the buffer of a capture in this function.
+fn reads_buffer(c: Check, op: Int, args: Array[Int]) -> Bool {
+  if c.program.operations[op].item.name != "$cell.get" || args.len() != 1 {
+    return false
+  }
+  for block in c.function.blocks {
+    for i in block.instructions {
+      if let ir.Op.Handle(e, _, clause) = i.op {
+        if ir.below(e, c.program.operations.len()) && c.program.operations[e].item.name == "Console.collect" && own_buffer(c, clause) == Some(args[0]) {
+          return true
+        }
+      }
+    }
+  }
+  false
 }
 
 fn unknown_adt(c: Check, t: ir.Ty) -> Bool {
@@ -1417,20 +1470,23 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
       let (known, reports) = effect_known(c, e)
       let mut out = reports
       let sig = if known { c.program.operations[e].signature } else { None }
-      if known && !ir.handleable(c.program.operations[e]) {
+      let name = if known { c.program.operations[e].item.name } else { "" }
+      if known && (!ir.handleable(c.program.operations[e]) || name == "Console.route") {
         out = out.concat(report(None, ViolationKind.HostOperationHandled(e)))
       }
       if known && ir.group_of(c.program, e).is_some() {
         out = out.concat(report(None, ViolationKind.PartialHandler(e)))
       }
-      out.concat(handled_body(c, b, position, body, t, r, e, 1)).concat(handler_clause(c, b, position, handler, sig))
+      // A handler of `Console.write` or `Console.collect` takes the whole label.
+      let label = name == "Console.write" || name == "Console.collect"
+      out.concat(handled_body(c, b, position, body, t, r, e, 1, label)).concat(handler_clause(c, b, position, handler, sig, name == "Console.collect" && own_buffer(c, handler).is_some()))
     },
     ir.Op.HandleGroup(g, body, clauses) => {
       let group = match c.program.groups.get(g) {
         Some(group) => group,
         None => return report(None, ViolationKind.UnknownGroup(g)).concat(uses(c, b, position, [body].concat(clauses.iter().map(fn(x: (Int, Int)) { x.1 }).collect()))),
       }
-      let mut out = handled_body(c, b, position, body, t, r, group.first, group.count)
+      let mut out = handled_body(c, b, position, body, t, r, group.first, group.count, false)
       let mut seen: Set[Int] = Set.new()
       let mut last = -1
       for (op, v) in clauses {
@@ -1442,7 +1498,7 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
         }
         seen = seen.insert(op)
         last = op
-        out = out.concat(handler_clause(c, b, position, v, if member && ir.below(op, c.program.operations.len()) { c.program.operations[op].signature } else { None }))
+        out = out.concat(handler_clause(c, b, position, v, if member && ir.below(op, c.program.operations.len()) { c.program.operations[op].signature } else { None }, false))
       }
       // `check_declarations` reports a group that ends out of range.
       let end = if group.first > c.program.operations.len() - group.count { group.first } else { group.first + group.count }
@@ -1460,8 +1516,9 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
         Some((params, ret)) => args_against(c, b, position, args, params, r).concat(same(r, ret, t)),
         None => uses(c, b, position, args),
       }
-      // The scope of any function can end a session of `Wit.call`.
-      if ir.below(e, c.program.operations.len()) && ["$dbg", "Wit.end"].contains(c.program.operations[e].item.name) { rs } else { rs.concat(performed(c, e)) }
+      // The scope of any function can end a session of `Wit.call`, and a
+      // `Console.capture` reads its own buffer.
+      if ir.below(e, c.program.operations.len()) && (["$dbg", "Wit.end"].contains(c.program.operations[e].item.name) || reads_buffer(c, e, args)) { rs } else { rs.concat(performed(c, e)) }
     },
     ir.Op.Record(fields) => check_record(c, b, position, fields, t, result),
     ir.Op.Field(v, field) => {
@@ -2707,6 +2764,7 @@ pub fn kind_text(k: ViolationKind) -> String {
     ViolationKind.InvalidClause(e) => "InvalidClause(e" + ir.index_text(e) + ")",
     ViolationKind.DuplicateClause(e) => "DuplicateClause(e" + ir.index_text(e) + ")",
     ViolationKind.MissingClause(e) => "MissingClause(e" + ir.index_text(e) + ")",
+    ViolationKind.InvalidRoute(e) => "InvalidRoute(e" + ir.index_text(e) + ")",
     ViolationKind.HostOperationHandled(e) => "HostOperationHandled(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + ir.index_text(v) + ")",
@@ -2848,6 +2906,27 @@ pub fn describe(text: String) -> Array[String] {
   // The handler itself prints to the next console outside.
   assert handled("e0", "Unit !{e0}", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
   assert handled("e0", "Int !{}", "") == ["f0 - b0 i0 v1 @0:0..5 TypeMismatch(Unit, Int)"]
+}
+
+@test
+fn a_routed_console_handler_takes_the_label() {
+  let header = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\neffect e0 \"Console.print\" @0:0..0\neffect e1 \"Console.write\"(String) -> Unit @0:0..0\neffect e2 \"Console.collect\"(String) -> Bool @0:0..0\neffect e3 \"Console.route\"() -> Int @0:0..0\neffect e4 \"$cell.get\" @0:0..0\neffect e5 \"$cell.set\" @0:0..0\neffect e6 \"Ask\"() -> Unit @0:0..0\n"
+  let handled = fn(op: Int, body: String, clause: String, caller: String) {
+    let handler = "fn(String) -> " + if op == 1 { "Unit" } else { "Bool" } + " !{" + clause + "}"
+    let start = "fn f0 m0 \"f\" @0:0..6 -> Unit !{" + caller + "}\n"
+    let params = "  param 0 \"b\" @0:0..0: fn() -> Unit !{" + body + "}\n  param 1 \"h\" @0:0..0: " + handler + "\n"
+    let defs = "  b0 @0:0..5\n    v0: fn() -> Unit !{" + body + "} = param @0:0..0\n    v1: " + handler + " = param @0:0..0\n"
+    report_lines(ir.read(header + start + params + defs + "    v2: Unit = handle e" + ir.index_text(op) + "(v0, v1) [effect] @0:0..5\n    return v2 @0:0..5\nend f0\n").unwrap())
+  }
+  for op in [1, 2] {
+    assert handled(op, "e0, e1, e2, e3", "", "") == ["ok"]
+    // Neither another effect of the body nor the output of a clause is taken.
+    assert handled(op, "e0, e1, e2, e3, e6", "", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e6)"]
+    assert handled(op, "e0", "e0", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
+  }
+  // A clause of an unknown cell needs State. `ir_corpus` has the captures.
+  assert handled(2, "e0", "e4", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e4)"]
+  assert handled(1, "e0", "e4", "") == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e4)"]
 }
 
 @test

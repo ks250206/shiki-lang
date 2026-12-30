@@ -113,6 +113,45 @@ pub fn selected(imports: &std::collections::BTreeSet<&str>) -> String {
     inline(&source, has)
 }
 
+/// The packet handler with the operations of `Linear` alone, for Core JS.
+/// `sparse` adds the direct sparse solvers. The file formats of `science`
+/// would double the size of the program.
+pub fn linear(sparse: bool) -> String {
+    let mut source = include_str!("compute.mjs").replace("\r\n", "\n");
+    let mut omit = |start, end| super::portable::omit(&mut source, start, end);
+    omit("  // The names of the crypto host's", "  const ok =");
+    omit("  function regexCall(", "  function run(");
+    omit("      case \"regex\":", "      case \"science\":");
+    if !sparse {
+        omit(
+            "        if (name.startsWith(\"sparse_\")",
+            "        if (owner",
+        );
+    }
+    omit("        if (name.startsWith(\"hdf5_\")", "      default:");
+    omit("      default:", "    }\n  }\n  return { run");
+    // The import of these names comes first in the file.
+    let exact = source.find("  return { run, exactInteger").unwrap() + "  return { run".len();
+    let end = exact + source[exact..].find(" };").unwrap();
+    source.replace_range(exact..end, "");
+    super::portable::omit(
+        &mut source,
+        "// ADR 0440. A non-null",
+        "// The signatures of",
+    );
+    let start = source.find("const COMPUTE_TABLE = `").unwrap() + "const COMPUTE_TABLE = `".len();
+    let end = start + source[start..].find('`').unwrap();
+    let rows = source[start..end]
+        .lines()
+        .filter(|row| row.starts_with("Linear."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    source.replace_range(start..end, &rows);
+    inline(&source, |name| {
+        name == "linear" || sparse && name == "sparse"
+    })
+}
+
 fn inline(template: &str, has: impl Fn(&str) -> bool) -> String {
     let mut modules = strip_esm_export(include_str!("values.mjs")).to_owned();
     if has("calendar") {
@@ -121,6 +160,7 @@ fn inline(template: &str, has: impl Fn(&str) -> bool) -> String {
     // Hash and JOSE use digest, digest validates bytes, and both raster
     // and scientific file formats use the compression primitives.
     let digest = has("digest") || has("crypto");
+    let science = has("science");
     for (needed, script) in [
         (has("exact"), include_str!("../javascript/exact.mjs")),
         (has("calendar"), include_str!("../javascript/calendar.mjs")),
@@ -131,18 +171,27 @@ fn inline(template: &str, has: impl Fn(&str) -> bool) -> String {
         ),
         (has("random"), include_str!("../javascript/random.mjs")),
         (
-            has("compress") || has("raster") || has("science"),
+            has("compress") || has("raster") || science,
             include_str!("../javascript/compress.mjs"),
         ),
         (has("crypto"), include_str!("jose.mjs")),
         (has("compress"), include_str!("zstd.mjs")),
         (has("raster"), include_str!("raster.mjs")),
-        (has("science"), include_str!("../javascript/science.mjs")),
-        (has("science"), include_str!("../javascript/linalg.mjs")),
-        (has("science"), include_str!("../javascript/sparse.mjs")),
-        (has("science"), include_str!("safetensors.mjs")),
-        (has("science"), include_str!("science.mjs")),
-        (has("science"), include_str!("hdf5.mjs")),
+        (
+            science || has("linear"),
+            include_str!("../javascript/science.mjs"),
+        ),
+        (
+            science || has("linear"),
+            include_str!("../javascript/linalg.mjs"),
+        ),
+        (
+            science || has("sparse"),
+            include_str!("../javascript/sparse.mjs"),
+        ),
+        (science, include_str!("safetensors.mjs")),
+        (science, include_str!("science.mjs")),
+        (science, include_str!("hdf5.mjs")),
     ] {
         if needed {
             modules += strip_esm_export(script);

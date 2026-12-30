@@ -2654,6 +2654,17 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                 runtime.push_str(&formats_module());
                 runtime.push_str("\nreturn formatPacket;\n}\n");
             }
+            // Likewise for the linear algebra of std.science, with the
+            // packet handler and the kernels of wasm-gc.
+            if data.contains("denseBytes(\"dense.exchange\"") && data.contains("\"Linear.") {
+                let sparse = data.contains("\"Linear.sparse_")
+                    || data.contains("\"Linear.mean_zero_direct\"");
+                runtime.push_str("\nfunction $science() {\n");
+                runtime.push_str(&inline_esm_helper(&compute::linear(sparse)));
+                runtime.push_str(
+                    "\nreturn packet => {\nconst reply = computePacket(\"science\", packet);\nreturn reply.bytes.subarray(0, reply.at);\n};\n}\n",
+                );
+            }
             let map_path = output.with_added_extension("map");
             check_output(&map_path)?;
             publish(&output, runtime.as_bytes())?;

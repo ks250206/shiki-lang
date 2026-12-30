@@ -728,6 +728,9 @@ static const Slot *effect_clause(const Evidence *h, U operation) {
 // Action 2 always runs before the caller takes its success or unwind edge.
 // Action 3 installs a group: `e` is a GroupEvidence, `s->imm` is its first
 // operation, and `s->ids` has the body and then one clause for each operation.
+// Action 4 stores an Int and calls nothing: 1 if the innermost visible
+// evidence has a clause for `s->imm`, 2 if it has one for the operation after
+// it, and 0 if there is no such evidence. It has no `e`.
 U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) {
   Evidence **head = &f->chunk->effects;
   Slot *callee = &f->slots[s->dst];
@@ -742,6 +745,13 @@ U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) 
     return 0;
   }
   assert(!callee->owner);
+  if (action == 4) {
+    int64_t route = 0;
+    for (const Evidence *h = *head; h && !route; h = h->next)
+      route = effect_clause(h, (U)s->imm) ? 1 : effect_clause(h, (U)s->imm + 1) ? 2 : 0;
+    *callee = (Slot){.kind = INTEGER, .word = route};
+    return 0;
+  }
   if (action == 0) {
     *e = (Evidence){*head, NULL, &f->slots[s->ids[1]], (U)s->imm, 0};
     *head = e;
@@ -3347,7 +3357,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 48:
   case 49:
   case 50: {
-    Sink sink = {.counts = f->counts, .ctx = ctx};
+    /* `console.text` of a capture (imm 1, route 2) needs no more than shows
+       that the text is over the 64 KiB of `Console.collect`. */
+    Sink sink = {.counts = f->counts, .ctx = ctx, .limit = op == 48 && s->imm && b.word == 2 ? 65536 : 0};
     /* A case conversion makes at most 16 MiB, as in the interpreter. */
     const size_t limit = (size_t)16 << 20;
     size_t size = 0;

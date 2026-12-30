@@ -171,6 +171,9 @@ enum Action {
     /// the first (ADR 0280, ADR 0398).
     Handle(usize, usize, Vec<usize>),
     Perform(usize),
+    /// Which of this operation and the next one the innermost active binding
+    /// has: 1, 2, or 0 without a binding (`Console.route`).
+    Route(usize),
     Environment(usize),
     Capture(usize, usize),
 }
@@ -808,6 +811,15 @@ impl CoreVm {
                             pc = resume;
                             continue 'run;
                         }
+                        &Action::Route(op) => {
+                            let innermost = stack.iter().rev().find_map(|s| {
+                                let binding = s.binding.as_ref().filter(|_| s.active)?;
+                                (0..2).find(|i| binding.clause(op + i).is_some())
+                            });
+                            words[site.ret] = innermost.map_or(0, |i| i as u64 + 1);
+                            pc = resume;
+                            continue 'run;
+                        }
                         Action::TailEnter => (cur, None),
                         &Action::Direct(id) => (id, None),
                         &Action::Dyn { table, slot } => {
@@ -1272,8 +1284,12 @@ fn compile_fn(
                     return Err(unsupported(at, "host operation"));
                 }
                 c::Op::Perform(op, args) if console(p, *op).is_none() => {
+                    let action = match crate::ir::routed(p, *op) {
+                        Some(first) => Action::Route(first.0),
+                        None => Action::Perform(op.0),
+                    };
                     out.site(
-                        Action::Perform(op.0),
+                        action,
                         args.iter().flat_map(|a| regs(*a)).collect(),
                         d,
                         is_word(rty),

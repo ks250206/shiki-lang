@@ -7,6 +7,8 @@ use shiki_interpreter::ir::{
 };
 use shiki_syntax::Span;
 
+mod ir_console;
+
 fn at(start: usize, end: usize) -> Span {
     Span {
         file: 2,
@@ -821,6 +823,19 @@ fn effects_must_be_declared() {
             ViolationKind::UndeclaredEffect(PRINT)
         )]
     );
+}
+
+/// The handlers of `Console.capture` and `Console.handle` take the console,
+/// and a capture reads its own buffer. Nothing else is exempt.
+#[test]
+fn console_handlers_have_narrow_exemptions() {
+    for (name, p, expected) in ir_console::cases() {
+        let found: Vec<_> = match verify(&p) {
+            Ok(_) => vec![],
+            Err(found) => found.into_iter().map(|v| v.kind).collect(),
+        };
+        assert_eq!(found, expected, "{name}");
+    }
 }
 
 #[test]

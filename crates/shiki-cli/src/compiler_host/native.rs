@@ -77,6 +77,9 @@ pub(super) fn read_handoff(marker: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `runs`: the host can read a refused program, so `shiki run` executes it.
+/// A package that requires Stage 2 gets no such promise (#1113).
+#[allow(clippy::too_many_arguments)]
 pub fn report(
     frontend: &str,
     requested: &str,
@@ -85,6 +88,7 @@ pub fn report(
     rejection: Option<&Rejection>,
     explain: bool,
     json: bool,
+    runs: bool,
 ) {
     let mut event = json!({
         "schemaVersion":1, "command":"build", "target":"native",
@@ -127,7 +131,7 @@ pub fn report(
     if let Some(d) = rejection {
         message.push_str(&format!(": {}", d.message));
     }
-    if refused && requested == "auto" {
+    if refused && requested == "auto" && runs {
         message.push_str("; `shiki run` can still run this program");
     }
     if json {
@@ -248,10 +252,13 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
             Some(&rejection),
             explain,
             json,
+            *files == ["host"],
         );
         return Ok(status(false));
     }
-    report("stage2", requested, "core", None, None, explain, json);
+    report(
+        "stage2", requested, "core", None, None, explain, json, false,
+    );
     if explain {
         copy_notes(files, json);
     }

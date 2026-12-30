@@ -59,7 +59,7 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | `closing` | `yield` をまたぐ `defer` と `errdefer`。途中で捨てた反復子のフレームを `iter.` の組み込み操作で閉じる | なし（#638 で追加） | #638。Native は参照カウントでフレームを解放するため、引き続き拒否する |
 | `tasks` | `Task`、`Channel`、`std.sync` を `shapes.TASK_OPERATIONS` の抽象操作へ変換 | `lower.task_name` 4207、操作の登録（下記） | [#647](https://github.com/ks250206/shiki-lang/issues/647)。`Task` の結合・期限・選択は #638 が先に使う |
 | `effect_rows` | trait オブジェクトのメソッドの効果、プレリュードのコールバックの効果 | `lower.declaration` 2136、`hir.configured_with` 141 | [#639](https://github.com/ks250206/shiki-lang/issues/639) |
-| `console_handlers` | `Console.capture` と `Console.handle` を抽象操作 `$console.capture`・`$console.handle` へ変換（[ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)）。Native の後段は未対応で、選ばない | #639 で追加（旧参照なし） | #639 |
+| `console_handlers` | `Console.capture` と `Console.handle` を抽象操作 `$console.capture`・`$console.handle` へ変換（[ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)）。Native の後段は `$console.*` に未対応で、選ばない。Native・JIT・標準の `shiki run`・JS は `host.routes` の 3 操作を使う（#1113） | #639 で追加（旧参照なし） | #639 |
 | `cells` | `Cell` と `$cell.get`・`$cell.set`・`$cell.take` | `lower.invoke` 2801、`raw_expr` 5729、操作の登録（下記） | [#640](https://github.com/ks250206/shiki-lang/issues/640) |
 | `operators` | 宣言した型の演算子、配列の要素ごとの演算、`**`、`Ord` による順序 | `lower.array_binary` 271、`mixed_binary` 503、`binary_expr` 523、`scalar_binary` 618・623、`typed_binary` 858、`updated` 880、`raw_expr` 5585 | #643 |
 | `members` | 関連関数、trait 名で修飾した呼び出し、型引数を持つ関数値、`a?.b` | `lower.trait_receiver` 1988、`optional_access` 5118、`generic_function` 5205、`explicit_method` 5240、`raw_expr` 5440・5754・5799 | #643（#786 で `wasm()`・`js()` を有効化） |

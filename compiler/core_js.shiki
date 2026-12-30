@@ -41,6 +41,10 @@ const HANDLERS: String = "function $handle(ctx, op, span, body, handler) {\n  if
 // `first..first + clauses.length`, and a running clause hides all of them.
 const GROUPS: String = "function $handleGroup(ctx, first, span, body, ...clauses) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op: first, active: true, clauses, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $performGroup(ctx, first, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === first && cur.active) {\n      const index = op - first;\n      if (!(index >= 0 && index < cur.clauses.length)) break;\n      const clause = cur.clauses[index];\n      if (ctx.depth >= CALL_LIMIT && !clause.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return clause(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}"
 
+// Which of the operations `op` and `op + 1` the innermost active handler has:
+// 1, 2, or 0 without one (`shapes.CONSOLE_ROUTES`). `$shown` is `console.text`.
+const ROUTE: String = "function $route(ctx, op) {\n  for (let cur = (ctx.task ?? ctx).$handlers ?? null; cur !== null; cur = cur.next)\n    if (cur.active && (cur.op === op || cur.op === op + 1)) return BigInt(cur.op - op + 1);\n  return 0n;\n}\nfunction $shown(value, shape, route) {\n  if (route !== 2n) return display(value, shape);\n  let text = \"\";\n  const out = { push(...parts) {\n    text += parts.join(\"\");\n    if (text.length > 65536) throw out;\n  } };\n  try { showValue(out, value, shape); } catch (e) { if (e !== out) throw e; }\n  return text;\n}"
+
 fn has_user_effects(p: ir.Program) -> Bool {
   p.functions.iter().any(fn(f: ir.Function) {
     f.blocks.iter().any(fn(b: ir.Block) {
@@ -183,7 +187,7 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
           ir.Op.Intrinsic(name, _) if FLOAT_ARITHMETIC.contains(name) || ["f64.round", "f64.sqrt", "f64.is_nan", "f64.neg"].contains(name) => false,
           ir.Op.Intrinsic(name, _) if scalars && (float_helper(name) != "" || ["f64.is_infinite", "int.to_f64", "char.is_whitespace", "str.upper", "str.lower", "f64.parse", "f64.parses"].contains(name)) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
-          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
+          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "console.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
           ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
@@ -198,12 +202,14 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
   Ok(())
 }
 
-// The packet handler of the runtime has only the `unicode` provider. Refuse a
-// call to any other, so `--pipeline auto` takes the backend that has them all.
+// The runtime has only the `unicode` provider and the linear algebra of
+// `science`. Refuse a call to any other, so `--pipeline auto` takes the
+// backend that has them all.
 // The domain is still an argument of `std.wire` before the optimizer inlines.
 fn foreign_provider(p: ir.Program) -> Option[Unsupported] {
   for f in p.functions {
-    if display_name(f.signature.item.name).starts_with("std.wire.") { continue }
+    let from = display_name(f.signature.item.name)
+    if from.starts_with("std.wire.") || from.starts_with("std.science.") { continue }
     for b in f.blocks {
       for i in b.instructions {
         let (callee, domain) = match i.op {
@@ -211,6 +217,9 @@ fn foreign_provider(p: ir.Program) -> Option[Unsupported] {
           _ => continue,
         }
         let name = display_name(p.functions[callee].signature.item.name)
+        if name.starts_with("std.science.") && !name.starts_with("std.science.linear_") {
+          return Some(unsupported(i.result.span, "provider call"))
+        }
         if !["std.wire.call", "std.wire.call_bytes", "std.wire.text"].contains(name) { continue }
         let mut shown = ""
         for x in f.blocks {
@@ -754,6 +763,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       "typeof " + x + "==='number'&&(" + x + "|0)===" + x + "&&typeof " + y + "==='number'&&" + check + "?(" + x + op + y + "):(" + v(e, a) + op + v(e, b) + ")"
     },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
+    ir.Op.Intrinsic("console.text", xs) => "$shown(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + "," + v(e, xs[1]) + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(e, xs[0]) + ".codePointAt(0),1)",
@@ -864,6 +874,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if op.item.name == "$dbg" {
         let shape = if args.len() > 1 { "," + debug_shape(type_of(e, args[1])) } else { "" }
         return Ok("debugTrace(" + list(e, args) + shape + ")")
+      }
+      if ir.routed(e.p, id) {
+        return Ok("$route(ctx," + operation(e.p, id - 2) + ")")
       }
       if op.signature.is_some() {
         let rest = if args.is_empty() { "" } else { "," + list(e, args) }
@@ -1552,6 +1565,11 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
     let sources = [("@", src), wire]
     assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
   }
+  let science = ("std.science", "pub fn linear_solve(x: Int) -> Int { x }\npub fn raster_rgb(x: Int) -> Int { x }\n")
+  for (name, wanted) in [("linear_solve", ""), ("raster_rgb", "provider call")] {
+    let sources = [("@", "import std.science\nfn main() effects { Console } { println(science." + name + "(1)) }"), science]
+    assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
+  }
   let down = "fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n) } }\n"
   let reached = [("@", down + "fn main() { let _ = down(1) }")]
   assert generate(reached, reached, "main.mjs", 0, "").unwrap_err().message.ends_with("decreases of a function")
@@ -1766,7 +1784,8 @@ pub fn preamble(p: ir.Program) -> Module {
     m = line(m, ir.synthetic(), text)
   }
   if has_user_effects(p) {
-    for text in (if p.groups.is_empty() { HANDLERS } else { HANDLERS + "\n" + GROUPS }).split("\n") {
+    let shared = if p.groups.is_empty() { HANDLERS } else { HANDLERS + "\n" + GROUPS }
+    for text in (if p.operations.iter().any(fn(o: ir.Operation) { o.item.name == "Console.route" }) { shared + "\n" + ROUTE } else { shared }).split("\n") {
       m = line(m, ir.synthetic(), text)
     }
   }

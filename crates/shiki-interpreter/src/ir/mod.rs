@@ -201,6 +201,26 @@ impl Operation {
     }
 }
 
+/// The first of the two operations whose handlers the query `Console.route`
+/// tells apart: `Console.write` and `Console.collect` (`shapes.CONSOLE_ROUTES`
+/// of the compiler). The query is no operation for a handler itself.
+pub(crate) fn routed<F>(p: &Program<F>, op: EffectOpId) -> Option<EffectOpId> {
+    let first = op.0.checked_sub(2)?;
+    let [write, collect, query] = p.operations.get(first..=op.0)? else {
+        return None;
+    };
+    let asks = matches!(&query.signature, Some((params, IrTy::Int)) if params.is_empty());
+    (asks
+        && query.item.name == CONSOLE_ROUTE
+        && write.item.name == "Console.write"
+        && collect.item.name == "Console.collect"
+        && write.handleable()
+        && collect.handleable())
+    .then_some(EffectOpId(first))
+}
+
+pub(crate) const CONSOLE_ROUTE: &str = "Console.route";
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Named {
     pub name: String,

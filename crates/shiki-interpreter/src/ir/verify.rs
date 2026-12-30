@@ -4,8 +4,8 @@
 //! in blocks reachable from entry; every other check covers all blocks.
 use super::core::{self, BasicBlock, Callee, Edge, Exit, Op};
 use super::{
-    Adt, AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, GroupId, IrTy, Literal, ModuleId,
-    Named, Operation, Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
+    Adt, AdtId, BlockId, CONSOLE_ROUTE, EffectOpId, Effects, FieldId, FnId, GroupId, IrTy, Literal,
+    ModuleId, Named, Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
 };
 use shiki_syntax::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
@@ -191,6 +191,8 @@ pub enum ViolationKind {
     UnknownTrait(TraitId),
     UnknownEffect(EffectOpId),
     HostOperationHandled(EffectOpId),
+    /// `Console.route` without its two operations before it.
+    InvalidRoute(EffectOpId),
     UnknownGroup(GroupId),
     /// The group is not a range of declared user operations after the
     /// range of the previous group (ADR 0398).
@@ -306,6 +308,14 @@ fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation
                 report(Declaration::Operation(EffectOpId(i)), e.item.span, kind);
             }
         }
+        let id = EffectOpId(i);
+        if e.item.name == CONSOLE_ROUTE && super::routed(program, id).is_none() {
+            report(
+                Declaration::Operation(id),
+                e.item.span,
+                ViolationKind::InvalidRoute(id),
+            );
+        }
     }
     let mut from = 0;
     for (i, g) in program.groups.iter().enumerate() {
@@ -319,7 +329,10 @@ fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation
             && g.first.0 >= from
             && end
                 .and_then(|end| program.operations.get(g.first.0..end))
-                .is_some_and(|ops| ops.iter().all(Operation::handleable));
+                .is_some_and(|ops| {
+                    ops.iter()
+                        .all(|o| o.handleable() && o.item.name != CONSOLE_ROUTE)
+                });
         if !valid {
             report(
                 declaration,
@@ -984,14 +997,22 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             Op::Intrinsic(i, args) => self.check_intrinsic(b, position, *i, args, ty, result),
             Op::Handle(op, body, handler) => {
                 let known = self.effect_known(*op);
-                if known && !self.program.operations[op.0].handleable() {
+                if known
+                    && (!self.program.operations[op.0].handleable()
+                        || self.operation_is(*op, &[CONSOLE_ROUTE]))
+                {
                     self.report(None, ViolationKind::HostOperationHandled(*op));
                 }
                 if known && self.program.group_of(*op).is_some() {
                     self.report(None, ViolationKind::PartialHandler(*op));
                 }
-                self.handled_body(b, position, *body, ty, r, (*op, 1));
-                self.handler_clause(b, position, *handler, Some(*op));
+                // A handler of `Console.write` or `Console.collect` takes the
+                // whole label.
+                let label = self.operation_is(*op, &["Console.write", "Console.collect"]);
+                self.handled_body(b, position, *body, ty, r, (*op, 1), label);
+                let own = self.operation_is(*op, &["Console.collect"])
+                    && self.own_buffer(*handler).is_some();
+                self.handler_clause(b, position, *handler, Some(*op), own);
             }
             Op::HandleGroup(id, body, clauses) => {
                 let Some(group) = self.program.groups.get(id.0) else {
@@ -1002,7 +1023,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     }
                     return;
                 };
-                self.handled_body(b, position, *body, ty, r, (group.first, group.count));
+                let range = (group.first, group.count);
+                self.handled_body(b, position, *body, ty, r, range, false);
                 let mut seen = BTreeSet::new();
                 let mut last = None;
                 for &(op, v) in clauses {
@@ -1014,7 +1036,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     }
                     seen.insert(op);
                     last = Some(op);
-                    self.handler_clause(b, position, v, member.then_some(op));
+                    self.handler_clause(b, position, v, member.then_some(op), false);
                 }
                 // `check_declarations` reports a group that ends out of range.
                 let end = group.first.0.saturating_add(group.count);
@@ -1043,10 +1065,11 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                         self.use_value(b, position, v);
                     }
                 }
-                // The scope of any function can end a session of `Wit.call`.
+                // The scope of any function can end a session of `Wit.call`,
+                // and a `Console.capture` reads its own buffer.
                 if self.effect_known(*op)
-                    && !["$dbg", "Wit.end"]
-                        .contains(&self.program.operations[op.0].item.name.as_str())
+                    && !self.operation_is(*op, &["$dbg", "Wit.end"])
+                    && !self.reads_buffer(*op, args)
                 {
                     self.declared_by_caller(*op);
                 }
@@ -1620,7 +1643,9 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
     }
 
     /// The body of a handler for the operations `first..first + count`. The
-    /// caller needs every other operation of its row.
+    /// caller needs every other operation of its row, unless `label` takes the
+    /// console.
+    #[allow(clippy::too_many_arguments)]
     fn handled_body(
         &mut self,
         b: usize,
@@ -1629,13 +1654,14 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         ty: &IrTy,
         r: Option<ValueId>,
         (first, count): (EffectOpId, usize),
+        label: bool,
     ) {
         match self.use_value(b, position, v) {
             Some(IrTy::Function(params, res, row)) => {
                 self.arity(r, 0, params.len());
                 self.same(r, res, ty);
                 for &e in &row.operations {
-                    if e < first || e.0 - first.0 >= count {
+                    if (e < first || e.0 - first.0 >= count) && !(label && self.console_label(e)) {
                         self.declared_by_caller(e);
                     }
                 }
@@ -1646,8 +1672,16 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
     }
 
     /// A clause has the signature of its operation. It runs without the
-    /// handler, so the caller needs its whole row.
-    fn handler_clause(&mut self, b: usize, position: usize, v: ValueId, op: Option<EffectOpId>) {
+    /// handler, so the caller needs its whole row, but for `own` not the access
+    /// to the one cell that a capture owns.
+    fn handler_clause(
+        &mut self,
+        b: usize,
+        position: usize,
+        v: ValueId,
+        op: Option<EffectOpId>,
+        own: bool,
+    ) {
         match self.use_value(b, position, v) {
             Some(IrTy::Function(params, res, row)) => {
                 if let Some((expected, ret)) = op
@@ -1662,12 +1696,88 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     self.same(Some(v), ret, res);
                 }
                 for &e in &row.operations {
-                    self.declared_by_caller(e);
+                    if !(own && self.operation_is(e, &["$cell.get", "$cell.set", "$cell.take"])) {
+                        self.declared_by_caller(e);
+                    }
                 }
             }
             Some(other) => self.shape(Some(v), "function", other),
             None => {}
         }
+    }
+
+    fn operation_is(&self, op: EffectOpId, names: &[&str]) -> bool {
+        self.program
+            .operations
+            .get(op.0)
+            .is_some_and(|o| names.contains(&o.item.name.as_str()))
+    }
+
+    /// The instruction that defines `v`. A block parameter has none.
+    fn definition(&self, v: ValueId) -> Option<&'p Op> {
+        let (site, _) = self.defs.get(&v)?;
+        let block = &self.function.blocks[site.block];
+        Some(&block.instructions[site.position.checked_sub(1)?].op)
+    }
+
+    /// The buffer of a `Console.capture`: a new `Cell[String]` of this function
+    /// that is all that its clause can reach. The clause is the closure over
+    /// the cell, or the result of a call with only the cell. State elsewhere
+    /// cannot observe such a cell, so its use needs no effect.
+    fn own_buffer(&self, clause: ValueId) -> Option<ValueId> {
+        let made = match self.definition(clause)? {
+            Op::Closure(_, env) => self.definition(*env)?,
+            op => op,
+        };
+        let (Op::Environment(_, args)
+        | Op::Call {
+            target: Callee::Direct(_),
+            args,
+            ..
+        }) = made
+        else {
+            return None;
+        };
+        let &[cell] = args.as_slice() else {
+            return None;
+        };
+        let (IrTy::Adt(id, _), Op::Record(fields)) = (self.peek(cell)?, self.definition(cell)?)
+        else {
+            return None;
+        };
+        let [(_, text)] = fields.as_slice() else {
+            return None;
+        };
+        (self.program.adts.get(id.0)?.item.name == "$Cell"
+            && self.peek(*text) == Some(&IrTy::String))
+        .then_some(cell)
+    }
+
+    /// Whether `$cell.get` reads the buffer of a capture in this function.
+    fn reads_buffer(&self, op: EffectOpId, args: &[ValueId]) -> bool {
+        let &[cell] = args else { return false };
+        self.operation_is(op, &["$cell.get"])
+            && self
+                .function
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .any(|i| {
+                    matches!(i.op, Op::Handle(e, _, clause)
+                        if self.operation_is(e, &["Console.collect"])
+                            && self.own_buffer(clause) == Some(cell))
+                })
+    }
+
+    /// What `effects { Console }` grants: the host operations of the label,
+    /// and `Console.route` with the two operations that it tells apart.
+    fn console_label(&self, op: EffectOpId) -> bool {
+        self.program.operations.get(op.0).is_some_and(|o| {
+            let name = o.item.name.as_str();
+            let host = ["Console.", "Cli.", "Io.std"];
+            o.signature.is_none() && host.iter().any(|p| name.starts_with(p))
+                || matches!(name, "Console.write" | "Console.collect" | "Console.route")
+        })
     }
 
     fn declared_by_caller(&mut self, op: EffectOpId) {

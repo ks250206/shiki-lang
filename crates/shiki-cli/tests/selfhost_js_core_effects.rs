@@ -213,6 +213,37 @@ fn effect_handler_fixtures_match_across_targets_on_js_core() {
     }
 }
 
+/// Issue #1113. Only Stage 2 routes the console on native and JS.
+#[test]
+fn console_handler_fixtures_match_across_targets_on_js_core() {
+    if !has_stage2() {
+        return;
+    }
+    let fixtures = root().join("crates/shiki-cli/tests/fixtures/effect_handlers");
+    let programs = [
+        "capture",
+        "capture_dag",
+        "capture_limit",
+        "capture_pure",
+        "capture_rendered",
+        "capture_trap",
+        "cleanup_assert",
+        "console_handle_trap",
+        "values",
+    ];
+    std::thread::scope(|scope| {
+        for lane in programs.chunks(3) {
+            let fixtures = &fixtures;
+            scope.spawn(move || {
+                for name in lane {
+                    let source = fs::read_to_string(fixtures.join(format!("{name}.shiki")));
+                    assert_parity(name, &source.unwrap(), false);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn rich_values_reentrancy_and_hygiene_match_across_targets() {
     let source = r#"
@@ -918,7 +949,8 @@ fn main() effects { Console } {
         ("async_with_user_effect", async_effect),
         ("console_capture_with_user_effect", host_console),
     ] {
-        if name == "async_with_user_effect" && has_stage2() {
+        // Stage 2 has frames for async functions and routes the console.
+        if has_stage2() {
             assert_parity(name, source, false);
             continue;
         }

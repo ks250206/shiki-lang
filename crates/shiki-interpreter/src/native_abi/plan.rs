@@ -191,6 +191,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "enum.ordinal"
                         | "value.cmp"
                         | "value.text"
+                        | "console.text"
                         | "str.upper"
                         | "str.lower"
                         | "value.nests"

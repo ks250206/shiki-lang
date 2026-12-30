@@ -70,6 +70,8 @@ fn implicit(name: &str) -> bool {
         | "binaryheap_for_items"
         | "orderheap_for_items"
         | "enumset_from_array"
+        // The native and JS preludes alone have it.
+        | "console_buffer"
         | "enumset_items"
         | "strview_chars"
         | "strview_at"

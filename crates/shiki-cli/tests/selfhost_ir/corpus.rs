@@ -2073,5 +2073,8 @@ fn main() effects { Console } { println(Ask.handle(body, fn(x: Int) { x + 1 })) 
     add("effect_group_of_host_operation", group_of_host_operation());
     add("group_of_c_import", group_of_c_import());
     add("handled_c_import", handled_c_import());
+    for (name, p, _) in super::ir_console::cases() {
+        add(name, p);
+    }
     out
 }

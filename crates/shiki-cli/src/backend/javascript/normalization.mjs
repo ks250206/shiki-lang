@@ -84,7 +84,7 @@ function packetFields(input) {
   return fields;
 }
 // The provider call of std.wire. The reply begins with a status byte.
-// The JS and WasmGC hosts accept only the unicode domain.
+// The JS and WasmGC hosts accept only the unicode domain here.
 function exchangePacket(input) {
   const refused = Uint8Array.of(1), fields = packetFields(input);
   if (!fields?.length) return refused;
@@ -103,5 +103,7 @@ function exchangePacket(input) {
   reply.set(data, 1);
   return reply;
 }
+// Whether the first field of a packet, the domain, is `science`.
+const isScience = input => input[0] === 7 && new TextDecoder().decode(input.subarray(4, 11)) === "science";
 
 export { exchangePacket };

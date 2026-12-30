@@ -409,10 +409,40 @@ pub fn host_stream(ids: Map[String, Int]) -> Option[ir.Ty] {
   }
 }
 
+// A program that redirects its console asks `Console.route` before it prints.
+// The answer is 0 without a handler, and otherwise 1 or 2 for the operation
+// that the innermost visible handler has. `Console.write` calls the clause of
+// `Console.handle` and `Console.collect` appends to a capture, or gives false
+// when the text does not fit. No other program has these operations.
+pub const CONSOLE_ROUTES: Array[String] = ["Console.write", "Console.collect", "Console.route"]
+
+pub fn signature(name: String) -> Option[(Array[ir.Ty], ir.Ty)] {
+  match name {
+    "Console.write" => Some(([ir.Ty.String], ir.Ty.Unit)),
+    "Console.collect" => Some(([ir.Ty.String], ir.Ty.Bool)),
+    "Console.route" => Some(([], ir.Ty.Int)),
+    _ => None,
+  }
+}
+
+// Whether a module calls `Console.capture` or `Console.handle`.
+fn redirects(g: resolve.Globals) -> Bool {
+  for m in g.modules {
+    for e in m.program.arena {
+      if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+        if n.text == "Console.capture" || n.text == "Console.handle" {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
 // The operations that the features of `table` register, in the order of
 // `user_operations`. Native registers all of them.
 pub fn provided(table: Table) -> Array[(String, String)] {
-  if !(table.language.cells || table.language.console_handlers || table.language.tasks || table.host.streams || table.host.services) {
+  if !(table.language.cells || table.language.console_handlers || table.language.tasks || table.host.streams || table.host.services || table.host.routes) {
     return []
   }
   let selected = fn(op: (String, String)) {
@@ -427,7 +457,11 @@ pub fn provided(table: Table) -> Array[(String, String)] {
       _ => table.host.services,
     }
   }
-  user_operations().iter().filter(selected).collect()
+  let mut out = user_operations().iter().filter(selected).collect()
+  if table.host.routes {
+    for name in CONSOLE_ROUTES { out = out.push(("Console", name)) }
+  }
+  out
 }
 
 // ADR 0364. Whether this is a component library whose WIT world imports WASI.
@@ -777,7 +811,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { builtin_soa: resolve.builtin_soa(g), effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
+  let mut table = Table { builtin_soa: resolve.builtin_soa(g), effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: features.Host { routes: chosen.host.routes && redirects(g), ..chosen.host }, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
   // Function types of fields take the numbers of this map, so it must already
   // be the final table. Native counts from the services of the compiler, not
   // from its own operations, and therefore rejects a field whose function

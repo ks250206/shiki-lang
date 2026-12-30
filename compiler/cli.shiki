@@ -170,7 +170,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     }
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
-    let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    // JS runs the linear algebra of `std.science` in its own runtime.
+    let facade = if providers != "" { providers } else if implicit_modules && ["std.linalg", "std.numpy", "std.pde", "std.sparse"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
     if bundled && source == "" { continue }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
@@ -775,15 +776,18 @@ pub async fn full_prelude() -> Result[String, String] effects { Async, FileSyste
   Ok(shared + basic)
 }
 
-// The enum collections that a command names. JS leaves EnumSet to the host
-// for ordinal ordering and display. A component build does not come here: it
+// The enum collections that a command names, and the console handlers where
+// the program routes its output. `Console . capture` is one path too, so look
+// for its words, and leave the decision to `shapes.redirects`. JS leaves EnumSet to the host unless the
+// program needs Stage 2. A component build does not come here: it
 // adds ENUM_SET_PRELUDE in a retry (`needs_enum_sets`), because a set crosses
 // its boundary as WIT flags. EnumMap has no boundary representation.
-fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> String {
+pub fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool, routes: Bool) -> String {
   let mut text = ""
   for (_, source) in sources {
     if sets && source.contains("EnumSet") && !text.contains("WgEnumSet") { text += "\n" + lower.ENUM_SET_PRELUDE }
     if source.contains("EnumMap") && !text.contains("WgEnumMap") { text += "\n" + compute_collections.ENUM_MAP }
+    if routes && source.contains("Console") && (source.contains("capture") || source.contains("handle")) && !text.contains("console_buffer") { text += "\n" + lower.CONSOLE_PRELUDE }
   }
   text
 }
@@ -791,7 +795,7 @@ fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> Stri
 // WebGPU uses native lowering but keeps the destination's text limit,
 // both for numeric programs and when a missing helper triggers a retry.
 fn command_prelude(shared: String, basic: String, sources: Array[(String, String)], backend: String) -> (String, String) {
-  let shared = if backend == "native" || backend == "jit" || backend == "js" { shared + enum_collection_prelude(sources, backend != "js") } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+  let shared = if ["native", "jit", "interpreter", "js"].contains(backend) { shared + enum_collection_prelude(sources, backend != "js", true) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
   if backend == "native" || backend == "jit" || backend == "interpreter" {
     let wide = compute_prelude.native_wide(sources)
     // The generated methods use private helpers from basic.shiki that the
@@ -955,7 +959,7 @@ fn without(text: String, own: String) -> String {
 // The `<prelude>` of a Wasm program (#643): the shared and the basic text,
 // then the functions of these targets, which replace those of the same name.
 pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)], wasi: Bool, whole: Bool) -> (String, String) {
-  let enums = enum_collection_prelude(sources, true)
+  let enums = enum_collection_prelude(sources, true, false)
   let mut own = compute_prelude.source(sources, wasi) + enums + if enums.contains("WgEnumMap") { compute_collections.ENUM_MAP_TEXT } else { "" }
   if sources.iter().any(fn(f: (String, String)) { f.1.contains("Eis.impedance") }) { own += "\n" + lower.EIS_PRELUDE }
   if sources.iter().any(fn(f: (String, String)) { f.1.contains("Cnn.initialize") || f.1.contains("Cnn.validate") }) { own += "\n" + lower.CNN_PRELUDE }
@@ -1179,7 +1183,7 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
 // The shelf is also the cache namespace for bundled standard modules.
 fn provider_shelf(backend: String, wasi: Bool, gc: Bool) -> String {
   match backend {
-    "native" | "jit" => "\0native:",
+    "native" | "jit" | "interpreter" => "\0native:",
     "wasip2" => "\0wasip2:",
     _ if wasi => "\0wasi:",
     _ if gc => "\0wasm:",
@@ -2091,7 +2095,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Ok(pair) => pair,
         Err(d) if hir.needs_prelude(d) => {
           let (shared, basic) = await prelude_parts()?
-          let prelude = (shared + enum_collection_prelude(pkg.sources, false), basic)
+          let prelude = (shared + enum_collection_prelude(pkg.sources, pkg.stage2_reason != "", true), basic)
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
           match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.generate_checked(check.prepare_with(sources, pkg.parsed)?.0, files, file, lines, trace_files, disabled) }) {
             Ok(value) => value,

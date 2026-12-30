@@ -14,6 +14,7 @@ typedef struct {
   unsigned char *buffer;
   size_t used, capacity;
   int failed;
+  size_t limit; // `show` stops once `used` is over it, unless it is 0.
 } Sink;
 #ifdef SHIKI_JIT
 extern int shiki_jit_write(Context *, const void *, size_t);
@@ -309,6 +310,7 @@ static int show(Sink *file, Slot root) {
   size_t top = 0;
   stack[0].v = root;
   for (;;) {
+    if (file->limit && file->used > file->limit) break;
     // Logical collection depth excludes keys. Leave room for a child
     // before taking any pointer into the possibly relocated stack.
     if (top + 1 >= cap) {

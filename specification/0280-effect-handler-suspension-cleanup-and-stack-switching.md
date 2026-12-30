@@ -113,3 +113,29 @@ Stack Switching は使わない。停止した呼び出しの Wasm スタック�
 モジュールは親の CLI を通さず Stage 2 の実行ファイルが単独で生成し、Wasmtime と `host.mjs` で直接実行する。
 `Map` は、ハンドラーの有無によらず `wasm-gc` の `value.cmp` が未対応のため、`wasm-gc` だけ拒否を確かめる。
 この変更で、Stage 2 の Core 関数は 4,622 個になった（上限 8,192）。
+
+**追記（v0.14.3、#1113）**: Native・JIT・Stage 2 の `shiki run`・Core JS は、`$console.*` の代わりに署名のある 3 つの操作を使う。
+`Console.capture` か `Console.handle` を呼ぶプログラムだけがこれらを登録し、ほかのプログラムの Core は変わらない。
+
+| 操作 | 型 | 意味 |
+| --- | --- | --- |
+| `Console.route` | `() -> Int` | 有効な最も内側の要素。0 はなし、1 は `Console.handle`、2 は `Console.capture` |
+| `Console.write` | `(String) -> Unit` | `Console.handle` のハンドラーを呼ぶ |
+| `Console.collect` | `(String) -> Bool` | 捕捉へ追加する。65,536 バイトを超えるなら追加せず `false` を返す |
+
+`print`・`println`・`eprintln` は先に `Console.route` を調べる。0 なら従来のホスト操作へ渡し、1 か 2 なら表示を文字列にして
+対応する操作へ渡す。`Console.handle` は `Console.write` の `Handle`、`Console.capture` は専用の `Cell[String]` を持つ
+`Console.collect` の `Handle` である。利用者の操作と同じ対応表を使うので、トラップと後始末の規則も同じになる。
+表示は組み込み操作 `console.text(値, 経路)` が作る。捕捉では 64 KiB を超えた時点で文字列化をやめるので、共有で膨らむ値も
+全体を文字列にしない。関数やイテレーターを含む値だけは、部分ごとに文字列にしてから調べる。
+
+検査器は次の 2 つだけを例外にする。ほかの行は変えないので、純粋な関数の最適化と自動微分の条件も変わらない。
+
+- `Console.write` か `Console.collect` の `Handle` は、本体の行から `Console` ラベルの操作をすべて除く。
+- `Console.collect` のハンドラーと捕捉した関数は、行に `State` がなくても専用の `Cell` を使える。専用とは、同じ関数が
+  新しく作った `Cell[String]` で、そのハンドラーを作る呼び出しかクロージャーの唯一の引数であるものを指す。引数や別の
+  `Cell` の読み書き、`Console.collect` を伴わない読み取りは、従来どおり `State` を必要とする。
+
+`HandleGroup` にはどちらの例外もない。`Console.route` は問い合わせなので、`Handle` と `HandleGroup` の対象にできない。
+番号で直前の 2 操作を指すため、`Console.write`・`Console.collect` の直後にない宣言は `InvalidRoute` で拒否する。
+`compiler/verify.shiki` と `ir::verify` は同じ規則を持ち、共有コーパス `compiler/ir_corpus.shiki` が両方の報告を比べる。

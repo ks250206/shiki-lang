@@ -3045,6 +3045,50 @@ fn settle(cx: Context, s: State, at: ir.Span, f: Callback, i: Int, item: Item) -
   if f.id >= 0 && !f.whole[i] && !s.coroutine { Ok((s, item)) } else { whole_item(cx, s, at, item) }
 }
 
+// `Console.capture(body)` where the program routes its console. The clause
+// of `Console.collect` appends to a cell that only this call can name.
+fn captured(cx: Context, s: State, at: ir.Span, collect: Int, body: Int, result: types.Ty) -> Out {
+  let text = types.Ty.TyString
+  let cell = types.Ty.TyCell(text)
+  // Without the prelude the program has no type for the cell either.
+  if !cx.p.by_name.contains_key("<prelude>.console_buffer") {
+    return Err(hir.reject(at, "prelude console_buffer"))
+  }
+  let (s, empty) = cfg.emit(s, at, Ty.String, Op.Text(""))
+  let (s, buffer) = emit(cx, s, at, mono.close(cx.p, cell, at)?, Op.Record([(0, empty)]))?
+  let (s, clause) = prelude_apply(cx, s, at, "console_buffer", [cell], [buffer], types.Ty.TyFn([text], types.Ty.TyBool, types.Row { labels: ["State"], ..types.pure() }))?
+  let (s, value) = emit(cx, s, at, mono.close(cx.p, types.parts(result)[0], at)?, Op.Handle(collect, body, clause))?
+  let (s, all) = emit(cx, s, at, Ty.String, Op.Perform(cx.p.ops.cell_get, [buffer]))?
+  emit(cx, s, at, mono.close(cx.p, result, at)?, Op.Record([(0, value), (1, all)]))
+}
+
+// `print` and its relatives, number `k` of the console, where the program
+// routes its console. Without a handler the value goes to the host as usual.
+fn routed(cx: Context, initial: State, at: ir.Span, k: Int, t: types.Ty, vs: Array[Int]) -> Out {
+  let write = hir.op_id(cx.p, "Console.write").unwrap().index
+  let (s, route) = emit(cx, initial, at, Ty.Int, Op.Perform(write + 2, []))?
+  let (s, one) = number(s, at, 1)
+  let (s, direct) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", route, one))
+  let (s, handled) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", route, one))
+  let b = s.blocks.len()
+  let mut s = s
+  for _ in 0..<4 { s = cfg.block(s, at, []) }
+  let s = cfg.finish(cfg.join(s, at, Some(Ty.Unit), []), at, Exit.Branch(direct, cfg.plain(b), cfg.plain(b + 1)))
+  let leave = fn(s: State, v: Int) { cfg.finish(s, at, Exit.Jump(ir.Edge { target: b + 4, args: [v] })) }
+  let (s, done) = emit(cx, State { current: b, ..s }, at, Ty.Unit, Op.Perform(k, vs))?
+  let s = State { current: b + 1, ..leave(s, done) }
+  let whole = verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm)
+  let (s, text) = if whole { value_text(cx, s, at, t, vs[0])? } else { emit(cx, s, at, Ty.String, Op.Intrinsic("console.text", [vs[0], route]))? }
+  let (s, text) = if k == 0 { (s, text) } else { append(cx, s, at, text, "\n")? }
+  let s = cfg.finish(s, at, Exit.Branch(handled, cfg.plain(b + 2), cfg.plain(b + 3)))
+  let (s, done) = emit(cx, State { current: b + 2, ..s }, at, Ty.Unit, Op.Perform(write, [text]))?
+  let (s, fits) = emit(cx, State { current: b + 3, ..leave(s, done) }, at, Ty.Bool, Op.Perform(write + 1, [text]))?
+  let (s, done) = prelude_apply(cx, s, at, "console_checked", [types.Ty.TyBool], [fits], types.Ty.TyUnit)?
+  let s = leave(s, done)
+  // The branches bind no local, but a call in one can rename them there.
+  Ok((State { current: b + 4, locals: initial.locals, ..s }, s.blocks[b + 4].params[0].id))
+}
+
 fn call(cx: Context, initial: State, at: ir.Span, f: Callback, items: Array[Item]) -> Out {
   let mut s = initial
   if f.id < 0 {
@@ -6062,7 +6106,11 @@ fn lossless(cx: Context, s: State, at: ir.Span, source: types.Ty, result: types.
   if whole(source) && result == types.Ty.TyF64 {
     return Ok(Some(emit(cx, s, at, Ty.F64, Op.Intrinsic("int.to_f64", [value]))?))
   }
-  Ok(None)
+  // Narrow floats and `String.from(c)` need no helper of a Wasm prelude.
+  match source {
+    types.Ty.TyNarrow(_) | types.Ty.TyChar => match wasm_converted(cx, s, at, value, source, result) { Some(out) => Ok(Some(out?)), None => Ok(None) },
+    _ => Ok(None),
+  }
 }
 
 // Smaller widths use Int, while U64 retains the record of basic.shiki.
@@ -6771,6 +6819,19 @@ pub const CNN_PRELUDE: String = r"""
     Ok(())
   }
   """
+
+// Only a program that calls `Console.capture` or `Console.handle` has this.
+pub const CONSOLE_PRELUDE: String = r"""
+  pub fn console_buffer(all: Cell[String]) -> (fn(String) -> Bool effects { State }) {
+    fn(text: String) effects { State } {
+      let next = all.get() + text
+      let fits = next.byte_len() <= 65536
+      if fits { all.set(next) }
+      fits
+    }
+  }
+  pub fn console_checked(fits: Bool) -> WgOr[Unit] { if fits { WgOk(()) } else { WgFail("SHK-R006 Console.capture exceeds 64 KiB") } }
+"""
 
 // ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
 // declaration order. Shared by commands and component libraries.
@@ -7908,7 +7969,12 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
           return fixed_text(cx, s, at, vs)
         }
         if raw == "intrinsic_enumset_cmp" {
-          return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+          if !unordered_values(cx.p) {
+            return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
+          }
+          let (s, a) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("enum.ordinal", [vs[0]]))
+          let (s, b) = cfg.emit(s, at, Ty.Int, Op.Intrinsic("enum.ordinal", [vs[1]]))
+          return emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", [a, b]))
         }
         if raw == "intrinsic_value_cmp" {
           let t = inferred(cx, cx.arena[id].children[0])?
@@ -8063,12 +8129,15 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if let Some(op) = hir.op_id(cx.p, "$console." + n.text.substring(8, n.text.len()).unwrap()) {
       return emit(cx, s, at, ty, Op.Perform(op.index, vs))
     }
+    if let Some(write) = hir.op_id(cx.p, "Console.write") {
+      return if vs.len() == 2 { emit(cx, s, at, ty, Op.Handle(write.index, vs[0], vs[1])) } else { captured(cx, s, at, write.index + 1, vs[0], result) }
+    }
   }
   let names = ["print", "println", "eprintln"]
   for i in 0..<names.len() {
     if names[i] == n.text && target.is_none() {
       let arg = if vs.len() == 1 { inferred(cx, cx.arena[id].children[0])? } else { types.Ty.TyString }
-      let (s, vs) = match if vs.len() == 1 { displayed(cx, s, at, arg, vs[0])? } else { None } {
+      let (s, shown) = match if vs.len() == 1 { displayed(cx, s, at, arg, vs[0])? } else { None } {
         Some((s, text)) => (s, [text]),
         None if vs.len() == 1 && is_u64(cx, arg) => {
           let (s, word) = cfg.emit(s, at, Ty.Int, Op.Field(vs[0], 0))
@@ -8081,12 +8150,15 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         },
         None => (s, vs),
       }
-      return emit(cx, s, at, ty, Op.Perform(i, vs))
+      if cx.p.table.host.routes {
+        return routed(cx, s, at, i, if shown == vs { arg } else { types.Ty.TyString }, shown)
+      }
+      return emit(cx, s, at, ty, Op.Perform(i, shown))
     }
   }
-  // Core JS reaches the pure Bytes calls of std.ident without a native
-  // provider. Only the unqualified builtin uses the shared byte prelude.
-  if target.is_none() && cx.p.table.language.collections && !cx.p.table.native.numbers && ["Bytes.utf8", "Bytes.from_utf8", "Bytes.from_latin1"].contains(n.text) {
+  // Only the unqualified builtin uses the shared byte prelude. A provider
+  // of std.ident or std.bytes defines its own functions of these names.
+  if target.is_none() && cx.p.table.language.collections && ["Bytes.utf8", "Bytes.from_utf8", "Bytes.from_latin1"].contains(n.text) {
     return prelude_call(cx, s, id, cx.arena[id].children, "bytes_" + n.text.strip_prefix("Bytes.").unwrap(), vs)
   }
   if cx.p.table.ids.contains_key("<prelude>.WgOr") && target.is_none() {
@@ -13024,7 +13096,7 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
       operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None })
     }
   }
-  for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None }) }
+  for (_, name) in shapes.imports(p.table) { operations = operations.push(ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: shapes.signature(name) }) }
   if p.table.native.c_calls {
     for i in 0..<p.roots {
       let f = p.functions[i]

@@ -28,20 +28,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method fold"
   },
-  "conformance/lossless-conversions.shiki#60aa8d575e": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "lossless conversion from F32 to F64 with F64.from",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call F64@from"
-  },
-  "conformance/phase0-ergonomics.shiki#8cb2f30847": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "handlers that replace a host effect: Console.capture, Fs.handle_read, Http.handle, Random.handle",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Console.capture"
-  },
   "conformance/std-linalg-dense.shiki#86fc8f604e": {
    "status": "assigned_issue",
    "issue": "#882",
@@ -76,34 +62,6 @@
    "reason": "the Database effect",
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core async operation Db.handle"
-  },
-  "guide/effects.md#d3c63f1a52": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "handlers that replace a host effect: Console.capture, Fs.handle_read, Http.handle, Random.handle",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Console.handle"
-  },
-  "guide/effects.md#ec01619ab9": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "handlers that replace a host effect: Console.capture, Fs.handle_read, Http.handle, Random.handle",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Console.capture"
-  },
-  "guide/email.md#57e2767a58": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "user code calls the host primitive Bytes.utf8, which the self-hosted frontend does not know",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Bytes.utf8"
-  },
-  "guide/errors.md#2506176b7e": {
-   "status": "assigned_issue",
-   "issue": "#882",
-   "reason": "handlers that replace a host effect: Console.capture, Fs.handle_read, Http.handle, Random.handle",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core call Console.capture"
   },
   "guide/files.md#2223ce221f": {
    "status": "assigned_issue",

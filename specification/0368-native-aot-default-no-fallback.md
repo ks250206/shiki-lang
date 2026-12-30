@@ -224,7 +224,8 @@ SHIKI_DATA_THREADS=2 python3 -B scripts/bench_external.py --external PATH/TO/ben
 
 ## 未対応の範囲
 
-次の機能を使うと、既定の Native ビルドは `SHK-B001` で止まる。どれも `shiki run` では動く。
+次の機能を使うと、既定の Native ビルドは `SHK-B001` で止まる。どれも `shiki run` では動く
+（v0.14.3 以降、`shiki run` も受け付けないプログラムには、`shiki run` を勧める文を付けない。#1113）。
 入力ごとの位置と理由は `scripts/native_coverage.json` にある。
 
 | 分野 | 未対応のもの |
@@ -232,9 +233,9 @@ SHIKI_DATA_THREADS=2 python3 -B scripts/bench_external.py --external PATH/TO/ben
 | データの配置 | `Soa`・`Simd`・`GcHeap` |
 | テンソル | 自動微分を使わないプログラムの `Tensor.map`、`softmax`、行ごとの集約（`row_sum`・`row_mean`・`row_max`）、CSV の読み書き |
 | 自動微分 | テンソル演算を含む関数の微分、`second_derivative`、`stop_gradient`、微分の入れ子（後に #918・#988 で対応） |
-| エフェクト | ホスト操作の差し替え（`Console.capture`・`Console.handle`・`Fs.handle_read`・`Http.handle`・`Db.handle`・`Random.handle`）、`await` を囲むハンドラー |
+| エフェクト | ホスト操作の差し替え（`Fs.handle_read`・`Http.handle`・`Db.handle`・`Random.handle`）、`await` を囲むハンドラー |
 | 非同期 | `dyn` を通した非同期メソッドの呼び出し、HTTP サーバー、`Fs.lines` |
-| ライブラリ | `Plot.paper` と `coordinates`、`std.cli.parse`、`Bytes.utf8` の直接の呼び出し |
+| ライブラリ | `Plot.paper` と `coordinates`、`std.cli.parse` |
 | その他 | リテラルでない書式文字列、同じトレイトの 2 つの実体を求める境界の関連型 |
 
 検査器の違いも残る。`tests/compile-fail` の 86 件のうち 79 件は、既定の Native ビルドでも同じ診断になる。

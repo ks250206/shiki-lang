@@ -221,6 +221,10 @@ name = "selfhost_builtin_type_args"
 path = "tests/selfhost_builtin_type_args.rs"
 
 [[test]]
+name = "selfhost_core_calls"
+path = "tests/selfhost_core_calls.rs"
+
+[[test]]
 name = "selfhost_postfix_await"
 path = "tests/selfhost_postfix_await.rs"
 
