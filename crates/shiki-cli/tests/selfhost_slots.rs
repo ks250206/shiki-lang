@@ -233,7 +233,11 @@ fn run(dir: &Path, exe: &str, counts: bool) -> Output {
         )
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
     if counts {
-        cmd.env("SHIKI_NATIVE_COUNTS", "full");
+        // With several workers a sibling can start its next wait before or
+        // after its cancellation, and that wait allocates. One worker gives
+        // both executables the same schedule.
+        cmd.env("SHIKI_NATIVE_COUNTS", "full")
+            .env("SHIKI_ASYNC_WORKERS", "1");
     }
     cmd.output().unwrap()
 }
