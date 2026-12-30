@@ -1,0 +1,117 @@
+// The sparse direct solvers and the direct Poisson solver: every ordering,
+// factors with all their digits, and the matrices that they refuse.
+import std.pde
+import std.sparse as sp
+
+// A linear congruential sequence, so that every target sees the same matrices.
+fn next(s: Int) -> Int { (s * 1103515245 + 12345) % 2147483648 }
+
+fn dense(n: Int, m: Int, a: Array[F64]) -> sp.CSR {
+  let mut offsets = [0]
+  let mut columns: Array[Int] = []
+  let mut values: Array[F64] = []
+  for i in 0..<n {
+    for j in 0..<m {
+      let x = a[i * m + j]
+      if x != 0.0 {
+        columns = columns.push(j)
+        values = values.push(x)
+      }
+    }
+    offsets = offsets.push(columns.len())
+  }
+  sp.csr(n, m, offsets, columns, values).unwrap()
+}
+
+// Symmetric and diagonally dominant, or a general matrix for LU.
+fn random(n: Int, seed: Int, symmetric: Bool) -> sp.CSR {
+  let mut a = Array.filled(n * n, 0.0)
+  let mut s = seed
+  for i in 0..<n {
+    for j in 0..<(if symmetric { i } else { n }) {
+      s = next(s)
+      if (s / 65536) % 4 == 0 {
+        s = next(s)
+        let x = ((s / 65536) % 2001 - 1000).to_f64() / 256.0
+        a[i * n + j] = x
+        if symmetric { a[j * n + i] = x }
+      }
+    }
+    if symmetric { a[i * n + i] = 4.0 * n.to_f64() + i.to_f64() / 3.0 }
+  }
+  dense(n, n, a)
+}
+
+fn ramp(n: Int) -> Array[F64] { (0..<n).map(fn(i: Int) { (i * i % 17).to_f64() / 3.0 - 2.0 }).collect() }
+
+fn residual(a: sp.CSR, x: Array[F64], b: Array[F64]) -> F64 {
+  let y = sp.mul(a, x).unwrap()
+  let mut worst = 0.0
+  for i in 0..<b.len() { worst = worst.max((y[i] - b[i]).abs()) }
+  worst
+}
+
+fn main() effects { Console } {
+  let orderings = [sp.Natural, sp.Rcm, sp.MinDegree]
+  for n in [1, 2, 7, 24] {
+    let a = random(n, 7 * n + 1, true)
+    let g = random(n, 11 * n + 3, false)
+    let b = ramp(n)
+    println(sp.solve_spd(a, b))
+    println(sp.solve(g, b))
+    for o in orderings {
+      println(sp.ordering_permutation(a, o))
+      println(sp.ordering_permutation(g, o))
+      println(sp.cholesky_with(a, o))
+      println(sp.lu_with(g, o))
+      let f = sp.cholesky_with(a, o).unwrap()
+      assert residual(a, sp.cholesky_solve(f, b).unwrap(), b) < 1.0e-9
+    }
+  }
+
+  // Poisson problems: 1D, 2D and 3D, with a fixed value and mean-zero ones.
+  let d = pde.Dirichlet(0.5)
+  let flux = pde.Neumann(0.0)
+  let p = pde.Periodic
+  let line = pde.laplacian1d(9, 0.25, [d, pde.Neumann(-1.5)]).unwrap()
+  let plane = pde.laplacian2d(pde.grid2d(12, 7, 0.5, 0.25).unwrap(), [d, flux, p, p]).unwrap()
+  let box = pde.laplacian3d(pde.grid3d(4, 3, 5, 1.0, 0.5, 2.0).unwrap(), [d, d, flux, d, p, p]).unwrap()
+  for op in [line, plane, box] {
+    let f = ramp(op.load.len())
+    println(pde.poisson_direct(op, f))
+    for o in orderings { println(pde.poisson_direct_with(op, f, o)) }
+    println(sp.cholesky(op.matrix).unwrap().nnz_l)
+  }
+  let closed = pde.laplacian2d(pde.grid2d(6, 5, 1.0, 0.5).unwrap(), [flux, flux, flux, flux]).unwrap()
+  let ring = pde.laplacian1d(8, 0.5, [p, p]).unwrap()
+  for op in [closed, ring] {
+    let n = op.load.len()
+    let f: Array[F64] = (0..<n).map(fn(i: Int) { (2 * i - n + 1).to_f64() / 4.0 }).collect()
+    for o in orderings { println(pde.poisson_direct_with(op, f, o)) }
+    println(pde.poisson_direct(op, Array.filled(n, 0.0)))
+    println(pde.poisson_direct(op, Array.filled(n, 1.0)))
+    println(pde.poisson_direct(op, [1.0]))
+    println(sp.cholesky(op.matrix))
+  }
+
+  // Matrices that the factorizations refuse.
+  let refused = [
+    dense(2, 2, [1.0, 2.0, 2.0, 1.0]),
+    dense(2, 2, [1.0, 2.0, 0.0, 1.0]),
+    dense(2, 2, [1.0, 0.5, 0.25, 1.0]),
+    dense(2, 2, [1.0, 1.0, 1.0, 1.0]),
+    dense(2, 2, [-1.0, 0.0, 0.0, 1.0]),
+    dense(2, 2, [0.0, 0.0, 0.0, 0.0]),
+    dense(3, 3, [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0]),
+    dense(3, 3, [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 1.0, 0.0, 1.0]),
+    dense(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    dense(2, 2, [1.0e300, 0.0, 0.0, 1.0e-300]),
+    dense(2, 2, [1.0e200, 1.0e200, -1.0e200, 1.0e200]),
+  ]
+  for a in refused {
+    println(sp.cholesky(a))
+    println(sp.lu(a))
+    println(sp.solve(a, [1.0, 2.0]))
+    for o in orderings { println(sp.ordering_permutation(a, o)) }
+  }
+}

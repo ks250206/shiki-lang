@@ -1,0 +1,89 @@
+// The operators, solvers and time steps of std.pde in one, two and three
+// dimensions, with all digits, and the arguments that they refuse.
+import std.pde
+import std.sparse as sp
+
+fn ramp(n: Int) -> Array[F64] {
+  let mut xs: Array[F64] = []
+  for i in 0..<n { xs = xs.push((i * 7 % 11).to_f64() / 3.0 - 1.5) }
+  xs
+}
+
+fn show(op: pde.Operator) effects { Console } {
+  println((sp.parts(op.matrix), op.load))
+}
+
+fn solve(op: pde.Operator, f: Array[F64], pc: sp.Preconditioner) effects { Console } {
+  match pde.poisson(op, f, 1.0e-9, 500, pc) {
+    Ok(s) => println((s.x, s.relative_residual, s.iterations)),
+    Err(e) => println(e),
+  }
+}
+
+fn steps(op: pde.Operator, dt: F64) effects { Console } {
+  let u = ramp(op.load.len())
+  println(pde.explicit_steps(op, u, 0.5, dt, 4))
+  println(pde.explicit_steps(op, u, 0.5, dt, 0))
+  for pc in [sp.Identity, sp.Jacobi, sp.IC0] {
+    println(pde.crank_nicolson_steps(op, u, 0.5, dt, 3, 1.0e-10, 200, pc))
+  }
+}
+
+fn main() effects { Console } {
+  let d = pde.Dirichlet(1.25)
+  let flux = pde.Neumann(-0.5)
+  let p = pde.Periodic
+  let plane = pde.grid2d(5, 4, 0.5, 0.25).unwrap()
+  let box = pde.grid3d(3, 4, 3, 1.0, 0.5, 2.0).unwrap()
+  for op in [
+    pde.laplacian1d(9, 0.1, [d, flux]).unwrap(),
+    pde.laplacian1d(1, 0.5, [d, d]).unwrap(),
+    pde.laplacian2d(plane, [d, flux, p, p]).unwrap(),
+    pde.laplacian3d(box, [d, d, flux, d, p, p]).unwrap(),
+  ] {
+    show(op)
+    for pc in [sp.Identity, sp.Jacobi, sp.IC0] { solve(op, ramp(op.load.len()), pc) }
+    steps(op, 0.001)
+  }
+
+  // Without a fixed value the source must have the sum zero.
+  let ring = pde.laplacian1d(6, 1.0, [p, p]).unwrap()
+  let sealed = pde.laplacian2d(plane, [pde.Neumann(0.0), pde.Neumann(0.0), p, p]).unwrap()
+  show(ring)
+  show(sealed)
+  solve(ring, [1.0, -1.0, 2.0, -2.0, 0.5, -0.5], sp.Jacobi)
+  solve(ring, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], sp.Jacobi)
+  solve(sealed, Array.filled(20, 0.0), sp.Identity)
+
+  // Refused arguments.
+  let nan = 0.0 / 0.0
+  println(pde.grid2d(0, 4, 1.0, 1.0))
+  println(pde.grid3d(3, 3, 3, 1.0, -1.0, 1.0))
+  println(pde.laplacian1d(0, 1.0, [d, d]))
+  println(pde.laplacian1d(3, 0.0, [d, d]))
+  println(pde.laplacian1d(3, nan, [d, d]))
+  println(pde.laplacian1d(3, 1.0, [d]))
+  println(pde.laplacian1d(3, 1.0, [d, p]))
+  println(pde.laplacian1d(3, 1.0, [pde.Dirichlet(nan), d]))
+  println(pde.laplacian1d(1000000000, 1.0, [d, d]))
+  println(pde.laplacian2d(plane, [d, d]))
+  println(pde.laplacian3d(box, [d, d, d, d, p, d]))
+  let op = pde.laplacian1d(3, 1.0, [d, d]).unwrap()
+  let u = [1.0, 2.0, 3.0]
+  solve(op, [1.0], sp.IC0)
+  solve(op, [1.0, nan, 1.0], sp.IC0)
+  println(pde.poisson(op, u, 0.0, 10, sp.IC0))
+  println(pde.poisson(op, u, 1.0e-9, -1, sp.IC0))
+  println(pde.poisson(op, u, 1.0e-14, 1, sp.Identity))
+  println(pde.explicit_steps(op, [1.0], 1.0, 0.1, 1))
+  println(pde.explicit_steps(op, u, 1.0, 10.0, 1))
+  println(pde.explicit_steps(op, u, -1.0, 0.1, 1))
+  println(pde.explicit_steps(op, u, 1.0, 0.1, -1))
+  println(pde.explicit_steps(op, u, 1.0, 0.1, 1000000000))
+  println(pde.explicit_steps(op, [1.0, nan, 1.0], 1.0, 0.1, 1))
+  println(pde.crank_nicolson_steps(op, [1.0], 1.0, 0.1, 1, 1.0e-9, 10, sp.IC0))
+  println(pde.crank_nicolson_steps(op, u, 1.0, 0.1, 1, 0.0, 10, sp.IC0))
+  println(pde.crank_nicolson_steps(op, u, 1.0, 0.1, -1, 1.0e-9, 10, sp.IC0))
+  println(pde.crank_nicolson_steps(op, u, 1.0, -0.1, 1, 1.0e-9, 10, sp.IC0))
+  println(pde.crank_nicolson_steps(op, u, 1.0, 5.0, 1, 1.0e-14, 1, sp.Identity))
+}

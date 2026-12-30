@@ -108,7 +108,139 @@ fn fixture(name: &str) {
 macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
-fixtures! { linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns interval_elementary }
+fixtures! { samples sparse_builtins linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns interval_elementary }
+
+/// Builds the program with Stage 2 and runs the executable.
+fn native(source: &Path) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("main.exe");
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(root())
+        .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_TEST_EMITTER")
+        .env("SHIKI_STAGE2_BIN", stage2())
+        .arg("build")
+        .arg(source)
+        .args(["--no-cache", "--target", "native", "--pipeline", "core"])
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}: {out:?}", source.display());
+    Command::new(exe).output().unwrap()
+}
+
+/// Like `fixture`, and on Native and JavaScript as well (#1077, #1082-#1084).
+fn everywhere(source: &Path) {
+    let expected = parity(source, 0);
+    let (stdout, name) = (text(&expected.stdout), source.display());
+    std::thread::scope(|s| {
+        for target in ["native", "js"] {
+            let (stdout, name) = (&stdout, &name);
+            s.spawn(move || {
+                let out = if target == "native" {
+                    native(source)
+                } else {
+                    run(source, target)
+                };
+                let actual = text(&out.stdout);
+                for (i, (a, b)) in actual.lines().zip(stdout.lines()).enumerate() {
+                    assert_eq!(a, b, "{name} on {target}, line {}", i + 1);
+                }
+                assert_eq!(text(&out.stderr), "", "{name} on {target}");
+                assert_eq!(actual.len(), stdout.len(), "{name} on {target}");
+            });
+        }
+    });
+}
+
+macro_rules! shared {
+    ($($name:ident)*) => { $(#[test] fn $name() {
+        if available() {
+            let dir = "crates/shiki-cli/tests/fixtures/wasm_compute";
+            everywhere(&root().join(format!("{dir}/{}.shiki", stringify!($name))));
+        }
+    })* };
+}
+shared! { sparse_direct zstd formats pde_operators safetensors_files }
+
+/// Numbers beyond 32 bits, for which the WASI provider has a message of its own,
+/// and one byte too many for zstd, which the packed codec of Native takes.
+#[test]
+fn sizes_beyond_the_limits() {
+    if !available() {
+        return;
+    }
+    let wide = root()
+        .join("crates/shiki-cli/tests/fixtures/wasm_compute")
+        .join("safetensors_sizes.shiki");
+    let expected = run(&wide, "interpreter");
+    assert!(expected.status.success(), "{expected:?}");
+    for actual in [run(&wide, "wasm-gc"), run(&wide, "js"), native(&wide)] {
+        assert_eq!(text(&actual.stdout), text(&expected.stdout));
+        assert_eq!(text(&actual.stderr), text(&expected.stderr));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("sizes.shiki");
+    fs::write(
+        &source,
+        r#"import std.compress
+fn main() effects { Console } {
+  let one = (1, 1, [0, 1], [0], [1.0])
+  let data = compress.zstd_compress([1]).unwrap()
+  println(compress.zstd_bytes(Bytes.filled(16777217, 0).unwrap()))
+  println(compress.unzstd_bytes(Bytes.filled(16777217, 0).unwrap()))
+  for n in [4294967296, 9223372036854775807, -9223372036854775807 - 1] {
+    println(compress.zstd_decompress_limit(data, n))
+    println(Linear.sparse_ordering(one, n))
+    println(Linear.sparse_cholesky(one, n))
+    println(Linear.sparse_lu(one, n))
+    println(Linear.mean_zero_direct((1, 1, [0, 1], [0], [0.0]), [0.0], n))
+    println(Linear.sparse_ordering((n, 1, [0, 1], [0], [1.0]), 0))
+    println(Linear.sparse_ordering((1, n, [0, 1], [0], [1.0]), 0))
+    println(Linear.sparse_ordering((1, 1, [0, n], [0], [1.0]), 0))
+    println(Linear.sparse_ordering((1, 1, [0, 1], [n], [1.0]), 0))
+    println(Linear.sparse_cholesky_solve(one, [n], [1.0]))
+    println(Linear.sparse_lu_solve(one, one, [n], [0], [1.0]))
+  }
+}
+"#,
+    )
+    .unwrap();
+    let expected = run(&source, "interpreter");
+    assert!(expected.status.success(), "{expected:?}");
+    for target in ["wasm-gc", "js"] {
+        let actual = run(&source, target);
+        assert_eq!(text(&actual.stdout), text(&expected.stdout), "{target}");
+        assert_eq!(text(&actual.stderr), text(&expected.stderr), "{target}");
+    }
+}
+
+/// The h5py fixtures and damaged copies of them, inside the program, because
+/// Wasm-GC reads no files.
+#[test]
+fn hdf5() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if !available() {
+        return;
+    }
+    let fixtures = root().join("crates/shiki-interpreter/tests/fixtures/hdf5");
+    let files = [
+        "earliest",
+        "latest",
+        "indexes",
+        "userblock",
+        "cycle",
+        "unsupported",
+    ]
+    .map(|f| STANDARD.encode(fs::read(fixtures.join(f).with_extension("h5")).unwrap()));
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hdf5.shiki");
+    let program = include_str!("fixtures/wasm_compute/hdf5.shiki.in")
+        .replace("@FILES@", &format!("\"{}\"", files.join("\", \"")));
+    fs::write(&source, program).unwrap();
+    everywhere(&source);
+}
 
 /// Keep the model, hash check and generation from the example. Wasm-GC
 /// cannot read a file, so supply the same bytes without FileSystem.
@@ -188,7 +320,7 @@ fn unsupported_numeric_operations_are_build_errors() {
         }
     }
     // A non-implemented packed provider must not become a runtime host failure.
-    fs::write(&source, "import std.sparse as sp\nfn main() effects { Console } { println(sp.cholesky(sp.csr(1, 1, [0, 1], [0], [1.0]).unwrap())) }\n").unwrap();
+    fs::write(&source, "import std.science as sc\nfn main() effects { Console } { println(sc.eis_impedance([0], [1.0], 1.0)) }\n").unwrap();
     let out = command(&source, "wasm-gc").output().unwrap();
     assert!(
         !out.status.success() && text(&out.stderr).contains("SHK-B001"),
@@ -288,32 +420,36 @@ fn gc_science_function_values_obey_the_same_allow_list() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("reference.shiki");
     let artifact = dir.path().join("reference.wasm");
-    let program = |name: &str, arg: &str| {
+    let program = |name: &str, args: &str| {
         format!(
             r#"import std.science as sc
 fn main() effects {{ Console }} {{
   let f = sc.{name}
-  println(f((1, 1, [0, 1], [0], [1.0]), {arg}))
+  println(f({args}))
 }}
 "#
         )
     };
-    fs::write(&source, program("linear_sparse_ordering", "0")).unwrap();
+    fs::write(&source, program("eis_impedance", "[0], [1.0], 1.0")).unwrap();
     let out = gc_build_command(&source, &artifact).output().unwrap();
     let error = text(&out.stderr);
     assert!(
-        !out.status.success()
-            && error.contains("SHK-B001")
-            && error.contains("Linear.sparse_ordering"),
+        !out.status.success() && error.contains("SHK-B001") && error.contains("eis_impedance"),
         "{out:?}"
     );
     assert!(!artifact.exists());
 
     // An allowed wrapper must still work as a first-class function.
-    fs::write(&source, program("linear_spmv", "[2.0]")).unwrap();
-    let out = run(&source, "wasm-gc");
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(text(&out.stdout), "Ok([2])\n");
+    let one = "(1, 1, [0, 1], [0], [1.0])";
+    for (name, arg, expected) in [
+        ("linear_spmv", "[2.0]", "Ok([2])\n"),
+        ("linear_sparse_ordering", "2", "Ok([0])\n"),
+    ] {
+        fs::write(&source, program(name, &format!("{one}, {arg}"))).unwrap();
+        let out = run(&source, "wasm-gc");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out.stdout), expected);
+    }
 }
 
 /// The CLI worker may have a larger stack than the public host on Node's
@@ -1415,6 +1551,27 @@ fn time_zone_data() {
     assert!(stored == zones, "run this test with SHIKI_BLESS=1");
 }
 
+/// `wasmgc/science.mjs` escapes a string as `{:?}` of this Rust standard
+/// library does. `SHIKI_BLESS=1` writes its table after a toolchain update.
+#[test]
+fn debug_escapes() {
+    let path = root().join("crates/shiki-cli/src/backend/wasmgc/science.mjs");
+    let escaped = |c: char| format!("{:?}", c.to_string()).starts_with("\"\\u{");
+    let table = ranges(&escaped, 0x80);
+    let stored = fs::read_to_string(&path).unwrap();
+    let mark = "const SCI_ESCAPED = \"";
+    let start = stored.find(mark).unwrap() + mark.len();
+    let end = start + stored[start..].find("\";").unwrap();
+    if std::env::var_os("SHIKI_BLESS").is_some() {
+        let text = [&stored[..start], &table, &stored[end..]].concat();
+        return fs::write(&path, text).unwrap();
+    }
+    assert!(
+        stored[start..end] == table,
+        "run this test with SHIKI_BLESS=1"
+    );
+}
+
 /// `compiler/compute_tables.shiki` holds the Unicode data of the standard
 /// library that the interpreter was built with, for every code point.
 /// `SHIKI_BLESS=1` writes it again after a toolchain update.
@@ -1432,34 +1589,39 @@ fn unicode_tables() {
     assert_eq!(stored.len(), tables.len());
 }
 
+/// Base 32, low digit first. The upper half of the alphabet continues.
+fn word(out: &mut String, mut n: u32) {
+    loop {
+        let more = n > 31;
+        let d = (n & 31) + if more { 32 } else { 0 } + 35;
+        out.push(char::from_u32(if d >= 92 { d + 1 } else { d }).unwrap());
+        n >>= 5;
+        if !more {
+            break;
+        }
+    }
+}
+
+/// The characters above ASCII with a property, as the lengths of alternating
+/// ranges.
+fn ranges(property: &dyn Fn(char) -> bool, base: u32) -> String {
+    let (mut out, mut last, mut inside) = (String::new(), base, false);
+    for c in '\u{80}'..=char::MAX {
+        if property(c) != inside {
+            word(&mut out, u32::from(c) - last);
+            last = u32::from(c);
+            inside = !inside;
+        }
+    }
+    out
+}
+
 /// The text of `compiler/compute_tables.shiki`, from the Unicode tables of
 /// this Rust standard library, which the interpreter uses too.
 fn compute_tables(xid_start: impl Fn(char) -> bool, xid_continue: impl Fn(char) -> bool) -> String {
-    // Base 32, low digit first. The upper half of the alphabet continues.
-    fn word(out: &mut String, mut n: u32) {
-        loop {
-            let more = n > 31;
-            let d = (n & 31) + if more { 32 } else { 0 } + 35;
-            out.push(char::from_u32(if d >= 92 { d + 1 } else { d }).unwrap());
-            n >>= 5;
-            if !more {
-                break;
-            }
-        }
-    }
     // Every table starts above ASCII, which the runtime answers itself.
     let scalars = || ('\u{80}'..=char::MAX).map(|c| (u32::from(c), c));
-    let ranges = |property: &dyn Fn(char) -> bool| {
-        let (mut out, mut last, mut inside) = (String::new(), 0, false);
-        for (n, c) in scalars() {
-            if property(c) != inside {
-                word(&mut out, n - last);
-                last = n;
-                inside = !inside;
-            }
-        }
-        out
-    };
+    let ranges = |property: &dyn Fn(char) -> bool| ranges(property, 0);
     let mappings = |map: &dyn Fn(char) -> Vec<char>| {
         let single: Vec<(u32, i64)> = scalars()
             .filter_map(|(n, c)| match map(c)[..] {

@@ -30,7 +30,7 @@ The GC host shares the JavaScript linear algebra kernels. Its cell-centred
 negative Laplacian supports Dirichlet, Neumann and paired periodic faces.
 Explicit diffusion checks the stability bound. Crank–Nicolson reuses the
 preconditioner and the previous iterate with one work budget across steps.
-GC sparse direct factorization and `Linear.mean_zero_direct` remain outside
+ADR 0467 adds sparse direct factorization and `Linear.mean_zero_direct` to
 the list. CNN training and `Eis.fit` still fail at build time with
 `SHK-B001` on all three targets.
 

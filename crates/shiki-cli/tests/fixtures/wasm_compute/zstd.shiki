@@ -1,0 +1,59 @@
+// Zstandard frames of each kind of input, and what the decoder makes of
+// whole, cut and damaged frames under several limits.
+import std.bytes
+import std.compress
+import std.hash
+
+fn next(s: Int) -> Int { (s * 1103515245 + 12345) % 2147483648 }
+
+fn sum(r: Result[Array[Int], String]) -> String {
+  match r { Ok(xs) => f"{xs.len()} {hash.crc32(xs)}", Err(e) => e }
+}
+
+fn noise(n: Int, span: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  let mut s = 5
+  for _ in 0..<n {
+    s = next(s)
+    out = out.push((s / 65536) % span)
+  }
+  out
+}
+
+fn main() effects { Console } {
+  println(compress.zstd_compress([]))
+  println(compress.zstd_compress([7]))
+  println(compress.zstd_compress(bytes.utf8("式言語 héllo héllo héllo").unwrap()))
+  let lines = bytes.utf8("time,voltage,current\n0.1,3.71,0.02\n0.2,3.70,0.02\n".repeat(400)).unwrap()
+  let inputs = [
+    [], [0], [255, 255, 255, 255, 255], lines, noise(3000, 256), noise(9000, 3), noise(40000, 17),
+    Array.filled(131071, 9), Array.filled(131072, 9), Array.filled(131073, 9),
+    // More than one block, of which some are stored and some compressed.
+    noise(140000, 256).concat(lines).concat(noise(150000, 5)),
+  ]
+  for xs in inputs {
+    let z = compress.zstd_compress(xs).unwrap()
+    println((sum(Ok(xs)), sum(Ok(z))))
+    assert compress.zstd_decompress_limit(z, 16777216).unwrap() == xs
+    println(sum(compress.zstd_decompress(z)))
+    println(sum(compress.zstd_decompress_limit(z, xs.len())))
+    println(sum(compress.zstd_decompress_limit(z, xs.len() - 1)))
+    println(sum(compress.zstd_decompress_limit(z.concat([1, 2, 3]), 16777216)))
+  }
+  let frame = compress.zstd_compress(lines[0..<2000]).unwrap()
+  for limit in [-1, 0, 1, 1999, 2000, 16777216, 16777217, 4294967295] {
+    println(sum(compress.zstd_decompress_limit(frame, limit)))
+  }
+  for n in 0..<frame.len() { println(sum(compress.zstd_decompress(frame[0..<n]))) }
+  for i in 0..<frame.len() {
+    for x in [1, 128, 255] {
+      let mut bad = frame
+      bad[i] = bad[i] ^ x
+      println(sum(compress.zstd_decompress(bad)))
+    }
+  }
+  println(compress.zstd_compress([1, 256]))
+  println(compress.zstd_compress([-1]))
+  println(compress.zstd_decompress([40, 181, 47, 253, 300]))
+  println(compress.zstd_decompress([1, 2, 3, 4, 5, 6]))
+}

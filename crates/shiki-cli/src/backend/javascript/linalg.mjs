@@ -422,20 +422,21 @@ function linProject(x) {
   const m = linMean(x);
   for (let i = 0; i < x.length; i++) x[i] = linFinite(x[i] - m);
 }
+function linSymmetric(a) {
+  for (let i = 0; i < a.rows; i++) {
+    for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) {
+      const j = a.columns[k];
+      if (j === i) continue;
+      const x = a.values[k], y = linEntry(a, j, i);
+      if (Math.abs(x - y) > 1e-12 * Math.max(Math.abs(x), Math.abs(y)))
+        throw new LinearError("expected symmetric matrix");
+    }
+  }
+}
 function linBuildPrecond(a, mode, method) {
   const isCg = method !== "bicgstab";
   if (a.rows !== a.cols) throw new LinearError("expected square sparse matrix");
-  if (isCg || mode === 2) {
-    for (let i = 0; i < a.rows; i++) {
-      for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) {
-        const j = a.columns[k];
-        if (j === i) continue;
-        const x = a.values[k], y = linEntry(a, j, i);
-        if (Math.abs(x - y) > 1e-12 * Math.max(Math.abs(x), Math.abs(y)))
-          throw new LinearError("expected symmetric matrix");
-      }
-    }
-  }
+  if (isCg || mode === 2) linSymmetric(a);
   const diag = new Array(a.cols);
   for (let i = 0; i < a.cols; i++) diag[i] = linEntry(a, i, i);
   if (method === "mean_zero_cg" && a.cols === 1) diag[0] = 1;
@@ -1295,7 +1296,10 @@ function linalgEigVectors(h, q, n, bal, normH, valsRe, valsIm, pair, vecsRe, vec
   }
 }
 
-export { linearOp };
+export {
+  LINEAR_N, LINEAR_NNZ, LINEAR_WORK, LinearError, linFinite, linMean, linNorm, linProject, linReadCsr, linRows,
+  linSymmetric, linearIndices, linearOp, linearValues,
+};
 import { array, variant } from "../wasmgc/values.mjs";
 import { rounded, solve, tensor } from "./science.mjs";
 import { fmHypot } from "./fmath.mjs";

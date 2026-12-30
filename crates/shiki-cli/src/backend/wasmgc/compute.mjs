@@ -21,15 +21,17 @@ import { calendarOp } from "../javascript/calendar.mjs";
 import { digestOp } from "../javascript/digest.mjs";
 import { byteMethod } from "../javascript/bytes.mjs";
 import { randomOp } from "../javascript/random.mjs";
-import { COMP_BYTE_LIMIT, CompressError, compCheckLimit, compReadBytes, compressBytes } from "../javascript/compress.mjs";
+import { COMP_BYTE_LIMIT, CompressError, compressBytes } from "../javascript/compress.mjs";
 import { joseCall } from "./jose.mjs";
-import { zstdCompress, zstdDecompress } from "./zstd.mjs";
+import { zstdOp } from "./zstd.mjs";
 import { rasterOp } from "./raster.mjs";
 import { linearOp } from "../javascript/linalg.mjs";
+import { sparseOp } from "../javascript/sparse.mjs";
 import { safetensorsOp } from "./safetensors.mjs";
 import { fmHypot } from "../javascript/fmath.mjs";
 import { JsonValueError, JsonTapeReader } from "./json.mjs";
 import { scienceOp } from "./science.mjs";
+import { hdf5Op } from "./hdf5.mjs";
 
 export const COMPUTE_CAPABILITIES = [
   "calendar", "compress", "crypto", "digest", "encoding", "exact", "random", "raster", "regex", "science",
@@ -90,11 +92,9 @@ function computeDomains() {
   }
 
   function compressCall(op, args) {
+    if (op.startsWith("Compress.zstd_")) return zstdOp(op, args);
     try {
-      let out;
-      if (op === "Compress.zstd_compress") out = zstdCompress(compReadBytes(args[0]));
-      else if (op === "Compress.zstd_decompress") out = zstdDecompress(compReadBytes(args[0]), compCheckLimit(args[1]));
-      else out = compressBytes(op, args);
+      const out = compressBytes(op, args);
       return out.length > COMP_BYTE_LIMIT ? err("byte limit exceeded") : ok(out);
     } catch (e) {
       if (e instanceof CompressError) return err(e.message);
@@ -114,7 +114,9 @@ function computeDomains() {
       case "random": return randomOp(op, args);
       case "raster": return rasterOp(op, args);
       case "science":
+        if (name.startsWith("sparse_") || name === "mean_zero_direct") return sparseOp(op, args);
         if (owner === "Linear") return linearOp(op, args);
+        if (name.startsWith("hdf5_")) return hdf5Op(op, args);
         if (owner === "Safetensors") return safetensorsOp(op, args);
         return scienceOp(op, args);
       default: return owner === "Hash" ? digestOp(op, args) : cryptoCall(name, args);
@@ -457,7 +459,13 @@ Linear.evolve (ii[i][i][f])[f][f]ffibfii [f]
 Linear.laplacian [i][f][i][f] ([i][i][f][f])
 Linear.least_squares [i][f][i][f] [f]
 Linear.mean_zero_cg (ii[i][i][f])[f]fii ([f]if)
+Linear.mean_zero_direct (ii[i][i][f])[f]i [f]
 Linear.solve [i][f][i][f] [f]
+Linear.sparse_cholesky (ii[i][i][f])i ([i][i][f][i])
+Linear.sparse_cholesky_solve (ii[i][i][f])[i][f] [f]
+Linear.sparse_lu (ii[i][i][f])i ([i][i][f][i][i][f][i][i])
+Linear.sparse_lu_solve (ii[i][i][f])(ii[i][i][f])[i][i][f] [f]
+Linear.sparse_ordering (ii[i][i][f])i [i]
 Linear.spmv (ii[i][i][f])[f] [f]
 Linear.svd ii[f] ([f][f][f])
 Linear.tridiagonal [f][f][f][f] [f]
@@ -513,6 +521,8 @@ Regex.split ss [s]
 Safetensors.load ys (s[i][f])
 Safetensors.load_cnn y (s[f])
 Safetensors.save_cnn s[f] y
+SciFormat.hdf5_decode ys ((sss[i][i]s[i][s][(ss[i][f][i][s]s)]s)[f][i][s])
+SciFormat.hdf5_inspect y (i[(sss[i][i]s[i][s][(ss[i][f][i][s]s)]s)])
 SciFormat.netcdf_decode y (i[(sib)][(ss[f]s)][(s[i][i][(ss[f]s)]s[f]s)])
 SciFormat.netcdf_encode i[(sib)][(ss[f]s)][(s[i][(ss[f]s)]s[f]s)] y
 SciFormat.pack [f]s y

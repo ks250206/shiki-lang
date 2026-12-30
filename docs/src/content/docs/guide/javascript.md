@@ -247,7 +247,9 @@ console.log(await read("sample.txt")); // こちらは Err
 - `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。
 - `std.uuid`・`std.ulid`・`std.nanoid` で `Uuid.v4` や `Random.bytes` を使って ID を生成するには、ポリシーで `random: true` を指定します。
 
-複素数（`Complex` を返す `std.linalg.eig` を含む）や疎行列の LU 分解・Cholesky 分解は未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+複素数（`Complex` を返す `std.linalg.eig` を含む）は未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+
+`std.compress` の zstd、`std.pde`、疎行列の Cholesky・LU 分解、`std.zarr`・`std.netcdf`・`std.tiff`・`std.hdf5`・`std.safetensors`・`std.image` は、インタプリタと同じ値とエラーになります。実装は、使うプログラムの出力にだけ含まれます。ファイルの読み書きには Node.js のファイル権限が必要です。`std.nn` の学習と `std.eis` のフィッティングは未対応です（[ADR 0467](https://github.com/ks250206/shiki-lang/blob/main/specification/0467-shared-javascript-host-kernels.md)）。
 
 [自動微分](../autodiff/)（`grad`・`value_and_grad`・`hvp`・`second_derivative`）も使えます。`F64`、`Array[F64]`、テンソル、それらを入れた構造体とタプルを微分でき、F32・F16・BF16 のテンソルの丸め、勾配・ヘッセ行列とベクトルの積の値、`Err` の文言とテープの上限までインタプリタと同じです（[ADR 0184](https://github.com/ks250206/shiki-lang/blob/main/specification/0184-javascript-autodiff.md)）。微分する関数を含むプログラムでは `F64` の演算が実行時ライブラリを通るため、微分しないプログラムより少し遅くなります。複素数と FFT は微分の有無によらず未対応です。
 
