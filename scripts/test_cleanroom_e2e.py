@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from candidate import pack
 from cleanroom_e2e import (EXE, LSP_URI, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
-                           unpack, verify_lsp, verify_offline_isolation, verify_package_tests)
+                           unlink_after_exit, unpack, verify_lsp, verify_offline_isolation, verify_package_tests)
 
 
 class Cleanroom(unittest.TestCase):
@@ -220,6 +220,32 @@ class Cleanroom(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "dynamically created executable"):
             verify_offline_isolation(env, str(fake_node), self.work)
         self.assertFalse((self.work / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")).exists())
+
+    def test_unlink_waits_for_a_scanned_executable(self):
+        probe = self.work / "probe.exe"
+        unlink = Path.unlink
+
+        def locked(times):
+            def attempt(path, missing_ok=False):
+                attempt.calls += 1
+                if attempt.calls <= times:
+                    raise PermissionError(13, "in use")
+                unlink(path, missing_ok=missing_ok)
+            attempt.calls = 0
+            return attempt
+
+        for windows, times, calls in ((True, 0, 1), (True, 4, 5), (True, 5, 5), (False, 1, 1)):
+            with self.subTest(windows=windows, times=times):
+                probe.touch()
+                attempt = locked(times)
+                with patch("cleanroom_e2e.WINDOWS", windows), patch.object(Path, "unlink", attempt), \
+                        patch("cleanroom_e2e.time.sleep") as sleep:
+                    if calls > times:
+                        unlink_after_exit(probe)
+                    else:
+                        self.assertRaises(PermissionError, unlink_after_exit, probe)
+                self.assertEqual((attempt.calls, sleep.call_count), (calls, calls - 1))
+                self.assertEqual(probe.exists(), calls <= times)
 
 
 if __name__ == "__main__":

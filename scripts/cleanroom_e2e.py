@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -342,6 +343,19 @@ def verify_gpu(work, cli, env):
         print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
 
 
+def unlink_after_exit(path, attempts=5, delay=0.2):
+    """Remove an executable that has just exited. On Windows, a virus scan can
+    keep the file open for a moment (WinError 32), so try again a few times."""
+    for left in reversed(range(attempts)):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if not WINDOWS or not left:
+                raise
+            time.sleep(delay)
+
+
 def verify_offline_isolation(env, node, work=None):
     """When SHIKI_OFFLINE_VERIFY=1, assert outbound non-loopback TCP fails for Python, Node, and dynamic binaries."""
     if os.environ.get("SHIKI_OFFLINE_VERIFY") != "1":
@@ -375,7 +389,7 @@ def verify_offline_isolation(env, node, work=None):
                 "offline isolation breach: dynamically created executable opened an outbound connection to 1.1.1.1:443",
             )
         finally:
-            dynamic_probe.unlink(missing_ok=True)
+            unlink_after_exit(dynamic_probe)
 
 
 def exercise(work, cli, version, revision=None):

@@ -1610,7 +1610,7 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
     let prove_stdout = String::from_utf8_lossy(&prove_out.stdout);
     let prove_stderr = String::from_utf8_lossy(&prove_out.stderr);
     assert!(
-        prove_stdout.contains("tests::answer")
+        prove_stdout.contains("tests.answer")
             && !prove_stderr.contains("SHK-B001")
             && !prove_stderr.contains("SHK-B002"),
         "`shiki prove --offline .` must ignore sibling tests/ Stage 2 syntax and prove src/tests.shiki:\nstdout: {prove_stdout}\nstderr: {prove_stderr}"
