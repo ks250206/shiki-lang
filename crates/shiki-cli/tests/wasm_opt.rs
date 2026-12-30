@@ -266,6 +266,20 @@ fn values() {
     fixture("values");
 }
 
+/// Loops that take the ownership of an array before their first pass: loops
+/// that do not run, leave early, keep each array, or exchange two of them.
+#[test]
+fn loop_entries() {
+    fixture("loop_entries");
+}
+
+/// Every way to make, read, change, compare and print an array of `Bool`,
+/// which has one byte for each element.
+#[test]
+fn bool_arrays() {
+    fixture("bool_arrays");
+}
+
 /// Programs that stop: the code, the position, the output before it, and
 /// what `defer` and `errdefer` print on the way out.
 #[test]
@@ -286,7 +300,7 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 64);
+    assert_eq!(count, 70);
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -999,8 +1013,9 @@ fn dominated_checks() {
 }
 
 /// How often the function that returns the marked number compares an index
-/// with a length, and how often it tests an ownership flag before a write.
-fn checks(module: &[u8]) -> [usize; 2] {
+/// with a length, how often it tests an ownership flag before a write, and how
+/// often before a loop.
+fn checks(module: &[u8]) -> [usize; 3] {
     use wasmparser::{Operator, Parser, Payload};
     let mut found = vec![];
     for payload in Parser::new(0).parse_all(module) {
@@ -1030,7 +1045,18 @@ fn checks(module: &[u8]) -> [usize; 2] {
                     ]
                 )
             });
-            found.push([bounds.count(), flags.count()]);
+            let entries = ops.windows(4).filter(|w| {
+                matches!(
+                    w,
+                    [
+                        Operator::LocalGet { .. },
+                        Operator::I32Eqz,
+                        Operator::I32And,
+                        Operator::If { .. }
+                    ]
+                )
+            });
+            found.push([bounds.count(), flags.count(), entries.count()]);
         }
     }
     assert_eq!(found.len(), 1);
@@ -1039,15 +1065,16 @@ fn checks(module: &[u8]) -> [usize; 2] {
 
 /// #903. The bounds checks and ownership tests that stay in the two loops.
 /// An array from another function may have other holders. Then the first
-/// update tests the flag, and only those that it dominates do not.
+/// update in front of the sieve tests the flag. The product has none, so each
+/// of its two loops tests it once before the first pass.
 #[test]
 fn dominated_checks_leave_the_module() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("app.shiki");
     let path = tmp.path().join("app.wasm");
     for (name, on, off, borrowed) in [
-        ("matmul", [6, 0], [10, 0], [6, 2]),
-        ("sieve", [3, 0], [8, 0], [5, 1]),
+        ("matmul", [6, 0, 0], [10, 0, 0], [6, 0, 2]),
+        ("sieve", [3, 0, 0], [8, 0, 0], [5, 1, 0]),
     ] {
         let program =
             fs::read_to_string(fixtures().join(format!("dominated_{name}.shiki"))).unwrap();
@@ -1115,7 +1142,7 @@ fn main() effects {{ Console }} {{
     let f = p.functions[0]
     let g = wasm_opt.flow(f)
     let sizes = wasm_opt.sized(f, g, Set.new().insert(1))
-    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes, false).owned
+    let owned = wasm_opt.growth_with_calls(f, g, Map.new(), Set.new(), sizes, false, true).owned
     println((sizes.len(), owned.contains(4), owned.contains(7)))
     println(wasmgc.emit(p).unwrap().iter().map(fn(b: Int) {{ b.to_string() }}).collect().join(","))
   }}

@@ -1,0 +1,13 @@
+// A negative operand gives a negative index without an overflow.
+fn total(xs: Array[Int], from: Int, n: Int) -> Int effects { Console } {
+  let mut t = 0
+  for i in 0..<n {
+    t += xs[from + i]
+    println(t)
+  }
+  t
+}
+fn main() effects { Console } {
+  println(total([1, 2, 3], 1, 2))
+  println(total([1, 2, 3], -2, 3))
+}

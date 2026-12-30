@@ -1665,9 +1665,10 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     // Run inside the versioned header, after the ownership, layout and
-    // checked affine endpoint guards. Leave the iteration that exhausts
-    // the shared poll budget to the scalar latch, including its cleanup.
-    pub(super) fn axpy(&mut self, a: &simd::Axpy, budget: Variable) {
+    // checked affine endpoint guards. The pairs end before the latch of their
+    // last iteration. `latch` counts that edge and polls if it uses up the
+    // shared budget, including the cleanup of a failure.
+    pub(super) fn axpy(&mut self, a: &simd::Axpy, budget: Variable, latch: Block) {
         let resume = self.body.b.create_block();
         let pairs = self
             .promoted
@@ -1684,9 +1685,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let b = &mut self.body.b;
         let pairs = b.create_block();
         let pos = b.append_block_param(pairs, I64);
+        let seen = b.append_block_param(pairs, I64X2);
         let remaining = b.use_var(budget);
-        let room = b.ins().iadd_imm_s(remaining, -1);
-        let room = b.ins().uextend(I64, room);
+        let room = b.ins().uextend(I64, remaining);
         let len = b.ins().isub(bound, first);
         let count = b.ins().umin(room, len);
         // Two pairs in each round, so that less of the loop is its own test.
@@ -1696,7 +1697,10 @@ impl<M: Module> Slots<'_, '_, M> {
         let enough = b.ins().icmp_imm_s(IntCC::NotEqual, count, 0);
         let stop = b.ins().iadd(first, count);
         let scale = b.ins().splat(F64X2, alpha);
-        b.ins().brif(enough, pairs, &[first.into()], resume, &[]);
+        let zero = b.ins().iconst(I64, 0);
+        let clean = b.ins().splat(I64X2, zero);
+        b.ins()
+            .brif(enough, pairs, &[first.into(), clean.into()], resume, &[]);
         b.switch_to_block(pairs);
         self.count(std::mem::offset_of!(Counts, vector_checks_elided), 16);
         let b = &mut self.body.b;
@@ -1704,33 +1708,57 @@ impl<M: Module> Slots<'_, '_, M> {
         let off = b.ins().imul_imm_s(pos, 8);
         let to = b.ins().iadd(dst, off);
         let from = b.ins().iadd(src, off);
-        for at in [0, 16] {
+        let results = [0, 16].map(|at| {
             let y = b.ins().load(F64X2, flags, to, at);
             let x = b.ins().load(F64X2, flags, from, at);
-            // Separate roundings. Only the stored result exposes NaN bits.
+            // Separate roundings.
             let product = b.ins().fmul(scale, x);
             let result = if a.subtract {
                 b.ins().fsub(y, product)
             } else {
                 b.ins().fadd(y, product)
             };
-            let nan = b.ins().fcmp(FloatCC::Unordered, result, result);
-            let mask = b.ins().bitcast(F64X2, flags, nan);
-            let canon = b.ins().f64const(Ieee64::NAN);
-            let canon = b.ins().splat(F64X2, canon);
-            let clean = b.ins().bitselect(mask, canon, result);
-            b.ins().store(flags, clean, to, at);
-        }
+            b.ins().store(flags, result, to, at);
+            result
+        });
+        // One comparison tests both pairs. No later round reads an element
+        // that an earlier one stored, so the bits of a NaN can wait for the
+        // end of the rounds.
+        let nan = b.ins().fcmp(FloatCC::Unordered, results[0], results[1]);
+        let seen = b.ins().bor(seen, nan);
         let next = b.ins().iadd_imm_s(pos, 4);
         let more = b.ins().icmp(IntCC::UnsignedLessThan, next, stop);
         let done = b.create_block();
-        b.ins().brif(more, pairs, &[next.into()], done, &[]);
+        b.ins()
+            .brif(more, pairs, &[next.into(), seen.into()], done, &[]);
         b.switch_to_block(done);
+        let any = b.ins().vany_true(seen);
+        let canon = b.create_block();
+        let pos = b.append_block_param(canon, I64);
+        let last = b.create_block();
+        b.set_cold_block(canon);
+        b.ins().brif(any, canon, &[first.into()], last, &[]);
+        b.switch_to_block(canon);
+        let off = b.ins().imul_imm_s(pos, 8);
+        let to = b.ins().iadd(dst, off);
+        let result = b.ins().load(F64X2, flags, to, 0);
+        let nan = b.ins().fcmp(FloatCC::Unordered, result, result);
+        let mask = b.ins().bitcast(F64X2, flags, nan);
+        let bits = b.ins().f64const(Ieee64::NAN);
+        let bits = b.ins().splat(F64X2, bits);
+        let result = b.ins().bitselect(mask, bits, result);
+        b.ins().store(flags, result, to, 0);
+        let next = b.ins().iadd_imm_s(pos, 2);
+        let more = b.ins().icmp(IntCC::UnsignedLessThan, next, stop);
+        b.ins().brif(more, canon, &[next.into()], last, &[]);
+        b.switch_to_block(last);
         let used = b.ins().ireduce(I32, count);
         let left = b.ins().isub(remaining, used);
+        let left = b.ins().iadd_imm_s(left, 1);
         b.def_var(budget, left);
-        self.define(a.index, stop);
-        self.body.b.ins().jump(resume, &[]);
+        let end = b.ins().iadd_imm_s(stop, -1);
+        self.define(a.index, end);
+        self.body.b.ins().jump(latch, &[]);
         self.body.b.switch_to_block(resume);
     }
 

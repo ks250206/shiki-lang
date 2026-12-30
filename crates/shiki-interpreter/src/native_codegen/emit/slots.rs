@@ -2554,7 +2554,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             && let Some(a) = &l.axpy
             && a.header == bi
         {
-            s.axpy(a, budget);
+            s.axpy(a, budget, l.blocks[&l.latch]);
             out.simd_loops += 1;
         }
         if let Some(dot) = dots.remove(&bi) {

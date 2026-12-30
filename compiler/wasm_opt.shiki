@@ -79,8 +79,11 @@ pub fn flow(f: Function) -> Flow {
 
 pub struct Facts {
   pub constants: Map[Int, Int],
-  // Checked operations that cannot fail.
+  // Checked operations that cannot fail, or whose check waits for `late`.
   pub proven: Set[Int],
+  // Bounds checks that also report the overflow of the addition at this span.
+  // Two operands that are not negative overflow to a negative index.
+  pub late: Map[Int, ir.Span],
 }
 
 struct Guard { block: Int, low: Int, high: Int, kind: Int }
@@ -340,9 +343,45 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
     for i in b.instructions { if let Op.Update(a, _, _) = i.op { roots = roots.insert(i.result.id, a) } }
   }
   roots = settle(incoming, params, roots)
+  let mut guards: Array[Guard] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    if flow.number[n] < 0 { continue }
+    let only = fn(target: Int) -> Bool { target != 0 && flow.preds[target].len() == 1 && b.unwind != Some(target) }
+    match b.terminator.unwrap().kind {
+      Exit.Branch(c, yes, no) => {
+        for (e, taken) in [(yes, true), (no, false)] {
+          if only(e.target) { if let Some(g) = guard(ops, c, taken, e.target) { guards = guards.push(g) } }
+        }
+      },
+      _ => {},
+    }
+  }
+  let mut below: Map[Int, Array[Guard]] = Map.new()
+  let mut above: Map[Int, Array[Guard]] = Map.new()
+  let mut floors: Map[Int, Array[Guard]] = Map.new()
+  for g in guards {
+    let low = resolve(copies, g.low)
+    let high = resolve(copies, g.high)
+    let known = Guard { low, high, ..g }
+    below = below.insert(low, below.get(low).unwrap_or([]).push(known))
+    if g.kind == 0 { above = above.insert(high, above.get(high).unwrap_or([]).push(known)) }
+    if g.kind != 2 { floors = floors.insert(high, floors.get(high).unwrap_or([]).push(known)) }
+  }
   // Which values can be negative. Assume none until an operation or an edge
   // shows otherwise: checked arithmetic traps instead of wrapping.
   let mut negative = Array.filled(count, false)
+  // A value above one that is not negative is not negative either.
+  let below_zero = fn(negative: Array[Bool], v: Int, n: Int) -> Bool {
+    if !negative[v] {
+      return false
+    }
+    for g in floors.get(v).unwrap_or([]) {
+      if !negative[g.low] && async_sm.dominates(flow.idom, g.block, n) {
+        return false
+      }
+    }
+    true
+  }
   let mut changed = true
   while changed {
     changed = false
@@ -361,8 +400,8 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
         if negative[i.result.id] { continue }
         let ok = match i.op {
           Op.Literal(Literal.Int(x)) => x >= 0,
-          Op.CheckedAdd(a, c) => !negative[resolve(copies, a)] && !negative[resolve(copies, c)],
-          Op.CheckedMul(a, c) => resolve(copies, a) == resolve(copies, c) || !negative[resolve(copies, a)] && !negative[resolve(copies, c)],
+          Op.CheckedAdd(a, c) => !below_zero(negative, resolve(copies, a), n) && !below_zero(negative, resolve(copies, c), n),
+          Op.CheckedMul(a, c) => resolve(copies, a) == resolve(copies, c) || !below_zero(negative, resolve(copies, a), n) && !below_zero(negative, resolve(copies, c), n),
           Op.Length(_) => true,
           _ => false,
         }
@@ -373,29 +412,8 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
       }
     }
   }
-  let mut guards: Array[Guard] = []
-  for (n, b) in f.blocks.iter().enumerate() {
-    if flow.number[n] < 0 { continue }
-    let only = fn(target: Int) -> Bool { target != 0 && flow.preds[target].len() == 1 && b.unwind != Some(target) }
-    match b.terminator.unwrap().kind {
-      Exit.Branch(c, yes, no) => {
-        for (e, taken) in [(yes, true), (no, false)] {
-          if only(e.target) { if let Some(g) = guard(ops, c, taken, e.target) { guards = guards.push(g) } }
-        }
-      },
-      _ => {},
-    }
-  }
-  let mut below: Map[Int, Array[Guard]] = Map.new()
-  let mut above: Map[Int, Array[Guard]] = Map.new()
-  for g in guards {
-    let low = resolve(copies, g.low)
-    let high = resolve(copies, g.high)
-    let known = Guard { low, high, ..g }
-    below = below.insert(low, below.get(low).unwrap_or([]).push(known))
-    if g.kind == 0 { above = above.insert(high, above.get(high).unwrap_or([]).push(known)) }
-  }
   let mut proven: Set[Int] = Set.new()
+  let mut late: Map[Int, ir.Span] = Map.new()
   let high = limits(f, flow)
   let one = fn(v: Int) -> Bool { constants.get(v) == Some(1) }
   let some = fn(v: Int) -> Bool { constants.get(v).unwrap_or(0) > 0 }
@@ -420,8 +438,15 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
       for g in gs { if async_sm.dominates(flow.idom, g.block, n) { out = out.push(g) } }
       out
     }
+    // The last addition of the block, while nothing after it can fail.
+    let mut sum: Option[ir.Definition] = None
     for i in f.blocks[n].instructions {
       let mut fact = -1 - resolve(copies, i.result.id)
+      let pending = sum
+      sum = match i.op {
+        Op.Literal(_) | Op.Length(_) | Op.Compare(_, _, _) if !verify.operands(i.op).contains(pending.map(fn(d: ir.Definition) { d.id }).unwrap_or(-1)) => pending,
+        _ => None,
+      }
       let ok = match i.op {
         // Two values in 0..<2^62.
         Op.CheckedAdd(x, y) | Op.CheckedSub(x, y) if high.contains_key(x) && high.contains_key(y) => true,
@@ -459,12 +484,23 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
         },
         _ => continue,
       }
-      if ok || seen.contains_key(fact) { proven = proven.insert(i.result.id) }
+      if ok || seen.contains_key(fact) { proven = proven.insert(i.result.id) } else {
+        match i.op {
+          Op.CheckedAdd(x, y) if !below_zero(negative, resolve(copies, x), n) && !below_zero(negative, resolve(copies, y), n) => { sum = Some(i.result) },
+          Op.Index(_, k) | Op.Update(_, k, _) => {
+            if let Some(d) = pending && d.id == k {
+              proven = proven.insert(d.id)
+              late = late.insert(i.result.id, d.span)
+            }
+          },
+          _ => {},
+        }
+      }
       seen = seen.insert(fact, 0)
     }
     after[n] = seen
   }
-  Facts { constants, proven }
+  Facts { constants, proven, late }
 }
 
 // ---- growing arrays ------------------------------------------------------------
@@ -478,6 +514,21 @@ pub struct Growth {
   // Updates that find their web as the only holder of the buffer, and
   // parameters that bring a new array which nothing else can reach.
   pub owned: Set[Int],
+  // Loops that take the ownership before the first pass, by their header.
+  pub entries: Map[Int, Entry],
+}
+
+// A loop that updates `webs` on every pass, if its first test lets it run.
+pub struct Entry {
+  pub webs: Array[Int],
+  // The test of the header, and whether it holds for the body.
+  pub test: String,
+  pub left: Int,
+  pub right: Int,
+  pub holds: Bool,
+  // The block of the body, and an update of each web in it.
+  body: Int,
+  updates: Array[Int],
 }
 
 struct Value { id: Int, ty: ir.Ty, block: Int, at: Int }
@@ -596,7 +647,7 @@ fn clash(values: Array[Value], live: Live, operands: Array[Array[Int]], a: Int, 
 }
 
 pub fn growth(f: Function, flow: Flow) -> Growth {
-  growth_with_calls(f, flow, Map.new(), Set.new(), Map.new(), false)
+  growth_with_calls(f, flow, Map.new(), Set.new(), Map.new(), false, false)
 }
 
 // Only private direct functions can change their Wasm signature. A function
@@ -762,8 +813,8 @@ pub fn field_moves(p: ir.Program, f: Function, g: Flow, fields: Set[Int]) -> Set
   moves
 }
 
-pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int], sizes: Map[Int, Int], fields: Bool) -> Growth {
-  let none = Growth { webs: Map.new(), types: [], owned: Set.new() }
+pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int], sizes: Map[Int, Int], fields: Bool, early: Bool) -> Growth {
+  let none = Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new() }
   let mut tys: Map[Int, ir.Ty] = Map.new()
   let mut grows = false
   for b in f.blocks {
@@ -904,19 +955,152 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
   for p in copies {
     if let Some(w) = webs.get(resolve(copies, p)) { webs = webs.insert(p, w) }
   }
-  Growth { webs, types, owned: owners(f, flow, webs, types.len(), sizes) }
+  let mut entries = if early { loop_entries(f, flow, webs) } else { Map.new() }
+  let mut owned = owners(f, flow, webs, types.len(), sizes, entries)
+  // Taking the ownership early must save the test of the update. It cannot if
+  // a pass shares the buffer again.
+  let mut settled = entries.is_empty()
+  while !settled {
+    settled = true
+    for (h, e) in entries.entries() {
+      let mut kept = Entry { webs: [], updates: [], ..e }
+      for (k, w) in e.webs.iter().enumerate() {
+        if owned.0.contains(e.updates[k]) { kept = Entry { webs: kept.webs.push(w), updates: kept.updates.push(e.updates[k]), ..kept } }
+      }
+      if kept.webs.len() == e.webs.len() { continue }
+      settled = false
+      entries = if kept.webs.is_empty() { entries.remove(h) } else { entries.insert(h, kept) }
+    }
+    if !settled { owned = owners(f, flow, webs, types.len(), sizes, entries) }
+  }
+  // A web that every edge brings as the only holder needs no test at all.
+  let mut needed: Map[Int, Entry] = Map.new()
+  for (h, e) in entries.entries() {
+    let mut shared: Array[Int] = []
+    for w in e.webs { if owned.1.contains(h * types.len() + w) { shared = shared.push(w) } }
+    if !shared.is_empty() { needed = needed.insert(h, Entry { webs: shared, ..e }) }
+  }
+  Growth { webs, types, owned: owned.0, entries: needed }
+}
+
+// The first test of a loop decides whether the body runs. If the body then
+// always reaches an update, a copy of a shared buffer cannot be avoided, so it
+// can move before the loop. Every later pass finds the buffer owned.
+fn loop_entries(f: Function, flow: Flow, webs: Map[Int, Int]) -> Map[Int, Entry] {
+  let mut entries: Map[Int, Entry] = Map.new()
+  if webs.is_empty() || !flow.reducible {
+    return entries
+  }
+  let mut home: Map[Int, Int] = Map.new()
+  let mut tys: Map[Int, ir.Ty] = Map.new()
+  for (n, b) in f.blocks.iter().enumerate() {
+    for d in b.params {
+      home = home.insert(d.id, n)
+      tys = tys.insert(d.id, d.ty)
+    }
+    for i in b.instructions {
+      home = home.insert(i.result.id, n)
+      tys = tys.insert(i.result.id, i.result.ty)
+    }
+  }
+  for (h, b) in f.blocks.iter().enumerate() {
+    if h == 0 || !flow.header[h] || flow.number[h] < 0 || b.unwind.is_some() { continue }
+    // Only a parameter fills the buffer before the first pass. An array that
+    // each pass makes for itself has none yet.
+    let mut carried: Set[Int] = Set.new()
+    for d in b.params { if let Some(w) = webs.get(d.id) { carried = carried.insert(w) } }
+    // The header also runs when its test then fails, so it may only read.
+    for i in b.instructions {
+      match i.op {
+        Op.Index(_, _) | Op.Length(_) => {},
+        _ => {
+          for v in verify.operands(i.op) { if let Some(w) = webs.get(v) { carried = carried.remove(w) } }
+        },
+      }
+      if let Some(w) = webs.get(i.result.id) { carried = carried.remove(w) }
+    }
+    if carried.is_empty() { continue }
+    let mut ops: Map[Int, Op] = Map.new()
+    for i in b.instructions { ops = ops.insert(i.result.id, i.op) }
+    // The emitter repeats the test before the loop, where the values of the
+    // header do not exist yet.
+    let ready = fn(v: Int) -> Bool {
+      tys.get(v) == Some(ir.Ty.Int) && (match ops.get(v) {
+        Some(Op.Literal(_)) => true,
+        Some(_) => false,
+        None => home.contains_key(v),
+      })
+    }
+    let (test, left, right, yes, no) = match b.terminator.unwrap().kind {
+      Exit.Branch(c, yes, no) => match ops.get(c) {
+        Some(Op.Compare(test, left, right)) if ready(left) && ready(right) => (test, left, right, yes.target, no.target),
+        _ => continue,
+      },
+      _ => continue,
+    }
+    let mut latches: Array[Int] = []
+    for n in flow.preds[h] { if flow.number[n] >= flow.number[h] { latches = latches.push(n) } }
+    for (body, holds) in [(yes, true), (no, false)] {
+      if flow.preds[body].len() != 1 || !latches.iter().all(fn(n: Int) { async_sm.dominates(flow.idom, body, n) }) { continue }
+      let mut inside: Set[Int] = Set.new().insert(h)
+      let mut work = latches
+      while !work.is_empty() {
+        let n = work[work.len() - 1]
+        work = work[0..<work.len() - 1]
+        if inside.contains(n) { continue }
+        inside = inside.insert(n)
+        work = work.concat(flow.preds[n])
+      }
+      let mut found = Entry { webs: [], test, left, right, holds, body, updates: [] }
+      for n in inside {
+        if !latches.iter().all(fn(l: Int) { async_sm.dominates(flow.idom, n, l) }) { continue }
+        for i in f.blocks[n].instructions {
+          if let Op.Update(x, _, _) = i.op {
+            if let Some(w) = webs.get(i.result.id) {
+              if carried.contains(w) && webs.get(x) == Some(w) && !found.webs.contains(w) && reaches(f, body, n, inside) {
+                found = Entry { webs: found.webs.push(w), updates: found.updates.push(i.result.id), ..found }
+              }
+            }
+          }
+        }
+      }
+      if !found.webs.is_empty() { entries = entries.insert(h, found) }
+    }
+  }
+  entries
+}
+
+// Whether every way out of the loop `inside` from `start` passes `end`, which
+// already dominates the way back to the header.
+fn reaches(f: Function, start: Int, end: Int, inside: Set[Int]) -> Bool {
+  let mut seen: Set[Int] = Set.new().insert(end)
+  let mut work = [start]
+  while !work.is_empty() {
+    let n = work[work.len() - 1]
+    work = work[0..<work.len() - 1]
+    if seen.contains(n) { continue }
+    if !inside.contains(n) {
+      return false
+    }
+    seen = seen.insert(n)
+    work = work.concat(verify.successors(f.blocks[n]))
+  }
+  true
 }
 
 // Follow the ownership flag of each web, as the emitter sets it. A web shares
 // its buffer from the entry, from a handler, and from any use that takes the
 // array out of the web or a new array into it. The first update after that
-// copies the buffer. A join shares what any of its edges shares.
-fn owners(f: Function, flow: Flow, webs: Map[Int, Int], count: Int, sizes: Map[Int, Int]) -> Set[Int] {
+// copies the buffer. A join shares what any of its edges shares. A loop with
+// an entry owns its webs in the body, but may still share them if it never
+// runs. The second set holds `header * count + web` of those.
+fn owners(f: Function, flow: Flow, webs: Map[Int, Int], count: Int, sizes: Map[Int, Int], entries: Map[Int, Entry]) -> (Set[Int], Set[Int]) {
   let mut shared: Array[Array[Bool]] = []
   for _ in f.blocks { shared = shared.push(Array.filled(count, false)) }
   let mut owned: Set[Int] = Set.new()
+  let mut outside: Set[Int] = Set.new()
   if count == 0 {
-    return owned
+    return (owned, outside)
   }
   shared[0] = Array.filled(count, true)
   for b in f.blocks { if let Some(h) = b.unwind { shared[h] = Array.filled(count, true) } }
@@ -958,6 +1142,22 @@ fn owners(f: Function, flow: Flow, webs: Map[Int, Int], count: Int, sizes: Map[I
             if fresh { owned = owned.insert(d.id) }
           }
         }
+        if let Some(own) = entries.get(n) {
+          if e.target != own.body {
+            for w in own.webs { if outside.contains(n * count + w) { next[w] = true } }
+          }
+        }
+        if let Some(own) = entries.get(e.target) {
+          if flow.number[n] < flow.number[e.target] {
+            for w in own.webs {
+              if next[w] && !outside.contains(e.target * count + w) {
+                outside = outside.insert(e.target * count + w)
+                changed = true
+              }
+              next[w] = false
+            }
+          }
+        }
         for w in 0..<count {
           if next[w] && !shared[e.target][w] {
             shared[e.target][w] = true
@@ -967,7 +1167,7 @@ fn owners(f: Function, flow: Flow, webs: Map[Int, Int], count: Int, sizes: Map[I
       }
     }
   }
-  owned
+  (owned, outside)
 }
 
 // Small literals are cheaper to repeat than to keep in a local.

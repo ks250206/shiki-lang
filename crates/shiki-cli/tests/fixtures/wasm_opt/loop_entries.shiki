@@ -1,0 +1,214 @@
+// A loop that always updates an array takes the ownership before the first
+// pass. The array of the caller and every older value stay as they were.
+fn fill(xs: Array[Int], lo: Int, hi: Int, v: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in lo..<hi { ys[i] = v + i }
+  ys
+}
+
+fn down(xs: Array[Int], from: Int) -> Array[Int] {
+  let mut ys = xs
+  let mut i = from
+  while i > 0 {
+    i -= 1
+    ys[i] = ys[i] + 10
+  }
+  ys
+}
+
+// The loop runs while the test is false.
+fn until(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  let mut i = 0
+  while !(i >= n) {
+    ys[i] = -i
+    i += 1
+  }
+  ys
+}
+
+fn from_two(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  let mut i = 2
+  while i <= n {
+    ys[i] = 1
+    i += i
+  }
+  ys
+}
+
+// The first write comes before the first test.
+fn write_first(xs: Array[Int], from: Int, n: Int) -> Array[Int] {
+  let mut ys = xs
+  let mut i = from
+  while true {
+    ys[i] = 90 + i
+    if i >= n { break }
+    i += 1
+  }
+  ys
+}
+
+// Each pass keeps the array, so each pass copies it.
+fn history(xs: Array[Int], n: Int) -> (Array[Array[Int]], Array[Int]) {
+  let mut ys = xs
+  let mut kept: Array[Array[Int]] = []
+  for i in 0..<n {
+    ys[i] = 100 + i
+    kept = kept.push(ys)
+  }
+  (kept, ys)
+}
+
+fn before(xs: Array[Int], n: Int) -> (Array[Array[Int]], Array[Int]) {
+  let mut ys = xs
+  let mut kept: Array[Array[Int]] = []
+  for i in 0..<n {
+    kept = kept.push(ys)
+    ys[i] = 200 + i
+  }
+  (kept, ys)
+}
+
+// The value before the loop is still read after it.
+fn both(xs: Array[Int], n: Int) -> (Array[Int], Array[Int]) {
+  let mut ys = xs
+  if n > 0 { ys[0] = 50 }
+  let old = ys
+  for i in 0..<n { ys[i] = i }
+  (old, ys)
+}
+
+fn leaves(xs: Array[Int], n: Int, stop: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n {
+    if i == stop { break }
+    ys[i] = 0
+  }
+  ys
+}
+
+fn some(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n { if ys[i] % 2 == 1 { ys[i] = 0 } }
+  ys
+}
+
+fn either(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n {
+    if i % 2 == 0 { ys[i] = 1 } else { ys[i] = 2 }
+    ys[0] = ys[0] + 1
+  }
+  ys
+}
+
+// Two arrays change places on every pass.
+fn exchange(a: Array[Int], b: Array[Int], n: Int) -> (Array[Int], Array[Int]) {
+  let mut x = a
+  let mut y = b
+  for i in 0..<n {
+    x[i] = x[i] + 1
+    let t = x
+    x = y
+    y = t
+  }
+  (x, y)
+}
+
+fn nested(xs: Array[Int], n: Int) -> (Array[Int], Int) {
+  let mut ys = xs
+  let mut sum = 0
+  for i in 0..<n {
+    for j in 0..<i { ys[j] = ys[j] + i }
+    let seen = ys
+    for j in 0..<n - i { ys[j] = ys[j] * 2 }
+    sum += seen[0] + ys[0]
+  }
+  (ys, sum)
+}
+
+fn joined(flag: Bool, xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  if flag { ys = Array.filled(n, 9) }
+  for i in 1..<n { ys[i] = ys[i - 1] + 1 }
+  ys
+}
+
+fn two(xs: Array[Int], fs: Array[F64], n: Int) -> (Array[Int], Array[F64]) {
+  let mut ys = xs
+  let mut gs = fs
+  for i in 0..<n {
+    ys[i] = i
+    gs[i] = gs[i] + 0.5
+  }
+  (ys, gs)
+}
+
+fn replaced(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut ys = xs
+  for i in 0..<n {
+    ys[i] = 7
+    if i == 1 { ys = xs }
+  }
+  ys
+}
+
+fn rows(m: Array[Array[Int]], n: Int) -> Array[Array[Int]] {
+  let mut out = m
+  for i in 0..<n {
+    out[i] = fill(out[0], 0, i, 5)
+    for j in 0..<n { out[i][j] = out[i][j] + j }
+  }
+  out
+}
+
+fn made(n: Int, x: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<n { out = out.push(x + i) }
+  out
+}
+
+// Each pass makes its own array, and none exists before the loop.
+fn fresh(n: Int, m: Int) -> Int {
+  let mut sum = 0
+  for i in 0..<n {
+    let mut a = Array.filled(m, i)
+    a[0] = i + 1
+    let mut b = [i, i + 1, i + 2]
+    b[1] = a[0] + a[m - 1]
+    let mut c = made(m, i)
+    c[m - 1] = b[1] + b[2]
+    for j in 1..<m { c[j] = c[j - 1] + c[j] }
+    sum += c[m - 1]
+  }
+  sum
+}
+
+fn guarded(xs: Array[Int], n: Int) -> Result[Array[Int], Int] effects { Console } {
+  let mut ys = xs
+  defer { println(ys.len()) }
+  for i in 0..<n {
+    ys[i] = i * i
+    if ys[i] > 8 {
+      return Err(ys[i] + xs[i])
+    }
+  }
+  Ok(ys)
+}
+
+fn main() effects { Console } {
+  let xs = [1, 2, 3, 4, 5, 6]
+  for n in 0..<4 {
+    println((fill(xs, 1, n, 30), down(xs, n), until(xs, n), from_two(xs, n)))
+    println((history(xs, n), before(xs, n), both(xs, n)))
+    println((write_first(xs, 0, n), write_first(xs, 2, n)))
+    println((leaves(xs, n, 0), leaves(xs, n, 2), some(xs, n), either(xs, n)))
+    println((exchange(xs, [0, 0, 0, 0], n), exchange(xs, xs, n), nested(xs, n)))
+    println((joined(false, xs, n), joined(true, xs, n), two(xs, [1.0, 2.0, 3.0], n), replaced(xs, n)))
+    println((rows([[1, 1, 1], [2, 2, 2], [3, 3, 3]], n), fresh(n, 1), fresh(n, 3)))
+  }
+  println(guarded(xs, 3))
+  println(guarded(xs, 5))
+  println(xs)
+}

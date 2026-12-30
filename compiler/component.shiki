@@ -1239,7 +1239,7 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
   } else {
     code = code.concat(flat([ptr, array, i]))
     if text { code = code.concat(array_get_u(index)).concat([0x3a, 0, 0]) } else {
-      code = code.concat(if items == ir.Ty.Array(ir.Ty.Int) && c.read_int.is_some() { call(c.read_int.unwrap()) } else { array_get(index) })
+      code = code.concat(if items == ir.Ty.Array(ir.Ty.Int) && c.read_int.is_some() { call(c.read_int.unwrap()) } else { wasmgc.load_element(c.table, index) })
       if wasm_code.is_ref(wasmgc.value_of(c.table, c.nodes[item].ty)) { code = code.concat(NON_NULL) }
       code = code.concat(call(c.lower[item]))
     }
@@ -1270,7 +1270,7 @@ fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
   let index = wasmgc.index_of(c.table, items)
   let code = flat([raw_get(1), call(c.base + n.methods[2]), lset(4), [2, 0x40, 3, 0x40],
     raw_get(3), raw_get(4), LENGTH, [0x4f, 0x0d, 1],
-    raw_get(2), i32c(1), raw_get(4), raw_get(3), array_get(index), [0x74, 0x72], lset(2),
+    raw_get(2), i32c(1), raw_get(4), raw_get(3), wasmgc.load_element(c.table, index), [0x74, 0x72], lset(2),
     address(raw_get(3), 1), lset(3), [0x0c, 0, 11, 11], raw_get(0), raw_get(2), scalar_store(n), END])
   ([(2, Val.I32), (1, wasm_code.nullable(wasmgc.value_of(c.table, items)))], code)
 }

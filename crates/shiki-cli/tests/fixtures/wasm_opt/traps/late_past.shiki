@@ -1,0 +1,9 @@
+fn mark(xs: Array[Bool], n: Int) -> Array[Bool] effects { Console } {
+  let mut ys = xs
+  for i in 0..<n {
+    ys[i + i] = true
+    println(ys)
+  }
+  ys
+}
+fn main() effects { Console } { println(mark([false, false, false], 3)) }

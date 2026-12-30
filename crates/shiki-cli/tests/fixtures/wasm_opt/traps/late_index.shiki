@@ -1,0 +1,11 @@
+// The bounds check of the index reports the overflow of the sum.
+fn total(xs: Array[Int], n: Int) -> Int effects { Console } {
+  let mut t = 0
+  for i in 0..<n {
+    let row = i * 4611686018427387904
+    t += xs[row + row]
+    println(t)
+  }
+  t
+}
+fn main() effects { Console } { println(total([1, 2, 3], 3)) }

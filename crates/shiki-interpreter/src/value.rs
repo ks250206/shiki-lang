@@ -1840,10 +1840,14 @@ impl Value {
         )
     }
 
+    /// Octets as an `Array[Int]` of words, the layout that compiled loops
+    /// index and that `extend` grows in place.
     pub fn packed_bytes(bytes: &[u8]) -> Self {
-        // The shared science packet codec distinguishes octets from Int
-        // arrays by their storage, including for in-process JIT results.
-        crate::bytes::dense(bytes.to_vec())
+        let data = bytes.iter().map(|&b| u64::from(b)).collect();
+        Self::Array(
+            crate::array::Buffer::packed(crate::array::Kind::Int, data),
+            1,
+        )
     }
 
     #[inline]

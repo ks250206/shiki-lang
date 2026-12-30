@@ -52,7 +52,7 @@ pub(crate) fn jit_packet(mut input: &[u8]) -> Option<Vec<u8>> {
         b"raster" => codec::answer(op, codec::raster_types(op)?, &args, super::raster::call),
         b"science" => {
             let call = match op.split_once('.')?.0 {
-                "Digest" => super::digest::call,
+                "Digest" => digest,
                 "Random" => super::random::call,
                 "Linear" => super::discrete::call,
                 "Eis" => super::eis::call,
@@ -65,6 +65,20 @@ pub(crate) fn jit_packet(mut input: &[u8]) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// The packet codec tells octets from an `Array[Int]` by their storage. Every
+/// array of a digest holds octets, which the interpreter keeps as words.
+#[cfg(not(target_family = "wasm"))]
+fn digest(op: &str, args: &[Value], span: shiki_syntax::Span) -> shiki_syntax::Fallible<Value> {
+    let result = super::digest::call(op, args, span)?;
+    if let Value::Variant(_, fields, _) = &result
+        && let [field @ Value::Array(..)] = &fields[..]
+        && let Ok(data) = super::bytes(field)
+    {
+        return Value::wrap("Ok", bytes::dense(data), span);
+    }
+    Ok(result)
 }
 
 fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {

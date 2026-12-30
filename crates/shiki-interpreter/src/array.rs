@@ -857,6 +857,8 @@ impl Buffer {
                 std::mem::discriminant(&a.lanes) == std::mem::discriminant(&b.lanes)
             }
             (Self::Packed(a), Self::Packed(b)) => a.kind == b.kind,
+            // Octets widen to words, and an array of words stays one.
+            (Self::Packed(a), Self::Bytes(_)) => a.kind == Kind::Int,
             // Boxed values take every layout.
             (Self::Values(_), _) => true,
             (Self::Nullable(a), Self::Nullable(b)) => a.inner.extends(&b.inner),
@@ -922,6 +924,8 @@ impl Buffer {
             *self = other.clone();
             return;
         }
+        // A growing `Array[Int]` is stored as words, whatever it began as.
+        self.widen_bytes();
         if let (Self::Dense(xs), Self::Dense(ys)) = (&mut *self, other) {
             let d = Arc::make_mut(xs);
             d.view.take();
@@ -943,6 +947,14 @@ impl Buffer {
             let packed = Arc::make_mut(xs);
             packed.view.take();
             packed.data.extend_from_slice(&ys.data);
+            return;
+        }
+        if let (Self::Packed(xs), Self::Bytes(ys)) = (&mut *self, other)
+            && xs.kind == Kind::Int
+        {
+            let packed = Arc::make_mut(xs);
+            packed.view.take();
+            packed.data.extend(ys.bytes().iter().map(|&b| u64::from(b)));
             return;
         }
         if let (Self::Nullable(xs), Self::Nullable(ys)) = (&mut *self, other)
@@ -1145,6 +1157,51 @@ mod tests {
             panic!("packed words")
         };
         assert_eq!((p.data.as_ptr(), &p.data[..]), (at, &[1, 2, 3, 3][..]));
+    }
+
+    /// #1065: octets once turned every append into a copy of the whole array.
+    #[test]
+    fn octets_are_appended_in_place() {
+        let octets = |xs: &[u8]| {
+            let Value::Array(xs, _) = crate::bytes::dense(xs.to_vec()) else {
+                unreachable!()
+            };
+            xs
+        };
+        let words = |xs: &Buffer| {
+            let Buffer::Packed(p) = xs else {
+                panic!("packed words")
+            };
+            assert!(p.kind == Kind::Int);
+            (p.data.as_ptr(), p.data.clone())
+        };
+        let first = octets(&[1, 2]);
+        let mut xs = first.clone();
+        xs.extend(&octets(&[3]));
+        assert_eq!(words(&xs).1, [1, 2, 3]);
+        assert_eq!(first.len(), 2);
+        let Buffer::Packed(p) = &mut xs else {
+            unreachable!()
+        };
+        Arc::get_mut(p).unwrap().data.reserve(100);
+        let at = words(&xs).0;
+        xs.extend(&octets(&[255]));
+        let xs = Buffer::join(vec![xs, octets(&[4]), octets(&[5, 6])]);
+        assert_eq!(words(&xs), (at, vec![1, 2, 3, 255, 4, 5, 6]));
+
+        // A shared array and one of another kind keep their own storage.
+        let shared = xs.clone();
+        let mut grown = xs;
+        grown.extend(&octets(&[7]));
+        assert_eq!((shared.len(), grown.len()), (7, 8));
+        // `Io.read` and `bytes.utf8` return the layout of compiled loops (#1066).
+        let Value::Array(read, 1) = Value::packed_bytes(&[8, 9]) else {
+            panic!("a flat array")
+        };
+        assert_eq!(words(&read).1, [8, 9]);
+        let mut octet = octets(&[1]);
+        octet.extend(&Buffer::packed(Kind::Int, vec![1 << 40]));
+        assert_eq!(words(&octet).1, [1, 1 << 40]);
     }
 
     #[test]
