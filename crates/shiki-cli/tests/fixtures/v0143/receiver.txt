@@ -1,0 +1,24 @@
+/x
+/x
+/x
+/x
+x/x
+/x
+/x
+aa/a
+bbb/b
+cc/c
+d/dd
+PUT e/e
+GET f/f
+error bad f
+g/g
+i/hg
+q,r,q,p
+m/mm/m
+0/01/10/02/20/01/10/0
+k/k
+x/x y/y
+z/z /z
+j/j j/j
+t/t

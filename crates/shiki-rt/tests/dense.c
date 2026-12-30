@@ -361,6 +361,265 @@ static void matrices(Context *ctx, Frame *f) {
   clear(f);
 }
 
+// Blocks of 256 steps, 72 rows and 1,024 columns continue the same chains.
+static void large_product(Context *ctx, Frame *f, int narrow, size_t m, size_t k, size_t n) {
+  double *xs = malloc((m * k + k * n) * sizeof *xs), *ys = xs + m * k;
+  char a[64], b[64], type[64];
+  CHECK(xs);
+  for (size_t i = 0; i < m * k + k * n; ++i) xs[i] = value(FINITE);
+  f->slots[0] = array(f, xs, m * k, WIDE);
+  f->slots[1] = array(f, ys, k * n, WIDE);
+  snprintf(a, sizeof a, "Tensor[F64, %zu, %zu]", m, k);
+  snprintf(b, sizeof b, "Tensor[F64, %zu, %zu]", k, n);
+  retype(&f->slots[0], a);
+  retype(&f->slots[1], b);
+  snprintf(type, sizeof type, "Tensor[%s, %zu, %zu]", narrow ? "F32" : "F64", m, n);
+  Slot out = tensor(ctx, f, "matmul", type, 2);
+  for (size_t i = 0; i < m; ++i)
+    for (size_t j = 0; j < n; ++j) {
+      double x = 0.0;
+      for (size_t t = 0; t < k; ++t) x += xs[i * k + t] * ys[t * n + j];
+      expect(out, i * n + j, x, narrow);
+    }
+  clear(f);
+  free(xs);
+}
+static void large_products(Context *ctx, Frame *f) {
+  for (int narrow = 0; narrow < 2; ++narrow) {
+    large_product(ctx, f, narrow, 73, 257, 9);
+    large_product(ctx, f, narrow, 145, 30, 17);
+    large_product(ctx, f, narrow, 7, 513, 8);
+    large_product(ctx, f, narrow, 5, 3, 1027);
+    large_product(ctx, f, narrow, 71, 255, 7);
+  }
+}
+
+// The loops of std.linalg in their written order (ADR 0473).
+static void same(const double *got, const double *want, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    if (bits(got[i]) != bits(want[i])) {
+      fprintf(stderr, "number %zu of %zu: %a != %a\n", i, n, got[i], want[i]);
+      abort();
+    }
+    mix((uint64_t)bits(got[i]));
+  }
+}
+static double *numbers(size_t n, double x) {
+  double *xs = malloc((n + 1) * sizeof *xs);
+  CHECK(xs);
+  for (size_t i = 0; i < n; ++i) xs[i] = isnan(x) ? (double)(int64_t)next() * 0x1p-60 : x;
+  return xs;
+}
+static void written_qr(double *out, const double *a, size_t m, size_t n) {
+  double *r = numbers(m * n, 0.0), *q = numbers(m * m, 0.0), *v = numbers(m, 0.0);
+  memcpy(r, a, m * n * sizeof *r);
+  for (size_t i = 0; i < m; ++i) q[i * m + i] = 1.0;
+  for (size_t k = 0; k < n; ++k) {
+    double peak = 0.0, squares = 0.0, length = 1.0;
+    for (size_t i = k; i < m; ++i) if (fabs(r[i * n + k]) > peak) peak = fabs(r[i * n + k]);
+    if (!(peak > 0.0)) continue;
+    for (size_t i = k; i < m; ++i) {
+      double x = r[i * n + k] / peak;
+      squares += x * x;
+    }
+    double head = r[k * n + k] / peak, root = sqrt(squares);
+    double lead = head >= 0.0 ? head + root : head - root;
+    v[k] = 1.0;
+    for (size_t i = k + 1; i < m; ++i) {
+      v[i] = r[i * n + k] / peak / lead;
+      length += v[i] * v[i];
+    }
+    double beta = 2.0 / length;
+    for (size_t j = k; j < n; ++j) {
+      double dot = 0.0;
+      for (size_t i = k; i < m; ++i) dot += v[i] * r[i * n + j];
+      for (size_t i = k; i < m; ++i) r[i * n + j] = r[i * n + j] - beta * v[i] * dot;
+    }
+    for (size_t i = 0; i < m; ++i) {
+      double dot = 0.0;
+      for (size_t j = k; j < m; ++j) dot += q[i * m + j] * v[j];
+      for (size_t j = k; j < m; ++j) q[i * m + j] = q[i * m + j] - beta * dot * v[j];
+    }
+  }
+  for (size_t i = 0; i < m; ++i) for (size_t j = 0; j < n; ++j) out[i * n + j] = q[i * m + j];
+  memcpy(out + m * n, r, n * n * sizeof *r);
+  free(r), free(q), free(v);
+}
+static void written_tridiagonal(double *out, const double *input, size_t n, int vectors) {
+  double *a = numbers(n * n, 0.0), *tau = numbers(n, 0.0), *v = numbers(n, 0.0);
+  double *w = numbers(n, 0.0), *d = out, *e = out + n, *q = out + 2 * n;
+  memcpy(a, input, n * n * sizeof *a);
+  for (size_t i = 0; i < n; ++i) e[i] = 0.0;
+  for (size_t k = 0; k + 1 < n; ++k) {
+    double *top = a + k * n, x0 = top[k + 1], unit = 0.0, dot = 0.0;
+    d[k] = top[k];
+    for (size_t j = k + 2; j < n; ++j) if (fabs(top[j]) > unit) unit = fabs(top[j]);
+    if (unit == 0.0) { e[k] = x0; continue; }
+    if (fabs(x0) > unit) unit = fabs(x0);
+    double first = x0 / unit, sum = first * first;
+    for (size_t j = k + 2; j < n; ++j) v[j] = top[j] / unit, sum += v[j] * v[j];
+    double alpha = x0 >= 0.0 ? -sqrt(sum) : sqrt(sum), t = (alpha - first) / alpha;
+    e[k] = alpha * unit, tau[k] = t, v[k + 1] = 1.0;
+    for (size_t j = k + 2; j < n; ++j) v[j] = v[j] / (first - alpha);
+    for (size_t i = k + 1; i < n; ++i) {
+      double x = 0.0;
+      for (size_t j = k + 1; j < n; ++j) x += a[i * n + j] * v[j];
+      w[i] = t * x, dot += w[i] * v[i];
+    }
+    double half = 0.5 * t * dot;
+    for (size_t i = k + 1; i < n; ++i) w[i] = w[i] - half * v[i];
+    for (size_t i = k + 1; i < n; ++i)
+      for (size_t j = k + 1; j < n; ++j) a[i * n + j] = a[i * n + j] - v[i] * w[j] - w[i] * v[j];
+    if (vectors) for (size_t j = k + 1; j < n; ++j) top[j] = v[j];
+  }
+  d[n - 1] = a[n * n - 1];
+  if (vectors) {
+    for (size_t i = 0; i < n * n; ++i) q[i] = i % (n + 1) ? 0.0 : 1.0;
+    for (size_t k = n > 2 ? n - 2 : 0; k-- > 0;) {
+      if (tau[k] == 0.0) continue;
+      for (size_t i = k + 1; i < n; ++i) {
+        double x = 0.0;
+        for (size_t j = k + 1; j < n; ++j) x += q[i * n + j] * a[k * n + j];
+        x = tau[k] * x;
+        for (size_t j = k + 1; j < n; ++j) q[i * n + j] = q[i * n + j] - x * a[k * n + j];
+      }
+    }
+  }
+  free(a), free(tau), free(v), free(w);
+}
+static int written_lu(double *a, size_t n, const double *scales) {
+  double *pivots = a + n * n, sign = 1.0;
+  for (size_t i = 0; i < n; ++i) pivots[i] = (double)i;
+  for (size_t k = 0; k < n; ++k) {
+    size_t at = k;
+    for (size_t i = k + 1; i < n; ++i) if (fabs(a[i * n + k]) > fabs(a[at * n + k])) at = i;
+    double limit = scales[(size_t)pivots[at]] * scales[n + k] * (double)n * 1e-15;
+    if (fabs(a[at * n + k]) <= limit || a[at * n + k] == 0.0) return 0;
+    if (at != k) {
+      double x = pivots[k];
+      sign = -sign, pivots[k] = pivots[at], pivots[at] = x;
+      for (size_t j = 0; j < n; ++j) x = a[k * n + j], a[k * n + j] = a[at * n + j], a[at * n + j] = x;
+    }
+    for (size_t i = k + 1; i < n; ++i) {
+      double factor = a[i * n + k] = a[i * n + k] / a[k * n + k];
+      for (size_t j = k + 1; j < n; ++j) a[i * n + j] = a[i * n + j] - factor * a[k * n + j];
+    }
+  }
+  pivots[n] = sign;
+  return 1;
+}
+// `row_scales` and `column_scales` of std.linalg (ADR 0471).
+static void written_scales(double *scales, const double *a, size_t n) {
+  for (size_t i = 0; i < 2 * n; ++i) scales[i] = 0.0;
+  for (size_t i = 0; i < n; ++i)
+    for (size_t j = 0; j < n; ++j) scales[i] = fmax(scales[i], fabs(a[i * n + j]));
+  for (size_t i = 0; i < n; ++i)
+    for (size_t j = 0; scales[i] > 0.0 && j < n; ++j)
+      scales[n + j] = fmax(scales[n + j], fabs(a[i * n + j]) / scales[i]);
+}
+static void written_substitute(double *x, const double *lu, size_t n) {
+  for (size_t c = 0; c < n; ++c) {
+    for (size_t i = 0; i < n; ++i)
+      for (size_t j = 0; j < i; ++j) x[i * n + c] -= lu[i * n + j] * x[j * n + c];
+    for (size_t i = n; i-- > 0;) {
+      for (size_t j = i + 1; j < n; ++j) x[i * n + c] -= lu[i * n + j] * x[j * n + c];
+      x[i * n + c] = x[i * n + c] / lu[i * n + i];
+    }
+  }
+}
+static void factorizations(Context *ctx, Frame *f) {
+  static const size_t sizes[] = {1, 2, 3, 4, 5, 15, 16, 17, 32, 33, 50};
+  (void)ctx, (void)f;
+  for (size_t s = 0; s < COUNT(sizes); ++s) {
+    size_t n = sizes[s], cells = 3 * n * n + 4 * n + 1;
+    double *a = numbers(n * n, NAN), *got = numbers(cells, 0.0), *want = numbers(cells, 0.0);
+    double *work = numbers(cells, 0.0), *r = numbers(4 * n * n, 0.0), *scales = numbers(2 * n, 0.0);
+    for (size_t m = n; m <= 2 * n; m += n ? (n + 1) / 2 : 1) {
+      double *b = numbers(m * n, NAN), *room = numbers(m * m + 2 * m, 0.0);
+      if (n > 3) for (size_t i = 0; i < m; ++i) b[i * n + 2] = 0.0;  // no reflection
+      written_qr(want, b, m, n);
+      dense_qr(got, b, room, m, n);
+      same(got, want, m * n + n * n);
+      free(b), free(room);
+    }
+    for (int tied = 0; tied < 2; ++tied) {
+      memcpy(got, a, n * n * sizeof *a), memcpy(want, a, n * n * sizeof *a);
+      // Equal candidates keep the first pivot.
+      for (size_t i = 0; tied && i < n; ++i) got[i * n] = want[i * n] = i % 2 ? -2.0 : 2.0;
+      written_scales(scales, got, n);
+      CHECK(dense_lu(got, work, n, scales) && written_lu(want, n, scales));
+      same(got, want, n * n + n + 1);
+      memcpy(r, a, n * n * sizeof *a), memcpy(work, a, n * n * sizeof *a);
+      double *minus = numbers(n, 0.0);
+      dense_substitute(r, got, minus, n);
+      written_substitute(work, got, n);
+      same(r, work, n * n);
+      free(minus);
+    }
+    memcpy(got, a, n * n * sizeof *a);
+    for (size_t i = 0; i < n; ++i) got[i * n + n - 1] = 0.0;
+    written_scales(scales, got, n);
+    CHECK(!dense_lu(got, work, n, scales));
+    // The units of the rows and columns decide the pivots, but not whether
+    // there is one. Row n - 1 becomes a multiple of row 0 in the last round.
+    for (int singular = 0; singular < (n > 1 ? 2 : 1); ++singular) {
+      for (size_t i = 0; i < n; ++i)
+        for (size_t j = 0; j < n; ++j)
+          got[i * n + j] = ldexp(a[(singular && i == n - 1 ? 0 : i) * n + j],
+                                 (int)(i * 37 % 121) - 60 + (int)(j * 53 % 121) - 60);
+      memcpy(want, got, n * n * sizeof *a);
+      written_scales(scales, got, n);
+      int found = dense_lu(got, work, n, scales);
+      CHECK(found == !singular && found == written_lu(want, n, scales));
+      if (found) same(got, want, n * n + n + 1);
+    }
+    for (size_t i = 0; i < n; ++i)
+      for (size_t j = 0; j < i; ++j) a[i * n + j] = a[j * n + i];
+    if (n > 4) for (size_t j = 0; j < n; ++j) if (j != 3) a[3 * n + j] = a[j * n + 3] = 0.0;
+    for (int vectors = 0; vectors < 2; ++vectors) {
+      written_tridiagonal(want, a, n, vectors);
+      memcpy(r, a, n * n * sizeof *a);
+      dense_tridiagonal(got, r, work, n, vectors);
+      same(got, want, 2 * n + (vectors ? n * n : 0));
+    }
+    free(a), free(got), free(want), free(work), free(r), free(scales);
+  }
+}
+
+// Both forms of each loop, whichever the machine would choose.
+static void clones(Context *ctx, Frame *f) {
+  enum { ROWS = 9, WIDTH = 37 };
+  (void)ctx, (void)f;
+  for (size_t rows = 0; rows <= ROWS; ++rows)
+    for (size_t n = 0; n <= WIDTH; ++n) {
+      double *a = numbers(ROWS * WIDTH, NAN), *s = numbers(ROWS, NAN), *w = numbers(WIDTH, NAN);
+      double *x = numbers(ROWS * WIDTH, 0.0), *y = numbers(WIDTH, 0.0);
+      memcpy(x, a, ROWS * WIDTH * sizeof *a), memcpy(y, w, WIDTH * sizeof *w);
+      dense_gather(w, a, WIDTH, s, rows, n), dense_gather_loops(y, a, WIDTH, s, rows, n);
+      same(w, y, WIDTH);
+      dense_reflect(a, WIDTH, s, w, rows, n), dense_reflect_loops(x, WIDTH, s, w, rows, n);
+      same(a, x, ROWS * WIDTH);
+      if (n <= ROWS) {
+        dense_reflect_both(a, WIDTH, s, w, n), dense_reflect_both_loops(x, WIDTH, s, w, n);
+        same(a, x, ROWS * WIDTH);
+      }
+      dense_rotate(a, a + WIDTH, 0.6, 0.8, n), dense_rotate_loops(x, x + WIDTH, 0.6, 0.8, n);
+      same(a, x, ROWS * WIDTH);
+      free(a), free(s), free(w), free(x), free(y);
+    }
+#ifdef DENSE_WIDE
+  for (size_t k = 0; dense_avx2() && k <= 20; ++k) {
+    double *a = numbers(DENSE_MR * 20, NAN), *b = numbers(DENSE_NR * 20, NAN);
+    double *x = numbers(DENSE_MR * 11, NAN), *y = numbers(DENSE_MR * 11, 0.0);
+    memcpy(y, x, DENSE_MR * 11 * sizeof *x);
+    dense_block(x, 11, a, b, k), dense_block_avx2(y, 11, a, b, k);
+    // Not mixed into the digest, which every build shares.
+    CHECK(!memcmp(x, y, DENSE_MR * 11 * sizeof *x));
+    free(a), free(b), free(x), free(y);
+  }
+#endif
+}
+
 // Storage rounding by a cast equals the arithmetic definition of F32 rounding.
 static void rounding(void) {
   for (uint64_t e = 0; e < 2048; ++e)
@@ -399,6 +658,32 @@ static U simd(Context *ctx, Frame *f, U code, U n) {
   u.s.n = n;
   for (U i = 0; i < n; ++i) u.s.ids[i] = i;
   return shiki_rt_simd(ctx, f, &u.s, code);
+}
+
+// The kernel of a tall QR holds m x m numbers, so it declines more than 1,024
+// rows before it allocates. `std.linalg.qr` returns an Err for them.
+static void tall_qr(Context *ctx, Frame *f) {
+  static const size_t rows[] = {1, 1023, 1024, 1025, 4097, 65536};
+  enum { QR = 0x111d };
+  for (size_t i = 0; i < COUNT(rows); ++i) {
+    size_t m = rows[i];
+    double *a = numbers(m, NAN);
+    f->slots[0] = array(f, a, m, WIDE);
+    f->slots[1] = (Slot){.kind = INTEGER, .word = (int64_t)m};
+    f->slots[2] = (Slot){.kind = INTEGER, .word = 1};
+    size_t held = f->counts->alloc_count;
+    if (m > 1024) {
+      CHECK(simd(ctx, f, QR, 3) == SIMD_FALLBACK && f->counts->alloc_count == held);
+    } else {
+      double *want = numbers(m + 1, 0.0);
+      CHECK(simd(ctx, f, QR, 3) != SIMD_FALLBACK && f->slots[3].u.len == m + 1);
+      written_qr(want, a, m, 1);
+      for (size_t j = 0; j <= m; ++j) expect(f->slots[3], j, want[j], 0);
+      free(want);
+    }
+    clear(f);
+    free(a);
+  }
 }
 
 // Every lane position of a checked operation. An overflow publishes nothing,
@@ -676,7 +961,8 @@ int main(void) {
   CHECK(f);
   rounding();
   static void (*const sections[])(Context *, Frame *) = {
-      elementwise, maxima, nan_sums, reductions, matrices, checked_integers, vectors, moves};
+      elementwise, maxima, nan_sums, reductions, matrices, checked_integers, vectors, moves,
+      large_products, factorizations, tall_qr, clones};
   for (size_t i = 0; i < COUNT(sections); ++i) {
     sections[i](&ctx, f);
     CHECK(counts.alloc_count == counts.free_count);  // Nothing outlives a section.

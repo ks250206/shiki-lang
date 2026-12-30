@@ -1,0 +1,112 @@
+// Issue #1155. Every target prints the same lines.
+import std.linalg as la
+import std.stats as stats
+
+fn close(got: F64, want: F64, rtol: F64) -> Bool { (got - want).abs() <= rtol * want.abs() }
+
+fn check(name: String, got: F64, want: F64, rtol: F64) effects { Console } {
+  let mark = if close(got, want, rtol) { "ok" } else { "BAD" }
+  println(name + " " + got.to_string() + " " + mark)
+}
+
+fn tails() -> Result[Unit, String] effects { Console } {
+  // erfc(-z / sqrt 2) / 2 to 17 digits.
+  let table = [
+    (-0.5, 3.08537538725986882e-1), (-1.0, 1.58655253931457046e-1), (-2.0, 2.27501319481792086e-2),
+    (-3.0, 1.34989803163009458e-3), (-5.0, 2.86651571879193912e-7), (-6.0, 9.86587645037698091e-10),
+    (-7.0, 1.27981254388583496e-12), (-8.0, 6.22096057427178387e-16), (-9.0, 1.12858840595384054e-19),
+    (-10.0, 7.61985302416052545e-24), (-20.0, 2.75362411860623374e-89), (-30.0, 4.90671392714818718e-198),
+    (-37.0, 5.72557122252457710e-300),
+  ]
+  for (z, want) in table {
+    let got = stats.normal_cdf(z)?
+    check("cdf " + z.to_string(), got, want, 2.0e-13)
+    assert (stats.normal_cdf(-z)? - (1.0 - want)).abs() <= 1.0e-15
+  }
+  assert stats.normal_cdf(0.0)? == 0.5
+  assert stats.normal_cdf(-41.0)? == 0.0 && stats.normal_cdf(41.0)? == 1.0
+  let mut last = 0.0
+  for i in 0..=760 {
+    let p = stats.normal_cdf(-38.0 + i.to_f64() / 10.0)?
+    assert p >= last && p > 0.0
+    last = p
+  }
+  Ok(())
+}
+
+fn norms() -> Result[Unit, String] effects { Console } {
+  check("norm large", la.Matrix.try_from(2, 2, [1.0e200, 0.0, 0.0, 0.0])?.frobenius_norm(), 1.0e200, 0.0)
+  check("norm large 4", la.Matrix.try_from(2, 2, [1.0e200, -1.0e200, 1.0e200, 1.0e200])?.frobenius_norm(), 2.0e200, 2.3e-16)
+  check("norm small", la.Matrix.try_from(1, 2, [3.0e-200, 4.0e-200])?.frobenius_norm(), 5.0e-200, 2.3e-16)
+  check("norm largest", la.Matrix.try_from(1, 1, [1.7976931348623157e308])?.frobenius_norm(), 1.7976931348623157e308, 0.0)
+  check("norm subnormal", la.Matrix.try_from(1, 2, [3.0e-320, 4.0e-320])?.frobenius_norm(), 5.0e-320, 1.0e-3)
+  check("norm mixed", la.Matrix.try_from(1, 3, [1.0e200, 1.0, 1.0e-200])?.frobenius_norm(), 1.0e200, 0.0)
+  check("norm ordinary", la.Matrix.try_from(2, 2, [1.0, 2.0, 3.0, 4.0])?.frobenius_norm(), 5.477225575051661, 0.0)
+  check("norm zero", la.Matrix.try_from(1, 2, [0.0, -0.0])?.frobenius_norm(), 0.0, 0.0)
+  println(la.Matrix.try_from(1, 2, [1.7e308, 1.7e308])?.frobenius_norm())
+  let z = la.complex_from_rows([[Complex(3.0e-200, 0.0), Complex(0.0, 4.0e-200)]])?
+  check("complex norm small", z.frobenius_norm(), 5.0e-200, 2.3e-16)
+  let w = la.complex_from_rows([[Complex(3.0e200, 0.0), Complex(0.0, 4.0e200)]])?
+  check("complex norm large", w.frobenius_norm(), 5.0e200, 2.3e-16)
+  Ok(())
+}
+
+fn shifted(base: Array[F64], by: F64) -> Array[F64] { base.iter().map(fn(x: F64) { x + by }).collect() }
+
+fn spreads() -> Result[Unit, String] effects { Console } {
+  check("std small", stats.std([1.0e-200, 2.0e-200, 3.0e-200], 1)?, 1.0e-200, 2.3e-16)
+  check("std large", stats.std([1.0e200, 2.0e200, 3.0e200], 1)?, 1.0e200, 2.3e-16)
+  check("std extremes", stats.std([-1.7e308, 1.7e308], 0)?, 1.7e308, 2.3e-16)
+  check("std subnormal", stats.std([1.0e-320, 2.0e-320, 3.0e-320], 1)?, 1.0e-320, 1.0e-3)
+  check("std ordinary", stats.std([1.0, 2.0, 3.0, 4.0], 0)?, 1.118033988749895, 0.0)
+  check("std constant", stats.std([0.1, 0.1, 0.1], 1)?, 0.0, 0.0)
+  check("std constant large", stats.std([1.0e300, 1.0e300], 0)?, 0.0, 0.0)
+  check("std constant small", stats.std([1.0e-300, 1.0e-300], 0)?, 0.0, 0.0)
+  check("sem small", stats.sem([1.0e-200, 2.0e-200, 3.0e-200, 4.0e-200])?, 6.454972243679028e-201, 4.0e-16)
+  // The variance of 0, 1, ..., 1000 is 1001 * 1000 / 12 (ddof = 0: 83500).
+  let mut ramp: Array[F64] = []
+  for i in 0..=1000 { ramp = ramp.push((i * 380 % 1001).to_f64()) }
+  for by in [0.0, 1.0e6, 1.0e9, -1.0e12, 1.0e15, 4503599627370496.0] {
+    check("var shifted " + by.to_string(), stats.variance(shifted(ramp, by), 0)?, 83500.0, 4.0e-14)
+    check("std shifted " + by.to_string(), stats.std(shifted(ramp, by), 0)?, 288.96366553599777, 2.0e-14)
+  }
+  // NIST NumAcc4 and NumAcc3. The wanted values belong to the rounded samples.
+  let mut acc = [10000000.2]
+  for _ in 0..<500 { acc = acc.push(10000000.1).push(10000000.3) }
+  check("NumAcc4", stats.std(acc, 1)?, 0.100000000558793545, 2.0e-14)
+  let mut acc3 = [1000000.2]
+  for _ in 0..<500 { acc3 = acc3.push(1000000.1).push(1000000.3) }
+  check("NumAcc3", stats.std(acc3, 1)?, 0.100000000034924597, 2.0e-14)
+  let t = stats.ttest_1samp([1.0e-200, 2.0e-200, 3.0e-200], 0.0)?
+  check("t small", t.statistic, 3.4641016151377544, 4.0e-16)
+  Ok(())
+}
+
+fn lengths() -> Result[Unit, String] effects { Console } {
+  // Coordinates in (-1, 1) from a small generator, in five ranges of exponents.
+  let mut state = 1155
+  let mut different = 0
+  let mut n = 0
+  for i in 0..<20 {
+    let scale = (10.0).powi(-30 * (i % 5) + 60)
+    for _ in 0..<1000 {
+      state = (state * 1103515245 + 12345) % 2147483648
+      let x = (state.to_f64() / 1073741824.0 - 1.0) * scale
+      state = (state * 1103515245 + 12345) % 2147483648
+      let y = (state.to_f64() / 1073741824.0 - 1.0) * scale
+      n += 1
+      if Complex(x, y).abs() != x.hypot(y) { different += 1 }
+    }
+  }
+  println("abs " + n.to_string() + " " + different.to_string())
+  for x in [Complex(1.0, 5.0).abs(), Complex(3.0e200, 4.0e200).abs(), Complex(3.0e-320, 4.0e-320).abs()] { println(x) }
+  for x in [Complex(F64.INFINITY, F64.NAN).abs(), Complex(F64.NAN, 1.0).abs(), Complex(-0.0, -0.0).abs()] { println(x) }
+  Ok(())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  tails()?
+  norms()?
+  spreads()?
+  lengths()
+}

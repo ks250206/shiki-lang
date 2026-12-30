@@ -370,3 +370,62 @@ fn numeric_programs_can_use_providers() {
         assert!(err.contains("provider call"), "{options:?}: {err}");
     }
 }
+
+/// Runs a fixture of `v0143` on every target. The Stage 0 front end reaches the
+/// evaluator of `eval/tasks.rs` and the Rust lowering.
+fn fixture_prints(name: &str, expected: &str) {
+    let source = format!(
+        "{}/tests/fixtures/v0143/{name}.shiki",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let run = |target: &str, stage0: bool| {
+        let mut command = shiki_command();
+        if stage0 {
+            command.env("SHIKI_FRONTEND", "stage0");
+        }
+        let output = command
+            .args(["run", &source, "--target", target, "--no-cache"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name} {target} stage0={stage0}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{name} {target} stage0={stage0}"
+        );
+    };
+    let run = &run;
+    std::thread::scope(|scope| {
+        for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
+            scope.spawn(move || run(target, false));
+        }
+        for target in ["interpreter", "native", "js"] {
+            scope.spawn(move || run(target, true));
+        }
+    });
+}
+
+/// Issue #1125: an argument may read the variable that is also the receiver
+/// of an awaited, joined or timed async method.
+#[test]
+fn async_method_arguments_reuse_the_receiver() {
+    fixture_prints("receiver", include_str!("fixtures/v0143/receiver.txt"));
+}
+
+/// Issue #1155: tails, extreme exponents, shifted samples and Complex.abs.
+#[test]
+fn extreme_values_keep_their_accuracy() {
+    let expected = include_str!("fixtures/v0143/precision.txt");
+    assert!(!expected.contains("BAD") && expected.contains("abs 20000 0\n"));
+    fixture_prints("precision", expected);
+}
+
+/// Issue #1158: the native kernels return the bits of the portable loops.
+#[test]
+fn blocked_dense_kernels_keep_every_bit() {
+    fixture_prints("dense", include_str!("fixtures/v0143/dense.txt"));
+}

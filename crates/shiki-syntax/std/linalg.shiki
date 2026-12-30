@@ -227,22 +227,7 @@ impl Matrix {
     if m > MAX_ELEMENTS / q {
       return Err("matrix product exceeds 1048576 elements")
     }
-    let ad = self.data
-    let bd = other.data
-    let mut out: Array[F64] = []
-    for _ in 0..<(m * q) { out = out.push(0.0) }
-    for i in 0..<m {
-      let i_p = i * p
-      let i_q = i * q
-      for k in 0..<p {
-        let aik = ad[i_p + k]
-        let k_q = k * q
-        for j in 0..<q {
-          out[i_q + j] += aik * bd[k_q + j]
-        }
-      }
-    }
-    Matrix.try_from(m, q, out)
+    Matrix.try_from(m, q, matrix_product(self.data, other.data, m, p, q))
   }
 
   pub fn mul_vec(self: Self, v: Array[F64]) -> Result[Array[F64], String] {
@@ -271,12 +256,55 @@ impl Matrix {
     Ok(s)
   }
 
+  /// Square root of the sum of squares, for entries of any size.
   @no_alloc
   pub fn frobenius_norm(self: Self) -> F64 {
-    let mut s = 0.0
-    for x in self.data { s += x * x }
-    s.sqrt()
+    let sum = sum_of_squares(self.data, 1.0)
+    if sum.is_finite() && sum > SQUARES_SMALL {
+      return sum.sqrt()
+    }
+    let scale = squares_scale(sum)
+    sum_of_squares(self.data, scale).sqrt() / scale
   }
+}
+
+// A sum of squares below this may have lost terms to underflow. Then, and after
+// an overflow, the squares are summed again with every entry multiplied by a
+// power of two, which is exact.
+const SQUARES_SMALL: F64 = 1.0e-280
+
+@no_alloc
+fn squares_scale(sum: F64) -> F64 { if sum <= SQUARES_SMALL { EIGEN_RAISE } else { EIGEN_LOWER } }
+
+@no_alloc
+fn sum_of_squares(xs: Array[F64], scale: F64) -> F64 {
+  let mut sum = 0.0
+  for x in xs {
+    let y = x * scale
+    sum += y * y
+  }
+  sum
+}
+
+// Row-major m x k by k x n, as in std.numpy. Each element is the sum of its
+// products in order of k from +0.0. Native runs the blocked kernel of
+// Tensor.matmul, which gives the same bits (ADR 0473).
+fn matrix_product(a: Array[F64], b: Array[F64], m: Int, k: Int, n: Int) -> Array[F64] {
+  let mut columns: Array[F64] = []
+  for j in 0..<n {
+    for t in 0..<k { columns = columns.push(b[t * n + j]) }
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<m {
+    let row = i * k
+    for j in 0..<n {
+      let column = j * k
+      let mut sum = 0.0
+      for t in 0..<k { sum += a[row + t] * columns[column + t] }
+      out = out.push(sum)
+    }
+  }
+  out
 }
 
 fn all_finite(xs: Array[F64]) -> Bool {
@@ -290,6 +318,26 @@ fn all_finite(xs: Array[F64]) -> Bool {
 
 // Partial-pivoting LU factorization (P * A = L * U).
 pub fn lu(a: Matrix) -> Result[LuFactor, String] {
+  let packed = lu_packed(a)?
+  let n = a.rows
+  let mut l = packed.view(0, n * n).to_array()
+  let mut u = l
+  for i in 0..<n {
+    let row = i * n
+    for j in 0..<i { u[row + j] = 0.0 }
+    l[row + i] = 1.0
+    for j in (i + 1)..<n { l[row + j] = 0.0 }
+  }
+  Ok(LuFactor {
+    l: Matrix.try_from(n, n, l)?,
+    u: Matrix.try_from(n, n, u)?,
+    pivots: packed_pivots(packed, n)?,
+    sign: packed[n * n + n],
+  })
+}
+
+// The checked result of `eliminate`.
+fn lu_packed(a: Matrix) -> Result[Array[F64], String] {
   if a.data.len() > 65536 {
     return Err("dense factorization exceeds 65536 elements")
   }
@@ -299,19 +347,37 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
   if !all_finite(a.data) {
     return Err("matrix contains non-finite value")
   }
-  let n = a.rows
-  let mut u = a.data
   // A pivot is judged against the row and the column it comes from, so the
-  // result does not depend on the unit of any equation or unknown.
-  let rows = row_scales(u, n)
-  let cols = column_scales(u, rows, n)
-  let mut l: Array[F64] = []
-  for _ in 0..<(n * n) { l = l.push(0.0) }
-  for i in 0..<n { l[i * n + i] = 1.0 }
+  // result does not depend on the unit of any equation or unknown (ADR 0471).
+  let rows = row_scales(a.data, a.rows)
+  let packed = eliminate(a.data, a.rows, rows.concat(column_scales(a.data, rows, a.rows)))
+  if packed.is_empty() {
+    return Err("matrix is singular")
+  }
+  if !all_finite(packed) {
+    return Err("matrix contains non-finite value")
+  }
+  Ok(packed)
+}
+
+fn packed_pivots(packed: Array[F64], n: Int) -> Result[Array[Int], String] {
   let mut pivots: Array[Int] = []
-  for i in 0..<n { pivots = pivots.push(i) }
+  for i in 0..<n { pivots = pivots.push(packed[n * n + i].to_int().ok_or("LU pivot out of range")?) }
+  Ok(pivots)
+}
+
+// L below the diagonal and U on and above it, then the n pivots and the sign
+// of the permutation. `scales` holds the n row scales, then the n column
+// scales. Empty when a column has no pivot above rounding error at the scales
+// of its row and column. Native runs it as a runtime kernel with the same
+// order of operations (ADR 0473).
+fn eliminate(a: Array[F64], n: Int, scales: Array[F64]) -> Array[F64] {
+  let mut u = a
+  // The row scales follow the row exchanges.
+  let mut limits = scales
+  let mut pivots: Array[F64] = []
+  for i in 0..<n { pivots = pivots.push(i.to_f64()) }
   let mut sign = 1.0
-  let mut singular = false
   for k in 0..<n {
     let row_k = k * n
     let mut piv = k
@@ -323,9 +389,8 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
         piv = i
       }
     }
-    if max_val <= rows[pivots[piv]] * cols[k] * n.to_f64() * 1e-15 || max_val == 0.0 {
-      singular = true
-      break
+    if max_val <= limits[piv] * limits[n + k] * n.to_f64() * 1e-15 || max_val == 0.0 {
+      return []
     }
     if piv != k {
       let row_piv = piv * n
@@ -333,37 +398,26 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
       let tp = pivots[k]
       pivots[k] = pivots[piv]
       pivots[piv] = tp
+      let limit = limits[k]
+      limits[k] = limits[piv]
+      limits[piv] = limit
       for j in 0..<n {
         let tu = u[row_k + j]
         u[row_k + j] = u[row_piv + j]
         u[row_piv + j] = tu
-      }
-      for j in 0..<k {
-        let tl = l[row_k + j]
-        l[row_k + j] = l[row_piv + j]
-        l[row_piv + j] = tl
       }
     }
     let diag = u[row_k + k]
     for i in (k + 1)..<n {
       let row_i = i * n
       let factor = u[row_i + k] / diag
-      l[row_i + k] = factor
-      u[row_i + k] = 0.0
+      u[row_i + k] = factor
       for j in (k + 1)..<n {
         u[row_i + j] = u[row_i + j] - factor * u[row_k + j]
       }
     }
   }
-  if singular {
-    return Err("matrix is singular")
-  }
-  Ok(LuFactor {
-    l: Matrix.try_from(n, n, l)?,
-    u: Matrix.try_from(n, n, u)?,
-    pivots: pivots,
-    sign: sign,
-  })
+  u.concat(pivots).push(sign)
 }
 
 pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
@@ -384,8 +438,12 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
   if !all_finite(b) {
     return Err("RHS contains non-finite value")
   }
-  let ld = f.l.data
-  let ud = f.u.data
+  substitute(f.l.data, f.u.data, piv, b)
+}
+
+// Solves L * U * x = P * b. Reads `ld` below and `ud` on and above the diagonal.
+fn substitute(ld: Array[F64], ud: Array[F64], piv: Array[Int], b: Array[F64]) -> Result[Array[F64], String] {
+  let n = b.len()
   let mut y: Array[F64] = []
   let mut x: Array[F64] = []
   for _ in 0..<n {
@@ -419,7 +477,14 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
 }
 
 pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
-  lu_solve(lu(a)?, b)
+  let packed = lu_packed(a)?
+  if b.len() != a.rows {
+    return Err("RHS length mismatch")
+  }
+  if !all_finite(b) {
+    return Err("RHS contains non-finite value")
+  }
+  substitute(packed, packed, packed_pivots(packed, a.rows)?, b)
 }
 
 // The determinant of a singular square matrix is 0.0, not an error. A matrix
@@ -428,8 +493,9 @@ pub fn det(a: Matrix) -> Result[F64, String] {
   if a.rows != a.cols {
     return Err("det requires a square matrix")
   }
-  let f = match lu(a) {
-    Ok(f) => f,
+  let n = a.rows
+  let packed = match lu_packed(a) {
+    Ok(packed) => packed,
     Err(message) => {
       if message == "matrix is singular" {
         return Ok(0.0)
@@ -437,53 +503,44 @@ pub fn det(a: Matrix) -> Result[F64, String] {
       return Err(message)
     },
   }
-  let n = f.u.rows
-  let mut prod = f.sign
-  for i in 0..<n { prod = prod * f.u.data[i * n + i] }
+  let mut prod = packed[n * n + n]
+  for i in 0..<n { prod = prod * packed[i * n + i] }
   Ok(prod)
 }
 
 pub fn inv(a: Matrix) -> Result[Matrix, String] {
-  let f = lu(a)?
+  let packed = lu_packed(a)?
   let n = a.rows
-  let piv = f.pivots
-  let ld = f.l.data
-  let ud = f.u.data
-  let mut data = Array.filled(n * n, 0.0)
-  let mut y: Array[F64] = []
-  let mut x: Array[F64] = []
-  for _ in 0..<n {
-    y = y.push(0.0)
-    x = x.push(0.0)
-  }
-  let mut singular = false
+  let mut unit = Array.filled(n * n, 0.0)
+  let pivots = packed_pivots(packed, n)?
+  for i in 0..<n { unit[i * n + pivots[i]] = 1.0 }
+  Matrix.try_from(n, n, substitute_rows(packed, unit, n))
+}
+
+// `substitute` for the n columns of `b`, whose rows are already permuted. The
+// native kernel advances whole rows and keeps the order within each column.
+fn substitute_rows(lu: Array[F64], b: Array[F64], n: Int) -> Array[F64] {
+  let mut out = b
+  let mut y = Array.filled(n, 0.0)
+  let mut x = y
   for col in 0..<n {
     for i in 0..<n {
       let row = i * n
-      let mut sum = if piv[i] == col { 1.0 } else { 0.0 }
-      for j in 0..<i { sum -= ld[row + j] * y[j] }
+      let mut sum = b[row + col]
+      for j in 0..<i { sum -= lu[row + j] * y[j] }
       y[i] = sum
     }
     let mut i = n - 1
     while i >= 0 {
       let row = i * n
       let mut sum = y[i]
-      for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
-      let diag = ud[row + i]
-      if diag == 0.0 {
-        singular = true
-        break
-      }
-      x[i] = sum / diag
+      for j in (i + 1)..<n { sum -= lu[row + j] * x[j] }
+      x[i] = sum / lu[row + i]
       i -= 1
     }
-    if singular { break }
-    for i in 0..<n { data[i * n + col] = x[i] }
+    for i in 0..<n { out[i * n + col] = x[i] }
   }
-  if singular {
-    return Err("matrix is singular")
-  }
-  Matrix.try_from(n, n, data)
+  out
 }
 
 // Cholesky factorization A = L * L^T for symmetric positive-definite matrices.
@@ -693,6 +750,68 @@ fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64
   Ok(y)
 }
 
+// Q (m x n), then R (n x n), of an m x n matrix. R is held by columns and Q by
+// rows, so every sum of a reflection runs over contiguous numbers. The native
+// kernel holds both the other way round and advances the sums together, with
+// the same order of operations (ADR 0473).
+fn householder_qr(a: Array[F64], m: Int, n: Int) -> Array[F64] {
+  // r[j * m + i] is entry (i, j) of R.
+  let mut r: Array[F64] = []
+  for j in 0..<n {
+    for i in 0..<m { r = r.push(a[i * n + j]) }
+  }
+  let mut q = Array.filled(m * m, 0.0)
+  for i in 0..<m { q[i * m + i] = 1.0 }
+  let mut v = Array.filled(m, 0.0)
+  for k in 0..<n {
+    let top = k * m
+    let mut peak = 0.0
+    for i in k..<m {
+      let x = r[top + i].abs()
+      if x > peak { peak = x }
+    }
+    if !(peak > 0.0) { continue }
+    // Dividing by the largest entry keeps the squares in range.
+    let mut squares = 0.0
+    for i in k..<m {
+      let x = r[top + i] / peak
+      squares += x * x
+    }
+    let head = r[top + k] / peak
+    let sign = if head >= 0.0 { 1.0 } else { -1.0 }
+    let lead = head + sign * squares.sqrt()
+    v[k] = 1.0
+    let mut length = 1.0
+    for i in (k + 1)..<m {
+      let x = r[top + i] / peak / lead
+      v[i] = x
+      length += x * x
+    }
+    let beta = 2.0 / length
+    for j in k..<n {
+      let column = j * m
+      let mut dot = 0.0
+      for i in k..<m { dot += v[i] * r[column + i] }
+      for i in k..<m { r[column + i] = r[column + i] - beta * v[i] * dot }
+    }
+    for i in 0..<m {
+      let row = i * m
+      let mut dot = 0.0
+      for j in k..<m { dot += q[row + j] * v[j] }
+      let step = beta * dot
+      for j in k..<m { q[row + j] = q[row + j] - step * v[j] }
+    }
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<m {
+    for j in 0..<n { out = out.push(q[i * m + j]) }
+  }
+  for i in 0..<n {
+    for j in 0..<n { out = out.push(r[j * m + i]) }
+  }
+  out
+}
+
 // Thin Householder QR factorization for m >= n matrices.
 pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   if a.data.len() > 65536 {
@@ -703,60 +822,14 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   if m < n {
     return Err("QR requires rows >= cols")
   }
-  let mut r = a.data
-  let mut q_mat = identity(m)?.data
-  let mut v: Array[F64] = []
-  for _ in 0..<m { v = v.push(0.0) }
-  for k in 0..<n {
-    let mut max_abs = 0.0
-    for i in k..<m {
-      let a_ik = r[i * n + k].abs()
-      if a_ik > max_abs { max_abs = a_ik }
-    }
-    if max_abs > 0.0 {
-      let mut norm2 = 0.0
-      for i in k..<m {
-        let s = r[i * n + k] / max_abs
-        norm2 += s * s
-      }
-      let norm_s = norm2.sqrt()
-      let rk_s = r[k * n + k] / max_abs
-      let sign = if rk_s >= 0.0 { 1.0 } else { -1.0 }
-      let u0_s = rk_s + sign * norm_s
-      v[k] = 1.0
-      let mut vnorm2 = 1.0
-      for i in (k + 1)..<m {
-        let vi = (r[i * n + k] / max_abs) / u0_s
-        v[i] = vi
-        vnorm2 += vi * vi
-      }
-      let beta = 2.0 / vnorm2
-      for j in k..<n {
-        let mut dot = 0.0
-        for i in k..<m { dot += v[i] * r[i * n + j] }
-        for i in k..<m { r[i * n + j] = r[i * n + j] - beta * v[i] * dot }
-      }
-      for i in 0..<m {
-        let row_i = i * m
-        let mut dot = 0.0
-        for j in k..<m { dot += q_mat[row_i + j] * v[j] }
-        for j in k..<m { q_mat[row_i + j] = q_mat[row_i + j] - beta * dot * v[j] }
-      }
-    }
+  // The full m x m Q is formed before it is cut to n columns.
+  if m > MAX_ELEMENTS / m {
+    return Err("QR requires at most 1024 rows")
   }
-  let mut q_thin: Array[F64] = []
-  for i in 0..<m {
-    let row_i = i * m
-    for j in 0..<n { q_thin = q_thin.push(q_mat[row_i + j]) }
-  }
-  let mut r_thin: Array[F64] = []
-  for i in 0..<n {
-    let row_i = i * n
-    for j in 0..<n { r_thin = r_thin.push(r[row_i + j]) }
-  }
+  let factors = householder_qr(a.data, m, n)
   Ok(QrFactor {
-    q: Matrix.try_from(m, n, q_thin)?,
-    r: Matrix.try_from(n, n, r_thin)?,
+    q: Matrix.try_from(m, n, factors[0..<(m * n)])?,
+    r: Matrix.try_from(n, n, factors[(m * n)..<factors.len()])?,
   })
 }
 
@@ -1103,10 +1176,15 @@ fn eigen_blocks(x: Array[F64], y: Array[F64], n: Int) -> EigenBlocks {
 }
 
 fn eigen_arrange(x: Array[F64], blocks: EigenBlocks, n: Int) -> Array[F64] {
-  let mut out = Array.filled(n * n, 0.0)
+  let place = blocks.place
+  let scale = blocks.scale
+  // Every entry is replaced.
+  let mut out = x
   for i in 0..<n {
-    let row = blocks.place[i] * n
-    for j in 0..<n { out[i * n + j] = x[row + blocks.place[j]] * blocks.scale[i] }
+    let top = i * n
+    let row = place[i] * n
+    let factor = scale[i]
+    for j in 0..<n { out[top + j] = x[row + place[j]] * factor }
   }
   out
 }
@@ -1131,7 +1209,11 @@ struct Spectrum {
   iterations: Int,
 }
 
-fn tridiagonalize(input: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
+// The diagonal (n), the entries beside it (n) and, for `vectors`, the basis
+// (n x n, one vector per row) of a matrix with equal triangles. Every sum runs
+// along a row. The native kernel sums the columns of the transpose together,
+// with the same order of operations (ADR 0473).
+fn reduce_symmetric(input: Array[F64], n: Int, vectors: Bool) -> Array[F64] {
   let mut a = input
   let mut d = Array.filled(n, 0.0)
   let mut e = Array.filled(n, 0.0)
@@ -1189,7 +1271,7 @@ fn tridiagonalize(input: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
   }
   d[n - 1] = a[n * n - 1]
   if !vectors {
-    return Tridiagonal { diagonal: d, off: e, basis: [], width: 0 }
+    return d.concat(e)
   }
   let mut q = Array.filled(n * n, 0.0)
   for i in 0..<n { q[i * n + i] = 1.0 }
@@ -1208,7 +1290,12 @@ fn tridiagonalize(input: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
     }
     k -= 1
   }
-  Tridiagonal { diagonal: d, off: e, basis: q, width: n }
+  d.concat(e).concat(q)
+}
+
+fn tridiagonalize(input: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
+  let parts = reduce_symmetric(input, n, vectors)
+  Tridiagonal { diagonal: parts[0..<n], off: parts[n..<(2 * n)], basis: parts[(2 * n)..<parts.len()], width: if vectors { n } else { 0 } }
 }
 
 fn tridiagonalize_hermitian(real: Array[F64], imag: Array[F64], n: Int, vectors: Bool) -> Tridiagonal {
@@ -1350,6 +1437,34 @@ fn tridiagonalize_hermitian(real: Array[F64], imag: Array[F64], n: Int, vectors:
 @no_alloc
 fn eigen_negligible(off: F64, a: F64, b: F64) -> Bool { off.abs() <= F64.EPSILON * (a.abs() + b.abs()) }
 
+// Rotation k turns the rows `rows[k]` and `rows[k] + 1` of `width` numbers by
+// the cosine and sine at 2 k in `turns`. A block of columns goes through all
+// rotations while it is in the cache. Native runs a kernel (ADR 0473).
+fn rotate_rows(basis: Array[F64], width: Int, rows: Array[Int], turns: Array[F64]) -> Array[F64] {
+  let mut q = basis
+  let mut first = 0
+  while first < width {
+    let last = (first + 64).min(width)
+    for k in 0..<rows.len() {
+      let low = rows[k] * width
+      let high = low + width
+      let c = turns[2 * k]
+      let s = turns[2 * k + 1]
+      for j in first..<last {
+        let y = q[low + j]
+        let z = q[high + j]
+        q[low + j] = c * y - s * z
+        q[high + j] = s * y + c * z
+      }
+    }
+    first = last
+  }
+  q
+}
+
+// Rotations that wait for one pass over the basis (1 MiB of cosines and sines).
+const ROTATIONS: Int = 65536
+
 // Implicit QL with Wilkinson shifts. Rotations act on whole rows of the basis.
 fn tridiagonal_eigen(t: Tridiagonal, blocks: EigenBlocks) -> Result[Spectrum, String] {
   let n = t.diagonal.len()
@@ -1357,6 +1472,8 @@ fn tridiagonal_eigen(t: Tridiagonal, blocks: EigenBlocks) -> Result[Spectrum, St
   let mut d = t.diagonal
   let mut e = t.off
   let mut q = t.basis
+  let mut rows: Array[Int] = []
+  let mut turns: Array[F64] = []
   let mut total = 0
   let mut start = 0
   while start < n {
@@ -1424,15 +1541,17 @@ fn tridiagonal_eigen(t: Tridiagonal, blocks: EigenBlocks) -> Result[Spectrum, St
           p = s * x
           d[i + 1] = base + p
           g = c * x - b
-          let low = i * width
-          let high = low + width
-          for j in 0..<width {
-            let y = q[low + j]
-            let z = q[high + j]
-            q[low + j] = c * y - s * z
-            q[high + j] = s * y + c * z
+          if width > 0 {
+            rows = rows.push(i)
+            turns = turns.push(c)
+            turns = turns.push(s)
           }
           i -= 1
+        }
+        if rows.len() >= ROTATIONS {
+          q = rotate_rows(q, width, rows, turns)
+          rows = []
+          turns = []
         }
         if split { continue }
         d[l] = d[l] - p
@@ -1446,6 +1565,7 @@ fn tridiagonal_eigen(t: Tridiagonal, blocks: EigenBlocks) -> Result[Spectrum, St
     }
     start = end + 1
   }
+  if !rows.is_empty() { q = rotate_rows(q, width, rows, turns) }
   for i in 0..<n { d[i] = d[i] / blocks.scale[i] }
   if !all_finite(d) {
     return Err("eigenvalue overflow")
@@ -1500,10 +1620,14 @@ fn symmetric_spectrum(a: Matrix, vectors: Bool, name: String) -> Result[Spectrum
 pub fn eigh(a: Matrix) -> Result[Eigen, String] {
   let s = symmetric_spectrum(a, true, "eigh")?
   let n = a.rows
-  let mut columns = Array.filled(n * n, 0.0)
-  for c in 0..<n {
-    let row = s.order[c] * n
-    for r in 0..<n { columns[s.place[r] * n + c] = s.basis[row + r] }
+  let order = s.order
+  let place = s.place
+  let basis = s.basis
+  // Every entry is replaced.
+  let mut columns = basis
+  for r in 0..<n {
+    let row = place[r] * n
+    for c in 0..<n { columns[row + c] = basis[order[c] * n + r] }
   }
   Eigen.try_from(s.values, Matrix.try_from(n, n, columns)?, s.iterations)
 }
@@ -2107,12 +2231,16 @@ pub fn eigh_complex(a: ComplexMatrix) -> Result[HermitianEigen, String] {
   let s = hermitian_spectrum(a, true, "eigh_complex")?
   let n = a.n
   let mut position = Array.filled(n, 0)
-  for i in 0..<n { position[s.place[i]] = i }
+  let place = s.place
+  let order = s.order
+  let basis = s.basis
+  for i in 0..<n { position[place[i]] = i }
   let mut entries: Array[Complex[F64]] = []
   for r in 0..<n {
+    let row = position[r]
     for c in 0..<n {
-      let at = s.order[c] * 2 * n + position[r]
-      entries = entries.push(Complex(s.basis[at], s.basis[at + n]))
+      let at = order[c] * 2 * n + row
+      entries = entries.push(Complex(basis[at], basis[at + n]))
     }
   }
   Ok(HermitianEigen { values: s.values, vectors: ComplexMatrix { m: n, n: n, data: entries }, iterations: s.iterations })

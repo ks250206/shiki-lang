@@ -568,8 +568,29 @@ pub fn divide(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   elementwise(a, b, Over)
 }
 
-// A vector contributes its contracted dimension only. Index each input
-// using the original strides so transposed and reversed operands stay views.
+// Row-major m x k by k x n. Each element is the sum of its products in order
+// of k from +0.0. Native runs the blocked kernel of Tensor.matmul, which gives
+// the same bits (ADR 0473).
+fn matrix_product(a: Array[F64], b: Array[F64], m: Int, k: Int, n: Int) -> Array[F64] {
+  let mut columns: Array[F64] = []
+  for j in 0..<n {
+    for t in 0..<k { columns = columns.push(b[t * n + j]) }
+  }
+  let mut out: Array[F64] = []
+  for i in 0..<m {
+    let row = i * k
+    for j in 0..<n {
+      let column = j * k
+      let mut sum = 0.0
+      for t in 0..<k { sum += a[row + t] * columns[column + t] }
+      out = out.push(sum)
+    }
+  }
+  out
+}
+
+// A vector contributes its contracted dimension only. Strided operands are
+// packed once in logical order.
 pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   let r = a.shape.len()
   let s = b.shape.len()
@@ -577,36 +598,16 @@ pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
     return Err("incompatible matrix dimensions")
   }
   let rows = if r == 2 { a.shape[0] } else { 1 }
-  let inner = b.shape[0]
   let cols = if s == 2 { b.shape[1] } else { 1 }
   let mut shape: Array[Int] = []
   if r == 2 { shape = shape.push(rows) }
   if s == 2 { shape = shape.push(cols) }
-  let n = count(shape)?
-  let ad = a.storage
-  let bd = b.storage
-  let a_off = a.offset
-  let b_off = b.offset
-  let a_row_st = if r == 2 { a.strides[0] } else { 0 }
-  let a_k_st = a.strides[r - 1]
-  let b_k_st = b.strides[0]
-  let b_col_st = if s == 2 { b.strides[1] } else { 0 }
-  let mut output: Array[F64] = []
-  let mut bad = false
-  for i in 0..<rows {
-    let x = a_off + i * a_row_st
-    for j in 0..<cols {
-      let y = b_off + j * b_col_st
-      let mut v = 0.0
-      for k in 0..<inner {
-        v += ad[x + k * a_k_st] * bd[y + k * b_k_st]
-      }
-      if !v.is_finite() { bad = true }
-      output = output.push(v)
+  count(shape)?
+  let output = matrix_product(values(a), values(b), rows, b.shape[0], cols)
+  for x in output {
+    if !x.is_finite() {
+      return Err("non-finite element")
     }
-  }
-  if bad {
-    return Err("non-finite element")
   }
   array(output, shape)
 }

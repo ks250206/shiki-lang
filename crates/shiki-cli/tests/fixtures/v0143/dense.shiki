@@ -1,0 +1,97 @@
+// Issue #1158. Digests of every bit of the results (ADR 0473). Those of the
+// matrix functions are the same as before the blocked native kernels.
+import std.fft
+import std.linalg
+import std.numpy as np
+
+fn random(n: Int, seed: Int) -> Array[F64] {
+  let mut state = seed
+  let mut out = Array.filled(n, 0.0)
+  for i in 0..<n {
+    state = (state * 1103515245 + 12345) % 2147483648
+    out[i] = state.to_f64() / 1073741824.0 - 1.0
+  }
+  out
+}
+fn digest(xs: Array[F64]) -> Int {
+  let mut h = 7
+  for x in xs {
+    let w = x.to_bits()
+    h = (h * 1000003 + (w % 2147483647u64).to_string().to_int().unwrap()) % 2147483647
+  }
+  h
+}
+fn parts(xs: Array[Complex[F64]]) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for z in xs { out = out.push(z.real());
+    out = out.push(z.imag())
+  }
+  out
+}
+fn main() -> Result[Unit, String] effects { Console } {
+  for (m, k, n) in [(1, 1, 1), (2, 3, 4), (7, 5, 9), (6, 8, 8), (13, 40, 17), (33, 65, 30), (1, 50, 7), (50, 7, 1), (3, 300, 5), (75, 20, 9)] {
+    let a = random(m * k, 1)
+    let b = random(k * n, 2)
+    println("matmul " + digest(np.matmul(np.array(a, [m, k])?, np.array(b, [k, n])?)?.to_values()).to_string() + " " + digest(linalg.from_flat(m, k, a)?.matmul(linalg.from_flat(k, n, b)?)?.to_flat()).to_string())
+    println("strided " + digest(np.matmul(np.array(a, [k, m])?.transpose()?, np.array(b, [n, k])?.transpose()?)?.to_values()).to_string())
+    if m >= k {
+      let f = linalg.qr(linalg.from_flat(m, k, a)?)?
+      println("qr " + digest(f.q.to_flat()).to_string() + " " + digest(f.r.to_flat()).to_string())
+    }
+  }
+  println("vector " + digest(np.matmul(np.array(random(9, 1), [9])?, np.array(random(9, 2), [9])?)?.to_values()).to_string())
+  for n in [1, 2, 3, 5, 16, 33] {
+    let mut a = random(n * n, 3)
+    for i in 0..<n {
+      for j in 0..<i { a[i * n + j] = a[j * n + i] }
+    }
+    let s = linalg.eigh(linalg.from_flat(n, n, a)?)?
+    println("eigh " + digest(s.values).to_string() + " " + digest(s.vectors.to_flat()).to_string() + " " + s.iterations.to_string() + " " + digest(linalg.eigvalsh(linalg.from_flat(n, n, a)?)?).to_string())
+    let q = linalg.qr(linalg.from_flat(n, n, random(n * n, 9))?)?
+    println("qr " + digest(q.q.to_flat()).to_string() + " " + digest(q.r.to_flat()).to_string())
+    let g = linalg.from_flat(n, n, random(n * n, 9))?
+    println("inv " + digest(linalg.inv(g)?.to_flat()).to_string() + " " + digest(linalg.solve(g, random(n, 4))?).to_string())
+    let f = linalg.lu(g)?
+    println("lu " + digest(f.l.to_flat()).to_string() + " " + digest(f.u.to_flat()).to_string() + " " + f.pivots.iter().sum().to_string() + " " + f.sign.to_string() + " " + digest([linalg.det(g)?]).to_string())
+    let h = linalg.eigh_complex(linalg.complex_from_real(linalg.from_flat(n, n, a)?))?
+    println("eigh_complex " + digest(h.values).to_string())
+  }
+  for (h, w) in [(1, 1), (1, 8), (8, 1), (4, 8), (16, 16), (5, 7), (12, 10), (8, 9), (32, 6), (3, 25)] {
+    let s = fft.fft2_ndarray(np.array(random(h * w, 5), [h, w])?)?
+    println("fft2 " + digest(parts(s.data)).to_string() + " " + digest(fft.ifft2_ndarray(s)?.to_values()).to_string())
+  }
+  // Two blocks of very different size, and a singular matrix.
+  let graded = linalg.from_flat(4, 4, [2.0e200, 1.0e200, 0.0, 0.0, 1.0e200, 3.0e200, 0.0, 0.0, 0.0, 0.0, 2.0e-200, 1.0e-200, 0.0, 0.0, 1.0e-200, 3.0e-200])?
+  let s = linalg.eigh(graded)?
+  println("graded " + digest(s.values).to_string() + " " + digest(s.vectors.to_flat()).to_string())
+  let singular = linalg.from_flat(3, 3, [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 1.0, 0.0, 1.0])?
+  println(linalg.det(singular)?)
+  match linalg.inv(singular) {
+    Ok(_) => println("inverse"),
+    Err(e) => println(e),
+  }
+  // Every row and column has a unit of its own (ADR 0471). A row that is a
+  // multiple of another one stays singular in any unit.
+  for n in [2, 5, 16, 33] {
+    let mut units = random(n * n, 11)
+    for i in 0..<n {
+      for j in 0..<n { units[i * n + j] = units[i * n + j] * 10.0.pow((i * 7 % 23 - 11).to_f64()) * 10.0.pow((j * 5 % 19 - 9).to_f64()) }
+    }
+    let a = linalg.from_flat(n, n, units)?
+    let f = linalg.lu(a)?
+    println("units " + digest(f.l.to_flat()).to_string() + " " + digest(f.u.to_flat()).to_string() + " " + digest(linalg.inv(a)?.to_flat()).to_string() + " " + digest([linalg.det(a)?]).to_string())
+    for j in 0..<n { units[(n - 1) * n + j] = units[j] * 1.0e-9 }
+    println(linalg.det(linalg.from_flat(n, n, units)?)?)
+  }
+  println(linalg.det(linalg.from_flat(2, 2, [1.0e10, 0.0, 0.0, 1.0e-10])?)?)
+  // Q is formed with m x m entries, so m has a limit of its own.
+  for (m, n) in [(1024, 1), (1025, 1), (4097, 1), (1100, 59), (65536, 1)] {
+    match linalg.qr(linalg.from_flat(m, n, random(m * n, 6))?) {
+      Ok(f) => println("tall " + digest(f.q.to_flat()).to_string() + " " + digest(f.r.to_flat()).to_string()),
+      Err(e) => println("tall error " + e),
+    }
+  }
+  let v = fft.fft3_ndarray(np.array(random(4 * 6 * 5, 5), [4, 6, 5])?)?
+  println("fft3 " + digest(parts(v.data)).to_string() + " " + digest(fft.ifft3_ndarray(v)?.to_values()).to_string())
+  Ok(())
+}
