@@ -15,6 +15,14 @@ Following ADR 0317's transition to SemVer 0.x, the following milestones are comp
 - **`0.14.1`** improved performance and consistency across targets in the standard library, compiler, and runtime.
 - **`0.14.2`** extended scientific computing and data formats on JavaScript and WasmGC, added postfix `.await` and trait effect parameters, and sped up startup, `shiki check`, and SQLite.
 
+### Planned for `0.14.3`
+
+This release is planned to improve the core of scientific computing ([ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)).
+
+- On Native, axis reductions in `std.numpy` and `np.map` become 16 to 30 times faster.
+- Wasm-GC, WASI, and the Core VM of the interpreter no longer stop after a program has made 65,536 closures.
+- `linalg.det` and related functions no longer depend on the units of rows and columns when they test for a singular matrix.
+
 ### Next Milestone: `0.15.0` ([ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md))
 
 1. **Stage 2 Core function budget reduction (`< 6,200`)**: Before adding JavaScript lowering to Stage 2, bring `core.functions` below **6,200** (at least 479 net removals from 6,678, retaining the 8,192 hard ceiling) by lowering simple length/variant checks before monomorphization, constructing empty maps directly and fusing `map_put`/`map_get`, sharing depth-failure generation and tree metadata projection, and factoring shared walks in `native_formats`, `codec`, and `wasmgc`.

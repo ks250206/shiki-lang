@@ -435,6 +435,28 @@ fn main() {
   assert linalg.det(linalg.from_rows([[1.0, 2.0], [2.0, 4.0]]).unwrap()).unwrap() == 0.0
   let tiny = linalg.from_rows([[1e-20, 0.0], [0.0, 2e-20]]).unwrap()
   assert linalg.solve(tiny, [1e-20, 2e-20]).unwrap() == [1.0, 1.0]
+  // Nor do different scales of the equations and of the unknowns.
+  let mixed = linalg.from_rows([[1e10, 0.0], [0.0, 1e-10]]).unwrap()
+  assert (linalg.det(mixed).unwrap() - 1.0).abs() < 1e-12
+  assert linalg.solve(mixed, [1e10, 1e-10]).unwrap() == [1.0, 1.0]
+  assert (linalg.inv(mixed).unwrap().get(1, 1).unwrap() - 1e10).abs() < 1e-2
+  assert linalg.least_squares(mixed, [1e10, 1e-10]).unwrap() == [1.0, 1.0]
+  assert linalg.det(linalg.from_rows([[1.0, 0.0], [0.0, 1e-16]]).unwrap()).unwrap() == 1e-16
+  // Every row and column has its own unit: D A E with det(A) = -2.
+  let units = linalg.from_rows([[1e12, 2e-3], [3e4, 4e-11]]).unwrap()
+  assert (linalg.det(units).unwrap() + 20.0).abs() < 1e-9
+  // Dependent rows and columns stay singular in any unit.
+  for m in [
+    [[1e10, 2e10], [2e-10, 4e-10]],
+    [[1e10, 1e-10], [2e10, 2e-10]],
+    [[0.0, 0.0], [1e-10, 1.0]],
+  ] {
+    let a = linalg.from_rows(m).unwrap()
+    assert linalg.det(a).unwrap() == 0.0
+    assert linalg.solve(a, [1.0, 1.0]) == Err("matrix is singular")
+  }
+  let rounded = linalg.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]).unwrap()
+  assert linalg.det(rounded).unwrap() == 0.0
   // Running out of Jacobi sweeps is an error.
   let m = linalg.from_rows([[2.0, 1.0, 1.0], [1.0, 2.0, 1.0], [1.0, 1.0, 2.0]]).unwrap()
   assert linalg.jacobi_eigen(m, 1, 1e-12).is_err()

@@ -6,8 +6,7 @@ fn adders(n: Int) -> Array[fn(Int) -> Int] {
   [fn(x: Int) { x + n }, fn(x: Int) { x - n }]
 }
 
-// A Wasm run may create 65536 capturing closures. Leave less than one for each
-// record, which the codecs must not need.
+// The codecs over many records, after as many closures as records.
 fn main() effects { Console } {
   let mut sum = 0
   for i in 0..<32600 { sum += adders(i)[i % 2](i) }

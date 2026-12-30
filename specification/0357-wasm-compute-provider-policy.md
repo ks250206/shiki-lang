@@ -192,9 +192,8 @@ interpreter. A new operation is one line in each table.
   use them. All invariants are tested before the measure, whatever the order in
   the source. Clauses with a quantifier or a ghost call are not executed.
   Native still rejects them.
-- The closure budgets of ADR 0283 (65,536 environments, 1,048,576 captures)
-  apply to all standard modules. A program that creates more stops with
-  `SHK-R005`, as in the Core VM of the interpreter.
+- A program can create any number of closures, as on the other targets
+  ([ADR 0471](0471-closure-lifetime-library-inlining-and-pivot-scales.md)).
 - `WebFormat.*` and `Ident.*` stand for `std.webformat` and `std.ident` (ADR
   0291). A user file that names one without an import gets the import when the
   target is Wasm, and no source position changes. A file that declares or

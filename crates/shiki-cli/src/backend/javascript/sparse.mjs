@@ -257,7 +257,18 @@ function spLu(a, ordering) {
   let largest = 0;
   for (const v of a.values) largest = Math.max(largest, Math.abs(v));
   if (largest === 0) spFail("sparse matrix is singular");
-  const tiny = largest * n * 1e-15, perm = spOrdering(a, ordering), inverse = spInverse(perm);
+  // As the dense LU of std.linalg: judge a pivot against its row and column.
+  const rowScale = new Float64Array(n), columnScale = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) rowScale[i] = Math.max(rowScale[i], Math.abs(a.values[k]));
+  }
+  for (let i = 0; i < n; i++) {
+    for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) {
+      const c = a.columns[k], ratio = Math.abs(a.values[k]) / rowScale[i];
+      if (ratio > columnScale[c]) columnScale[c] = ratio;
+    }
+  }
+  const perm = spOrdering(a, ordering), inverse = spInverse(perm);
   const input = spLists(n);
   for (let old = 0; old < n; old++) {
     for (let k = a.offsets[old]; k < a.offsets[old + 1]; k++) input[inverse[a.columns[k]]].push([inverse[old], a.values[k]]);
@@ -307,7 +318,8 @@ function spLu(a, ordering) {
       const magnitude = Math.abs(x[r]);
       if (magnitude > size || (magnitude === size && r === k)) { size = magnitude; row = r; }
     }
-    if (row === -1 || !Number.isFinite(size) || size <= tiny) spFail("sparse matrix is singular");
+    if (row === -1 || !Number.isFinite(size) || size <= rowScale[perm[row]] * columnScale[perm[k]] * n * 1e-15)
+      spFail("sparse matrix is singular");
     const pivot = x[row];
     pivotOf[row] = k;
     rowOf[k] = row;

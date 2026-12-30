@@ -464,18 +464,14 @@ fn instance_types_referencing_environment_prevent_promotion() {
 
 #[test]
 #[cfg(not(target_family = "wasm"))]
-fn escaping_chain_keeps_each_backend_limit() {
+fn escaping_chain_meets_only_the_native_depth_limit() {
     use shiki_interpreter::native_codegen::jit;
     for enabled in [false, true] {
         let p = lower(include_str!("escape/deep.shiki"), enabled);
         let verified = verify(&p).unwrap();
         let vm = ir::compile(&verified).unwrap();
         let main = vm.function("main").unwrap();
-        let d = vm.call(main, &[]).unwrap_err();
-        assert_eq!(
-            (d.code, d.message.as_str()),
-            ("SHK-R005", "closure environment limit exceeded")
-        );
+        vm.call(main, &[]).unwrap();
         let jit = jit::compile_verified(&verified).unwrap();
         let mut counts = jit::Counts::default();
         let err = jit.call_counted(main, None, &mut counts).unwrap_err();

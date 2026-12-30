@@ -322,7 +322,8 @@ pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<u
 
 // The native emitter recognizes these by identity (including parallel leaves,
 // sequence kernels, map probes, AD/FFI bridges and the optimization barrier).
-fn reserved(f: &Function) -> bool {
+// Other functions of the standard library expand like those of a program.
+fn reserved(p: &Program<Function>, f: &Function) -> bool {
     let name = &f.signature.item.name;
     // Expand only the prelude's small matches. Keep the caller's WgOr
     // failure handling (including its diagnostic span) intact.
@@ -348,10 +349,20 @@ fn reserved(f: &Function) -> bool {
             && !control(f)
             && (name.starts_with("<prelude>::")
                 || name.starts_with("std::")
-                || name.starts_with("std.")))
+                || name.starts_with("std.") && intrinsic(p, f)))
         || f.blocks
             .iter()
             .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn intrinsic(p: &Program<Function>, f: &Function) -> bool {
+    crate::native_codegen::intrinsic(p, f)
+}
+
+#[cfg(target_family = "wasm")]
+fn intrinsic(_: &Program<Function>, _: &Function) -> bool {
+    true
 }
 
 #[derive(Default)]
@@ -763,16 +774,32 @@ fn simplify_closures(f: &mut Function, known: &Known, p: &Program<Function>) {
     }
 }
 
+fn cyclic_blocks(f: &Function) -> Vec<bool> {
+    let successors: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            dce::block_successors(b)
+                .into_iter()
+                .map(|id| id.0)
+                .collect()
+        })
+        .collect();
+    components(&successors, &bounds::predecessors(f)).1
+}
+
 pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
     let (post, recursive) = order(p);
-    let mut remaining = MODULE;
+    // The standard library comes first in the order. Its own budget leaves
+    // that of the program alone.
+    let mut budgets = [MODULE; 2];
     let mut changed = false;
     let mut costs: Vec<_> = p
         .functions
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            if recursive[i] || reserved(f) {
+            if recursive[i] || reserved(p, f) {
                 usize::MAX
             } else {
                 cost(f, config)
@@ -781,8 +808,10 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         .collect();
     for caller in post {
         let original = &p.functions[caller];
-        if remaining == 0
-            || reserved(original)
+        let library = original.signature.item.name.starts_with("std.");
+        let remaining = &mut budgets[usize::from(library)];
+        if *remaining == 0
+            || reserved(p, original)
             || !original.blocks.iter().any(|b| {
                 b.instructions
                     .iter()
@@ -795,6 +824,13 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         known.record(p, &original.blocks);
         let mut f = clone_function(original);
         let mut live = dce::reachable_blocks(&f);
+        // A call that runs once does not pay for the copy in every program
+        // that imports the module.
+        if library {
+            for (live, cyclic) in live.iter_mut().zip(cyclic_blocks(&f)) {
+                *live &= cyclic;
+            }
+        }
         let mut next = f
             .blocks
             .iter()
@@ -851,7 +887,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                         Some((copy, work)) => (copy, *work, cost(copy, config).max(*work)),
                         None => (body, price, price),
                     };
-                    if debit > budget || module_debit > remaining {
+                    if debit > budget || module_debit > *remaining {
                         continue;
                     }
                     let base = f.blocks.len();
@@ -860,7 +896,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
                     budget -= debit;
-                    remaining -= module_debit;
+                    *remaining -= module_debit;
                     break;
                 }
             }

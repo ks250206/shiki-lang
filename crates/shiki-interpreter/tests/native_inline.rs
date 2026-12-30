@@ -635,3 +635,80 @@ fn main() effects { Console } {
         b"Ok(\"hi!hi!\")\nOk(\"hi!hi!\")\n9\nErr(\"bad!\")\n"
     );
 }
+
+fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Function> {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    for f in &mut p.functions {
+        if let Some(name) = rename(&f.signature.item.name) {
+            f.signature.item.name = name;
+        }
+    }
+    verify_aot(&mut p, &OptConfig::all()).unwrap();
+    p
+}
+
+/// ADR 0471: a name keeps its calls only if the code generator reads it.
+#[test]
+fn standard_library_functions_expand_unless_their_name_selects_a_lowering() {
+    let src = "fn checked(x: Int) -> Result[Int, String] {
+  if x < 0 { Err(\"negative\") } else { Ok(x) }
+}
+fn total(n: Int) -> Result[Int, String] {
+  let mut sum = 0
+  for i in 0..<n { sum += checked(i)? }
+  Ok(sum)
+}
+fn main() effects { Console } { println(total(4)) }
+";
+    for (name, kept) in [
+        ("std.numpy::checked", 0),
+        ("std.bench::black_box", 1),
+        ("std.ffi::checked", 1),
+        ("<prelude>::checked", 1),
+    ] {
+        let p = renamed(src, |f| match f {
+            "checked" => Some(name.into()),
+            "total" => Some("std.numpy::total".into()),
+            _ => None,
+        });
+        assert_eq!(calls(named(&p, "std.numpy::total")), kept, "{name}");
+    }
+}
+
+/// Every program that imports a module carries its code.
+#[test]
+fn standard_library_functions_expand_only_in_loops() {
+    let src = "fn step(x: Int) -> Int { if x > 9 { x - 9 } else { x + 1 } }
+fn once(x: Int) -> Int { step(x) }
+fn often(mut x: Int) -> Int {
+  for _ in 0..<4 { x = step(x) }
+  step(x)
+}
+";
+    for (module, once, often) in [("std.numpy::", 1, 1), ("", 0, 0)] {
+        let p = renamed(src, |f| Some(format!("{module}{f}")));
+        assert_eq!(calls(named(&p, &format!("{module}once"))), once);
+        assert_eq!(calls(named(&p, &format!("{module}often"))), often);
+    }
+}
+
+#[test]
+fn the_standard_library_leaves_the_budget_of_the_program_alone() {
+    let mut src = "fn inc(x: Int) -> Int { x + 1 }\n".to_owned();
+    for n in 0..60 {
+        let body = "    x = inc(x)\n".repeat(40);
+        src.push_str(&format!(
+            "fn mix{n}(mut x: Int) -> Int {{\n  for _ in 0..<2 {{\n{body}  }}\n  x\n}}\n"
+        ));
+    }
+    src.push_str("fn later(mut x: Int) -> Int {\n  x = inc(x)\n  inc(x)\n}\n");
+    let later = |library: bool| {
+        let p = renamed(&src, |f| {
+            (library && f.starts_with("mix")).then(|| format!("std.numpy::{f}"))
+        });
+        calls(named(&p, "later"))
+    };
+    assert_eq!((later(false), later(true)), (2, 0));
+}

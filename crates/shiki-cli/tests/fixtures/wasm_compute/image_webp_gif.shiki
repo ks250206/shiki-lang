@@ -124,7 +124,6 @@ fn main() -> Result[Unit, String] effects { Console } {
   for i in 0..<63 {
     assert near.pixels[i * 4 + 3] == rgba.pixels[i * 4 + 3]
   }
-  // Wasm-GC allows 65536 closures per run. Building the tables makes none.
   for _ in 0..<16 {
     assert im.decode_webp(lossy, plain)? == near
   }

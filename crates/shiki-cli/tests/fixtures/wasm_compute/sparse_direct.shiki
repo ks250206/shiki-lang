@@ -94,8 +94,10 @@ fn main() effects { Console } {
     println(sp.cholesky(op.matrix))
   }
 
-  // Matrices that the factorizations refuse.
+  // Matrices that a factorization refuses, and scales that LU accepts.
   let refused = [
+    dense(2, 2, [1.0e10, 0.0, 0.0, 1.0e-10]),
+    dense(2, 2, [1.0e10, 2.0e10, 2.0e-10, 4.0e-10]),
     dense(2, 2, [1.0, 2.0, 2.0, 1.0]),
     dense(2, 2, [1.0, 2.0, 0.0, 1.0]),
     dense(2, 2, [1.0, 0.5, 0.25, 1.0]),

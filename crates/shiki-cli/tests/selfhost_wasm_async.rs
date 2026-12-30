@@ -628,7 +628,7 @@ fn direct_generators_and_array_flat_maps() {
         );
     }
     prints(
-        "past the closure environment limit",
+        "over 65,536 items",
         include_str!("fixtures/iterator_fusion/stress.shiki"),
         "15000250001\n15000150000\n10000200001\n",
         None,

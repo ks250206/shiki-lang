@@ -20,7 +20,7 @@ Reuse the private function ID. Replace the hidden parameter with the projection 
 
 The signature's item, source spans, effects, call sites and frame count survive. Clear lifted status and capture layout together. An internal direct-lambda flag survives optimizer rebuilds so the VM still checks closure depth at the call site before pushing the frame. The recursion test compares SHK-R005, message, span and backtrace against legacy. The UTF-8 division test compares full frames and cleanup output across legacy, Core, JIT and AOT.
 
-Eliminating resource operations can avoid arena exhaustion. For the escaping chain in `deep.shiki`, the VM still reaches its 65,536-environment arena limit first. Native reaches the 100,000 value-depth limit and frees all 100,000 allocated owners. Both report SHK-R005 with their respective original messages. The Core VM still rejects array elements of function type. Native tests store, retrieve and invoke them.
+For the escaping chain in `deep.shiki`, Native reaches the 100,000 value-depth limit, reports SHK-R005 and frees all 100,000 allocated owners. The VM runs it to the end ([ADR 0471](0471-closure-lifetime-library-inlining-and-pivot-scales.md)). The Core VM still rejects array elements of function type. Native tests store, retrieve and invoke them.
 
 ## Measurements
 

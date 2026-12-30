@@ -301,9 +301,10 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
   }
   let n = a.rows
   let mut u = a.data
-  // Singularity is judged relative to the matrix scale, so the result does
-  // not depend on the unit the entries are measured in.
-  let tiny = max_abs(a.data) * n.to_f64() * 1e-15
+  // A pivot is judged against the row and the column it comes from, so the
+  // result does not depend on the unit of any equation or unknown.
+  let rows = row_scales(u, n)
+  let cols = column_scales(u, rows, n)
   let mut l: Array[F64] = []
   for _ in 0..<(n * n) { l = l.push(0.0) }
   for i in 0..<n { l[i * n + i] = 1.0 }
@@ -322,7 +323,7 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
         piv = i
       }
     }
-    if max_val <= tiny || max_val == 0.0 {
+    if max_val <= rows[pivots[piv]] * cols[k] * n.to_f64() * 1e-15 || max_val == 0.0 {
       singular = true
       break
     }
@@ -421,7 +422,8 @@ pub fn solve(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   lu_solve(lu(a)?, b)
 }
 
-// The determinant of a singular square matrix is 0.0, not an error.
+// The determinant of a singular square matrix is 0.0, not an error. A matrix
+// that is singular to working precision counts as singular (see `lu`).
 pub fn det(a: Matrix) -> Result[F64, String] {
   if a.rows != a.cols {
     return Err("det requires a square matrix")
@@ -780,7 +782,12 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     for i in 0..<m { s += qd[i * n + j] * b[i] }
     rhs = rhs.push(s)
   }
-  let tiny = max_abs(a.data) * m.to_f64() * 1e-15
+  // The rank does not depend on the unit of any unknown.
+  let ad = a.data
+  let mut scales = Array.filled(n, 0.0)
+  for i in 0..<m {
+    for j in 0..<n { scales[j] = scales[j].max(ad[i * n + j].abs()) }
+  }
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
   let mut rank_def = false
@@ -790,7 +797,7 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     let mut sum = rhs[i]
     for j in (i + 1)..<n { sum -= rd[row + j] * x[j] }
     let diag = rd[row + i]
-    if diag.abs() <= tiny || diag == 0.0 {
+    if diag.abs() <= scales[i] * m.to_f64() * 1e-15 || diag == 0.0 {
       rank_def = true
       break
     }
@@ -975,11 +982,29 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
   Eigen.try_from(sorted_vals, Matrix.try_from(n, n, sorted_vecs)?, used)
 }
 
+// The largest magnitude of each row of a square matrix.
+fn row_scales(xs: Array[F64], n: Int) -> Array[F64] {
+  let mut out = Array.filled(n, 0.0)
+  for i in 0..<n { out[i] = max_abs(xs, i * n, i * n + n) }
+  out
+}
+
+// The largest magnitude of each column once every row is divided by its own.
+fn column_scales(xs: Array[F64], rows: Array[F64], n: Int) -> Array[F64] {
+  let mut out = Array.filled(n, 0.0)
+  for i in 0..<n {
+    if rows[i] > 0.0 {
+      for j in 0..<n { out[j] = out[j].max(xs[i * n + j].abs() / rows[i]) }
+    }
+  }
+  out
+}
+
 // Allocation-free kernels (ADR 0106): reads and scalar arithmetic only.
 @no_alloc
-fn max_abs(xs: Array[F64]) -> F64 {
+fn max_abs(xs: Array[F64], start: Int, end: Int) -> F64 {
   let mut m = 0.0
-  for x in xs { m = m.max(x.abs()) }
+  for i in start..<end { m = m.max(xs[i].abs()) }
   m
 }
 

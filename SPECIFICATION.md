@@ -1154,6 +1154,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0465](specification/0465-constructor-values-package-views-and-run-policy.md) | 関数値としての列挙子、パッケージ単位の lint・doc、Core 実行での `run --policy`、同名の列挙子の codec |
 | [ADR 0469](specification/0469-postfix-await-expressions.md) | 式のどこでも使える後置の `.await` と、入れ子の前置 `await` を案内する lint（`SHK-W013`） |
 | [ADR 0470](specification/0470-trait-effect-parameters.md) | トレイトのエフェクトパラメータ（`trait Handler[effect e]`・`dyn Handler[Database]`） |
+| [ADR 0471](specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md) | クロージャの個数制限の廃止、標準ライブラリのインライン展開、ピボット判定の尺度 |
 
 ## 15. 保留事項
 

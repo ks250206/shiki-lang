@@ -34,6 +34,11 @@ fn main() effects { Console } {
   assert Linear.svd(2, 2, [0.0, 0.0, 0.0, 0.0]).unwrap().1 == [0.0, 0.0]
   let m = linalg.from_rows([[3.0, 1.0], [1.0, 3.0]]).unwrap()
   assert close(linalg.svd(m).unwrap().s[0], 4.0)
+  // The units of the rows and columns do not decide singularity.
+  let mixed = linalg.from_rows([[1e10, 0.0], [0.0, 1e-10]]).unwrap()
+  assert close(linalg.det(mixed).unwrap(), 1.0)
+  assert linalg.solve(mixed, [1e10, 1e-10]).unwrap() == [1.0, 1.0]
+  assert linalg.det(linalg.from_rows([[1e10, 2e10], [2e-10, 4e-10]]).unwrap()).unwrap() == 0.0
   let rhs = np.array([9.0, 8.0], [2]).unwrap()
   let mat = np.array([3.0, 1.0, 1.0, 2.0], [2, 2]).unwrap()
   assert close(np.values(np.solve(mat, rhs).unwrap())[0], 2.0)

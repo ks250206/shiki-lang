@@ -832,20 +832,20 @@
      "metrics": {
       "alloc_count": 79343,
       "requests": 102069,
-      "retain_count": 127012,
-      "release_count": 206355,
+      "retain_count": 119011,
+      "release_count": 198354,
       "cow_count": 20001,
-      "frame_count": 105344,
-      "opcode_count": 286691,
-      "sync_count": 102354,
-      "reload_count": 93674,
+      "frame_count": 91339,
+      "opcode_count": 284686,
+      "sync_count": 102345,
+      "reload_count": 75670,
       "core_functions": 127,
       "requested_bytes": 12387382,
       "payload_bytes": 4606884,
       "copy_bytes": 892063,
       "cow_bytes": 28001,
-      "frame_init_bytes": 24371136,
-      "binary_bytes": 1188032
+      "frame_init_bytes": 21298224,
+      "binary_bytes": 1274048
      }
     },
     "regression/text": {
