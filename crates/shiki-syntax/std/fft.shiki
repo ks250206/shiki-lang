@@ -4,6 +4,7 @@ import std.special
 import std.math
 import std.numeric
 import std.dsp
+import std.numpy as np
 
 // Use the same domains, errors and argument order as std.dsp.
 pub fn hann_window(n: Int) -> Result[Array[F64], String] { dsp.hann_window(n) }
@@ -201,6 +202,66 @@ pub fn irfft3(x: Array[Array[Array[Complex[F64]]]], n: Int) -> Result[Array[Arra
   for p in transform_depth(x, true)? { out = out.push(irfft2(p, n)?) }
   Ok(out)
 }
+
+// Full spectrum, with the same shape and logical row-major order as the input.
+pub struct Spectrum {
+  pub shape: Array[Int],
+  pub data: Array[Complex[F64]],
+}
+
+fn check_shape(shape: Array[Int], rank: Int, size: Int) -> Result[Unit, String] {
+  if shape.len() != rank { return Err("unexpected FFT rank") }
+  let mut n = 1
+  for d in shape {
+    if d < 1 || d > 65536 || n > 1048576 / d { return Err("invalid FFT dimensions") }
+    n *= d
+  }
+  if n != size { return Err("FFT shape does not match data") }
+  Ok(())
+}
+
+// Walk X, Y and (for volumes) Z. Gather one line at a time, then scatter
+// the result into the same packed work array. Each inverse scales its axis.
+fn transform_axes(shape: Array[Int], data: Array[Complex[F64]], inverse: Bool) -> Result[Array[Complex[F64]], String] {
+  let mut out = data
+  let mut stride = 1
+  for d in shape.reverse() {
+    let span = d * stride
+    for group in 0..<(out.len() / span) {
+      for j in 0..<stride {
+        let base = group * span + j
+        let mut line: Array[Complex[F64]] = []
+        for k in 0..<d { line = line.push(out[base + k * stride]) }
+        let result = if inverse { line.ifft()? } else { line.fft()? }
+        for k in 0..<d { out[base + k * stride] = result[k] }
+      }
+    }
+    stride = span
+  }
+  Ok(out)
+}
+
+fn forward(a: np.NDArray, rank: Int) -> Result[Spectrum, String] {
+  check_shape(a.shape, rank, a.size)?
+  // as_slice borrows contiguous windows and packs other strides once.
+  let input = a.as_slice()
+  let mut data: Array[Complex[F64]] = []
+  for i in 0..<a.size { data = data.push(Complex(input[i], 0.0)) }
+  Ok(Spectrum { shape: a.shape, data: transform_axes(a.shape, data, false)? })
+}
+
+fn inverse_real(s: Spectrum, rank: Int) -> Result[np.NDArray, String] {
+  check_shape(s.shape, rank, s.data.len())?
+  let data = transform_axes(s.shape, s.data, true)?
+  let mut out: Array[F64] = []
+  for z in data { out = out.push(z.real()) }
+  np.array(out, s.shape)
+}
+
+pub fn fft2_ndarray(a: np.NDArray) -> Result[Spectrum, String] { forward(a, 2) }
+pub fn fft3_ndarray(a: np.NDArray) -> Result[Spectrum, String] { forward(a, 3) }
+pub fn ifft2_ndarray(s: Spectrum) -> Result[np.NDArray, String] { inverse_real(s, 2) }
+pub fn ifft3_ndarray(s: Spectrum) -> Result[np.NDArray, String] { inverse_real(s, 3) }
 
 /// Type II cosine transform using the even extension and a half-sample phase.
 pub fn dct(x: Array[F64], ortho: Bool) -> Result[Array[F64], String] {

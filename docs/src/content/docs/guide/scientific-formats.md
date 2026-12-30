@@ -42,6 +42,16 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 画素値は `(y × width + x) × samples + s` の順の `Array[F64]` です。`page.description()` で ImageJ や OME-XML のメタデータを、`page.tag(id)` で任意のタグを読めます。
 
+### ページと矩形を指定して読む
+
+`tiff.index(data)?` は画素を復号せずに IFD をたどります。`dir.page_count()` がページ数、`dir.page(i)?` が 0 始まりのページ情報です。`samples`、`bits`、`format` はそれぞれ画素当たりのサンプル数、ビット深度、サンプル形式です。`tiled` と `block_width`、`block_height` でタイルかストリップかとその大きさが分かり、`offsets` と `byte_counts` に各ブロックの位置と長さが入ります。
+
+`tiff.decode_page(data, i)?` は指定ページ、`tiff.decode_page_range(data, start, count)?` は開始位置から指定枚数だけを復号します。同じ入力から繰り返し読む場合は `tiff.decode_page_indexed(data, info)?` や `tiff.decode_roi_indexed(data, info, x, y, width, height)?` にページ情報を渡します。索引は作成時と同じ、変更していない入力にだけ使えます。
+
+ファイルでは `let dir = await tiff.read_index(path)?` で索引を作り、`let roi = await tiff.read_roi_indexed(path, dir.page(1)?, 1, 0, 1, 1)?` で 2 ページ目の 1 画素を読み取れます。1 回だけなら `await tiff.read_roi(path, 1, 1, 0, 1, 1)?` でも同じです。`read_page` と `read_page_indexed` も使えます。`Fs.read_at` で必要な範囲だけを読み、矩形と交わるブロックを丸ごと復号してから切り出します。幅と高さは正の整数で、画像をはみ出すと `Err` になります。
+
+`roi.page` の寸法と画素は指定した矩形に対応し、タグは元のページのものです。`roi.blocks_decoded` は復号したブロック数、`roi.compressed_bytes` はその格納バイト数です。索引の読み込み量は `dir.metadata_bytes` に分けて記録します。出力は最大 1,048,576 サンプルです。矩形に交わるブロックの合計は格納時 16 MiB、復号時 8 MiB までで、各ブロックにも既存の TIFF コーデックの上限が適用されます。
+
 ## NetCDF と単位
 
 NetCDF classic（CDF-1）と 64 ビットオフセット（CDF-2）を読み書きします。無制限次元のレコード変数、属性、`_FillValue` と CF の `scale_factor`・`add_offset` を扱えます。`units` 属性は `std.units` で解析し、次元を確かめてから `Quantity` に変換します。そこから先は単位の型検査が働きます。

@@ -562,6 +562,16 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
             static SOURCE: Slot = Slot::new();
             Some(SOURCE.get_or_init(|| extended(key).unwrap()))
         }
+        "std.tiff" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        // Wasm lowers SciFormat directly through the compute table. Only
+        // the linear algebra calls need std.science on these targets.
+        "std.numpy" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| patched(key, SCIENCE, &[("Linear.", "science.linear_")], "")))
+        }
         // Keep BigInt intermediates packed on WASI, as on native. The
         // JavaScript host on wasm-gc still expects the textual builtins.
         "std.exact" if wasi => provider_source(key),
@@ -570,7 +580,7 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
             Some(IMAGE.get_or_init(|| patched(key, "", &[RGB_CROP], "")))
         }
         "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.netcdf"
-        | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time" | "std.zarr" => {
+        | "std.parquet" | "std.random" | "std.regex" | "std.time" | "std.zarr" => {
             shiki_interpreter::standard_module(key)
         }
         _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
@@ -668,7 +678,12 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             &[("  Random.", "  science."), ("(Random.", "(science.")],
             ""
         ),
-        "std.tiff" => patched!(key, SCIENCE, &[("SciFormat.", "science.")], ""),
+        "std.tiff" => patched!(
+            key,
+            SCIENCE,
+            &[("SciFormat.", "science.")],
+            shiki_interpreter::standard_extension(key).unwrap(),
+        ),
         "std.zarr" => patched!(
             key,
             "import std.science\nimport std.compress as native_codecs\nimport std.path as native_path\n",
@@ -687,10 +702,16 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             ],
             "",
         ),
-        "std.sparse" | "std.pde" | "std.linalg" | "std.numpy" => {
+        "std.numpy" => patched!(
+            key,
+            SCIENCE,
+            &[("Linear.", "science.linear_"), ("SciFormat.", "science.")],
+            "",
+        ),
+        "std.sparse" | "std.pde" | "std.linalg" => {
             type Slot = std::sync::OnceLock<String>;
-            static SOURCES: [Slot; 4] = [const { Slot::new() }; 4];
-            let slot = ["std.sparse", "std.pde", "std.linalg", "std.numpy"]
+            static SOURCES: [Slot; 3] = [const { Slot::new() }; 3];
+            let slot = ["std.sparse", "std.pde", "std.linalg"]
                 .iter()
                 .position(|name| *name == key)
                 .unwrap();

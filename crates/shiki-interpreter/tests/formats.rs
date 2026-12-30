@@ -141,6 +141,111 @@ fn hdf5_reads_h5py_files_without_python() {
 // ------------------------------------------------------------------ TIFF
 
 #[test]
+fn tiff_index_and_partial_strip_decoding() {
+    let source = include_str!("fixtures/tiff_roi.shiki");
+    let program = load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    let metrics = String::from_utf8(out).unwrap();
+    println!("{metrics}");
+    assert_eq!(metrics.lines().count(), 4);
+}
+
+#[test]
+fn tiff_partial_padded_tiles_on_last_page() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    for compression in [1, 8] {
+        // Two padded 2x2 tiles, LONG offsets at 8 and byte counts at 16.
+        let mut data = vec![0; 16];
+        for (i, tile) in [[1u16, 2, 3, 4], [32768, 0, 32769, 0]].iter().enumerate() {
+            let raw = tile
+                .iter()
+                .flat_map(|n| n.to_le_bytes())
+                .collect::<Vec<_>>();
+            let offset = (8 + data.len()) as u32;
+            let block = if compression == 8 {
+                let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+                z.write_all(&raw).unwrap();
+                z.finish().unwrap()
+            } else {
+                raw
+            };
+            data[i * 4..i * 4 + 4].copy_from_slice(&offset.to_le_bytes());
+            data[8 + i * 4..12 + i * 4].copy_from_slice(&(block.len() as u32).to_le_bytes());
+            data.extend(block);
+        }
+        let page = vec![
+            (256, 4, 1, 3),
+            (257, 4, 1, 2),
+            (258, 3, 1, 16),
+            (259, 3, 1, compression),
+            (322, 4, 1, 2),
+            (323, 4, 1, 2),
+            (324, 4, 2, 8),
+            (325, 4, 2, 16),
+        ];
+        let mut file = tiff_ifds(&data, &[page.clone(), page]);
+        let good = bytes(&file);
+        file[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        ok(
+            json!({}),
+            &format!(
+                r#"
+  let raw = {good}
+  let full = tiff.decode(raw)?[1]
+  let edge = tiff.decode_roi(raw, 1, 2, 0, 1, 2)?
+  assert edge.page.data == [full.data[2], full.data[5]]
+  assert edge.page.data == [32768.0, 32769.0] && edge.blocks_decoded == 1
+  assert tiff.decode_roi(raw, 1, 1, 0, 2, 2)?.page.data == [2.0, 32768.0, 4.0, 32769.0]
+  assert tiff.index({bad}).is_err()
+"#,
+                bad = bytes(&file),
+            ),
+        );
+    }
+}
+
+#[test]
+fn tiff_random_access_files_and_edge_tiles() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    // Offset well beyond both the policy limit and a single read.
+    let at = 32 << 20;
+    let mut file = fs::File::create(dir.path().join("far.tif")).unwrap();
+    file.write_all(&minimal_tiff(2, 2, 1, (at, 4), 0)).unwrap();
+    file.seek(SeekFrom::Start(at.into())).unwrap();
+    file.write_all(&[1, 2, 3, 4]).unwrap();
+    drop(file);
+    for name in [
+        "i16_lzw_tiled.tif",
+        "stack_u16_le.tif",
+        "rgb_u8_be_deflate.tif",
+        "f64_planar_rgb.tif",
+    ] {
+        fs::write(dir.path().join(name), fixture(name)).unwrap();
+    }
+    let path = dir.path().join("policy.json");
+    fs::write(
+        &path,
+        json!({"read_root": dir.path(), "file_limit": 2048}).to_string(),
+    )
+    .unwrap();
+    let policy = Policy::load(path.to_str().unwrap()).unwrap();
+    let source = include_str!("fixtures/tiff_file.shiki");
+    let program = super::support_extended::load_extended(source, |_| None).unwrap();
+    let mut out = vec![];
+    check(&program)
+        .unwrap()
+        .run_with(&mut out, &policy)
+        .unwrap();
+    let metrics = String::from_utf8(out).unwrap();
+    println!("{metrics}");
+    assert!(metrics.ends_with("ok\n"));
+}
+
+#[test]
 fn tiff_reads_reference_stacks_strips_tiles_and_compressions() {
     ok(
         fixture_policy(),
@@ -303,11 +408,16 @@ fn tiff_rejects_malformed_truncated_oversized_and_unsupported_files() {
   assert err_has(tiff.decode({huge}), "dimensions")
   assert err_has(tiff.decode({over_budget}), "element limit")
   assert err_has(tiff.decode({short_strip}), "truncated TIFF strip")
+  assert tiff.index({no_strip}).is_err() && tiff.index({looped}).is_err()
+  assert tiff.decode_page({short_strip}, 0).is_err()
+  assert tiff.index([73, 73, 42, 0, 255, 255, 255, 255]).is_err()
+  assert tiff.index({tiles}).is_err()
   assert err_has(tiff.decode_pages({good}, 0), "page limit")
   assert err_has(tiff.decode_pages({good}, 5000), "page limit")
   assert err_has(SciFormat.tiff_decode([300, 73, 42, 0], 1), "byte outside")
 "#,
         good = bytes(&good_data),
+        tiles = bytes(&fixture("i16_lzw_tiled.tif")[..400]),
         no_strip = bytes(&good),
         looped = bytes(&looped),
         jpeg = bytes(&fixture("unsupported_jpeg.tif")),

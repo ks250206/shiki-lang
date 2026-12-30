@@ -1302,26 +1302,27 @@ impl Checked<'_> {
         if uses_files {
             standard.insert("files");
         }
-        // Scene imports the byte and image types even for the Edition 2026
-        // plotting APIs. Retain their host codecs only for reachable calls.
+        // Plot and NumPy import byte and image types even for portable operations.
+        // Retain their host codecs only for reachable calls.
         // Library builds without an entry must keep all exported roots.
-        if self
+        if self.program.structs.iter().any(|s| {
+            matches!(
+                s.name.text.as_str(),
+                "std::plot::Scene" | "std::numpy::NDArray"
+            )
+        }) && self
             .program
-            .structs
+            .functions
             .iter()
-            .any(|s| s.name.text == "std::plot::Scene")
-            && self
-                .program
-                .functions
-                .iter()
-                .any(|f| matches!(f.name.text.as_str(), "main" | "@::main"))
+            .any(|f| matches!(f.name.text.as_str(), "main" | "@::main"))
         {
-            standard.remove("binary");
-            standard.remove("raster");
-            standard.remove("compress");
+            const CODECS: [&str; 4] = ["binary", "raster", "sciformat", "compress"];
+            for codec in CODECS {
+                standard.remove(codec);
+            }
             compute_always_answered(self.program, self, |name, _| {
-                if let Some(feature @ ("binary" | "raster" | "compress")) =
-                    crate::standard::runtime(&name.text)
+                if let Some(feature) = crate::standard::runtime(&name.text)
+                    && CODECS.contains(&feature)
                 {
                     standard.insert(feature);
                 }

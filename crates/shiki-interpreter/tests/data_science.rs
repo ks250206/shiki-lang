@@ -10,6 +10,36 @@ fn run(src: &str) -> String {
 }
 
 #[test]
+fn numpy_image_round_trip_keeps_the_scientific_format_runtime() {
+    let program = load(
+        r#"
+import std.numpy
+import std.image
+
+fn main() {
+  let a = numpy.array([42.0], [1, 1]).unwrap()
+  let im = numpy.to_image(a, image.Gray8).unwrap()
+  assert numpy.from_image(im).unwrap() == a
+}
+"#,
+        |_, _| Err(ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let checked = check(&program).unwrap();
+    assert!(checked.runtime_features().contains(&"compress"));
+    checked.run(&mut vec![]).unwrap();
+}
+
+#[test]
+fn numpy_views_fft_and_single_channel_images() {
+    let source = include_str!("fixtures/ndarray_fft.shiki");
+    let program = super::support_extended::load_extended(source, |_| None).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(out, b"ndarray_fft\n");
+}
+
+#[test]
 fn array_views_broadcast_and_row_major_reshape() {
     assert_eq!(
         run(include_str!("../../../examples/ndarray.shiki")),

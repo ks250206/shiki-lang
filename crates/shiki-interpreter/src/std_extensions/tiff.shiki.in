@@ -1,0 +1,76 @@
+
+// File-backed TIFF reads using ADR 0381. The frozen checker can still
+// load the base module without the random-access file operations.
+async fn exact_at(reader: FileReader, offset: Int, size: Int) -> Result[Array[Int], String] effects { Async, FileSystem } {
+  let data = await Fs.read_at(reader, offset, size)?
+  if data.len() != size { return Err("truncated TIFF data") }
+  Ok(data)
+}
+
+async fn scan_file(reader: FileReader) -> Result[TiffIndex, String] effects { Async, FileSystem } {
+  let length = await Fs.seek(reader, "end", 0)?
+  let (big, first) = header(await exact_at(reader, 0, 8)?)?
+  let mut next = first
+  let mut seen: Set[Int] = Set.new()
+  let mut pages: Array[PageInfo] = []
+  let mut metadata = 8
+  let mut budget = 8388608
+  while next != 0 {
+    if next < 8 || seen.contains(next) || pages.len() >= max_pages() { return Err("invalid TIFF IFD chain") }
+    seen = seen.insert(next)
+    let n = ifd_length(await exact_at(reader, next, 2)?, big)?
+    let body = await exact_at(reader, next + 2, n)?
+    let dir = directory(body, big, budget)?
+    let mut tags: Array[Tag] = []
+    for e in dir.entries {
+      let raw = if e.size <= 4 { range_bytes(body, e.at, e.size)? } else { await exact_at(reader, e.at, e.size)? }
+      tags = tags.push(parse_tag(e, raw, big)?)
+    }
+    pages = pages.push(page_info(tags, big, length)?)
+    metadata += dir.metadata_bytes
+    budget = dir.budget
+    next = dir.next
+  }
+  Ok(TiffIndex { pages, metadata_bytes: metadata })
+}
+
+pub async fn read_index(path: String) -> Result[TiffIndex, String] effects { Async, FileSystem } {
+  let reader = await Fs.open_reader(path)?
+  let result = await scan_file(reader)
+  await Io.close(reader)?
+  result
+}
+
+async fn file_blocks(reader: FileReader, info: PageInfo, w: Window) -> Result[Region, String] effects { Async, FileSystem } {
+  let length = await Fs.seek(reader, "end", 0)?
+  if length != info.source_size { return Err("TIFF source size changed") }
+  let mut payloads: Array[Array[Int]] = []
+  for b in w.blocks {
+    let raw = await exact_at(reader, info.offsets[b.index], info.byte_counts[b.index])?
+    payloads = payloads.push(raw)
+  }
+  assemble(info, w, payloads)
+}
+
+pub async fn read_roi_indexed(path: String, info: PageInfo, x: Int, y: Int, width: Int, height: Int) -> Result[Region, String] effects { Async, FileSystem } {
+  let w = window(info, x, y, width, height)?
+  let reader = await Fs.open_reader(path)?
+  let result = await file_blocks(reader, info, w)
+  await Io.close(reader)?
+  result
+}
+
+pub async fn read_roi(path: String, page: Int, x: Int, y: Int, width: Int, height: Int) -> Result[Region, String] effects { Async, FileSystem } {
+  let dir = await read_index(path)?
+  await read_roi_indexed(path, dir.page(page)?, x, y, width, height)
+}
+
+pub async fn read_page_indexed(path: String, info: PageInfo) -> Result[Page, String] effects { Async, FileSystem } {
+  let region = await read_roi_indexed(path, info, 0, 0, info.width, info.height)?
+  Ok(region.page)
+}
+
+pub async fn read_page(path: String, page: Int) -> Result[Page, String] effects { Async, FileSystem } {
+  let dir = await read_index(path)?
+  await read_page_indexed(path, dir.page(page)?)
+}

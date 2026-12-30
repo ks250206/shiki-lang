@@ -1,0 +1,80 @@
+import std.numpy as np
+import std.image
+import std.bytes
+import std.fft
+
+fn verify_fft(a: np.NDArray) -> Result[Unit, String] {
+  let volume = a.ndim() == 3
+  let d = if volume { a.shape[0] } else { 1 }
+  let h = a.shape[a.ndim() - 2]
+  let w = a.shape[a.ndim() - 1]
+  let mut input: Array[Array[Array[Complex[F64]]]] = []
+  for z in 0..<d {
+    let mut plane: Array[Array[Complex[F64]]] = []
+    for y in 0..<h {
+      let mut row: Array[Complex[F64]] = []
+      for x in 0..<w {
+        let v = a.at(if volume { [z, y, x] } else { [y, x] })?
+        row = row.push(Complex(v, 0.0))
+      }
+      plane = plane.push(row)
+    }
+    input = input.push(plane)
+  }
+  let expected = if volume { fft.fft3(input)? } else { [fft.fft2(input[0])?] }
+  let s = if volume { fft.fft3_ndarray(a)? } else { fft.fft2_ndarray(a)? }
+  let back = if volume { fft.ifft3_ndarray(s)? } else { fft.ifft2_ndarray(s)? }
+  assert s.shape == a.shape && s.data.len() == a.size && back.shape == a.shape
+  let restored = back.to_values()
+  for i in 0..<a.size {
+    let z = i / (h * w)
+    let y = (i / w) % h
+    let x = i % w
+    assert (s.data[i] - expected[z][y][x]).abs() < 1e-9
+    assert (restored[i] - input[z][y][x].real()).abs() < 1e-9
+  }
+  Ok(())
+}
+
+fn verify() -> Result[Unit, String] {
+  let values = (0..<96).map(fn(i: Int) { (i * i % 37).to_f64() - 4.25 }).collect()
+  let stack = np.array(values, [2, 2, 2, 3, 4])?
+  let v = stack.index_axis(1, 1)?.select(0, 1)?
+  assert v.shape == [2, 3, 4] && v.strides == [12, 4, 1] && v.offset == 72
+  let p = np.select(v, 0, 1)?
+  assert p.offset == 84 && p.at([2, 3])? == values[95]
+  let reversed = np.slice(v, 2, 3, -1, -1)?
+  let line = np.index_axis(reversed, 2, 1)?
+  assert line.strides == [12, 4] && line.offset == 74
+  assert line.select(0, 1)?.select(0, 2)?.at([])? == values[94]
+  assert p.select(-1, 0).is_err() && p.select(2, 0).is_err()
+  assert p.select(1, -1).is_err() && p.select(0, 3).is_err()
+  assert np.array([], [0, 3])?.select(0, 0).is_err()
+  assert fft.fft2_ndarray(v).is_err() && fft.fft3_ndarray(p).is_err()
+  assert fft.fft2_ndarray(np.array([], [0, 2])?).is_err()
+  assert fft.ifft2_ndarray(fft.Spectrum { shape: [2, 2], data: [] }).is_err()
+  for a in [v, v.transpose()?, reversed, np.slice(v, 2, 1, 4, 1)?, p, p.transpose()?, np.slice(p, 1, 1, 4, 1)?, np.slice(p, 0, 2, -1, -1)?] {
+    verify_fft(a)?
+  }
+  let raw = bytes.from_array([255, 127, 0, 128, 1, 128])?
+  let gray = np.from_image(image.from_bytes(3, 1, image.Gray16, raw)?)?
+  assert gray.shape == [1, 3] && gray.to_values() == [32767.0, 32768.0, 32769.0]
+  assert gray.to_image(image.Gray16)?.data.to_array() == raw.to_array()
+  let real = np.array([-3.5, 0.125, 1.25, 17.0, 3.0, -0.25], [2, 3])?.transpose()?
+  let im = np.to_image(real, image.F32)?
+  assert im.width == 2 && im.height == 3 && np.from_image(im)?.to_values() == real.to_values()
+  let u8 = np.array([0.0, 255.0], [1, 2])?
+  assert np.from_image(u8.to_image(image.Gray8)?)?.to_values() == u8.to_values()
+  assert gray.to_image(image.Gray8).is_err() && real.to_image(image.Gray16).is_err()
+  assert np.from_image(image.rgb(1, 1, [1, 2, 3])?).is_err()
+  assert np.from_image(image.from_bytes(1, 1, image.Rgba8, bytes.from_array([1, 2, 3, 4])?)?).is_err()
+  assert u8.to_image(image.Rgb8).is_err() && v.to_image(image.F32).is_err()
+  Ok(())
+}
+
+@test fn regression() { verify().unwrap() }
+
+fn main() effects { Console } {
+  verify().unwrap()
+  println("ndarray_fft")
+}

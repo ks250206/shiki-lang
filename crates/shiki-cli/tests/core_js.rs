@@ -43,6 +43,26 @@ fn compare(text: &str, stdout: &str, trap: Option<(&str, &str)>) {
     }
 }
 #[test]
+fn scalar_assertions_keep_operands_with_and_without_the_collection_prelude() {
+    let tmp = tempfile::tempdir().unwrap();
+    for source in [
+        "fn main() { let z = Complex.one(); assert 2 == 3 }",
+        "fn main() { let z = Complex.one(); let b = Bytes.empty(); assert 2 == 3 }",
+    ] {
+        for target in ["interpreter", "js"] {
+            let result = cli(tmp.path(), source, target, "core", "run");
+            assert!(!result.status.success(), "{target}: {result:?}");
+            let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+            assert_eq!(diagnostic["code"], "SHK-R003", "{target}: {diagnostic}");
+            assert_eq!(
+                diagnostic["message"], "assertion failed: left == right; left: 2, right: 3",
+                "{target}: {diagnostic}"
+            );
+        }
+    }
+}
+
+#[test]
 fn arguments_and_unwind_keep_first_fault() {
     let src = format!("\u{feff}// 式\r\n{}", FAULT.replace('\n', "\r\n"));
     compare(&src, "1\n7\n6\n8\n", Some(("SHK-R007", "i + 2")));

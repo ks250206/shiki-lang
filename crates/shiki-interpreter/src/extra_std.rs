@@ -65,6 +65,7 @@ pub fn standard_extension(path: &str) -> Option<&'static str> {
         "std.compress" => include_str!("std_extensions/compress.shiki.in"),
         "std.fs" => include_str!("std_extensions/fs.shiki.in"),
         "std.io" => include_str!("std_extensions/io.shiki.in"),
+        "std.tiff" => include_str!("std_extensions/tiff.shiki.in"),
         "std.net" => include_str!("../../shiki-cli/src/net_extensions.shiki.in"),
         "std.sync" => include_str!("../../shiki-cli/src/sync_extensions.shiki.in"),
         _ => return None,
