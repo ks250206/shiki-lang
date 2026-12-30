@@ -7,6 +7,22 @@ thread_local! {
     static ACTIVE: RefCell<Option<Report>> = const { RefCell::new(None) };
 }
 
+// Every moment of a command belongs to exactly one of these, so they add up to
+// "total". `other` has what no phase claims, such as reading the arguments.
+const PHASES: [&str; 10] = [
+    "load",
+    "parse",
+    "route",
+    "resolve",
+    "typecheck",
+    "restore",
+    "key",
+    "host",
+    "store",
+    OTHER,
+];
+const OTHER: &str = "other";
+
 #[derive(Default, Serialize)]
 struct Stage {
     hit: usize,
@@ -96,16 +112,14 @@ pub(super) fn start(args: &[String], json: bool) {
             module: Stage::default(),
             adapted: Stage::default(),
             full_check: BTreeMap::new(),
-            timings_us: ["load", "parse", "resolve", "typecheck", "restore", "key"]
-                .map(|p| (p, 0))
-                .into(),
+            timings_us: PHASES.map(|p| (p, 0)).into(),
         },
         json,
         sidecar,
         disabled,
         start,
         since: start,
-        phase: "",
+        phase: OTHER,
         keys: BTreeMap::new(),
     }));
 }
@@ -144,19 +158,15 @@ impl Report {
     }
 
     fn phase(&mut self, next: &str) {
+        self.elapse(self.phase);
+        self.phase = PHASES.into_iter().find(|p| *p == next).unwrap_or(OTHER);
+    }
+
+    /// Give the time since the last call to `phase`.
+    fn elapse(&mut self, phase: &'static str) {
         let now = Instant::now();
-        if let Some(time) = self.summary.timings_us.get_mut(self.phase) {
-            *time += (now - self.since).as_nanos() as u64;
-        }
+        *self.summary.timings_us.entry(phase).or_default() += (now - self.since).as_nanos() as u64;
         self.since = now;
-        self.phase = match next {
-            "load" => "load",
-            "parse" => "parse",
-            "resolve" => "resolve",
-            "typecheck" => "typecheck",
-            "restore" => "restore",
-            _ => "",
-        };
     }
 
     fn event(&mut self, fields: &[&str]) {
@@ -190,7 +200,7 @@ impl Report {
     }
 
     fn emit(mut self) {
-        self.phase("");
+        self.phase(OTHER);
         let s = &mut self.summary;
         // Adaptation is optional. The driver reports one graph_hit when it
         // bypasses the entire stage. A check needing no rewrites leaves it zero.
@@ -199,8 +209,9 @@ impl Report {
                 stage.skip("not_reached", 1);
             }
         }
-        s.timings_us
-            .insert("total", self.start.elapsed().as_nanos() as u64);
+        // The last phase ended at `since`.
+        let total = (self.since - self.start).as_nanos() as u64;
+        s.timings_us.insert("total", total);
         for time in s.timings_us.values_mut() {
             *time /= 1000;
         }
@@ -275,18 +286,36 @@ pub(super) fn event(fields: &[&str]) {
     }
 }
 
-pub(super) fn measure_key<T>(make: impl FnOnce() -> T) -> T {
-    if !enabled() {
-        return make();
-    }
-    let start = Instant::now();
-    let result = make();
-    ACTIVE.with_borrow_mut(|slot| {
-        if let Some(r) = slot {
-            *r.summary.timings_us.get_mut("key").unwrap() += start.elapsed().as_nanos() as u64;
-        }
-    });
+/// Take the time of `work` out of the phase that it interrupts.
+pub(super) fn measure<T>(phase: &'static str, work: impl FnOnce() -> T) -> T {
+    let split = |phase: Option<&'static str>| {
+        ACTIVE.with_borrow_mut(|slot| {
+            if let Some(r) = slot {
+                r.elapse(phase.unwrap_or(r.phase));
+            }
+        });
+    };
+    split(None);
+    let result = work();
+    split(Some(phase));
     result
+}
+
+// What `passed` in compiler/cli.shiki writes for a check: the reason to stay
+// with Stage 2, then an index, a text and its pieces for each translation.
+fn valid_check(data: &str) -> bool {
+    let fields: Vec<&str> = data.split('\0').collect();
+    match fields.as_slice() {
+        ["ok"] => true,
+        ["ok", reason] => !reason.is_empty(),
+        ["host", _, rest @ ..] => {
+            let (records, rest) = rest.as_chunks::<3>();
+            !records.is_empty()
+                && rest.is_empty()
+                && records.iter().all(|r| r[0].parse::<usize>().is_ok())
+        }
+        _ => false,
+    }
 }
 
 // The graph stores the unlinked core module, then an empty source map.
@@ -307,25 +336,21 @@ pub(super) fn read(kind: &str, key: &str) -> Option<String> {
     } else {
         kind
     };
-    let start = enabled().then(Instant::now);
-    let data = super::load(key);
-    let elapsed = start.map(|t| t.elapsed());
+    let data = measure("restore", || super::load(key));
     // The legacy trace describes the raw read. Validate the check marker
     // for every consumer, independently of whether a report is requested.
     super::trace(kind, key, data.is_ok());
     let data = data.and_then(|data| {
         if data.is_empty() {
             Err("empty")
-        } else if wasm && !valid_wasm_graph(&data)
-            || kind == "graph check" && !matches!(data.as_str(), "ok" | "host\0ok")
-        {
+        } else if wasm && !valid_wasm_graph(&data) || kind == "graph check" && !valid_check(&data) {
             Err("schema")
         } else {
             Ok(data)
         }
     });
     ACTIVE.with_borrow_mut(|slot| {
-        let (Some(r), Some(elapsed)) = (slot, elapsed) else {
+        let Some(r) = slot else {
             return data.ok();
         };
         let stage = match kind.split(' ').next().unwrap_or_default() {
@@ -335,12 +360,11 @@ pub(super) fn read(kind: &str, key: &str) -> Option<String> {
             _ => "module",
         };
         r.keys.insert(key.into(), stage);
-        *r.summary.timings_us.get_mut("restore").unwrap() += elapsed.as_nanos() as u64;
         let stage = r.stage(stage);
         match data {
             Ok(data) => {
                 stage.hit += 1;
-                if kind == "graph check" && data == "host\0ok" {
+                if kind == "graph check" && data.starts_with("host\0") {
                     stage.reason("hit", "host_replay", 1);
                 }
                 Some(data)
@@ -366,4 +390,51 @@ pub(super) fn write_failed(key: &str) {
             r.stage(stage).store_skipped("write_failed", 1);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_entry_has_a_reason_or_whole_translations() {
+        for data in [
+            "ok",
+            "ok\0effect group declaration",
+            "host\0\x000\0text\0c4:0",
+            "host\0reason\x000\0a\0\x0012\0b\0c1:0",
+        ] {
+            assert!(valid_check(data), "{data:?}");
+        }
+        for data in [
+            "",
+            "obsolete",
+            "host",
+            "host\0ok",
+            "ok\0",
+            "ok\0a\0b",
+            "host\0\0",
+            "host\0\x000\0text",
+            "host\0\0x\0text\0c4:0",
+            "host\0\x000\0text\0c4:0\x001",
+        ] {
+            assert!(!valid_check(data), "{data:?}");
+        }
+    }
+
+    #[test]
+    fn nested_measurements_take_their_time_from_the_phase() {
+        start(&["check".into()], true);
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+        event(&["phase", "load"]);
+        pause();
+        measure("key", pause);
+        event(&["phase", "unknown"]);
+        let report = ACTIVE.take().unwrap();
+        let times = &report.summary.timings_us;
+        assert!(times["load"] >= 20_000_000 && times["key"] >= 20_000_000);
+        let total = (report.since - report.start).as_nanos() as u64;
+        assert_eq!(times.values().sum::<u64>(), total);
+        assert_eq!(report.phase, OTHER);
+    }
 }

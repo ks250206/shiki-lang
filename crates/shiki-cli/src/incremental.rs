@@ -164,7 +164,7 @@ fn settled(changed: SystemTime) -> bool {
 
 /// The SHA-256 of a compiler binary, in hex. These have hundreds of MB, so
 /// `cache` remembers the digest of each path for as long as its stamp stays
-/// the same (#1102). The entry has the format and the checks of the others.
+/// the same (#1102, #1103). The entry has the format and the checks of the others.
 fn digest(path: &Path, cache: Option<&Path>) -> Option<String> {
     let path = path.canonicalize().ok()?;
     let info = fs::metadata(&path).ok()?;
@@ -184,6 +184,8 @@ fn digest(path: &Path, cache: Option<&Path>) -> Option<String> {
     {
         return Some(digest.to_owned());
     }
+    // Decide before reading: a write during a long read must not look settled.
+    let slot = slot.filter(|(_, (_, changed))| settled(*changed));
     // Stream the producer instead of allocating a second copy of the compiler.
     let mut file = fs::File::open(&path).ok()?;
     let mut h = Sha256::new();
@@ -193,7 +195,6 @@ fn digest(path: &Path, cache: Option<&Path>) -> Option<String> {
     let digest = format!("{:x}", h.finalize());
     // Ask the open file, in case the path was replaced in the meantime.
     if let Some((entry, before)) = slot
-        && settled(before.1)
         && file.metadata().ok().and_then(|info| stamp(&info)).as_ref() == Some(&before)
     {
         let _ = save_to(&entry, &key, &format!("{}\n{digest}", before.0));
@@ -203,7 +204,7 @@ fn digest(path: &Path, cache: Option<&Path>) -> Option<String> {
 
 fn producer_identity(version: &str, executable: &Path, cache: Option<&Path>) -> Option<Sha256> {
     let mut h = Sha256::new();
-    field(&mut h, b"stage2-v1/SHKC-2/rt-4/slot-4/provider-1/host-2");
+    field(&mut h, b"stage2-v1/SHKC-2/rt-4/slot-4/provider-1/host-3");
     field(&mut h, version.as_bytes());
     field(&mut h, env!("SHIKI_TARGET").as_bytes());
     // Standalone native stages ship a replaceable compiler host beside them.
@@ -410,18 +411,18 @@ pub(super) fn request(args: &[&str]) -> String {
         return String::new();
     }
     match args {
-        ["interface", source, spans @ ..] => report::measure_key(|| interface(source, spans)),
-        ["key", fields @ ..] => report::measure_key(|| key(fields)),
+        ["interface", source, spans @ ..] => report::measure("key", || interface(source, spans)),
+        ["key", fields @ ..] => report::measure("key", || key(fields)),
         ["get", kind, digest] => report::read(kind, digest),
         ["put", key, data] => {
-            if save(key, data).is_none() {
+            if report::measure("store", || save(key, data)).is_none() {
                 report::write_failed(key);
             }
             None
         }
-        ["enabled"] => {
-            report::measure_key(|| root().and_then(|_| identity()).map(|_| "yes".to_owned()))
-        }
+        ["enabled"] => report::measure("key", || {
+            root().and_then(|_| identity()).map(|_| "yes".to_owned())
+        }),
         _ => None,
     }
     .unwrap_or_default()
@@ -629,6 +630,30 @@ mod tests {
         assert_eq!(digest(&exe, Some(cache.path())), last);
         plant(cache.path());
         assert_ne!(digest(&exe, Some(cache.path())), last);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revision_needs_settled_and_unchanged_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("compiler");
+        let name = || {
+            let (stamp, changed) = stamp(&fs::metadata(&exe).unwrap()).unwrap();
+            settled(changed).then_some(stamp)
+        };
+        fs::write(&exe, b"first").unwrap();
+        assert_eq!(name(), None);
+        settle();
+        let first = name().unwrap();
+        assert_eq!(name().unwrap(), first);
+        // Restoring the modification time does not hide a write.
+        let time = fs::metadata(&exe).unwrap().modified().unwrap();
+        fs::write(&exe, b"other").unwrap();
+        let file = fs::File::options().write(true).open(&exe).unwrap();
+        file.set_modified(time).unwrap();
+        assert_eq!(name(), None);
+        settle();
+        assert_ne!(name().unwrap(), first);
     }
 
     #[test]

@@ -721,8 +721,35 @@ pub fn query_module_info(
 ) -> Result<ModuleInfoResponse, QueryError> {
     let input = build_module_info_input(modules, dependencies)?;
     let requested_paths: Vec<&str> = modules.iter().map(|(p, _)| *p).collect();
+    // Every command that opens a package asks for each of its git bundles
+    // again. The answer depends only on the request and on this executable,
+    // which the key identifies (ADR 0334).
+    let key = own_compiler().then(|| {
+        let fields: Vec<&str> = std::iter::once("module-info")
+            .chain(input.iter().map(String::as_str))
+            .collect();
+        crate::incremental::key(&fields)
+    });
+    let key = key.flatten();
+    if let Some(saved) = key.as_deref().and_then(crate::incremental::read)
+        && let Ok(info) = parse_module_info_response_for(&saved, &requested_paths)
+    {
+        return Ok(info);
+    }
     let raw = invoke_query("module-info", input)?;
-    parse_module_info_response_for(&raw, &requested_paths)
+    let info = parse_module_info_response_for(&raw, &requested_paths)?;
+    if let Some(key) = key {
+        let _ = crate::incremental::save(&key, &raw);
+    }
+    Ok(info)
+}
+
+/// Whether `invoke_query` asks the compiler inside the running executable.
+fn own_compiler() -> bool {
+    !compiler_host::stage0_forced()
+        && env::var("SHIKI_FRONTEND").as_deref() != Ok("stage0")
+        && env::var_os("SHIKI_STAGE2_BIN").is_none()
+        && (compiler_host::in_stage2_callback() || compiler_host::has_embedded_stage2())
 }
 
 /// Stage 1 versioned non-executing `module-info` query against an explicit Stage 2 binary.

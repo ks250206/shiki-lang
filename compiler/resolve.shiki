@@ -1662,7 +1662,55 @@ fn member(l: Loader, file: Int, n: Name, alias: String, raw: String, kind: Strin
   }
   let dep = module_at(l, l.ids.get(path).unwrap())
   let home = module_at(l, l.ids.get(declaring_path(dep, raw)).unwrap())
-  check_member(home, m.package, file, n, raw, kind)
+  match check_member(home, m.package, file, n, raw, kind) {
+    Err(d) if d.code == "SHK-N001" && kind == "value" => match variant_owner(l, dep, m.package, raw) {
+      Some(owner) => Err(Problem { message: "unknown value '" + dep.path + "." + raw + "'; did you mean '" + dep.path + "." + owner + "." + raw + "'?", ..d }),
+      None => Err(d),
+    },
+    result => result,
+  }
+}
+
+// The enum that `dep` declares or re-exports with a variant named `raw`, if
+// there is only one. A variant of that exact name is a better guess than any
+// similar spelling. Enums of one module that share it name it `Enum@Variant`.
+fn variant_owner(l: Loader, dep: Module, package: String, raw: String) -> Option[String] {
+  let mut homes = [(dep, "")]
+  for (name, path) in dep.reexports.iter() { homes = homes.push((module_at(l, l.ids.get(path).unwrap()), name)) }
+  let mut owners: Array[String] = []
+  for (home, only) in homes {
+    for e in home.program.enums {
+      let name = e.name.text
+      if only != "" && name != only || !e.variants.iter().any(fn(v: ast.Variant) { v.name.text == raw || v.name.text.ends_with("@" + raw) }) { continue }
+      let v = home.types.get(name).unwrap_or(Visibility.Private)
+      if hidden_name(home, v, package) == None { owners = owners.push(name) }
+    }
+  }
+  if owners.len() == 1 { owners.first() } else { None }
+}
+
+// Whether `d` suggests the variant of `variant_owner`: only there does the
+// suggestion end with the unknown name itself. The seed does not know it.
+pub fn names_variant(d: Problem) -> Bool {
+  match d.message.split_once("'; did you mean '") {
+    Some((unknown, known)) => d.code == "SHK-N001" && unknown.starts_with("unknown value '") && known.ends_with("." + unknown.split(".").last().unwrap() + "'?"),
+    None => false,
+  }
+}
+
+@test
+fn suggests_the_only_enum_of_a_variant() {
+  let message = fn(modules: Array[(String, String)]) -> String {
+    load([("@", "import api\nfn main() { let _n = api.Failed(1) }\n")].concat(modules)).unwrap_err().message
+  }
+  // Another enum of the module shares the variant, but only one is exported.
+  let shared = [("api", "pub import worker.{Step}\n"), ("worker", "pub enum Step { Done(Int), Failed(Int) }\nenum Internal { Failed(Int) }\n")]
+  assert message(shared) == "unknown value 'api.Failed'; did you mean 'api.Step.Failed'?"
+  assert message([("api", "pub enum Step { Failed(Int) }\nenum Internal { Failed(Int) }\n")]) == "unknown value 'api.Failed'; did you mean 'api.Step.Failed'?"
+  // Two enums fit equally well.
+  assert message([("api", "pub enum A { Failed(Int) }\npub enum B { Failed(Int) }\n")]) == "unknown value 'api.Failed'"
+  let two = [("api", "pub import w1.{Alpha}\npub import w2.{Beta}\n"), ("w1", "pub enum Alpha { Failed(Int) }\n"), ("w2", "pub enum Beta { Failed(Int) }\n")]
+  assert message(two) == "unknown value 'api.Failed'"
 }
 
 // Why another module, of `package`, cannot use a declaration of `dep`, if it

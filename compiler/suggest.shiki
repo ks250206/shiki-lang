@@ -37,7 +37,8 @@ pub fn word_prefix(a: String, b: String) -> Bool {
 
 // `shiki_syntax::suggest::closest`: the closest candidate. A name equal
 // but for case ranks first, then one within the edit limit, then a word
-// prefix; ties go to the smaller distance, then the smaller text.
+// prefix; ties go to the smaller distance, then the smaller text. A name
+// such as `Shape@Rect` is internal and is only close to another such name.
 pub fn closest(target: String, candidates: Array[String]) -> Option[String] {
   let chars: Array[Char] = target.chars().collect()
   if chars.is_empty() || chars.len() > 128 {
@@ -45,9 +46,10 @@ pub fn closest(target: String, candidates: Array[String]) -> Option[String] {
   }
   let limit = (chars.len() / 3).max(1)
   let lower = target.to_lower()
+  let internal = target.contains("@")
   let mut best: Option[(Int, Int, String)] = None
   for c in candidates {
-    if c == target || c.is_empty() { continue }
+    if c == target || c.is_empty() || !internal && c.find("@").unwrap_or(0) > 0 { continue }
     let cs: Array[Char] = c.chars().collect()
     if cs.len() > 128 { continue }
     // `suggest::Target::rank`: the same name but for case, then a close
@@ -94,5 +96,7 @@ fn ranks_close_names() {
   assert closest("z", ["x", "y"]) == None
   assert closest("now", ["now_millis"]) == Some("now_millis")
   assert closest("Total", ["total"]) == Some("total")
+  assert closest("Failed", ["A@Failed", "B@Failed"]) == None
+  assert closest("Failed", ["A@Failed", "Faild"]) == Some("Faild")
   assert did_you_mean("totl", ["total"]) == "; did you mean 'total'?"
 }

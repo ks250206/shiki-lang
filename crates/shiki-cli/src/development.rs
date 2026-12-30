@@ -309,6 +309,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let lint_json_dir = cmd == "lint" && opts.json && directory;
     let mut docs = Docs::default();
     let mut lint_reports = Vec::new();
+    let mut reported = Reported::default();
     let mut status = ExitCode::SUCCESS;
     #[cfg(not(target_family = "wasm"))]
     let mut views = if matches!(cmd.as_str(), "lint" | "doc") {
@@ -383,7 +384,9 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             Err(mut e) => {
                 e.message = project.user_names(&e.message);
                 let (path, src) = &sources[e.span.file];
-                if lint_json_dir {
+                if !reported.first(path, &e) {
+                    status = ExitCode::FAILURE;
+                } else if lint_json_dir {
                     let lines = super::Lines::new(src);
                     let mut entry = warning(&lines, e.span, e.code, e.message);
                     entry["severity"] = json!("error");
@@ -444,6 +447,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
     let mut all_lint_files: Vec<serde_json::Value> = Vec::new();
     let mut combined_docs = Docs::default();
     let mut failed_members: Vec<String> = Vec::new();
+    let mut reported = Reported::default();
 
     for member in selected {
         if !opts.json {
@@ -568,6 +572,11 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
                     e.message = project.user_names(&e.message);
                     let (path, src) = &sources[e.span.file];
                     member_ok = false;
+                    // A member that fails only because of another one still
+                    // names the error in its own JSON for `doc`.
+                    if !(cmd == "doc" && opts.json) && !reported.first(path, &e) {
+                        continue;
+                    }
                     if cmd == "lint" && opts.json {
                         let lines = super::Lines::new(src);
                         let mut entry = warning(&lines, e.span, e.code, e.message);
@@ -672,6 +681,22 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// The compile errors that a run has reported already. `lint` and `doc` load
+/// each module with everything it imports, so one broken module stops every
+/// importer with the same diagnostic (#1107).
+#[derive(Default)]
+struct Reported(HashSet<(PathBuf, usize, usize, &'static str, String)>);
+
+impl Reported {
+    /// Whether this is the first report of `d` in the file `path`.
+    fn first(&mut self, path: &str, d: &Diagnostic) -> bool {
+        // Two modules can reach one file by different spellings of its path.
+        let file = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        self.0
+            .insert((file, d.span.start, d.span.end, d.code, d.message.clone()))
     }
 }
 
@@ -859,13 +884,16 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W006" => "Remove the private function that nothing calls, or prefix its name with _.",
         "SHK-W007" => "Remove the code after return, break, continue or panic; it never runs.",
         "SHK-W008" => {
-            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 to SHK-W011) and a reason on the line before the warning."
+            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 to SHK-W012) and a reason on the line before the warning."
         }
         "SHK-W010" => {
             "Use group_by(f) for a map of all elements by key, or sort by the key before group_by_key."
         }
         "SHK-W011" => {
             "A Result return value was discarded. Handle it with `?` or `match`, bind it, or discard it explicitly with `let _ = ...`."
+        }
+        "SHK-W012" => {
+            "Task.sleep returns Err at once, without waiting, for more than 10 seconds unless timeout_ms in the policy allows it. Handle the Result with `?` or `match`, or split a long wait."
         }
         "SHK-W009" => {
             "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
@@ -917,7 +945,7 @@ fn warning(lines: &super::Lines<'_>, span: Span, code: &str, message: String) ->
 /// The lint codes a `// shiki-allow` comment may name.
 pub(crate) const LINT_CODES: &[&str] = &[
     "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W009",
-    "SHK-W010", "SHK-W011",
+    "SHK-W010", "SHK-W011", "SHK-W012",
 ];
 
 /// A `// shiki-allow` comment alone on its line: where it is, and the
@@ -1753,6 +1781,98 @@ fn lost_groups(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
     found
 }
 
+/// The value of a constant duration: a literal, a `const` or their sums,
+/// differences and products.
+fn constant_int(p: &Program, e: &Expr) -> Option<i64> {
+    use shiki_syntax::{Constant, Literal};
+    match &e.kind {
+        ExprKind::Lit(Literal::Int(n)) => Some(*n),
+        ExprKind::Var(name) => p.consts.iter().find_map(|c| match c.value {
+            Constant::Literal(Literal::Int(n)) if c.name.text == name.text => Some(n),
+            _ => None,
+        }),
+        ExprKind::Binary(op, a, b) => {
+            let (a, b) = (constant_int(p, a)?, constant_int(p, b)?);
+            match op.as_str() {
+                "+" => a.checked_add(b),
+                "-" => a.checked_sub(b),
+                "*" => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `Task.sleep` whose result nobody reads (SHK-W012). A refused sleep then
+/// looks like a finished one, and a polling loop never waits (#1106). Stage 2
+/// reports the same places, and not as SHK-W011, whose fix writes `let _ =`.
+fn discarded_sleeps(p: &Program) -> Vec<Finding> {
+    use shiki_syntax::{PatKind, Statement};
+    fn sleep(e: &Expr) -> Option<(&Expr, &Expr)> {
+        match &e.kind {
+            ExprKind::Unary(op, inner) if op == "await" => sleep(inner),
+            ExprKind::Call(name, args) if name.text == "Task.sleep" && args.len() == 1 => {
+                Some((e, &args[0]))
+            }
+            _ => None,
+        }
+    }
+    let mut found = vec![];
+    // A type of the program can have the name of the module.
+    let own = p.structs.iter().map(|s| &s.name);
+    if own
+        .chain(p.enums.iter().map(|e| &e.name))
+        .any(|n| n.text == "Task")
+    {
+        return found;
+    }
+    // Linking replaces a generic trait by its instances, which share a body.
+    let defaults = p.traits.iter().chain(&p.templates);
+    let defaults = defaults
+        .flat_map(|t| &t.defaults)
+        .filter(|f| f.name.span.file == 0 && !f.name.span.is_synthetic());
+    for f in source_functions(p).map(|(_, f)| f).chain(defaults) {
+        f.body.any(&mut |e| {
+            let ExprKind::Block(stmts, _) = &e.kind else {
+                return false;
+            };
+            for stmt in stmts {
+                let (anchor, value) = match stmt {
+                    Statement::Let { name, value, .. } if name.text == "_" => (name.span, value),
+                    Statement::Bind(pat, _, value) if matches!(pat.kind, PatKind::Wild) => {
+                        (pat.span, value)
+                    }
+                    Statement::Discard(value) => (value.span, value),
+                    _ => continue,
+                };
+                let Some((call, duration)) = sleep(value) else {
+                    continue;
+                };
+                let mut message = "the result of Task.sleep is discarded, so a sleep that fails goes unnoticed; use `?` or `match`".to_owned();
+                if let Some(ms) = constant_int(p, duration).filter(|&ms| ms > 10_000) {
+                    message += &format!(
+                        ". This sleep of {ms} ms is above the default limit of 10 seconds: it returns Err at once without waiting unless the policy raises timeout_ms"
+                    );
+                }
+                found.push(Finding {
+                    anchor,
+                    span: call.span,
+                    code: "SHK-W012",
+                    message,
+                    fix: vec![],
+                    suppressed: None,
+                    fix_refused: None,
+                });
+            }
+            false
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|f| seen.insert((f.span.start, f.span.end)));
+    found
+}
+
 /// Every lint warning of the linted file except formatting (SHK-W002),
 /// in source order, each with its suppression.
 pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
@@ -1822,6 +1942,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
         }
     }
     found.extend(lost_groups(p, checked));
+    found.extend(discarded_sleeps(p));
     apply_suppressions(src, found)
 }
 
@@ -1975,7 +2096,7 @@ fn static_error_code(code: &str) -> &'static str {
 }
 
 /// Lint rules that have automatic `--fix` rewrites. Non-fixable rules
-/// (`SHK-W006`, `SHK-W007`, `SHK-W009`, `SHK-W010`) never emit `skippedFixes`
+/// (`SHK-W006`, `SHK-W007`, `SHK-W009`, `SHK-W010`, `SHK-W012`) never emit `skippedFixes`
 /// refusals just because their span is non-exact.
 #[cfg(not(target_family = "wasm"))]
 fn lint_code_supports_fix(code: &str) -> bool {
@@ -4509,9 +4630,9 @@ mod tests {
         assert_eq!(&src[edits[0].0.start..edits[0].0.end], "mut ");
 
         // 8. Non-fixable lint codes (`SHK-W006`, `SHK-W007`, `SHK-W009`,
-        // `SHK-W010`) never emit bogus `skippedFixes` entries just because
+        // `SHK-W010`, `SHK-W012`) never emit bogus `skippedFixes` entries just because
         // their span is non-exact.
-        for code in ["SHK-W006", "SHK-W007", "SHK-W009", "SHK-W010"] {
+        for code in ["SHK-W006", "SHK-W007", "SHK-W009", "SHK-W010", "SHK-W012"] {
             for origin in ["synthetic", "transformed"] {
                 let (edits, refused) = validate_stage2_fix_edits(src, code, Some(origin), vec![]);
                 assert!(edits.is_empty());

@@ -38,7 +38,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki <check\|prove> file.shiki --profile verified\|strict [--proof-terms] [--emit-certificate \| --certificate FILE]` | [証明項の生成・証明書の書き出し（`--emit-certificate`）と独立再検査（`--certificate`）](../../guide/proof-terms/)。`shiki check` で使うには `--profile verified\|strict` が必須（`shiki prove` は単独で指定可） |
 | `shiki prove file.shiki --proof-terms [--certificate FILE] --emit-lean` | [検証条件と証明項を Lean 4 形式で出力](../../guide/proof-terms/)（`--emit-certificate`・`--format json` とは併用不可） |
 | `shiki prove file.shiki --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | [証明項の信頼境界（`--trust`）と使用ソルバー（`--solver`）を指定して検証](../../guide/proof-terms/)。`shiki check` で使う場合は `--profile verified\|strict` が必須。既定の `--trust kernel` は `--solver`・`--timeout-ms` と併用不可（`--trust checked\|solver` を指定） |
-| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`SHK-W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
+| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`SHK-W012`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki show NAME [--impls] [--json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
 | `shiki bench file.shiki --iterations 30 [--check-budget]` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Native `@bench` では `--check-budget` で `@budget` 上限を検証。Rust 版では `@bench` がなければ main の実行時間を計測 |
@@ -223,16 +223,16 @@ shiki run . --target native --cache-report=json
 
 `import`（インポート）、`graph`（グラフ全体）、`module`（モジュール別の型検査）の順に確認します。`adapted` は引数や型変換の書き換え後のモジュール照会を合算し、検査の結果、書き換えが不要なら各件数が 0 になります。各段階で `hit`（ヒット）、`miss`（ミス）、`not_queried`（未照会）、`restore_failed`（復元失敗）を別々に数えます。`store_skipped`（保存見送り）は書き込み時の集計なので、同じ項目がミスにも数えられます。`reasons` に結果ごとの理由と件数が入ります。
 
-- 再実行で `graph.hit = 1`、`module.reasons.not_queried.graph_hit = 60` なら、60 モジュール分の照会と関数本体の型検査を省略しています。このとき、書き換えが必要なモジュール数はグラフの記録から分からないため、書き換え処理全体の省略を `adapted.reasons.not_queried.graph_hit = 1` と数えます。`host_replay` の場合はホスト向けの変換を再現するため、ヒット後も検査します。テストではグラフを照会せず（`test`）、モジュールの表を照会し、選択したテストを実行します。インタープリターと JIT による実行では実行ファイルのグラフを照会せず（`in_process`）、モジュールの表を使います。
+- 再実行で `graph.hit = 1`、`module.reasons.not_queried.graph_hit = 60` なら、60 モジュール分の照会と関数本体の型検査を省略しています。このとき、書き換えが必要なモジュール数はグラフの記録から分からないため、書き換え処理全体の省略を `adapted.reasons.not_queried.graph_hit = 1` と数えます。`host_replay` はホスト向けの変換も記録から復元したことを表し、検査は省略します。グラフにヒットした `check` は、読み込み、キー生成、復元だけを行います。テストではグラフを照会せず（`test`）、モジュールの表を照会し、選択したテストを実行します。インタープリターと JIT による実行では実行ファイルのグラフを照会せず（`in_process`）、モジュールの表を使います。
 - キーが見つからない理由は `unknown`（不明）です。関数本体の変更で 1 件、公開宣言の変更で多数のミスが出ることがありますが、現在のキーだけでは失効の原因を断定できません。従来のトレースは読み出し時点の結果なので、件数が異なる場合があります。
 - 復元失敗には、通常ファイル以外（`not_file`）、読み出し失敗（`read_failed`）、ファイルの切り詰め（`truncated`）、検査値の不一致（`checksum`）、空のデータ（`empty`）、不正な UTF-8（`invalid_utf8`）、スキーマの不一致（`schema`）があります。
 - 復号に失敗した表（`decode`）だけを再検査し、成功すれば置き換えます。他の有効な表は再利用します。
 - `full_check` は全体検査に切り替えた回数です。`no_cache`、`policy`、`cache_unavailable`、モジュール数やパスの不一致（`module_count`、`module_path`）、プレリュード追加後の再検査（`prelude_retry`）などを記録します。キー生成失敗は `source_key`、`graph_key`、`interface_key`、`context_key`、`module_key` で区別し、後ろの 3 つは全体検査に切り替えます。`implicit_imports` は暗黙のインポートによる照会の省略、`not_reached` はその段階に到達しなかったことを表します。
-- モジュール照会前にパッケージ全体の所有権検査が失敗すると、`not_queried.check_failed` に省略した照会の件数を記録します。`store_skipped.check_failed` は型検査の失敗によって保存できなかった未キャッシュのモジュールと、検査成功時に保存する予定だったグラフを数えます。テストではグラフを保存しません。
+- モジュール照会前にパッケージ全体の所有権検査が失敗すると、`not_queried.check_failed` に省略した照会の件数を記録します。`store_skipped.check_failed` は型検査の失敗によって保存できなかった未キャッシュのモジュールと、検査成功時に保存する予定だったグラフを数えます。ホストに引き継ぐ機能（`host_requirement`）を使うパッケージのグラフも保存しません。テストではグラフを保存しません。
 - メソッド本体への依存（`reread`）や警告（`warnings`）が残るモジュールは保存しません。宣言への参照を符号化できない場合は `declaration_reference`、書き込み失敗は `write_failed` です。
 - 公開宣言が変わると推移的な依存元も再検査します。エントリーファイルの宣言、トレイト実装、マクロや derive のヘルパーなど、大域的な検索に影響する変更は全体に波及する場合があります。関数本体での `MustConsume` の使用などで所有権検査の `strict` が変わった場合も、すべてのモジュールを再検査します。`@no_alloc` と `local` は復元した表と新しい表を結合して検査します。
 
-`timings_us` は実時間（マイクロ秒）です。`load` はソースの読み込みと探索、`parse` はインポートの再解析、`resolve` はモジュールの読み込みと名前解決（その内部の構文解析を含む）、`typecheck` は型推論と変換、`restore` はキャッシュの読み出しと復号、`key` はホストでのキー生成（コンパイラの識別を含む）です。`total` には保存、リンク、テスト実行なども含みます。0 は省略または 1 マイクロ秒未満を表します。
+`timings_us` は実時間（マイクロ秒）です。`load` はソースの読み込みと探索、`parse` はインポートの再解析、`route` は Stage 2 とホストのどちらで処理するかの判定、`resolve` はモジュールの読み込みと名前解決（その内部の構文解析を含む）、`typecheck` は型推論と変換、`restore` はキャッシュの読み出しと復号、`key` はホストでのキー生成（コンパイラの識別を含む）、`host` はホスト向けの変換、`store` はキャッシュへの保存です。リンクやテストの実行など、ほかの処理はすべて `other` に入ります。どの時間も 1 つの項目だけに数えるので、合計は `total` に一致します（端数の切り捨てを除く）。0 は省略または 1 マイクロ秒未満を表します。
 
 リポジトリのルートで `python3 scripts/bench_incremental.py PATH_TO_STAGE2 --report-modules 60` を実行すると、ディレクトリ用に合成したルートと、既定引数を使って呼び出すモジュール 1 件を含む構成で比較できます。`--mixed-modules 64` を使うと、総称関数、既定引数、型変換、derive を含むパッケージでネイティブ実行も計測します。
 
@@ -489,7 +489,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
 | `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
-| `SHK-W001`〜`SHK-W011` | `shiki lint` の警告: 未使用の引数（`SHK-W001`）、整形の差（`SHK-W002`）、未使用のローカル変数（`SHK-W003`）、再代入されない `let mut`（`SHK-W004`）、未使用の `import`（`SHK-W005`、`import a.{X, Y}` は選んだ名前ごと）、使われない非公開の関数（`SHK-W006`）、到達しないコード（`SHK-W007`）、無効な `// shiki-allow`（`SHK-W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`SHK-W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`SHK-W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`SHK-W011` / `unused_result`） |
+| `SHK-W001`〜`SHK-W012` | `shiki lint` の警告: 未使用の引数（`SHK-W001`）、整形の差（`SHK-W002`）、未使用のローカル変数（`SHK-W003`）、再代入されない `let mut`（`SHK-W004`）、未使用の `import`（`SHK-W005`、`import a.{X, Y}` は選んだ名前ごと）、使われない非公開の関数（`SHK-W006`）、到達しないコード（`SHK-W007`）、無効な `// shiki-allow`（`SHK-W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`SHK-W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`SHK-W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`SHK-W011` / `unused_result`）、`let _ =` または文として結果を捨てた `Task.sleep`（`SHK-W012` / `discarded_sleep`、[待ち時間の上限](../../guide/concurrency/#待ち時間の上限とデッドロック)） |
 | `SHK-D001` / `SHK-D002` | `shiki debug` のステップ上限、ファイルの範囲外の `--break` |
 | `SHK-X000` | セルフホスト（Stage 2）の型検査器が対応していない式・文・代入先、または検査中の想定外の構文ノード。示された位置を別の書き方に直す。正しい Shiki のコードなら、メッセージ全体とプログラムを添えて報告する |
 | `SHK-P001` | 括弧、区切り、対応している構文 |

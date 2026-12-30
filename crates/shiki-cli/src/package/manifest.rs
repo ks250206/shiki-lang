@@ -170,6 +170,11 @@ pub const LINT_RULES: &[LintRule] = &[
             "must-use",
         ],
     },
+    LintRule {
+        code: "SHK-W012",
+        name: "discarded_sleep",
+        aliases: &["discarded-sleep"],
+    },
 ];
 
 pub fn resolve_lint_rule(key: &str) -> Option<&'static LintRule> {

@@ -56,12 +56,26 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 ### 3. Stage 2 発出 `Result` 破棄 lint（`SHK-W011`）とツールチェーン境界
 
 - **検出規則（`compiler/infer.shiki`）**:
-  - `Statement.Discard` において、既存の純粋式エラー `SHK-T015` が発出されなかった式の結果型が `Result[T, E]` である場合（エフェクト付き呼び出し、ユーザー定義純粋関数・エフェクト関数・メソッド、`try_from` 等）、Stage 2 が警告コード **`SHK-W011`**（ルール名 `unused_result`）を `Checked.warnings` に記録する。
+  - `Statement.Discard` において、既存の純粋式エラー `SHK-T015` が発出されなかった式の結果型が `Result[T, E]` である場合（エフェクト付き呼び出し、ユーザー定義純粋関数・エフェクト関数・メソッド、`try_from` 等。`Task.sleep` は次節の `SHK-W012`）、Stage 2 が警告コード **`SHK-W011`**（ルール名 `unused_result`）を `Checked.warnings` に記録する。
   - `let _ = ...`、`?`、変数束縛、`match` / `if let`、または戻り値型が `Unit` の関数（例: ユーザー定義 `ignore(...)`）は `Statement.Discard` の `Result` とならないため警告しない。
   - 既存の `SHK-T015` エラー（`xs.push(1)`、`a + b`、`"42".parse[Int]()` 等）の挙動および Stage 0 / Stage 2 パリティは一切変更しない。
 - **Stage 2 問い合わせ API と Rust 側の責務境界（関連: #733）**:
   - `compiler/query.shiki`（`analysis`, `schemaVersion: 1`）は `checked.warnings` を重複除去・元ソース UTF-8 バイト範囲へ逆写像したうえで `severity: "warning"`、`code: "SHK-W011"`、および `let _ = ` 挿入の `suggestedFixes` 付きで返す。
   - Rust 側（`crates/shiki-cli/src/development.rs`）には新しい lint 規則検出ロジックを一切追加しない。`development.rs` は `stage2_query::query_analysis` から受け取った Stage 2 警告に対し、`// shiki-allow SHK-W011 <理由>` 抑制、`shiki.toml` の `[lint]` 重大度設定（`SHK-W011` / `unused_result` の `allow`・`warn`・`deny`）、`--fix` 適用、および表示のみを担当する。
+
+### 4. 結果を捨てた `Task.sleep`（`SHK-W012`）
+
+`let _ =` は `SHK-W011` の対象外だが、`Task.sleep` では例外とする（#1106）。上限（既定 10 秒）を
+超える待ちは待たずに `Err` を返すため、結果を捨てたポーリングは待たずに回り続ける。
+`let _ = await Task.sleep(ms)` と、文として捨てた `await Task.sleep(ms)` を **`SHK-W012`**（ルール名
+`discarded_sleep`）で警告し、`ms` が 10000 を超える定数なら、`timeout_ms` を上げない限り待たないことも
+メッセージに加える。定数は整数リテラル、同じファイルの `const`、それらの和・差・積に限る。
+
+`SHK-W011` の修正は `let _ = ` の挿入であり、`Task.sleep` では `SHK-W012` に変わるだけなので、文として捨てた
+`Task.sleep` には `SHK-W011` を出さない。したがって `unused_result = "allow"` や `// shiki-allow SHK-W011` は
+この警告を抑制しない。`SHK-W012` は修正を提案しない。検出は `compiler/query.shiki` と `development.rs` の両方で
+行い、関数、メソッド、トレイトの既定の本体、クロージャ、テストのどこに書いても、どちらのフロントエンドでも
+同じ位置に同じメッセージを出す。プログラムが型 `Task` を宣言しているときは対象外とする。
 
 ## 検証
 

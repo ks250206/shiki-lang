@@ -7292,8 +7292,12 @@ pub(pkg) fn may_need_host(l: Lexed) -> Bool {
 }
 
 // The result carries the marks `by`.
-pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] {
-  let l = lexer.lex(source)
+pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Diagnostic] { host_syntax_in(source, lexer.lex(source), None, by) }
+
+// `tree` is the syntax tree of `source`.
+pub(pkg) fn host_tree_marked(source: String, tree: Tree, by: origin.Marks) -> Result[String, Diagnostic] { host_syntax_in(source, tree.input, Some(tree), by) }
+
+fn host_syntax_in(source: String, l: Lexed, known: Option[Tree], by: origin.Marks) -> Result[String, Diagnostic] {
   let p = prepare(l)
   let mut used = false
   for i in 1..<p.w.len() {
@@ -7307,7 +7311,7 @@ pub fn host_syntax_marked(source: String, by: origin.Marks) -> Result[String, Di
   if !used {
     return Ok(origin.copied(by, 0, source))
   }
-  let tree = checked(inspect_input(l, p))?
+  let tree = match known { Some(tree) => tree, None => checked(inspect_input(l, p))? }
   let mut prefix = "__shikiSet"
   while source.contains(prefix) { prefix += "_" }
   let mut h = Host { p, edits: [], prefix, serial: 0, by }

@@ -1661,6 +1661,107 @@ fn find_unsorted_group_by_key(arena: Array[Expr], md_file: Int, start_id: Int, t
   }
 }
 
+// ---- SHK-W012: discarded `Task.sleep` --------------------------------------
+
+// The value of a constant duration, with `const` names of the same module.
+fn constant_int(p: ast.Program, id: Int, depth: Int) -> Option[Int] {
+  let e = p.arena[id]
+  if depth > 32 {
+    return None
+  }
+  let small = fn(n: Int) -> Bool { -1000000000 < n && n < 1000000000 }
+  match e.kind {
+    Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(n))) => Some(n),
+    Syntax.Expr(ExprKind.Var(name)) => {
+      for c in p.consts { if c.name.text == name.text {
+        return constant_int(p, c.value, depth + 1)
+      }
+      }
+      None
+    },
+    Syntax.Expr(ExprKind.Binary(op)) => {
+      let a = constant_int(p, e.children[0], depth + 1)?
+      let b = constant_int(p, e.children[1], depth + 1)?
+      // Products of larger factors could overflow, and no sleep needs them.
+      if !small(a) || !small(b) {
+        return None
+      }
+      match op {
+        "+" => Some(a + b),
+        "-" => Some(a - b),
+        "*" => Some(a * b),
+        _ => None,
+      }
+    },
+    _ => None,
+  }
+}
+
+// The call `Task.sleep(ms)` that `id` awaits or starts, if it is one.
+fn sleep_call(arena: Array[Expr], id: Int) -> Option[Int] {
+  match arena[id].kind {
+    Syntax.Expr(ExprKind.Unary("await")) => sleep_call(arena, arena[id].children[0]),
+    Syntax.Expr(ExprKind.Call(n)) if n.text == "Task.sleep" && arena[id].children.len() == 1 => Some(id),
+    _ => None,
+  }
+}
+
+fn sleep_warning(p: ast.Program, call: Int) -> String {
+  let message = "the result of Task.sleep is discarded, so a sleep that fails goes unnoticed; use `?` or `match`"
+  match constant_int(p, p.arena[call].children[0], 0) {
+    Some(ms) if ms > 10000 => message + ". This sleep of " + ms.to_string() + " ms is above the default limit of 10 seconds: it returns Err at once without waiting unless the policy raises timeout_ms",
+    _ => message,
+  }
+}
+
+// Whether a type of the program has the name of the module `Task`.
+fn own_task(checked: infer.Checked, md: Module) -> Bool { resolve.type_name(checked.g, md.file, "Task").is_some() }
+
+// Each `let _ = await Task.sleep(ms)` in `bodies`: the span of `_` and the call.
+fn unread_sleeps(arena: Array[Expr], bodies: Array[Int]) -> Array[(Span, Int)] {
+  let mut found: Array[(Span, Int)] = []
+  let mut stack = bodies
+  let mut visited: Set[Int] = Set.new()
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    if cur < 0 || cur >= arena.len() || visited.contains(cur) { continue }
+    visited = visited.insert(cur)
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Stmt(Statement.Let(n, _, _)) if n.text == "_" => if let Some(call) = sleep_call(arena, e.children.last().unwrap()) { found = found.push((n.span, call)) },
+      Syntax.Expr(ExprKind.Match(arms)) => for arm in arms {
+        if let Some(g) = arm.guard { stack = stack.push(g) }
+        stack = stack.push(arm.body)
+      },
+      _ => (),
+    }
+    stack = stack.concat(e.children)
+  }
+  found
+}
+
+// SHK-W012 in place of the SHK-W011 `w` for the statement `await
+// Task.sleep(ms)`. The advice of SHK-W011, `let _ =`, is what SHK-W012 rejects.
+fn sleep_statement(checked: infer.Checked, w: Problem) -> Option[Problem] {
+  if w.code != "SHK-W011" {
+    return None
+  }
+  let md = checked.g.modules.iter().find(fn(m: Module) { m.file == w.at.file })?
+  if own_task(checked, md) {
+    return None
+  }
+  let arena = md.program.arena
+  for (i, e) in arena.iter().enumerate() {
+    if e.span.start != w.at.start || e.span.end != w.at.end { continue }
+    if let Some(call) = sleep_call(arena, i) {
+      return Some(Problem { code: "SHK-W012", at: resolve.at(md.file, arena[call].span), message: sleep_warning(md.program, call), ..w })
+    }
+  }
+  None
+}
+
 fn collect_lint_warnings(
   sources: Array[(String, String)],
   checked: infer.Checked,
@@ -1772,6 +1873,20 @@ fn collect_lint_warnings(
         fixes = fixes.push(SuggestedFix { title: "Prefix unused parameter with '_'", edits: [TextEdit { span: Loc { file: 0, start: span.start, end: span.start }, replacement: "_" }] })
       }
       out = out.push(AnalysisDiag { code: "SHK-W001", severity: "warning", message: "unused parameter " + n.text, span: Some(span), anchor: fn_anchor, span_origin: origin_kind, related: [], fixes })
+    }
+  }
+
+  // ---- SHK-W012: `let _ = await Task.sleep(ms)` ----------------------------
+  // A discarded statement comes from the checker; see `sleep_statement`.
+  if !own_task(checked, md) {
+    let mut bodies = source_fns.iter().map(fn(f: Function) { f.body }).collect()
+    for tr in p.traits { bodies = bodies.concat(tr.defaults.iter().map(fn(f: Function) { f.body }).collect()) }
+    for (name, call) in unread_sleeps(arena, bodies) {
+      let (loc_opt, okind) = map_loc_exact(mapper, resolve.at(md.file, arena[call].span))
+      if let Some(l) = loc_opt {
+        let anchor = map_loc(mapper, resolve.at(md.file, name))
+        out = out.push(AnalysisDiag { code: "SHK-W012", severity: "warning", message: sleep_warning(p, call), span: Some(l), anchor, span_origin: okind, related: [], fixes: [] })
+      }
     }
   }
 
@@ -3317,12 +3432,16 @@ fn stands_alone(g: resolve.Globals, m: Int) -> Bool {
 fn file_warnings(sources: Array[(String, String)], checked: infer.Checked, mapper: SpanMapper, lint: Bool) -> Array[AnalysisDiag] {
   let mut diagnostics: Array[AnalysisDiag] = []
   let mut seen_warnings: Set[String] = Set.new()
-  for w in checked.warnings {
+  for warning in checked.warnings {
+    let sleep = sleep_statement(checked, warning)
+    let w = sleep.unwrap_or(warning)
+    // `// shiki-allow` stands before the statement.
+    let anchor = if sleep.is_some() { map_loc(mapper, warning.at) } else { None }
     if let Some(mapped) = map_loc(mapper, w.at) {
       let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
       if !seen_warnings.contains(dedup) {
         seen_warnings = seen_warnings.insert(dedup)
-        diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
+        diagnostics = diagnostics.push(AnalysisDiag { anchor, ..enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper) })
       }
     }
   }
@@ -3830,6 +3949,26 @@ fn module_info_lists_ordinary_effects_and_trait_defaults() {
   assert listed_in(modules[0], "ordinaryEffects") == ["Ask", "Say", "Store"]
   assert listed_in(modules[0], "declaredEffects") == ["Clock"]
   assert listed_in(modules[0], "effectGroups").is_empty()
+}
+
+@test
+fn a_discarded_sleep_is_never_an_unused_result() {
+  let body = "async fn work() -> Result[Int, String] effects { Async } { Ok(1) }\nasync fn main() effects { Async, Clock } {\n  await Task.sleep(20000)\n  let _ = await Task.sleep(5)\n  await work()\n}\n"
+  let run = fn(source: String) -> String {
+    let (ok, json) = analysis(1, 1, [("@", "main.shiki", source)])
+    assert ok
+    json
+  }
+  let json = run(body.replace("  await work()\n}", "  await work()\n  ()\n}"))
+  assert json.split("\"SHK-W012\"").len() == 3
+  assert json.contains("This sleep of 20000 ms")
+  // Only the statement `await work()` keeps SHK-W011 and its fix.
+  assert json.split("\"SHK-W011\"").len() == 2
+  assert json.split("\"replacement\":\"let _ = \"").len() == 2
+  // A default body of a trait has the same rule.
+  let lazy = run("trait Nap {\n  async fn nap(self: Self) -> Int effects { Async, Clock } {\n    await Task.sleep(1)\n    let _ = await Task.sleep(2)\n    1\n  }\n}\nstruct Cat {}\nimpl Nap for Cat {}\nasync fn main() effects { Async, Clock } { let _n = await Cat {}.nap() }\n")
+  assert lazy.split("\"SHK-W012\"").len() == 3
+  assert !lazy.contains("SHK-W011")
 }
 
 @test

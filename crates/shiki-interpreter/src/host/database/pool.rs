@@ -164,10 +164,14 @@ pub(in crate::host) fn checkout<'a>(
     // Closing an old connection may perform checkpoint I/O.
     drop(stale);
     let file = file?;
-    match cached {
-        Some(s) if s.descriptor_matches() => bind(owner, s, control),
-        _ => fresh(owner, file, read_only, control),
+    if let Some(s) = cached {
+        if s.descriptor_matches() {
+            return bind(owner, s, control);
+        }
+        // Write its log back before opening the file now at the path.
+        drop(s);
     }
+    fresh(owner, file, read_only, control)
 }
 
 fn fresh<'a>(

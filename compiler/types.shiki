@@ -918,6 +918,11 @@ pub fn rebuild(t: Ty, items: Array[Ty]) -> Ty {
 pub fn has_var(t: Ty) -> Bool {
   match t {
     Ty.TyVar(_) => true,
+    // Most types are one of these or hold one. `resolve` asks at each level,
+    // so do not build the lists of parts that they do not have.
+    Ty.TyInt | Ty.TyString | Ty.TyBool | Ty.TyUnit | Ty.TyF64 | Ty.TyChar | Ty.TyNever | Ty.TyParam(_) => false,
+    Ty.TyArray(a) | Ty.TyOption(a) => has_var(a),
+    Ty.TyNamed(_, args) => args.iter().any(has_var),
     _ => parts(t).iter().any(fn(p: Ty) { has_var(p) }) || row_arguments(t).iter().any(fn(p: Ty) { has_var(p) }),
   }
 }
@@ -1674,6 +1679,21 @@ fn displays_like_rust() {
   assert show(t) == "fn(Int, fn(T) -> U) -> Array[(T, U)]"
   assert show(parse("fn(T) -> Cell[T] effects { State }")) == "fn(T) -> Cell[T] effects { State }"
   assert show(parse("Result[Option[U8], String]")) == "Result[Option[U8], String]"
+}
+
+@test
+fn finds_a_variable_at_any_depth() {
+  for wrap in [
+    fn(t: Ty) { t }, fn(t: Ty) { Ty.TyArray(t) }, fn(t: Ty) { Ty.TyOption(t) }, fn(t: Ty) { Ty.TyNamed("Box", [Ty.TyInt, t]) },
+    fn(t: Ty) { Ty.TyMap(Ty.TyString, t) }, fn(t: Ty) { Ty.TyResult(t, Ty.TyString) }, fn(t: Ty) { function([t], Ty.TyUnit) }, fn(t: Ty) { function([], t) },
+  ] {
+    for outer in [Ty.TyArray(wrap(Ty.TyVar(0))), wrap(Ty.TyArray(Ty.TyVar(0)))] {
+      assert has_var(outer)
+    }
+    for leaf in [Ty.TyInt, Ty.TyParam("T"), Ty.TyDyn(TraitRef { name: "Show", args: [], send: false, sync: false })] {
+      assert !has_var(wrap(leaf))
+    }
+  }
 }
 
 @test

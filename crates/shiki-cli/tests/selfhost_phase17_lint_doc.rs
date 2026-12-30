@@ -1,7 +1,7 @@
 //! Phase 17.1e end-to-end regression suite for Stage 2 `shiki lint` and
 //! `shiki doc` (ADR 0407, #733):
 //! - Single Stage 2-backed distribution CLI runs `shiki fmt --check`,
-//!   `shiki lint` (all rules `W001`–`W011`, `--fix`, `// shiki-allow`,
+//!   `shiki lint` (all rules `W001`–`W012`, `--fix`, `// shiki-allow`,
 //!   `[lint]` severity), and `shiki doc` (Markdown & JSON) cleanly on a
 //!   Phase 17 library package (`affine struct ... invariant`, `local` borrow,
 //!   `const N: Nat`, generic traits, `dyn Generic[Int]`, `pub effect`,
@@ -2067,5 +2067,302 @@ fn stage2_package_lint_and_doc_keep_the_errors_of_a_module_on_its_own() {
                 );
             }
         }
+    }
+}
+
+/// Runs `shiki lint` on Stage 0, and on Stage 2 if a compiler is configured.
+fn lint_on_both(dir: &Path, args: &[&str]) -> Vec<(&'static str, Output)> {
+    let args = [&["lint"], args].concat();
+    let mut runs = vec![("stage0", run_stage0(dir, &args))];
+    if let Some(stage) = stage2_bin() {
+        runs.push(("stage2", run_stage2(dir, &stage, &args)));
+    }
+    runs
+}
+
+const SLEEPS: &str = "const WAIT: Int = 20000
+
+async fn poll(n: Int) effects { Async, Clock } {
+  let _ = await Task.sleep(10000)
+  let _ = await Task.sleep(10001)
+  let _ = await Task.sleep(n)
+  let _ = await Task.sleep(WAIT)
+  let _ = await Task.sleep(15 * 1000)
+  // shiki-allow SHK-W012 the caller polls again
+  let _ = await Task.sleep(30000)
+  let _r = await Task.sleep(20000)
+  match await Task.sleep(20000) { Ok(_) => (), Err(_) => () }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock } {
+  for _ in 0..<3 { let _ = await Task.sleep(20000) }
+  await Task.sleep(20000)?
+  await poll(1)
+  Ok(())
+}
+";
+
+/// SHK-W012: `let _ =` hides that a sleep failed (#1106). A constant above
+/// the default limit fails on every run, so the message says so.
+#[test]
+fn lint_reports_a_discarded_sleep_on_both_front_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(dir.join("sleeps.shiki"), SLEEPS).unwrap();
+    for (stage, out) in lint_on_both(dir, &["sleeps.shiki", "--format", "json"]) {
+        assert_eq!(out.status.code(), Some(1), "{stage}: {out:?}");
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .or_else(|_| serde_json::from_slice(&out.stderr))
+            .unwrap_or_else(|e| panic!("{stage}: {e}: {out:?}"));
+        let found: Vec<(u64, Option<&str>)> = json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] != "SHK-W002")
+            .map(|d| {
+                assert_eq!(d["code"], "SHK-W012", "{stage}: {json}");
+                let message = d["message"].as_str().unwrap();
+                assert!(message.contains("use `?` or `match`"), "{stage}: {message}");
+                assert_eq!(
+                    message.contains("without waiting unless the policy raises timeout_ms"),
+                    message.contains(" ms is above the default limit"),
+                );
+                let ms = message
+                    .split_once("This sleep of ")
+                    .map(|(_, rest)| rest.split(' ').next().unwrap());
+                (d["line"].as_u64().unwrap(), ms)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (4, None),
+                (5, Some("10001")),
+                (6, None),
+                (7, Some("20000")),
+                (8, Some("15000")),
+                (16, Some("20000")),
+            ],
+            "{stage}"
+        );
+        let suppressed = json["suppressed"].as_array().unwrap();
+        assert_eq!(suppressed.len(), 1, "{stage}: {json}");
+        assert_eq!(suppressed[0]["code"], "SHK-W012");
+        assert_eq!(suppressed[0]["reason"], "the caller polls again");
+    }
+}
+
+const BARE_SLEEPS: &str = "const WAIT: Int = 30000
+
+trait Napper {
+  async fn doze(self: Self) -> Int effects { Async, Clock } {
+    await Task.sleep(20001)
+    let _ = await Task.sleep(20002)
+    1
+  }
+}
+
+struct Cat {}
+
+impl Napper for Cat {}
+
+impl Cat {
+  async fn nap(self: Self) -> Int effects { Async, Clock } {
+    await Task.sleep(20003)
+    1
+  }
+}
+
+async fn same[T](x: T) -> T effects { Async, Clock } {
+  await Task.sleep(20004)
+  x
+}
+
+async fn main() effects { Async, Clock } {
+  await Task.sleep(20000)
+  await Task.sleep(5)
+  await Task.sleep(WAIT)
+  // shiki-allow SHK-W012 the next poll retries
+  await Task.sleep(20005)
+  let g = async fn() -> Int effects { Async, Clock } {
+    await Task.sleep(20006)
+    1
+  }
+  let _a = await same(1)
+  let _b = await same(\"s\")
+  let _c = await Cat {}.nap()
+  let _d = await Cat {}.doze()
+  let _e = await g()
+}
+
+@test async fn waits() effects { Async, Clock } {
+  await Task.sleep(20007)
+  assert true
+}
+";
+
+/// A sleep that is a statement of its own is the same mistake (#1106). It is
+/// never SHK-W011: the fix of that warning writes the `let _ =` that SHK-W012
+/// rejects, and allowing it would hide the sleep on one front end only.
+#[test]
+fn a_bare_sleep_is_a_discarded_sleep_on_both_front_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let file = dir.join("bare.shiki");
+    fs::write(&file, BARE_SLEEPS).unwrap();
+    let mut seen = vec![];
+    for (stage, out) in lint_on_both(dir, &["bare.shiki", "--format", "json"]) {
+        assert_eq!(out.status.code(), Some(1), "{stage}: {out:?}");
+        let json: Value = serde_json::from_slice(&out.stdout)
+            .or_else(|_| serde_json::from_slice(&out.stderr))
+            .unwrap_or_else(|e| panic!("{stage}: {e}: {out:?}"));
+        let found: Vec<Value> = json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] != "SHK-W002")
+            .map(|d| serde_json::json!([d["code"], d["span"], d["message"]]))
+            .collect();
+        assert!(found.iter().all(|d| d[0] == "SHK-W012"), "{stage}: {json}");
+        let notes: Vec<Option<&str>> = found
+            .iter()
+            .map(|d| {
+                let message = d[2].as_str().unwrap();
+                let (_, rest) = message.split_once("This sleep of ")?;
+                assert!(rest.contains("raises timeout_ms"), "{stage}: {message}");
+                rest.split(' ').next()
+            })
+            .collect();
+        let expected = [
+            "20001", "20002", "20003", "20004", "20000", "", "30000", "20006", "20007",
+        ];
+        assert_eq!(
+            notes,
+            expected.map(|ms| Some(ms).filter(|ms| !ms.is_empty())),
+            "{stage}"
+        );
+        let suppressed = json["suppressed"].as_array().unwrap();
+        assert_eq!(suppressed.len(), 1, "{stage}: {json}");
+        assert_eq!(suppressed[0]["code"], "SHK-W012", "{stage}");
+        seen.push(found);
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:#?}");
+
+    // There is no safe fix, so `--fix` leaves each statement as it is.
+    for (stage, out) in lint_on_both(dir, &["bare.shiki", "--fix"]) {
+        assert_eq!(out.status.code(), Some(1), "{stage}: {out:?}");
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("let _ = ").count(), 1, "{stage}: {text}");
+        assert!(text.contains("\n  await Task.sleep(20000)\n"), "{stage}");
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(!log.contains("SHK-W011"), "{stage}: {log}");
+    }
+
+    // SHK-W011 does not cover the statement, by either way to allow it.
+    let body = "pub async fn f() effects { Async, Clock } {\n  await Task.sleep(20000)\n  ()\n}\n";
+    for (rules, code, shown) in [
+        ("SHK-W011 = \"allow\"", 1, true),
+        ("unused_result = \"allow\"\nSHK-W012 = \"warn\"", 0, true),
+        ("discarded_sleep = \"allow\"", 0, false),
+    ] {
+        let manifest = format!(
+            "[package]\nname = \"naps\"\nversion = \"0.1.0\"\n\n[lint]\nSHK-W002 = \"allow\"\n{rules}\n"
+        );
+        write_pkg(dir, &manifest, &[("lib.shiki", body)]);
+        for (stage, out) in lint_on_both(dir, &["."]) {
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{stage} {rules}: {log}");
+            assert_eq!(log.contains("SHK-W012"), shown, "{stage} {rules}: {log}");
+            assert!(!log.contains("SHK-W011"), "{stage} {rules}: {log}");
+        }
+    }
+}
+
+/// `[lint]` takes the code or the name, and neither front end accepts a task
+/// that nothing awaits.
+#[test]
+fn a_discarded_sleep_has_a_configurable_severity() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path();
+    let body = "pub async fn f() effects { Async, Clock } { let _ = await Task.sleep(20000) }\n";
+    for (rule, code, text) in [
+        ("discarded_sleep = \"allow\"", 0, None),
+        ("discarded_sleep = \"warn\"", 0, Some("warning[SHK-W012]")),
+        ("SHK-W012 = \"deny\"", 1, Some("error[SHK-W012]")),
+    ] {
+        let manifest = format!(
+            "[package]\nname = \"naps\"\nversion = \"0.1.0\"\n\n[lint]\nSHK-W002 = \"allow\"\n{rule}\n"
+        );
+        write_pkg(pkg, &manifest, &[("lib.shiki", body)]);
+        for (stage, out) in lint_on_both(pkg, &["."]) {
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{stage} {rule}: {log}");
+            assert_eq!(log.contains("SHK-W012"), text.is_some(), "{stage}: {log}");
+            assert!(log.contains(text.unwrap_or("")), "{stage} {rule}: {log}");
+        }
+    }
+    fs::write(
+        pkg.join("task.shiki"),
+        "async fn main() effects { Async, Clock } { let _ = Task.sleep(20000) }\n",
+    )
+    .unwrap();
+    for (stage, out) in lint_on_both(pkg, &["task.shiki"]) {
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stage}: {log}");
+        assert!(log.contains("error[SHK-E002]"), "{stage}: {log}");
+    }
+}
+
+/// A package lint checks each module as an entry. An error in a module that
+/// others import comes back from each of those checks (#1107).
+#[test]
+fn lint_reports_an_error_of_a_shared_module_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path();
+    write_pkg(
+        pkg,
+        "[package]\nname = \"dup\"\nversion = \"0.1.0\"\n",
+        &[
+            ("lib.shiki", "pub import w.{f}\n"),
+            ("w.shiki", "const a_b: Int = 1\npub fn f() -> Int { a_b }\n"),
+        ],
+    );
+    let single = lint_on_both(pkg, &["src/w.shiki"]);
+    for (i, (stage, out)) in lint_on_both(pkg, &["."]).into_iter().enumerate() {
+        assert_eq!(out.status.code(), Some(1), "{stage}: {out:?}");
+        let errors = |out: &Output| -> Vec<String> {
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .filter(|l| l.contains("error["))
+                .map(|l| l.split_once("w.shiki").unwrap().1.to_owned())
+                .collect()
+        };
+        let found = errors(&out);
+        assert_eq!(found.len(), 1, "{stage}: {out:?}");
+        assert_eq!(found, errors(&single[i].1), "{stage}");
+    }
+    for (stage, out) in lint_on_both(pkg, &[".", "--format", "json"]) {
+        assert_eq!(out.status.code(), Some(1), "{stage}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert_eq!(text.matches("w.shiki").count(), 1, "{stage}: {text}");
+    }
+    // One message at one place of two modules is still two errors. `lint`
+    // stops at the first error of each module.
+    write_pkg(
+        pkg,
+        "[package]\nname = \"dup\"\nversion = \"0.1.0\"\n",
+        &[
+            ("lib.shiki", "pub import w.{f}\npub import v.{g}\n"),
+            ("v.shiki", "pub fn g() -> Int { true }\n"),
+            ("w.shiki", "pub fn f() -> Int { true }\n"),
+        ],
+    );
+    for (stage, out) in lint_on_both(pkg, &["."]) {
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{stage}: {log}");
+        for place in ["v.shiki:1:19: error", "w.shiki:1:19: error"] {
+            assert_eq!(log.matches(place).count(), 1, "{stage} {place}: {log}");
+        }
+        assert_eq!(log.matches("error[").count(), 2, "{stage}: {log}");
     }
 }

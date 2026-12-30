@@ -5660,7 +5660,80 @@ fn task(st: St, v: Int) -> Out {
     },
     _ => (),
   }
-  Err(fail(st, e.span, "SHK-E002", "expected a direct async call"))
+  Err(fail(st, e.span, "SHK-E002", "expected a direct async call" + await_hint(st, v)))
+}
+
+// Why `await v` fails if `v` only looks awaited (#1107): a prefix `await`
+// takes the call before `?`, and `await (f()?)` takes no call at all. Only a
+// function that this program declares is known not to be async.
+fn await_hint(st: St, v: Int) -> String {
+  let e = st.arena[v]
+  let declared = fn(id: Int) -> Option[FnSig] {
+    match kind_of(st, id) {
+      Some(ExprKind.Call(n)) => st.g.functions.get(resolve.value_name(st.g, st.m, n.text)),
+      _ => None,
+    }
+  }
+  if e.kind == Syntax.Expr(ExprKind.Try) {
+    let call = e.children[0]
+    return if declared(call).is_some_and(fn(sig: FnSig) { sig.asynchronous }) {
+      let shown = excerpt(st, st.arena[call].span.start, st.arena[call].span.end, "f(...)")
+      "; `?` inside the parentheses takes the call first; write `(await " + shown + ")?`"
+    } else { "" }
+  }
+  let parent = fn(id: Int) -> Option[Int] { st.arena.iter().position(fn(x: Expr) { x.children.contains(id) }) }
+  let waited = match parent(v) {
+    Some(u) if st.arena[u].kind == Syntax.Expr(ExprKind.Unary("await")) => u,
+    _ => return "",
+  }
+  if declared(v).is_none() {
+    return ""
+  }
+  let shown = excerpt(st, e.span.start, e.span.end, "f(...)")
+  let tried = match parent(waited) {
+    Some(t) if st.arena[t].kind == Syntax.Expr(ExprKind.Try) => t,
+    _ => return "; `" + shown + "` is not async",
+  }
+  // The calls and fields that follow `?`, up to the first async method.
+  let mut top = tried
+  let mut found = false
+  while !found {
+    match parent(top) {
+      Some(up) if st.arena[up].children[0] == top => match kind_of(st, up) {
+        Some(ExprKind.Method(n)) => {
+          found = async_method(st, n.text)
+          top = up
+        },
+        Some(ExprKind.Field(_)) => { top = up },
+        _ => break,
+      },
+      _ => break,
+    }
+  }
+  let prefix = "; `await` binds before `?`, so it takes `" + shown + "`, which is not async; write `"
+  if !found {
+    return prefix + shown + "?` without `await`"
+  }
+  let rest = excerpt(st, st.arena[tried].span.end, st.arena[top].span.end, ".method(...)")
+  prefix + "await (" + shown + "?)" + rest + "`"
+}
+
+// Whether a method of that name is async in any impl or trait.
+fn async_method(st: St, name: String) -> Bool {
+  st.g.modules.iter().any(fn(m: resolve.Module) {
+    m.program.impls.iter().any(fn(i: ast.Impl) { i.methods.iter().any(fn(f: ast.Function) { f.signature.asynchronous && f.signature.name.text == name }) }) ||
+      m.program.traits.iter().any(fn(t: ast.Trait) { t.methods.iter().any(fn(f: ast.Prototype) { f.asynchronous && f.name.text == name }) })
+  })
+}
+
+// Written code for a message, or `other` if it is long or generated.
+fn excerpt(st: St, start: Int, end: Int, other: String) -> String {
+  let source = st.g.modules[st.m].program.cst.input.source
+  if start < 0 || end <= start || end - start > 60 || end > source.offsets.last().unwrap_or(0) {
+    return other
+  }
+  let text = lexer.excerpt(source, start, end)
+  if text.contains("\n") { other } else { text }
 }
 
 fn is_integer_literal(st: St, id: Int) -> Bool {
