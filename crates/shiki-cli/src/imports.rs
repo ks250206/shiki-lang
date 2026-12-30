@@ -49,7 +49,7 @@ fn quoted(bytes: &[u8], start: usize, raw: bool) -> usize {
 fn scrub(source: &str) -> String {
     let mut out = source.as_bytes().to_vec();
     // Keep byte offsets intact for editor requests.
-    for range in scan(source).0 {
+    for range in scan(source).strings {
         out[range.start..range.start + 2].copy_from_slice(b"\"\"");
         out[range.start + 2..range.end].fill(b' ');
     }
@@ -62,7 +62,7 @@ fn scrub(source: &str) -> String {
 #[allow(dead_code)]
 pub(crate) fn code(source: &str) -> String {
     let mut out = source.as_bytes().to_vec();
-    for range in scan(source).1 {
+    for range in scan(source).text {
         for b in &mut out[range] {
             if !matches!(b, b'\r' | b'\n') {
                 *b = b' ';
@@ -72,30 +72,77 @@ pub(crate) fn code(source: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// The outermost f-strings, and all text that is no code: comments, literals
-/// and the text and quotes around the fields of an f-string.
-fn scan(source: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+/// The text of an f-string up to the brace of a field or the last quote. It
+/// starts with `f"` or the brace that closes the field before it.
+#[allow(dead_code)]
+pub(crate) struct Part {
+    pub range: Range<usize>,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// The parts of all f-strings in the order of the source. The last part has
+/// no brace and no quote at its end if the source ends within it.
+#[allow(dead_code)]
+pub(crate) fn f_string_parts(source: &str) -> Vec<Part> {
+    if !source.contains("f\"") {
+        return Vec::new();
+    }
+    scan(source).parts
+}
+
+struct Scan {
+    /// The outermost f-strings.
+    strings: Vec<Range<usize>>,
+    /// All text that is no code: comments, literals and the text and quotes
+    /// around the fields of an f-string.
+    text: Vec<Range<usize>>,
+    parts: Vec<Part>,
+}
+
+fn scan(source: &str) -> Scan {
     let bytes = source.as_bytes();
     let mut strings = Vec::new();
     let mut text = Vec::new();
+    let mut parts = Vec::new();
     // Each open f-string is either in literal text (zero) or in a field
     // with this many unmatched braces. Nested strings use their own depth.
     let mut fields = Vec::<usize>::new();
     let mut start = 0;
+    // The part that `i` is in, and whether it is the first of its string.
+    let mut part = (0, true);
     let mut i = 0;
     while i < bytes.len() {
         let rest = &bytes[i..];
         let from = i;
         if fields.last() == Some(&0) {
             match rest {
+                // The braces of `\u{7b}` hold no field.
+                [b'\\', b'u', b'{', ..] => {
+                    i += 3;
+                    while bytes.get(i).is_some_and(u8::is_ascii_hexdigit) {
+                        i += 1;
+                    }
+                    i += usize::from(bytes.get(i) == Some(&b'}'));
+                }
                 [b'\\', _, ..] | [b'{', b'{', ..] | [b'}', b'}', ..] => i += 2,
                 [b'{', ..] => {
                     *fields.last_mut().unwrap() = 1;
                     i += 1;
+                    parts.push(Part {
+                        range: part.0..i,
+                        first: part.1,
+                        last: false,
+                    });
                 }
                 [b'"', ..] => {
                     fields.pop();
                     i += 1;
+                    parts.push(Part {
+                        range: part.0..i,
+                        first: part.1,
+                        last: true,
+                    });
                     if fields.is_empty() {
                         strings.push(start..i);
                     }
@@ -136,6 +183,7 @@ fn scan(source: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
                     start = i;
                 }
                 fields.push(0);
+                part = (i, true);
                 i += 2;
                 text.push(from..i);
             }
@@ -169,12 +217,26 @@ fn scan(source: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
                 } else {
                     *depth -= 1;
                 }
+                if *depth == 0 {
+                    part = (i, false);
+                }
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    (strings, text)
+    if fields.last() == Some(&0) {
+        parts.push(Part {
+            range: part.0..bytes.len(),
+            first: part.1,
+            last: false,
+        });
+    }
+    Scan {
+        strings,
+        text,
+        parts,
+    }
 }
 
 #[cfg(test)]
@@ -213,5 +275,25 @@ let d = "####;
         assert_eq!(imports[0].path, "model");
         let span = imports[0].names[0].span;
         assert_eq!(&source[span.start..span.end], "Watch");
+    }
+
+    #[test]
+    fn parts_split_at_fields_and_not_at_escapes() {
+        let source = r#"f"a\u{7b}{{{f"{x}"}}}b" + f"" + f"{y"#;
+        let parts = f_string_parts(source)
+            .into_iter()
+            .map(|p| (&source[p.range], p.first, p.last))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [
+                (r#"f"a\u{7b}{{{"#, true, false),
+                (r#"f"{"#, true, false),
+                (r#"}""#, false, true),
+                (r#"}}}b""#, false, true),
+                (r#"f"""#, true, true),
+                (r#"f"{"#, true, false),
+            ]
+        );
     }
 }

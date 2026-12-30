@@ -3,15 +3,23 @@
 //! Construction, resume and cleanup retain the producer's effect row.
 use crate::origin::{self, Origin};
 use shiki_syntax::{
-    Diagnostic, Expr, ExprKind as E, Fallible, Function, Kind, Literal, Span, Statement, Type,
+    Diagnostic, Expr, ExprKind as E, Fallible, Function, Kind, Literal, PatKind, Span, Statement,
+    Type,
 };
 use std::collections::{HashMap, HashSet};
+
+const NESTED_YIELD: &str =
+    "unsupported nested stream yield; yield directly in the generator or terminal loop";
 
 fn error(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::new("SHK-T001", span, msg)
 }
 fn ty(t: &Type) -> Fallible<String> {
     if let Type::Named(n, args) = t {
+        if n.text == shiki_syntax::TUPLE {
+            let items = args.iter().map(ty).collect::<Fallible<Vec<_>>>()?;
+            return Ok(format!("({})", items.join(", ")));
+        }
         let mut s = n.text.clone();
         if !args.is_empty() {
             s += &format!(
@@ -107,6 +115,185 @@ impl Scopes {
     }
 }
 
+/// The parser turns `mut n: T` into a hidden parameter that the body takes
+/// apart. Return the function as written, with the places of such names.
+fn written_parameters(f: &Function) -> Fallible<(Function, HashSet<usize>)> {
+    let mut f = f.clone();
+    let mut mutable = HashSet::new();
+    let hidden =
+        |s: &Statement| matches!(s, Statement::Bind(_, _, v) if v.span.start < f.body.span.start);
+    if !matches!(&f.body.kind, E::Block(ss, Some(_)) if ss.first().is_some_and(hidden)) {
+        return Ok((f, mutable));
+    }
+    let E::Block(statements, Some(body)) = f.body.kind else {
+        unreachable!()
+    };
+    for s in statements {
+        // The other statements rebind the names of the patterns.
+        let Statement::Bind(pattern, _, value) = s else {
+            continue;
+        };
+        let PatKind::Bind(name) = pattern.kind else {
+            return Err(error(
+                pattern.span,
+                "a stream generator cannot destructure a parameter; name it and destructure it in the body",
+            ));
+        };
+        for (param, _) in &mut f.params {
+            if matches!(&value.kind, E::Var(n) if n.text == param.text) {
+                *param = name.clone();
+            }
+        }
+        mutable.insert(name.span.start);
+    }
+    f.body = *body;
+    Ok((f, mutable))
+}
+
+/// The types that the syntax alone shows, for bindings without annotation.
+struct Types<'a> {
+    program: &'a shiki_syntax::Program,
+    scopes: &'a Scopes,
+    /// The types of parameters and locals, by the place of their names.
+    known: HashMap<usize, String>,
+}
+impl Types<'_> {
+    fn declares(&self, name: &str) -> bool {
+        self.program.structs.iter().any(|s| s.name.text == name)
+            || self.program.enums.iter().any(|s| s.name.text == name)
+    }
+
+    /// The enum of a constructor, which the parser names `Up`, `Mode.Up` or
+    /// `Mode@Up`.
+    fn variant(&self, name: &str) -> Option<String> {
+        let (owner, tag) = name.rsplit_once(['.', '@']).unwrap_or(("", name));
+        let mut found = self.program.enums.iter().filter(|e| {
+            e.generics.is_empty()
+                && (owner.is_empty() || e.name.text == owner)
+                && e.variants
+                    .iter()
+                    .any(|(n, _)| n.text.rsplit(['.', '@']).next() == Some(tag))
+        });
+        let name = found.next()?.name.text.clone();
+        found.next().is_none().then_some(name)
+    }
+
+    fn of(&self, e: &Expr) -> Option<String> {
+        Some(match &e.kind {
+            E::Lit(Literal::Int(_)) => "Int".into(),
+            E::Lit(Literal::Bool(_)) => "Bool".into(),
+            E::Lit(Literal::String(_)) => "String".into(),
+            E::Lit(Literal::Char(_)) => "Char".into(),
+            E::Lit(Literal::Float(_)) => "Float".into(),
+            E::Lit(Literal::Fixed(n)) => n.width().name().into(),
+            E::Var(n) => match self.scopes.resolve(&n.text, n.span.start) {
+                Some(binding) => self.known.get(&binding)?.clone(),
+                None => self.variant(&n.text)?,
+            },
+            E::Unary(op, _) if op == "!" => "Bool".into(),
+            E::Unary(op, v) if matches!(op.as_str(), "-" | "~" | "await") => self.of(v)?,
+            E::Binary(op, a, b) => match op.as_str() {
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "in" | "is" => "Bool".into(),
+                "+" | "-" | "*" | "/" | "%" => {
+                    let (a, b) = (self.of(a)?, self.of(b)?);
+                    (a == b).then_some(a)?
+                }
+                _ => return None,
+            },
+            E::If(_, a, Some(b)) => self.of(a).or_else(|| self.of(b))?,
+            E::Block(_, Some(tail)) => self.of(tail)?,
+            E::Array(items) => format!("Array[{}]", self.of(items.first()?)?),
+            E::Call(c, items) if c.name.text == shiki_syntax::TUPLE => {
+                let items = items.iter().map(|e| self.of(e));
+                format!("({})", items.collect::<Option<Vec<_>>>()?.join(", "))
+            }
+            E::Index(items, _) => {
+                let items = self.of(items)?;
+                items.strip_prefix("Array[")?.strip_suffix(']')?.to_owned()
+            }
+            E::Call(c, args)
+                if self
+                    .scopes
+                    .resolve(&c.name.text, c.name.span.start)
+                    .is_none() =>
+            {
+                match self
+                    .program
+                    .functions
+                    .iter()
+                    .find(|f| f.name.text == c.name.text)
+                {
+                    Some(f) if f.generics.is_empty() && !f.generator => {
+                        ty(f.result.as_ref()?).ok()?
+                    }
+                    None if c.name.text == "Some" && args.len() == 1 => {
+                        format!("Option[{}]", self.of(&args[0])?)
+                    }
+                    Some(_) => return None,
+                    None => {
+                        let mut operations = self.program.operations.iter();
+                        match operations.find(|o| o.name.text == c.name.text) {
+                            Some(o) => ty(o.result.as_ref()?).ok()?,
+                            None => self.variant(&c.name.text)?,
+                        }
+                    }
+                }
+            }
+            E::Struct(c, _) | E::DefaultStruct(c, _) | E::Update(c, ..) => {
+                let found = self
+                    .program
+                    .structs
+                    .iter()
+                    .find(|s| s.name.text == c.name.text)?;
+                found.generics.is_empty().then(|| c.name.text.clone())?
+            }
+            E::Field(base, field) => {
+                let owner = self.of(base)?;
+                let found = self.program.structs.iter().find(|s| s.name.text == owner)?;
+                let (_, t) = found.fields.iter().find(|(n, _)| n.text == field.text)?;
+                ty(t).ok()?
+            }
+            E::Method(receiver, name, args) => {
+                let owner = self.of(receiver)?;
+                match (name.text.as_str(), args.len()) {
+                    _ if self.declares(&owner) => return None,
+                    ("len", 0) => "Int".into(),
+                    ("to_string", 0) => "String".into(),
+                    // `xs[a..<b]` is `xs.slice(a, b).expect("...")`.
+                    ("slice", 2) if owner == "String" || owner.starts_with("Array[") => {
+                        format!("Option[{owner}]")
+                    }
+                    ("unwrap", 0) | ("expect", 1) => {
+                        owner.strip_prefix("Option[")?.strip_suffix(']')?.to_owned()
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// A value for the frame until its producer runs the initializer.
+    fn placeholder(&self, t: &str) -> Option<&'static str> {
+        let head = t.split('[').next().unwrap_or(t);
+        if self.declares(head) {
+            return None;
+        }
+        Some(match head {
+            "Int" => "0",
+            "Bool" => "false",
+            "Float" | "F64" => "0.0",
+            "String" => "\"\"",
+            "Char" => "' '",
+            "Array" => "[]",
+            "Option" => "None",
+            "Map" => "Map.new()",
+            "Set" => "Set.new()",
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Producer {
     name: String,
@@ -120,6 +307,7 @@ impl Producer {
         &mut self,
         src: &str,
         f: &Function,
+        mutable_params: &HashSet<usize>,
         scopes: &Scopes,
         program: &shiki_syntax::Program,
     ) -> Fallible<String> {
@@ -154,9 +342,12 @@ impl Producer {
             .chain(tail.as_deref());
         let mut events = vec![];
         let mut references = Vec::new();
+        let mut assignments = Vec::new();
         let mut yields = vec![];
         let mut cleanup_scopes = vec![];
         let mut projections = HashMap::new();
+        // The fields of `P { x }`, which stands for `P { x: x }`.
+        let mut shorthands = HashSet::new();
         let mut returns = vec![];
         let mut closures = Vec::<Span>::new();
         f.body.any(&mut |e| {
@@ -180,10 +371,19 @@ impl Producer {
                     }
                 }
                 E::Var(n) => references.push(n.clone()),
+                E::Struct(_, values) | E::DefaultStruct(_, values) | E::Update(_, values, _) => {
+                    shorthands.extend(
+                        values
+                            .iter()
+                            .filter(|(field, v)| field.span == v.span)
+                            .map(|(field, _)| field.span.start),
+                    );
+                }
                 E::Block(ss, _) => {
                     for stmt in ss {
-                        if let Statement::Assign(n, ..) = stmt {
+                        if let Statement::Assign(n, _, _, v) = stmt {
                             references.push(n.clone());
+                            assignments.push((n.clone(), v.span.end));
                         }
                     }
                 }
@@ -195,9 +395,26 @@ impl Producer {
         let mut reads = HashMap::new();
         let mut unpack = String::new();
         let mut restore = String::new();
+        let mut names = HashMap::new();
         for (param, t) in &f.params {
             let x = &param.text;
             params.push(format!("{x}: {}", ty(t)?));
+            if mutable_params.contains(&param.span.start) {
+                if self.affine.contains(x) {
+                    return Err(Diagnostic::new(
+                        "SHK-T013",
+                        param.span,
+                        "a stream generator cannot take an affine parameter as 'mut'",
+                    ));
+                }
+                let slot = format!("zzlocal{}", param.span.start);
+                fields.push(format!("{slot}: {}", ty(t)?));
+                init.push(format!("{slot}: {x}"));
+                load += &format!("let mut {slot} = zzframe.{slot}; ");
+                save += &format!("zzframe.{slot} = {slot}; ");
+                names.insert(param.span.start, slot);
+                continue;
+            }
             if self.affine.contains(x) {
                 let uses = references
                     .iter()
@@ -270,7 +487,18 @@ impl Producer {
             init.push(format!("arg{x}: {x}"));
             load += &format!("let {x} = zzframe.arg{x}; ");
         }
-        let mut names = HashMap::new();
+        let mut types = Types {
+            program,
+            scopes,
+            known: HashMap::new(),
+        };
+        for (param, t) in &f.params {
+            if let Ok(t) = ty(t) {
+                types.known.insert(param.span.start, t);
+            }
+        }
+        // Mutable state of a type without a placeholder.
+        let mut optional = HashSet::new();
         let mut loop_starts = vec![];
         let mut locals = vec![stmts.as_slice()];
         for e in exprs.clone() {
@@ -309,28 +537,28 @@ impl Producer {
                             .iter()
                             .any(|&l| value.span.end <= l && l < n.span.start))
             });
-            if !*mutable && !spans_segments {
+            let shown = match annotation {
+                Some(t) => ty(t).ok(),
+                None => types.of(value),
+            };
+            if let Some(t) = &shown {
+                types.known.insert(id, t.clone());
+            }
+            // The parser rebinds each `mut` name of a pattern.
+            let rebound = value.span == name.span;
+            if (!*mutable || rebound) && !spans_segments {
                 continue;
             }
-            let v = copied(src, value.span.start, value.span.end);
-            let t = if let Some(t) = annotation {
-                ty(t)?
-            } else {
-                match &value.kind {
-                    E::Lit(Literal::Int(_)) => "Int".into(),
-                    E::Lit(Literal::Bool(_)) => "Bool".into(),
-                    E::Lit(Literal::String(_)) => "String".into(),
-                    E::Lit(Literal::Char(_)) => "Char".into(),
-                    E::Lit(Literal::Float(_)) => "Float".into(),
-                    E::Var(n)
-                        if let Some((_, t)) = f.params.iter().find(|(p, _)| {
-                            Some(p.span.start) == scopes.resolve(&n.text, n.span.start)
-                        }) =>
-                    {
-                        ty(t)?
-                    }
-                    _ => item.clone(),
-                }
+            if rebound {
+                return Err(error(
+                    name.span,
+                    "stream state cannot be a 'mut' name of a pattern; bind it with its own 'let mut'",
+                ));
+            }
+            let t = match (shown, annotation) {
+                (Some(t), _) => t,
+                (None, Some(t)) => ty(t)?,
+                (None, None) => item.clone(),
             };
             let slot = format!("zzlocal{id}");
             let at = shiki_syntax::lex(&src[start..id])?
@@ -342,19 +570,26 @@ impl Producer {
                 .start
                 + start;
             if *mutable {
-                if !matches!(value.kind, E::Lit(_)) {
-                    return Err(error(
-                        value.span,
-                        "mutable stream state requires a literal initializer",
-                    ));
-                }
-                fields.push(format!("{slot}: {t}"));
-                init.push(format!("{slot}: {v}"));
+                // The producer runs the initializer on demand, like the rest
+                // of its body.
+                let placeholder = types.placeholder(&t);
+                let (before, after, access) = if let Some(empty) = placeholder {
+                    fields.push(format!("{slot}: {t}"));
+                    init.push(format!("{slot}: {empty}"));
+                    ("", "; ", slot.clone())
+                } else {
+                    optional.insert(id);
+                    fields.push(format!("{slot}: Option[{t}]"));
+                    init.push(format!("{slot}: None"));
+                    ("Some(", "); ", format!("{slot}.unwrap()"))
+                };
                 load += &format!("let mut {slot} = zzframe.{slot}; ");
                 save += &format!("zzframe.{slot} = {slot}; ");
-                registrations.insert(at, format!("{slot} = {v}; "));
-                names.insert(id, slot);
-                events.push((at, value.span.end, None));
+                registrations.insert(at, format!("{slot} = {before}"));
+                registrations.insert(value.span.end, after.into());
+                events.push((at, value.span.start, None));
+                events.push((value.span.end, value.span.end, None));
+                names.insert(id, access);
             } else {
                 fields.push(format!("{slot}: Option[{t}]"));
                 init.push(format!("{slot}: None"));
@@ -371,10 +606,30 @@ impl Producer {
                 format!("{{ {save} zzframe.pc = -1; return (None, zzframe{extra_values}) }}"),
             );
         }
+        // An assignment to optional state changes a copy and stores it.
+        let mut changes = HashMap::new();
+        let mut ends = vec![];
+        for (n, end) in &assignments {
+            if let Some(id) = scopes.resolve(&n.text, n.span.start)
+                && optional.contains(&id)
+            {
+                changes.insert(n.span.start, id);
+                ends.push((*end, format!("; zzlocal{id} = Some(zzvalue{id}) }}")));
+            }
+        }
+        ends.sort_by_key(|e| e.0);
         let render = |a: usize, b: usize| {
             let mut out = String::new();
             let mut pos = a;
+            let mut ends = ends.iter().filter(|e| a < e.0 && e.0 <= b).peekable();
             for n in &references {
+                while let Some((end, text)) = ends.next_if(|e| e.0 <= n.span.start) {
+                    if pos <= *end {
+                        out += &copied(src, pos, *end);
+                        pos = *end;
+                    }
+                    out += text;
+                }
                 if n.span.start < pos || n.span.end > b {
                     continue;
                 }
@@ -382,13 +637,26 @@ impl Producer {
                     out += &copied(src, pos, span.start);
                     out += &renamed(src, *span, access);
                     pos = span.end;
+                } else if let Some(id) = changes.get(&n.span.start) {
+                    out += &copied(src, pos, n.span.start);
+                    out += &format!("{{ let mut zzvalue{id} = zzlocal{id}.unwrap(); ");
+                    out += &renamed(src, n.span, &format!("zzvalue{id}"));
+                    pos = n.span.end;
                 } else if let Some(id) = scopes.resolve(&n.text, n.span.start)
                     && let Some(alias) = names.get(&id)
                 {
                     out += &copied(src, pos, n.span.start);
+                    if shorthands.contains(&n.span.start) {
+                        out += &format!("{}: ", n.text);
+                    }
                     out += &renamed(src, n.span, alias);
                     pos = n.span.end;
                 }
+            }
+            for (end, text) in ends {
+                out += &copied(src, pos, *end);
+                pos = *end;
+                out += text;
             }
             out += &copied(src, pos, b);
             out
@@ -415,8 +683,9 @@ impl Producer {
                 E::While(cond, _, body)
                     if body.any(&mut |q| matches!(&q.kind,E::Unary(op,_) if op=="yield")) =>
                 {
+                    // `while let` and the like have no plain body.
                     let E::Block(ss, _) = &body.kind else {
-                        unreachable!()
+                        return Err(error(e.span, NESTED_YIELD));
                     };
                     let test = if text(src, e.span).starts_with("loop") {
                         "true".to_string()
@@ -482,10 +751,7 @@ impl Producer {
             .iter()
             .find(|y| !events.iter().any(|(a, _, v)| *a == y.start && v.is_some()))
         {
-            return Err(error(
-                *y,
-                "unsupported nested stream yield; yield directly in the generator or terminal loop",
-            ));
+            return Err(error(*y, NESTED_YIELD));
         }
         events.sort_by_key(|ev| ev.0);
         let mut segment = String::new();
@@ -658,6 +924,7 @@ pub fn lower(src: &mut String, iterator_only: bool) -> Fallible<Origin> {
                 "generic stream generators are not supported",
             ));
         }
+        let (f, mutable_params) = written_parameters(f)?;
         let affine: Vec<_> = f
             .params
             .iter()
@@ -681,7 +948,11 @@ pub fn lower(src: &mut String, iterator_only: bool) -> Fallible<Origin> {
             item: ty(&args[0])?,
             asynchronous,
         };
-        edits.push((start, f.body.span.end, def.emit(src, f, &scopes, &program)?));
+        edits.push((
+            start,
+            f.body.span.end,
+            def.emit(src, &f, &mutable_params, &scopes, &program)?,
+        ));
         defs.insert(f.name.text.clone(), def);
     }
     if defs.is_empty() {
