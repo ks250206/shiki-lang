@@ -205,6 +205,15 @@ const CASES: &[Case] = &[
         )],
         expect: "6\n",
     },
+    // Optimized output keeps one byte for each `Bool`, raw output an `i32`.
+    Case {
+        name: "bools",
+        files: &[(
+            "main.shiki",
+            "fn main() effects { Console } { let mut a = [true, false]; a[1] = a[0]; println(a[1]) }",
+        )],
+        expect: "true\n",
+    },
     Case {
         name: "variant",
         files: &[

@@ -179,6 +179,8 @@ pub struct Table {
   pub bigint: Int,
   pub host_bigint: Bool,
   pub byte_views: Bool,
+  // `Array[Bool]` keeps one byte for each element.
+  pub byte_bools: Bool,
   pub indices: Map[String, Int],
   pub definitions: Array[SubType],
   pub variants: Map[String, Int],
@@ -333,7 +335,7 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
     ir.Ty.Array(e) => {
       let (t2, x) = intern(p, t, e, span)?
       t = t2
-      Composite.CArray(FieldType { storage: if e == ir.Ty.Bool { Storage.S8 } else { Storage.SVal(if pair(p, e) { Val.F64 } else if e == ir.Ty.F32 { Val.F32 } else { nullable(x) }) }, mutable: true })
+      Composite.CArray(FieldType { storage: if t.byte_bools && e == ir.Ty.Bool { Storage.S8 } else { Storage.SVal(if pair(p, e) { Val.F64 } else if e == ir.Ty.F32 { Val.F32 } else { nullable(x) }) }, mutable: true })
     },
     ir.Ty.Slice(e) => {
       let (t2, x) = intern(p, t, ir.Ty.Array(e), span)?
@@ -472,9 +474,9 @@ fn uses_intrinsic(p: ir.Program, prefix: String) -> Bool {
   false
 }
 
-pub fn build(p: ir.Program, lifts: Map[String, ir.Ty]) -> Result[Table, Unsupported] {
+pub fn build(p: ir.Program, lifts: Map[String, ir.Ty], byte_bools: Bool) -> Result[Table, Unsupported] {
   let host_bigint = uses_intrinsic(p, "bigint.")
-  let mut t = Table { bigint: -1, host_bigint, lifts, lift_types: Map.new(), byte_views: uses_intrinsic(p, "dense.array"), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
+  let mut t = Table { bigint: -1, host_bigint, lifts, lift_types: Map.new(), byte_views: uses_intrinsic(p, "dense.array"), byte_bools, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
   for f in p.functions {
     let sig = f.signature
     for a in sig.params {
@@ -1273,9 +1275,8 @@ fn read_element(b: Body, index: Int) -> Array[Int] {
   if byte_view(b.t, index) { call(b.x.named.get("array.read_int").unwrap()) } else { load_element(b.t, index) }
 }
 
-// An array of `Bool` keeps one byte for each element.
 pub fn load_element(t: Table, index: Int) -> Array[Int] {
-  if index == index_of(t, ir.Ty.Array(ir.Ty.Bool)) { array_get_u(index) } else { array_get(index) }
+  if t.byte_bools && index == index_of(t, ir.Ty.Array(ir.Ty.Bool)) { array_get_u(index) } else { array_get(index) }
 }
 
 fn copy_elements(b: Body, index: Int) -> Array[Int] {
@@ -3243,9 +3244,10 @@ fn data_of(b: Body, x: Int) -> Body {
   if is_view(b, x) { put(got, [read(idx(b, x), 0)]) } else { got }
 }
 
-// The same for an access that tests for null on its own.
+// The same for an access that tests for null on its own. The raw output
+// keeps the instructions of the Rust emitter (ADR 0298).
 fn array_of(b: Body, x: Int) -> Body {
-  if is_view(b, x) {
+  if is_view(b, x) || b.x.tune == wasm_opt.raw() {
     return data_of(b, x)
   }
   if let Some(w) = b.notes.webs.get(x) {
@@ -5619,7 +5621,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // ports, then link compute kernels for both user and AD-generated code.
   let derivatives = ad.transform(source, if library { [] } else { [main] }).map_err(fn(e: ad.Failure) { unsupported(e.span, e.feature) })?
   let p = link_compute(derivatives.program, wasi || library)?
-  let initial = build(p, derivatives.lifts)?
+  let initial = build(p, derivatives.lifts, tune != wasm_opt.raw())?
   let consoles = performs(p, fn(op: ir.Operation) { op.item.name.starts_with("$console.") })
   let handles = consoles || performs(p, fn(op: ir.Operation) { op.signature.is_some() })
   let t = if wasi || consoles { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
@@ -6423,7 +6425,7 @@ fn bounded_growth(leaf: String, args: String, calls: Int, copies: Int) {
 // guard. It keeps a future one from borrowing the F64 kernels in silence.
 @test fn rejects_unknown_tensor_elements_with_a_position() {
   let p = ir.Program { wasm: false, source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
-  let t = Table { bigint: -1, host_bigint: true, byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
+  let t = Table { bigint: -1, host_bigint: true, byte_views: false, byte_bools: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
   let span = ir.Span { file: 0, start: 4, end: 9 }
   for dtype in TENSOR_DTYPES {
     assert intern(p, t, ir.Ty.Tensor(dtype, [2, 3]), span).is_ok()

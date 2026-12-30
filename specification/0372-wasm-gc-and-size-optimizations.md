@@ -245,7 +245,8 @@ in tail position keeps the tests, and so does the dispatch loop.
 A module that exchanges arrays with a component converts them, so no ABI
 changes. The local variable of an owned buffer is nullable. `array.get` and
 `array.set` accept it and stop on null by themselves, so `ref.as_non_null` is
-left out.
+left out. Raw output has neither change: it stays equal to the output of the
+Rust emitter (ADR 0298).
 
 The programs of blood-poc on Linux x86_64, v0.14.1 and this change, best of
 several runs in milliseconds. All results are equal, and the modules are
