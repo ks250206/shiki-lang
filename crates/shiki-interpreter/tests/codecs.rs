@@ -1,5 +1,5 @@
 use shiki_interpreter::check;
-use shiki_syntax::{Fallible, load, parse};
+use shiki_syntax::{Diagnostic, Fallible, load, load_package, parse};
 
 fn run(source: &str) -> Fallible<String> {
     let program = parse(source)?;
@@ -1757,4 +1757,494 @@ async fn main() effects { Async, Console } {
         "{}",
         err.message
     );
+}
+
+/// Generic conversions of #1099, with a private record of their own.
+const CODEC_LIB: &str = r#"
+pub struct Page[T] { items: Array[T], total: Int }
+pub fn first[T](p: Page[T]) -> Option[T] { p.items.get(0) }
+pub fn parse[T: Codec](s: String) -> Result[T, String] { Json.decode(s) }
+pub fn encode[T: Codec](x: T) -> Result[String, String] { Json.encode(x) }
+pub fn toml[T: Codec](x: T) -> Result[T, String] { Toml.decode(Toml.encode(x)?) }
+pub fn yaml[T: Codec](x: T) -> Result[T, String] { Yaml.decode(Yaml.encode(x)?) }
+pub fn page[T: Codec](s: String) -> Result[Page[T], String] { parse[Page[T]](s) }
+pub fn count[T: Codec](x: T) -> Int { 1 }
+pub async fn later[T: Codec](s: String) -> Result[T, String] effects { Async } { Json.decode(s) }
+pub struct Holder[T: Codec] { pub value: T }
+"#;
+const CODEC_HOP: &str = r#"
+import lib
+struct Wrap[T] { inner: T }
+pub fn page[T: Codec](s: String) -> Result[lib.Page[T], String] { lib.page[T](s) }
+pub fn wrapped[T: Codec](s: String) -> Result[T, String] {
+  let w = lib.parse[Wrap[T]](s)?
+  Ok(w.inner)
+}
+"#;
+const CODEC_OTHER: &str = r#"
+pub struct Hidden { secret: Int }
+pub fn hidden() -> Hidden { Hidden { secret: 1 } }
+pub struct Outer { pub inner: Hidden }
+pub enum Choice { One(Hidden), Two }
+"#;
+
+/// Run `user` as an imported module: the entry is file 0, which a bound
+/// check without a place used to stand for.
+fn run_codec_user(user: &str) -> Fallible<String> {
+    let program = load(
+        "import user\nasync fn main() effects { Console, Async } { await user.start() }",
+        |path, _| {
+            Ok(match path {
+                "user" => user,
+                "lib" => CODEC_LIB,
+                "hop" => CODEC_HOP,
+                "other" => CODEC_OTHER,
+                _ => return Err(std::io::ErrorKind::NotFound.into()),
+            }
+            .into())
+        },
+    )?;
+    let mut output = vec![];
+    check(&program)?.run(&mut output)?;
+    Ok(String::from_utf8(output).unwrap())
+}
+
+// #1099: the module that names the type sees its fields, wherever the
+// function that converts it lives.
+#[test]
+fn codec_bounds_accept_private_fields_of_the_calling_module() {
+    for row in [
+        "struct Row { id: Int }",
+        "pub struct Row { id: Int }",
+        "struct Row { pub id: Int }",
+        "pub struct Row { pub id: Int }",
+    ] {
+        let user = format!(
+            r#"import lib
+import hop
+{row}
+struct Nested {{ row: Row, more: Option[Row] }}
+enum Pick {{ One(Row), Two }}
+fn apply(f: fn(String) -> Result[Row, String]) -> Int {{ f("{{\"id\":5}}").unwrap().id }}
+pub async fn start() effects {{ Console, Async }} {{
+  println(lib.parse[Row]("{{\"id\":1}}").unwrap().id)
+  println(lib.encode(Row {{ id: 2 }}))
+  println(lib.toml(Row {{ id: 3 }}).unwrap().id)
+  println(lib.yaml(Row {{ id: 4 }}).unwrap().id)
+  println(apply(lib.parse))
+  let value: fn(String) -> Result[Row, String] = lib.parse
+  println(value("{{\"id\":6}}").unwrap().id)
+  println(["{{\"id\":7}}"].iter().map(fn(s: String) {{ lib.parse[Row](s).unwrap().id }}).collect())
+  let later: Result[Row, String] = await lib.later("{{\"id\":8}}")
+  println(later.unwrap().id)
+  let page = lib.page[Row]("{{\"items\":[{{\"id\":9}}],\"total\":1}}").unwrap()
+  println(lib.first(page).unwrap().id)
+  let far = hop.page[Row]("{{\"items\":[{{\"id\":10}}],\"total\":1}}").unwrap()
+  println(lib.first(far).unwrap().id)
+  println(hop.wrapped[Row]("{{\"inner\":{{\"id\":11}}}}").unwrap().id)
+  println(lib.encode(Nested {{ row: Row {{ id: 12 }}, more: None }}))
+  println(lib.encode([(Row {{ id: 13 }}, Pick.One(Row {{ id: 14 }}))]))
+  let held = lib.Holder {{ value: Row {{ id: 15 }} }}
+  println(held.value.id)
+}}"#
+        );
+        assert_eq!(
+            run_codec_user(&user).unwrap(),
+            "1\nOk(\"{\\\"id\\\":2}\")\n3\n4\n5\n6\n[7]\n8\n9\n10\n11\nOk(\"{\\\"more\\\":null,\\\"row\\\":{\\\"id\\\":12}}\")\nOk(\"[[{\\\"id\\\":13},{\\\"One\\\":[{\\\"id\\\":14}]}]]\")\n15\n",
+            "{row}"
+        );
+    }
+}
+
+// #1099: a generic conversion is no way around the privacy that a direct
+// conversion keeps. The diagnostic is at the code that names the type.
+#[test]
+fn codec_bounds_reject_private_fields_of_other_modules() {
+    let failure = |body: &str| -> (Diagnostic, String) {
+        let user = format!(
+            "import lib\nimport hop\nimport other\nstruct Mine {{ inner: other.Hidden }}\nfn forward[T: Codec](s: String) -> Bool {{ lib.parse[T](s).is_ok() }}\npub async fn start() effects {{ Console, Async }} {{ {body} }}"
+        );
+        let d = run_codec_user(&user).expect_err(body);
+        let at = user[d.span.start..d.span.end].to_owned();
+        (d, at)
+    };
+    for body in [
+        "let r: Result[other.Hidden, String] = Json.decode(\"{}\")\nprintln(r.is_ok())",
+        "println(Json.encode(other.hidden()).is_ok())",
+        "println(Yaml.encode([other.hidden()]).is_ok())",
+        "let r: Result[lib.Page[Int], String] = Json.decode(\"{}\")\nprintln(r.is_ok())",
+    ] {
+        assert_eq!(failure(body).0.code, "SHK-N004", "{body}");
+    }
+    for (body, at, field) in [
+        (
+            "println(lib.parse[other.Hidden](\"{}\").is_ok())",
+            "lib.parse",
+            "secret",
+        ),
+        (
+            "println(lib.encode(other.hidden()).is_ok())",
+            "lib.encode",
+            "secret",
+        ),
+        (
+            "println(lib.encode([Some(other.hidden())]).is_ok())",
+            "lib.encode",
+            "secret",
+        ),
+        (
+            "println(lib.encode((1, other.hidden())).is_ok())",
+            "lib.encode",
+            "secret",
+        ),
+        (
+            "println(lib.encode(Mine { inner: other.hidden() }).is_ok())",
+            "lib.encode",
+            "secret",
+        ),
+        (
+            "println(lib.parse[other.Outer](\"{}\").is_ok())",
+            "lib.parse",
+            "secret",
+        ),
+        (
+            "println(lib.parse[other.Choice](\"{}\").is_ok())",
+            "lib.parse",
+            "secret",
+        ),
+        (
+            "println(hop.page[other.Hidden](\"{}\").is_ok())",
+            "hop.page",
+            "secret",
+        ),
+        (
+            "println(forward[other.Hidden](\"{}\"))",
+            "forward",
+            "secret",
+        ),
+        ("println(lib.count(other.hidden()))", "lib.count", "secret"),
+        (
+            "println(lib.parse[lib.Page[Int]](\"{}\").is_ok())",
+            "lib.parse",
+            "items",
+        ),
+        (
+            "println([\"{}\"].iter().map(fn(s: String) { lib.parse[other.Hidden](s).is_ok() }).collect())",
+            "lib.parse",
+            "secret",
+        ),
+        (
+            "let f: fn(String) -> Result[other.Hidden, String] = lib.parse\nprintln(f(\"{}\").is_ok())",
+            "lib.parse",
+            "secret",
+        ),
+        (
+            "let r: Result[other.Hidden, String] = await lib.later(\"{}\")\nprintln(r.is_ok())",
+            "lib.later",
+            "secret",
+        ),
+        (
+            "let h = lib.Holder { value: other.hidden() }\nprintln(1)",
+            "lib.Holder",
+            "secret",
+        ),
+    ] {
+        let (d, found) = failure(body);
+        assert_eq!(
+            (d.code, found.as_str()),
+            ("SHK-T007", at),
+            "{body}: {}",
+            d.message
+        );
+        assert!(
+            d.message.contains("does not implement Codec here")
+                && d.message.contains(&format!("field '{field}' is private")),
+            "{body}: {}",
+            d.message
+        );
+    }
+    // A generic function that is never called answers for the types it names.
+    let uncalled = "import lib\nimport other\npub fn f[T: Codec](s: String) -> Result[(T, other.Hidden), String] { lib.parse(s) }\npub async fn start() effects { Async } {}";
+    let d = run_codec_user(uncalled).unwrap_err();
+    assert_eq!(d.code, "SHK-T007", "{}", d.message);
+    assert!(d.message.contains("'secret'"), "{}", d.message);
+}
+
+// #1099: a `pub(pkg)` field is visible to the modules of its package only.
+#[test]
+fn codec_bounds_follow_package_visibility() {
+    let run = |own: bool| {
+        // The entry (package 0) imports `lib` of package 1 and names a record
+        // whose field is `pub(pkg)` in its own package or in package 1.
+        let source = "import dep\nimport rows\nfn main() { assert dep.parse[rows.Row](\"{\\\"id\\\":1}\").is_ok() }";
+        let program = load_package(
+            source,
+            |_, path| (usize::from(path == "dep" || !own), path.into()),
+            |_, path, _| {
+                Ok(match path {
+                    "dep" => CODEC_LIB,
+                    _ => "pub struct Row { pub(pkg) id: Int }",
+                }
+                .into())
+            },
+        )
+        .unwrap();
+        check(&program)?.run(&mut vec![])
+    };
+    run(true).unwrap();
+    let d = run(false).unwrap_err();
+    assert_eq!(d.code, "SHK-T007");
+    assert!(d.message.contains("field 'id' is private"), "{}", d.message);
+}
+
+// #1099: an implementation with a `Codec` bound of its own converts the
+// arguments of its type, so a witness that selects it names them as well.
+#[test]
+fn codec_bounds_of_implementations_keep_field_privacy() {
+    let lib = r#"
+pub struct Wrap[T] { pub v: Option[T] }
+impl[T: Codec] Default for Wrap[T] {
+  fn default() -> Wrap[T] {
+    let r: Result[T, String] = Json.decode("{\"secret\":7}")
+    Wrap { v: r.ok() }
+  }
+}
+impl[T: Codec] From[String] for Wrap[T] {
+  fn from(s: String) -> Wrap[T] {
+    let r: Result[T, String] = Json.decode(s)
+    Wrap { v: r.ok() }
+  }
+}
+pub struct Tag[T] { pub v: Option[T] }
+impl[T] Default for Tag[T] { fn default() -> Tag[T] { Tag { v: None } } }
+impl[T: Codec] Display for Tag[T] { fn to_string(self: Self) -> String { "tag" } }
+pub fn make[T: Default]() -> T { T.default() }
+pub fn hop[T: Default]() -> T { make[T]() }
+pub fn conv[T: From[String]](s: String) -> T { T.from(s) }
+"#;
+    let run = |ty: &str, body: &str| {
+        let user = format!(
+            "import lib\nimport other\nstruct Mine {{ secret: Int }}\npub fn some() -> Bool {{\n  let w: {ty} = {body}\n  w.v.is_some()\n}}"
+        );
+        let program = load(
+            "import user\nfn main() effects { Console } { println(user.some()) }",
+            |path, _| {
+                Ok(match path {
+                    "user" => user.clone(),
+                    "lib" => lib.into(),
+                    _ => CODEC_OTHER.into(),
+                })
+            },
+        )
+        .unwrap();
+        let mut output = vec![];
+        check(&program)?.run(&mut output)?;
+        Ok::<_, Diagnostic>(String::from_utf8(output).unwrap())
+    };
+    for body in [
+        "lib.Wrap.default()",
+        "lib.make()",
+        "lib.hop()",
+        "lib.conv(\"{\\\"secret\\\":7}\")",
+        "\"{\\\"secret\\\":7}\".into()",
+    ] {
+        assert_eq!(run("lib.Wrap[Mine]", body).unwrap(), "true\n", "{body}");
+        let d = run("lib.Wrap[other.Hidden]", body).unwrap_err();
+        assert_eq!(d.code, "SHK-T007", "{body}: {}", d.message);
+        assert!(d.message.contains("'secret' is private"), "{}", d.message);
+    }
+    // The bound of an implementation that the witness does not select.
+    assert_eq!(
+        run("lib.Tag[other.Hidden]", "lib.make()").unwrap(),
+        "false\n"
+    );
+}
+
+/// `W[T]` converts `T` by default, and `B[T]` builds its field by default.
+const CODEC_CHAIN: &str = r#"
+struct W[T] { v: T }
+impl[T: Codec] Default for W[T] {
+  fn default() -> W[T] {
+    let r: Result[T, String] = Json.decode("{\"secret\":7}")
+    W { v: r.unwrap() }
+  }
+}
+struct B[T] { v: T }
+impl[T: Default] From[Int] for B[T] {
+  fn from(_: Int) -> B[T] { B { v: T.default() } }
+}
+trait Build { fn build() -> Self }
+struct C[T] { v: T }
+impl[T: Default] Build for C[T] {
+  fn build() -> C[T] { C { v: T.default() } }
+}
+struct D[T] { v: T }
+impl[T: Build] Default for D[T] {
+  fn default() -> D[T] { D { v: T.build() } }
+}
+fn build[T: Build]() -> T { T.build() }
+fn from_int[T: From[Int]]() -> T { T.from(0) }
+fn make[T: Default]() -> T { T.default() }
+struct Mine { secret: Int }
+"#;
+
+/// Run `body` with `CODEC_CHAIN`, both as the entry and as an imported
+/// module, which must agree.
+fn run_codec_chain(items: &str, body: &str) -> Fallible<String> {
+    let run = |entry: bool| {
+        let source = format!(
+            "import other\n{CODEC_CHAIN}{items}\n{}fn {}() effects {{ Console }} {{\n{body}\n}}",
+            if entry { "" } else { "pub " },
+            if entry { "main" } else { "start" }
+        );
+        let program = load(
+            if entry {
+                &source
+            } else {
+                "import user\nfn main() effects { Console } { user.start() }"
+            },
+            |path, _| {
+                Ok(match path {
+                    "user" => source.clone(),
+                    _ => format!("{CODEC_OTHER}pub fn read(h: Hidden) -> Int {{ h.secret }}\n"),
+                })
+            },
+        )?;
+        let mut output = vec![];
+        check(&program)?.run(&mut output)?;
+        Ok::<_, Diagnostic>(String::from_utf8(output).unwrap())
+    };
+    let (entry, module) = (run(true), run(false));
+    match (&entry, &module) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "{body}"),
+        (Err(a), Err(b)) => assert_eq!((a.code, &a.message), (b.code, &b.message), "{body}"),
+        _ => panic!("{body}: {entry:?} but {module:?}"),
+    }
+    entry
+}
+
+fn assert_hidden_codec(result: Fallible<String>, context: &str) {
+    let d = result.expect_err(context);
+    assert_eq!(d.code, "SHK-T007", "{context}: {}", d.message);
+    assert_eq!(
+        d.message,
+        "other.Hidden does not implement Codec here: field 'secret' is private (ADR 0204)",
+        "{context}"
+    );
+}
+
+// #1099: a bound reaches `Codec` through the bounds of each implementation
+// it selects, not through its own name in every type argument.
+#[test]
+fn codec_bounds_follow_the_bounds_of_selected_implementations() {
+    for (ty, value, path) in [
+        ("B[W[X]]", "from_int()", "b.v.v"),
+        ("C[W[X]]", "build()", "b.v.v"),
+        ("D[C[W[X]]]", "make()", "b.v.v.v"),
+        ("B[D[C[W[X]]]]", "from_int()", "b.v.v.v.v"),
+        ("B[W[X]]", "B.from(0)", "b.v.v"),
+        ("B[W[X]]", "0.into()", "b.v.v"),
+        ("D[C[W[X]]]", "D.default()", "b.v.v.v"),
+    ] {
+        let body = |x: &str, read: String| {
+            format!("let b: {} = {value}\nprintln({read})", ty.replace('X', x))
+        };
+        assert_eq!(
+            run_codec_chain("", &body("Mine", format!("{path}.secret"))).unwrap(),
+            "7\n",
+            "{ty} {value}"
+        );
+        assert_hidden_codec(
+            run_codec_chain("", &body("other.Hidden", format!("other.read({path})"))),
+            &format!("{ty} {value}"),
+        );
+    }
+    // A tuple builds the default of each element.
+    for value in ["make()", "Err(1).unwrap_or_default()"] {
+        let body = format!("let t: (Int, W[other.Hidden]) = {value}\nprintln(t.0)");
+        assert_hidden_codec(run_codec_chain("", &body), &body);
+    }
+}
+
+// The defaults of `Option`, `Array`, `Map` and `Set` build no element.
+#[test]
+fn codec_bounds_skip_elements_that_no_implementation_builds() {
+    for (ty, empty) in [
+        ("Option[W[other.Hidden]]", "x.is_none()"),
+        ("Array[W[other.Hidden]]", "x.is_empty()"),
+        ("Map[String, W[other.Hidden]]", "x.is_empty()"),
+        ("(Int, Option[W[other.Hidden]])", "x.1.is_none()"),
+        ("B[Option[W[other.Hidden]]]", "x.v.is_none()"),
+    ] {
+        let make = if ty.starts_with('B') {
+            "from_int"
+        } else {
+            "make"
+        };
+        let body = format!("let x: {ty} = {make}()\nprintln({empty})");
+        assert_eq!(run_codec_chain("", &body).unwrap(), "true\n", "{ty}");
+    }
+}
+
+// An update keeps the type of its base, so it names no type.
+#[test]
+fn codec_bounds_of_records_hold_for_updates() {
+    let holder = r#"struct Holder[T: Codec] {
+  @serde(skip) v: Option[T],
+  count: Int
+}
+fn bump(x: Holder[other.Hidden]) -> Holder[other.Hidden] {
+  Holder { count: 1, ..x }
+}"#;
+    assert_eq!(
+        run_codec_chain(
+            holder,
+            "let r: Result[Holder[other.Hidden], String] = Json.decode(\"{\\\"count\\\":0}\")\nprintln(bump(r.unwrap()).count)"
+        )
+        .unwrap(),
+        "1\n"
+    );
+    // A literal names it.
+    assert_hidden_codec(
+        run_codec_chain(
+            holder,
+            "let h: Holder[other.Hidden] = Holder { v: None, count: 1 }\nprintln(h.count)",
+        ),
+        "literal",
+    );
+}
+
+// Decoding builds the default of a skipped or missing field on its own.
+#[test]
+fn codec_bounds_reach_the_serde_defaults_of_fields() {
+    for attribute in ["@serde(skip)", "@serde(skip, default)"] {
+        let plain = |x: &str| format!("struct S {{ {attribute} w: W[{x}], n: Int }}");
+        let generic = format!("struct S[T] {{ {attribute} w: W[T], n: Int }}");
+        // The shapes of the program do not include types that only such a
+        // default converts, so `make` asks for this one.
+        let decode = |ty: &str, read: &str| {
+            format!(
+                "let own: W[Mine] = make()\nlet r: Result[{ty}, String] = Json.decode(\"{{\\\"n\\\":1}}\")\nprintln({read})"
+            )
+        };
+        assert_eq!(
+            run_codec_chain(&plain("Mine"), &decode("S", "r.unwrap().w.v.secret")).unwrap(),
+            "7\n",
+            "{attribute}"
+        );
+        assert_eq!(
+            run_codec_chain(&generic, &decode("S[Mine]", "r.unwrap().w.v.secret")).unwrap(),
+            "7\n",
+            "{attribute}"
+        );
+        let read = "other.read(r.unwrap().w.v)";
+        assert_hidden_codec(
+            run_codec_chain(&plain("other.Hidden"), &decode("S", read)),
+            attribute,
+        );
+        assert_hidden_codec(
+            run_codec_chain(&generic, &decode("S[other.Hidden]", read)),
+            attribute,
+        );
+    }
 }

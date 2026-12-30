@@ -374,7 +374,7 @@ pub(crate) fn builtin<M: Operations>(
 
 /// A type descriptor of the checker: `Int`, `Array[Int]`, `@tuple[A,B]`
 /// or a nominal type with its arguments.
-fn parse_descriptor(desc: &str) -> (&str, Vec<&str>) {
+pub(crate) fn parse_descriptor(desc: &str) -> (&str, Vec<&str>) {
     let Some(open) = desc.find('[') else {
         return (desc, vec![]);
     };

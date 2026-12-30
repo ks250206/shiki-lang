@@ -1318,6 +1318,9 @@ impl Checked<'_> {
     /// Compile-time verification of default field values on guarded structs
     /// with `invariant` clauses (ADR 0111).
     pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
+        // The first pass over the elaborated program outside the frozen
+        // checker (ADR 0310), and before anything of it runs.
+        self.verify_codec_privacy()?;
         for s in &self.program.structs {
             // A refined newtype (`newtype N = Int where ...`) checks its
             // predicate in the same `@try_from` constructor (#246).
