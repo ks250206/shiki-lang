@@ -5,9 +5,17 @@ description: 利用できる範囲と検査コード、仕様書の計画を同�
 
 import Support from '../../../Support.astro'
 
-現在のマイルストーンは `0.14.1` です。ADR 0317 で SemVer 0.x に移行し、`0.11.0`（配布・LSP・VS Code・キャッシュ）、`0.12.0`（Native/Wasm 最適化・Runtime ABI v4）、`0.13.0`（WasmGC/WASI 高速化・BigInt 連携・Native 静的借用 RC 除去・`Array[Struct]` ループ特殊化・Stage 2 Core 運用ゲート）、`0.14.0`（全ターゲット標準ライブラリの信頼性・実用性完成、Wasm マトリクス必須 57/57 件・`Soa[T]` 共通 Core・WASI 0.2 TCP/HTTPS/ストリーミング・Native/Wasm 性能予算ゲート）まで完了しています。
+現在のマイルストーンは `0.14.2` です。ADR 0317 で SemVer 0.x に移行し、`0.11.0`（配布・LSP・VS Code・キャッシュ）、`0.12.0`（Native/Wasm 最適化・Runtime ABI v4）、`0.13.0`（WasmGC/WASI 高速化・BigInt 連携・Native 静的借用 RC 除去・`Array[Struct]` ループ特殊化・Stage 2 Core 運用ゲート）、`0.14.0`（全ターゲット標準ライブラリの信頼性・実用性完成、Wasm マトリクス必須 57/57 件・`Soa[T]` 共通 Core・WASI 0.2 TCP/HTTPS/ストリーミング・Native/Wasm 性能予算ゲート）まで完了しています。
 
 0.14.1 では 108 件の課題に対応し、標準ライブラリ・コンパイラ・ランタイムの性能を改善してターゲット間の動作の差を縮小しました。また、`std.xml.ParseOptions` を追加し、脆弱性対策として `wasmi` を 0.47.2 に更新しました。Native では、ループ内で構築する `EnumSet` をビットマスクのまま扱い、ループ外に持ち出す時点で木構造に変換することで高速化しました。
+
+0.14.2 では 57 件の課題に対応しました。
+
+- **科学計算とデータ形式**: JavaScript で zstd、`std.pde`、`std.zarr`・`std.netcdf`・`std.tiff`・`std.safetensors`・`std.image` を、JavaScript と WasmGC で `std.hdf5` と疎行列の直接解法を使えるようにしました（[ADR 0468](https://github.com/ks250206/shiki-lang/blob/main/specification/0468-shared-javascript-host-kernels.md)）。`std.image` は WebP と GIF の読み書き、AVIF の検査に対応しました（[ADR 0467](https://github.com/ks250206/shiki-lang/blob/main/specification/0467-image-format-codecs.md)）。
+- **言語**: 後置の `.await` をどの式にも書けるようにし、入れ子の前置 `await` を知らせる `SHK-W013` を追加しました（[ADR 0469](https://github.com/ks250206/shiki-lang/blob/main/specification/0469-postfix-await-expressions.md)）。トレイトは `trait Handler[effect e]` のようにエフェクトパラメータを取れます（[ADR 0470](https://github.com/ks250206/shiki-lang/blob/main/specification/0470-trait-effect-parameters.md)）。`effects { | e }` を持つメソッドは Native・Wasm・WasmGC でもビルドできます。
+- **性能**: 実行ファイルのハッシュを記憶して起動を速くし、`shiki check` は変更のないパッケージの検査結果を再利用します。SQLite の `Db.query`・`Db.execute` は接続と準備済みの文を使い回します。
+- **診断**: 結果を捨てた `Task.sleep` を `SHK-W012` で警告し、`await` と `?` の優先順位や再エクスポートした列挙型の候補の案内を改善しました。
+- **その他**: 材料科学パッケージの案内を `matlib` から新しい名前の `zairyo` に更新し、脆弱性対策として VS Code 拡張の `minimatch` を 11.0.31 に更新しました。
 
 `shiki doctor` と日英の README で使っている対応表です。機能名から検査コードや仕様書を開けます。
 
