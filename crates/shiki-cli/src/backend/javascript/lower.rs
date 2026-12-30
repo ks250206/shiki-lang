@@ -401,6 +401,15 @@ fn generate_mode(
             "compressOp(",
             super::strip_esm_export(include_str!("compress.mjs")),
         ),
+        (
+            "parquetOp(",
+            super::strip_esm_export(include_str!("compress.mjs")),
+        ),
+        (
+            "parquetOp(",
+            super::strip_esm_export(include_str!("../wasmgc/science.mjs")),
+        ),
+        ("parquetOp(", include_str!("parquet.mjs")),
     ] {
         if lower.module.code.contains(call) && !lower.module.code.contains(file) {
             lower.module.code.push_str(file);
@@ -4045,6 +4054,9 @@ impl Lower<'_> {
                         | "Regex.segments"
                         | "Regex.split" => {
                             format!("regexOp({}, [{a}], {pos})", quote(name))
+                        }
+                        "SciFormat.parquet_decode" | "SciFormat.parquet_encode" => {
+                            format!("parquetOp({}, [{a}], {pos})", quote(name))
                         }
                         "Linear.solve"
                         | "Linear.least_squares"

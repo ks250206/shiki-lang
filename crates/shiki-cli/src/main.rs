@@ -123,10 +123,11 @@ impl Project {
 
     /// A directory without shiki.toml: `check`, `prove` and `test` cover
     /// every `.shiki` file below it, each imported as a module named by its
-    /// path from the directory (`tests/account/deposit.shiki` is
-    /// `account.deposit`).
+    /// path from the module root (`tests/account/deposit.shiki` is
+    /// `account.deposit` when the root is `tests/`).
     #[cfg(not(target_family = "wasm"))]
-    fn directory(dir: &Path, cmd: &str) -> Result<Self, package::Error> {
+    fn directory(mut self, cmd: &str) -> Result<Self, package::Error> {
+        let dir = &self.entry;
         let error = |file: &Path, message: &str| package::Error {
             file: file.to_owned(),
             message: message.to_owned(),
@@ -136,14 +137,27 @@ impl Project {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
         }
         let mut source = String::new();
+        let entry = &mut self.packages[0];
+        if self.loose {
+            entry.src.clone_from(dir);
+        }
+        // A selected module can itself be named after the package or a
+        // dependency. Qualify generated imports through a free local alias.
+        let prefix = if entry.deps.is_empty() {
+            String::new()
+        } else {
+            let alias = package::tests_mount(&entry.src, &entry.deps);
+            entry.deps.insert(alias.clone(), 0);
+            format!("{alias}.")
+        };
         for (i, file) in package::shiki_files(dir).iter().enumerate() {
-            let Some(module) = package::module_name(dir, file) else {
+            let Some(module) = package::module_name(&entry.src, file) else {
                 return Err(error(
                     file,
                     "the file name is not a module name; rename it or pass the file",
                 ));
             };
-            source.push_str(&format!("import {module} as module{i}\n"));
+            source.push_str(&format!("import {prefix}{module} as module{i}\n"));
         }
         if source.is_empty() {
             return Err(error(
@@ -151,11 +165,10 @@ impl Project {
                 "directory has no shiki.toml and no .shiki files",
             ));
         }
-        let mut project = Self::file(&dir.join("(directory)").display().to_string());
-        project.packages[0].src = dir.to_owned();
-        project.source = Some(source);
-        project.loose = false;
-        Ok(project)
+        self.entry.push("(directory)");
+        self.source = Some(source);
+        self.loose = false;
+        Ok(self)
     }
     /// The files that `shiki test --watch` polls after a run, each with the
     /// text the run read from it. A source of a locked dependency comes from
@@ -1366,6 +1379,20 @@ fn command() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // An explicit manifest selects the entire package, including tests/.
+    #[cfg(not(target_family = "wasm"))]
+    if let [cmd, path] = positional.as_mut_slice()
+        && cmd == "test"
+        && Path::new(path).ends_with("shiki.toml")
+        && Path::new(path).is_file()
+    {
+        *path = Path::new(path)
+            .parent()
+            .and_then(Path::to_str)
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or(".")
+            .to_owned();
+    }
     let args = positional.iter().map(String::as_str).collect::<Vec<_>>();
     #[cfg(not(target_family = "wasm"))]
     {
@@ -1706,57 +1733,55 @@ fn command() -> ExitCode {
             };
         }
     }
+    if rest.len() > 1 || rest.first().is_some_and(|arg| arg.starts_with('-')) {
+        return usage();
+    }
+    #[cfg(target_family = "wasm")]
     let project = match rest {
-        #[cfg(not(target_family = "wasm"))]
-        [file] if !file.starts_with('-') && !Path::new(file).is_dir() => {
-            match open_file(file, &opts, cmd) {
-                Ok(project) => project,
-                Err(e) => {
-                    let path = Path::new(file);
-                    cleanup_failed_wasm(Some(path), frontend::owning_package_dir(path).as_deref());
-                    return package_error(e, json);
-                }
-            }
-        }
-        #[cfg(target_family = "wasm")]
-        [file] if !file.starts_with('-') && !Path::new(file).is_dir() => Project::file(file),
-        #[cfg(not(target_family = "wasm"))]
-        [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
-            match open_project(rest.first().copied(), &opts, cmd) {
-                Ok(project) => project,
-                Err(e) => {
-                    cleanup_failed_wasm(rest.first().map(Path::new), None);
-                    return package_error(e, json);
-                }
-            }
-        }
+        [file] if !Path::new(file).is_dir() => Project::file(file),
         _ => return usage(),
     };
+    #[cfg(not(target_family = "wasm"))]
+    let scope = match rest {
+        [path] if *cmd == "test" => frontend::test_package(Path::new(path)),
+        _ => None,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let open = || match (&scope, rest) {
+        (Some((root, path)), _) => open_test_path(root, path, &opts),
+        (_, [file]) if !Path::new(file).is_dir() => open_file(file, &opts, cmd),
+        _ => open_project(rest.first().copied(), &opts, cmd),
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let project = match open() {
+        Ok(project) => project,
+        Err(e) => {
+            let path = rest.first().map(Path::new);
+            let root = path
+                .filter(|p| !p.is_dir())
+                .and_then(frontend::owning_package_dir);
+            cleanup_failed_wasm(path, root.as_deref());
+            return package_error(e, json);
+        }
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if let Some((_, path)) = &scope {
+        tests.scope = Some(path.clone());
+    }
     #[cfg(not(target_family = "wasm"))]
     if tests.watch {
         if let Some(code) = guard_watch_project(cmd, &project, json) {
             return code;
         }
-        let single = matches!(rest, [file] if !file.starts_with('-') && !Path::new(file).is_dir());
         drop(project);
         return testing::watch(json, || {
             // Resolve the project for every run: locked local dependencies
             // are read into memory when the project is resolved.
-            let project = if single {
-                match open_file(rest[0], &opts, cmd) {
-                    Ok(project) => project,
-                    Err(e) => {
-                        let _ = package_error(e, json);
-                        return vec![];
-                    }
-                }
-            } else {
-                match open_project(rest.first().copied(), &opts, cmd) {
-                    Ok(project) => project,
-                    Err(e) => {
-                        let _ = package_error(e, json);
-                        return vec![];
-                    }
+            let project = match open() {
+                Ok(project) => project,
+                Err(e) => {
+                    let _ = package_error(e, json);
+                    return vec![];
                 }
             };
             package::emit_warnings(&project.warnings, json);
@@ -1796,7 +1821,7 @@ fn command() -> ExitCode {
             let loose_dir = rest.first().is_some_and(|dir| {
                 Path::new(dir).is_dir() && !Path::new(dir).join("shiki.toml").is_file()
             });
-            project.watched(&sources, !project.loose && !loose_dir)
+            project.watched(&sources, scope.is_some() || !project.loose && !loose_dir)
         });
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2699,6 +2724,47 @@ fn owning_package(file: &Path) -> Option<String> {
     )
 }
 
+/// Resolve the package graph without loading unrelated source or test files.
+/// Outside src/, the selected tests are the entry package and the real
+/// package is a dependency, just as for package-wide integration tests.
+#[cfg(not(target_family = "wasm"))]
+fn open_test_path(
+    root: &Path,
+    path: &Path,
+    options: &package::Options,
+) -> Result<Project, package::Error> {
+    let mut project = resolve_or_standalone(root, path, options, "test")?;
+    if project.loose {
+        return Ok(project);
+    }
+    let src = &project.packages[0].src;
+    let base = if path.starts_with(src) {
+        src.clone()
+    } else if path.starts_with(root.join("tests")) {
+        root.join("tests")
+    } else if path.is_dir() {
+        path.to_owned()
+    } else {
+        path.parent().unwrap_or(root).to_owned()
+    };
+    // Inside src/ a module named after the package is still a sibling.
+    if base != *src {
+        let mut tests = project.packages[0].clone();
+        tests.src = base;
+        let package = std::mem::replace(&mut project.packages[0], tests);
+        project.packages.push(package);
+        if let Some(name) = package::manifest_name(root) {
+            let id = project.packages.len() - 1;
+            project.packages[0].deps.insert(name.replace('-', "_"), id);
+        }
+    }
+    if path.is_dir() {
+        project.directory("test")
+    } else {
+        Ok(project)
+    }
+}
+
 /// Open a single file argument, auto-detecting an enclosing package manifest
 /// (`shiki.toml`) when the file lives under its `src/` directory (#281).
 /// If manifest resolution fails for a standalone file with no imports, fall
@@ -2708,26 +2774,32 @@ fn owning_package(file: &Path) -> Option<String> {
 fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Project, package::Error> {
     let path = Path::new(file);
     if let Some(root) = frontend::owning_package_dir(path) {
-        match package::resolve_file(&root, path, options, cmd) {
-            Ok(project) => return Ok(project),
-            Err(err) => {
-                if err.mandatory {
-                    return Err(err);
-                }
-                let standalone = fs::read_to_string(path).ok().is_some_and(|src| {
-                    shiki_syntax::lex(&src).is_ok_and(|tokens| {
-                        !tokens.iter().any(|t| {
-                            t.kind == shiki_syntax::Kind::Ident && t.text(&src) == "import"
-                        })
-                    })
-                });
-                if !standalone {
-                    return Err(err);
-                }
-            }
-        }
+        return resolve_or_standalone(&root, path, options, cmd);
     }
     Ok(Project::file(file))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn resolve_or_standalone(
+    root: &Path,
+    path: &Path,
+    options: &package::Options,
+    cmd: &str,
+) -> Result<Project, package::Error> {
+    package::resolve_file(root, path, options, cmd).or_else(|err| {
+        if !err.mandatory
+            && path.is_file()
+            && let Ok(src) = fs::read_to_string(path)
+            && let Ok(tokens) = shiki_syntax::lex(&src)
+            && !tokens
+                .iter()
+                .any(|t| t.kind == shiki_syntax::Kind::Ident && t.text(&src) == "import")
+        {
+            Ok(Project::file(&path.to_string_lossy()))
+        } else {
+            Err(err)
+        }
+    })
 }
 
 /// A temporary file in `dir` that atomically replaces a build output. It
@@ -2784,11 +2856,11 @@ fn open_project(
     options: &package::Options,
     cmd: &str,
 ) -> Result<Project, package::Error> {
-    if let Some(dir) = path.map(Path::new)
-        && dir.is_dir()
-        && !dir.join("shiki.toml").is_file()
+    if let Some(dir) = path
+        && Path::new(dir).is_dir()
+        && !Path::new(dir).join("shiki.toml").is_file()
     {
-        return Project::directory(dir, cmd);
+        return Project::file(dir).directory(cmd);
     }
     let mut project = package::resolve(path.map(Path::new), options, cmd)?;
     // check and test cover every module under src/, also those that no
@@ -3437,7 +3509,7 @@ fn load_snapshot(
         ));
         let mut snapshot = report
             .as_ref()
-            .is_some_and(|r| r.wasi || r.native)
+            .is_some_and(|r| r.wasi || r.wasm || r.native)
             .then(|| shiki_interpreter::simd::Snapshot::new(&sources[..file]));
         if let Some(kernels) = shiki_interpreter::simd::normalize_for_emitter(
             &mut program,
@@ -3803,6 +3875,11 @@ fn execute(
                     )))
     };
     #[cfg(not(target_family = "wasm"))]
+    let wasm_simd = diagnostics
+        .simd_sources
+        .as_deref()
+        .filter(|_| diagnostics.wasm || diagnostics.wasi);
+    #[cfg(not(target_family = "wasm"))]
     if matches!(cmd, "run" | "build") && target == Some("wasm-gc") {
         let packed_lanes = sources.iter().any(|(p, _)| p == "<complex>")
             || checked.typed_spans().any(|(_, t)| {
@@ -3822,8 +3899,13 @@ fn execute(
                         )
                 )
             });
-        let numeric =
-            has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
+        // SIMD is already lowered in the seed AST. If Core rejects a
+        // sibling feature, the package emitter needs those same kernels.
+        let files = wasm_simd.unwrap_or(&diagnostics.original);
+        let numeric = wasm_simd.is_some()
+            || has_numeric_imports()
+            || packed_lanes
+            || backend::differentiates(&diagnostics.original);
         // Preserve the seed scheduler when it can handle the program. The
         // direct Shiki emitter also supports clocks, entropy and normalization.
         let async_main = program
@@ -3835,21 +3917,18 @@ fn execute(
         }) || diagnostics.modules.iter().any(|m| m == "std.text");
         // Another emitter would only hide a compiler bug in this one.
         let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
-        let mut bytes = if packed_lanes
+        let (mut bytes, direct) = if packed_lanes
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
         {
-            match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
-                Ok(bytes) => {
-                    pipeline::enter_direct(cmd, "wasm-gc");
-                    bytes
-                }
+            match backend::numeric_wasmgc(files, &diagnostics.modules) {
+                Ok(bytes) => (bytes, true),
                 Err(e) if backend::terminal(&e) => {
                     pipeline::unsupported(cmd, "wasm-gc", &e);
                     return emitted(e);
                 }
                 Err(e) => match pipeline::try_wasmgc(cmd, &checked, false) {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => (bytes, false),
                     Err(second) => {
                         pipeline::unsupported_twice(cmd, "wasm-gc", &e, &second);
                         if bug(&second) {
@@ -3864,32 +3943,38 @@ fn execute(
             && pipeline::requested() != pipeline::Requested::Legacy
         {
             match pipeline::try_wasmgc(cmd, &checked, false) {
-                Ok(bytes) => bytes,
+                Ok(bytes) => (bytes, false),
                 Err(d) if bug(&d) => {
                     pipeline::unsupported(cmd, "wasm-gc", &d);
                     return Err(located(d));
                 }
-                Err(first) => {
-                    match backend::numeric_wasmgc(&diagnostics.original, &diagnostics.modules) {
-                        Ok(bytes) => {
-                            pipeline::enter_direct(cmd, "wasm-gc");
-                            bytes
-                        }
-                        Err(e) => {
-                            pipeline::unsupported_twice(cmd, "wasm-gc", &first, &e);
-                            return emitted(e);
-                        }
+                Err(first) => match backend::numeric_wasmgc(files, &diagnostics.modules) {
+                    Ok(bytes) => (bytes, true),
+                    Err(e) => {
+                        pipeline::unsupported_twice(cmd, "wasm-gc", &first, &e);
+                        return emitted(e);
                     }
-                }
+                },
             }
         } else {
-            pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?
+            (
+                pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?,
+                false,
+            )
         };
+        if direct {
+            pipeline::enter_direct(cmd, "wasm-gc");
+        }
         if async_main.is_some() {
             backend::wasmgc::mark_async(&mut bytes);
         }
         if cmd == "run" {
-            backend::wasmgc::run(&bytes, policy_file).map_err(located)?;
+            if let Err(d) = backend::wasmgc::run(&bytes, policy_file) {
+                if direct {
+                    return emitted(d);
+                }
+                return Err(located(d));
+            }
         } else {
             let dest = frontend::wasm_build_destination(
                 Some(&project.entry),
@@ -3925,7 +4010,7 @@ fn execute(
                 && numeric_methods::tensor_linear(&program, &checked)
             // Keep the seed's packed lowering where available. Host async
             // handlers use the task runner on a normal native run.
-            || target == Some("native")
+            || matches!(target, Some("native" | "jit"))
                 && diagnostics.simd_sources.is_some()
                 && (cmd == "build" || !program.functions.iter().any(|f| f.name.text == "main" && f.asynchronous))
                 && shiki_interpreter::ir::lower_checked_to_core(&checked).is_err()
@@ -3972,13 +4057,14 @@ fn execute(
     } else {
         (None, sources.as_slice())
     };
-    // The package can have files that `sources` does not: the provider form of
-    // a module and what that imports. No source text can show those.
+    // --package --core consumes the supplied origins. Its spans already
+    // index the written text, not the seed's copy with defaults stripped.
+    // Provider facades and generated kernels have no user source to show.
     #[cfg(not(target_family = "wasm"))]
     let packaged = |mut d: Diagnostic| {
         let place = |span: Span| {
             let (path, _) = core_sources.get(span.file)?;
-            let file = sources.iter().position(|(p, _)| p == path)?;
+            let file = diagnostics.original.iter().position(|(p, _)| p == path)?;
             Some(Span { file, ..span })
         };
         d.span = place(d.span).unwrap_or_default();
@@ -3991,7 +4077,7 @@ fn execute(
                 None => false,
             });
         }
-        located(d)
+        report_project_diagnostic(project, &diagnostics.original, located(d), json)
     };
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
@@ -4023,7 +4109,7 @@ fn execute(
                 return Ok(ExitCode::SUCCESS);
             }
             Err(d) if specialized.is_some() => {
-                return Ok(report_with_sources(sources, packaged(d), json));
+                return Ok(packaged(d));
             }
             Err(d) => return Ok(report_with_sources(sources, located(d), json)),
         };
@@ -4078,11 +4164,11 @@ fn execute(
             }
         }
         pipeline::timings(cmd, &timings);
-        result.map_err(|d| match specialized {
-            Some(_) => packaged(d),
-            None => located(d),
-        })?;
-        return Ok(ExitCode::SUCCESS);
+        return match result {
+            Ok(_) => Ok(ExitCode::SUCCESS),
+            Err(d) if specialized.is_some() => Ok(packaged(d)),
+            Err(d) => Err(located(d)),
+        };
     }
     // The interpreter's Core path (ADR 0263): lowered, verified and compiled
     // for the Phase 0 VM before anything runs, then run there alone. `auto`
@@ -4101,15 +4187,16 @@ fn execute(
                         .ok_or_else(|| {
                             Diagnostic::new("SHK-B001", Span::default(), "missing main function")
                         })?;
-                    vm.run_entry(
+                    return match vm.run_entry(
                         main,
                         verified.program().functions[main.0].signature.item.span,
-                    )
-                    .map_err(packaged)?;
-                    return Ok(ExitCode::SUCCESS);
+                    ) {
+                        Ok(_) => Ok(ExitCode::SUCCESS),
+                        Err(d) => Ok(packaged(d)),
+                    };
                 }
                 Ok(None) => {}
-                Err(d) => return Ok(report_with_sources(sources, packaged(d), json)),
+                Err(d) => return Ok(packaged(d)),
             }
         }
         match pipeline::interpreter(cmd, &checked, policy_file.is_some()) {
@@ -4319,9 +4406,7 @@ fn execute(
                 // The WASI emitter understands the original syntax. Seed-only
                 // rewrites such as Http.post -> Http.request would change its
                 // operation names and source spans.
-                if let Some(files) = &diagnostics.simd_sources
-                    && matches!(target, None | Some("wasm" | "wasip2"))
-                {
+                if let Some(files) = wasm_simd {
                     files
                 } else if package || export {
                     &diagnostics.original
@@ -4356,7 +4441,7 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         let result = match compile(
             target == Some("wasip2")
-                || diagnostics.wasi && diagnostics.simd_sources.is_some()
+                || wasm_simd.is_some()
                 || direct && sources.len() > 1
                 || matches!(target, Some("wasm") | None)
                     && backend::differentiates(&diagnostics.original),

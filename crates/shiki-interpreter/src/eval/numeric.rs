@@ -184,6 +184,7 @@ enum Op {
     MulF64(usize, usize, usize),
     DivF64(usize, usize, usize),
     RemF64(usize, usize, usize),
+    HypotF64(usize, usize, usize),
     MinF64(usize, usize, usize),
     MaxF64(usize, usize, usize),
     LtF64(usize, usize, usize),
@@ -1186,6 +1187,7 @@ fn execute_ops_from(
                     r.to_bits()
                 };
             }
+            HypotF64(d, x, y) => w[d] = crate::fmath::hypot(f(w[x]), f(w[y])).to_bits(),
             MinF64(d, x, y) => {
                 let (a, b) = (f(w[x]), f(w[y]));
                 w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
@@ -4845,6 +4847,11 @@ impl<'e> Compiler<'e> {
     }
     fn binary_method(&mut self, e: &'e Expr, x: Reg, y: Reg, n: &'e Name) -> Option<Reg> {
         match (x.ty, y.ty, n.text.as_str()) {
+            (Scalar(Float), Scalar(Float), "hypot") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::HypotF64(d.id, x.id, y.id));
+                Some(d)
+            }
             (Scalar(Float), Scalar(Float), "min") => {
                 let d = self.reg(Scalar(Float));
                 self.emit(Op::MinF64(d.id, x.id, y.id));
@@ -6952,6 +6959,32 @@ fn main() -> Result[Unit, String] {
             assert_eq!(TEMPLATES.with(Cell::get), templates, "{src}");
             assert_eq!(String::from_utf8(out).unwrap(), expected, "{src}");
         }
+    }
+
+    #[test]
+    fn packed_hypot_preserves_extremes_and_special_values() {
+        check_one_loop(
+            r#"
+fn main() effects { Console } {
+  let inf = 1.0 / 0.0
+  let nan = 0.0 / 0.0
+  let xs = [3.0, 1e308, 1e-308, -0.0, -0.0, inf, -inf, nan, inf, nan]
+  let ys = [4.0, 1e308, 1e-308, 0.0, -0.0, 1.0, 0.0, 2.0, nan, -inf]
+  let mut out: Array[F64] = []
+  for i in 0..<xs.len() {
+    // evaluator
+    out = out.push(xs[i].hypot(ys[i]))
+  }
+  assert out[0] == 5.0
+  assert (out[1] / 1e308 - 2.0.sqrt()).abs() < 1e-15
+  assert (out[2] / 1e-308 - 2.0.sqrt()).abs() < 1e-15
+  assert out[3].to_bits() == 0 && out[4].to_bits() == 0
+  assert out[5] == inf && out[6] == inf && out[7].is_nan()
+  assert out[8] == inf && out[9] == inf
+}
+"#,
+            "",
+        );
     }
 
     #[test]
