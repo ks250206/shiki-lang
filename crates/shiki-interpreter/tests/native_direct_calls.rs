@@ -1536,6 +1536,30 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn indirect_branching_comparators_borrow_both_rows() {
+    let (run, _) = differential(
+        r#"
+struct Row { key: Int, id: Int, name: String }
+fn make() -> fn(Row, Row) -> Int {
+  fn(a: Row, b: Row) {
+    if a.key < b.key { -1 } else if a.key > b.key { 1 } else { a.id - b.id }
+  }
+}
+fn main() effects { Console } {
+  let fs = [make(), make()]
+  let x = Row { key: 1, id: 2, name: "first" }
+  let y = Row { key: 1, id: 3, name: "second" }
+  let mut total = 0
+  for i in 0..<128 { total += fs[i & 1](x, y) }
+  println((total, x.name, y.name))
+}
+"#,
+    );
+    assert!(run.counts.frame_count < 10, "{:?}", run.counts);
+    assert!(run.counts.retain_count < 10, "{:?}", run.counts);
+}
+
+#[test]
 fn indirect_leaf_overflow_keeps_its_logical_frame() {
     let (run, _) = differential(
         r#"

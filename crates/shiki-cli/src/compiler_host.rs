@@ -829,7 +829,17 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 let (algorithms, _) = dense
                     .split_once("// ADR 0342. Shared byte prelude.")
                     .unwrap();
-                format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
+                // Stage 0 maps Bytes methods to bytes_* prelude functions.
+                // The provider exposes the methods directly and std.wire
+                // supplies the same verified bit reinterpretations.
+                let floats = shiki_interpreter::ir::prelude::FLOAT_BYTES
+                    .replace("pub fn bytes_", "pub fn ")
+                    .replace("intrinsic_f64_bits", "wire.to_word")
+                    .replace("intrinsic_f64_from_bits", "wire.from_word");
+                format!(
+                    "{}{algorithms}\n{floats}",
+                    include_str!("providers/bytes.shiki")
+                )
             })
         }
         "std.compress" => {
