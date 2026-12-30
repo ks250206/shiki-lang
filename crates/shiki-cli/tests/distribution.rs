@@ -171,9 +171,10 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     fs::write(app.join("src/main.shiki"),"import wrapper\nimport other\nfn main() effects { Console } { println(wrapper.f()+other.f()) }").unwrap();
     run(app, LOCK);
     assert_eq!(run(app, &["run", "--locked"]).stdout, b"40\n");
+    // The test in the dependency `numbers` is not one of this package (#1134).
     assert_eq!(
         run(app, &["test", "--offline"]).stderr,
-        b"1 test(s) passed\n"
+        b"no tests found; mark a function with @test\n"
     );
     let bom = json_out(run(app, &["sbom"]));
     assert_eq!(bom["components"].as_array().unwrap().len(), 3);

@@ -126,6 +126,7 @@ thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     static STAGE2_GRAPH_OPTIONS: std::cell::RefCell<(bool, Option<std::path::PathBuf>)> = const { std::cell::RefCell::new((false, None)) };
+    static GRAPH_PACKAGES: std::cell::RefCell<Vec<import_error::Package>> = const { std::cell::RefCell::new(Vec::new()) };
     static STAGE2_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -1447,7 +1448,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Cli.stdin" => vec![io::read_to_string(io::stdin())?],
         "Cli.stderr" => {
-            eprint!("{}", name_bundled(arg(0)?));
+            eprint!("{}", name_bundled(&import_error::explain(arg(0)?)));
             vec![]
         }
         "Cli.exit" => {
@@ -1834,9 +1835,16 @@ fn wants_json_args() -> bool {
     })
 }
 
+/// The package the compiler loaded last and its dependencies. Empty for a
+/// file outside any package.
+fn graph_packages() -> Vec<import_error::Package> {
+    GRAPH_PACKAGES.with_borrow(Clone::clone)
+}
+
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
 fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String>> {
+    GRAPH_PACKAGES.take();
     let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
     let (graph_offline, graph_registry) = stage2_graph_options();
     let mut options = crate::package::Options {
@@ -1891,6 +1899,18 @@ fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String
     } else {
         None
     };
+    GRAPH_PACKAGES.set(
+        project
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(id, p)| import_error::Package {
+                src: p.src.clone(),
+                own: id == 0 || tests.as_ref().is_some_and(|t| t.dir == p.src),
+                deps: p.deps.clone(),
+            })
+            .collect(),
+    );
     let mut rows = vec![
         project.entry.display().to_string(),
         "src:".into(),
@@ -1933,6 +1953,7 @@ fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String
 mod bindings;
 #[path = "builtin_args.rs"]
 mod builtin_args;
+mod import_error;
 #[path = "rewrite.rs"]
 #[allow(dead_code)]
 mod rewrite;

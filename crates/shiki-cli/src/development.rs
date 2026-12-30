@@ -27,6 +27,7 @@ struct Options {
     policy: Option<String>,
     filter: Option<String>,
     seed: Option<u64>,
+    deny_warnings: bool,
     workspace: bool,
     packages: Vec<String>,
     pkg_opts: package::Options,
@@ -87,6 +88,7 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                 o.arrays = true
             }
             "--fix" if cmd == "lint" && !o.fix => o.fix = true,
+            "--deny-warnings" if cmd == "lint" && !o.deny_warnings => o.deny_warnings = true,
             "--workspace" if matches!(cmd, "lint" | "doc") => o.workspace = true,
             "-p" | "--package" if matches!(cmd, "lint" | "doc") => {
                 let raw = args.next()?;
@@ -285,11 +287,19 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                     Err(e) if cmd == "lint" || e.mandatory => return package_error(e, opts.json),
                     Err(_) => vec![Project::file(path)],
                 }
+            } else if cmd == "lint"
+                && let Some(root) = tests_root(Path::new(path))
+            {
+                match open_tests_file(&root, path.into(), &opts.pkg_opts) {
+                    Ok(project) => vec![project],
+                    Err(e) => return package_error(e, opts.json),
+                }
             } else {
                 vec![Project::file(path)]
             }
         }
-        path if matches!(cmd.as_str(), "lint" | "doc") => match modules(path, &opts.pkg_opts) {
+        path if matches!(cmd.as_str(), "lint" | "doc") => match modules(&cmd, path, &opts.pkg_opts)
+        {
             Ok(projects) => projects,
             Err(e) => return package_error(e, opts.json),
         },
@@ -382,6 +392,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             Ok(true) => {}
             Ok(false) => status = ExitCode::FAILURE,
             Err(mut e) => {
+                project.explain_import(&mut e, &mut sources);
                 e.message = project.user_names(&e.message);
                 let (path, src) = &sources[e.span.file];
                 if !reported.first(path, &e) {
@@ -454,7 +465,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
             eprintln!("==> workspace {cmd}: {} ({})", member.name, member.rel_path);
         }
         let dir_str = member.dir.to_string_lossy().into_owned();
-        let projects = match modules(Some(&dir_str), &opts.pkg_opts) {
+        let projects = match modules(cmd, Some(&dir_str), &opts.pkg_opts) {
             Ok(projects) => projects,
             Err(e) => {
                 let err_msg = e.message.clone();
@@ -569,6 +580,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
                 Ok(true) => {}
                 Ok(false) => member_ok = false,
                 Err(mut e) => {
+                    project.explain_import(&mut e, &mut sources);
                     e.message = project.user_names(&e.message);
                     let (path, src) = &sources[e.span.file];
                     member_ok = false;
@@ -700,8 +712,50 @@ impl Reported {
     }
 }
 
-/// The projects of `lint` and `doc` for a directory argument.
+/// Whether an unsuppressed finding makes `lint` exit with 1. A formatting
+/// difference alone does not, unless `[lint]` or `--deny-warnings` says so:
+/// `shiki fmt --check` is the format gate (#1137).
+fn fails(code: &str, severity: Option<package::LintSeverity>, o: &Options) -> bool {
+    match severity {
+        Some(package::LintSeverity::Allow) => false,
+        Some(package::LintSeverity::Deny) => true,
+        Some(package::LintSeverity::Warn) => o.deny_warnings,
+        None => o.deny_warnings || code != "SHK-W002",
+    }
+}
+
+fn severity_name(severity: package::LintSeverity) -> &'static str {
+    match severity {
+        package::LintSeverity::Deny => "error",
+        package::LintSeverity::Warn | package::LintSeverity::Allow => "warning",
+    }
+}
+
+/// A project of one more file that shares the packages of `template`.
+fn sibling(template: &Project, packages: Vec<super::Package>, entry: PathBuf) -> Project {
+    Project {
+        entry,
+        packages,
+        source: None,
+        loose: false,
+        extra: vec![],
+        generated: Default::default(),
+        lint: template.lint.clone(),
+        warnings: template.warnings.clone(),
+    }
+}
+
+/// The package root whose `tests/` directory holds `file` (ADR 0131).
+#[cfg(not(target_family = "wasm"))]
+fn tests_root(file: &Path) -> Option<PathBuf> {
+    let (root, file) = frontend::test_package(file)?;
+    file.starts_with(root.join("tests")).then_some(root)
+}
+
+/// The projects of `lint` and `doc` for a directory argument. `lint` also
+/// covers the integration tests of a package; `doc` describes `src/` only.
 fn modules(
+    cmd: &str,
     path: Option<&str>,
     pkg_opts: &package::Options,
 ) -> Result<Vec<Project>, package::Error> {
@@ -729,16 +783,11 @@ fn modules(
                         &cache[&root]
                     }
                 };
-                projects.push(Project {
-                    entry: f,
-                    packages: template.packages.clone(),
-                    source: None,
-                    loose: false,
-                    extra: vec![],
-                    generated: Default::default(),
-                    lint: template.lint.clone(),
-                    warnings: template.warnings.clone(),
-                });
+                projects.push(sibling(template, template.packages.clone(), f));
+            } else if cmd == "lint"
+                && let Some(root) = tests_root(&f)
+            {
+                projects.push(open_tests_file(&root, f, pkg_opts)?);
             } else {
                 projects.push(Project::file(&f.display().to_string()));
             }
@@ -747,24 +796,41 @@ fn modules(
     }
     let project = package::resolve(path.map(Path::new), pkg_opts, "check")?;
     let src = project.packages[0].src.clone();
-    let entry = project.entry.clone();
-    let packages = project.packages.clone();
-    let lint = project.lint.clone();
-    let warnings = project.warnings.clone();
-    let mut projects = vec![project];
-    for file in shiki_files(&src).into_iter().filter(|f| *f != entry) {
-        projects.push(Project {
-            entry: file,
-            packages: packages.clone(),
-            source: None,
-            loose: false,
-            extra: vec![],
-            generated: Default::default(),
-            lint: lint.clone(),
-            warnings: warnings.clone(),
-        });
+    let mut projects = vec![];
+    for file in shiki_files(&src)
+        .into_iter()
+        .filter(|f| *f != project.entry)
+    {
+        projects.push(sibling(&project, project.packages.clone(), file));
     }
+    if cmd == "lint"
+        && let Some(root) = src.parent()
+    {
+        let base = root.join("tests");
+        let files = shiki_files(&base);
+        if !files.is_empty() {
+            let mut packages = project.packages.clone();
+            super::enter_tests(&mut packages, root, base);
+            for file in files {
+                projects.push(sibling(&project, packages.clone(), file));
+            }
+        }
+    }
+    projects.insert(0, project);
     Ok(projects)
+}
+
+/// One file below `tests/`, shown under the path the user wrote.
+#[cfg(not(target_family = "wasm"))]
+fn open_tests_file(
+    root: &Path,
+    file: PathBuf,
+    pkg_opts: &package::Options,
+) -> Result<Project, package::Error> {
+    let path = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+    let mut project = super::open_test_path(root, &path, pkg_opts)?;
+    project.entry = file;
+    Ok(project)
 }
 
 /// The module path of a project's entry relative to its source directory.
@@ -877,7 +943,9 @@ fn explain(code: &str) -> Option<&'static str> {
         }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
-        "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
+        "SHK-W002" => {
+            "Run shiki fmt or shiki lint --fix and review the formatting. It fails shiki lint only with --deny-warnings or [lint] formatting = \"deny\"."
+        }
         "SHK-W003" => "Remove the unused local binding or prefix its name with _.",
         "SHK-W004" => "Remove mut from a binding that is never reassigned.",
         "SHK-W005" => "Remove the unused import.",
@@ -901,7 +969,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W009" => {
             "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
         }
-        "SHK-D001" => "The debugger stopped. Increase --steps to inspect a longer trace.",
+        "SHK-D001" => {
+            "The debugger stopped at its default limit. Pass --steps N to choose how long a trace to inspect."
+        }
         "SHK-D002" => "Choose a --break line within the entry file.",
         "SHK-X000" => {
             "The self-hosted checker does not support this expression, statement or assignment target. Rewrite it at the reported position. If the code is valid Shiki, report the whole message with the program."
@@ -3345,18 +3415,12 @@ fn lint_stage2(
                     record["reason"] = json!("allowed by [lint] in shiki.toml");
                     suppressed.push(record);
                 }
-                Some(package::LintSeverity::Warn) => {
-                    record["severity"] = json!("warning");
+                severity => {
+                    has_failure |= fails(f.code, severity, o);
+                    if let Some(severity) = severity {
+                        record["severity"] = json!(severity_name(severity));
+                    }
                     warnings.push(record);
-                }
-                Some(package::LintSeverity::Deny) => {
-                    record["severity"] = json!("error");
-                    warnings.push(record);
-                    has_failure = true;
-                }
-                None => {
-                    warnings.push(record);
-                    has_failure = true;
                 }
             }
         }
@@ -3373,18 +3437,12 @@ fn lint_stage2(
                 record["reason"] = json!("allowed by [lint] in shiki.toml");
                 suppressed.push(record);
             }
-            Some(package::LintSeverity::Warn) => {
-                record["severity"] = json!("warning");
+            severity => {
+                has_failure |= fails("SHK-W002", severity, o);
+                if let Some(severity) = severity {
+                    record["severity"] = json!(severity_name(severity));
+                }
                 warnings.push(record);
-            }
-            Some(package::LintSeverity::Deny) => {
-                record["severity"] = json!("error");
-                warnings.push(record);
-                has_failure = true;
-            }
-            None => {
-                warnings.push(record);
-                has_failure = true;
             }
         }
     }
@@ -3573,18 +3631,12 @@ fn lint(
                     record["reason"] = json!("allowed by [lint] in shiki.toml");
                     suppressed.push(record);
                 }
-                Some(package::LintSeverity::Warn) => {
-                    record["severity"] = json!("warning");
+                severity => {
+                    has_failure |= fails(f.code, severity, o);
+                    if let Some(severity) = severity {
+                        record["severity"] = json!(severity_name(severity));
+                    }
                     warnings.push(record);
-                }
-                Some(package::LintSeverity::Deny) => {
-                    record["severity"] = json!("error");
-                    warnings.push(record);
-                    has_failure = true;
-                }
-                None => {
-                    warnings.push(record);
-                    has_failure = true;
                 }
             }
         }
@@ -3660,6 +3712,7 @@ fn lint(
             // Recompute line numbers and warnings after applying fixes and formatting.
             let opts = Options {
                 json: o.json,
+                deny_warnings: o.deny_warnings,
                 ..Default::default()
             };
             return lint(
@@ -3695,18 +3748,12 @@ fn lint(
                 record["reason"] = json!("allowed by [lint] in shiki.toml");
                 suppressed.push(record);
             }
-            Some(package::LintSeverity::Warn) => {
-                record["severity"] = json!("warning");
+            severity => {
+                has_failure |= fails("SHK-W002", severity, o);
+                if let Some(severity) = severity {
+                    record["severity"] = json!(severity_name(severity));
+                }
                 warnings.push(record);
-            }
-            Some(package::LintSeverity::Deny) => {
-                record["severity"] = json!("error");
-                warnings.push(record);
-                has_failure = true;
-            }
-            None => {
-                warnings.push(record);
-                has_failure = true;
             }
         }
     }
@@ -4461,7 +4508,10 @@ fn debug(sources: &[(String, String)], checked: &Checked<'_>, o: &Options) -> Fa
         .iter()
         .map(|(name, text)| (name.clone(), line_starts(text).collect::<Vec<_>>()))
         .collect::<Vec<_>>();
+    // Reaching a requested `--steps` is where the user asked to stop.
+    // Reaching the default is a failure: it bounds a runaway program.
     let limit = o.steps.unwrap_or(10000);
+    let requested = o.steps.is_some();
     let breakpoint = o.stop;
     let lines = index[0].1.len() - usize::from(sources[0].1.ends_with('\n'));
     if let Some(line) = breakpoint.filter(|&line| line > lines) {
@@ -4479,10 +4529,22 @@ fn debug(sources: &[(String, String)], checked: &Checked<'_>, o: &Options) -> Fa
     let state = Arc::new(Mutex::new((0usize, breakpoint.is_none(), false, 0usize)));
     let control = state.clone();
     let observer = Arc::new(
-        move |span: Span, depth: usize, locals: BTreeMap<String, String>| {
+        move |span: Span, depth: usize, locals: &shiki_interpreter::Locals<'_>| {
             let mut guard = control.lock().unwrap();
             let (count, stepping, quit, last) = &mut *guard;
             if *count >= limit {
+                if requested {
+                    *quit = true;
+                    // The records on stdout keep one shape.
+                    if as_json {
+                        eprintln!(
+                            "{}",
+                            json!({"event":"stopped","reason":"steps","steps":limit})
+                        );
+                    } else {
+                        eprintln!("note: stopped after {limit} steps (--steps {limit})");
+                    }
+                }
                 return false;
             }
             *count += 1;
@@ -4500,10 +4562,10 @@ fn debug(sources: &[(String, String)], checked: &Checked<'_>, o: &Options) -> Fa
             if as_json {
                 println!(
                     "{}",
-                    json!({"step":count,"file":file,"line":line,"startByte":span.start,"endByte":span.end,"depth":depth,"locals":locals})
+                    json!({"step":count,"file":file,"line":line,"startByte":span.start,"endByte":span.end,"depth":depth,"locals":locals.json()})
                 );
             } else {
-                println!("#{count} {file}:{line}  depth {depth}  {locals:?}");
+                println!("#{count} {file}:{line}  depth {depth}  {:?}", locals.text());
             }
             if interactive {
                 loop {

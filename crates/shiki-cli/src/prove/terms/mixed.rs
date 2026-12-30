@@ -12,7 +12,7 @@
 //! failure never falls back to a weaker level than the one requested, and a
 //! level is only reported after its check succeeded in this process.
 use super::{Certificate, MAX_CERTIFICATE_BYTES, Proof, check, export, lean, search, smt, tree};
-use crate::prove::{selected, vc};
+use crate::prove::{selected, shown, vc};
 use crate::{ProofOptions, Trust};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -463,10 +463,10 @@ fn verify(
         .chain(p.impls.iter().flat_map(|i| &i.methods))
     {
         if !selected(f, checked, options.strict) {
-            typed.push(f.name.text.clone());
+            typed.push(shown(&f.name.text));
             continue;
         }
-        let context = |reason: &str| format!("in {}: {reason}", f.name.text);
+        let context = |reason: &str| format!("in {}: {reason}", shown(&f.name.text));
         let given = supplied
             .as_mut()
             .map(|iter| iter.next().ok_or("missing proof term"))
@@ -737,14 +737,19 @@ fn verify(
         if item.supplied == Some(Level::Lean) {
             return Err(format!(
                 "in {}: lean-checked evidence could not be re-established",
-                item.f.name.text
+                shown(&item.f.name.text)
             ));
         }
         let text = match item.supplied {
             // Replay: the certificate carries the tree; Z3 is not run.
             Some(Level::Tree) => match item.given.as_ref().and_then(|g| g.proof_tree.clone()) {
                 Some(t) => t,
-                None => return Err(format!("in {}: missing proof tree", item.f.name.text)),
+                None => {
+                    return Err(format!(
+                        "in {}: missing proof tree",
+                        shown(&item.f.name.text)
+                    ));
+                }
             },
             Some(_) => continue,
             None if z3.is_some() => {
@@ -773,7 +778,10 @@ fn verify(
             }
             Err(e) => {
                 if item.supplied == Some(Level::Tree) {
-                    return Err(format!("in {}: invalid proof tree: {e}", item.f.name.text));
+                    return Err(format!(
+                        "in {}: invalid proof tree: {e}",
+                        shown(&item.f.name.text)
+                    ));
                 }
                 item.reasons.push(format!("proof tree: {e}"));
             }
@@ -835,7 +843,7 @@ fn verify(
         let Some(level) = item.level else {
             return Err(format!(
                 "in {}: not established at trust level {} ({})",
-                item.f.name.text,
+                shown(&item.f.name.text),
                 cert.trust,
                 item.reasons.join("; ")
             ));
@@ -844,7 +852,7 @@ fn verify(
         if !level.accepted(threshold) {
             return Err(format!(
                 "in {}: only {} evidence, below trust level {}",
-                item.f.name.text,
+                shown(&item.f.name.text),
                 level.name(),
                 cert.trust
             ));
@@ -854,7 +862,7 @@ fn verify(
         {
             return Err(format!(
                 "in {}: certificate claims {}, established {}",
-                item.f.name.text,
+                shown(&item.f.name.text),
                 s.name(),
                 level.name()
             ));
@@ -869,7 +877,7 @@ fn verify(
         {
             return Err(format!(
                 "in {}: certificate evidence does not match the {} check",
-                item.f.name.text,
+                shown(&item.f.name.text),
                 level.name()
             ));
         }
@@ -950,7 +958,7 @@ fn verify(
     for item in &items {
         let level = item.level.unwrap();
         *counts.entry(level.name()).or_default() += 1;
-        let mut row = json!({"function":item.f.name.text,"status":level.status(),"trust":level.name(),
+        let mut row = json!({"function":shown(&item.f.name.text),"status":level.status(),"trust":level.name(),
             "obligations":item.obligations});
         if level == Level::Kernel {
             row["branches"] = json!(item.proof.refutations.len());
@@ -967,7 +975,7 @@ fn verify(
         if let Some(s) = &item.proof.solvers {
             row["solvers"] = json!(s);
         }
-        writeln!(text, "{}: {}", item.f.name.text, level.status()).unwrap();
+        writeln!(text, "{}: {}", shown(&item.f.name.text), level.status()).unwrap();
         rows.push(row);
     }
     for name in &typed {

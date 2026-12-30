@@ -1170,3 +1170,30 @@ fn inspect_patch_and_mcp_support_stage2_stdlib_providers_and_hidden_modules() {
         bytes_src.replace("?delta", "(1)")
     );
 }
+
+#[test]
+fn repl_evaluates_interpolated_strings_and_imports_with_stage2() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 repl tests (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("helper.shiki"),
+        "pub fn tag(x: Int) -> String { f\"<{x}>\" }\n",
+    )
+    .unwrap();
+    let out = run_repl(
+        dir.path(),
+        stage.as_deref(),
+        false,
+        "f\"{1 + 1}\"\nlet n = 4\nfn wrap(x: Int) -> String { f\"[{x:>3}]\" }\nimport std.math\nimport helper\nwrap(n)\nprintln(f\"{math.sqrt2():.3} {helper.tag(n)}\")\n:type f\"{helper.tag(n)}\"\n:type math.sqrt2()\n:quit\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2\n[  4]\n1.414 <4>\nString\nF64\n",
+        "{stderr}"
+    );
+}

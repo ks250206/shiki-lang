@@ -63,6 +63,16 @@ impl Options {
     }
 }
 
+/// What the reports need to know about the package under test.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin<'a> {
+    /// The name a linked name has in the source.
+    pub rename: &'a dyn Fn(&str) -> String,
+    /// Whether a source file is part of the selected package. The tests of
+    /// its dependencies belong to their own `shiki test`.
+    pub owned: &'a dyn Fn(&str) -> bool,
+}
+
 /// Writes test output through and keeps a copy for the JUnit report.
 struct Tee<'a> {
     out: &'a mut dyn Write,
@@ -99,7 +109,7 @@ pub(crate) fn run(
     json: bool,
     options: &Options,
     policy: Option<Policy>,
-    rename: &dyn Fn(&str) -> String,
+    origin: Origin<'_>,
 ) -> Fallible<ExitCode> {
     let mut execution = Duration::ZERO;
     run_on(
@@ -110,7 +120,7 @@ pub(crate) fn run(
         json,
         options,
         policy,
-        rename,
+        origin,
         &mut execution,
     )
 }
@@ -128,7 +138,7 @@ pub(crate) fn run_jit(
     entry: &Path,
     json: bool,
     options: &Options,
-    rename: &dyn Fn(&str) -> String,
+    origin: Origin<'_>,
     execution: &mut Duration,
 ) -> Fallible<ExitCode> {
     run_on(
@@ -139,7 +149,7 @@ pub(crate) fn run_jit(
         json,
         options,
         None,
-        rename,
+        origin,
         execution,
     )
 }
@@ -214,28 +224,29 @@ fn run_on(
     json: bool,
     options: &Options,
     policy: Option<Policy>,
-    rename: &dyn Fn(&str) -> String,
+    origin: Origin<'_>,
     execution: &mut Duration,
 ) -> Fallible<ExitCode> {
     let mut plan = checked.test_plan()?;
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(path) = &options.scope {
-        // Imports may carry their own tests. Exclude those before applying
-        // --filter, --list, --failed, or compiling selected JIT entries.
-        let selected: Vec<_> = sources
-            .iter()
-            .map(|(file, _)| {
-                Path::new(file).starts_with(path)
-                    && fs::canonicalize(file).is_ok_and(|file| file.starts_with(path))
-            })
-            .collect();
-        plan.retain(|case| selected[case.span.file]);
-    }
+    // Imports may carry their own tests. Exclude those before applying
+    // --filter, --list, --failed, or compiling selected JIT entries.
+    let covered = |file: &str| {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(path) = &options.scope
+            && !(Path::new(file).starts_with(path)
+                && fs::canonicalize(file).is_ok_and(|file| file.starts_with(path)))
+        {
+            return false;
+        }
+        (origin.owned)(file)
+    };
+    let selected: Vec<_> = sources.iter().map(|(file, _)| covered(file)).collect();
+    plan.retain(|case| selected[case.span.file]);
     // Integration tests in a package's tests/ come from an internal
     // package; name them `tests.file...` as the user wrote the path.
     for case in &mut plan {
-        case.name = rename(&case.name);
-        case.module = rename(&case.module);
+        case.name = (origin.rename)(&case.name);
+        case.module = (origin.rename)(&case.module);
     }
     // Those places are in the text as written, so show all places there.
     #[cfg(not(target_family = "wasm"))]
@@ -476,7 +487,8 @@ fn run_on(
     let selection = options.filter.is_some() || options.failed;
     #[cfg(target_family = "wasm")]
     let selection = options.filter.is_some();
-    let declared = (options.update && !selection).then(|| declared_snapshots(&cases, sources));
+    let declared =
+        (options.update && !selection).then(|| declared_snapshots(&cases, sources, covered));
     snapshots.save(declared.as_ref())?;
     // Write every report before the summary, so that a summary is the last
     // line of a run that wrote all of its files.

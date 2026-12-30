@@ -365,7 +365,9 @@ impl Project {
             path.display().to_string()
         };
         let mut message = format!("no module file; looked for {looked}");
-        if module.starts_with("std.") {
+        if let Some(hint) = self.own_module_hint(package, module) {
+            message.push_str(&hint);
+        } else if module.starts_with("std.") {
             message.push_str(", and the standard library has no such module");
         } else if let Some((prefix, _)) = module.split_once('.')
             && self.packages[package]
@@ -404,6 +406,91 @@ impl Project {
             }
             None => (from, import.into()),
         }
+    }
+
+    fn own_module_hint(&self, package: usize, module: &str) -> Option<String> {
+        let from = &self.packages[package];
+        let deps = from.deps.iter();
+        imports::own_module_hint(
+            &from.src,
+            deps.map(|(alias, &id)| (alias.as_str(), self.packages[id].src.as_path())),
+            module,
+        )
+    }
+
+    /// Point an import error at its cause. The linker and Stage 2 report a
+    /// wrong `module` declaration at the import, which can be in a generated
+    /// entry without a file, and Stage 2 only says that a module is missing.
+    fn explain_import(&self, d: &mut Diagnostic, sources: &mut Vec<(String, String)>) {
+        if d.code != "SHK-I002" {
+            return;
+        }
+        let Some((site, text)) = sources.get(d.span.file) else {
+            return;
+        };
+        let sources_of = self.packages.iter().map(|p| p.src.as_path());
+        let package = test_report::innermost(site, sources_of).unwrap_or(0);
+        if let Some(local) = imports::mismatched(&d.message) {
+            let wrong = |id: usize| {
+                let path = self.module_file(id, local);
+                let text = self
+                    .read_module(id, local, || fs::read_to_string(&path))
+                    .ok()?;
+                let (name, range) = imports::declared_module(&text)?;
+                (name != local).then(|| (path.display().to_string(), text, range))
+            };
+            // `check` and `test` also load the modules that no file imports.
+            // The linker reports those at the start of the entry.
+            let found = imports::parse_imports(text)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|import| self.resolve(package, &import.path))
+                .filter(|(_, module)| module == local)
+                .find_map(|(id, _)| wrong(id))
+                .or_else(|| {
+                    (0..self.packages.len())
+                        .filter(|&id| self.own(id))
+                        .find_map(wrong)
+                });
+            if let Some((path, text, range)) = found {
+                let file = sources
+                    .iter()
+                    .position(|(name, _)| *name == path)
+                    .unwrap_or_else(|| {
+                        sources.push((path, text));
+                        sources.len() - 1
+                    });
+                d.span = Span {
+                    file,
+                    start: range.start,
+                    end: range.end,
+                };
+            }
+        } else if let Some(import) = d
+            .message
+            .strip_prefix("cannot import '")
+            .and_then(|m| m.strip_suffix("': not found"))
+            && let Some(hint) = self.own_module_hint(package, import)
+        {
+            d.message.push_str(&hint);
+        }
+    }
+
+    /// Whether the package `id` is the selected one rather than a dependency.
+    fn own(&self, id: usize) -> bool {
+        // The integration tests are a package of their own beside `src/`.
+        let root = self.packages[0].src.parent();
+        id == 0 || root.is_some_and(|root| self.packages[id].src == root.join("tests"))
+    }
+
+    /// Whether `test` runs the tests of `file`: those of the selected package,
+    /// including its `tests/`, but not those of a dependency.
+    fn owns(&self, file: &str) -> bool {
+        let packages = self.packages.iter().enumerate();
+        test_report::owned(
+            file,
+            packages.map(|(id, p)| (p.src.as_path(), self.own(id))),
+        )
     }
 
     /// The key of the entry for `resolve.load_with`. It carries the
@@ -609,6 +696,93 @@ pub(crate) fn emit_build_json(value: serde_json::Value) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+const WORKSPACE_COMMANDS: &str = "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build; run supports -p/--package with one member";
+
+/// `shiki run -p MEMBER` is `shiki run DIR` of that member. A program has one
+/// standard output and one exit code, so `run` never takes several members.
+/// Rewriting the arguments gives every target, option and argument after `--`
+/// the behavior it has for a directory.
+#[cfg(not(target_family = "wasm"))]
+fn select_run_member(argv: &mut Vec<String>) -> Option<ExitCode> {
+    if argv.first().is_none_or(|cmd| cmd != "run") {
+        return None;
+    }
+    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+    let json = argv[..end].iter().any(|a| a == "--format=json")
+        || argv[..end].windows(2).any(|w| w == ["--format", "json"]);
+    let mut flags = argv[1..end].iter().peekable();
+    let mut kept = vec!["run".to_owned()];
+    let (mut requested, mut workspace, mut base) = (vec![], false, None);
+    while let Some(arg) = flags.next() {
+        let selector = match arg.split_once('=') {
+            Some(("-p" | "--package", value)) => Some(value.to_owned()),
+            _ if arg == "-p" || arg == "--package" => match flags.next() {
+                Some(value) => Some(value.clone()),
+                None => {
+                    return Some(usage_error_maybe_json(
+                        &format!("missing value for '{arg}'"),
+                        json,
+                    ));
+                }
+            },
+            _ => None,
+        };
+        if let Some(selector) = selector {
+            match package::workspace::parse_package_selector(&selector) {
+                Ok(names) => requested.extend(names),
+                Err(message) => return Some(usage_error_maybe_json(&message, json)),
+            }
+        } else if arg == "--workspace" {
+            workspace = true;
+        } else if shiki_compiler::incremental::takes_value(arg) && !arg.contains('=') {
+            kept.push(arg.clone());
+            kept.extend(flags.next().cloned());
+        } else if !arg.starts_with('-') && base.is_none() {
+            base = Some(PathBuf::from(arg));
+        } else {
+            kept.push(arg.clone());
+        }
+    }
+    if !workspace && requested.is_empty() {
+        return None;
+    }
+    let one = "shiki run executes one workspace member; select it with -p/--package NAME";
+    if workspace || requested.len() > 1 {
+        return Some(usage_error_maybe_json(one, json));
+    }
+    if base.as_ref().is_some_and(|path| !path.is_dir()) {
+        return Some(usage_error_maybe_json(
+            "--workspace and -p/--package cannot be combined with a file path",
+            json,
+        ));
+    }
+    let ws = match package::workspace::find_root(base.as_deref()) {
+        Ok(Some(root)) => package::workspace::Workspace::load(&root),
+        Ok(None) => {
+            return Some(usage_error_maybe_json(
+                "no [workspace] found in shiki.toml; --workspace and -p/--package require a workspace",
+                json,
+            ));
+        }
+        Err(e) => Err(e),
+    };
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(e) => return Some(package_error(e, json)),
+    };
+    let member = match ws.select(&requested).as_deref() {
+        Ok([member]) => member.dir.to_string_lossy().into_owned(),
+        Ok(_) => return Some(usage_error_maybe_json(one, json)),
+        Err(message) => return Some(usage_error_maybe_json(message, json)),
+    };
+    package::emit_warnings(&ws.warnings, json);
+    kept.push(member);
+    kept.extend(argv.drain(end..));
+    *argv = kept;
+    None
+}
+
 /// Reject `--workspace` / `-p` / `--package` uniformly with exit code 2 on
 /// unsupported subcommands before any early subcommand dispatch (`plot`,
 /// `wit-bindings`, `development`, `logic`, `assist`, etc.), while preserving
@@ -632,7 +806,7 @@ fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
             || arg.starts_with("-p=")
             || (cmd != "add" && (arg == "--package" || arg.starts_with("--package=")));
         if is_ws_flag {
-            let msg = "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build";
+            let msg = WORKSPACE_COMMANDS;
             if cmd == "cache" {
                 return Some(cache::usage_error(msg, cache::wants_json(before_sep)));
             }
@@ -703,6 +877,10 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if argv.first().is_some_and(|cmd| cmd == "show") {
         return show::command(&argv[1..]);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(code) = select_run_member(&mut argv) {
+        return code;
     }
     #[cfg(not(target_family = "wasm"))]
     if let Some(code) = reject_unsupported_workspace_flags(&argv) {
@@ -1281,10 +1459,7 @@ fn command() -> ExitCode {
             Some("check" | "test" | "build")
         )
     {
-        return usage_error_maybe_json(
-            "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build",
-            json,
-        );
+        return usage_error_maybe_json(WORKSPACE_COMMANDS, json);
     }
     #[cfg(not(target_family = "wasm"))]
     if (workspace || !ws_packages.is_empty()) && tests.watch {
@@ -2904,19 +3079,26 @@ fn open_test_path(
     };
     // Inside src/ a module named after the package is still a sibling.
     if base != *src {
-        let mut tests = project.packages[0].clone();
-        tests.src = base;
-        let package = std::mem::replace(&mut project.packages[0], tests);
-        project.packages.push(package);
-        if let Some(name) = package::manifest_name(root) {
-            let id = project.packages.len() - 1;
-            project.packages[0].deps.insert(name.replace('-', "_"), id);
-        }
+        enter_tests(&mut project.packages, root, base);
     }
     if path.is_dir() {
         project.directory("test")
     } else {
         Ok(project)
+    }
+}
+
+/// Make the files below `base` the entry package. The real package becomes
+/// a dependency under its manifest name (with `_` for `-`).
+#[cfg(not(target_family = "wasm"))]
+fn enter_tests(packages: &mut Vec<Package>, root: &Path, base: PathBuf) {
+    let mut tests = packages[0].clone();
+    tests.src = base;
+    let package = std::mem::replace(&mut packages[0], tests);
+    packages.push(package);
+    if let Some(name) = package::manifest_name(root) {
+        let id = packages.len() - 1;
+        packages[0].deps.insert(name.replace('-', "_"), id);
     }
 }
 
@@ -3138,6 +3320,10 @@ struct LoadReport {
     virtual_files: std::collections::BTreeSet<usize>,
     bindings: Vec<Diagnostic>,
     additional: Vec<Diagnostic>,
+    // The REPL links its submissions as functions and joins them before the
+    // passes that check the program.
+    #[cfg(not(target_family = "wasm"))]
+    assemble: Option<shiki_interpreter::Assemble>,
 }
 
 impl LoadReport {
@@ -3346,6 +3532,10 @@ fn load_source(
 ) -> Fallible<shiki_syntax::Program> {
     load_snapshot(project, sources, source, prelude, report, |path| {
         fs::read_to_string(path)
+    })
+    .map_err(|mut d| {
+        project.explain_import(&mut d, sources);
+        d
     })
 }
 
@@ -3648,6 +3838,10 @@ fn load_snapshot(
     }
 
     let mut program = translation_error.map_or(result, Err)?;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(assemble) = report.as_deref().and_then(|r| r.assemble.as_ref()) {
+        assemble(&mut program);
+    }
     if dense {
         octets::install(&mut program, sources);
     }
@@ -3733,6 +3927,10 @@ fn execute(
 ) -> Fallible<ExitCode> {
     #[cfg(target_family = "wasm")]
     let _ = (contract, explain);
+    let origin = testing::Origin {
+        rename: &|name| project.user_names(name),
+        owned: &|file| project.owns(file),
+    };
     #[cfg(not(target_family = "wasm"))]
     let _recording = (cmd == "profile").then(allocations::start);
     #[cfg(not(target_family = "wasm"))]
@@ -4281,9 +4479,15 @@ fn execute(
             Ok(None) => {
                 pipeline::enter_legacy(cmd, "jit");
                 if cmd == "test" {
-                    let names = |name: &str| project.user_names(name);
-                    let entry = &project.entry;
-                    return testing::run(&checked, sources, entry, json, tests, None, &names);
+                    return testing::run(
+                        &checked,
+                        sources,
+                        &project.entry,
+                        json,
+                        tests,
+                        None,
+                        origin,
+                    );
                 }
                 checked.run(&mut io::stdout().lock()).map_err(located)?;
                 return Ok(ExitCode::SUCCESS);
@@ -4309,7 +4513,7 @@ fn execute(
                 &project.entry,
                 json,
                 tests,
-                &|name| project.user_names(name),
+                origin,
                 &mut timings.execution,
             )
             .map_err(located)?;
@@ -4889,9 +5093,15 @@ fn execute(
             };
             #[cfg(target_family = "wasm")]
             let policy = None;
-            let names = |name: &str| project.user_names(name);
-            let entry = &project.entry;
-            return testing::run(&checked, sources, entry, json, tests, policy, &names);
+            return testing::run(
+                &checked,
+                sources,
+                &project.entry,
+                json,
+                tests,
+                policy,
+                origin,
+            );
         }
         // The program's Db calls against the policy's databases (ADR 0210).
         #[cfg(not(target_family = "wasm"))]

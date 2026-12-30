@@ -464,7 +464,7 @@ fn disprove(
             .calls
             .iter()
             .map(|(name, span, term)| {
-                json!({"function":name,"file":span.file,"startByte":span.start,
+                json!({"function":shown(name),"file":span.file,"startByte":span.start,
                             "term":term,"value":model_value(model, term)})
             })
             .collect();
@@ -506,7 +506,7 @@ fn verify_group(
             Ok(q) => q,
             Err(reason) => {
                 let mut report = unsupported(reason);
-                report["dependency"] = json!(name);
+                report["dependency"] = json!(shown(&name));
                 return Ok(report);
             }
         };
@@ -514,7 +514,7 @@ fn verify_group(
         let report = verify(&dependency, left.as_millis() as u32)?;
         if report["status"] != "proven" {
             return Ok(
-                json!({"status":"unknown","dependency":name,"reason":"recursive contract was not established","cause":report}),
+                json!({"status":"unknown","dependency":shown(&name),"reason":"recursive contract was not established","cause":report}),
             );
         }
         pending.extend(dependency.dependencies);
@@ -536,6 +536,7 @@ fn hint(report: &mut Value, q: &vc::Query) {
         .uncontracted
         .iter()
         .map(|(name, site)| {
+            let name = shown(name);
             let message = format!(
                 "'{name}' has no ensures clause, so nothing is known about its result here: \
                  a recursive or early-return callee is used only through its contract. \
@@ -564,6 +565,15 @@ pub fn function(
         }
         Err(error) => unsupported(error),
     }
+}
+
+/// A function's name as the program writes it. Linking qualifies names
+/// (`@::main`, `geo::half`) and the functions the compiler generates for a
+/// type carry its name before an `@` (`Percent@try_from`). Neither spelling
+/// is source text, so a report never shows it. Certificates keep the linked
+/// name, which identifies the function.
+fn shown(name: &str) -> String {
+    shiki_interpreter::display_name(name).replace('@', ".")
 }
 
 // Generated names include the defining file and parameter byte offset.
@@ -649,7 +659,9 @@ pub fn run(
         )
     {
         if argument_helper(&f.name.text)
-            || filter.is_some_and(|pattern| !f.name.text.contains(pattern))
+            || filter.is_some_and(|pattern| {
+                !f.name.text.contains(pattern) && !shown(&f.name.text).contains(pattern)
+            })
         {
             continue;
         }
@@ -683,7 +695,7 @@ pub fn run(
                 }
             }
         };
-        row["function"] = json!(f.name.text);
+        row["function"] = json!(shown(&f.name.text));
         counterexample::locate(&mut row, sources);
         if selected && row["status"] != "proven" {
             success = false;

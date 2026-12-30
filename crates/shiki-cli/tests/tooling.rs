@@ -304,3 +304,132 @@ fn check_all_reports_independent_diagnostics_without_changing_legacy_json() {
         Some(2)
     );
 }
+
+fn repl_in(dir: &std::path::Path, input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("repl")
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn repl_imports_modules_and_keeps_the_session() {
+    let dir = env::temp_dir().join(format!("shiki-repl-import-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("helper.shiki"),
+        "module helper\npub fn twice(x: Int) -> Int { x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(dir.join("broken.shiki"), "pub fn bad() -> Int { \"x\" }\n").unwrap();
+    let input = r#"
+let k = 3
+effect Temp() -> Int
+fn read() -> Int effects { Temp } { Temp() }
+let g = fn(x: Int) { x + k }
+import std.math
+math.sqrt2()
+import helper as h
+g(h.twice(k))
+:type h.twice
+import std.math
+import broken
+import nosuch
+import std.stats; 1
+module m
+Temp.handle(read, fn() { h.twice(k) })
+g(1)
+:reset
+h.twice(1)
+"#;
+    let out = repl_in(&dir, input);
+    fs::remove_dir_all(&dir).unwrap();
+    let errors = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "1.4142135623730951\n9\nfn(Int) -> Int\n6\n4\n",
+        "{errors}"
+    );
+    let errors: Vec<_> = errors.lines().collect();
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    assert_eq!(
+        errors[0],
+        "broken.shiki:1:21: error[SHK-T001]: expected Int, found String"
+    );
+    assert!(errors[1].starts_with("error[SHK-I002]: cannot import 'nosuch'"));
+    assert!(errors[2].contains("enter an import on its own"));
+    assert!(errors[3].contains("a REPL session is not a module"));
+    assert!(errors[4].starts_with("error[SHK-N001]"), "{errors:?}");
+}
+
+// A `fn` that the REPL takes for a statement is local to its submission, and
+// the next line does not know it.
+#[test]
+fn repl_declarations_can_use_imported_effects_and_macros() {
+    let dir = env::temp_dir().join(format!("shiki-repl-effects-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("eff.shiki"),
+        "pub effect Ping() -> Int\npub effect Pong() -> Int\npub macro dbl(n: Int) -> Int {\n  n * 2\n}\n",
+    )
+    .unwrap();
+    let whole = r#"import eff
+fn read() -> Int effects { eff.Ping } { eff.Ping() }
+eff.Ping.handle(read, fn() { 5 })
+fn twice(x: Int) -> Int { eff.dbl!(x) }
+twice(4)
+"#;
+    let selected = r#"import eff.{Ping, dbl}
+fn read() -> Int effects { Ping } { Ping() }
+Ping.handle(read, fn() { 5 })
+fn twice(x: Int) -> Int { dbl!(x) }
+twice(4)
+"#;
+    // Failed submissions add nothing and take nothing away.
+    let rollback = r#"import eff.{Ping}
+import nosuch.{Lost}
+effect Bad() -> Missing
+fn lost() -> Int effects { Lost } { 1 }
+fn bad() -> Int effects { Bad } { 1 }
+fn other() -> Int effects { Pong } { 1 }
+1 / 0
+effect Own() -> Int
+fn both() -> Int effects { Own, Ping } { Own() + Ping() }
+fn inner() -> Int effects { Ping } { Own.handle(both, fn() { 2 }) }
+Ping.handle(inner, fn() { 5 })
+:reset
+fn read() -> Int effects { Ping } { 1 }
+"#;
+    let [whole, selected, rollback] = [whole, selected, rollback].map(|input| repl_in(&dir, input));
+    fs::remove_dir_all(&dir).unwrap();
+    for out in [whole, selected] {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"5\n8\n", "{out:?}");
+    }
+    let errors = String::from_utf8(rollback.stderr).unwrap();
+    assert_eq!(rollback.stdout, b"7\n", "{errors}");
+    let codes: Vec<_> = errors.lines().map(|line| &line[..16]).collect();
+    assert_eq!(
+        codes,
+        [
+            "error[SHK-I002]:",
+            "error[SHK-N001]:",
+            "error[SHK-E001]:",
+            "error[SHK-E001]:",
+            "error[SHK-E001]:",
+            "error[SHK-R002]:",
+            "error[SHK-E001]:",
+        ],
+        "{errors}"
+    );
+}

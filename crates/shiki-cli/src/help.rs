@@ -106,8 +106,13 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             "shiki run [file.shiki|directory] [--no-dbg] [--policy FILE] [--stdin | --watch] [-- ARG...]",
             "shiki run [file.shiki|directory] [--target interpreter|jit|wasm|wasip2|wasm-gc|native|gpu|js] [--webgpu] [--timeout-ms N]",
             "shiki run [file.shiki|directory] [--profile typed|checked] [--pipeline auto|core|legacy] [--format json]",
+            "shiki run -p|--package NAME [directory] [-- ARG...]",
         ],
         options: &[
+            OptionSpec {
+                flags: "-p, --package NAME",
+                description: "Run one member of the current workspace",
+            },
             OptionSpec {
                 flags: "--target TARGET",
                 description: "Execution backend (interpreter, jit, wasm, wasip2, wasm-gc, native, gpu, js)",
@@ -534,13 +539,17 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Run static lint rules with optional safe auto-fixes",
         description: "Run static lint checks (`SHK-W*`) honoring `// shiki-allow` and `[lint]` severities, with optional safe auto-fixes.",
         usage: &[
-            "shiki lint [file.shiki|directory] [--fix] [--format json]",
-            "shiki lint [--fix] [--workspace | -p|--package NAME] [--format json]",
+            "shiki lint [file.shiki|directory] [--fix] [--deny-warnings] [--format json]",
+            "shiki lint [--fix] [--deny-warnings] [--workspace | -p|--package NAME] [--format json]",
         ],
         options: &[
             OptionSpec {
                 flags: "--fix",
                 description: "Apply safe automatic fixes in place",
+            },
+            OptionSpec {
+                flags: "--deny-warnings",
+                description: "Exit with 1 for every warning, also a formatting difference (SHK-W002)",
             },
             OptionSpec {
                 flags: "--format json, --json",
@@ -840,7 +849,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--steps N",
-                description: "Maximum number of execution steps",
+                description: "Stop after N steps and exit with 0 (without it, SHK-D001 after 10000)",
             },
             OptionSpec {
                 flags: "--interactive",
@@ -1368,7 +1377,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         name: "repl",
         category: Category::Tools,
         summary: "Start the interactive Shiki REPL",
-        description: "Launch an interactive Read-Eval-Print Loop supporting expressions, declarations, and `:type` queries.",
+        description: "Launch an interactive Read-Eval-Print Loop supporting expressions, declarations, imports, and `:type` queries.",
         usage: &["shiki repl"],
         options: &[],
         examples: &["shiki repl"],
@@ -1667,6 +1676,7 @@ pub(crate) fn render_all() -> String {
     out.push_str("  Cache report (check/test/run):          --cache-report[=json]\n");
     out.push_str("  Project (check/run/test/build/prove/profile/sbom/policy/fmt/lint/doc): --locked --offline --registry DIR\n");
     out.push_str("  Workspace (fmt/check/lint/test/doc/build): --workspace -p|--package NAME\n");
+    out.push_str("  Workspace (run):                           -p|--package NAME (one member)\n");
     out.push_str("\nRun `shiki <COMMAND> --help` or `shiki help <COMMAND>` for detailed options and examples.");
     out
 }

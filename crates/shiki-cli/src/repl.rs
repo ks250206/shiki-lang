@@ -1,10 +1,66 @@
 use crate::stage2_query::{self, AnalysisModuleInput, AnalysisRequest, QueryError};
-use shiki_interpreter::Session;
-use shiki_syntax::Kind;
+use shiki_interpreter::{Assemble, Session, SessionLoader};
+use shiki_syntax::{Diagnostic, Fallible, Kind, Program};
 use std::{
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
 };
+
+const SOURCE_NAME: &str = "<repl>";
+
+/// Reads the session as `shiki run` reads a file in the current directory,
+/// so imports find the standard library and the modules beside it.
+#[derive(Default)]
+struct Loader {
+    /// The files of the last load, to name the place of an error in one.
+    sources: Vec<(String, String)>,
+}
+
+impl SessionLoader for Loader {
+    fn syntax(&self, input: &str) -> String {
+        crate::imports::scrub_f_strings(input)
+    }
+
+    fn load(&mut self, source: &str, assemble: Assemble) -> Fallible<Program> {
+        let project = crate::Project::file(SOURCE_NAME);
+        self.sources = vec![(SOURCE_NAME.to_owned(), String::new())];
+        let mut report = crate::LoadReport {
+            assemble: Some(assemble),
+            ..Default::default()
+        };
+        let program = crate::load_source(
+            &project,
+            &mut self.sources,
+            source.to_owned(),
+            false,
+            Some(&mut report),
+        )?;
+        match report.bindings.into_iter().next() {
+            Some(d) => Err(d),
+            None => Ok(program),
+        }
+    }
+}
+
+impl Loader {
+    /// An error of the session has no place that the user could look up. One
+    /// in an imported module has.
+    fn show(&self, d: &Diagnostic) -> String {
+        let place = match self.sources.get(d.span.file) {
+            Some((path, source)) if d.span.file > 0 && !d.span.is_synthetic() => {
+                let (line, column) = crate::host_source::location(path, source, d.span);
+                format!("{path}:{line}:{column}: ")
+            }
+            _ => String::new(),
+        };
+        format!("{place}error[{}]: {}", d.code, d.message)
+    }
+}
+
+/// The modules of an analysis request: the session and what it imports.
+fn modules(source: String) -> Vec<AnalysisModuleInput> {
+    crate::gather_analysis_modules(&crate::Project::file(SOURCE_NAME), SOURCE_NAME, source)
+}
 
 fn in_unterminated_literal(code: &str) -> bool {
     match shiki_syntax::lex(code) {
@@ -36,6 +92,10 @@ fn incomplete(code: &str) -> bool {
         }
     }
     !stack.is_empty()
+}
+
+fn is_import(code: &str) -> bool {
+    crate::imports::parse_imports(code).is_ok_and(|found| !found.is_empty())
 }
 
 fn is_top_level_decl(code: &str) -> bool {
@@ -194,11 +254,7 @@ fn stage2_type_query(decls: &[String], stmts: &[String], expr: &str) -> Result<S
     let req = AnalysisRequest {
         document_version: 1,
         graph_generation: 1,
-        modules: vec![AnalysisModuleInput {
-            key: "@".into(),
-            path: "<repl>".into(),
-            source: w.source,
-        }],
+        modules: modules(w.source),
     };
     let resp = match stage2_query::query_analysis(&req) {
         Ok(resp) => resp,
@@ -237,6 +293,8 @@ fn stage2_type_query(decls: &[String], stmts: &[String], expr: &str) -> Result<S
     Err("error[SHK-B001]: `shiki repl` Stage 2 analysis could not determine expression type".into())
 }
 
+/// A build without Stage 2 could only run an f-string by interpreting the
+/// whole self-hosted compiler for each submission, so it refuses them.
 fn repl_stage0_guidance() -> crate::stage2_detect::Guidance {
     let g = crate::frontend::guidance();
     if g == crate::stage2_detect::Guidance::ExceptFStrings {
@@ -246,7 +304,13 @@ fn repl_stage0_guidance() -> crate::stage2_detect::Guidance {
     }
 }
 
-fn check_stage2_eval_guard(decls: &[String], stmts: &[String], code: &str) -> Result<(), String> {
+/// `effects` declares the effects of the session for the syntax check.
+fn check_stage2_eval_guard(
+    decls: &[String],
+    stmts: &[String],
+    code: &str,
+    effects: &str,
+) -> Result<(), String> {
     if crate::frontend::primary() != "stage2" {
         if let Some(reason) = crate::stage2_detect::stage0_only_reason(code, repl_stage0_guidance())
         {
@@ -255,26 +319,33 @@ fn check_stage2_eval_guard(decls: &[String], stmts: &[String], code: &str) -> Re
         }
         return Ok(());
     }
+    // Stage 2 translates f-strings for the evaluator, as for `shiki run`.
+    let plain = crate::imports::scrub_f_strings(code);
+    let alone = shiki_syntax::parse_syntax(&crate::host_source::seed_text(&plain));
+    if alone.as_ref().is_ok_and(|p| p.module.is_some())
+        || is_import(code) && (alone.is_err() || decls.iter().any(|d| d == code))
+    {
+        // The session rejects the first two and ignores the third.
+        return Ok(());
+    }
     let wrapped = if is_top_level_decl(code) {
-        let mut s = String::new();
-        for d in decls {
-            s.push_str(d);
-            s.push('\n');
-        }
-        s.push_str(code);
-        s.push('\n');
-        s
+        let mut parts: Vec<_> = decls.iter().map(String::as_str).collect();
+        parts.insert(if is_import(code) { 0 } else { parts.len() }, code);
+        parts.join("\n") + "\n"
     } else {
         build_repl_body_wrapper(decls, stmts, code)
     };
-    let inputs = vec![("@".to_owned(), wrapped.clone())];
+    let inputs: Vec<_> = modules(wrapped.clone())
+        .into_iter()
+        .map(|m| (m.key, m.source))
+        .collect();
     if let Some(reason) = crate::stage2_detect::stage_a_requires_stage2_source(&wrapped) {
         return Err(format!(
             "error[SHK-B001]: `shiki repl` does not support packages requiring Stage 2 ({reason}) yet"
         ));
     }
     if let Some(reason) =
-        crate::stage2_detect::stage0_only_reason(code, crate::stage2_detect::Guidance::Syntax)
+        crate::stage2_detect::stage0_only_reason(&plain, crate::stage2_detect::Guidance::Syntax)
     {
         return Err(format!(
             "error[SHK-B001]: `shiki repl` evaluation does not support Stage 2 syntax ({reason}) yet"
@@ -297,23 +368,24 @@ fn check_stage2_eval_guard(decls: &[String], stmts: &[String], code: &str) -> Re
     }
     // Fail closed if the wrapped snippet does not parse under Stage 0: never
     // silently bypass Stage 2 when the wrapper cannot be analyzed by Stage 0.
-    if shiki_syntax::parse_syntax(&crate::host_source::seed_text(&wrapped)).is_err() {
+    if shiki_syntax::parse_syntax(&crate::host_source::seed_text(
+        &(crate::imports::scrub_f_strings(&wrapped) + effects),
+    ))
+    .is_err()
+    {
         let req = AnalysisRequest {
             document_version: 1,
             graph_generation: 1,
-            modules: vec![AnalysisModuleInput {
-                key: "@".into(),
-                path: "<repl>".into(),
-                source: wrapped,
-            }],
+            modules: modules(wrapped),
         };
         match stage2_query::query_analysis(&req) {
             Ok(resp) => {
-                if let Some(d) = resp
-                    .diagnostics
-                    .iter()
-                    .find(|d| matches!(d.code.as_str(), "SHK-P001" | "SHK-L001" | "SHK-L002"))
-                {
+                if let Some(d) = resp.diagnostics.iter().find(|d| {
+                    matches!(
+                        d.code.as_str(),
+                        "SHK-P001" | "SHK-L001" | "SHK-L002" | "SHK-E001"
+                    )
+                }) {
                     return Err(format!("error[{}]: {}", d.code, d.message));
                 }
                 return Err(
@@ -336,7 +408,10 @@ pub fn run() -> ExitCode {
     let interactive = stdin.is_terminal();
     let mut lines = stdin.lock().lines();
     let mut session = Session::default();
+    let mut loader = Loader::default();
+    // Imports come first, since they head the source of every query.
     let mut decls: Vec<String> = Vec::new();
+    let mut imports = 0;
     let mut stmts: Vec<String> = Vec::new();
     let mut pending = String::new();
     let mut failed = false;
@@ -368,13 +443,14 @@ pub fn run() -> ExitCode {
             ":reset" if !in_literal => {
                 pending.clear();
                 decls.clear();
+                imports = 0;
                 stmts.clear();
                 session = Session::default();
                 continue;
             }
             ":help" | ":h" | ":?" if !in_literal => {
                 println!(
-                    ":type EXPR  show the type of EXPR\n:reset      forget every definition\n:help       show this help\n:quit       leave the REPL"
+                    ":type EXPR  show the type of EXPR\nimport PATH use a standard module or a .shiki file here\n:reset      forget every definition\n:help       show this help\n:quit       leave the REPL"
                 );
                 continue;
             }
@@ -436,30 +512,29 @@ pub fn run() -> ExitCode {
                     continue;
                 }
             }
-        } else if let Err(msg) = check_stage2_eval_guard(&decls, &stmts, code) {
+        } else if let Err(msg) = check_stage2_eval_guard(&decls, &stmts, code, &session.effects()) {
             eprintln!("{msg}");
             failed = true;
             pending.clear();
             continue;
         }
-        match session.submit(
+        match session.submit_with(
             query.unwrap_or(code),
             query.is_some(),
             &mut io::stdout().lock(),
+            &mut loader,
         ) {
-            Ok(Some(v)) => {
-                println!("{v}");
-                if query.is_none() {
-                    if is_top_level_decl(code) {
-                        decls.push(code.to_owned());
-                    } else {
-                        stmts.extend(extract_accepted_let_stmts(code));
-                    }
+            Ok(value) => {
+                if let Some(v) = value {
+                    println!("{v}");
                 }
-            }
-            Ok(None) => {
                 if query.is_none() {
-                    if is_top_level_decl(code) {
+                    if is_import(code) {
+                        if !decls[..imports].iter().any(|line| line == code) {
+                            decls.insert(imports, code.to_owned());
+                            imports += 1;
+                        }
+                    } else if is_top_level_decl(code) {
                         decls.push(code.to_owned());
                     } else {
                         stmts.extend(extract_accepted_let_stmts(code));
@@ -467,7 +542,7 @@ pub fn run() -> ExitCode {
                 }
             }
             Err(d) => {
-                eprintln!("error[{}]: {}", d.code, d.message);
+                eprintln!("{}", loader.show(&d));
                 failed = true;
             }
         }

@@ -92,6 +92,16 @@ impl Tag {
         Self(TagText::Static(text))
     }
 
+    /// The payload slot and name of each field of a flat struct-like
+    /// variant, in name order.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn fields(&self) -> Option<&[(usize, String)]> {
+        match &self.0 {
+            TagText::Named(tag) => Some(&tag.fields),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn as_str(&self) -> &str {
         match &self.0 {

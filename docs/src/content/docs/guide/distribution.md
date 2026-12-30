@@ -55,7 +55,7 @@ shiki test --offline
 shiki sbom --offline > sbom.json
 ```
 
-`run` が `42` を表示し、`test` は依存先のテストも実行します。`sbom.json` は CycloneDX 1.6 形式のソフトウェア部品表です。`components` の各依存に、版、SHA-256、宣言されたライセンスや効果を記録します。`dependencies` の参照をたどると間接依存も分かります。
+`run` が `42` を表示し、`test` はこのパッケージのテストを実行します。`sbom.json` は CycloneDX 1.6 形式のソフトウェア部品表です。`components` の各依存に、版、SHA-256、宣言されたライセンスや効果を記録します。`dependencies` の参照をたどると間接依存も分かります。
 
 ## 別の環境で再現する
 

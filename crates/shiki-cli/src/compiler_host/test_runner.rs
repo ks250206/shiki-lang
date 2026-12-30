@@ -94,6 +94,8 @@ impl Options {
 #[derive(Serialize, Deserialize)]
 struct Selection {
     plan: TestPlan,
+    /// The source directories of the package graph (`test_report::owned`).
+    packages: Vec<(PathBuf, bool)>,
     selected: BTreeSet<usize>,
     options: Options,
     filtered: bool,
@@ -104,13 +106,20 @@ fn problem(d: Diagnostic) -> io::Error {
     io::Error::other(format!("{} {}", d.code, d.message))
 }
 
+fn belongs(file: &str, packages: &[(PathBuf, bool)]) -> bool {
+    owned(
+        file,
+        packages.iter().map(|(src, own)| (src.as_path(), *own)),
+    )
+}
+
 pub(super) fn select(args: &[&str]) -> io::Result<Vec<String>> {
     let [raw, format, filter, flags @ ..] = args else {
         return Err(io::Error::other("missing test plan"));
     };
     let json = *format == "true";
     let options = Options::parse(flags)?;
-    let plan: TestPlan = serde_json::from_str(raw)?;
+    let mut plan: TestPlan = serde_json::from_str(raw)?;
     if plan.schema_version != 1
         || plan
             .cases
@@ -119,6 +128,18 @@ pub(super) fn select(args: &[&str]) -> io::Result<Vec<String>> {
             .any(|(i, c)| c.id != i || c.span.file >= plan.sources.len())
     {
         return Err(io::Error::other("invalid TestPlan v1"));
+    }
+    // The plan covers every loaded module. A dependency's own tests run
+    // when it is tested itself.
+    let packages: Vec<_> = super::graph_packages()
+        .into_iter()
+        .map(|p| (p.src, p.own))
+        .collect();
+    let sources = &plan.sources;
+    plan.cases
+        .retain(|c| belongs(&sources[c.span.file].0, &packages));
+    for (id, case) in plan.cases.iter_mut().enumerate() {
+        case.id = id;
     }
     if !filter.is_empty() && !plan.cases.iter().any(|c| c.name.contains(filter)) {
         return Ok(vec![
@@ -161,6 +182,7 @@ pub(super) fn select(args: &[&str]) -> io::Result<Vec<String>> {
     let filtered = options.failed || !filter.is_empty();
     let selection = Selection {
         plan,
+        packages,
         options,
         selected,
         filtered,
@@ -409,8 +431,11 @@ pub(super) fn run(raw: &str, exe: &str) -> io::Result<Vec<String>> {
     if let Some(record) = state::path(&plan.entry) {
         state::update(&record, &outcomes, selection.json);
     }
-    let declared = (selection.options.update && !selection.filtered)
-        .then(|| declared_snapshots(&plan.cases, &plan.sources));
+    let declared = (selection.options.update && !selection.filtered).then(|| {
+        declared_snapshots(&plan.cases, &plan.sources, |file| {
+            belongs(file, &selection.packages)
+        })
+    });
     snapshots.save(declared.as_ref()).map_err(problem)?;
     if let Some(path) = &selection.options.junit {
         fs::write(path, junit(&outcomes, &plan.sources)).map_err(|e| problem(io_error(path, e)))?;

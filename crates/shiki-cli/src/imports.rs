@@ -2,12 +2,70 @@
 //! Stage 0 only needs the header, but lexes the entire file to parse it.
 use shiki_syntax::{Fallible, Import};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 pub fn parse_imports(source: &str) -> Fallible<Vec<Import>> {
     if !source.contains("f\"") {
         return shiki_syntax::parse_imports(source);
     }
     shiki_syntax::parse_imports(&scrub(source))
+}
+
+/// The name that a source file declares with `module`, and where.
+pub(crate) fn declared_module(source: &str) -> Option<(String, Range<usize>)> {
+    use shiki_syntax::Kind;
+    let text = if source.contains("f\"") {
+        scrub(source)
+    } else {
+        source.to_owned()
+    };
+    let (tokens, _) = shiki_syntax::lex_recovering(&text);
+    let mut tokens = tokens
+        .iter()
+        .filter(|t| t.kind != Kind::Trivia)
+        .skip_while(|t| t.kind == Kind::Newline);
+    tokens.next().filter(|t| t.text(&text) == "module")?;
+    let name: Vec<_> = tokens
+        .take_while(|t| t.kind == Kind::Ident || t.text(&text) == ".")
+        .collect();
+    let range = name.first()?.span.start..name.last()?.span.end;
+    Some((text[range.clone()].to_owned(), range))
+}
+
+/// The file of `module` below the source directory `src`.
+pub(crate) fn module_path(src: &Path, module: &str) -> PathBuf {
+    src.join(module.replace('.', "/")).with_extension("shiki")
+}
+
+/// The module that `MISMATCH` names: the linker reports the import, but the
+/// `module` declaration of the imported file is what is wrong.
+pub(crate) fn mismatched(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("module name does not match '")?
+        .strip_suffix('\'')
+}
+
+/// What to write instead when a file in `tests/`, whose sources are at
+/// `from`, imports a module of its own package without the package name.
+/// `deps` are the aliases and source directories that the file can use.
+pub(crate) fn own_module_hint<'a>(
+    from: &Path,
+    deps: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    import: &str,
+) -> Option<String> {
+    let alias = deps.into_iter().find_map(|(alias, src)| {
+        let package = src.parent()?;
+        (from != src && from.starts_with(package) && module_path(src, import).is_file())
+            .then_some(alias)
+    })?;
+    let path = if import == "lib" {
+        alias.to_owned()
+    } else {
+        format!("{alias}.{import}")
+    };
+    Some(format!(
+        "; '{import}' is a module of this package, which tests/ imports by the package name: `import {path}`"
+    ))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -295,5 +353,20 @@ let d = "####;
                 (r#"f"{"#, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_module_declaration_is_found_with_its_place() {
+        for (source, name) in [
+            ("module money\n\npub fn one() -> Int { 1 }\n", "money"),
+            ("\n// note\nmodule a.b\nimport c\n", "a.b"),
+            ("module m\nfn f() -> String { f\"{1}\" }\n", "m"),
+        ] {
+            let (found, range) = declared_module(source).unwrap();
+            assert_eq!((found.as_str(), &source[range]), (name, name));
+        }
+        assert!(declared_module("import module_a\n").is_none());
+        assert!(declared_module("").is_none());
+        assert_eq!(mismatched("module name does not match 'lib'"), Some("lib"));
     }
 }

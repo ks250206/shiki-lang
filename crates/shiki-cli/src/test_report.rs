@@ -239,15 +239,43 @@ pub(crate) fn snapshot_path(source: &str) -> PathBuf {
         .join(format!("{stem}.snap.json"))
 }
 
+/// Which of the source directories `packages` holds `file`. The innermost
+/// one does, since one package may sit inside another. The directories are
+/// canonical, but `file` can be relative or lead through a symbolic link.
+pub(crate) fn innermost<'a>(
+    file: impl AsRef<Path>,
+    packages: impl IntoIterator<Item = &'a Path>,
+) -> Option<usize> {
+    let file = file.as_ref();
+    let real = fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
+    packages
+        .into_iter()
+        .enumerate()
+        .filter(|(_, src)| file.starts_with(src) || real.starts_with(src))
+        .max_by_key(|(_, src)| src.components().count())
+        .map(|(id, _)| id)
+}
+
+/// Whether `file` is part of the package under test. `packages` holds the
+/// source directory of each package in the graph and whether it is the one
+/// under test. A file outside all of them, such as a bundled module, belongs
+/// to no dependency.
+pub(crate) fn owned<'a>(file: &str, packages: impl IntoIterator<Item = (&'a Path, bool)>) -> bool {
+    let (sources, selected): (Vec<_>, Vec<_>) = packages.into_iter().unzip();
+    innermost(file, sources).is_none_or(|id| selected[id])
+}
+
 /// The snapshot keys that the plan declares for each local source file,
-/// including files whose snapshot tests were all removed.
+/// including files whose snapshot tests were all removed. The plan says
+/// nothing about a file that is not `covered`, so its snapshots stay.
 pub(crate) fn declared_snapshots(
     plan: &[Case],
     sources: &[(String, String)],
+    covered: impl Fn(&str) -> bool,
 ) -> BTreeMap<PathBuf, BTreeSet<String>> {
     let mut declared = BTreeMap::new();
     for (file, (path, _)) in sources.iter().enumerate() {
-        if !local(path) {
+        if !local(path) || !covered(path) {
             continue;
         }
         let keys = plan
@@ -751,5 +779,35 @@ pub(crate) mod state {
                 eprintln!("warning: {message}");
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_sees_through_links_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        // The dependency sits inside the package that uses it.
+        let (app, dep) = (root.join("app/src"), root.join("app/src/dep/src"));
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(app.join("main.shiki"), "").unwrap();
+        fs::write(dep.join("lib.shiki"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("app"), root.join("link")).unwrap();
+        let owned = |file: PathBuf| {
+            let packages = [(app.as_path(), true), (dep.as_path(), false)];
+            super::owned(&file.display().to_string(), packages)
+        };
+        for app in [
+            app.clone(),
+            root.join("link/src"),
+            root.join("link/../app/src"),
+        ] {
+            assert!(owned(app.join("main.shiki")), "{app:?}");
+            assert!(!owned(app.join("dep/src/lib.shiki")), "{app:?}");
+        }
+        assert!(owned("std/math.shiki".into()));
     }
 }
