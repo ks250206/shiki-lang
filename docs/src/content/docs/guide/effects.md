@@ -154,7 +154,9 @@ fn main() effects { Console, State } {
 42
 ```
 
-`Store[Int].handle` には全操作の節を渡します。`put` を忘れたり、同じ名前を 2 度書いたりすると `SHK-E001` になります。変数名が操作名と同じなら `{ get, put }` と略せます。
+`Store[Int].handle` には全操作の節を渡します。`put` を忘れたり、同じ名前を 2 度書いたりすると `SHK-E001` になります。変数名が操作名と同じなら `{ get, put }` と略せます。節の書き方の省略形はこれだけで、`handle ... with` のような専用の構文はありません。
+
+操作が 1 つでも `effect Log { fn say(s: String) }` のようにブロックで宣言できます。この場合も操作は `Log.say(...)` と呼び、`Log.handle(body, { say: ... })` で処理します。`effect Log(s: String)` と宣言した操作は `Log(...)` と呼び、`Log.handle(body, handler)` に関数を直接渡します。後者は Stage 2 を含まない CLI でも使えます。
 
 節の実行中は組全体のハンドラーが外れます。`put` の節から `Store[Int].get()` を呼ぶと、同じハンドラーの `get` ではなく外側の `Store[Int]` のハンドラーに届きます。外側にハンドラーがなければ、エフェクトが `main` まで残り、コンパイルエラーになります。
 

@@ -1605,6 +1605,10 @@ fn stage0_only_builds_name_the_missing_stage2() {
         ),
         (
             "effect Log { fn say(s: String) }\nfn main() {}\n",
+            "effect block with one operation",
+        ),
+        (
+            "effect Log { fn say(s: String)\nfn flush() }\nfn main() {}\n",
             "effect with several operations",
         ),
         (

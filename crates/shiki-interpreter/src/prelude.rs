@@ -765,8 +765,12 @@ pub(crate) fn statics(mut fresh: impl FnMut(&str) -> Ty) -> Vec<(&'static str, T
             "Array.from_fn",
             Ty::pure_fn(
                 vec![Int, Ty::pure_fn(vec![Int], Box::new(t.clone()))],
-                Box::new(Array(Box::new(t))),
+                Box::new(Array(Box::new(t.clone()))),
             ),
+        ),
+        (
+            "Array.with_capacity",
+            Ty::pure_fn(vec![Int], Box::new(Array(Box::new(t)))),
         ),
         (
             "Int.parse_radix",

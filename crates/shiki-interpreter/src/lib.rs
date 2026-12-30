@@ -113,6 +113,7 @@ mod linear;
 #[cfg(not(target_family = "wasm"))]
 mod locals;
 mod science;
+mod seed_hints;
 mod tensor;
 mod value;
 mod views;

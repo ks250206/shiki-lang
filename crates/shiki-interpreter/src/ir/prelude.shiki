@@ -3621,3 +3621,11 @@ pub fn unsigned_range_exclusive(lo: Int, hi: Int) -> WgIter[Int] {
 pub fn unsigned_range_inclusive(lo: Int, hi: Int) -> WgIter[Int] {
   unsigned_range(range_inclusive(lo ^ -9223372036854775808, hi ^ -9223372036854775808))
 }
+
+// ---- capacity hints --------------------------------------------------------
+
+// `Array.with_capacity`. Arrays grow geometrically and no target needs the
+// hint, but each checks it, with the bounds of array_filled.
+pub fn array_with_capacity[T](n: Int) -> WgOr[Array[T]] {
+  if n < 0 || n > 16777216 { WgFail("SHK-R007 invalid array length: expected 0..=16777216") } else { WgOk([]) }
+}

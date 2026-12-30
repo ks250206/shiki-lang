@@ -3,6 +3,8 @@
 
 #[path = "assist.rs"]
 mod assist;
+#[path = "bindings_dx_batch.rs"]
+mod bindings_dx_batch;
 #[path = "cache.rs"]
 mod cache;
 #[path = "cli.rs"]

@@ -3,6 +3,7 @@
 mod bindings;
 mod core_js;
 mod lower;
+mod shake;
 mod tzdata;
 
 use super::{err, io, run_program};
@@ -58,6 +59,8 @@ fn site(s: Span) -> String {
 
 struct Module {
     code: String,
+    /// The lines of the runtime before the generated ones.
+    runtime_lines: usize,
     positions: Vec<Span>,
     declarations: String,
     binding_types: Vec<(String, shiki_interpreter::Ty)>,
@@ -79,6 +82,7 @@ impl Module {
     fn new() -> Self {
         Self {
             code: RUNTIME.to_owned(),
+            runtime_lines: RUNTIME.lines().count(),
             positions: vec![],
             declarations: bindings::TYPES.into(),
             binding_types: vec![],
@@ -132,6 +136,14 @@ impl Module {
         self.blocks.last().copied().unwrap_or(0)
     }
 
+    /// Keep only the reachable part of the runtime.
+    fn shake(&mut self) {
+        let program = self.code.split_off(RUNTIME.len());
+        self.code = shake::runtime(&RUNTIME, &program);
+        self.runtime_lines = self.code.lines().count();
+        self.code.push_str(&program);
+    }
+
     fn source_map(&self, sources: &[(String, String)], file: &str) -> String {
         let mut names = vec![];
         let mut contents = vec![];
@@ -147,7 +159,7 @@ impl Module {
         }
         // Source Map v3 uses relative VLQs and UTF-16 columns, even though
         // runtime diagnostics use byte offsets. Runtime lines have no source.
-        let mut mappings = ";".repeat(RUNTIME.lines().count());
+        let mut mappings = ";".repeat(self.runtime_lines);
         let mut previous = [0; 3];
         for span in &self.positions {
             // Generated layout code (ADR 0108) has no source position.
@@ -347,13 +359,19 @@ pub fn compile(
     } else {
         "build"
     };
+    let package = mode == Mode::Package;
     let mut module = match crate::pipeline::prepare(command, "js", || {
         if let Some(core) = specialized {
-            return core_js::emit(core, program, checked);
+            return core_js::emit(core, program, checked, package);
         }
         // Embedded Stage 2 sends single-file JS directly to this driver.
         // The Stage 0 reference emitter retains the raw ADR 0298 output.
-        core_js::generate(program, checked, crate::frontend::primary() == "stage2")
+        core_js::generate(
+            program,
+            checked,
+            crate::frontend::primary() == "stage2",
+            package,
+        )
     })? {
         Some(module) => module?,
         None => {
@@ -387,8 +405,8 @@ pub fn compile(
             "expected main or at least one pub fn",
         ));
     }
-    let package = mode == Mode::Package;
     let path = if package {
+        module.shake();
         package_dir(output)?.join("index.js")
     } else {
         // Run as a program, the module reports a runtime error as `shiki
@@ -473,7 +491,7 @@ pub fn compile(
 
 pub(super) fn benchmark(program: &Program, checked: &Checked) -> Fallible<String> {
     let module = match crate::pipeline::prepare("bench", "js", || {
-        core_js::generate(program, checked, true)
+        core_js::generate(program, checked, true, false)
     })? {
         Some(module) => module?,
         None => lower::generate(program, checked)?,

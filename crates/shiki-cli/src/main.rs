@@ -31,6 +31,7 @@ mod lsp;
 mod notebook;
 mod numeric_methods;
 mod parallel;
+mod parse_hints;
 mod pipeline;
 #[cfg(target_family = "wasm")]
 mod playground;
@@ -2993,6 +2994,9 @@ fn collect_diagnostics(
                 errors.sort_by_key(|e| e.span);
             }
             errors
+                .into_iter()
+                .map(|d| parse_hints::explain(d, &sources[file].1))
+                .collect()
         }
     }
 }
@@ -3020,7 +3024,12 @@ fn load_entry(
     source: String,
     additional: Option<&mut LoadReport>,
 ) -> Fallible<shiki_syntax::Program> {
-    let result = load_source(project, sources, source, prelude, additional);
+    let result = load_source(project, sources, source, prelude, additional).map_err(|d| {
+        match sources.get(d.span.file) {
+            Some((_, text)) => parse_hints::explain(d, text),
+            None => d,
+        }
+    });
     #[cfg(not(target_family = "wasm"))]
     if project.loose {
         return result.map_err(|mut d| {

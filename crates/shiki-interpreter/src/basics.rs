@@ -12,7 +12,8 @@ const TEXT_LIMIT: usize = if cfg!(target_family = "wasm") {
 } else {
     16 << 20
 };
-/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221):
+/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221), and
+/// the largest capacity `Array.with_capacity` takes:
 /// 2^24 elements, the bytes of the largest byte array of the standard
 /// library (`standard::BYTE_LIMIT`).
 pub(crate) const ARRAY_LENGTH: usize = 1 << 24;
@@ -1055,6 +1056,12 @@ pub fn static_builtin<M: crate::operations::Operations>(
                 items.push(vm.apply(&args[1], vec![V::Lit(L::Int(i as i64))], span)?);
             }
             Ok(V::array(items, span)?)
+        })(),
+        // The capacity is a hint, but its bounds are checked on every target.
+        "Array.with_capacity" => (|| {
+            let n = length(args[0].integer())?;
+            vm.check_comptime_len(n, span)?;
+            Ok(V::Array(Vec::with_capacity(n.min(1 << 20)).into(), 1))
         })(),
         "Int.parse_radix" => (|| {
             let V::Lit(L::String(s)) = &args[0] else {

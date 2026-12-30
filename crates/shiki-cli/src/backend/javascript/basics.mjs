@@ -324,6 +324,10 @@ function arrayFilled(n, value, span) {
   if (n < 0n || n > 16777216n) fail(span, "SHK-R007", "invalid array length: expected 0..=16777216");
   return array(Array.from({ length: Number(n) }, () => value), span);
 }
+function arrayWithCapacity(n, span) {
+  if (n < 0n || n > 16777216n) fail(span, "SHK-R007", "invalid array length: expected 0..=16777216");
+  return array([], span);
+}
 function arrayFromFn(ctx, n, f, span) {
   if (n < 0n || n > 16777216n) fail(span, "SHK-R007", "invalid array length: expected 0..=16777216");
   const items = [];

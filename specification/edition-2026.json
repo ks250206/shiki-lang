@@ -121,6 +121,7 @@
   "methods": {
     "Array.filled": "fn(Int, T) -> Array[T]",
     "Array.from_fn": "fn(Int, fn(Int) -> T) -> Array[T]",
+    "Array.with_capacity": "fn(Int) -> Array[T]",
     "Array[Array[T]].flatten": "fn() -> Array[T]",
     "Array[BF16].is_sorted": "fn() -> Bool",
     "Array[BF16].sorted": "fn() -> Array[BF16]",

@@ -3242,6 +3242,14 @@ impl Lower<'_> {
                 site(span)
             ));
         }
+        if op == "len"
+            && matches!(
+                ty,
+                Some(Ty::Array(_) | Ty::String | Ty::Map(..) | Ty::Set(_))
+            )
+        {
+            return Ok(format!("lengthOf({v})"));
+        }
         if let Some(Ty::Named(owner, _)) = ty
             && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
         {
@@ -3510,6 +3518,26 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             ));
+        }
+        // What `method` calls for an F64, without the rest of the runtime.
+        if matches!(ty, Some(Ty::F64))
+            && !self.autodiff
+            && let Some(function) = match op {
+                "sqrt" => Some("Math.sqrt"),
+                "floor" => Some("Math.floor"),
+                "ceil" => Some("Math.ceil"),
+                "trunc" => Some("Math.trunc"),
+                "abs" => Some("Math.abs"),
+                "sin" => Some("fmSin"),
+                "cos" => Some("fmCos"),
+                "tan" => Some("fmTan"),
+                "tanh" => Some("fmTanh"),
+                "exp" => Some("fmExp"),
+                "ln" => Some("fmLog"),
+                _ => None,
+            }
+        {
+            return Ok(format!("{function}({v})"));
         }
         let bits = width(ty);
         match op {
@@ -4273,6 +4301,7 @@ impl Lower<'_> {
                         // Static builtins of ADR 0115.
                         "Array.filled" => format!("arrayFilled({a}, {pos})"),
                         "Array.from_fn" => format!("arrayFromFn($ctx, {a}, {pos})"),
+                        "Array.with_capacity" => format!("arrayWithCapacity({a}, {pos})"),
                         "Int.parse_radix" => format!("parseRadix({a}, {pos})"),
                         "F64.from_bits" => format!("floatFromBits({a})"),
                         "panic" => format!("fail({pos}, \"SHK-R012\", {a})"),
@@ -4583,6 +4612,23 @@ impl Lower<'_> {
                     "!=" => format!("({left} !== {right})"),
                     op => format!("({left} {op} {right})"),
                 }
+            }
+            // `binary` and `method` reach most of the runtime, which a package
+            // leaves out if it can (#1139).
+            Binary(op, l, r)
+                if op == "+"
+                    && [l, r].iter().all(|x| {
+                        self.checked.rewrite(x).is_none()
+                            && matches!(self.checked.type_at(x.span), Some(Ty::String))
+                    }) =>
+            {
+                format!("({} + {})", self.expr(l)?, self.expr(r)?)
+            }
+            Binary(op, l, r) if matches!(op.as_str(), "==" | "!=") && !self.autodiff => {
+                let left = self.expr(l)?;
+                let right = self.expr(r)?;
+                let not = if op == "!=" { "!" } else { "" };
+                format!("{not}same({left}, {right}, {pos})")
             }
             Binary(op, l, r) => {
                 let left = self.expr(l)?;

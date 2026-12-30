@@ -306,7 +306,21 @@ pub(pkg) fn lexical_input(source: String, lexed: lexer.Lexed) -> String {
         return "generic effect declaration"
       }
       if kinds[i + 1] == lexer.Kind.Ident && next == "{" {
-        return "effect with several operations"
+        // The names of the operations follow `fn` directly inside the block.
+        let mut operations = 0
+        let mut depth = 1
+        let mut j = i + 3
+        while j < n && depth > 0 {
+          match words[j] {
+            "{" | "(" | "[" => { depth += 1 },
+            "}" | ")" | "]" => { depth -= 1 },
+            // `-> fn() -> Int` is a type. An operation has a name.
+            "fn" if depth == 1 && j + 1 < n && kinds[j + 1] == lexer.Kind.Ident => { operations += 1 },
+            _ => (),
+          }
+          j += 1
+        }
+        return if operations == 1 { "effect block with one operation" } else { "effect with several operations" }
       }
     }
     if w == "effects" && i + 1 < n && words[i + 1] == "{" {
@@ -1128,7 +1142,7 @@ pub fn program_reason(p: Program) -> String {
     }
   }
   if let Some(e) = p.groups.first() {
-    return if e.alias.is_some() { "effect group declaration" } else if e.generics.is_empty() { "effect with several operations" } else { "generic effect declaration" }
+    return if e.alias.is_some() { "effect group declaration" } else if !e.generics.is_empty() { "generic effect declaration" } else if e.members.len() == 1 { "effect block with one operation" } else { "effect with several operations" }
   }
   for f in p.functions {
     let nats = signature_reason(f.signature)

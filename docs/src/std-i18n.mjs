@@ -389,8 +389,8 @@ const SHARED_METHOD_DOCS = {
   peek: { ja: '優先度最高の要素を削除せずに Option で返します。', en: 'Peeks at the top priority element without removing it.' },
   new: { ja: '新しいインスタンスを作成します。', en: 'Constructs a new instance.' },
   with_capacity: {
-    ja: '非負の整数 n を検証して空の Soa[T] を作成します（負値は SHK-R007）。インタープリタでは最初の push 時の容量ヒント（上限 65,536 行）として使い、Core 変換では非負を検証して空の列を構築します。',
-    en: 'Validates non-negative n (negative values trap with SHK-R007) and returns an empty Soa[T]. Serves as a capped reservation hint (up to 65,536 rows) on first push in the interpreter; Core lowering validates n and constructs empty columns.',
+    ja: 'n を検証して、n 個ほど追加する予定の空の Array[T] または Soa[T] を作成します。負値と、Array では 16,777,216 を超える値は SHK-R007 です。容量は速度のためのヒントで、長さは 0 です。インタープリタは最初の push で確保し（Array は 1,048,576 要素、Soa は 65,536 行まで）、ほかのターゲットは検証だけを行います。',
+    en: 'Validates n and returns an empty Array[T] or Soa[T] that expects about n pushes. A negative n, or more than 16,777,216 for Array, traps with SHK-R007. Capacity is only a speed hint and the length is 0: the interpreter reserves it on the first push (up to 1,048,576 elements for Array, 65,536 rows for Soa), and other targets only validate n.',
   },
   from_array: { ja: '行の配列 Array[T] をフィールドごとの列に分解して Soa[T] を構築します。', en: 'Builds a Soa[T] by splitting an Array[T] of struct rows into per-field columns.' },
   from_columns: { ja: '各フィールドに列配列 Array[F] を並べた構造体リテラルから Soa[T] を構築します（列長不一致は SHK-R007、不変条件付き構造体は SHK-T012）。', en: 'Builds a Soa[T] from a struct literal whose fields are column arrays Array[F] (mismatched lengths trap with SHK-R007; invariant-guarded structs report SHK-T012).' },

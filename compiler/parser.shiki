@@ -1656,6 +1656,22 @@ fn incomplete_list(p: Input, open: Int, b: Int, depth: Int, primary: Bool) -> Pa
   invalid(p, b, "expected expression")
 }
 
+// A line that starts with a binary operator cannot continue the complete
+// expression above it. `-` is a prefix operator there.
+fn leading_operator(p: Input, i: Int) -> String {
+  let mut j = i - 1
+  while j >= 0 && p.w[j] == "\n" { j -= 1 }
+  if j < 0 || j == i - 1 || power(p.w[i]) == 0 || ["?", "."].contains(p.w[i]) {
+    return ""
+  }
+  let kind = p.ts[j].kind
+  if p.names[j] || lexer.is_literal(kind) || kind == Kind.FPlain || kind == Kind.FEnd || [")", "]", "}", "?", "true", "false"].contains(p.w[j]) {
+    "; '" + p.w[i] + "' cannot start a line, put it at the end of the previous line"
+  } else {
+    ""
+  }
+}
+
 fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parsed {
   let mut nodes: Array[Node] = []
   if a >= b || depth >= 96 {
@@ -1682,7 +1698,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       Ok(_) => (),
     }
   } else if p.ts[a].kind == Kind.Symbol && !opening(w) && !["-", "!", "~", ".", "?"].contains(w) {
-    return Parsed { nodes: [failure(p, a, "expected expression")], pos: i }
+    return Parsed { nodes: [failure(p, a, "expected expression" + leading_operator(p, a))], pos: i }
   }
   if p.ts[a].kind == Kind.Ident && !ident(p, a) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
     return Parsed { nodes: nodes.push(failure(p, a, "expected identifier")), pos: a }

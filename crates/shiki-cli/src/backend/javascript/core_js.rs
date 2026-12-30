@@ -9,6 +9,7 @@ pub(super) fn generate(
     ast: &Program,
     checked: &Checked<'_>,
     optimize: bool,
+    package: bool,
 ) -> Result<Fallible<Module>, Unsupported> {
     // Async entry points need the Promise and host bindings of the JS lowerer.
     let asynchronous = ast
@@ -75,7 +76,7 @@ pub(super) fn generate(
         ir::verify(&program)
     }
     .map_err(|v| Unsupported::unverified(&v))?;
-    emit(&verified, ast, checked)
+    emit(&verified, ast, checked, package)
 }
 
 // Char and String both use JS strings. Reconstruct the display shape from
@@ -148,10 +149,14 @@ fn has_user_effects(p: &ir::Program<Function>) -> bool {
     })
 }
 
+/// `package` selects smaller runtime functions for `Int`. The generic
+/// `binary` reaches most of the runtime. A single-file module has the text of
+/// `compiler/core_js.shiki`.
 pub(super) fn emit(
     verified: &ir::Verified<'_>,
     ast: &Program,
     checked: &Checked<'_>,
+    package: bool,
 ) -> Result<Fallible<Module>, Unsupported> {
     let p = verified.program();
     let mut m = Module::new();
@@ -202,6 +207,7 @@ pub(super) fn emit(
             f,
             types,
             arrays: ir::seq::array_writes(f),
+            package,
         }
         .function(&mut m, id)?;
     }
@@ -258,6 +264,7 @@ struct Emitter<'a> {
     f: &'a Function,
     types: HashMap<ValueId, &'a IrTy>,
     arrays: ir::seq::ArrayWrites,
+    package: bool,
 }
 fn v(id: ValueId) -> String {
     format!("r[{}]", id.0)
@@ -434,7 +441,21 @@ impl Emitter<'_> {
         let span = i.result.span;
         let s = site(span);
         let t = &i.result.ty;
-        let binary = |a, op: &str, b| format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
+        let binary = |a, op: &str, b| {
+            if self.package && *self.types[&a] != IrTy::Int && matches!(op, "==" | "!=") {
+                let not = if op == "!=" { "!" } else { "" };
+                return format!("{not}same({},{},{s})", v(a), v(b));
+            }
+            if !self.package || *self.types[&a] != IrTy::Int {
+                return format!("binary({},'{}',{},-64,{s})", v(a), op, v(b));
+            }
+            // An Int is always a BigInt here.
+            match op {
+                "==" | "!=" => format!("{}{op}={}", v(a), v(b)),
+                "<" | "<=" | ">" | ">=" => format!("{}{op}{}", v(a), v(b)),
+                _ => format!("checkedInt({},'{}',{},-64,{s})", v(a), op, v(b)),
+            }
+        };
         Ok(match &i.op {
             Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
             Op::Intrinsic(op, args)

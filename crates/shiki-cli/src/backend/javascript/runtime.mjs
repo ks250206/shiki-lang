@@ -2233,7 +2233,7 @@ function coreRem(a, b, span) {
     return Number(a % BigInt(b));
   return irem(a, b, span);
 }
-function islow(a, op, b, span) { return norm(binary(big(a), op, big(b), -64, span)); }
+function islow(a, op, b, span) { return norm(checkedInt(big(a), op, big(b), -64, span)); }
 function iadd(a, b, span) {
   if (typeof a === "number" && typeof b === "number") {
     const r = a + b;
@@ -2356,6 +2356,18 @@ function canonF64(x) {
   return x === x ? x : NaN;
 }
 
+function same(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") return a === b;
+  try { return equal(a, b); }
+  catch (e) { throw overflow(e, span); }
+}
+function checkedInt(a, op, b, bits, span) {
+  if ((op === "/" || op === "%") && b === 0n) fail(span, "SHK-R002", "division by zero");
+  if (op === "**" && b < 0n) fail(span, "SHK-R007", "negative integer exponent");
+  const result = integer(a, op, b, bits);
+  if (result === null) fail(span, "SHK-R001", "integer overflow");
+  return result;
+}
 function binary(a, op, b, bits, span, unit, dtype) {
   // IEEE comparisons are partial. The total order for sorting distinguishes
   // the two zeros and orders NaNs, neither of which applies here.
@@ -2365,14 +2377,9 @@ function binary(a, op, b, bits, span, unit, dtype) {
       case "<=": return a <= b;
       case ">": return a > b;
       case ">=": return a >= b;
-      case "==": return a === b;
-      case "!=": return a !== b;
     }
   }
-  if (op === "==" || op === "!=") {
-    try { return equal(a, b) === (op === "=="); }
-    catch (e) { throw overflow(e, span); }
-  }
+  if (op === "==" || op === "!=") return same(a, b, span) === (op === "==");
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
   const exact = exactKind(a);
   if (exact !== undefined && exact !== "BigFloat") return exactBinary(exact, a, op, b, span);
@@ -2400,13 +2407,7 @@ function binary(a, op, b, bits, span, unit, dtype) {
     const c = compare(a, b);
     return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
   }
-  if (bits) {
-    if ((op === "/" || op === "%") && b === 0n) fail(span, "SHK-R002", "division by zero");
-    if (op === "**" && b < 0n) fail(span, "SHK-R007", "negative integer exponent");
-    const result = integer(a, op, b, bits);
-    if (result === null) fail(span, "SHK-R001", "integer overflow");
-    return result;
-  }
+  if (bits) return checkedInt(a, op, b, bits, span);
   switch (op) {
     case "+": return typeof a === "number" ? canonF64(a + b) : a + b;
     case "-": return canonF64(a - b);
@@ -2959,6 +2960,11 @@ function integerMethod(v, op, a, bits, span, some, none) {
 }
 const INTEGER_METHODS = new Set(["wrapping_sub", "wrapping_mul", "wrapping_neg", "saturating_sub", "saturating_mul",
   "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix", "isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm", "is_power_of_two", "then"]);
+// The length of an array, Map, Set or String.
+function lengthOf(v) {
+  if (typeof v !== "string") return BigInt(v.length ?? v.size);
+  return BigInt((scalars(v) ?? v).length);
+}
 function method(ctx, v, op, args, bits, span) {
   if (Array.isArray(v) && BULK.has(op)) return bulk(v, op, args, span);
   if (v?.iterate) ctx = { ...ctx, cursorSite: span };
@@ -3222,10 +3228,7 @@ function method(ctx, v, op, args, bits, span) {
     case "unwrap_or": return success ? v.fields[0] : a;
     case "ok_or": return success ? variant("Ok", v.fields, span) : variant("Err", [a], span);
     case "map_err": return success ? v : variant("Err", [invoke(ctx, a, span, v.fields[0])], span);
-    case "len": {
-      if (typeof v !== "string") return BigInt(v.length ?? v.size);
-      return BigInt((scalars(v) ?? v).length);
-    }
+    case "len": return lengthOf(v);
     case "is_empty": return (v.length ?? v.size) === 0;
     case "get": {
       if (v instanceof Map) return v.has(keyOf(a)) ? some(v.get(keyOf(a))) : none();
@@ -3753,11 +3756,12 @@ function fromJS(type, value) {
     }
     case "set":
       return setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument");
-    case "iterator": case "array":
-      if (Array.isArray(value)) {
-        const copy = array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
-        return kind === "iterator" ? method(undefined, copy, "iter", [], 0, "argument") : copy;
-      }
+    case "iterator":
+      if (Array.isArray(value)) return method(undefined, fromJS(["array", type[1]], value), "iter", [], 0, "argument");
+      break;
+    case "array":
+      if (Array.isArray(value))
+        return array(Array.from({length: value.length}, (_, i) => fromJS(type[1], value[i])), "argument");
       break;
     case "tuple":
       if (Array.isArray(value) && value.length === type[1].length)

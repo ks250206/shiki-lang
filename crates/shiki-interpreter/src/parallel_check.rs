@@ -41,7 +41,8 @@ pub fn diagnostics(program: &Program) -> Vec<Diagnostic> {
 // constructor at that site so unrelated records with the same field name
 // (including records in other modules) cannot contribute a default.
 fn seed_diagnostic(program: &Program, d: Diagnostic) -> Diagnostic {
-    let mut d = crate::comptime_closures::diagnostic(program, d);
+    let d = crate::comptime_closures::diagnostic(program, d);
+    let mut d = crate::seed_hints::explain(program, d);
     if d.code == "SHK-T002"
         && let Some(field) = d
             .message

@@ -794,3 +794,8 @@ pub fn convex_hull_3d(points: Array[Vec3]) -> Result[ConvexHull3D, String] {
   }
   Ok(ConvexHull3D { vertices: vertices, faces: faces, area: area, volume: volume })
 }
+
+// `spatial_grid3d` in the spelling of its type, SpatialGrid3D.
+pub fn spatial_grid_3d(points: Array[Vec3], cell_size: F64) -> Result[SpatialGrid3D, String] {
+  spatial_grid3d(points, cell_size)
+}

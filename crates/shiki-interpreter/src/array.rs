@@ -636,7 +636,9 @@ impl Buffer {
                 }
             }
             // An empty array has no element kind yet: the first item decides.
+            // It can have room for more, from `Array.with_capacity`.
             Self::Values(xs) if xs.is_empty() => {
+                let cap = cap.max(xs.capacity());
                 if let Some((kind, word)) = Kind::scalar(&item) {
                     let mut data = Vec::with_capacity(cap.max(1));
                     data.push(word);

@@ -58,7 +58,7 @@ node --enable-source-maps readings.mjs
 shiki build readings.shiki --target js --bindings typescript -o readings
 ```
 
-`readings` に `index.js`、`index.js.map`、`index.d.ts`、`package.json` が入ります。`index.d.ts` の引数名は Shiki の引数名（TypeScript の予約語などに当たる名前は `arg0` のような位置の名前）で、関数の直前の `///` コメントは JSDoc になります。`shiki.toml` のあるパッケージでは、`package.json` の `name` はパッケージ名です（単体ファイルでは `shiki-` とファイル名）。出力先は新しいディレクトリ、空のディレクトリ、または以前に同じ方法で生成したパッケージにします。ライブラリだけを作る場合、`main` は省略できます。
+`readings` に `index.js`、`index.js.map`、`index.d.ts`、`package.json` が入ります。`index.d.ts` の引数名は Shiki の引数名（TypeScript の予約語などに当たる名前は `arg0` のような位置の名前）で、関数の直前の `///` コメントは JSDoc になります。`shiki.toml` のあるパッケージでは、`package.json` の `name` はパッケージ名です（単体ファイルでは `shiki-` とファイル名）。出力先は新しいディレクトリ、空のディレクトリ、または以前に同じ方法で生成したパッケージにします。ライブラリだけを作る場合、`main` は省略できます。`index.js` にはライブラリから使われるランタイムの関数だけが入ります。整数や文字列を扱う小さなライブラリなら 20〜50 KB ほどで、`Map` やイテレータのメソッドを使うと増えます。
 
 ```js title="use.mjs"
 import { adjust, calibrate, energy } from "./readings/index.js";

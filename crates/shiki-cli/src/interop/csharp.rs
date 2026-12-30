@@ -187,18 +187,28 @@ unsafe extern "C" fn {symbol}({native}out: *mut {out}) -> *mut c_char {{
     Ok(())
 }
 
+/// `Shiki` and the file stem in PascalCase. Other characters than ASCII
+/// letters and digits only separate words, and a word keeps its own capitals:
+/// `api_bind` is `ShikiApiBind`, and `HTTPApi-v2` is `ShikiHTTPApiV2`.
 fn class_name(path: &Path) -> String {
     // The prefix also protects C# keywords and file names beginning with digits.
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Api");
     let mut name = String::from("Shiki");
-    for (i, c) in stem.chars().enumerate() {
-        name.push(if !c.is_ascii_alphanumeric() {
-            '_'
-        } else if i == 0 {
-            c.to_ascii_uppercase()
-        } else {
-            c
-        });
+    let mut last = '_';
+    for word in stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        // `v1_2` and `v12` are different names.
+        if last.is_ascii_digit() && word.starts_with(|c: char| c.is_ascii_digit()) {
+            name.push('_');
+        }
+        name.push(word.as_bytes()[0].to_ascii_uppercase().into());
+        name.push_str(&word[1..]);
+        last = word.chars().last().expect("a word");
+    }
+    if last == '_' {
+        name.push_str("Api");
     }
     name
 }
@@ -229,4 +239,30 @@ pub(super) fn build(checked: &Checked<'_>, api: &[Export<'_>], path: &Path) -> F
         .replace("__HASH__", &format!("{:x}", Sha256::digest(&binary)))
         .replace("__CLASS__", &class_name(path));
     Ok((module.into_bytes(), Some((name, binary))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_names_are_pascal_case() {
+        for (file, name) in [
+            ("api_bind.cs", "ShikiApiBind"),
+            ("api-bind.cs", "ShikiApiBind"),
+            ("dir/Calibration.cs", "ShikiCalibration"),
+            ("apiBind.v2.cs", "ShikiApiBindV2"),
+            ("__api--_bind__.cs", "ShikiApiBind"),
+            ("HTTP_api.cs", "ShikiHTTPApi"),
+            ("2d_shapes.cs", "Shiki2dShapes"),
+            ("v1_2.cs", "ShikiV1_2"),
+            ("v12.cs", "ShikiV12"),
+            ("class.cs", "ShikiClass"),
+            ("測定_a.cs", "ShikiA"),
+            ("測定.cs", "ShikiApi"),
+            ("_.cs", "ShikiApi"),
+        ] {
+            assert_eq!(class_name(Path::new(file)), name, "{file}");
+        }
+    }
 }

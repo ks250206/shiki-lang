@@ -1289,6 +1289,15 @@ fn hidden_member(st: St, site: Span, home: Int, visibility: ast.Visibility) -> B
 }
 
 fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
+  // `.` selects methods of a Complex, so do not call it an undefined operator.
+  if units.is_complex(owner) {
+    let hint = match field.text {
+      "re" | "real" => "call .real()",
+      "im" | "imag" => "call .imag()",
+      _ => "its parts are .real() and .imag()",
+    }
+    return Err(fail(st, field.span, "SHK-T001", types.show(owner) + " has no field '" + field.text + "'; " + hint))
+  }
   match owner {
     Ty.TyNamed(record, args) => {
       if record == "Soa" && args.len() == 1 && resolve.builtin_soa(st.g) {
@@ -1320,6 +1329,23 @@ fn field_type(st: St, owner: Ty, field: Name) -> Result[Ty, Problem] {
     },
     _ => Err(invalid(st, field.span, ".", owner)),
   }
+}
+
+// A name that other languages or the constructor use for a public method, too
+// far from it for the edit distance.
+fn known_method(t: Ty, name: String) -> String {
+  match (types.constructor(t), name) {
+    ("Complex", "re") => "real",
+    ("Complex", "im") => "imag",
+    ("std.exact.Interval", "low") => "lower",
+    ("std.exact.Interval", "high") => "upper",
+    _ => "",
+  }
+}
+
+fn method_hint(t: Ty, name: String, names: Array[String]) -> String {
+  let known = known_method(t, name)
+  if known.is_empty() { did_you_mean(name, names) } else { "; did you mean '" + known + "'?" }
 }
 
 fn tuple_field(st: St, owner: Ty, field: Name, args: Array[Ty]) -> Problem {
@@ -3261,7 +3287,7 @@ fn unknown_method(st: St, n: Name, t: Ty) -> Problem {
     },
     _ => (),
   }
-  fail(st, n.span, "SHK-T001", message + did_you_mean(n.text, names))
+  fail(st, n.span, "SHK-T001", message + method_hint(t, n.text, names))
 }
 
 // The type parameters of a user method bound by `b.map[String](f)` (ADR
@@ -4964,20 +4990,29 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       let field = match field_type(st, t, n) {
         Ok(f) => f,
         Err(p) => {
-          if p.code != "SHK-N001" {
+          // A call cannot mean a private field that holds no function.
+          let private = p.code == "SHK-N004" && match field_decl(st, record, n.text) {
+            Some(f) => match f.ty { Ty.TyFn(_, _, _) => false, _ => true },
+            None => false,
+          }
+          if p.code != "SHK-N001" && !private {
             return Err(p)
           }
-          if let Some((st, it)) = iterated(st, base_span, t, false) {
-            return method_on(st, e, n, base_span, it, args, hint, explicit)
+          if !private {
+            if let Some((st, it)) = iterated(st, base_span, t, false) {
+              return method_on(st, e, n, base_span, it, args, hint, explicit)
+            }
           }
           let mut names: Array[String] = []
           match st.g.methods.get(record) {
             Some(table) => {
-              for (m, _) in table.iter() { names = names.push(m) }
+              for (m, sig) in table.iter() {
+                if !hidden_member(st, n.span, sig.home, sig.visibility) { names = names.push(m) }
+              }
             },
             None => (),
           }
-          return Err(Problem { message: "no method '" + n.text + "' on " + types.show(t) + did_you_mean(n.text, names), ..p })
+          return Err(fail(st, n.span, "SHK-N001", "no method '" + n.text + "' on " + types.show(t) + method_hint(t, n.text, names)))
         },
       }
       if let Ty.TyFn(ps, r, row) = field {
@@ -8982,6 +9017,8 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
   if !resolve.traits(st.g, resolve.canonical(st.g, st.m, name)).is_empty() {
     return Err(fail(st, written.span, "SHK-T007", "cannot derive '" + name + "': a declared trait with that name shadows the standard trait"))
   }
+  // The fields of a struct variant are a record `Payload@Metric`.
+  let shown = owner.replace("@", ".")
   // ADR 0440 permits BigInt inside a structural key, as a field or an enum
   // payload. BigInt itself has no Hash instance for direct Map and Set keys.
   // A record with such a field compares by its text and needs no Eq.
@@ -9002,12 +9039,12 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
     }
   }
   if !equal {
-    return Err(fail(st, written.span, "SHK-T007", name + " requires Eq; add @derive(Eq) to " + owner))
+    return Err(fail(st, written.span, "SHK-T007", name + " requires Eq; add @derive(Eq) to " + owner.split("@")[0]))
   }
   for (label, t) in fields {
     if name == "Hash" && t == big || implemented(st, t, name) { continue }
     let field = if label == "@inner" { "its base type is " } else { "'" + label + "' has type " }
-    let message = "cannot derive " + name + " for " + owner + ": " + field + types.show(t)
+    let message = "cannot derive " + name + " for " + shown + ": " + field + types.show(t)
     if let Some(float) = unordered_float(t) && name == "Ord" {
       return Err(fail(st, written.span, "SHK-T007", message + ", and " + types.show(float) + " has no total order; implement Ord by hand, comparing with `a.total_cmp(b)`"))
     }
