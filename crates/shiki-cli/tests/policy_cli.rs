@@ -3,7 +3,7 @@
 //! - Fail-closed capability explanation (pure, Console/Fs/Network/Env/Clock/Random/Db,
 //!   dependency packages, dynamic `unknown` targets, host handlers, non-executing).
 //! - Pre-execution policy checking reusing `compiler_host.rs` target validators
-//!   across `--target interpreter`, `--target native`, `--target wasi`, and
+//!   across `--target interpreter`, `--target native`, `--target wasm`, and
 //!   `--target wasip2`.
 //! - Unused/overly-broad grant diagnostics, malformed/missing policy rejection,
 //!   and Phase 17 syntax compatibility (strictly non-executing `module-info`
@@ -455,7 +455,7 @@ fn check_valid_missing_denied_and_malformed_policies() {
     )
     .unwrap();
 
-    // Exact minimal valid policy -> passes on interpreter, native, wasi, and wasip2!
+    // Exact minimal valid policy -> passes on interpreter, native, wasm, and wasip2!
     let valid_policy = d.join("valid.json");
     fs::write(
         &valid_policy,
@@ -463,7 +463,7 @@ fn check_valid_missing_denied_and_malformed_policies() {
     )
     .unwrap();
 
-    for target in ["interpreter", "native", "wasi", "wasip2"] {
+    for target in ["interpreter", "native", "wasm", "wasip2"] {
         let out = run(
             d,
             &[
@@ -623,7 +623,7 @@ fn check_reuses_compiler_host_target_validators() {
     let net_policy = d.join("net.json");
     fs::write(&net_policy, r#"{"network":["127.0.0.1:8080"]}"#).unwrap();
 
-    // Fails on `--target wasi` via wasi_policy::snapshot(..., false)
+    // Fails on `--target wasm` via wasi_policy::snapshot(..., false)
     let out_wasi = run(
         d,
         &[
@@ -633,7 +633,7 @@ fn check_reuses_compiler_host_target_validators() {
             "--policy",
             net_policy.to_str().unwrap(),
             "--target",
-            "wasi",
+            "wasm",
             "--json",
         ],
     );
@@ -692,7 +692,7 @@ fn check_reuses_compiler_host_target_validators() {
             "--policy",
             proc_policy.to_str().unwrap(),
             "--target",
-            "wasi",
+            "wasm",
             "--json",
         ],
     );
@@ -777,7 +777,7 @@ fn check_reuses_compiler_host_target_validators() {
     );
 
     // 4. Clock semantics differ by target: omitted clock is allowed on interpreter,
-    //    but denied on native/wasi; explicit `clock: false` is denied everywhere.
+    //    but denied on native/wasm; explicit `clock: false` is denied everywhere.
     fs::write(
         d.join("clock.shiki"),
         "async fn main() effects { Async, Clock } {\n  let _ = await Clock.now_millis()\n}\n",
@@ -822,7 +822,7 @@ fn check_reuses_compiler_host_target_validators() {
         .code(),
         Some(1)
     );
-    for target in ["native", "wasi"] {
+    for target in ["native", "wasm"] {
         assert_eq!(
             run(
                 d,
@@ -1562,7 +1562,7 @@ fn check_rejects_target_unsupported_operations_even_when_grant_exists() {
     )
     .unwrap();
 
-    // Must FAIL on --target wasi even though `files` grants read + modify!
+    // Must FAIL on --target wasm even though `files` grants read + modify!
     let out_wasi = run(
         d,
         &[
@@ -1572,7 +1572,7 @@ fn check_rejects_target_unsupported_operations_even_when_grant_exists() {
             "--policy",
             files_policy.to_str().unwrap(),
             "--target",
-            "wasi",
+            "wasm",
             "--json",
         ],
     );

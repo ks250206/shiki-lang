@@ -103,7 +103,7 @@ Edition 2026 の既存プログラムの動作は変えない。新しい語は 
 ## 出力形式
 
 - テキスト：失敗ごとに `test 'name' failed` と診断、最後に `N test(s) passed` と、あれば `, M failed: 名前...`、`; K skipped`、`; S snapshot(s) written`／`updated` を 1 行で表示する（標準エラー）。
-- `--format json`：失敗ごとに診断の JSON に `"test"`（ケースなら `"case"`・`"arguments"`、スナップショットなら `"diff"`）を加えた行、最後に要約を出力する。要約には `"passed"`・`"skipped"`・`"schemaVersion"` と、テストごとの `name`・`file`・`line`・`status`（`passed`／`failed`／`skipped`）・`durationMs` を宣言順に並べた `"tests"` が入る。`"failed"` と `"failures"` は従来どおり失敗があるときだけ出力する。既存のキーの意味は変えず、キーを足すだけ。
+- `--format json`：失敗ごとに診断の JSON に `"test"`（ケースなら `"case"`・`"arguments"`、スナップショットなら `"diff"`）を加えた行を標準エラーに、最後に要約を標準出力に出力する。`--list` の一覧も標準出力に出力するので、標準出力は常に 1 つの JSON になる（#1135）。要約には `"passed"`・`"skipped"`・`"schemaVersion"` と、テストごとの `name`・`file`・`line`・`status`（`passed`／`failed`／`skipped`）・`durationMs` を宣言順に並べた `"tests"` が入る。`"failed"` と `"failures"` は従来どおり失敗があるときだけ出力する。既存のキーの意味は変えず、キーを足すだけ。
 - `--junit FILE`：JUnit XML を書き出す。ソースファイルごとに `testsuite`、テストごとに `testcase`（`classname` はファイル名の stem とグループを `.` でつないだもの）を作り、失敗の診断を `failure`、テストの標準出力を `system-out` に入れる。XML で使えない制御文字は U+FFFD に置き換える。
 - 記録の書き込み先が開けないなど、実行そのものの誤りは `SHK-I001` として終了コード 1。スナップショット、JUnit、LCOV、失敗の記録を書き終えてから要約を出力するので、要約が出たならすべてのファイルを書けている。
 

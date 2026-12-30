@@ -881,18 +881,17 @@ fn wasip1_still_rejects_the_network() {
                 r#"async fn work() effects {{ Async, Network }} {{ let _ = await {call} }}
 async fn main() effects {{ Async, Network, Clock }} {{ let _ = await Task.timeout(5, work()) }}"#
             ));
-            for target in ["wasip1", "wasm"] {
-                let out = g
-                    .command(env!("CARGO_BIN_EXE_shiki"))
-                    .args(["build", "main.shiki", "--target", target])
-                    .args(["-o", "guest.wasm"])
-                    .output()
-                    .unwrap();
-                assert!(!out.status.success(), "{target} {call}: {out:?}");
-                let text = String::from_utf8_lossy(&out.stderr);
-                assert!(text.contains("SHK-B001"), "{target} {call}: {text}");
-                assert!(!g.dir.path().join("guest.wasm").exists());
-            }
+            let target = "wasm";
+            let out = g
+                .command(env!("CARGO_BIN_EXE_shiki"))
+                .args(["build", "main.shiki", "--target", target])
+                .args(["-o", "guest.wasm"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{target} {call}: {out:?}");
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert!(text.contains("SHK-B001"), "{target} {call}: {text}");
+            assert!(!g.dir.path().join("guest.wasm").exists());
         }
     }
 }

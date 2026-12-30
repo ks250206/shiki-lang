@@ -195,7 +195,7 @@ fn list(selection: &Selection) {
         }
     }
     if selection.json {
-        eprintln!("{}", json!({"schemaVersion":1,"event":"list","tests":rows}));
+        print_list(rows);
     }
 }
 
@@ -351,6 +351,7 @@ fn report(case: &Case, ran: &Ran, selection: &Selection) {
     let Some(f) = &ran.failure else { return };
     let d = &f.diagnostic;
     let (path, source) = &selection.plan.sources[d.span.file];
+    let path = &*super::shown_path(path);
     if selection.json {
         let mut event: Value = serde_json::from_str(&super::diagnostic(
             d.code,

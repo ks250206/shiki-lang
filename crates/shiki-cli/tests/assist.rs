@@ -34,7 +34,11 @@ fn typed_patch_is_revision_bound_and_never_executes() {
     let edit = tmp.path().join("patch.json");
     let src = "// 式\nfn twice(n:Int)->Int { n * ?factor }";
     fs::write(&file, src).unwrap();
-    let result = cli().arg("inspect").arg(&file).output().unwrap();
+    let result = cli()
+        .args(["inspect", "--json"])
+        .arg(&file)
+        .output()
+        .unwrap();
     let info: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(info["holes"][0]["expectedType"], "Int");
     assert_eq!(info["holes"][0]["startByte"], src.find('?').unwrap());
@@ -145,7 +149,7 @@ fn patches_check_c_declarations() {
     };
     let run = |args: &[&str]| cli().current_dir(dir).args(args).output().unwrap();
     fs::write(dir.join("main.shiki"), source("(ffi.CInt, Array[F64])")).unwrap();
-    let info = run(&["inspect", "main.shiki"]);
+    let info = run(&["inspect", "main.shiki", "--format=json"]);
     assert!(info.status.success(), "{info:?}");
     let info: Value = serde_json::from_slice(&info.stdout).unwrap();
     let hole = &info["holes"][0];
@@ -158,7 +162,7 @@ fn patches_check_c_declarations() {
     let bad = "extern \"C\" fn bad(x: String) -> Int effects { Unsafe }\n";
     for rest in ["", "fn n() -> Int { ?n }\n", "fn n() -> Int { true }\n"] {
         fs::write(dir.join("main.shiki"), format!("{bad}{rest}")).unwrap();
-        let out = run(&["inspect", "main.shiki"]);
+        let out = run(&["inspect", "main.shiki", "--format=json"]);
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(error.contains("SHK-T011"), "{rest}: {error}");
@@ -177,7 +181,7 @@ fn multi_file_patch_checks_one_snapshot_on_cli_and_mcp() {
     }
     let info = cli()
         .current_dir(dir)
-        .args(["inspect", "main.shiki"])
+        .args(["inspect", "main.shiki", "--format=json"])
         .output()
         .unwrap();
     let info: Value = serde_json::from_slice(&info.stdout).unwrap();
@@ -453,7 +457,11 @@ fn tangent() -> F64 { autodiff.Dual.var_val(2.0).pow(2.0).der }"#;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("case.shiki");
     fs::write(&file, source).unwrap();
-    let out = cli().arg("inspect").arg(&file).output().unwrap();
+    let out = cli()
+        .args(["inspect", "--json"])
+        .arg(&file)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",

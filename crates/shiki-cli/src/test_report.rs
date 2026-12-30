@@ -120,6 +120,17 @@ fn milliseconds(d: Duration) -> f64 {
     (d.as_secs_f64() * 1e6).round() / 1e3
 }
 
+/// The one JSON document of `test --list --format json`. A workspace run
+/// collects it with the results of the other members.
+pub(crate) fn print_list(rows: Vec<Value>) {
+    let value = json!({"schemaVersion":1,"event":"list","tests":rows});
+    #[cfg(not(target_family = "wasm"))]
+    if crate::json_capture::set_test_summary(value.clone()) {
+        return;
+    }
+    println!("{value}");
+}
+
 pub(crate) fn summary(outcomes: &[Outcome<'_>], sources: &[(String, String)], json: bool) {
     let ran = outcomes
         .iter()
@@ -174,7 +185,9 @@ pub(crate) fn summary(outcomes: &[Outcome<'_>], sources: &[(String, String)], js
         if crate::json_capture::set_test_summary(value.clone()) {
             return;
         }
-        eprintln!("{value}");
+        // Failures are diagnostics on stderr. The summary is the result, so
+        // stdout is one JSON document as for doc, lint and bench.
+        println!("{value}");
         return;
     }
     // Edition 2026 wording first; new counts follow after semicolons so

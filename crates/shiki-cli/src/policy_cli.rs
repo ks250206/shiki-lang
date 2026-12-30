@@ -22,7 +22,7 @@ use std::{
 };
 
 const POLICY_SCHEMA: u32 = 1;
-const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasi", "wasm", "wasm-gc", "wasip2"];
+const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasm", "wasm-gc", "wasip2"];
 
 type PolicyError = (Option<String>, String);
 type ModuleEffects = (Option<String>, Vec<String>);
@@ -31,7 +31,6 @@ type ModuleEffects = (Option<String>, Vec<String>);
 enum TargetKind {
     Interpreter,
     Native,
-    Wasi,
     Wasm,
     WasmGc,
     Wasip2,
@@ -42,7 +41,6 @@ impl TargetKind {
         match s {
             "interpreter" => Some(Self::Interpreter),
             "native" => Some(Self::Native),
-            "wasi" => Some(Self::Wasi),
             "wasm" => Some(Self::Wasm),
             "wasm-gc" => Some(Self::WasmGc),
             "wasip2" => Some(Self::Wasip2),
@@ -54,7 +52,6 @@ impl TargetKind {
         match self {
             Self::Interpreter => "interpreter",
             Self::Native => "native",
-            Self::Wasi => "wasi",
             Self::Wasm => "wasm",
             Self::WasmGc => "wasm-gc",
             Self::Wasip2 => "wasip2",
@@ -62,7 +59,7 @@ impl TargetKind {
     }
 
     fn is_wasi_family(self) -> bool {
-        matches!(self, Self::Wasi | Self::Wasm | Self::Wasip2)
+        matches!(self, Self::Wasm | Self::Wasip2)
     }
 
     fn is_wasip2(self) -> bool {
@@ -87,7 +84,7 @@ impl TargetKind {
                 "console" | "clock" | "clock.sleep" | "effect.Clock" | "random" | "effect.Random"
             ),
             Self::Native => !matches!(cap, "unsafe.c_abs" | "unsafe.wit" | "unsafe.wit_apply"),
-            Self::Wasi | Self::Wasm => matches!(
+            Self::Wasm => matches!(
                 cap,
                 "console"
                     | "fs.read"
@@ -586,6 +583,13 @@ fn invalid_value(option: &str, value: Option<&str>, values: &[&str], json_mode: 
     policy_usage_error(&message, json_mode)
 }
 
+fn invalid_target(value: Option<&str>, json_mode: bool) -> ExitCode {
+    match value {
+        Some(v) => policy_usage_error(&crate::target_message(v, VALID_TARGETS), json_mode),
+        None => invalid_value("--target", None, VALID_TARGETS, json_mode),
+    }
+}
+
 fn parse_format_value(value: Option<&str>, json_hint: bool) -> Result<bool, ExitCode> {
     match value {
         Some("json") => Ok(true),
@@ -820,7 +824,7 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 let val = iter.next().map(String::as_str);
                 if val.and_then(TargetKind::parse).is_none() {
-                    return invalid_value("--target", val, VALID_TARGETS, json_hint);
+                    return invalid_target(val, json_hint);
                 }
                 target_name = val.map(str::to_owned);
             }
@@ -830,7 +834,7 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 let val = s.split_once('=').map(|(_, v)| v);
                 if val.and_then(TargetKind::parse).is_none() {
-                    return invalid_value("--target", val, VALID_TARGETS, json_hint);
+                    return invalid_target(val, json_hint);
                 }
                 target_name = val.map(str::to_owned);
             }

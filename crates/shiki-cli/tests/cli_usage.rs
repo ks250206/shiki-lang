@@ -598,3 +598,497 @@ fn cli_reference_docs_cover_every_help_flag_and_explain_code() {
         }
     }
 }
+
+fn json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{e}: {}", text(bytes)))
+}
+
+/// #1116: a typing error in `--target` is a usage error, reported before the
+/// source is read. It is not a program that the backend does not support.
+#[test]
+fn unknown_targets_are_usage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("a.shiki"), "fn main() {}\n").unwrap();
+    let wasi = "use --target wasm (WASI Preview 1) or --target wasip2 (WASI Preview 2)";
+    for (args, expected) in [
+        (&["build", "a.shiki", "--target", "wasi"][..], wasi),
+        (&["build", "a.shiki", "--target=wasi"], wasi),
+        (&["run", "a.shiki", "--target", "wasip1"], wasi),
+        (&["build", "missing.shiki", "--target", "wasi"], wasi),
+        (
+            &[
+                "policy", "check", "a.shiki", "--policy", "p.json", "--target", "wasi",
+            ],
+            wasi,
+        ),
+        (
+            &["build", "a.shiki", "--target", "bogus"],
+            "expected one of 'wasm', 'wasip2', 'wasm-gc', 'native'",
+        ),
+        (
+            &["build", "a.shiki", "--target", "interpreter"],
+            "expected one of 'wasm'",
+        ),
+        (
+            &["run", "a.shiki", "--target", "component"],
+            "expected one of 'interpreter', 'jit'",
+        ),
+        (&["test", "a.shiki", "--target", "wasm"], "expected 'jit'"),
+        (
+            &["bench", "a.shiki", "--target", "jit,bogus"],
+            "invalid value 'bogus'",
+        ),
+        (
+            &["science", "--target", "bogus"],
+            "expected one of 'cpu' or 'gpu'",
+        ),
+    ] {
+        let out = shiki(d, args);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("error: invalid value '") && stderr.contains(expected),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Stage 2") && !stderr.contains("SHK-"),
+            "{args:?}: {stderr}"
+        );
+    }
+    let out = shiki(
+        d,
+        &["build", "a.shiki", "--target", "wasi", "--format=json"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let error = json(&out.stderr);
+    assert_eq!(error["severity"], "error");
+    assert_eq!(error["span"]["startByte"], 0);
+    assert!(error["message"].as_str().unwrap().contains(wasi), "{error}");
+    // Arguments of the program are its own.
+    fs::write(
+        d.join("p.shiki"),
+        "fn main() effects { Console } { println(1) }\n",
+    )
+    .unwrap();
+    let out = shiki(d, &["run", "p.shiki", "--", "--target", "bogus", "--json"]);
+    assert_eq!(
+        (out.status.code(), text(&out.stdout)),
+        (Some(0), "1\n".into()),
+        "{out:?}"
+    );
+}
+
+/// #1116: a value that looks like an option, or an empty one, is not a target,
+/// and the value of another option is not `--target`.
+#[test]
+fn target_values_are_read_as_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("a.shiki"), "fn main() {}\n").unwrap();
+    fs::write(d.join("t.shiki"), "@test fn ok() { assert true }\n").unwrap();
+    for (args, value) in [
+        (&["build", "a.shiki", "--target", "-bogus"][..], "-bogus"),
+        (&["run", "a.shiki", "--target=-bogus"], "-bogus"),
+        (&["build", "a.shiki", "--target", "--bogus"], "--bogus"),
+        (&["test", "t.shiki", "--target", "-bogus"], "-bogus"),
+        (&["science", "--target", "-bogus"], "-bogus"),
+        (&["build", "a.shiki", "--target="], ""),
+        (&["bench", "a.shiki", "--target", ""], ""),
+        (&["bench", "a.shiki", "--target", ","], ""),
+        (&["bench", "a.shiki", "--target", "jit,"], ""),
+        (&["bench", "a.shiki", "--target", "jit,,js"], ""),
+        (&["bench", "a.shiki", "--target", "jit,-bogus"], "-bogus"),
+    ] {
+        let out = shiki(d, args);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "error: invalid value '{value}' for '--target'; expected "
+            )),
+            "{args:?}: {stderr}"
+        );
+    }
+    for args in [
+        &["build", "a.shiki", "--target"][..],
+        &["build", "a.shiki", "--target", "--"],
+        &["bench", "a.shiki", "--target"],
+    ] {
+        let out = shiki(d, args);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("error: missing value for '--target'; expected one of "),
+            "{args:?}: {stderr}"
+        );
+    }
+    // Both words are the text of the filter, which selects no test.
+    for filter in ["--target", "--json"] {
+        let out = shiki(d, &["test", "--filter", filter, "t.shiki"]);
+        let shown = text(&out.stdout) + &text(&out.stderr);
+        assert_ne!(out.status.code(), Some(2), "{shown}");
+        assert!(
+            !shown.contains("invalid value") && !shown.contains('{'),
+            "{shown}"
+        );
+    }
+}
+
+/// #1135: wrong arguments of the commands with their own parser are usage
+/// errors, and only a command with `--format json` reports them as JSON.
+#[test]
+fn inspect_patch_notebook_and_mcp_have_usage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("a.shiki"), "fn main() {}\n").unwrap();
+    fs::write(d.join("p.json"), "{}").unwrap();
+    let format = "error: invalid value 'yaml' for '--format'; expected 'json'\n";
+    let notebook = "error: --json is not supported by shiki notebook\n";
+    let mcp = "error: --json is not supported by shiki mcp\n";
+    for (args, expected) in [
+        (&["notebook", "a.shiki", "--json"][..], notebook),
+        (&["notebook", "--json", "a.shiki"], notebook),
+        (&["notebook", "--stdio", "--json"], notebook),
+        (&["notebook", "serve", "a.shiki", "--json"], notebook),
+        (&["notebook", "serve", "--json", "a.shiki"], notebook),
+        (&["mcp", "--json"], mcp),
+        (&["mcp", "--stdio", "--json"], mcp),
+        (&["inspect", "a.shiki", "--format", "yaml"], format),
+        (&["inspect", "a.shiki", "--format=yaml"], format),
+        (&["patch", "a.shiki", "p.json", "--format", "yaml"], format),
+        (
+            &["inspect", "a.shiki", "--format"],
+            "error: missing value for '--format'; expected 'json'\n",
+        ),
+        (
+            &["inspect", "a.shiki", "--bogus"],
+            "error: unexpected option '--bogus'; see shiki inspect --help\n",
+        ),
+        (
+            &["patch", "a.shiki", "p.json", "--bogus"],
+            "error: unexpected option '--bogus'; see shiki patch --help\n",
+        ),
+        (
+            &["notebook", "a.shiki", "--format", "json"],
+            "error: unexpected option '--format'; see shiki notebook --help\n",
+        ),
+        (
+            &["notebook", "a.shiki", "--timeout-ms", "0"],
+            "error: --timeout-ms expects 1 to 600000\n",
+        ),
+        (
+            &["notebook", "serve", "a.shiki", "--port", "x"],
+            "error: --port expects 0 to 65535\n",
+        ),
+        (&["mcp", "--bogus"], "error: unexpected option '--bogus'"),
+        (&["inspect"], "error: shiki inspect expects one FILE"),
+        (
+            &["patch", "a.shiki"],
+            "error: shiki patch expects FILE and PATCH.json",
+        ),
+        (&["notebook"], "error: shiki notebook expects a FILE"),
+    ] {
+        let out = shiki(d, args);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.starts_with(expected), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+    }
+    let out = shiki(d, &["inspect", "a.shiki", "--json", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let error = json(&out.stderr);
+    assert_eq!(error["span"]["file"], "<command line>");
+    // A file that cannot be read is not a usage error.
+    let out = shiki(d, &["inspect", "missing.shiki"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+/// #1135: results are one JSON document on stdout, diagnostics are lines on
+/// stderr, and `--json` is `--format json`.
+#[test]
+fn json_results_are_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("t.shiki"),
+        "@test fn good() effects { Console } { println(\"noise\") }\n@test fn bad() effects { Console } { println(\"noise\"); assert 1 == 2 }\nfn main() {}\n",
+    )
+    .unwrap();
+    fs::write(d.join("bad.shiki"), "fn main() { let x: Int = true }\n").unwrap();
+    for flags in [&["--format", "json"][..], &["--format=json"], &["--json"]] {
+        let run = |args: &[&str]| shiki(d, &[args, flags].concat());
+        let out = run(&["check", "t.shiki"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(
+            json(&out.stdout),
+            serde_json::json!({"schemaVersion":1,"command":"check","status":"ok","diagnostics":[]})
+        );
+        let out = run(&["check", "bad.shiki"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(json(&out.stderr)["code"], "SHK-T001");
+
+        let out = run(&["test", "t.shiki", "--list"]);
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let list = json(&out.stdout);
+        assert_eq!(list["event"], "list");
+        assert_eq!(list["tests"].as_array().unwrap().len(), 2);
+        for extra in [&[][..], &["--no-capture"]] {
+            let out = run(&[&["test", "t.shiki"], extra].concat());
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let summary = json(&out.stdout);
+            assert_eq!(summary["event"], "summary");
+            assert_eq!(
+                (&summary["passed"], &summary["failed"]),
+                (&1.into(), &1.into())
+            );
+            assert_eq!(summary["tests"][1]["stdout"], "noise\n");
+            let failure = json(&out.stderr);
+            assert_eq!(
+                (&failure["code"], &failure["test"]),
+                (&"SHK-R003".into(), &"bad".into())
+            );
+        }
+        let out = run(&["doc", "t.shiki"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(json(&out.stdout)["schemaVersion"], 1);
+        // Without Stage 2, `show` cannot answer, but it reads the flag.
+        assert_eq!(json(&run(&["show", "Int"]).stdout)["query"], "Int");
+        assert!(json(&run(&["guide", "list"]).stdout)["topics"].is_array());
+    }
+    // Commands without JSON output say so.
+    let out = shiki(d, &["lsp", "--json"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        !stderr.contains("only supported with --version"),
+        "{stderr}"
+    );
+}
+
+/// #1135: `inspect` prints text unless JSON is requested. #1138: `patch`
+/// names the place of an error in the patch or in the program.
+#[test]
+fn inspect_and_patch_report_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        "// 式\nfn f(n: Int) -> Int { n * ?factor }\n",
+    )
+    .unwrap();
+    let out = shiki(d, &["inspect", "a.shiki"]);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.starts_with("revision a.shiki sha256:")
+            && shown.ends_with("\na.shiki:2:27: ?factor: Int\n"),
+        "{shown}"
+    );
+    let info = json(&shiki(d, &["inspect", "--json", "a.shiki"]).stdout);
+    assert_eq!(info["holes"][0]["name"], "factor");
+    let patch = |change: &str, flags: &[&str]| {
+        fs::write(d.join("p.json"), change).unwrap();
+        shiki(d, &[&["patch", "a.shiki", "p.json"], flags].concat())
+    };
+    let revision = info["revision"].as_str().unwrap();
+    let change = |hole: &str, replacement: &str| {
+        format!(
+            "{{\"schemaVersion\": 1,\n \"revision\": \"{revision}\",\n \"hole\": \"{hole}\",\n \"replacement\": \"{replacement}\"}}"
+        )
+    };
+    for (change, expected) in [
+        (
+            change("factor", "2").replace("sha256:", "sha256:0"),
+            "p.json:2:2: error[SHK-H002]: stale revision",
+        ),
+        (
+            change("other", "2"),
+            "p.json:3:2: error[SHK-H002]: unknown hole ?other; the program has ?factor",
+        ),
+        (change("factor", "2 +"), "p.json:4:2: error[SHK-P001]: "),
+        (
+            change("factor", "true"),
+            "a.shiki:2:27: error[SHK-T001]: expected Int, found Bool",
+        ),
+        (
+            "{\n  oops".into(),
+            "p.json:2:3: error[SHK-H002]: invalid JSON: ",
+        ),
+        (
+            "{\"schemaVersion\": 7}".into(),
+            "p.json:1:2: error[SHK-H002]: unsupported patch version: expected schemaVersion 1 or 2",
+        ),
+    ] {
+        let out = patch(&change, &[]);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{change}: {stderr}");
+        assert!(stderr.starts_with(expected), "{expected}\n{stderr}");
+    }
+    let error = json(&patch(&change("other", "2"), &["--format", "json"]).stderr);
+    assert_eq!(error["code"], "SHK-H002");
+    assert_eq!((&error["line"], &error["column"]), (&3.into(), &2.into()));
+    assert_eq!(error["span"]["file"], "p.json");
+    let out = patch(&change("factor", "2"), &["--json"]);
+    assert!(
+        json(&out.stdout)["source"]
+            .as_str()
+            .unwrap()
+            .contains("n * (2)")
+    );
+    // The first replacement moves the second hole in the patched source.
+    let two = "fn g(a: Int, b: Int) -> Int { a + b }\nfn f() -> Int { g(?one, ?two) }\n";
+    fs::write(d.join("a.shiki"), two).unwrap();
+    let info = json(&shiki(d, &["inspect", "--json", "a.shiki"]).stdout);
+    let edit = |hole: &str, replacement: &str| {
+        let at = two.find(&format!("?{hole}")).unwrap();
+        format!(r#"{{"file":".","startByte":{at},"hole":"{hole}","replacement":"{replacement}"}}"#)
+    };
+    let change = format!(
+        "{{\"schemaVersion\":2,\"revisions\":{{\".\":{}}},\"edits\":[\n{},\n{}]}}",
+        info["revision"],
+        edit("one", "1000000 + 2000000"),
+        edit("two", "2 +")
+    );
+    let stderr = text(&patch(&change, &[]).stderr);
+    assert!(
+        stderr.starts_with("p.json:3:") && stderr.contains("of the replacement"),
+        "{stderr}"
+    );
+    let out = shiki(d, &["patch", "a.shiki", "missing.json"]);
+    assert!(
+        text(&out.stderr).starts_with("missing.json: error["),
+        "{out:?}"
+    );
+}
+
+/// #1138: inputs of `notebook` and `model` are explained where they are wrong.
+#[test]
+fn notebook_and_model_explain_their_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("n.shiki"), "fn a() -> Int { 1 }\nlet x = a()\n").unwrap();
+    for format in ["--html", "--ipynb"] {
+        let stderr = text(&shiki(d, &["notebook", "n.shiki", format]).stderr);
+        assert!(
+            stderr.starts_with("n.shiki:2:1: error[SHK-P001]: ")
+                && stderr.contains("each cell is a function without parameters"),
+            "{stderr}"
+        );
+    }
+    fs::write(
+        d.join("m.json"),
+        r#"{"util":"module util\n\nfn broken( {}\n"}"#,
+    )
+    .unwrap();
+    fs::write(d.join("u.shiki"), "import util\nfn a() -> Int { 1 }\n").unwrap();
+    let stderr = text(&shiki(d, &["notebook", "u.shiki", "--modules", "m.json"]).stderr);
+    assert!(stderr.starts_with("util:3:"), "{stderr}");
+
+    let model = |transitions: &str, flags: &[&str]| {
+        let machine = format!(
+            r#"{{"schemaVersion":1,"states":["a","b"],"initial":"a","transitions":{transitions},"terminal":["b"],"forbidden":[]}}"#
+        );
+        fs::write(d.join("s.json"), machine).unwrap();
+        shiki(d, &[&["model"], flags, &["s.json"]].concat())
+    };
+    let pair = model(r#"[["a","b"]]"#, &[]);
+    assert_eq!(json(&pair.stdout)["status"], "safe");
+    // A transition as `Json.encode` writes `std.fsm.Transition`.
+    let object = model(
+        r#"[{"from":"a","event":"go","to":"b"}]"#,
+        &["--format", "json"],
+    );
+    assert_eq!(object.stdout, pair.stdout);
+    for (transitions, expected) in [
+        (
+            r#"[["a"]]"#,
+            r#"transitions[0]: expected ["FROM", "TO"], found an array of length 1"#,
+        ),
+        (r#"[{"from":"a"}]"#, r#"transitions[0]: missing "to""#),
+        (r#"[["a","c"]]"#, "unknown state 'c'"),
+        ("7", "transitions: expected an array, found a number"),
+    ] {
+        let out = model(transitions, &[]);
+        let expected = format!("s.json: error[SHK-M005]: {expected}");
+        assert!(
+            text(&out.stderr).starts_with(&expected),
+            "{expected}: {out:?}"
+        );
+        let error = json(&model(transitions, &["--json"]).stderr);
+        assert_eq!(
+            (&error["code"], &error["status"]),
+            (&"SHK-M005".into(), &"rejected".into())
+        );
+    }
+}
+
+#[test]
+fn help_documents_inputs_and_current_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = |cmd: &str| text(&shiki(dir.path(), &[cmd, "--help"]).stdout);
+    for cmd in ["run", "build", "test", "bench"] {
+        assert!(help(cmd).contains("Suppress dbg!(...) output"), "{cmd}");
+    }
+    assert!(!help("policy").contains("wasi,") && !help("policy").contains("|wasi|"));
+    let build = help("build");
+    assert!(
+        build.contains("SHK-B004") && build.contains("SHK-B005"),
+        "{build}"
+    );
+    let patch = help("patch");
+    for word in [
+        "schemaVersion",
+        "revisions",
+        "edits",
+        "startByte",
+        "replacement",
+    ] {
+        assert!(patch.contains(word), "{word}: {patch}");
+    }
+    assert!(help("notebook").contains("fn total() -> Int"));
+    let model = help("model");
+    for word in ["transitions", "terminal", "forbidden", "temporal", "event"] {
+        assert!(model.contains(word), "{word}: {model}");
+    }
+    let explain = text(&shiki(dir.path(), &["explain", "SHK-B004"]).stdout);
+    assert!(
+        explain.contains("not an error") && !explain.contains("full runtime"),
+        "{explain}"
+    );
+}
+
+/// #1116: a bundled module has no file, so an error in it does not name one.
+#[test]
+fn stage2_errors_name_bundled_modules() {
+    let Some(stage) =
+        std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("m.shiki");
+    fs::write(
+        &file,
+        "import std.markdown as md\nfn main() effects { Console } { println(md.to_html(\"# a\").unwrap()) }\n",
+    )
+    .unwrap();
+    for entry in [file.to_str().unwrap(), "m.shiki"] {
+        let run = |flags: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .args(["build", entry, "--target", "gpu"])
+                .args(flags)
+                .current_dir(dir.path())
+                .env("SHIKI_STAGE2_BIN", &stage)
+                .output()
+                .unwrap()
+        };
+        let stderr = text(&run(&[]).stderr);
+        assert!(stderr.starts_with("<std.markdown>:"), "{stderr}");
+        assert_eq!(
+            json(&run(&["--json"]).stderr)["span"]["file"],
+            "<std.markdown>"
+        );
+    }
+}

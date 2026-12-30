@@ -7,7 +7,7 @@ use crate::stage2_query::{
 use shiki_interpreter::{check, inspect, with_standard_module};
 use shiki_syntax::{Kind, Span, load, load_package, parse, parse_expression_with_imports};
 
-const ENTRY: &str = ".";
+pub(super) const ENTRY: &str = ".";
 
 fn located(names: &[String], error: Diagnostic) -> String {
     let file = error.span.file;
@@ -157,6 +157,29 @@ fn uses_events(source: &str) -> bool {
         prev = word;
     }
     found
+}
+
+/// Why a patch was refused. `at` is the key of the patch document that is
+/// wrong, and which of the edits has it. Without one, the program is wrong.
+pub(super) struct Refused {
+    pub(super) at: Option<(&'static str, usize)>,
+    pub(super) message: String,
+}
+
+impl<T: Into<String>> From<T> for Refused {
+    fn from(message: T) -> Self {
+        Self {
+            at: None,
+            message: message.into(),
+        }
+    }
+}
+
+fn refused(key: &'static str, edit: usize, message: impl std::fmt::Display) -> Refused {
+    Refused {
+        at: Some((key, edit)),
+        message: format!("SHK-H002 {message}"),
+    }
 }
 
 #[derive(Clone)]
@@ -453,6 +476,42 @@ impl Snapshot {
         })
     }
 
+    /// Text of a module by its name in the snapshot, after the edits that
+    /// `apply` made.
+    pub(super) fn source(&self, name: &str) -> Option<&str> {
+        self.sources.get(name).map(String::as_str)
+    }
+
+    /// The holes as a person reads them, one per line.
+    pub(super) fn describe_text(&self, path: impl Fn(&str) -> String) -> String {
+        let mut out = String::new();
+        for (name, text) in &self.sources {
+            out += &format!("revision {} {}\n", path(name), revision(text));
+        }
+        for h in &self.holes {
+            let name = &self.names[h.span.file];
+            let (line, column) = crate::line_column(&self.sources[name], h.span.start);
+            let (path, ty) = (path(name), &h.expected_type);
+            out += &format!("{path}:{line}:{column}: ?{}: {ty}\n", h.name);
+        }
+        if self.holes.is_empty() {
+            out += "no typed holes\n";
+        }
+        out
+    }
+
+    /// The holes to fill, for the message of a patch that misses them.
+    fn expected_holes(&self) -> String {
+        if self.holes.is_empty() {
+            return "the program has no typed holes".into();
+        }
+        let holes = self.holes.iter().map(|h| {
+            let file = &self.names[h.span.file];
+            format!("?{} (file {file}, startByte {})", h.name, h.span.start)
+        });
+        format!("the program has {}", holes.collect::<Vec<_>>().join(", "))
+    }
+
     fn revisions(&self) -> Value {
         Value::Object(
             self.sources
@@ -486,13 +545,35 @@ impl Snapshot {
     }
 
     pub(super) fn patch(mut self, change: &Value) -> Result<Value> {
+        self.apply(change).map_err(|e| e.message)
+    }
+
+    pub(super) fn apply(&mut self, change: &Value) -> Result<Value, Refused> {
         let single = change["schemaVersion"] == 1;
         let edits = if single {
-            if self.names.len() != 1 || change["revision"] != revision(&self.sources[ENTRY]) {
-                return Err("SHK-H002 stale revision or unexpected imports".into());
+            if self.names.len() != 1 {
+                return Err(refused(
+                    "schemaVersion",
+                    0,
+                    "unexpected imports: a program with imports needs a patch of schemaVersion 2",
+                ));
+            }
+            if change["revision"] != revision(&self.sources[ENTRY]) {
+                return Err(refused(
+                    "revision",
+                    0,
+                    "stale revision: the source is not the one that was inspected; run shiki inspect again",
+                ));
             }
             let [hole] = self.holes.as_slice() else {
-                return Err("SHK-H002 expected a single hole".into());
+                return Err(refused(
+                    "schemaVersion",
+                    0,
+                    format!(
+                        "expected a single hole for schemaVersion 1, but {}",
+                        self.expected_holes()
+                    ),
+                ));
             };
             vec![
                 json!({"file":ENTRY,"startByte":hole.span.start,"hole":change["hole"],
@@ -500,17 +581,39 @@ impl Snapshot {
             ]
         } else if change["schemaVersion"] == 2 {
             if change["revisions"] != self.revisions() {
-                return Err("SHK-H002 stale revision or unexpected modules".into());
+                return Err(refused(
+                    "revisions",
+                    0,
+                    "stale revision or unexpected modules: the sources are not the ones that were inspected; run shiki inspect again",
+                ));
             }
             change["edits"]
                 .as_array()
-                .ok_or("SHK-H002 expected edits")?
+                .ok_or_else(|| {
+                    refused(
+                        "edits",
+                        0,
+                        "expected edits: an array with one object per hole",
+                    )
+                })?
                 .clone()
         } else {
-            return Err("SHK-H002 unsupported patch version".into());
+            return Err(refused(
+                "schemaVersion",
+                0,
+                "unsupported patch version: expected schemaVersion 1 or 2",
+            ));
         };
         if edits.is_empty() || edits.len() != self.holes.len() {
-            return Err("SHK-H002 expected one edit for every hole".into());
+            return Err(refused(
+                "edits",
+                0,
+                format!(
+                    "expected one edit for every hole, found {}; {}",
+                    edits.len(),
+                    self.expected_holes()
+                ),
+            ));
         }
         let mut holes = self
             .holes
@@ -519,16 +622,33 @@ impl Snapshot {
             .collect::<BTreeMap<_, _>>();
         let mut replacements = BTreeMap::new();
         let mut imports = BTreeMap::new();
-        for edit in &edits {
-            let file = edit["file"].as_str().ok_or("SHK-H002 expected file")?;
+        let mut edited = BTreeMap::new();
+        for (i, edit) in edits.iter().enumerate() {
+            let file = edit["file"]
+                .as_str()
+                .ok_or_else(|| refused("file", i, "expected file: a module name, or \".\""))?;
             let offset = edit["startByte"]
                 .as_u64()
-                .ok_or("SHK-H002 expected startByte")?;
-            let hole = holes
-                .remove(&(file, offset))
-                .ok_or("SHK-H002 duplicate or unknown hole")?;
+                .ok_or_else(|| refused("startByte", i, "expected startByte: a byte offset"))?;
+            let hole = holes.remove(&(file, offset)).ok_or_else(|| {
+                refused(
+                    "startByte",
+                    i,
+                    format!(
+                        "duplicate or unknown hole at startByte {offset} of file {file}; {}",
+                        self.expected_holes()
+                    ),
+                )
+            })?;
             if edit["hole"] != hole.name {
-                return Err("SHK-H002 unknown hole".into());
+                let found = edit["hole"]
+                    .as_str()
+                    .map_or("a missing name".into(), |name| format!("?{name}"));
+                return Err(refused(
+                    "hole",
+                    i,
+                    format!("unknown hole {found}; {}", self.expected_holes()),
+                ));
             }
             // Never apply an edit unless the exact byte span still matches `?name`.
             if exact_hole_name(&self.sources[file], hole.span.start, hole.span.end).as_deref()
@@ -538,8 +658,12 @@ impl Snapshot {
             }
             let expr = edit["replacement"]
                 .as_str()
-                .ok_or("SHK-H002 missing replacement")?;
-            let invalid = |msg: String| format!("{file} ?{}: {msg}", hole.name);
+                .ok_or_else(|| refused("replacement", i, "missing replacement: an expression"))?;
+            let invalid = |msg: String| Refused {
+                at: Some(("replacement", i)),
+                message: format!("{file} ?{}: {msg}", hole.name),
+            };
+            edited.insert(hole.span, (i, hole.name.clone()));
             if self.using_stage2 {
                 validate_stage2_replacement(expr).map_err(invalid)?;
                 replacements.insert(hole.span, format!("({expr})"));
@@ -548,7 +672,9 @@ impl Snapshot {
                     expr,
                     crate::stage2_detect::Guidance::Syntax,
                 ) {
-                    return Err(diagnostic(crate::frontend::needs_distributed_cli(reason)));
+                    return Err(invalid(diagnostic(crate::frontend::needs_distributed_cli(
+                        reason,
+                    ))));
                 }
                 let aliases = match imports.entry(file) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -565,6 +691,33 @@ impl Snapshot {
                 replacements.insert(hole.span, wrapped);
             }
         }
+        // Where each replacement lies in the patched text of its file.
+        let mut shift = (0, 0, 0);
+        let placed = replacements
+            .iter()
+            .map(|(span, expr)| {
+                if shift.0 != span.file {
+                    shift = (span.file, 0, 0);
+                }
+                let start = span.start + shift.1 - shift.2;
+                shift.1 += expr.len();
+                shift.2 += span.end - span.start;
+                let (edit, hole) = edited[span].clone();
+                (self.names[span.file].clone(), start, expr.len(), edit, hole)
+            })
+            .collect::<Vec<_>>();
+        // A syntax error of a replacement belongs to the patch.
+        let in_patch = |file: &str, at: usize, code: &str, message: &str| {
+            let (_, start, len, edit, hole) = placed.iter().find(|p| {
+                code.starts_with("SHK-P") && p.0 == file && (p.1..p.1 + p.2).contains(&at)
+            })?;
+            // Do not count the parenthesis added before it.
+            let at = (at - start).saturating_sub(1).min(len - 2);
+            Some(Refused {
+                at: Some(("replacement", *edit)),
+                message: format!("{file} ?{hole}: {code} at byte {at}: {message}"),
+            })
+        };
         // Larger offsets first so UTF-8 ranges remain valid in each file.
         let mut changed = BTreeSet::new();
         for (span, expr) in replacements.into_iter().rev() {
@@ -583,7 +736,8 @@ impl Snapshot {
                 Err(QueryError::Unavailable) => {
                     return Err(diagnostic(crate::frontend::needs_distributed_cli(
                         "Stage 2 analysis query",
-                    )));
+                    ))
+                    .into());
                 }
                 Err(QueryError::Diagnostic {
                     path,
@@ -592,21 +746,32 @@ impl Snapshot {
                     span,
                 }) => {
                     let msg = format!("{code} at byte {}: {message}", span.start);
+                    let file = if path.is_empty() { ENTRY } else { &path };
+                    if let Some(refused) = in_patch(file, span.start, &code, &message) {
+                        return Err(refused);
+                    }
                     return Err(if path.is_empty() || path == ENTRY {
-                        msg
+                        msg.into()
                     } else {
-                        format!("{path}: {msg}")
+                        format!("{path}: {msg}").into()
                     });
                 }
                 Err(QueryError::Transport(msg)) => {
                     return Err(format!(
                         "SHK-B001 at byte 0: `shiki {}` Stage 2 verification failed: {msg}",
                         self.cmd
-                    ));
+                    )
+                    .into());
                 }
             };
             if let Some(err) = resp.diagnostics.iter().find(|d| d.severity == "error") {
-                return Err(format_analysis_diag(&self.names, err));
+                if let Some(at) = &err.span
+                    && let Some(file) = self.names.get(at.file)
+                    && let Some(refused) = in_patch(file, at.start, &err.code, &err.message)
+                {
+                    return Err(refused);
+                }
+                return Err(format_analysis_diag(&self.names, err).into());
             }
         } else {
             let patched_inputs: Vec<(String, String)> = self

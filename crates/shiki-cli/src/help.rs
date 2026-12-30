@@ -74,7 +74,7 @@ pub(crate) const GLOBAL_OPTIONS: &[OptionSpec] = &[
 /// Shared command options passed after `<COMMAND>` across many subcommands.
 pub(crate) const COMMON_COMMAND_OPTIONS: &[OptionSpec] = &[
     OptionSpec {
-        flags: "--format json",
+        flags: "--format json, --json",
         description: "Emit machine-readable JSON output",
     },
     OptionSpec {
@@ -142,10 +142,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--no-dbg",
-                description: "Suppress dbg(...) output",
+                description: "Suppress dbg!(...) output",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON diagnostics",
             },
             OptionSpec {
@@ -228,7 +228,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "SMT solver timeout in milliseconds",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON diagnostics",
             },
             OptionSpec {
@@ -296,7 +296,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--explain",
-                description: "Explain copy/allocation decisions (--target native or wasm)",
+                description: "Print notes: the code generator used (SHK-B004), updates that copy (SHK-B005) and checks of refined types (SHK-B008) (--target native or wasm)",
             },
             OptionSpec {
                 flags: "--webgpu",
@@ -328,10 +328,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--no-dbg",
-                description: "Suppress dbg(...) output",
+                description: "Suppress dbg!(...) output",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON diagnostics and artifact metadata",
             },
             OptionSpec {
@@ -411,7 +411,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--no-dbg",
-                description: "Suppress dbg(...) output",
+                description: "Suppress dbg!(...) output",
             },
             OptionSpec {
                 flags: "--target TARGET",
@@ -434,7 +434,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Write LCOV coverage report (with --frontend stage0)",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON test results",
             },
             OptionSpec {
@@ -497,7 +497,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Write formatted source to standard output",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON diagnostics",
             },
             OptionSpec {
@@ -543,7 +543,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Apply safe automatic fixes in place",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON diagnostics",
             },
             OptionSpec {
@@ -585,7 +585,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         ],
         options: &[
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit structured JSON API documentation",
             },
             OptionSpec {
@@ -620,14 +620,14 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         category: Category::Development,
         summary: "Inspect a type, function, method, or trait and its impls",
         description: "Look up a symbol's signature, location, documentation, and optionally its checked implementations.",
-        usage: &["shiki show NAME [--impls] [--json]"],
+        usage: &["shiki show NAME [--impls] [--json | --format json]"],
         options: &[
             OptionSpec {
                 flags: "--impls",
                 description: "List checked implementations for a type or trait",
             },
             OptionSpec {
-                flags: "--json",
+                flags: "--format json, --json",
                 description: "Emit schema v1 JSON output",
             },
         ],
@@ -682,7 +682,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--no-dbg",
-                description: "Suppress dbg(...) output",
+                description: "Suppress dbg!(...) output",
             },
             OptionSpec {
                 flags: "--json",
@@ -750,7 +750,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Solver timeout in milliseconds",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON verification output",
             },
             OptionSpec {
@@ -780,7 +780,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Statically inspect capabilities required by a program (`explain`) or validate a policy file against target-specific rules (`check`).",
         usage: &[
             "shiki policy explain [file.shiki|directory] [--json | --format json]",
-            "shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasm-gc|wasip2] [--json | --format json]",
+            "shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasm|wasm-gc|wasip2] [--json | --format json]",
         ],
         options: &[
             OptionSpec {
@@ -789,7 +789,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--target TARGET",
-                description: "Target validator (interpreter, native, wasi, wasm, wasm-gc, wasip2)",
+                description: "Target validator (interpreter, native, wasm, wasm-gc, wasip2)",
             },
             OptionSpec {
                 flags: "--json",
@@ -841,7 +841,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Start an interactive step-debugging session (cannot combine with --format json)",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON debug trace (cannot combine with --interactive)",
             },
         ],
@@ -867,7 +867,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Number of fuzzing iterations",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON fuzzing report",
             },
         ],
@@ -886,7 +886,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Show loop sites, routes, iterations, inclusive/self time and allocations",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit JSON (default without --loops, otherwise text)",
             },
             OptionSpec {
@@ -929,7 +929,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Execution device (cpu, gpu)",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON accuracy report",
             },
         ],
@@ -955,7 +955,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Replay and verify an existing JSON certificate",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON output",
             },
         ],
@@ -972,11 +972,14 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Explore reachable states and verify safety invariants for a finite-state machine JSON specification.",
         usage: &["shiki model MACHINE.json [--format json]"],
         options: &[OptionSpec {
-            flags: "--format json",
-            description: "Emit machine-readable JSON output",
+            flags: "--format json, --json",
+            description: "Report errors as JSON too (the result is always JSON)",
         }],
         examples: &["shiki model protocol.json"],
-        extra: &[],
+        extra: &[ExtraSection {
+            heading: "MACHINE.json",
+            body: "  {\n    \"schemaVersion\": 1,\n    \"states\": [\"draft\", \"review\", \"published\", \"withdrawn\"],\n    \"initial\": \"draft\",\n    \"transitions\": [[\"draft\", \"review\"], [\"review\", \"published\"]],\n    \"terminal\": [\"published\"],\n    \"forbidden\": [\"withdrawn\"],\n    \"temporal\": [{ \"op\": \"AF\", \"states\": [\"published\"] }]\n  }\n  Only temporal is optional. Its op is AG (always), AF (eventually) or AGAF\n  (always eventually). A transition may also be an object as in std.fsm:\n  { \"from\": \"draft\", \"event\": \"submit\", \"to\": \"review\" }. The event is ignored.",
+        }],
     },
     CommandSpec {
         name: "explain",
@@ -985,7 +988,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Display the cause, example, and fix guidance for a Shiki diagnostic code.",
         usage: &["shiki explain CODE [--format json]"],
         options: &[OptionSpec {
-            flags: "--format json",
+            flags: "--format json, --json",
             description: "Emit diagnostic explanation as JSON",
         }],
         examples: &[
@@ -1161,7 +1164,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         category: Category::Packages,
         summary: "Generate a CycloneDX software bill of materials",
         description: "Generate a CycloneDX JSON software bill of materials for the package and its resolved dependencies.",
-        usage: &["shiki sbom [directory] [--offline]"],
+        usage: &["shiki sbom [directory] [--offline] [--format json]"],
         options: &[
             OptionSpec {
                 flags: "--locked",
@@ -1174,6 +1177,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--registry DIR",
                 description: "Local package registry directory",
+            },
+            OptionSpec {
+                flags: "--format json, --json",
+                description: "Report errors as JSON too (the bill of materials is always JSON)",
             },
         ],
         examples: &["shiki sbom", "shiki sbom . --offline"],
@@ -1323,7 +1330,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             "shiki notebook serve analysis.shiki --port 8080",
             "shiki notebook --stdio",
         ],
-        extra: &[],
+        extra: &[ExtraSection {
+            heading: "Cells",
+            body: "  Each function of the file is a cell. It has no parameters, and calls other\n  cells by name to use their values:\n\n    //! # Report\n    fn price() -> Int { 1200 }\n    fn total() -> Int { price() * 3 }\n\n  A //! line is Markdown. const, type and import declarations are shared by all\n  cells. Statements such as `let x = 1` outside a function are not allowed.",
+        }],
     },
     CommandSpec {
         name: "compat",
@@ -1337,7 +1347,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Compare against a baseline compatibility snapshot",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON compatibility report",
             },
         ],
@@ -1394,24 +1404,43 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         name: "inspect",
         category: Category::Tools,
         summary: "Inspect typed holes (?name) and revisions in a file",
-        description: "Report typed holes (`?name`), expected types, and in-scope bindings in a Shiki source file.",
+        description: "Report the typed holes (`?name`) of a Shiki source file with their positions and expected types, and the revisions that `shiki patch` needs.",
         usage: &["shiki inspect FILE [--format json]"],
         options: &[OptionSpec {
-            flags: "--format json",
-            description: "Emit hole inspection results as JSON",
+            flags: "--format json, --json",
+            description: "Emit the result as JSON, the input for writing a PATCH.json",
         }],
-        examples: &["shiki inspect src/main.shiki --format json"],
+        examples: &[
+            "shiki inspect src/main.shiki",
+            "shiki inspect src/main.shiki --format json",
+        ],
         extra: &[],
     },
     CommandSpec {
         name: "patch",
         category: Category::Tools,
         summary: "Apply and re-check a JSON hole patch",
-        description: "Apply a multi-file JSON hole patch to a Shiki file and re-check the updated sources.",
-        usage: &["shiki patch FILE PATCH.json"],
-        options: &[],
+        description: "Fill every typed hole of a program from a JSON patch, check the result, and print it. The files are not changed.",
+        usage: &["shiki patch FILE PATCH.json [--format json]"],
+        options: &[OptionSpec {
+            flags: "--format json, --json",
+            description: "Emit the patched source and errors as JSON",
+        }],
         examples: &["shiki patch src/main.shiki patch.json"],
-        extra: &[],
+        extra: &[
+            ExtraSection {
+                heading: "PATCH.json for a program without imports",
+                body: "  {\n    \"schemaVersion\": 1,\n    \"revision\": \"sha256:...\",\n    \"hole\": \"factor\",\n    \"replacement\": \"2 + 1\"\n  }\n  The program has exactly one hole, here ?factor. Prints the patched source.",
+            },
+            ExtraSection {
+                heading: "PATCH.json for several holes or files",
+                body: "  {\n    \"schemaVersion\": 2,\n    \"revisions\": { \".\": \"sha256:...\", \"calc\": \"sha256:...\" },\n    \"edits\": [\n      { \"file\": \"calc\", \"startByte\": 41, \"hole\": \"factor\", \"replacement\": \"2\" }\n    ]\n  }\n  \".\" is FILE and other names are modules. Give one edit for every hole. Prints\n  JSON with the changed sources and the new revisions.",
+            },
+            ExtraSection {
+                heading: "Values to copy",
+                body: "  `shiki inspect FILE --format json` prints revision or revisions, and the file,\n  name (for \"hole\") and startByte of each hole. A revision is the SHA-256 of the\n  source, so a patch for older text is refused (SHK-H002). For a file\n  without imports, use its revision as \".\" of revisions, and \".\" as the file.",
+            },
+        ],
     },
     CommandSpec {
         name: "cache",
@@ -1448,7 +1477,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
                 description: "Preview deletions without removing files (`cache clean`)",
             },
             OptionSpec {
-                flags: "--format json",
+                flags: "--format json, --json",
                 description: "Emit machine-readable JSON output",
             },
         ],
@@ -1464,14 +1493,14 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         category: Category::Tools,
         summary: "Read the built-in English/Japanese language guide",
         description: "Read offline Shiki language guide topics (`generics`, `traits`, `effects`, `contracts`, `testing`, `performance`) in English or Japanese.",
-        usage: &["shiki guide [list|TOPIC] [--lang en|ja] [--json]"],
+        usage: &["shiki guide [list|TOPIC] [--lang en|ja] [--json | --format json]"],
         options: &[
             OptionSpec {
                 flags: "--lang LANG",
                 description: "Select output language (en, ja)",
             },
             OptionSpec {
-                flags: "--json",
+                flags: "--format json, --json",
                 description: "Emit topic or topic list as JSON",
             },
         ],
@@ -1489,7 +1518,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         description: "Inspect enabled features, Stage 2 embedding status, active pipeline, and external tools (Node.js, Wasmtime, Z3).",
         usage: &["shiki doctor [--format json]"],
         options: &[OptionSpec {
-            flags: "--format json",
+            flags: "--format json, --json",
             description: "Emit machine-readable JSON environment report",
         }],
         examples: &["shiki doctor", "shiki doctor --format json"],
@@ -1696,6 +1725,11 @@ pub(crate) fn render_command(name: &str) -> Option<String> {
 }
 
 /// Compact usage lines for invalid-argument errors (`usage()`).
+/// Whether the command has `--format json`, and `--json` as its short form.
+pub(crate) fn accepts_format_json(name: &str) -> bool {
+    find_command(name).is_some_and(|spec| spec.options.iter().any(|o| o.flags.contains("--format")))
+}
+
 pub(crate) fn command_usage(name: &str) -> String {
     let Some(spec) = find_command(name) else {
         return String::new();

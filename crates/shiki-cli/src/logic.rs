@@ -85,16 +85,12 @@ fn proof(file: &str, opts: &[&str]) -> Result<(Value, bool)> {
     ))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Machine {
-    schema_version: u32,
     states: Vec<String>,
     initial: String,
     transitions: Vec<[String; 2]>,
     terminal: Vec<String>,
     forbidden: Vec<String>,
-    #[serde(default)]
     temporal: Vec<Property>,
 }
 
@@ -183,21 +179,153 @@ fn violation<'a>(
     None
 }
 
+fn invalid(message: impl std::fmt::Display) -> String {
+    format!("SHK-M005 {message}")
+}
+
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn name(v: &Value, at: &str) -> Result<String> {
+    v.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid(format!("{at}: expected a state name, found {}", kind(v))))
+}
+
+fn list<T>(v: &Value, at: &str, item: impl Fn(&Value, &str) -> Result<T>) -> Result<Vec<T>> {
+    v.as_array()
+        .ok_or_else(|| invalid(format!("{at}: expected an array, found {}", kind(v))))?
+        .iter()
+        .enumerate()
+        .map(|(i, v)| item(v, &format!("{at}[{i}]")))
+        .collect()
+}
+
+/// The object at `at` with exactly the keys `required`, and maybe `optional`.
+fn object<'a>(
+    v: &'a Value,
+    at: &str,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>> {
+    let map = v
+        .as_object()
+        .ok_or_else(|| invalid(format!("{at}: expected an object, found {}", kind(v))))?;
+    if let Some(key) = required.iter().find(|key| !map.contains_key(**key)) {
+        return Err(invalid(format!("{at}: missing \"{key}\"")));
+    }
+    let known = || required.iter().chain(optional).copied();
+    if let Some(key) = map.keys().find(|key| !known().any(|k| k == *key)) {
+        let hint = shiki_syntax::suggest::did_you_mean(key, known());
+        return Err(invalid(format!("{at}: unknown key \"{key}\"{hint}")));
+    }
+    Ok(map)
+}
+
+/// `["draft", "review"]`, or a transition of `std.fsm` as `Json.encode` writes
+/// it. The event does not affect which states can be reached.
+fn edge(v: &Value, at: &str) -> Result<[String; 2]> {
+    match v {
+        Value::Array(pair) => match pair.as_slice() {
+            [from, to] => Ok([
+                name(from, &format!("{at}[0]"))?,
+                name(to, &format!("{at}[1]"))?,
+            ]),
+            _ => Err(invalid(format!(
+                "{at}: expected [\"FROM\", \"TO\"], found an array of length {}",
+                pair.len()
+            ))),
+        },
+        Value::Object(_) => {
+            let map = object(v, at, &["from", "to"], &["event"])?;
+            if let Some(event) = map.get("event").filter(|e| !e.is_string()) {
+                let found = kind(event);
+                return Err(invalid(format!(
+                    "{at}.event: expected a string, found {found}"
+                )));
+            }
+            Ok([
+                name(&map["from"], &format!("{at}.from"))?,
+                name(&map["to"], &format!("{at}.to"))?,
+            ])
+        }
+        _ => Err(invalid(format!(
+            "{at}: expected [\"FROM\", \"TO\"] or {{\"from\", \"event\", \"to\"}}, found {}",
+            kind(v)
+        ))),
+    }
+}
+
+fn property(v: &Value, at: &str) -> Result<Property> {
+    let map = object(v, at, &["op", "states"], &[])?;
+    let op = Operator::deserialize(&map["op"])
+        .map_err(|_| invalid(format!("{at}.op: expected \"AG\", \"AF\" or \"AGAF\"")))?;
+    let states = list(&map["states"], &format!("{at}.states"), name)?;
+    Ok(Property { op, states })
+}
+
+fn machine(text: &str) -> Result<Machine> {
+    let doc: Value =
+        serde_json::from_str(text).map_err(|e| invalid(format!("invalid JSON: {e}")))?;
+    let required = [
+        "schemaVersion",
+        "states",
+        "initial",
+        "transitions",
+        "terminal",
+        "forbidden",
+    ];
+    let map = object(&doc, "model", &required, &["temporal"])?;
+    if map["schemaVersion"] != 1 {
+        let found = &map["schemaVersion"];
+        return Err(invalid(format!("schemaVersion: expected 1, found {found}")));
+    }
+    Ok(Machine {
+        states: list(&map["states"], "states", name)?,
+        initial: name(&map["initial"], "initial")?,
+        transitions: list(&map["transitions"], "transitions", edge)?,
+        terminal: list(&map["terminal"], "terminal", name)?,
+        forbidden: list(&map["forbidden"], "forbidden", name)?,
+        temporal: map
+            .get("temporal")
+            .map_or(Ok(vec![]), |v| list(v, "temporal", property))?,
+    })
+}
+
 fn model(file: &str) -> Result<(Value, bool)> {
-    let m: Machine = serde_json::from_str(&read(file)?).map_err(|e| format!("SHK-M005 {e}"))?;
+    let m = machine(&read(file).map_err(|e| invalid(format!("cannot read the file: {e}")))?)?;
     let mut edges: BTreeMap<&str, Vec<&str>> =
         m.states.iter().map(|n| (n.as_str(), vec![])).collect();
-    if m.schema_version != 1
-        || edges.len() != m.states.len()
-        || edges.contains_key("")
-        || m.states.len() > 65536
+    if edges.contains_key("") {
+        return Err(invalid("states: a state name must not be empty"));
+    }
+    if edges.len() != m.states.len() {
+        let mut seen = BTreeSet::new();
+        let twice = m.states.iter().find(|s| !seen.insert(*s));
+        let twice = twice.map_or("", String::as_str);
+        return Err(invalid(format!("states: duplicate state '{twice}'")));
+    }
+    if let Some(i) = m.temporal.iter().position(|p| p.states.is_empty()) {
+        return Err(invalid(format!(
+            "temporal[{i}].states: expected at least one state"
+        )));
+    }
+    if m.states.len() > 65536
         || m.transitions.len() > 262144
         || m.temporal.len() > 32
-        || m.temporal
-            .iter()
-            .any(|p| p.states.is_empty() || p.states.len() > 65536)
+        || m.temporal.iter().any(|p| p.states.len() > 65536)
     {
-        return Err("SHK-M005 invalid schema, duplicate or empty state, or model too large".into());
+        return Err(invalid(
+            "the model is too large: at most 65536 states, 262144 transitions and 32 temporal properties",
+        ));
     }
     let terminal: BTreeSet<_> = m.terminal.iter().map(String::as_str).collect();
     let forbidden: BTreeSet<_> = m.forbidden.iter().map(String::as_str).collect();
@@ -210,12 +338,15 @@ fn model(file: &str) -> Result<(Value, bool)> {
         .chain(m.transitions.iter().flatten())
     {
         if !edges.contains_key(n.as_str()) {
-            return Err(format!("SHK-M005 unknown state '{n}'"));
+            let hint = shiki_syntax::suggest::did_you_mean(n, edges.keys().copied());
+            return Err(invalid(format!("unknown state '{n}'{hint}")));
         }
     }
     for [from, to] in &m.transitions {
         if terminal.contains(from.as_str()) {
-            return Err("SHK-M005 terminal state has outgoing transitions".into());
+            return Err(invalid(format!(
+                "terminal state '{from}' has an outgoing transition to '{to}'"
+            )));
         }
         edges.get_mut(from.as_str()).unwrap().push(to);
     }
@@ -266,9 +397,20 @@ fn model(file: &str) -> Result<(Value, bool)> {
 }
 
 pub fn command(args: &[String]) -> ExitCode {
-    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let args = args.strip_suffix(&["--format", "json"]).unwrap_or(&args);
-    let result = match args {
+    let mut json = false;
+    let mut rest = args.iter().map(String::as_str);
+    let mut args = vec![];
+    while let Some(arg) = rest.next() {
+        match arg {
+            "--json" | "--format=json" => json = true,
+            "--format" if rest.clone().next() == Some("json") => {
+                rest.next();
+                json = true;
+            }
+            _ => args.push(arg),
+        }
+    }
+    let result = match args.as_slice() {
         ["kernel", file, opts @ ..] => proof(file, opts),
         ["model", file] => model(file),
         _ => return super::usage(),
@@ -281,6 +423,21 @@ pub fn command(args: &[String]) -> ExitCode {
             } else {
                 ExitCode::FAILURE
             }
+        }
+        Err(e) if args[0] == "model" => {
+            let message = e.strip_prefix("SHK-M005 ").unwrap_or(&e);
+            let file = args[1];
+            if json {
+                eprintln!(
+                    "{}",
+                    json!({"schemaVersion":1,"status":"rejected","severity":"error",
+                        "code":"SHK-M005","message":message,
+                        "span":{"file":file,"startByte":0,"endByte":0},"suggestedFixes":[]})
+                );
+            } else {
+                eprintln!("{file}: error[SHK-M005]: {message}");
+            }
+            ExitCode::FAILURE
         }
         Err(e) => {
             eprintln!(

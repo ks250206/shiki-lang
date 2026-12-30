@@ -305,7 +305,7 @@ fn run_on(
             }
         }
         if json {
-            eprintln!("{}", json!({"schemaVersion":1,"event":"list","tests":rows}));
+            crate::test_report::print_list(rows);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -380,13 +380,14 @@ fn run_on(
         let mut output = vec![];
         let started = Instant::now();
         // Like cargo test, keep the output of a test and show it only when
-        // the test fails; --no-capture streams it (ADR 0131).
+        // the test fails; --no-capture streams it (ADR 0131). With JSON it is
+        // the `stdout` of the test in the summary, which owns stdout.
         let result = match engine {
             #[cfg(not(target_family = "wasm"))]
             Engine::Jit(jit, places) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
-                let capture_jit = !options.no_capture || crate::json_capture::is_active();
+                let capture_jit = !options.no_capture || json || crate::json_capture::is_active();
                 jit.call_uncounted(
                     natives[_index].unwrap(),
                     timeout.map(Deadline::after),
@@ -404,7 +405,7 @@ fn run_on(
             Engine::Interpreter if options.no_capture && crate::json_capture::is_active() => {
                 checked.run_test_case(case, &mut output, &run_options)
             }
-            Engine::Interpreter if options.no_capture => {
+            Engine::Interpreter if options.no_capture && !json => {
                 let mut lock = stdout.lock();
                 let mut tee = Tee {
                     out: &mut lock,
@@ -445,16 +446,12 @@ fn run_on(
         if let Some(failure) = &failure {
             if !options.no_capture && !output.is_empty() {
                 #[cfg(not(target_family = "wasm"))]
-                if crate::json_capture::push_test_output(
+                let captured = crate::json_capture::push_test_output(
                     String::from_utf8_lossy(&output).into_owned(),
-                ) {
-                    // Captured into structured workspace JSON output instead of raw stdout.
-                } else {
-                    let mut lock = stdout.lock();
-                    let _ = lock.write_all(&output).and_then(|()| lock.flush());
-                }
+                );
                 #[cfg(target_family = "wasm")]
-                {
+                let captured = false;
+                if !captured && !json {
                     let mut lock = stdout.lock();
                     let _ = lock.write_all(&output).and_then(|()| lock.flush());
                 }

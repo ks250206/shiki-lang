@@ -30,14 +30,14 @@ fn run_cli(dir: &Path, cache: &Path, args: &[&str], stage2: Option<&Path>) -> Ou
 
 fn json_summary(out: &Output) -> Value {
     let lines: Vec<Value> = out
-        .stderr
+        .stdout
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
         .map(|l| {
             serde_json::from_slice(l).unwrap_or_else(|e| {
                 panic!(
-                    "expected JSON line, got error {e} on stderr:\n{}",
-                    String::from_utf8_lossy(&out.stderr)
+                    "expected JSON line, got error {e} on stdout:\n{}",
+                    String::from_utf8_lossy(&out.stdout)
                 )
             })
         })

@@ -86,7 +86,7 @@ fn list_help_and_language_precedence() {
     let install = install();
     let dir = install.path();
     let help = read(dir, &["help", "guide"], &[]);
-    assert!(help.contains("shiki guide [list|TOPIC] [--lang en|ja] [--json]"));
+    assert!(help.contains("shiki guide [list|TOPIC] [--lang en|ja] [--json | --format json]"));
     assert_eq!(help, read(dir, &["guide", "--help"], &[]));
     let en = read(dir, &["guide"], &[]);
     let ja = read(dir, &["guide", "list", "--lang", "ja"], &[]);

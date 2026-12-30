@@ -103,7 +103,7 @@ parse_test.shiki:9:4: error[SHK-R011]: the test returned Err("not a number: x")
 1 test(s) passed, 1 failed: parses
 ```
 
-`--format json` では、失敗ごとに診断の JSON に `"test"` を加えた行を出力し、最後に要約を 1 行で出力します。要約には成功・失敗・スキップの件数と、テストごとの名前・ファイル・行・結果・所要時間を並べた `"tests"` が入ります。`"failed"` と `"failures"` は失敗があるときだけ出力します。
+`--format json` では、失敗ごとに診断の JSON に `"test"` を加えた行を標準エラーに出力し、最後に要約を標準出力に 1 行で出力します。要約には成功・失敗・スキップの件数と、テストごとの名前・ファイル・行・結果・所要時間を並べた `"tests"` が入ります。`"failed"` と `"failures"` は失敗があるときだけ出力します。
 
 ```json
 {"failed":1,"failures":["zero_input"],"passed":1,"schemaVersion":1,"skipped":0,"tests":[{"durationMs":0.073,"file":"arithmetic.shiki","line":4,"name":"negative_input","status":"passed"},{"durationMs":0.012,"file":"arithmetic.shiki","line":9,"name":"zero_input","status":"failed"}]}
@@ -119,7 +119,7 @@ shiki test . --filter account --timeout-ms 30000 --format json --junit results.x
 shiki test . --failed
 ```
 
-選択したケース用にディスパッチャーを 1 回だけリンクし、同じ実行ファイルをケース ID ごとに別の子プロセスで起動します。失敗しても後続のケースを実行し、実行開始後に Stage 0 で最初からやり直すことはありません。JSON は標準エラーに 1 行ずつ出力します。失敗の診断に続く最後の `summary` イベントの `tests` 配列には、宣言順の `test` イベントが入ります。実行したケースには所要時間、標準出力、標準エラーも含まれます。
+選択したケース用にディスパッチャーを 1 回だけリンクし、同じ実行ファイルをケース ID ごとに別の子プロセスで起動します。失敗しても後続のケースを実行し、実行開始後に Stage 0 で最初からやり直すことはありません。失敗の診断は標準エラーに 1 行ずつ出力し、最後の `summary` イベントは標準出力に出力します。`shiki test . --format json | jq .` のように集計だけを渡せます。`summary` の `tests` 配列には、宣言順の `test` イベントが入ります。実行したケースには所要時間、標準出力、標準エラーも含まれます。
 
 `--filter TEXT` は名前に `TEXT` を含むテストだけを実行し、残りはスキップとして数えます。どのテストにも一致しない場合は誤りとして終了コード `1` を返します。`--failed` は前回の `shiki test` で失敗したテストだけを実行します。失敗の記録はソースのディレクトリではなく、ユーザーのキャッシュ（`$XDG_CACHE_HOME/shiki/test-v1`、未設定なら `~/.cache/shiki/test-v1`、Windows では `%LOCALAPPDATA%\shiki\test-v1`）に、対象のファイルまたはディレクトリごとに保存します。`shiki.toml` のないディレクトリでも記録します。環境変数 `SHIKI_TEST_CACHE` を設定すると `$SHIKI_TEST_CACHE/test-v1` を使い、相対パス（たとえば `off`）を指定すると記録しません。記録がなければ何も実行しません。
 

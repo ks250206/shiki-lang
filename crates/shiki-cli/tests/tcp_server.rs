@@ -280,7 +280,6 @@ fn other_targets_refuse_a_listener() {
         ("js", "out.mjs"),
         ("wasm", "out.wasm"),
         ("wasm-gc", "out.wasm"),
-        ("wasip1", "out.wasm"),
         ("wasip2", "out.wasm"),
     ] {
         let args = ["build", "main.shiki", "--target", target, "-o", output];

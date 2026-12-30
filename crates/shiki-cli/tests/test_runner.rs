@@ -26,7 +26,8 @@ fn stderr(out: &Output) -> String {
 }
 
 fn json_lines(out: &Output) -> Vec<Value> {
-    out.stderr
+    [&out.stderr[..], &out.stdout]
+        .concat()
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
         .map(|l| serde_json::from_slice(l).unwrap())

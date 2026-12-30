@@ -697,6 +697,9 @@ fn command() -> ExitCode {
         frontend::normalize(&mut argv);
         shiki_compiler::incremental::options(&mut argv);
     }
+    if let Some(code) = invalid_target(&argv) {
+        return code;
+    }
     #[cfg(not(target_family = "wasm"))]
     if argv.first().is_some_and(|cmd| cmd == "show") {
         return show::command(&argv[1..]);
@@ -980,7 +983,9 @@ fn command() -> ExitCode {
                 }
             },
             "--target" if target.is_none() => {
-                let Some(t) = args.next() else { return usage() };
+                let Some(t) = args.next().filter(|t| !t.starts_with('-')) else {
+                    return usage();
+                };
                 target = Some(t);
             }
             "--bindings" if bindings.is_none() => {
@@ -1094,9 +1099,14 @@ fn command() -> ExitCode {
         return usage_error("--verbose is only supported with --version");
     }
     if version_json {
-        return usage_error(
-            "--json is only supported with --version (use --format json for commands)",
-        );
+        match positional.first() {
+            Some(cmd) if help::accepts_format_json(cmd) => json = true,
+            Some(cmd) if help::is_command(cmd) => {
+                return usage_error(&format!("--json is not supported by shiki {cmd}"));
+            }
+            Some(_) => {}
+            None => return usage_error("--json requires a command or --version"),
+        }
     }
     #[cfg(not(target_family = "wasm"))]
     if input.stdin
@@ -1825,8 +1835,12 @@ fn command() -> ExitCode {
                     let _ = report_project_diagnostic(&project, &sources, d, json);
                 }
                 // A successful check prints nothing else to show it ran.
-                Ok(code) if *cmd == "check" && !json && code == ExitCode::SUCCESS => {
-                    eprintln!("checked {}", project.entry.display());
+                Ok(code) if *cmd == "check" && code == ExitCode::SUCCESS => {
+                    if json {
+                        print_check_ok();
+                    } else {
+                        eprintln!("checked {}", project.entry.display());
+                    }
                 }
                 Ok(_) => {}
             }
@@ -1872,7 +1886,122 @@ fn command() -> ExitCode {
     if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
         cleanup_failed_wasm(Some(&project.entry), project.package_root().as_deref());
     }
+    if *cmd == "check" && json && code == ExitCode::SUCCESS {
+        print_check_ok();
+    }
     code
+}
+
+/// The result of a successful `check --format json`. Diagnostics of a failed
+/// check go to stderr, one JSON line each.
+fn print_check_ok() {
+    println!(
+        "{}",
+        json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"command":"check","status":"ok","diagnostics":[]})
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+use shiki_compiler::incremental::takes_value;
+#[cfg(target_family = "wasm")]
+include!("takes_value.rs");
+
+/// The options before `--`, with the value of those that take one. A value is
+/// never an option itself, as in `--filter --target`.
+fn options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut rest = args.iter().take_while(|a| *a != "--").map(String::as_str);
+    std::iter::from_fn(move || {
+        let arg = rest.next()?;
+        Some(match arg.split_once('=') {
+            Some((flag, value)) if takes_value(flag) => (flag, Some(value)),
+            _ if takes_value(arg) => (arg, rest.next()),
+            _ => (arg, None),
+        })
+    })
+}
+
+/// Whether the options before `--` ask for JSON output.
+fn asks_json(args: &[String]) -> bool {
+    options(args).any(|o| matches!(o, ("--json", _) | ("--format", Some("json"))))
+}
+
+/// `--target wasi` was split into the two WASI versions.
+fn target_message(value: &str, targets: &[&str]) -> String {
+    let advice = if matches!(value, "wasi" | "wasip1" | "wasm32-wasi" | "wasm32-wasip1") {
+        "use --target wasm (WASI Preview 1) or --target wasip2 (WASI Preview 2)".to_owned()
+    } else {
+        shiki_syntax::suggest::one_of(targets)
+    };
+    format!("invalid value '{value}' for '--target'; {advice}")
+}
+
+/// Refuse a `--target` that the command does not have before any frontend or
+/// backend sees it, so that a typing error is not reported as a missing
+/// feature of the program (#1116).
+fn invalid_target(argv: &[String]) -> Option<ExitCode> {
+    let targets: &[&str] = match argv.first()?.as_str() {
+        "run" => &[
+            "interpreter",
+            "jit",
+            "wasm",
+            "wasip2",
+            "wasm-gc",
+            "native",
+            "gpu",
+            "js",
+        ],
+        "build" => &[
+            "wasm",
+            "wasip2",
+            "wasm-gc",
+            "native",
+            "gpu",
+            "js",
+            "wit",
+            "component",
+            "browser",
+            "core-ir",
+        ],
+        "test" => &["jit"],
+        "bench" => &[
+            "cpu",
+            "gpu",
+            "interpreter",
+            "jit",
+            "native",
+            "wasm",
+            "wasip2",
+            "wasm-gc",
+            "js",
+        ],
+        "science" => &["cpu", "gpu"],
+        _ => return None,
+    };
+    let message = options(&argv[1..])
+        .filter(|(flag, _)| *flag == "--target")
+        .find_map(|(_, value)| {
+            let Some(value) = value else {
+                return Some(value_message("--target", None, targets));
+            };
+            // Only `bench` has a list. An empty item is not a target either.
+            let items = value.split(if argv[0] == "bench" { ',' } else { '\0' });
+            items
+                .filter(|item| !targets.contains(item))
+                .find(|item| {
+                    // These have their own advice.
+                    !matches!(
+                        (argv[0].as_str(), *item),
+                        ("build", "jit") | ("run" | "build", "mir")
+                    )
+                })
+                .map(|item| target_message(item, targets))
+        })?;
+    if asks_json(argv) {
+        let d = Diagnostic::new("SHK-B001", Span::default(), message);
+        eprintln!("{}", diagnostic_json("<command line>", &d));
+        return Some(ExitCode::from(2));
+    }
+    Some(usage_error(&message))
 }
 
 fn report_project_diagnostic(
@@ -2659,12 +2788,14 @@ fn usage_error_maybe_json(message: &str, json: bool) -> ExitCode {
 }
 
 fn invalid_value(option: &str, value: Option<&str>, values: &[&str]) -> ExitCode {
+    usage_error(&value_message(option, value, values))
+}
+
+fn value_message(option: &str, value: Option<&str>, values: &[&str]) -> String {
     let expected = shiki_syntax::suggest::one_of(values);
     match value {
-        Some(value) => usage_error(&format!(
-            "invalid value '{value}' for '{option}'; {expected}"
-        )),
-        None => usage_error(&format!("missing value for '{option}'; {expected}")),
+        Some(value) => format!("invalid value '{value}' for '{option}'; {expected}"),
+        None => format!("missing value for '{option}'; {expected}"),
     }
 }
 

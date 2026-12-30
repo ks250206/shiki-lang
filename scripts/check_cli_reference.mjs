@@ -482,15 +482,15 @@ const DELEGATED_FLAG_SOURCES = [
   {
     path: 'crates/shiki-cli/src/assist.rs',
     fns: [
-      /fn\s+run\s*\([^)]*\)\s*->\s*Result<\(\)>\s*\{/,
-      /fn\s+export\s*\([^)]*\)\s*->\s*Result<\(\)>\s*\{/,
+      /fn\s+run\s*\([^)]*\)\s*->\s*Result<\(\)(?:,\s*Problem)?>\s*\{/,
+      /fn\s+export\s*\([^)]*\)\s*->\s*Result<\(\)(?:,\s*Problem)?>\s*\{/,
     ],
   },
   {
     path: 'crates/shiki-cli/src/notebook/serve.rs',
     fns: [
-      /pub\s+fn\s+flag<'a>\s*\([\s\S]*?\)\s*->\s*Result<bool>\s*\{/,
-      /pub\(crate\)\s+fn\s+command\s*\([^)]*\)\s*->\s*Result<\(\)>\s*\{/,
+      /pub\s+fn\s+flag<'a>\s*\([\s\S]*?\)\s*->\s*Result<bool(?:,\s*Problem)?>\s*\{/,
+      /pub\(crate\)\s+fn\s+command\s*\([^)]*\)\s*->\s*Result<\(\)(?:,\s*Problem)?>\s*\{/,
     ],
   },
   {

@@ -19,15 +19,15 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | ADT、配列、文字列、ビュー、クロージャ、`dyn` 呼び出しを含む Core から WebAssembly を直接生成・検証 |
 | `shiki wasm-gc-bundle app.wasm -o bundle` | 生成したコマンドを新規ディレクトリにまとめ、`main.wasm`、移植可能な `host.mjs`、`fetch.mjs`、`manifest.json` を出力。配布前に必要な権限と JSPI 対応を確認する。[ブラウザ・Worker 用テンプレート](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc)を参照。 |
 | `shiki run file.shiki --target wasm-gc` | Node.js 24+ で実行。`auto` と `core` に対応し、未対応のプログラムと `legacy` は `SHK-B001` |
-| `shiki run file.shiki [--no-dbg]` | 検査後に引数なしの `main` を実行。`--no-dbg`（または `SHIKI_NO_DBG=1`）は `dbg(...)` 出力を抑止（`run`・`test`・`build`・`bench` 共通） |
+| `shiki run file.shiki [--no-dbg]` | 検査後に引数なしの `main` を実行。`--no-dbg`（または `SHIKI_NO_DBG=1`）は `dbg!(...)` 出力を抑止（`run`・`test`・`build`・`bench` 共通） |
 | `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |
 | `shiki run app.shiki --policy host.json` | [外部操作に必要な権限を指定](../../guide/async/) |
 | `shiki plot FILE.shiki\|- -o FILE.svg\|pdf\|eps\|png\|tiff [--dpi N] [--force]` | [図をファイルに書き出す](../../guide/plot/)。ラスター出力は `--dpi` で解像度を指定し、`--force` で既存ファイルを上書き |
 | `shiki kernel file.shiki [--emit-certificate \| --certificate JSON]` | [自然数・添字付きベクトルの等式と公理への依存を検査](../../guide/kernel/)。証明書の出力・再検査に対応 |
-| `shiki model file.json` | [有限状態機械の禁止状態・行き止まり・時相条件を検査](../../guide/kernel/) |
-| `shiki inspect file.shiki` | [型付き Hole とリビジョンを確認](../../guide/assist/) |
-| `shiki patch file.shiki edit.json` | 1つ以上のファイルの Hole を補い、全体を再検査して変更案を表示 |
-| `shiki notebook file.shiki [--modules modules.json]` | 指定したモジュールを読み、関数をセルとして依存順に計算 |
+| `shiki model file.json` | [有限状態機械の禁止状態・行き止まり・時相条件を検査](../../guide/kernel/)。入力の形式は `shiki model --help` に表示。遷移は `["draft", "review"]` か `std.fsm` と同じ `{"from", "event", "to"}` で書く |
+| `shiki inspect file.shiki [--format json]` | [型付き Hole とリビジョンを確認](../../guide/assist/)。`patch` の入力を作るときは JSON で出力 |
+| `shiki patch file.shiki edit.json [--format json]` | 1つ以上のファイルの Hole を補い、全体を再検査して変更案を表示。`edit.json` の形式は `shiki patch --help` に表示 |
+| `shiki notebook file.shiki [--modules modules.json]` | 指定したモジュールを読み、引数のない関数をセルとして依存順に計算。関数の外に文は書けない |
 | `shiki notebook file.shiki --html` | [対話型の図](../../guide/plot/) を含む自己完結した HTML を標準出力に書く |
 | `shiki notebook file.shiki --ipynb [-o out.ipynb]` | 実行結果を含む Jupyter nbformat 4.5 に一方向で書き出す |
 | `shiki notebook --stdio` | 標準入出力の JSON-RPC モードで Notebook セッションを起動 |
@@ -40,7 +40,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki prove file.shiki --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | [証明項の信頼境界（`--trust`）と使用ソルバー（`--solver`）を指定して検証](../../guide/proof-terms/)。`shiki check` で使う場合は `--profile verified\|strict` が必須。既定の `--trust kernel` は `--solver`・`--timeout-ms` と併用不可（`--trust checked\|solver` を指定） |
 | `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`SHK-W013`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
-| `shiki show NAME [--impls] [--json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
+| `shiki show NAME [--impls] [--json\|--format json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
 | `shiki bench file.shiki --iterations 30 [--check-budget]` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Native `@bench` では `--check-budget` で `@budget` 上限を検証。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki [--break LINE] [--steps N] [--interactive]` | 式ごとに停止してローカル変数を表示。`--steps N` で最大ステップ数を指定し、`--break LINE` がファイルの行数を超えると `SHK-D002` |
@@ -89,7 +89,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki cache info [--format json]` | ビルド・旧世代・依存（グローバルとワークスペース）・失敗テスト記録の各キャッシュのパス・件数・サイズを表示 |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | 既定では依存キャッシュを保持したまま、ビルド・旧世代・失敗テスト記録のキャッシュを安全に削除 |
 | `shiki policy explain [PATH] [--json\|--format json]` | 対象ソースおよび依存パッケージの宣言エフェクト・ホスト呼び出しを非実行で静的解析し、必要な権限種別と呼び出し位置を一覧表示（静的に確定できない具体値は `unknown` と明示） |
-| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | ターゲット別の実行ポリシー検証器（Native / WASI / WasmGC / Interpreter）を再利用し、不足権限・拒否対象・ターゲット非互換・`unknown` 対象・未使用の過剰許可を実行前に診断 |
+| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | ターゲット別の実行ポリシー検証器（Native / WASI / WasmGC / Interpreter）を再利用し、不足権限・拒否対象・ターゲット非互換・`unknown` 対象・未使用の過剰許可を実行前に診断 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
 | `shiki test DIR` / `shiki check DIR` | `shiki.toml` のないディレクトリでは（`test` ではパッケージの外にある場合だけ）、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
@@ -194,7 +194,7 @@ v0.8.0 の `cpu` は CPU 上の Core VM を指定します。GPU 対応の Stage
 
 JSON は `schemaVersion` 1、`target`、`benchmarks` を返します。各行に `target`、`name`、`warmup`、`iterations`、`samples`、1 回あたりの `minNs`、`meanNs`、`medianNs`、`p95Ns`、`maxNs` と `opsPerSec` が入ります。`--baseline FILE.json` とターゲット・関数名が一致すると `baselineMedianNs`、`deltaPercent`、`regression` を追加します。変化率が正なら低速化ですが、終了コードは変わりません。
 
-`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断と集計を標準エラーに出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1/2 は既定で native を同一プロセス内で反復します。単体の Stage では native、cpu、gpu、cpu と gpu の比較以外に Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。信頼できる入力に限定してください。
+`cargo run --locked -p shiki-cli --example stage1 -- ./stage1` で開発版を作ります。`./stage1 test main.shiki --format json` は引数なしの通常のテストを native で実行し、診断を標準エラーに、集計を標準出力に出します。`./stage1 bench main.shiki` も `--filter` に対応します。Stage 1/2 は既定で native を同一プロセス内で反復します。単体の Stage では native、cpu、gpu、cpu と gpu の比較以外に Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。信頼できる入力に限定してください。
 
 `./stage1 lsp` または `shiki run compiler/main.shiki -- lsp` は標準入出力で診断、定義ジャンプ、ホバーを提供します。編集中の内容を優先し、UTF-16 位置で差分編集を受け取ります。インタープリターからディスク上の依存ファイルを読むには読み取り権限が必要です。 [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 
@@ -265,14 +265,14 @@ shiki cache clean --all           # 4 種類すべてのキャッシュを削除
 Capability ベースの `--policy` を実行前に安全に把握・検証するため、フェイルクローズの静的診断コマンドを提供します。接続先アドレス・ファイルパス・環境変数名・SQL 文などの具体値を静的解析から自動生成すると過剰許可につながるため、`policy init` は提供しません。
 
 - **`shiki policy explain [PATH] [--json|--format json]`**: Stage 2 の非実行 `module-info` クエリと静的ホスト呼び出し検査により、対象ソース・パッケージおよび解決済み依存パッケージの宣言エフェクトと必要な権限種別・呼び出し位置を一覧表示します。変数・文字列補間など静的に具体値を判定できない対象は推測せず、明示的に `unknown` として報告します。
-- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasm-gc|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasi`・`wasm`・`wasip2` / `wasm-gc` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値・ターゲット未対応操作（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasm|wasm-gc|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasm`・`wasip2` / `wasm-gc` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値・ターゲット未対応操作（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
 - **JSON 出力先とハンドラ解析**: `--json` / `--format json` の診断レポート（`policy check` の検証失敗による終了コード 1 を含む）は標準出力に出力されます。CLI の引数エラー（終了コード 2）やソース読み込み・構文解析エラーの JSON は標準エラーに出力されます。ホストハンドラ解析は安全側（関数内解析）で行われ、ハンドラに渡す直接のタスク呼び出し（例: `Fs.handle_read(Fs.read_text(...), cb)` や `Db.handle(Db.begin(...), cb)`）のみを差し替え済みとみなし、先に評価される引数式や `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` 内の別関数本体は保守的に要求権限として報告します。
 
 ```sh
 shiki policy explain app.shiki
 shiki policy explain . --json
 shiki policy check app.shiki --policy policy.json --target native
-shiki policy check app.shiki --policy policy.json --target wasi --json
+shiki policy check app.shiki --policy policy.json --target wasm --json
 shiki policy check . --policy policy.json --target interpreter --locked --offline
 ```
 
@@ -545,7 +545,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 
 `SHK-B003` は互換性の基準が読み取れない場合や、仕様上の差分が検出された場合に返ります。
 
-`SHK-B004` は `--explain` の注記で、Native または WASI のコード生成方式を示します。エラーではありません。
+`SHK-B004` は `--explain` の注記で、Native または WASI（`--target wasm`）のコード生成方式を示します。エラーではありません。対応していないプログラムのビルドは `SHK-B001` で止まり、別の方式には切り替わりません。
 
 `SHK-B005` も `--explain` の注記で、配列・Map・Set・キュー・構造体の更新が上書きでなくコピーになる箇所と、その理由を示します。JSON では `copy` フィールドに `variable`、`update`、`reason`、`related` が入ります。
 
@@ -567,9 +567,15 @@ shiki doctor --format json
 
 `shiki doctor --format json` は対応表の JSON に `commit`、`stage2Embedded`、`primaryPipeline`、`warnings`（Stage 0 ビルド時は公式配布 CLI との違いを警告）と `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 未満、または `wasmtime` が 51.0.0 未満の場合）・`unknown`（`wasmtime --version` の出力を解釈できない場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
 
-`--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
+JSON の出力先は次のとおりです。`--format json` を受け付けるコマンドでは、`--json` も同じ意味になります。
 
-終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` は全体の概要を標準エラーに表示して終了コード `2` で終わり、`shiki --help`（`-h`）・`shiki help`・`shiki help --all`、および `shiki help COMMAND` と各コマンドの `--help`（`-h`）は標準出力に表示して終了コード `0` で終わります。`shiki plot` の使い方の誤り（未対応の拡張子や範囲外の `--dpi` など）も `error: ...` と書式を表示して `2` で終わり、図を出すプログラムの誤りは `check` と同じ `file:line:column: error[CODE]: message` の形で `1` です。`shiki fmt` などの失敗は `error: ` で始まる 1 行で示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
+- 結果は標準出力に 1 つの JSON として書きます。`shiki test --format json` の集計と `--list` の一覧も標準出力なので、`shiki test --format json | jq .` のように渡せます。
+- 診断は標準エラーに 1 行に 1 件の JSON で書きます。`shiki test` の失敗の診断もここに出ます。
+- `shiki check --format json` は成功すると標準出力に `{"command":"check","diagnostics":[],"schemaVersion":1,"status":"ok"}` を書きます。失敗すると標準出力は空で、標準エラーに診断が出ます。
+
+`--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
+
+終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。`--target` の値が正しくない場合も、ソースを読む前に `2` で終わります。`wasi` という値はなく、`wasm`（WASI Preview 1）か `wasip2`（WASI Preview 2）を指定します。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` は全体の概要を標準エラーに表示して終了コード `2` で終わり、`shiki --help`（`-h`）・`shiki help`・`shiki help --all`、および `shiki help COMMAND` と各コマンドの `--help`（`-h`）は標準出力に表示して終了コード `0` で終わります。`shiki plot` の使い方の誤り（未対応の拡張子や範囲外の `--dpi` など）も `error: ...` と書式を表示して `2` で終わり、図を出すプログラムの誤りは `check` と同じ `file:line:column: error[CODE]: message` の形で `1` です。`shiki fmt` などの失敗は `error: ` で始まる 1 行で示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
 
 `shiki build` と `shiki plot` の出力（`.js`・`.js.map`・TypeScript のパッケージ・`.wit`・Python のバインディングと共有ライブラリ・図など）は、一時ファイルに書いてから置き換えますが、権限は通常の新しいファイルと同じく umask に従います（umask `022` なら `0644`、実行ファイルと共有ライブラリは `0755`）。
 

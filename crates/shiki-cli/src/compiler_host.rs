@@ -625,6 +625,79 @@ pub fn stage2_standard_module(key: &str) -> Option<String> {
         .or_else(|| extended(key))
 }
 
+/// The name of the bundled module that Stage 2 shows at `path`. Stage 2 has
+/// its text under the name `std/markdown.shiki`, and puts the directory of the
+/// entry file before it as for any other module. No such file exists, so an
+/// error names `<std.markdown>` as the host does (#250, #1116). A file of the
+/// user with that name keeps its path.
+fn bundled_name(path: &str) -> Option<String> {
+    // Windows separates directories with `\`.
+    let slashes = path.replace('\\', "/");
+    let start = match slashes.rfind("/std/") {
+        Some(at) => at + 1,
+        None if slashes.starts_with("std/") => 0,
+        None => return None,
+    };
+    let module = slashes[start..].strip_suffix(".shiki")?.replace('/', ".");
+    let known = module == "std.sync_events"
+        || shiki_interpreter::standard_module(&module).is_some()
+        || provider_source(&module).is_some();
+    (known && !Path::new(path).exists()).then(|| format!("<{module}>"))
+}
+
+/// `path` as an error names it.
+fn shown_path(path: &str) -> std::borrow::Cow<'_, str> {
+    bundled_name(path).map_or(path.into(), Into::into)
+}
+
+/// Name the bundled modules in the diagnostics of `text`: lines of the form
+/// `file:line:column: ...` or one JSON object each.
+fn name_bundled(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("std/") && !text.contains("std\\") {
+        return text.into();
+    }
+    let named = text.split_inclusive('\n').map(|line| {
+        if line.starts_with('{') {
+            return name_bundled_json(line).unwrap_or_else(|| line.to_owned());
+        }
+        // A directory of the path may also end with `.shiki`.
+        line.match_indices(".shiki:")
+            .find_map(|(at, _)| {
+                let (path, rest) = line.split_at(at + ".shiki".len());
+                rest[1..]
+                    .starts_with(|c: char| c.is_ascii_digit())
+                    .then_some(())?;
+                Some(bundled_name(path)? + rest)
+            })
+            .unwrap_or_else(|| line.to_owned())
+    });
+    named.collect::<String>().into()
+}
+
+fn name_bundled_json(line: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let mut changed = false;
+    let mut name = |file: Option<&mut serde_json::Value>| {
+        if let Some(file) = file
+            && let Some(named) = file.as_str().and_then(bundled_name)
+        {
+            *file = named.into();
+            changed = true;
+        }
+    };
+    name(value.pointer_mut("/span/file"));
+    for at in value
+        .get_mut("related")
+        .and_then(|r| r.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        name(at.get_mut("file"));
+    }
+    let end = if line.ends_with('\n') { "\n" } else { "" };
+    changed.then(|| format!("{value}{end}"))
+}
+
 macro_rules! patched {
     ($key:expr, $($argument:expr),* $(,)?) => {{
         static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1374,7 +1447,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Cli.stdin" => vec![io::read_to_string(io::stdin())?],
         "Cli.stderr" => {
-            eprint!("{}", arg(0)?);
+            eprint!("{}", name_bundled(arg(0)?));
             vec![]
         }
         "Cli.exit" => {
@@ -3059,6 +3132,53 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use shiki_syntax::{EffectRow, Function, Name, Prototype, Type, TypeParam};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn diagnostics_name_bundled_modules_without_a_directory() {
+        use super::name_bundled;
+        let line = ":20:12: error[SHK-B001]: unsupported Core call Bytes.utf8\n";
+        for dir in ["", "/home/user/my project/", "sub/a.shiki/", "C:/work/"] {
+            assert_eq!(
+                name_bundled(&format!("{dir}std/markdown.shiki{line}note\n")),
+                format!("<std.markdown>{line}note\n")
+            );
+            let json = format!(
+                r#"{{"code":"SHK-B001","related":[{{"file":"{dir}std/text.shiki"}}],"span":{{"file":"{dir}std/plot/export.shiki"}}}}"#
+            );
+            let named = name_bundled(&json);
+            assert!(
+                named.contains(r#""file":"<std.plot.export>""#) && named.contains("<std.text>"),
+                "{named}"
+            );
+        }
+        for path in [
+            r"C:\work\std\markdown.shiki",
+            r"std\markdown.shiki",
+            r"C:\w/std/markdown.shiki",
+        ] {
+            assert_eq!(
+                name_bundled(&format!("{path}{line}")),
+                format!("<std.markdown>{line}")
+            );
+            let json = serde_json::json!({"span":{"file":path}}).to_string();
+            assert_eq!(name_bundled(&json), r#"{"span":{"file":"<std.markdown>"}}"#);
+        }
+        // Not a bundled module, or not the place of the error.
+        for text in [
+            format!("lib/std/mine.shiki{line}"),
+            format!("mystd/markdown.shiki{line}"),
+            "error: see std/markdown.shiki\n".into(),
+        ] {
+            assert_eq!(name_bundled(&text), text);
+        }
+        // A file of the user with the name of a bundled module.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("std")).unwrap();
+        let file = dir.path().join("std/markdown.shiki");
+        std::fs::write(&file, "").unwrap();
+        let text = format!("{}{line}", file.display());
+        assert_eq!(name_bundled(&text), text);
+    }
 
     #[test]
     fn package_verifier_failure_preserves_code_and_source_location() {

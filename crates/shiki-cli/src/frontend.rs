@@ -593,10 +593,30 @@ pub fn prepare_host(
         .collect()
 }
 
+/// `--json` is short for `--format json` on every command that has it. Each
+/// parser, also the one of Stage 2, then knows a single spelling (#1135).
+fn json_alias(args: &mut Vec<String>) {
+    // `policy` has its own parser, which accepts and compares both.
+    if !args
+        .first()
+        .is_some_and(|cmd| cmd != "policy" && crate::help::accepts_format_json(cmd))
+    {
+        return;
+    }
+    let mut i = 1;
+    while i < args.len() && args[i] != "--" {
+        if args[i] == "--json" {
+            args.splice(i..=i, ["--format".into(), "json".into()]);
+        }
+        i += if takes_value(&args[i]) { 2 } else { 1 };
+    }
+}
+
 // Normalize before dispatch so the host receives the same options on handoff.
 use shiki_compiler::incremental::takes_value;
 
 pub fn normalize(args: &mut Vec<String>) {
+    json_alias(args);
     if !matches!(
         args.first().map(String::as_str),
         Some("run" | "build" | "check" | "test" | "bench" | "prove" | "science")
@@ -605,9 +625,6 @@ pub fn normalize(args: &mut Vec<String>) {
     }
     let mut i = 1;
     while i < args.len() && args[i] != "--" {
-        if args[0] == "bench" && args[i] == "--json" {
-            args[i] = "--format=json".into();
-        }
         if let Some((flag, value)) = args[i].split_once('=')
             && flag.starts_with("--")
             && takes_value(flag)
@@ -1131,6 +1148,10 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if result.is_none() {
         STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
         crate::pipeline::handoff();
+    }
+    // The compiler is silent about a correct program.
+    if args[0] == "check" && result == Some(ExitCode::SUCCESS) && crate::asks_json(args) {
+        crate::print_check_ok();
     }
     result
 }

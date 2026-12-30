@@ -69,7 +69,7 @@ Use `shiki policy explain` and `shiki policy check` to inspect required capabili
 ```sh
 shiki policy explain src/main.shiki --json
 shiki policy check src/main.shiki --policy policy.json --target native
-shiki policy check src/main.shiki --policy policy.json --target wasi
+shiki policy check src/main.shiki --policy policy.json --target wasm
 ```
 
 Operations with dynamically computed targets (such as non-literal paths, hosts, environment variable names, or SQL statements) are explicitly reported as `unknown` under Shiki's fail-closed model rather than guessed. Handler discharging is conservative and intraprocedural (eager argument expressions and separate helper functions inside `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` are still reported). With `--json`, reports go to `stdout` while usage/analysis errors go to `stderr`. See [CLI Commands & Diagnostics Reference](../cli/#policy-diagnostics-shiki-policy-explain--shiki-policy-check) for full options.

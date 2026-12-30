@@ -18,7 +18,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
 | `shiki wasm-gc-bundle app.wasm -o bundle` | Package the emitted command in a new directory with `main.wasm`, portable `host.mjs`, `fetch.mjs` and `manifest.json`. Review required permissions and JSPI support before deployment. See the [browser and Worker template](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc). |
 | `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
-| `shiki run [PATH] [--no-dbg] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--stdin \| --watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution); `--no-dbg` (or `SHIKI_NO_DBG=1`) suppresses `dbg(...)` output across `run`, `test`, `build`, and `bench` (`--timeout-ms` on `run` requires `--target wasip2`) |
+| `shiki run [PATH] [--no-dbg] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--stdin \| --watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution); `--no-dbg` (or `SHIKI_NO_DBG=1`) suppresses `dbg!(...)` output across `run`, `test`, `build`, and `bench` (`--timeout-ms` on `run` requires `--target wasip2`) |
 | `shiki build PATH [--no-dbg] --target TARGET [--release] [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |
 | `shiki build app.shiki --target component --wit FILE.wit\|directory [--world NAME] [--policy FILE] [-o OUT]` | [Build a component for an existing WIT](../../guide/wit/#build-a-component-for-an-existing-wit). Use `--world` if there are several worlds. Imported functions can be called if they only use numbers, `bool` and `char` |
 | `shiki plot FILE.shiki\|- -o FILE.svg\|pdf\|eps\|png\|tiff [--dpi N] [--force]` | Export a plot scene to SVG, PDF, EPS, PNG, or TIFF (`--dpi N` sets raster resolution; `--force` overwrites an existing output file) |
@@ -30,16 +30,16 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
 | `shiki lint [PATH] [--fix] [--format json]` | Stage 2 static lint checks (`SHK-W001`–`SHK-W013`, including Phase 17 syntax, `// shiki-allow`, `[lint]` severity) and safe auto-fixes (`--fix` refuses non-exact/synthetic/transformed spans instead of corrupting source) |
 | `shiki doc [PATH\|std.module] [--format json]` | Stage 2 query-backed Markdown/JSON API documentation (`pub` items, traits, effects, `invariant`/`requires`/`ensures` contracts, re-exports & associated constants) |
-| `shiki show NAME [--impls] [--json]` | Look up a type, function, method or trait and its implementations |
+| `shiki show NAME [--impls] [--json\|--format json]` | Look up a type, function, method or trait and its implementations |
 | `shiki repl` / `shiki lsp` / `shiki mcp [--stdio]` | Interactive REPL, Language Server, and Model Context Protocol server over stdio |
-| `shiki inspect FILE [--format json]` / `shiki patch FILE PATCH.json` | Inspect typed holes (`?name`) and revisions, or apply and re-check multi-file hole patches |
-| `shiki notebook FILE [--html \| --ipynb] [-o FILE] [--modules FILE.json] [--policy FILE] [--approve NAME ...] [--timeout-ms N]` | Reactive notebook execution & self-contained HTML / Jupyter `.ipynb` export (`shiki notebook --stdio` starts JSON-RPC stdio mode) |
+| `shiki inspect FILE [--format json]` / `shiki patch FILE PATCH.json [--format json]` | List typed holes (`?name`) and revisions, or fill every hole and re-check the program. Write `PATCH.json` from the JSON output of `inspect`; `shiki patch --help` shows its two forms |
+| `shiki notebook FILE [--html \| --ipynb] [-o FILE] [--modules FILE.json] [--policy FILE] [--approve NAME ...] [--timeout-ms N]` | Reactive notebook execution & self-contained HTML / Jupyter `.ipynb` export. Each function without parameters is a cell, and statements outside a function are not allowed (`shiki notebook --stdio` starts JSON-RPC stdio mode) |
 | `shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME ...] [--modules FILE.json] [--timeout-ms N]` | Serve a token-authenticated interactive notebook bound to `127.0.0.1` (`--app` hides source cells for dashboard mode) |
 | `shiki prove [PATH] [--timeout-ms N] [--format json]` | Generate verification conditions from contracts and verify with Z3/cvc5 |
 | `shiki <check\|prove> FILE --profile verified\|strict [--proof-terms] [--emit-certificate \| --certificate FILE]` | Check or prove with proof terms, emitting (`--emit-certificate`) or independently replaying (`--certificate FILE`) certificates (`shiki check` requires `--profile verified\|strict` for proof-term/certificate flags; `shiki prove` accepts them directly) |
 | `shiki prove FILE --proof-terms [--certificate FILE] --emit-lean` | Export verification conditions and proof terms for Lean 4 checking (cannot be combined with `--emit-certificate` or `--format json`) |
 | `shiki prove FILE --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | Select proof-term trust level (`--trust`) and SMT solver(s) (`--solver`). For `shiki check`, add `--profile verified\|strict`. The default `--trust kernel` cannot be combined with `--solver` or `--timeout-ms` (use `--trust checked\|solver`) |
-| `shiki kernel FILE [--emit-certificate \| --certificate JSON]` / `shiki model MACHINE.json` | Dependent equality proof kernel (with certificate emission/replay) and finite-state model checker |
+| `shiki kernel FILE [--emit-certificate \| --certificate JSON]` / `shiki model MACHINE.json` | Dependent equality proof kernel (with certificate emission/replay) and finite-state model checker. `shiki model --help` shows the input; a transition is `["draft", "review"]` or `{"from", "event", "to"}` as in `std.fsm` |
 | `shiki debug [PATH] [--break LINE] [--steps N] [--interactive] [--format json]` | Step debugger (`--steps N` caps execution steps; `--break LINE` beyond EOF reports `SHK-D002`) |
 | `shiki fuzz [PATH] [--seed N] [--iterations N] [--format json]` | Parser recovery and source-span fuzzer |
 | `shiki bench [PATH\|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--target ...] [--baseline FILE.json] [--check-budget] [--format json\|--json]` | Measure mean, median, p95 and calls/sec for `@bench` functions (or `--suite arrays`); `--check-budget` validates Native `@budget` limits |
@@ -55,7 +55,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki cache info [--format json]` | Inspect build, legacy-generation, dependency (global & workspace), and failed-test cache paths, entry counts, and byte sizes |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
 | `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
-| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / WasmGC / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
+| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / WasmGC / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
 | `shiki guide [list\|TOPIC] [--lang en\|ja]` | Read the built-in language guide in English or Japanese |
 | `shiki explain CODE [--format json]` | Show detailed explanation and fix guidance for a diagnostic code |
 | `shiki help [COMMAND \| --all]` / `shiki <COMMAND> --help` | Print categorized CLI overview, full synopsis (`--all`), or per-command help (`-h` is equivalent; arguments after `--` go to the program) |
@@ -152,7 +152,7 @@ Choose one or more comma-separated targets from `interpreter` (default), `cpu`, 
 
 JSON contains `schemaVersion` 1, `target` and `benchmarks`. Each row gives `target`, `name`, `warmup`, `iterations`, `samples`, per-call `minNs`, `meanNs`, `medianNs`, `p95Ns`, `maxNs` and `opsPerSec`. A matching target and name in `--baseline FILE.json` adds `baselineMedianNs`, `deltaPercent` and `regression`. A positive delta means slower execution and does not fail the command.
 
-Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics and summary on stderr. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1/2 time native calls in one process by default. For a standalone stage binary, targets outside `native`, `cpu`, `gpu` and the CPU/GPU pair require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`. Only run trusted inputs.
+Build the experimental driver with `cargo run --locked -p shiki-cli --example stage1 -- ./stage1`. Run `./stage1 test main.shiki --format json` for plain zero-argument native tests with diagnostics on stderr and the summary on stdout. Both this command and `./stage1 bench main.shiki` support `--filter`. Stage 1/2 time native calls in one process by default. For a standalone stage binary, targets outside `native`, `cpu`, `gpu` and the CPU/GPU pair require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`. Only run trusted inputs.
 
 Use `./stage1 lsp` or `shiki run compiler/main.shiki -- lsp` over stdio for diagnostics, go-to-definition and hover. Unsaved buffers take precedence and incremental edits use UTF-16 positions. The interpreter needs read access for dependencies on disk. [ADR 0300](https://github.com/ks250206/shiki-lang/blob/main/specification/0300-self-hosted-test-bench-and-lsp.md)
 
@@ -223,14 +223,14 @@ shiki cache clean --all           # removes all four cache categories
 Shiki provides fail-closed static policy inspection and pre-execution verification without auto-generating permissive allowlists (there is intentionally no `policy init` command):
 
 - **`shiki policy explain [PATH] [--json|--format json]`**: Uses the strictly non-executing Stage 2 `module-info` query and static host-call analysis across the target source/package and all resolved dependencies to list every required capability kind, declaring module, and call site. Any target value (URL/address, filesystem path, environment variable name, SQL statement, command arguments) that cannot be statically determined is explicitly reported as `unknown` rather than guessed.
-- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasm-gc|wasip2] [--json|--format json]`**: Reuses the target-specific policy validators in `compiler_host.rs` (`native`, `wasi`/`wasm`/`wasip2`, `wasm-gc`, and `interpreter`) to validate `FILE` before execution, diagnosing target-specific incompatibilities, unsupported target operations, missing capabilities or denied concrete targets (non-zero exit), statically `unknown` dynamic targets (fail-closed warning), and overly broad/unused grants in `FILE`.
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasm|wasm-gc|wasip2] [--json|--format json]`**: Reuses the target-specific policy validators in `compiler_host.rs` (`native`, `wasm`/`wasip2`, `wasm-gc`, and `interpreter`) to validate `FILE` before execution, diagnosing target-specific incompatibilities, unsupported target operations, missing capabilities or denied concrete targets (non-zero exit), statically `unknown` dynamic targets (fail-closed warning), and overly broad/unused grants in `FILE`.
 - **JSON streams & conservative handler analysis**: With `--json` / `--format json`, policy reports (including failing `policy check` diagnostics with exit code `1`) are written to `stdout`, while CLI usage errors (exit code `2`) and source-loading/parse errors emit structured JSON on `stderr`. Host-handler scoping is conservative and intraprocedural: direct handled task calls (such as `Fs.handle_read(Fs.read_text(...), cb)` or `Db.handle(Db.begin(...), cb)`) are discharged, whereas eagerly evaluated argument expressions inside handled calls are never discharged and helper functions invoked under `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` remain conservatively reported.
 
 ```sh
 shiki policy explain app.shiki
 shiki policy explain . --json
 shiki policy check app.shiki --policy policy.json --target native
-shiki policy check app.shiki --policy policy.json --target wasi --json
+shiki policy check app.shiki --policy policy.json --target wasm --json
 shiki policy check . --policy policy.json --target interpreter --locked --offline
 ```
 
@@ -497,7 +497,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-B001` | Construct or operation unsupported on the selected target or pipeline |
 | `SHK-B002` | Missing required compiler, runtime, linker, or GPU adapter, or build/launch failure |
 | `SHK-B003` | Compatibility baseline unreadable or incompatible differences detected by `shiki compat --against` |
-| `SHK-B004` | `--explain` note: construct keeps native code on the full runtime rather than the direct path (not an error) |
+| `SHK-B004` | `--explain` note: which code generator produced the Native or WASI (`--target wasm`) output. Not an error. An unsupported program stops with `SHK-B001` instead of switching to another one |
 | `SHK-B005` | `--explain` note: collection or struct update copies instead of mutating in place due to aliasing (not an error) |
 | `SHK-B006` | Internal compiler error: the Core verifier rejected generated code. The message names the function, value and rule. Never handed to another pipeline, also under `--pipeline auto` |
 | `SHK-B007` | Warning: a native or WASI Preview 1 (`--target wasm`, including omitted `--target`) build with the deprecated `--pipeline legacy` (or `SHIKI_PIPELINE=legacy`), which bundles the interpreter and source. See [Build](../../guide/build/#bundling-the-interpreter-is-deprecated) |
@@ -508,10 +508,11 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 
 ## Exit Codes & Environment Variables
 
-- Exit codes: `0` success, `1` diagnostic/runtime error, `2` CLI usage error.
+- Exit codes: `0` success, `1` diagnostic/runtime error, `2` CLI usage error. An unknown `--target` is a usage error that is reported before the source is read. There is no target `wasi`: use `wasm` (WASI Preview 1) or `wasip2` (WASI Preview 2).
+- JSON: every command with `--format json` also accepts `--json`. The result is one JSON document on stdout, including the summary of `shiki test` and the list of `shiki test --list`, so `shiki test --format json | jq .` works. Diagnostics, including those of failed tests, are JSON lines on stderr. A successful `shiki check --format json` prints `{"command":"check","diagnostics":[],"schemaVersion":1,"status":"ok"}`; a failed one leaves stdout empty.
 - `SHIKI_BACKTRACE=1|always|full|0|never`: control runtime trap backtraces (`run`, `test`, `--watch`, `--format json`).
 - `SHIKI_EXCERPT=1|0`: force-enable or suppress source caret excerpts.
-- `SHIKI_NO_DBG=1`: suppress `dbg(...)` debug output (equivalent to `--no-dbg` on `run`, `test`, `build`, and `bench`).
+- `SHIKI_NO_DBG=1`: suppress `dbg!(...)` debug output (equivalent to `--no-dbg` on `run`, `test`, `build`, and `bench`).
 - `SHIKI_JIT_TIMINGS=<path>` / `SHIKI_JIT_ITERATIONS=N`: append separated frontend, lowering, Cranelift and execution timings of `--target jit` runs, and repeat `main` N times for warm timings.
 - `SHIKI_BUILD_CACHE=/abs/path|off`: configure or disable native AOT build caching.
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.

@@ -99,7 +99,7 @@ shiki test jobs.shiki --policy test-policy.json
 
 ## Run Stage 2 tests in CI
 
-The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.
+The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case. With `--format json`, the list and the summary go to stdout and the diagnostics of failed tests to stderr.
 
 ```sh
 shiki test . --list --format json

@@ -861,7 +861,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B001" => "Check supported features for the selected target.",
         "SHK-B002" => "Check the required compiler, runtime and linker.",
         "SHK-B004" => {
-            "The noted construct keeps native code on the full runtime. Scalars, arrays, tuples, structs, non-generic enums, Option, Result, ranges and simple formats stay on the direct path."
+            "The note of build --explain names the route that generated the code, such as Cranelift for native code. It is not an error. An unsupported program stops with SHK-B001 and no other backend is tried. SHK-B005 notes report copies, and SHK-B008 notes report the runtime checks of refined types."
         }
         "SHK-B005" => {
             "The noted update copies a collection or struct because another binding, closure, loop iteration or caller still uses the old value. Values are never changed through an alias; drop the other use to update in place."

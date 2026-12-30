@@ -153,8 +153,8 @@ class Cleanroom(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, b"", b"deep.shiki:1:19: error[SHK-T001]: expected Int")
             if args[1] == "test":
                 if "--failed" in args:
-                    return subprocess.CompletedProcess(args, 1 if fails else 0, b"", rerun_summary if fails else cleared_summary)
-                return subprocess.CompletedProcess(args, 1 if fails else 0, b"", fail_summary if fails else summary)
+                    return subprocess.CompletedProcess(args, 1 if fails else 0, rerun_summary if fails else cleared_summary, b"")
+                return subprocess.CompletedProcess(args, 1 if fails else 0, fail_summary if fails else summary, b"")
             return subprocess.CompletedProcess(args, 0, b"", b"")
 
         verify_package_tests(self.work, self.work / EXE, fake_run)
@@ -178,7 +178,7 @@ class Cleanroom(unittest.TestCase):
                 work2,
                 work2 / EXE,
                 lambda *args, fails=False: subprocess.CompletedProcess(
-                    args, 0, b"", bad_summary if args[1] == "test" else b""
+                    args, 0, bad_summary if args[1] == "test" else b"", b""
                 ),
             )
 

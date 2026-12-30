@@ -20,41 +20,7 @@ static DISABLED: AtomicBool = AtomicBool::new(false);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
 static READ_ONLY: AtomicBool = AtomicBool::new(false);
 
-pub fn takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--target"
-            | "--format"
-            | "-o"
-            | "--filter"
-            | "--timeout-ms"
-            | "--cc"
-            | "--save-temps"
-            | "--emit"
-            | "--target-env"
-            | "--staging-prefix"
-            | "--iterations"
-            | "--warmup"
-            | "--baseline"
-            | "--profile"
-            | "--pipeline"
-            | "--bindings"
-            | "--registry"
-            | "--policy"
-            | "--wit"
-            | "--world"
-            | "--seed"
-            | "--coverage-lcov"
-            | "--junit"
-            | "--trust"
-            | "--solver"
-            | "--certificate"
-            | "--suite"
-            | "--compiler-host"
-            | "-p"
-            | "--package"
-    )
-}
+include!("takes_value.rs");
 
 pub fn disabled() -> bool {
     DISABLED.load(Ordering::Relaxed) || env::var("SHIKI_NO_CACHE").as_deref() == Ok("1")
