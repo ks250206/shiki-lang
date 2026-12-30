@@ -138,6 +138,20 @@ fn portable_fetch_and_browser() {
     assert!(status.success());
 }
 
+/// A browser that never opens the page is started once more. A failure after
+/// its first request is a result and is never retried.
+#[test]
+fn browser_startup_is_retried_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new("node")
+        .arg(root.join("tests/wasmgc/launch_test.mjs"))
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn portable_host_tracks_guest_imports() {
     let tmp = tempfile::tempdir().unwrap();

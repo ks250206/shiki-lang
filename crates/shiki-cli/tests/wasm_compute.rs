@@ -110,6 +110,17 @@ macro_rules! fixtures {
 }
 fixtures! { linear pde safetensors unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster image_png image_tiles image_webp_gif image_formats image_edges columns interval_elementary }
 
+/// The same programs run on native in `selfhost_basic.rs`.
+#[test]
+fn zstd_limits_and_padded_email() {
+    if available() {
+        for name in ["zstd_limit", "email_padding"] {
+            let file = format!("crates/shiki-cli/tests/fixtures/native_basic/{name}.shiki");
+            parity(&root().join(file), 0);
+        }
+    }
+}
+
 /// Keep the model, hash check and generation from the example. Wasm-GC
 /// cannot read a file, so supply the same bytes without FileSystem.
 #[test]

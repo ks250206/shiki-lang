@@ -1,0 +1,27 @@
+// Padding may end every line of a base64 body. The lines decode separately
+// and join in order, also when they are longer than one decoding batch.
+import std.bytes
+import std.email
+
+fn line(n: Int, seed: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for k in 0..<n { out = out.push((seed * 31 + k * 7) % 256) }
+  out
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  for sizes in [[1], [56, 55, 57, 0, 2], Array.filled(700, 56), [45001, 1, 90002, 56]] {
+    let mut lines: Array[String] = []
+    let mut raw: Array[Int] = []
+    for i in 0..<sizes.len() {
+      let data = line(sizes[i], i)
+      for b in data { raw = raw.push(b) }
+      lines = lines.push(bytes.base64(data)?)
+    }
+    let body = lines.join("\r\n")
+    let mail = email.parse_message("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n" + body)?
+    println((raw.len(), email.decode_base64(body)? == raw, mail.parts[0].data == raw))
+  }
+  println((email.decode_base64("QQ==\nQg==\nQ"), email.decode_base64("QQ==\nQ*==\nQQ==")))
+  Ok(())
+}

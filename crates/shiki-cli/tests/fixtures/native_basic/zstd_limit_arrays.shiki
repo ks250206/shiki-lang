@@ -1,0 +1,12 @@
+// The Array[Int] forms of zstd_limit.shiki. WasmGC cannot hold such an array.
+import std.compress
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let limit = 16777216
+  let whole = Array.filled(limit, 7)
+  let packed = compress.zstd_compress(whole)?
+  println((packed.len() < limit, compress.zstd_decompress_limit(packed, limit)? == whole))
+  println((compress.zstd_compress(whole.push(7)), compress.zstd_compress(whole.push(256)), compress.zstd_compress([256])))
+  println(compress.zstd_decompress(whole.push(7)))
+  Ok(())
+}
