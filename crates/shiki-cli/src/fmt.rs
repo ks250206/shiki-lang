@@ -67,6 +67,28 @@ fn format_seed(source: &str) -> Fallible<String> {
 // reassignment as += and restore by operator ordinal, so real += operators,
 // comments and string literals stay intact even when whitespace changes.
 fn format_stage0(source: &str) -> Fallible<String> {
+    if crate::host_source::mentions_postfix_await(source) {
+        return format_awaits(source);
+    }
+    format_reassignments(source, source)
+}
+
+// The frozen formatter lays out a member alike, so `.await` stands as a
+// field of the same length whose name the source does not use.
+fn format_awaits(source: &str) -> Fallible<String> {
+    let name = (0..)
+        .map(|n| format!("z{n:04}"))
+        .find(|name| !source.contains(name.as_str()))
+        .expect("a source has finitely many names");
+    let masked = crate::host_source::mask_awaits(source, &name);
+    if masked != source {
+        // `.await()` is no method call, though the mask makes it one.
+        shiki_syntax::module_info(&crate::host_source::seed_text(source))?;
+    }
+    Ok(format_reassignments(&masked, source)?.replace(&name, "await"))
+}
+
+fn format_reassignments(source: &str, written: &str) -> Fallible<String> {
     if !source.contains(".=") {
         return format_seed(source);
     }
@@ -86,11 +108,7 @@ fn format_stage0(source: &str) -> Fallible<String> {
         return format_seed(source);
     }
     // A plain compound assignment would also accept a non-method RHS.
-    shiki_syntax::module_info(&crate::host_source::prepare_host(
-        "",
-        source.to_owned(),
-        false,
-    ))?;
+    shiki_syntax::module_info(&crate::host_source::seed_text(written))?;
     let mut output = format_seed(&masked)?;
     let mut restore = assignments.into_iter();
     for t in lex(&output)? {

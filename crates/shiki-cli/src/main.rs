@@ -2954,6 +2954,7 @@ fn adapt_text(
     let original = (trace && written.contains("dbg")).then_some(written);
     *place = bindings::adapt(source, rewrite, effect).after(place);
     *place = builtin_args::translate(source, rewrite)?.after(place);
+    host_source::check_awaits(path, source)?;
     let (text, pass) = host_source::prepare_translated(path, source.clone(), trace, original);
     rewrite.trace(source, &text, &pass);
     *source = text;

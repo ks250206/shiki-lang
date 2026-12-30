@@ -2459,6 +2459,59 @@ fn lsp_analyzes_package_with_transitive_path_deps_without_creating_lockfile() {
     }
 }
 
+/// The build cache refuses directories that others can write, which a umask of
+/// 0002 makes. A test that expects no writes must not pass for that reason.
+fn make_private(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+#[test]
+fn lsp_never_creates_or_writes_the_build_cache() {
+    // Only the digest of a binary older than two seconds is worth saving.
+    let binary = std::fs::metadata(env!("CARGO_BIN_EXE_shiki")).unwrap();
+    let age = binary.modified().unwrap().elapsed().unwrap_or_default();
+    std::thread::sleep(std::time::Duration::from_millis(2500).saturating_sub(age));
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("main.shiki");
+    let src = "fn main() effects { Console } {\n  let x = 1\n  println(x)\n}\n";
+    std::fs::write(&path, src).unwrap();
+    let uri = Url::from_file_path(&path).unwrap().to_string();
+    // No cache at all, an empty one, and one that a build has created.
+    for dirs in [&[][..], &["cache"], &["cache", "cache/stage2-v1"]] {
+        for dir in dirs {
+            let dir = root.join(dir);
+            if !dir.exists() {
+                std::fs::create_dir(&dir).unwrap();
+            }
+            make_private(&dir);
+        }
+        let before = snapshot_tree(&root);
+        let responses = session_with_env(
+            vec![
+                json!({"id":1,"method":"initialize","params":{}}),
+                json!({"method":"initialized","params":{}}),
+                json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":src,"version":1}}}),
+                json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":src.replace('1', "2")}]}}),
+                json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":uri}}}),
+                json!({"id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":2,"insertSpaces":true}}}),
+                json!({"id":3,"method":"shutdown","params":null}),
+                json!({"method":"exit"}),
+            ],
+            &[("SHIKI_CACHE_DIR", &root.join("cache"))],
+        );
+        assert_eq!(error_diagnostics(&responses, &uri), [] as [Value; 0]);
+        assert_eq!(snapshot_tree(&root), before, "{dirs:?}");
+    }
+}
+
 #[test]
 fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
     use sha2::{Digest, Sha256};
@@ -2468,6 +2521,7 @@ fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
     let root = dir.path();
     let empty_cache = root.join("empty-cache");
     std::fs::create_dir_all(&empty_cache).unwrap();
+    make_private(&empty_cache);
 
     // Case 1: Package WITH shiki.lock pinning an uncached HTTP Git dependency.
     let app_locked = root.join("app_locked");
@@ -2739,6 +2793,7 @@ fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
     let git_main_uri = Url::from_file_path(&git_main).unwrap().to_string();
 
     // 4a: Cached pinned Git dependency analyzes cleanly with zero writes to lockfile or cache.
+    make_private(&populated_cache);
     backdate_tree(&populated_cache);
     let cache_before = snapshot_tree(&populated_cache);
     let cached_resp = session_with_env(

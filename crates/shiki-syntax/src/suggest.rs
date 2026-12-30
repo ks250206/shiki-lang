@@ -81,9 +81,13 @@ impl<'t> Target<'t> {
     }
 
     /// The rank of a candidate close enough to be offered. Candidates equal
-    /// to the target are ignored.
+    /// to the target are ignored. So are internal names such as `Shape@Rect`,
+    /// which no source spells, unless the target is one too.
     fn rank(&self, c: &str, scratch: &mut Scratch) -> Option<Rank> {
         if c == self.text || c.is_empty() {
+            return None;
+        }
+        if c.find('@').is_some_and(|i| i > 0) && !self.text.contains('@') {
             return None;
         }
         let cand_len = c.chars().count();
@@ -278,6 +282,15 @@ mod tests {
         assert_eq!(closest("x", ["y", "z"]), None);
         assert_eq!(closest("foo", ["foo"]), None);
         assert_eq!(closest("Foo", ["foo"]), Some("foo"));
+    }
+
+    #[test]
+    fn internal_names_are_never_offered() {
+        // Two enums of one module share a variant (#1107).
+        assert_eq!(closest("Failed", ["A@Failed", "B@Failed"]), None);
+        assert_eq!(closest("Failed", ["A@Failed", "Faild"]), Some("Faild"));
+        // A key of the program can start with the sign.
+        assert_eq!(closest("type", ["@type"]), Some("@type"));
     }
 
     #[test]

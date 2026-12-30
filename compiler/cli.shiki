@@ -310,22 +310,33 @@ async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Asy
 
 // Register all modules before any backend handoff. The host uses these
 // only when it must reparse a program, never to rewrite a file on disk.
-async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted, parsed: Map[String, ast.Program]) -> Result[Bool, String] effects { Async, FileSystem } {
-  let mut changed = false
+// Returns the index of each such source and its translation.
+async fn prepare_host(sources: Array[(String, String)], adapted: check.Adapted, modules: Array[resolve.Module]) -> Result[Array[(Int, String)], String] effects { Async, FileSystem } {
+  let mut changed: Array[(Int, String)] = []
+  let mut trees: Map[String, ast.Tree] = Map.new()
+  for m in modules { trees = trees.insert(m.path, m.program.cst) }
   for (i, (key, source)) in sources.iter().enumerate() {
     // Leave malformed input to check_package for original byte spans and JSON.
     let text = adapted.files[i].1
-    // Only discovery trees for the original, unchanged text are eligible.
-    if text == source && !text.contains("f\"") {
-      if let Some(tree) = parsed.get(key.split("\0")[0]) {
-        if !parser.may_need_host(tree.cst.input) { continue }
-      }
+    // A module has the tree of its text after the last pass that checked it.
+    // Only the tree of the original, unchanged text is eligible.
+    let tree = if text == source { trees.get(key.split("\0")[0]) } else { None }
+    let plain_syntax = match tree { Some(t) => !parser.may_need_host(t.input), None => false }
+    if plain_syntax && !text.contains("f\"") { continue }
+    let marks = origin.marks(text)
+    let first_pass = match tree {
+      Some(_) if plain_syntax => Ok(origin.copied(marks, 0, text)),
+      Some(t) => parser.host_tree_marked(text, t, marks),
+      None => parser.host_syntax_marked(text, marks),
     }
-    let (plain, first) = match parser.host_syntax_marked(text, origin.marks(text)) { Ok(s) => origin.collect(text, s), Err(_) => continue }
-    let (translated, second) = match lexer.host_source_marked(plain, origin.marks(plain)) { Ok(s) => origin.collect(plain, s), Err(_) => continue }
+    let (plain, first) = match first_pass { Ok(s) => origin.collect(text, s), Err(_) => continue }
+    let by = origin.marks(plain)
+    let second_pass = match tree { Some(t) if plain == text && text.contains("f\"") => lexer.host_input_marked(plain, t.input, by), _ => lexer.host_source_marked(plain, by) }
+    let (translated, second) = match second_pass { Ok(s) => origin.collect(plain, s), Err(_) => continue }
     if translated != source && (await Fs.read_text("\0version")).is_ok() {
-      changed = true
-      await Fs.write_text("\0host-source:" + source, translated + "\0" + adapted.origins[i] + "|" + first + "|" + second)?
+      let record = translated + "\0" + adapted.origins[i] + "|" + first + "|" + second
+      changed = changed.push((i, record))
+      await Fs.write_text("\0host-source:" + source, record)?
     }
   }
   Ok(changed)
@@ -379,21 +390,75 @@ pub async fn requires_stage2_request() -> Result[Unit, String] effects { Async, 
   await Fs.write_text("\0host-diagnostics", reason)
 }
 
-fn confirm_stage2(pkg: Package) -> (Package, Option[Array[resolve.Module]]) {
+async fn confirm_stage2(pkg: Package, report: Bool) -> (Package, Option[Array[resolve.Module]]) effects { Async, Process } {
   if pkg.stage2_reason != "" || !pkg.has_dynamic {
     return (pkg, None)
   }
-  match resolve.load_with(pkg.sources, pkg.parsed) {
-    Ok(modules) => (Package { stage2_reason: stage2_req.after_lexing(pkg.sources, modules), ..pkg }, Some(modules)),
+  if report { await incremental.phase("resolve") }
+  let loaded = resolve.load_with(pkg.sources, pkg.parsed)
+  if report { await incremental.phase("route") }
+  match loaded {
+    Ok(modules) => (Package { stage2_reason: stage2_req.after_lexing(pkg.sources, modules, true), ..pkg }, Some(modules)),
     Err(_) => (pkg, None),
   }
 }
 
-fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
+// `scanned` is whether `confirm_stage2` read these sources. Adaptation can
+// still have added declarations to the modules.
+fn confirm_stage2_checked(pkg: Package, checked: infer.Checked, scanned: Bool) -> Package {
   if pkg.stage2_reason != "" {
     return pkg
   }
-  Package { stage2_reason: stage2_req.after_lexing(pkg.sources, checked.g.modules), ..pkg }
+  let modules = checked.g.modules
+  Package { stage2_reason: if scanned { stage2_req.declared_reason(modules) } else { stage2_req.after_lexing(pkg.sources, modules, false) }, ..pkg }
+}
+
+// A package that passed `check` leaves two facts behind (ADR 0334): why it
+// needs Stage 2, and the translations for the host. A hit restores both, so
+// nothing after the lookup has to run again. The report checks the format.
+fn passed(reason: String, sources: Array[(String, String)], written: Array[(String, String)], translated: Array[(Int, String)]) -> String {
+  let mut fields: Array[String] = []
+  for (i, record) in translated {
+    // The host looks a translation up by the text of a file. It cannot
+    // find one of a generated text.
+    if sources[i].1 != written[i].1 { continue }
+    // A source that holds the separator has no entry.
+    if record.split("\0").len() != 2 {
+      return ""
+    }
+    fields = fields.push(i.to_string()).push(record)
+  }
+  if !fields.is_empty() { ["host", reason].concat(fields).join("\0") } else if reason != "" { "ok\0" + reason } else { "ok" }
+}
+
+async fn restore_passed(saved: String, pkg: Package) -> Result[Package, String] effects { Async, FileSystem } {
+  let fields = saved.split("\0")
+  let mut i = 2
+  while i + 2 < fields.len() {
+    let source = pkg.sources[fields[i].to_int().ok_or("invalid cache entry")?].1
+    await Fs.write_text("\0host-source:" + source, fields[i + 1] + "\0" + fields[i + 2])?
+    i += 3
+  }
+  Ok(Package { stage2_reason: fields.get(1).unwrap_or(""), ..pkg })
+}
+
+@test fn a_passed_check_keeps_its_translations() {
+  let written = [("@", "a"), ("b", "b"), ("c", "c")]
+  assert passed("", written, written, []) == "ok"
+  assert passed("dyn", written, written, []) == "ok\0dyn"
+  assert passed("", written, written, [(0, "x\0c1:0"), (2, "y\0")]) == "host\0\00\0x\0c1:0\02\0y\0"
+  assert passed("r", [("@", "a"), ("b", "changed"), ("c", "c")], written, [(1, "x\0c1:0")]) == "ok\0r"
+  assert passed("", written, written, [(0, "x\0y\0c1:0")]) == ""
+}
+
+// The host asked for a check before a command that Stage 2 cannot serve.
+async fn host_refused(pkg: Package, for_host: String, meta: String, command: String) -> String effects { Async, FileSystem } {
+  if for_host.contains("--pipeline legacy") {
+    let _ = await Fs.write_text("\0legacy-unsupported", if meta != "" { meta } else { command })
+  } else {
+    await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
+  }
+  "SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")"
 }
 
 async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
@@ -421,7 +486,7 @@ async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String
 }
 
 async fn register_host(sources: Array[(String, String)], adapted: check.Adapted) -> Result[Bool, String] effects { Async, FileSystem } {
-  let changed = await prepare_host(sources, adapted, Map.new())?
+  let changed = await prepare_host(sources, adapted, [])?
   if !adapted.problems.is_empty() {
     let mut lines: Array[String] = []
     for p in adapted.problems {
@@ -429,7 +494,7 @@ async fn register_host(sources: Array[(String, String)], adapted: check.Adapted)
     }
     await Fs.write_text("\0host-diagnostics", "[" + lines.join(",") + "]")?
   }
-  Ok(changed)
+  Ok(!changed.is_empty())
 }
 
 // The seed cannot diagnose a failed Stage 2 rewrite. In particular, a
@@ -566,8 +631,8 @@ async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) ->
 
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
-async fn extended_host(pkg: Package, tasks: Bool, tests: Bool) -> Bool effects { Async, FileSystem } {
-  let d = match host_requirement(pkg, tasks, tests) {
+async fn extended_host(pkg: Package, required: Option[resolve.Problem]) -> Bool effects { Async, FileSystem } {
+  let d = match required {
     Some(d) => d,
     None => return false,
   }
@@ -602,6 +667,10 @@ async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Asy
   // package before compiling it or considering a runner.
   // A limit that ADR 0367 states for messages on Wasm is the final answer.
   if wasmgc.limit(d) {
+    return false
+  }
+  // The seed rejects these programs as well, but without the reason (#1107).
+  if resolve.names_variant(d) || d.code == "SHK-E002" && d.message.contains("; `") {
     return false
   }
   // The seed cannot import the GC science facade. Rechecking there would
@@ -1321,7 +1390,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       if result.code != 0 { await Cli.exit(result.code) }
       return Ok(())
     }
-    let (package, loaded) = confirm_stage2(package)
+    if report { await incremental.phase("route") }
+    let (package, loaded) = await confirm_stage2(package, report)
     await mark_no_handoff(package)
     if package.stage2_reason != "" {
       if for_host != "" {
@@ -1333,7 +1403,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
       }
     }
-    if targets == "native" && package.stage2_reason == "" && (await extended_host(package, false, action == "test")) {
+    if targets == "native" && package.stage2_reason == "" && (await extended_host(package, host_requirement(package, false, action == "test"))) {
       return Ok(())
     }
     // Byte APIs and parallel kernels need collection and Result methods.
@@ -1353,7 +1423,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(sourcemap.diagnostic(d, package.files, path, json))
       },
     }
-    let package = confirm_stage2_checked(package, checked)
+    if report { await incremental.phase("route") }
+    let package = confirm_stage2_checked(package, checked, loaded.is_some() && !with_prelude)
+    if report { await incremental.phase("") }
     await mark_no_handoff(package)
     if package.stage2_reason != "" {
       if for_host != "" {
@@ -1366,7 +1438,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
     }
     if for_host != "" {
-      await prepare_host(package.sources, check.hosted(normalized, checked), package.parsed)?
+      await prepare_host(package.sources, check.hosted(normalized, checked), checked.g.modules)?
       return Ok(())
     }
     if targets != "native" {
@@ -1430,7 +1502,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       return Ok(())
     }
-    await prepare_host(package.sources, check.hosted(normalized, checked), package.parsed)?
+    await prepare_host(package.sources, check.hosted(normalized, checked), checked.g.modules)?
     let suite = await suite_codecs(package, checked, normalized, path, json, action, [])?
     let package = suite.pkg
     let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed, check_budget) {
@@ -1633,15 +1705,48 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true, report)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc || backend == "js") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
+  // In-process execution consumes Core directly and never writes an
+  // executable graph entry. Its type tables can still be reused.
+  let in_process = action == "run" && (backend == "interpreter" || backend == "jit")
+  // Only a test sets this fault. The standalone compiler never has one.
+  let fault = (await Fs.read_text("\0core-fault")).unwrap_or("")
+  let disabled = if !bootstrap { await Fs.read_text("\0opt-disable")? } else { "" }
+  let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
+  let mut trace_files = if trace { pkg.trace_files } else { [] }
+  // The cache holds no notes, so `--explain` lowers the program again.
+  let cacheable = !in_process && !explain && !device && fault == "" && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove"
   // Typed CLI calls are a backend requirement only. Keep the original source
   // for the interpreter (including host preflight for --policy).
   let cli_target = if webgpu { "webgpu" } else if action == "check" { for_host_meta.split(":").last().unwrap_or("") } else { backend }
   // Proofs consume authored functions. Companion benchmarks select their own
   // roots, so main's command requirements do not apply to their preflight.
   let cli_action = action != "prove" && !for_host_meta.starts_with("prove:") && !for_host_meta.starts_with("bench:")
+  let written = pkg.sources
+  // A check generates nothing. Its entry covers every pass below, so look it
+  // up before the first one. The key has all the options that these passes
+  // read, and a failed or handed over check has no entry.
+  let checked_key = if action == "check" && cacheable && !bootstrap && !has_policy {
+    let legacy = pipeline == "legacy" || for_host.contains("--pipeline legacy")
+    await incremental.graph(written, pkg.files, trace_files, [scope, disabled, trace.to_string(), pipeline, cli_target, cli_action.to_string(), legacy.to_string(), for_host_meta.starts_with("bench:").to_string(), (for_host_meta == "bench:native").to_string()])
+  } else { "" }
+  let checked_before = await incremental.read("graph check", checked_key)
+  if checked_before != "" {
+    if report {
+      await incremental.skipped("module", "graph_hit", written.len())
+      // The graph does not say which rewrites would run. Count one bypass.
+      await incremental.skipped("adapted", "graph_hit", 1)
+      await incremental.phase("restore")
+    }
+    let pkg = await restore_passed(checked_before, pkg)?
+    await mark_no_handoff(pkg)
+    if report { await incremental.phase("") }
+    return if pkg.stage2_reason != "" && for_host != "" { Err(await host_refused(pkg, for_host, for_host_meta, action + ":" + backend)) } else { Ok(()) }
+  }
+  if report { await incremental.phase("route") }
   let typed = if cli_action && !bootstrap && !default_interpreter && cli_target != "interpreter" && stage2_req.typed_cli(pkg.sources) {
     let legacy = pipeline == "legacy" || for_host.contains("--pipeline legacy")
     let core_only = pipeline == "core" || pkg.stage2_reason != ""
+    if report { await incremental.phase("typecheck") }
     match cli_schema.expand(pkg.sources, pkg.files, await Fs.read_text("\0version")?, await Fs.read_text("\0cli-parser")?, entry, cli_target, legacy, core_only) {
       Ok(x) => x,
       Err(d) => return Err(await refused(d, pkg, entry, json)),
@@ -1655,7 +1760,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       if let Err(d) = check.check_package(expanded.files) {
         return Err(await refused(origins.problem(origins.from_adapted(expanded.origins), d), pkg, entry, json))
       }
-      let _ = await prepare_host(pkg.sources, expanded, Map.new())?
+      let _ = await prepare_host(pkg.sources, expanded, [])?
       if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(())
       }
@@ -1663,6 +1768,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     Package { sources: expanded.files, parsed: Map.new(), stage2_reason: "typed CLI", ..pkg }
   } else { pkg }
+  if report { await incremental.phase("route") }
   // A bundled module can contain dynamic declarations (e.g. std.octets).
   // Confirm them against the entire graph once, including user shadowing.
   let native_run = action == "run" && backend == "native"
@@ -1670,16 +1776,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await incremental.graph(pkg.sources, pkg.files, [], [if native_run { "native-requirement" } else { "wasm-requirement" }, backend])
   } else { "" }
   let confirmed = await incremental.read(if native_run { "native requirement" } else { "wasm requirement" }, reason_key) == "clear"
-  let (pkg, loaded) = if confirmed { (pkg, None) } else { confirm_stage2(pkg) }
+  let (pkg, loaded) = if confirmed { (pkg, None) } else { await confirm_stage2(pkg, report) }
   if !confirmed && pkg.stage2_reason == "" { await incremental.write(reason_key, "clear") }
   await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" && for_host != "" {
-    if for_host.contains("--pipeline legacy") {
-      let _ = await Fs.write_text("\0legacy-unsupported", if for_host_meta != "" { for_host_meta } else { action + ":" + backend })
-    } else {
-      await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
-    }
-    return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
+    return Err(await host_refused(pkg, for_host, for_host_meta, action + ":" + backend))
   }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
@@ -1775,31 +1876,25 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   // JIT consumes the same synchronous iterator frames as Native.
   let coroutines = wasi || backend == "wasm-gc" || backend == "jit"
+  let mut required: Option[resolve.Problem] = None
   if !native && !device && !bootstrap {
     if let Some(msg) = await host_conflict(pkg, coroutines, false, entry, json) {
       return Err(msg)
     }
-    if await extended_host(pkg, coroutines, false) {
+    required = host_requirement(pkg, coroutines, false)
+    if await extended_host(pkg, required) {
       return Ok(())
     }
   }
   if for_host_meta.starts_with("bench:") {
     testing.reject_budgets(pkg.files, entry, json, for_host_meta == "bench:native")?
   }
-  let mut trace_files = if trace { pkg.trace_files } else { [] }
-  // Only a test sets this fault. The standalone compiler never has one.
-  let fault = (await Fs.read_text("\0core-fault")).unwrap_or("")
-  let disabled = if !bootstrap { await Fs.read_text("\0opt-disable")? } else { "" }
-  let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
-  // In-process execution consumes Core directly and never writes an
-  // executable graph entry. Its type tables can still be reused.
-  let in_process = action == "run" && (backend == "interpreter" || backend == "jit")
-  // The cache holds no notes, so `--explain` lowers the program again.
-  let key = if !in_process && !explain && !device && fault == "" && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
+  if report { await incremental.phase("") }
+  let key = if action == "check" { checked_key } else if cacheable {
     await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else if wasi || gc { pipeline } else { "" }])
   } else { "" }
   if report && key == "" { await incremental.skipped("graph", if !pkg.cache { "disabled" } else if in_process { "in_process" } else { "graph_key" }, 1) }
-  let saved = await incremental.read("graph " + action + (if wasi || gc { " wasm" } else { "" }), key)
+  let saved = if action == "check" { "" } else { await incremental.read("graph " + action + (if wasi || gc { " wasm" } else { "" }), key) }
   // Host preflight runs as "check" and a WASI module may still require
   // host lowering at validation. Restore translations in each new process.
   let replay = saved.starts_with("host\0")
@@ -1818,7 +1913,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let pkg = if copied { instantiated(pkg) } else { pkg }
   // Copied default bodies change spans. Never reuse a graph across a rewrite.
   let loaded = if copied && pkg.sources != original_sources { None } else { loaded }
-  let mut translated = false
+  let mut translated: Array[(Int, String)] = []
   let mut bound = pkg.sources
   // The way from the text that `checked` counts in to the files as written.
   let cli_origins = match typed { Some(adapted) => origins.from_adapted(adapted.origins), None => origins.none() }
@@ -1826,7 +1921,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare_loaded(pkg.sources, pkg.parsed, scope, report, loaded) {
       Ok((checked, normalized)) => {
-        if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked), pkg.parsed)? }
+        if !device && !native {
+          if report { await incremental.phase("host") }
+          translated = await prepare_host(pkg.sources, check.hosted(normalized, checked), checked.g.modules)?
+          if report { await incremental.phase("") }
+        }
         bound = normalized.files
         rewritten = origins.then(cli_origins, origins.from_adapted(normalized.origins))
         if backend == "jit" && action == "run" {
@@ -1857,19 +1956,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
   } else { None }
+  if report { await incremental.phase("route") }
   let pkg = match checked {
-    Some(c) => confirm_stage2_checked(pkg, c),
+    Some(c) => confirm_stage2_checked(pkg, c, loaded.is_some()),
     None => pkg,
   }
+  if report { await incremental.phase("") }
   await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" {
     if for_host != "" {
-      if for_host.contains("--pipeline legacy") {
-        let _ = await Fs.write_text("\0legacy-unsupported", if for_host_meta != "" { for_host_meta } else { action + ":" + backend })
-      } else {
-        await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
-      }
-      return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
+      return Err(await host_refused(pkg, for_host, for_host_meta, action + ":" + backend))
     }
     if !device && !bootstrap {
       if let Some(msg) = await host_conflict(pkg, native || coroutines, false, entry, json) {
@@ -1906,7 +2002,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)
   }
   if action == "check" {
-    if cached == "" { await incremental.write(key, if translated { "host\0ok" } else { "ok" }) }
+    // Whether the host takes over depends on the process, not the sources.
+    if required.is_none() {
+      let data = passed(pkg.stage2_reason, pkg.sources, written, translated)
+      if data != "" { await incremental.write(key, data) } else if report && key != "" { await incremental.store_skipped("graph", "separator", 1) }
+    } else if report && key != "" { await incremental.store_skipped("graph", "host_requirement", 1) }
     return Ok(())
   }
   if action == "build" && out == "" && emit == "exe" && !bootstrap {
@@ -2044,7 +2144,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       if typed.is_some() && backend == "wasip2" { map = "cli-exit-0.2.12" }
     }
     if key != "" && cached == "" && !data.contains("\0") {
-      let marker = if wasi && translated { "host\0" } else { "" }
+      let marker = if wasi && !translated.is_empty() { "host\0" } else { "" }
       await incremental.write(key, marker + data + "\0" + map)
     }
     return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if backend == "wasm-gc" && action == "run" { core_json.source_list(pkg.files) } else if timeout > 0 { timeout.to_string() } else { "" }].concat(argv))

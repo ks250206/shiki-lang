@@ -176,19 +176,22 @@ def report_package(compiler, work, modules, command):
         elif row["module"]["hit"] != modules:
             raise ValueError("expected all test modules to hit")
 
-    # Both the call plan and the resulting positional program are reusable,
-    # even when the check marker requires host translation replay.
+    # Both the call plan and the resulting positional program are reusable.
+    # The entry of a passed check also has its host translations.
     lib.write_text(
         lib.read_text().replace("m0.value()", "m0.value() + offset()")
         + "fn offset(n: Int = 1) -> Int { n }\n"
     )
     run("call-plan")
     replay = run("call-plan-warm")
-    if (
-        replay["module"]["hit"] != modules
-        or replay["adapted"]["hit"] != modules
-        or replay["module"]["store_skipped"]
-    ):
+    if command == "check":
+        complete = (
+            replay["graph"]["reasons"]["hit"].get("host_replay") == 1
+            and replay["module"]["reasons"]["not_queried"]["graph_hit"] == modules
+        )
+    else:
+        complete = replay["module"]["hit"] == replay["adapted"]["hit"] == modules
+    if not complete or replay["module"]["store_skipped"]:
         raise ValueError("expected complete call-plan replay")
 
 
@@ -316,12 +319,12 @@ fn main() effects { Console } { println(value()) }
             raise ValueError(f"unexpected module count: {total}")
         if legacy_run:
             continue
-        if phase == "unchanged" and command == "run":
+        if phase == "unchanged" and command != "test":
             if (
                 row["module"]["reasons"]["not_queried"]["graph_hit"] != total
                 or row["adapted"]["reasons"]["not_queried"]["graph_hit"] != 1
             ):
-                raise ValueError("expected a native graph hit")
+                raise ValueError("expected a graph hit")
             continue
         misses = dict(cold=total, unchanged=0, body=1, public=total - modules + 2)[phase]
         for stage, passes in [("module", 1), ("adapted", 2)]:

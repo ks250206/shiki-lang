@@ -747,7 +747,9 @@ async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: St
     }
     keys = keys.push(key)
   }
+  if report { await phase("restore") }
   let d = declarations(g)
+  if report { await phase("") }
   let mut hits: Set[Int] = Set.new()
   let mut tables: Array[Tables] = []
   for m in g.modules {
@@ -780,6 +782,7 @@ async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: St
 }
 
 async fn store(c: infer.Checked, d: Declarations, keys: Array[String], hits: Set[Int], stage: String, report: Bool) -> Unit effects { Async, Process } {
+  if report { await phase("store") }
   // Group the unsorted tables once, preserving the order within each file.
   // Restored files already have their own complete entries.
   let mut calls: Array[Array[infer.Arguments]] = Array.filled(keys.len(), [])

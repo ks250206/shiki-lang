@@ -437,6 +437,8 @@ Ok(1)
 
 `Channel.send`・`Channel.recv`・`Channel.select`・`Mutex`・`Semaphore` の待ちと `Task.sleep` には上限があります。既定は 10 秒で、ポリシーの `timeout_ms`（[実行時間と受信量を調整する](../async/#実行時間と受信量を調整する)）を 10000 より大きくすると、その値（最大 600000 ミリ秒）まで延びます。10000 より小さい `timeout_ms` は通信や子プロセスの待ちを短くしますが、この上限は 10 秒のままです。上限を超えた待ちは `Err("timeout or cancellation")`、上限より長い `Task.sleep` はすぐに `Err("duration exceeds 10 seconds; raise timeout_ms in the policy")` を返します。`Task.timeout(ms, task)` 自身の期限切れは、タスクの戻り値とは別の外側の `Err("timeout")` を返します。
 
+`let _ = await Task.sleep(ms)` や、文としての `await Task.sleep(ms)` のように結果を捨てると、上限を超えた待ちが何も待たずに終わったことに気づけません。`shiki lint` はこの書き方を `SHK-W012`（`discarded_sleep`）で警告し、待ち時間が 10000 を超える定数なら、`timeout_ms` を上げない限り待たずに `Err` を返すことも伝えます。`await Task.sleep(ms)?` で呼び出し元に返すか、`match` で扱ってください。失敗しても構わない場合は、直前の行に `// shiki-allow SHK-W012 理由` と書きます。
+
 どのタスクも進めない状態、つまりすべてのタスクがチャネルかロックか子タスクを待っていて、どの送受信も成功しないまま約 0.2 秒経つと、待っているすべての操作が `Err("deadlock: every task is waiting on a channel or lock")` を返します。上限まで待たずに原因がわかります。`Task.sleep` や通信を待っているタスク、計算中のタスク、`Task.timeout` の中で待っているタスクがあるあいだはデッドロックとみなしません。時間切れで先に進めるからです。送受信やロックの解放で起こされたタスクも、実際に動いて再び待つまでは進めるタスクに数えるので、起こされたばかりのタスクを待っている他のタスクが誤ってデッドロックを報告することはありません。デッドロックでは待っているすべての操作がこのエラーを返すことがあり、どれが先に返すかは決まっていません。
 
 ```shiki

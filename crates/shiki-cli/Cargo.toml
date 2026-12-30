@@ -221,6 +221,10 @@ name = "selfhost_builtin_type_args"
 path = "tests/selfhost_builtin_type_args.rs"
 
 [[test]]
+name = "selfhost_postfix_await"
+path = "tests/selfhost_postfix_await.rs"
+
+[[test]]
 name = "selfhost_reassignment_and_dbg"
 path = "tests/selfhost_reassignment_and_dbg.rs"
 
@@ -547,6 +551,10 @@ path = "tests/selfhost_phase17_traits.rs"
 [[test]]
 name = "selfhost_phase17_dyn_generic"
 path = "tests/selfhost_phase17_dyn_generic.rs"
+
+[[test]]
+name = "selfhost_phase17_trait_effects"
+path = "tests/selfhost_phase17_trait_effects.rs"
 
 [[test]]
 name = "selfhost_dyn_async"

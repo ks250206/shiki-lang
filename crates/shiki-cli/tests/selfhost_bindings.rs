@@ -1027,3 +1027,147 @@ fn an_ignored_parameter_has_no_name() {
         );
     }
 }
+
+/// The host checks a refused package again, and its frozen checker has no
+/// hint. Both messages must reach the user as Stage 2 wrote them (#1107).
+#[test]
+fn a_misplaced_await_or_variant_names_the_correct_form() {
+    let host = Host::new();
+    let check = |source: &str| {
+        host.write("main.shiki", source);
+        host.shiki(true, &["check", "main.shiki"])
+    };
+    let body = |expression: &str| {
+        format!(
+            "struct W {{ n: Int }}\n\
+             impl W {{ async fn go(self: Self) -> Result[Int, String] effects {{ Async }} {{ Ok(self.n) }} }}\n\
+             fn make(n: Int) -> Result[W, String] {{ Ok(W {{ n }}) }}\n\
+             async fn later() -> Result[Int, String] effects {{ Async }} {{ Ok(1) }}\n\
+             async fn main() -> Result[Unit, String] effects {{ Async }} {{\n  let _n = {expression}\n  Ok(())\n}}\n"
+        )
+    };
+    for (wrong, hint, right) in [
+        (
+            "await make(1)?.go()",
+            "`await` binds before `?`, so it takes `make(1)`, which is not async; write `await (make(1)?).go()`",
+            "await (make(1)?).go()",
+        ),
+        (
+            "await (later()?)",
+            "write `(await later())?`",
+            "(await later())?",
+        ),
+        (
+            "await make(1)?",
+            "write `make(1)?` without `await`",
+            "make(1)?",
+        ),
+        // The postfix form (ADR 0469) gets postfix advice.
+        (
+            "later()?.await",
+            "`?` takes the call first; write `later().await?`",
+            "later().await?",
+        ),
+        (
+            "make(1).await?.go().await?",
+            "`make(1)` is not async; write `make(1)?` without `.await`",
+            "make(1)?.go().await?",
+        ),
+    ] {
+        let (passed, _, stderr) = check(&body(wrong));
+        assert!(!passed && stderr.contains("main.shiki:6:"), "{stderr}");
+        assert!(
+            stderr.contains("error[SHK-E002]: expected a direct async call; ")
+                && stderr.contains(hint),
+            "{wrong}: {stderr}"
+        );
+        let (passed, _, stderr) = check(&body(right));
+        assert!(passed, "{right}: {stderr}");
+    }
+
+    host.write(
+        "worker.shiki",
+        "pub enum Step { Done(Int), Failed(Int) }\npub struct FailedJob { id: Int }\n",
+    );
+    host.write("api.shiki", "pub import worker.{Step, FailedJob}\n");
+    let source = |variant: &str| {
+        format!(
+            "import api\nfn id(s: api.Step) -> Int {{ match s {{ {variant}(n) => n, _ => 0 }} }}\n\
+             fn main() {{ let _n = id({variant}(1)) }}\n"
+        )
+    };
+    let (passed, _, stderr) = check(&source("api.Failed"));
+    assert!(
+        !passed
+            && stderr.contains(
+                "error[SHK-N001]: unknown value 'api.Failed'; did you mean 'api.Step.Failed'?"
+            ),
+        "{stderr}"
+    );
+    let (passed, _, stderr) = check(&source("api.Step.Failed"));
+    assert!(passed, "{stderr}");
+}
+
+/// The suggested enum is the only one that fits, and never an internal name
+/// such as `A@Failed` (#1107). Stage 2 hands an unknown name without a
+/// suggestion over to the seed, which must not add one either.
+#[test]
+fn a_shared_variant_suggests_an_enum_only_if_it_is_the_only_one() {
+    let two = "pub enum A { Failed(Int) }\npub enum B { Failed(Int) }\n";
+    let hint = "; did you mean 'api.Step.Failed'?";
+    let internal = "enum Internal { Failed(Int) }\n";
+    let step = format!("pub enum Step {{ Done(Int), Failed(Int) }}\n{internal}");
+    // The modules, the unknown name and the suggestion of Stage 2.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str);
+    let cases: [Case; 4] = [
+        (
+            &[("worker", &step), ("api", "pub import worker.{Step}\n")],
+            "api.Failed",
+            hint,
+        ),
+        (&[("api", two)], "api.Failed", ""),
+        (
+            &[
+                ("w1", "pub enum Alpha { Failed(Int) }\n"),
+                ("w2", "pub enum Beta { Failed(Int) }\n"),
+                ("api", "pub import w1.{Alpha}\npub import w2.{Beta}\n"),
+            ],
+            "api.Failed",
+            "",
+        ),
+        // A misspelled variant is close to the internal name as well.
+        (
+            &[("api", &two.replace("Failed", "Connected"))],
+            "api.Connectedd",
+            "",
+        ),
+    ];
+    for (modules, wrong, hint) in cases {
+        let host = Host::new();
+        for (name, source) in modules {
+            host.write(&format!("{name}.shiki"), source);
+        }
+        let main = |value: &str| {
+            host.write(
+                "main.shiki",
+                &format!("import api\nfn main() {{ let _n = {value}(1) }}\n"),
+            );
+        };
+        main(wrong);
+        for stage2 in [true, false] {
+            let (passed, _, stderr) = host.shiki(stage2, &["check", "main.shiki"]);
+            let hint = if stage2 { hint } else { "" };
+            let line = format!("error[SHK-N001]: unknown value '{wrong}'{hint}");
+            assert!(!passed, "{stderr}");
+            assert!(
+                stderr.lines().any(|l| l.ends_with(&line)),
+                "stage2={stage2} {wrong}: {stderr}"
+            );
+        }
+        if !hint.is_empty() {
+            main("api.Step.Failed");
+            let (passed, _, stderr) = host.shiki(true, &["check", "main.shiki"]);
+            assert!(passed, "{stderr}");
+        }
+    }
+}

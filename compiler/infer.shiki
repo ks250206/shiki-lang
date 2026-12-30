@@ -108,6 +108,10 @@ pub struct St {
   pub selections: Map[Int, (Loc, resolve.Selection)],
   // The bounds that the type arguments of calls must meet, once inferred.
   pub demands: Array[(Span, Ty, String, Array[Ty])],
+  // ADR 0470: the effects that each call has to tell, and the functions that
+  // a call takes with more effects than they have.
+  effect_vars: Array[(Span, Ty)],
+  widened: Array[(Span, Ty, Ty)],
   pub pattern_types: Map[Int, Ty],
   pub pending: Array[(Loc, Ty)],
   pub hint: Option[Ty],
@@ -545,6 +549,7 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
     if sig.generics[i].starts_with("$") {
       st.const_args = st.const_args.push((at, values[i]))
     }
+    if sig.generics[i].starts_with("!") { st.effect_vars = st.effect_vars.push((at, values[i])) }
   }
   st = nat_call(st, sig, values, at)
   if st.affine.active {
@@ -884,12 +889,14 @@ fn lower_arguments(st: St, owner: String, written: Array[TypeExpr], params: Arra
 
 // `instantiate_call`: a declared function with its written type arguments.
 fn explicit_call(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) -> Result[(St, Ty, Array[Ty]), Problem] {
-  let count = sig.function.signature.generics.len()
+  // The brackets hold no effects: the arguments tell them (ADR 0470).
+  let count = sig.function.signature.generics.iter().filter(fn(p: ast.TypeParam) { !p.row }).count()
   if !written.is_empty() && written.len() != count {
     return Err(type_argument_count(st, n.span, display(n.text), count, written.len()))
   }
-  let values = lower_arguments(st, display(n.text).replace("@", "."), written, sig.generics)?
-  let (st, t, args) = instance(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect(), n.span)
+  let mut values = lower_arguments(st, display(n.text).replace("@", "."), written, sig.generics.iter().filter(fn(p: String) { !p.starts_with("!") }).collect())?.iter().map(fn(t: Ty) { Some(t) }).collect()
+  if let Some(at) = sig.generics.iter().position(fn(p: String) { p.starts_with("!") }) && !values.is_empty() { values = values[0..<at].push(None).concat(values[at..<values.len()]) }
+  let (st, t, args) = instance(st, sig, values, n.span)
   let mut pending = st.codec_bounds
   for b in bounds_of(sig.function.signature) {
     if resolve.head(b.bound) != "Codec" { continue }
@@ -1762,8 +1769,8 @@ fn bind_arguments(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], rec
   let mut defaults = plan.defaults
   let mut suffix = "()"
   if !actuals.is_empty() {
-    let resolved = actuals.iter().map(fn(t: Ty) { res(next, t) }).collect()
-    if !resolved.iter().any(fn(t: Ty) { types.has_var(t) }) {
+    let resolved = actuals.iter().map(fn(t: Ty) { res(next, t) }).filter(fn(t: Ty) { types.argument_row(t) == None }).collect()
+    if !resolved.is_empty() && !resolved.iter().any(fn(t: Ty) { types.has_var(t) }) {
       suffix = "[" + resolved.iter().map(fn(t: Ty) { types.show(t) }).collect().join(", ") + "]()"
     }
   }
@@ -1891,6 +1898,16 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
   let mut tail = if declared { None } else { row.tail }
   let mut st = st
   let mut diverges = false
+  // The effects that this call has to tell. No other call adds to them.
+  let mut own: Array[Ty] = []
+  for l in labels { if types.open_row(l) { own = own.push(types.label_parts(l).1[0]) } }
+  if declared {
+    for (at, v) in st.effect_vars { if at == n.span { own = own.push(v) } }
+  }
+  own = own.iter().filter(fn(v: Ty) { types.has_var(res(st, v)) }).collect()
+  let opens = !own.is_empty()
+  let equalities = if opens { st.equalities } else { [] }
+  let mut values: Array[(Int, Ty)] = []
   for i in 0..<args.len() {
     if args[i] < 0 { continue }
     if let Some(key) = argument(st, args[i]) {
@@ -1903,11 +1920,15 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
       diverges = true
       continue
     }
+    if opens {
+      let seen = match (param, res(st, actual)) { (Ty.TyFn(_, _, limit), Ty.TyFn(ps, r, _)) => Ty.TyFn(ps, r, limit), (_, t) => t }
+      values = values.push((i, seen))
+    }
     // A callback argument takes the effects its parameter allows. It also
     // tells the type arguments of a generic effect (ADR 0398).
     let actual = match (param, actual) {
       (Ty.TyFn(_, _, limit), Ty.TyFn(ps, r, supplied)) => {
-        st = St { inf: types.unify_rows(st.inf, limit, supplied), ..st }
+        st = St { inf: types.unify_rows(if opens { types.widen(st.inf, limit, supplied) } else { st.inf }, limit, supplied), ..st }
         let limit = types.resolve_row(st.inf, limit)
         let supplied = types.resolve_row(st.inf, supplied)
         if let Some(label) = types.ambiguous_label(limit, supplied) {
@@ -1938,6 +1959,7 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
           return Err(fail(st, st.arena[args[i]].span, "SHK-E001", "expected callback " + types.show(param) + ", found " + types.show(actual)))
         }
         if open && supplied.tail != None { tail = supplied.tail }
+        if limit.tail == None && (opens || supplied.labels != limit.labels) { st.widened = st.widened.push((st.arena[args[i]].span, actual, param)) }
         Ty.TyFn(ps, r, limit)
       },
       _ => actual,
@@ -1946,7 +1968,25 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
   }
   for (t, end) in descriptors { st = witness(st, res(st, t), end) }
   st = settle(st)?
-  for label in types.resolve_row(st.inf, Row { labels: labels.sorted(), ..types.pure() }).labels { st = require_label(st, label, n.span)? }
+  if opens {
+    st = bound_effects(st, own)?
+    // The parameter tells the effects of its default value (ADR 0319).
+    let omitted = declared && args.is_empty() && row.labels.is_empty() && n.text.contains("defaultArg") && types.has_var(res(st, result))
+    if !omitted && own.iter().any(fn(v: Ty) { types.has_var(res(st, v)) }) {
+      return Err(if declared { untold_effects(st, n.span, display(n.text)) } else { fail(st, n.span, "SHK-T003", "the effects of " + display(n.text) + " are not known here; write its type, as in fn(f: fn() -> Int effects { Database }) (ADR 0470)") })
+    }
+    // What an argument or an associated type was checked with has to hold for
+    // the effects that later arguments and bounds have added.
+    for (i, actual) in values { st = unify_at(st, params[i], actual, st.arena[args[i]].span)? }
+    let later = st.equalities.iter().filter(fn(q: Equality) { !equalities.contains(q) }).collect()
+    st = settle(St { equalities: equalities.concat(later), ..st })?
+  }
+  for label in types.resolve_row(st.inf, Row { labels: labels.sorted(), ..types.pure() }).labels {
+    if types.open_row(label) && types.label_parts(label).1.iter().any(types.has_var) {
+      return Err(untold_effects(st, n.span, display(n.text)))
+    }
+    st = require_label(st, label, n.span)?
+  }
   match tail {
     Some(v) => {
       st = St { performed: st.performed + 1, ..st }
@@ -3231,7 +3271,7 @@ fn method_type_arguments(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) 
   let receiver = if sig.params.is_empty() { [] } else { params_of(sig.params[0]) }
   let mut own: Array[Int] = []
   for i in 0..<sig.generics.len() {
-    if !receiver.contains(sig.generics[i]) { own = own.push(i) }
+    if !receiver.contains(sig.generics[i]) && !sig.generics[i].starts_with("!") { own = own.push(i) }
   }
   if own.len() != written.len() {
     let message = if own.is_empty() {
@@ -3302,7 +3342,7 @@ fn projection(st: St, t: Ty, interface: String, args: Array[Ty], item: String) -
     },
     _ => {
       for c in applicable(st, t, interface) {
-        if c.open || !any && !c.info.arguments.is_empty() && resolve.trait_arguments(c) != args { continue }
+        if c.open || !any && !c.info.arguments.is_empty() && !types.same_instance(resolve.trait_arguments(c), args) { continue }
         for (name, ty) in c.info.source.associated {
           if name.text != item { continue }
           let ty = types.substitute(resolve.lower(st.g, c.info.id.home, c.info.generics, ty)?, c.info.generics, c.values)
@@ -3726,12 +3766,17 @@ fn meets(st: St, t: Ty, name: String, args: Array[Ty]) -> Bool {
   if !implemented(st, t, name) {
     return false
   }
-  if args.is_empty() || resolve.traits(st.g, name).is_empty() || args.iter().any(types.has_var) {
+  let told = args.last().and_then(types.argument_row)
+  if args.is_empty() || resolve.traits(st.g, name).is_empty() || told == None && args.iter().any(types.has_var) {
     return true
   }
+  // An open type can still be that of any instance, but its effects count.
+  let grants = fn(have: Array[Ty]) {
+    resolve.grants(st.g, name, have, if have.len() == args.len() { args.iter().enumerate().map(fn(e: (Int, Ty)) { if types.has_var(e.1) { have[e.0] } else { e.1 } }).collect() } else { args })
+  }
   match t {
-    Ty.TyDyn(_) | Ty.TyParam(_) => instances(st, t).contains((name, args)),
-    _ => applicable(st, t, name).iter().any(fn(c: resolve.Choice) { resolve.trait_arguments(c) == args && satisfied(st, c) }),
+    Ty.TyDyn(_) | Ty.TyParam(_) => instances(st, t).iter().any(fn(i: (String, Array[Ty])) { i.0 == name && grants(i.1) }),
+    _ => applicable(st, t, name).iter().any(fn(c: resolve.Choice) { grants(resolve.trait_arguments(c)) && satisfied(st, c) }),
   }
 }
 
@@ -3796,7 +3841,34 @@ fn instances(st: St, t: Ty) -> Array[(String, Array[Ty])] {
 }
 
 // Whether an object of `have` has a table for the trait of `need` (ADR 0322).
-fn projects(st: St, have: types.TraitRef, need: types.TraitRef) -> Bool { instances(st, Ty.TyDyn(have)).contains((need.name, need.args)) }
+fn projects(st: St, have: types.TraitRef, need: types.TraitRef) -> Bool {
+  instances(st, Ty.TyDyn(have)).iter().any(fn(i: (String, Array[Ty])) { i.0 == need.name && resolve.grants(st.g, need.name, i.1, need.args) })
+}
+
+// ADR 0470. The bound `H: Handler[e]` tells the effects `e` of a call as soon
+// as `H` is known, before the call performs them. `own` are those of the call.
+fn bound_effects(st: St, own: Array[Ty]) -> Result[St, Problem] {
+  let mut st = st
+  for (at, data, name, wanted) in st.demands {
+    let t = res(st, data)
+    let limit = match wanted.last() { Some(a) => types.argument_row(a).unwrap_or(types.pure()), None => continue }
+    if types.has_var(t) || !limit.labels.iter().any(fn(l: String) { types.open_row(l) && own.contains(types.label_parts(l).1[0]) }) { continue }
+    let known = if matches_generic(t) { named_instances(st, t, name) } else { applicable(st, t, name).iter().map(resolve.trait_arguments).collect() }
+    let found = known.iter().filter(fn(have: Array[Ty]) { have.iter().enumerate().all(fn(e: (Int, Ty)) { types.argument_row(e.1) != None || try_unify(st, wanted[e.0], e.1).1 }) }).collect()
+    if found.len() != 1 { continue }
+    for (i, given) in found[0].iter().enumerate() {
+      match types.argument_row(given) {
+        Some(row) => { st = St { inf: types.widen(st.inf, limit, row), ..st } },
+        None => { st = unify_at(st, wanted[i], given, at)? },
+      }
+    }
+  }
+  Ok(st)
+}
+
+fn untold_effects(st: St, at: Span, name: String) -> Problem {
+  fail(st, at, "SHK-T003", "the arguments of " + name + " do not tell its effects; the effect parameter needs a bound like H: Handler[e] on a known type (ADR 0470)")
+}
 
 // The element or key type that a generic method constrains (ADR 0359).
 // Later uses can still determine it, so `finish_checked` checks it.
@@ -4454,7 +4526,7 @@ fn dispatched_to(st: St, interface: String, member: Name, t: Ty, given: Array[Ty
   let mut st = st
   for (home, tr) in resolve.traits(st.g, interface) {
     for c in applicable(st, t, interface) {
-      if resolve.trait_arguments(c) != given { continue }
+      if !types.same_instance(resolve.trait_arguments(c), given) { continue }
       st = match resolve.method_of(st.g, c.info, member.text) {
         Some(f) => implemented_by(st, f, t, member.span),
         None => inherited_call(st, home, tr, member, t, given)?,
@@ -4993,6 +5065,9 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
     return Ok(None)
   }
   let owner = display(f.text)
+  if sig.function.signature.generics.iter().any(fn(p: ast.TypeParam) { p.row }) {
+    return Err(fail(st, st.arena[at].span, "SHK-T002", owner + " has an effect parameter, so its value takes no type arguments; call it in a closure (ADR 0470)"))
+  }
   if written.len() != count {
     return Err(type_argument_count(st, st.arena[at].span, owner, count, written.len()))
   }
@@ -5167,6 +5242,9 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   if op == "!" {
     let (st, t) = expect(st, v, Ty.TyBool)?
     return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyBool }))
+  }
+  if op == "mixed await" {
+    return Err(fail(st, st.arena[v].span, "SHK-E002", "cannot combine prefix 'await' with postfix '.await'; use either 'await e' or 'e.await'"))
   }
   if op == "await" {
     if !st.asynchronous {
@@ -5660,7 +5738,86 @@ fn task(st: St, v: Int) -> Out {
     },
     _ => (),
   }
-  Err(fail(st, e.span, "SHK-E002", "expected a direct async call"))
+  Err(fail(st, e.span, "SHK-E002", "expected a direct async call" + await_hint(st, v)))
+}
+
+// Why `await v` fails if `v` only looks awaited (#1107): a prefix `await`
+// takes the call before `?`, and `await (f()?)` takes no call at all. Only a
+// function that this program declares is known not to be async. The postfix
+// `v.await` (ADR 0469) stands where it applies and needs no parentheses.
+fn await_hint(st: St, v: Int) -> String {
+  let e = st.arena[v]
+  let parent = fn(id: Int) -> Option[Int] { st.arena.iter().position(fn(x: Expr) { x.children.contains(id) }) }
+  let waited = match parent(v) {
+    Some(u) if st.arena[u].kind == Syntax.Expr(ExprKind.Unary("await")) => u,
+    _ => return "",
+  }
+  let end = st.arena[waited].span.end
+  let postfix = excerpt(st, end - 5, end, "") == "await"
+  let declared = fn(id: Int) -> Option[FnSig] {
+    match kind_of(st, id) {
+      Some(ExprKind.Call(n)) => st.g.functions.get(resolve.value_name(st.g, st.m, n.text)),
+      _ => None,
+    }
+  }
+  if e.kind == Syntax.Expr(ExprKind.Try) {
+    let call = e.children[0]
+    return if declared(call).is_some_and(fn(sig: FnSig) { sig.asynchronous }) {
+      let shown = excerpt(st, st.arena[call].span.start, st.arena[call].span.end, "f(...)")
+      if postfix { "; `?` takes the call first; write `" + shown + ".await?`" } else { "; `?` inside the parentheses takes the call first; write `(await " + shown + ")?`" }
+    } else { "" }
+  }
+  if declared(v).is_none() {
+    return ""
+  }
+  let shown = excerpt(st, e.span.start, e.span.end, "f(...)")
+  let tried = match parent(waited) {
+    Some(t) if st.arena[t].kind == Syntax.Expr(ExprKind.Try) => t,
+    _ => return "; `" + shown + "` is not async",
+  }
+  if postfix {
+    return "; `" + shown + "` is not async; write `" + shown + "?` without `.await`"
+  }
+  // The calls and fields that follow `?`, up to the first async method.
+  let mut top = tried
+  let mut found = false
+  while !found {
+    match parent(top) {
+      Some(up) if st.arena[up].children[0] == top => match kind_of(st, up) {
+        Some(ExprKind.Method(n)) => {
+          found = async_method(st, n.text)
+          top = up
+        },
+        Some(ExprKind.Field(_)) => { top = up },
+        _ => break,
+      },
+      _ => break,
+    }
+  }
+  let prefix = "; `await` binds before `?`, so it takes `" + shown + "`, which is not async; write `"
+  if !found {
+    return prefix + shown + "?` without `await`"
+  }
+  let rest = excerpt(st, st.arena[tried].span.end, st.arena[top].span.end, ".method(...)")
+  prefix + "await (" + shown + "?)" + rest + "`"
+}
+
+// Whether a method of that name is async in any impl or trait.
+fn async_method(st: St, name: String) -> Bool {
+  st.g.modules.iter().any(fn(m: resolve.Module) {
+    m.program.impls.iter().any(fn(i: ast.Impl) { i.methods.iter().any(fn(f: ast.Function) { f.signature.asynchronous && f.signature.name.text == name }) }) ||
+      m.program.traits.iter().any(fn(t: ast.Trait) { t.methods.iter().any(fn(f: ast.Prototype) { f.asynchronous && f.name.text == name }) })
+  })
+}
+
+// Written code for a message, or `other` if it is long or generated.
+fn excerpt(st: St, start: Int, end: Int, other: String) -> String {
+  let source = st.g.modules[st.m].program.cst.input.source
+  if start < 0 || end <= start || end - start > 60 || end > source.offsets.last().unwrap_or(0) {
+    return other
+  }
+  let text = lexer.excerpt(source, start, end)
+  if text.contains("\n") { other } else { text }
 }
 
 fn is_integer_literal(st: St, id: Int) -> Bool {
@@ -6459,10 +6616,10 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
     // The expected callback type decides the effects; its row variable
     // stands for those of the enclosing function.
     match context_row(st, hint) {
-      Some(limit) if limit.tail == None => limit,
+      Some(limit) if limit.tail == None && !limit.labels.iter().any(types.open_row) => limit,
       Some(limit) => {
         let mut labels = st.allowed.labels
-        for label in limit.labels { if !labels.contains(label) { labels = labels.push(label) } }
+        for label in limit.labels { if !labels.contains(label) && !types.open_row(label) { labels = labels.push(label) } }
         Row { labels: labels.sorted(), ..st.allowed }
       },
       None => st.allowed,
@@ -8093,8 +8250,17 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     let t = res(st, data)
     if types.has_var(t) || fixed_operator(t, name) { continue }
     let given = args.iter().map(fn(a: Ty) { res(st, a) }).collect()
+    if given.last().is_some_and(fn(a: Ty) { types.argument_row(a) != None && types.has_var(a) }) {
+      return Err(untold_effects(st, at, "this call"))
+    }
     if !meets(st, t, name, given) {
       return Err(fail(st, at, "SHK-T007", types.show(t) + " does not implement " + shown_trait(name, given)))
+    }
+  }
+  for (at, have, need) in st.widened {
+    match (res(st, have), res(st, need)) {
+      (Ty.TyFn(ps, r, a), Ty.TyFn(_, _, b)) if a.labels != b.labels => { st = coercion(st, at, Ty.TyFn(ps, r, a), Ty.TyFn(ps, r, b)) },
+      _ => (),
     }
   }
   for u in st.uses {
@@ -8128,7 +8294,7 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     all_holes = all_holes.push(Hole { ty: res(st, h.ty), ..h })
   }
   let all_warnings = st.all_warnings.concat(st.warnings)
-  Ok(St { warnings: [], all_warnings, nat_sites: [], nat_calls: [], types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
+  Ok(St { warnings: [], all_warnings, nat_sites: [], nat_calls: [], types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], effect_vars: [], widened: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
 }
 
 // Silently discarded Result values from effectful calls or user functions
@@ -8593,11 +8759,19 @@ fn declared_objects(st: St) -> Result[Unit, Problem] {
       for f in v.fields { objects(St { generics: resolve.generic_names(e.generics), bounds: all_bounds(e.generics, []), ..st }, f.ty)? }
     }
   }
+  for f in p.functions { resolve.check_effects(st.g, st.m, resolve.generic_names(f.signature.generics), f.signature.generics, f.signature.bounds, [])? }
+  for i in p.impls {
+    let outer = ["Self"].concat(resolve.generic_names(i.generics))
+    resolve.check_effects(st.g, st.m, outer, i.generics, i.bounds, [])?
+    for f in i.methods { resolve.check_effects(st.g, st.m, outer.concat(resolve.generic_names(f.signature.generics)), f.signature.generics, f.signature.bounds, [])? }
+  }
   for tr in p.traits {
     let outer = ["Self"].concat(resolve.generic_names(tr.generics))
+    resolve.check_effects(st.g, st.m, outer, tr.generics, [], tr.supers)?
     for req in tr.methods {
       let own = resolve.generic_names(req.generics)
-      let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, bounds: [] }].concat(req.generics)
+      resolve.check_effects(st.g, st.m, outer.concat(own), req.generics, req.bounds, [])?
+      let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, row: false, bounds: [] }].concat(req.generics)
       prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), parameters, caller: req.name.text, ..st }, req)?
     }
   }
@@ -8690,12 +8864,12 @@ fn inherited_instance(g: Globals, m: Int, i: ast.Impl) -> Option[(String, Array[
 fn has_bounds(params: Array[ast.TypeParam]) -> Bool { params.iter().any(fn(p: ast.TypeParam) { !p.bounds.is_empty() || !p.equations.is_empty() }) }
 
 fn bounded_default(tr: ast.Trait, d: ast.Function) -> Bool {
-  has_bounds(tr.generics) || has_bounds(d.signature.generics[1..<d.signature.generics.len()]) || d.signature.bounds.iter().any(fn(b: ast.WhereBound) { b.param.text != "Self" })
+  tr.generics.last().is_some_and(fn(p: ast.TypeParam) { p.row }) || has_bounds(tr.generics) || has_bounds(d.signature.generics[1..<d.signature.generics.len()]) || d.signature.bounds.iter().any(fn(b: ast.WhereBound) { b.param.text != "Self" })
 }
 
 // Keep the same bounds for the initial check and the ownership recheck.
 fn default_signature(tr: ast.Trait, d: ast.Function, sig: FnSig) -> FnSig {
-  let written = tr.generics.iter().map(fn(p: ast.TypeParam) { TypeExpr { span: p.name.span, kind: TypeKind.Named(p.name, []) } }).collect()
+  let written = tr.generics.iter().map(ast.own_argument).collect()
   let own = d.signature.generics.iter().map(fn(p: ast.TypeParam) {
     if p.name.text == "Self" { ast.TypeParam { bounds: [TypeExpr { span: tr.name.span, kind: TypeKind.Named(tr.name, written) }], ..p } } else { p }
   }).collect()
@@ -8797,7 +8971,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let f = sig.function
   // The facts of a `where` clause hold in the whole body (ADR 0402).
   let g = if st.g.nats == Some(sig.nats) { st.g } else { Globals { nats: Some(sig.nats), ..st.g } }
-  let st = St { dispatched: [], warnings: [], g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { dispatched: [], warnings: [], g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], effect_vars: [], widened: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -8895,7 +9069,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 }
 
 fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
-  St { dispatched: [], warnings: [], all_warnings: [], nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  St { dispatched: [], warnings: [], all_warnings: [], nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], effect_vars: [], widened: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
 }
 
 // A closed Core instance projects through the same bounds as the checked

@@ -129,7 +129,7 @@ fn simultaneous_checkouts_are_exclusive_and_idle_count_is_bounded() {
             let (db, barrier) = (&db, &barrier);
             scope.spawn(move || {
                 let control = Control::default();
-                let lease = pool::checkout(db, true, &control).unwrap();
+                let lease = checkout(db.owner(), true, &control).unwrap();
                 barrier.wait();
                 lease
                     .run(

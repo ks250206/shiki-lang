@@ -539,3 +539,77 @@ async fn main() -> Result[Unit, String] effects { Async, Database } {
         "{message}"
     );
 }
+
+/// The average time of 1,000 lookups by primary key, with `tables` more
+/// tables and their indexes in the file (#1104).
+fn lookup(tables: usize, transaction: bool) -> std::time::Duration {
+    const COUNT: u32 = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema = String::from(
+        "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         WITH RECURSIVE a(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM a WHERE n<1000)
+         INSERT INTO notes SELECT n, 'note ' || n FROM a;",
+    );
+    for i in 0..tables {
+        schema += &format!(
+            "CREATE TABLE extra{i}(id INTEGER PRIMARY KEY, a TEXT NOT NULL, b REAL, c INTEGER);
+             CREATE INDEX extra{i}_a ON extra{i}(a, c);"
+        );
+    }
+    Connection::open(dir.path().join("app.sqlite3"))
+        .unwrap()
+        .execute_batch(&schema)
+        .unwrap();
+    let one = "SELECT id, body FROM notes WHERE id = ?1";
+    let policy = sqlite(dir.path(), json!({"statements": {"one": one}}));
+    let (begin, call, end) = if transaction {
+        (
+            r#"let tx = (await Db.begin("app"))?"#,
+            r#"Db.query_in(tx, "one", i)"#,
+            "(await Db.commit(tx))?",
+        )
+    } else {
+        ("", r#"Db.query("app", "one", i)"#, "")
+    };
+    let source = program(&format!(
+        r#"
+struct Row {{ id: Int, body: String }}
+async fn sum() -> Result[Int, String] effects {{ Async, Database }} {{
+  let mut total = 0
+  let mut i = 0
+  {begin}
+  while i < {COUNT} {{
+    i = i + 1
+    let rows: Array[Row] = (await {call})?
+    total = total + rows[0].id
+  }}
+  {end}
+  Ok(total)
+}}
+async fn main() effects {{ Async, Console, Database }} {{ println(await sum()) }}"#
+    ));
+    let checked = check(&source).unwrap();
+    let mut out = Vec::new();
+    let start = std::time::Instant::now();
+    checked.run_with(&mut out, &policy).unwrap();
+    let time = start.elapsed() / COUNT;
+    assert_eq!(out, b"Ok(500500)\n");
+    time
+}
+
+#[test]
+#[ignore = "local SQLite latency comparison"]
+fn sqlite_lookup_latency_by_table_count() {
+    for tables in [0, 30, 100] {
+        let median = |transaction| {
+            let mut times: [_; 5] = std::array::from_fn(|_| lookup(tables, transaction));
+            times.sort();
+            times[2]
+        };
+        eprintln!(
+            "{tables:>3} tables: {:?} per Db.query, {:?} per Db.query_in",
+            median(false),
+            median(true)
+        );
+    }
+}

@@ -1253,7 +1253,7 @@ fn query_declared_effects(modules: &[ModuleSource]) -> Result<Vec<ModuleEffects>
                         ),
                     ));
                 }
-                let info = shiki_syntax::module_info(&m.source)
+                let info = shiki_syntax::module_info(&crate::host_source::seed_text(&m.source))
                     .map_err(|d| (Some(m.path.clone()), format!("[{}] {}", d.code, d.message)))?;
                 let effects = info
                     .effects

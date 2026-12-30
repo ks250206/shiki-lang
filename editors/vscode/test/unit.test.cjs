@@ -703,3 +703,18 @@ test('missing shiki CLI during Notebook launch shows English guidance with actio
   ])
   await ext.deactivate()
 })
+
+test('grammar highlights prefix and postfix await as keywords', () => {
+  const grammar = require('../syntaxes/shiki.tmLanguage.json')
+  // The first rule that matches at a position wins, as in TextMate.
+  const scope = (line, at) => grammar.patterns.find(rule => {
+    if (!rule.match) return false
+    const found = new RegExp(rule.match, 'y')
+    found.lastIndex = at
+    return found.test(line)
+  })?.name
+  for (const line of ['fetch(1).await?.go()', '  .await', 'await fetch(1)?', 'items().await[0]']) {
+    assert.equal(scope(line, line.indexOf('await')), 'keyword.control', line)
+  }
+  assert.notEqual(scope('x.awaited', 2), 'keyword.control')
+})
