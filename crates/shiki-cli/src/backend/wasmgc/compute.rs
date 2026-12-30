@@ -139,8 +139,10 @@ fn inline(template: &str, has: impl Fn(&str) -> bool) -> String {
         (has("raster"), include_str!("raster.mjs")),
         (has("science"), include_str!("../javascript/science.mjs")),
         (has("science"), include_str!("../javascript/linalg.mjs")),
+        (has("science"), include_str!("../javascript/sparse.mjs")),
         (has("science"), include_str!("safetensors.mjs")),
         (has("science"), include_str!("science.mjs")),
+        (has("science"), include_str!("hdf5.mjs")),
     ] {
         if needed {
             modules += strip_esm_export(script);

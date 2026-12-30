@@ -56,9 +56,61 @@ fn arguments(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The rows of `builtins.txt`. A single-domain reactor refuses the families
+/// below in `run`, so it does not carry their signatures.
+#[cfg(all(feature = "science", any(target_family = "wasm", test)))]
+fn rows() -> &'static str {
+    include_str!("builtins.txt")
+}
+#[cfg(all(not(feature = "science"), any(target_family = "wasm", test)))]
+fn rows() -> &'static str {
+    const TABLE: &[u8] = include_bytes!("builtins.txt");
+    const REFUSED: [&[u8]; 5] = [
+        b"Digest.",
+        b"Linear.",
+        b"Random.",
+        b"Safetensors.",
+        b"SciFormat.",
+    ];
+    const fn refused(row: usize) -> bool {
+        let mut family = 0;
+        while family < REFUSED.len() {
+            let name = REFUSED[family];
+            let mut i = 0;
+            while i < name.len() && row + i < TABLE.len() && TABLE[row + i] == name[i] {
+                i += 1;
+            }
+            if i == name.len() {
+                return true;
+            }
+            family += 1;
+        }
+        false
+    }
+    /// The first `N` bytes of the other rows, and the length of all of them.
+    const fn kept<const N: usize>() -> ([u8; N], usize) {
+        let (mut out, mut len, mut at, mut skip) = ([0; N], 0, 0, refused(0));
+        while at < TABLE.len() {
+            if !skip {
+                if len < N {
+                    out[len] = TABLE[at];
+                }
+                len += 1;
+            }
+            at += 1;
+            if TABLE[at - 1] == b'\n' {
+                skip = refused(at);
+            }
+        }
+        (out, len)
+    }
+    static ROWS: [u8; kept::<0>().1] = kept().0;
+    std::str::from_utf8(&ROWS).unwrap_or_default()
+}
+
 #[cfg(any(target_family = "wasm", test))]
 fn builtin(name: &str) -> Option<&'static str> {
-    include_str!("builtins.txt")
+    rows()
         .lines()
         .map(|line| line.split(' '))
         .find_map(|mut line| (line.next() == Some(name)).then(|| line.next())?)
@@ -149,6 +201,21 @@ pub(super) fn calendar(op: &str, args: &[&[u8]]) -> Output {
 #[cfg(all(feature = "raster", feature = "science"))]
 pub(super) fn raster(op: &str, args: &[&[u8]]) -> Output {
     answer(op, codec::raster_types(op)?, args, standard::raster::call)
+}
+
+#[cfg(not(feature = "science"))]
+#[test]
+fn single_domain_rows() {
+    let wanted: String = include_str!("builtins.txt")
+        .split_inclusive('\n')
+        .filter(|row| {
+            let family = row.split('.').next().unwrap();
+            !["Digest", "Linear", "Random", "Safetensors", "SciFormat"].contains(&family)
+        })
+        .collect();
+    assert_eq!(rows(), wanted);
+    assert_eq!(builtin("BigInt.add"), Some("ss"));
+    assert_eq!(builtin("Linear.sparse_lu"), None);
 }
 
 // The full reactor consults the native codec before the Wasm manifest.

@@ -99,7 +99,13 @@ Linear.evolve (ii[i][i][f])[f][f]ffibfii [f]
 Linear.laplacian [i][f][i][f] ([i][i][f][f])
 Linear.least_squares [i][f][i][f] [f]
 Linear.mean_zero_cg (ii[i][i][f])[f]fii ([f]if)
+Linear.mean_zero_direct (ii[i][i][f])[f]i [f]
 Linear.solve [i][f][i][f] [f]
+Linear.sparse_cholesky (ii[i][i][f])i ([i][i][f][i])
+Linear.sparse_cholesky_solve (ii[i][i][f])[i][f] [f]
+Linear.sparse_lu (ii[i][i][f])i ([i][i][f][i][i][f][i][i])
+Linear.sparse_lu_solve (ii[i][i][f])(ii[i][i][f])[i][i][f] [f]
+Linear.sparse_ordering (ii[i][i][f])i [i]
 Linear.spmv (ii[i][i][f])[f] [f]
 Linear.svd ii[f] ([f][f][f])
 Linear.tridiagonal [f][f][f][f] [f]
@@ -155,6 +161,8 @@ Regex.split ss [s]
 Safetensors.load ys (s[i][f])
 Safetensors.load_cnn y (s[f])
 Safetensors.save_cnn s[f] y
+SciFormat.hdf5_decode ys ((sss[i][i]s[i][s][(ss[i][f][i][s]s)]s)[f][i][s])
+SciFormat.hdf5_inspect y (i[(sss[i][i]s[i][s][(ss[i][f][i][s]s)]s)])
 SciFormat.netcdf_decode y (i[(sib)][(ss[f]s)][(s[i][i][(ss[f]s)]s[f]s)])
 SciFormat.netcdf_encode i[(sib)][(ss[f]s)][(s[i][(ss[f]s)]s[f]s)] y
 SciFormat.pack [f]s y

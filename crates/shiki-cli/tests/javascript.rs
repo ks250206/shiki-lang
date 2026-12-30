@@ -4289,10 +4289,11 @@ fn js_policy_classifies_fields_even_for_pure_entry_points() {
 fn js_missing_primitives_fail_at_the_call_site() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    for op in ["zstd_compress", "zstd_decompress"] {
-        let source = format!(
-            "import std.compress\nfn main() effects {{ Console }} {{ println(compress.{op}([])) }}"
-        );
+    for (op, call) in [
+        ("Eis.impedance", "Eis.impedance([0], [1.0], 1.0)"),
+        ("Cnn.batch", "Cnn.batch(1, [1], [1.0])"),
+    ] {
+        let source = format!("fn main() effects {{ Console }} {{ println({call}) }}");
         fs::write(dir.join("main.shiki"), source).unwrap();
         let out = cli(
             dir,
@@ -4321,6 +4322,219 @@ fn main() effects { Console } {
         success(cli(dir, &["run", "main.shiki", "--target", "js"])),
         "Ok([1, 255])\n32\n"
     );
+}
+
+/// The fixtures of `wasm_compute.rs`, without a Stage 2 (#1077, #1082-#1084).
+#[test]
+fn js_shares_the_wasm_gc_codecs_and_solvers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wasm_compute");
+    std::thread::scope(|s| {
+        for name in [
+            "zstd",
+            "pde",
+            "pde_operators",
+            "sparse_direct",
+            "sparse_builtins",
+            "formats",
+            "samples",
+            "raster",
+            "safetensors",
+            "safetensors_files",
+        ] {
+            let root = &root;
+            s.spawn(move || {
+                let file = format!("{name}.shiki");
+                let expected = success(cli(root, &["run", &file]));
+                let actual = success(cli(root, &["run", &file, "--target", "js"]));
+                for (i, (a, b)) in actual.lines().zip(expected.lines()).enumerate() {
+                    assert_eq!(a, b, "{name}, line {}", i + 1);
+                }
+                assert_eq!(actual.len(), expected.len(), "{name}");
+            });
+        }
+    });
+}
+
+/// `read_dataset` and `inspect_file` under a policy, for each h5py fixture.
+#[test]
+fn js_reads_hdf5_files() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-interpreter/tests/fixtures/hdf5");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(fixtures).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "h5") {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            fs::copy(&path, dir.join(&name)).unwrap();
+            files.push(name);
+        }
+    }
+    files.sort();
+    assert_eq!(files.len(), 11);
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import std.hdf5
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  for file in await Cli.args()? {
+    println(file)
+    let listing = await hdf5.inspect_file(file)
+    println(listing)
+    if let Ok(all) = listing {
+      for d in all.datasets.take(40) { println(await hdf5.read_dataset(file, d.path)) }
+    }
+  }
+  println(await hdf5.read_dataset("missing.h5", "/x"))
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("policy.json"), r#"{"read_root": "."}"#).unwrap();
+    let run = |target: &str| {
+        let mut args = vec!["run", "main.shiki", "--target", target];
+        args.extend(["--policy", "policy.json", "--"]);
+        args.extend(files.iter().map(String::as_str));
+        success(cli(dir, &args))
+    };
+    let (expected, actual) = (run("interpreter"), run("js"));
+    for (i, (a, b)) in actual.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(a, b, "line {}", i + 1);
+    }
+    assert_eq!(actual.len(), expected.len());
+}
+
+/// A program holds the shared modules of its own calls and no others.
+#[test]
+fn js_output_has_only_the_modules_it_calls() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let marks = [
+        ("shared", "function sharedOp("),
+        ("compress", "function compInflateRaw("),
+        ("zstd", "function zstdOp("),
+        ("science", "function scienceOp("),
+        ("hdf5", "function hdf5Op("),
+        ("raster", "function rasterOp("),
+        ("pixels", "function pixelOp("),
+        ("safetensors", "const safetensorsOp ="),
+        ("linalg", "function linearOp("),
+        ("sparse", "function sparseOp("),
+        ("calendar", "function calendarOp("),
+        ("zones", "TZ_DATA"),
+        ("regex", "function regexOp("),
+        ("digest", "function digestOp("),
+        ("exact", "function exactOp("),
+        ("crypto", "function cryptoOp("),
+        ("serde", "function serdeParseJson("),
+        ("database", "function dbTask("),
+        ("documents", "function fmtCharge("),
+    ];
+    for (import, call, modules) in [
+        ("", "1 + 1", &[][..]),
+        // The name of a runtime function in a string is no call of it.
+        (
+            "",
+            r#""sharedOp(hdf5Op, sharedOp(scienceOp, sharedOp(zstdOp, sharedOp(rasterOp, sharedOp(pixelOp, sharedOp(safetensorsOp, linearOp( sparseOp( compressOp(""#,
+            &[],
+        ),
+        (
+            "",
+            r#""calendarOp(\"Calendar.format calendarOp( regexOp( digestOp( exactOp( cryptoOp( serdeParseJson( tensorFactor( dbTask.bind( \"Toml. \"Yaml.""#,
+            &[],
+        ),
+        ("std.compress", "compress.gzip_compress([1])", &["compress"]),
+        (
+            "std.compress",
+            "compress.zstd_compress([1])",
+            &["shared", "compress", "zstd"],
+        ),
+        (
+            "std.sparse",
+            "sparse.csr(1, 1, [0, 1], [0], [1.0])",
+            &["linalg"],
+        ),
+        (
+            "std.sparse",
+            "Linear.sparse_ordering((1, 1, [0, 1], [0], [1.0]), 0)",
+            &["linalg", "sparse"],
+        ),
+        (
+            "std.netcdf",
+            "netcdf.decode([1])",
+            &["shared", "compress", "science"],
+        ),
+        (
+            "std.hdf5",
+            "hdf5.inspect([1])",
+            &["shared", "compress", "science", "hdf5"],
+        ),
+        (
+            "std.image",
+            "image.decode([1])",
+            &["shared", "compress", "raster"],
+        ),
+        (
+            "std.image",
+            "image.rgb(1, 1, [1, 2, 3])",
+            &["shared", "compress", "raster", "pixels"],
+        ),
+        (
+            "std.safetensors",
+            "safetensors.load([1], \"x\")",
+            &["shared", "safetensors"],
+        ),
+    ] {
+        let import = if import.is_empty() {
+            String::new()
+        } else {
+            format!("import {import}\n")
+        };
+        let source = format!("{import}fn main() effects {{ Console }} {{ println({call}) }}\n");
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        success(cli(
+            dir,
+            &["build", "main.shiki", "--target", "js", "-o", "main.mjs"],
+        ));
+        let code = fs::read_to_string(dir.join("main.mjs")).unwrap();
+        for (name, mark) in marks {
+            let count = usize::from(modules.contains(&name));
+            assert_eq!(code.matches(mark).count(), count, "{name} in {call}");
+        }
+        success(
+            Command::new("node")
+                .current_dir(dir)
+                .arg("main.mjs")
+                .output()
+                .unwrap(),
+        );
+    }
+}
+
+/// Both JSON readers in one program: their error classes share a name.
+#[test]
+fn js_shared_json_reader_keeps_its_own_scope() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import std.safetensors
+import std.serde
+struct P { x: Int }
+fn main() effects { Console } {
+  println(safetensors.load([2, 0, 0, 0, 0, 0, 0, 0, 123, 33], "x"))
+  println(serde.parse_json("{!"))
+  println(serde.parse_json("[1, 2.5]"))
+  let p: Result[P, String] = Json.decode("{\"x\": }")
+  println(p)
+}
+"#,
+    )
+    .unwrap();
+    let expected = success(cli(dir, &["run", "main.shiki"]));
+    let actual = success(cli(dir, &["run", "main.shiki", "--target", "js"]));
+    assert_eq!(actual, expected);
 }
 
 #[test]

@@ -22,7 +22,9 @@ Pass a policy file with `--policy` to the CLI or the built program. For async ES
 - `environment` lists the names that `Env.get` and `Env.list` can read in Node.js.
 - `network` lists numeric IP addresses with ports for `Http.get` and Node.js `Http.request`. The latter preserves duplicate headers and returns the encoded body without following redirects.
 
-Calls to `Https.request` or zstd compression and decompression fail at build time with `SHK-B001`.
+The built program also contains the codecs and solvers that it calls: zstd, `std.pde`, sparse Cholesky and LU, `std.zarr`, `std.netcdf`, `std.tiff`, `std.hdf5`, `std.safetensors` and `std.image`. Reading or writing their files needs a file grant in Node.js.
+
+Calls to `Https.request` fail at build time with `SHK-B001`. So do the training functions of `std.nn` and fits of `std.eis`.
 
 ### File access in Node.js
 

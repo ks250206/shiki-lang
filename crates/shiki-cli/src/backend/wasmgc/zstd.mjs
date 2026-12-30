@@ -524,5 +524,18 @@ function zstdCompress(src) {
   return out.done();
 }
 
-export { zstdCompress, zstdDecompress };
-import { CompBits, compFail } from "../javascript/compress.mjs";
+function zstdOp(op, args) {
+  try {
+    const input = compReadBytes(args[0]);
+    const out = op === "Compress.zstd_compress" ? zstdCompress(input) : zstdDecompress(input, compCheckLimit(args[1]));
+    if (out.length > COMP_BYTE_LIMIT) compFail("byte limit exceeded");
+    return variant("Ok", [out]);
+  } catch (e) {
+    if (e instanceof CompressError) return variant("Err", [e.message]);
+    throw e;
+  }
+}
+
+export { zstdCompress, zstdDecompress, zstdOp };
+import { COMP_BYTE_LIMIT, CompBits, CompressError, compCheckLimit, compFail, compReadBytes } from "../javascript/compress.mjs";
+import { variant } from "./values.mjs";

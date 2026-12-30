@@ -4,7 +4,7 @@
 use super::*;
 use shiki_interpreter::Ty;
 use shiki_syntax::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
     // A program that differentiates is lowered again with its F64
@@ -192,6 +192,7 @@ fn generate_mode(
         bytes: false,
         random: false,
         sync: false,
+        runtime: BTreeSet::new(),
         codecs: 0,
         codec_table: None,
         shapes: HashMap::new(),
@@ -276,6 +277,7 @@ fn generate_mode(
                 lower.bytes,
                 lower.random,
                 lower.sync,
+                lower.runtime.clone(),
             ),
         );
         lower.used_methods.insert(id.clone());
@@ -295,6 +297,7 @@ fn generate_mode(
                     lower.bytes,
                     lower.random,
                     lower.sync,
+                    lower.runtime,
                 ) = flags;
             }
             Err(d) => return Err(d),
@@ -340,7 +343,7 @@ fn generate_mode(
     }
     // A program whose only conversions are generic (ADR 0204) has the
     // table of named shapes and no shape of its own.
-    let database = lower.module.code.contains("dbTask.bind(");
+    let database = lower.runtime.contains("dbTask");
     if database {
         lower.module.code.push_str(include_str!("db.mjs"));
     }
@@ -360,76 +363,89 @@ fn generate_mode(
         );
         lower.module.code.push_str(include_str!("codec.mjs"));
     }
+    // The JSON reader of `wasm-gc` has a name in common with serde.mjs.
+    let safetensors = format!(
+        "const safetensorsOp = (() => {{\n{}{}return safetensorsOp;\n}})();\n",
+        shiki_compiler::compiler_host::inline_esm_helper(include_str!("../wasmgc/json.mjs")),
+        super::strip_esm_export(include_str!("../wasmgc/safetensors.mjs")),
+    );
+    let compress = super::strip_esm_export(include_str!("compress.mjs"));
+    let science = super::strip_esm_export(include_str!("../wasmgc/science.mjs"));
+    let raster = super::strip_esm_export(include_str!("../wasmgc/raster.mjs"));
+    let linalg = super::strip_esm_export(include_str!("linalg.mjs"));
     // The runtime files of ADR 0178-0180 come with their first caller.
+    let mut added = HashSet::new();
     for (call, file) in [
-        ("\"Toml.", include_str!("formats.mjs")),
-        ("\"Yaml.", include_str!("formats.mjs")),
+        ("Toml", include_str!("formats.mjs")),
+        ("Yaml", include_str!("formats.mjs")),
         (
-            "\"Toml.",
+            "Toml",
             super::strip_esm_export(include_str!("documents.mjs")),
         ),
         (
-            "\"Yaml.",
+            "Yaml",
             super::strip_esm_export(include_str!("documents.mjs")),
         ),
         (
-            "\"Yaml.",
+            "Yaml",
             super::strip_esm_export(include_str!("yamlread.mjs")),
         ),
         (
-            "calendarOp(",
+            "calendarOp",
             super::strip_esm_export(include_str!("calendar.mjs")),
         ),
         (
-            "regexOp(",
+            "regexOp",
             super::strip_esm_export(include_str!("regex.mjs")),
         ),
-        ("serdeParseJson(", include_str!("serde.mjs")),
+        ("serdeParseJson", include_str!("serde.mjs")),
         (
-            "digestOp(",
+            "digestOp",
             super::strip_esm_export(include_str!("digest.mjs")),
         ),
+        ("tensorFactor", linalg),
+        ("linearOp", linalg),
+        ("sparseOp", linalg),
         (
-            "tensorFactor(",
-            super::strip_esm_export(include_str!("linalg.mjs")),
+            "sparseOp",
+            super::strip_esm_export(include_str!("sparse.mjs")),
         ),
+        ("compressOp", compress),
+        ("sharedOp", include_str!("shared.mjs")),
+        ("zstdOp", compress),
         (
-            "linearOp(",
-            super::strip_esm_export(include_str!("linalg.mjs")),
+            "zstdOp",
+            super::strip_esm_export(include_str!("../wasmgc/zstd.mjs")),
         ),
+        ("scienceOp", compress),
+        ("scienceOp", science),
+        ("hdf5Op", compress),
+        ("hdf5Op", science),
         (
-            "compressOp(",
-            super::strip_esm_export(include_str!("compress.mjs")),
+            "hdf5Op",
+            super::strip_esm_export(include_str!("../wasmgc/hdf5.mjs")),
         ),
-        (
-            "parquetOp(",
-            super::strip_esm_export(include_str!("compress.mjs")),
-        ),
-        (
-            "parquetOp(",
-            super::strip_esm_export(include_str!("../wasmgc/science.mjs")),
-        ),
-        ("parquetOp(", include_str!("parquet.mjs")),
+        ("parquetOp", compress),
+        ("parquetOp", science),
+        ("parquetOp", include_str!("parquet.mjs")),
+        ("rasterOp", compress),
+        ("rasterOp", raster),
+        ("pixelOp", compress),
+        ("pixelOp", raster),
+        ("pixelOp", include_str!("pixels.mjs")),
+        ("safetensorsOp", &safetensors),
     ] {
-        if lower.module.code.contains(call) && !lower.module.code.contains(file) {
+        if lower.runtime.contains(call) && added.insert(file) {
             lower.module.code.push_str(file);
         }
     }
     // Zone-aware std.time primitives carry the bundled IANA data.
-    if ["strftime", "strptime", "format", "resolve", "parts"]
-        .iter()
-        .any(|op| {
-            lower
-                .module
-                .code
-                .contains(&format!("calendarOp(\"Calendar.{op}"))
-        })
-    {
+    if lower.runtime.contains("tzdata") {
         lower.module.code.push_str(&super::tzdata::module());
     }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
-    if lower.module.code.contains("exactOp(")
+    if lower.runtime.contains("exactOp")
         || program
             .structs
             .iter()
@@ -441,7 +457,7 @@ fn generate_mode(
             .push_str(super::strip_esm_export(include_str!("exact.mjs")));
     }
     // std.crypto on node:crypto (ADR 0187), for the calls that were kept.
-    if lower.module.code.contains("cryptoOp(") {
+    if lower.runtime.contains("cryptoOp") {
         lower.module.code.push_str(include_str!("crypto.mjs"));
     }
     // Last: it replaces runtime functions, codec.mjs's included.
@@ -634,6 +650,10 @@ struct Lower<'a> {
     random: bool,
     /// Channels are used (sync.mjs).
     sync: bool,
+    /// The runtime functions that emitted code calls and that live in files
+    /// of their own. Never search the output for them: a program can hold the
+    /// same text in a string.
+    runtime: BTreeSet<&'static str>,
     /// The number of data shapes of `Json.*` calls, each kept in a module
     /// variable `$codecN` once first used (ADR 0172).
     codecs: usize,
@@ -1253,6 +1273,13 @@ impl Lower<'_> {
                 | "Yaml.decode"
         ) {
             return Ok(None);
+        }
+        // The document formats have a reader and a writer of their own.
+        if let Some(format) = ["Toml", "Yaml"]
+            .into_iter()
+            .find(|f| n.text.split('.').next() == Some(f))
+        {
+            self.runtime.insert(format);
         }
         let checked = self.checked;
         let mut missing = None;
@@ -2738,6 +2765,7 @@ impl Lower<'_> {
                     .checked
                     .codec_javascript(n.span, &mut |_| "undefined".into())
                     .unwrap_or_else(|| "null".into());
+                self.runtime.insert("dbTask");
                 Ok(format!(
                     "dbTask.bind(null, {}, {shape}, {})",
                     quote(&n.text),
@@ -3428,6 +3456,7 @@ impl Lower<'_> {
                 )),
                 // Dense factorizations of linear.rs (ADR 0180).
                 "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
+                    self.runtime.insert("tensorFactor");
                     Ok(format!("tensorFactor({v}, {}, {})", quote(op), site(span)))
                 }
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
@@ -4022,7 +4051,10 @@ impl Lower<'_> {
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
                         // The reader of std.serde.parse_json (ADR 0221).
-                        "Json.parse_value" => format!("serdeParseJson({a}, {pos})"),
+                        "Json.parse_value" => {
+                            self.runtime.insert("serdeParseJson");
+                            format!("serdeParseJson({a}, {pos})")
+                        }
                         // Only lower implemented primitives. New std operations must
                         // reach the SHK-B001 fallback until their JS adapter exists.
                         // std.time, std.regex and std.hash primitives in
@@ -4035,6 +4067,10 @@ impl Lower<'_> {
                         | "Calendar.resolve"
                         | "Calendar.strftime"
                         | "Calendar.strptime" => {
+                            self.runtime.insert("calendarOp");
+                            if !matches!(name, "Calendar.date" | "Calendar.parse") {
+                                self.runtime.insert("tzdata");
+                            }
                             format!("calendarOp({}, [{a}], {pos})", quote(name))
                         }
                         "Regex.capture"
@@ -4053,9 +4089,11 @@ impl Lower<'_> {
                         | "Regex.replace_expand"
                         | "Regex.segments"
                         | "Regex.split" => {
+                            self.runtime.insert("regexOp");
                             format!("regexOp({}, [{a}], {pos})", quote(name))
                         }
                         "SciFormat.parquet_decode" | "SciFormat.parquet_encode" => {
+                            self.runtime.insert("parquetOp");
                             format!("parquetOp({}, [{a}], {pos})", quote(name))
                         }
                         "Linear.solve"
@@ -4069,8 +4107,62 @@ impl Lower<'_> {
                         | "Linear.banded"
                         | "Linear.cg"
                         | "Linear.mean_zero_cg"
+                        | "Linear.laplacian"
+                        | "Linear.evolve"
                         | "Linear.bicgstab" => {
+                            self.runtime.insert("linearOp");
                             format!("linearOp({}, [{a}], {pos})", quote(name))
+                        }
+                        "Linear.sparse_ordering"
+                        | "Linear.sparse_cholesky"
+                        | "Linear.sparse_cholesky_solve"
+                        | "Linear.sparse_lu"
+                        | "Linear.sparse_lu_solve"
+                        | "Linear.mean_zero_direct" => {
+                            self.runtime.insert("sparseOp");
+                            format!("sparseOp({}, [{a}], {pos})", quote(name))
+                        }
+                        // The host modules of `wasm-gc` (shared.mjs).
+                        "Compress.zstd_compress"
+                        | "Compress.zstd_decompress"
+                        | "SciFormat.hdf5_decode"
+                        | "SciFormat.hdf5_inspect"
+                        | "SciFormat.unpack"
+                        | "SciFormat.unpack_int"
+                        | "SciFormat.pack"
+                        | "SciFormat.pack_int"
+                        | "SciFormat.netcdf_decode"
+                        | "SciFormat.netcdf_encode"
+                        | "SciFormat.tiff_decode"
+                        | "SciFormat.tiff_decode_raw"
+                        | "SciFormat.tiff_encode"
+                        | "SciFormat.tiff_encode_raw"
+                        | "SciFormat.tiff_encode_strips"
+                        | "Raster.decode"
+                        | "Raster.png"
+                        | "Raster.jpeg"
+                        | "Raster.rgb"
+                        | "Raster.crop"
+                        | "Raster.resize"
+                        | "Raster.gray"
+                        | "Raster.convolve"
+                        | "Safetensors.load"
+                        | "Safetensors.load_cnn"
+                        | "Safetensors.save_cnn" => {
+                            let run = match name.split_once('.').unwrap() {
+                                ("Compress", _) => "zstdOp",
+                                ("Raster", "decode" | "png" | "jpeg") => "rasterOp",
+                                ("Raster", _) => "pixelOp",
+                                ("Safetensors", _) => "safetensorsOp",
+                                (_, op) if op.starts_with("hdf5_") => "hdf5Op",
+                                _ => "scienceOp",
+                            };
+                            self.runtime.extend(["sharedOp", run]);
+                            format!(
+                                "sharedOp({run}, {}, {}, [{a}], {pos})",
+                                quote(name),
+                                quote(shared_result(name))
+                            )
                         }
                         "Digest.algorithm"
                         | "Digest.blake3_derive_key"
@@ -4094,6 +4186,7 @@ impl Lower<'_> {
                         | "Uuid.from_bytes"
                         | "Uuid.v7" => {
                             self.bytes = true;
+                            self.runtime.insert("digestOp");
                             format!("digestOp({}, [{a}], {pos})", quote(name))
                         }
                         "Compress.deflate_compress"
@@ -4102,6 +4195,7 @@ impl Lower<'_> {
                         | "Compress.gzip_decompress"
                         | "Compress.zlib_compress"
                         | "Compress.zlib_decompress" => {
+                            self.runtime.insert("compressOp");
                             format!("compressOp({}, [{a}], {pos})", quote(name))
                         }
                         // std.crypto (crypto.mjs).
@@ -4121,6 +4215,7 @@ impl Lower<'_> {
                         | "Crypto.hmac_sha512_verify"
                         | "Crypto.password_hash"
                         | "Crypto.password_verify" => {
+                            self.runtime.insert("cryptoOp");
                             format!("cryptoOp({}, [{a}], {pos})", quote(name))
                         }
                         // The std.exact primitives (ADR 0173).
@@ -4171,6 +4266,7 @@ impl Lower<'_> {
                         | "Rational.sub"
                         | "Rational.to_bigfloat"
                         | "Rational.to_decimal" => {
+                            self.runtime.insert("exactOp");
                             format!("exactOp({}, [{a}], {pos})", quote(name))
                         }
                         // Static builtins of ADR 0115.
@@ -5013,4 +5109,19 @@ fn compute_coop_sync_js(
         .into_iter()
         .filter(|i| may_loop.contains(i))
         .collect()
+}
+
+/// The result type of a builtin in the signature letters of `compute.mjs`.
+fn shared_result(name: &str) -> &'static str {
+    // Stage 2 generates the pixel operations, so they are in no host table.
+    if let "Raster.rgb" | "Raster.crop" | "Raster.resize" | "Raster.gray" | "Raster.convolve" = name
+    {
+        return "(iiy)";
+    }
+    include_str!("../wasmgc/compute.mjs")
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .and_then(|types| types.split_once(' '))
+        .expect("a signature for every shared operation")
+        .1
 }

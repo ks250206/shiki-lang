@@ -4,17 +4,33 @@
 class WeightError extends Error {}
 function weightFail(message) { throw new WeightError(message); }
 
-// A JSON -0 is not an unsigned integer. Preserve this distinction before
-// the general JSON reader converts both spellings to the bigint 0n.
+// Rust keeps each entry as raw text at first. A number that no size can hold,
+// or an escape that is no text, is a fault of its entry, not of the header.
 class WeightReader extends JsonTapeReader {
+  // Only sizes matter, u64 without a sign: a JSON -0 is not one.
   number(i) {
-    const [node, end] = super.number(i);
-    if (this.text[i] === "-" && node.v === 0n) return [{ k: 3, v: -0 }, end];
-    return [node, end];
+    const token = this.match(/-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y, i), end = i + token.length;
+    const size = /^\d{1,20}$/.test(token) ? BigInt(token) : 1n << 64n;
+    return [size < 1n << 64n ? { k: 2, v: size } : { k: 3 }, end];
+  }
+  // The text is null when an escape is half of a surrogate pair.
+  string(i) {
+    try {
+      return super.string(i);
+    } catch (e) {
+      if (!(e instanceof JsonValueError)) throw e;
+      return [null, i + this.match(/"(?:[^"\\\0-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"/y, i).length];
+    }
+  }
+  match(token, i) {
+    token.lastIndex = i;
+    return token.exec(this.text)?.[0] ?? this.fail("invalid token");
   }
   // Nested duplicates are diagnosed by the descriptor or metadata decoder.
   checkKeys(entries, depth) {
-    if (depth === 0) super.checkKeys(entries);
+    if (depth !== 0) return;
+    if (entries.some(([key]) => key === null)) this.fail("invalid key");
+    super.checkKeys(entries);
   }
 }
 
@@ -35,16 +51,29 @@ function weightDescriptor(node) {
   const fields = new Map(node.v);
   const dtype = fields.get("dtype"), shape = fields.get("shape"), offsets = fields.get("data_offsets");
   const invalid = () => weightFail("invalid tensor descriptor");
-  if (node.v.length !== 3 || dtype?.k !== 4 || shape?.k !== 5 || offsets?.k !== 5 || offsets.v.length !== 2)
+  if (node.v.length !== 3 || dtype?.k !== 4 || dtype.v === null || shape?.k !== 5 || offsets?.k !== 5 || offsets.v.length !== 2)
     invalid();
-  const size = x => x.k === 2 && x.v >= 0n && x.v <= 0xffffffffn ? Number(x.v) : invalid();
+  const size = x => x.k === 2 ? x.v : invalid();
   const [start, end] = offsets.v.map(size);
-  return { dtype: dtype.v, shape: shape.v.map(size), start, end };
+  return { dtype: dtype.v, shape: shape.v.map(d => Number(size(d))), start, end };
+}
+
+// The order of a BTreeMap<String, _>: by UTF-8 bytes, so by code points.
+function weightOrder([a], [b]) {
+  for (let i = 0; i < a.length && i < b.length; i++) {
+    if (a.charCodeAt(i) === b.charCodeAt(i)) continue;
+    const wide = c => c >= 0xd800 && c < 0xe000 ? c + 0x10000 : c;
+    return wide(a.charCodeAt(i)) - wide(b.charCodeAt(i));
+  }
+  return a.length - b.length;
 }
 
 function weightLoad(bytes, wanted, cnn) {
   if (bytes.length > 16777216) weightFail("byte limit exceeded");
-  if (!(bytes instanceof Uint8Array)) weightFail("byte outside 0..255");
+  if (!(bytes instanceof Uint8Array)) {
+    if (bytes.some(x => x < 0n || x > 255n)) weightFail("byte outside 0..255");
+    bytes = Uint8Array.from(bytes, Number);
+  }
   if (bytes.length < 8) weightFail("truncated Safetensors prefix");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const len = Number(view.getBigUint64(0, true));
@@ -57,9 +86,9 @@ function weightLoad(bytes, wanted, cnn) {
   while (text[endText - 1] === " ") endText--;
   const tensors = [];
   let architecture;
-  for (const [name, node] of weightHeader(text.slice(0, endText))) {
+  for (const [name, node] of weightHeader(text.slice(0, endText)).sort(weightOrder)) {
     if (name === "__metadata__") {
-      if (node.k !== 6 || node.v.some(([, v]) => v.k !== 4)) weightFail("invalid Safetensors metadata");
+      if (node.k !== 6 || node.v.some(([key, v]) => key === null || v.k !== 4 || v.v === null)) weightFail("invalid Safetensors metadata");
       const metadata = new Map(node.v);
       if (metadata.size !== node.v.length) weightFail("invalid Safetensors metadata");
       architecture = metadata.get("shiki.cnn")?.v;
@@ -68,10 +97,13 @@ function weightLoad(bytes, wanted, cnn) {
     }
   }
   if (cnn && tensors.length !== 1) weightFail("expected one CNN parameter tensor");
-  tensors.sort((a, b) => a.start - b.start || a.end - b.end);
+  const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+  tensors.sort((a, b) => order(a.start, b.start) || order(a.end, b.end));
   let cursor = 0, found;
   const base = 8 + len;
-  for (const { name, dtype, shape, start, end } of tensors) {
+  for (const { name, dtype, shape, ...offsets } of tensors) {
+    // Rounding above 2^53 cannot bring an offset into the file.
+    const start = Number(offsets.start), end = Number(offsets.end);
     const width = dtype === "F32" ? 4 : dtype === "F64" ? 8 : weightFail("expected F32 or F64 weights");
     if (shape.length > 16 || shape.some(d => d > 65536)) weightFail("invalid tensor dimensions");
     let count = shape.includes(0) ? 0 : 1;
