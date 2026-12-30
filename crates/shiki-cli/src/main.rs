@@ -4680,11 +4680,16 @@ fn execute(
                     .iter()
                     .map(|(span, stat)| {
                         let span = program.origin(*span);
-                        json!({
+                        let mut row = json!({
                             "name":stat.name,"file":sources[span.file].0,"startByte":span.start,
                             "calls":stat.calls,"inclusiveNs":stat.inclusive.as_nanos(),
                             "intervalAllocations":{"count":stat.allocations,"bytes":stat.allocated_bytes}
-                        })
+                        });
+                        // Their time and allocations are the caller's.
+                        if stat.inlined_calls != 0 {
+                            row["inlinedCalls"] = json!(stat.inlined_calls);
+                        }
+                        row
                     })
                     .collect::<Vec<_>>();
                 let report = json!({"schemaVersion":1,"backend":"interpreter",

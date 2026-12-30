@@ -377,6 +377,28 @@ pub struct FunctionStats {
     pub inclusive: std::time::Duration,
     pub allocations: u64,
     pub allocated_bytes: u64,
+    /// The `calls` that ran inside a packed loop (#1160). Their time and
+    /// allocations are part of the loop's function, not of this row.
+    pub inlined_calls: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Profile {
+    /// Add the calls that a compiled loop inlined.
+    fn inlined(&self, calls: Vec<(shiki_syntax::Name, u64)>) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut rows = self.rows.lock().unwrap();
+        for (name, calls) in calls {
+            let row = rows.entry(name.span).or_insert_with(|| FunctionStats {
+                name: name.text,
+                ..Default::default()
+            });
+            row.calls += calls;
+            row.inlined_calls += calls;
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1733,23 +1755,7 @@ impl<'a> Vm<'a> {
         Some(match fast {
             Ok(v) => Ok(v),
             Err(mut d) => {
-                if extra_frames.is_empty() {
-                    self.attach_backtrace(&mut d);
-                } else if d.backtrace.is_none() && d.code.starts_with("SHK-R") {
-                    let mut loc = d.span;
-                    for (name, call_span) in extra_frames.into_iter().rev() {
-                        if !loc.is_synthetic() {
-                            d.push_frame(name, loc);
-                        }
-                        loc = call_span;
-                    }
-                    for &(func, call_span) in self.call_stack.iter().rev() {
-                        if !loc.is_synthetic() {
-                            d.push_frame(self.frame_name(func), loc);
-                        }
-                        loc = call_span;
-                    }
-                }
+                self.attach_inlined(&mut d, extra_frames);
                 Err(d)
             }
         })
@@ -1913,6 +1919,31 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// The backtrace of a trap in compiled code: the calls it inlined, from
+    /// the outermost, are inside those of the evaluator.
+    #[cold]
+    fn attach_inlined(&self, d: &mut Diagnostic, inlined: Vec<(String, Span)>) {
+        if inlined.is_empty() {
+            return self.attach_backtrace(d);
+        }
+        if d.backtrace.is_some() || !d.code.starts_with("SHK-R") {
+            return;
+        }
+        let mut loc = d.span;
+        for (name, call_span) in inlined.into_iter().rev() {
+            if !loc.is_synthetic() {
+                d.push_frame(name, loc);
+            }
+            loc = call_span;
+        }
+        for &(func, call_span) in self.call_stack.iter().rev() {
+            if !loc.is_synthetic() {
+                d.push_frame(self.frame_name(func), loc);
+            }
+            loc = call_span;
+        }
+    }
+
     /// A notebook cell's value, or a widget's, in place of running `f`.
     #[cold]
     #[inline(never)]
@@ -2009,12 +2040,17 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     fn invoke_profiled(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        let outer = self.enter_compiled(f, &args);
         let start = self
             .control
             .profile
             .as_ref()
             .map(|stats| (std::time::Instant::now(), (stats.totals)()));
-        let value = self.run_body(f, args)?;
+        let value = self.run_body(f, args);
+        if let Some(recorder) = self.loop_recorder() {
+            recorder.compiled = outer;
+        }
+        let value = value?;
         if let (Some((start, (prev_count, prev_bytes))), Some(stats)) =
             (start, &self.control.profile)
         {
@@ -3129,8 +3165,9 @@ impl Vm<'_> {
         if self.fuel.is_some() {
             return None;
         }
+        let mut frames = vec![];
         #[cfg(not(target_family = "wasm"))]
-        {
+        let result = {
             if self.control.debugger.is_some() || self.control.coverage.is_some() {
                 return None;
             }
@@ -3147,10 +3184,10 @@ impl Vm<'_> {
             };
             let poll: numeric::Poll =
                 (!control.deadlines.is_empty() || !control.groups.is_empty()).then_some(&cancel);
-            // A profile counts the calls of named functions, and a notebook
-            // can answer them from its cells.
-            let functions =
-                self.cells.is_none() && self.widgets.is_none() && control.profile.is_none();
+            // A notebook can answer the calls of named functions from its
+            // cells. A profile counts the ones a loop inlines (#1160).
+            let functions = self.cells.is_none() && self.widgets.is_none();
+            let mut calls = vec![];
             let result = numeric::run(
                 expr,
                 env,
@@ -3163,15 +3200,18 @@ impl Vm<'_> {
                     functions,
                     poll,
                     types: self.types,
+                    counted: control.profile.is_some().then_some(&mut calls),
+                    frames: &mut frames,
                 },
             );
-            if let Some(loops) = loops {
-                self.control.profile.as_mut().unwrap().loops = Some(loops);
+            if let Some(profile) = &mut self.control.profile {
+                profile.loops = loops;
+                profile.inlined(calls);
             }
             result
-        }
+        };
         #[cfg(target_family = "wasm")]
-        numeric::run(
+        let result = numeric::run(
             expr,
             env,
             self.globals,
@@ -3182,8 +3222,18 @@ impl Vm<'_> {
                 types: self.types,
                 functions: self.cells.is_none() && self.widgets.is_none(),
                 poll: None,
+                counted: None,
+                frames: &mut frames,
             },
-        )
+        );
+        result.map(|r| {
+            r.map_err(|mut d| {
+                if !frames.is_empty() {
+                    self.attach_inlined(&mut d, frames);
+                }
+                d
+            })
+        })
     }
 
     /// A compiled loop nest reached a `return`: evaluate its result with the

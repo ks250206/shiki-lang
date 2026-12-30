@@ -312,6 +312,26 @@ fn divide(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
     }
 }
 
+/// Match the scalar F64 operations in complex.shiki. Preserve the
+/// original payload on construction and projection, only canonicalize
+/// arithmetic results (including a propagated noncanonical NaN).
+fn canonical(re: f64, im: f64) -> (f64, f64) {
+    (crate::bulk::canon_nan(re), crate::bulk::canon_nan(im))
+}
+
+/// `x op y` of two complex numbers by their parts.
+#[inline]
+pub(crate) fn complex_arithmetic(op: &str, [a, b]: [f64; 2], [c, d]: [f64; 2]) -> (f64, f64) {
+    let (re, im) = match op {
+        "+" => (a + c, b + d),
+        "-" => (a - c, b - d),
+        "*" => (a * c - b * d, a * d + b * c),
+        "/" => divide(a, b, c, d),
+        _ => unreachable!(),
+    };
+    canonical(re, im)
+}
+
 impl Data {
     pub(crate) fn reshape(&self, spec: Numeric) -> V {
         V::Data(Arc::new(Self {
@@ -539,22 +559,12 @@ impl Data {
         let b = self.values.get(1).copied().unwrap_or(0.);
         let d = other.values.get(1).copied().unwrap_or(0.);
         let (re, im) = match op {
-            "+" => (a + c, b + d),
-            "-" => (a - c, b - d),
-            "*" if other.values.len() == 1 => (a * c, b * c),
-            "*" if self.values.len() == 1 => (a * c, a * d),
-            "*" => (a * c - b * d, a * d + b * c),
-            "/" if other.values.len() == 1 => (a / c, b / c),
-            "/" => divide(a, b, c, d),
-            _ => unreachable!(),
+            "*" if other.values.len() == 1 => canonical(a * c, b * c),
+            "*" if self.values.len() == 1 => canonical(a * c, a * d),
+            "/" if other.values.len() == 1 => canonical(a / c, b / c),
+            _ => complex_arithmetic(op, [a, b], [c, d]),
         };
-        // Match the scalar F64 operations in complex.shiki. Preserve the
-        // original payload on construction and projection, only canonicalize
-        // arithmetic results (including a propagated noncanonical NaN).
-        Ok(data(
-            spec,
-            vec![crate::bulk::canon_nan(re), crate::bulk::canon_nan(im)],
-        ))
+        Ok(data(spec, vec![re, im]))
     }
 
     pub fn binary(&self, op: &str, b: &Data, span: Span) -> Fallible<V> {
