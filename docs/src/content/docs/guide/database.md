@@ -203,6 +203,7 @@ app.shiki:4:65: error[SHK-I006]: statement 'user_by_id' of database 'app' takes 
 - SQLite のファイルがあれば、文をそのファイルに対して読み取り専用で準備し、結果の列と、`Db.query` と `Db.execute` の使い分けも確かめます。テーブルがなければ `does not prepare: no such table: …` です。
 - PostgreSQL では接続しないので、名前とパラメータの個数だけを確かめます。
 - `Db.handle` に渡した操作はハンドラーが答えるので照合しません。
+- 調べるのは `main` から呼ばれうる関数だけです。ライブラリの使わない関数の SQL は登録しなくても通ります。`main` のないパッケージではすべての関数を調べます。
 
 テーブルの作成や移行（DDL）はポリシーの文にできません。データベースの道具で移行した後に `shiki check --policy` を実行し、プログラムの文がすべて準備できることを確かめます。任意の検索条件は、`None` が `NULL` を束縛することを使って 1 つの文にまとめると、条件の組み合わせごとに文を登録せずに済みます。
 
@@ -212,3 +213,41 @@ WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR priority = ?2)
 ```
 
 `Db.query("app", "search", (status, priority))` の `status: Option[String]` と `priority: Option[Int]` のうち、`None` の条件は常に真になります。
+
+## ライブラリの SQL を名前で許可する
+
+`Db.*` を使うライブラリは、必要な SQL を自分のパッケージで配布できます。アプリはポリシーにライブラリの名前を書くだけで済み、SQL を写す必要はありません（[ADR 0474](https://github.com/ks250206/shiki-lang/blob/main/specification/0474-library-sql-policy.md)）。
+
+ライブラリの `shiki.toml` に、ドライバーごとの JSON ファイルを書きます。
+
+```toml title="tehai/shiki.toml"
+[statements]
+sqlite = "sql/sqlite.json"
+postgres = "sql/postgres.json"
+```
+
+```json title="tehai/sql/sqlite.json"
+{"tehai_enqueue": "INSERT INTO tehai_jobs(kind, body) VALUES (?1, ?2)"}
+```
+
+アプリのポリシーでは `statements_from` に、`[dependencies]` の名前を並べます。
+
+```json title="policy.json"
+{"databases": {"app": {
+  "driver": "sqlite", "path": "app.sqlite3",
+  "statements": {"rooms": "SELECT id, name FROM rooms"},
+  "statements_from": ["tehai"]
+}}}
+```
+
+- 依存に加えただけでは何も許可されません。名前のないライブラリの SQL は拒否されます。
+- 使われるのは `shiki.lock` が固定した内容だけです。`shiki.lock` がなければ `shiki lock` を実行してください。
+- 文の名前がアプリの文やほかのライブラリの文と重なるとエラーです。ライブラリの文の名前にはパッケージ名を付けてください。
+- `shiki lock` と `shiki update` は、ライブラリの SQL に追加・変更・削除があれば文の名前を警告に出します。名前を書いたライブラリの新しい SQL も許可されるので、更新のときに確かめてください。
+
+ネイティブの実行ファイルはパッケージを読みません。SQL をまとめたポリシーを書き出して渡します。
+
+```sh
+shiki policy bundle --policy policy.json -o policy.bundle.json
+shiki run --target native --policy policy.bundle.json
+```

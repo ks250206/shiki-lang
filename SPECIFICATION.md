@@ -639,7 +639,7 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
-ドライバーに依存しないデータベース操作 `Db.query`・`Db.execute`・`Db.begin`・`Db.query_in`・`Db.execute_in`・`Db.commit`・`Db.rollback` は [ADR 0102](specification/0102-database-trait-and-drivers.md) に従う。ゲストはポリシーの `databases` に登録したデータベースと文の名前、型付きの位置パラメータ（`Int`・`F64`・`Bool`・`String`・バイト列・`time.Timestamp`・`Option`）だけを渡し、どのドライバーにも任意の SQL を実行する経路はない。SQLite のファイルと、TLS・SCRAM-SHA-256・接続プールを備えた PostgreSQL v3 プロトコルのドライバーを提供し、`Db.handle` でサーバーなしに同じ型付きの変換を試験できる。
+ドライバーに依存しないデータベース操作 `Db.query`・`Db.execute`・`Db.begin`・`Db.query_in`・`Db.execute_in`・`Db.commit`・`Db.rollback` は [ADR 0102](specification/0102-database-trait-and-drivers.md) に従う。ゲストはポリシーの `databases` に登録したデータベースと文の名前、型付きの位置パラメータ（`Int`・`F64`・`Bool`・`String`・バイト列・`time.Timestamp`・`Option`）だけを渡し、どのドライバーにも任意の SQL を実行する経路はない。SQLite のファイルと、TLS・SCRAM-SHA-256・接続プールを備えた PostgreSQL v3 プロトコルのドライバーを提供し、`Db.handle` でサーバーなしに同じ型付きの変換を試験できる。ライブラリは SQL を `shiki.toml` の `[statements]` で配布でき、アプリはポリシーの `statements_from` にそのライブラリの名前を書いて許可する。内容は `shiki.lock` が固定し、`shiki policy bundle` が実行ファイル用の完結したポリシーを書く（[ADR 0474](specification/0474-library-sql-policy.md)）。
 
 ### 9.1 レイヤー
 
@@ -1156,6 +1156,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0470](specification/0470-trait-effect-parameters.md) | トレイトのエフェクトパラメータ（`trait Handler[effect e]`・`dyn Handler[Database]`） |
 | [ADR 0471](specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md) | クロージャの個数制限の廃止、標準ライブラリのインライン展開、ピボット判定の尺度 |
 | [ADR 0472](specification/0472-hostname-https-on-interpreter-and-native.md) | インタプリタと Native のホスト名限定 HTTPS 権限と社内アドレスの拒否 |
+| [ADR 0474](specification/0474-library-sql-policy.md) | ライブラリの SQL の配布（`[statements]`）、ポリシーの `statements_from`、`shiki policy bundle`、`main` から届く範囲の照合 |
 
 ## 15. 保留事項
 

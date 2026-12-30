@@ -402,7 +402,7 @@ Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` a
 | `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |
 | `stream_limit`, `idle_timeout_ms` | Total size of a [streamed HTTP body](../http-streaming/), and the wait for its next bytes |
 | `sqlite`, `database` | In-memory queries and the registered operations of `Sql` |
-| `databases` | Connections and statements of `Db` |
+| `databases` | Connections and statements of `Db`. With `statements_from`, pass the output of `shiki policy bundle` |
 | `http3` | QUIC addresses for `Http3`, together with `network` and `tls` |
 | `smtp` | Mail servers for `std.email`, their security and the environment variables of the credentials. The address must also be in `network` |
 | `event_store` | The one file of `std.eventstore` |

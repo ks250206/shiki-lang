@@ -14,6 +14,7 @@ use std::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod limit;
 pub mod report;
 
 static DISABLED: AtomicBool = AtomicBool::new(false);
@@ -361,13 +362,24 @@ fn load_from(path: &Path, key: &str) -> Result<String, &'static str> {
     if expected != checksum(key, data) {
         return Err("checksum");
     }
-    std::str::from_utf8(data)
-        .map(str::to_owned)
-        .map_err(|_| "invalid_utf8")
+    let data = std::str::from_utf8(data).map_err(|_| "invalid_utf8")?;
+    // The entries unused for the longest time are removed first (#1136).
+    if !read_only() {
+        limit::touch(path);
+    }
+    Ok(data.to_owned())
 }
 
 pub fn save(key: &str, data: &str) -> Option<()> {
-    save_to(&path(key)?, key, data)
+    let bytes = data.len() as u64 + 32;
+    // It would displace everything else and still not fit.
+    if limit::configured().0.is_some_and(|limit| bytes > limit) {
+        return None;
+    }
+    let path = path(key)?;
+    save_to(&path, key, data)?;
+    limit::stored(&path, bytes);
+    Some(())
 }
 
 fn save_to(path: &Path, key: &str, data: &str) -> Option<()> {
@@ -764,6 +776,109 @@ mod tests {
         assert_eq!(read(&name).as_deref(), Some("data"));
         assert_eq!(entries(&cache).len(), 2);
         assert_eq!(entries(&base), [cache]);
+    }
+
+    // As above: the limit, the directory and the mode belong to the process.
+    #[test]
+    fn a_full_cache_keeps_what_was_used_and_the_language_server_changes_nothing() {
+        const CHILD: &str = "SHIKI_TEST_CACHE_LIMIT";
+        const LIMIT: u64 = 100_000;
+        if env::var_os(CHILD).is_none() {
+            let cache = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "incremental::tests::a_full_cache_keeps_what_was_used_and_the_language_server_changes_nothing",
+                ])
+                .env(CHILD, "1")
+                .env(
+                    "SHIKI_CACHE_DIR",
+                    cache.path().canonicalize().unwrap().join("cache"),
+                )
+                .env(limit::VARIABLE, LIMIT.to_string())
+                .env_remove("SHIKI_NO_CACHE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let cache = root().unwrap();
+        let name = |n: usize| key(&["entry", &n.to_string()]).unwrap();
+        let used = |n: usize| {
+            let info = fs::metadata(cache.join(name(n))).unwrap();
+            info.modified().unwrap()
+        };
+        let age = |path: &Path, seconds| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+                .unwrap();
+        };
+        let size = || -> u64 {
+            let sizes = entries(&cache).into_iter();
+            sizes.map(|p| fs::metadata(p).unwrap().len()).sum()
+        };
+        let text = "x".repeat(9_000);
+        for n in 0..10 {
+            save(&name(n), &text).unwrap();
+            age(&cache.join(name(n)), 1000 - n as u64);
+        }
+        assert!(size() > LIMIT * 9 / 10 && size() <= LIMIT);
+
+        // The oldest entry was used last, so the next two go instead.
+        assert_eq!(read(&name(0)).as_deref(), Some(&*text));
+        save(&name(10), &text).unwrap();
+        save(&name(11), &text).unwrap();
+        assert!(size() <= LIMIT, "{}", size());
+        assert_eq!(read(&name(1)), None);
+        for n in [0, 9, 10, 11] {
+            assert_eq!(read(&name(n)).as_deref(), Some(&*text), "{n}");
+        }
+        // Evicted entries are written again like any other.
+        save(&name(1), &text).unwrap();
+        assert_eq!(read(&name(1)).as_deref(), Some(&*text));
+        // One that can never fit displaces nothing.
+        let before = entries(&cache).len();
+        assert_eq!(save(&name(12), &"x".repeat(LIMIT as usize)), None);
+        assert_eq!(entries(&cache).len(), before);
+
+        // The language server renews and removes nothing, whatever the size.
+        fs::write(cache.join("f".repeat(64)), vec![0; 2 * LIMIT as usize]).unwrap();
+        age(&cache.join("f".repeat(64)), 5000);
+        age(&cache.join(name(0)), 4000);
+        let state = || {
+            let mut all: Vec<_> = entries(&cache)
+                .into_iter()
+                .map(|p| {
+                    (
+                        fs::metadata(&p).unwrap().modified().unwrap(),
+                        fs::read(&p).unwrap(),
+                        p,
+                    )
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        let before = state();
+        options(&mut vec!["lsp".into(), "--stdio".into()]);
+        assert_eq!(read(&name(0)).as_deref(), Some(&*text));
+        assert_eq!(save(&name(13), &text), None);
+        assert_eq!(request(&["put", &name(14), &text]), "");
+        limit::stored(&cache.join(name(0)), 10 * LIMIT);
+        assert!(state() == before);
+
+        // The next command does both.
+        READ_ONLY.store(false, Ordering::Relaxed);
+        let old = used(0);
+        assert_eq!(read(&name(0)).as_deref(), Some(&*text));
+        assert!(used(0) > old);
+        // Another process wrote the large entry. This one notices it after
+        // adding a tenth of the limit.
+        save(&name(13), &text).unwrap();
+        save(&name(14), &text).unwrap();
+        assert!(size() <= LIMIT, "{}", size());
+        assert!(!cache.join("f".repeat(64)).exists());
+        assert!(read(&name(0)).is_some() && read(&name(13)).is_some());
     }
 
     // The cache directory comes from the environment, so the assertions run

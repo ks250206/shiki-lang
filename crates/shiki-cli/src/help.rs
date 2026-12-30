@@ -777,15 +777,20 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         name: "policy",
         category: Category::Verification,
         summary: "Inspect required capabilities and validate policy files",
-        description: "Statically inspect capabilities required by a program (`explain`) or validate a policy file against target-specific rules (`check`).",
+        description: "Statically inspect capabilities required by a program (`explain`) or validate a policy file against target-specific rules (`check`). `bundle` writes a policy together with the SQL statements of the libraries in its `statements_from`, for programs that run without their packages.",
         usage: &[
             "shiki policy explain [file.shiki|directory] [--json | --format json]",
             "shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasm|wasm-gc|wasip2] [--json | --format json]",
+            "shiki policy bundle --policy FILE [-o FILE]",
         ],
         options: &[
             OptionSpec {
                 flags: "--policy FILE",
-                description: "Capability policy JSON file to validate (`policy check`)",
+                description: "Capability policy JSON file to validate (`policy check`) or to complete (`policy bundle`)",
+            },
+            OptionSpec {
+                flags: "-o FILE",
+                description: "Write the complete policy to FILE instead of standard output (`policy bundle`)",
             },
             OptionSpec {
                 flags: "--target TARGET",
@@ -815,6 +820,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         examples: &[
             "shiki policy explain src/main.shiki",
             "shiki policy check src/main.shiki --policy policy.json --target native",
+            "shiki policy bundle --policy policy.json -o policy.bundle.json",
         ],
         extra: &[],
     },

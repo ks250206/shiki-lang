@@ -7,6 +7,9 @@ mod manifest;
 mod mirror;
 pub mod workspace;
 use super::Project;
+// Only the library crate loads policies.
+#[allow(unused_imports)]
+pub use graph::Libraries;
 pub use graph::{
     LOCK_SCHEMA, Options, mismatched_packages, open, open_readonly, resolve, resolve_file,
 };
@@ -129,6 +132,19 @@ fn write_manifest_atomic(root: &Path, file: &Path, content: &str) -> Result<()> 
         return Err(error(file, e));
     }
     Ok(())
+}
+
+/// Write a file that a command was asked for, whole or not at all.
+#[allow(dead_code)]
+pub fn write_output(file: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
+    crate::output_file(parent.unwrap_or(Path::new(".")), 0o666)
+        .and_then(|mut tmp| {
+            tmp.write_all(bytes)?;
+            tmp.persist(file).map_err(|e| e.error)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
 }
 
 pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Result<()> {
@@ -426,6 +442,7 @@ fn parse_manifest(
     }
     let (lint, warnings) =
         manifest::validate_manifest(doc, file, &manifest::current_cli_version())?;
+    manifest::statement_files(doc, file)?;
     let mut deps = BTreeMap::new();
     if let Some(table) = doc.get("dependencies") {
         let table = table

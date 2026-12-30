@@ -69,8 +69,14 @@ impl Settings {
             "--policy" if self.policy.is_none() => {
                 let path = next()?;
                 let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-                self.policy = Some(Policy::load(path)?);
-                self.policy_fingerprint = Sha256::digest(&bytes).to_vec();
+                let policy = shiki_compiler::library_sql::parse(path, &bytes)?;
+                let mut fingerprint = Sha256::new_with_prefix(&bytes);
+                // The SQL of a library can change without the file (ADR 0474).
+                for (database, statements) in policy.database_statements() {
+                    fingerprint.update(json!([database, statements]).to_string());
+                }
+                self.policy = Some(policy);
+                self.policy_fingerprint = fingerprint.finalize().to_vec();
             }
             "--timeout-ms" if self.timeout_ms.is_none() => {
                 let ms = next()?

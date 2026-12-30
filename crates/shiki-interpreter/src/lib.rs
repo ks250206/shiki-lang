@@ -68,7 +68,7 @@ pub use testing::TestCase;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
 pub use host::{
-    Policy, https_key,
+    Policy, Statements, approve_statement, https_key,
     wit::{wit_bindings, wit_bindings_from},
 };
 pub use standard::plot::render_plot_json;

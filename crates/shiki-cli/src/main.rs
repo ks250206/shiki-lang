@@ -4767,7 +4767,7 @@ fn execute(
             }
             #[cfg(not(target_family = "wasm"))]
             let policy = match policy_file {
-                Some(p) => match shiki_interpreter::Policy::load(p) {
+                Some(p) => match shiki_compiler::library_sql::load(p) {
                     Ok(policy) => policy,
                     // Report the policy file, not the program.
                     Err(e) => {
@@ -4974,7 +4974,7 @@ fn dump_core_ir(
 
 #[cfg(not(target_family = "wasm"))]
 fn load_policy_for_check(p: &str) -> Fallible<shiki_interpreter::Policy> {
-    shiki_interpreter::Policy::load(p).map_err(|e| {
+    shiki_compiler::library_sql::load(p).map_err(|e| {
         let what = if Path::new(p).is_file() {
             "invalid policy"
         } else {

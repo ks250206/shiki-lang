@@ -5,7 +5,8 @@
 //! statement returns rows.
 use super::Grant;
 use crate::{check::Checked, codec::Shape, host::Policy, types::Ty};
-use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Literal, TUPLE};
+use shiki_syntax::{Diagnostic, Expr, ExprKind, Fallible, Function, Literal, TUPLE};
+use std::collections::{HashMap, HashSet};
 
 const OPERATIONS: [&str; 4] = ["Db.query", "Db.execute", "Db.query_in", "Db.execute_in"];
 
@@ -18,26 +19,14 @@ impl Policy {
         }
     }
 
-    /// Check every database call in the program against this policy,
-    /// returning all `SHK-I006` diagnostics in source order (used by
+    /// Check every database call that `main` may reach against this policy, or
+    /// every call of a program without `main` (ADR 0474), returning all
+    /// `SHK-I006` diagnostics in source order (used by
     /// `shiki check --all --policy`).
     pub fn check_databases_all(&self, checked: &Checked<'_>) -> Vec<Diagnostic> {
-        let globals = &checked.globals;
-        let mut bodies: Vec<&Expr> = globals
-            .functions
-            .values()
-            .map(|s| &s.function.body)
-            .collect();
-        bodies.extend(
-            globals
-                .methods
-                .values()
-                .flat_map(|m| m.values())
-                .map(|s| &s.function.body),
-        );
         let mut calls = Vec::new();
-        for body in bodies {
-            collect(body, &mut calls);
+        for function in reachable(checked) {
+            collect(&function.body, &mut calls);
         }
         calls.sort_by_key(|e| (e.span.file, e.span.start));
         calls.dedup_by_key(|e| e.span);
@@ -201,6 +190,84 @@ impl Policy {
         }
         Ok(())
     }
+}
+
+/// The functions and methods that `main` may call, or all of them without a
+/// `main` (ADR 0474). Whatever is in doubt counts as called: a function by
+/// any mention of its name, a method by any member of that name on any type,
+/// and an implementation of a standard trait always, since operators and
+/// conversions call it without naming it.
+fn reachable<'c>(checked: &'c Checked<'_>) -> Vec<&'c Function> {
+    let globals = &checked.globals;
+    let functions = globals.functions.iter();
+    let functions = functions.map(|(name, s)| (name.as_str(), s.function));
+    let methods = globals.methods.values().flatten();
+    let methods = methods.map(|(name, s)| (name.as_str(), s.function));
+    let defaults = checked.inherited().map(|(_, name, f)| (name, f));
+    let methods: Vec<(&str, &Function)> = methods.chain(defaults).collect();
+    let mut seen = HashSet::new();
+    let mut new = |f: &Function| seen.insert(std::ptr::from_ref(f));
+    let Some(main) = ["main", "@::main"]
+        .iter()
+        .find_map(|name| globals.functions.get(*name))
+    else {
+        let all = functions.chain(methods).map(|(_, f)| f);
+        return all.filter(|f| new(f)).collect();
+    };
+    // `Type@name` is an associated function, `Owner.name` a hook, and
+    // `name#Trait` a method of one of several traits. The module before the
+    // last `::` contains such characters too: a package's starts with `#`.
+    let item = |name: &str| -> (String, bool) {
+        let of_trait = name.char_indices().skip(1).find(|(_, c)| *c == '#');
+        let name = of_trait.map_or(name, |(at, _)| &name[..at]);
+        let item = name.rsplit("::").next().unwrap_or(name);
+        let last = item.rsplit(['@', '.']).next().unwrap_or(item);
+        (last.to_owned(), of_trait.is_some() || last != item)
+    };
+    let associated = functions.clone().filter(|(name, _)| item(name).1);
+    let mut members: HashMap<String, Vec<&Function>> = HashMap::new();
+    for (name, function) in methods.iter().copied().chain(associated) {
+        members.entry(item(name).0).or_default().push(function);
+    }
+    let mut pending = vec![main.function];
+    // Only the hooks of standard traits start with `@`. The other ones, of
+    // source traits, are called by their name.
+    let implicit = |f: &&Function| {
+        let hook = checked.hook(f);
+        hook.is_some_and(|(_, name, _)| name.starts_with('@'))
+    };
+    let all = functions.chain(methods).map(|(_, f)| f);
+    pending.extend(all.filter(implicit));
+    let mut found = Vec::new();
+    while let Some(function) = pending.pop() {
+        if !new(function) {
+            continue;
+        }
+        found.push(function);
+        let mut bodies = vec![&function.body];
+        while let Some(body) = bodies.pop() {
+            body.any(&mut |e| {
+                // What the checker made of the use of a standard trait, a
+                // default field or an associated function.
+                bodies.extend(checked.rewrite(e));
+                let (name, method) = match &e.kind {
+                    ExprKind::Call(name, _) => (&name.name.text, false),
+                    ExprKind::Var(name) => (&name.text, false),
+                    ExprKind::Method(_, name, _) | ExprKind::Field(_, name) => (&name.text, true),
+                    _ => return false,
+                };
+                // Both lookups always happen: a function never hides a
+                // method of the same name.
+                pending.extend(globals.functions.get(name).map(|s| s.function));
+                let (last, member) = item(name);
+                if method || member {
+                    pending.extend(members.get(&last).into_iter().flatten());
+                }
+                false
+            });
+        }
+    }
+    found
 }
 
 /// The `Db.*` calls under `e`. The operations inside `Db.handle` reach the

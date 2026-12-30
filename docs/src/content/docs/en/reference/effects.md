@@ -62,6 +62,26 @@ Every unknown field is rejected with `SHK-I005`. Relative paths are resolved fro
 }
 ```
 
+### SQL from libraries
+
+A library can ship its SQL in `[statements]` of its `shiki.toml`. Name the dependency in `statements_from` to approve that SQL without copying it:
+
+```json title="policy.json"
+{
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "app.sqlite3",
+      "statements_from": ["tehai"]
+    }
+  }
+}
+```
+
+Only direct dependencies can be named, only the content pinned by `shiki.lock` is used, and a statement name that appears twice is an error. A dependency that is not named gets no approval. Native programs do not read packages, so give them the output of `shiki policy bundle --policy policy.json -o policy.bundle.json`.
+
+`shiki check --policy` checks the `Db.*` calls that `main` can reach, or every call of a package without `main`.
+
 ## Inspecting and Checking Policies Before Execution
 
 Use `shiki policy explain` and `shiki policy check` to inspect required capabilities statically (without executing the program) and validate a `policy.json` against target-specific runtime rules before running:

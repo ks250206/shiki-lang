@@ -601,27 +601,103 @@ pub(crate) fn command(args: &[String]) -> ExitCode {
     let json_hint = wants_json(args);
     let Some((sub, rest)) = args.split_first() else {
         return policy_usage_error(
-            "missing subcommand for shiki policy; expected 'explain' or 'check'",
+            "missing subcommand for shiki policy; expected 'explain', 'check' or 'bundle'",
             json_hint,
         );
     };
     match sub.as_str() {
         "explain" => run_explain(rest),
         "check" => run_check(rest),
+        "bundle" => run_bundle(rest),
         "init" => policy_usage_error(
             "shiki policy does not provide 'init' because capability allowlists cannot be safely auto-generated; use 'shiki policy explain' and 'shiki policy check'",
             json_hint,
         ),
         other => {
-            let hint = shiki_syntax::suggest::did_you_mean(other, ["explain", "check"]);
+            let hint = shiki_syntax::suggest::did_you_mean(other, ["explain", "check", "bundle"]);
             policy_usage_error(
                 &format!(
-                    "unknown policy subcommand '{other}'{hint}; expected 'explain' or 'check'"
+                    "unknown policy subcommand '{other}'{hint}; expected 'explain', 'check' or 'bundle'"
                 ),
                 json_hint,
             )
         }
     }
+}
+
+/// `shiki policy bundle --policy FILE [-o FILE]` (ADR 0474): write the policy
+/// with the statements of its libraries, for programs that run without them.
+fn run_bundle(args: &[String]) -> ExitCode {
+    let mut policy: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag == "--policy" => (flag, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        let slot = match flag {
+            "--policy" => &mut policy,
+            "-o" => &mut output,
+            _ if flag.starts_with('-') => {
+                let hint = shiki_syntax::suggest::did_you_mean(flag, ["--policy", "-o", "--help"]);
+                return policy_usage_error(
+                    &format!("unexpected option '{flag}' for shiki policy bundle{hint}"),
+                    false,
+                );
+            }
+            _ => {
+                return policy_usage_error(
+                    &format!("unexpected argument '{flag}' for shiki policy bundle"),
+                    false,
+                );
+            }
+        };
+        if slot.is_some() {
+            return policy_usage_error(&format!("duplicate option '{flag}'"), false);
+        }
+        let value = inline.or_else(|| iter.next().map(String::as_str));
+        let Some(value) = value.filter(|v| !v.is_empty()) else {
+            return policy_usage_error(&format!("missing value for '{flag}'"), false);
+        };
+        *slot = Some(value);
+    }
+    let Some(policy) = policy else {
+        return policy_usage_error("shiki policy bundle requires --policy FILE", false);
+    };
+    let fail = |path: &str, message: &str| {
+        policy_runtime_error("policy bundle", message, Some(path), false)
+    };
+    let text = match shiki_compiler::library_sql::bundle(policy) {
+        Ok(text) => text,
+        Err(e) => return fail(policy, &e),
+    };
+    let Some(output) = output else {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    };
+    // The names of the libraries are only in the source policy.
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let (source, target) = (Path::new(policy), Path::new(output));
+    if same(source, target) {
+        return fail(
+            output,
+            "the output would replace the policy it is made from",
+        );
+    }
+    if let Err(e) = package::write_output(target, text.as_bytes()) {
+        return fail(output, &e);
+    }
+    let directory = |file: &Path| match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    if !same(&directory(source), &directory(target)) {
+        eprintln!(
+            "note: relative paths in a policy start at the directory of its file; {output} is in another directory than {policy}"
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_explain(args: &[String]) -> ExitCode {
@@ -956,7 +1032,8 @@ fn run_check(args: &[String]) -> ExitCode {
     if let Ok(bytes) = fs::read(&policy_path)
         && let Ok(Value::Object(raw_map)) = serde_json::from_slice::<Value>(&bytes)
     {
-        let grants = PolicyGrants::from_json(&raw_map, target);
+        let mut grants = PolicyGrants::from_json(&raw_map, target);
+        grants.add_libraries(&raw_map, Path::new(&policy_path));
         evaluate_policy(
             &analysis,
             &grants,
@@ -3744,7 +3821,10 @@ struct PolicyGrants {
     signals: BTreeSet<String>,
     sqlite: bool,
     database: bool,
+    /// The policy's own statements of each database.
     databases: BTreeMap<String, BTreeSet<String>>,
+    /// Those of each library in its `statements_from`, by database.
+    library_statements: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     event_store: bool,
     ai: Option<AiServiceGrant>,
     ai_embed: Option<AiServiceGrant>,
@@ -4136,6 +4216,40 @@ impl PolicyGrants {
             }
         }
         g
+    }
+
+    /// Whether the policy approves `statement` for `database`, itself or
+    /// through a library.
+    fn approves(&self, database: &str, statement: &str) -> bool {
+        let own = self.databases.get(database);
+        let libraries = self.library_statements.get(database);
+        own.into_iter()
+            .chain(libraries.into_iter().flat_map(BTreeMap::values))
+            .any(|statements| statements.contains(statement))
+    }
+
+    /// Add the statements of libraries (ADR 0474). When one cannot be found,
+    /// the validation for the target already failed for that reason.
+    fn add_libraries(&mut self, map: &Map<String, Value>, policy: &Path) {
+        let mut source = shiki_compiler::library_sql::Source::new(policy);
+        for (database, config) in map
+            .get("databases")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let driver = config["driver"].as_str().unwrap_or_default();
+            for alias in config["statements_from"].as_array().into_iter().flatten() {
+                let Some(alias) = alias.as_str() else {
+                    continue;
+                };
+                if let Ok(statements) = source.statements(alias, driver) {
+                    let names = statements.keys().cloned().collect();
+                    let libraries = self.library_statements.entry(database.clone()).or_default();
+                    libraries.insert(alias.to_owned(), names);
+                }
+            }
+        }
     }
 
     fn has_any_fs(&self) -> bool {
@@ -5335,7 +5449,7 @@ fn evaluate_policy(
                             "denied_target",
                             format!("database '{db}' is not granted in policy.databases"),
                         ),
-                        Some(stmts) if !stmts.contains(stmt) => push_err(
+                        Some(_) if !grants.approves(db, stmt) => push_err(
                             errors,
                             req,
                             "denied_target",
@@ -5349,7 +5463,7 @@ fn evaluate_policy(
                 TargetValue::Pair(_, stmt) => {
                     // `Db.query_in` / `Db.execute_in`: db handle is dynamic, statement is literal.
                     usage.databases_all = true;
-                    let approved = grants.databases.values().any(|stmts| stmts.contains(stmt));
+                    let approved = grants.databases.keys().any(|db| grants.approves(db, stmt));
                     if !approved {
                         push_err(
                             errors,
@@ -6365,6 +6479,16 @@ fn collect_unused_grants(
                             push(
                                 format!("databases[{db}].statements[{s}]"),
                                 "program does not invoke this statement",
+                            );
+                        }
+                    }
+                    // A library comes as a whole, so a single unused
+                    // statement of it is no excess grant.
+                    for (alias, names) in grants.library_statements.get(db).into_iter().flatten() {
+                        if used_stmts.is_disjoint(names) {
+                            push(
+                                format!("databases[{db}].statements_from[{alias}]"),
+                                "program does not invoke any statement of this library",
                             );
                         }
                     }

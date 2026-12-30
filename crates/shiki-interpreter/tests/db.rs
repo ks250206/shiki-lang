@@ -540,6 +540,228 @@ async fn main() -> Result[Unit, String] effects { Async, Database } {
     );
 }
 
+/// ADR 0474: only what `main` may call counts, and doubt counts as a call.
+#[test]
+fn check_databases_follows_the_calls_of_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = sqlite(dir.path(), json!({}));
+    let errors = |body: &str| {
+        let program = program(body);
+        let checked = check(&program).unwrap_or_else(|d| panic!("{d:?}\n{body}"));
+        let found = policy.check_databases_all(&checked);
+        found.into_iter().map(|d| d.message).collect::<Vec<_>>()
+    };
+    let missing = |name: &str| {
+        format!(
+            "statement '{name}' is not approved for database 'app' (it approves add, all, bump, one)"
+        )
+    };
+    let library = r#"
+type Outcome = Result[Int, String]
+async fn unused() -> Outcome effects { Async, Database } { await Db.execute("app", "unused", ()) }
+async fn also_unused() -> Outcome effects { Async, Database } { await unused() }
+async fn deep() -> Outcome effects { Async, Database } { await Db.execute("app", "deep", ()) }
+async fn helper() -> Outcome effects { Async, Database } { await deep() }
+struct Store { id: Int }
+impl Store {
+  async fn save(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "save", self.id) }
+  async fn drop_all(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "drop_all", ()) }
+  async fn open() -> Outcome effects { Async, Database } { await Db.execute("app", "open", ()) }
+}
+trait Sink {
+  async fn put(self: Self) -> Outcome effects { Async, Database }
+  async fn twice(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "twice", ()) }
+}
+impl Sink for Store {
+  async fn put(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "put", ()) }
+}
+async fn generic[T: Sink](x: T) -> Outcome effects { Async, Database } { await x.put() }
+async fn apply(f: async fn() -> Outcome effects { Async, Database }) -> Outcome effects { Async, Database } { await f() }
+"#;
+    // The main program, and the statements that it may run.
+    let cases: [(&str, &[&str]); 9] = [
+        ("Ok(0)", &[]),
+        ("await helper()", &["deep"]),
+        ("await Store { id: 1 }.save()", &["save"]),
+        ("await Store.open()", &["open"]),
+        ("await generic(Store { id: 1 })", &["put"]),
+        ("await Store { id: 1 }.twice()", &["twice"]),
+        ("await apply(deep)", &["deep"]),
+        (
+            "await apply(async fn() -> Outcome effects { Async, Database } { await helper() })",
+            &["deep"],
+        ),
+        (
+            "if 1 > 2 { await deep() } else { await also_unused() }",
+            &["unused", "deep"],
+        ),
+    ];
+    for (body, expected) in cases {
+        let source = format!(
+            "{library}async fn main() -> Outcome effects {{ Async, Database }} {{ {body} }}\n"
+        );
+        let expected: Vec<_> = expected.iter().map(|name| missing(name)).collect();
+        assert_eq!(errors(&source), expected, "{body}");
+    }
+    // A library has no main: its author checks all of it, as before.
+    assert_eq!(errors(library).len(), 7);
+}
+
+/// A free function never hides a method of the same name (#1165).
+#[test]
+fn check_databases_follows_methods_that_share_a_name_with_a_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = sqlite(dir.path(), json!({}));
+    let library = r#"
+type Outcome = Result[Int, String]
+fn save() -> Int { 1 }
+fn put() -> Int { 1 }
+fn twice() -> Int { 1 }
+fn open() -> Int { 1 }
+fn work() -> Int { 1 }
+struct Store { id: Int }
+impl Store {
+  async fn save(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "save", ()) }
+  async fn main(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "method_main", ()) }
+  async fn open() -> Outcome effects { Async, Database } { await Db.execute("app", "open", ()) }
+}
+trait Sink {
+  async fn put(self: Self) -> Outcome effects { Async, Database }
+  async fn twice(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "twice", ()) }
+}
+impl Sink for Store {
+  async fn put(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "put", ()) }
+}
+impl Sink for Int {
+  async fn put(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "put_int", ()) }
+}
+trait First { async fn work(self: Self) -> Outcome effects { Async, Database } }
+trait Second { async fn work(self: Self) -> Outcome effects { Async, Database } }
+impl First for Store {
+  async fn work(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "first", ()) }
+}
+impl Second for Store {
+  async fn work(self: Self) -> Outcome effects { Async, Database } { await Db.execute("app", "second", ()) }
+}
+async fn generic[T: Sink](x: T) -> Outcome effects { Async, Database } { await x.put() }
+async fn generic_default[T: Sink](x: T) -> Outcome effects { Async, Database } { await x.twice() }
+async fn dynamic(x: dyn Sink) -> Outcome effects { Async, Database } { await x.put() }
+async fn dynamic_default(x: dyn Sink) -> Outcome effects { Async, Database } { await x.twice() }
+async fn second[T: Second](x: T) -> Outcome effects { Async, Database } { await x.work() }
+"#;
+    let cases: [(&str, &[&str]); 11] = [
+        ("await Store { id: 1 }.save()", &["save"]),
+        ("await Store { id: 1 }.main()", &["method_main"]),
+        ("await Store.open()", &["open"]),
+        ("await generic(Store { id: 1 })", &["put", "put_int"]),
+        ("await 1.put()", &["put", "put_int"]),
+        ("await generic_default(Store { id: 1 })", &["twice"]),
+        ("await dynamic(Store { id: 1 })", &["put", "put_int"]),
+        ("await dynamic_default(Store { id: 1 })", &["twice"]),
+        ("await Store { id: 1 }.twice()", &["twice"]),
+        // Either trait, as either type above: only the name decides.
+        ("await second(Store { id: 1 })", &["first", "second"]),
+        // The functions themselves reach none of the methods.
+        ("Ok(save() + put() + twice() + open() + work())", &[]),
+    ];
+    for (body, expected) in cases {
+        let source = format!(
+            "{library}async fn main() -> Outcome effects {{ Async, Database }} {{ {body} }}\n"
+        );
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|name| format!("statement '{name}' is not approved for database 'app' (it approves add, all, bump, one)"))
+            .collect();
+        // The names of a file with imports carry its module, and those of a
+        // single file are bare.
+        let single = load(&source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+        for program in [single, program(&source)] {
+            let checked = check(&program).unwrap_or_else(|d| panic!("{d:?}\n{body}"));
+            let found = policy.check_databases_all(&checked).into_iter();
+            let found: Vec<_> = found.map(|d| d.message).collect();
+            assert_eq!(found, expected, "{body}");
+        }
+    }
+}
+
+#[test]
+fn a_policy_takes_the_statements_of_the_libraries_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.json");
+    let load = |grant: Json| {
+        fs::write(&path, json!({"databases": {"app": grant}}).to_string()).unwrap();
+        let mut library = |name: &str, driver: &str| match (name, driver) {
+            ("notes", "sqlite") => Ok([("one", ONE), ("all", ALL)]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into()),
+            ("copy", "sqlite") => Ok([("one".to_owned(), ONE.to_owned())].into()),
+            ("schema", "sqlite") => {
+                Ok([("make".to_owned(), "CREATE TABLE t(n)".to_owned())].into())
+            }
+            _ => Err(format!("no {driver} statements in '{name}'")),
+        };
+        let bytes = fs::read(&path).unwrap();
+        Policy::parse_with(path.to_str().unwrap(), &bytes, &mut library)
+    };
+    let grant = |own: Json, from: Json| json!({"driver": "sqlite", "path": "app.sqlite3", "statements": own, "statements_from": from});
+    let policy = load(grant(json!({"bump": BUMP}), json!(["notes"]))).unwrap();
+    let approved: Vec<_> = policy
+        .database_statements()
+        .map(|(db, s)| {
+            (
+                db.to_owned(),
+                s.keys().cloned().collect::<Vec<_>>().join(" "),
+            )
+        })
+        .collect();
+    assert_eq!(approved, [("app".to_owned(), "all bump one".to_owned())]);
+    // The evaluator runs what the library brought and nothing else.
+    seed(dir.path());
+    let source = r#"
+async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
+  let notes: Array[Note] = (await Db.query("app", "all", ()))?
+  println(notes.len())
+  println((await Db.execute("app", "add", ())).is_err())
+  Ok(())
+}
+"#;
+    assert_eq!(run(source, &policy), "0\ntrue\n");
+
+    for (own, from, message) in [
+        (
+            json!({"one": ONE}),
+            json!(["notes"]),
+            "database 'app': statement 'one' of library 'notes' has the name of a statement of the policy itself",
+        ),
+        (
+            json!({}),
+            json!(["notes", "copy"]),
+            "database 'app': statement 'one' of library 'copy' has the name of a statement of library 'notes'",
+        ),
+        (
+            json!({}),
+            json!(["notes", "notes"]),
+            "database 'app': statements_from names 'notes' twice",
+        ),
+        (
+            json!({}),
+            json!(["other"]),
+            "database 'app': no sqlite statements in 'other'",
+        ),
+        (
+            json!({}),
+            json!(["schema"]),
+            "invalid statement in the database policy",
+        ),
+    ] {
+        assert_eq!(load(grant(own, from)).err().as_deref(), Some(message));
+    }
+    // Without the packages at hand, such a policy approves nothing.
+    load(grant(json!({}), json!(["notes"]))).unwrap();
+    let error = Policy::load(path.to_str().unwrap()).err().unwrap();
+    assert!(error.contains("'shiki policy bundle'"), "{error}");
+}
+
 /// The average time of 1,000 lookups by primary key, with `tables` more
 /// tables and their indexes in the file (#1104).
 fn lookup(tables: usize, transaction: bool) -> std::time::Duration {

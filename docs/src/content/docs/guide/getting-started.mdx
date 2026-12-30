@@ -251,6 +251,7 @@ Shiki のファイルはディレクトリ階層とドット区切りモジュ�
 | `SHIKI_BUILD_CACHE` | 絶対パス / `off` | `--target native` のビルドキャッシュ保存先または無効化 |
 | `SHIKI_REGISTRY` | URL / ローカルパス | `--registry` 省略時に参照する既定のパッケージレジストリ |
 | `SHIKI_CACHE_DIR` | 絶対パス | Git 依存・配布物キャッシュの保存先ディレクトリ |
+| `SHIKI_CACHE_MAX_SIZE` | `512M` / `2G` / `unlimited` など | インクリメンタルキャッシュの容量の上限（既定 1 GiB）。超えると長く使っていない項目から削除 |
 | `SHIKI_LEAN` | パス | Lean 連携証明（`shiki prove`）で使用する `lean` 実行ファイルのパス |
 
 ## ターゲット別の実行とビルド

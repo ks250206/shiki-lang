@@ -2222,18 +2222,16 @@ pub fn validate_policy_for_target(target: &str, path: &str) -> Result<(), String
         "wasm-gc" => wasmgc_grants(path).map(drop),
         "wasm" | "wasi" => wasi_policy::snapshot(path, false).map(drop),
         "wasip2" => wasi_policy::snapshot(path, true).map(drop),
-        _ => shiki_interpreter::Policy::load(path)
-            .map(|_| ())
-            .map_err(|e| {
-                format!(
-                    "{}: {e}",
-                    if Path::new(path).is_file() {
-                        "invalid policy"
-                    } else {
-                        "cannot read policy"
-                    }
-                )
-            }),
+        _ => crate::library_sql::load(path).map(|_| ()).map_err(|e| {
+            format!(
+                "{}: {e}",
+                if Path::new(path).is_file() {
+                    "invalid policy"
+                } else {
+                    "cannot read policy"
+                }
+            )
+        }),
     }
 }
 

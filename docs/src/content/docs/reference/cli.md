@@ -90,6 +90,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | 既定では依存キャッシュを保持したまま、ビルド・旧世代・失敗テスト記録のキャッシュを安全に削除 |
 | `shiki policy explain [PATH] [--json\|--format json]` | 対象ソースおよび依存パッケージの宣言エフェクト・ホスト呼び出しを非実行で静的解析し、必要な権限種別と呼び出し位置を一覧表示（静的に確定できない具体値は `unknown` と明示） |
 | `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | ターゲット別の実行ポリシー検証器（Native / WASI / WasmGC / Interpreter）を再利用し、不足権限・拒否対象・ターゲット非互換・`unknown` 対象・未使用の過剰許可を実行前に診断 |
+| `shiki policy bundle --policy FILE [-o FILE]` | ポリシーの `statements_from` が指すライブラリの SQL を加え、実行ファイルに渡せる 1 つのポリシーを書く（[ADR 0474](https://github.com/ks250206/shiki-lang/blob/main/specification/0474-library-sql-policy.md)） |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
 | `shiki test DIR` / `shiki check DIR` | `shiki.toml` のないディレクトリでは（`test` ではパッケージの外にある場合だけ）、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
@@ -207,6 +208,7 @@ Stage 2 の `check`、`build`、`run`、`test` と自己ホスト版 LSP は、�
 - `shiki check main.shiki --no-cache` または環境変数 `SHIKI_NO_CACHE=1` で、コンパイラと C ランタイムのキャッシュを無効にできます。パッケージのダウンロードキャッシュは別です。
 - `SHIKI_CACHE_TRACE=1` で再利用した項目（`hit`）と再計算した項目（`miss`）を標準エラーに出します。全体が一致するとモジュール別の照会は省略します。
 - `SHIKI_CACHE_DIR` に自分だけが書き込めるディレクトリの絶対パスを指定します。未指定時は `SHIKI_BUILD_CACHE`、次に利用者のキャッシュを使います。`stage2-v1` 以下にはソース本文も含まれるため、共有・公開しないでください。コンパイラ停止中にこのサブディレクトリを削除すると再生成できます。
+- `stage2-v1` の容量は既定で 1 GiB までです。超えると、長く使っていない項目から自動で削除します。上限は `SHIKI_CACHE_MAX_SIZE` で変えられます（例: `512M`、`4G`。`0` か `unlimited` で上限なし）。上限より大きい結果は保存しません。`shiki lsp` はキャッシュを読むだけで、削除も更新もしません。
 - `--save-temps` と `--policy` はインクリメンタルキャッシュを使いません。通常の利用者ビルドでは保存時も C ランタイムを再利用できます。保存先を利用できない場合もコンパイルを続けます。`--emit core` と `--emit core-json` は従来の出力形式です。
 
 #### キャッシュレポートの読み方
@@ -258,14 +260,15 @@ shiki cache clean --deps          # グローバルおよびワークスペー�
 shiki cache clean --all           # 4 種類すべてのキャッシュを削除
 ```
 
-`shiki cache info` は未作成のディレクトリを作りません。`info`・`clean` ともにシンボリックリンク先を辿らず、キャッシュ外のファイルを誤って削除しないよう検査します。
+`shiki cache info` は未作成のディレクトリを作りません。`incremental limit` の行（JSON では `categories.build.incrementalLimitBytes`、上限なしは `null`）に、`SHIKI_CACHE_MAX_SIZE` による現在の上限を表示します。`info`・`clean` ともにシンボリックリンク先を辿らず、キャッシュ外のファイルを誤って削除しないよう検査します。
 
-### ポリシー診断（`shiki policy explain` / `shiki policy check`）
+### ポリシー診断（`shiki policy explain` / `shiki policy check` / `shiki policy bundle`）
 
 Capability ベースの `--policy` を実行前に安全に把握・検証するため、フェイルクローズの静的診断コマンドを提供します。接続先アドレス・ファイルパス・環境変数名・SQL 文などの具体値を静的解析から自動生成すると過剰許可につながるため、`policy init` は提供しません。
 
 - **`shiki policy explain [PATH] [--json|--format json]`**: Stage 2 の非実行 `module-info` クエリと静的ホスト呼び出し検査により、対象ソース・パッケージおよび解決済み依存パッケージの宣言エフェクトと必要な権限種別・呼び出し位置を一覧表示します。変数・文字列補間など静的に具体値を判定できない対象は推測せず、明示的に `unknown` として報告します。
 - **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasm|wasm-gc|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasm`・`wasip2` / `wasm-gc` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値・ターゲット未対応操作（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
+- **`shiki policy bundle --policy FILE [-o FILE]`**: `statements_from` のライブラリの SQL を `shiki.lock` と照合して読み、`statements` にまとめたポリシーを標準出力か `-o` のファイルに書きます。`statements_from` を含むポリシーは `--target native` と単体の実行ファイルでは使えないので、このコマンドの出力を渡します。元のポリシーは上書きできません。使い方は[データベースのガイド](../../guide/database/)を参照してください。
 - **JSON 出力先とハンドラ解析**: `--json` / `--format json` の診断レポート（`policy check` の検証失敗による終了コード 1 を含む）は標準出力に出力されます。CLI の引数エラー（終了コード 2）やソース読み込み・構文解析エラーの JSON は標準エラーに出力されます。ホストハンドラ解析は安全側（関数内解析）で行われ、ハンドラに渡す直接のタスク呼び出し（例: `Fs.handle_read(Fs.read_text(...), cb)` や `Db.handle(Db.begin(...), cb)`）のみを差し替え済みとみなし、先に評価される引数式や `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` 内の別関数本体は保守的に要求権限として報告します。
 
 ```sh
@@ -274,6 +277,7 @@ shiki policy explain . --json
 shiki policy check app.shiki --policy policy.json --target native
 shiki policy check app.shiki --policy policy.json --target wasm --json
 shiki policy check . --policy policy.json --target interpreter --locked --offline
+shiki policy bundle --policy policy.json -o policy.bundle.json
 ```
 
 ### Stage 2 Unified CLI (ADR 0309)

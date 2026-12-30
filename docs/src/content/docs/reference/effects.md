@@ -28,7 +28,7 @@ description: 13 種類の組み込みエフェクトを型検査と実行権限�
 | `Environment` | `Env.get`、`Env.list`、`Sys.platform`、`Sys.cwd` | `Env` は `environment` に変数名を、`Sys` は [`system` に項目名](../../guide/system/)を列挙 |
 | `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove`、`Fs.create_temp_dir` | [`files` の `root` と許可（`read`・`create`・`modify`）](../../guide/files/)。一時項目には [`files.temp`](../../guide/system/) も必要 |
 | `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Http.shutdown`、`Smtp.send`、`std.web` の[ストリーミング](../../guide/http-streaming/) | [接続と待受の許可](../http/)。操作に応じて `network`、[`https_hosts`](../http/#ホスト名で許可する-https)、`tls`、`dns`、`listen`、`tcp_listen`、`smtp` |
-| `Database` | `Sql.query_params`、`Sql.transaction_params`、`Db.query`、`Db.execute`、`Db.begin` | インメモリの `sqlite`、[永続データベースの database](../../guide/database/)、`databases`（SQLite・PostgreSQL、ADR 0102） |
+| `Database` | `Sql.query_params`、`Sql.transaction_params`、`Db.query`、`Db.execute`、`Db.begin` | インメモリの `sqlite`、[永続データベースの database](../../guide/database/)、`databases`（SQLite・PostgreSQL、ADR 0102。[ライブラリの SQL](../../guide/database/) は `statements_from`） |
 | `Process` | `Process.run`、`Process.spawn`、`process.start`、`Signal.next` | [実行ファイルと引数](../../guide/async/)を順に `processes`、`spawns`、[`starts`](../../guide/process/) に指定。シグナルは [`signals`](../../guide/system/) に名前を列挙 |
 | `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
 | `LLM` | `Ai.generate`、`Ai.embed`、`Ai.embed_batch`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |

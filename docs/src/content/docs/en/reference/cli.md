@@ -56,6 +56,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
 | `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
 | `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasm\|wasm-gc\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / WasmGC / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
+| `shiki policy bundle --policy FILE [-o FILE]` | Write one complete policy that includes the SQL of the libraries in `statements_from`, for programs that run without their packages ([ADR 0474](https://github.com/ks250206/shiki-lang/blob/main/specification/0474-library-sql-policy.md)) |
 | `shiki guide [list\|TOPIC] [--lang en\|ja]` | Read the built-in language guide in English or Japanese |
 | `shiki explain CODE [--format json]` | Show detailed explanation and fix guidance for a diagnostic code |
 | `shiki help [COMMAND \| --all]` / `shiki <COMMAND> --help` | Print categorized CLI overview, full synopsis (`--all`), or per-command help (`-h` is equivalent; arguments after `--` go to the program) |
@@ -165,6 +166,7 @@ The Stage 2 driver reuses module types and resolved references for `check`, `bui
 - Use `shiki check main.shiki --no-cache` or set `SHIKI_NO_CACHE=1` to bypass compiler and C runtime caches. Package downloads have a separate cache.
 - Set `SHIKI_CACHE_TRACE=1` for `hit` and `miss` records on stderr. A graph hit skips individual module lookups.
 - Set `SHIKI_CACHE_DIR` to an absolute directory only you can write. The defaults are `SHIKI_BUILD_CACHE`, then the user cache. Keep the `stage2-v1` subdirectory private because entries can contain source text. Remove it while the compiler is idle to rebuild the cache.
+- `stage2-v1` holds at most 1 GiB by default. Above that, the entries unused for the longest time are removed automatically. Set `SHIKI_CACHE_MAX_SIZE` to change the limit (for example `512M` or `4G`; `0` or `unlimited` removes it). A result larger than the limit is not stored. `shiki lsp` only reads the cache and never removes or updates entries.
 - `--save-temps` and `--policy` bypass the incremental cache. A normal user capture may still reuse the C runtime. Compilation continues if storage is unavailable. The public `--emit core` and `--emit core-json` formats are unchanged.
 
 #### Reading a cache report
@@ -216,14 +218,15 @@ shiki cache clean --deps          # removes global and workspace dependency cach
 shiki cache clean --all           # removes all four cache categories
 ```
 
-`shiki cache info` never creates missing directories. Both `info` and `clean` check `symlink_metadata` and never follow symlinks outside the cache.
+`shiki cache info` never creates missing directories. Its `incremental limit` line (`categories.build.incrementalLimitBytes` in JSON, `null` for none) shows the limit from `SHIKI_CACHE_MAX_SIZE`. Both `info` and `clean` check `symlink_metadata` and never follow symlinks outside the cache.
 
-### Policy Diagnostics (`shiki policy explain` / `shiki policy check`)
+### Policy Diagnostics (`shiki policy explain` / `shiki policy check` / `shiki policy bundle`)
 
 Shiki provides fail-closed static policy inspection and pre-execution verification without auto-generating permissive allowlists (there is intentionally no `policy init` command):
 
 - **`shiki policy explain [PATH] [--json|--format json]`**: Uses the strictly non-executing Stage 2 `module-info` query and static host-call analysis across the target source/package and all resolved dependencies to list every required capability kind, declaring module, and call site. Any target value (URL/address, filesystem path, environment variable name, SQL statement, command arguments) that cannot be statically determined is explicitly reported as `unknown` rather than guessed.
 - **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasm|wasm-gc|wasip2] [--json|--format json]`**: Reuses the target-specific policy validators in `compiler_host.rs` (`native`, `wasm`/`wasip2`, `wasm-gc`, and `interpreter`) to validate `FILE` before execution, diagnosing target-specific incompatibilities, unsupported target operations, missing capabilities or denied concrete targets (non-zero exit), statically `unknown` dynamic targets (fail-closed warning), and overly broad/unused grants in `FILE`.
+- **`shiki policy bundle --policy FILE [-o FILE]`**: Reads the SQL of the libraries in `statements_from`, verifies it against `shiki.lock`, and writes the policy with all of it in `statements`, to stdout or to the `-o` file. `--target native` and standalone executables refuse a policy with `statements_from`, so give them this output. The source policy is never overwritten.
 - **JSON streams & conservative handler analysis**: With `--json` / `--format json`, policy reports (including failing `policy check` diagnostics with exit code `1`) are written to `stdout`, while CLI usage errors (exit code `2`) and source-loading/parse errors emit structured JSON on `stderr`. Host-handler scoping is conservative and intraprocedural: direct handled task calls (such as `Fs.handle_read(Fs.read_text(...), cb)` or `Db.handle(Db.begin(...), cb)`) are discharged, whereas eagerly evaluated argument expressions inside handled calls are never discharged and helper functions invoked under `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` remain conservatively reported.
 
 ```sh
@@ -232,6 +235,7 @@ shiki policy explain . --json
 shiki policy check app.shiki --policy policy.json --target native
 shiki policy check app.shiki --policy policy.json --target wasm --json
 shiki policy check . --policy policy.json --target interpreter --locked --offline
+shiki policy bundle --policy policy.json -o policy.bundle.json
 ```
 
 ### Stage 2 Unified CLI (ADR 0309)
@@ -517,6 +521,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 - `SHIKI_BUILD_CACHE=/abs/path|off`: configure or disable native AOT build caching.
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
 - `SHIKI_CACHE_DIR=/abs/path`: cache directory for incremental/runtime builds and Git dependencies.
+- `SHIKI_CACHE_MAX_SIZE=2G`: size limit of the incremental cache (default 1 GiB; `0` or `unlimited` for none).
 - `SHIKI_TEST_CACHE=/abs/path|off`: configure or disable `shiki test --failed` records (defaults to `$XDG_CACHE_HOME/shiki/test-v1`, `~/.cache/shiki/test-v1`, or `%LOCALAPPDATA%\shiki\test-v1`).
 - `SHIKI_LEAN=<path>`: path to the `lean` executable for Lean-assisted proofs.
 

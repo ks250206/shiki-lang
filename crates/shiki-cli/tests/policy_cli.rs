@@ -99,7 +99,7 @@ fn help_and_usage_errors_follow_fail_closed_cli_contract() {
     // Missing subcommand -> exit 2
     let out = run(d, &["policy"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(text(&out.stderr).contains("expected 'explain' or 'check'"));
+    assert!(text(&out.stderr).contains("expected 'explain', 'check' or 'bundle'"));
 
     // `policy init` is intentionally rejected (fail-closed)
     let out = run(d, &["policy", "init"]);

@@ -2493,6 +2493,15 @@ fn lsp_never_creates_or_writes_the_build_cache() {
             }
             make_private(&dir);
         }
+        // A build would remove these entries, since they are above the limit
+        // below, and a crashed one's temporary file (#1136).
+        if dirs.len() == 2 {
+            let entries = root.join("cache/stage2-v1");
+            for name in ["a".repeat(64), "b".repeat(64), ".tmpOld".to_owned()] {
+                std::fs::write(entries.join(name), vec![0; 4096]).unwrap();
+            }
+            backdate_tree(&entries);
+        }
         let before = snapshot_tree(&root);
         let responses = session_with_env(
             vec![
@@ -2505,7 +2514,10 @@ fn lsp_never_creates_or_writes_the_build_cache() {
                 json!({"id":3,"method":"shutdown","params":null}),
                 json!({"method":"exit"}),
             ],
-            &[("SHIKI_CACHE_DIR", &root.join("cache"))],
+            &[
+                ("SHIKI_CACHE_DIR", &root.join("cache")),
+                ("SHIKI_CACHE_MAX_SIZE", std::path::Path::new("4096")),
+            ],
         );
         assert_eq!(error_diagnostics(&responses, &uri), [] as [Value; 0]);
         assert_eq!(snapshot_tree(&root), before, "{dirs:?}");

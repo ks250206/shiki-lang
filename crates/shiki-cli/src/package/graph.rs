@@ -9,6 +9,7 @@ use crate::Package;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use shiki_interpreter::Statements;
 use shiki_syntax::Effects;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -99,9 +100,49 @@ struct Pin {
     license: Option<String>,
     effects: Effects,
     dependencies: BTreeMap<String, usize>,
+    /// The SHA-256 of each SQL statement by driver and name (ADR 0474), so
+    /// that an update and a review of this file show which ones changed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    statements: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Pin {
+    /// What differs from the statements of `old`, the previous pins of the
+    /// same package.
+    fn statement_changes(&self, old: &[&Self]) -> Vec<String> {
+        let names = |pin: &Self| -> Vec<(String, String)> {
+            let drivers = pin.statements.iter();
+            drivers
+                .flat_map(|(d, s)| s.keys().map(|n| (d.clone(), n.clone())))
+                .collect()
+        };
+        let digest = |pin: &Self, (driver, name): &(String, String)| {
+            pin.statements.get(driver)?.get(name).cloned()
+        };
+        let mut all: BTreeSet<_> = names(self).into_iter().collect();
+        all.extend(old.iter().flat_map(|pin| names(pin)));
+        all.iter()
+            .filter_map(|key| {
+                let new = digest(self, key);
+                let mut before = old.iter().map(|pin| digest(pin, key));
+                let present = old.iter().any(|pin| digest(pin, key).is_some());
+                if before.any(|digest| digest == new) {
+                    return None;
+                }
+                let change = match (present, new) {
+                    (_, None) => "removed",
+                    (true, _) => "changed",
+                    (false, _) => "added",
+                };
+                Some(format!(
+                    "{change} {} {}",
+                    key.0,
+                    git::sanitize_terminal(&key.1)
+                ))
+            })
+            .collect()
+    }
+
     fn all_tags(&self) -> impl Iterator<Item = &str> {
         self.tag
             .as_deref()
@@ -191,6 +232,7 @@ impl Lock {
     fn check_update(&self, next: &Self, path: &Path, json: bool) -> Result<()> {
         for pin in next.packages.iter().skip(1) {
             let mut added = pin.effects.clone();
+            let mut olds = Vec::new();
             if pin.source == "git" {
                 // Match prior Git pins by repository identity `(git, subdir)` regardless of
                 // `[package].name` so renaming a package cannot bypass immutable-tag checks.
@@ -215,6 +257,7 @@ impl Lock {
                         }
                     }
                     added.retain(|e| !old.effects.contains(e));
+                    olds.push(old);
                 }
             } else {
                 for old in self
@@ -236,7 +279,17 @@ impl Lock {
                         ));
                     }
                     added.retain(|e| !old.effects.contains(e));
+                    olds.push(old);
                 }
+            }
+            let changes = pin.statement_changes(&olds);
+            if !json && !olds.is_empty() && !changes.is_empty() {
+                eprintln!(
+                    "warning: {} {}: SQL statements differ from the previous lock: {}; with the new lock, a policy that names this library in statements_from approves them",
+                    pin.name,
+                    pin.version,
+                    changes.join(", ")
+                );
             }
             if !json && !added.is_empty() {
                 eprintln!(
@@ -361,11 +414,14 @@ struct Graph<'a> {
     updating: bool,
     skip_external: bool,
     skip_registry: bool,
+    /// Only the SQL of the packages matters: no Stage 2 query of effects.
+    statements_only: bool,
     read_only_cache: bool,
     root_lint: LintConfig,
     warnings: Vec<ManifestWarning>,
     packages: Vec<Package>,
     permissions: Vec<Vec<String>>,
+    statements: Vec<BTreeMap<String, Statements>>,
     declared: Vec<Declared>,
     old_lock_ids: Vec<Option<usize>>,
     ids: HashMap<Source, usize>,
@@ -387,11 +443,13 @@ impl<'a> Graph<'a> {
             updating,
             skip_external: false,
             skip_registry: false,
+            statements_only: false,
             read_only_cache: false,
             root_lint: LintConfig::default(),
             warnings: vec![],
             packages: vec![],
             permissions: vec![],
+            statements: vec![],
             declared: vec![],
             old_lock_ids: vec![],
             ids: HashMap::new(),
@@ -1020,6 +1078,7 @@ impl<'a> Graph<'a> {
                         Bundle {
                             manifest,
                             sources: BTreeMap::new(),
+                            statements: BTreeMap::new(),
                         },
                         h,
                         if id == 0 { "root" } else { "path" },
@@ -1044,7 +1103,10 @@ impl<'a> Graph<'a> {
                 ));
             }
         }
-        let len = bundle.manifest.len() + bundle.sources.values().map(String::len).sum::<usize>();
+        let sql = bundle.statements.values().flatten();
+        let len = bundle.manifest.len()
+            + bundle.sources.values().map(String::len).sum::<usize>()
+            + sql.map(|(name, sql)| name.len() + sql.len()).sum::<usize>();
         self.remaining = self
             .remaining
             .checked_sub(len)
@@ -1082,7 +1144,10 @@ impl<'a> Graph<'a> {
             && (self.updating
                 || self.pinned.is_some()
                 || matches!(&source, Source::Registry(_, _) | Source::Git(_)));
-        let declared = if snapshot {
+        if snapshot {
+            bundle.check_statements(&doc, &file)?;
+        }
+        let declared = if snapshot && !self.statements_only {
             bundle.declared(&file)?
         } else {
             Declared::default()
@@ -1128,7 +1193,18 @@ impl<'a> Graph<'a> {
                 .map(str::to_owned),
             effects: declared.effects.clone(),
             dependencies: BTreeMap::new(),
+            statements: bundle
+                .statements
+                .iter()
+                .map(|(driver, statements)| {
+                    let digests = statements
+                        .iter()
+                        .map(|(name, sql)| (name.clone(), digest(sql.as_bytes())));
+                    (driver.clone(), digests.collect())
+                })
+                .collect(),
         });
+        self.statements.push(bundle.statements);
         self.permissions.push(perms);
         self.declared.push(declared);
         self.old_lock_ids.push(old_lock_id);
@@ -1281,6 +1357,81 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+    }
+}
+
+/// The SQL statements of the direct dependencies of an application, as its
+/// `shiki.lock` pins them (ADR 0474).
+#[allow(dead_code)]
+pub struct Libraries {
+    root: PathBuf,
+    aliases: BTreeMap<String, usize>,
+    packages: Vec<(String, BTreeMap<String, Statements>)>,
+}
+
+#[allow(dead_code)]
+impl Libraries {
+    /// Verify every package of `root` against its lock, without the network
+    /// and without writing anything.
+    pub fn open(root: &Path) -> Result<Self> {
+        let lock_path = root.join("shiki.lock");
+        if !lock_path.exists() && !lock_path.is_symlink() {
+            return Err(error(
+                &lock_path,
+                "statements_from takes SQL only from locked packages, and this file does not exist yet; run shiki lock",
+            ));
+        }
+        let options = Options {
+            locked: true,
+            offline: true,
+            json: true,
+            ..Options::default()
+        };
+        let lock = Lock::read(&lock_path)?;
+        let mut graph = Graph::new(root, &options, Some(&lock), false);
+        graph.statements_only = true;
+        graph.visit(Source::Local(root.to_owned()), None, Some(0), None)?;
+        // The hashes of the packages agree. So must the digests of the SQL,
+        // which are what a review of the lock sees.
+        let sql = |lock: &Lock| -> Vec<_> {
+            let pins = lock.packages.iter();
+            pins.map(|pin| (pin.name.clone(), pin.statements.clone()))
+                .collect()
+        };
+        if sql(&lock) != sql(&graph.next) {
+            return Err(error(
+                &lock_path,
+                "SQL statements of a dependency changed; run shiki lock",
+            ));
+        }
+        let names = graph.next.packages.into_iter().map(|pin| pin.name);
+        Ok(Self {
+            root: root.to_owned(),
+            aliases: std::mem::take(&mut graph.packages[0].deps),
+            packages: names.zip(graph.statements).collect(),
+        })
+    }
+
+    /// The statements for `driver` of the dependency that `[dependencies]`
+    /// calls `alias`. The application itself names every library whose SQL
+    /// it approves, so a dependency of a dependency is not enough.
+    pub fn statements(
+        &self,
+        alias: &str,
+        driver: &str,
+    ) -> std::result::Result<&Statements, String> {
+        let Some(&id) = self.aliases.get(alias) else {
+            let hint =
+                shiki_syntax::suggest::did_you_mean(alias, self.aliases.keys().map(String::as_str));
+            return Err(format!(
+                "library '{alias}' of statements_from is not in [dependencies] of {}{hint}",
+                self.root.join(MANIFEST).display()
+            ));
+        };
+        let (name, statements) = &self.packages[id];
+        statements.get(driver).ok_or_else(|| {
+            format!("library '{alias}' (package {name}) has no {driver} statements: its shiki.toml has no {driver} in [statements]")
+        })
     }
 }
 
@@ -1462,6 +1613,14 @@ impl Relock {
             root_lint,
             warnings,
         }))
+    }
+
+    /// A package whose SQL differs from the existing lock. A policy may
+    /// approve it by the name of the library, so nobody but `shiki lock`
+    /// accepts it (ADR 0474). Only for a lock with the same packages.
+    fn changed_sql(&self) -> Option<&Pin> {
+        let mut pins = self.previous.packages.iter().zip(&self.next.packages);
+        pins.find_map(|(old, new)| (old.statements != new.statements).then_some(new))
     }
 
     /// Whether only path dependencies differ from the existing lock.
@@ -1669,6 +1828,14 @@ fn resolve_with_entry(
                             lint: relock.root_lint,
                             warnings: relock.warnings,
                         })
+                    } else if let Some(pin) = relock.changed_sql() {
+                        Err(error(
+                            &root.join("shiki.lock"),
+                            format!(
+                                "the SQL statements of the path dependency {} changed; review them and run shiki lock",
+                                pin.name
+                            ),
+                        ))
                     } else {
                         relock.write(root)?;
                         if !options.json {

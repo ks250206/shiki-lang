@@ -21,6 +21,8 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
 app.shiki:4:65: error[SHK-I006]: statement 'user_by_id' of database 'app' takes 1 parameter, but the call passes 2
 ```
 
+> [ADR 0474](0474-library-sql-policy.md) が、照合する範囲を `main` から呼ばれうる関数に限り、ライブラリの SQL を名前で許可する `statements_from` を加えた。
+
 ## 背景
 
 `Db.*` の呼び出しはデータベース名と文の名前を文字列で渡し、SQL はポリシーにだけ書く。この分離は安全だが、文の名前の綴り、パラメーターの個数、結果の列と行の構造体のフィールドの対応は実行するまで分からず、ポリシーを書き換えたときの食い違いも実行時の `Err` で初めて見つかった。

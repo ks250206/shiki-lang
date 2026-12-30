@@ -245,6 +245,7 @@ File paths map directly to dot-separated module paths (`src/core/math.shiki` →
 | `SHIKI_BUILD_CACHE` | absolute path / `off` | Override or disable `--target native` build cache |
 | `SHIKI_REGISTRY` | URL / local path | Default package registry when `--registry` is omitted |
 | `SHIKI_CACHE_DIR` | absolute path | Cache directory for Git dependencies and downloaded archives |
+| `SHIKI_CACHE_MAX_SIZE` | such as `512M` / `2G` / `unlimited` | Size limit of the incremental cache (default 1 GiB); the entries unused for the longest time are removed first |
 | `SHIKI_LEAN` | path | Path to the `lean` executable used by Lean-assisted `shiki prove` |
 
 ## Multi-Target Execution & Builds

@@ -1610,7 +1610,54 @@ fn extract_bundle_from_bare(
         }
     }
 
-    Ok(Bundle { manifest, sources })
+    // The paths come from the manifest, so they need a listing of their own.
+    // Git does not follow links in a path, and a link itself has another mode.
+    let doc = manifest
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| error(file, e))?;
+    let mut statements = BTreeMap::new();
+    for (driver, path) in super::manifest::statement_files(&doc, file)? {
+        let full = format!("{prefix}{path}");
+        let mut ls = readonly_git_command();
+        ls.arg("--literal-pathspecs")
+            .arg("-C")
+            .arg(bare_dir)
+            .args(["ls-tree", "-z", commit, "--", &full]);
+        let out = run_git(
+            ls,
+            redactor,
+            SMALL_STDOUT_LIMIT,
+            TIMEOUT_LOCAL,
+            file,
+            "ls-tree",
+        )?;
+        let oid = std::str::from_utf8(&out.stdout)
+            .ok()
+            .and_then(|line| line.strip_suffix('\0')?.split_once('\t'))
+            .filter(|(_, name)| *name == full)
+            .and_then(|(meta, _)| {
+                meta.strip_prefix("100644 blob ")
+                    .or_else(|| meta.strip_prefix("100755 blob "))
+            })
+            .filter(|oid| is_full_sha(oid))
+            .ok_or_else(|| {
+                error(
+                    file,
+                    format!(
+                        "[statements] {driver}: '{full}' is not a regular file at commit {commit}"
+                    ),
+                )
+            })?;
+        let bytes = read_blob_bounded(bare_dir, oid, remaining, redactor, file)?;
+        remaining -= bytes.len();
+        statements.insert(driver, bundle::statements(&bytes, file)?);
+    }
+
+    Ok(Bundle {
+        manifest,
+        sources,
+        statements,
+    })
 }
 
 /// Fetch or load from cache the verified `Bundle` for a resolved Git commit.
