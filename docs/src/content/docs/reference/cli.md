@@ -38,7 +38,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki <check\|prove> file.shiki --profile verified\|strict [--proof-terms] [--emit-certificate \| --certificate FILE]` | [証明項の生成・証明書の書き出し（`--emit-certificate`）と独立再検査（`--certificate`）](../../guide/proof-terms/)。`shiki check` で使うには `--profile verified\|strict` が必須（`shiki prove` は単独で指定可） |
 | `shiki prove file.shiki --proof-terms [--certificate FILE] --emit-lean` | [検証条件と証明項を Lean 4 形式で出力](../../guide/proof-terms/)（`--emit-certificate`・`--format json` とは併用不可） |
 | `shiki prove file.shiki --proof-terms --trust kernel\|checked\|solver [--solver z3\|cvc5\|z3,cvc5] [--timeout-ms N]` | [証明項の信頼境界（`--trust`）と使用ソルバー（`--solver`）を指定して検証](../../guide/proof-terms/)。`shiki check` で使う場合は `--profile verified\|strict` が必須。既定の `--trust kernel` は `--solver`・`--timeout-ms` と併用不可（`--trust checked\|solver` を指定） |
-| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`SHK-W012`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
+| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`SHK-W013`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki show NAME [--impls] [--json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
 | `shiki bench file.shiki --iterations 30 [--check-budget]` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Native `@bench` では `--check-budget` で `@budget` 上限を検証。Rust 版では `@bench` がなければ main の実行時間を計測 |
@@ -489,7 +489,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
 | `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
-| `SHK-W001`〜`SHK-W012` | `shiki lint` の警告: 未使用の引数（`SHK-W001`）、整形の差（`SHK-W002`）、未使用のローカル変数（`SHK-W003`）、再代入されない `let mut`（`SHK-W004`）、未使用の `import`（`SHK-W005`、`import a.{X, Y}` は選んだ名前ごと）、使われない非公開の関数（`SHK-W006`）、到達しないコード（`SHK-W007`）、無効な `// shiki-allow`（`SHK-W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`SHK-W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`SHK-W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`SHK-W011` / `unused_result`）、`let _ =` または文として結果を捨てた `Task.sleep`（`SHK-W012` / `discarded_sleep`、[待ち時間の上限](../../guide/concurrency/#待ち時間の上限とデッドロック)） |
+| `SHK-W001`〜`SHK-W013` | `shiki lint` の警告: 未使用の引数（`SHK-W001`）、整形の差（`SHK-W002`）、未使用のローカル変数（`SHK-W003`）、再代入されない `let mut`（`SHK-W004`）、未使用の `import`（`SHK-W005`、`import a.{X, Y}` は選んだ名前ごと）、使われない非公開の関数（`SHK-W006`）、到達しないコード（`SHK-W007`）、無効な `// shiki-allow`（`SHK-W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`SHK-W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`SHK-W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`SHK-W011` / `unused_result`）、`let _ =` または文として結果を捨てた `Task.sleep`（`SHK-W012` / `discarded_sleep`、[待ち時間の上限](../../guide/concurrency/#待ち時間の上限とデッドロック)）、後置の `.await` で括弧を省ける入れ子の前置 `await`（`SHK-W013` / `nested_await`） |
 | `SHK-D001` / `SHK-D002` | `shiki debug` のステップ上限、ファイルの範囲外の `--break` |
 | `SHK-X000` | セルフホスト（Stage 2）の型検査器が対応していない式・文・代入先、または検査中の想定外の構文ノード。示された位置を別の書き方に直す。正しい Shiki のコードなら、メッセージ全体とプログラムを添えて報告する |
 | `SHK-P001` | 括弧、区切り、対応している構文 |

@@ -175,6 +175,11 @@ pub const LINT_RULES: &[LintRule] = &[
         name: "discarded_sleep",
         aliases: &["discarded-sleep"],
     },
+    LintRule {
+        code: "SHK-W013",
+        name: "nested_await",
+        aliases: &["nested-await", "nested_prefix_await", "nested-prefix-await"],
+    },
 ];
 
 pub fn resolve_lint_rule(key: &str) -> Option<&'static LintRule> {

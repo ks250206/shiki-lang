@@ -137,7 +137,7 @@ prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ call_args ], ")" | ".", ident
                         | "[", ( expr | half_range ), "]"
                         | "[", type, { ",", type }, "]"
-                        | "?" } ;   (* 型の並びは総称の関数・型・メソッドの後だけ *)
+                        | ".", "await" | "?" } ;   (* 型の並びは総称の関数・型・メソッドの後だけ *)
 half_range    = expr, ".." | ( "..<" | "..=" ), expr ;   (* .. の直後は ] *)
 array         = "[", [ element, { ",", element }, [ "," ] ], "]" ;
 element       = [ ".." ], expr ;
@@ -182,7 +182,7 @@ args          = expr, { ",", expr }, [ "," ] ;
 sep           = ";" | NEWLINE | "," ;
 ~~~
 
-`if let P = v && c` と `while let P = v && c` は、値の後の最初の `&&` 以降を、パターンで束縛した名前が見えるガードとして読む。`&&` の直後に `let` を書くと次のパターンを続け（`if let Some(x) = a && x > 0 && let Some(y) = b`、先頭は真偽値の条件でもよい）、前の `let` の名前は後の条件と本体で使える。行頭の `.名前` と `.数字` は前の行の式を続けるメソッド呼び出しかフィールドの参照で、前置の `await` は最初の後置 `?` の手前までを対象にする（`await f()?` は `(await f())?`）。`match` の腕には `=> yield 値` を書ける。関数の引数とローカル変数は、その範囲でモジュールの別名を隠せる（[ADR 0193](specification/0193-chains-await-let-chains-and-alias-shadowing.md)）。添字 `xs[lo..<hi]`・`xs[lo..=hi]` は配列と文字列の部分列で、範囲外は実行時エラーになる。`struct P(Int, Int)` のフィールド名は `0`、`1`、…で、`P(1, 2)` が構築、`P(x, y)` がパターンになる。`struct U` はフィールドのない構造体で、`U` が値とパターンになる。関数本体の `const` はそのブロックの終わりまで有効な定数である（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
+`if let P = v && c` と `while let P = v && c` は、値の後の最初の `&&` 以降を、パターンで束縛した名前が見えるガードとして読む。`&&` の直後に `let` を書くと次のパターンを続け（`if let Some(x) = a && x > 0 && let Some(y) = b`、先頭は真偽値の条件でもよい）、前の `let` の名前は後の条件と本体で使える。行頭の `.名前` と `.数字` は前の行の式を続けるメソッド呼び出しかフィールドの参照で、前置の `await` は最初の後置 `?` の手前までを対象にする（`await f()?` は `(await f())?`）。後置の `e.await` は直前までの連なり `e` を待ち、`?` やメンバー、添字を続けられる（`make(1)?.go().await?`、[ADR 0469](specification/0469-postfix-await-expressions.md)）。`match` の腕には `=> yield 値` を書ける。関数の引数とローカル変数は、その範囲でモジュールの別名を隠せる（[ADR 0193](specification/0193-chains-await-let-chains-and-alias-shadowing.md)）。添字 `xs[lo..<hi]`・`xs[lo..=hi]` は配列と文字列の部分列で、範囲外は実行時エラーになる。`struct P(Int, Int)` のフィールド名は `0`、`1`、…で、`P(1, 2)` が構築、`P(x, y)` がパターンになる。`struct U` はフィールドのない構造体で、`U` が値とパターンになる。関数本体の `const` はそのブロックの終わりまで有効な定数である（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
 
 EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。同じ規則で、総称関数の値 `id[String]`、利用者の型のメソッドの型引数 `b.map[String](f)`、型引数を付けた型の関連関数 `Box[U8].of(200)` を書ける（[ADR 0150](specification/0150-explicit-type-arguments-and-builder-hints.md)）。型引数はカンマで区切って複数書け（`pair[Int, String](1, "a")`、`let g = pair[Int, String]`、`Pair[Int, String].of(1, "a")`、`p.map2[A, B](f, g)`）、すべて書くかすべて省略する。`_` は型引数に書けない。角括弧の中がすべて型で、左側が総称の関数・型・メソッドのときだけ型引数の並びで、それ以外の `a[i, j]` は添字として 1 つの式を要求する。標準の型のメソッドにもメソッド自身の型引数を書け（`xs.iter().map[String](f)`、`fold[Int](0, f)`、`opt.map[Int](f)`、`res.map_err[String](f)`）、書いた型で検査する（[ADR 0169](specification/0169-type-argument-lists-and-standard-methods.md)）。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。型付きデコーダーやコレクションの構築では `Json.decode[Config](s)` や `Map.new[String, Int]()` のように型引数を明示できる（[ADR 0320](specification/0320-explicit-type-arguments-on-builtin-polymorphic-calls.md)）。
 
@@ -192,7 +192,7 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 | 優先順位 | 演算子 | 結合 |
 | --- | --- | --- |
-| 15 | 呼び出し、メンバー、添字、後置 ? | 左 |
+| 15 | 呼び出し、メンバー、添字、後置 ?、後置 .await | 左 |
 | 14 | 単項 - ! ~ await、続いてべき乗 `**`（`await` の対象は最初の後置 `?` の手前まで） | 右 |
 | 13 | * / % | 左 |
 | 12 | + - | 左 |
@@ -1152,6 +1152,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0463](specification/0463-wasip2-http-body-streaming.md) | WASI 0.2 の HTTP 本文ストリーミング、SSE とプロキシの中断処理 |
 | [ADR 0464](specification/0464-v015-js-core-unification-and-core-budget.md) | v0.14.0 の最終検証と v0.15.0 の JS バックエンドの Core IR 統合・インスタンス削減案 |
 | [ADR 0465](specification/0465-constructor-values-package-views-and-run-policy.md) | 関数値としての列挙子、パッケージ単位の lint・doc、Core 実行での `run --policy`、同名の列挙子の codec |
+| [ADR 0469](specification/0469-postfix-await-expressions.md) | 式のどこでも使える後置の `.await` と、入れ子の前置 `await` を案内する lint（`SHK-W013`） |
 
 ## 15. 保留事項
 

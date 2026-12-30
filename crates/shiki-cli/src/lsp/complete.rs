@@ -343,7 +343,10 @@ impl Server {
             );
         } else {
             vocabulary(&mut add);
-            if let Ok(program) = shiki_syntax::module_info(&self.docs[path].text) {
+            let text = &self.docs[path].text;
+            if let Ok(program) = shiki_syntax::module_info(text)
+                .or_else(|_| shiki_syntax::module_info(&crate::host_source::seed_text(text)))
+            {
                 for n in program.macros.iter().filter(|n| n.span.end <= prefix.len()) {
                     add(&format!("{}!", n.text), 3);
                 }

@@ -15,6 +15,44 @@ Shiki supports `async fn`, `async fn(...)` closures, async trait/impl methods, w
 - `Task.all(items, concurrency, async fn(x) effects { Async } { ... })` — bounded parallel map
 - `Task.timeout(ms, task)` — enforce a deadline with cooperative cancellation
 
+## Chaining with Postfix `.await`
+
+You can also write `await` after an expression. `e.await` awaits the chain of calls, members, indexing and `?` before it, so an async call that follows `?` needs no parentheses:
+
+```shiki
+struct Wallet { n: Int }
+
+impl Wallet {
+  async fn go(self: Self) -> Result[Int, String] effects { Async } { Ok(self.n) }
+}
+
+fn make(n: Int) -> Result[Wallet, String] { Ok(Wallet { n }) }
+
+async fn fetch(n: Int) -> Result[Wallet, String] effects { Async } { Ok(Wallet { n }) }
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(make(1)?.go().await?)
+  println(fetch(2).await?.go().await?)
+  let n = fetch(3)
+    .await?
+    .go()
+    .await?
+  println(-n)
+  Ok(())
+}
+```
+
+```text title="Output"
+1
+2
+-3
+```
+
+- `.await` binds as tightly as `?`. `-f().await` means `-(f().await)`, and `?`, `.field`, `.method()` or `[i]` can follow it. It can also begin a line.
+- Prefix `await` stops before the first `?`. `await fetch(1)?.go()` means `(await fetch(1))?.go()`. To await `go` too, write `fetch(1).await?.go().await?`.
+- One value takes only one form: `await f().await` is `SHK-E002`.
+- `shiki fmt` never converts one form to the other. For nested prefixes that need parentheses, such as `await (await fetch(1)?).go()?`, `shiki lint` reports `SHK-W013` with the postfix form, and `--fix` applies it.
+
 ## Flat Async HTTP Routing & Fallible Middleware (`std.http`)
 
 <!-- shiki-guide async: Compose async functions and HTTP routing with await -->

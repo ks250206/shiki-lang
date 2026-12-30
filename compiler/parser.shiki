@@ -2060,6 +2060,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     "break" => "Break",
     "(" if until(p, a + 1, i - 1, [","]) < i - 1 => "Tuple",
     "-" if i == a + 2 && p.ts[a + 1].kind == Kind.Int => "Lit",
+    "await" if awaits(nodes, "Expression") => MIXED_AWAIT,
     "-" | "!" | "~" | "await" => "Unary " + w,
     "return" => "Return",
     "match" => "Match",
@@ -2080,6 +2081,17 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   }
   nodes = nodes.push(tagged(p, "Primary", a, i, tag))
   suffix(p, a, i, b, min, depth, records, nodes)
+}
+
+// `await e.await` and `(await e).await` (ADR 0469). The checker rejects both.
+const MIXED_AWAIT: String = "Unary mixed await"
+
+// Whether the last expression is an await. A prefix await is a `Primary` and
+// a postfix one an `Expression`.
+fn awaits(nodes: Array[Node], kind: String) -> Bool {
+  let mut i = nodes.len() - 1
+  while i > 0 && (nodes[i].tag == "" || nodes[i].tag == "Group") { i -= 1 }
+  i >= 0 && nodes[i].kind == kind && nodes[i].tag == "Unary await"
 }
 
 fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bool, initial: Array[Node]) -> Parsed {
@@ -2107,7 +2119,7 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       "?" => "Try",
       "(" => "Apply",
       "[" => "Index",
-      "." if p.w[a] == ".=" && p.w[i + 1] == "await" => "Unary await",
+      "." if p.w[i + 1] == "await" => if awaits(nodes, "Primary") { MIXED_AWAIT } else { "Unary await" },
       "." => "Field " + p.w[i + 1],
       _ => "Binary " + op,
     }
@@ -2127,6 +2139,11 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       }
       nodes = nodes.concat(if op == "[" { subscript(p, i + 1, p.close[i], depth) } else { arguments(p, i + 1, p.close[i], depth) })
       i = p.close[i] + 1
+    } else if op == "." && i + 1 < b && p.w[i + 1] == "await" {
+      i += 2
+      if i < b && p.w[i] == "(" {
+        return Parsed { nodes: nodes.push(failure(p, i, "'.await' takes no arguments")), pos: i }
+      }
     } else if op == "." && i + 1 < b {
       i += 2
       if i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" && ["parse", "into", "try_into"].contains(p.w[i - 1]) {
@@ -4307,6 +4324,36 @@ fn precedence() {
   assert tree.nodes[4] == Node { issue: None, kind: "Expression", tag: "Binary +", span_end: 12, start: 7, end: 12 }
 }
 
+// ADR 0469. Each postfix form reads as the prefix form beside it.
+@test
+fn postfix_await_reads_as_prefix() {
+  // The nodes without their positions.
+  let read = fn(text: String) -> Array[String] {
+    ast.expressions(parse_syntax("fn f() {\n" + text + "\n}").unwrap()).iter().map(fn(line: String) { line.split(" ").iter().filter(fn(w: String) { !w.starts_with("0") && w.parse[Int]().is_err() }).collect().join(" ") }).collect()
+  }
+  for (postfix, prefix) in [
+    ("make(1)?.go().await?", "(await (make(1)?.go()))?"),
+    ("fetch(1).await?.go().await?", "(await ((await fetch(1))?.go()))?"),
+    ("-f().await", "-(await f())"),
+    ("!f().await", "!(await f())"),
+    ("f()\n\n  .await\n  .n", "(await f()).n"),
+    ("f().await[0].g()", "(await f())[0].g()"),
+    ("await f()?.g().await", "await ((await f())?.g())"),
+    ("await fetch(1)?.get()", "(await fetch(1))?.get()"),
+    ("x.await\nM.await", "(await x)\n(await M)"),
+    ("a + f().await |> g.await", "await (a + (await f()) |> g)"),
+    ("f(g().await, h(1).await)", "f((await g()), (await h(1)))"),
+  ] {
+    assert read(postfix) == read(prefix)
+  }
+  for text in ["await f().await", "(await f()).await?", "await (f().await)"] {
+    assert read(text).contains("Unary mixed await")
+  }
+  for text in ["await f().await.g()", "f().await.await", "await await f()", "(await f()?).await"] {
+    assert !read(text).contains("Unary mixed await")
+  }
+}
+
 fn index(p: Input, offset: Int) -> Int {
   let mut lo = 0
   let mut hi = p.ts.len() - 1
@@ -4687,6 +4734,10 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
         return Name { text: path, span: span(p, a, dot + 2) }
       }
     }
+  }
+  // `.await` follows a whole operand. It is no member of a path.
+  if i + 1 < b && p.w[i] == "." && p.w[i + 1] == "await" {
+    return n
   }
   if i + 1 < b && p.w[i] == "." && p.aliases.contains(n.text) {
     n = Name { text: n.text + "::" + p.w[i + 1], span: span(p, a, i + 2) }

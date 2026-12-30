@@ -1762,6 +1762,127 @@ fn sleep_statement(checked: infer.Checked, w: Problem) -> Option[Problem] {
   None
 }
 
+// ---- SHK-W013: nested prefix await (`await (await f()?).g()`) -------------
+
+// Whether the `?` at `k` belongs to `??`. Two postfix `?` look the same and
+// get no suggestion.
+fn coalesces(src: lexer.Source, ts: Array[lexer.Token], k: Int) -> Bool {
+  let joins = fn(a: Int) { a >= 0 && a + 1 < ts.len() && lexer.text(src, ts[a]) == "?" && lexer.text(src, ts[a + 1]) == "?" && ts[a].end == ts[a + 1].start }
+  joins(k - 1) || joins(k)
+}
+
+// Whether the bracket at `k` continues the operand before it. A comment may
+// stand between them, but no line break.
+fn attached(src: lexer.Source, ts: Array[lexer.Token], k: Int) -> Bool {
+  ts[k - 1].end == ts[k].start || !lexer.lex(lexer.excerpt(src, ts[k - 1].end, ts[k].start)).tokens.iter().any(fn(t: lexer.Token) { t.kind == lexer.Kind.Newline })
+}
+
+// The end of the postfix chain that continues at `from`, before its first
+// `?` unless `through` passes them.
+fn chain_end(src: lexer.Source, ts: Array[lexer.Token], pairs: Map[Int, Int], from: Int, end: Int, through: Bool) -> Int {
+  let mut k = from
+  while k < end {
+    k = match lexer.text(src, ts[k]) {
+      "." if k + 1 < end => k + 2,
+      "?" if through && !coalesces(src, ts, k) => k + 1,
+      "(" | "[" if attached(src, ts, k) && pairs.contains_key(k) => pairs.get(k).unwrap() + 1,
+      _ => return k,
+    }
+  }
+  k
+}
+
+// The edits that move the await at `at` behind its operand, and the end of
+// the operand. `None` unless the operand begins with a group that only a
+// prefix await needs, such as `(await f()?)` or `(make()?)`.
+fn postfix_await_edits(src: lexer.Source, ts: Array[lexer.Token], pairs: Map[Int, Int], at: Int, end: Int) -> Option[(Array[TextEdit], Int)] {
+  let open = at + 1
+  if open + 1 >= end || lexer.text(src, ts[open]) != "(" || !pairs.contains_key(open) {
+    return None
+  }
+  let close = pairs.get(open).unwrap()
+  let stop = chain_end(src, ts, pairs, close + 1, end, false)
+  let first = open + 1
+  if stop <= close + 2 || close >= end || ts[first].kind != lexer.Kind.Ident {
+    return None
+  }
+  // The erased text may hold only spaces beside the two tokens.
+  if !lexer.excerpt(src, ts[at].end, ts[open].start).trim().is_empty() {
+    return None
+  }
+  let erase = fn(a: Int, b: Int) { TextEdit { span: Loc { file: 0, start: a, end: b }, replacement: "" } }
+  let mut edits = [erase(ts[at].start, ts[open].end)]
+  if lexer.text(src, ts[first]) == "await" {
+    let mut inner = first + 2
+    match postfix_await_edits(src, ts, pairs, first, close) {
+      Some((nested, after)) => {
+        edits = edits.concat(nested)
+        inner = after
+      },
+      None => {
+        if first + 1 >= close || ts[first + 1].kind != lexer.Kind.Ident || !lexer.excerpt(src, ts[first].end, ts[first + 1].start).trim().is_empty() {
+          return None
+        }
+        inner = chain_end(src, ts, pairs, first + 2, close, false)
+        edits = edits.push(erase(ts[first].start, ts[first + 1].start))
+        edits = edits.push(TextEdit { span: Loc { file: 0, start: ts[inner - 1].end, end: ts[inner - 1].end }, replacement: ".await" })
+      },
+    }
+    if chain_end(src, ts, pairs, inner, close, true) != close {
+      return None
+    }
+  } else {
+    let mut tried = false
+    let mut k = first + 1
+    while k < close {
+      if lexer.text(src, ts[k]) == "?" && !coalesces(src, ts, k) { tried = true }
+      k = pairs.get(k).unwrap_or(k) + 1
+    }
+    if !tried || chain_end(src, ts, pairs, first + 1, close, true) != close {
+      return None
+    }
+  }
+  edits = edits.push(erase(ts[close].start, ts[close].end))
+  let tail = ts[stop - 1].end
+  Some((edits.push(TextEdit { span: Loc { file: 0, start: tail, end: tail }, replacement: ".await" }), stop))
+}
+
+fn nested_awaits(src: lexer.Source, ts: Array[lexer.Token]) -> Array[AnalysisDiag] {
+  let mut out: Array[AnalysisDiag] = []
+  let mut pairs: Map[Int, Int] = Map.new()
+  let mut stack: Array[Int] = []
+  for (k, t) in ts.iter().enumerate() {
+    match lexer.text(src, t) {
+      "(" | "[" | "{" => { stack = stack.push(k) },
+      ")" | "]" | "}" if !stack.is_empty() => {
+        pairs = pairs.insert(stack[stack.len() - 1], k)
+        stack = stack[0..<stack.len() - 1]
+      },
+      _ => (),
+    }
+  }
+  let mut k = 0
+  while k < ts.len() {
+    let at = k
+    k += 1
+    if lexer.text(src, ts[at]) != "await" || at > 0 && lexer.text(src, ts[at - 1]) == "." { continue }
+    if let Some((edits, stop)) = postfix_await_edits(src, ts, pairs, at, ts.len()) {
+      let end = ts[stop - 1].end
+      let mut form = ""
+      let mut from = ts[at].start
+      for e in edits {
+        form += lexer.excerpt(src, from, e.span.start) + e.replacement
+        from = e.span.end
+      }
+      let hint = if form.contains("\n") || form.len() > 80 { "put '.await' after each call instead" } else { "write " + form + " instead" }
+      out = out.push(AnalysisDiag { code: "SHK-W013", severity: "warning", message: "nested prefix await needs parentheses; " + hint, span: Some(Loc { file: 0, start: ts[at].start, end }), anchor: None, span_origin: "exact", related: [], fixes: [SuggestedFix { title: "Use postfix '.await'", edits }] })
+      // Skip the group, which these edits already rewrote.
+      k = pairs.get(at + 1).unwrap()
+    }
+  }
+  out
+}
+
 fn collect_lint_warnings(
   sources: Array[(String, String)],
   checked: infer.Checked,
@@ -1852,7 +1973,7 @@ fn collect_lint_warnings(
     }
   }
 
-  let mut out: Array[AnalysisDiag] = []
+  let mut out = nested_awaits(orig_src, orig_code_tokens)
 
   // ---- SHK-W001: unused parameters ----------------------------------------
   for f in source_fns {
@@ -4006,6 +4127,29 @@ fn analysis_emits_stage2_lint_warnings_and_marks_non_exact_spans() {
   let (mapped, origin_kind) = map_loc_exact(synth_mapper, Loc { file: 0, start: SYNTHETIC + 2, end: SYNTHETIC + 5 })
   assert mapped == Some(Loc { file: 0, start: 10, end: 20 })
   assert origin_kind == "synthetic"
+}
+
+@test
+fn nested_prefix_awaits_suggest_the_postfix_form() {
+  let form = fn(text: String) -> Array[String] {
+    let l = lexer.lex(text)
+    nested_awaits(l.source, code_tokens_of(l)).iter().map(fn(d: AnalysisDiag) { d.message.replace("nested prefix await needs parentheses; ", "") }).collect()
+  }
+  assert form("await (make(1)?).go()?") == ["write make(1)?.go().await instead"]
+  assert form("await (await f()?).g()?") == ["write f().await?.g().await instead"]
+  assert form("await (await f()).g()") == ["write f().await.g().await instead"]
+  assert form("await (await (await a.b(1)?).c()?.d).e(x)[0]") == ["write a.b(1).await?.c().await?.d.e(x)[0].await instead"]
+  assert form("await (a()?).b(await (c()?).d())").len() == 2
+  assert form("await (make(\n1)?).go()") == ["put '.await' after each call instead"]
+  assert form("await (make(1)?).go ()?") == ["write make(1)?.go ().await instead"]
+  assert form("await (make(1)?).go /* c */ ()?") == ["write make(1)?.go /* c */ ().await instead"]
+  assert form("await (make(1)?).go /*\n*/ ()?") == ["put '.await' after each call instead"]
+  assert form("await (await f (1)?).all [0] (2)") == ["write f (1).await?.all [0] (2).await instead"]
+  assert form("await (make(1)?).go()\n(2)") == ["write make(1)?.go().await instead"]
+  assert form("await (make(1)?).go() ?? 2") == ["write make(1)?.go().await instead"]
+  for text in ["await (a ?? .Default).go()", "await (a ??.Default).go()", "await (a? ?? .Default).go()", "await (await f() ?? .Default).go()", "await (a ?? (b)).go()", "await f()?.g()", "f().await?.g().await?", "await (f())", "await (a ?? b).g()", "await (x |> f()?).g()", "(await f()?).g()", "await (f()).g()", "await (await f()?)", "\"await (await f()?).g()\"", "x.await (f()?).g()"] {
+    assert form(text).is_empty()
+  }
 }
 
 @test

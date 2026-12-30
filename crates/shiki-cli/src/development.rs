@@ -884,7 +884,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W006" => "Remove the private function that nothing calls, or prefix its name with _.",
         "SHK-W007" => "Remove the code after return, break, continue or panic; it never runs.",
         "SHK-W008" => {
-            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 to SHK-W012) and a reason on the line before the warning."
+            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 to SHK-W013) and a reason on the line before the warning."
         }
         "SHK-W010" => {
             "Use group_by(f) for a map of all elements by key, or sort by the key before group_by_key."
@@ -894,6 +894,9 @@ fn explain(code: &str) -> Option<&'static str> {
         }
         "SHK-W012" => {
             "Task.sleep returns Err at once, without waiting, for more than 10 seconds unless timeout_ms in the policy allows it. Handle the Result with `?` or `match`, or split a long wait."
+        }
+        "SHK-W013" => {
+            "A prefix await stops before the first ?, so a later async call needs parentheses. Write .await after each async call, as in f().await?.g().await?, or run shiki lint --fix."
         }
         "SHK-W009" => {
             "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
@@ -945,7 +948,7 @@ fn warning(lines: &super::Lines<'_>, span: Span, code: &str, message: String) ->
 /// The lint codes a `// shiki-allow` comment may name.
 pub(crate) const LINT_CODES: &[&str] = &[
     "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W009",
-    "SHK-W010", "SHK-W011", "SHK-W012",
+    "SHK-W010", "SHK-W011", "SHK-W012", "SHK-W013",
 ];
 
 /// A `// shiki-allow` comment alone on its line: where it is, and the
@@ -2102,7 +2105,7 @@ fn static_error_code(code: &str) -> &'static str {
 fn lint_code_supports_fix(code: &str) -> bool {
     matches!(
         code,
-        "SHK-W001" | "SHK-W003" | "SHK-W004" | "SHK-W005" | "SHK-W011"
+        "SHK-W001" | "SHK-W003" | "SHK-W004" | "SHK-W005" | "SHK-W011" | "SHK-W013"
     )
 }
 

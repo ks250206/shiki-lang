@@ -287,7 +287,8 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
     }
     pieces = pieces.push(w)
     last_comment = comment
-    p = if t.kind == Kind.FStart || t.kind == Kind.FMiddle { "(" } else { w }
+    // `e.await[0]` spaces like a member, `await [f()]` like a keyword.
+    p = if t.kind == Kind.FStart || t.kind == Kind.FMiddle { "(" } else if w == "await" && before == "." { ")" } else { w }
     breaks = 0
   }
   if pieces.is_empty() {
@@ -374,4 +375,14 @@ fn affine_and_linear_newtype_spacing() {
   let formatted = format_source(src).unwrap()
   assert formatted == "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\naffine newtype Neg = Int where -self > 0 && (self < 0)\n"
   assert format_source(formatted).unwrap() == formatted
+}
+
+// ADR 0469. Both forms of await stay as written.
+@test
+fn await_forms_stay_as_written() {
+  let source = "async fn f() effects { Async } {\nlet a=make( 1 )?.go() . await ?\nlet b=f().await[0]+-g().await\nlet c=await(f())\nlet d=(await f())?\nlet e=f()\n.await?\n.g()\n.await\nmatch f().await{_=>f().await}}"
+  let formatted = format_source(source).unwrap()
+  assert formatted == "async fn f() effects { Async } {\n  let a = make(1)?.go().await?\n  let b = f().await[0] + -g().await\n  let c = await (f())\n  let d = await f()?\n  let e = f()\n    .await?\n    .g()\n    .await\n  match f().await { _ => f().await }\n}\n"
+  assert format_source(formatted).unwrap() == formatted
+  assert format_source("fn f() { g().await() }").is_err()
 }

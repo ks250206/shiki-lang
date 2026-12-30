@@ -5168,6 +5168,9 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     let (st, t) = expect(st, v, Ty.TyBool)?
     return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyBool }))
   }
+  if op == "mixed await" {
+    return Err(fail(st, st.arena[v].span, "SHK-E002", "cannot combine prefix 'await' with postfix '.await'; use either 'await e' or 'e.await'"))
+  }
   if op == "await" {
     if !st.asynchronous {
       return Err(fail(st, e.span, "SHK-E002", "await requires an async fn"))

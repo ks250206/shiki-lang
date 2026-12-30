@@ -112,6 +112,23 @@ fn token_at(ts: Array[lexer.Token], byte: Int) -> Int {
 
 fn significant(t: lexer.Token) -> Bool { t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline }
 
+// Whether the token at `at` awaits the call after it. The `.await` that ends
+// the statement before does not.
+fn prefix_await(l: lexer.Lexed, at: Int) -> Bool {
+  if at < 0 || lexer.text(l.source, l.tokens[at]) != "await" {
+    return false
+  }
+  let mut k = at - 1
+  while k >= 0 && !significant(l.tokens[k]) { k -= 1 }
+  k < 0 || lexer.text(l.source, l.tokens[k]) != "."
+}
+
+fn next_code(ts: Array[lexer.Token], at: Int) -> Int {
+  let mut k = at
+  while k < ts.len() && !significant(ts[k]) { k += 1 }
+  k
+}
+
 // The last pair that closes inside a call and opens after its name. `pairs`
 // are ordered by their end.
 fn call_pair(pairs: Array[(Int, Int)], from: Int, end: Int) -> (Int, Int) {
@@ -271,7 +288,7 @@ fn is_simple_ident(ts: Array[lexer.Token], at: Span) -> Bool {
   idx < ts.len() && ts[idx].kind == lexer.Kind.Ident && ts[idx].start == at.start && ts[idx].end == at.end
 }
 
-fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
+fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Option[Span], prefix: String) -> Input {
   let reorder = reordered(call)
   let pinned = reorder && (call.values.iter().any(fn(v: Span) { assigns(ts, input.source, v) }) || match call.receiver { Some(base) => assigns(ts, input.source, base), None => false })
   let mut before = ""
@@ -304,9 +321,9 @@ fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int
   let mut end = close
   let mut args: Array[String] = []
   if reorder {
-    if awaited >= 0 {
-      at = awaited
-      end = call.site.end
+    if let Some(whole) = awaited {
+      at = whole.start
+      end = whole.end
     }
     if let Some(base) = call.receiver {
       let base_text = render(input, base.start, base.end)
@@ -318,7 +335,7 @@ fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int
         else { callee = prefix + "receiver" + render(input, base.end, open) }
       }
     }
-    if awaited >= 0 { callee = "await " + callee }
+    if awaited != None { callee = "await " + callee }
   } else if let Some(base) = call.receiver {
     // Trait.method(receiver, ...) spells the receiver inside the list.
     if base.start > open { args = args.push(render(input, base.start, base.end)) }
@@ -447,11 +464,17 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     // Group nodes widen the AST span. Keep enclosing parentheses outside
     // the edit, including when the receiver itself is parenthesized.
     let mut start = call.site.start
-    let mut awaited = -1
+    // The await of a reordered call moves into its block, beside the call.
+    let mut awaited: Option[Span] = None
     let first = token_at(l.tokens, start)
     let mut k = first
     while k > 0 && !significant(l.tokens[k - 1]) { k -= 1 }
-    if k > 0 && lexer.text(l.source, l.tokens[k - 1]) == "await" { awaited = l.tokens[k - 1].start }
+    if prefix_await(l, k - 1) { awaited = Some(Span { start: l.tokens[k - 1].start, end: call.site.end }) }
+    let dot = next_code(l.tokens, token_at(l.tokens, call.site.end))
+    if dot < l.tokens.len() && lexer.text(l.source, l.tokens[dot]) == "." {
+      let after = next_code(l.tokens, dot + 1)
+      if after < l.tokens.len() && lexer.text(l.source, l.tokens[after]) == "await" { awaited = Some(Span { start: call.site.start, end: l.tokens[after].end }) }
+    }
     k = first
     while k < l.tokens.len() {
       let t = l.tokens[k]
