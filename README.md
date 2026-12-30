@@ -17,7 +17,7 @@ Shiki is an experimental, statically typed, expression-oriented programming lang
 
 ## Install
 
-[Download **0.14.1** and verify checksums & provenance](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux (`x86_64` / `arm64`, glibc 2.39+), macOS (Apple Silicon), or Windows (`x64`). No Rust toolchain is required for the prebuilt Stage 2 CLI (Native linking needs a C toolchain; WASI needs Wasmtime 51+; JS/WasmGC need Node.js 24.2+).
+[Download **0.14.2** and verify checksums & provenance](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux (`x86_64` / `arm64`, glibc 2.39+), macOS (Apple Silicon), or Windows (`x64`). No Rust toolchain is required for the prebuilt Stage 2 CLI (Native linking needs a C toolchain; WASI needs Wasmtime 51+; JS/WasmGC need Node.js 24.2+).
 
 ~~~sh
 # Linux (x86-64 / arm64) / macOS (Apple Silicon)
@@ -35,9 +35,9 @@ irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 GitHub Actions:
 
 ~~~yaml
-- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.14.1
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.14.2
   with:
-    version: v0.14.1
+    version: v0.14.2
     verify-attestation: 'true'
 ~~~
 
