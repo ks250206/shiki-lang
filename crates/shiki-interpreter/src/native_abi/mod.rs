@@ -14,6 +14,11 @@ use crate::ir::{Adt, IrTy, Shape, TypeParamId, Verified};
 use std::fmt;
 use std::str::FromStr;
 
+pub(crate) fn is_map(p: &crate::ir::Program<crate::ir::core::Function>, ty: &IrTy) -> bool {
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
+}
+
 /// Environment variable accepting a comma-separated list of Native optimization
 /// passes to disable (e.g. `SHIKI_NATIVE_OPT_DISABLE=option-repr,simd`).
 pub const NATIVE_OPT_DISABLE_ENV: &str = "SHIKI_NATIVE_OPT_DISABLE";

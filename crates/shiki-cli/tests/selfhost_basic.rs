@@ -350,7 +350,7 @@ fn compact_map_and_set_keys_do_not_pin_the_source_array() {
     );
 }
 
-fn measure_loop(dir: &Path, name: &str, source: &str) -> (String, (u64, u64, u64)) {
+fn measured_run(dir: &Path, name: &str, source: &str) -> (String, String) {
     fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
     let exe = build(dir, name);
     let out = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
@@ -363,8 +363,14 @@ fn measure_loop(dir: &Path, name: &str, source: &str) -> (String, (u64, u64, u64
         count("release_count="),
         "{counts}"
     );
+    (text(&out.stdout), counts)
+}
+
+fn measure_loop(dir: &Path, name: &str, source: &str) -> (String, (u64, u64, u64)) {
+    let (answer, counts) = measured_run(dir, name, source);
+    let count = |key| native_count(&counts, key);
     (
-        text(&out.stdout),
+        answer,
         (
             count("alloc_count="),
             count("retain_count="),
@@ -569,6 +575,71 @@ fn existing_map_updates_allocate_no_frames_or_objects() {
     let (answer, updates) = measure_loop(dir, "views", keys);
     assert_eq!(answer.trim(), "Some(1000)");
     assert_eq!(updates, initial);
+}
+
+#[test]
+fn existing_map_updates_move_owned_values_and_preserve_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // Each key's payload grows. Count CoW separately from normal capacity
+    // growth, which can allocate even when the update is in place.
+    let owned = r#"struct Row { xs: Array[Int] }
+fn main() effects { Console } {
+  let mut g: Map[Int, Array[Int]] = Map.new()
+  let mut text: Map[Int, String] = Map.new()
+  let mut rows: Map[String, Row] = Map.new()
+  let mut sets: Map[Int, Set[Int]] = Map.new()
+  for i in 0..<LIMIT {
+    let k = i % 4
+    g = g.insert(k, g.get(k).unwrap_or([]).push(i))
+    g = g.update(k, fn(xs) { xs.push(i) })
+    g = g.upsert(k, [i], fn(xs) { xs.push(i) })
+    text = text.insert(k, text.get(k).unwrap_or("") + "x")
+    let key = k.to_string()
+    let row = rows.get(key).unwrap_or(Row { xs: [] })
+    rows = rows.insert(key, Row { xs: row.xs.push(i) })
+    sets = sets.insert(k, sets.get(k).unwrap_or(Set.new()).insert(i))
+  }
+  println((g.get(1).unwrap().len(), text.get(1).unwrap().len(), rows.get("1").unwrap().xs.len(), sets.get(1).unwrap().len()))
+}"#;
+    for n in [16, 2048] {
+        let (out, counts) = measured_run(dir, "owned", &owned.replace("LIMIT", &n.to_string()));
+        let len = n / 4;
+        assert_eq!(out.trim(), format!("({}, {len}, {len}, {len})", 3 * len));
+        for field in ["cow_count=", "cow_bytes="] {
+            assert_eq!(native_count(&counts, field), 0, "{counts}");
+        }
+    }
+
+    // The callee may consume its argument even when the caller still
+    // holds another reference. The runtime must then keep the old entry.
+    let shared = r#"struct Row { xs: Array[Int] }
+fn grow(mut g: Map[String, Array[Int]]) -> Map[String, Array[Int]] {
+  g = g.insert("k", g.get("k").unwrap_or([]).push(2))
+  g
+}
+fn main() effects { Console } {
+  let mut g = Map.new().insert("k", [1])
+  let snap = g
+  g = grow(g)
+  let next = g
+  g = g.update("k", fn(xs) { xs.push(3) })
+  let last = g
+  g = g.upsert("k", [], fn(xs) { xs.push(4) })
+  println((snap.get("k"), next.get("k"), last.get("k"), g.get("k")))
+  g = g.insert("other", g.get("k").unwrap().push(5))
+  assert g.get("k").unwrap() == [1, 2, 3, 4]
+  assert g.get("other").unwrap() == [1, 2, 3, 4, 5]
+  let mut nested = Map.new().insert(0, Map.new().insert(1, Row { xs: [5] }))
+  let saved = nested
+  nested[0][1].xs .= push(6)
+  println((saved.get(0).unwrap().get(1).unwrap().xs, nested.get(0).unwrap().get(1).unwrap().xs))
+}"#;
+    let (out, _) = measured_run(dir, "shared", shared);
+    assert_eq!(
+        out,
+        "(Some([1]), Some([1, 2]), Some([1, 2, 3]), Some([1, 2, 3, 4]))\n([5], [5, 6])\n"
+    );
 }
 
 fn compare_programs(programs: &[(&str, &str)]) {

@@ -77,6 +77,7 @@ impl Probes {
                 call(p, &inst.op),
                 Some((
                     "map_get"
+                        | "tree_get"
                         | "map_get_or"
                         | "map_contains_key"
                         | "map_insert"
@@ -120,6 +121,9 @@ impl Probes {
         }
         let mut outgoing = vec![None; f.blocks.len()];
         let mut aliases = HashMap::new();
+        // After fusion the read is tree_get(m.root, key). Track the
+        // projection separately: m.root and m are not SSA aliases.
+        let mut roots = HashMap::new();
         for &bi in order {
             let block = &f.blocks[bi];
             let incoming = &pred[bi];
@@ -157,6 +161,14 @@ impl Probes {
                     None if let Some(kernel) = byte_key(p, &inst.op, plan.values[&id]) => {
                         read = None;
                         substrings.push((id, kernel));
+                    }
+                    None if let Op::Field(m, field) = inst.op
+                        && field.0 == 0 =>
+                    {
+                        roots.insert(id, resolve(m));
+                    }
+                    Some(("tree_get", &[root, k])) if scratch_free && kernels.contains_key(&id) => {
+                        read = roots.get(&resolve(root)).map(|&m| (m, resolve(k), id));
                     }
                     Some(("map_get", &[m, k])) if scratch_free && kernels.contains_key(&id) => {
                         read = Some((resolve(m), resolve(k), id));
@@ -261,9 +273,9 @@ impl Probes {
                         (Some(("result_unwrap", [_])), 0) => Use::Forward(inst.result.id),
                         (
                             Some((
-                                "map_get" | "map_get_or" | "map_contains_key" | "map_insert"
-                                | "map_put" | "map_update" | "map_upsert" | "map_update_or"
-                                | "map_remove",
+                                "map_get" | "tree_get" | "map_get_or" | "map_contains_key"
+                                | "map_insert" | "map_put" | "map_update" | "map_upsert"
+                                | "map_update_or" | "map_remove",
                                 _,
                             )),
                             1,

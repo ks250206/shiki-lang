@@ -1717,24 +1717,26 @@ fn bounded_print(x: Extra, sig: Int) -> Extra {
   add_helper(x, sig, [], flat([raw_get(0), raw_get(1), raw_get(2), imported(x, "print"), budget, IF, i32c(-2), take, budget, I32_GE_U, IF, over, END, END, END])).0
 }
 
-// Whether the program handles or performs an operation that `wanted` accepts.
-fn performs(p: ir.Program, wanted: fn(ir.Operation) -> Bool) -> Bool {
+// A handler group uses the first operation's effect. Discover console and
+// user handlers together before interning the console's String type.
+fn handlers(p: ir.Program) -> (Bool, Bool) {
+  let mut user = false
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
-        let found = match inst.op {
-          ir.Op.Handle(id, _, _) => wanted(p.operations[id]),
-          ir.Op.Perform(id, _) => wanted(p.operations[id]),
-          ir.Op.HandleGroup(g, _, _) => wanted(p.operations[p.groups[g].first]),
-          _ => false,
+        let id = match inst.op {
+          ir.Op.Handle(id, _, _) | ir.Op.Perform(id, _) => id,
+          ir.Op.HandleGroup(g, _, _) => p.groups[g].first,
+          _ => continue,
         }
-        if found {
-          return true
+        if p.operations[id].item.name.starts_with("$console.") {
+          return (true, true)
         }
+        if p.operations[id].signature.is_some() { user = true }
       }
     }
   }
-  false
+  (false, user)
 }
 
 // Record a helper or a type of the handlers under `name`.
@@ -5783,16 +5785,30 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     all = all.push(Val.I32)
   }
   // A frame that can unwind keeps the budget which its handlers restore.
-  let unwinds = f.blocks.iter().any(fn(block: ir.Block) { block.unwind.is_some() })
+  let mut unwinds = false
+  for block in f.blocks {
+    if block.unwind.is_some() {
+      unwinds = true
+      break
+    }
+  }
   if unwinds { all = all.push(Val.I32) }
   let mut b = Body { p, f, t, x, locals: c.locals, pc, refs, handler: false, out: [], notes: no_notes() }
   let tune = x.tune
+  let internal = in_compute(b) || x.framed.contains(me) || x.silent.contains(me)
+  let mut tails: Array[Option[Array[Int]]] = []
+  let mut has_self_tail = false
+  for block in f.blocks {
+    let tail = if unwinds || lifted(f) || internal { None } else { self_tail(f, me, block) }
+    if tail.is_some() { has_self_tail = true }
+    tails = tails.push(tail)
+  }
   let mut frame_locals = pc
   // A declaration has no blocks.
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
     // Only nested loops have a place before the first pass.
-    let shaped = tune.structured && (unwinds || lifted(f) || in_compute(b) || x.framed.contains(me) || x.silent.contains(me) || !f.blocks.iter().any(fn(block: ir.Block) { self_tail(f, me, block).is_some() }))
+    let shaped = tune.structured && !has_self_tail
     let sizes = wasm_opt.sized(f, g, x.filled)
     let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g, sizes) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new(), late: Map.new() } }
     // These functions already write in place.
@@ -5850,7 +5866,6 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   }
   let table = sink >= 0 && in_compute(b)
   if table { b = put(b, [gget(sink), [0xd1, 0x45], IF, gget(sink), AS_NON_NULL, RETURN, END]) } else if sink >= 0 { b = put(b, [raw_get(0), gset(sink)]) }
-  let internal = in_compute(b) || x.framed.contains(me) || x.silent.contains(me)
   // Check depth at the real callee, including indirect dispatch. The frame
   // must also fit the rest of the engine stack, which would otherwise end
   // the guest without a diagnostic or a cleanup.
@@ -5881,11 +5896,6 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     }
   }
   // A self tail call keeps the engine frame and counts a logical one (ADR 0281).
-  let mut tails: Array[Option[Array[Int]]] = []
-  for block in f.blocks {
-    tails = tails.push(if unwinds || lifted(f) || internal { None } else { self_tail(f, me, block) })
-  }
-  let has_self_tail = tails.iter().any(fn(t: Option[Array[Int]]) { t.is_some() })
   // The WasmGC module records the site of each `tail_jump` for the backtrace.
   // A WASI guest reports no callers, so a local can count the iterations.
   let looping = !internal && (has_self_tail || !b.x.wasi && f.blocks.iter().any(tail_loop))
@@ -6256,8 +6266,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let derivatives = ad.transform(source, if library { [] } else { [main] }).map_err(fn(e: ad.Failure) { unsupported(e.span, e.feature) })?
   let p = link_compute(derivatives.program, wasi || library)?
   let initial = build(p, derivatives.lifts, tune != wasm_opt.raw())?
-  let consoles = performs(p, fn(op: ir.Operation) { op.item.name.starts_with("$console.") })
-  let handles = consoles || performs(p, fn(op: ir.Operation) { op.signature.is_some() })
+  let (consoles, handles) = handlers(p)
   let t = if wasi || consoles { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
   let mut syscalls: Array[String] = if bench.is_empty() { [] } else { ["clock_time_get"] }
   if proxy {
@@ -6267,6 +6276,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     }
     syscalls = [if streaming { "shiki_incoming_stream" } else { "shiki_incoming" }, "shiki_respond"]
   }
+  let mut closing = false
   let mut waits = false
   let mut math = false
   let mut capabilities: Array[String] = []
@@ -6329,6 +6339,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
           }
         }
         if let ir.Op.Intrinsic(name, operands) = inst.op {
+          if !library && !closing && ir.iterator(name).is_some() { closing = true }
           if (name == "dense.formats" || name == "dense.unicode") && !packets.contains(name) { packets = packets.push(name) }
           if ["char.is_whitespace", "char.is_xid_start", "char.is_xid_continue"].contains(name) { math = true }
           if name == "f64.fixed" || name == "f64.text" { take = true }
@@ -6365,7 +6376,6 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let tasks = !library && (waits || shapes.uses_tasks(p))
   if tasks { take = true }
   let timers = !wasi && tasks && shapes.performs(p, fn(name: String) { name == "Task.sleep" })
-  let closing = !library && uses_iterators(p)
   if library && (math || take) {
     return Err(unsupported(entry.item.span, "host text or math import"))
   }
@@ -6611,12 +6621,6 @@ fn runtime_functions(start: Extra, functions: Array[wasm_tasks.Function]) -> Ext
   x
 }
 
-fn uses_iterators(p: ir.Program) -> Bool {
-  p.functions.iter().any(fn(f: ir.Function) { f.blocks.iter().any(fn(b: ir.Block) { b.instructions.iter().any(fn(i: ir.Instruction) {
-    match i.op { ir.Op.Intrinsic(name, _) => ir.iterator(name).is_some(), _ => false }
-  }) }) })
-}
-
 fn iter_runtime(start: Extra, task_globals: Int) -> Extra {
   let mut x = start
   let globals = after_handlers(x) + task_globals
@@ -6814,15 +6818,26 @@ fn assertion_prelude() -> String {
   source
 }
 
-fn calls_host(g: resolve.Globals) -> Bool {
-  g.modules.iter().any(fn(m: resolve.Module) {
-    m.program.arena.iter().any(fn(node: ast.Expr) {
+// Both support modules are selected from the same source arenas.
+fn support_modules(g: resolve.Globals, host_needed: Bool, assertions_needed: Bool) -> (Bool, Bool) {
+  if !host_needed && !assertions_needed {
+    return (false, false)
+  }
+  let mut host = false
+  let mut assertions = false
+  for m in g.modules {
+    for node in m.program.arena {
       match node.kind {
-        ast.Syntax.Expr(ast.ExprKind.Call(n)) => wasi_host.OPERATIONS.contains(n.text),
-        _ => false,
+        ast.Syntax.Expr(ast.ExprKind.Call(n)) if host_needed && wasi_host.OPERATIONS.contains(n.text) => { host = true },
+        ast.Syntax.Stmt(ast.Statement.Assert) if assertions_needed => { assertions = true },
+        _ => {},
       }
-    })
-  })
+      if host == host_needed && assertions == assertions_needed {
+        return (host, assertions)
+      }
+    }
+  }
+  (host, assertions)
 }
 
 // Lowering trusts the calls inside this module, so a program cannot bring it.
@@ -6839,7 +6854,7 @@ fn reserved(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
 // `interfaces`.
 pub fn library_package(c: infer.Checked, interfaces: Array[String], limit: Int, unified: Bool) -> Result[hir.Package, resolve.Problem] {
   reserved(c.g)?
-  if calls_host(c.g) {
+  if support_modules(c.g, true, false).0 {
     return hir.hosted(hir.appended(c, [(wasi_host.PATH, wasi_host.library(limit, unified))])?, interfaces)
   }
   hir.hosted(c, interfaces)
@@ -6850,10 +6865,11 @@ pub fn library_package(c: infer.Checked, interfaces: Array[String], limit: Int, 
 fn portable(c: infer.Checked, wasi: Bool, host: Bool, chosen: features.Features) -> Result[hir.Package, resolve.Problem] {
   reserved(c.g)?
   let mut added: Array[(String, String)] = []
-  if resolve.module_by_path(c.g, "<prelude>").is_none() && c.g.modules.iter().any(fn(m: resolve.Module) { m.program.arena.iter().any(fn(node: ast.Expr) { node.kind == ast.Syntax.Stmt(ast.Statement.Assert) }) }) {
+  let (calls_host, assertions) = support_modules(c.g, host, resolve.module_by_path(c.g, "<prelude>").is_none())
+  if assertions {
     added = added.push((hir.PRELUDE, assertion_prelude()))
   }
-  if host && calls_host(c.g) { added = added.push((wasi_host.PATH, wasi_host.SOURCE)) }
+  if calls_host { added = added.push((wasi_host.PATH, wasi_host.SOURCE)) }
   if added.is_empty() {
     return hir.portable_wasm(c, wasi, chosen)
   }
@@ -6949,7 +6965,10 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
     }
   }
   // Only an async `main` can await the operations of the WASI host.
-  let asynchronous = ["main", "@::main"].iter().any(fn(name: String) { checked.g.functions.get(name).is_some_and(fn(f: resolve.FnSig) { f.asynchronous }) })
+  let mut asynchronous = false
+  for name in ["main", "@::main"] {
+    if let Some(f) = checked.g.functions.get(name) && f.asynchronous { asynchronous = true }
+  }
   let lowered = portable(checked, wasi && asynchronous, wasi && asynchronous, features.wasm()).and_then(fn(pkg: hir.Package) { core_opt.faulty(lower.reachable(hir.Package { preview1, trace_files, ..pkg }, "main"), fault == "main-result") })
   let p = match lowered {
     Ok(p) => origins.program(written.origins, p),
@@ -8041,16 +8060,8 @@ fn inside(p: ir.Program, start: ir.Ty, reason: fn(ir.Ty) -> String) -> String {
     if found != "" {
       return found
     }
-    match t {
-      ir.Ty.Array(item) | ir.Ty.Slice(item) => { todo = todo.push(item) },
-      ir.Ty.Adt(a, args) if !task_handle(p, t) => {
-        let fields = match p.adts[a].shape {
-          ir.Shape.Record(fs) => fs,
-          ir.Shape.Enum(vs) => vs.iter().map(fn(v: ir.Variant) { v.fields }).collect().flatten(),
-        }
-        for f in fields { todo = todo.push(verify.subst(f.ty, args)) }
-      },
-      _ => {},
+    if !task_handle(p, t) {
+      todo = todo.concat(contained(p, t))
     }
   }
   ""

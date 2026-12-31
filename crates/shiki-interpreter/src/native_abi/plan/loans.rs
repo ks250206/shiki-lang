@@ -138,6 +138,11 @@ impl Frame {
                         .or_insert_with(Vec::new)
                         .push(at);
                 }
+                // A through-Map take can invalidate other loans of the
+                // Map. Only the root passed to this very lookup is exempt.
+                if let Some(m) = step.take_map {
+                    invalid.entry(m).or_insert_with(Vec::new).push(at);
+                }
                 for a in &step.args {
                     if let Action::Move(v) = *a {
                         invalid.entry(v).or_insert_with(Vec::new).push(at);
@@ -169,7 +174,9 @@ impl Frame {
                 last.get(&root).is_some_and(|&t| t > stop || t == end + 1 && t == stop)
                     // A borrowed Index replaces its own speculative take.
                     && invalid.get(&root).is_none_or(|ts| ts.iter().all(|&t|
-                        t > stop || Some(t) == start && bp.steps[t].take))
+                        t > stop || Some(t) == start && bp.steps[t].take
+                            || t == stop && bp.steps[t].take_map == Some(root)
+                                && bp.steps[t].operands[0] == d))
             };
             for &d in &bp.inputs {
                 if !check(d, None) {

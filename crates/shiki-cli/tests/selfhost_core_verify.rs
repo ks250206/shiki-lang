@@ -391,6 +391,101 @@ fn programs_match_the_interpreter() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// ADR 0464. Inspect the actual queue output, including the bodies of the
+/// prelude's own calls. The enum's name order differs from its tag order.
+#[test]
+fn collection_wrappers_lower_before_specialization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = r#"@derive(Eq, Hash)
+enum Key { Z, B, A }
+fn map_get(x: Int) -> Int { x + 1 }
+fn mark(n: Int) -> Int effects { Console } { println(n); n }
+fn base(m: Map[Int, Int]) -> Map[Int, Int] effects { Console } { println(0); m }
+fn main() effects { Console } {
+  let empty: Map[Int, Int] = Map.new()
+  let m = base(empty).insert(mark(1), mark(2))
+  println(base(m).get(mark(1)))
+  println(empty.get(1).is_none())
+  println(m.get(1).is_some())
+  println([map_get(9)].is_empty())
+  println(map_get(9))
+  let tree: Map[Key, String] = Map.new()
+  let old = tree.insert(Key.Z, "old").insert(Key.B, "b")
+  let new = old.insert(Key.A, "a").insert(Key.Z, "new")
+  println(old.get(Key.Z))
+  println(new.get(Key.Z))
+  println(new.keys().collect())
+}
+"#;
+    let file = "collections.shiki";
+    fs::write(dir.join(file), source).unwrap();
+    let expected = printed(interpret(dir, file), file);
+    assert_eq!(printed(native(dir, file), file), expected);
+
+    let core = printed(
+        run(compiler(), dir, &["build", file, "--emit", "core-json"]),
+        file,
+    );
+    let request: serde_json::Value = serde_json::from_str(&core).unwrap();
+    let names: BTreeSet<_> = request["core"]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["signature"]["item"]["name"].as_str().unwrap())
+        .collect();
+    for wrapper in [
+        "array_is_empty",
+        "option_is_some",
+        "option_is_none",
+        "map_new",
+        "map_get",
+        "map_put",
+        "nested",
+        "height",
+    ] {
+        assert!(
+            !names.contains(format!("<prelude>::{wrapper}").as_str()),
+            "{names:?}"
+        );
+    }
+    for primitive in ["tree_get", "tree_put", "tree_get_named", "tree_put_named"] {
+        assert!(
+            names.contains(format!("<prelude>::{primitive}").as_str()),
+            "{names:?}"
+        );
+    }
+}
+
+/// The first value too deep to insert still fits in the variable itself.
+/// Exercise both the native map kernel and the portable tree's WgFail path.
+#[test]
+fn map_depth_failure_stays_at_insert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (key, value) in [("Int", "1"), ("Key", "Key.Z")] {
+        let source = format!(
+            r#"@derive(Eq, Hash)
+enum Key {{ Z, A }}
+enum L {{ End, Next(L) }}
+fn main() effects {{ Console }} {{
+  let mut v = L.End
+  for _ in 0..<99999 {{ v = L.Next(v) }}
+  let m: Map[{key}, L] = Map.new()
+  println(m.insert({value}, v).len())
+}}
+"#
+        );
+        let file = "depth.shiki";
+        fs::write(dir.join(file), source).unwrap();
+        let expected = interpret(dir, file);
+        let actual = native(dir, file);
+        assert!(text(&expected.stderr).contains("depth.shiki:8:11: error[SHK-R005]"));
+        assert_eq!(actual.status.code(), Some(1), "{key}");
+        assert_eq!(text(&actual.stderr), text(&expected.stderr), "{key}");
+    }
+}
+
 /// Traps of the new lowerings carry the evaluator's text and place.
 #[test]
 fn traps_match_the_interpreter() {

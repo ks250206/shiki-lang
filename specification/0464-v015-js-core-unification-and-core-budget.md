@@ -341,6 +341,21 @@ source locations and the frozen seed. If the measured total misses the
 target, continue reduction before integrating JS. Keep the existing
 [8,192 hard limit](0265-monomorphization-and-trait-dispatch.md).
 
+### Wave 0 implementation (#1183)
+
+The v0.15.0 Wave 0 gate is **at most 6,600** functions, starting from
+**7,126** in the [integration capture](https://github.com/ks250206/shiki-lang/actions/runs/52913020206).
+The earlier 6,200 goal above used the v0.14.0 inventory.
+
+[Lowering](../compiler/lower.shiki) recognizes resolved prelude declarations
+after argument evaluation and before requesting an instance. Map operations
+use the original key and value types for tree dispatch. The Wasm compute
+map keeps its version cell. Public native Map and Set length queries keep
+the size kernel so reading a count does not sort the hash table. The
+[regressions](../crates/shiki-cli/tests/selfhost_core_verify.rs) check the
+Core inventory, evaluation order, persistent snapshots, key ordering and
+the location of depth failures on both insertion paths.
+
 ## 4. Non-blocking v0.14.0 review follow-ups for v0.15.0
 
 **Status, 2026-12-28 (v0.14.0 Batch 2a).** Six items are resolved and two

@@ -30,32 +30,18 @@ fn has_attr_name(attrs: Array[Attribute], name: String) -> Bool {
   false
 }
 
-fn has_non_pure_attr(attrs: Array[Attribute]) -> Bool {
-  for a in attrs { if a.name.text == "generator" || a.name.text == "ghost" {
-    return true
-  }
-  }
-  false
-}
-
-fn subst_variant_fields(raw: Array[Ty], generics: Array[String], args: Array[Ty]) -> Array[Ty] {
+pub fn subst_variant_fields(raw: Array[Ty], generics: Array[String], args: Array[Ty]) -> Array[Ty] {
   let mut out: Array[Ty] = []
   for f in raw { out = out.push(types.substitute(f, generics, args)) }
   out
 }
 
-fn fields_have_attrs(fields: Array[ast.Field]) -> Bool {
-  for f in fields { if !f.attributes.is_empty() {
-    return true
-  }
-  }
-  false
-}
-
-fn fields_have_flatten(fields: Array[ast.Field]) -> Bool {
-  for f in fields { if derive.serde_flag(f.attributes, "flatten") {
-    return true
-  }
+// Declaration validation must finish before the separate flatten pass.
+pub fn fields_have_attrs(fields: Array[ast.Field], flatten_only: Bool) -> Bool {
+  for f in fields {
+    if !f.attributes.is_empty() && (!flatten_only || derive.serde_flag(f.attributes, "flatten")) {
+      return true
+    }
   }
   false
 }
@@ -122,7 +108,7 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
           let concrete = types.substitute(f.ty, r.generics, args)
           let attrs = record.fields[i].attributes
           let skip = derive.serde_flag(attrs, "skip")
-          if types.has_param(f.ty) && (derive.serde_flag(attrs, "default") || skip && value(attrs, "json", "default") == None) && value(attrs, "serde", "default") == None && !has_default(concrete) {
+          if types.has_param(f.ty) && (derive.serde_flag(attrs, "default") || skip && attr_value(attrs, "json", "default") == None) && attr_value(attrs, "serde", "default") == None && !has_default(concrete) {
             return Some(format("@serde(default) on field '{}': {} does not implement Default", f.name, types.show(concrete)))
           }
           if skip { continue }
@@ -153,7 +139,7 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
         }
       } else {
         let info = g.enums.get(q).unwrap()
-        let tag = option(info.source.attributes, "tag")
+        let tag = attr_option(info.source.attributes, "tag")
         let internal = tag != "" && !derive.serde_flag(info.source.attributes, "content")
         let mut payloads: Array[Array[Ty]] = []
         for variant in info.source.variants {
@@ -200,7 +186,7 @@ pub fn check(g: resolve.Globals, t: Ty, allowed: Array[String], decode: Bool, se
 }
 
 // Attribute values preserve their own spans for signature and default errors.
-fn value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
+pub fn attr_value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
   for a in attrs {
     if a.name.text != kind { continue }
     let xs = a.arguments
@@ -218,7 +204,7 @@ fn value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
   None
 }
 
-fn unquote(s: String) -> String {
+pub fn attr_unquote(s: String) -> String {
   if s.starts_with("\"") {
     let l = lexer.lex(s)
     if let Ok(lexer.Literal.Text(text)) = lexer.decode(l.source, l.tokens[0], false) {
@@ -228,8 +214,8 @@ fn unquote(s: String) -> String {
   s
 }
 
-fn option(attrs: Array[Attribute], key: String) -> String {
-  match value(attrs, "serde", key) { Some(n) => unquote(n.text), None => "" }
+pub fn attr_option(attrs: Array[Attribute], key: String) -> String {
+  match attr_value(attrs, "serde", key) { Some(n) => attr_unquote(n.text), None => "" }
 }
 
 fn bad(file: Int, span: Span, message: String) -> Problem {
@@ -237,21 +223,21 @@ fn bad(file: Int, span: Span, message: String) -> Problem {
 }
 
 fn pure(sig: resolve.FnSig) -> Bool {
-  sig.row.labels.is_empty() && sig.row.tail == None && !sig.asynchronous && !has_non_pure_attr(sig.function.attributes)
+  sig.row.labels.is_empty() && sig.row.tail == None && !sig.asynchronous && !has_attr_name(sig.function.attributes, "generator") && !has_attr_name(sig.function.attributes, "ghost")
 }
 
 fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], Problem] {
   let attrs = r.source.fields[i].attributes
   let f = r.fields[i]
   let file = f.decl.file
-  let prefix = value(attrs, "serde", "with")
-  let mut enc = value(attrs, "serde", "serialize")
-  let mut dec = value(attrs, "serde", "deserialize")
+  let prefix = attr_value(attrs, "serde", "with")
+  let mut enc = attr_value(attrs, "serde", "serialize")
+  let mut dec = attr_value(attrs, "serde", "deserialize")
   if let Some(n) = prefix {
     if enc != None || dec != None {
       return Err(bad(file, n.span, "@serde(with = ...) cannot be combined with serialize or deserialize"))
     }
-    let raw = unquote(n.text)
+    let raw = attr_unquote(n.text)
     let mut base = raw + "_"
     if let Some(dep) = resolve.alias_module(g, r.home, raw) {
       for role in ["encode", "decode"] {
@@ -275,7 +261,7 @@ fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], P
   let mut wire = f.ty
   for role in ["serialize", "deserialize"] {
     let n = if role == "serialize" { enc.unwrap() } else { dec.unwrap() }
-    let name = unquote(n.text)
+    let name = attr_unquote(n.text)
     let resolved = resolve.value_name(g, r.home, name)
     let display = if g.functions.contains_key(resolved) { resolved } else { name }
     let label = "@serde " + role + " function '" + display.replace("::", ".") + "'"
@@ -302,18 +288,18 @@ fn custom(g: resolve.Globals, r: resolve.Record, i: Int) -> Result[Option[Ty], P
   Ok(Some(wire))
 }
 
-fn external(attrs: Array[Attribute], name: String, style: String, kind: String) -> String {
+pub fn attr_external(attrs: Array[Attribute], name: String, style: String, kind: String) -> String {
   if kind == "csv" {
     for a in attrs { if a.name.text == "csv" && !a.arguments.is_empty() {
-      return unquote(a.arguments[0].text)
+      return attr_unquote(a.arguments[0].text)
     }
     }
   }
-  if let Some(v) = value(attrs, kind, "rename") {
-    return unquote(v.text)
+  if let Some(v) = attr_value(attrs, kind, "rename") {
+    return attr_unquote(v.text)
   }
   if derive.serde_flag(attrs, "rename") {
-    return option(attrs, "rename")
+    return attr_option(attrs, "rename")
   }
   if style == "" {
     return name
@@ -368,13 +354,13 @@ fn header(file: Int, attrs: Array[Attribute], variants: Bool) -> Result[Unit, Pr
     if derive.serde_flag(attrs, "deny_unknown_fields") && derive.serde_flag(attrs, "allow_unknown_fields") {
       return Err(bad(file, a.span, "cannot combine @serde(deny_unknown_fields) and @serde(allow_unknown_fields)"))
     }
-    let style = option(attrs, "rename_all")
+    let style = attr_option(attrs, "rename_all")
     if let Some(s) = derive.serde_site(attrs, "rename_all") {
       if !["snake_case", "camelCase", "PascalCase", "kebab-case", "SCREAMING_SNAKE_CASE"].contains(style) {
         return Err(bad(file, s, "unknown @serde(rename_all = \"" + style + "\"); expected one of snake_case, camelCase, PascalCase, kebab-case, SCREAMING_SNAKE_CASE"))
       }
     }
-    let unit = option(attrs, "unit")
+    let unit = attr_option(attrs, "unit")
     if let Some(s) = derive.serde_site(attrs, "unit") {
       if !["string", "external"].contains(unit) {
         return Err(bad(file, s, "unknown @serde(unit = \"" + unit + "\"); expected \"string\" or \"external\""))
@@ -388,7 +374,7 @@ fn header(file: Int, attrs: Array[Attribute], variants: Bool) -> Result[Unit, Pr
       }
     }
     if let Some(s) = tag {
-      if option(attrs, "tag") == "" {
+      if attr_option(attrs, "tag") == "" {
         return Err(bad(file, s, "@serde(tag = ...) must be nonempty"))
       }
       if unit == "string" {
@@ -399,10 +385,10 @@ fn header(file: Int, attrs: Array[Attribute], variants: Bool) -> Result[Unit, Pr
       if tag == None {
         return Err(bad(file, s, "@serde(content = ...) requires @serde(tag = ...)"))
       }
-      if option(attrs, "content") == "" {
+      if attr_option(attrs, "content") == "" {
         return Err(bad(file, s, "@serde(content = ...) must be nonempty"))
       }
-      if option(attrs, "tag") == option(attrs, "content") {
+      if attr_option(attrs, "tag") == attr_option(attrs, "content") {
         return Err(bad(file, s, "@serde(tag) and @serde(content) must differ"))
       }
     }
@@ -451,7 +437,7 @@ fn walk(g: resolve.Globals, q: String, args: Option[Array[Ty]], site: resolve.Lo
         _ => (),
       }
     } else {
-      let k = external(attrs, f.name, option(r.source.attributes, "rename_all"), kind)
+      let k = attr_external(attrs, f.name, attr_option(r.source.attributes, "rename_all"), kind)
       if out.names.contains(k) {
         return Err(resolve.problem("SHK-T011", site, "@serde(flatten) key collision on \"" + k + "\""))
       }
@@ -508,7 +494,7 @@ fn default_value(g: resolve.Globals, home: Int, field: resolve.FieldInfo, t: Ty,
       return default_value(g, home, field, inner, nested, false)
     }
   } else if literal == Ty.TyNever || literal == Ty.TyString && inner != Ty.TyString {
-    let name = unquote(v)
+    let name = attr_unquote(v)
     let label = "@serde(default) function '" + name + "'"
     let sig = match g.functions.get(resolve.value_name(g, home, name)) {
       Some(s) => s,
@@ -535,7 +521,7 @@ fn default_value(g: resolve.Globals, home: Int, field: resolve.FieldInfo, t: Ty,
 fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Bool) -> Result[Unit, Problem] {
   let file = g.modules[r.home].file
   header(file, r.source.attributes, false)?
-  let style = option(r.source.attributes, "rename_all")
+  let style = attr_option(r.source.attributes, "rename_all")
   let mut keys: Set[String] = Set.new()
   for i in 0..<r.fields.len() {
     let f = r.fields[i]
@@ -543,7 +529,7 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
     let t = f.ty
     let converter = derive.serde_flag(attrs, "with") || derive.serde_flag(attrs, "serialize") || derive.serde_flag(attrs, "deserialize")
     let skip = derive.serde_site(attrs, "skip")
-    let alias = derive.serde_flag(attrs, "rename") || value(attrs, "json", "rename") != None || has_attr_name(attrs, "csv")
+    let alias = derive.serde_flag(attrs, "rename") || attr_value(attrs, "json", "rename") != None || has_attr_name(attrs, "csv")
     if let Some(s) = skip {
       for key in ["flatten", "skip_if_none"] {
         if derive.serde_flag(attrs, key) {
@@ -561,7 +547,7 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
       }
     }
     if let Some(s) = derive.serde_site(attrs, "flatten") {
-      if alias || converter || derive.serde_flag(attrs, "skip_if_none") || derive.serde_flag(attrs, "default") || derive.serde_flag(attrs, "unit") || value(attrs, "json", "default") != None {
+      if alias || converter || derive.serde_flag(attrs, "skip_if_none") || derive.serde_flag(attrs, "default") || derive.serde_flag(attrs, "unit") || attr_value(attrs, "json", "default") != None {
         return Err(bad(file, s, "@serde(flatten) cannot be combined with other field serialization options"))
       }
       if !plain(g, t) {
@@ -584,9 +570,9 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
       if expected == "" {
         return Err(bad(file, s, "@serde(unit = ...) requires Quantity[F64, D], Quantity[F32, D], Option[Quantity[T, D]], or Array[Quantity[T, D]], found " + types.show(t)))
       }
-      if let Some(n) = value(attrs, "serde", "unit") {
+      if let Some(n) = attr_value(attrs, "serde", "unit") {
         let site = resolve.at(file, s)
-        let actual = match parser.wire_dimension(unquote(n.text)) {
+        let actual = match parser.wire_dimension(attr_unquote(n.text)) {
           Ok(d) => d,
           Err(msg) => return Err(resolve.problem("SHK-T010", site, "invalid unit " + n.text + ": " + msg)),
         }
@@ -600,7 +586,7 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
     }
     if skip == None {
       for kind in ["serde", "json", "csv"] {
-        let key = external(attrs, f.name, style, kind)
+        let key = attr_external(attrs, f.name, style, kind)
         if key == "" || keys.contains(kind + key) {
           if kind == "serde" && key == "" {
             return Err(bad(file, derive.serde_site(attrs, "rename").unwrap(), "@serde(rename = ...) must be nonempty"))
@@ -611,8 +597,8 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
         keys = keys.insert(kind + key)
       }
     }
-    let json = value(attrs, "json", "default")
-    if let Some(n) = value(attrs, "serde", "default") {
+    let json = attr_value(attrs, "json", "default")
+    if let Some(n) = attr_value(attrs, "serde", "default") {
       default_value(g, r.home, f, t, n, false)?
     } else if !types.has_param(t) && (derive.serde_flag(attrs, "default") || skip != None && json == None) && !has_default(t) {
       if let Some(s) = derive.serde_site(attrs, "default") {
@@ -628,13 +614,13 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
 pub fn declarations(g: resolve.Globals, has_default: fn(Ty) -> Bool) -> Result[Unit, Problem] {
   for md in g.modules {
     for s in md.program.structs {
-      if s.attributes.is_empty() && !fields_have_attrs(s.fields) { continue }
+      if s.attributes.is_empty() && !fields_have_attrs(s.fields, false) { continue }
       record_wire(g, g.records.get(md.prefix + s.name.text).unwrap(), has_default)?
     }
   }
   for md in g.modules {
     for s in md.program.structs {
-      if !fields_have_flatten(s.fields) { continue }
+      if !fields_have_attrs(s.fields, true) { continue }
       for kind in ["serde", "json", "csv"] {
         let keys = walk(g, md.prefix + s.name.text, None, resolve.at(md.file, s.name.span), kind, [], Keys { names: Set.new(), maps: 0 })?
         if keys.maps > 1 {
@@ -646,11 +632,11 @@ pub fn declarations(g: resolve.Globals, has_default: fn(Ty) -> Bool) -> Result[U
   for md in g.modules {
     for e in md.program.enums {
       header(md.file, e.attributes, true)?
-      let tag = option(e.attributes, "tag")
+      let tag = attr_option(e.attributes, "tag")
       let mut seen: Set[String] = Set.new()
       for v in e.variants {
         let name = v.name.text
-        let key = external(v.attributes, name, option(e.attributes, "rename_all"), "serde")
+        let key = attr_external(v.attributes, name, attr_option(e.attributes, "rename_all"), "serde")
         if key == "" {
           return Err(bad(md.file, derive.serde_site(v.attributes, "rename").unwrap(), "@serde(rename = ...) must be nonempty"))
         }
@@ -705,7 +691,7 @@ fn columns(g: resolve.Globals, t: Ty, depth: Int) -> Int {
           Ty.TyInt | Ty.TyBool | Ty.TyF64 | Ty.TyString | Ty.TyChar => (),
           Ty.TyNamed(name, _) if g.enums.contains_key(name) => {
             let e = g.enums.get(name).unwrap().source
-            if option(e.attributes, "unit") != "string" || e.variants.is_empty() || !variants_all_unit(e.variants) {
+            if attr_option(e.attributes, "unit") != "string" || e.variants.is_empty() || !variants_all_unit(e.variants) {
               return -1
             }
           },
@@ -789,21 +775,9 @@ pub struct CustomInfo {
   pub dec_result: Bool,
 }
 
-pub fn attr_value(attrs: Array[Attribute], kind: String, key: String) -> Option[Name] {
-  value(attrs, kind, key)
-}
-
-pub fn attr_unquote(s: String) -> String { unquote(s) }
-
-pub fn attr_option(attrs: Array[Attribute], key: String) -> String { option(attrs, key) }
-
-pub fn attr_external(attrs: Array[Attribute], name: String, style: String, kind: String) -> String {
-  external(attrs, name, style, kind)
-}
-
 pub fn unit_spec(attrs: Array[Attribute]) -> Option[(String, F64, F64)] {
-  let n = value(attrs, "serde", "unit")?
-  match parser.wire_unit_spec(unquote(n.text)) {
+  let n = attr_value(attrs, "serde", "unit")?
+  match parser.wire_unit_spec(attr_unquote(n.text)) {
     Ok(spec) => Some(spec),
     Err(_) => None,
   }
@@ -813,11 +787,11 @@ pub fn unit_spec(attrs: Array[Attribute]) -> Option[(String, F64, F64)] {
 // together with the wire type and whether each function returns Result[_, String].
 pub fn custom_info(g: resolve.Globals, r: resolve.Record, i: Int) -> Option[CustomInfo] {
   let attrs = r.source.fields[i].attributes
-  let prefix = value(attrs, "serde", "with")
-  let mut enc = value(attrs, "serde", "serialize")
-  let mut dec = value(attrs, "serde", "deserialize")
+  let prefix = attr_value(attrs, "serde", "with")
+  let mut enc = attr_value(attrs, "serde", "serialize")
+  let mut dec = attr_value(attrs, "serde", "deserialize")
   if let Some(n) = prefix {
-    let raw = unquote(n.text)
+    let raw = attr_unquote(n.text)
     let mut base = raw + "_"
     if resolve.alias_module(g, r.home, raw).is_some() {
       base = raw + "."
@@ -827,8 +801,8 @@ pub fn custom_info(g: resolve.Globals, r: resolve.Record, i: Int) -> Option[Cust
   }
   let enc_n = enc?
   let dec_n = dec?
-  let enc_raw = unquote(enc_n.text)
-  let dec_raw = unquote(dec_n.text)
+  let enc_raw = attr_unquote(enc_n.text)
+  let dec_raw = attr_unquote(dec_n.text)
   let enc_res = resolve.value_name(g, r.home, enc_raw.replace(".", "::"))
   let dec_res = resolve.value_name(g, r.home, dec_raw.replace(".", "::"))
   let enc_sig = g.functions.get(enc_res)?
@@ -850,7 +824,7 @@ pub fn flat_keys(g: resolve.Globals, q: String, args: Array[Ty], kind: String) -
   let mut out: Array[String] = []
   let mut has_map = false
   let r = match g.records.get(q) { Some(rec) => rec, None => return (out, false) }
-  let style = option(r.source.attributes, "rename_all")
+  let style = attr_option(r.source.attributes, "rename_all")
   for i in 0..<r.fields.len() {
     let f = r.fields[i]
     let attrs = r.source.fields[i].attributes
@@ -867,7 +841,7 @@ pub fn flat_keys(g: resolve.Globals, q: String, args: Array[Ty], kind: String) -
         _ => (),
       }
     } else {
-      out = out.push(external(attrs, f.name, style, kind))
+      out = out.push(attr_external(attrs, f.name, style, kind))
     }
   }
   (out, has_map)

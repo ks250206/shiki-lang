@@ -1781,11 +1781,6 @@ const MAP_GET_NICHE: i64 = 33 + THROUGH_MAP;
 const MAP_CONTAINS: i64 = 35 + THROUGH_MAP;
 const MAP_GET_OR: i64 = 36 + THROUGH_MAP;
 
-fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
-    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
-        "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
-}
-
 // Stage 2 selects tree_*_named for keys whose canonical order differs
 // from the native table's order (including unsigned keys). Only replace
 // a wrapper when its actual specialization calls the ordinary primitive.
@@ -1904,22 +1899,30 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
             _ => return None,
         });
     }
-    if is_map(p, root) {
-        let ordinary_get =
-            || prelude_call(p, callee, "map_get").is_some_and(|get| primitive(get, "tree_get"));
+    if abi::is_map(p, root) {
+        // ADR 0464: the wrapper may already be fused. In either form
+        // require the ordinary primitive, never tree_get_named/tree_put_named.
+        let ordinary = |wrapper, tree| {
+            primitive(callee, tree)
+                || prelude_call(p, callee, wrapper).is_some_and(|f| primitive(f, tree))
+        };
         return Some(match (name, args.len()) {
             ("map_get", 2) if primitive(callee, "tree_get") => get()? + THROUGH_MAP,
             ("map_put", 3) if *root == sig.result && primitive(callee, "tree_put") => 5,
-            ("map_contains_key", 2) if sig.result == IrTy::Bool && ordinary_get() => MAP_CONTAINS,
-            ("map_get_or", 3) if args[2].ty == sig.result && ordinary_get() => MAP_GET_OR,
+            ("map_contains_key", 2)
+                if sig.result == IrTy::Bool && ordinary("map_get", "tree_get") =>
+            {
+                MAP_CONTAINS
+            }
+            ("map_get_or", 3) if args[2].ty == sig.result && ordinary("map_get", "tree_get") => {
+                MAP_GET_OR
+            }
             ("map_insert", 3)
                 if matches!(&sig.result, IrTy::Adt(id, args)
                 if matches!(p.adts[id.0].item.name.as_str(), "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr")
                     && matches!(args.as_slice(), [ty] if ty == root)) =>
             {
-                let put = prelude_call(p, callee, "map_put")?;
-                prelude_call(p, put, "tree_put")?;
-                7
+                ordinary("map_put", "tree_put").then_some(7)?
             }
             ("map_remove", 2) if *root == sig.result && primitive(callee, "tree_remove") => 8,
             _ => return None,
@@ -2312,7 +2315,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             Some(5 | 7 | 8 | 9) => k == 1,
             // Boxed / inline / niche get, contains_key and get_or. A
             // default or an inserted value must retain its own reference.
-            Some(70 | 96 | MAP_GET_NICHE | MAP_CONTAINS | MAP_GET_OR) => k < 2,
+            Some(6 | 32 | 33 | 70 | 96 | MAP_GET_NICHE | MAP_CONTAINS | MAP_GET_OR) => k < 2,
             _ => false,
         },
     );
@@ -3236,7 +3239,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .skip(usize::from(matches!(target, Callee::Dyn { .. })));
                 // Evidence pins the clause until action 2 restores the scope.
                 // As with dyn dispatch, a framed callee still has to opt in.
-                let moves: Vec<u8> = if scope.is_some() {
+                let mut moves: Vec<u8> = if scope.is_some() {
                     // The caller keeps every perform operand alive across
                     // the call. Escaping parameters still retain on entry.
                     vec![2; args.len()]
@@ -3263,6 +3266,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         .collect()
                 };
                 let kernel = kernels.get(&d.id).map(|&op| {
+                    let mut op = op;
+                    // The loan pins the original Map slot here. Use the existing
+                    // through-Map kernel so sole() checks that owner. Keep the
+                    // projected root as a cleanup-only operand with its original
+                    // transfer, including on failure.
+                    if let Some(m) = step.take_map
+                        && matches!(op, 6 | 33)
+                        && s.loans.contains(&args[0])
+                        && layout.is_none()
+                    {
+                        args.push(args[0]);
+                        moves.push(moves[0]);
+                        args[0] = m;
+                        moves[0] = 0;
+                        op += THROUGH_MAP;
+                    }
                     // Low byte is the kernel. Above it, a one-based
                     // scratch index for a statically paired get/edit.
                     if probes.paired.contains(&d.id) {

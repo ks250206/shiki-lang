@@ -457,7 +457,7 @@ impl Known {
                 } => {
                     let callee = &p.functions[id.0];
                     let item = callee.prelude_item().map(|(_, name)| name);
-                    if item == Some("map_get") {
+                    if matches!(item, Some("map_get" | "tree_get")) {
                         self.map_gets.insert(i.result.id);
                     }
                     if item == Some("string_substring")
@@ -470,7 +470,8 @@ impl Known {
                         )
                     {
                         self.text_keys.insert(i.result.id);
-                    } else if item.is_some_and(|name| name.starts_with("map_"))
+                    } else if item
+                        .is_some_and(|name| name.starts_with("map_") || name == "tree_get")
                         && callee
                             .signature
                             .params
