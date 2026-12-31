@@ -197,13 +197,21 @@ pub fn native_parse(text: String) -> Result[Value, String] {
   Ok(v)
 }
 
-pub fn native_quote(text: String) -> String {
-  for (_, c) in text.char_byte_indices() {
-    if c.to_int() < 32 || c == '"' || c == '\\' {
-      return quote_escaped(octets.Bytes.from_utf8(text))
-    }
+// Use the provider's type so a user declaration named ByteBuf cannot
+// change how a generated Wasm or Core JS encoder resolves its accumulator.
+pub type JsonBuffer = octets.ByteBuf
+fn j_buffer() -> JsonBuffer { octets.ByteBuf.new() }
+
+pub fn native_quote(text: String) -> String { j_append_quote("", text) }
+
+fn j_append_quote(out: String, text: String) -> String {
+  // The reader stops on precisely the bytes that need escaping. A byte
+  // scan also avoids retaining a character iterator for every scalar.
+  let len = text.byte_len()
+  if plain_run(text, 0, len) < len {
+    return out + quote_escaped(octets.Bytes.from_utf8(text))
   }
-  "\"" + text + "\""
+  out + "\"" + text + "\""
 }
 
 // Every range of a String counts characters from its start. A text with many
@@ -230,7 +238,16 @@ fn quote_escaped(bytes: octets.Bytes) -> String {
   out.push(34).unwrap().to_bytes().to_utf8().unwrap()
 }
 
-fn native_encode(s: String) -> Result[String, String] { Ok(native_quote(s)) }
+// Dynamic values need a standalone string. Quote it directly without
+// threading an empty prefix through the generated writer.
+fn native_encode(s: String) -> Result[String, String] {
+  for (_, c) in s.char_byte_indices() {
+    if c.to_int() < 32 || c == '"' || c == '\\' {
+      return Ok(quote_escaped(octets.Bytes.from_utf8(s)))
+    }
+  }
+  Ok("\"" + s + "\"")
+}
 
 pub fn native_float(x: F64) -> Result[String, String] {
   if !x.is_finite() {
@@ -1305,20 +1322,8 @@ fn j_unknown(kind: String, key: String) -> String {
 fn j_prefix(e: (Int, Int, String), key: String) -> (Int, Int, String) { (e.0, e.1, key + ": " + e.2) }
 fn j_err(e: (Int, Int, String)) -> String { "JSON byte " + e.0.to_string() + ": " + e.2 }
 
-fn j_render_entries(entries: Array[(String, String)], declared: Bool) -> Result[String, String] {
-  let ordered = if declared { entries } else { entries.sort_by_key(fn(e: (String, String)) { e.0 }) }
-  let mut parts: Array[String] = []
-  let mut total = 2
-  for (i, pair) in ordered.iter().enumerate() {
-    let qk = native_quote(pair.0)
-    total += qk.byte_len() + 1 + pair.1.byte_len() + (if i > 0 { 1 } else { 0 })
-    if total > 16777216 {
-      return Err("output exceeds 16 MiB")
-    }
-    parts = parts.push(qk + ":" + pair.1)
-  }
-  Ok("{" + parts.join(",") + "}")
-}
+// Spans are recorded only at boundaries between complete JSON members.
+fn j_entry(text: String, start: Int, end: Int) -> String { raw_text(text, start, end) }
 
 pub fn native_pretty_json(compact: String) -> Result[String, String] {
   let bytes = octets.Bytes.from_utf8(compact)

@@ -218,6 +218,56 @@ assert.deepEqual(await result, {tag: "Ok", value: undefined});
 "#;
 
 #[test]
+fn typed_json_does_not_rescan_the_output_prefix() {
+    if stage2().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // A Codec-bound method requires Stage 2 specialization on Core JS.
+    fs::write(
+        dir.join("main.shiki"),
+        r#"struct Writer {}
+impl Writer {
+  fn encode[T: Codec](self: Self, value: T) -> String { Json.encode_declared(value).unwrap() }
+}
+struct Position { y: Int, x: Int }
+struct Coordinate { name: String, @serde(flatten) pos: Position }
+fn main() effects { Console } {
+  let row = Coordinate { name: "雪", pos: Position { y: 34, x: 12 } }
+  let mut rows: Array[Coordinate] = []
+  for _ in 0..<1000 { rows = rows.push(row) }
+  let text = Writer {}.encode(rows)
+  println(text)
+  println(text.byte_len())
+  println(Json.encode(rows).unwrap())
+}"#,
+    )
+    .unwrap();
+    build(dir, Stage2, false, None);
+    // Count UTF-16 units presented to the UTF-8 length helper. The final
+    // byte_len call also checks that the counter is live.
+    let path = dir.join("out.mjs");
+    let js = fs::read_to_string(&path).unwrap().replace(
+        "function textSize(s) {",
+        "export let scanned = 0; function textSize(s) { scanned += s.length;",
+    );
+    fs::write(path, js).unwrap();
+    let array = |row: &str| format!("[{}]", vec![row; 1000].join(","));
+    let declared = array(r#"{"name":"雪","y":34,"x":12}"#);
+    let sorted = array(r#"{"name":"雪","x":12,"y":34}"#);
+    check_import(
+        dir,
+        "./out.mjs",
+        &format!(
+            "m.main(); const units = {}; assert.ok(m.scanned >= units && m.scanned < 10 * units, m.scanned);",
+            declared.encode_utf16().count()
+        ),
+        &format!("{declared}\n{}\n{sorted}\n", declared.len()),
+    );
+}
+
+#[test]
 fn values_places_and_closures() {
     parity(
         "places",
