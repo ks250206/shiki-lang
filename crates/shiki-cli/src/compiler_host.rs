@@ -1388,11 +1388,19 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
-            let check = validate_policy_for_target(target, path);
+            // JS reports policy load errors at the program's default span.
+            let js_entry = args.get(5).filter(|_| target == "js" && json != "true");
+            let check = if js_entry.is_some() {
+                crate::library_sql::load(path).map(drop)
+            } else {
+                validate_policy_for_target(target, path)
+            };
             let mut result = status(check.is_ok());
             if let Err(e) = check {
                 result[2] = if json == "true" {
                     diagnostic("SHK-I005", &e, path, "", 0, 0)
+                } else if let Some(entry) = js_entry {
+                    format!("{entry}:1:1: error[SHK-I005]: {e}")
                 } else {
                     format!("SHK-I005 {e}")
                 } + "\n";
@@ -2885,6 +2893,8 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
 pub mod compute;
 #[path = "backend/wasmgc/portable.rs"]
 mod portable;
+#[path = "backend/javascript/tzdata.rs"]
+mod tzdata;
 pub use portable::portable_host;
 #[path = "backend/wasmgc/sites.rs"]
 pub mod sites;

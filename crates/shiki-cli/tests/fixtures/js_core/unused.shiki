@@ -1,0 +1,6 @@
+import std.exact
+import std.hash
+fn unused() -> String { exact.bigint("24").unwrap().format() }
+fn digest() -> String { hash.sha256([12]).unwrap() }
+fn never(x: F64) -> Result[F64, String] { x.second_derivative(fn(t: F64) { t * t * t }) }
+fn main() effects { Console } { println("digestOp and differentiate") }

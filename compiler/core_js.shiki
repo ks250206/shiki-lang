@@ -29,7 +29,7 @@ import ast
 import sourcemap
 
 // `core_trace.mjs`, shared by every frame.
-const TRACE: String = "function $trap(error, parent, name) {\n  const e = overflow(error);\n  if (e?.span && !e?.frames) {\n    e.frames = [[name, e.span.split(\":\").map(Number)]];\n    for (let c = parent; c.depth; c = c.parent)\n      e.frames.push([c.name, c.call.split(\":\").map(Number)]);\n  }\n  return e;\n}"
+const TRACE: String = "function $trap(error, parent, name) {\n  const e = overflow(error);\n  if (e?.span && !e?.frames) {\n    e.frames = [[name, e.span.split(\":\").map(Number)]];\n    for (let c = parent; c.depth; c = c.parent)\n      if (c.call != null) e.frames.push([c.name, c.call.split(\":\").map(Number)]);\n  }\n  return e;\n}"
 
 // Synchronous user effect handler stack (ADR 0280, Issue #734).
 // Mirrors the WasmGC / Core VM active-flag linked list, stored per execution
@@ -73,6 +73,7 @@ pub struct Module {
   pub exports: Array[String],
   pub main: Option[String],
   async_main: Bool,
+  host: Bool,
   views: Option[Views],
   // The path and the type of each record and enum that has a view.
   bound: Array[(String, types.Ty)],
@@ -100,7 +101,7 @@ struct Views {
 }
 
 fn blank() -> Module {
-  Module { code: "", positions: [], exports: [], main: None, async_main: false, views: None, bound: [] }
+  Module { code: "", positions: [], exports: [], main: None, async_main: false, host: false, views: None, bound: [] }
 }
 
 fn line(m: Module, span: ir.Span, text: String) -> Module {
@@ -213,6 +214,7 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
         }
         let bad = match i.op {
           ir.Op.Handle(id, _, _) => p.operations[id].signature.is_none(),
+          ir.Op.Intrinsic(name, _) if name.starts_with("js.") || name.starts_with("Random.") || name.starts_with("ad.") || name.starts_with("Ai.") => false,
           ir.Op.Intrinsic(name, _) if FLOAT_ARITHMETIC.contains(name) || ["f64.round", "f64.sqrt", "f64.is_nan", "f64.neg"].contains(name) => false,
           ir.Op.Intrinsic(name, _) if scalars && (float_helper(name) != "" || ["f64.is_infinite", "int.to_f64", "char.is_whitespace", "str.upper", "str.lower", "f64.parse", "f64.parses"].contains(name)) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
@@ -264,6 +266,8 @@ fn foreign_provider(p: ir.Program) -> Option[Unsupported] {
 }
 
 struct Emitter {
+  tracked: Bool,
+  waiting: Set[Int],
   webgpu: Bool,
   p: ir.Program,
   f: ir.Function,
@@ -446,7 +450,7 @@ fn column_ops(p: ir.Program, f: ir.Function, ts: Map[Int, ir.Ty]) -> Set[Int] {
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool], transfers: Map[Int, Int]) -> Emitter {
   let ts = value_types(f)
   let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
-  let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), chains: [], texts: if !webgpu && tuning.scalars { wasm_opt.part_texts(f) } else { Map.new() }, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { tracked: false, waiting: Set.new(), slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), chains: [], texts: if !webgpu && tuning.scalars { wasm_opt.part_texts(f) } else { Map.new() }, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
@@ -780,6 +784,25 @@ fn float_helper(name: String) -> String {
   }
 }
 
+// Keep adapter selection on the closed Core call. A provider without a JS
+// implementation must fail here, before any program is published.
+fn adapter(name: String) -> String {
+  match name.split(".")[0] {
+    "Bytes" if ["Bytes.normalize", "Bytes.is_normalized"].contains(name) => "normalizeText",
+    "Bytes" => if name.starts_with("Bytes.f32_") || name.starts_with("Bytes.f64_") { "floatBytes" } else { "byteMethod" },
+    "Calendar" => "calendarOp",
+    "Regex" => "regexOp",
+    "Digest" | "Hash" | "Uuid" => "digestOp",
+    "Compress" if !name.starts_with("Compress.zstd") => "compressOp",
+    "Crypto" => "cryptoOp",
+    "Random" => "randomOp",
+    "BigInt" | "BigFloat" | "Decimal" | "Rational" | "Interval" => "exactOp",
+    "Linear" => if name.starts_with("Linear.sparse_") || name == "Linear.mean_zero_direct" { "sparseOp" } else { "linearOp" },
+    "Ai" if ["Ai.quantize_i8", "Ai.logits", "Ai.logits_i8"].contains(name) => "localInference",
+    _ => "",
+  }
+}
+
 fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let span = i.result.span
   let s = site(span)
@@ -795,6 +818,26 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       let first = e.p.groups[g].first
       "$handleGroup(ctx," + operation(e.p, first) + "," + s + "," + v(e, body) + "," + list(e, clauses.iter().map(fn(c: (Int, Int)) { c.1 }).collect()) + ")"
     },
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("js.") || name.starts_with("Random.") || name.starts_with("Ai.")) => {
+      let op = name.strip_prefix("js.").unwrap_or(name)
+      if op == "Json.parse_value" {
+        return Ok("serdeParseJson(" + list(e, xs) + "," + s + ",'std.serde::')")
+      }
+      if op.starts_with("Compress.zstd_") {
+        return Ok("sharedOp(zstdOp," + quote(op) + ",'y',[" + list(e, xs) + "]," + s + ")")
+      }
+      let helper = adapter(op)
+      if helper == "" {
+        return Err(unsupported(span, op))
+      }
+      let args = if helper == "byteMethod" || helper == "floatBytes" { list(e, xs) } else { "[" + list(e, xs) + "]" }
+      helper + "(" + quote(op) + "," + args + "," + s + ")"
+    },
+    ir.Op.Intrinsic("ad.stop_gradient", xs) if !e.webgpu => "method(ctx," + v(e, xs[0]) + ",'stop_gradient',[],0," + s + ")",
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && name.starts_with("ad.") => {
+      "differentiate(ctx," + v(e, xs[0]) + "," + quote(name.strip_prefix("ad.").unwrap()) + ",[" + list(e, xs[1..<xs.len()]) + "]," + s + ")"
+    },
+    ir.Op.Intrinsic(name, xs) if e.tracked && name.starts_with("f64.") => "numericOp(ctx," + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic(name, xs) if !e.webgpu && FLOAT_ARITHMETIC.contains(name) => {
       let op = match name { "f64.add" => "+", "f64.sub" => "-", "f64.mul" => "*", "f64.div" => "/", _ => "%" }
       "canonF64(" + v(e, xs[0]) + op + v(e, xs[1]) + ")"
@@ -859,12 +902,15 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.CheckedRem(a, b) => binary(e, a, "%", b, s, i.result.id),
     ir.Op.CheckedNeg(a) if e.scalars => "ineg(" + reg(e, a) + "," + s + ")",
     ir.Op.CheckedNeg(a) => "negate(" + v(e, a) + ",-64," + s + ")",
-    ir.Op.Compare(c, a, b) if !e.webgpu && !e.raw && type_of(e, a) == ir.Ty.F64 => reg(e, a) + compare(c) + reg(e, b),
+    ir.Op.Compare(c, a, b) if !e.webgpu && !e.raw && !e.tracked && type_of(e, a) == ir.Ty.F64 => reg(e, a) + compare(c) + reg(e, b),
     ir.Op.Compare(c, a, b) => binary(e, a, compare(c), b, s, i.result.id),
     ir.Op.Not(a) => "!" + v(e, a),
     ir.Op.Call(target, args, _) => {
       if !e.webgpu {
         if let ir.Callee.Direct(id) = target {
+          if e.waiting.contains(id) {
+            return Ok("await $f" + ir.index_text(id) + "(ctx," + list(e, args) + ")")
+          }
           let name = e.p.functions[id].signature.item.name
           if !e.raw {
             // std_write only writes the private, not-yet-published scratch
@@ -882,7 +928,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
               let helper = if name.ends_with("_put") { "intTreePut" } else { "intTreeGet" }
               return Ok(helper + "(" + list(e, args) + "," + s + ")")
             }
-            if name == "<prelude>::array_add_scaled" {
+            if !e.tracked && name == "<prelude>::array_add_scaled" {
               return Ok("coreAxpy(" + list(e, args) + "," + s + ")")
             }
             if name == "std.bytes::hex" || name == "std.bytes::from_hex" {
@@ -926,7 +972,8 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
           v(e, receiver) + ".methods[" + ir.index_text(slot) + "](ctx," + v(e, receiver) + ".value"
         },
       }
-      call + "," + list(e, args) + ")"
+      let prefix = if !e.webgpu && needs_host(e.p, i.op) { "await " } else { "" }
+      prefix + call + "," + list(e, args) + ")"
     },
     ir.Op.Perform(id, args) => {
       let op = e.p.operations[id]
@@ -943,6 +990,10 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
           return Ok("$performGroup(ctx," + operation(e.p, e.p.groups[g].first) + "," + operation(e.p, id) + "," + quote(op.item.name) + "," + s + rest + ")")
         }
         return Ok("$perform(ctx," + operation(e.p, id) + "," + quote(op.item.name) + "," + s + rest + ")")
+      }
+      if !e.webgpu && layout.JS_HOST.contains(op.item.name) {
+        let call = if op.item.name.starts_with("Db.") { "dbTask(" + quote(op.item.name) + ",null," } else { "hostTask(" + quote(op.item.name) + "," }
+        return Ok("await " + call + s + ",ctx," + list(e, args) + ")")
       }
       if !e.webgpu && op.item.name.starts_with("$cell.") {
         let suffix = if e.cell_moves.contains(i.result.id) { "Owned" } else { "" }
@@ -1110,6 +1161,9 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
           _ => {},
         }
       },
+      ir.Op.Intrinsic(name, _) if name.starts_with("ad.") && name != "ad.stop_gradient" => {
+        m = line(m, span, "ctx.call=" + site(span) + ";")
+      },
       ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => {
         m = line(m, span, "ctx.call=" + site(span) + ";")
       },
@@ -1205,7 +1259,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let driver = !e.webgpu && display_name(item.name) == "main" && e.f.blocks.iter().any(fn(b: ir.Block) {
     b.instructions.iter().any(fn(i: ir.Instruction) { match i.op { ir.Op.Perform(k, _) => e.p.operations[k].item.name == "Task.run", _ => false } })
   })
-  let prefix = if !e.cooperative.is_empty() { "async function $a" } else if driver { "async function $f" } else { "function $f" }
+  let prefix = if !e.cooperative.is_empty() { "async function $a" } else if driver || e.waiting.contains(id) { "async function $f" } else { "function $f" }
   let mut params = ",...args"
   if e.scalars {
     params = ""
@@ -1519,7 +1573,7 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
       types.Ty.TyOption(_) => " if (status?.tag === 'None') fail(" + site(span) + ", 'SHK-R011', 'main returned None');",
       _ => "",
     }
-    let call = if f.asynchronous { "await " + id + "(root($host))" } else { id + "(root())" }
+    let call = if f.asynchronous && start.host { "await runHost(await cliHost(), async ctx => " + id + "(ctx), true)" } else if f.asynchronous { "await " + id + "(root($host))" } else { id + "(root())" }
     m = Module { main: Some("const status = " + call + ";" + failure), async_main: f.asynchronous, ..m }
     // A result without a JavaScript view keeps main out of the exports.
     if result.is_err() {
@@ -1747,7 +1801,8 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   let mut code = m.code
   if let Some(main) = m.main {
     let host = if m.async_main { "$host" } else { "" }
-    code += "const $sources = " + sourcemap.table(table) + ";\nconst $shifted = [];\nif (import.meta.main) await asProgram(import.meta.url, async (" + host + ") => { try { " + main + " } catch (e) { reportFailure(e, $sources, $shifted); } });\n"
+    let reads = if m.async_main && m.host { ", true" } else { "" }
+    code += "const $sources = " + sourcemap.table(table) + ";\nconst $shifted = [];\nif (import.meta.main) await asProgram(import.meta.url, async (" + host + ") => { try { " + main + " } catch (e) { reportFailure(e, $sources, $shifted); } }" + reads + ");\n"
   }
   code += "//# sourceMappingURL=" + url_component(file + ".map") + "\n"
   Ok((code, sourcemap.render(table, file, runtime_lines, m.positions)))
@@ -1954,6 +2009,11 @@ fn cooperative(p: ir.Program) -> Set[Int] {
   for (k, f) in p.functions.iter().enumerate() {
     if f.declaration.is_none() && wasm_opt.flow(f).header.contains(true) { ids = ids.insert(k) }
   }
+  callers(p, ids)
+}
+
+fn callers(p: ir.Program, initial: Set[Int]) -> Set[Int] {
+  let mut ids = initial
   let mut before = -1
   while before < ids.len() {
     before = ids.len()
@@ -2036,9 +2096,48 @@ fn cell_moves(p: ir.Program) -> Map[Int, Set[Int]] {
   moves
 }
 
+// Direct callers follow concrete bodies via callers(). An indirect call
+// can reach any host operation in its checked effect row, even when its
+// target is supplied by another function or a trait table.
+fn needs_host(p: ir.Program, op: ir.Op) -> Bool {
+  match op {
+    ir.Op.Perform(k, _) => layout.JS_HOST.contains(p.operations[k].item.name),
+    ir.Op.Call(ir.Callee.Closure(_) | ir.Callee.Dyn(_, _), _, row) => {
+      for k in ir.ascending(row.operations) {
+        if layout.JS_HOST.contains(p.operations[k].item.name) {
+          return true
+        }
+      }
+      false
+    },
+    _ => false,
+  }
+}
+
 fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
   let p = if webgpu || !tuning.scalars { source } else { ir.Program { functions: source.functions.iter().map(fn(f: ir.Function) { wasm_opt.fuse_text(f, false) }).collect(), ..source } }
   let mut m = preamble(p)
+  // A tracked callback can escape through a closure or a trait table. Select
+  // the arithmetic of the whole reachable program before emitting any body.
+  let mut tracked = false
+  let mut waiting: Set[Int] = Set.new()
+  if !webgpu {
+    for (id, f) in p.functions.iter().enumerate() {
+      for b in f.blocks {
+        for i in b.instructions {
+          match i.op {
+            ir.Op.Intrinsic(name, _) if name.starts_with("ad.") && name != "ad.stop_gradient" => { tracked = true },
+            _ if needs_host(p, i.op) => { waiting = waiting.insert(id) },
+            _ => {},
+          }
+        }
+      }
+    }
+    if !waiting.is_empty() {
+      waiting = callers(p, waiting)
+      m = Module { host: true, ..m }
+    }
+  }
   let moves = if webgpu || !tuning.growth { Map.new() } else { cell_moves(p) }
   let mirrors = if webgpu { Set.new() } else { cooperative(p) }
   // Only the built-in array helper can accept a private receiver. The
@@ -2072,7 +2171,7 @@ fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Resul
     if f.declaration.is_some() {
       continue
     }
-    let e = Emitter { slots: slots[id], cell_moves: moves.get(id).unwrap_or(Set.new()), ..emitter(p, f, webgpu, tuning, direct, modes[id], transfers) }
+    let e = Emitter { tracked, waiting, slots: slots[id], cell_moves: moves.get(id).unwrap_or(Set.new()), ..emitter(p, f, webgpu, tuning, direct, modes[id], transfers) }
     m = function(e, m, id)?
     if mirrors.contains(id) {
       m = function(Emitter { cooperative: mirrors, ..e }, m, id)?

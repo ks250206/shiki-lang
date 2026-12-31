@@ -5,7 +5,7 @@ use super::bindings::width;
 use super::*;
 use shiki_interpreter::Ty;
 use shiki_syntax::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
     // A program that differentiates is lowered again with its F64
@@ -189,12 +189,6 @@ fn generate_mode(
         constants: HashMap::new(),
         current_loop: String::new(),
         loop_labels: vec![],
-        inference: false,
-        host: false,
-        bytes: false,
-        random: false,
-        sync: false,
-        runtime: BTreeSet::new(),
         codecs: 0,
         codec_table: None,
         shapes: HashMap::new(),
@@ -273,34 +267,18 @@ fn generate_mode(
             lower.needed.clone(),
             lower.used_methods.clone(),
             lowered.clone(),
-            (
-                lower.inference,
-                lower.host,
-                lower.bytes,
-                lower.random,
-                lower.sync,
-                lower.runtime.clone(),
-            ),
         );
         lower.used_methods.insert(id.clone());
         match settle(&mut lower, program, &defaults, &mut lowered) {
             Ok(()) => {}
             Err(d) if d.code == "SHK-B001" => {
-                let (code, positions, needed, used, done, flags) = saved;
+                let (code, positions, needed, used, done) = saved;
                 lower.module.code.truncate(code);
                 lower.module.positions.truncate(positions);
                 lower.needed = needed;
                 lower.pending.clear();
                 lower.used_methods = used;
                 lowered = done;
-                (
-                    lower.inference,
-                    lower.host,
-                    lower.bytes,
-                    lower.random,
-                    lower.sync,
-                    lower.runtime,
-                ) = flags;
             }
             Err(d) => return Err(d),
         }
@@ -320,157 +298,17 @@ fn generate_mode(
             .code
             .push_str(&format!("registerHooks([{entries}]);\n"));
     }
-    // Append the dependency-free CPU implementation only for callers of
-    // the local model primitives, after all source-mapped statements.
-    let generated = std::mem::take(&mut lower.module.code);
-    if lower.inference {
-        lower.module.code.push_str(include_str!("inference.mjs"));
-    }
-    if lower.random {
-        lower
-            .module
-            .code
-            .push_str(super::strip_esm_export(include_str!("random.mjs")));
-    }
-    if lower.bytes || lower.host {
-        lower
-            .module
-            .code
-            .push_str(super::strip_esm_export(include_str!("bytes.mjs")));
-    }
-    if lower.host {
-        lower.module.code.push_str(include_str!("host.mjs"));
-    }
-    if lower.sync {
-        lower.module.code.push_str(include_str!("sync.mjs"));
-    }
-    // A program whose only conversions are generic (ADR 0204) has the
-    // table of named shapes and no shape of its own.
-    let database = lower.runtime.contains("dbTask");
-    if database {
-        lower.module.code.push_str(include_str!("db.mjs"));
-    }
-    if database || lower.codecs > 0 || lower.codec_table.is_some() {
+    // Only checked type metadata is program-specific. Adapter selection
+    // happens once in js_output, for all emitters.
+    if lower.codecs > 0 {
         let names = (0..lower.codecs)
             .map(|i| format!("$codec{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        if !names.is_empty() {
-            lower.module.code.push_str(&format!("var {names};\n"));
-        }
-        lower.module.code.push_str(
-            lower
-                .codec_table
-                .as_deref()
-                .unwrap_or("function codecNamedShape() {}\n"),
-        );
-        lower.module.code.push_str(include_str!("codec.mjs"));
+        lower.module.library.push_str(&format!("var {names};\n"));
     }
-    // The JSON reader of `wasm-gc` has a name in common with serde.mjs.
-    let safetensors = format!(
-        "const safetensorsOp = (() => {{\n{}{}return safetensorsOp;\n}})();\n",
-        shiki_compiler::compiler_host::inline_esm_helper(include_str!("../wasmgc/json.mjs")),
-        super::strip_esm_export(include_str!("../wasmgc/safetensors.mjs")),
-    );
-    let compress = super::strip_esm_export(include_str!("compress.mjs"));
-    let science = super::strip_esm_export(include_str!("../wasmgc/science.mjs"));
-    let raster = super::strip_esm_export(include_str!("../wasmgc/raster.mjs"));
-    let linalg = super::strip_esm_export(include_str!("linalg.mjs"));
-    // The runtime files of ADR 0178-0180 come with their first caller.
-    let mut added = HashSet::new();
-    for (call, file) in [
-        ("Toml", include_str!("formats.mjs")),
-        ("Yaml", include_str!("formats.mjs")),
-        (
-            "Toml",
-            super::strip_esm_export(include_str!("documents.mjs")),
-        ),
-        (
-            "Yaml",
-            super::strip_esm_export(include_str!("documents.mjs")),
-        ),
-        (
-            "Yaml",
-            super::strip_esm_export(include_str!("yamlread.mjs")),
-        ),
-        (
-            "calendarOp",
-            super::strip_esm_export(include_str!("calendar.mjs")),
-        ),
-        (
-            "regexOp",
-            super::strip_esm_export(include_str!("regex.mjs")),
-        ),
-        ("serdeParseJson", include_str!("serde.mjs")),
-        (
-            "digestOp",
-            super::strip_esm_export(include_str!("digest.mjs")),
-        ),
-        ("tensorFactor", linalg),
-        ("linearOp", linalg),
-        ("sparseOp", linalg),
-        (
-            "sparseOp",
-            super::strip_esm_export(include_str!("sparse.mjs")),
-        ),
-        ("compressOp", compress),
-        ("sharedOp", include_str!("shared.mjs")),
-        ("zstdOp", compress),
-        (
-            "zstdOp",
-            super::strip_esm_export(include_str!("../wasmgc/zstd.mjs")),
-        ),
-        ("scienceOp", compress),
-        ("scienceOp", science),
-        ("hdf5Op", compress),
-        ("hdf5Op", science),
-        (
-            "hdf5Op",
-            super::strip_esm_export(include_str!("../wasmgc/hdf5.mjs")),
-        ),
-        ("parquetOp", compress),
-        ("parquetOp", science),
-        ("parquetOp", include_str!("parquet.mjs")),
-        ("rasterOp", compress),
-        ("rasterOp", raster),
-        ("pixelOp", compress),
-        ("pixelOp", raster),
-        ("pixelOp", include_str!("pixels.mjs")),
-        ("safetensorsOp", &safetensors),
-    ] {
-        if lower.runtime.contains(call) && added.insert(file) {
-            lower.module.code.push_str(file);
-        }
-    }
-    // Zone-aware std.time primitives carry the bundled IANA data, which is
-    // compressed.
-    if lower.runtime.contains("tzdata") {
-        if added.insert(compress) {
-            lower.module.code.push_str(compress);
-        }
-        lower.module.code.push_str(&super::tzdata::module());
-    }
-    // Exact records reach the runtime's operators, so std.exact brings its
-    // arithmetic along whether or not a primitive is called.
-    if lower.runtime.contains("exactOp")
-        || program
-            .structs
-            .iter()
-            .any(|s| s.name.text.starts_with("std::exact::"))
-    {
-        lower
-            .module
-            .code
-            .push_str(super::strip_esm_export(include_str!("exact.mjs")));
-    }
-    // std.crypto on node:crypto (ADR 0187), for the calls that were kept.
-    if lower.runtime.contains("cryptoOp") {
-        lower.module.code.push_str(include_str!("crypto.mjs"));
-    }
-    lower.module.library = std::mem::replace(&mut lower.module.code, generated);
-    // Last: it replaces runtime functions, codec.mjs's included.
-    if lower.autodiff {
-        lower.module.code.push_str(include_str!("autodiff.mjs"));
+    if let Some(table) = lower.codec_table {
+        lower.module.library.push_str(&table);
     }
     Ok((lower.module, lower.differentiates))
 }
@@ -652,16 +490,6 @@ struct Lower<'a> {
     current_loop: String,
     // Source loop labels and the ids of their JavaScript loops (ADR 0099).
     loop_labels: Vec<(String, String)>,
-    inference: bool,
-    host: bool,
-    bytes: bool,
-    random: bool,
-    /// Channels are used (sync.mjs).
-    sync: bool,
-    /// The runtime functions that emitted code calls and that live in files
-    /// of their own. Never search the output for them: a program can hold the
-    /// same text in a string.
-    runtime: BTreeSet<&'static str>,
     /// The number of data shapes of `Json.*` calls, each kept in a module
     /// variable `$codecN` once first used (ADR 0172).
     codecs: usize,
@@ -1269,13 +1097,6 @@ impl Lower<'_> {
                 | "Yaml.decode"
         ) {
             return Ok(None);
-        }
-        // The document formats have a reader and a writer of their own.
-        if let Some(format) = ["Toml", "Yaml"]
-            .into_iter()
-            .find(|f| n.text.split('.').next() == Some(f))
-        {
-            self.runtime.insert(format);
         }
         let checked = self.checked;
         let mut missing = None;
@@ -1984,7 +1805,6 @@ impl Lower<'_> {
         }) {
             return Err(unsupported(span, format!("effect {effect}")));
         }
-        self.host |= bindings::has_host(f);
         self.locals.clear();
         self.defers = has_defer(&f.body);
         // A generator reads its parameters on every traversal, and a task
@@ -2729,7 +2549,6 @@ impl Lower<'_> {
             ));
         }
         if let Some(op) = shiki_interpreter::sync_api::operation(&n.text) {
-            self.sync = true;
             let shape = match op.as_str() {
                 "Watch.new" => {
                     self.message_shape(args.first().and_then(|a| self.checked.type_at(a.span)))
@@ -2768,7 +2587,6 @@ impl Lower<'_> {
                     .checked
                     .codec_javascript(n.span, &mut |_| "undefined".into())
                     .unwrap_or_else(|| "null".into());
-                self.runtime.insert("dbTask");
                 Ok(format!(
                     "dbTask.bind(null, {}, {shape}, {})",
                     quote(&n.text),
@@ -2797,17 +2615,13 @@ impl Lower<'_> {
             | "Cli.is_terminal"
             | "Task.sleep"
             | "Clock.now_millis"
-            | "Clock.monotonic_nanos" => {
-                self.host = true;
-                Ok(format!(
-                    "hostTask.bind(null, {}, {})",
-                    quote(&n.text),
-                    site(n.span)
-                ))
-            }
+            | "Clock.monotonic_nanos" => Ok(format!(
+                "hostTask.bind(null, {}, {})",
+                quote(&n.text),
+                site(n.span)
+            )),
             "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.close"
             | "Channel.select" => {
-                self.sync = true;
                 let payload = args.get(1).and_then(|a| self.checked.type_at(a.span));
                 let shape = match payload {
                     _ if n.text != "Channel.send" => "0".into(),
@@ -2827,7 +2641,6 @@ impl Lower<'_> {
             | "Atomic.store"
             | "Atomic.fetch_add"
             | "Atomic.compare_exchange" => {
-                self.sync = true;
                 let shape = match args.first() {
                     Some(state) if n.text == "Mutex.new" => {
                         let ty = self.checked.type_at(state.span);
@@ -2970,7 +2783,6 @@ impl Lower<'_> {
         };
         let pos = site(e.span);
         if let Some(ops) = shiki_interpreter::host_operations(&n.text) {
-            self.host = true;
             let job = self.job(&args[0])?;
             let mut frames = vec![];
             for (op, handler) in ops.iter().zip(&args[1..]) {
@@ -3016,7 +2828,6 @@ impl Lower<'_> {
             // A task under a permit, or the update of a `Mutex[T]`. The
             // gate and the update are evaluated before the permit is taken.
             "Mutex.with" | "Semaphore.with" => {
-                self.sync = true;
                 let gate = self.expr(&args[0])?;
                 if let Some(Ty::Shared("Mutex", state)) = self.checked.type_at(args[0].span) {
                     let shape = self.message_shape(Some(state));
@@ -3629,7 +3440,6 @@ impl Lower<'_> {
                 )),
                 // Dense factorizations of linear.rs (ADR 0180).
                 "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
-                    self.runtime.insert("tensorFactor");
                     Ok(format!("tensorFactor({v}, {}, {})", quote(op), site(span)))
                 }
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
@@ -4204,7 +4014,6 @@ impl Lower<'_> {
                             }
                         }
                         "Ai.quantize_i8" | "Ai.logits" | "Ai.logits_i8" => {
-                            self.inference = true;
                             format!("localInference({}, [{a}], {pos})", quote(name))
                         }
                         "Bytes.utf8"
@@ -4221,18 +4030,15 @@ impl Lower<'_> {
                         | "Bytes.to_latin1"
                         | "Bytes.to_windows1252"
                         | "Bytes.to_shift_jis" => {
-                            self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }
                         // The host operations of std.text (ADR 0385).
                         "Bytes.normalize" | "Bytes.is_normalized" => {
-                            self.bytes = true;
                             format!("normalizeText({}, [{a}], {pos})", quote(name))
                         }
                         "Bytes.f32_to_be" | "Bytes.f32_to_le" | "Bytes.f32_from_be"
                         | "Bytes.f32_from_le" | "Bytes.f64_to_be" | "Bytes.f64_to_le"
                         | "Bytes.f64_from_be" | "Bytes.f64_from_le" => {
-                            self.bytes = true;
                             format!("floatBytes({}, {a}, {pos})", quote(name))
                         }
                         "Deque.new"
@@ -4246,7 +4052,6 @@ impl Lower<'_> {
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
                         // The reader of std.serde.parse_json (ADR 0221).
                         "Json.parse_value" => {
-                            self.runtime.insert("serdeParseJson");
                             format!("serdeParseJson({a}, {pos})")
                         }
                         // Only lower implemented primitives. New std operations must
@@ -4261,10 +4066,6 @@ impl Lower<'_> {
                         | "Calendar.resolve"
                         | "Calendar.strftime"
                         | "Calendar.strptime" => {
-                            self.runtime.insert("calendarOp");
-                            if !matches!(name, "Calendar.date" | "Calendar.parse") {
-                                self.runtime.insert("tzdata");
-                            }
                             format!("calendarOp({}, [{a}], {pos})", quote(name))
                         }
                         "Regex.capture"
@@ -4283,11 +4084,9 @@ impl Lower<'_> {
                         | "Regex.replace_expand"
                         | "Regex.segments"
                         | "Regex.split" => {
-                            self.runtime.insert("regexOp");
                             format!("regexOp({}, [{a}], {pos})", quote(name))
                         }
                         "SciFormat.parquet_decode" | "SciFormat.parquet_encode" => {
-                            self.runtime.insert("parquetOp");
                             format!("parquetOp({}, [{a}], {pos})", quote(name))
                         }
                         "Linear.solve"
@@ -4304,7 +4103,6 @@ impl Lower<'_> {
                         | "Linear.laplacian"
                         | "Linear.evolve"
                         | "Linear.bicgstab" => {
-                            self.runtime.insert("linearOp");
                             format!("linearOp({}, [{a}], {pos})", quote(name))
                         }
                         "Linear.sparse_ordering"
@@ -4313,7 +4111,6 @@ impl Lower<'_> {
                         | "Linear.sparse_lu"
                         | "Linear.sparse_lu_solve"
                         | "Linear.mean_zero_direct" => {
-                            self.runtime.insert("sparseOp");
                             format!("sparseOp({}, [{a}], {pos})", quote(name))
                         }
                         // The host modules of `wasm-gc` (shared.mjs).
@@ -4351,7 +4148,6 @@ impl Lower<'_> {
                                 (_, op) if op.starts_with("hdf5_") => "hdf5Op",
                                 _ => "scienceOp",
                             };
-                            self.runtime.extend(["sharedOp", run]);
                             format!(
                                 "sharedOp({run}, {}, {}, [{a}], {pos})",
                                 quote(name),
@@ -4379,8 +4175,6 @@ impl Lower<'_> {
                         | "Uuid.bytes"
                         | "Uuid.from_bytes"
                         | "Uuid.v7" => {
-                            self.bytes = true;
-                            self.runtime.insert("digestOp");
                             format!("digestOp({}, [{a}], {pos})", quote(name))
                         }
                         "Compress.deflate_compress"
@@ -4389,7 +4183,6 @@ impl Lower<'_> {
                         | "Compress.gzip_decompress"
                         | "Compress.zlib_compress"
                         | "Compress.zlib_decompress" => {
-                            self.runtime.insert("compressOp");
                             format!("compressOp({}, [{a}], {pos})", quote(name))
                         }
                         // std.crypto (crypto.mjs).
@@ -4409,7 +4202,6 @@ impl Lower<'_> {
                         | "Crypto.hmac_sha512_verify"
                         | "Crypto.password_hash"
                         | "Crypto.password_verify" => {
-                            self.runtime.insert("cryptoOp");
                             format!("cryptoOp({}, [{a}], {pos})", quote(name))
                         }
                         // The std.exact primitives (ADR 0173).
@@ -4460,7 +4252,6 @@ impl Lower<'_> {
                         | "Rational.sub"
                         | "Rational.to_bigfloat"
                         | "Rational.to_decimal" => {
-                            self.runtime.insert("exactOp");
                             format!("exactOp({}, [{a}], {pos})", quote(name))
                         }
                         // Static builtins of ADR 0115.
@@ -4500,7 +4291,6 @@ impl Lower<'_> {
                         | "Random.normal"
                         | "Random.sample_indices"
                         | "Random.uniform" => {
-                            self.random = true;
                             format!("randomOp({}, [{a}], {pos})", quote(name))
                         }
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),

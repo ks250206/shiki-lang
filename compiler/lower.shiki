@@ -1230,7 +1230,7 @@ fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: 
     }
     // Only the text facade implements negation in the portable prelude.
     // Both synchronous and asynchronous WASI have a facade with numbers.
-    if cx.p.table.fixed && has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "canonical") {
+    if (cx.p.table.fixed || cx.p.table.host.javascript) && has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "canonical") {
       let (s, text) = cfg.emit(s, at, Ty.String, Op.Field(value, 0))
       let (s, v) = prelude_apply(cx, s, at, "exact_neg", [types.Ty.TyString], [text], types.Ty.TyString)?
       return emit(cx, s, at, t, Op.Record([(0, v)]))
@@ -7950,6 +7950,12 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let f = cx.p.functions[i]
       let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, [], at)?
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+    }
+  }
+  if cx.p.table.host.javascript && (n.text.contains(".") || n.text.contains("@")) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) {
+    let name = n.text.replace("@", ".")
+    if name == "Json.parse_value" || compute_std.arity(name).is_some() {
+      return emit(cx, s, at, ty, Op.Intrinsic("js." + name, vs))
     }
   }
   if ir.scientific(n.text).is_some() {

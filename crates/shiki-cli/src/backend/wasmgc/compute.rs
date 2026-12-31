@@ -1,9 +1,6 @@
 //! The host module of the compute-only builtins of `wasm-gc` (#643).
 
-#[path = "../javascript/tzdata.rs"]
-mod tzdata;
-
-use super::strip_esm_export;
+use super::{strip_esm_export, tzdata};
 
 /// `compute.mjs` with the modules it runs in place of its imports. The modules
 /// share one scope inside its function, so a program without these builtins

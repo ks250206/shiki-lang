@@ -1,0 +1,12 @@
+struct Row { n: Int }
+fn main() effects { Console } {
+  let text = "{\"n\": 3, \"extra\": false}"
+  let strict: Result[Row, String] = Json.decode(text)
+  let lenient: Result[Row, String] = Json.decode_lenient(text)
+  let json: Result[Row, String] = Json.decode("{")
+  let toml: Result[Row, String] = Toml.decode("n = false")
+  let yaml: Result[Row, String] = Yaml.decode("n: false")
+  let csv: Result[Array[Row], String] = Csv.decode("n\nbad")
+  println((strict, lenient))
+  println((json, toml, yaml, csv))
+}

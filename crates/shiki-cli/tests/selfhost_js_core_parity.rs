@@ -1,4 +1,4 @@
-//! ADR 0464 §2.1. Keep the interpreter, explicit AST emitter and both Core
+//! ADR 0464 §2.1–2. Keep the interpreter, explicit AST emitter and both Core
 //! emitters distinct. A Stage 2 frontend can hand generation back to Rust.
 #![cfg(not(target_family = "wasm"))]
 
@@ -180,10 +180,55 @@ fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>, gaps: [Option<&s
         assert_eq!(actual.stdout, reference.stdout, "{context}");
         assert_eq!(actual.stderr, reference.stderr, "{context}");
         match name {
-            "exports" => {
-                // Rust Core currently retains the unreachable private body.
-                assert_eq!(js.contains("99137n"), emitter == Rust);
-                check_import(dir, "./out.mjs", EXPORTS, "");
+            "exports" | "unused" => {
+                assert!(!js.contains("99137n"));
+                for unused in [
+                    "function differentiate(",
+                    "function dataCodec(",
+                    "function digestOp(",
+                    "function exactOp(",
+                    "function runHost(",
+                    "function randomOp(",
+                    "function calendarOp(",
+                    "function regexOp(",
+                    "function dbTask(",
+                    "function cryptoOp(",
+                    "function serdeParseJson(",
+                    "function localInference(",
+                    "function linearOp(",
+                    "function compressOp(",
+                ] {
+                    assert!(!js.contains(unused), "{emitter:?} retained {unused}");
+                }
+                if name == "exports" {
+                    check_import(dir, "./out.mjs", EXPORTS, "");
+                }
+            }
+            "primitives" => {
+                for used in [
+                    "function serdeParseJson(",
+                    "function localInference(",
+                    "function linearOp(",
+                ] {
+                    assert!(js.contains(used), "{emitter:?} omitted {used}");
+                }
+                assert!(!js.contains("function dataCodec("));
+            }
+            "adapters" => {
+                for used in [
+                    "function digestOp(",
+                    "function exactOp(",
+                    "function randomOp(",
+                    "function regexOp(",
+                    "function calendarOp(",
+                    "function cryptoOp(",
+                    "function compressOp(",
+                ] {
+                    assert!(js.contains(used), "{emitter:?} omitted {used}");
+                }
+                assert!(!js.contains("TZ_DATA_BLOB ="));
+                assert!(!js.contains("function differentiate("));
+                assert!(!js.contains("function dbTask("));
             }
             "boundary" => check_import(dir, "./out.mjs", CONSTRUCTOR, ""),
             "async" => check_import(dir, "./out.mjs", PROMISE, stdout),
@@ -296,31 +341,176 @@ fn traps_and_cleanup() {
 
 #[test]
 fn synchronous_gaps_1195() {
+    parity("traits", "7m\n", None, [None; 2]);
+    parity("generated", "12\n", None, [None; 2]);
+    parity("boundary", "23\n", None, [None; 2]);
+    parity("codec", "{\"Message\":[{\"n\":2}]}\n", None, [None; 2]);
+}
+
+#[test]
+fn enum_collections_and_variant_shapes() {
     parity(
-        "traits",
-        "7m\n",
+        "collections",
+        r#"(true, EnumMap{Z: EnumSet{Z, M}, A: EnumSet{Z, M}, M: EnumSet{Z, M}}, true, [Z, M])
+{"Selected":[{"item":{"keys":["Z","M"]}}]}
+{"Pair":[2,{"keys":["Z","M"]}]}
+"#,
         None,
-        [Some("impl of a foreign trait"), None],
+        [None; 2],
     );
-    parity("generated", "12\n", None, [Some("signature"), None]);
+}
+
+#[test]
+fn strict_lenient_and_document_errors() {
     parity(
-        "boundary",
-        "23\n",
+        "diagnostics",
+        r#"(Err("JSON byte 16: unknown field \"extra\""), Ok(Row { n: 3 }))
+(Err("JSON byte 1: expected '\"'"), Err("n: expected signed 64-bit integer"), Err("n: expected decimal digits"), Err("CSV record 2, n: expected signed 64-bit integer"))
+"#,
         None,
-        [
-            Some("type"),
-            Some("unsupported on the js target: public binding for Port"),
-        ],
+        [None; 2],
     );
+}
+
+#[test]
+fn reachable_standard_adapters() {
     parity(
-        "codec",
-        "{\"Message\":[{\"n\":2}]}\n",
+        "primitives",
+        r#"Some(7)
+Err("unexpected end of JSON input")
+Ok(([4278288767, 1], 1))
+Ok([2])
+"#,
         None,
-        [
-            Some("builtin method"),
-            Some("unsupported on the js target: Core JS operation"),
-        ],
+        [None; 2],
     );
+    parity("unused", "digestOp and differentiate\n", None, [None; 2]);
+    parity(
+        "adapters",
+        r#"Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+Ok([97, 98, 99])
+32
+3
+Ok(true)
+true
+Ok(15241578753238836750495351562536198787501905199875019052100)
+(Ok(3/2), Ok(-1.20))
+"#,
+        None,
+        [None; 2],
+    );
+}
+
+#[test]
+fn synchronous_columns_and_tracked_callbacks() {
+    parity("columns", "([3, 5], [false, true])\n", None, [None; 2]);
+    parity(
+        "autodiff",
+        "Ok([12, 10])\nOk((21, [12, 10]))\nOk([2, 2])\nOk(12)\n",
+        None,
+        [None; 2],
+    );
+}
+
+// These host operations complete one request. Scheduling, generators,
+// scoped handlers, typed CLI and the Rust async emitter remain #1196.
+#[test]
+fn per_invocation_services_and_command_policy() {
+    for emitter in [Legacy, Stage2] {
+        if emitter == Stage2 && stage2().is_none() {
+            continue;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("main.shiki"),
+            include_str!("fixtures/js_core/services.shiki"),
+        )
+        .unwrap();
+        fs::write(dir.join("item"), "old").unwrap();
+        build(dir, emitter, false, None);
+        check_import(
+            dir,
+            "./out.mjs",
+            r#"
+const denied = name => ({tag: "Err", error: "permission denied: " + name});
+const files = {root: process.cwd(), allow: ["read"]};
+process.env.SHIKI_JS_ACCESS = "ok";
+const grants = {environment:["SHIKI_JS_ACCESS"], clock:true, random:true};
+assert.deepEqual(await m.read("item"), denied("Fs.read_text"));
+assert.deepEqual(await m.get("SHIKI_JS_ACCESS"), denied("Env.get"));
+assert.deepEqual(await m.draw(), denied("Random.bytes"));
+assert.deepEqual(await m.now({clock:false}), denied("Clock.now_millis"));
+assert.deepEqual(await m.execute(), denied("Db.execute"));
+assert.equal((await m.get("SHIKI_JS_ACCESS",grants)).value.value,"ok");
+assert.deepEqual(await m.get("PATH",grants),denied("Env.get"));
+assert.equal((await m.draw(grants)).value.length, 2);
+assert((await m.now(grants)).value > 0n);
+if(process.platform === "linux") {
+  assert.equal((await m.read("item",{files})).value,"old");
+  assert.equal((await m.read("../item",{files})).tag,"Err");
+  assert.equal((await m.edit("item",{files})).tag,"Err");
+  assert.equal((await m.read("item",{files})).value,"old");
+  const create = {files:{root:process.cwd(),allow:["create"]}};
+  assert.equal((await m.edit("created",create)).tag,"Ok");
+  assert.equal((await m.read("created",{files})).value,"new");
+  assert.equal((await m.edit("item",create)).tag,"Err");
+} else {
+  await assert.rejects(m.read("item",{files}),/FileSystem requires Node.js on Linux/);
+}
+assert.deepEqual(await m.draw(),denied("Random.bytes"));
+assert.deepEqual(await m.read("item"),denied("Fs.read_text"));
+"#,
+            "",
+        );
+        if cfg!(target_os = "linux") {
+            fs::write(dir.join("policy.json"),r#"{"files":{"root":".","allow":["read"]},"environment":["SHIKI_JS_ACCESS"],"clock":false,"random":true}"#).unwrap();
+            let result = Command::new("node")
+                .current_dir(dir)
+                .env("SHIKI_JS_ACCESS", "ok")
+                .args(["out.mjs", "--policy", "policy.json"])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            assert_eq!(result.stdout,b"Ok(\"old\")\nOk(Some(\"ok\"))\ntrue\nfalse\nErr(\"permission denied: Db.execute\")\nErr(\"permission denied: Db.query\")\n");
+            if emitter == Stage2 {
+                let trace = dir.join("run.jsonl");
+                let command = shiki(dir, Stage2)
+                    .env("SHIKI_JS_ACCESS", "ok")
+                    .env("SHIKI_PIPELINE_TRACE", &trace)
+                    .args([
+                        "run",
+                        "main.shiki",
+                        "--target",
+                        "js",
+                        "--policy",
+                        "policy.json",
+                        "--no-cache",
+                        "--pipeline",
+                        "core",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(command.status.success(), "{command:?}");
+                assert_eq!(command.stdout, result.stdout);
+                assert_eq!(command.stderr, result.stderr);
+                let row: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+                assert_eq!(row["actualRoute"], "core", "{row}");
+                assert_eq!(row["frontend"], "stage2", "{row}");
+                assert!(
+                    !row["events"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e["event"] == "handoff"),
+                    "{row}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -365,5 +555,228 @@ fn roots_and_typescript_package() {
         assert!(types.contains("export { $api1 as \"main\" };"));
         assert_eq!(baseline.get_or_insert_with(|| types.clone()), &types);
         check_import(dir, "./pkg/index.js", EXPORTS, "");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn indirect_host_calls_observe_results_and_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        include_str!("fixtures/js_core/indirect.shiki"),
+    )
+    .unwrap();
+    for (allow, tail) in [
+        (
+            r#"["read","modify","create"]"#,
+            "false\nwrote\nOk(\"new\")\n",
+        ),
+        (
+            r#"["read"]"#,
+            "true\npermission denied: Fs.replace_text\nOk(\"old\")\n",
+        ),
+    ] {
+        fs::write(
+            dir.join("policy.json"),
+            format!(r#"{{"files":{{"root":".","allow":{allow}}}}}"#),
+        )
+        .unwrap();
+        let run = |emitter, target: &str, extra: &[&str]| {
+            fs::write(dir.join("item"), "old").unwrap();
+            let mut cmd = shiki(dir, emitter);
+            if emitter == Stage2 {
+                cmd.env("SHIKI_PIPELINE_TRACE", dir.join("trace.jsonl"));
+            }
+            cmd.args([
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy.json",
+                "--no-cache",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+        };
+        let reference = run(Legacy, "interpreter", &[]);
+        assert!(
+            reference.status.success() && reference.stderr.is_empty(),
+            "{reference:?}"
+        );
+        assert_eq!(
+            reference.stdout,
+            ("Ok(\"old\")\n".repeat(3) + tail).as_bytes()
+        );
+        assert_eq!(run(Legacy, "js", &["--pipeline", "legacy"]), reference);
+        assert_eq!(run(Rust, "js", &[]), reference);
+        if stage2().is_some() {
+            assert_eq!(run(Stage2, "js", &[]), reference);
+            let trace = dir.join("trace.jsonl");
+            let row: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+            assert_eq!(row["actualRoute"], "core", "{row}");
+            assert_eq!(row["frontend"], "stage2", "{row}");
+            assert!(
+                !row["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["event"] == "handoff"),
+                "{row}"
+            );
+            fs::remove_file(trace).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fixed_width_compound_overflow_in_commands_and_bindings() {
+    for (function, call, js) in [
+        (
+            "pub fn add(a: U8, b: U8) -> U8 { let mut v = a\n v += b\n v }",
+            "add(200u8, 100u8)",
+            "m.add(200, 100)",
+        ),
+        (
+            "pub fn double(a: I32) -> I32 { let mut v = a\n v *= 2i32\n v }",
+            "double(2147483647i32)",
+            "m.double(2147483647)",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let source = format!("{function}\nfn main() effects {{ Console }} {{ println({call}) }}\n");
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let run = |emitter, target: &str| {
+            shiki(dir, emitter)
+                .args(["run", "main.shiki", "--target", target, "--format=json"])
+                .output()
+                .unwrap()
+        };
+        let reference = run(Legacy, "interpreter");
+        let diag: Value = serde_json::from_slice(&reference.stderr).unwrap();
+        assert_eq!(diag["code"], "SHK-R001");
+        assert_eq!(run(Rust, "js"), reference);
+        if stage2().is_some() {
+            assert_eq!(run(Stage2, "js"), reference);
+        }
+        build(dir, Rust, false, Some("fixed width arithmetic"));
+        let pkg = shiki(dir, Rust)
+            .args([
+                "build",
+                "main.shiki",
+                "--target",
+                "js",
+                "--bindings",
+                "typescript",
+                "-o",
+                "pkg",
+            ])
+            .output()
+            .unwrap();
+        assert!(pkg.status.success(), "{pkg:?}");
+        check_import(
+            dir,
+            "./pkg/index.js",
+            &format!("assert.throws(() => {js}, {{code:'SHK-R001'}});"),
+            "",
+        );
+    }
+}
+
+#[test]
+fn adapter_callback_traps_keep_the_fault_and_call_site() {
+    for (setup, call, code) in [
+        (
+            "fn loss(p: Array[F64]) -> F64 { p[3] }",
+            "[1.0].grad(loss)",
+            "SHK-R007",
+        ),
+        (
+            "fn loss(p: Array[F64]) -> F64 { p[1 / (p.len() - 1)] }",
+            "[1.0].value_and_grad(loss)",
+            "SHK-R002",
+        ),
+        (
+            "fn loss(p: Array[F64]) -> F64 { p[3] }",
+            "[1.0].hvp(loss, [1.0])",
+            "SHK-R007",
+        ),
+        (
+            "fn loss(x: F64) -> F64 { panic(\"stop\") }",
+            "1.0.second_derivative(loss)",
+            "SHK-R012",
+        ),
+    ] {
+        callback_trap(setup, "", call, code, &[Rust, Stage2]);
+    }
+    // Stage 2 lowers these through the prelude. Rust invokes JS adapters.
+    callback_trap(
+        "",
+        "",
+        "Some(1).map(fn(i: Int) { [1][i] })",
+        "SHK-R007",
+        &[Rust],
+    );
+    callback_trap(
+        "",
+        "let r: Result[Int, String] = Ok(0)",
+        "r.map(fn(i: Int) { 1 / i })",
+        "SHK-R002",
+        &[Rust],
+    );
+    callback_trap(
+        "enum K { A, B }",
+        "",
+        "EnumMap.from_fn(fn(k: K) -> Int { panic(\"stop\") })",
+        "SHK-R012",
+        &[Rust],
+    );
+}
+
+fn callback_trap(setup: &str, local: &str, call: &str, code: &str, emitters: &[Emitter]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source =
+        format!("{setup}\nfn main() effects {{ Console }} {{\n  {local}\n  println({call})\n}}\n");
+    let start = source.find(call).unwrap();
+    let end = start + call.len();
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let reference = shiki(dir, Legacy)
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "interpreter",
+            "--format=json",
+        ])
+        .output()
+        .unwrap();
+    let diag: Value = serde_json::from_slice(&reference.stderr).unwrap();
+    assert_eq!(diag["code"], code, "{call}: {diag}");
+    for &emitter in emitters {
+        if emitter == Stage2 && stage2().is_none() {
+            continue;
+        }
+        build(dir, emitter, false, None);
+        assert_eq!(node(dir, &["out.mjs"]), reference, "{emitter:?}: {call}");
+        // The CLI diagnostic only exposes the innermost frame. Ensure the
+        // adapter's caller also has the authored span, even on the first call.
+        check_import(
+            dir,
+            "./out.mjs",
+            &format!(
+                r#"
+assert.throws(m.main, e => {{
+  assert.equal(e.code, "{code}");
+  assert.deepEqual(e.frames.at(-1), ["main", [0, {start}, {end}]]);
+  return true;
+}});"#
+            ),
+            "",
+        );
     }
 }

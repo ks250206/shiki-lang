@@ -31,7 +31,8 @@ pub use lower::{
 };
 pub(crate) use mono::measure;
 pub use mono::{
-    MAX_INSTANCES, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, lower_reachable, monomorphize, roots,
+    MAX_INSTANCES, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, lower_reachable, lower_reachable_with,
+    monomorphize, roots,
 };
 pub use run::{
     CoreMain, Executable, compile, compile_with_config, has_async_main, prepare_main,

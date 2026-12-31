@@ -41,7 +41,16 @@ pub fn roots(p: &Program<hir::Function>, traits: &hir::Traits) -> Vec<FnId> {
 /// `names`, in that order (e.g. `["main"]`). Functions and instances that
 /// they do not reach are omitted. An unknown name is unsupported.
 pub fn lower_reachable(checked: &Checked<'_>, names: &[&str]) -> Result<Program<core::Function>> {
-    let (hir, traits, deferred) = super::lower::lower_hir(checked, true, Default::default())?;
+    lower_reachable_with(checked, names, Default::default())
+}
+
+/// Lower only selected exports with target-specific checked extensions.
+pub fn lower_reachable_with(
+    checked: &Checked<'_>,
+    names: &[&str],
+    extensions: super::Extensions,
+) -> Result<Program<core::Function>> {
+    let (hir, traits, deferred) = super::lower::lower_hir(checked, true, extensions)?;
     let candidates = roots(&hir, &traits);
     let roots = names
         .iter()
@@ -164,7 +173,7 @@ pub(crate) fn measure(t: &IrTy) -> (usize, usize) {
     ((depth + 1).min(MAX_TYPE_DEPTH + 1), size)
 }
 
-fn closed(t: &IrTy) -> bool {
+pub(super) fn closed(t: &IrTy) -> bool {
     match t {
         IrTy::Param(_) => false,
         IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => ts.iter().all(closed),

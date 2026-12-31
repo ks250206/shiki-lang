@@ -1,7 +1,7 @@
 //! Verified Core to synchronous ESM (ADR 0271).
 use super::*;
 use shiki_interpreter::ir::{
-    self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, seq::Write,
+    self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, intrinsic::Intrinsic, seq::Write,
 };
 use std::collections::HashMap;
 
@@ -15,44 +15,54 @@ pub(super) fn generate(
     let asynchronous = ast
         .functions
         .iter()
-        .chain(ast.impls.iter().flat_map(|i| &i.methods))
-        .find(|f| f.asynchronous)
-        .map(|f| f.name.span)
-        .or_else(|| {
-            ast.traits
-                .iter()
-                .flat_map(|t| &t.methods)
-                .find(|m| m.asynchronous)
-                .map(|m| m.name.span)
-        });
+        .find(|f| f.asynchronous && bindings::public_name(f).is_some())
+        .map(|f| f.name.span);
     if let Some(span) = asynchronous {
         return Err(Unsupported {
             span,
             feature: "async function",
         });
     }
-    let mut program = if ast
+    let roots = ast
         .functions
         .iter()
-        .any(|f| f.name.text == ir::prelude::function("complex_one"))
-    {
-        ir::lower_checked_to_core_with(checked, ir::Extensions::PORTABLE_TESTS)?
+        .filter(|f| {
+            !bindings::generic(f)
+                && (bindings::public_name(f).is_some() || checked.is_invariant_ctor(f))
+        })
+        .map(|f| f.name.text.as_str())
+        .collect::<Vec<_>>();
+    let extensions = ir::Extensions {
+        javascript: true,
+        ..ir::Extensions::PORTABLE_TESTS
+    };
+    // ADR 0298 compares raw bodies in source order, as in core_js.shiki.
+    let mut program = if std::env::var("SHIKI_OPT_DISABLE").as_deref() == Ok("all") {
+        ir::lower_checked_to_core_with(checked, extensions)?
     } else {
-        ir::lower_checked_to_core(checked)?
+        ir::lower_reachable_with(checked, &roots, extensions)?
     };
     // Standalone min/max need the numeric runtime even without a Complex
     // record. Match the same reachable Core operations as the Shiki emitter.
     // The numeric runtime also implements the F64 operations in portable
     // SIMD kernels. Use only the private names installed by normalization.
     let numeric = program.functions.iter().any(|f| {
-        if f.signature.item.name.starts_with(shiki_interpreter::simd::KERNEL_PREFIX) {
+        if f.signature
+            .item
+            .name
+            .starts_with(shiki_interpreter::simd::KERNEL_PREFIX)
+        {
             return true;
         }
-        f.blocks.iter().any(|b| b.instructions.iter().any(|i| {
-            matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
-                || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
-                || matches!(i.op, Op::Intrinsic(op, _) if matches!(op.name(), "f64.min" | "f64.max"))
-        }))
+        f.blocks.iter().any(|b| {
+            b.instructions.iter().any(|i| {
+                matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
+                    || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
+                    || matches!(i.op, Op::Intrinsic(Intrinsic::Js(_), _))
+                    || matches!(i.op, Op::Intrinsic(op, _) if op.scientific()
+                    || matches!(op.name(), "f64.min" | "f64.max" | "value.text"))
+            })
+        })
     });
     if !numeric && !program.adts.iter().any(|a| a.item.name == "@Complex") {
         check_js_subset(&program)?;
@@ -160,6 +170,38 @@ pub(super) fn emit(
 ) -> Result<Fallible<Module>, Unsupported> {
     let p = verified.program();
     let mut m = Module::new();
+    let ops = p
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i.op {
+            Op::Intrinsic(op, _) => Some(op),
+            _ => None,
+        });
+    let tracked = ops
+        .clone()
+        .any(|op| op.name().starts_with("ad.") && op.name() != "ad.stop_gradient");
+    if ops.clone().any(|op| match op {
+        Intrinsic::Js(id) => p.operations[id.0].item.name.starts_with("$js.codec."),
+        _ => false,
+    }) {
+        let mut missing = false;
+        let shapes = checked.codec_named_javascript(&mut |name| reference(p, name, &mut missing));
+        if missing {
+            return Err(Unsupported {
+                span: Span::default(),
+                feature: "named codec callback",
+            });
+        }
+        m.library
+            .push_str("function codecNamedShape(name) {\n  switch (name) {\n");
+        for (name, shape) in shapes {
+            m.library
+                .push_str(&format!("    case {}: return {shape};\n", quote(&name)));
+        }
+        m.library.push_str("  }\n}\n");
+    }
     // A single helper shared by all frames. Preserve the original stack
     // even when a cleanup subsequently calls another function.
     for line in include_str!("core_trace.mjs").lines() {
@@ -203,6 +245,8 @@ pub(super) fn emit(
             .map(|d| (d.id, &d.ty))
             .collect();
         Emitter {
+            checked,
+            tracked,
             p,
             f,
             types,
@@ -258,7 +302,22 @@ pub(super) fn emit(
     }
     Ok(Ok(m))
 }
+fn reference(p: &ir::Program<Function>, name: &str, missing: &mut bool) -> String {
+    p.functions
+        .iter()
+        .position(|f| f.signature.item.name == name)
+        .map_or_else(
+            || {
+                *missing = true;
+                String::new()
+            },
+            |i| format!("$f{i}"),
+        )
+}
+
 struct Emitter<'a> {
+    checked: &'a Checked<'a>,
+    tracked: bool,
     p: &'a ir::Program<Function>,
     f: &'a Function,
     types: HashMap<ValueId, &'a IrTy>,
@@ -356,6 +415,19 @@ impl Emitter<'_> {
                         if matches!(target, Callee::Closure(_)) {
                             m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
                         }
+                    }
+                    // Runtime adapters can re-enter a Core frame through a callback.
+                    Op::Intrinsic(Intrinsic::Js(_), args)
+                        if args
+                            .iter()
+                            .any(|x| matches!(self.types[x], IrTy::Function(..))) =>
+                    {
+                        m.line(span, format!("ctx.call={};", site(span)));
+                    }
+                    Op::Intrinsic(op, _)
+                        if op.name().starts_with("ad.") && op.name() != "ad.stop_gradient" =>
+                    {
+                        m.line(span, format!("ctx.call={};", site(span)));
                     }
                     Op::Handle(..) | Op::HandleGroup(..) => {
                         m.line(span, format!("ctx.call={};", site(span)));
@@ -489,6 +561,109 @@ impl Emitter<'_> {
         };
         quote_field(&fields[id.0].item.name)
     }
+    fn adapter(
+        &self,
+        name: &str,
+        location: Span,
+        args: &[ValueId],
+        span: Span,
+    ) -> Result<String, Unsupported> {
+        let s = site(span);
+        let a = list(args);
+        let unsupported = || Unsupported {
+            span,
+            feature: "JS runtime adapter",
+        };
+        if let Some(op) = name.strip_prefix("method.") {
+            return Ok(format!(
+                "method(ctx,{},{},[{}],0,{s})",
+                v(args[0]),
+                quote(op),
+                list(&args[1..])
+            ));
+        }
+        if let Some(field) = name.strip_prefix("column.") {
+            return Ok(format!("soaColumn({a},{})", quote_field(field)));
+        }
+        if name == "index" {
+            return Ok(format!("at({a},{s})"));
+        }
+        if name.starts_with("Soa.") {
+            return Ok(format!("soaConstruct({},[{a}][0],{s})", quote(name)));
+        }
+        if let Some((owner, variants)) = self.checked.enum_layout(location) {
+            let layout = format!(
+                "{},[{}]",
+                quote(owner),
+                variants
+                    .iter()
+                    .map(|x| quote(x))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            return Ok(match name {
+                "EnumSet.empty" => format!("enumSet({layout},0n,{s})"),
+                "EnumSet.all" => format!("enumSetAll({layout},{s})"),
+                "EnumSet.single" => format!("enumSetSingle({layout},{a},{s})"),
+                "EnumSet.from_array" => format!("enumSetFromArray({layout},{a},{s})"),
+                "EnumMap.filled" => format!("enumMapFilled({layout},{a},{s})"),
+                "EnumMap.from_fn" => format!("enumMapFromFn(ctx,{layout},{a},{s})"),
+                "EnumMap" => {
+                    let mut ordered = args.to_vec();
+                    for (&slot, arg) in self
+                        .checked
+                        .enum_map_slots(location)
+                        .ok_or_else(unsupported)?
+                        .iter()
+                        .zip(args)
+                    {
+                        ordered[slot] = *arg;
+                    }
+                    format!("enumMap({layout},[{}],{s})", list(&ordered))
+                }
+                _ => return Err(unsupported()),
+            });
+        }
+        if let Some(op) = name.strip_prefix("codec.") {
+            let mut missing = false;
+            let shape = self
+                .checked
+                .codec_javascript(location, &mut |name| reference(self.p, name, &mut missing))
+                .ok_or_else(unsupported)?;
+            if missing || shape.contains("{trait:") {
+                return Err(unsupported());
+            }
+            return Ok(format!("dataCodec(ctx,{shape},{},[{a}],{s})", quote(op)));
+        }
+        let helper = match name.split_once('.').ok_or_else(unsupported)? {
+            ("Ai", "quantize_i8" | "logits" | "logits_i8") => "localInference",
+            ("Random", _) => "randomOp",
+            ("Regex", _) => "regexOp",
+            ("Calendar", _) => "calendarOp",
+            ("Digest" | "Hash" | "Uuid", _) => "digestOp",
+            ("Crypto", _) => "cryptoOp",
+            ("Compress", op) if !op.starts_with("zstd") => "compressOp",
+            ("Linear", op) if op.starts_with("sparse_") || op == "mean_zero_direct" => "sparseOp",
+            ("Linear", _) => "linearOp",
+            ("BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval", _) => "exactOp",
+            ("Json", "parse_value") => return Ok(format!("serdeParseJson({a},{s})")),
+            ("Bytes", "normalize" | "is_normalized") => "normalizeText",
+            ("Compress", "zstd_compress" | "zstd_decompress") => {
+                return Ok(format!("sharedOp(zstdOp,{},'y',[{a}],{s})", quote(name)));
+            }
+            ("Bytes", op) => {
+                let fun = if op.starts_with("f32_") || op.starts_with("f64_") {
+                    "floatBytes"
+                } else {
+                    "byteMethod"
+                };
+                return Ok(format!("{fun}({},{a},{s})", quote(name)));
+            }
+            _ => return Err(unsupported()),
+        };
+        Ok(format!("{helper}({},[{a}],{s})", quote(name)))
+    }
+
     fn expr(&self, i: &Instruction) -> Result<String, Unsupported> {
         let span = i.result.span;
         let s = site(span);
@@ -509,6 +684,27 @@ impl Emitter<'_> {
             }
         };
         Ok(match &i.op {
+            Op::Intrinsic(Intrinsic::Js(id), args) => {
+                let item = &self.p.operations[id.0].item;
+                self.adapter(&item.name[4..], item.span, args, span)?
+            }
+            Op::Intrinsic(op, args) if op.name() == "ad.stop_gradient" => {
+                format!("method(ctx,{},'stop_gradient',[],0,{s})", v(args[0]))
+            }
+            Op::Intrinsic(op, args) if let Some(name) = op.name().strip_prefix("ad.") => format!(
+                "differentiate(ctx,{},{},[{}],{s})",
+                v(args[0]),
+                quote(name),
+                list(&args[1..])
+            ),
+            Op::Intrinsic(op, args) if self.tracked && op.name().starts_with("f64.") => {
+                format!("numericOp(ctx,{},[{}],{s})", quote(op.name()), list(args))
+            }
+            Op::Intrinsic(op, args)
+                if op.name().starts_with("Random.") || op.name().starts_with("Ai.") =>
+            {
+                self.adapter(op.name(), span, args, span)?
+            }
             Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
             Op::Intrinsic(op, args)
                 if matches!(

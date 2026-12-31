@@ -4605,6 +4605,29 @@ fn has_codec_text(text: String) -> Bool {
   false
 }
 
+// Inspect the checked package. A mention in a string or a comment cannot
+// request codecs, and whitespace between a receiver and its member is legal.
+pub fn checked_codecs(c: infer.Checked) -> Bool {
+  for md in c.g.modules {
+    if md.path == "std.serde" || md.path == "std.csv" { continue }
+    if module_codecs(md) {
+      return true
+    }
+  }
+  false
+}
+
+fn module_codecs(md: resolve.Module) -> Bool {
+  for e in md.program.arena {
+    if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+      if generated_call(n.text) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 pub fn needs_specialize(sources: Array[(String, String)]) -> Bool {
   for (key, text) in sources {
     if key == "std.serde" || key == "std.csv" { continue }
@@ -4713,7 +4736,7 @@ fn specialize_module(
   requests: Array[(String, String, Ty)],
   byte_buffer: Bool,
 ) -> Option[ModPlan] {
-  if requests.is_empty() && !has_codec_text(text) && !may_call_codec_fn(text, codec_fn_names) {
+  if requests.is_empty() && !module_codecs(md) && !may_call_codec_fn(text, codec_fn_names) {
     return None
   }
   let src = lexer.source_of(text)

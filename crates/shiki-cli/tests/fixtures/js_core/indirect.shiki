@@ -1,0 +1,36 @@
+trait Reader {
+  async fn read(self: Self, path: String) -> Result[String, String] effects { Async, FileSystem }
+}
+struct File {}
+impl Reader for File {
+  async fn read(self: File, path: String) -> Result[String, String] effects { Async, FileSystem } {
+    await Fs.read_text(path)
+  }
+}
+async fn dispatch(f: dyn Reader, p: String) -> Result[String, String] effects { Async, FileSystem } {
+  await f.read(p)
+}
+async fn read(p: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.read_text(p)
+}
+async fn apply(f: async fn(String) -> Result[String, String] effects { Async, FileSystem }, p: String) -> Result[String, String] effects { Async, FileSystem } {
+  await f(p)
+}
+async fn replace(f: async fn(String) -> Result[Unit, String] effects { Async, FileSystem }) -> Result[Unit, String] effects { Async, FileSystem } {
+  await f("item")
+}
+async fn main() effects { Async, Console, FileSystem } {
+  println(await apply(read, "item"))
+  let path = "item"
+  let captured = async fn(p: String) -> Result[String, String] effects { Async, FileSystem } { await Fs.read_text(path + p) }
+  println(await apply(captured, ""))
+  println(await dispatch(File {}, path))
+  let data = "new"
+  let r = await replace(async fn(p: String) -> Result[Unit, String] effects { Async, FileSystem } { await Fs.replace_text(p, data) })
+  println(r.is_err())
+  match r {
+    Ok(_) => println("wrote"),
+    Err(msg) => println(msg),
+  }
+  println(await Fs.read_text(path))
+}

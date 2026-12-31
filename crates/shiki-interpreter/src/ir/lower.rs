@@ -43,6 +43,8 @@ pub fn lower_checked_to_core(checked: &Checked<'_>) -> Result<Program<core::Func
 /// path of `shiki run` is unchanged; the Cranelift JIT (ADR 0274) opts in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extensions {
+    /// JS-only imports are never emitted for portable, native or VM programs.
+    pub javascript: bool,
     /// Plain `@test` functions (no attributes, cases, groups or hooks) and
     /// `assert cond` on a Bool, lowered to a branch
     /// to an `SHK-R003` "assertion failed" trap at the condition's span.
@@ -54,12 +56,14 @@ pub struct Extensions {
 impl Extensions {
     /// Everything the native Cranelift pipeline lowers beyond the default subset.
     pub const NATIVE: Self = Self {
+        javascript: false,
         tests: true,
         native_scalar_asserts: true,
     };
 
     /// VM and JS execute traps literally, so preserve comparison details in Core.
     pub const PORTABLE_TESTS: Self = Self {
+        javascript: false,
         tests: true,
         native_scalar_asserts: false,
     };
@@ -167,6 +171,7 @@ fn named(n: &ast::Name) -> Named {
 /// keep their generic parameters; `Option`, `Result` and each tuple arity
 /// are generic builtins with synthetic spans. Instances are closed.
 struct Adts<'a> {
+    javascript: bool,
     operations: &'a RefCell<Vec<Operation>>,
     program: &'a ast::Program,
     checked: &'a Checked<'a>,
@@ -197,6 +202,54 @@ impl Adts<'_> {
         Ok(match t {
             Ty::Unit => IrTy::Unit,
             Ty::Int => IrTy::Int,
+            Ty::Fixed(w)
+                if self.javascript
+                    && matches!(
+                        w.suffix(),
+                        "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "i64"
+                    ) =>
+            {
+                IrTy::Int
+            }
+            Ty::EnumSet(_) | Ty::EnumMap(..) | Ty::Soa(_) | Ty::Iterator(_)
+                if self.javascript
+                    && (!matches!(t, Ty::Iterator(_))
+                        || !self
+                            .program
+                            .structs
+                            .iter()
+                            .any(|s| s.name.text == prelude::name("Iter"))) =>
+            {
+                let (key, parts) = match t {
+                    Ty::EnumSet(x) => ("$EnumSet", vec![x]),
+                    Ty::EnumMap(k, v) => ("$EnumMap", vec![k, v]),
+                    Ty::Soa(x) => ("$Soa", vec![x]),
+                    Ty::Iterator(x) => ("$Iterator", vec![x]),
+                    _ => unreachable!(),
+                };
+                let args = parts
+                    .iter()
+                    .map(|x| self.ty(x, params, span))
+                    .collect::<Result<Vec<_>>>()?;
+                let id = if let Some(id) = self.by_name.get(key) {
+                    *id
+                } else {
+                    self.push(
+                        key.into(),
+                        Adt {
+                            named_variants: vec![],
+                            module: ModuleId(0),
+                            item: synthetic(key),
+                            params: (0..args.len())
+                                .map(|n| synthetic(&format!("T{n}")))
+                                .collect(),
+                            shape: Shape::Record(vec![]),
+                            affine: false,
+                        },
+                    )
+                };
+                IrTy::Adt(id, args)
+            }
             Ty::Bool => IrTy::Bool,
             // ADR 0288: a quantity is its F64 magnitude in SI base units;
             // its unit is static.
@@ -673,7 +726,9 @@ impl Scope<'_, '_> {
             // Sealed transfer markers have no dispatch slots. The source
             // checker has already discharged the concrete obligations.
             .filter(|(_, bound)| {
-                !matches!(bound.text.as_str(), "Send" | "Sync")
+                !(matches!(bound.text.as_str(), "Send" | "Sync")
+                    || (self.adts.borrow().javascript
+                        && matches!(bound.text.as_str(), "Display" | "Default")))
                     || self.traits.contains_key(&bound.text)
             })
             .map(|(param, bound)| {
@@ -851,6 +906,17 @@ pub(super) fn lower_hir(
     let mut origins: Vec<Origin<'_>> = p.functions.iter().map(Origin::Free).collect();
     let mut kept_impls = vec![];
     for (i, imp) in p.impls.iter().enumerate() {
+        // A newtype's generated accessor shares the constructor span. Its
+        // checked field projection is lowered directly in method().
+        if extensions.javascript
+            && imp.methods.iter().any(|m| {
+                p.functions
+                    .iter()
+                    .any(|f| f.name.span == m.name.span && checked.is_invariant_ctor(f))
+            })
+        {
+            continue;
+        }
         if imp.derived || !imp.interface_args.is_empty() || !imp.associated.is_empty() {
             if lazy {
                 continue;
@@ -863,6 +929,19 @@ pub(super) fn lower_hir(
                 .as_ref()
                 .is_some_and(|t| !trait_ids.contains_key(&t.text))
         {
+            if extensions.javascript
+                && matches!(
+                    imp.interface.as_ref().map(|s| s.text.as_str()),
+                    Some("Display" | "Default")
+                )
+            {
+                origins.extend(
+                    imp.methods
+                        .iter()
+                        .filter(|m| checked.hook(m).is_some())
+                        .map(|m| Origin::Method(i, m)),
+                );
+            }
             continue;
         }
         kept_impls.push(i);
@@ -920,6 +999,7 @@ pub(super) fn lower_hir(
             }));
     }
     let adts = RefCell::new(Adts {
+        javascript: extensions.javascript,
         operations: &operations,
         program: p,
         checked,
@@ -1642,8 +1722,63 @@ impl<'a> Builder<'a, '_> {
     fn args(&mut self, args: &[ast::Expr], params: &[IrTy], scope: ScopeId) -> Result<Vec<Expr>> {
         args.iter()
             .zip(params)
-            .map(|(a, t)| Ok(coerce(self.expr(a, scope)?, t)))
+            .map(|(a, t)| {
+                // The hidden witness for a sealed static is inserted by the checker.
+                if self.extensions.javascript
+                    && *t == IrTy::String
+                    && self.checked.type_at(a.span).is_none()
+                    && let ast::ExprKind::Lit(ast::Literal::String(s)) = &a.kind
+                {
+                    return Ok(Expr::new(a.span, IrTy::String, H::Text(s.to_string())));
+                }
+                Ok(coerce(self.expr(a, scope)?, t))
+            })
             .collect()
+    }
+
+    /// Keep target-specific operations out of the portable intrinsic table.
+    /// Their import signatures are closed and verified before JS emission.
+    fn js_import(&self, span: Span, name: &str, inputs: Vec<Expr>, ty: &IrTy) -> Result<H> {
+        if !super::mono::closed(ty) || inputs.iter().any(|x| !super::mono::closed(&x.ty)) {
+            return Err(unsupported(span, "generic JS import"));
+        }
+        console(self.operations);
+        let mut ops = self.operations.borrow_mut();
+        let id = EffectOpId(ops.len());
+        ops.push(Operation {
+            item: Named {
+                name: format!("$js.{name}"),
+                span,
+            },
+            signature: Some((inputs.iter().map(|v| v.ty.clone()).collect(), ty.clone())),
+        });
+        Ok(H::Intrinsic(N::Js(id), inputs))
+    }
+
+    fn hook_call(&self, receiver: IrTy, name: &str, args: Vec<Expr>) -> H {
+        let mut choices = vec![];
+        for m in self
+            .checked
+            .program
+            .impls
+            .iter()
+            .flat_map(|imp| &imp.methods)
+        {
+            if self.checked.hook(m).is_some()
+                && m.name.text == name
+                && let Some(&id) = self.ids.get(&m.name.span)
+            {
+                let h = &self.headers[id.0];
+                let t = h.params.first().unwrap_or(&h.result);
+                choices.push((t.clone(), id));
+            }
+        }
+        H::Call {
+            target: hir::Dispatch::Hook { receiver, choices },
+            args,
+            types: vec![],
+            effects: Effects::default(),
+        }
     }
 
     /// `receiver.name(args)`: a trait object call, a call through a bound
@@ -1688,6 +1823,53 @@ impl<'a> Builder<'a, '_> {
             return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
         }
         let recv = self.expr(receiver, scope)?;
+        if self.extensions.javascript {
+            let source = self.checked.type_at(receiver.span);
+            if name.text == "value"
+                && args.is_empty()
+                && self
+                    .record_fields(&recv.ty)
+                    .is_some_and(|fields| fields.len() == 1 && fields[0].0 == "@inner")
+            {
+                return Ok(H::Field(Box::new(recv), FieldId(0)));
+            }
+            if matches!(recv.ty, IrTy::Param(_))
+                && matches!(
+                    name.text.as_str(),
+                    "to_string" | "@to_string" | "to_string#Display"
+                )
+            {
+                return Ok(self.hook_call(recv.ty.clone(), "to_string", vec![recv]));
+            }
+            if matches!(
+                source,
+                Some(
+                    Ty::Option(_)
+                        | Ty::Result(..)
+                        | Ty::EnumSet(_)
+                        | Ty::EnumMap(..)
+                        | Ty::Soa(_)
+                        | Ty::Iterator(_)
+                )
+            ) && (!matches!(source, Some(Ty::Iterator(_))) || self.prelude.is_empty())
+                && self.checked.definition(name.span).is_none()
+            {
+                let mut inputs = vec![recv];
+                for a in args {
+                    inputs.push(self.expr(a, scope)?);
+                }
+                let t = self
+                    .checked
+                    .type_at(span)
+                    .ok_or(unsupported(span, "method type"))?;
+                return self.js_import(
+                    name.span,
+                    &format!("method.{}", name.text),
+                    inputs,
+                    &self.ty(t, span)?,
+                );
+            }
+        }
         if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
             && let Some(Ty::Array(element)) = self.checked.type_at(receiver.span)
         {
@@ -2209,6 +2391,12 @@ impl<'a> Builder<'a, '_> {
             _ => false,
         };
         let node = match self.checked.rewrite(e) {
+            Some(_)
+                if self.extensions.javascript
+                    && matches!(&e.kind,A::Call(n,_) if n.text=="Int@from" || n.text.ends_with("@default")) =>
+            {
+                e
+            }
             Some(r)
                 if matches!(&r.kind,A::Method(_,n,_) if n.text=="@into_iter")
                     && matches!(t,Ty::Named(name,_) if name=="std::bytes::Bytes") =>
@@ -2262,10 +2450,31 @@ impl<'a> Builder<'a, '_> {
                 let x = self.expr(base, scope)?;
                 return Ok(self.made(span, checked_ty?, H::Intrinsic(N::ValueText, vec![x])));
             }
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind,A::Method(_,n,_) if n.text=="@to_string") =>
+            {
+                e
+            }
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind,A::Call(n,_) if self.checked.definition(n.span).is_some()) =>
+            {
+                r
+            }
             Some(_) => return Err(unsupported(span, "rewrite")),
             None => e,
         };
+        if self.extensions.javascript
+            && matches!(t, Ty::Fixed(_))
+            && matches!(node.kind, A::Binary(..) | A::Unary(..))
+        {
+            return Err(unsupported(span, "fixed width arithmetic"));
+        }
         let kind = match &node.kind {
+            A::Lit(L::Fixed(n)) if self.extensions.javascript => H::Literal(Literal::Int(
+                n.to_int().ok_or(unsupported(span, "fixed integer"))?,
+            )),
             A::Lit(L::Unit) => H::Literal(Literal::Unit),
             A::Lit(L::Int(i)) => H::Literal(Literal::Int(*i)),
             A::Lit(L::Bool(b)) => H::Literal(Literal::Bool(*b)),
@@ -2291,6 +2500,16 @@ impl<'a> Builder<'a, '_> {
                         .collect::<Result<_>>()?,
                 )
             }
+            A::Index(x, i)
+                if self.extensions.javascript
+                    && matches!(
+                        self.checked.type_at(x.span),
+                        Some(Ty::EnumMap(..) | Ty::Soa(_))
+                    ) =>
+            {
+                let values = vec![self.expr(x, scope)?, self.expr(i, scope)?];
+                self.js_import(span, "index", values, &ty)?
+            }
             A::Index(x, i) => {
                 let x = self.expr(x, scope)?;
                 let i = self.expr(i, scope)?;
@@ -2312,6 +2531,9 @@ impl<'a> Builder<'a, '_> {
                 H::Seq(seq::SeqOp::Index, vec![x, i])
             }
             A::Var(n) => match self.checked.definition(n.span) {
+                Some(d) if self.extensions.javascript && n.text == "self" => {
+                    H::Read(self.frame.resolve(d)?.0)
+                }
                 Some(d) if self.ids.contains_key(&d) => {
                     self.lift(span, closure::Source::Item(self.ids[&d]))?
                 }
@@ -2565,6 +2787,28 @@ impl<'a> Builder<'a, '_> {
                 H::Trap(Box::new(text))
             }
             A::Call(n, args)
+                if self.extensions.javascript
+                    && (self.checked.globals.codecs.contains_key(&n.span)
+                        || self.checked.enum_layout(n.span).is_some()
+                        || (n.text.starts_with("Soa.") && matches!(t, Ty::Soa(_)))
+                        || (self.checked.definition(n.span).is_none()
+                            && crate::standard::signature(&n.text).is_some()
+                            && N::from_name(&n.text).is_none())) =>
+            {
+                let inputs = args
+                    .iter()
+                    .map(|a| self.expr(a, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                if self.checked.codec_witnessed(n.span) {
+                    return Err(unsupported(span, "generic codec witness"));
+                }
+                if self.checked.globals.codecs.contains_key(&n.span) {
+                    self.js_import(n.span, &format!("codec.{}", n.text), inputs, &ty)?
+                } else {
+                    self.js_import(n.span, &n.text, inputs, &ty)?
+                }
+            }
+            A::Call(n, args)
                 if self.checked.definition(n.span).is_none()
                     && let Some(op) = N::from_name(&n.text).filter(|op| {
                         op.scientific()
@@ -2634,6 +2878,38 @@ impl<'a> Builder<'a, '_> {
                     Box::new(self.expr(&args[1], scope)?),
                 )
             }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && n.text == "Int@from"
+                    && args.len() == 1
+                    && matches!(self.checked.type_at(args[0].span), Some(Ty::Fixed(_))) =>
+            {
+                return self.expr(&args[0], scope);
+            }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && n.text.ends_with("@default")
+                    && args.is_empty()
+                    && matches!(ty, IrTy::Param(_)) =>
+            {
+                self.hook_call(ty.clone(), "default", vec![])
+            }
+            A::Struct(n, fields)
+                if self.extensions.javascript && self.checked.enum_map_slots(n.span).is_some() =>
+            {
+                let inputs = fields
+                    .iter()
+                    .map(|(_, a)| self.expr(a, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                self.js_import(n.span, "EnumMap", inputs, &ty)?
+            }
+            A::Field(x, n)
+                if self.extensions.javascript
+                    && matches!(self.checked.type_at(x.span), Some(Ty::Soa(_))) =>
+            {
+                let inputs = vec![self.expr(x, scope)?];
+                self.js_import(n.span, &format!("column.{}", n.text), inputs, &ty)?
+            }
             A::Call(n, args) if let Some(op) = self.operation_id(n.span) => H::Perform(
                 op,
                 args.iter()
@@ -2644,6 +2920,20 @@ impl<'a> Builder<'a, '_> {
                 let d = self
                     .checked
                     .definition(n.span)
+                    .or_else(|| {
+                        if self.extensions.javascript && n.text.ends_with("@try_from") {
+                            self.checked
+                                .program
+                                .functions
+                                .iter()
+                                .find(|f| {
+                                    f.name.text == n.text && self.checked.is_invariant_ctor(f)
+                                })
+                                .map(|f| f.name.span)
+                        } else {
+                            None
+                        }
+                    })
                     .ok_or(unsupported(span, "builtin call"))?;
                 // The prelude reaches intrinsics through declarations named
                 // `intrinsic_<group>_<name>` (ADR 0288).
@@ -3168,6 +3458,14 @@ impl<'a> Builder<'a, '_> {
             return Err(unsupported(name.span, "assignment target"));
         }
         let op = self.checked.assignment_op(name, op);
+        // Compound operators have the same operand width. Check it before
+        // JS lowering erases the width to Int, including indexed places.
+        if self.extensions.javascript
+            && op != "="
+            && matches!(self.checked.type_at(value.span), Some(Ty::Fixed(_)))
+        {
+            return Err(unsupported(name.span, "fixed width arithmetic"));
+        }
         // The evaluator reads the target again after the value; a value
         // that assigns would be observed differently.
         let indices = places.iter().filter_map(|p| match p {

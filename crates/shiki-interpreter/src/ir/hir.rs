@@ -220,6 +220,11 @@ pub enum UnaryOp {
 /// indexes [`Trait::methods`] of the obligation's or object's trait.
 #[derive(Debug)]
 pub enum Dispatch {
+    /// A sealed standard trait has no user trait declaration or vtable.
+    Hook {
+        receiver: IrTy,
+        choices: Vec<(IrTy, FnId)>,
+    },
     Direct(FnId),
     /// Resolved to `Callee::Direct` once the receiver type is concrete,
     /// or to `Callee::Dyn` when it is the trait's own object type.

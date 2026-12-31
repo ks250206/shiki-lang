@@ -1282,7 +1282,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     }
     host |= (native_options || pipeline == Requested::Legacy) && !native_build;
     let host_policy = policy
-        && !(matches!(target, Some("wasm" | "wasip2"))
+        && !(matches!(target, Some("wasm" | "wasip2" | "js"))
             || wit > 0
             || matches!(cmd, "run" | "build") && target == Some("native"));
     // Core execution on the interpreter performs only Console operations, so

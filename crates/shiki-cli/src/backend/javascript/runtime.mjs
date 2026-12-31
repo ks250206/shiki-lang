@@ -1542,7 +1542,6 @@ function permutationOf(a, b) {
 const HOOKS = new Map();
 function registerHooks(entries) { for (const [key, fn] of entries) HOOKS.set(key, fn); }
 const hookRoot = { depth: 0, workers: 1, emit: text => writeOutput(text), task: newTask(null) };
-const EXACT_KINDS = ["std::exact::BigInt", "std::exact::Rational", "std::exact::Decimal", "std::exact::BigFloat"];
 function shortName(name) { return name.split("::").at(-1); }
 // A variant that several enums of its module declare is tagged `Enum@Tag`
 // and shows only its tag (shiki_syntax::variant_name, #183).
@@ -1550,7 +1549,7 @@ function variantName(tag) { const local = shortName(tag), i = local.indexOf("@")
 function nominal(v) {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
   if (v.tag !== undefined) return !["@tuple", "Some", "None", "Ok", "Err"].includes(v.tag) && !isReverse(v.tag);
-  return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
+  return v.name !== undefined && v.fields !== undefined && !exactKind(v);
 }
 let hookDepth = 0;
 // The dispatch key of a value for source-trait methods (ADR 0174):
@@ -2139,7 +2138,7 @@ function showValue(out, value, shape) {
     if (CORE_COLLECTIONS.has(value.name)) return showCoreCollection(out, CORE_COLLECTIONS.get(value.name), value.fields, shape);
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
     // @with ~exact::
-    if (exactKind(value) || value.name === "std.exact::BigInt") return out.push(value.fields.canonical);
+    if (exactKind(value)) return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // The getter of a shape builds its parts anew: read it once.
     const parts = shape?.f;
@@ -2374,8 +2373,9 @@ function strideItems(v) {
   return items;
 }
 // The kind of a std.exact record (ADR 0173), whose operators are exact.
+// The self-hosted emitter qualifies the module as std.exact, Rust as std::exact.
 function exactKind(value) {
-  return typeof value?.name === "string" ? /^(?:#\d+::)?std::exact::(BigInt|Rational|Decimal|BigFloat)$/u.exec(value.name)?.[1] : undefined;
+  return typeof value?.name === "string" ? /^(?:#\d+::)?std(?:\.|::)exact::(BigInt|Rational|Decimal|BigFloat)$/u.exec(value.name)?.[1] : undefined;
 }
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);

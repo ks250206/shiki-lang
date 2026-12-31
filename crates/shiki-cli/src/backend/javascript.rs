@@ -3,7 +3,6 @@
 mod bindings;
 mod core_js;
 mod lower;
-mod tzdata;
 
 use super::{err, io, run_program};
 use serde_json::json;
@@ -12,16 +11,6 @@ use shiki_compiler::compiler_host::js_output;
 use shiki_interpreter::{Checked, bigint_keys::written_field};
 use shiki_syntax::{Diagnostic, Fallible, Program, Span};
 use std::{fs, path::Path, process::Command};
-
-/// Strip a trailing `export { ... };` block from helper `.mjs` files when
-/// concatenating them into a single-file runtime bundle, preserving one
-/// trailing newline.
-pub(crate) fn strip_esm_export(src: &str) -> &str {
-    match src.find("\nexport {") {
-        Some(idx) => &src[..=src[..idx].trim_end_matches('\n').len()],
-        None => src,
-    }
-}
 
 #[derive(PartialEq)]
 pub enum Mode<'a> {

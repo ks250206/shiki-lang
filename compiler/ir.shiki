@@ -1,5 +1,7 @@
 module ir
 
+import compute_std
+
 // The Core IR of the self-hosted compiler (ADR 0264, Epic #455 Phase 5.1).
 //
 // The types mirror `shiki_interpreter::ir` (ADR 0258) with every index as
@@ -696,6 +698,12 @@ pub fn tensor_kernel(method: String, wasm: Bool) -> Bool {
 
 // Dependent signatures include dimensions, tuple layouts and callback rows.
 pub fn scientific(name: String) -> Option[Int] {
+  if name == "js.Json.parse_value" {
+    return Some(1)
+  }
+  if let Some(op) = name.strip_prefix("js.") {
+    return compute_std.arity(op)
+  }
   match name {
     "tensor.add_relu" | "tensor.add_tanh" => Some(2),
     "tensor.matmul_bias" | "tensor.matmul_bias_relu" | "tensor.matmul_bias_tanh" | "tensor.mul_add" | "tensor.mul_add_relu" => Some(3),

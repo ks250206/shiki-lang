@@ -1,0 +1,5 @@
+struct Row { n: Int, active: Bool }
+fn main() effects { Console } {
+  let rows = Soa.from_array([Row { n: 3, active: false }, Row { n: 5, active: true }])
+  println((rows.n, rows.active))
+}

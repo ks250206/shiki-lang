@@ -407,6 +407,23 @@ impl<'a> Builder<'a> {
                     return self.emit(span, ty, op);
                 }
                 let (trait_id, slot, receiver) = match target {
+                    hir::Dispatch::Hook { receiver, choices } => {
+                        let concrete = self.ty(receiver);
+                        let (_, id) = choices
+                            .iter()
+                            .find(|(t, _)| *t == concrete)
+                            .ok_or(unsupported(span, "standard trait hook"))?;
+                        let callee = self.resolve.instance(*id, vec![], span)?;
+                        return self.emit(
+                            span,
+                            ty,
+                            Op::Call {
+                                target: Callee::Direct(callee),
+                                args: values,
+                                effects: effects.clone(),
+                            },
+                        );
+                    }
                     hir::Dispatch::Direct(id) => {
                         let types = types.iter().map(|t| self.ty(t)).collect();
                         let callee = self.resolve.instance(*id, types, span)?;

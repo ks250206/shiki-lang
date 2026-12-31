@@ -231,6 +231,17 @@ pub fn signatures() -> Array[(String, String)] {
   out
 }
 
+// JS Core reuses the checked wire signatures but calls the adapters directly.
+pub fn arity(name: String) -> Option[Int] {
+  let key = "\n" + name + " "
+  for table in [TABLE, PURE] {
+    if let Some((_, rest)) = ("\n" + table).split_once(key) {
+      return Some(items(rest.split_once(" ").unwrap().0).len())
+    }
+  }
+  None
+}
+
 // The host capability of a builtin on `wasm-gc`.
 pub fn capability(owner: String) -> String {
   match owner {
@@ -367,7 +378,7 @@ fn get_text(start: Out, t: String) -> Out {
   Out { text: o.text + head + body + "  ((" + names.join(", ") + "), " + at + ")\n}\n", ..o }
 }
 
-const EXACT: String = r"""
+pub const EXACT: String = r"""
 
 // A sign flip on the canonical text; zero of any scale stays unsigned.
 pub fn exact_neg(a: String) -> String {

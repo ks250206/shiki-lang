@@ -426,7 +426,7 @@ pub fn signature(name: String) -> Option[(Array[ir.Ty], ir.Ty)] {
 }
 
 // Whether a module calls `Console.capture` or `Console.handle`.
-fn redirects(g: resolve.Globals) -> Bool {
+pub fn redirects(g: resolve.Globals) -> Bool {
   for m in g.modules {
     for e in m.program.arena {
       if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
@@ -439,6 +439,15 @@ fn redirects(g: resolve.Globals) -> Bool {
   false
 }
 
+// Operations that return one answer to the current JS invocation. The
+// scheduler and scoped replacements are separate from these adapters.
+pub const JS_HOST: Array[String] = [
+  "Fs.read_text", "Fs.read_bytes", "Fs.exists", "Fs.list", "Fs.create_dir",
+  "Fs.write_text", "Fs.write_bytes", "Fs.replace_text", "Fs.replace_bytes",
+  "Env.get", "Env.list", "Clock.now_millis", "Clock.monotonic_nanos",
+  "Random.bytes", "Uuid.v4", "Db.execute", "Db.query",
+]
+
 // The operations that the features of `table` register, in the order of
 // `user_operations`. Native registers all of them.
 pub fn provided(table: Table) -> Array[(String, String)] {
@@ -446,6 +455,9 @@ pub fn provided(table: Table) -> Array[(String, String)] {
     return []
   }
   let selected = fn(op: (String, String)) {
+    if table.host.javascript && JS_HOST.contains(op.1) {
+      return true
+    }
     match op.0 {
       "State" => table.language.cells,
       "$console" => table.language.console_handlers,

@@ -101,6 +101,7 @@ fn autodiff_is_selected_before_execution() {
     for (target, pipeline) in [
         ("interpreter", "legacy"),
         ("native", "legacy"),
+        ("js", "core"),
         ("js", "auto"),
         ("js", "legacy"),
     ] {
@@ -118,16 +119,13 @@ fn autodiff_is_selected_before_execution() {
         node(tmp.path(), "await (await import('./case.js')).main()"),
         "Ok([12, 10])\nOk((21, [12, 10]))\nOk([2, 2])\nOk(12)\n"
     );
-    let refused = cli(tmp.path(), AD, "js", "core", "run");
-    assert!(!refused.status.success() && refused.stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
-        "SHK-B001"
-    );
     let trace = fs::read_to_string(tmp.path().join("trace")).unwrap();
-    assert!(trace.lines().any(|l| l.contains("js")
-        && l.contains("legacy_fallback")
-        && l.contains("core_unsupported")));
+    for line in trace.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        if row["target"] == "js" && row["requestedPipeline"] != "legacy" {
+            assert_eq!(row["actualRoute"], "core", "{row}");
+        }
+    }
 }
 fn node(dir: &Path, script: &str) -> String {
     let o = Command::new("node")

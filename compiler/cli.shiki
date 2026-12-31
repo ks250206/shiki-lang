@@ -6,6 +6,7 @@ import core_js
 import core_opt
 import wasmgc
 import compute_prelude
+import compute_std
 import compute_collections
 import wasm_code
 import component
@@ -174,9 +175,14 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     }
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
-    // JS runs the linear algebra of `std.science` in its own runtime.
-    let facade = if providers != "" { providers } else if implicit_modules && ["std.linalg", "std.numpy", "std.pde", "std.sparse"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    // JS uses the checked scalar and array interfaces of these modules.
+    let facade = if providers != "" { providers } else if implicit_modules && ["std.linalg", "std.numpy", "std.pde", "std.sparse", "std.regex", "std.hash", "std.compress", "std.time"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+    // The shared interval fast path uses U64 bit casts. JS Core has the
+    // same directed bounds in exact.mjs, reached through slow_bounds.
+    let source = if bundled && implicit_modules && providers == "" && key == "std.exact" {
+      source.replace("interval_binary(self, other, ", "slow_bounds(self.low, self.high, other.low, other.high, ")
+    } else { source }
     if bundled && source == "" {
       if let Some((outer, _)) = key.rsplit_once(".") { if outer != "std" { pending = pending.push((outer, owner)) } }
       continue
@@ -785,8 +791,7 @@ pub async fn full_prelude() -> Result[String, String] effects { Async, FileSyste
 
 // The enum collections that a command names, and the console handlers where
 // the program routes its output. `Console . capture` is one path too, so look
-// for its words, and leave the decision to `shapes.redirects`. JS leaves EnumSet to the host unless the
-// program needs Stage 2. A component build does not come here: it
+// for its words, and leave the decision to `shapes.redirects`. A component build does not come here: it
 // adds ENUM_SET_PRELUDE in a retry (`needs_enum_sets`), because a set crosses
 // its boundary as WIT flags. EnumMap has no boundary representation.
 pub fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool, routes: Bool) -> String {
@@ -799,10 +804,34 @@ pub fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool, rou
   text
 }
 
+// A generic return type or nested EnumMap can introduce both collections.
+// Do not choose a JS representation from a spelling in the source.
+fn collection(t: types.Ty, sets: Bool) -> Bool {
+  match t {
+    types.Ty.TyEnumSet(_) => sets,
+    types.Ty.TyEnumMap(_, value) => !sets || collection(value, sets),
+    _ => types.parts(t).iter().any(fn(x: types.Ty) { collection(x, sets) }),
+  }
+}
+
+fn js_prelude(c: infer.Checked) -> String {
+  let mut text = ""
+  for sets in [true, false] {
+    if c.types.iter().any(fn(entry: (resolve.Loc, types.Ty)) { collection(entry.1, sets) }) ||
+      c.g.records.iter().any(fn(entry: (String, resolve.Record)) { entry.1.fields.iter().any(fn(f: resolve.FieldInfo) { collection(f.ty, sets) }) }) ||
+      c.g.variants.iter().any(fn(entry: (String, resolve.Variant)) { entry.1.fields.iter().any(fn(t: types.Ty) { collection(t, sets) }) }) {
+        text += "\n" + (if sets { lower.ENUM_SET_PRELUDE } else { compute_collections.ENUM_MAP })
+      }
+  }
+  if c.g.records.contains_key("std.exact.BigInt") { text += compute_std.EXACT }
+  if shapes.redirects(c.g) { text += "\n" + lower.CONSOLE_PRELUDE }
+  text
+}
+
 // WebGPU uses native lowering but keeps the destination's text limit,
 // both for numeric programs and when a missing helper triggers a retry.
 fn command_prelude(shared: String, basic: String, sources: Array[(String, String)], backend: String) -> (String, String) {
-  let shared = if ["native", "jit", "interpreter", "js"].contains(backend) { shared + enum_collection_prelude(sources, backend != "js", true) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+  let shared = if ["native", "jit", "interpreter"].contains(backend) { shared + enum_collection_prelude(sources, true, true) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
   if backend == "native" || backend == "jit" || backend == "interpreter" {
     let wide = compute_prelude.native_wide(sources)
     // The generated methods use private helpers from basic.shiki that the
@@ -1098,7 +1127,7 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let found = match lower.codec_requests(cur_checked, action, tests) {
       Err(d) if (needs_prelude(d) || d.code == "SHK-B001") && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => {
         let (shared, basic) = await prelude_parts()?
-        linked(command_prelude(shared, basic, cur_sources, if action == "js" { "js" } else { "native" }), cur_sources, fn(sources: Array[(String, String)]) {
+        linked(if action == "js" { (shared + js_prelude(cur_checked), basic) } else { command_prelude(shared, basic, cur_sources, "native") }, cur_sources, fn(sources: Array[(String, String)]) {
           lower.codec_requests(check.check_package(sources)?, action, tests)
         })
       },
@@ -1995,7 +2024,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     return Err("error: target does not accept arguments")
   }
-  if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
+  if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string(), entry])? }
   if !sample.is_empty() && wasi {
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
     let iterations = sample[2].to_int().ok_or("invalid iterations")?
@@ -2036,9 +2065,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // The way from the text of `pkg.sources`, which later passes check again.
   let mut before = cli_origins
   let mut codec_entries: Map[String, String] = Map.new()
-  // No host backend takes a package that requires Stage 2 (ADR 0389), so
-  // Stage 2 generates its codecs for JS as well (ADR 0410).
-  let final_js = backend == "js" && pkg.stage2_reason != "" && checked.is_some()
+  // Preserve the original public surface across specialization, including
+  // constructors needed only by callers of the generated module.
+  let final_js = backend == "js" && checked.is_some()
   let written = match checked { Some(c) if backend == "js" => Some(c.g), _ => None }
   let authored_origins = rewritten
   let mut left: Array[resolve.Problem] = []
@@ -2047,13 +2076,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let direct_codecs = !bootstrap && (backend == "native" || backend == "jit" || backend == "interpreter" || final_js)
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
-  let js_maps = backend == "js" && bound.iter().any(fn(src: (String, String)) { src.1.contains("EnumMap") })
-  if (chosen.language.codecs || js_maps) && checked.is_some() && native_formats.needs_specialize(bound) {
-    let shelf = if backend == "interpreter" { "\0native:" } else if js_maps || final_js { "\0wasm:" } else { shelf }
+  let codecs = if final_js { native_formats.checked_codecs(checked.unwrap()) } else { chosen.language.codecs && native_formats.needs_specialize(bound) }
+  if codecs && checked.is_some() {
+    let shelf = if backend == "interpreter" { "\0native:" } else if final_js { "\0wasm:" } else { shelf }
     let generated = match await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, if final_js { "js" } else { action }, []) {
       Ok(g) => g,
       Err(e) => {
-        if js_maps && (await handoff("generate", native_problem("unsupported Core JavaScript codec specialization"), original_pkg)) {
+        if final_js && (await handoff("generate", native_problem("unsupported Core JavaScript codec specialization"), original_pkg)) {
           return Ok(())
         }
         return Err(e)
@@ -2080,7 +2109,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
-      let (shared, basic) = command_prelude(shared, basic, pkg.sources, backend)
+      let (shared, basic) = if backend == "js" { (shared + js_prelude(checked.unwrap()), basic) } else { command_prelude(shared, basic, pkg.sources, backend) }
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -2114,9 +2143,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled, last) {
         Ok(pair) => pair,
         // As for native code, only the prelude can still help a final package.
-        Err(d) if hir.needs_prelude(d) || final_js && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
+        Err(d) if hir.needs_prelude(d) || final_js && pkg.stage2_reason != "" && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
           let (shared, basic) = await prelude_parts()?
-          let prelude = (shared + enum_collection_prelude(pkg.sources, pkg.stage2_reason != "", true), basic)
+          let prelude = (shared + js_prelude(checked.unwrap()), basic)
           let base = before
           let parsed = pkg.parsed
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))

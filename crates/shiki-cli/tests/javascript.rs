@@ -1219,10 +1219,18 @@ fn providers_match_the_interpreter_on_the_default_route() {
                 "--format=json",
             ],
         );
-        assert!(!core.status.success(), "{module}");
-        let diagnostic: Value = serde_json::from_slice(&core.stderr).unwrap();
-        assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
-        assert!(!dir.join("core.mjs").exists(), "{module}");
+        success(core);
+        assert_eq!(
+            success(
+                Command::new("node")
+                    .current_dir(dir)
+                    .arg("core.mjs")
+                    .output()
+                    .unwrap()
+            ),
+            expected,
+            "{module}"
+        );
     }
 }
 

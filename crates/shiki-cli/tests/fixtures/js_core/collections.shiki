@@ -1,0 +1,12 @@
+enum K { Z, A, M }
+struct Entry { keys: EnumSet[K] }
+enum Event { Selected { item: Entry }, Pair(Int, Entry) }
+fn main() effects { Console } {
+  let s = EnumSet.from_array([K.M, K.Z, K.M])
+  let t = EnumSet.from_array([K.Z, K.M])
+  let m: EnumMap[K, EnumSet[K]] = EnumMap.filled(s)
+  println((s == t, m, m == m.set(K.A, t), m[K.M].iter().collect()))
+  let item = Entry { keys: s }
+  println(Json.encode(Event.Selected { item }).unwrap())
+  println(Json.encode(Event.Pair(2, item)).unwrap())
+}

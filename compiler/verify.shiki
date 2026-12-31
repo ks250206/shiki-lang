@@ -13,6 +13,7 @@ module verify
 // line format the differential test `crates/shiki-cli/tests/selfhost_ir.rs`
 // compares with the Rust verifier.
 
+import compute_std
 import dump
 import ir
 
@@ -1131,6 +1132,7 @@ fn tuple_type(p: ir.Program, id: Int, args: Array[ir.Ty]) -> Bool {
 // this boundary. Check tuple declarations before inspecting their fields.
 fn standard_type(p: ir.Program, t: ir.Ty) -> String {
   match t {
+    ir.Ty.Adt(id, args) if ir.below(id, p.adts.len()) && p.adts[id].item.name == "Option" && args.len() == 1 => "Option[" + standard_type(p, args[0]) + "]",
     ir.Ty.Adt(id, args) if tuple_type(p, id, args) => "(" + args.iter().map(fn(a: ir.Ty) { standard_type(p, a) }).collect().join(", ") + ")",
     ir.Ty.Array(a) => "Array[" + standard_type(p, a) + "]",
     ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.String | ir.Ty.Unit => dump.ty(t),
@@ -1243,6 +1245,12 @@ fn scientific(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool
     return false
   }
   if !name.starts_with("tensor.") {
+    if name == "js.Json.parse_value" {
+      if let Some(ir.Ty.Adt(id, fields)) = result {
+        return args == [ir.Ty.String] && fields.is_empty() && ir.below(id, p.adts.len()) && p.adts[id].item.name == "std.serde::Value"
+      }
+      return false
+    }
     if name == "Json.encode" {
       return result == Some(ir.Ty.String)
     }
@@ -1252,6 +1260,9 @@ fn scientific(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool
     let payload = match result { Some(s) => s, None => return false }
     let inputs = args.iter().map(fn(a: ir.Ty) { standard_type(p, a) }).collect().join(", ")
     let signature = "fn(" + inputs + ") -> Result[" + standard_type(p, payload) + ", String]"
+    if let Some(op) = name.strip_prefix("js.") {
+      return compute_std.signatures().contains((op, signature))
+    }
     return ir.scientific_signatures().contains((name, signature))
   }
   if let ir.Ty.Tensor(_, _) = t {
