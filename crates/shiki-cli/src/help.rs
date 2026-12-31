@@ -123,7 +123,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--pipeline MODE",
-                description: "Compilation pipeline (auto, core, legacy)",
+                description: "Compilation pipeline (auto, core, legacy). JavaScript accepts auto and core.",
             },
             OptionSpec {
                 flags: "--profile LEVEL",
@@ -334,7 +334,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             OptionSpec {
                 flags: "--pipeline MODE",
-                description: "Compilation pipeline (auto, core, legacy)",
+                description: "Compilation pipeline (auto, core, legacy). JavaScript accepts auto and core.",
             },
             OptionSpec {
                 flags: "--no-dbg",
@@ -658,7 +658,7 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
         summary: "Run @bench benchmarks and check Native @budget limits",
         description: "Measure mean, median, p95, and throughput for `@bench` functions or built-in benchmark suites across execution targets.",
         usage: &[
-            "shiki bench [file.shiki|directory] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--target TARGETS] [--baseline FILE.json] [--policy FILE] [--check-budget] [--json | --format text|json]",
+            "shiki bench [file.shiki|directory] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--target TARGETS] [--pipeline auto|core] [--baseline FILE.json] [--policy FILE] [--check-budget] [--json | --format text|json]",
             "shiki bench --suite arrays [--no-dbg] [--iterations N] [--json | --format text|json]",
         ],
         options: &[
@@ -681,6 +681,10 @@ pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             OptionSpec {
                 flags: "--target LIST",
                 description: "Comma-separated targets (cpu, gpu, interpreter, jit, native, wasm, wasip2, wasm-gc, js)",
+            },
+            OptionSpec {
+                flags: "--pipeline MODE",
+                description: "Select auto or core when the target list includes js",
             },
             OptionSpec {
                 flags: "--baseline FILE.json",

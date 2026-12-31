@@ -2011,11 +2011,11 @@ fn js_run_policy_error_points_to_the_program_in_text_mode() {
         "--policy",
         "invalid.json",
     ];
-    let legacy = run_stage0(dir, &[&args[..], &["--pipeline", "legacy"]].concat());
-    assert!(!legacy.status.success());
+    let core = run_stage0(dir, &[&args[..], &["--pipeline", "core"]].concat());
+    assert!(!core.status.success());
     assert!(
-        text(&legacy.stderr).starts_with("app.shiki:1:1: error[SHK-I005]: "),
-        "{legacy:?}"
+        text(&core.stderr).starts_with("app.shiki:1:1: error[SHK-I005]: "),
+        "{core:?}"
     );
-    assert_eq!(run_with_stage2_if_configured(dir, &args), legacy);
+    assert_eq!(run_with_stage2_if_configured(dir, &args), core);
 }

@@ -181,7 +181,7 @@ shiki run app.shiki --target js      # JavaScript (Node.js 24.2+)
 
 ### Selecting the JavaScript pipeline
 
-Use `shiki run app.shiki --target js --pipeline core` to run verified Core IR. The same option works for `build` and TypeScript packages. The default `auto` checks the whole program before execution. Programs using F64, automatic differentiation or other features outside Core use the legacy generator. In that case `core` stops with `SHK-B001` before execution or file output. Use `--pipeline legacy` for comparison.
+JavaScript uses verified Core IR for both the default `--pipeline auto` and `--pipeline core`. This applies to `run`, `build`, TypeScript packages, WebGPU and JavaScript benchmarks. Unsupported features stop compilation with `SHK-B001` before execution or output. JavaScript no longer accepts `--pipeline legacy`.
 
 Importing the ES module leaves `main` idle. Call `main()` explicitly or run a standalone build directly with Node.js. Source map columns use UTF-16 units. JSON diagnostic spans use the original UTF-8 byte offsets.
 

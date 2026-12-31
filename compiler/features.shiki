@@ -121,11 +121,11 @@ pub fn js() -> Features {
   Features { host: Host { javascript: true, ..own.host }, ..own }
 }
 
-// JS for a package that only Stage 2 compiles (ADR 0410). Generated Shiki code
-// replaces its codecs, because the host runtime cannot take the package over.
+// The JS CLI links generated codecs and the numeric prelude before Core
+// lowering. The standalone emit-js probe above has no linked library.
 pub fn js_codecs() -> Features {
-  let chosen = js()
-  Features { language: Language { codecs: true, ..chosen.language }, ..chosen }
+  let chosen = complete()
+  Features { host: js().host, native: Native { numbers: true, ..chosen.native }, ..chosen }
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`

@@ -67,10 +67,9 @@ fn check_error(output: Output, needle: &str) {
     );
 }
 
-fn build(compiler: &Path, target: &str, file: &Path) -> Command {
+fn build(compiler: &Path, target: &str, file: &Path, pipeline: &str) -> Command {
     let mut cmd = Command::new(SHIKI);
     cmd.env_remove("SHIKI_FRONTEND")
-        .env_remove("SHIKI_STAGE2_BIN")
         .env_remove("SHIKI_TEST_EMITTER")
         .env_remove("SHIKI_PIPELINE_TRACE")
         .env_remove("NODE_OPTIONS");
@@ -79,7 +78,7 @@ fn build(compiler: &Path, target: &str, file: &Path) -> Command {
     }
     cmd.arg("build")
         .arg(file)
-        .args(["--target", target, "--webgpu", "--pipeline", "core"]);
+        .args(["--target", target, "--webgpu", "--pipeline", pipeline]);
     cmd
 }
 
@@ -149,19 +148,30 @@ fn webgpu_conformance() {
         for target in ["js", "wasm-gc"] {
             let gc = target == "wasm-gc";
             let artifact = dir.path().join(if gc { "model.wasm" } else { "model.mjs" });
-            let trace = dir.path().join(format!("{mode}-{target}.jsonl"));
-            success(
-                build(&compiler, target, &file)
-                    .env("SHIKI_PIPELINE_TRACE", &trace)
-                    .arg("-o")
-                    .arg(&artifact)
-                    .output()
-                    .unwrap(),
-            );
-            let route: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
-            assert_eq!(route["frontend"], "stage2");
-            assert_eq!(route["actualRoute"], "core");
-            assert_eq!(route["target"], target);
+            let mut previous = None;
+            for pipeline in ["auto", "core"] {
+                let trace = dir.path().join(format!("{mode}-{target}-{pipeline}.jsonl"));
+                success(
+                    build(&compiler, target, &file, pipeline)
+                        .env("SHIKI_PIPELINE_TRACE", &trace)
+                        .arg("-o")
+                        .arg(&artifact)
+                        .output()
+                        .unwrap(),
+                );
+                let route: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+                assert_eq!(route["frontend"], "stage2");
+                assert_eq!(route["requestedPipeline"], pipeline);
+                assert_eq!(route["actualRoute"], "core");
+                assert_eq!(route["target"], target);
+                assert_eq!(route["events"].as_array().unwrap().len(), 1, "{route}");
+                assert_eq!(route["events"][0]["by"], "stage2", "{route}");
+                let bytes = fs::read(&artifact).unwrap();
+                if let Some(auto) = previous {
+                    assert!(auto == bytes, "{target} changed with --pipeline core");
+                }
+                previous = Some(bytes);
+            }
             let host = if gc {
                 artifact.with_added_extension("mjs")
             } else {

@@ -4,17 +4,49 @@ use std::process::{Command, Output};
 use tempfile::tempdir;
 
 fn shiki(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("run shiki")
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.current_dir(dir).args(args);
+        cmd
+    };
+    if !args.windows(2).any(|a| a == ["--target", "js"]) {
+        return command().output().expect("run shiki");
+    }
+    let js = |pipeline: &str| {
+        let trace = dir.join(format!("{pipeline}.jsonl"));
+        let _ = fs::remove_file(&trace);
+        let out = command()
+            .args(["--pipeline", pipeline])
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .output()
+            .expect("run shiki");
+        assert!(out.status.success(), "{args:?} ({pipeline}): {out:?}");
+        let row: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(row["actualRoute"], "core", "{row}");
+        assert_eq!(row["requestedPipeline"], pipeline, "{row}");
+        assert!(
+            row["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["event"] != "handoff"),
+            "{row}"
+        );
+        out
+    };
+    let auto = js("auto");
+    let core = js("core");
+    assert_eq!(auto, core, "{args:?}");
+    core
 }
 
 fn run_interp(source: &str) -> String {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("main.shiki"), source).unwrap();
-    let out = shiki(dir.path(), &["run", "main.shiki"]);
+    let out = shiki(
+        dir.path(),
+        &["run", "main.shiki", "--target", "interpreter"],
+    );
     assert!(
         out.status.success(),
         "interpreter failed:\nstdout: {}\nstderr: {}",
@@ -105,7 +137,11 @@ fn main() effects { Console } {
             "{target} output mismatch"
         );
     }
+}
 
+#[test]
+fn issue_414_comptime_rejects_cycles_and_shadowed_consts() {
+    let dir = tempdir().unwrap();
     // Cyclic const through comptime must be rejected cleanly.
     fs::write(
         dir.path().join("cycle.shiki"),
@@ -508,7 +544,7 @@ async fn main() effects { Async, Console } {
 }
 
 #[test]
-fn issue_281_diagnostics_cli_and_async_console_capture() {
+fn issue_281_diagnostics_cli() {
     let dir = tempdir().unwrap();
 
     // 1a. import std.json / std.yaml / std.toml prelude hint
@@ -591,8 +627,10 @@ fn issue_281_diagnostics_cli_and_async_console_capture() {
     assert!(stderr.contains("unknown effect 'Entropy'"), "{stderr}");
     assert!(stderr.contains("built-in effects:"), "{stderr}");
     assert!(stderr.contains("Random"), "{stderr}");
+}
 
-    // 2. Async Console.capture & Console.handle across interpreter, native, and JS
+#[test]
+fn issue_281_async_console_capture() {
     let async_console = r#"
 async fn speak(label: String) -> Int effects { Async, Console } {
   println("hello " + label)
@@ -729,7 +767,10 @@ fn main() effects { Console } {
         0,
     );
     assert!(diags2.is_empty(), "false recovery diagnostics: {diags2:?}");
+}
 
+#[test]
+fn standalone_file_under_broken_manifest() {
     // P2-5: Loose standalone file under src/ with broken manifest still runs when it has no imports
     let dir = tempdir().unwrap();
     fs::write(

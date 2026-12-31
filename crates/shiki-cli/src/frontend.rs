@@ -461,7 +461,6 @@ pub fn requires_stage2_query(files: &[(String, String)], extra: &[String]) -> Op
 /// Whether a standalone file is ordinary Stage 0 input, which `run` and
 /// `build` give to the host without the Stage 2 checker. Stage B decides on
 /// what a macro, `comptime` or `@derive` generates (ADR 0389).
-#[cfg(any(shiki_embedded_stage2, test))]
 fn ordinary_standalone(source: &str) -> bool {
     use crate::stage2_detect::StandaloneNeed;
     if source.contains("parse") && (source.contains("std.cli") || source.contains("Cli.parse")) {
@@ -474,7 +473,6 @@ fn ordinary_standalone(source: &str) -> bool {
     }
 }
 
-#[cfg(any(shiki_embedded_stage2, test))]
 fn confirmed_stage0(source: &str) -> bool {
     primary() == "stage2"
         && requires_stage2_query(&[("@".to_owned(), source.to_owned())], &[]).is_none()
@@ -1029,7 +1027,9 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         );
     let pipeline = *selected.as_ref().unwrap_or(&Requested::Auto);
     let gc_build = wasm_build && flags.windows(2).any(|a| a == ["--target", "wasm-gc"]);
-    let host = (!wasm_build || (gc_build && pipeline == Requested::Core))
+    let javascript = flags.windows(2).any(|a| a == ["--target", "js"]);
+    let host = !javascript
+        && (!wasm_build || (gc_build && pipeline == Requested::Core))
         && env::var(crate::pipeline::FORCE_LEGACY_ENV).as_deref() == Ok("1");
     let (request, preflight) = request(args, host, pipeline)?;
     if let Err((opt, value)) = selected {
@@ -1161,6 +1161,17 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     {
         cleanup_stale_wasm_build_output(args, true);
     }
+    if result.is_none() && javascript {
+        // A compiler predating the cutover can still return a successful
+        // handoff marker. Never recompile a refused JS program on the host.
+        let diagnostic = crate::pipeline::refuse_js_handoff(&args[0]);
+        return Some(crate::report(
+            &args[0],
+            "",
+            diagnostic,
+            crate::asks_json(args),
+        ));
+    }
     if result.is_none() {
         STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
         crate::pipeline::handoff();
@@ -1214,6 +1225,10 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             "--world" => world += 1,
             "--profile" if cmd == "build" && value == "compiler-bootstrap" => (),
             "--compiler-host" if cmd == "build" => (),
+            "--js-package" if cmd == "build" && target == Some("js") => (),
+            "--js-bench" if cmd == "build" && target == Some("js") => {
+                iter.next()?;
+            }
             "--wasi-bench" if cmd == "run" => {
                 iter.next()?;
                 iter.next()?;
@@ -1279,6 +1294,10 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if cmd == "build" && target.is_none() {
         target = Some("wasm");
     }
+    // Refuse legacy JS in the main driver before preflight can run.
+    if pipeline == Requested::Legacy && target == Some("js") {
+        return None;
+    }
     let native_build = cmd == "build" && target == Some("native");
     if pipeline == Requested::Legacy && !native_build {
         host_reasons.push("--pipeline legacy".into());
@@ -1343,6 +1362,15 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if entry.is_none() && crate::package::workspace::is_in_virtual_workspace(None) {
         return None;
     }
+    // Named static dimensions and SIMD require seed normalization.
+    // Spectral windows are selected by the checked array type in Core.
+    if target == Some("js")
+        && !host
+        && !flags.iter().any(|a| a == "--webgpu")
+        && crate::stage2_detect::uses_js_seed_operations(Path::new(path))
+    {
+        return None;
+    }
     // Check the resolved chunk callback on the host before any direct
     // Stage 2 check, build, execution or test can use the serial body.
     if crate::stage2_detect::uses_parallel_chunks(
@@ -1351,27 +1379,29 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     ) {
         return None;
     }
-    // Use the same package driver for embedded and external Core. The
-    // standalone shortcuts below only apply to the embedded driver.
-    #[cfg(any(shiki_embedded_stage2, test))]
-    if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
-        if !host
-            && target == Some("wasm")
-            && (cmd == "build" && pipeline != Requested::Legacy
-                || cmd == "run" && pipeline == Requested::Auto)
-            && !policy
-            && flags.len() == args.len() - 1
-            && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
-            && let Ok(text) = std::fs::read_to_string(path)
-            && ordinary_standalone(&text)
-            && let Ok(program) = shiki_syntax::parse_syntax(&text)
-            && let Some(span) = large_wasi_body(&program)
-        {
-            crate::pipeline::large_function(span, &[(path.to_owned(), text)]);
-            STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
-            crate::pipeline::handoff();
-            return None;
-        }
+    // Enforce the direct WASI build budget before either Stage 2 driver
+    // lowers the oversized body (ADR 0373). Only embedded runs use the
+    // standalone shortcuts for execution.
+    let embedded =
+        cfg!(any(shiki_embedded_stage2, test)) && env::var_os("SHIKI_STAGE2_BIN").is_none();
+    if !host
+        && target == Some("wasm")
+        && (cmd == "build" && pipeline != Requested::Legacy
+            || embedded && cmd == "run" && pipeline == Requested::Auto)
+        && !policy
+        && flags.len() == args.len() - 1
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
+        && let Ok(text) = std::fs::read_to_string(path)
+        && ordinary_standalone(&text)
+        && let Ok(program) = shiki_syntax::parse_syntax(&text)
+        && let Some(span) = large_wasi_body(&program)
+    {
+        crate::pipeline::large_function(span, &[(path.to_owned(), text)]);
+        STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
+        crate::pipeline::handoff();
+        return None;
+    }
+    if embedded && matches!(cmd, "run" | "build") {
         // Stage 0 syntax alone does not imply that the host can lower
         // the program. Plain JS and native requests need the same Core
         // emitter as external Stage 2, including for auto and strict Core.
@@ -1379,7 +1409,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         // that only the host checker accepts (ADR 0389).
         if !host
             && !native_build
-            && matches!(target, Some("native" | "js"))
+            && target == Some("native")
             && !flags.iter().any(|f| {
                 matches!(
                     f.as_str(),
@@ -1398,17 +1428,6 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
                 == crate::stage2_detect::StandaloneNeed::Confirmation
             && !source.contains("par_")
             && !source.contains("Parallel")
-            && !(target == Some("js")
-                && [
-                    "Soa",
-                    "async",
-                    "generator",
-                    "std.sync",
-                    "Console.capture",
-                    "Console.handle",
-                ]
-                .iter()
-                .any(|hint| source.contains(hint)))
             && confirmed_stage0(&source)
         {
             return None;

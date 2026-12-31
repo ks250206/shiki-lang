@@ -366,22 +366,28 @@ impl Intrinsic {
 /// itself at other arguments, such as `Nest[Array[T]]`, are already being
 /// checked, so only the arguments are new. Its instances have no end.
 pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
+    opaque_for(adts, t, true)
+}
+
+// On JS a Never field can only occur in an unselected variant.
+pub(super) fn opaque_for(adts: &[super::Adt], t: &IrTy, never: bool) -> bool {
     fn go(
         adts: &[super::Adt],
         t: &IrTy,
         seen: &mut Vec<IrTy>,
         path: &mut Vec<super::AdtId>,
+        never: bool,
     ) -> bool {
         match t {
             IrTy::Function(..) | IrTy::Environment(_) | IrTy::Dyn(..) | IrTy::Param(_) => true,
-            IrTy::Never => true,
-            IrTy::Array(e) | IrTy::Slice(e) => go(adts, e, seen, path),
+            IrTy::Never => never,
+            IrTy::Array(e) | IrTy::Slice(e) => go(adts, e, seen, path, never),
             IrTy::Adt(id, args) => {
                 if seen.contains(t) {
                     return false;
                 }
                 if path.contains(id) {
-                    return args.iter().any(|t| go(adts, t, seen, path));
+                    return args.iter().any(|t| go(adts, t, seen, path, never));
                 }
                 seen.push(t.clone());
                 let Some(adt) = adts.get(id.0) else {
@@ -394,14 +400,14 @@ pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
                 path.push(*id);
                 let found = fields
                     .into_iter()
-                    .any(|f| go(adts, &super::subst(&f.ty, args), seen, path));
+                    .any(|f| go(adts, &super::subst(&f.ty, args), seen, path, never));
                 path.pop();
                 found
             }
             _ => false,
         }
     }
-    go(adts, t, &mut vec![], &mut vec![])
+    go(adts, t, &mut vec![], &mut vec![], never)
 }
 
 impl Intrinsic {

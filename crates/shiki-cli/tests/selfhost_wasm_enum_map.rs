@@ -1,4 +1,4 @@
-//! Build with Stage 2 directly except in the explicit JS handoff tests.
+//! Build with Stage 2 directly and verify JS commands reach it without a handoff.
 #![cfg(not(target_family = "wasm"))]
 #[path = "selfhost/wasm.rs"]
 mod wasm;

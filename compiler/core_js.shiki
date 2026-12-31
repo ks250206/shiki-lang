@@ -10,6 +10,7 @@ module core_js
 // core` appends, and the map counts the runtime's lines as source-less.
 
 import ir
+import compute_std
 import shapes as layout
 import core_opt
 import wasm_opt
@@ -26,6 +27,7 @@ import check
 import refine
 import resolve
 import types
+import units
 import ast
 import sourcemap
 
@@ -83,7 +85,10 @@ pub struct Module {
 // What a package that only Stage 2 compiles (ADR 0389) adds. No other backend
 // can take it over, so this one binds its records and enums and generates its
 // codecs.
+pub enum Output { Module, Package, Benchmark(String) }
+
 pub struct Final {
+  pub output: Output,
   // The declarations before the codecs, which can make more of them public.
   pub written: resolve.Globals,
   // `skipped` of these declarations, at the places in the written files.
@@ -836,6 +841,7 @@ fn adapter(name: String) -> String {
     "Digest" | "Hash" | "Uuid" => "digestOp",
     "Compress" if !name.starts_with("Compress.zstd") => "compressOp",
     "Crypto" => "cryptoOp",
+    "SciFormat" if name.starts_with("SciFormat.parquet_") => "parquetOp",
     "Random" => "randomOp",
     "BigInt" | "BigFloat" | "Decimal" | "Rational" | "Interval" => "exactOp",
     "Linear" => if name.starts_with("Linear.sparse_") || name == "Linear.mean_zero_direct" { "sparseOp" } else { "linearOp" },
@@ -931,6 +937,27 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       let first = e.p.groups[g].first
       "$handleGroup(ctx," + operation(e.p, first) + "," + s + "," + v(e, body) + "," + list(e, clauses.iter().map(fn(c: (Int, Int)) { c.1 }).collect()) + ")"
     },
+    ir.Op.Intrinsic("js.format", xs) if !e.webgpu => {
+      let mut values: Array[String] = []
+      for x in xs.iter().skip(1) {
+        let value = v(e, x)
+        let shape = debug_shape(type_of(e, x))
+        values = values.push(if shape == "0" { value } else { "{shaped:" + value + ",shape:" + shape + "}" })
+      }
+      "formatValues([" + values.join(",") + "]," + s + "," + v(e, xs[0]) + ")"
+    },
+    ir.Op.Intrinsic("js.window", xs) if !e.webgpu => {
+      let dtype = if type_of(e, xs[0]) == ir.Ty.Array(ir.Ty.F32) { "'F32'" } else { "undefined" }
+      "coreSpectrum(" + v(e, xs[0]) + ",'window'," + v(e, xs[1]) + "," + dtype + "," + s + ")"
+    },
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && ["js.fft", "js.ifft", "js.rfft"].contains(name) => {
+      "coreSpectrum(" + v(e, xs[0]) + "," + quote(name.strip_prefix("js.").unwrap()) + ",undefined,undefined," + s + ")"
+    },
+    ir.Op.Intrinsic("Json.encode", xs) if !e.webgpu && type_of(e, xs[0]) == ir.Ty.String => "dataCodec(ctx,\"Text\",\"Json.encode\",[" + list(e, xs) + "]," + s + ")",
+    ir.Op.Intrinsic("js.total_cmp", xs) if !e.webgpu => "method(ctx," + v(e, xs[0]) + ",'total_cmp',[" + v(e, xs[1]) + "],0," + s + ")",
+    ir.Op.Intrinsic("js.magnitude", xs) if !e.webgpu => "Number(" + v(e, xs[0]) + ")",
+    ir.Op.Intrinsic("js.signum", xs) if !e.webgpu => "method(ctx," + v(e, xs[0]) + ",'signum',[],0," + s + ")",
+    ir.Op.Intrinsic("js.decreases", xs) if !e.webgpu => "begin(ctx," + list(e, xs) + "," + s + ")",
     ir.Op.Intrinsic("Json.decode", xs) if !e.webgpu => {
       let ir.Ty.Adt(_, args) = t else {
         return Err(unsupported(span, "JSON result"))
@@ -948,8 +975,19 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if op == "Json.parse_value" {
         return Ok("serdeParseJson(" + list(e, xs) + "," + s + ",'std.serde::')")
       }
-      if op.starts_with("Compress.zstd_") {
-        return Ok("sharedOp(zstdOp," + quote(op) + ",'y',[" + list(e, xs) + "]," + s + ")")
+      // Shared WasmGC helpers return plain arrays. Rebuild JS values using
+      // the result descriptor already checked by the Core verifier.
+      let shared = match op.split(".")[0] {
+        "Compress" if op.starts_with("Compress.zstd_") => "zstdOp",
+        "Raster" => if ["Raster.decode", "Raster.png", "Raster.jpeg"].contains(op) { "rasterOp" } else { "pixelOp" },
+        "Safetensors" => "safetensorsOp",
+        "SciFormat" if op.starts_with("SciFormat.hdf5_") => "hdf5Op",
+        "SciFormat" if !op.starts_with("SciFormat.parquet_") => "scienceOp",
+        _ => "",
+      }
+      if shared != "" {
+        let result = compute_std.wire_types(op).unwrap().1
+        return Ok("sharedOp(" + shared + "," + quote(op) + "," + quote(result) + ",[" + list(e, xs) + "]," + s + ")")
       }
       let helper = adapter(op)
       if helper == "" {
@@ -998,14 +1036,15 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     ir.Op.Intrinsic("enum.ordinal", xs) => v(e, xs[0]) + ".ordinal",
     ir.Op.Intrinsic(name, xs) if !e.webgpu && name.starts_with("tensor.") => {
       let spec = match t {
+        ir.Ty.Adt(_, [ir.Ty.Tensor(dtype, axes), ir.Ty.String]) if name == "tensor.from_csv" => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
         ir.Ty.Tensor(dtype, axes) => ",[" + quote(dtype) + ",[" + axes.iter().map(ir.index_text).collect().join(",") + "]]",
         _ => "",
       }
       "hostTensor(ctx," + quote(name) + ",[" + list(e, xs) + "]," + s + spec + ")"
     },
     // Never emit worker-only helpers into the synchronous ESM runtime.
-    ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("f64.") || name.starts_with("char.") || ["str.bytes", "str.byte", "str.from_bytes", "str.upper", "str.lower", "int.to_f64", "int.unsigned_text", "value.eq", "value.cmp", "value.text", "value.nests", "trap.text"].contains(name)) => "numericOp(ctx," + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
-    ir.Op.Intrinsic(_, _) if !e.webgpu => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Intrinsic(name, xs) if !e.webgpu && (name.starts_with("f64.") || name.starts_with("char.") || ["str.bytes", "str.byte", "str.from_bytes", "str.upper", "str.lower", "int.popcnt", "int.wrapping_add", "int.wrapping_sub", "int.wrapping_mul", "int.ushr", "int.umulhi", "int.udiv", "int.urem", "int.to_f64", "int.unsigned_text", "value.eq", "value.cmp", "value.text", "value.nests", "trap.text"].contains(name)) => "numericOp(ctx," + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
+    ir.Op.Intrinsic(name, _) if !e.webgpu => return Err(unsupported(span, name)),
     ir.Op.Literal(ir.Literal.F64(bits)) if !e.webgpu => float_literal(bits),
     ir.Op.Intrinsic(name, xs) => {
       let spec = match t {
@@ -1420,19 +1459,19 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
         if e.slots.get(id).unwrap_or(id) == id { locals = locals.push(reg(e, id)) }
       }
     }
-    m = line(m, s, locals.join(",") + ";")
+    m = line(m, ir.synthetic(), locals.join(",") + ";")
   } else {
-    m = line(m, s, state + "; const r=[];")
+    m = line(m, ir.synthetic(), state + "; const r=[];")
   }
-  if e.webs.len() > 0 { m = line(m, s, "const $owned=[];") }
+  if e.webs.len() > 0 { m = line(m, ir.synthetic(), "const $owned=[];") }
   if core_opt.barrier(item.name) {
     let arg = if e.scalars { v(e, e.f.blocks[0].params[0].id) } else { "args[0]" }
-    m = line(m, s, "benchSink.set(benchSink, " + arg + ");")
+    m = line(m, ir.synthetic(), "benchSink.set(benchSink, " + arg + ");")
   }
-  if !e.scalars { m = copy(e, m, s, 0, "args", []) }
+  if !e.scalars { m = copy(e, m, ir.synthetic(), 0, "args", []) }
   if e.scalars {
     for d in e.f.blocks[0].params {
-      if d.ty == ir.Ty.Int { m = line(m, s, reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
+      if d.ty == ir.Ty.Int { m = line(m, ir.synthetic(), reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
     }
   }
   // Keep the helper's depth check, trap context and original push span.
@@ -1447,22 +1486,22 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
     concat = "if(arguments.length===4)return leave(parent,flattenArrays([arguments[1],arguments[2]]," + site(at) + ",arguments[3]===true&&arguments[1]!==arguments[2]));"
   }
   if let Some(g) = e.structured {
-    m = line(m, s, "try { ctx=enter(parent," + entry + "); ctx.name=" + name + ";")
-    if concat != "" { m = line(m, s, concat) }
+    m = line(m, ir.synthetic(), "try { ctx=enter(parent," + entry + "); ctx.name=" + name + ";")
+    if concat != "" { m = line(m, ir.synthetic(), concat) }
     // Keep the original frame and trap site. Fall through to the prelude
     // for byte offsets in non-ASCII text and exact replacement limits.
     if !e.raw && item.name.starts_with("<prelude>::") {
       let mut args: Array[String] = []
       for d in e.f.blocks[0].params { args = args.push(reg(e, d.id)) }
       match item.name {
-        "<prelude>::char_list" => { m = line(m, s, "return leave(parent,array(Array.from(" + args[0] + ")," + site(s) + "));") },
-        "<prelude>::string_contains" => { m = line(m, s, "return leave(parent," + args[0] + ".includes(" + args[1] + "));") },
+        "<prelude>::char_list" => { m = line(m, ir.synthetic(), "return leave(parent,array(Array.from(" + args[0] + ")," + site(s) + "));") },
+        "<prelude>::string_contains" => { m = line(m, ir.synthetic(), "return leave(parent," + args[0] + ".includes(" + args[1] + "));") },
         "<prelude>::find_from" => {
           let result = if e.scalars { "$local?i:BigInt(i)" } else { "BigInt(i)" }
-          m = line(m, s, "if(utf8Info(" + args[0] + ").ascii){const i=" + args[2] + ">" + args[0] + ".length?-1:" + args[0] + ".indexOf(" + args[1] + ",Number(" + args[2] + "));return leave(parent," + result + ");}")
+          m = line(m, ir.synthetic(), "if(utf8Info(" + args[0] + ").ascii){const i=" + args[2] + ">" + args[0] + ".length?-1:" + args[0] + ".indexOf(" + args[1] + ",Number(" + args[2] + "));return leave(parent," + result + ");}")
         },
         "<prelude>::string_replace" => {
-          m = line(m, s, "const fast=shortReplace(" + args.join(",") + ");if(fast!==undefined)return leave(parent,variant('<prelude>::WgOk',[fast]," + site(s) + "));")
+          m = line(m, ir.synthetic(), "const fast=shortReplace(" + args.join(",") + ");if(fast!==undefined)return leave(parent,variant('<prelude>::WgOk',[fast]," + site(s) + "));")
         },
         _ => {},
       }
@@ -1470,29 +1509,29 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
     if e.raw || !["<prelude>::char_list", "<prelude>::string_contains"].contains(item.name) {
       m = tree(e, m, 0, g)?
     }
-    m = line(m, s, "} catch (e) { const t=$trap(e,parent," + name + "); if (ctx) leave(parent); throw t; } }")
+    m = line(m, ir.synthetic(), "} catch (e) { const t=$trap(e,parent," + name + "); if (ctx) leave(parent); throw t; } }")
     return Ok(m)
   }
-  m = line(m, s, "for (;;) { try {")
-  m = line(m, s, "if (!ctx) { ctx=enter(parent," + entry + "); ctx.name=" + name + "; }")
-  if concat != "" { m = line(m, s, concat) }
-  m = line(m, s, "switch (pc) {")
+  m = line(m, ir.synthetic(), "for (;;) { try {")
+  m = line(m, ir.synthetic(), "if (!ctx) { ctx=enter(parent," + entry + "); ctx.name=" + name + "; }")
+  if concat != "" { m = line(m, ir.synthetic(), concat) }
+  m = line(m, ir.synthetic(), "switch (pc) {")
   for (n, b) in e.f.blocks.iter().enumerate() {
     let handler = match b.unwind {
       Some(h) => ir.index_text(h),
       None => "-1",
     }
-    m = line(m, b.span, "case " + ir.index_text(n) + ": handler=" + handler + ";")
+    m = line(m, ir.synthetic(), "case " + ir.index_text(n) + ": handler=" + handler + ";")
     m = block(e, m, n)?
   }
-  m = line(m, s, "} } catch (e) {")
-  m = line(m, s, "if (!trapped) { pending=$trap(e,parent," + name + "); trapped=true; }")
-  m = line(m, s, "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }")
+  m = line(m, ir.synthetic(), "} } catch (e) {")
+  m = line(m, ir.synthetic(), "if (!trapped) { pending=$trap(e,parent," + name + "); trapped=true; }")
+  m = line(m, ir.synthetic(), "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }")
   if !e.waiting.is_empty() || !e.cooperative.is_empty() {
-    m = line(m, s, "if (e?.code==='SHK-R009') ctx=cleaning(ctx);")
+    m = line(m, ir.synthetic(), "if (e?.code==='SHK-R009') ctx=cleaning(ctx);")
   }
-  m = line(m, s, "pc=handler;")
-  m = line(m, s, "} } }")
+  m = line(m, ir.synthetic(), "pc=handler;")
+  m = line(m, ir.synthetic(), "} } }")
   Ok(m)
 }
 
@@ -1511,8 +1550,14 @@ fn shape(start: Module, t: types.Ty, span: ir.Span) -> Result[(Module, String), 
     types.Ty.TyBool => "\"Bool\"",
     types.Ty.TyF64 => "\"F64\"",
     types.Ty.TyInt => "-64",
-    types.Ty.TyNarrow("F32") if start.views.is_some() => "\"F32\"",
+    types.Ty.TyNarrow(w) if start.views.is_some() => quote(w),
+    types.Ty.TyNamed("Complex", [part]) if start.views.is_some() => "['complex'," + (if part == types.Ty.TyF64 { "null" } else { quote(units.dim(part)) }) + "]",
     // The runtime takes the bits of a width, negative for a signed one.
+    types.Ty.TyFixed("U64") if start.views.is_some() => "['wide',64]",
+    types.Ty.TyFixed("U128") if start.views.is_some() => "['wide',128]",
+    types.Ty.TyFixed("I128") if start.views.is_some() => "['wide',-128]",
+    types.Ty.TyNamed("Quantity", _) if start.views.is_some() => "['coreQuantity'," + quote(units.dim(t)) + "]",
+    types.Ty.TyNamed("Tensor", args) if start.views.is_some() => "['tensor'," + quote(types.show(args[0])) + ",[" + args[1..<args.len()].iter().map(types.show).collect().join(",") + "]]",
     types.Ty.TyFixed(w) if start.views.is_some() => match layout.limits(w) {
       Some((low, _, bits)) => (if low < 0 { -bits } else { bits }).to_string(),
       None => "",
@@ -1523,7 +1568,9 @@ fn shape(start: Module, t: types.Ty, span: ir.Span) -> Result[(Module, String), 
     return Ok((start, known))
   }
   match t {
-    types.Ty.TyIter(x) => wrapped(start, "iterator", [x], span),
+    types.Ty.TyMap(k, v) if start.views.is_some() => wrapped(start, "coreMap", [k, v], span),
+    types.Ty.TySet(x) if start.views.is_some() => wrapped(start, "coreSet", [x], span),
+    types.Ty.TyIter(x) => wrapped(start, if start.views.is_some() { "coreIterator" } else { "iterator" }, [x], span),
     types.Ty.TyArray(x) => wrapped(start, "array", [x], span),
     types.Ty.TyOption(x) => wrapped(start, "option", [x], span),
     types.Ty.TyResult(a, b) => wrapped(start, "result", [a, b], span),
@@ -1564,6 +1611,15 @@ fn named(start: Module, t: types.Ty, q: String, args: Array[types.Ty], span: ir.
   let views = start.views.ok_or(missing)?
   let a = views.adts.get(views.ids.get(q).ok_or(missing)?).ok_or(missing)?
   let path = a.item.name
+  if layout_name(path) == "Opaque" {
+    if start.bound.iter().any(fn(entry: (String, types.Ty)) { layout_name(entry.0) == "Opaque" && entry.0 != path && (q == "std.js.Opaque" || entry.0 == "std.js::Opaque") }) {
+      return Err(unsupported(span, "ambiguous binding name Opaque"))
+    }
+    if q == "std.js.Opaque" && args.len() == 1 {
+      let m = Module { bound: start.bound.push((path, t)), ..start }
+      return Ok((m, "[\"opaque\"," + quote(types.show(args[0])) + "]"))
+    }
+  }
   let reference = "[\"named\"," + quote(path) + "]"
   for (name, other) in start.bound {
     if name != path { continue }
@@ -1732,7 +1788,7 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
   let host = f.asynchronous && f.row.labels.iter().any(fn(label: String) {
     ["FileSystem", "Network", "Random", "Environment", "Clock"].contains(label) || (label == "Console" && name == "main")
   })
-  m = line(m, span, "const " + api + " = expose(" + id + ", " + signature + ", " + f.asynchronous.to_string() + ", " + (host || typed).to_string() + (if typed { ", true" } else { "" }) + ");")
+  m = line(m, ir.synthetic(), "const " + api + " = expose(" + id + ", " + signature + ", " + f.asynchronous.to_string() + ", " + (host || typed).to_string() + (if typed { ", true" } else { "" }) + ");")
   m = line(m, span, "export { " + api + " as " + quote(name) + " };")
   Ok(Module { exports: m.exports.push(name), ..m })
 }
@@ -1775,7 +1831,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning, last: Opti
   })
   // Quantity constructors and conversions use the numeric runtime even
   // when the program contains no other scientific scalar.
-  if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") || a.item.name.starts_with("@quantity_f32:") }) {
+  if last.is_none() && !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") || a.item.name.starts_with("@quantity_f32:") }) {
     check_portable_subset(p, tuning.scalars)?
   }
   let mut m = functions(p, false, tuning)?
@@ -1812,13 +1868,15 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning, last: Opti
       if r.source.affine && r.source.name.span == f.function.signature.name.span { continue }
     }
     let span = authored(last, ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end })
+    // A benchmark selected as main keeps its authored, qualified Core name.
+    let symbol = if name == "main" && !layout.single_file(pkg.g, f.home) { layout.qualified(pkg.g, f.home, f.function.signature.name.text) } else { full }
     let mut found = -1
     for (i, g) in p.functions.iter().enumerate() {
       let plain = match g.kind {
         ir.FunctionKind.Plain => true,
         _ => false,
       }
-      if found < 0 && (g.signature.item.name == full || g.signature.item.name == "@::" + full) && g.signature.module_id == pkg.ids.get(f.home).unwrap() && g.declaration.is_none() && g.instance.is_none() && plain {
+      if found < 0 && (g.signature.item.name == symbol || g.signature.item.name == "@::" + full) && g.signature.module_id == pkg.ids.get(f.home).unwrap() && g.declaration.is_none() && g.instance.is_none() && plain {
         found = i
       }
     }
@@ -1871,6 +1929,26 @@ pub fn configured(sources: Array[(String, String)], files: Array[(String, String
   generate_checked(check.check_package(sources)?, files, file, runtime_lines, trace_files, disabled, None)
 }
 
+// As for WASI, time only the selected benchmark. An imported benchmark
+// can be the entry even when the entry file has its own main.
+fn benchmark_entry(p: hir.Package, name: String) -> Result[hir.Package, resolve.Problem] {
+  let mut found = false
+  let mut functions = p.functions
+  for i in 0..<p.roots {
+    let f = functions[i]
+    let selected = if name == "" { f.home == 0 && plain_name(f.name) == "main" } else {
+      f.name == name && f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" })
+    }
+    found = found || selected
+    let key = if selected { "main" } else if plain_name(f.name) == "main" { "#original" } else { f.name }
+    functions[i] = resolve.FnSig { name: key, visibility: ast.Visibility.Private, function: ast.Function { test: false, ..f.function }, ..f }
+  }
+  if !found {
+    return Err(hir.reject(ir.synthetic(), "missing benchmark " + name))
+  }
+  Ok(hir.Package { functions, ..p })
+}
+
 pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String, last: Option[Final]) -> Result[(String, String), resolve.Problem] {
   let pkg = match last {
     Some(x) => match hir.selected(checked, features.js_codecs()) {
@@ -1878,6 +1956,12 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
       Err(d) => return Err(written_problem(last, d)),
     },
     None => hir.selected(checked, features.js())?,
+  }
+  let output = match last { Some(x) => x.output, None => Output.Module }
+  let benchmark = match output { Output.Benchmark(_) => true, _ => false }
+  let pkg = match output {
+    Output.Benchmark(name) => benchmark_entry(pkg, name)?,
+    _ => pkg,
   }
   // Start discovery at the ESM entry points. Lowering follows calls,
   // closures, async frames and trait selections on demand.
@@ -1906,11 +1990,11 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   }
   let package = hir.Package { trace_files: match last { Some(x) => origins.listing(x.origins, trace_files), None => trace_files }, ..pkg }
   // ADR 0298 compares the unoptimized program in declaration order.
-  let lowered = match if disabled == "all" { lower.core(package) } else { lower.instances(package, jobs) } {
+  let lowered = match if benchmark { lower.reachable(package, "main") } else if disabled == "all" { lower.core(package) } else { lower.instances(package, jobs) } {
     Ok(p) => p,
     Err(d) => return Err(written_problem(last, d)),
   }
-  if let Some(d) = measured(pkg, lowered) {
+  if last.is_none() && let Some(d) = measured(pkg, lowered) {
     return Err(written_problem(last, d))
   }
   let lowered = match last { Some(x) => origins.program(x.origins, lowered), None => lowered }
@@ -1938,7 +2022,10 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
     table = table.push(sourcemap.source(path, text))
   }
   let mut code = m.code
-  if let Some(main) = m.main {
+  if benchmark {
+    let main = m.main.ok_or(hir.reject(ir.synthetic(), "missing benchmark entry"))?
+    code += "writeOutput=writeError=()=>{};\nconst benchAsync=" + m.async_main.to_string() + ";\n" + (if m.async_main { "async " } else { "" }) + "function benchCall($host){" + main + "}\n"
+  } else if output == Output.Module && let Some(main) = m.main {
     let host = if m.async_main { "$host" } else { "" }
     let reads = if m.async_main && m.host { ", true" } else { "" }
     code += "const $sources = " + sourcemap.table(table) + ";\nconst $shifted = [];\nif (import.meta.main) await asProgram(import.meta.url, async (" + host + ") => { try { " + main + " } catch (e) { reportFailure(e, $sources, $shifted); } }" + reads + ");\n"
@@ -2026,7 +2113,7 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
 
 fn bound_code(sources: Array[(String, String)]) -> Result[String, String] {
   let c = check.check_package(sources).unwrap()
-  let last = Final { written: c.g, left: skipped(c.g), entries: Map.new(), origins: origins.none() }
+  let last = Final { output: Output.Module, written: c.g, left: skipped(c.g), entries: Map.new(), origins: origins.none() }
   generate_checked(c, sources, "main.mjs", 0, sources, "", Some(last)).map(fn(out: (String, String)) { out.0 }).map_err(fn(d: resolve.Problem) { d.message })
 }
 
@@ -2321,7 +2408,7 @@ fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Resul
     m = function(e, m, id)?
     if mirrors.contains(id) {
       m = function(Emitter { cooperative: mirrors, ..e }, m, id)?
-      m = line(m, f.signature.item.span, "$f" + ir.index_text(id) + ".$task=$a" + ir.index_text(id) + ";")
+      m = line(m, ir.synthetic(), "$f" + ir.index_text(id) + ".$task=$a" + ir.index_text(id) + ";")
     }
   }
   Ok(m)
@@ -2383,7 +2470,7 @@ pub fn preamble(p: ir.Program) -> Module {
     }
   }
   for (id, a) in p.adts.iter().enumerate() {
-    m = line(m, a.item.span, debug_adt(id, a))
+    m = line(m, ir.synthetic(), debug_adt(id, a))
   }
   m
 }

@@ -17,7 +17,12 @@ use closure::Lookup;
 type Result<T> = std::result::Result<T, Unsupported>;
 
 /// An index of an assignment target: a literal or the local holding it.
-type Idx = (Span, std::result::Result<i64, LocalId>);
+#[derive(Clone, Copy)]
+enum Step {
+    Index(std::result::Result<i64, LocalId>),
+    Field(FieldId),
+}
+type Idx = (Span, Step);
 
 fn unsupported(span: Span, feature: &'static str) -> Unsupported {
     Unsupported { span, feature }
@@ -269,6 +274,7 @@ impl Adts<'_> {
             // its unit is static.
             Ty::F64 => IrTy::F64,
             Ty::Narrow(ast::Dtype::F32) => IrTy::F32,
+            Ty::Narrow(ast::Dtype::F16 | ast::Dtype::BF16) if self.javascript => IrTy::F64,
             Ty::Numeric(ast::Numeric::Complex(unit)) if unit.is_none() || self.javascript => {
                 let key = if unit.is_some() {
                     "@ComplexQuantity"
@@ -335,6 +341,11 @@ impl Adts<'_> {
             Ty::String => IrTy::String,
             Ty::Named(n, _) if n == "std::bytes::Storage" => IrTy::Octets,
             Ty::StrView => IrTy::StrView,
+            Ty::Sized(item, dimensions) if self.javascript => dimensions
+                .iter()
+                .fold(self.ty(item, params, span)?, |ty, _| {
+                    IrTy::Array(Box::new(ty))
+                }),
             Ty::Array(t) => IrTy::Array(Box::new(self.ty(t, params, span)?)),
             Ty::Slice(t) => IrTy::Slice(Box::new(self.ty(t, params, span)?)),
             Ty::Param(p) => match params.iter().position(|n| n == p) {
@@ -1640,16 +1651,26 @@ impl<'a> Builder<'a, '_> {
             // The iterator is created by the JS function entry. Its body runs
             // once per traversal, with the regular Core cleanup edges.
             let span = f.body.span;
+            // End the eager precondition region before any traversal code.
+            let mut steps = vec![];
+            if !requires.is_empty() {
+                let start = self.js_import(span, "generator.start", vec![], &IrTy::Unit)?;
+                steps.push(hir::Statement {
+                    span,
+                    kind: hir::StatementKind::Eval(Expr::new(span, IrTy::Unit, start)),
+                });
+            }
+            steps.push(hir::Statement {
+                span,
+                kind: hir::StatementKind::Eval(body),
+            });
             let end = self.js_import(span, "generator.end", vec![], &result)?;
             Expr::new(
                 span,
                 result.clone(),
                 H::Block(
                     ScopeId(0),
-                    vec![hir::Statement {
-                        span,
-                        kind: hir::StatementKind::Eval(body),
-                    }],
+                    steps,
                     Box::new(Expr::new(span, result.clone(), end)),
                 ),
             )
@@ -1901,6 +1922,125 @@ impl<'a> Builder<'a, '_> {
             let source = self.checked.type_at(receiver.span);
             if name.text == "value"
                 && args.is_empty()
+                && matches!(source, Some(Ty::Named(q,_)) if q=="std::js::Opaque")
+            {
+                return Ok(H::Field(Box::new(recv), FieldId(0)));
+            }
+            if args.is_empty() && matches!(source, Some(Ty::F64 | Ty::Narrow(_))) {
+                match name.text.as_str() {
+                    "to_f16" => return Ok(H::Intrinsic(N::F64ToF16, vec![recv])),
+                    "to_bf16" => return Ok(H::Intrinsic(N::F64ToBF16, vec![recv])),
+                    "to_f64" if recv.ty == IrTy::F64 => return Ok(recv.kind),
+                    _ => {}
+                }
+            }
+            if let Some(Ty::Numeric(ast::Numeric::Complex(Some(_)))) = source
+                && args.is_empty()
+            {
+                match name.text.as_str() {
+                    "real" | "imag" => {
+                        return Ok(H::Field(
+                            Box::new(recv),
+                            FieldId(usize::from(name.text == "imag")),
+                        ));
+                    }
+                    "conj" | "abs" => {
+                        let t = self
+                            .checked
+                            .type_at(span)
+                            .ok_or(unsupported(span, "method type"))?;
+                        return self.js_import(
+                            name.span,
+                            &format!("complex_quantity.{}", name.text),
+                            vec![recv],
+                            &self.ty(t, span)?,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // Preserve the checked receiver width before the prelude sees
+            // the shared Int carrier. Its int_checked_* helpers use 64 bits.
+            let adapter = match source {
+                Some(Ty::Fixed(_) | Ty::Int)
+                    if matches!(
+                        name.text.as_str(),
+                        "checked_add"
+                            | "checked_sub"
+                            | "checked_mul"
+                            | "checked_div"
+                            | "checked_rem"
+                    ) && self.checked.definition(name.span).is_none() =>
+                {
+                    let width = match source {
+                        Some(Ty::Fixed(w)) => w.suffix(),
+                        _ => "i64",
+                    };
+                    Some(format!("fixed.{width}.{}", name.text))
+                }
+                Some(Ty::Narrow(w @ (ast::Dtype::F16 | ast::Dtype::BF16)))
+                    if name.text == "to_string" =>
+                {
+                    Some(format!("display.{w:?}"))
+                }
+                Some(Ty::Array(t))
+                    if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
+                        && matches!(
+                            **t,
+                            Ty::Numeric(ast::Numeric::Quantity(_) | ast::Numeric::Complex(Some(_)))
+                        ) =>
+                {
+                    Some(name.text.clone())
+                }
+                Some(Ty::Array(t)) if name.text == "window" => {
+                    Some(if **t == Ty::Narrow(ast::Dtype::F32) {
+                        "window32".into()
+                    } else {
+                        "window".into()
+                    })
+                }
+                Some(Ty::Sized(..))
+                    if matches!(
+                        name.text.as_str(),
+                        "dot"
+                            | "sum"
+                            | "norm"
+                            | "rows"
+                            | "cols"
+                            | "transpose"
+                            | "to_array"
+                            | "mul_vec"
+                            | "matmul"
+                    ) =>
+                {
+                    Some(format!("sized.{}", name.text))
+                }
+                _ => None,
+            };
+            if let Some(op) = adapter {
+                let mut values = vec![recv];
+                for x in args {
+                    values.push(self.expr(x, scope)?);
+                }
+                let t = self
+                    .checked
+                    .type_at(span)
+                    .ok_or(unsupported(span, "method type"))?;
+                return self.js_import(name.span, &op, values, &self.ty(t, span)?);
+            }
+            if name.text == "coordinates"
+                && args.is_empty()
+                && let Some(Ty::Array(item)) = source
+                && matches!(**item, Ty::Numeric(ast::Numeric::Quantity(_)))
+            {
+                let t = self
+                    .checked
+                    .type_at(span)
+                    .ok_or(unsupported(span, "method type"))?;
+                return self.js_import(name.span, "coordinates", vec![recv], &self.ty(t, span)?);
+            }
+            if name.text == "value"
+                && args.is_empty()
                 && self
                     .record_fields(&recv.ty)
                     .is_some_and(|fields| fields.len() == 1 && fields[0].0 == "@inner")
@@ -1925,7 +2065,7 @@ impl<'a> Builder<'a, '_> {
                         | Ty::Soa(_)
                         | Ty::Iterator(_)
                 )
-            ) && (!matches!(source, Some(Ty::Iterator(_))) || self.prelude.is_empty())
+            ) && (!matches!(source, Some(Ty::Iterator(_))) || self.js_cursors())
                 || self.prelude.is_empty()
                     && name.text == "iter"
                     && matches!(source, Some(Ty::Array(_))))
@@ -2177,12 +2317,14 @@ impl<'a> Builder<'a, '_> {
                             name.text.as_str(),
                             "trim"
                                 | "repeat"
+                                | "is_empty"
                                 | "to_f64"
                                 | "to_int"
                                 | "chars"
                                 | "concat"
                                 | "join"
                                 | "find"
+                                | "get"
                                 | "max"
                                 | "replace"
                                 | "starts_with"
@@ -2335,7 +2477,7 @@ impl<'a> Builder<'a, '_> {
 
     // Same character limit as prelude.preview. Bind the rendered text once
     // on the cold edge and slice at a Unicode scalar boundary.
-    fn assertion_preview(&mut self, span: Span, parent: ScopeId, value: Expr) -> Expr {
+    fn assertion_preview(&mut self, span: Span, parent: ScopeId, value: Expr) -> Result<Expr> {
         use seq::SeqOp as Q;
         let scope = self.child_scope(parent, span);
         let id = self.frame.locals.bind(hir::Local {
@@ -2358,7 +2500,15 @@ impl<'a> Builder<'a, '_> {
                     ty: IrTy::String,
                     kind: hir::PatternKind::Bind(id),
                 },
-                string(H::Intrinsic(N::ValueText, vec![value])),
+                string(
+                    if self.extensions.javascript
+                        && super::intrinsic::opaque(&self.adts.borrow().adts, &value.ty)
+                    {
+                        self.js_import(span, "display", vec![value], &IrTy::String)?
+                    } else {
+                        H::Intrinsic(N::ValueText, vec![value])
+                    },
+                ),
             ),
         };
         let len = Expr::new(span, IrTy::Int, H::Seq(Q::Length, vec![read()]));
@@ -2383,7 +2533,7 @@ impl<'a> Builder<'a, '_> {
             then_: Box::new(short),
             else_: Box::new(read()),
         });
-        string(H::Block(scope, vec![bind], Box::new(preview)))
+        Ok(string(H::Block(scope, vec![bind], Box::new(preview))))
     }
 
     /// `assert test`: Unit, or a trap `SHK-R003` with the evaluator's text;
@@ -2441,8 +2591,8 @@ impl<'a> Builder<'a, '_> {
                 let prefix = text(&format!(
                     "SHK-R003 assertion failed: left {op} right; left: "
                 ));
-                let left = self.assertion_preview(span, outer, read(self, 0));
-                let right = self.assertion_preview(span, outer, read(self, 1));
+                let left = self.assertion_preview(span, outer, read(self, 0))?;
+                let right = self.assertion_preview(span, outer, read(self, 1))?;
                 [left, text(", right: "), right]
                     .into_iter()
                     .fold(prefix, |a, b| {
@@ -2697,6 +2847,28 @@ impl<'a> Builder<'a, '_> {
             _ => false,
         };
         let node = match self.checked.rewrite(e) {
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind, A::Call(n, _) if n.text == "@static")
+                    && let A::Call(n, args) = &e.kind
+                    && n.text.ends_with("@parse")
+                    && let [text] = args.as_slice()
+                    && let Ty::Result(inner, _) = t
+                    && matches!(
+                        inner.as_ref(),
+                        Ty::String
+                            | Ty::Int
+                            | Ty::F64
+                            | Ty::Bool
+                            | Ty::Char
+                            | Ty::Narrow(_)
+                            | Ty::Fixed(_)
+                    ) =>
+            {
+                let input = self.expr(text, scope)?;
+                let kind = self.js_import(span, &format!("parse.{inner}"), vec![input], &ty)?;
+                return Ok(self.made(span, checked_ty?, kind));
+            }
             Some(_)
                 if self.extensions.javascript
                     && matches!(&e.kind,A::Call(n,_) if n.text=="Int@from" || n.text.ends_with("@default")) =>
@@ -2764,7 +2936,11 @@ impl<'a> Builder<'a, '_> {
                     && name.text == "@to_string" =>
             {
                 let value = self.expr(base, scope)?;
-                let call = self.hook_call(value.ty.clone(), "to_string", vec![value]);
+                let call = if self.is_complex(&value.ty) {
+                    H::Intrinsic(N::ValueText, vec![value])
+                } else {
+                    self.hook_call(value.ty.clone(), "to_string", vec![value])
+                };
                 return Ok(self.made(span, IrTy::String, call));
             }
             Some(r)
@@ -2773,15 +2949,62 @@ impl<'a> Builder<'a, '_> {
             {
                 r
             }
+            Some(r)
+                if self.extensions.javascript
+                    && let A::Method(base, n, _) = &r.kind
+                    && n.text == "@hash" =>
+            {
+                let value = self.expr(base, scope)?;
+                let kind = self.js_import(n.span, "hash", vec![value], &ty)?;
+                return Ok(self.made(span, ty, kind));
+            }
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind, A::Method(_,n,_) if matches!(n.text.as_str(), "@eq" | "@ne")) =>
+            {
+                e
+            }
+            // The checker rewrites ?? to a match. The synthetic binding has
+            // no source type or definition. Read the checked payload type
+            // from the pattern, keeping the original operands and their spans.
+            Some(r)
+                if self.extensions.javascript
+                    && let A::Binary(op, left, right) = &e.kind
+                    && op == "??"
+                    && let A::Match(_, arms) = &r.kind
+                    && let [some, none] = arms.as_slice() =>
+            {
+                let left = self.expr(left, scope)?;
+                let mut lowered = Vec::with_capacity(2);
+                for arm in [some, none] {
+                    let child = self.child_scope(scope, span);
+                    let pattern = self.pattern(&arm.pattern, &left.ty, child)?;
+                    let body = if let hir::PatternKind::Variant(id, fields) = &pattern.kind
+                        && let [field] = fields.as_slice()
+                        && let hir::PatternKind::Bind(local) = field.kind
+                    {
+                        let read = self.made(span, field.ty.clone(), H::Read(local));
+                        if matches!(arm.body.kind, A::Call(..)) {
+                            self.made(span, ty.clone(), H::Variant(*id, vec![read]))
+                        } else {
+                            read
+                        }
+                    } else {
+                        coerce(self.expr(right, child)?, &ty)
+                    };
+                    lowered.push(hir::Arm {
+                        span,
+                        scope: child,
+                        pattern,
+                        guard: None,
+                        body,
+                    });
+                }
+                return Ok(self.made(span, checked_ty?, H::Match(Box::new(left), lowered)));
+            }
             Some(_) => return Err(unsupported(span, "rewrite")),
             None => e,
         };
-        if self.extensions.javascript
-            && matches!(t, Ty::Fixed(_))
-            && matches!(node.kind, A::Binary(..) | A::Unary(..))
-        {
-            return Err(unsupported(span, "fixed width arithmetic"));
-        }
         let kind = match &node.kind {
             A::Lit(L::Fixed(n)) if self.extensions.javascript => H::Literal(Literal::Int(
                 n.to_int().ok_or(unsupported(span, "fixed integer"))?,
@@ -2793,6 +3016,11 @@ impl<'a> Builder<'a, '_> {
                 N::F64ToF32,
                 vec![self.made(span, IrTy::F64, H::Literal(Literal::F64(x.to_bits())))],
             ),
+            A::Lit(L::Narrow(ast::Dtype::F16 | ast::Dtype::BF16, x))
+                if self.extensions.javascript =>
+            {
+                H::Literal(Literal::F64(x.to_bits()))
+            }
             A::Lit(L::Float(x)) => H::Literal(Literal::F64(x.to_bits())),
             A::Lit(L::Char(c)) => H::Literal(Literal::Char(*c)),
             A::Lit(L::String(t)) => H::Text(t.as_str().to_owned()),
@@ -2841,6 +3069,15 @@ impl<'a> Builder<'a, '_> {
                 }
                 H::Seq(seq::SeqOp::Index, vec![x, i])
             }
+            A::Var(n)
+                if self.extensions.javascript && self.checked.is_variant_ctor_value(n.span) =>
+            {
+                let tag = self
+                    .checked
+                    .constructor_tag(n.span)
+                    .ok_or(unsupported(span, "constructor value"))?;
+                self.js_import(span, &format!("constructor.{tag}"), vec![], &ty)?
+            }
             A::Var(n) => match self.checked.definition(n.span) {
                 Some(d) if self.extensions.javascript && n.text == "self" => {
                     H::Read(self.frame.resolve(d)?.0)
@@ -2881,6 +3118,28 @@ impl<'a> Builder<'a, '_> {
                 None if n.text == "Int.MIN" => H::Literal(Literal::Int(i64::MIN)),
                 _ => return Err(unsupported(span, "variable")),
             },
+            A::Binary(op, a, b)
+                if self.extensions.javascript
+                    && matches!(self.checked.type_at(a.span), Some(Ty::Named(name,_)) if matches!(name.as_str(), "std::exact::BigInt" | "std::exact::Decimal" | "std::exact::Rational")) =>
+            {
+                let operands = vec![self.expr(a, scope)?, self.expr(b, scope)?];
+                self.js_import(span, &format!("exact.{op}"), operands, &ty)?
+            }
+            A::Binary(op, a, b)
+                if self.extensions.javascript
+                    && let Ty::Fixed(w) = t =>
+            {
+                let operands = vec![self.expr(a, scope)?, self.expr(b, scope)?];
+                self.js_import(span, &format!("fixed.{}.{}", w.suffix(), op), operands, &ty)?
+            }
+            A::Unary(op, a)
+                if self.extensions.javascript
+                    && op == "-"
+                    && let Ty::Fixed(w) = t =>
+            {
+                let operands = vec![self.expr(a, scope)?];
+                self.js_import(span, &format!("fixed.{}.neg", w.suffix()), operands, &ty)?
+            }
             A::Binary(op, a, b) => {
                 let a = self.expr(a, scope)?;
                 let b = self.expr(b, scope)?;
@@ -2890,6 +3149,15 @@ impl<'a> Builder<'a, '_> {
                     Some(Ty::Narrow(ast::Dtype::F32))
                 ) {
                     H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, kind)])
+                } else if self.extensions.javascript
+                    && let Ty::Narrow(width) = t
+                {
+                    let round = if *width == ast::Dtype::F16 {
+                        N::F64ToF16
+                    } else {
+                        N::F64ToBF16
+                    };
+                    H::Intrinsic(round, vec![self.made(span, IrTy::F64, kind)])
                 } else {
                     kind
                 }
@@ -3047,6 +3315,14 @@ impl<'a> Builder<'a, '_> {
                 self.call(target, args, scope)?
             }
             A::Call(n, args)
+                if self.extensions.javascript
+                    && n.text.ends_with("new")
+                    && args.len() == 1
+                    && matches!(t, Ty::Named(q,_) if q=="std::js::Opaque") =>
+            {
+                H::Record(vec![(FieldId(0), self.expr(&args[0], scope)?)])
+            }
+            A::Call(n, args)
                 if n.type_args.is_empty()
                     && (n.text == ast::TUPLE
                         || (self.checked.is_complex_constructor(&n.text)
@@ -3097,7 +3373,20 @@ impl<'a> Builder<'a, '_> {
                     .position(|c| c[8..] == n.text)
                     .expect("console");
                 console(self.operations);
-                H::Perform(EffectOpId(k), vec![self.expr(&args[0], scope)?])
+                let mut value = self.expr(&args[0], scope)?;
+                if self.extensions.javascript
+                    && let Some(Ty::Narrow(w @ (ast::Dtype::F16 | ast::Dtype::BF16))) =
+                        self.checked.type_at(args[0].span)
+                {
+                    let text = self.js_import(
+                        span,
+                        &format!("display.{w:?}"),
+                        vec![value],
+                        &IrTy::String,
+                    )?;
+                    value = self.made(span, IrTy::String, text);
+                }
+                H::Perform(EffectOpId(k), vec![value])
             }
             // `panic`, `todo` and `unreachable` raise `SHK-R012`.
             A::Call(n, args)
@@ -3202,10 +3491,22 @@ impl<'a> Builder<'a, '_> {
                 if self.extensions.javascript
                     && matches!(n.text.as_str(), "Array.filled" | "format") =>
             {
-                let inputs = args
-                    .iter()
-                    .map(|a| self.expr(a, scope))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut inputs = Vec::new();
+                if n.text == "format" {
+                    let widths = args
+                        .iter()
+                        .skip(1)
+                        .map(|a| match self.checked.type_at(a.span) {
+                            Some(Ty::Narrow(ast::Dtype::F16)) => 'h',
+                            Some(Ty::Narrow(ast::Dtype::BF16)) => 'b',
+                            _ => '-',
+                        })
+                        .collect();
+                    inputs.push(self.made(span, IrTy::String, H::Text(widths)));
+                }
+                for a in args {
+                    inputs.push(self.expr(a, scope)?);
+                }
                 self.js_import(n.span, &n.text, inputs, &ty)?
             }
             // `Map.new()`, `Char.from_int(n)`, `Array.filled(n, x)`: the
@@ -3327,6 +3628,16 @@ impl<'a> Builder<'a, '_> {
                     return Ok(x);
                 }
                 H::Record(vec![(FieldId(0), x)])
+            }
+            A::Update(_, fields, base) if self.extensions.javascript => {
+                let mut values = Vec::new();
+                let mut names = Vec::new();
+                for (field, x) in fields {
+                    values.push(self.expr(x, scope)?);
+                    names.push(field.text.as_str());
+                }
+                values.push(self.expr(base, scope)?);
+                self.js_import(span, &format!("update.{}", names.join(".")), values, &ty)?
             }
             A::Struct(n, fields) => {
                 // A struct-like variant carries one hidden struct (ADR 0120).
@@ -3596,7 +3907,11 @@ impl<'a> Builder<'a, '_> {
             IrTy::Adt(_, args) if args.len() == 1 => args[0].clone(),
             _ => return Err(unsupported(at, "for iterable")),
         };
-        let pull = self.prelude.get("iter_pull").copied();
+        let pull = if self.extensions.javascript && self.js_cursors() {
+            None
+        } else {
+            self.prelude.get("iter_pull").copied()
+        };
         let source = if pull.is_none() && self.extensions.javascript {
             let open = self.js_import(at, "cursor.open", vec![source], &iter)?;
             self.made(at, iter.clone(), open)
@@ -3795,14 +4110,6 @@ impl<'a> Builder<'a, '_> {
             return Err(unsupported(name.span, "assignment target"));
         }
         let op = self.checked.assignment_op(name, op);
-        // Compound operators have the same operand width. Check it before
-        // JS lowering erases the width to Int, including indexed places.
-        if self.extensions.javascript
-            && op != "="
-            && matches!(self.checked.type_at(value.span), Some(Ty::Fixed(_)))
-        {
-            return Err(unsupported(name.span, "fixed width arithmetic"));
-        }
         // The evaluator reads the target again after the value; a value
         // that assigns would be observed differently.
         let indices = places.iter().filter_map(|p| match p {
@@ -3824,6 +4131,21 @@ impl<'a> Builder<'a, '_> {
         let mut index: Vec<Idx> = vec![];
         let mut statements = vec![];
         for p in places {
+            if self.extensions.javascript
+                && let ast::Place::Field(field) = p
+            {
+                let fields = self
+                    .record_fields(tys.last().unwrap())
+                    .ok_or(unsupported(field.span, "record place"))?;
+                let (id, (_, ty)) = fields
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, (name, _))| name == &field.text)
+                    .ok_or(unsupported(field.span, "field place"))?;
+                index.push((field.span, Step::Field(FieldId(id))));
+                tys.push(ty);
+                continue;
+            }
             let ast::Place::Index(i) = p else {
                 return Err(unsupported(name.span, "field assignment"));
             };
@@ -3862,7 +4184,7 @@ impl<'a> Builder<'a, '_> {
                     Err(tmp)
                 }
             };
-            index.push((i.span, source));
+            index.push((i.span, Step::Index(source)));
             tys.push(element);
             let check = self.place(target, name.span, &tys, &index, index.len());
             statements.push(Statement {
@@ -3881,7 +4203,17 @@ impl<'a> Builder<'a, '_> {
                 let operator = &op[..op.len() - 1];
                 // The target has the type of the result. No type is
                 // recorded for the operator, which `binary` would read.
-                let kind = if self.is_quantity(&tys[n]) {
+                let kind = if self.extensions.javascript
+                    && let Some(Ty::Fixed(w)) = self.checked.type_at(value.span)
+                {
+                    // Compound operands have equal widths, erased to Int in Core.
+                    self.js_import(
+                        name.span,
+                        &format!("fixed.{}.{operator}", w.suffix()),
+                        vec![old, rhs],
+                        &tys[n],
+                    )?
+                } else if self.is_quantity(&tys[n]) {
                     let (old, rhs) = (self.magnitude(old), self.magnitude(rhs));
                     let h = self.binary(operator, old, rhs, name.span)?;
                     self.as_quantity(&tys[n], name.span, h)
@@ -3914,12 +4246,22 @@ impl<'a> Builder<'a, '_> {
         };
         for k in (0..n).rev() {
             let container = self.place(target, name.span, &tys, &index, k);
-            let at = self.index_expr(index[k]);
-            new = self.made(
-                index[k].0,
-                tys[k].clone(),
-                H::Seq(seq::SeqOp::Update, vec![container, at, new]),
-            );
+            let kind = match index[k].1 {
+                Step::Field(id) => {
+                    let fields = self.record_fields(&tys[k]).unwrap();
+                    self.js_import(
+                        index[k].0,
+                        &format!("update.{}", fields[id.0].0),
+                        vec![new, container],
+                        &tys[k],
+                    )?
+                }
+                Step::Index(source) => {
+                    let at = self.index_expr(index[k].0, source);
+                    H::Seq(seq::SeqOp::Update, vec![container, at, new])
+                }
+            };
+            new = self.made(index[k].0, tys[k].clone(), kind);
         }
         if !self.frame.locals.get(target).is_some_and(|l| l.local) {
             let entry = self.origins.entry(target).or_default();
@@ -4846,6 +5188,13 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
+    // A generator returns a restartable JS cursor, not a WgIter record.
+    // Either representation can cross a user function boundary. The JS
+    // cursor adapter traverses both and closes suspended frames on break.
+    fn js_cursors(&self) -> bool {
+        self.prelude.is_empty() || self.checked.program.functions.iter().any(|f| f.generator)
+    }
+
     fn is_complex(&self, t: &IrTy) -> bool {
         matches!(t,IrTy::Adt(id,_) if self.adts.borrow().adts[id.0].item.name=="@Complex")
     }
@@ -4906,6 +5255,11 @@ impl<'a> Builder<'a, '_> {
             let ty = IrTy::Adt(ty, vec![IrTy::Int]);
             return self.prelude_typed(span, id, vec![a, b], &ty, ScopeId(0));
         }
+        if self.extensions.javascript && matches!(op,"+"|"-"|"*"|"/")
+            && [&a.ty,&b.ty].iter().any(|t| matches!(t,IrTy::Adt(id,_) if self.adts.borrow().adts[id.0].item.name=="@ComplexQuantity")) {
+            let ty = self.ty(self.checked.type_at(span).ok_or(unsupported(span,"complex type"))?,span)?;
+            return self.js_import(span,&format!("complex_quantity.{op}"),vec![a,b],&ty);
+        }
         if self.is_complex(&a.ty)
             && self.is_complex(&b.ty)
             && let Some(method) = match op {
@@ -4939,6 +5293,14 @@ impl<'a> Builder<'a, '_> {
                 "&" => return Ok(H::Intrinsic(N::IntBitAnd, vec![a, b])),
                 "|" => return Ok(H::Intrinsic(N::IntBitOr, vec![a, b])),
                 "^" => return Ok(H::Intrinsic(N::IntBitXor, vec![a, b])),
+                "<<" | ">>" if self.extensions.javascript => {
+                    return self.js_import(
+                        span,
+                        &format!("fixed.i64.{op}"),
+                        vec![a, b],
+                        &IrTy::Int,
+                    );
+                }
                 "<<" | ">>" => {
                     let name = if op == "<<" {
                         "int_shl_checked"
@@ -4967,6 +5329,19 @@ impl<'a> Builder<'a, '_> {
             if let Some(i) = i {
                 return Ok(H::Intrinsic(i, vec![a, b]));
             }
+        }
+        if self.extensions.javascript
+            && matches!(op, "==" | "!=")
+            && a.ty == b.ty
+            && super::intrinsic::opaque(&self.adts.borrow().adts, &a.ty)
+            && !super::intrinsic::opaque_for(&self.adts.borrow().adts, &a.ty, false)
+        {
+            return self.js_import(
+                span,
+                if op == "==" { "eq" } else { "ne" },
+                vec![a, b],
+                &IrTy::Bool,
+            );
         }
         let scalar = matches!(a.ty, IrTy::F32 | IrTy::F64 | IrTy::Char);
         if let Some(c) = core::Compare::of(op)
@@ -5253,7 +5628,7 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
-    fn index_expr(&self, (span, source): Idx) -> Expr {
+    fn index_expr(&self, span: Span, source: std::result::Result<i64, LocalId>) -> Expr {
         let kind = match source {
             Ok(n) => H::Literal(Literal::Int(n)),
             Err(id) => H::Read(id),
@@ -5272,12 +5647,14 @@ impl<'a> Builder<'a, '_> {
     ) -> Expr {
         let mut e = self.made(name, tys[0].clone(), H::Read(target));
         for k in 0..depth {
-            let at = self.index_expr(index[k]);
-            e = self.made(
-                index[k].0,
-                tys[k + 1].clone(),
-                H::Seq(seq::SeqOp::Index, vec![e, at]),
-            );
+            let kind = match index[k].1 {
+                Step::Field(id) => H::Field(Box::new(e), id),
+                Step::Index(source) => H::Seq(
+                    seq::SeqOp::Index,
+                    vec![e, self.index_expr(index[k].0, source)],
+                ),
+            };
+            e = self.made(index[k].0, tys[k + 1].clone(), kind);
         }
         e
     }

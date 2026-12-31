@@ -42,7 +42,7 @@ function dtypeShortest(dtype, x) {
 }
 
 // A value whose narrow floats are in shortest form, so that display shows
-// them as their own width does (lower.rs narrow_shape describes where).
+// them as their own width does (the Core dtype specifies the width).
 function shown(v, d) {
   if (d === null || v === undefined || v === null) return v;
   if (typeof d === "string") return typeof v === "number" ? dtypeShortest(d, v) : v;
@@ -96,6 +96,7 @@ function construct([kind, dtype, shape], input, csv, span) {
 function hostTensor(ctx, name, [a, b], span, spec) {
   const op = name.slice(7);
   switch (op) {
+    case "from_csv": return construct(["tensor", ...spec], a, true, span);
     case "from_array": return construct(["tensor", ...spec], a, false, span);
     case "reshape": return construct(["tensor", ...spec], a.data, false, span);
     case "ones": case "zeros": case "filled":
@@ -143,6 +144,19 @@ function quantityMethod(v, op, [a, offset, symbol, digits], span, unit) {
 }
 function makeComplex(re, im, unit) {
   return unit !== undefined ? { complex: true, unit, re, im } : { complex: true, re, im };
+}
+// The dimensional Core ABI stores a complex pair of quantity records.
+// Reuse the scalar kernels and restore the checked result dimension.
+function coreComplexQuantity(op, [x, y], name, span) {
+  const scalar = v => v?.name === "@ComplexQuantity"
+    ? makeComplex(v.fields[0].fields.value, v.fields[1].fields.value)
+    : v?.fields?.value ?? v;
+  const a = scalar(x), b = scalar(y);
+  const quantity = value => record(name, {value}, span);
+  if (op === "abs") return quantity(Math.hypot(a.re, a.im));
+  const z = op === "conj" ? makeComplex(a.re, -a.im) : scientificBinary(a, op, b);
+  if (name === "@Complex") return z;
+  return record("@ComplexQuantity", {0:quantity(z.re), 1:quantity(z.im)}, span);
 }
 function complexValue(a, b) {
   if (a?.unit !== undefined) return makeComplex(a.value, b.value, a.unit);
@@ -321,7 +335,7 @@ function scientificMethod(v, op, [a], span) {
   const [m, k] = shape;
   switch (op) {
     case "shape": return array(shape.map(BigInt), span);
-    case "data": return array(data, span);
+    case "linear_data": case "data": return array(data, span);
     case "with_data":
       if (a.length !== data.length) fail(span,"SHK-R008","tensor element count mismatch");
       return tensor(dtype, shape, a);
@@ -503,6 +517,25 @@ function fftBluestein(re, im, inverse) {
     re[k] = (a * c - b * d) / divisor * scale;
     im[k] = (a * d + b * c) / divisor * scale;
   }
+}
+
+// The FFT and window kernels operate on numbers and complex pairs. Core
+// stores the dimension in the record name, including on both components.
+function coreSpectrum(xs, op, kind, dtype, span) {
+  const first = xs[0];
+  const pair = first?.name === "@ComplexQuantity";
+  const name = pair ? first.fields[0].name : first?.name;
+  const dimensional = name?.startsWith("@quantity:");
+  const input = dimensional ? xs.map(x => pair
+    ? makeComplex(x.fields[0].fields.value, x.fields[1].fields.value)
+    : x.fields.value) : xs;
+  const result = op === "window" ? windowOp(input, kind, dtype, span) : fourierOp(input, op, span);
+  if (!dimensional || result.tag !== "Ok") return result;
+  const quantity = value => record(name, {value}, span);
+  const output = result.fields[0].map(x => x?.complex
+    ? record("@ComplexQuantity", {0:quantity(x.re), 1:quantity(x.im)}, span)
+    : quantity(x));
+  return variant("Ok", [array(output, span)], span);
 }
 
 function fourierOp(xs, op, span) {

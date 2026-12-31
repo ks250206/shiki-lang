@@ -1,5 +1,4 @@
-//! ADR 0464 §2.1–3. Keep the interpreter, explicit AST emitter and both Core
-//! emitters distinct. A Stage 2 frontend can hand generation back to Rust.
+//! ADR 0464 §2. Exercise both verified Core emitters against the interpreter.
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::{Value, json};
@@ -11,7 +10,6 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Emitter {
-    Legacy,
     Rust,
     Stage2,
     Embedded,
@@ -28,7 +26,7 @@ fn available(emitter: Emitter) -> bool {
     match emitter {
         Stage2 => stage2().is_some(),
         Embedded => cfg!(shiki_embedded_stage2),
-        Legacy | Rust => true,
+        Rust => true,
     }
 }
 
@@ -64,65 +62,58 @@ fn node(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn build(dir: &Path, emitter: Emitter, package: bool, gap: Option<&str>) {
-    let trace = dir.join("trace.jsonl");
-    let _ = fs::remove_file(&trace);
-    let pipeline = if emitter == Legacy { "legacy" } else { "core" };
-    let mut cmd = shiki(dir, emitter);
-    cmd.env("SHIKI_PIPELINE_TRACE", &trace).args([
-        "build",
-        "main.shiki",
-        "--target",
-        "js",
-        "--pipeline",
-        pipeline,
-        "--format=json",
-    ]);
-    if package {
-        cmd.args(["--bindings", "typescript", "-o", "pkg"]);
-    } else {
-        cmd.args(["-o", "out.mjs"]);
-    }
-    let out = cmd.output().unwrap();
-    let row: Value = serde_json::from_slice(&fs::read(trace).unwrap_or_default())
-        .unwrap_or_else(|_| panic!("missing trace for {emitter:?}: {out:?}"));
-    assert_eq!(row["requestedPipeline"], pipeline, "{row}");
-    // TypeScript bindings always use the host driver, even with an
-    // external compiler selected for preflight.
-    let direct = matches!(emitter, Stage2 | Embedded) && !package;
-    assert_eq!(
-        row["frontend"],
-        if direct { "stage2" } else { "stage0" },
-        "{row}"
-    );
-    let events = row["events"].as_array().unwrap();
-    if let Some(feature) = gap {
-        assert!(!out.status.success(), "update the parity matrix: {row}");
-        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(error["code"], "SHK-B001", "{error}");
-        assert_eq!(row["actualRoute"], "unsupported", "{row}");
-        assert_eq!(row["feature"], feature, "{row}");
+fn build(dir: &Path, emitter: Emitter, package: bool) {
+    let mut automatic = None;
+    for pipeline in ["auto", "core"] {
+        let trace = dir.join("trace.jsonl");
+        let _ = fs::remove_file(&trace);
+        let mut cmd = shiki(dir, emitter);
+        cmd.env("SHIKI_PIPELINE_TRACE", &trace).args([
+            "build",
+            "main.shiki",
+            "--target",
+            "js",
+            "--pipeline",
+            pipeline,
+            "--format=json",
+        ]);
+        if package {
+            cmd.args(["--bindings", "typescript", "-o", "pkg"]);
+        } else {
+            cmd.args(["-o", "out.mjs"]);
+        }
+        let out = cmd.output().unwrap();
+        if out.status.success() {
+            let code =
+                fs::read(dir.join(if package { "pkg/index.js" } else { "out.mjs" })).unwrap();
+            if let Some(previous) = automatic.replace(code.clone()) {
+                assert!(
+                    previous == code,
+                    "{emitter:?} emitted different modules for auto and core"
+                );
+            }
+        }
+        let row: Value = serde_json::from_slice(&fs::read(trace).unwrap_or_default())
+            .unwrap_or_else(|_| panic!("missing trace for {emitter:?}: {out:?}"));
+        assert_eq!(row["requestedPipeline"], pipeline, "{row}");
+        // The host publishes the package, including the Stage 2 module.
+        let direct = matches!(emitter, Stage2 | Embedded);
+        assert_eq!(
+            row["frontend"],
+            if direct { "stage2" } else { "stage0" },
+            "{row}"
+        );
+        let events = row["events"].as_array().unwrap();
+        assert!(out.status.success(), "{emitter:?}: {out:?}");
+        assert_eq!(row["actualRoute"], "core", "{row}");
+        assert_eq!(events.len(), 1, "{row}");
+        assert_eq!(events[0]["event"], "output", "{row}");
         assert_eq!(
             events[0]["by"],
-            if direct { "stage2" } else { "host" },
+            if direct && !package { "stage2" } else { "host" },
             "{row}"
         );
-        assert_eq!(
-            events.iter().any(|e| e["event"] == "handoff"),
-            direct,
-            "{row}"
-        );
-        return;
     }
-    assert!(out.status.success(), "{emitter:?}: {out:?}");
-    assert_eq!(row["actualRoute"], pipeline, "{row}");
-    assert_eq!(events.len(), 1, "{row}");
-    assert_eq!(events[0]["event"], "output", "{row}");
-    assert_eq!(
-        events[0]["by"],
-        if direct { "stage2" } else { "host" },
-        "{row}"
-    );
 }
 
 // Compare exit, output and diagnostic (including the authored byte span)
@@ -141,7 +132,7 @@ fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>) {
     } else {
         &[]
     };
-    let reference = shiki(dir, Legacy)
+    let reference = shiki(dir, Rust)
         .args([
             "run",
             "main.shiki",
@@ -167,13 +158,13 @@ fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>) {
     } else {
         assert!(reference.stderr.is_empty(), "{reference:?}");
     }
-    for emitter in [Legacy, Rust, Stage2, Embedded] {
+    for emitter in [Rust, Stage2, Embedded] {
         if !available(emitter) {
             continue;
         }
         let output = dir.join("out.mjs");
         let _ = fs::remove_file(&output);
-        build(dir, emitter, false, None);
+        build(dir, emitter, false);
         let js = fs::read_to_string(output).unwrap();
         assert!(js.contains("import.meta.main"));
         let actual = node(dir, &[&["out.mjs"][..], args].concat());
@@ -280,9 +271,6 @@ assert.deepEqual(await result, {tag: "Ok", value: undefined});
 
 #[test]
 fn typed_json_does_not_rescan_the_output_prefix() {
-    if stage2().is_none() {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     // A Codec-bound method requires Stage 2 specialization on Core JS.
@@ -305,27 +293,29 @@ fn main() effects { Console } {
 }"#,
     )
     .unwrap();
-    build(dir, Stage2, false, None);
-    // Count UTF-16 units presented to the UTF-8 length helper. The final
-    // byte_len call also checks that the counter is live.
-    let path = dir.join("out.mjs");
-    let js = fs::read_to_string(&path).unwrap().replace(
-        "function textSize(s) {",
-        "export let scanned = 0; function textSize(s) { scanned += s.length;",
-    );
-    fs::write(path, js).unwrap();
-    let array = |row: &str| format!("[{}]", vec![row; 1000].join(","));
-    let declared = array(r#"{"name":"雪","y":34,"x":12}"#);
-    let sorted = array(r#"{"name":"雪","x":12,"y":34}"#);
-    check_import(
-        dir,
-        "./out.mjs",
-        &format!(
-            "m.main(); const units = {}; assert.ok(m.scanned >= units && m.scanned < 10 * units, m.scanned);",
-            declared.encode_utf16().count()
-        ),
-        &format!("{declared}\n{}\n{sorted}\n", declared.len()),
-    );
+    for emitter in [Stage2, Embedded].into_iter().filter(|&e| available(e)) {
+        build(dir, emitter, false);
+        // Count UTF-16 units presented to the UTF-8 length helper. The final
+        // byte_len call also checks that the counter is live.
+        let path = dir.join("out.mjs");
+        let js = fs::read_to_string(&path).unwrap().replace(
+            "function textSize(s) {",
+            "export let scanned = 0; function textSize(s) { scanned += s.length;",
+        );
+        fs::write(path, js).unwrap();
+        let array = |row: &str| format!("[{}]", vec![row; 1000].join(","));
+        let declared = array(r#"{"name":"雪","y":34,"x":12}"#);
+        let sorted = array(r#"{"name":"雪","x":12,"y":34}"#);
+        check_import(
+            dir,
+            "./out.mjs",
+            &format!(
+                "m.main(); const units = {}; assert.ok(m.scanned >= units && m.scanned < 10 * units, m.scanned);",
+                declared.encode_utf16().count()
+            ),
+            &format!("{declared}\n{}\n{sorted}\n", declared.len()),
+        );
+    }
 }
 
 #[test]
@@ -458,7 +448,7 @@ fn synchronous_columns_and_tracked_callbacks() {
 
 #[test]
 fn per_invocation_services_and_command_policy() {
-    for emitter in [Legacy, Rust, Stage2, Embedded] {
+    for emitter in [Rust, Stage2, Embedded] {
         if !available(emitter) {
             continue;
         }
@@ -470,7 +460,7 @@ fn per_invocation_services_and_command_policy() {
         )
         .unwrap();
         fs::write(dir.join("item"), "old").unwrap();
-        build(dir, emitter, false, None);
+        build(dir, emitter, false);
         check_import(
             dir,
             "./out.mjs",
@@ -611,7 +601,7 @@ async fn main() effects { Async, Clock, Console } {
             if !available(emitter) {
                 continue;
             }
-            build(dir, emitter, false, None);
+            build(dir, emitter, false);
             let out = node(dir, &["out.mjs"]);
             assert!(
                 out.status.success() && out.stderr.is_empty(),
@@ -640,7 +630,7 @@ async fn main() effects { Async, Console } {
     .unwrap();
     for emitter in [Stage2, Embedded] {
         if available(emitter) {
-            build(dir, emitter, false, None);
+            build(dir, emitter, false);
             let out = node(dir, &["out.mjs"]);
             assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
             assert_eq!(out.stdout, b"42\n");
@@ -652,7 +642,7 @@ async fn main() effects { Async, Console } {
 fn roots_and_typescript_package() {
     parity("exports", "42\n", None);
     let mut baseline = None;
-    for emitter in [Legacy, Rust, Stage2, Embedded] {
+    for emitter in [Rust, Stage2, Embedded] {
         if !available(emitter) {
             continue;
         }
@@ -663,7 +653,7 @@ fn roots_and_typescript_package() {
             include_str!("fixtures/js_core/exports.shiki"),
         )
         .unwrap();
-        build(dir, emitter, true, None);
+        build(dir, emitter, true);
         let manifest: Value =
             serde_json::from_slice(&fs::read(dir.join("pkg/package.json")).unwrap()).unwrap();
         assert_eq!(manifest["type"], "module");
@@ -724,7 +714,7 @@ fn indirect_host_calls_observe_results_and_order() {
             .output()
             .unwrap()
         };
-        let reference = run(Legacy, "interpreter", &[]);
+        let reference = run(Rust, "interpreter", &[]);
         assert!(
             reference.status.success() && reference.stderr.is_empty(),
             "{reference:?}"
@@ -733,7 +723,7 @@ fn indirect_host_calls_observe_results_and_order() {
             reference.stdout,
             ("Ok(\"old\")\n".repeat(3) + tail).as_bytes()
         );
-        assert_eq!(run(Legacy, "js", &["--pipeline", "legacy"]), reference);
+        assert_eq!(run(Rust, "js", &["--pipeline", "auto"]), reference);
         assert_eq!(run(Rust, "js", &["--pipeline", "core"]), reference);
         for emitter in [Stage2, Embedded].into_iter().filter(|&e| available(e)) {
             assert_eq!(run(emitter, "js", &["--pipeline", "core"]), reference);
@@ -778,14 +768,14 @@ fn fixed_width_compound_overflow_in_commands_and_bindings() {
                 .output()
                 .unwrap()
         };
-        let reference = run(Legacy, "interpreter");
+        let reference = run(Rust, "interpreter");
         let diag: Value = serde_json::from_slice(&reference.stderr).unwrap();
         assert_eq!(diag["code"], "SHK-R001");
         assert_eq!(run(Rust, "js"), reference);
         for emitter in [Stage2, Embedded].into_iter().filter(|&e| available(e)) {
             assert_eq!(run(emitter, "js"), reference);
         }
-        build(dir, Rust, false, Some("fixed width arithmetic"));
+        build(dir, Rust, false);
         let pkg = shiki(dir, Rust)
             .args([
                 "build",
@@ -867,7 +857,7 @@ fn callback_trap(setup: &str, local: &str, call: &str, code: &str, emitters: &[E
     let start = source.find(call).unwrap();
     let end = start + call.len();
     fs::write(dir.join("main.shiki"), source).unwrap();
-    let reference = shiki(dir, Legacy)
+    let reference = shiki(dir, Rust)
         .args([
             "run",
             "main.shiki",
@@ -883,7 +873,7 @@ fn callback_trap(setup: &str, local: &str, call: &str, code: &str, emitters: &[E
         if !available(emitter) {
             continue;
         }
-        build(dir, emitter, false, None);
+        build(dir, emitter, false);
         assert_eq!(node(dir, &["out.mjs"]), reference, "{emitter:?}: {call}");
         // The CLI diagnostic only exposes the innermost frame. Ensure the
         // adapter's caller also has the authored span, even on the first call.
@@ -898,6 +888,440 @@ assert.throws(m.main, e => {{
   return true;
 }});"#
             ),
+            "",
+        );
+    }
+}
+
+#[path = "selfhost/js_map.rs"]
+mod js_map;
+use js_map::vlq;
+
+#[test]
+fn never_payloads_compare_and_print() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        include_str!("fixtures/wasm-never-values.shiki"),
+    )
+    .unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        build(dir, emitter, false);
+        let run = node(dir, &["out.mjs"]);
+        assert!(
+            run.status.success() && run.stderr.is_empty(),
+            "{emitter:?} {run:?}"
+        );
+        assert_eq!(run.stdout, b"5\n5\ntrue\ntrue\nfalse\nOk(5)\n5\n9\n8\n");
+    }
+}
+
+#[test]
+fn copied_generic_body_keeps_authored_map_and_trap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = r#"trait Inc[T] {
+  fn inc(self: Self, x: Int) -> Int { let _ = "🍵"; x + 1 }
+}
+struct A {}
+impl Inc[Int] for A {}
+impl Inc[String] for A {}
+fn main() effects { Console } { println(Inc[Int].inc(A {}, Int.MAX)) }
+"#;
+    let input = if cfg!(windows) {
+        "式 #%🦀.shiki"
+    } else {
+        "式 #%\"🦀.shiki"
+    };
+    let output = "out #%🦀.mjs";
+    fs::write(dir.join(input), src).unwrap();
+    let start = src.find("x + 1").unwrap();
+    let col = src[..start]
+        .rsplit('\n')
+        .next()
+        .unwrap()
+        .encode_utf16()
+        .count();
+    for emitter in [Stage2, Embedded].into_iter().filter(|e| available(*e)) {
+        for pipeline in ["auto", "core"] {
+            let built = shiki(dir, emitter)
+                .args([
+                    "build",
+                    input,
+                    "--target",
+                    "js",
+                    "--pipeline",
+                    pipeline,
+                    "-o",
+                    output,
+                ])
+                .output()
+                .unwrap();
+            assert!(built.status.success(), "{emitter:?} {built:?}");
+            let js = fs::read_to_string(dir.join(output)).unwrap();
+            assert!(js.contains("sourceMappingURL=out%20%23%25%F0%9F%A6%80.mjs.map"));
+            let map: Value =
+                serde_json::from_slice(&fs::read(dir.join(format!("{output}.map"))).unwrap())
+                    .unwrap();
+            assert_eq!(map["version"], 3);
+            assert_eq!(map["file"], output);
+            assert_eq!(map["sources"], json!([format!("shiki/0/{input}")]));
+            assert_eq!(map["sourcesContent"], json!([src]));
+            let mut mappings = map["mappings"].as_str().unwrap().split(';');
+            let (mut file, mut row, mut column) = (0, 0, 0);
+            let mut adds = 0;
+            let mut runtime = true;
+            for generated in js.lines() {
+                let encoded = mappings.next().unwrap_or("");
+                if generated.starts_with("function $f") {
+                    runtime = false;
+                }
+                if runtime
+                    || [
+                        "let ctx",
+                        "try { ctx=",
+                        "} catch",
+                        "const $api",
+                        "const $sources",
+                        "const $shifted",
+                        "if (import.meta.main)",
+                        "//#",
+                    ]
+                    .iter()
+                    .any(|s| generated.starts_with(s))
+                {
+                    assert_eq!(encoded, "", "{generated}");
+                }
+                let add = generated.contains("=coreAdd(");
+                if add {
+                    assert!(!encoded.is_empty());
+                    adds += 1;
+                }
+                for segment in vlq(encoded) {
+                    assert_eq!(segment.len(), 4);
+                    assert_eq!(segment[0], 0);
+                    file += segment[1];
+                    row += segment[2];
+                    column += segment[3];
+                    assert_eq!(file, 0);
+                    let original = src.lines().nth(row as usize).unwrap();
+                    assert!(column as usize <= original.encode_utf16().count());
+                    if add {
+                        assert_eq!((row, column), (1, col as i64));
+                    }
+                }
+            }
+            assert!(adds > 0);
+            assert!(mappings.all(str::is_empty));
+            let run = node(dir, &[output]);
+            assert_eq!(run.status.code(), Some(1));
+            let diag: Value = serde_json::from_slice(&run.stderr).unwrap();
+            assert_eq!(diag["code"], "SHK-R001");
+            assert_eq!(
+                diag["span"],
+                json!({"file":input,"startByte":start,"endByte":start+"x + 1".len()})
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_js_operation_keeps_authored_span_before_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let operation = r#"Tcp.exchange("127.0.0.1:9", "")"#;
+    let source = format!(
+        r#"async fn main() effects {{ Async, Network, Console }} {{
+  println("未実行🍵")
+  let _ = await {operation}
+}}
+"#
+    );
+    let start = source.find(operation).unwrap();
+    fs::write(dir.join("main.shiki"), &source).unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        for pipeline in ["auto", "core"] {
+            let trace = dir.join("trace.jsonl");
+            let _ = fs::remove_file(&trace);
+            let out = shiki(dir, emitter)
+                .env("SHIKI_PIPELINE_TRACE", &trace)
+                .args([
+                    "run",
+                    "main.shiki",
+                    "--target",
+                    "js",
+                    "--pipeline",
+                    pipeline,
+                    "--format=json",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{emitter:?} {out:?}");
+            assert!(out.stdout.is_empty());
+            let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(diag["code"], "SHK-B001");
+            assert_eq!(
+                diag["span"],
+                json!({"file":"main.shiki","startByte":start,"endByte":start+operation.len()}),
+                "{emitter:?} {diag}"
+            );
+            let row: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+            assert_eq!(row["actualRoute"], "unsupported");
+            assert_eq!(row["requestedPipeline"], pipeline);
+            assert!(
+                !row["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["event"] == "handoff")
+            );
+        }
+    }
+}
+
+#[test]
+fn typescript_values_round_trip_through_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"pub fn negate(z: Complex[F64]) -> Complex[F64] { -z }
+pub fn identity(z: Complex[Quantity[F64, Meter]]) -> Complex[Quantity[F64, Meter]] { z }
+pub fn edit(xs: Map[String, Int]) -> Map[String, Int] { xs.insert("z", xs.get("x").unwrap_or(0) + 1) }
+pub fn more(xs: Set[Int]) -> Set[Int] { xs.insert(42) }
+pub fn first(x: Option[Int], y: Option[Int]) -> Option[Int] { x ?? y }"#,
+    )
+    .unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        build(dir, emitter, true);
+        check_import(
+            dir,
+            "./pkg/index.js",
+            r#"
+assert.deepEqual(m.negate({ re: 3, im: -4 }), { re: -3, im: 4 });
+const z = { unit: "Meter", re: 3, im: -4 };
+assert.deepEqual(m.identity(z), z);
+assert.throws(() => m.identity({ ...z, unit: "Volt" }), TypeError);
+const input = new Map([["x", 4n], ["c", 1n]]);
+assert.deepEqual([...m.edit(input)], [["c", 1n], ["x", 4n], ["z", 5n]]);
+assert.equal(input.has("z"), false);
+assert.deepEqual([...m.more(new Set([2n, 1n]))], [1n, 2n, 42n]);
+const one = {tag:"Some", value:1n}, two = {tag:"Some", value:2n};
+assert.deepEqual(m.first(one, two), one);
+assert.deepEqual(m.first({tag:"None"}, two), two);
+"#,
+            "",
+        );
+    }
+}
+
+#[test]
+fn packages_preserve_checked_integer_widths_and_shortest_half_display() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"pub fn add(x: U8, y: U8) -> Option[U8] { x.checked_add(y) }
+pub fn sub(x: U8, y: U8) -> Option[U8] { x.checked_sub(y) }
+pub fn mul(x: I32, y: I32) -> Option[I32] { x.checked_mul(y) }
+pub fn div(x: I8, y: I8) -> Option[I8] { x.checked_div(y) }
+pub fn show() effects { Console } {
+  println(0.1.to_f16())
+  println(format("{} {}", 0.1.to_f16(), 0.2.to_bf16()))
+  println(format("{:.8}", 0.1.to_f16()))
+}
+fn main() { assert false }
+"#,
+    )
+    .unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        build(dir, emitter, true);
+        check_import(
+            dir,
+            "./pkg/index.js",
+            r#"
+assert.deepEqual(m.add(5n, 255n), {tag: "None"});
+assert.deepEqual(m.sub(5n, 255n), {tag: "None"});
+assert.deepEqual(m.mul(2147483647n, 2n), {tag: "None"});
+assert.deepEqual(m.div(-128n, -1n), {tag: "None"});
+assert.deepEqual(m.add(5n, 250n), {tag: "Some", value: 255n});
+assert.deepEqual(m.div(-128n, 1n), {tag: "Some", value: -128n});
+m.show();
+"#,
+            "0.1\n0.1 0.2\n0.09997559\n",
+        );
+    }
+}
+
+#[test]
+fn standalone_parse_half_and_signal_processing_match_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, source) in [
+        (
+            dir.join("parse.shiki"),
+            r#"fn main() effects { Console } { println("42".parse[Int]()) }"#,
+        ),
+        (root.join("tests/fixtures/native_basic/parse.shiki"), ""),
+        (
+            dir.join("half.shiki"),
+            r#"fn main() effects { Console } {
+  println(0.1.to_f16())
+  println(format("{} {}", 0.1.to_f16(), 0.2.to_bf16()))
+  println((0.1f16 + 0.2f16).to_f64())
+  println((65504.0f16 + 65504.0f16).to_f64())
+}"#,
+        ),
+        (root.join("../../examples/fft/main.shiki"), ""),
+        (
+            dir.join("window.shiki"),
+            r#"fn main() effects { Console } {
+  let k = "hann"
+  println([1.0, 2.0].window(k))
+}"#,
+        ),
+        (
+            dir.join("shift.shiki"),
+            r#"fn main() effects { Console } {
+  println([1.0, 2.0].window("hann"))
+  println(-8 >> 1)
+}"#,
+        ),
+    ] {
+        if !source.is_empty() {
+            fs::write(&file, source).unwrap();
+        }
+        let reference = shiki(dir, Rust)
+            .arg("run")
+            .arg(&file)
+            .args(["--target", "interpreter"])
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{file:?}: {reference:?}");
+        for emitter in [Rust, Stage2, Embedded] {
+            if !available(emitter) {
+                continue;
+            }
+            let result = shiki(dir, emitter)
+                .arg("run")
+                .arg(&file)
+                .args(["--target", "js", "--pipeline", "core"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{file:?} {emitter:?}: {result:?}");
+            assert_eq!(result.stdout, reference.stdout, "{file:?} {emitter:?}");
+        }
+    }
+}
+
+#[test]
+fn stage2_packages_expose_wide_and_fixed_numeric_functions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"pub fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n - 1) } }
+pub fn csv() -> Bool { Tensor[F64, 1, 2].from_csv("1,2").is_ok() }
+pub fn shift(x: Int) -> Int { x >> 1 }
+pub fn wide(x: U64) -> U64 { x }
+pub fn larger(x: I128) -> I128 { x }
+pub fn max(x: U8) -> U8 { x.max(1u8) }
+pub fn power(x: I32) -> I32 { x.pow(3) }
+pub fn clamp(x: U8) -> U8 { x.clamp(1u8, 4u8) }
+pub fn wrap(x: U8) -> U8 { x.wrapping_add(1u8) }
+pub fn sat(x: U8) -> U8 { x.saturating_add(1u8) }
+pub fn ones(x: U8) -> Int { x.count_ones() }
+pub fn sign(x: I32) -> I32 { x.signum() }
+pub fn half(x: F16) -> F16 { x + 0.1f16 }
+"#,
+    )
+    .unwrap();
+    for emitter in [Stage2, Embedded].into_iter().filter(|e| available(*e)) {
+        build(dir, emitter, true);
+        check_import(
+            dir,
+            "./pkg/index.js",
+            r#"
+assert.equal(m.down(4n), 0n);
+assert.equal(m.csv(), true);
+assert.equal(m.shift(-8n), -4n);
+assert.equal(m.wide(2n ** 64n - 1n), 2n ** 64n - 1n);
+assert.equal(m.larger(-(2n ** 120n)), -(2n ** 120n));
+assert.equal(m.max(0n), 1n);
+assert.equal(m.power(3n), 27n);
+assert.equal(m.clamp(6n), 4n);
+assert.equal(m.wrap(255n), 0n);
+assert.equal(m.sat(255n), 255n);
+assert.equal(m.ones(15n), 4n);
+assert.equal(m.sign(-6n), -1n);
+assert.equal(m.half(0.2), 0.2998046875);
+"#,
+            "",
+        );
+    }
+}
+
+#[test]
+fn named_dimensions_keep_checked_widths_with_the_seed_prelude_linked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // The named dimension selects seed normalization even with Stage 2.
+    // Map independently links the prelude containing the Int helpers.
+    fs::write(
+        dir.join("main.shiki"),
+        r#"const N: Nat = 2
+fn seed(v: Vector[F64, N], m: Map[String, Int]) {}
+pub fn add() -> Option[U8] { (5u8).checked_add(255u8) }
+pub fn sub() -> Option[U8] { (5u8).checked_sub(255u8) }
+pub fn mul() -> Option[I32] { (2147483647i32).checked_mul(2i32) }
+pub fn div() -> Option[I8] { (-128i8).checked_div(-1i8) }
+"#,
+    )
+    .unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        let trace = dir.join("seed.jsonl");
+        let _ = fs::remove_file(&trace);
+        let out = shiki(dir, emitter)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args([
+                "build",
+                "main.shiki",
+                "--target",
+                "js",
+                "--pipeline",
+                "core",
+                "--bindings",
+                "typescript",
+                "-o",
+                "pkg",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{emitter:?}: {out:?}");
+        let row: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(row["frontend"], "stage0", "{row}");
+        assert_eq!(row["actualRoute"], "core", "{row}");
+        check_import(
+            dir,
+            "./pkg/index.js",
+            r#"for (const f of [m.add, m.sub, m.mul, m.div]) assert.deepEqual(f(), {tag: "None"});"#,
             "",
         );
     }

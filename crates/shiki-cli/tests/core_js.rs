@@ -103,7 +103,6 @@ fn autodiff_is_selected_before_execution() {
         ("native", "legacy"),
         ("js", "core"),
         ("js", "auto"),
-        ("js", "legacy"),
     ] {
         let result = cli(tmp.path(), AD, target, pipeline, "run");
         assert!(result.status.success(), "{result:?}");
@@ -122,7 +121,7 @@ fn autodiff_is_selected_before_execution() {
     let trace = fs::read_to_string(tmp.path().join("trace")).unwrap();
     for line in trace.lines() {
         let row: Value = serde_json::from_str(line).unwrap();
-        if row["target"] == "js" && row["requestedPipeline"] != "legacy" {
+        if row["target"] == "js" {
             assert_eq!(row["actualRoute"], "core", "{row}");
         }
     }
@@ -232,7 +231,7 @@ fn main() effects { Console } {
 fn parallel_copy_size_and_time() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    for pipeline in ["core", "legacy"] {
+    for pipeline in ["core", "auto"] {
         let o = cli(d, SWAP, "js", pipeline, "build");
         assert!(o.status.success(), "{o:?}");
         let bytes = fs::metadata(d.join("case.js")).unwrap().len();
@@ -426,7 +425,7 @@ fn dyn_console_is_transparent() {
 impl Score for Int { fn score(self: Self) -> Int { self * 2 } }
 fn via(x: dyn Score) effects { Console } { println(x); println(Some(x)) }
 fn main() effects { Console } { via(5) }"#;
-    for (target, pipeline) in [("interpreter", "auto"), ("js", "legacy"), ("js", "core")] {
+    for (target, pipeline) in [("interpreter", "auto"), ("js", "auto"), ("js", "core")] {
         let o = cli(tmp.path(), src, target, pipeline, "run");
         assert!(o.status.success(), "{target} {pipeline} {o:?}");
         assert_eq!(o.stdout, b"5\nSome(5)\n");

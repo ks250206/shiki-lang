@@ -22,6 +22,7 @@ struct Options {
     arrays: bool,
     check_budget: bool,
     targets: Option<String>,
+    pipeline: Option<String>,
     warmup: Option<usize>,
     baseline: Option<String>,
     policy: Option<String>,
@@ -53,6 +54,9 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
             }
             "--check-budget" if cmd == "bench" && !o.check_budget => o.check_budget = true,
             "--filter" if cmd == "bench" && o.filter.is_none() => o.filter = Some(args.next()?),
+            "--pipeline" if cmd == "bench" && o.pipeline.is_none() => {
+                o.pipeline = Some(args.next()?)
+            }
             "--target" if cmd == "bench" && o.targets.is_none() => {
                 let targets = args.next()?;
                 let mut seen = HashSet::new();
@@ -157,6 +161,31 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         Some(opts) => opts,
         None => return usage(),
     };
+    if opts
+        .targets
+        .as_deref()
+        .is_some_and(|ts| ts.split(',').any(|t| t == "js"))
+    {
+        match pipeline::select(opts.pipeline.as_deref()) {
+            Ok(pipeline::Requested::Legacy) => {
+                return report(
+                    "bench",
+                    "",
+                    pipeline::reject_legacy("bench", "js"),
+                    opts.json,
+                );
+            }
+            Err((source, value)) => {
+                return usage_error_maybe_json(
+                    &format!("invalid {source} value '{value}'"),
+                    opts.json,
+                );
+            }
+            _ => {}
+        }
+    } else if opts.pipeline.is_some() {
+        return usage();
+    }
     if opts.pkg_opts.registry.is_none() && !opts.pkg_opts.offline {
         opts.pkg_opts.registry = env::var_os("SHIKI_REGISTRY")
             .filter(|v| !v.is_empty())

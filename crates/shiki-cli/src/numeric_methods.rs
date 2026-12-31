@@ -70,7 +70,10 @@ pub fn prepare(program: &mut Program, sources: &mut Vec<(String, String)>) -> Fa
             })?;
         }
     }
-    if !used && (receiver || (narrow && declared.is_empty())) {
+    // An exported function may only operate on a Complex parameter. It
+    // still needs the prelude for operators, even without a constructor.
+    let complex = sources.iter().any(|(_, s)| s.contains("Complex"));
+    if !used && (receiver || ((narrow || complex) && declared.is_empty())) {
         used = shiki_interpreter::check(program).is_ok_and(|c| {
             c.typed_spans()
                 .any(|(_, t)| matches!(t, Ty::Numeric(Numeric::Complex(None))) || matches!(t, Ty::Array(e) if matches!(e.as_ref(), Ty::Narrow(shiki_syntax::Dtype::F32))))

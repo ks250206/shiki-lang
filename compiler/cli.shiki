@@ -33,6 +33,7 @@ import lower
 import native_clif
 import native_formats
 import origins
+import drafts
 import parser
 import refine
 import resolve
@@ -176,7 +177,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
     // JS uses the checked scalar and array interfaces of these modules.
-    let facade = if providers != "" { providers } else if implicit_modules && ["std.linalg", "std.numpy", "std.pde", "std.sparse", "std.regex", "std.hash", "std.compress", "std.time"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    let facade = if providers != "" { providers } else if implicit_modules && ["std.bytes", "std.image", "std.tiff", "std.linalg", "std.numpy", "std.pde", "std.sparse", "std.regex", "std.hash", "std.compress", "std.time"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
     // The shared interval fast path uses U64 bit casts. JS Core has the
     // same directed bounds in exact.mjs, reached through slow_bounds.
@@ -814,6 +815,12 @@ fn collection(t: types.Ty, sets: Bool) -> Bool {
   }
 }
 
+fn js_library(shared: String, basic: String, c: infer.Checked, sources: Array[(String, String)]) -> (String, String) {
+  let wide = compute_prelude.native_wide(sources)
+  let shared = shared + js_prelude(c)
+  if wide == "" { (shared, basic) } else { (shared + basic + wide, "") }
+}
+
 fn js_prelude(c: infer.Checked) -> String {
   let mut text = ""
   for sets in [true, false] {
@@ -1126,7 +1133,7 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let found = match lower.codec_requests(cur_checked, action, tests) {
       Err(d) if (needs_prelude(d) || d.code == "SHK-B001") && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => {
         let (shared, basic) = await prelude_parts()?
-        linked(if action == "js" { (shared + js_prelude(cur_checked), basic) } else { command_prelude(shared, basic, cur_sources, "native") }, cur_sources, fn(sources: Array[(String, String)]) {
+        linked(if action == "js" { js_library(shared, basic, cur_checked, cur_sources) } else { command_prelude(shared, basic, cur_sources, "native") }, cur_sources, fn(sources: Array[(String, String)]) {
           lower.codec_requests(check.check_package(sources)?, action, tests)
         })
       },
@@ -1559,6 +1566,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Ok(())
   }
   let mut sample: Array[String] = []
+  let mut js_output = core_js.Output.Module
   let mut backend = if default_interpreter { "interpreter" } else if action == "build" && !args.contains("--emit") && !args.contains("--save-temps") && !args.contains("--compiler-host") { "wasm" } else { "native" }
   let mut json = false
   let mut timeout = if action == "prove" { 5000 } else { 0 }
@@ -1585,6 +1593,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if ["--cc", "--target-env", "--staging-prefix"].contains(arg) && action != "build" && action != "run" {
       return Err("error: unexpected argument " + arg)
+    }
+    if arg == "--js-bench" && action == "build" && i < args.len() {
+      js_output = core_js.Output.Benchmark(args[i])
+      i += 1
+      continue
+    }
+    if arg == "--js-package" && action == "build" {
+      js_output = core_js.Output.Package
+      continue
     }
     if arg == "--wasi-bench" && action == "run" && i + 3 <= args.len() {
       sample = [args[i], args[i + 1], args[i + 2]]
@@ -1679,7 +1696,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // Only Core inspection and the bootstrap have no pipeline to choose.
   if native || !bootstrap && (action == "run" || action == "build" && backend != "native") {
     pipeline = await resolved(pipeline)?
-    let core_only = webgpu || backend == "wasip2" || action == "build" && ["component", "wit", "browser", "gpu"].contains(backend)
+    let core_only = webgpu || backend == "js" || backend == "wasip2" || action == "build" && ["component", "wit", "browser", "gpu"].contains(backend)
     if pipeline == "legacy" && core_only {
       return Err(await legacy_refused(action, backend, webgpu))
     }
@@ -1755,7 +1772,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
   // The cache holds no notes, so `--explain` lowers the program again.
-  let cacheable = !in_process && !explain && !device && fault == "" && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove"
+  let cacheable = !in_process && !explain && !device && fault == "" && pkg.cache && sample.is_empty() && js_output == core_js.Output.Module && emit == "exe" && action != "prove"
   // Typed CLI calls are a backend requirement only. Keep the original source
   // for the interpreter (including host preflight for --policy).
   let cli_target = if webgpu { "webgpu" } else if action == "check" { for_host_meta.split(":").last().unwrap_or("") } else { backend }
@@ -1907,7 +1924,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // JIT consumes the same synchronous iterator frames as Native.
   let coroutines = wasi || backend == "js" || backend == "wasm-gc" || backend == "jit"
   let mut required: Option[resolve.Problem] = None
-  if !native && !device && !bootstrap {
+  if !native && !device && !bootstrap && backend != "js" {
     if let Some(msg) = await host_conflict(pkg, coroutines, false, entry, json) {
       return Err(msg)
     }
@@ -1938,7 +1955,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // types share needs a copy for each. The forms that only Stage 2 accepts
   // (ADR 0393) need the copies on every target. There a blanket impl is
   // selected like any other, and needs none.
-  let copied = native || pkg.stage2_reason != ""
+  let copied = native || backend == "js" || pkg.stage2_reason != ""
   let original_sources = pkg.sources
   let pkg = if copied { instantiated(pkg) } else { pkg }
   // Copied default bodies change spans. Never reuse a graph across a rewrite.
@@ -1947,11 +1964,24 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut bound = pkg.sources
   // The way from the text that `checked` counts in to the files as written.
   let cli_origins = match typed { Some(adapted) => origins.from_adapted(adapted.origins), None => origins.none() }
+  // Generic default methods are appended before normalization. Compose their
+  // byte ranges with later rewrites before producing JS maps and diagnostics.
+  let mut cli_origins = cli_origins
+  if backend == "js" && copied {
+    for (file, (_, source)) in pkg.sources.iter().enumerate() {
+      let copies = parser.copies(source)
+      if copies.is_empty() { continue }
+      let n = original_sources[file].1.byte_len()
+      let mut parts = [drafts.Part { start: 0, end: n, from: 0, to: n, copied: true }]
+      for x in copies { parts = parts.push(drafts.Part { start: x.at, end: x.at + x.len, from: x.start, to: x.end, copied: !x.replaced }) }
+      cli_origins = origins.after(cli_origins, Map.new().insert(file, parts))
+    }
+  }
   let mut rewritten = cli_origins
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare_loaded(pkg.sources, pkg.parsed, scope, report, loaded) {
       Ok((checked, normalized)) => {
-        if !device && !native {
+        if !device && !native && backend != "js" {
           if report { await incremental.phase("host") }
           translated = await prepare_host(pkg.sources, check.hosted(normalized, checked), checked.g.modules)?
           if report { await incremental.phase("") }
@@ -1974,14 +2004,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           await incremental.store_skipped("graph", "check_failed", 1)
         }
         let d = origins.problem(cli_origins, d)
-        let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
+        let (d, pkg) = if copied && backend != "js" { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
-        if !native && !device && (await handoff("check", d, pkg)) {
+        if !native && !device && backend != "js" && (await handoff("check", d, pkg)) {
           return Ok(())
         }
-        if webgpu { await note("unsupported:check", d, pkg) }
+        if webgpu || backend == "js" { await note("unsupported:check", d, pkg) }
         return Err(sourcemap.diagnostic(d, pkg.files, entry, json))
       },
     }
@@ -2067,15 +2097,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let codecs = if final_js { native_formats.checked_codecs(checked.unwrap()) } else { chosen.language.codecs && native_formats.needs_specialize(bound) }
   if codecs && checked.is_some() {
     let shelf = if backend == "interpreter" { "\0native:" } else if final_js { "\0wasm:" } else { shelf }
-    let generated = match await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, if final_js { "js" } else { action }, []) {
-      Ok(g) => g,
-      Err(e) => {
-        if final_js && (await handoff("generate", native_problem("unsupported Core JavaScript codec specialization"), original_pkg)) {
-          return Ok(())
-        }
-        return Err(e)
-      },
-    }
+    let generated = await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, if final_js { "js" } else { action }, [])?
     rewritten = generated.rewritten
     codec_entries = generated.entries
     if generated.changed {
@@ -2097,7 +2119,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
-      let (shared, basic) = if backend == "js" { (shared + js_prelude(checked.unwrap()), basic) } else { command_prelude(shared, basic, pkg.sources, backend) }
+      let (shared, basic) = if backend == "js" { js_library(shared, basic, checked.unwrap(), pkg.sources) } else { command_prelude(shared, basic, pkg.sources, backend) }
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -2127,13 +2149,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
-      let last = if final_js { Some(core_js.Final { written: written.unwrap(), left, entries: codec_entries, origins: rewritten }) } else { None }
+      let last = if final_js { Some(core_js.Final { output: js_output, written: written.unwrap(), left, entries: codec_entries, origins: rewritten }) } else { None }
       let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled, last) {
         Ok(pair) => pair,
         // As for native code, only the prelude can still help a final package.
         Err(d) if hir.needs_prelude(d) || final_js && pkg.stage2_reason != "" && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
           let (shared, basic) = await prelude_parts()?
-          let prelude = (shared + js_prelude(checked.unwrap()), basic)
+          let prelude = js_library(shared, basic, checked.unwrap(), pkg.sources)
           let base = before
           let parsed = pkg.parsed
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
@@ -2149,20 +2171,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
             core_js.generate_checked(if last.is_some() { origins.checked(base, c) } else { c }, files, file, lines, trace_files, disabled, whole)
           })) {
             Ok(value) => value,
-            Err(e) => {
-              if await handoff("generate", e, original_pkg) {
-                return Ok(())
-              }
-              return Err(sourcemap.diagnostic(e, pkg.files, entry, json))
-            },
+            Err(e) => return Err(await refused(e, pkg, entry, json)),
           }
         },
-        Err(d) => {
-          if await handoff("generate", d, original_pkg) {
-            return Ok(())
-          }
-          return Err(sourcemap.diagnostic(d, pkg.files, entry, json))
-        },
+        Err(d) => return Err(await refused(d, pkg, entry, json)),
       }
       data = code
       map = mapping
@@ -2260,7 +2272,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) if bootstrap => return Err(sourcemap.diagnostic(d, files, entry, json)),
       Err(d) => {
         // ADR 0310: only before execution, never retry a user process.
-        let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
+        let (d, pkg) = if copied && backend != "js" { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }

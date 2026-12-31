@@ -459,7 +459,9 @@ fn linear_method(cx: Context, initial: State, at: ir.Span, name: String, matrix:
   let (jobs, index) = mono.request_instance(s.jobs, source, [], at)?
   s = State { jobs, ..s }
   for v in vs {
-    let (next, data) = cfg.emit(s, at, lanes, Op.Intrinsic("tensor.data", [v]))
+    // The JS differentiation runtime must see the factorization boundary.
+    let op = if cx.p.table.host.javascript { "tensor.linear_data" } else { "tensor.data" }
+    let (next, data) = cfg.emit(s, at, lanes, Op.Intrinsic(op, [v]))
     s = next
     args = args.push(data)
   }
@@ -1302,7 +1304,7 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
   let operand = mono.close(cx.p, receiver, at)?
   if operand != Ty.Int && operand != Ty.Char && operand != Ty.F64 && operand != Ty.F32 {
     if (op == "==" || op == "!=") && operand != Ty.Unit && operand != Ty.Bool {
-      if !cx.p.table.wasm && cx.p.table.language.diverging && verify.opaque(cx.p.table.items, operand, false) {
+      if !cx.p.table.wasm && cx.p.table.language.diverging && verify.opaque(cx.p.table.items, operand, cx.p.table.host.javascript) {
         return Err(hir.reject(at, "structural equality of an opaque value"))
       }
       let (state, eq) = emit(cx, s, at, Ty.Bool, Op.Intrinsic("value.eq", vs))?
@@ -1311,7 +1313,7 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
       }
       return emit(cx, state, at, Ty.Bool, Op.Not(eq))
     }
-    if cx.p.table.language.operators && ["<", ">", "<=", ">="].contains(op) && unordered(receiver) {
+    if !cx.p.table.host.javascript && cx.p.table.language.operators && ["<", ">", "<=", ">="].contains(op) && unordered(receiver) {
       return tuple_order(cx, s, at, op, types.parts(receiver), vs)
     }
     if ["<", ">", "<=", ">="].contains(op) {
@@ -1758,7 +1760,7 @@ fn typed_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, a: Int, b
       return if has_basic(cx) { prelude_apply(cx, s, at, "int_pow", [source, source], [a, b], source) } else { Err(hir.reject(at, op)) }
     }
   }
-  if (cx.p.table.fixed || source == types.Ty.TyNarrow("F32")) && t != Ty.Bool {
+  if (cx.p.table.fixed || source == types.Ty.TyNarrow("F32") || cx.p.table.host.javascript && [types.Ty.TyNarrow("F16"), types.Ty.TyNarrow("BF16")].contains(source)) && t != Ty.Bool {
     match source {
       types.Ty.TyFixed(w) if w != "I64" => {
         let mut s = s
@@ -3088,7 +3090,7 @@ fn routed(cx: Context, initial: State, at: ir.Span, k: Int, t: types.Ty, vs: Arr
   let leave = fn(s: State, v: Int) { cfg.finish(s, at, Exit.Jump(ir.Edge { target: b + 4, args: [v] })) }
   let (s, done) = emit(cx, State { current: b, ..s }, at, Ty.Unit, Op.Perform(k, vs))?
   let s = State { current: b + 1, ..leave(s, done) }
-  let whole = verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm)
+  let whole = verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm || cx.p.table.host.javascript)
   let (s, text) = if whole { value_text(cx, s, at, t, vs[0])? } else { emit(cx, s, at, Ty.String, Op.Intrinsic("console.text", [vs[0], route]))? }
   let (s, text) = if k == 0 { (s, text) } else { append(cx, s, at, text, "\n")? }
   let s = cfg.finish(s, at, Exit.Branch(handled, cfg.plain(b + 2), cfg.plain(b + 3)))
@@ -5579,6 +5581,14 @@ fn generic_instance(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Nam
     names.len() > outer.len() && f.params.len() == pick.given.len() && f.asynchronous == asynchronous && (cx.p.table.language.members || explicit.is_some() || names[outer.len()..<names.len()].iter().any(fn(g: String) { g.starts_with("$") }))
   }
   let chosen = pick.chosen.and_then(fn(it: resolve.Selection) { mono.selected(cx.p, cx.p.functions[cx.source], it, name.text, cx.names, cx.args) })
+  // Apply inherent-method precedence before filtering out methods that
+  // need no new type arguments. A generic trait default may share the name.
+  if wanted == "" && chosen.is_none() && candidates(cx, receiver, name.text, wanted).iter().any(fn(m: (hir.Method, Array[types.Ty])) {
+    let f = cx.p.functions[m.0.source]
+    m.0.interface == "" && mono.parameters(f).len() == m.1.len() && f.params.len() == pick.given.len() && f.asynchronous == asynchronous
+  }) {
+    return Ok(None)
+  }
   let found = match chosen {
     Some((m, outer)) => if fits(m, outer) { [(m, outer)] } else { [] },
     None => candidates(cx, receiver, name.text, wanted).iter().filter(fn(m: (hir.Method, Array[types.Ty])) { fits(m.0, m.1) }).collect(),
@@ -5614,6 +5624,19 @@ fn selected_slot(cx: Context, tr: Int, name: String, owner: String, pick: Pick) 
   for (j, slot) in cx.p.slots[tr].iter().enumerate() {
     if slot.method.name.text != name || owner != "" && slot.name != owner { continue }
     if instance.is_some_and(fn(want: (String, Array[types.Ty])) { want != (slot.name, slot.arguments) }) { continue }
+    if !slot.specialized.is_empty() {
+      let receiver = pick.given[0]
+      if let Some(a) = slot.method.result {
+        if shapes.slot_type(cx.p.g, slot, receiver, a).ok() != pick.result { continue }
+      }
+      let mut fits = true
+      for i in 1..<slot.method.params.len() {
+        if let Some(a) = slot.method.params[i].annotation {
+          if shapes.slot_type(cx.p.g, slot, receiver, a).ok() != pick.given.get(i) { fits = false }
+        }
+      }
+      if !fits { continue }
+    }
     return Some(j)
   }
   None
@@ -5651,13 +5674,14 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
 // that declares the slot, whichever other instances the type implements.
 fn implementation(cx: Context, s: State, receiver: types.Ty, slot: shapes.Slot, at: ir.Span) -> Result[(State, Int), Problem] {
   let member = slot.method.name.text
-  if slot.arguments.is_empty() {
+  if slot.arguments.is_empty() && slot.specialized.is_empty() {
     return method(cx, s, receiver, member, slot.name, any_method(), at)
   }
   let chosen = resolve.Selection { id: None, interface: slot.name, arguments: slot.arguments, receiver, values: [] }
   if let Some((m, args)) = mono.selected(cx.p, cx.p.functions[cx.source], chosen, member, [], []) {
-    if mono.parameters(cx.p.functions[m.source]).len() == args.len() {
-      return instance(cx, s, m.source, args, [], at)
+    let values = args.concat(slot.specialized)
+    if mono.parameters(cx.p.functions[m.source]).len() == values.len() {
+      return instance(cx, s, m.source, values, [], at)
     }
   }
   Err(hir.reject(at, "method " + member + " of " + types.show_instance(slot.name, slot.arguments)))
@@ -5886,7 +5910,7 @@ fn derived_impl(p: hir.Package, t: types.Ty) -> Option[Bool] {
 fn handwritten_order(p: hir.Package, t: types.Ty) -> Bool { derived_impl(p, t) == Some(false) }
 
 // JavaScript generated from Core, whose values have no declaration order.
-fn unordered_values(p: hir.Package) -> Bool { !p.table.bootstrap && !p.table.language.operators && !p.table.wasm }
+fn unordered_values(p: hir.Package) -> Bool { p.table.host.javascript || !p.table.bootstrap && !p.table.language.operators && !p.table.wasm }
 
 fn structural_order(p: hir.Package, t: types.Ty) -> Bool {
   let names = unordered_values(p)
@@ -6296,6 +6320,11 @@ fn basic_method(cx: Context, s: State, id: Int, c: Array[Int], t: types.Ty, memb
   let result = inferred(cx, id)?
   let mut args: Array[types.Ty] = []
   for child in c { args = args.push(inferred(cx, child)?) }
+  // Keep these operations visible to the differentiation runtime. The
+  // portable prelude implements them with bit casts, which reject AD values.
+  if cx.p.table.host.javascript && t == types.Ty.TyF64 && (member == "total_cmp" || member == "signum") {
+    return Ok(Some(emit(cx, s, at, mono.close(cx.p, result, at)?, Op.Intrinsic("js." + member, vs))?))
+  }
   // The pattern of a view method is a String, a StrView or a Char.
   if t == types.Ty.TyStrView && args.len() == 2 && args[1] != types.Ty.TyInt {
     let (s, pattern) = match args[1] {
@@ -7315,7 +7344,7 @@ fn plain_text(cx: Context, at: ir.Span, t: types.Ty) -> Result[Bool, Problem] {
   if hides_carrier(cx, t) {
     return Ok(false)
   }
-  Ok(!verify.opaque(cx.p.table.items, closed, cx.p.table.wasm))
+  Ok(!verify.opaque(cx.p.table.items, closed, cx.p.table.wasm || cx.p.table.host.javascript))
 }
 
 // How to write a value: as the language shows it, or as the canonical text
@@ -7346,7 +7375,7 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     if scalar != "" {
       return prelude_apply(cx, s, at, scalar + "_hash_text", [if whole { types.Ty.TyInt } else { t }], [value], types.Ty.TyString)
     }
-  } else if coded(cx, t) && !is_soa(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm) {
+  } else if coded(cx, t) && !is_soa(cx, t) && !verify.opaque(cx.p.table.items, mono.close(cx.p, t, at)?, cx.p.table.wasm || cx.p.table.host.javascript) {
     return wasm_text(cx, s, at, value, t)
   } else if plain_text(cx, at, t)? {
     let quoted = nested && [types.Ty.TyString, types.Ty.TyChar].contains(t)
@@ -7788,10 +7817,30 @@ fn spec_counts(cx: Context, s: State, at: ir.Span, spec: String, vs: Array[Int])
 // its last use appends in place (ADR 0354).
 fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
   let at = site(cx, id)
-  let text = match cx.arena[cx.arena[id].children[0]].kind {
-    Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(t))) => t,
-    _ => return Err(hir.reject(at, "format template")),
+  let template_text = match cx.arena[cx.arena[id].children[0]].kind {
+    Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(t))) => Some(t),
+    _ => None,
   }
+  if cx.p.table.host.javascript {
+    // Half values share the F64 carrier. Keep the width until the runtime
+    // knows whether a field asks for shortest text or an exact precision.
+    let mut widths = ""
+    let mut narrow = false
+    for child in cx.arena[id].children.iter().skip(1) {
+      widths += match inferred(cx, child) {
+        Ok(types.Ty.TyNarrow(w)) => {
+          narrow = true
+          if w == "F16" { "h" } else if w == "BF16" { "b" } else { "-" }
+        },
+        _ => "-",
+      }
+    }
+    if narrow || template_text.is_none() {
+      let (s, descriptor) = cfg.emit(initial, at, Ty.String, Op.Text(widths))
+      return emit(cx, s, at, Ty.String, Op.Intrinsic("js.format", [descriptor].concat(vs)))
+    }
+  }
+  let text = template_text.ok_or(hir.reject(at, "format template"))?
   // ADR 0318 keeps a smaller specifier grammar, checked by the lexer.
   let interpolated = match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => n.text == "@interpolate",
@@ -7921,6 +7970,50 @@ fn wasm_bounded(cx: Context, r: (State, Int), at: ir.Span) -> Out {
   Ok((trap_if(cx, s, at, big, "SHK-R007", "invalid string count or output exceeds 1 MiB")?, v))
 }
 
+// JS arrays and options wrap their payload without inspecting its type.
+// A pure, unconstrained builder (T, ...) -> E[T] can reuse its frame for
+// recursive calls on Array[T] or Option[T]. The other inputs stay monomorphic.
+// Keep specializing functions that observe T, e.g. through Display or Eq.
+fn recursive_builder(cx: Context, f: resolve.FnSig, args: Array[types.Ty]) -> Bool {
+  if cx.own.len() != 1 || f.generics.len() != 1 || args.is_empty() || f.asynchronous || !f.row.labels.is_empty() || f.row.tail.is_some() {
+    return false
+  }
+  let x = cx.own[0]
+  if args[0] != types.Ty.TyArray(x) && args[0] != types.Ty.TyOption(x) {
+    return false
+  }
+  let param = types.Ty.TyParam(f.generics[0])
+  let sig = f.function.signature
+  if !sig.bounds.is_empty() || !sig.generics[0].bounds.is_empty() || f.params[0] != param || types.parts(f.result) != [param] {
+    return false
+  }
+  for t in f.params[1..<f.params.len()] { if types.has_param(t) {
+    return false
+  }
+  }
+  for id in async_sm.nodes(cx.arena, f.function.body) {
+    let e = cx.arena[id]
+    match e.kind {
+      Syntax.Expr(ExprKind.Call(n)) if n.text == sig.name.text || n.text == "Some" => {},
+      Syntax.Expr(ExprKind.Call(n)) => {
+        let Ok(t) = inferred(cx, id) else {
+          return false
+        }
+        let Ok(ty) = mono.close(cx.p, t, site(cx, id)) else {
+          return false
+        }
+        if variant(cx, ty, n.text).is_none() {
+          return false
+        }
+      },
+      Syntax.Expr(ExprKind.Method(_)) | Syntax.Expr(ExprKind.Apply) | Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) => return false,
+      Syntax.Expr(ExprKind.Binary(_)) if cx.p.types.get(hir.key(site(cx, e.children[0]))).is_some_and(types.has_param) => return false,
+      _ => {},
+    }
+  }
+  true
+}
+
 fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let at = site(cx, id)
   let result = inferred(cx, id)?
@@ -7973,6 +8066,12 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if name == "Json.parse_value" || compute_std.arity(name).is_some() {
       return emit(cx, s, at, ty, Op.Intrinsic("js." + name, vs))
     }
+  }
+  // A deferred standard trait call can reach an unavailable host hook.
+  // Preserve its runtime trap in the selected implementation.
+  if cx.p.table.host.javascript && n.text == "Plot.to_svg" && cx.source >= cx.p.roots {
+    let failed = protect(cx, s, at)?
+    return Ok((cfg.finish(failed, at, Exit.Trap("SHK-R003", "Plot.to_svg is not supported on the JavaScript target")), -1))
   }
   if ir.scientific(n.text).is_some() {
     return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
@@ -8180,6 +8279,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     }
     if let Some(direct) = direct_prelude(cx, s, at, f.name, args, vs, result, ty)? {
       return Ok(direct)
+    }
+    if cx.p.table.host.javascript && i == cx.source && s.jobs.current >= 0 && s.jobs.items[s.jobs.current].lifted.is_none() && recursive_builder(cx, f, args) {
+      return emit(cx, s, at, ty, Op.Call(ir.Callee.Direct(s.jobs.current), vs, ir.pure()))
     }
     let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, bracketed(cx, n, f, 0, brackets)?, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
     let row = mono.row(cx.p, f, jobs.items[index], at)?
@@ -10321,7 +10423,10 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
   if cx.p.table.wasi && (wasi_host.OPERATIONS.contains(n.text) || wasi_host.unavailable(n.text) != "") {
     return hosted(cx, s, id, n.text, vs, ty, at)
   }
-  perform(cx, s, at, n.text, vs, ty)
+  match perform(cx, s, at, n.text, vs, ty) {
+    Err(_) if cx.p.table.host.javascript => Err(hir.reject(site(cx, id), "async operation " + n.text)),
+    other => other,
+  }
 }
 
 // ADR 0364, section 4. A component library has no scheduler: each `await`
@@ -12044,7 +12149,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Unary(op) if op == "defer" || op == "errdefer" => return Ok((State { cleanups: initial.cleanups.push(registration(cx, c[0], op == "errdefer", initial.locals.len())), ..initial }, -1)),
     ExprKind.Unit => return unit_value(initial, at),
     ExprKind.Lit(lexer.Literal.Fixed(w, x)) if cx.p.table.fixed || cx.p.table.native.numbers && w.ends_with("128") => return library_number(cx, initial, at, w, x),
-    ExprKind.Lit(lexer.Literal.Narrow(w, x)) if w != "F32" && cx.p.table.fixed => return literal(initial, at, lexer.Literal.Float(x)),
+    ExprKind.Lit(lexer.Literal.Narrow(w, x)) if w != "F32" && (cx.p.table.fixed || cx.p.table.host.javascript) => return literal(initial, at, lexer.Literal.Float(x)),
     ExprKind.Lit(lexer.Literal.Int(x)) if cx.p.table.fixed || cx.p.table.native.numbers && wide(cx, inferred(cx, id)?) => {
       if let types.Ty.TyFixed(w) = inferred(cx, id)? {
         return library_number(cx, initial, at, w, x.to_string())
@@ -12063,7 +12168,15 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let q_ty = inferred(cx, id)?
       let is_f32 = units.scalar(q_ty) == types.Ty.TyNarrow("F32")
       let (s, value) = si_magnitude(cx, initial, c[0], at, is_f32)?
-      return if s.current < 0 { Ok((s, -1)) } else { emit(cx, s, at, mono.close(cx.p, q_ty, at)?, Op.Record([(0, value)])) }
+      if s.current < 0 {
+        return Ok((s, -1))
+      }
+      // Preserve the conversion even if scalar replacement removes the
+      // record. A Quantity cannot carry a differentiated scalar.
+      let (s, value) = if cx.p.table.host.javascript && !is_f32 {
+        emit(cx, s, at, Ty.F64, Op.Intrinsic("js.magnitude", [value]))?
+      } else { (s, value) }
+      return emit(cx, s, at, mono.close(cx.p, q_ty, at)?, Op.Record([(0, value)]))
     },
     ExprKind.Index if generic_function(cx, c[0]) >= 0 => return instance_value(cx, initial, c[0], generic_function(cx, c[0])),
     ExprKind.Var(_) if generic_function(cx, id) >= 0 => return instance_value(cx, initial, id, generic_function(cx, id)),
@@ -12402,6 +12515,15 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       s = owners.hold(cx.p, s, mono.close(cx.p, inferred(cx, child)?, at)?, value, "", site(cx, child))
     }
   }
+  // Evaluate the callee before the arguments. An argument can assign a
+  // different closure to the same local without changing this call.
+  if cx.p.table.host.javascript && let ExprKind.Call(n) = k {
+    if let Ok(i) = lookup(cx, initial, n) {
+      if let Ty.Function(_, _, row) = initial.locals[i].ty {
+        return emit(cx, s, at, t, Op.Call(ir.Callee.Closure(initial.locals[i].value), vs, row))
+      }
+    }
+  }
   if owners.any(cx.p) {
     for i in held { s = owners.consume(s, i, at) }
     return conclude(cx, initial, operate(cx, s, id, k, c, vs, t, record, wrap)?, at)
@@ -12458,7 +12580,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       if n.text == "into" && c.len() == 1 && !(types.is_numeric(inferred(cx, c[0])?) && types.is_numeric(inferred(cx, id)?)) {
         return convert_error(cx, s, at, inferred(cx, c[0])?, inferred(cx, id)?, vs[0])
       }
-      if cx.p.table.wasm && n.text == "coordinates" && let types.Ty.TyArray(item) = inferred(cx, c[0])? {
+      if (cx.p.table.wasm || cx.p.table.host.javascript) && n.text == "coordinates" && let types.Ty.TyArray(item) = inferred(cx, c[0])? {
         return coordinates(cx, s, at, t, item, vs[0])
       }
       if units.dim(inferred(cx, c[0])?) != "" {
@@ -12494,6 +12616,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Binary(op) => return binary_expr(cx, s, at, t, op, c, vs),
 
+    ExprKind.Construct(text, true) if cx.p.table.host.javascript && text.starts_with("Tensor[") => Op.Intrinsic("tensor.from_csv", vs),
     ExprKind.Construct(text, false) if text.starts_with("Tensor[") => Op.Intrinsic("tensor." + tensor.constructor(text), vs),
     ExprKind.Call(n) if n.text == "Complex" && units.is_complex(inferred(cx, id)?) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Record([(0, vs[0]), (1, vs[1])]),
     ExprKind.Call(n) if n.text.starts_with("Complex.") && inferred(cx, id)? == units.complex(types.Ty.TyF64) => return prelude_call(cx, s, id, c, "complex_" + n.text.substring(8, n.text.len()).unwrap(), vs),
@@ -12689,6 +12812,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     ExprKind.Method(n) if match inferred(cx, c[0]) { Ok(t) => is_soa(cx, t), _ => false } && ["len", "is_empty", "get", "push", "pop", "iter", "to_array"].contains(n.text) => {
       return soa_method(cx, s, at, inferred(cx, c[0])?, n.text, vs, t)
     },
+    ExprKind.Method(n) if cx.p.table.host.javascript && ["window", "fft", "ifft", "rfft"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) && units.method(inferred(cx, c[0])?, n.text).is_some() => {
+      return emit(cx, s, at, t, Op.Intrinsic("js." + n.text, vs))
+    },
     ExprKind.Method(n) if ["fft", "ifft", "rfft"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => {
       let xs = inferred(cx, c[0])?
       if xs == types.Ty.TyArray(units.complex(types.Ty.TyF64)) {
@@ -12723,7 +12849,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !has_field(cx, inferred(cx, c[0])?, n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
     ExprKind.Method(n) if ir.tensor_kernel(n.text, cx.p.table.wasm || cx.p.table.wasi) && tensor.is_tensor(inferred(cx, c[0])?) => return linear_method(cx, s, at, n.text, value_ty(cx, c[0])?, vs, t),
-    ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
+    ExprKind.Method(n) if (cx.p.table.host.javascript || !["from_csv", "to_csv"].contains(n.text)) && ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
     ExprKind.Method(n) if cx.p.table.library && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
       let item = match inferred(cx, c[0])? {
         types.Ty.TyCell(a) => mono.close(cx.p, a, at)?,
@@ -12798,7 +12924,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "to_f64" if cx.p.table.fixed && ["F16", "BF16", "F32"].contains(types.show(inferred(cx, c[0])?)) => return Ok((s, vs[0])),
       "sort_by" if cx.p.table.language.collections && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, "sort_between", vs),
       // A JavaScript number has no stable NaN sign, which this order needs.
-      "total_cmp" if unordered_values(cx.p) && inferred(cx, c[0])? == types.Ty.TyF64 => return Err(hir.reject(at, "method total_cmp")),
+      "total_cmp" if unordered_values(cx.p) && !cx.p.table.language.operators && inferred(cx, c[0])? == types.Ty.TyF64 => return Err(hir.reject(at, "method total_cmp")),
       "count" if cx.p.table.fixed && c.len() == 1 && wasm_counted(cx, c[0]) => return prelude_apply(cx, s, at, "iter_length", [inferred(cx, c[0])?], vs, types.Ty.TyInt),
       _ if cx.p.table.fixed && cx.p.by_name.contains_key("<prelude>." + typed_method(cx, c, n.text)?) && cx.p.g.modules[cx.p.functions[cx.source].home].path != "<prelude>" => return prelude_call(cx, s, id, c, typed_method(cx, c, n.text)?, vs),
       _ if has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_call(cx, s, id, c, wasm_method(cx, inferred(cx, c[0])?, n.text), vs),
@@ -13134,6 +13260,13 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     return Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
   }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
+  if p.table.host.javascript && let Some(id) = src.measure && inferred(cx, id)? == types.Ty.TyInt {
+    let at = site(cx, id)
+    let (next, value) = expr(cx, entry, id)?
+    let (next, owner) = number(next, at, job.source)
+    let (next, _) = emit(cx, next, at, Ty.Unit, Op.Intrinsic("js.decreases", [owner, value]))?
+    entry = next
+  }
   if owners.any(p) && !p.resources.iter().any(fn(r: hir.Resource) { r.drop == job.source }) {
     for i in 0..<params.len() {
       if !params[i].is_local {
@@ -13282,11 +13415,22 @@ pub fn with_entries(p: hir.Package, entries: Map[String, String]) -> hir.Package
 fn requested(p: hir.Package, jobs: mono.Queue, functions: Array[ir.Function], index: Int, d: Problem) -> Problem {
   let mut at = d.at
   let mut target = index
+  let mut d = d
+  let mut via = ""
+  if p.table.host.javascript {
+    if let Some(op) = d.message.strip_prefix("unsupported Core async operation ") {
+      d = Problem { message: "unsupported on the js target: " + op, ..d }
+    }
+  }
   while true {
     let in_prelude = p.g.modules.iter().any(fn(m: resolve.Module) { m.file == at.file && m.path == "<prelude>" })
     let path = if jobs.items[target].source >= 0 { p.g.modules[p.functions[jobs.items[target].source].home].path } else { "" }
-    if !in_prelude && !(owners.any(p) && path.starts_with("std.")) {
-      return Problem { at, ..d }
+    if !in_prelude && !((owners.any(p) || p.table.host.javascript) && path.starts_with("std.")) {
+      return Problem { at, message: d.message + via, ..d }
+    }
+    if p.table.host.javascript && path.starts_with("std.") {
+      let f = p.functions[jobs.items[target].source]
+      via = " (used by " + path + "." + f.function.signature.name.text + ")"
     }
     let mut found: Option[(resolve.Loc, Int)] = None
     for k in 0..<target {
@@ -13527,7 +13671,7 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
       adts = adts.push(frames[found])
     }
   }
-  let program = core_opt.flatten_variants(ir.Program { wasm: p.table.wasm, source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts })
+  let program = core_opt.flatten_variants(ir.Program { wasm: p.table.wasm, javascript: p.table.host.javascript, source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts })
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
   // remain valid, without renumbering any retained type.

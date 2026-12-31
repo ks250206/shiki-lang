@@ -5,6 +5,12 @@ use shiki_interpreter::ir::{
 };
 use std::collections::HashMap;
 
+pub(super) const SYNTHETIC: Span = Span {
+    file: 0,
+    start: Span::SYNTHETIC,
+    end: Span::SYNTHETIC,
+};
+
 pub(super) fn generate(
     ast: &Program,
     checked: &Checked<'_>,
@@ -46,13 +52,19 @@ pub(super) fn generate(
             b.instructions.iter().any(|i| {
                 matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
                     || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
-                    || matches!(i.op, Op::Intrinsic(Intrinsic::Js(_), _))
+                    || matches!(
+                        i.op,
+                        Op::Intrinsic(
+                            Intrinsic::Js(_) | Intrinsic::F64ToF16 | Intrinsic::F64ToBF16,
+                            _
+                        )
+                    )
                     || matches!(i.op, Op::Intrinsic(op, _) if op.scientific()
                     || matches!(op.name(), "f64.min" | "f64.max" | "value.text"))
             })
         })
     });
-    if !numeric && !program.adts.iter().any(|a| a.item.name == "@Complex") {
+    if !package && !numeric && !program.adts.iter().any(|a| a.item.name == "@Complex") {
         check_js_subset(&program)?;
     }
     let verified = if optimize {
@@ -158,6 +170,10 @@ pub(super) fn emit(
 ) -> Result<Fallible<Module>, Unsupported> {
     let p = verified.program();
     let mut m = Module::new();
+    m.prelude_iterators = p
+        .adts
+        .iter()
+        .any(|adt| adt.item.name == "std::wasmgc_prelude::WgIter");
     let ops = p
         .functions
         .iter()
@@ -216,7 +232,7 @@ pub(super) fn emit(
         }
     }
     for (id, adt) in p.adts.iter().enumerate() {
-        m.line(adt.item.span, debug_adt(id, adt));
+        m.line(SYNTHETIC, debug_adt(id, adt));
     }
     // Keep synchronous exports synchronous. A scoped task instead calls a
     // cooperative copy of each looping helper and its direct callers.
@@ -306,19 +322,7 @@ pub(super) fn emit(
                     && g.lifted.is_none()
             })
             .ok_or_else(|| unsupported.clone())?;
-        let typed = name == "main"
-            && ast
-                .functions
-                .iter()
-                .any(|f| f.name.text.rsplit("::").next() == Some("shikiCliScan"))
-            && ast
-                .functions
-                .iter()
-                .any(|f| f.name.text.rsplit("::").next() == Some("shikiCliCall0"));
-        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name, typed) {
-            if d.code == "SHK-B001" {
-                return Err(unsupported);
-            }
+        if let Err(d) = bindings::export(&mut m, checked, f, Some(&format!("$f{id}")), name, ast) {
             return Ok(Err(d));
         }
     }
@@ -418,44 +422,51 @@ impl Emitter<'_> {
             "function $f"
         };
         m.line(s, format!("{prefix}{id}(parent,...args) {{"));
+        let mut eager = false;
         if generator {
-            m.line(s, "return aggregate({ *iterate(parent) { const close={};");
+            m.line(
+                SYNTHETIC,
+                "let entry=0; function* iterate(parent) { const close={};",
+            );
         }
         m.line(
-            s,
+            SYNTHETIC,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
         );
+        if generator {
+            m.line(SYNTHETIC, "pc=entry;");
+        }
         // An array may outlive this activation, so its tag must not lead to `r`.
         if self.arrays.writes.values().any(|w| *w == Write::Tracked) {
-            m.line(s, "const frame={};");
+            m.line(SYNTHETIC, "const frame={};");
         }
         if matches!(
             item.name.as_str(),
             "std::bench::black_box" | "std.bench::black_box"
         ) {
-            m.line(s, "benchSink.set(benchSink, args[0]);");
+            m.line(SYNTHETIC, "benchSink.set(benchSink, args[0]);");
         }
         let params = self.f.blocks[0].params.iter().enumerate();
         let entry: String = params
             .map(|(k, d)| format!("{}=args[{k}];", v(d.id)))
             .collect();
         if !entry.is_empty() {
-            m.line(s, entry);
+            m.line(SYNTHETIC, entry);
         }
         let internal = if self.p.modules[self.f.signature.module.0].name == ir::prelude::PATH {
             ",true"
         } else {
             ""
         };
-        m.line(s, "for (;;) { try {");
+        m.line(SYNTHETIC, "for (;;) { try {");
         m.line(
-            s,
+            SYNTHETIC,
             format!(
                 "if (!ctx) {{ ctx=enter(parent,{}{internal}); ctx.name={name}; }}",
                 site(s)
             ),
         );
-        m.line(s, "switch (pc) {");
+        m.line(SYNTHETIC, "switch (pc) {");
         // An unused SSA register can keep a whole chain of otherwise
         // unreachable channels alive. Clear stale owners at loop headers,
         // retaining all values needed on either ordinary or cleanup edges.
@@ -480,7 +491,7 @@ impl Emitter<'_> {
             .then(|| ir::seq::live_in(self.f, |_| true));
         for (n, b) in self.f.blocks.iter().enumerate() {
             let handler = b.unwind.map_or(-1, |h| h.0 as isize);
-            m.line(b.span, format!("case {n}: handler={handler};"));
+            m.line(SYNTHETIC, format!("case {n}: handler={handler};"));
             if headers[n]
                 && let Some(live) = &live
             {
@@ -503,7 +514,7 @@ impl Emitter<'_> {
                     .collect::<Vec<_>>();
                 names.sort();
                 if !names.is_empty() {
-                    m.line(b.span, format!("{}=undefined;", names.join("=")));
+                    m.line(SYNTHETIC, format!("{}=undefined;", names.join("=")));
                 }
             }
             for d in b
@@ -511,11 +522,24 @@ impl Emitter<'_> {
                 .iter()
                 .filter(|d| self.arrays.aliases.contains(&d.id))
             {
-                m.line(b.span, format!("disown({});", v(d.id)));
+                m.line(SYNTHETIC, format!("disown({});", v(d.id)));
             }
             for i in &b.instructions {
                 let span = i.result.span;
                 match &i.op {
+                    Op::Intrinsic(Intrinsic::Js(op), _)
+                        if generator
+                            && self.p.operations[op.0].item.name == "$js.generator.start" =>
+                    {
+                        // Preconditions see the original arguments at construction.
+                        // Each traversal starts with fresh registers at the body.
+                        eager = true;
+                        m.line(
+                            SYNTHETIC,
+                            format!("return leave(parent); case -1: handler={handler};"),
+                        );
+                        continue;
+                    }
                     Op::Call { target, .. } => {
                         m.line(span, format!("ctx.call={};", site(span)));
                         // Indirect calls check depth before entering the closure.
@@ -626,27 +650,33 @@ impl Emitter<'_> {
                 }
             }
         }
-        m.line(s, "} } catch (e) {");
+        m.line(SYNTHETIC, "} } catch (e) {");
         if generator {
             // Generator.return() normally skips catch. A suspended yield
             // converts it to a private unwind, replaced by any real trap.
-            m.line(s, "if(e===close) { if(!(handler>=0)) return leave(parent); pending=e; pc=handler; continue; }");
+            m.line(SYNTHETIC, "if(e===close) { if(!(handler>=0)) return leave(parent); pending=e; pc=handler; continue; }");
         }
         m.line(
-            s,
+            SYNTHETIC,
             format!("if (!trapped) {{ pending=$trap(e,parent,{name}); trapped=true; }}"),
         );
         m.line(
-            s,
+            SYNTHETIC,
             "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }",
         );
         if self.mirrors[id] || self.asynchronous(&self.f.signature.effects) {
-            m.line(s, "if (e?.code==='SHK-R009') ctx=cleaning(ctx);");
+            m.line(SYNTHETIC, "if (e?.code==='SHK-R009') ctx=cleaning(ctx);");
         }
-        m.line(s, "pc=handler;");
-        m.line(s, "} } }");
+        m.line(SYNTHETIC, "pc=handler;");
+        m.line(SYNTHETIC, "} } }");
         if generator {
-            m.line(s, format!("}},args,{}); }}", site(s)));
+            if eager {
+                m.line(SYNTHETIC, "iterate(parent).next(); entry=-1;");
+            }
+            m.line(
+                SYNTHETIC,
+                format!("return aggregate({{iterate}},args,{}); }}", site(s)),
+            );
         }
         Ok(())
     }
@@ -719,10 +749,17 @@ impl Emitter<'_> {
         let a = list(args);
         let unsupported = || Unsupported {
             span,
-            feature: "JS runtime adapter",
+            feature: match name.strip_prefix("job.").unwrap_or(name) {
+                "Tcp.exchange" => "Tcp.exchange",
+                "Fs.create_temp_dir" => "Fs.create_temp_dir",
+                "Eis.impedance" => "Eis.impedance",
+                "Cnn.batch" => "Cnn.batch",
+                _ => "JS runtime adapter",
+            },
         };
         match name {
             "format" => {
+                let (widths, args) = args.split_first().ok_or_else(unsupported)?;
                 let values = args
                     .iter()
                     .map(|&x| {
@@ -735,8 +772,39 @@ impl Emitter<'_> {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
-                return Ok(format!("formatValues([{values}],{s})"));
+                return Ok(format!("formatValues([{values}],{s},{})", v(*widths)));
             }
+            "display.F16" | "display.BF16" => {
+                return Ok(format!("display({a},{})", quote(&name[8..])));
+            }
+            "display" => {
+                return Ok(format!(
+                    "display({a},{})",
+                    debug_shape(self.types[&args[0]])
+                ));
+            }
+            "hash" => return Ok(format!("hashValue({a})")),
+            "eq" => return Ok(format!("equal({a})")),
+            "ne" => return Ok(format!("!equal({a})")),
+            "window" | "window32" => {
+                let width = if name == "window32" {
+                    "'F32'"
+                } else {
+                    "undefined"
+                };
+                return Ok(format!(
+                    "coreSpectrum({},'window',{},{width},{s})",
+                    v(args[0]),
+                    v(args[1])
+                ));
+            }
+            "fft" | "ifft" | "rfft" => {
+                return Ok(format!(
+                    "coreSpectrum({a},{},undefined,undefined,{s})",
+                    quote(name)
+                ));
+            }
+            "coordinates" => return Ok(format!("coreCoordinates({a},{s})")),
             "Array.filled" => return Ok(format!("arrayFilled({a},{s})")),
             "generator.end" => return Ok("undefined".into()),
             "generator.yield" => return Ok(format!("yield* coreYield({a},close)")),
@@ -748,6 +816,22 @@ impl Emitter<'_> {
             "cursor.pull" => return Ok(format!("corePull({a},{s})")),
             "cursor.drop" => return Ok(format!("void {a}.return?.()")),
             _ => {}
+        }
+        if let Some(tag) = name.strip_prefix("constructor.") {
+            return Ok(format!("((_,...xs)=>variant({},xs,{s}))", quote(tag)));
+        }
+        if let Some(method) = name.strip_prefix("sized.") {
+            let bits = if matches!(self.types[&args[0]], IrTy::Array(x) if **x==IrTy::Int) {
+                -64
+            } else {
+                0
+            };
+            return Ok(format!(
+                "sizedMethod({},{},[{}],{bits},{s})",
+                v(args[0]),
+                quote(method),
+                list(&args[1..])
+            ));
         }
         if name == "await" {
             return Ok(format!("await runJob(ctx,{a},{s})"));
@@ -850,6 +934,47 @@ impl Emitter<'_> {
             };
             return Ok(job);
         }
+        if let Some(names) = name.strip_prefix("update.") {
+            let (base, values) = args.split_last().ok_or_else(unsupported)?;
+            let fields = names
+                .split('.')
+                .zip(values)
+                .map(|(field, x)| format!("[{}]:{}", quote_field(field), v(*x)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let base = v(*base);
+            return Ok(format!(
+                "record({base}.name,{{...{base}.fields,{fields}}},{s})"
+            ));
+        }
+        if let Some(op) = name.strip_prefix("exact.")
+            && let [x, y] = args
+        {
+            return Ok(format!("binary({},{},{},0,{s})", v(*x), quote(op), v(*y)));
+        }
+        if let Some(ty) = name.strip_prefix("parse.") {
+            return Ok(format!("staticCall(ctx,{s},{},'@parse',{a})", quote(ty)));
+        }
+        if let Some((suffix, op)) = name.strip_prefix("fixed.").and_then(|x| x.split_once('.')) {
+            let bits = match suffix {
+                "u8" => 8,
+                "u16" => 16,
+                "u32" => 32,
+                "i8" => -8,
+                "i16" => -16,
+                "i32" => -32,
+                "i64" => -64,
+                _ => return Err(unsupported()),
+            };
+            return Ok(match args {
+                [x, y] if op.starts_with("checked_") => {
+                    format!("method(ctx,{},{},[{}],{bits},{s})", v(*x), quote(op), v(*y))
+                }
+                [x] if op == "neg" => format!("negate({},{bits},{s})", v(*x)),
+                [x, y] => format!("binary({},{},{},{bits},{s})", v(*x), quote(op), v(*y)),
+                _ => return Err(unsupported()),
+            });
+        }
         if let Some(op) = name.strip_prefix("method.") {
             return Ok(format!(
                 "method(ctx,{},{},[{}],0,{s})",
@@ -924,8 +1049,31 @@ impl Emitter<'_> {
             ("BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval", _) => "exactOp",
             ("Json", "parse_value") => return Ok(format!("serdeParseJson({a},{s})")),
             ("Bytes", "normalize" | "is_normalized") => "normalizeText",
-            ("Compress", "zstd_compress" | "zstd_decompress") => {
-                return Ok(format!("sharedOp(zstdOp,{},'y',[{a}],{s})", quote(name)));
+            ("SciFormat", "parquet_decode" | "parquet_encode") => "parquetOp",
+            (owner @ ("Compress" | "Raster" | "Safetensors" | "SciFormat"), op) => {
+                let helper = match (owner, op) {
+                    ("Compress", _) => "zstdOp",
+                    ("Raster", "decode" | "png" | "jpeg") => "rasterOp",
+                    ("Raster", _) => "pixelOp",
+                    ("Safetensors", _) => "safetensorsOp",
+                    (_, op) if op.starts_with("hdf5_") => "hdf5Op",
+                    _ => "scienceOp",
+                };
+                let result = if helper == "pixelOp" {
+                    "(iiy)"
+                } else {
+                    include_str!("../wasmgc/compute.mjs")
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                        .and_then(|types| types.split_once(' '))
+                        .ok_or_else(unsupported)?
+                        .1
+                };
+                return Ok(format!(
+                    "sharedOp({helper},{},{},[{a}],{s})",
+                    quote(name),
+                    quote(result)
+                ));
             }
             ("Bytes", op) => {
                 let fun = if op.starts_with("f32_") || op.starts_with("f64_") {
@@ -963,7 +1111,20 @@ impl Emitter<'_> {
             Op::Intrinsic(Intrinsic::Js(id), args) => {
                 let item = &self.p.operations[id.0].item;
                 let name = &item.name[4..];
-                if let Some(op @ ("sum" | "product")) = name.strip_prefix("method.") {
+                if let Some(op) = name.strip_prefix("complex_quantity.") {
+                    let unit = match t {
+                        IrTy::Adt(_, parts) if parts.len() == 1 => {
+                            quote(&self.adt(&parts[0]).item.name)
+                        }
+                        IrTy::Adt(..) => quote(&self.adt(t).item.name),
+                        _ => "undefined".into(),
+                    };
+                    format!(
+                        "coreComplexQuantity({},[{a}],{unit},{s})",
+                        quote(op),
+                        a = list(args)
+                    )
+                } else if let Some(op @ ("sum" | "product")) = name.strip_prefix("method.") {
                     let bits = if *t == IrTy::Int { -64 } else { 0 };
                     let dtype = if *t == IrTy::F32 { "F32" } else { "F64" };
                     format!(
@@ -1006,6 +1167,9 @@ impl Emitter<'_> {
                     _ => "%",
                 };
                 format!("canonF64({}{symbol}{})", v(args[0]), v(args[1]))
+            }
+            Op::Intrinsic(op, args) if self.package && op.name() == "f64.sqrt" => {
+                format!("canonF64(Math.sqrt({}))", v(args[0]))
             }
             Op::Intrinsic(op, args) if op.name() == "str.byte" => {
                 format!("BigInt(strByte({}))", list(args))

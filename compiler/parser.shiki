@@ -7553,7 +7553,7 @@ const COPY: String = "//\u{FDD3}"
 struct Part { text: String, start: Int, end: Int, replaced: Bool }
 
 // A part that begins at the byte offset `at` and has `len` bytes.
-pub struct Piece { at: Int, len: Int, start: Int, end: Int, replaced: Bool }
+pub struct Piece { pub at: Int, pub len: Int, pub start: Int, pub end: Int, pub replaced: Bool }
 
 struct Site { start: Int, interface: Int, target: Int, open: Int, methods: Array[String] }
 

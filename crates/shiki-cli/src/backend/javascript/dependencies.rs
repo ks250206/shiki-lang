@@ -1,4 +1,4 @@
-//! Optional JS adapters shared by both Core emitters and the legacy oracle.
+//! Optional JS adapters shared by both Core emitters.
 //! Inspect actual tokens of emitted bodies, never the Shiki source or words
 //! inside a JS literal. Then shake each selected file at declaration level.
 use super::super::strip_esm_export;

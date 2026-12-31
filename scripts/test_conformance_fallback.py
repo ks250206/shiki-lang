@@ -42,7 +42,7 @@ class FallbackDetection(unittest.TestCase):
     def test_forced_legacy_fallback_fails_and_keeps_input(self):
         """The completion criterion: deliberately routing a core case through the legacy backend
         fails it, even though its output is correct, and the minimal input remains."""
-        for target in conformance.ALL_TARGETS:
+        for target in conformance.TARGETS:
             with self.subTest(target=target):
                 ledger = conformance.RouteLedger()
                 with self.assertRaises(conformance.CoreRouteFailure) as caught:
@@ -92,16 +92,17 @@ class FallbackDetection(unittest.TestCase):
         row = ledger.report()["targets"]["interpreter"]
         self.assertEqual((row["legacyFallback"], row["legacySucceeded"], row["runs"]), (1, 1, 2))
 
-    def test_registered_core_cases_run_on_core_and_match_legacy(self):
+    def test_registered_core_cases_run_on_core_and_match_the_oracle(self):
         """ADR 0263: registered Core cases run on "core" under --pipeline
-        core and auto, match --pipeline legacy byte for byte, and dump Core IR deterministically."""
+        core and auto, match the expected result and dump Core IR deterministically.
+        Targets that still have a legacy backend also compare its output."""
         self.assertTrue(conformance.CORE_CONFORMANCE_CASES)
         ledger = conformance.RouteLedger()
         report = conformance.check_core_cases(CLI, self.work, self.artifacts, ledger)
         for target, row in ledger.report()["targets"].items():
             runs = sum(target in c.targets for c in conformance.CORE_CONFORMANCE_CASES)
             self.assertEqual((row["coreSucceeded"], row["autoCore"], row["legacySucceeded"]),
-                             (runs, runs, runs), target)
+                             (runs, runs, 0 if target == "js" else runs), target)
             self.assertEqual(row["legacyFallback"] + row["unsupported"], 0, target)
         for case in report:
             dump = (self.artifacts / f"{case['name']}.core").read_bytes()
@@ -114,7 +115,7 @@ class FallbackDetection(unittest.TestCase):
 
     def test_harness_self_test_detects_every_target(self):
         report = conformance.fallback_detection_self_test(CLI, self.work)
-        self.assertEqual(report["detected"], len(conformance.ALL_TARGETS))
+        self.assertEqual(report["detected"], len(conformance.TARGETS))
 
 
 if __name__ == "__main__":

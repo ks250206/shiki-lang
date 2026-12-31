@@ -2,7 +2,6 @@
 //! import. Source maps are generated at the same time as the executable lines.
 mod bindings;
 mod core_js;
-mod lower;
 
 use super::{err, io, run_program};
 use serde_json::json;
@@ -58,6 +57,7 @@ struct Module {
     binding_types: Vec<bindings::BoundType>,
     /// Whether `declarations` has the type of `std.js.Opaque` handles.
     opaque: bool,
+    prelude_iterators: bool,
     binding_ctors: Vec<(String, Span)>,
     exports: Vec<String>,
     /// The name of each exported function, for its `///` documentation.
@@ -65,11 +65,6 @@ struct Module {
     main: Option<String>,
     main_async: bool,
     main_host: bool,
-    /// The JavaScript blocks open after the lines so far, innermost last,
-    /// each with a number of its own: a `const` or `let` declared in one is
-    /// visible only while it stays open (see `Lower::statement_temps`).
-    blocks: Vec<usize>,
-    opened: usize,
 }
 
 impl Module {
@@ -81,54 +76,21 @@ impl Module {
             declarations: bindings::TYPES.into(),
             binding_types: vec![],
             opaque: false,
+            prelude_iterators: false,
             binding_ctors: vec![],
             exports: vec![],
             export_spans: vec![],
             main: None,
             main_async: false,
             main_host: false,
-            blocks: vec![],
-            opened: 0,
         }
     }
 
     fn line(&mut self, span: Span, line: impl AsRef<str>) {
         let line = line.as_ref();
         self.positions.push(span);
-        self.track_blocks(line);
         self.code.push_str(line);
         self.code.push('\n');
-    }
-
-    /// Follow the braces of a generated line outside its string literals.
-    /// Generated code has no template literals, regular expressions or
-    /// comments with braces.
-    fn track_blocks(&mut self, line: &str) {
-        let mut quote = None;
-        let mut chars = line.chars();
-        while let Some(c) = chars.next() {
-            match (quote, c) {
-                (Some(_), '\\') => {
-                    chars.next();
-                }
-                (Some(q), c) if c == q => quote = None,
-                (Some(_), _) => {}
-                (None, '"' | '\'') => quote = Some(c),
-                (None, '{') => {
-                    self.opened += 1;
-                    self.blocks.push(self.opened);
-                }
-                (None, '}') => {
-                    self.blocks.pop();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// The innermost open block, or 0 at the top level.
-    fn block(&self) -> usize {
-        self.blocks.last().copied().unwrap_or(0)
     }
 
     /// The module after the reachable part of the runtime, which has no
@@ -337,6 +299,89 @@ fn package_dir(output: Option<&str>) -> Fallible<&Path> {
     Ok(dir)
 }
 
+// Packages and benchmarks need a final Core module from the same compiler
+// as a direct build. A child keeps the compiler's stdout and route separate
+// from the package manifest and benchmark samples, including when embedded.
+fn stage2_artifact(
+    input: &Path,
+    benchmark: Option<&str>,
+    minify: bool,
+    sources: &[(String, String)],
+) -> Fallible<(String, String)> {
+    let dir = tempfile::tempdir().map_err(io)?;
+    let path = dir.path().join("index.js");
+    let mut command = Command::new(std::env::current_exe().map_err(io)?);
+    command
+        .arg("build")
+        .arg(input)
+        .args([
+            "--target",
+            "js",
+            "--pipeline",
+            "core",
+            "--format",
+            "json",
+            "-o",
+        ])
+        .arg(&path)
+        .env_remove("SHIKI_PIPELINE_TRACE")
+        .env_remove("SHIKI_STAGE2_HANDOFF");
+    if let Some(name) = benchmark {
+        command.arg("--js-bench").arg(name);
+    } else {
+        command.arg("--js-package");
+    }
+    if minify {
+        command.arg("--minify");
+    }
+    if crate::NO_DBG.get() == Some(&true) {
+        command.arg("--no-dbg");
+    }
+    let output = command.output().map_err(io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in stderr.lines() {
+            if let Ok(d) = serde_json::from_str::<serde_json::Value>(line)
+                && d["severity"] == "error"
+                && let Some(message) = d["message"].as_str()
+            {
+                let file = sources
+                    .iter()
+                    .position(|(path, _)| Some(path.as_str()) == d["span"]["file"].as_str())
+                    .unwrap_or_default();
+                let start = d["span"]["startByte"].as_u64().unwrap_or_default() as usize;
+                let end = d["span"]["endByte"].as_u64().map_or(start, |n| n as usize);
+                let code = d["code"]
+                    .as_str()
+                    .and_then(super::emitter_code)
+                    .unwrap_or("SHK-B001");
+                return Err(Diagnostic::new(code, Span { file, start, end }, message));
+            }
+        }
+        return Err(Diagnostic::new("SHK-B001", Span::default(), stderr.trim()));
+    }
+    Ok((
+        fs::read_to_string(&path).map_err(io)?,
+        fs::read_to_string(path.with_added_extension("map")).map_err(io)?,
+    ))
+}
+
+fn stage2_available(input: &Path) -> bool {
+    crate::frontend::primary() == "stage2" && !crate::stage2_detect::uses_js_seed_operations(input)
+}
+
+fn package_bindings(program: &Program, checked: &Checked) -> Fallible<Module> {
+    let mut module = Module::new();
+    for f in &program.functions {
+        if let Some(name) = bindings::public_name(f)
+            && (name == "main" || !bindings::generic(f))
+        {
+            bindings::export(&mut module, checked, f, None, name, program)?;
+        }
+    }
+    Ok(module)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     specialized: Option<&shiki_interpreter::ir::Verified<'_>>,
@@ -357,11 +402,18 @@ pub fn compile(
         "build"
     };
     let package = mode == Mode::Package;
-    let mut module = match crate::pipeline::prepare(command, "js", || {
+    let mut artifact = None;
+    let stage2 = package && stage2_available(input);
+    let mut module = crate::pipeline::javascript(command, stage2, || {
+        if stage2 {
+            return Ok(package_bindings(program, checked).and_then(|module| {
+                artifact = Some(stage2_artifact(input, None, minify, sources)?);
+                Ok(module)
+            }));
+        }
         if let Some(core) = specialized {
             return core_js::emit(core, program, checked, package);
         }
-        // Embedded Stage 2 sends single-file JS directly to this driver.
         // The Stage 0 reference emitter retains the raw ADR 0298 output.
         core_js::generate(
             program,
@@ -369,13 +421,17 @@ pub fn compile(
             crate::frontend::primary() == "stage2",
             package,
         )
-    })? {
-        Some(module) => module?,
-        None => {
-            crate::pipeline::enter_legacy(command, "js");
-            lower::generate(program, checked)?
+    })?;
+    // A copied default body has a synthetic address in the checked tree.
+    // Only moved source has an authored range. Keep generated code unmapped.
+    for span in &mut module.positions {
+        if let Some((region, start)) = program.shifted.iter().find(|(region, _)| {
+            span.file == region.file && region.start <= span.start && span.end <= region.end
+        }) {
+            span.start = *start + (span.start - region.start);
+            span.end = *start + (span.end - region.start);
         }
-    };
+    }
     if mode == Mode::Package {
         module.declarations = bindings::declarations(&module)?;
     }
@@ -445,20 +501,19 @@ pub fn compile(
         .and_then(|s| s.to_str())
         .ok_or_else(|| err("invalid output name"))?;
     let map = format!("{file}.map");
-    // A filename must never introduce another line of JavaScript.
-    let url: String = url::form_urlencoded::byte_serialize(map.as_bytes()).collect();
-    module.code.push_str(&format!(
-        "//# sourceMappingURL={}\n",
-        url.replace('+', "%20")
-    ));
-    let (code, runtime_lines) = module.assemble(minify);
-    let mut files = vec![
-        (
-            parent.join(&map),
-            module.source_map(sources, file, runtime_lines),
-        ),
-        (path.clone(), code),
-    ];
+    let (code, mapping) = if let Some(artifact) = artifact {
+        artifact
+    } else {
+        // A filename must never introduce another line of JavaScript.
+        let url: String = url::form_urlencoded::byte_serialize(map.as_bytes()).collect();
+        module.code.push_str(&format!(
+            "//# sourceMappingURL={}\n",
+            url.replace('+', "%20")
+        ));
+        let (code, runtime_lines) = module.assemble(minify);
+        (code, module.source_map(sources, file, runtime_lines))
+    };
+    let mut files = vec![(parent.join(&map), mapping), (path.clone(), code)];
     if package {
         let manifest = json!({"name":package_name(input, package_name_hint),"version":"0.0.0","private":true,"type":"module",
             "shiki":"esm-v1","types":"./index.d.ts","main":"./index.js",
@@ -508,13 +563,21 @@ pub fn compile(
     Ok(0)
 }
 
-pub(super) fn benchmark(program: &Program, checked: &Checked) -> Fallible<String> {
-    let mut module = match crate::pipeline::prepare("bench", "js", || {
+pub(super) fn benchmark(
+    program: &Program,
+    checked: &Checked,
+    sources: &[(String, String)],
+    name: &str,
+) -> Fallible<String> {
+    let input = Path::new(&sources[0].0);
+    if stage2_available(input) {
+        return crate::pipeline::javascript("bench", true, || {
+            Ok(stage2_artifact(input, Some(name), false, sources).map(|(code, _)| code))
+        });
+    }
+    let mut module = crate::pipeline::javascript("bench", false, || {
         core_js::generate(program, checked, true, false)
-    })? {
-        Some(module) => module?,
-        None => lower::generate(program, checked)?,
-    };
+    })?;
     let main = module
         .main
         .take()

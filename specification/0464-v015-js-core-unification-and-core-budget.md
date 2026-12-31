@@ -86,7 +86,7 @@ The proposal is to feed one verified Core program to JS code generation for
 commands, ES modules, TypeScript packages and benchmarks. First meet the
 budget in §3. Keep runtime services and the JS boundary explicit.
 
-### Current dispatch
+### Dispatch before the cutover
 
 1. [Frontend request selection](../crates/shiki-cli/src/frontend.rs) can choose
    the host before code generation. Explicit legacy, policy, run timeout,
@@ -139,7 +139,7 @@ streams have separate gates. A disabled switch alone cannot establish
 that a specific call falls back. Shared lowering, prelude code and source
 specialization can resolve it before the switch is reached.
 
-### Measured JS routes
+### Measured JS routes before the cutover
 
 These probes used the external Stage 2 above, `shiki run --target js --no-cache`
 and [pipeline traces](0262-pipeline-route-accounting-and-fallback-detection.md).
@@ -158,14 +158,12 @@ include a helper named `js_with_handoff` that asserts only the frontend.
 
 ### Deletion dependencies and sequence
 
-The only Rust calls into [lower.rs](../crates/shiki-cli/src/backend/javascript/lower.rs)
-are `compile` and `benchmark` calling `lower::generate` and
+Before the cutover, `compile` and `benchmark` called `lower::generate`.
 [bindings::binding](../crates/shiki-cli/src/backend/javascript/bindings.rs)
-calling `lower::width` for `Int` and fixed-width integer shapes. The latter
-also affects Core exports. The [benchmark driver](../crates/shiki-cli/src/backend.rs)
-wraps the selected main in `benchCall`. The JS module declares `mod lower`.
-The [support audit](../scripts/check_target_support.mjs) and its
-[negative tests](../scripts/test_target_support.mjs) read the file for
+used `lower::width` for integer shapes. Bindings now own this metadata.
+The [benchmark driver](../crates/shiki-cli/src/backend.rs) wraps the Core
+entry point in `benchCall`. The [support audit](../scripts/check_target_support.mjs)
+and [negative tests](../scripts/test_target_support.mjs) use the two Core emitters for
 dispatch evidence. Update those probes and the runtime, science and autodiff
 comments when ownership moves.
 

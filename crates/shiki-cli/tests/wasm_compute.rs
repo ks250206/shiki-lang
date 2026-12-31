@@ -48,8 +48,8 @@ fn command(source: &Path, target: &str) -> Command {
         .arg("run")
         .arg(source)
         .args(["--no-cache", "--target", target]);
-    if target != "interpreter" && target != "js" {
-        // Native and Wasm must exercise the Core prelude. JS uses queue.mjs.
+    if target != "interpreter" {
+        // All compiled targets, including JS, must exercise the Stage 2 Core prelude.
         command
             .env("SHIKI_STAGE2_BIN", stage2())
             .args(["--pipeline", "core"]);
@@ -59,7 +59,7 @@ fn command(source: &Path, target: &str) -> Command {
 
 fn run(source: &Path, target: &str) -> Output {
     let mut command = command(source, target);
-    if TARGETS.contains(&target) {
+    if TARGETS.contains(&target) || target == "js" {
         direct(&mut command, &format!("{} on {target}", source.display()))
     } else {
         command.output().unwrap()
@@ -1291,7 +1291,7 @@ fn bigint_operator_traps_and_signed_limit() {
 // Pin the order independently of any backend, including the Native
 // hash-table iteration index and both WASI providers.
 fn bigint_core_key_parity(path: &Path, expected: &str) {
-    for target in ["native", "jit", "wasm-gc", "wasm", "wasip2"] {
+    for target in ["js", "native", "jit", "wasm-gc", "wasm", "wasip2"] {
         let out = run(path, target);
         assert!(out.status.success(), "{target}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout), expected, "{target}");
@@ -1327,14 +1327,12 @@ fn bigint_structural_key_order() {
             "(true, false)\n0\n100000000000000000000\n",
             "(0, 2, 0)\n(0, 10, 0)\n(0, 10, 1)\n(1, -10, 0)\n"
         );
-    for target in ["interpreter", "js"] {
-        let out = command(&path, target)
-            .args(["--pipeline", "legacy"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
-        assert_eq!(text(&out.stdout), expected, "{target}");
-    }
+    let out = command(&path, "interpreter")
+        .args(["--pipeline", "legacy"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "interpreter: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), expected, "interpreter");
     bigint_core_key_parity(&path, &expected);
 }
 
@@ -1430,9 +1428,6 @@ fn main() effects { Console } {
         expected.push_str(&format!("P({n})\n"));
     }
     expected.push_str("(16, 17, true)\n(Some(1), Some(101), None)\n");
-    // Core JS supports parsing. Arithmetic uses the JS fallback exercised
-    // by bigint_structural_key_order.
-    bigint_stage2(&path, "js", &expected);
     bigint_core_key_parity(&path, &expected);
     let field = "cannot derive Hash for K";
     for (declared, key, code, message) in [

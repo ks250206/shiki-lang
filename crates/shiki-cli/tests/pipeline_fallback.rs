@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 
-// F16 still requires legacy lowering on both targets. Complex is now Core.
+// F16 still requires legacy lowering for the interpreter.
 const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 && 0.5.to_f16().to_f64() == 0.5 { \"式\" } else { \"no\" })\n}\n";
 
 struct Run {
@@ -68,6 +68,9 @@ fn route(run: &Run) -> (&str, &str, Option<&str>) {
 fn core_refuses_unsupported_targets_before_any_side_effect() {
     let dir = tempdir().unwrap();
     for target in ["interpreter", "js"] {
+        if target == "js" {
+            fs::write(dir.path().join("main.shiki"), "async fn main() effects { Async, Network, Console } { println(1)\n let _ = await Tcp.exchange(\"127.0.0.1:9\", \"\") }\n").unwrap();
+        }
         let run = shiki(
             dir.path(),
             &[
@@ -85,7 +88,11 @@ fn core_refuses_unsupported_targets_before_any_side_effect() {
         assert_eq!(run.stdout, "", "{target} ran the program");
         let d: Value = serde_json::from_str(&run.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001", "{target}: {d}");
-        assert!(d["message"].as_str().unwrap().contains("--pipeline core"));
+        assert!(d["message"].as_str().unwrap().contains(if target == "js" {
+            "Tcp.exchange"
+        } else {
+            "--pipeline core"
+        }));
         assert_eq!(
             route(&run),
             ("core", "unsupported", Some("core_unsupported"))
@@ -114,6 +121,49 @@ fn core_refuses_unsupported_targets_before_any_side_effect() {
         route(&build),
         ("core", "unsupported", Some("core_unsupported"))
     );
+}
+
+#[test]
+fn javascript_rejects_legacy_before_output() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "fn main() effects { Console } { println(42) }",
+    )
+    .unwrap();
+    for command in ["run", "build", "bench"] {
+        for (args, env) in [
+            (&["--pipeline", "legacy"][..], &[][..]),
+            (&[][..], &[("SHIKI_PIPELINE", "legacy")][..]),
+        ] {
+            let mut flags = vec![command, "@", "--target", "js", "--format=json"];
+            flags.extend(args);
+            let run = shiki(dir, &flags, env);
+            assert_eq!(run.status, 1, "{}", run.stderr);
+            assert!(run.stdout.is_empty());
+            let d: Value = serde_json::from_str(&run.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-B001");
+            assert!(
+                d["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--pipeline legacy is not supported")
+            );
+            assert_eq!(
+                route(&run),
+                ("legacy", "unsupported", Some("legacy_pipeline_unsupported"))
+            );
+            assert!(!dir.join("main.js").exists());
+        }
+    }
+    let run = shiki(
+        dir,
+        &["run", "@", "--target", "js", "--pipeline", "core"],
+        &[("SHIKI_PIPELINE", "legacy")],
+    );
+    assert_eq!(run.stdout, "42\n");
+    assert_eq!(route(&run).1, "core");
 }
 
 #[test]
@@ -572,6 +622,50 @@ fn only_an_explicit_legacy_build_bundles_the_runner() {
     assert_eq!((run.status, run.stderr.as_str()), (0, ""));
     assert_eq!(route(&run), ("auto", "core", None));
     assert!(!bundled(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn javascript_refuses_an_older_compilers_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let compiler = root.join("compiler");
+    fs::write(&compiler, "#!/bin/sh\n: >\"$SHIKI_STAGE2_HANDOFF\"\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    let dest = root.join("out.mjs");
+    let env = [
+        ("SHIKI_STAGE2_BIN", compiler.to_str().unwrap()),
+        ("SHIKI_FRONTEND", ""),
+    ];
+    for command in ["run", "build"] {
+        for pipeline in ["auto", "core"] {
+            let mut args = vec![
+                command,
+                "@",
+                "--target",
+                "js",
+                "--pipeline",
+                pipeline,
+                "--format=json",
+            ];
+            if command == "build" {
+                args.extend(["-o", dest.to_str().unwrap()]);
+            }
+            let run = shiki(root, &args, &env);
+            assert_eq!(run.status, 1, "{args:?}: {}", run.stderr);
+            assert!(run.stdout.is_empty() && !dest.exists());
+            let diagnostic: Value = serde_json::from_str(&run.stderr).unwrap();
+            assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
+            assert_eq!(
+                route(&run),
+                (pipeline, "unsupported", Some("core_unsupported"))
+            );
+            assert_eq!(run.trace[0]["frontend"], "stage2");
+            assert_eq!(run.trace[0]["events"].as_array().unwrap().len(), 1);
+            assert_eq!(run.trace[0]["events"][0]["event"], "stage2_rejected");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1676,8 +1770,7 @@ pub fn text() -> String { show(coded(1)) }
     }
 }
 
-/// Core JavaScript has no check for the `decreases` of a function. A package
-/// that only Stage 2 accepts has no backend that does, so it is refused.
+/// Core must check the measure even when the package also uses dynamic dispatch.
 #[cfg(shiki_embedded_stage2)]
 #[test]
 fn javascript_never_drops_the_measure_of_a_function() {
@@ -1686,16 +1779,24 @@ fn javascript_never_drops_the_measure_of_a_function() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("main.shiki");
     let out = dir.path().join("out.mjs");
-    let json = |run: &Run| serde_json::from_str::<Value>(&run.stderr).unwrap();
-    fs::write(
-        &source,
-        format!("{named}{down}fn main() effects {{ Console }} {{ println(call(A {{ x: 1 }})); println(down(3)) }}\n"),
-    )
-    .unwrap();
-    for pipeline in ["auto", "core"] {
-        for command in ["run", "build"] {
+    for (prefix, call, stdout) in [
+        (named, "println(call(A { x: 1 })); ", "n\n"),
+        ("", "", ""),
+        (
+            "fn shown(x: dyn Display) -> String { x.to_string() }\n",
+            "",
+            "",
+        ),
+    ] {
+        fs::write(
+            &source,
+            format!("{prefix}{down}fn main() effects {{ Console }} {{ {call}println(down(3)) }}\n"),
+        )
+        .unwrap();
+        let start = prefix.len() + down.find("1 {").unwrap();
+        for pipeline in ["auto", "core"] {
             let mut args = vec![
-                command,
+                "build",
                 "@",
                 "--target",
                 "js",
@@ -1703,32 +1804,67 @@ fn javascript_never_drops_the_measure_of_a_function() {
                 pipeline,
                 "--format=json",
             ];
-            if command == "build" {
-                args.extend(["-o", out.to_str().unwrap()]);
-            }
+            let build = shiki(
+                dir.path(),
+                &[&args[..], &["-o", out.to_str().unwrap()]].concat(),
+                &[],
+            );
+            assert_eq!(build.status, 0, "{}", build.stderr);
+            assert_eq!(route(&build), (pipeline, "core", None));
+            assert!(out.is_file());
+            fs::remove_file(&out).unwrap();
+            args[0] = "run";
             let run = shiki(dir.path(), &args, &[]);
-            assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{args:?}");
-            let d = json(&run);
-            assert_eq!(d["code"], "SHK-B001", "{d}");
-            assert!(d["message"].as_str().unwrap().contains("decreases"), "{d}");
-            assert!(!out.exists());
+            assert_eq!((run.status, run.stdout.as_str()), (1, stdout), "{args:?}");
+            assert_eq!(route(&run), (pipeline, "core", None));
+            let d: Value = serde_json::from_str(&run.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-R004", "{d}");
+            assert_eq!(d["message"], "decreases failed", "{d}");
+            assert_eq!(d["span"]["startByte"], start, "{d}");
+            assert_eq!(d["span"]["endByte"], start + 1, "{d}");
         }
     }
-    // Any other package takes the backend that checks it. Only the object sends
-    // the second one through Stage 2 first.
-    for object in ["", "fn shown(x: dyn Display) -> String { x.to_string() }\n"] {
-        fs::write(
-            &source,
-            format!("{object}{down}fn main() effects {{ Console }} {{ println(down(3)) }}\n"),
-        )
-        .unwrap();
-        let run = shiki(
+}
+
+#[test]
+fn native_and_jit_do_not_widen_half_literals() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"fn main() effects { Console } {
+  println((0.1f16 + 0.2f16).to_f64())
+  println((65504.0f16 + 65504.0f16).to_f64())
+  println((0.1bf16 + 0.2bf16).to_f64())
+}
+"#,
+    )
+    .unwrap();
+    let run = |target, pipeline| {
+        shiki(
             dir.path(),
-            &["run", "@", "--target", "js", "--format=json"],
+            &[
+                "run",
+                "@",
+                "--target",
+                target,
+                "--pipeline",
+                pipeline,
+                "--format=json",
+            ],
             &[],
-        );
-        assert_eq!(run.stdout, "");
-        assert_eq!(json(&run)["code"], "SHK-R004", "{}", run.stderr);
-        assert_eq!(route(&run).1, "legacy_fallback", "{:?}", run.trace);
+        )
+    };
+    for target in ["interpreter", "native"] {
+        let result = run(target, "auto");
+        assert_eq!(result.status, 0, "{target}: {}", result.stderr);
+        assert_eq!(result.stdout, "0.2998046875\ninf\n0.30078125\n");
+    }
+    // JIT has no legacy fallback, even in auto (ADR 0274).
+    for (target, pipeline) in [("native", "core"), ("jit", "auto"), ("jit", "core")] {
+        let result = run(target, pipeline);
+        assert_eq!(result.status, 1, "{target} {pipeline}: {}", result.stdout);
+        assert!(result.stdout.is_empty());
+        let diagnostic: Value = serde_json::from_str(&result.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-B001", "{diagnostic}");
     }
 }

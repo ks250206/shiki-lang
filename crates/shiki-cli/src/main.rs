@@ -3783,9 +3783,15 @@ fn load_snapshot(
     // The Rust JS Core emitter needs the same collection representations as Stage 2.
     let prelude = prelude
         || report.as_ref().is_some_and(|r| r.javascript_core)
-            && ["Map", "Set", "BinaryHeap"]
+            && ["Map", "Set", "BinaryHeap", "flat_map", "Iterator", "parse"]
                 .iter()
                 .any(|name| mentions(name));
+    // A range used as a value calls the prelude. The raw emitter also
+    // compares ordinary for loops byte for byte with the Shiki reference.
+    let prelude = prelude
+        || report.as_ref().is_some_and(|r| r.javascript_core)
+            && env::var("SHIKI_OPT_DISABLE").as_deref() != Ok("all")
+            && (mentions("..<") || mentions("..="));
     let mut extra = project.extra.clone();
     if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
         extra.push(octets::MODULE.into());
@@ -4014,7 +4020,7 @@ fn execute(
     let mut diagnostics = LoadReport {
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
-        javascript_core: target == Some("js") && pipeline::requested() == pipeline::Requested::Core,
+        javascript_core: target == Some("js"),
         wasm: wasmgc,
         iterator_only: matches!(target, Some("jit" | "wasm-gc" | "wasip2")),
         #[cfg(not(target_family = "wasm"))]

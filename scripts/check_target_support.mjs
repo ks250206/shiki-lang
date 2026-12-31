@@ -125,7 +125,23 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   operation('fs', 'native', 'write_at', 'full')
   operation('fs', 'js', 'exists', 'full')
   operation('fs', 'js', 'write_at', 'no')
-  evidence(js + 'lower.rs', '"Fs.exists"')
+  // The self-hosted driver and the Rust bindings/benchmark driver must
+  // both dispatch the operation after verification.
+  const rust = js + 'core_js.rs'
+  const core = 'compiler/core_js.shiki'
+  const jsHosts = read('compiler/shapes.shiki').split('pub const JS_HOST: Array[String] = [')[1]?.split(']')[0] || ''
+  evidence(core, 'layout.JS_HOST.contains(name)')
+  function jsHost(op) {
+    evidence(rust, '"' + op + '"')
+    if (!jsHosts.includes('"' + op + '"')) errors.push('JS_HOST: missing ' + op)
+  }
+  function jsCompute(op, helper) {
+    evidence('compiler/compute_std.shiki', op + ' ')
+    for (const path of [rust, core]) {
+      if (!read(path).includes('"' + helper + '"')) errors.push(path + ': missing ' + op + ' dispatch to ' + helper)
+    }
+  }
+  jsHost('Fs.exists')
   evidence(js + 'host.mjs', 'process.platform !== "linux"')
   evidence(tests + 'javascript.rs', 'filesystem_rejects_unsupported_platform')
   evidence(tests + 'fixtures/wasm-coordinates.shiki', '.coordinates()')
@@ -214,11 +230,12 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const column of ['wasm_gc', 'js']) expect('sys', column, 'partial')
   for (const helper of ['signal_number', 'exit_status'])
     evidence('crates/shiki-syntax/std/sys.shiki', 'pub fn ' + helper + '(')
-  const lower = read(js + 'lower.rs')
+  // Mapping rejected operations to diagnostic names does not implement them.
+  const jsDispatch = jsHosts + read(rust).replace(/let unsupported = \|\| Unsupported \{[\s\S]*?\n        \};/g, '') + read(core)
   for (const name of ['cholesky', 'lu']) {
     const builtin = 'Linear.sparse_' + name
     evidence('crates/shiki-syntax/std/sparse.shiki', builtin + '(')
-    evidence(js + 'lower.rs', '"' + builtin + '"')
+    jsCompute(builtin, 'sparseOp')
     evidence(tests + 'fixtures/wasm_compute/sparse_direct.shiki', 'sp.' + name + '_with(')
     operation('sparse', 'js', name, 'full')
   }
@@ -242,7 +259,7 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const [slug, op] of [['uuid', 'Uuid.v4'], ['random', 'Random.bytes'],
     ['env', 'Env.get'], ['env', 'Env.list'], ['web', 'Http.request']]) {
     expect(slug, 'js', slug === 'web' ? 'partial' : 'full')
-    evidence(js + 'lower.rs', '"' + op + '"')
+    jsHost(op)
     evidence(js + 'host.mjs', '"' + op + '"')
     evidence(tests + 'javascript.rs', 'await ' + op + '(')
     if (slug !== 'web') {
@@ -256,12 +273,12 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   evidence('crates/shiki-syntax/std/web.shiki', 'await Http.request(')
   for (const name of ['zstd_compress', 'zstd_decompress']) {
     operation('compress', 'js', name, 'full')
-    evidence(js + 'lower.rs', '"Compress.' + name + '"')
+    jsCompute('Compress.' + name, 'zstdOp')
     evidence(tests + 'fixtures/wasm_compute/zstd.shiki', 'compress.' + name + '(')
   }
   operation('web', 'js', 'https', 'no')
   evidence('crates/shiki-syntax/std/web.shiki', 'Https.request(')
-  if (lower.includes('"Https.request"')) errors.push('review JS support for Https.request')
+  if (jsDispatch.includes('"Https.request"')) errors.push('review JS support for Https.request')
   for (const slug of ['ulid', 'nanoid']) {
     expect(slug, 'js', 'full')
     evidence('crates/shiki-syntax/std/' + slug + '.shiki', 'await Random.bytes(')
@@ -272,7 +289,7 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   for (const algorithm of ['rs256', 'es256']) {
     for (const action of ['sign', 'verify']) {
       const op = '"Crypto.' + algorithm + '_' + action + '"'
-      evidence(js + 'lower.rs', op)
+      jsCompute(op.slice(1, -1), 'cryptoOp')
       evidence(js + 'crypto.mjs', 'case ' + op)
       evidence(tests + 'fixtures/jwt.shiki', 'jwt.' + action + '_' + algorithm + '(')
     }
@@ -311,7 +328,7 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   expect('parquet', 'js', 'partial')
   for (const name of ['decode', 'encode']) {
     operation('parquet', 'js', name, 'full')
-    evidence(js + 'lower.rs', '"SciFormat.parquet_' + name + '"')
+    jsCompute('SciFormat.parquet_' + name, 'parquetOp')
   }
   evidence(tests + 'javascript.rs', 'fn parquet_round_trip_matches_interpreter()')
   // Plain Shiki (#1034, #1038-#1040), then the shared host modules (ADR 0468).
@@ -323,17 +340,17 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
   evidence(tests + 'javascript.rs', '"raster"')
   for (const name of ['decode', 'png', 'jpeg', 'rgb', 'resize', 'gray', 'convolve']) {
     operation('image', 'js', name, 'full')
-    evidence(js + 'lower.rs', '"Raster.' + name + '"')
+    jsCompute('Raster.' + name, ['decode', 'png', 'jpeg'].includes(name) ? 'rasterOp' : 'pixelOp')
   }
   evidence(tests + 'images.rs', 'fn jpeg_and_array_conversion_match_on_every_target()')
   operation('image', 'js', 'nchw', 'no')
   evidence('crates/shiki-syntax/std/image.shiki', 'Cnn.batch(')
-  if (lower.includes('"Cnn.batch"')) errors.push('review JS support for Cnn.batch')
+  if (jsDispatch.includes('"Cnn.batch"')) errors.push('review JS support for Cnn.batch')
   expect('numpy', 'js', 'full')
   for (const [name, op] of [['from_image', 'SciFormat.unpack'], ['to_image', 'SciFormat.pack']]) {
     operation('numpy', 'js', name, 'full')
     evidence('crates/shiki-syntax/std/numpy.shiki', op + '(')
-    evidence(js + 'lower.rs', '"' + op + '"')
+    jsCompute(op, 'scienceOp')
     evidence(tests + 'images.rs', 'np.' + name + '(')
   }
   for (const name of ['decode_page', 'decode_roi']) {
@@ -341,7 +358,7 @@ export function checkTargetSupport({ support = moduleTargetSupport, builtin = bu
     evidence(tests + 'images.rs', 'tiff.' + name + '(')
   }
   for (const name of ['read_index', 'read_page', 'read_roi']) operation('tiff', 'js', name, 'no')
-  if (lower.includes('"Fs.open_reader"')) errors.push('review JS support for Fs.open_reader')
+  if (jsDispatch.includes('"Fs.open_reader"')) errors.push('review JS support for Fs.open_reader')
   expect('net', 'wasm', 'impossible')
   expect('net', 'wasm_gc', 'no')
   expect('fs', 'wasm_gc', 'out_of_scope')

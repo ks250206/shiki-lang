@@ -1453,7 +1453,9 @@ pub fn expr(st: St, id: Int) -> Out {
           },
           _ => (),
         }
-        return Ok((st, t))
+        // Core specializes the function item at its use, including a
+        // local whose concrete arguments are determined by a later call.
+        return Ok((note(st, loc(st, e.span), t), t))
       },
       _ => (),
     },
@@ -1717,7 +1719,7 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
   }
   // `U8.MAX`: the limits of a fixed-width integer type.
   match n.text.split_once(".") {
-    Some((owner, limit)) => if types.is_fixed(owner) && (limit == "MAX" || limit == "MIN") {
+    Some((owner, limit)) => if types.is_fixed(owner) && !st.g.variants.contains_key(q) && (limit == "MAX" || limit == "MIN") {
       return Ok((st, Ty.TyFixed(owner)))
     },
     None => (),
@@ -3155,6 +3157,7 @@ fn best_builtin(st: St, receiver: Ty, name: String) -> Option[(resolve.Builtin, 
 // `types::Ty::ordered`: a type whose values sort.
 fn ordered(t: Ty) -> Bool {
   match t {
+    Ty.TyNamed(_, _) if units.dim(t) != "" => true,
     Ty.TyNamed(name, args) => (name == types.TUPLE || name == "std.order.Reverse") && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
     Ty.TyArray(item) => ordered(item),
     Ty.TyOption(item) => ordered(item),

@@ -367,7 +367,7 @@ function stop(scope) {
 // waits for the others, each on a worker.
 const threads = { workers: 0, joining: 0, progress() {}, reconsider() {} };
 // A prepared task: a function with its evaluated arguments, or a group,
-// `Task.timeout` or `Task.all` (see `job` in lower.rs).
+// `Task.timeout` or `Task.all` (Core job adapters).
 async function runJob(ctx, [fn, args], span) {
   check(ctx, span);
   return resumed(ctx, await fn(ctx, ...args), span);
@@ -811,6 +811,14 @@ function numericOp(ctx, name, args, span) {
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
     case "char.is_whitespace": return /\p{White_Space}/u.test(a);
+    case "int.popcnt": return BigInt(BigInt.asUintN(64, a).toString(2).replaceAll("0", "").length);
+    case "int.wrapping_add": return BigInt.asIntN(64, a + b);
+    case "int.wrapping_sub": return BigInt.asIntN(64, a - b);
+    case "int.wrapping_mul": return BigInt.asIntN(64, a * b);
+    case "int.ushr": return BigInt.asIntN(64, BigInt.asUintN(64, a) >> b);
+    case "int.umulhi": return BigInt.asIntN(64, (BigInt.asUintN(64, a) * BigInt.asUintN(64, b)) >> 64n);
+    case "int.udiv": return BigInt.asIntN(64, BigInt.asUintN(64, a) / BigInt.asUintN(64, b));
+    case "int.urem": return BigInt.asIntN(64, BigInt.asUintN(64, a) % BigInt.asUintN(64, b));
     case "int.to_f64": return Number(a);
     case "int.unsigned_text": return BigInt.asUintN(64, a).toString();
     case "f64.parses": return method(ctx, a, "to_f64", [], 0, span).tag === "Some";
@@ -1422,6 +1430,9 @@ function corePush(a, value, span, owned) {
 }
 function coreUpdate(a, index, value, span, owned) {
   const data = laneStorage.get(a);
+  // A tracked scalar needs ordinary storage, even if the initial matrix
+  // contained only zeros. A typed array write would discard its derivative.
+  if (data?.width === 1 && typeof value !== "number") return replace(Array.from(a), index, value, span);
   if (!data && !plainArray(a)) return replace(a, index, value, span);
   const i = checkedSlot(data ? data.target : a, index, span);
   if (!owned) a = coreBuffer(a);
@@ -1524,7 +1535,10 @@ function denseBytes(op, [a, b, c], span) {
           if (x[i] !== y[i]) return x[i] < y[i] ? -1n : 1n;
         return BigInt(Math.sign(x.length - y.length));
       }
-      return BigInt(Math.sign(compare(a, b)));
+      // Ordered tuple operators use a partial order. Preserve an
+      // unordered result through norm() until the comparison with zero.
+      const order = a?.tag === "@tuple" ? partialCompare(a, b) : compare(a, b);
+      return Number.isNaN(order) ? NaN : BigInt(Math.sign(order));
     }
     case "value.key": return BigInt(Math.sign(keyCompare(a, b)));
     case "value.text": return display(a);
@@ -1583,6 +1597,7 @@ function denseBytes(op, [a, b, c], span) {
 }
 
 function compare(a, b, ctx = hookRoot, span = "0:0:0") {
+  // @with ~exact::
   if (a?.name !== undefined && isBigintRecord(a)) return bigintOrder(a, b);
   // Standard Ord (ADR 0104): a source `cmp` orders nominal values.
   if (nominal(a)) return Number(callHook(ctx, a, "@cmp", [b], span));
@@ -1809,6 +1824,7 @@ function structural(a, b) {
     return 0;
   }
   if (a !== null && typeof a === "object" && a.fields !== undefined) {
+    // @with ~exact::
     if (isBigintRecord(a) && isBigintRecord(b)) return bigintOrder(a, b);
     const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
     const c = compare(shortName(a.name), shortName(b.name));
@@ -2172,6 +2188,10 @@ function showItems(out, items, each) {
     each(item, i++);
   }
 }
+function coreCoordinates(xs, span) {
+  const unit = xs[0]?.name.split(":")[1] ?? "";
+  return variant("@tuple", [unit, array(xs.map(x => x.fields.value), span)], span);
+}
 function showQuantity(out, value) {
   const coreQuantityF32 = value.name?.startsWith("@quantity_f32:");
   const coreQuantity = coreQuantityF32 || value.name?.startsWith("@quantity:");
@@ -2181,6 +2201,13 @@ function showQuantity(out, value) {
   const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
   // A ratio of like quantities (unit One) is a plain number.
   return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (unit === "One" ? "" : " " + unit));
+}
+// Core represents wide values with signed limbs biased for ordered comparisons.
+function coreInteger(value) {
+  const bias = 1n << 63n;
+  const { biased, high, low } = value.fields;
+  if (biased !== undefined) return biased + bias;
+  return ((high + (value.name.endsWith("U128") ? bias : 0n)) << 64n) + low + bias;
 }
 function showValue(out, value, shape) {
   if (value instanceof Uint8Array) { out.push("[", value.join(", "), "]"); return; }
@@ -2286,7 +2313,7 @@ function showValue(out, value, shape) {
     return out.push(")");
   }
   // An iterator of the Core prelude shows no state (#656).
-  // @with ~::WgIter
+  // @with ~::WgIter "coreIterator"
   if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return out.push("<iterator>");
   // Its Map and Set are balanced trees: height, size, key, value, left, right.
   // @with ~::WgMap ~::WgSet
@@ -2312,6 +2339,9 @@ function showValue(out, value, shape) {
     return out.push("}");
   }
   if (value.name) {
+    // @with ~::Wg
+    if (["<prelude>::WgU64", "<prelude>::WgI128", "<prelude>::WgU128"].includes(value.name))
+      return out.push(coreInteger(value).toString());
     // @with ~::Wg
     if (CORE_COLLECTIONS.has(value.name)) return showCoreCollection(out, CORE_COLLECTIONS.get(value.name), value.fields, shape);
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
@@ -2580,6 +2610,7 @@ function partialCompare(a, b) {
     }
     return 0;
   }
+  if (a?.name?.startsWith("@quantity")) return partialCompare(a.fields.value, b.fields.value);
   if (a?.unit !== undefined) return partialCompare(a.value, b.value);
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
   return compare(a, b);
@@ -2780,8 +2811,8 @@ function iterable(value, ctx = hookRoot, span = "0:0:0") {
   if (value.queue === "Deque") return queueItems(value, ctx, span);
   // @with soaValue
   if (value.soa) return soaRows(value);
-  // @with ~::WgIter
-  if (value.name === "<prelude>::WgIter") return coreTraversal(value, ctx, span);
+  // @with ~::WgIter "coreIterator"
+  if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return coreTraversal(value, ctx, span);
   if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) {
     const cache = sortedKeys(value);
@@ -3994,6 +4025,20 @@ function toOpaque(type, value) {
   }
   return handle;
 }
+// The Core prelude uses a persistent tree with cached height and size.
+// Build it in order from the canonical, duplicate-free set of keys.
+function coreCollection(kind, items, prefix = "std::wasmgc_prelude::Wg") {
+  const keys = sortedKeys(items);
+  function tree(lo, hi) {
+    if (lo === hi) return variant(prefix + "Empty", [], "argument");
+    const mid = (lo + hi) >>> 1, key = keys.keys[mid];
+    const left = tree(lo, mid), right = tree(mid + 1, hi);
+    const a = left.fields[0] ?? 0n, b = right.fields[0] ?? 0n;
+    return variant(prefix + "Node", [(a > b ? a : b) + 1n, BigInt(hi - lo), key,
+      kind === "Map" ? items.get(key) : true, left, right], "argument");
+  }
+  return record(prefix + kind, {root:tree(keys.start, keys.keys.length)}, "argument");
+}
 function fromJS(type, value) {
   if (typeof type === "number") {
     if (typeof value === "number") {
@@ -4006,6 +4051,13 @@ function fromJS(type, value) {
   }
   const kind = Array.isArray(type) ? type[0] : type;
   switch (kind) {
+    case "wide": {
+      const x = fromJS(type[1], value), bias = 1n << 63n;
+      if (type[1] === 64) return record("<prelude>::WgU64", {biased:x-bias}, "argument");
+      const signed = type[1] < 0;
+      return record(signed ? "<prelude>::WgI128" : "<prelude>::WgU128",
+        {high:(x >> 64n) - (signed ? 0n : bias), low:BigInt.asUintN(64, x) - bias}, "argument");
+    }
     case "Unit": if (value === undefined) return; break;
     case "Bool": if (typeof value === "boolean") return value; break;
     case "F64": case "F32": case "F16": case "BF16":
@@ -4015,15 +4067,15 @@ function fromJS(type, value) {
       if (typeof value === "string" && !/[\uD800-\uDFFF]/u.test(value) &&
           (kind === "String" || Array.from(value).length === 1)) return value;
       break;
-    case "quantity":
-      if (value?.unit === type[1]) return { unit: type[1], value: fromJS("F64", value.value) };
+    case "coreQuantity":
+      if (value?.unit === type[1]) return record("@quantity:" + type[1], {value:fromJS("F64", value.value)}, "argument");
       break;
     case "complex":
-      if (type[1] === null) {
-        if (value && typeof value === "object")
-          return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), undefined);
-      } else if (value?.unit === type[1]) {
-        return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), type[1]);
+      if (value && typeof value === "object" && (type[1] === null || value.unit === type[1])) {
+        if (type[1] === null) return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), undefined);
+        const component = x => record("@quantity:" + type[1], {value:fromJS("F64", x)}, "argument");
+        return record("@ComplexQuantity",
+          {0:component(value.re), 1:component(value.im)}, "argument");
       }
       break;
     case "tensor": {
@@ -4035,13 +4087,29 @@ function fromJS(type, value) {
     }
     case "named": return fromNamed(type[1], value);
     case "opaque": return fromOpaque(type[1], value);
-    case "map": {
+    case "coreMap": case "map": {
       const pairs = Array.from(Map.prototype.entries.call(value), ([k, v]) =>
         ({ fields: [fromJS(type[1], k), fromJS(type[2], v)] }));
-      return mapFromPairs(pairs, "argument");
+      return coreCollection("Map", mapFromPairs(pairs, "argument"), kind === "coreMap" ? "<prelude>::Wg" : undefined);
     }
-    case "set":
-      return setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument");
+    case "coreSet": case "set":
+      return coreCollection("Set", setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument"), kind === "coreSet" ? "<prelude>::Wg" : undefined);
+    case "coreIterator": {
+      if (!Array.isArray(value)) break;
+      const prefix = type[2] ?? "<prelude>::";
+      const items = fromJS(["array", type[1]], value);
+      const at = n => variant(prefix + "WgAt", [n], "argument");
+      const end = BigInt(items.length);
+      const run = (ctx, what, state) => {
+        const n = state.fields[0];
+        if (what !== 0n)
+          return variant(prefix + "WgView", [view(state, end - n)], "argument");
+        return n === end ? variant(prefix + "WgDone", [], "argument")
+          : variant(prefix + "WgSame", [items[Number(n)], at(n + 1n)], "argument");
+      };
+      const view = (state, bound) => record(prefix + "WgIter", {run, state, bound, back:0n}, "argument");
+      return view(at(0n), end);
+    }
     case "iterator":
       if (Array.isArray(value)) return method(undefined, fromJS(["array", type[1]], value), "iter", [], 0, "argument");
       break;
@@ -4073,19 +4141,21 @@ function fromJS(type, value) {
 function toJS(type, value) {
   if (!Array.isArray(type)) return value;
   switch (type[0]) {
-    case "quantity": return { unit: value.unit, value: value.value };
+    case "coreQuantity": return {unit:type[1], value:value.fields.value};
+    case "wide": return coreInteger(value);
     case "complex":
-      return value.unit !== undefined
-        ? { unit: value.unit, re: value.re, im: value.im }
-        : { re: value.re, im: value.im };
+      return type[1] === null
+        ? { re: value.re, im: value.im }
+        : { unit: type[1], re: value.fields[0].fields.value, im: value.fields[1].fields.value };
     case "tensor": return { dtype: value.dtype, shape: value.shape.slice(), data: Array.from(value.data) };
-    case "iterator": return { *[Symbol.iterator]() {
+    case "coreIterator": case "iterator": return { *[Symbol.iterator]() {
       for (const item of iterable(value, root())) yield toJS(type[1], item);
     }};
     case "named": return toNamed(type[1], value);
     case "opaque": return toOpaque(type[1], value);
-    case "map": return new Map(Array.from(value, ([k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
-    case "set": return new Set(Array.from(value, k => toJS(type[1], k)));
+    case "coreMap": case "map": return new Map(Array.from(treeNodes(value.fields.root),
+      ([, , k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
+    case "coreSet": case "set": return new Set(Array.from(treeNodes(value.fields.root), node => toJS(type[1], node[2])));
     case "array": return value.map(x => toJS(type[1], x));
     case "tuple": return type[1].map((t,i) => toJS(t, value.fields[i]));
     case "option": case "result":

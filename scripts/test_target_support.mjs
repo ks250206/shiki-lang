@@ -176,13 +176,16 @@ test('host and crypto claims require matching dispatch and executable fixtures',
     report,
     read: path => {
       const source = read(path)
-      if (path.endsWith('/lower.rs')) return source.replace('"Http.request"', '"Https.request"')
+      if (path === 'compiler/core_js.shiki') return source.replace('"parquetOp"', '""')
+      if (path.endsWith('/core_js.rs')) return source.replaceAll('"pixelOp"', '""')
+      if (path === 'compiler/shapes.shiki') return source.replaceAll('"Http.request"', '"Https.request"')
+      if (path === 'compiler/compute_std.shiki') return source.replace('Crypto.es256_sign ', '')
       if (path.endsWith('/crypto.mjs')) return source.replace('case "Crypto.rs256_sign"', '')
       if (path.endsWith('/windows_native_hosts.rs')) return source.replaceAll('await Env.list(', '')
       return source
     },
   }).join('\n')
-  for (const op of ['Http.request', 'Https.request', 'Crypto.rs256_sign', 'Env.list'])
+  for (const op of ['Http.request', 'Https.request', 'Crypto.rs256_sign', 'Crypto.es256_sign', 'SciFormat.parquet_decode', 'Raster.rgb', 'Env.list'])
     assert.ok(errors.includes(op), errors)
 })
 

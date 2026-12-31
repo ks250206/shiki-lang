@@ -1524,7 +1524,7 @@ pub fn needs_stage2_frontend(source: &str) -> bool {
 }
 
 /// What Stage A knows about a standalone file.
-#[cfg(any(shiki_embedded_stage2, test))]
+#[cfg(any(not(target_family = "wasm"), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StandaloneNeed {
     /// Ordinary Stage 0 input.
@@ -1536,7 +1536,7 @@ pub enum StandaloneNeed {
     Stage2,
 }
 
-#[cfg(any(shiki_embedded_stage2, test))]
+#[cfg(any(not(target_family = "wasm"), test))]
 pub fn standalone_need(source: &str) -> StandaloneNeed {
     let tokens = lex_code(source);
     if lexical_requires_stage2_tokens(&tokens).is_some()
@@ -2714,6 +2714,73 @@ fn walk_package_files(
     }
     let files: Vec<&[TokenView<'_>]> = token_lists.iter().map(|(_, t)| t.as_slice()).collect();
     tokens_borrow_in_callback(&files).map(|k| (token_lists[k].0.clone(), CALLBACK_BORROW))
+}
+
+/// Select the Rust Core driver before compilation for operations normalized
+/// by the seed frontend. Look through imports as well as the entry point.
+#[cfg(not(target_family = "wasm"))]
+pub fn uses_js_seed_operations(entry: &Path) -> bool {
+    let mut found = false;
+    visit_package_files(entry, false, |_, source, _| {
+        found = js_seed_operations(source);
+        !found
+    });
+    found
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn js_seed_operations(source: &str) -> bool {
+    if source.contains("Simd")
+        && shiki_syntax::parse_syntax(source).is_ok_and(|p| shiki_interpreter::simd::uses(&p))
+    {
+        return true;
+    }
+    if !["Vector", "Matrix", "Tensor"]
+        .iter()
+        .any(|s| source.contains(s))
+    {
+        return false;
+    }
+    let tokens = lex_code(source);
+    let names = nat_names(&tokens);
+    let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, token)| match token.text {
+            "Vector" | "Matrix" | "Tensor" if text(i + 1) == "[" => {
+                let (args, _) = bracketed(&tokens, i + 1);
+                args.iter().skip(1).any(|arg| match arg.as_slice() {
+                    [n] => names.constants.contains(n.text) || names.imported.contains(n.text),
+                    [module, dot, _] => dot.text == "." && names.imported.contains(module.text),
+                    _ => false,
+                })
+            }
+            _ => false,
+        })
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn js_seed_operations_use_code_and_named_dimensions() {
+    for source in [
+        "const N: Nat = 2\nfn f(v: Vector[F64, N]) {}",
+        "import dims\nfn f(m: Matrix[F64, 2, dims.N]) {}",
+        "fn f() { Simd.splat[Int, 4](0) }",
+    ] {
+        assert!(js_seed_operations(source), "{source}");
+    }
+    for source in [
+        "const X: Int = 1\nfn f(t: Tensor[F64, 2]) {}",
+        "fn f[const N: Nat](v: Vector[F64, N]) {}",
+        "// Simd.splat[Int, 4](0)",
+        "struct Simd { x: Int }\nfn f() { Simd.splat[Int, 4](0) }",
+        "fn f() { [1.0].window(\"hann\") }",
+        "fn f(k: String) { [1.0].window(k) }",
+        "fn f(g: Grid, xs: Array[F64]) { g.window(2) }",
+    ] {
+        assert!(!js_seed_operations(source), "{source}");
+    }
 }
 
 /// The independent compiler sees the serial body in std.collections.

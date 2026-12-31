@@ -189,14 +189,14 @@ fn open_object(t: Ty) -> Bool {
 
 // The slots of a trait with those that its supertraits give it, nearest first:
 // each method with the instance that declares it.
-pub struct Slot { pub method: ast.Prototype, pub name: String, pub home: Int, pub arguments: Array[Ty] }
+pub struct Slot { pub specialized: Array[Ty], pub method: ast.Prototype, pub name: String, pub home: Int, pub arguments: Array[Ty] }
 
 pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty], receiver: Ty) -> Array[Slot] {
   let mut out: Array[Slot] = []
   for (owner, arguments) in resolve.ancestry(g, name, args, receiver) {
     for (home, tr) in resolve.traits(g, owner) {
       if !order.contains(home) { continue }
-      for method in tr.methods { out = out.push(Slot { method, name: owner, home, arguments }) }
+      for method in tr.methods { out = out.push(Slot { specialized: [], method, name: owner, home, arguments }) }
     }
   }
   out
@@ -205,7 +205,7 @@ pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty
 // A type in the signature of a slot, with the type arguments of its trait.
 pub fn slot_type(g: resolve.Globals, slot: Slot, receiver: Ty, t: ast.TypeExpr) -> Result[Ty, resolve.Problem] {
   let names = slot_names(g, slot)
-  Ok(types.substitute(resolve.lower(g, slot.home, names, t)?, names, [receiver].concat(slot.arguments)))
+  Ok(types.substitute(resolve.lower(g, slot.home, names, t)?, names, [receiver].concat(slot.arguments).concat(slot.specialized).concat(slot.specialized)))
 }
 
 // The effects of a slot, with the type arguments of its trait.
@@ -215,7 +215,8 @@ pub fn slot_row(g: resolve.Globals, slot: Slot, receiver: Ty) -> Result[types.Ro
 }
 
 fn slot_names(g: resolve.Globals, slot: Slot) -> Array[String] {
-  ["Self"].concat(match resolve.traits(g, slot.name).get(0) { Some((_, tr)) => resolve.generic_names(tr.generics), None => [] })
+  let outer = ["Self"].concat(match resolve.traits(g, slot.name).get(0) { Some((_, tr)) => resolve.generic_names(tr.generics), None => [] })
+  if slot.specialized.is_empty() { outer } else { outer.concat(resolve.generic_names(slot.method.generics)) }
 }
 
 fn reserve_slots(table: Table, g: resolve.Globals, order: Array[Int], r: types.TraitRef) -> Result[Table, resolve.Problem] {
