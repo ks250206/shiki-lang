@@ -35,9 +35,7 @@ static uint64_t seq_prefix(Slot v) {
 
 /* Stable LSD radix sort between two fixed buffers. A digit shared by all
    keys needs no pass, so small ranges take few of them. */
-static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
-  size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
-  if (!digits) return NULL;
+static SeqKey *seq_digits(SeqKey *src, SeqKey *tmp, size_t n, size_t digits[8][256]) {
   for (size_t i = 0; i < n; ++i)
     for (unsigned d = 0; d < 8; ++d) ++digits[d][src[i].key >> (8 * d) & 255];
   for (unsigned d = 0; d < 8; ++d) {
@@ -53,8 +51,46 @@ static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
     src = tmp;
     tmp = swap;
   }
+  return src;
+}
+
+static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
+  size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
+  if (!digits) return NULL;
+  src = seq_digits(src, tmp, n, digits);
   free(digits);
   return src;
+}
+
+// Tuples have the empty display name. Exclude named rows, enum schemas,
+// complex lanes and any layout with references or non-integer words.
+static int seq_int_pairs(Slot xs) {
+  const Desc *d = description(xs.owner);
+  return xs.kind == ARRAY && d && d->storage == ROWS && d->name && !*d->name &&
+         d->arity == 2 && !d->refs && d->stride == 16 &&
+         d->kinds[0] == INTEGER && d->kinds[1] == INTEGER;
+}
+
+static SeqKey *seq_pair_order(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size_t n) {
+  size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
+  if (!digits) return NULL;
+  // Stable secondary order becomes the input order for equal primaries.
+  // Read from the view, which can start in the middle of its owner.
+  for (size_t i = 0; i < n; ++i) {
+    int64_t word;
+    memcpy(&word, (const char *)xs.ptr + 16 * i + 8, 8);
+    src[i] = (SeqKey){seq_key(word, 0), i};
+  }
+  SeqKey *order = seq_digits(src, tmp, n, digits);
+  for (size_t i = 0; i < n; ++i) {
+    int64_t word;
+    memcpy(&word, (const char *)xs.ptr + 16 * order[i].at, 8);
+    order[i].key = seq_key(word, 0);
+  }
+  memset(digits, 0, 8 * sizeof *digits);
+  order = seq_digits(order, order == src ? tmp : src, n, digits);
+  free(digits);
+  return order;
 }
 
 /* Stable bottom-up merge sort of `n` keys between the same two buffers.
@@ -62,9 +98,23 @@ static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
    the sorted buffer, or NULL if a comparison ran out of memory. */
 static SeqKey *seq_merge(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size_t n) {
   for (size_t step = 1; step < n; step *= 2) {
+    size_t copied = 0;
     for (size_t start = 0; start < n; start += 2 * step) {
       size_t mid = step < n - start ? start + step : n;
       size_t end = step < n - mid ? mid + step : n;
+      if (mid == end) break;
+      int64_t boundary;
+      if (!value_compare(counts, logical_field(xs, src[mid - 1].at),
+                         logical_field(xs, src[mid].at), 1, &boundary)) return NULL;
+      if (boundary <= 0) continue;
+      // Copy adjacent ordered runs together. A fully ordered pass moves nothing.
+      if (start > copied) rt_copy(counts, tmp + copied, src + copied, (start - copied) * sizeof *src);
+      copied = end;
+      if (step == 1) {
+        tmp[start] = src[mid];
+        tmp[mid] = src[start];
+        continue;
+      }
       size_t l = start, r = mid, j = start;
       while (l < mid && r < end) {
         int64_t cmp;
@@ -75,6 +125,8 @@ static SeqKey *seq_merge(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size
       while (l < mid) tmp[j++] = src[l++];
       while (r < end) tmp[j++] = src[r++];
     }
+    if (!copied) continue;
+    if (copied < n) rt_copy(counts, tmp + copied, src + copied, (n - copied) * sizeof *src);
     SeqKey *swap = src;
     src = tmp;
     tmp = swap;
@@ -88,6 +140,7 @@ static SeqKey *seq_order(Counts *counts, Slot xs, size_t n, SeqKey **block) {
   SeqKey *src = *block = rt_malloc(counts, 2 * n * sizeof(SeqKey)), *tmp;
   if (!src) return NULL;
   tmp = src + n;
+  if (n >= 64 && seq_int_pairs(xs)) return seq_pair_order(counts, xs, src, tmp, n);
   U kind = logical_field(xs, 0).kind;
   int real = kind == FLOAT64, text = kind == TEXT;
   if (!real && !text && kind != INTEGER) {

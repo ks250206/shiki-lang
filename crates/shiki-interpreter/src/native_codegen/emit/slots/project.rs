@@ -373,6 +373,7 @@ pub(super) struct Reads {
     pub scalar: BTreeMap<ValueId, Vec<(ValueId, usize)>>,
     pub loaded: BTreeSet<ValueId>,
     pub views: BTreeMap<ValueId, usize>,
+    pub tuples: BTreeMap<ValueId, usize>,
 }
 
 // Follow a small direct call chain (e.g. shading a selected sphere). The
@@ -422,12 +423,69 @@ fn projection_call(p: &Program<Function>, op: &Op, v: ValueId, budget: &mut usiz
     true
 }
 
+// Snapshot both indexed tuples in registers at their original bounds
+// checks. The snapshots live only in this block and never escape to a
+// call, an edge or a second consumer. Floats need IEEE equality.
+fn tuple_reads(
+    p: &Program<Function>,
+    f: &Function,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    reads: &mut Reads,
+) {
+    use ir::intrinsic::Intrinsic::ValueEq;
+    let mut candidates = BTreeMap::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for i in &b.instructions {
+            if let Op::Index(_, index) = i.op
+                && regs.contains_key(&index)
+                && let IrTy::Adt(id, _) = &i.result.ty
+                && p.adts[id.0].item.name == shiki_syntax::TUPLE
+                && let Some(row) = version::Row::of(p, &i.result.ty)
+                && row.kinds[..row.count]
+                    .iter()
+                    .all(|k| matches!(k, 1 | 2 | 35))
+            {
+                candidates.insert(i.result.id, (bi, row.count, 0usize));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let mut count = |v| {
+        if let Some((_, _, n)) = candidates.get_mut(&v) {
+            *n += 1;
+        }
+    };
+    for b in &f.blocks {
+        for i in &b.instructions {
+            ir::opt::visit_op_values(&i.op, &mut count);
+        }
+        ir::opt::visit_exit_values(&b.terminator.as_ref().unwrap().kind, &mut count);
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for i in &b.instructions {
+            if let Op::Intrinsic(ValueEq, args) = &i.op
+                && let [x, y] = args.as_slice()
+                && let Some(&(block, n, 1)) = candidates.get(x)
+                && block == bi
+                && candidates.get(y) == Some(&(bi, n, 1))
+            {
+                reads.tuples.insert(*x, n);
+                reads.tuples.insert(*y, n);
+                reads.loaded.insert(i.result.id);
+            }
+        }
+    }
+}
+
 pub(super) fn projections(
     p: &Program<Function>,
     f: &Function,
     regs: &BTreeMap<ValueId, scalar::Register>,
 ) -> Reads {
     let mut reads = Reads::default();
+    tuple_reads(p, f, regs, &mut reads);
     let mut arrays = BTreeMap::new();
     for i in f.blocks.iter().flat_map(|b| &b.instructions) {
         if let Op::Index(source, index) = i.op

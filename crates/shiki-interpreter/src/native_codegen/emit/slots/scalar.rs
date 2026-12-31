@@ -1279,7 +1279,7 @@ impl<M: Module> Slots<'_, '_, M> {
 
     // The array may have widened to Slots. In that case the child itself
     // may be typed or Slot-backed. Resolve both strides once per index.
-    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
+    fn row_data(&mut self, source: ValueId, at: Value) -> (Value, Value) {
         use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
         let owner = self.load(source, OWNER, I64);
         let base = self.load(source, PTR, I64);
@@ -1311,6 +1311,36 @@ impl<M: Module> Slots<'_, '_, M> {
         let step = b.ins().select(packed, eight, full);
         b.ins().jump(join, &[ptr.into(), step.into()]);
         b.switch_to_block(join);
+        (data, stride)
+    }
+
+    pub(super) fn tuple_words(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
+        let (data, stride) = self.row_data(source, at);
+        let b = &mut self.body.b;
+        let words = (0..n)
+            .map(|k| {
+                let off = b.ins().imul_imm_s(stride, k as i64);
+                let addr = b.ins().iadd(data, off);
+                b.ins().load(I64, MemFlagsData::new(), addr, 0)
+            })
+            .collect();
+        self.fields.insert(id, words);
+    }
+
+    pub(super) fn tuple_equal(&mut self, args: &[ValueId]) -> Value {
+        let b = &mut self.body.b;
+        let mut equal = b.ins().iconst(I8, 1);
+        for (&x, &y) in self.fields[&args[0]].iter().zip(&self.fields[&args[1]]) {
+            let same = b.ins().icmp(IntCC::Equal, x, y);
+            equal = b.ins().band(equal, same);
+        }
+        b.ins().uextend(I64, equal)
+    }
+
+    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
+        let (data, stride) = self.row_data(source, at);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
         for &(dst, k) in fields {
             let off = b.ins().imul_imm_s(stride, k as i64);
             let addr = b.ins().iadd(data, off);

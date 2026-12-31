@@ -1746,7 +1746,10 @@ static int grow_text(Frame *f, Header *h, size_t left, size_t total) {
 // Write decimal digits backwards using unsigned magnitude even for INT64_MIN.
 static Slot display_part(Slot v, unsigned char *scratch) {
   if (v.kind == TEXT) return v;
-  if (v.kind == INTEGER) {
+  if (v.kind == CHARACTER) {
+    v.ptr = scratch;
+    v.u.len = encode_char((U)v.word, scratch);
+  } else if (v.kind == INTEGER) {
     unsigned char *end = scratch + 20, *p = end;
     uint64_t mag = v.word < 0 ? 0 - (uint64_t)v.word : (uint64_t)v.word;
     do {
@@ -1785,12 +1788,39 @@ static RT_INLINE void copy_short(char *to, const char *from, size_t n) {
 
 // The constants fold the general layout away.
 static Header *allocate_built(Frame *f, size_t n) {
-  return allocate_payload(f, sizeof(Buffer), n, 1, 0);
+  Header *h = allocate_payload(f, sizeof(Buffer), n < 24 ? 24 : n, 1, 0);
+  if (h) {
+    h->desc->storage = short_text;
+    buffer(h)->text_len = n;
+  }
+  return h;
+}
+
+// A single Array[Char] part comes from array.iter().collect_string().
+// Char elements occupy Slots. Size the result exactly, even for ASCII,
+// and borrow only the visible range of a shared array.
+static int collect_chars(Frame *f, Slot xs, Slot *out) {
+  const Slot *chars = xs.ptr;
+  size_t total = 0;
+  if (xs.u.len > SIZE_MAX / 4) return 0;
+  for (size_t i = 0; i < xs.u.len; ++i) {
+    assert(chars[i].kind == CHARACTER);
+    total += char_width((U)chars[i].word);
+  }
+  Header *h = allocate_built(f, total);
+  if (!h) return 0;
+  unsigned char *dst = (unsigned char *)h->fields;
+  for (size_t i = 0; i < xs.u.len; ++i)
+    dst += encode_char((U)chars[i].word, dst);
+  record_copy(f->counts, total);
+  *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
+  return 1;
 }
 
 static int build_text(Frame *f, const Site *s, Slot *out) {
   Slot *r = f->slots;
   Slot first = r[s->ids[0]];
+  if (first.kind == ARRAY) return collect_chars(f, first, out);
   Header *h = first.owner;
   int append = first.kind == TEXT && s->imm && !first.borrowed && h &&
                unique(h) && first.ptr == h->fields && first.u.len == buffer(h)->text_len;
@@ -1816,17 +1846,15 @@ static int build_text(Frame *f, const Site *s, Slot *out) {
     buffer(h)->text_len = total;
     (void)take(&r[s->ids[0]]);
   } else {
-    h = allocate_built(f, total < 24 ? 24 : total);
+    h = allocate_built(f, total);
     if (!h) return 0;
-    h->desc->storage = short_text;
-    buffer(h)->text_len = total;
     if (f->counts && first.kind == TEXT && first.owner && !unique(first.owner))
       cow(f->counts, first.u.len);
   }
   for (size_t i = append ? 1 : 0; i < s->n; ++i) {
     Slot v = r[s->ids[i]];
     if (v.kind != TEXT) {
-      // The common single-number case formats only once.
+      // The common single-scalar case formats only once.
       if (i == cached) v = part;
       else {
         v = display_part(v, scratch);

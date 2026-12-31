@@ -2985,10 +2985,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // Arrays which a later write in this block must find unshared.
             let unread = early.map_or(&[][..], |e| &e.arrays);
             if let Op::Index(source, index) = inst.op
-                && (row_reads.scalar.contains_key(&d.id) || row_reads.views.contains_key(&d.id))
+                && (row_reads.scalar.contains_key(&d.id)
+                    || row_reads.views.contains_key(&d.id)
+                    || row_reads.tuples.contains_key(&d.id))
             {
                 let offset = s.checked_index(inst, source, index, false, failure)?;
-                if let Some(&n) = row_reads.views.get(&d.id) {
+                if let Some(&n) = row_reads.tuples.get(&d.id) {
+                    s.tuple_words(d.id, source, offset, n);
+                } else if let Some(&n) = row_reads.views.get(&d.id) {
                     s.row_view(d.id, source, offset, n);
                 } else {
                     let fields = &row_reads.scalar[&d.id];
@@ -3004,7 +3008,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 continue;
             }
             if row_reads.loaded.contains(&d.id) {
-                s.synced.remove(&d.id);
+                if let Op::Intrinsic(ir::intrinsic::Intrinsic::ValueEq, args) = &inst.op {
+                    let value = s.tuple_equal(args);
+                    s.define(d.id, value);
+                } else {
+                    s.synced.remove(&d.id);
+                }
                 if layout.is_none() {
                     // Match the memory state planned for a last projection.
                     // No row was retained, so any reuse token stays empty.

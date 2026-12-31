@@ -1180,14 +1180,20 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                 self.same(r, &IrTy::Unit, ty);
             }
             Op::NativeText(parts) => {
-                if parts.len() < 2 {
+                if let [xs] = parts.as_slice() {
+                    self.expect(b, position, *xs, &IrTy::Array(Box::new(IrTy::Char)));
+                } else if parts.is_empty() {
                     self.arity(r, 2, parts.len());
-                }
-                for &v in parts {
-                    if let Some(found) = self.use_value(b, position, v)
-                        && !matches!(found, IrTy::String | IrTy::Int | IrTy::F32 | IrTy::F64)
-                    {
-                        self.shape(Some(v), "string or number", found);
+                } else {
+                    for &v in parts {
+                        if let Some(found) = self.use_value(b, position, v)
+                            && !matches!(
+                                found,
+                                IrTy::String | IrTy::Int | IrTy::F32 | IrTy::F64 | IrTy::Char
+                            )
+                        {
+                            self.shape(Some(v), "string, character or number", found);
+                        }
                     }
                 }
                 self.same(r, &IrTy::String, ty);

@@ -1965,3 +1965,54 @@ fn main() effects { Console } {
         }
     }
 }
+
+#[test]
+fn tuple_sort_and_char_text_match_interpreter() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        r#"
+fn main() effects { Console } {
+  let mut xs = [-1]
+  for i in 0..<99 { xs = xs.push(i) }
+  let keys = [(Int.MIN, 1), (0, Int.MAX), (0, Int.MIN), (0, -1), (0, 0), (Int.MAX, 1)]
+  let a = xs[1..<98]
+  println(a.sort_by_key(fn(i: Int) effects { Console } {
+    println(i)
+    keys[i % keys.len()]
+  }))
+  println((keys[2] == keys[3], keys[1] != keys[0], a[0], xs[0]))
+  let cs = ['!', 'a', '\u{0}', 'λ', '雪', '😀', '\u{10ffff}', '?']
+  let mut rendered = ""
+  for i in 1..<7 { rendered += cs[i].to_string() }
+  println(rendered)
+  println(cs[1..<7].iter().collect_string())
+  println(cs[3..<3].iter().collect_string())
+}
+"#,
+    )
+    .unwrap();
+    let expected = Command::new(CLI)
+        .current_dir(dir)
+        .args(["run", "式.shiki", "--target", "interpreter"])
+        .env_remove("SHIKI_STAGE2_BIN")
+        .output()
+        .unwrap();
+    assert!(expected.status.success(), "{expected:?}");
+    assert!(expected.stdout.starts_with(b"0\n1\n2\n"));
+    for disable in ["none", "all"] {
+        let mut cmd = build(dir, "tuple-char.exe");
+        if let Some(bin) = &stage {
+            cmd.env("SHIKI_STAGE2_BIN", bin);
+        }
+        success(cmd.env("SHIKI_OPT_DISABLE", disable).output().unwrap());
+        let out = Command::new(dir.join("tuple-char.exe")).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.stdout);
+    }
+}

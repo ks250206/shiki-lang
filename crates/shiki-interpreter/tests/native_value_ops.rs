@@ -1224,3 +1224,149 @@ fn a_dispatch_is_one_jump_and_a_literal_needs_no_call() {
     };
     assert_eq!(operations("\"text\".byte_len()"), operations("4"));
 }
+
+// These methods live in the linked prelude. Exercise both its original
+// calls and the expansions left by the native inliner.
+fn prelude_runs(src: &str) -> [Seen; 2] {
+    use shiki_interpreter::ir::{self, prelude};
+    let ast = shiki_syntax::load_package_with(
+        src,
+        &[prelude::MODULE.into()],
+        |_, name| (0, name.into()),
+        |_, _, _| Ok(prelude::stage0().into()),
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    checked.run(&mut expected).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let raw = ir::verify(&core).unwrap();
+    let a = jit::compile_verified_with_opt(&raw, BOTH, &ir::opt::OptConfig::none()).unwrap();
+    let b = jit::compile_with_config(&checked, BOTH).unwrap();
+    [a, b].map(|jit| {
+        let seen = run(&jit);
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output.as_bytes(), expected);
+        seen
+    })
+}
+
+#[test]
+fn tuple_key_stability_and_signed_order() {
+    let seen = prelude_runs(
+        r#"
+fn main() effects { Console } {
+  let keys = [(Int.MIN, Int.MAX), (0, -1), (0, 0), (Int.MAX, Int.MIN), (0, -1), (-1, 1)]
+  let mut xs = [-1]
+  for i in 0..<97 { xs = xs.push(i) }
+  let shared = xs[1..<98]
+  let sorted = shared.sort_by_key(fn(i: Int) { keys[i % keys.len()] })
+  println(sorted)
+  println(shared[96])
+  println(keys[1] == keys[4])
+  println(keys[1] != keys[2])
+  println(keys[0] == keys[3])
+  println(["abcdefghz", "abcdefghb", "abcdefghb", "abcdefghx", "abcdefghy"].sorted())
+}
+"#,
+    );
+    for result in seen {
+        assert!(result.output.starts_with("[0, 6, 12, 18, "));
+        assert!(result.output.contains("\n96\ntrue\ntrue\nfalse\n"));
+    }
+}
+
+#[test]
+fn tuple_word_equality_keeps_float_and_reference_semantics() {
+    agree(
+        r#"
+fn main() effects { Console } {
+  let xs = [(true, 'λ', 1), (true, 'λ', 1), (false, 'λ', 1)]
+  println(xs[0] == xs[1])
+  println(xs[1] != xs[2])
+  let floats = [(1, 0.0), (1, -0.0)]
+  println(floats[0] == floats[1])
+  let refs = [(1, "a"), (1, "ab")]
+  println(refs[0] != refs[1])
+  println(xs[0] == xs[3])
+}
+"#,
+    );
+}
+
+#[test]
+fn char_text_and_bulk_collection_preserve_views_and_aliases() {
+    let seen = prelude_runs(
+        r#"
+fn main() effects { Console } {
+  let mut xs = ['!', 'A', '\u{0}', 'é', 'λ', '雪', '😀', '\u{10ffff}', '?']
+  let shared = xs[1..<8]
+  xs[1] = 'B'
+  let text = shared.iter().collect_string()
+  let mut out = ""
+  for i in 0..<shared.len() { out += shared[i].to_string() }
+  let saved = out
+  out += xs[1].to_string()
+  println(text)
+  println(saved)
+  println(out + ":" + text.byte_len().to_string() + xs[0].to_string())
+  println(xs[2..<2].iter().collect_string())
+  println(shared.iter().map(fn(c: Char) { if c == 'A' { 'Z' } else { c } }).collect_string())
+}
+"#,
+    );
+    let text = "A\0éλ雪😀\u{10ffff}";
+    for result in seen {
+        assert_eq!(
+            result.output,
+            format!("{text}\n{text}\n{text}B:17!\n\nZ{}\n", &text[1..])
+        );
+    }
+}
+
+#[test]
+fn char_text_does_not_allocate_per_element() {
+    for result in prelude_runs(
+        r#"
+fn main() effects { Console } {
+  let xs = ['a', 'β', '漢', '😀', 'a', 'β', '漢', '😀']
+  println(xs.iter().collect_string())
+  let mut s = ""
+  for i in 0..<64 { s += xs[i % 8].to_string() }
+  println(s.byte_len())
+}
+"#,
+    ) {
+        assert_eq!(result.output, "aβ漢😀aβ漢😀\n160\n");
+        assert!(
+            result.counts.alloc_count <= 4,
+            "{}",
+            result.counts.alloc_count
+        );
+    }
+}
+
+#[test]
+fn tuple_equality_avoids_detached_rows_in_a_loop() {
+    let src = r#"
+fn compare(xs: Array[(Int, Int)], n: Int) -> Int {
+  let mut count = 0
+  for i in 0..<n {
+    if xs[i % 3] == xs[(i + 1) % 3] { count += 1 }
+  }
+  count
+}
+fn main() effects { Console } {
+  println(compare([(0, 1), (0, 1), (0, 2)], 300))
+}
+"#;
+    for seen in agree(src) {
+        assert_eq!(seen.output, "100\n");
+        assert!(seen.counts.alloc_count < 10, "{}", seen.counts.alloc_count);
+        assert!(
+            seen.counts.opcode_count < 30,
+            "{}",
+            seen.counts.opcode_count
+        );
+    }
+}

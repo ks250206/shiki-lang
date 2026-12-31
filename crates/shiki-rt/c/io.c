@@ -90,15 +90,8 @@ static void print_text(Sink *file, Slot v, int nested) {
   unsigned quote = v.kind == CHARACTER ? 39 : 34;
   unsigned char bytes[4];
   if (v.kind == CHARACTER) {
-    U x = (U)v.word;
-    size_t n = x < 128 ? 1 : x < 2048 ? 2 : x < 65536 ? 3 : 4;
-    for (size_t j = n - 1; j; --j) {
-      bytes[j] = 128 | (x & 63);
-      x >>= 6;
-    }
-    bytes[0] = (unsigned char)(x | (n == 1 ? 0 : n == 2 ? 192 : n == 3 ? 224 : 240));
     v.ptr = bytes;
-    v.u.len = n;
+    v.u.len = encode_char((U)v.word, bytes);
   }
   const unsigned char *p = v.ptr;
   if (!nested) {
