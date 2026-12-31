@@ -2,7 +2,9 @@
 
 Uses only the Python standard library so it runs in clean environments without PyYAML.
 """
+import graphlib
 import importlib
+import itertools
 import os
 import re
 import shutil
@@ -421,6 +423,17 @@ class WorkflowStructureTests(unittest.TestCase):
             {"opened", "synchronize", "reopened", "ready_for_review"},
         )
 
+    def test_job_dependencies_exist_and_are_acyclic(self):
+        graph = graphlib.TopologicalSorter()
+        for name, job in self.jobs.items():
+            needs = job.get("needs", [])
+            if isinstance(needs, str):
+                needs = [needs]
+            self.assertEqual(len(needs), len(set(needs)), name)
+            self.assertFalse(set(needs) - self.jobs.keys(), name)
+            graph.add(name, *needs)
+        self.assertEqual(set(graph.static_order()), self.jobs.keys())
+
     def test_every_ci_job_has_explicit_timeout(self):
         for name, job in self.jobs.items():
             self.assertIn("timeout-minutes", job, f"job {name!r} missing timeout-minutes")
@@ -471,10 +484,18 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertEqual(str(env["CARGO_PROFILE_DEV_OPT_LEVEL"]), "1")
         self.assertEqual(str(env["CARGO_PROFILE_DEV_DEBUG_ASSERTIONS"]).lower(), "true")
         self.assertEqual(str(env["CARGO_PROFILE_DEV_OVERFLOW_CHECKS"]).lower(), "true")
-        self.assertEqual(self.jobs["rust"]["strategy"]["matrix"]["shard"], ["1/2", "2/2"])
+        self.assertEqual(self.jobs["rust"]["strategy"]["matrix"]["shard"], ["1/4", "2/4", "3/4", "4/4"])
+        self.assertEqual(env, self.jobs["dev-build"]["env"])
+        self.assertEqual(env, self.jobs["interop"]["env"])
 
     def test_selfhost_sharding_and_independent_parallel_jobs(self):
-        self.assertGreaterEqual(len(self.jobs["selfhost"]["strategy"]["matrix"]["shard"]), 6)
+        self.assertEqual(len(self.jobs["selfhost"]["strategy"]["matrix"]["shard"]), 16)
+        self.assertEqual(self.jobs["wasi-https-host"]["needs"], "scope")
+        self.assertEqual(self.jobs["wasi-https-host"]["if"], self.jobs["selfhost-wasi"]["if"])
+        self.assertTrue(any(s.get("with", {}).get("name") == "shiki-wasip2-https-test-host"
+                            for s in self.jobs["wasi-https-host"]["steps"]))
+        archive = next(s for s in self.jobs["linux-wasi-test-build"]["steps"] if "nextest archive" in s.get("run", ""))
+        self.assertEqual(set(archive["env"]), {"SHIKI_STAGE2_DIR", "SHIKI_PROVIDERS_DIR"})
         self.assertIn("linux-test-build", self.jobs)
         self.assertIn("linux-wasi-test-build", self.jobs)
         self.assertIn("native-baseline", self.jobs)
@@ -490,7 +511,7 @@ class WorkflowStructureTests(unittest.TestCase):
         )
         self.assertEqual(
             set(self.jobs["selfhost-wasi"]["needs"]),
-            {"scope", "linux-wasi-test-build"},
+            {"scope", "selfhost-bootstrap", "linux-wasi-test-build", "wasi-https-host"},
         )
         self.assertEqual(
             set(self.jobs["native-baseline"]["needs"]),
@@ -580,6 +601,8 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertIn("shiki-linux-wasi-tests.tar.zst", wasi_build_runs)
 
         for job_name, archive in (
+            ("rust", "shiki-dev-tests.tar.zst"),
+            ("interop", "shiki-interop-tests.tar.zst"),
             ("release", "shiki-release-tests.tar.zst"),
             ("selfhost", "shiki-linux-tests.tar.zst"),
             ("backends", "shiki-linux-tests.tar.zst"),
@@ -595,9 +618,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             self.assertIn("--extract-to .", runs, job_name)
             self.assertIn("--extract-overwrite", runs, job_name)
             # Zero Rust compilation inside archived shard/consumer jobs.
-            self.assertNotIn("cargo +stable build", runs, job_name)
-            self.assertNotIn("cargo build", runs, job_name)
-            self.assertNotIn("cargo test", runs, job_name)
+            self.assertNotRegex(runs, r"cargo (?:\+stable )?(?:test|check|clippy|fmt|run|build)\b", job_name)
             for line in runs.splitlines():
                 if "--archive-file" in line:
                     self.assertNotIn("--release", line, job_name)
@@ -613,13 +634,132 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             "selfhost must pass prebuilt SHIKI_TEST_COMPILER_HOST_LIB",
         )
 
+    def test_dev_archive_matches_the_workspace_and_ignored_binding_tests(self):
+        steps = self.jobs["dev-build"]["steps"]
+        builds = {s["if"]: s["run"] for s in steps if "nextest archive" in s.get("run", "")}
+        uploads = {s["with"]["name"]: s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")}
+        self.assertEqual(set(uploads), {"shiki-dev-tests", "shiki-dev-lib", "shiki-interop-tests"})
+        for suite, archive in (("rust", "shiki-dev-tests"), ("interop", "shiki-interop-tests")):
+            condition = f"matrix.suite == '{suite}'"
+            self.assertEqual(uploads[archive]["if"], condition)
+            self.assertIn(f'--archive-file "$RUNNER_TEMP/nextest/{archive}.tar.zst"', builds[condition])
+            self.assertEqual(uploads[archive]["with"]["path"], "${{ runner.temp }}/nextest/" + archive + ".tar.zst")
+            self.assertIn("dev-build", self.jobs[suite]["needs"])
+            downloads = {s["with"]["name"]: s["with"]["path"] for s in self.jobs[suite]["steps"]
+                         if s.get("uses", "").startswith("actions/download-artifact@")}
+            self.assertEqual(downloads[archive], "${{ runner.temp }}/nextest")
+            if suite == "rust":
+                self.assertEqual(downloads["shiki-dev-lib"], "target/release")
+                self.assertEqual(downloads["shiki-wasi-artifacts"], "target/wasm32-wasip1/release")
+
+        workspace = builds["matrix.suite == 'rust'"]
+        self.assertIn("nextest archive --workspace --locked", workspace)
+        self.assertIn("cp target/release/libshiki_providers.a target/release/libshiki_host_providers.a", workspace)
+        archived = re.search(r"-E '([^']+)'", workspace)[1]
+        warm = "package(shiki-providers) or package(shiki-rt)"
+        self.assertRegex(archived, rf"^not \({re.escape(warm)}\) and not \(package\(shiki-cli\) and binary\(/[^/]+/\)\)$")
+        rust = "\n".join(s.get("run", "") for s in self.jobs["rust"]["steps"])
+        self.assertEqual(re.findall(r"-E '([^']+)'", rust), [archived])
+        for command in ("fmt --all --check", "clippy --workspace --all-targets --locked -- -D warnings",
+                        f"nextest run --workspace --locked -E '{warm}'", "test --workspace --locked --doc",
+                        "test --locked -p shiki-rt --all-features"):
+            self.assertEqual([s.get("if") for s in steps if s.get("run") == "cargo +stable " + command],
+                             ["matrix.suite == 'rust'"], command)
+        fmt = next(s for s in steps if "./target/debug/shiki fmt --check" in s.get("run", ""))
+        self.assertEqual(fmt["if"], "matrix.suite == 'rust' && needs.scope.outputs.proof != 'true'")
+
+        bindings = builds["matrix.suite == 'interop'"]
+        self.assertIn("nextest archive --locked -p shiki-cli", bindings)
+        expected = {"javascript", "interop", "data_science", "hdf5", "csharp"}
+        self.assertCountEqual(re.findall(r"--test (\w+)", bindings), expected | {"plot"})
+        steps = self.jobs["interop"]["steps"]
+        run = next(s for s in steps if "--name interop" in s.get("run", ""))
+        targets = re.search(r"--run-ignored only -E 'binary\(/\^\(([^)]+)\)\$/\)'", run["run"])[1]
+        self.assertCountEqual(targets.split("|"), expected)
+        plot = next(s for s in steps if "--run-ignored only -E 'binary(=plot)'" in s.get("run", ""))
+        self.assertEqual(plot["if"], "matrix.shard == '2/2' && (needs.scope.outputs.plots == 'true' || github.event_name != 'pull_request')")
+        web = next(s for s in steps if "node --test scripts/interop.test.mjs" in s.get("run", ""))
+        self.assertEqual(web["if"], "matrix.shard == '2/2'")
+        self.assertEqual(web["working-directory"], "docs")
+        self.assertLess(steps.index(run), steps.index(web))
+
+    def test_dev_build_scope_and_bootstrap_fallback(self):
+        build = self.jobs["dev-build"]
+        self.assertEqual(build["needs"], ["scope", "wasi-artifacts"])
+        interop = "needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'"
+        self.assertEqual(self.jobs["interop"]["if"], interop)
+        self.assertEqual(build["if"], f"needs.scope.outputs.rust == 'true' || ({interop})")
+        self.assertEqual(build["strategy"]["matrix"]["suite"],
+                         "${{ fromJSON(" + interop + """ && '["rust","interop"]' || '["rust"]') }}""")
+        self.assertEqual(self.jobs["wasi-artifacts"]["if"], "needs.scope.outputs.rust == 'true'")
+        self.assertEqual(self.jobs["selfhost-bootstrap"]["if"],
+                         "needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'")
+        rust = " ".join(self.jobs["rust"]["if"].split())
+        self.assertEqual(rust, "!cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' && "
+                         "needs.dev-build.result == 'success' && (needs.selfhost-bootstrap.result == 'success' || "
+                         "(needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || "
+                         "needs.scope.outputs.selfhost == 'false'))) && needs.scope.outputs.rust == 'true'")
+        for path in (b"README.md", b"editors/vscode/a", b"crates/shiki-gpu/src/lib.rs", b"compiler/main.shiki", b"Cargo.toml"):
+            flags = ci_scope.classify("pull_request", [path])
+            # Every scoped binding build has both the Rust prerequisites and a real bootstrap.
+            if flags["interop"]:
+                self.assertTrue(flags["rust"] and flags["selfhost"], path)
+
+    def test_shard_gate_selects_only_in_scope_reports(self):
+        gate = self.jobs["test-shards-gate"]
+        self.assertEqual(gate["if"], "${{ !cancelled() && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}")
+        step = next(s for s in gate["steps"] if "scripts/shard_tests.py gate" in s.get("run", ""))
+        self.assertEqual(step["env"], {"INTEROP": "${{ needs.scope.outputs.interop }}",
+                                       "SELFHOST": "${{ needs.scope.outputs.selfhost }}"})
+        # Exercise the actual bash array expansion without invoking nextest or downloading reports.
+        for selfhost, interop in itertools.product(("false", "true"), repeat=2):
+            expected = ["rust=4", "release=3"]
+            if selfhost == "true":
+                expected += ["selfhost=16", "backends=6"]
+            if interop == "true":
+                expected += ["interop=2"]
+            cmd = step["run"].replace('python3 -B scripts/shard_tests.py gate', 'printf "%s\\n"')
+            output = subprocess.check_output(["bash", "-eu", "-c", cmd], text=True,
+                                             env=dict(os.environ, SELFHOST=selfhost, INTEROP=interop))
+            args = output.splitlines()
+            self.assertEqual(args[0:2 * len(expected):2], ["--expect"] * len(expected))
+            self.assertCountEqual(args[1:2 * len(expected):2], expected)
+
+    def test_gpu_keeps_all_feature_and_embedded_checks(self):
+        early, late = self.jobs["gpu-build"], self.jobs["gpu"]
+        self.assertEqual(early["needs"], "scope")
+        self.assertEqual(early["if"], late["if"])
+        self.assertEqual(early["env"], late["env"])
+        self.assertEqual(set(late["needs"]), {"scope", "selfhost-bootstrap", "gpu-build"})
+        for job, path in ((early, "target/debug/libshiki_gpu.a"), (late, "target/debug")):
+            self.assertTrue(any(s.get("with", {}).get("name") == "shiki-gpu-dev" and s["with"]["path"] == path
+                                for s in job["steps"]))
+            self.assertTrue(any("mesa-vulkan-drivers" in s.get("run", "") for s in job["steps"]))
+        runs = [s.get("run") for s in early["steps"]]
+        for cmd in ("cargo clippy --workspace --locked --all-targets --all-features -- -D warnings",
+                    "cargo build --locked -p shiki-gpu",
+                    "cargo test --locked --features gpu -p shiki-interpreter --lib host_inspection_after_return -- --ignored --test-threads=1",
+                    "cargo run --locked --features gpu -- science --target gpu --seed 42 --format json"):
+            self.assertIn(cmd, runs)
+        tests, comparison = [s for s in late["steps"] if "SHIKI_STAGE2_DIR" in s.get("env", {})]
+        self.assertEqual(tests["env"]["SHIKI_REQUIRE_GPU_F64"], "1")
+        self.assertEqual(tests["run"], "cargo test --locked --features gpu --test science --test gpu_core_stage2 "
+                         "--test webgpu_conformance --test gpu_inference --test cnn --test autodiff --test neural "
+                         "-- --include-ignored --test-threads=1")
+        self.assertIn("cargo build --locked -p shiki-cli --features gpu --bin shiki", comparison["run"])
+        self.assertIn("RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo", comparison["run"])
+        self.assertIn("jq -e", comparison["run"])
+
     def test_time_based_shards_are_complete(self):
         """ADR 0461. The gate expects the shards that the matrix starts, and the build runs what the shards leave out."""
         gate_runs = "\n".join(s.get("run", "") for s in self.jobs["test-shards-gate"]["steps"])
-        self.assertEqual(set(self.jobs["test-shards-gate"]["needs"]), {"scope", "rust", "release", "selfhost", "backends"})
-        for suite in ("rust", "release", "selfhost", "backends"):
+        suites = {"rust": 4, "release": 3, "selfhost": 16, "backends": 6, "interop": 2}
+        self.assertEqual(set(self.jobs["test-shards-gate"]["needs"]), {"scope", *suites})
+        self.assertEqual(gate_runs.count("--expect "), len(suites))
+        for suite, count in suites.items():
             job = self.jobs[suite]
             names = job["strategy"]["matrix"]["shard"]
+            self.assertEqual(len(names), count)
             self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
             self.assertIn(f"--expect {suite}={len(names)}", gate_runs)
             runs = "\n".join(s.get("run", "") for s in job["steps"])
@@ -644,10 +784,8 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         def binaries(job):
             return re.search(r"-E 'binary\(/(.*?)/\)", runs(job))[1]
 
-        shards = re.search(r"shard_tests\.py run --name rust .*?-- \\\n(.*?)'\n", runs("rust"), re.S)[1]
-        # Only shiki-cli has exceptions. All targets of the other packages are listed.
-        left_out = re.fullmatch(
-            r"\s*--workspace --locked \\\n\s*-E 'not \(package\(shiki-cli\) and binary\(/(.*)/\)\)", shards)[1]
+        # All non-CLI tests run in the shards or the two warm packages of dev-build.
+        left_out = re.search(r"package\(shiki-cli\) and binary\(/(.*?)/\)", runs("rust"))[1]
         release = re.search(r"package\(shiki-cli\) and binary\(/(.*?)/\)", runs("release"))[1]
         archived = re.search(r're\.compile\(r"(.*?)"\)', runs("linux-test-build"))[1]
         wasi = set(re.findall(r"--test (\w+)", runs("linux-wasi-test-build")))
@@ -757,6 +895,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
 
     def test_cleanroom_isolation_in_backends_portable_and_candidates(self):
         for job_name in ("backends", "portable"):
+            self.assertEqual(set(self.jobs[job_name]["needs"]), {"scope", "package-linux", "linux-test-build"})
             steps = self.jobs[job_name]["steps"]
             self.assertTrue(
                 any(s.get("with", {}).get("name") == "shiki-cli-x86_64-unknown-linux-gnu" for s in steps),
@@ -814,6 +953,18 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
     def test_candidate_prepare_dag_and_prepared_dir_reuse(self):
         self.assertNotIn("candidate-prepare", self.jobs)
         self.assertNotIn("candidate", self.jobs)
+        linux = self.jobs["candidate-prepare-linux"]
+        package = self.jobs["package-linux"]
+        self.assertEqual(linux["needs"], "scope")
+        self.assertEqual(linux["if"], package["if"])
+        self.assertEqual(set(package["needs"]), {"scope", "wasi-artifacts", "selfhost-bootstrap", "candidate-prepare-linux"})
+        self.assertTrue(any("candidate.py --prepare --target x86_64-unknown-linux-gnu --output dist/prepared"
+                            in s.get("run", "") for s in linux["steps"]))
+        for job in (linux, package):
+            self.assertTrue(any(s.get("with", {}).get("name") == "shiki-prepared-x86_64-unknown-linux-gnu"
+                                and s["with"]["path"] == "dist/prepared" for s in job["steps"]))
+        self.assertTrue(any("--wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared"
+                            in s.get("run", "") for s in package["steps"]))
         prep = self.jobs["candidate-prepare-windows"]
         win = self.jobs["candidate-windows"]
         mac = self.jobs["candidate-macos"]
@@ -907,7 +1058,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertEqual(len(matches), 1)
         step = matches[0]
         self.assertEqual(step["shell"], "bash")
-        self.assertEqual(self._platform_native_entries(step), ["macos-15 all", "windows-2025 1/2"])
+        self.assertEqual(self._platform_native_entries(step), ["macos-15 1/2", "windows-2025 1/2"])
         self.assertNotIn("continue-on-error", step)
         self.assertIn("set -o pipefail", step["run"])
         self.assertIn(command + " | tee fs-refusal.log", step["run"])
@@ -925,17 +1076,21 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         return [f"{e['os']} {e['shard']}" for e in entries if e["shard"] != excluded]
 
     def test_platform_native_shards_run_every_check_once_per_system(self):
-        """ADR 0461. macOS runs all steps, and each check runs in exactly one Windows shard."""
+        """ADR 0461. Every check runs once per platform. Both shards need the common setup."""
         job = self.jobs["platform-native"]
         self.assertEqual(
             [(e["os"], e["cache-key"], e["shard"]) for e in job["strategy"]["matrix"]["include"]],
-            [("macos-15", "mac-dev", "all"), ("windows-2025", "win-dev", "1/2"), ("windows-2025", "win-dev", "2/2")],
+            [(os, key, shard) for os, key in (("macos-15", "mac-dev"), ("windows-2025", "win-dev"))
+             for shard in ("1/2", "2/2")],
         )
         self.assertEqual(set(job["strategy"]["matrix"]), {"include"})
         where = {}
         for step in job["steps"]:
             entries = self._platform_native_entries(step)
-            self.assertIn("macos-15 all", entries)
+            mac = [entry.split()[1] for entry in entries if entry.startswith("macos-15 ")]
+            win = [entry.split()[1] for entry in entries if entry.startswith("windows-2025 ")]
+            self.assertEqual(mac, win, step)
+            self.assertEqual(len(mac), 1 if "if" in step or "run" in step else 2, step)
             self.assertNotIn("continue-on-error", step)
             if "run" in step:
                 self.assertEqual(len(entries), 2, step["run"])
@@ -1064,10 +1219,10 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
                     include = job["strategy"]["matrix"]["include"]
                     entries = [item["cache-key"] for item in include]
                     self.assertEqual(
-                        save_if, "${{ github.ref == 'refs/heads/main' && matrix.shard != '1/2' }}", job_name)
+                        save_if, "${{ github.ref == 'refs/heads/main' && matrix.shard == '2/2' }}", job_name)
                     # Shard 2/2 alone builds every dependency of `win-dev` (ADR 0461).
                     readers = {i for i, item in enumerate(include) if item["shard"] == "1/2"}
-                    self.assertEqual(len(readers), 1)
+                    self.assertEqual(len(readers), 2)
                 else:
                     entries = [shared_key]
 
@@ -1106,6 +1261,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             "linux-wasi-test-build",
             "selfhost-bootstrap",
             "package-linux",
+            "candidate-prepare-linux",
             "component-helper",
         ):
             cache_steps = [
@@ -1116,6 +1272,9 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             self.assertEqual(cache_steps[0]["with"]["shared-key"], "linux-release", reader)
             self.assertIs(cache_steps[0]["with"]["save-if"], False, reader)
 
+        self.assertEqual(writers_by_key["linux-dev"], ["dev-build"])
+        dev = next(s["with"] for s in self.jobs["dev-build"]["steps"] if s.get("with", {}).get("shared-key") == "linux-dev")
+        self.assertEqual(dev["save-if"], "${{ github.ref == 'refs/heads/main' && matrix.suite == 'rust' }}")
         self.assertEqual(writers_by_key["mac-release"], ["candidate-macos"])
         self.assertEqual(writers_by_key["win-release"], ["candidate-prepare-windows"])
         win_cache = [
@@ -1210,6 +1369,9 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         expected_required = set(self.jobs) - {"pages", "ci-required"}
         self.assertEqual(gate_needs, expected_required)
         self.assertEqual(gate_needs, set(ci_gate.REQUIRED_JOBS))
+        for job, key in ci_gate.REQUIRED_JOBS.items():
+            if key not in (None, "guide_pr"):
+                self.assertIn(f"needs.scope.outputs.{key} == 'true'", self.jobs[job]["if"], job)
 
         scope_outputs = set(self.jobs["scope"]["outputs"])
         for job in ci_scope.ALL_JOBS:
@@ -1248,13 +1410,21 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
 
         wasi_runs = "\n".join(s.get("run", "") for s in self.jobs["selfhost-wasi"]["steps"])
         self.assertIn("scripts/bench_wasm.py --check", wasi_runs)
-        shards = self.jobs["selfhost-wasi"]["strategy"]["matrix"]["shard"]
-        self.assertEqual(shards, [f"{i}/{len(shards)}" for i in range(1, len(shards) + 1)])
-        # A hash partition is complete only when both runs use the shards of the matrix. One shard checks the
-        # budgets, so a condition that names no shard would drop the check without a failure.
-        self.assertEqual(wasi_runs.count("--partition hash:${{ matrix.shard }}"), 2)
-        pinned = [s["if"] for s in self.jobs["selfhost-wasi"]["steps"] if "if" in s]
-        self.assertEqual(pinned, [f"matrix.shard == '{shards[0]}'", f"always() && matrix.shard == '{shards[0]}'"])
+        # Each hash partition must cover 1..N. The budget checks run once on a regular shard.
+        matrix = self.jobs["selfhost-wasi"]["strategy"]["matrix"]
+        self.assertEqual(matrix, {"include": [
+            {"suite": suite, "shard": f"{i}/{n}"}
+            for suite, n in (("wasi", 4), ("javascript", 2)) for i in range(1, n + 1)
+        ]})
+        partitions = [s for s in self.jobs["selfhost-wasi"]["steps"] if "--partition" in s.get("run", "")]
+        self.assertEqual(len(partitions), 2)
+        for step in partitions:
+            suite = "javascript" if "--run-ignored only" in step["run"] else "wasi"
+            self.assertEqual(step["if"], f"matrix.suite == '{suite}'")
+            self.assertIn("--partition hash:${{ matrix.shard }}", step["run"])
+        budget = [s for s in self.jobs["selfhost-wasi"]["steps"] if "bench_wasm.py" in s.get("run", "")
+                  or s.get("with", {}).get("name") == "shiki-wasm-check"]
+        self.assertEqual([s["if"] for s in budget], ["matrix.shard == '1/4'", "always() && matrix.shard == '1/4'"])
         # The shipped CLI embeds Stage 2, so its default JavaScript route needs the Node.js tests too.
         embedded_js = [
             s["run"] for s in self.jobs["selfhost-wasi"]["steps"] if "binary(javascript)" in s.get("run", "")
@@ -1271,7 +1441,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         )
         names = matrix_job["strategy"]["matrix"]["shard"]
         self.assertEqual(names, [f"{i}/{len(names)}" for i in range(1, len(names) + 1)])
-        self.assertGreaterEqual(len(names), 8)
+        self.assertEqual(len(names), 16)
         matrix_steps = matrix_job["steps"]
         self.assertTrue(
             any(
@@ -1327,6 +1497,35 @@ class CiGateTests(unittest.TestCase):
         out["draft"] = draft
         out["docs_only"] = "false"
         return out
+
+    def test_all_scope_combinations_and_required_job_failures(self):
+        for event in ("push", "workflow_dispatch", "pull_request"):
+            for values in itertools.product(("true", "false"), repeat=len(ci_scope.ALL_JOBS)):
+                flags = dict(zip(ci_scope.ALL_JOBS, values))
+                skipped = {job: "skipped" for job, key in ci_gate.REQUIRED_JOBS.items()
+                           if key in flags and flags[key] == "false"}
+                if event != "pull_request" or flags["guide"] == "false":
+                    skipped["guide"] = "skipped"
+                needs = self._make_needs(dict(flags, draft="false"), skipped)
+                passed, errors = ci_gate.evaluate(needs, event)
+                if flags["interop"] == "true" and "false" in (flags["rust"], flags["selfhost"]):
+                    self.assertFalse(passed)
+                    self.assertTrue(any("interop:" in e for e in errors))
+                else:
+                    self.assertTrue(passed, (event, flags, errors))
+                if event == "pull_request":
+                    needs["scope"]["outputs"]["draft"] = "true"
+                    self.assertFalse(ci_gate.evaluate(needs, event)[0])
+        for job in ci_gate.REQUIRED_JOBS:
+            for result in ("failure", "cancelled", "skipped", None):
+                needs = self._make_needs(self._full_outputs())
+                if result is None:
+                    del needs[job]
+                else:
+                    needs[job]["result"] = result
+                passed, errors = ci_gate.evaluate(needs, "pull_request")
+                self.assertFalse(passed, (job, result))
+                self.assertTrue(any(job in e for e in errors), errors)
 
     def test_main_push_passes_when_guide_skipped(self):
         needs = self._make_needs(self._full_outputs(), {"guide": "skipped"})
@@ -1394,7 +1593,7 @@ class RetryUnacquiredRunnerTests(unittest.TestCase):
     def test_retries_when_only_unacquired_cancelled_job_and_gate_failed(self):
         jobs = [
             self._job("scope", "success"),
-            self._job("rust (1/2)", "success"),
+            self._job("rust (1/4)", "success"),
             self._job("candidate (macos-15)", "cancelled", runner_id=None, runner_name=None, steps=[]),
             self._job("pages", "skipped", runner_id=None, runner_name=None, steps=[]),
             self._job("ci-required", "failure"),
@@ -1428,7 +1627,7 @@ class RetryUnacquiredRunnerTests(unittest.TestCase):
     def test_never_retries_real_failure_or_flake(self):
         jobs = [
             self._job("scope", "success"),
-            self._job("rust (1/2)", "failure"),
+            self._job("rust (1/4)", "failure"),
             self._job("candidate (macos-15)", "cancelled", runner_id=None, runner_name=None, steps=[]),
         ]
         should, _ = retry_mod.decide_retry(1, jobs, is_current_head=True)
@@ -1462,7 +1661,7 @@ class RetryUnacquiredRunnerTests(unittest.TestCase):
         self.assertFalse(eligible)
         jobs = [
             self._job("scope", "success"),
-            self._job("rust (1/2)", "cancelled", runner_id=None, runner_name=None, steps=[]),
+            self._job("rust (1/4)", "cancelled", runner_id=None, runner_name=None, steps=[]),
             self._job("ci-required", "failure"),
         ]
         should, _ = retry_mod.decide_retry(1, jobs, is_current_head=eligible, ineligible_reason=reason)
@@ -1504,7 +1703,7 @@ class RetryUnacquiredRunnerTests(unittest.TestCase):
         self.assertIn("superseded", reason)
         jobs = [
             self._job("scope", "success"),
-            self._job("rust (1/2)", "cancelled", runner_id=None, runner_name=None, steps=[]),
+            self._job("rust (1/4)", "cancelled", runner_id=None, runner_name=None, steps=[]),
             self._job("ci-required", "failure"),
         ]
         should, _ = retry_mod.decide_retry(1, jobs, is_current_head=eligible, ineligible_reason=reason)

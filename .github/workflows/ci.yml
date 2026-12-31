@@ -437,6 +437,28 @@ jobs:
           path: target/native-perf/check.json
           if-no-files-found: ignore
 
+  wasi-https-host:
+    needs: scope
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - name: Build loopback HTTPS test host
+        working-directory: crates/shiki-wasip2-https-test-host
+        run: |
+          cargo fetch --locked
+          cargo build --locked --offline
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-wasip2-https-test-host
+          path: crates/shiki-wasip2-https-test-host/target/debug/shiki-wasip2-https-test-host
+          retention-days: 1
+          if-no-files-found: error
+
   # Build embedded-Stage-2 WASI 0.2 / component / route test archive ONCE.
   linux-wasi-test-build:
     needs: [scope, selfhost-bootstrap, wasi-artifacts, linux-test-build]
@@ -469,17 +491,6 @@ jobs:
         with:
           name: shiki-linux-release-bin
           path: target/release
-      - name: Build loopback HTTPS test host
-        working-directory: crates/shiki-wasip2-https-test-host
-        run: |
-          cargo fetch --locked
-          cargo build --locked --offline
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: shiki-wasip2-https-test-host
-          path: crates/shiki-wasip2-https-test-host/target/debug/shiki-wasip2-https-test-host
-          retention-days: 1
-          if-no-files-found: error
       - name: Archive embedded Stage 2 WASI test binaries
         env:
           SHIKI_STAGE2_DIR: ${{ github.workspace }}/target/selfhost-bootstrap/stage2
@@ -511,7 +522,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
+        shard: ["1/16", "2/16", "3/16", "4/16", "5/16", "6/16", "7/16", "8/16", "9/16", "10/16", "11/16", "12/16", "13/16", "14/16", "15/16", "16/16"]
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -636,12 +647,25 @@ jobs:
 
   # Embedded Stage 2 WASI 0.2 / component / route verification, parallelized independently of selfhost shards.
   selfhost-wasi:
-    needs: [scope, linux-wasi-test-build]
+    needs: [scope, selfhost-bootstrap, linux-wasi-test-build, wasi-https-host]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
+        # Do not serialize the long ignored JS tests behind the WASI tests.
+        include:
+          - suite: wasi
+            shard: "1/4"
+          - suite: wasi
+            shard: "2/4"
+          - suite: wasi
+            shard: "3/4"
+          - suite: wasi
+            shard: "4/4"
+          - suite: javascript
+            shard: "1/2"
+          - suite: javascript
+            shard: "2/2"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -674,6 +698,7 @@ jobs:
           path: ${{ runner.temp }}/https
       - run: chmod +x "$RUNNER_TEMP/https/shiki-wasip2-https-test-host"
       - name: Exercise WASI 0.2 commands, HTTP, sockets and typed components with embedded Stage 2
+        if: matrix.suite == 'wasi'
         env:
           SHIKI_HTTPS_TEST_HOST: ${{ runner.temp }}/https/shiki-wasip2-https-test-host
           SHIKI_REQUIRE_WASI: '1'
@@ -689,7 +714,9 @@ jobs:
             --partition hash:${{ matrix.shard }}
       # `interop` runs these with the Stage 0 CLI, which takes other routes than the shipped one.
       - name: Exercise the default JavaScript target with embedded Stage 2
+        if: matrix.suite == 'javascript'
         run: |
+          mkdir -p target/tmp
           ulimit -s 65536 || true
           npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
           export PATH="$RUNNER_TEMP/ts/node_modules/.bin:$PATH"
@@ -740,7 +767,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"]
+        shard: ["1/16", "2/16", "3/16", "4/16", "5/16", "6/16", "7/16", "8/16", "9/16", "10/16", "11/16", "12/16", "13/16", "14/16", "15/16", "16/16"]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -807,7 +834,7 @@ jobs:
           path: target/wasm-matrix-shard-*.json
           if-no-files-found: ignore
 
-  # Combine all 8 Wasm matrix shards and enforce zero automatic wasip1 fallback + no regressions (ADR 0373).
+  # Combine all Wasm matrix shards and enforce zero automatic wasip1 fallback + no regressions (ADR 0373).
   wasm-matrix-gate:
     needs: [scope, wasm-matrix]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
@@ -838,19 +865,15 @@ jobs:
           path: target/wasm-matrix-combined.json
           if-no-files-found: ignore
 
-  # Designated writer for `linux-dev` rust-cache on main (shard 1/2 only).
-  # Runs on Draft PRs as well for fast feedback.
-  rust:
-    needs: [scope, wasi-artifacts, selfhost-bootstrap]
-    if: >-
-      !cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' &&
-      (needs.selfhost-bootstrap.result == 'success' ||
-      (needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'))) &&
-      needs.scope.outputs.rust == 'true'
+  # Keep Cargo's workspace and CLI-only feature graphs separate. Only the workspace
+  # leg runs on drafts and Rust-only changes, and writes linux-dev on main.
+  dev-build:
+    needs: [scope, wasi-artifacts]
+    if: needs.scope.outputs.rust == 'true' || (needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true')
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/2", "2/2"]
+        suite: ${{ fromJSON(needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true' && '["rust","interop"]' || '["rust"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -861,24 +884,108 @@ jobs:
       CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install stable toolchain with rustfmt and clippy
-        if: matrix.shard == '1/2'
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - name: Install stable toolchain
-        if: matrix.shard != '1/2'
-        run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: matrix.suite == 'rust'
         with:
           node-version: 24
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-dev
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == '1/2' }}
-      - if: matrix.shard == '1/2'
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'rust' }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        with:
+          tool: cargo-nextest
+      - name: Archive the development CLI and binding tests
+        if: matrix.suite == 'interop'
+        run: |
+          mkdir -p "$RUNNER_TEMP/nextest"
+          cargo +stable nextest archive --locked -p shiki-cli \
+            --test javascript --test interop --test data_science --test hdf5 --test csharp --test plot \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-interop-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.suite == 'interop'
+        with:
+          name: shiki-interop-tests
+          path: ${{ runner.temp }}/nextest/shiki-interop-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - if: matrix.suite == 'rust'
         run: cargo +stable fmt --all --check
-      - if: matrix.shard == '1/2'
+      - if: matrix.suite == 'rust'
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - uses: ./.github/actions/install-wasmtime
+        if: matrix.suite == 'rust'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.suite == 'rust'
+        with:
+          name: shiki-wasi-artifacts
+          path: target/wasm32-wasip1/release
+      - name: Archive the development workspace tests and native providers
+        if: matrix.suite == 'rust'
+        run: |
+          cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+          mkdir -p "$RUNNER_TEMP/nextest" "$RUNNER_TEMP/dev-lib"
+          cargo +stable nextest archive --workspace --locked \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-dev-tests.tar.zst" \
+            -E 'not (package(shiki-providers) or package(shiki-rt)) and not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
+          cp target/release/libshiki_providers.a target/release/libshiki_host_providers.a "$RUNNER_TEMP/dev-lib/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.suite == 'rust'
+        with:
+          name: shiki-dev-tests
+          path: ${{ runner.temp }}/nextest/shiki-dev-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.suite == 'rust'
+        with:
+          name: shiki-dev-lib
+          path: ${{ runner.temp }}/dev-lib
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      # These suites launch Cargo themselves. Keep them on the warm builder.
+      - if: matrix.suite == 'rust'
+        run: cargo +stable nextest run --workspace --locked -E 'package(shiki-providers) or package(shiki-rt)'
+      - if: matrix.suite == 'rust'
+        run: cargo +stable test --workspace --locked --doc
+      - if: matrix.suite == 'rust'
+        run: cargo +stable test --locked -p shiki-rt --all-features
+      - name: Check Shiki formatting when proof job is skipped
+        if: matrix.suite == 'rust' && needs.scope.outputs.proof != 'true'
+        run: |
+          cargo +stable build --locked -p shiki-cli --bin shiki
+          ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
+
+  rust:
+    needs: [scope, wasi-artifacts, dev-build, selfhost-bootstrap]
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' &&
+      needs.dev-build.result == 'success' && (needs.selfhost-bootstrap.result == 'success' ||
+      (needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'))) &&
+      needs.scope.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
@@ -887,8 +994,14 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
-      - name: Build native provider archives for development CLI tests
-        run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-dev-lib
+          path: target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-dev-tests
+          path: ${{ runner.temp }}/nextest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ needs.selfhost-bootstrap.result == 'success' && 'shiki-stage2-standalone' || 'shiki-js-stage1' }}
@@ -901,25 +1014,20 @@ jobs:
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/js-compiler${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Run the tests of this shard
         run: |
+          mkdir -p target/tmp
           python3 -B scripts/shard_tests.py run --name rust --shard ${{ matrix.shard }} \
             --report "target/test-shards/rust-${{ strategy.job-index }}.json" -- \
-            --workspace --locked \
-            -E 'not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
+            --archive-file "$RUNNER_TEMP/nextest/shiki-dev-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            -E 'not (package(shiki-providers) or package(shiki-rt)) and not (package(shiki-cli) and binary(/^(selfhost_|backends$|portable_standard$|portable_simd$|parallel_array$|numeric_targets$|wasm_compute$|wasm_opt$|wasmgc$|wasip2$|wasi_host$|wasi_http_sockets$|wasip2_interruptible_net$|wasm_provider_contract$|interop$)/))'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: shiki-test-shard-rust-${{ strategy.job-index }}
           path: target/test-shards/*.json
           if-no-files-found: ignore
-      - if: matrix.shard == '1/2'
-        run: cargo +stable test --workspace --locked --doc
-      - if: matrix.shard == '1/2'
-        run: cargo +stable test --locked -p shiki-rt --all-features
-      - name: Check Shiki formatting when proof job is skipped
-        if: matrix.shard == '1/2' && needs.scope.outputs.proof != 'true'
-        run: |
-          cargo +stable build --locked -p shiki-cli --bin shiki
-          ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   proof:
     needs: scope
@@ -978,7 +1086,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/4", "2/4", "3/4", "4/4"]
+        shard: ["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1033,9 +1141,9 @@ jobs:
           path: target/test-shards/*.json
           if-no-files-found: ignore
 
-  # Each test of the time-based suites ran in exactly one shard (ADR 0461).
+  # Each listed test ran in exactly one shard of its suite (ADR 0461).
   test-shards-gate:
-    needs: [scope, rust, release, selfhost, backends]
+    needs: [scope, rust, release, selfhost, backends, interop]
     if: ${{ !cancelled() && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1049,10 +1157,14 @@ jobs:
       - name: Verify that no test was left out of its shards
         env:
           SELFHOST: ${{ needs.scope.outputs.selfhost }}
+          INTEROP: ${{ needs.scope.outputs.interop }}
         run: |
-          expect=(--expect rust=2 --expect release=3)
+          expect=(--expect rust=4 --expect release=3)
+          if [ "$INTEROP" = "true" ]; then
+            expect+=(--expect interop=2)
+          fi
           if [ "$SELFHOST" = "true" ]; then
-            expect+=(--expect selfhost=12 --expect backends=4)
+            expect+=(--expect selfhost=16 --expect backends=6)
           fi
           python3 -B scripts/shard_tests.py gate "${expect[@]}" target/test-shards/*.json
 
@@ -1110,8 +1222,12 @@ jobs:
             -E 'binary(/^portable_standard$/)'
 
   interop:
-    needs: [scope, selfhost-bootstrap]
+    needs: [scope, dev-build, selfhost-bootstrap]
     if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -1126,11 +1242,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
-          shared-key: linux-dev
-          cache-bin: false
-          save-if: false
+          tool: cargo-nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-interop-tests
+          path: ${{ runner.temp }}/nextest
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: '8.0.x'
@@ -1156,16 +1274,37 @@ jobs:
         env:
           SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
-        run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 --test csharp -- --ignored
+        run: |
+          mkdir -p target/tmp
+          python3 -B scripts/shard_tests.py run --name interop --shard ${{ matrix.shard }} \
+            --report "target/test-shards/interop-${{ strategy.job-index }}.json" -- \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-interop-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --run-ignored only -E 'binary(/^(javascript|interop|data_science|hdf5|csharp)$/)'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: shiki-test-shard-interop-${{ strategy.job-index }}
+          path: target/test-shards/*.json
+          if-no-files-found: ignore
       - name: Verify physical size, font embedding and raster resolution
-        if: needs.scope.outputs.plots == 'true' || github.event_name != 'pull_request'
+        if: matrix.shard == '2/2' && (needs.scope.outputs.plots == 'true' || github.event_name != 'pull_request')
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends inkscape imagemagick poppler-utils fonts-liberation
-          cargo test --locked -p shiki-cli --test plot -- --ignored
+          cargo +stable nextest run \
+            --archive-file "$RUNNER_TEMP/nextest/shiki-interop-tests.tar.zst" \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --run-ignored only -E 'binary(=plot)'
       - name: Exercise both web library formats in Chromium
+        if: matrix.shard == '2/2'
         working-directory: docs
         run: |
+          test -x ../target/debug/shiki
           npm ci --no-audit
           node --test scripts/interop.test.mjs
 
@@ -1352,8 +1491,37 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Prepare the GPU-enabled bridge and native archives while bootstrap runs.
+  candidate-prepare-linux:
+    needs: scope
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - run: python scripts/candidate.py --prepare --target x86_64-unknown-linux-gnu --output dist/prepared
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-prepared-x86_64-unknown-linux-gnu
+          path: dist/prepared
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   package-linux:
-    needs: [scope, wasi-artifacts, selfhost-bootstrap]
+    needs: [scope, wasi-artifacts, selfhost-bootstrap, candidate-prepare-linux]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1381,9 +1549,13 @@ jobs:
         with:
           name: shiki-stage2-artifacts
           path: dist/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-prepared-x86_64-unknown-linux-gnu
+          path: dist/prepared
       # 256 codegen units like the writer of the cache, or no dependency is a hit. release.yml builds
       # what a tag ships with 16 (ADR 0461).
-      - run: python scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - run: python scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shiki-cli-x86_64-unknown-linux-gnu
@@ -1641,7 +1813,10 @@ jobs:
         include:
           - os: macos-15
             cache-key: mac-dev
-            shard: all
+            shard: "1/2"
+          - os: macos-15
+            cache-key: mac-dev
+            shard: "2/2"
           - os: windows-2025
             cache-key: win-dev
             shard: "1/2"
@@ -1661,7 +1836,7 @@ jobs:
         with:
           shared-key: ${{ matrix.cache-key }}
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard != '1/2' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == '2/2' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -1799,8 +1974,9 @@ jobs:
           python3 scripts/http3_interop.py target/debug/shiki
           cargo test --locked -p shiki-interpreter --features http3,webrtc --lib host:: -- --include-ignored --test-threads=1
 
-  gpu:
-    needs: [scope, selfhost-bootstrap]
+  # Only the Lavapipe integration tests and comparison embed Stage 2.
+  gpu-build:
+    needs: scope
     if: needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1820,16 +1996,52 @@ jobs:
           cache-bin: false
           save-if: false
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: shiki-stage2
-          path: target/selfhost-bootstrap/stage2
       - run: cargo build --locked -p shiki-gpu
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Read a returned tensor after its GPU session ends
         run: cargo test --locked --features gpu -p shiki-interpreter --lib host_inspection_after_return -- --ignored --test-threads=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-gpu-dev
+          path: target/debug/libshiki_gpu.a
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
+
+  gpu:
+    needs: [scope, selfhost-bootstrap, gpu-build]
+    if: needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-dev
+          cache-bin: false
+          save-if: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2
+          path: target/selfhost-bootstrap/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-gpu-dev
+          path: target/debug
       - name: Lavapipe residency, fusion, training, offline benchmarks and WebGPU
         run: cargo test --locked --features gpu --test science --test gpu_core_stage2 --test webgpu_conformance --test gpu_inference --test cnn --test autodiff --test neural -- --include-ignored --test-threads=1
         env:
@@ -1843,7 +2055,6 @@ jobs:
           export RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo
           target/debug/shiki bench benchmarks/gpu/attention.shiki --target cpu,gpu --warmup 1 --iterations 1 --format json > comparison.json
           jq -e '.target == "cpu,gpu" and [.benchmarks[].target] == ["cpu","gpu"] and all(.benchmarks[]; .samples == 10 and .medianNs > 0)' comparison.json
-      - run: cargo run --locked --features gpu -- science --target gpu --seed 42 --format json
 
   # Lean formal build and independent arithmetic proof-term checks (wasmgc runs in `release`).
   core:
@@ -2027,6 +2238,7 @@ jobs:
       - audit
       - editor
       - wasi-artifacts
+      - dev-build
       - rust
       - release-build
       - release
@@ -2034,6 +2246,7 @@ jobs:
       - selfhost-bootstrap
       - selfhost-fixed-point
       - native-baseline
+      - wasi-https-host
       - linux-wasi-test-build
       - selfhost
       - native-coverage
@@ -2045,6 +2258,7 @@ jobs:
       - test-shards-gate
       - portable
       - component-helper
+      - candidate-prepare-linux
       - package-linux
       - candidate-linux
       - conformance
@@ -2057,6 +2271,7 @@ jobs:
       - interop
       - wac
       - transports
+      - gpu-build
       - gpu
       - core
       - proof

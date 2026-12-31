@@ -19,6 +19,7 @@ REQUIRED_JOBS = {
     "audit": None,
     "editor": None,
     "wasi-artifacts": "rust",
+    "dev-build": "rust",
     "rust": "rust",
     "release-build": "rust",
     "release": "rust",
@@ -27,6 +28,7 @@ REQUIRED_JOBS = {
     "selfhost-bootstrap": "selfhost",
     "selfhost-fixed-point": "selfhost",
     "native-baseline": "selfhost",
+    "wasi-https-host": "selfhost",
     "linux-wasi-test-build": "selfhost",
     "selfhost": "selfhost",
     "native-coverage": "selfhost",
@@ -37,6 +39,7 @@ REQUIRED_JOBS = {
     "backends": "selfhost",
     "portable": "selfhost",
     "component-helper": "selfhost",
+    "candidate-prepare-linux": "selfhost",
     "package-linux": "selfhost",
     "candidate-linux": "selfhost",
     "conformance": "selfhost",
@@ -49,6 +52,7 @@ REQUIRED_JOBS = {
     "interop": "interop",
     "wac": "interop",
     "transports": "transports",
+    "gpu-build": "gpu",
     "gpu": "gpu",
     "core": "core",
     "proof": "proof",
@@ -74,6 +78,13 @@ def evaluate(needs, event_name, is_draft=False):
             "to run the full CI matrix before merging."
         )
         return False, errors
+
+    # ci_scope enables both prerequisites for every interop change. Never allow a
+    # contradictory scope to excuse a missing dev archive, bootstrap or shard gate.
+    if scope_outputs.get("interop") == "true":
+        for key in ("rust", "selfhost"):
+            if scope_outputs.get(key) != "true":
+                errors.append(f"interop: expected scope.{key}='true'")
 
     unknown = sorted(set(needs) - set(REQUIRED_JOBS))
     for job in unknown:

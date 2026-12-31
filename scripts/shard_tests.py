@@ -5,9 +5,9 @@
     shard_tests.py gate --expect NAME=N ... REPORT.json ...
     shard_tests.py durations REPORT.json ...
 
-Every shard lists the suite itself and computes the same plan, so the plan needs no extra job. The longest test
-goes to the least loaded shard, and each shard starts its longest tests first. The gate compares what ran, from
-the JUnit report, with what every shard listed. Only the standard library is used.
+Every shard lists the suite and computes the same plan. Interop splits by binary. Other suites assign the
+longest test to the least loaded shard and start long tests first. The gate compares what ran, from the JUnit
+report, with what every shard listed. Only the standard library is used.
 """
 
 import argparse
@@ -29,7 +29,7 @@ HIGHEST, LEVELS = 100, 200
 
 
 def durations_of(suite):
-    return DEV_DURATIONS if suite == "rust" else DURATIONS
+    return DEV_DURATIONS if suite in ("rust", "interop") else DURATIONS
 
 
 def parse_shard(spec):
@@ -58,6 +58,18 @@ def plan(tests, durations, total):
         shards[i].append(name)
         load[i] += durations.get(name, DEFAULT_SECONDS)
     return shards
+
+
+def interop_plan(tests, total):
+    """The component binary alone took 11 minutes, about as long as all the other bindings together."""
+    if total != 2:
+        raise ValueError("interop requires two shards")
+    components, bindings = [], []
+    for name in tests:
+        (components if name.startswith("shiki-cli::interop ") else bindings).append(name)
+    if not components or not bindings:
+        raise ValueError("missing interop or binding tests")
+    return [components, bindings]
 
 
 def exactly(names):
@@ -110,7 +122,7 @@ def run(args):
         print(f"{args.name}: the filter selects no test", file=sys.stderr)
         return 1
     durations = json.loads(durations_of(args.name).read_text("utf-8"))
-    shards = plan(tests, durations, total)
+    shards = interop_plan(tests, total) if args.name == "interop" else plan(tests, durations, total)
     mine = shards[index - 1]
     for i, names in enumerate(shards, 1):
         print(f"{args.name} {i}/{total}: {len(names)} tests, "

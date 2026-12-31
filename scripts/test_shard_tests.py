@@ -29,6 +29,16 @@ class Plan(unittest.TestCase):
         parts = shards.plan([*durations, "b new"], durations, 2)
         self.assertEqual(parts, [["b a", "b k", "b new"], ["b z", "b m"]])
 
+    def test_interop_keeps_components_apart_from_javascript_and_other_bindings(self):
+        components = ["shiki-cli::interop flags::browser", "shiki-cli::interop imports::wasmtime"]
+        bindings = ["shiki-cli::csharp test", "shiki-cli::javascript test", "shiki-cli::data_science test",
+                    "shiki-cli::hdf5 test"]
+        self.assertEqual(shards.interop_plan(sorted(components + bindings), 2), [components, sorted(bindings)])
+        for names, total in ((components, 2), (bindings, 2), (components + bindings, 3)):
+            with self.assertRaises(ValueError):
+                shards.interop_plan(names, total)
+        self.assertEqual(shards.durations_of("interop"), shards.DEV_DURATIONS)
+
     def test_listing_follows_the_filter(self):
         match = {"filter-match": {"status": "matches"}}
         skip = {"filter-match": {"status": "mismatch", "reason": "ignored"}}
