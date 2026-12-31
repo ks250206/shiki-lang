@@ -20,6 +20,7 @@ jobs:
     outputs:
       draft: ${{ steps.draft.outputs.draft }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      stdlib_only: ${{ steps.scope.outputs.stdlib_only }}
       rust: ${{ steps.scope.outputs.rust }}
       selfhost: ${{ steps.scope.outputs.selfhost }}
       platform_native: ${{ steps.scope.outputs.platform_native }}
@@ -42,6 +43,7 @@ jobs:
             echo "draft=false" >> "$GITHUB_OUTPUT"
           fi
       - run: python3 -B scripts/test_ci_scope.py
+      - run: python3 -B scripts/test_stdlib_fast.py
       - run: python3 -B scripts/test_ci_workflow.py
       - run: python3 -B scripts/test_installers.py
       - run: python3 -B scripts/test_homebrew_formula.py
@@ -78,10 +80,28 @@ jobs:
       - id: scope
         run: python3 scripts/ci_scope.py >> "$GITHUB_OUTPUT"
 
+  stdlib-fast:
+    needs: scope
+    if: needs.scope.outputs.stdlib_only == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/setup-shiki
+        with:
+          version: v0.14.3
+      - run: python3 -B scripts/stdlib_fast.py
+
   # Designated writer for `linux-release` rust-cache on main.
   release-build:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -136,6 +156,7 @@ jobs:
   release:
     needs: [scope, wasi-artifacts, release-build, selfhost-bootstrap]
     if: >-
+      needs.scope.outputs.stdlib_only == 'false' &&
       !cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' &&
       needs.release-build.result == 'success' && (needs.selfhost-bootstrap.result == 'success' ||
       (needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'))) &&
@@ -200,7 +221,7 @@ jobs:
   # standard integration test binaries ONCE, in parallel with selfhost-bootstrap.
   linux-test-build:
     needs: scope
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -257,7 +278,7 @@ jobs:
 
   selfhost-bootstrap:
     needs: scope
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -328,7 +349,7 @@ jobs:
   # Stage 2 consumers can start immediately. ci-required and Pages wait for parity (ADR 0461).
   selfhost-fixed-point:
     needs: [scope, selfhost-bootstrap]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -371,7 +392,7 @@ jobs:
       contents: read
       actions: read
     needs: [scope, selfhost-bootstrap, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -439,7 +460,7 @@ jobs:
 
   wasi-https-host:
     needs: scope
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -462,7 +483,7 @@ jobs:
   # Build embedded-Stage-2 WASI 0.2 / component / route test archive ONCE.
   linux-wasi-test-build:
     needs: [scope, selfhost-bootstrap, wasi-artifacts, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -518,7 +539,7 @@ jobs:
 
   selfhost:
     needs: [scope, selfhost-bootstrap, wasi-artifacts, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -587,7 +608,7 @@ jobs:
   # of selfhost shards.
   native-coverage:
     needs: [scope, selfhost-bootstrap, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -648,7 +669,7 @@ jobs:
   # Embedded Stage 2 WASI 0.2 / component / route verification, parallelized independently of selfhost shards.
   selfhost-wasi:
     needs: [scope, selfhost-bootstrap, linux-wasi-test-build, wasi-https-host]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -745,7 +766,7 @@ jobs:
   # A shard cannot tell that another one lost an input.
   native-aot:
     needs: [scope, native-coverage]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -763,7 +784,7 @@ jobs:
   # Live sharded 3-target Wasm matrix measurement on prebuilt embedded Stage 2 (#653, ADR 0373).
   wasm-matrix:
     needs: [scope, selfhost-bootstrap, linux-wasi-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -837,7 +858,7 @@ jobs:
   # Combine all Wasm matrix shards and enforce zero automatic wasip1 fallback + no regressions (ADR 0373).
   wasm-matrix-gate:
     needs: [scope, wasm-matrix]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -869,7 +890,7 @@ jobs:
   # leg runs on drafts and Rust-only changes, and writes linux-dev on main.
   dev-build:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.rust == 'true' || (needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true')
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -964,6 +985,7 @@ jobs:
   rust:
     needs: [scope, wasi-artifacts, dev-build, selfhost-bootstrap]
     if: >-
+      needs.scope.outputs.stdlib_only == 'false' &&
       !cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' &&
       needs.dev-build.result == 'success' && (needs.selfhost-bootstrap.result == 'success' ||
       (needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'))) &&
@@ -1031,7 +1053,7 @@ jobs:
 
   proof:
     needs: scope
-    if: needs.scope.outputs.proof == 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.proof == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1082,7 +1104,7 @@ jobs:
 
   backends:
     needs: [scope, package-linux, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1144,7 +1166,7 @@ jobs:
   # Each listed test ran in exactly one shard of its suite (ADR 0461).
   test-shards-gate:
     needs: [scope, rust, release, selfhost, backends, interop]
-    if: ${{ !cancelled() && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}
+    if: ${{ !cancelled() && needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1170,7 +1192,7 @@ jobs:
 
   portable:
     needs: [scope, package-linux, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1223,7 +1245,7 @@ jobs:
 
   interop:
     needs: [scope, dev-build, selfhost-bootstrap]
-    if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1313,7 +1335,7 @@ jobs:
   # path that those use.
   component-helper:
     needs: [scope, selfhost-bootstrap, linux-test-build]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -1354,7 +1376,7 @@ jobs:
   # separate results. jco is a reference and cannot fail the job.
   wac:
     needs: [scope, linux-test-build]
-    if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1431,6 +1453,8 @@ jobs:
             -E 'binary(/^suite$/) and test(wit_bindings)'
 
   audit:
+    needs: scope
+    if: needs.scope.outputs.stdlib_only == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1451,7 +1475,7 @@ jobs:
   # Designated writer for `linux-wasi` rust-cache on main.
   wasi-artifacts:
     needs: scope
-    if: needs.scope.outputs.rust == 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1494,7 +1518,7 @@ jobs:
   # Prepare the GPU-enabled bridge and native archives while bootstrap runs.
   candidate-prepare-linux:
     needs: scope
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -1522,7 +1546,7 @@ jobs:
 
   package-linux:
     needs: [scope, wasi-artifacts, selfhost-bootstrap, candidate-prepare-linux]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -1564,7 +1588,7 @@ jobs:
 
   candidate-linux:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -1605,7 +1629,7 @@ jobs:
   # both jobs (ADR 0461).
   conformance:
     needs: [scope, package-linux]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -1682,7 +1706,7 @@ jobs:
   # with selfhost-bootstrap. Designated writer for `win-release` rust-cache on main.
   candidate-prepare-windows:
     needs: scope
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -1710,7 +1734,7 @@ jobs:
   # Final Windows embedded Stage 2 link, packaging, and offline cleanroom E2E.
   candidate-windows:
     needs: [scope, wasi-artifacts, selfhost-bootstrap, candidate-prepare-windows]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -1756,7 +1780,7 @@ jobs:
   # Designated writer for `mac-release` rust-cache on main.
   candidate-macos:
     needs: [scope, wasi-artifacts, selfhost-bootstrap]
-    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -1798,15 +1822,15 @@ jobs:
 
   # Required macOS/Windows platform verification (Native, JIT, WasmGC, object link,
   # SIMD, parallel_array, and GPU feature compile check). Reuses `shiki-wasi-artifacts`
-  # instead of rebuilding wasm32-wasip1. Windows runs in two shards: a step without a
-  # condition is the setup of both, and every other step runs in one of them. Shard 2/2
-  # writes `win-dev` because its commands build every dependency of shard 1/2, and the
-  # reverse is not true (ADR 0461). `all` writes `mac-dev`.
+  # instead of rebuilding wasm32-wasip1. Both platforms run two shards with
+  # shared setup. Each check runs once per platform. Shard 2/2 writes mac-dev
+  # on macOS and win-dev on Windows because it builds the dependencies of
+  # shard 1/2 as well (ADR 0461).
   # Non-blocking/optional checks (perf measurements in wasm-perf.yml, historical
   # baseline comparison, real GPU hardware tests, and Pages deployment) are separate.
   platform-native:
     needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1879,7 +1903,7 @@ jobs:
   # with fixed flags on the generated compiler, which a release build would not shorten (ADR 0461).
   windows-stage1:
     needs: scope
-    if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: windows-2025
     timeout-minutes: 45
     env:
@@ -1905,7 +1929,7 @@ jobs:
   # Native hosts and networking on Windows. The programs link the same archives as candidate-windows.
   windows-host-net:
     needs: [scope, windows-stage1, candidate-prepare-windows, wasi-artifacts]
-    if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -1944,7 +1968,7 @@ jobs:
 
   transports:
     needs: scope
-    if: needs.scope.outputs.transports == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.transports == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -1977,7 +2001,7 @@ jobs:
   # Only the Lavapipe integration tests and comparison embed Stage 2.
   gpu-build:
     needs: scope
-    if: needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -2013,7 +2037,7 @@ jobs:
 
   gpu:
     needs: [scope, selfhost-bootstrap, gpu-build]
-    if: needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.gpu == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -2059,7 +2083,7 @@ jobs:
   # Lean formal build and independent arithmetic proof-term checks (wasmgc runs in `release`).
   core:
     needs: scope
-    if: needs.scope.outputs.core == 'true' && needs.scope.outputs.draft != 'true'
+    if: needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.core == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -2084,6 +2108,8 @@ jobs:
         run: cargo test --locked -p shiki-cli --test proof_terms -- --ignored
 
   editor:
+    needs: scope
+    if: needs.scope.outputs.stdlib_only == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -2109,6 +2135,7 @@ jobs:
   guide:
     needs: [scope, editor, package-linux, conformance, audit]
     if: >-
+      needs.scope.outputs.stdlib_only == 'false' &&
       github.event_name == 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
@@ -2173,6 +2200,7 @@ jobs:
   pages:
     needs: [scope, editor, selfhost-fixed-point, package-linux, candidate-linux, conformance, candidate-macos, candidate-windows, audit]
     if: >-
+      needs.scope.outputs.stdlib_only == 'false' &&
       github.event_name != 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
@@ -2235,6 +2263,7 @@ jobs:
   ci-required:
     needs:
       - scope
+      - stdlib-fast
       - audit
       - editor
       - wasi-artifacts

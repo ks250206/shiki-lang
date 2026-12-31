@@ -5,6 +5,7 @@ Uses only the Python standard library so it runs in clean environments without P
 import graphlib
 import importlib
 import itertools
+import json
 import os
 import re
 import shutil
@@ -687,15 +688,16 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         build = self.jobs["dev-build"]
         self.assertEqual(build["needs"], ["scope", "wasi-artifacts"])
         interop = "needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'"
-        self.assertEqual(self.jobs["interop"]["if"], interop)
-        self.assertEqual(build["if"], f"needs.scope.outputs.rust == 'true' || ({interop})")
+        regular = "needs.scope.outputs.stdlib_only == 'false' && "
+        self.assertEqual(self.jobs["interop"]["if"], regular + interop)
+        self.assertEqual(build["if"], regular + "needs.scope.outputs.rust == 'true'")
         self.assertEqual(build["strategy"]["matrix"]["suite"],
                          "${{ fromJSON(" + interop + """ && '["rust","interop"]' || '["rust"]') }}""")
-        self.assertEqual(self.jobs["wasi-artifacts"]["if"], "needs.scope.outputs.rust == 'true'")
+        self.assertEqual(self.jobs["wasi-artifacts"]["if"], regular + "needs.scope.outputs.rust == 'true'")
         self.assertEqual(self.jobs["selfhost-bootstrap"]["if"],
-                         "needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'")
+                         regular + "needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'")
         rust = " ".join(self.jobs["rust"]["if"].split())
-        self.assertEqual(rust, "!cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' && "
+        self.assertEqual(rust, regular + "!cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' && "
                          "needs.dev-build.result == 'success' && (needs.selfhost-bootstrap.result == 'success' || "
                          "(needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || "
                          "needs.scope.outputs.selfhost == 'false'))) && needs.scope.outputs.rust == 'true'")
@@ -707,7 +709,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
 
     def test_shard_gate_selects_only_in_scope_reports(self):
         gate = self.jobs["test-shards-gate"]
-        self.assertEqual(gate["if"], "${{ !cancelled() && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}")
+        self.assertEqual(gate["if"], "${{ !cancelled() && needs.scope.outputs.stdlib_only == 'false' && needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true' }}")
         step = next(s for s in gate["steps"] if "scripts/shard_tests.py gate" in s.get("run", ""))
         self.assertEqual(step["env"], {"INTEROP": "${{ needs.scope.outputs.interop }}",
                                        "SELFHOST": "${{ needs.scope.outputs.selfhost }}"})
@@ -1378,6 +1380,52 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
             self.assertIn(job, scope_outputs)
         self.assertIn("draft", scope_outputs)
 
+    def test_stdlib_route_excludes_every_regular_job(self):
+        guard = "needs.scope.outputs.stdlib_only == 'false'"
+        for name, job in self.jobs.items():
+            if name in ("scope", "stdlib-fast", "ci-required"):
+                continue
+            self.assertIn("scope", job["needs"], name)
+            condition = " ".join(job["if"].split())
+            if name in ("audit", "editor"):
+                self.assertEqual(condition, guard, name)
+            elif name in ("rust", "release", "guide", "pages"):
+                # These handle optional skipped prerequisites with !cancelled().
+                self.assertTrue(condition.startswith(guard + " && "), name)
+                while "(" in condition:
+                    reduced = re.sub(r"\([^()]*\)", "", condition)
+                    self.assertNotEqual(condition, reduced, name)
+                    condition = reduced
+                self.assertNotIn("||", condition, name)
+            elif name != "test-shards-gate":  # Its full expression is checked separately.
+                key = ci_gate.REQUIRED_JOBS[name]
+                expected = f"{guard} && needs.scope.outputs.{key} == 'true'"
+                if name not in ("proof", "wasi-artifacts", "dev-build"):
+                    expected += " && needs.scope.outputs.draft != 'true'"
+                self.assertEqual(condition, expected, name)
+
+    def test_stdlib_fast_verifies_release_without_building_compiler(self):
+        scope = self.jobs["scope"]
+        self.assertEqual(scope["outputs"]["stdlib_only"], "${{ steps.scope.outputs.stdlib_only }}")
+        self.assertIn("python3 -B scripts/test_stdlib_fast.py",
+                      [step.get("run") for step in scope["steps"]])
+        job = self.jobs["stdlib-fast"]
+        self.assertEqual(job["needs"], "scope")
+        self.assertEqual(job["if"], "needs.scope.outputs.stdlib_only == 'true' && "
+                         "needs.scope.outputs.draft != 'true'")
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        checkout, node, install, test = job["steps"]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], 2)
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        self.assertTrue(node["uses"].startswith("actions/setup-node@"))
+        self.assertGreaterEqual(int(node["with"]["node-version"]), 24)
+        self.assertEqual(install["uses"], "./.github/actions/setup-shiki")
+        self.assertEqual(install["with"]["version"], "v0.14.3")
+        self.assertEqual(test["run"], "python3 -B scripts/stdlib_fast.py")
+        for step in job["steps"]:
+            self.assertNotIn("continue-on-error", step)
+
     def test_phase15_wasm_matrix_and_zero_fallback_gates_are_wired(self):
         scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
         for cmd in (
@@ -1486,46 +1534,155 @@ class CiGateTests(unittest.TestCase):
         needs = {}
         for job in ci_gate.REQUIRED_JOBS:
             needs[job] = {"result": "success"}
+        needs["stdlib-fast"]["result"] = "skipped"
         needs["scope"] = {"result": "success", "outputs": dict(scope_outputs)}
         if overrides:
             for job, result in overrides.items():
-                needs[job] = {"result": result}
+                needs[job]["result"] = result
         return needs
 
     def _full_outputs(self, draft="false"):
         out = {job: "true" for job in ci_scope.ALL_JOBS}
         out["draft"] = draft
         out["docs_only"] = "false"
+        out["stdlib_only"] = "false"
         return out
 
-    def test_all_scope_combinations_and_required_job_failures(self):
+    def test_all_scope_combinations(self):
+        # Each family contributes a distinct set of consumers. Guide edits
+        # and formal proofs can be combined independently with any family.
+        page = b"docs/src/content/docs/guide/loops.md"
+        regular = set()
+        for path, guide, proof in itertools.product((
+                b"crates/shiki-providers/tests/fixture", b"editors/vscode/a", page,
+                b"crates/shiki-host-providers/src/lib.rs", b"crates/shiki-gpu/src/lib.rs",
+                b"compiler/main.shiki", b"crates/shiki-rt/src/lib.rs", b"Cargo.toml",
+        ), ([], [b"README.md"]), ([], [b"formal/example.lean"])):
+            examples = {page} if path == page else set()
+            scope = ci_scope.classify("pull_request", [path, *guide, *proof], examples)
+            regular.add(frozenset(k for k in ci_scope.ALL_JOBS if scope[k]))
+
+        keys = ("draft", "docs_only", "stdlib_only", *ci_scope.ALL_JOBS)
         for event in ("push", "workflow_dispatch", "pull_request"):
-            for values in itertools.product(("true", "false"), repeat=len(ci_scope.ALL_JOBS)):
-                flags = dict(zip(ci_scope.ALL_JOBS, values))
-                skipped = {job: "skipped" for job, key in ci_gate.REQUIRED_JOBS.items()
-                           if key in flags and flags[key] == "false"}
-                if event != "pull_request" or flags["guide"] == "false":
-                    skipped["guide"] = "skipped"
-                needs = self._make_needs(dict(flags, draft="false"), skipped)
-                passed, errors = ci_gate.evaluate(needs, event)
-                if flags["interop"] == "true" and "false" in (flags["rust"], flags["selfhost"]):
-                    self.assertFalse(passed)
-                    self.assertTrue(any("interop:" in e for e in errors))
+            for values in itertools.product(("true", "false"), repeat=len(keys)):
+                flags = dict(zip(keys, values))
+                active = {job for job in ci_scope.ALL_JOBS if flags[job] == "true"}
+                fast = flags["stdlib_only"] == "true"
+                docs = flags["docs_only"] == "true"
+                if event != "pull_request":
+                    valid = not (fast or docs) and active == set(ci_scope.ALL_JOBS)
+                elif fast or docs:
+                    valid = (fast != docs) and active == (set() if fast else {"guide"})
                 else:
-                    self.assertTrue(passed, (event, flags, errors))
-                if event == "pull_request":
-                    needs["scope"]["outputs"]["draft"] = "true"
-                    self.assertFalse(ci_gate.evaluate(needs, event)[0])
-        for job in ci_gate.REQUIRED_JOBS:
-            for result in ("failure", "cancelled", "skipped", None):
-                needs = self._make_needs(self._full_outputs())
-                if result is None:
-                    del needs[job]
+                    valid = active in regular
+                expected = valid and flags["draft"] == "false"
+                if fast:
+                    running = {"scope", "stdlib-fast"}
                 else:
-                    needs[job]["result"] = result
-                passed, errors = ci_gate.evaluate(needs, "pull_request")
-                self.assertFalse(passed, (job, result))
-                self.assertTrue(any(job in e for e in errors), errors)
+                    running = {"scope", "audit", "editor"}
+                    running.update(job for job, key in ci_gate.REQUIRED_JOBS.items() if key in active)
+                    if event == "pull_request" and "guide" in active:
+                        running.add("guide")
+                results = {job: "success" if job in running else "skipped"
+                           for job in ci_gate.REQUIRED_JOBS}
+                passed, errors = ci_gate.evaluate(self._make_needs(flags, results), event)
+                self.assertEqual(passed, expected, (event, flags, errors))
+
+    def test_every_required_job_and_scope_output_is_checked(self):
+        for key in self._full_outputs():
+            for value in (None, ""):
+                outputs = self._full_outputs()
+                if value is None:
+                    del outputs[key]
+                else:
+                    outputs[key] = value
+                self.assertFalse(ci_gate.evaluate(self._make_needs(outputs), "pull_request")[0], key)
+        for fast in (False, True):
+            outputs = self._full_outputs()
+            if fast:
+                outputs.update(dict.fromkeys(ci_scope.ALL_JOBS, "false"), stdlib_only="true")
+            needs = self._make_needs(outputs)
+            if fast:
+                for name, info in needs.items():
+                    info["result"] = "success" if name in ("scope", "stdlib-fast") else "skipped"
+            self.assertTrue(ci_gate.evaluate(needs, "pull_request")[0])
+            for job in ci_gate.REQUIRED_JOBS:
+                for result in ("failure", "cancelled", "skipped", "success", None):
+                    if result == needs[job]["result"]:
+                        continue
+                    changed = needs.copy()
+                    if result is None:
+                        del changed[job]
+                    else:
+                        changed[job] = dict(needs[job], result=result)
+                    passed, errors = ci_gate.evaluate(changed, "pull_request")
+                    self.assertFalse(passed, (fast, job, result))
+                    self.assertTrue(any(job in e for e in errors), errors)
+
+    def test_stdlib_gate_command(self):
+        # Execute the actual workflow gate, including the
+        # intentionally skipped jobs on both sides of the route.
+        step = _load_yaml(WORKFLOWS_DIR / "ci.yml")["jobs"]["ci-required"]["steps"][-1]
+        self.assertEqual(step["run"], "python3 -B scripts/ci_gate.py")
+        self.assertEqual(ci_gate.REQUIRED_JOBS["stdlib-fast"], "stdlib_only")
+        module = b"crates/shiki-syntax/std/semver.shiki"
+        guide = b"docs/src/content/docs/guide/loops.md"
+
+        def check(paths, expected, *, event="pull_request", draft=False, **overrides):
+            flags = ci_scope.classify(event, paths)
+            outputs = {k: str(v).lower() for k, v in flags.items()}
+            outputs["draft"] = str(draft).lower()
+            needs = self._make_needs(outputs)
+            for job, key in ci_gate.REQUIRED_JOBS.items():
+                if flags["stdlib_only"]:
+                    enabled = job in ("scope", "stdlib-fast")
+                elif key == "guide_pr":
+                    enabled = event == "pull_request" and flags["guide"]
+                else:
+                    enabled = key is None or flags[key]
+                if not enabled:
+                    needs[job]["result"] = "skipped"
+            fast = flags["stdlib_only"] and not draft
+            needs["stdlib-fast"] = {"result": "success" if fast else "skipped"}
+            for job, result in overrides.items():
+                needs[job]["result"] = result
+            result = subprocess.run(
+                ["bash", "-e", "-c", step["run"]], cwd=ROOT,
+                env={**os.environ, "NEEDS_JSON": json.dumps(needs), "EVENT_NAME": event,
+                     "IS_DRAFT": str(draft).lower()}, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, int(not expected), result.stderr)
+
+        check([module], True)
+        check([module, guide], True)
+        check([module, guide], False, guide="skipped")
+        check([module], False, draft=True)
+        check([module], False, scope="failure")
+        for result in ("failure", "skipped", "cancelled"):
+            check([module], False, **{"stdlib-fast": result})
+        check([module], True, event="push")
+        check([guide], True)
+        check([module, b"Cargo.lock"], True)
+        check([module, b"Cargo.lock"], False, rust="skipped")
+
+    def test_stdlib_gate_truth_table(self):
+        outcomes = ("success", "skipped", "failure", "cancelled")
+        events = ("pull_request", "push", "workflow_dispatch")
+        for event, draft, enabled, scope, fast in itertools.product(
+                events, ("true", "false"), ("true", "false"), outcomes, outcomes):
+            outputs = self._full_outputs(draft)
+            if enabled == "true":
+                outputs.update(dict.fromkeys(ci_scope.ALL_JOBS, "false"), stdlib_only="true")
+                results = dict.fromkeys(ci_gate.REQUIRED_JOBS, "skipped")
+            else:
+                results = {} if event == "pull_request" else {"guide": "skipped"}
+            results.update({"scope": scope, "stdlib-fast": fast})
+            needs = self._make_needs(outputs, results)
+            passed, errors = ci_gate.evaluate(needs, event)
+            expected = (draft == "false" and scope == "success" and
+                        ((enabled == "true" and event == "pull_request" and fast == "success")
+                         or (enabled == "false" and fast == "skipped")))
+            self.assertEqual(passed, expected, (event, draft, enabled, scope, fast, errors))
 
     def test_main_push_passes_when_guide_skipped(self):
         needs = self._make_needs(self._full_outputs(), {"guide": "skipped"})
@@ -1536,6 +1693,7 @@ class CiGateTests(unittest.TestCase):
         outputs = {job: "false" for job in ci_scope.ALL_JOBS}
         outputs["guide"] = "true"
         outputs["docs_only"] = "true"
+        outputs["stdlib_only"] = "false"
         outputs["draft"] = "false"
         skipped = {
             job: "skipped"

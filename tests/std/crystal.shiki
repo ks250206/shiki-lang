@@ -1,0 +1,9 @@
+import std.crystal
+
+@test
+fn symmetry_operation() -> Result[Unit, String] {
+  let op = crystal.parse_operation("-y,x-y,z+1/3")?
+  assert (op.to_xyz() == "-y,x-y,z+1/3")
+  assert (crystal.parse_operation("x,y").is_err())
+  Ok(())
+}

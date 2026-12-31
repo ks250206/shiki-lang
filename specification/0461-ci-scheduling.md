@@ -218,9 +218,61 @@ to about minute 34 including a minute of setup. Rust and interop can
 finish around minutes 28–33 if the development build finishes by minute
 20. The package path is less certain. A package at minute 22 followed by
 the slowest backend test and setup would finish near minute 34. Rebuilding
-dependencies on the final packaging runner, slower machines and queueing
-can push that into the high 30s. Only another full run can establish the
-wall time.
+dependencies on the final packaging runner and slower machines can add
+time. GitHub Actions allows 40 concurrent jobs for this repository. With
+shards waiting for runners at that limit, the projected full run takes
+36–38 minutes. Only another full run can establish the wall time.
+
+## Pure Shiki standard library changes (#1200)
+
+On pull requests, [ci_scope.py](../scripts/ci_scope.py) compares the tested
+merge with its first parent. The fast route accepts changes to `std.battery`,
+`std.constants`, `std.crystal`, `std.semver` and standalone tests under
+`tests/std/`. Mixed guide and library changes take the full route so
+`guide` still checks the documentation. Changes to sensitive pages, registrations or
+other modules take the normal route, as do deleted or redirected sources.
+Pushes to main and manual runs still verify the embedded library.
+
+The list is closed under reverse imports. Scope scans all standard modules,
+so an outside importer rules out the fast route. For example, `std.email`
+imports `std.mime`. The [scope tests](../scripts/test_ci_scope.py) also
+check compiler, syntax, interpreter, CLI, provider, runtime and proof
+references outside the two registries. Scope checks host calls and admits
+only reviewed pure imports. The two additional dependencies, `std.math`
+and `std.spectroscopy`, can be staged for `std.crystal`. Changes to those
+dependencies still require full CI.
+
+For a ready pull request, `stdlib-fast` installs the SHA-256-verified Linux
+release pinned to `v0.14.3`. The release embeds its own `std.*` modules.
+[stdlib_fast.py](../scripts/stdlib_fast.py) stages the working tree sources
+and their pure dependencies under `cistd/`, rewriting module declarations,
+imports and qualified references in code. A separate workspace changes the
+body of the existing `Version.compare` method. The job requires `shiki test`
+and all four run targets to observe the changed result.
+
+Write zero-argument `@test` functions under `tests/std/` that call the
+imported module and assert expected results. Scope also discovers standalone
+programs under `tests/`, `examples/` and `crates/` that use the module and
+need no external fixtures or arguments. Every changed module must have
+behavioural coverage or scope selects full CI. The runner independently
+fails if coverage is missing. It checks formatting on changed Shiki files,
+follows reverse imports, type-checks affected modules and tests, and runs
+the dedicated tests first. It replays the cases reported by `shiki test`
+on the interpreter, Native, JavaScript and WasmGC. Returning `Err` or
+`None` fails replay. Unsupported signatures also fail. Standalone programs
+run on the same targets and their standard output must agree.
+
+When bumping the release, update the `setup-shiki` version in the
+[workflow](../.github/workflows/ci.yml), its assertion in the
+[workflow tests](../scripts/test_ci_workflow.py) and the pin here.
+Run the new binary against all listed modules, including the local-source
+probe. Check that a broken major-version comparison and tests returning
+`Err` or `None` still fail.
+
+[ci_gate.py](../scripts/ci_gate.py) requires `stdlib-fast` on this route
+and accepts only the three jobs `scope`, `stdlib-fast` and `ci-required`.
+All other jobs, including `audit` and `editor`, skip. Drafts cannot pass
+the gate. Documentation-only PRs still require `audit`, `editor` and `guide`.
 
 ## Not chosen
 

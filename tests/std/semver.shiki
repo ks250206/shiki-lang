@@ -1,0 +1,10 @@
+import std.semver
+
+@test
+fn major_order() -> Result[Unit, String] {
+  let first = semver.parse("1.9.9")?
+  let second = semver.parse("2.0.0")?
+  assert (first.compare(second) == -1)
+  assert (second.compare(first) == 1)
+  Ok(())
+}

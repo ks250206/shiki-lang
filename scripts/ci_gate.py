@@ -1,21 +1,17 @@
-"""Evaluate the single required CI gate (`ci-required`) from GitHub Actions `needs` JSON.
-
-Succeeds ONLY when:
-1. `scope` succeeded.
-2. The run is NOT a Draft PR (`draft != true`), so Draft PRs can never merge without full CI.
-3. Every required upstream job is `success`, OR `skipped` explicitly because its
-   corresponding `scope` output is `'false'` (or `guide` on a non-pull_request event).
-"""
+"""Check that every job in ci-required.needs ran or skipped as scoped."""
 import json
 import os
 import sys
 
+from ci_scope import ALL_JOBS
+
 # Maps each required job in `ci-required.needs` to the `scope` output that controls it:
-# - None: always required (never legitimately skipped)
+# - None: required on every route except stdlib-only (scope itself is always required)
 # - "guide_pr": required on pull_request when scope.outputs.guide == "true"
 # - str: required when scope.outputs[<key>] == "true"
 REQUIRED_JOBS = {
     "scope": None,
+    "stdlib-fast": "stdlib_only",
     "audit": None,
     "editor": None,
     "wasi-artifacts": "rust",
@@ -79,12 +75,39 @@ def evaluate(needs, event_name, is_draft=False):
         )
         return False, errors
 
-    # ci_scope enables both prerequisites for every interop change. Never allow a
-    # contradictory scope to excuse a missing dev archive, bootstrap or shard gate.
-    if scope_outputs.get("interop") == "true":
-        for key in ("rust", "selfhost"):
-            if scope_outputs.get(key) != "true":
-                errors.append(f"interop: expected scope.{key}='true'")
+    for key in ("draft", "docs_only", "stdlib_only", *ALL_JOBS):
+        if scope_outputs.get(key) not in ("true", "false"):
+            errors.append(f"scope: missing or invalid {key}")
+    if errors:
+        return False, errors
+
+    enabled = {key for key in ALL_JOBS if scope_outputs[key] == "true"}
+    fast = scope_outputs["stdlib_only"] == "true"
+    docs = scope_outputs["docs_only"] == "true"
+    if event_name not in ("pull_request", "push", "workflow_dispatch"):
+        errors.append(f"scope: unknown event {event_name!r}")
+    elif event_name != "pull_request":
+        if fast or docs or enabled != set(ALL_JOBS):
+            errors.append("scope: non-PR events require the full matrix")
+    elif fast:
+        if docs or enabled:
+            errors.append("scope: stdlib_only must exclude docs_only and all regular jobs")
+    elif docs:
+        if enabled != {"guide"}:
+            errors.append("scope: docs_only requires only guide among the scoped jobs")
+    else:
+        # Check the path classifier's implications even when a contradictory
+        # skip would also remove the job that consumes the missing artifact.
+        if "rust" not in enabled:
+            errors.append("scope: expected rust for a regular PR")
+        if ("core" in enabled) != ("proof" in enabled):
+            errors.append("scope: formal changes require core and proof together")
+        for job, prerequisite in (
+            ("transports", "interop"), ("interop", "gpu"), ("gpu", "platform_native"),
+            ("platform_native", "selfhost"), ("selfhost", "guide"),
+        ):
+            if job in enabled and prerequisite not in enabled:
+                errors.append(f"{job}: expected scope.{prerequisite}='true'")
 
     unknown = sorted(set(needs) - set(REQUIRED_JOBS))
     for job in unknown:
@@ -96,25 +119,20 @@ def evaluate(needs, event_name, is_draft=False):
             errors.append(f"{job}: missing from needs context")
             continue
         result = info.get("result")
-        if result == "success":
-            continue
-        if result == "skipped":
-            if scope_key is None:
-                errors.append(f"{job}: skipped unexpectedly (always required)")
-            elif scope_key == "guide_pr":
-                if event_name == "pull_request" and scope_outputs.get("guide") != "false":
-                    errors.append(
-                        f"{job}: skipped unexpectedly on pull_request "
-                        f"(scope.guide={scope_outputs.get('guide')!r})"
-                    )
-            else:
-                if scope_outputs.get(scope_key) != "false":
-                    errors.append(
-                        f"{job}: skipped unexpectedly "
-                        f"(scope.{scope_key}={scope_outputs.get(scope_key)!r})"
-                    )
+        if job == "scope":
+            continue  # Already checked before reading its outputs.
+        if fast:
+            required = job == "stdlib-fast"
+        elif scope_key == "guide_pr":
+            required = event_name == "pull_request" and "guide" in enabled
         else:
-            errors.append(f"{job}: expected 'success', got {result!r}")
+            required = scope_key is None or scope_key in enabled
+        expected = "success" if required else "skipped"
+        if result != expected:
+            if result == "skipped":
+                errors.append(f"{job}: skipped unexpectedly")
+            else:
+                errors.append(f"{job}: expected {expected!r}, got {result!r}")
 
     return not errors, errors
 
