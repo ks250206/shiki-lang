@@ -20,18 +20,18 @@ The denominator is every `required_ok` entry. Gaps, timeouts and environment fai
 
 | Target | Pass | Total | Rate | gap | legacy_fallback | host_generated | mismatch | invalid_artifact | not_stage2 | timeout | env_error |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `wasm-gc` | 409 | 485 | 84.3% | 72 | 0 | 0 | 2 | 0 | 0 | 2 | 0 |
-| `wasm` | 430 | 476 | 90.3% | 41 | 0 | 0 | 2 | 0 | 0 | 2 | 1 |
-| `wasip2:cli` | 436 | 486 | 89.7% | 45 | 0 | 0 | 2 | 0 | 0 | 2 | 1 |
+| `wasm-gc` | 410 | 486 | 84.4% | 72 | 0 | 0 | 2 | 0 | 0 | 2 | 0 |
+| `wasm` | 431 | 477 | 90.4% | 41 | 0 | 0 | 2 | 0 | 0 | 2 | 1 |
+| `wasip2:cli` | 437 | 487 | 89.7% | 45 | 0 | 0 | 2 | 0 | 0 | 2 | 1 |
 | `wasip2:http` | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 `gaps/` holds small programs written to reproduce failures. Without them:
 
 | Target | Pass | Total | Rate |
 | :--- | ---: | ---: | ---: |
-| `wasm-gc` | 379 | 453 | 83.7% |
-| `wasm` | 399 | 445 | 89.7% |
-| `wasip2:cli` | 404 | 454 | 89.0% |
+| `wasm-gc` | 380 | 454 | 83.7% |
+| `wasm` | 400 | 446 | 89.7% |
+| `wasip2:cli` | 405 | 455 | 89.0% |
 | `wasip2:http` | 5 | 5 | 100.0% |
 
 ## Other categories
