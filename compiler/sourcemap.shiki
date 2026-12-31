@@ -205,7 +205,7 @@ pub fn mappings(files: Array[Source], prefix: Int, positions: Array[ir.Span]) ->
   let mut last_column = 0
   for span in positions {
     // Generated support modules can have file IDs after the authored files.
-    if ir.is_synthetic(span) || !ir.below(span.file, files.len()) {
+    if ir.is_synthetic(span) || !ir.below(span.file, files.len()) || files[span.file].path == "<prelude>" {
       out += ";"
       continue
     }

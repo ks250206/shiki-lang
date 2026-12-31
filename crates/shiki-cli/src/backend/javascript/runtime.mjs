@@ -132,7 +132,7 @@ function enter(parent, span, internal = false) {
   if (parent.scope !== undefined) tick(parent, span);
   // Core implements builtins with ordinary frames. A lazy callback still
   // belongs to the authored consumer, including across nested adapters.
-  return { parent, depth: parent.depth + (internal ? 0 : 1),
+  return { parent, builtin: internal, depth: parent.depth + (internal ? 0 : 1),
     cursorSite: internal ? parent.cursorSite ?? parent.call : undefined,
     cursorDepth: internal ? parent.cursorDepth : undefined, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, task: parent.task ?? (parent.task = newTask(null)), span };
 }
@@ -1417,7 +1417,10 @@ function coreHex(input, span) {
 
 function corePush(a, value, span, owned) {
   // The first element selects ordinary storage or typed numeric lanes.
-  if (!a.length || !plainArray(a)) return array([...a, value], span);
+  // A later element may carry a derivative even when the first was
+  // constant. As in coreUpdate, leave packed storage before coercion.
+  if (!a.length || !plainArray(a) || (typeof value !== "number" && laneStorage.get(a)?.width === 1))
+    return array([...a, value], span);
   if (!owned) a = coreBuffer(a);
   deepen(a, value, span);
   const counts = depthCounts.get(a);

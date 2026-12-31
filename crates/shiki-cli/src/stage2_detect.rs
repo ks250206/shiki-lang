@@ -2725,13 +2725,28 @@ pub fn uses_js_seed_operations(entry: &Path) -> bool {
         found = js_seed_operations(source);
         !found
     });
-    found
+    // A named dimension can be shadowed by a const Nat parameter.
+    // Never send a package requiring Stage 2 to the seed for normalization.
+    found && stage0_only_reason_for_path(entry, false, Guidance::FeaturesOnly).is_none()
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn js_seed_operations(source: &str) -> bool {
     if source.contains("Simd")
-        && shiki_syntax::parse_syntax(source).is_ok_and(|p| shiki_interpreter::simd::uses(&p))
+        && match shiki_syntax::parse_syntax(source) {
+            Ok(p) => shiki_interpreter::simd::uses(&p),
+            Err(_) => {
+                // The host normalizes interpolations, dbg! and reassignment
+                // before parsing. Inspect code tokens for the same decision.
+                let tokens = lex_code(source);
+                tokens
+                    .windows(2)
+                    .any(|w| w[0].text == "Simd" && w[1].text == ".")
+                    && !tokens.windows(2).any(|w| {
+                        matches!(w[0].text, "struct" | "enum" | "type") && w[1].text == "Simd"
+                    })
+            }
+        }
     {
         return true;
     }
@@ -2767,6 +2782,7 @@ fn js_seed_operations_use_code_and_named_dimensions() {
         "const N: Nat = 2\nfn f(v: Vector[F64, N]) {}",
         "import dims\nfn f(m: Matrix[F64, 2, dims.N]) {}",
         "fn f() { Simd.splat[Int, 4](0) }",
+        "fn f() { dbg!(Simd.splat[Int, 4](0)) }",
     ] {
         assert!(js_seed_operations(source), "{source}");
     }

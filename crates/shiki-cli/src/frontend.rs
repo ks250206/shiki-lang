@@ -256,10 +256,25 @@ pub(crate) fn stage0_selected() -> bool {
     env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0") || stage0_requested(env::args().skip(1))
 }
 
+// Integration shards exercise both the seed and the self-hosted driver.
+// Installing the JS compiler must leave unrelated requests (including
+// version, check and explicitly selected Stage 0) on their usual route.
+fn external() -> Option<std::ffi::OsString> {
+    env::var_os("SHIKI_STAGE2_BIN").or_else(|| {
+        let compiler = env::var_os("SHIKI_TEST_JS_STAGE2")?;
+        let mut args = env::args_os().skip(1).take_while(|a| a != "--");
+        (!cfg!(shiki_embedded_stage2)
+            && !stage0_selected()
+            && args.any(|a| a == "--target")
+            && args.next()?.as_os_str() == "js")
+            .then_some(compiler)
+    })
+}
+
 pub fn primary() -> &'static str {
     if stage0_selected() {
         "stage0"
-    } else if cfg!(shiki_embedded_stage2) || env::var_os("SHIKI_STAGE2_BIN").is_some() {
+    } else if cfg!(shiki_embedded_stage2) || external().is_some() {
         "stage2"
     } else {
         "stage0"
@@ -298,7 +313,7 @@ fn embedded(args: Vec<String>) -> Option<u8> {
 }
 
 pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
-    if let Some(binary) = env::var_os("SHIKI_STAGE2_BIN") {
+    if let Some(binary) = external() {
         // A separate compiler cannot use the in-process request bit. A
         // successful exit alone never means "run this program again".
         let result = (|| -> std::io::Result<_> {
@@ -337,6 +352,7 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             let status = cmd
                 .args(args)
                 .env_remove("SHIKI_STAGE2_BIN")
+                .env_remove("SHIKI_TEST_JS_STAGE2")
                 .env("SHIKI_STAGE2_HANDOFF", &marker)
                 .status()?;
             shiki_compiler::compiler_host::read_preparation(&marker)?;
@@ -894,7 +910,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     ) {
         #[cfg(shiki_embedded_stage2)]
         if let Some(marker) = env::var_os("SHIKI_STAGE2_HANDOFF")
-            && env::var_os("SHIKI_STAGE2_BIN").is_none()
+            && external().is_none()
         {
             let marker = Path::new(&marker);
             let inputs_path = marker.with_extension("inputs");
@@ -1369,7 +1385,9 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         && !flags.iter().any(|a| a == "--webgpu")
         && crate::stage2_detect::uses_js_seed_operations(Path::new(path))
     {
-        return None;
+        // Run check preflight so named arguments and interpolations are
+        // bound before seed normalization and the Rust Core emitter.
+        host = true;
     }
     // Check the resolved chunk callback on the host before any direct
     // Stage 2 check, build, execution or test can use the serial body.
@@ -1382,8 +1400,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     // Enforce the direct WASI build budget before either Stage 2 driver
     // lowers the oversized body (ADR 0373). Only embedded runs use the
     // standalone shortcuts for execution.
-    let embedded =
-        cfg!(any(shiki_embedded_stage2, test)) && env::var_os("SHIKI_STAGE2_BIN").is_none();
+    let embedded = cfg!(any(shiki_embedded_stage2, test)) && external().is_none();
     if !host
         && target == Some("wasm")
         && (cmd == "build" && pipeline != Requested::Legacy

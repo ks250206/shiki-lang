@@ -3005,6 +3005,9 @@ fn suspends(cx: Context, root: Int, exits: Bool) -> Bool {
     match cx.arena[n].kind {
       Syntax.Expr(ExprKind.Unary(op)) if op == "await" || op == "yield" => return true,
       Syntax.Stmt(Statement.Yield) => return true,
+      // Inlining a recursive iterator callback erases a user frame and
+      // moves the depth trap from the consumer to the callee declaration.
+      Syntax.Expr(ExprKind.Call(name)) if exits && cx.p.table.native.numbers && callee(cx, name) == Some(cx.source) => return true,
       Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Try) if exits => return true,
       _ => {},
     }
@@ -4042,7 +4045,10 @@ fn flow(cx: Context, initial: State, work: Array[Stage], start: Int, first: Item
     let at = st.at
     match st.name {
       "map" | "enumerate" | "zip" => {
-        let (next, out) = if st.name == "zip" { zipped(cx, s, st, item, cursor)? } else { convert(cx, s, st, item, cursor)? }
+        let (next, out) = if st.name == "zip" { zipped(cx, s, st, item, cursor)? } else {
+          let stage = if cx.p.table.native.numbers && st.name == "map" && st.call.value >= 0 { Stage { at: sink.at, ..st } } else { st }
+          convert(cx, s, stage, item, cursor)?
+        }
         s = next
         item = out
       },
@@ -5682,6 +5688,15 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
 // that declares the slot, whichever other instances the type implements.
 fn implementation(cx: Context, s: State, receiver: types.Ty, slot: shapes.Slot, at: ir.Span) -> Result[(State, Int), Problem] {
   let member = slot.method.name.text
+  // Use the concrete impl, or the prelude renderer, both for dyn
+  // Display and for an object inheriting Display through another trait.
+  if slot.name == shapes.QUANTITY_DISPLAY {
+    if !candidates(cx, receiver, member, "Display").is_empty() {
+      return method(cx, s, receiver, member, "Display", any_method(), at)
+    }
+    let source = cx.p.by_name.get("<prelude>.quantity_display").ok_or(hir.reject(at, "prelude quantity display"))?
+    return instance(cx, s, source, [receiver], [], at)
+  }
   if slot.arguments.is_empty() && slot.specialized.is_empty() {
     return method(cx, s, receiver, member, slot.name, any_method(), at)
   }
@@ -5709,18 +5724,6 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
       let (start, _) = declarations(cx, s, tr, at)?
-      // The prelude supplies the built-in Display slot. Keep a user impl
-      // when present, otherwise specialize the structural renderer for the
-      // original receiver (including derived enum Display).
-      if cx.p.table.traits.get(shapes.QUANTITY_DISPLAY) == Some(tr) {
-        if !candidates(cx, receiver, "to_string", "Display").is_empty() {
-          let (next, i) = method(cx, start, receiver, "to_string", "Display", any_method(), at)?
-          return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
-        }
-        let source = cx.p.by_name.get("<prelude>.quantity_display").ok_or(hir.reject(at, "prelude quantity display"))?
-        let (next, i) = instance(cx, start, source, [receiver], [], at)?
-        return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
-      }
       let mut next = start
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
@@ -5995,8 +5998,49 @@ fn structural_cmp(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int
   emit(cx, s, at, Ty.Int, Op.Intrinsic("value.cmp", vs))
 }
 
+// An Ord body for F[T] may call itself on F[(T, ..., T)]. There is
+// no last monomorphization. JS can reuse the same body, lifting the
+// parameter's comparator by one tuple level at each recursive edge.
+fn nested_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
+  if !cx.p.table.host.javascript {
+    return Ok(None)
+  }
+  let f = cx.p.functions[cx.source]
+  if f.name != "<prelude>.derived_order" && f.function.signature.name.text != "cmp" {
+    return Ok(None)
+  }
+  if f.params.len() != 2 || f.params[0] != f.params[1] || f.result != types.Ty.TyInt {
+    return Ok(None)
+  }
+  let root = parameter(cx, 0)
+  let (q, item) = match root {
+    types.Ty.TyNamed(q, args) if args.len() == 1 => (q, args[0]),
+    _ => return Ok(None),
+  }
+  for (_, fields) in members(cx.p, root) {
+    for (_, field) in fields {
+      if let types.Ty.TyNamed(name, args) = field {
+        if name != q || args.len() != 1 { continue }
+        if let types.Ty.TyNamed(tuple, parts) = args[0] {
+          if tuple != types.TUPLE || parts.is_empty() || !parts.iter().all(fn(part: types.Ty) { part == item }) { continue }
+          if t == field {
+            return Ok(Some(emit(cx, s, at, Ty.Int, Op.Intrinsic("js.recur_cmp", vs))?))
+          }
+          if t == item {
+            return Ok(Some(prelude_apply(cx, s, at, "order_of", [t, t], vs, types.Ty.TyInt)?))
+          }
+        }
+      }
+    }
+  }
+  Ok(None)
+}
+
 // The order of `Ord`, as an Int below, equal to or above zero.
 fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Out {
+  if let Some(order) = nested_order(cx, s, at, t, vs)? {
+    return Ok(order)
+  }
   if structural_order(cx.p, t) {
     return structural_cmp(cx, s, at, t, vs)
   }
@@ -6546,6 +6590,24 @@ fn direct_prelude(cx: Context, s: State, at: ir.Span, name: String, args: Array[
         emit(cx, s, at, Ty.Int, Op.CheckedSub(len, one))?
       }
       Ok(Some(prelude_target(cx, s, at, "array_get", [args[0], types.Ty.TyInt], [vs[0], index], result)?))
+    },
+    // The native evaluator charges only the user's callback. Calling a
+    // prelude wrapper as well changes both recursion depth and trap site.
+    "<prelude>.option_and_then" if cx.p.table.native.numbers => {
+      let (item, row) = match mono.close(cx.p, args[1], at)? {
+        Ty.Function(params, _, row) => (params[0], row),
+        _ => return Ok(None),
+      }
+      let none = s.blocks.len()
+      let some = none + 1
+      let done = some + 1
+      let s = cfg.join(cfg.block(s, at, []), at, Some(item), [])
+      let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(none) }, ir.SwitchCase { variant: 1, edge: cfg.plain(some) }]
+      let s = cfg.finish(cfg.join(s, at, Some(ty), []), at, Exit.Switch(vs[0], cases, None))
+      let (s, empty) = emit(cx, State { current: none, ..s }, at, ty, Op.Variant(0, []))?
+      let s = cfg.finish(s, at, Exit.Jump(cfg.edge(s, done, [empty], [])))
+      let (s, mapped) = emit(cx, State { current: some, ..s }, at, ty, Op.Call(ir.Callee.Closure(vs[1]), [s.blocks[some].params[0].id], row))?
+      Ok(Some(joined(cfg.finish(s, at, Exit.Jump(cfg.edge(s, done, [mapped], []))), done)))
     },
     "<prelude>.option_is_some" | "<prelude>.option_is_none" | "<prelude>.result_is_ok" | "<prelude>.result_is_err" => {
       let tag = if name == "<prelude>.option_is_some" || name == "<prelude>.result_is_err" { 1 } else { 0 }
@@ -7767,7 +7829,10 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
 // Only the outermost value uses its `to_string` (ADR 0104).
 fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Result[Option[(State, Int)], Problem] {
   if let types.Ty.TyDyn(r) = t {
-    if r.name == "Display" && !cx.p.table.traits.contains_key(r.name) {
+    if !cx.p.table.traits.contains_key("Display") && resolve.ancestry(cx.p.g, r.name, r.args, t).contains(("Display", [])) {
+      if !cx.p.table.traits.contains_key(shapes.QUANTITY_DISPLAY) {
+        return Err(hir.reject(at, "dyn Display"))
+      }
       return Ok(Some(dispatch_in(cx, s, t, "to_string", shapes.QUANTITY_DISPLAY, any_method(), [value], Ty.String, at)?))
     }
   }
@@ -10431,7 +10496,8 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
   if cx.p.table.wasi && (wasi_host.OPERATIONS.contains(n.text) || wasi_host.unavailable(n.text) != "") {
     return hosted(cx, s, id, n.text, vs, ty, at)
   }
-  match perform(cx, s, at, n.text, vs, ty) {
+  // The operation owns the diagnostic, excluding the enclosing await.
+  match perform(cx, s, site(cx, id), n.text, vs, ty) {
     Err(_) if cx.p.table.host.javascript => Err(hir.reject(site(cx, id), "async operation " + n.text)),
     other => other,
   }
@@ -12894,6 +12960,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       return emit(cx, s, at, Ty.Unit, Op.Perform(set, [vs[0], value]))
     },
     ExprKind.Method(n) => match n.text {
+      "cmp" if vs.len() == 2 && nested_order(cx, s, at, inferred(cx, c[0])?, vs)?.is_some() => return Ok(nested_order(cx, s, at, inferred(cx, c[0])?, vs)?.unwrap()),
       "to_string" if vs.len() == 1 && displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.is_some() => return Ok(displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.unwrap()),
       // ADR 0400. Direct cmp calls dispatch to the checked template body.
       // Only its field comparison intrinsic needs structural ordering.

@@ -922,6 +922,16 @@ fn js_async(e: Emitter, name: String, args: Array[Int], s: String, t: ir.Ty) -> 
   "resumed(ctx,await " + call + ",ctx," + tail + ")," + s + ")"
 }
 
+fn nested_order(f: ir.Function) -> Bool {
+  for b in f.blocks {
+    for i in b.instructions { if let ir.Op.Intrinsic("js.recur_cmp", _) = i.op {
+      return true
+    }
+    }
+  }
+  false
+}
+
 fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let span = i.result.span
   let s = site(span)
@@ -954,6 +964,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       "coreSpectrum(" + v(e, xs[0]) + "," + quote(name.strip_prefix("js.").unwrap()) + ",undefined,undefined," + s + ")"
     },
     ir.Op.Intrinsic("Json.encode", xs) if !e.webgpu && type_of(e, xs[0]) == ir.Ty.String => "dataCodec(ctx,\"Text\",\"Json.encode\",[" + list(e, xs) + "]," + s + ")",
+    ir.Op.Intrinsic("js.recur_cmp", xs) if !e.webgpu => "$recur(ctx," + list(e, xs) + ",false,$level+1)",
     ir.Op.Intrinsic("js.tuple_cmp", xs) if !e.webgpu => "partialCompare(" + list(e, xs) + ")",
     ir.Op.Intrinsic("js.total_cmp", xs) if !e.webgpu => "method(ctx," + v(e, xs[0]) + ",'total_cmp',[" + v(e, xs[1]) + "],0," + s + ")",
     ir.Op.Intrinsic("js.magnitude", xs) if !e.webgpu => "Number(" + v(e, xs[0]) + ")",
@@ -1077,6 +1088,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
             return Ok("await $f" + ir.index_text(id) + "(ctx," + list(e, args) + ")")
           }
           let name = e.p.functions[id].signature.item.name
+          if name == "<prelude>::order_of" && nested_order(e.f) {
+            return Ok("$lift($f" + ir.index_text(id) + "," + list(e, args) + ",$level)")
+          }
           if !e.raw {
             // std_write only writes the private, not-yet-published scratch
             // buffer allocated by std_filled, as in the Wasm prelude.
@@ -1437,7 +1451,8 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
   let name = quote(display_name(item.name))
   // The evaluator does not charge calls inside a builtin. Preserve the
   // authored consumer site through the prelude and its lifted closures.
-  let entry = site(s) + (if !e.webgpu && e.p.modules[e.f.signature.module_id].name == "<prelude>" { ",true" } else { "" })
+  let module_name = e.p.modules[e.f.signature.module_id].name
+  let entry = site(s) + (if e.webgpu { "" } else if ["<prelude>", "std.webformat", "std.ident"].contains(module_name) { ",true" } else if module_name.starts_with("std.") { ",parent.builtin" } else { "" })
   // The synthetic entry driver waits for the root group. Poll functions
   // return their suspended frame explicitly.
   let prefix = if !e.cooperative.is_empty() { "async function $a" } else if e.waiting.contains(id) { "async function $f" } else { "function $f" }
@@ -1448,6 +1463,12 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
     if e.f.signature.result == ir.Ty.Int { params += ",$local" }
   }
   let mut m = line(start, s, prefix + ir.index_text(id) + "(parent" + params + ") {")
+  if !e.webgpu && nested_order(e.f) {
+    // Argument 3 is reserved for the local scalar ABI. Only a recursive
+    // call passes the fifth argument, the number of tuple layers.
+    m = line(m, s, "const $recur=$f" + ir.index_text(id) + ",$level=arguments[4]??0;")
+    m = line(m, s, "function $lift(cmp,a,b,n){if(!n)return cmp(ctx,a,b);for(let i=0;i<a.fields.length;i++){const d=$lift(cmp,a.fields[i],b.fields[i],n-1);if(d)return d;}return 0n;}")
+  }
   let state = if e.structured.is_some() { "let ctx" } else { "let ctx, pc=0, handler, pending, trapped=false" }
   if e.scalars {
     let mut locals = [state]

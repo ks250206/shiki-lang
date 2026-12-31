@@ -51,6 +51,21 @@ pub fn prepare_translated(
         .finish()
 }
 
+/// Stream frame construction needs ordinary assignments. Keep dbg! calls
+/// intact so the Core compiler can attach their original labels.
+#[cfg(not(target_family = "wasm"))]
+#[allow(
+    dead_code,
+    reason = "only the compiler bridge requests a stream rewrite"
+)]
+pub fn stream_source(source: &str) -> (String, Origin) {
+    let mut input = parse("", source, false);
+    input.preserve_traces = true;
+    input
+        .render(0, input.tokens.len(), 0, source.len(), 0)
+        .finish()
+}
+
 /// Whether any `.await` stands in the code. Comments may split its tokens.
 pub fn mentions_postfix_await(source: &str) -> bool {
     if !source.contains("await") {
@@ -141,6 +156,7 @@ fn parse<'a>(path: &'a str, source: &'a str, trace: bool) -> Input<'a> {
         fresh,
         pair,
         heads: Default::default(),
+        preserve_traces: false,
         value: format!("__shiki_dbg_v{id:016x}"),
         trace,
         labels: Default::default(),
@@ -207,6 +223,7 @@ struct Input<'a> {
     /// The keyword that each `{` of a body belongs to.
     heads: std::collections::HashMap<usize, usize>,
     value: String,
+    preserve_traces: bool,
     trace: bool,
     defines_uppercase: bool,
     labels: std::collections::HashMap<usize, (usize, Vec<&'a str>)>,
@@ -720,7 +737,11 @@ impl<'a> Input<'a> {
                 );
                 cursor = self.tokens[i].span.end;
                 i += 1;
-            } else if depth < 96 && self.is_trace(i) && self.pair[i + 2] < end {
+            } else if depth < 96
+                && !self.preserve_traces
+                && self.is_trace(i)
+                && self.pair[i + 2] < end
+            {
                 let close = self.pair[i + 2];
                 let written = self.labels.get(&i);
                 let line = written.map_or_else(|| self.line(i), |(n, _)| *n);

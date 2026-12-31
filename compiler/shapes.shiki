@@ -194,9 +194,12 @@ pub struct Slot { pub specialized: Array[Ty], pub method: ast.Prototype, pub nam
 pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty], receiver: Ty) -> Array[Slot] {
   let mut out: Array[Slot] = []
   for (owner, arguments) in resolve.ancestry(g, name, args, receiver) {
-    for (home, tr) in resolve.traits(g, owner) {
+    // Display is built in, so an inherited Display needs the same
+    // prelude slot that represents a standalone dyn Display.
+    let interface = if owner == "Display" && resolve.traits(g, owner).is_empty() { QUANTITY_DISPLAY } else { owner }
+    for (home, tr) in resolve.traits(g, interface) {
       if !order.contains(home) { continue }
-      for method in tr.methods { out = out.push(Slot { specialized: [], method, name: owner, home, arguments }) }
+      for method in tr.methods { out = out.push(Slot { specialized: [], method, name: interface, home, arguments }) }
     }
   }
   out

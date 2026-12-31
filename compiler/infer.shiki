@@ -5990,9 +5990,9 @@ fn equatable(st: St, t: Ty) -> Bool {
   true
 }
 
-fn comparable(t: Ty) -> Bool {
+fn comparable(st: St, t: Ty) -> Bool {
   if let Ty.TyNamed("@tuple", _) = t {
-    return ordered(t)
+    return ordered(t) || ordered_key(st, t)
   }
   if units.dim(t) != "" {
     return true
@@ -6337,7 +6337,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     return Ok((witness(st, t, st.arena[right].span.end), result))
   }
   let mut st = st
-  if ["<", "<=", ">", ">="].contains(op) && !comparable(t) && provides(st, t, "Ord") {
+  if ["<", "<=", ">", ">="].contains(op) && !comparable(st, t) && provides(st, t, "Ord") {
     for c in applicable(st, t, "Ord") { st = owed(st, st.arena[left].span, c, t) }
   }
   let result = match op {
@@ -6345,16 +6345,16 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
       st.comparisons = st.comparisons.push((st.arena[left].span, t))
       Ty.TyBool
     },
-    "<" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    "<" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
-    "<=" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    "<=" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
-    ">" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    ">" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
-    ">=" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    ">=" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
     "..<" => if integer || t == Ty.TyChar { Ty.TyIter(t) } else {
@@ -7101,7 +7101,8 @@ fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String
       if n.text != "_" && names.contains(n.text) {
         return Err(fail(st, n.span, "SHK-N002", "duplicate name '" + n.text + "'"))
       }
-      Ok((bind(st, n, t, false), names.insert(n.text)))
+      let mutable = excerpt(st, e.span.start, n.span.start, "").trim() == "mut"
+      Ok((bind(st, n, t, mutable), names.insert(n.text)))
     },
     Pattern.At(n) => {
       let st = bind(st, n, t, false)
@@ -9253,7 +9254,13 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
     st = next
   }
   st = leave(st, base)
-  st.contract = st.erased_body || st.caller.ends_with("@try_from")
+  // A generated refinement constructor shares its declaration with
+  // the record. A user-defined try_from has an ordinary effectful body.
+  let refinement = match sig.name.strip_suffix("@try_from") {
+    Some(q) => st.g.records.get(q).is_some_and(fn(r: resolve.Record) { r.source.name.span == f.signature.name.span }),
+    None => false,
+  }
+  st.contract = st.erased_body || refinement
   // A generator body yields its items and finishes with Unit.
   if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) {
     let item = match sig.result {

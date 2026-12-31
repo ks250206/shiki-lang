@@ -1328,6 +1328,20 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
+        // The cursor pass produces Shiki source, never executable JS. The
+        // compiler checks and lowers the resulting frame through Core.
+        "Fs.read_text" if arg(0)?.starts_with("\0js-stream:") => {
+            let input = arg(0)?.strip_prefix("\0js-stream:").unwrap();
+            let (mut source, first) = crate::host_source::stream_source(input);
+            let answer = match crate::streams::lower(&mut source, false) {
+                Ok(pass) => format!("ok\0{}\0{source}", pass.after(&first).encode()),
+                Err(d) => {
+                    let s = first.span(&source, input, d.span);
+                    format!("{}\0{}\0{}\0{}", d.code, s.start, s.end, d.message)
+                }
+            };
+            vec![answer]
+        }
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
         "Fs.read_text"
             if arg(0)?.starts_with("\0provider:") || arg(0)?.starts_with("\0native:") =>

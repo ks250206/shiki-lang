@@ -2241,10 +2241,10 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       // `Parser::parse_pipe`: a callee path with optional type arguments
       // and arguments, so `x |> m!(2)` leaves the `!` to the caller.
       let mut limit = b
-      if op == "|>" && head < b && ident(p, head) {
+      if op == "|>" && head < b && ident(p, head) && p.w[head] != "fn" {
         limit = head + 1
         while limit + 1 < b && p.w[limit] == "." && ident(p, limit + 1) { limit += 2 }
-        if limit < b && p.w[limit] == "[" && p.close[limit] > limit && p.close[limit] + 1 < b && p.w[p.close[limit] + 1] == "(" { limit = p.close[limit] + 1 }
+        if limit < b && p.w[limit] == "[" && p.close[limit] > limit && p.close[limit] < b { limit = p.close[limit] + 1 }
         if limit < b && p.w[limit] == "(" && p.close[limit] > limit && p.close[limit] < b { limit = p.close[limit] + 1 }
       }
       let rhs = pratt(p, head, limit, right, depth + 1, records)
@@ -5689,6 +5689,10 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     if n.tag == "Binary |>" && children.len() == 2 {
       let rhs = arena[children[1]]
       match rhs.kind {
+        Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) | Syntax.Expr(ExprKind.Field(_)) => {
+          kind = Syntax.Expr(ExprKind.Apply)
+          children = [children[1], children[0]]
+        },
         Syntax.Expr(ExprKind.Var(n)) => {
           kind = Syntax.Expr(ExprKind.Call(n))
           children = [children[0]]
