@@ -113,7 +113,7 @@ typedef struct { Header h; Desc desc; Slot slots[]; } FixedObject;
 #define RT_NOINLINE
 #define RT_HOT
 #endif
-static Buffer *buffer(const Header *h) { return (Buffer *)(void *)h; }
+static RT_INLINE Buffer *buffer(const Header *h) { return (Buffer *)(void *)h; }
 // Read-only literals have no relocations. Their descriptor follows Header.
 static const Desc *description(const Header *h) {
   if (!h) return NULL;
@@ -751,6 +751,9 @@ static void release(Frame *f, Slot *v) {
     Storage k = h->desc ? (Storage)h->desc->storage : SLOT_STORAGE;
     if (k == TYPED) {
       next = queue_row(f, next, h, h->fields, h->len);
+    } else if (k == STRINGS) {
+      const View *views = (const View *)h->fields;
+      for (size_t i = h->len; i; --i) next = queue_child(f, next, views[i - 1].owner);
     } else if (compact(k)) {
       if (h->desc->refs) for (size_t i = h->len; i; --i)
         next = queue_row(f, next, h, (char *)h->fields + (i - 1) * h->desc->stride,
@@ -833,7 +836,7 @@ static Header *allocate_lanes(Frame *f, size_t n, size_t stride) {
 // One block: the header, then `n` units of `stride` bytes at the
 // aligned offset `base`. Both the product and the sum are checked. The
 // caller either initializes every published child or requests zeroed storage.
-static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, int zero) {
+static RT_INLINE Header *allocate_payload(Frame *f, size_t base, size_t n, size_t stride, int zero) {
   if (stride && n > SIZE_MAX / stride) return NULL;
   size_t payload = n * stride;
   if (payload > SIZE_MAX - base) return NULL;
@@ -857,6 +860,9 @@ static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, i
     buffer(h)->text_len = n;
   }
   return h;
+}
+static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, int zero) {
+  return allocate_payload(f, base, n, stride, zero);
 }
 static Header *allocate_fixed(Frame *f, size_t n) {
   return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot), 0);

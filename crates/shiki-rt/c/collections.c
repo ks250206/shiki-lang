@@ -948,6 +948,12 @@ RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
   size_t n = (size_t)s->imm, payload = s->dst;
   if (payload & REUSE_EDGE) return reuse_edge(f, s, payload & ~(size_t)REUSE_EDGE);
   Slot *slots = f->slots;
+  // Most edges only drop the registers that die on them.
+  if (!n) {
+    for (size_t i = 0; i < s->n; i++)
+      if (slots[s->ids[i]].owner) release(f, &slots[s->ids[i]]);
+    return 0;
+  }
   const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
   // A single value can be staged locally, even on a self-edge.
   if (n == 1) {
@@ -1742,6 +1748,30 @@ static Slot display_part(Slot v, unsigned char *scratch) {
   return v;
 }
 
+// Up to 16 bytes as two loads of one width that may overlap.
+static RT_INLINE void copy_short(char *to, const char *from, size_t n) {
+  if (n >= 8) {
+    uint64_t head, tail;
+    memcpy(&head, from, 8);
+    memcpy(&tail, from + n - 8, 8);
+    memcpy(to, &head, 8);
+    memcpy(to + n - 8, &tail, 8);
+  } else if (n >= 4) {
+    uint32_t head, tail;
+    memcpy(&head, from, 4);
+    memcpy(&tail, from + n - 4, 4);
+    memcpy(to, &head, 4);
+    memcpy(to + n - 4, &tail, 4);
+  } else {
+    for (size_t i = 0; i < n; ++i) to[i] = from[i];
+  }
+}
+
+// The constants fold the general layout away.
+static Header *allocate_built(Frame *f, size_t n) {
+  return allocate_payload(f, sizeof(Buffer), n, 1, 0);
+}
+
 static int build_text(Frame *f, const Site *s, Slot *out) {
   Slot *r = f->slots;
   Slot first = r[s->ids[0]];
@@ -1770,7 +1800,7 @@ static int build_text(Frame *f, const Site *s, Slot *out) {
     buffer(h)->text_len = total;
     (void)take(&r[s->ids[0]]);
   } else {
-    h = allocate_inline(f, sizeof(Buffer), total < 24 ? 24 : total, 1, 0);
+    h = allocate_built(f, total < 24 ? 24 : total);
     if (!h) return 0;
     h->desc->storage = short_text;
     buffer(h)->text_len = total;
@@ -1787,7 +1817,11 @@ static int build_text(Frame *f, const Site *s, Slot *out) {
         cached = SIZE_MAX;
       }
     }
-    if (v.u.len) rt_copy(f->counts, (char *)h->fields + at, v.ptr, v.u.len);
+    if (v.u.len > 16 || f->counts) {
+      rt_copy(f->counts, (char *)h->fields + at, v.ptr, v.u.len);
+    } else {
+      copy_short((char *)h->fields + at, v.ptr, v.u.len);
+    }
     at += v.u.len;
   }
   assert(at == total);
@@ -2142,15 +2176,79 @@ static RT_HOT int prelude_value(Frame *f, const Site *s, U op) {
   return ok;
 }
 
-static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s, U op);
-U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
-  if ((op & ~(BORROW_VALUE | TAKE_VALUE)) == 124 && s->n) {
-    assert(!f->slots[s->dst].owner);
-    int ok = prelude_value(f, s, op);
-    if (ok == 1) return 0;
-    if (ok < 0) return report(ctx, s, 4, "value depth limit exceeded");
-    if (!ok) return report(ctx, s, 7, "allocation failed");
+// `xs.push(x)` of a String, or of an option of a word, to a packed array with
+// room that nothing else refers to. A last use moves into the array without a
+// change of its count. Anything else, a run with counters included, returns 0
+// untouched and takes the general path.
+static RT_NOINLINE RT_HOT int push_packed(Frame *f, const Site *s) {
+  Slot *a = &f->slots[s->ids[0]], *item = &f->slots[s->ids[1]];
+  const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
+  Header *h = a->owner;
+  if (f->counts || !s->imm || !moves[0] || a->kind != ARRAY || a->borrowed ||
+      !a->u.len || !h || h->layout != PAYLOAD_SEPARATE || a->ptr != h->fields ||
+      a->u.len != h->len || h->len >= buffer(h)->capacity || !unique(h)) return 0;
+  const Desc *d = h->desc;
+  U below = 0;
+  if (d->storage == STRINGS && item->kind == TEXT && !item->word) {
+    View *to = (View *)h->fields + h->len;
+    if (item->owner) below = item->owner->depth;
+    *to = (View){item->owner, item->ptr, item->u.len};
+    if (!moves[1] || item->borrowed) (void)retain(f, *item);
+  } else if (d->storage == OPTIONS && d->stride == sizeof(OptionalWord) && item->ptr &&
+             ((item->kind == INLINE && !strcmp(item->ptr, "Some")) ||
+              (item->kind == TAG && !strcmp(item->ptr, "None")))) {
+    OptionalWord *to = (OptionalWord *)h->fields + h->len;
+    *to = (OptionalWord){(int64_t)item->u.len, item->inner, item->kind == INLINE};
+    below = 1;
+  } else {
+    return 0;
   }
+  if (moves[1]) memset(item, 0, sizeof(*item));
+  if (below + 1 > h->depth) h->depth = below + 1;
+  ++h->len;
+  memset(a, 0, sizeof(*a));
+  f->slots[s->dst] = array_view(h);
+  return 1;
+}
+
+static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s, U op);
+static RT_NOINLINE RT_HOT U value_prelude(Context *ctx, Frame *f, const Site *s, U op) {
+  assert(!f->slots[s->dst].owner);
+  int ok = prelude_value(f, s, op);
+  if (ok == 1) return 0;
+  if (ok < 0) return report(ctx, s, 4, "value depth limit exceeded");
+  if (!ok) return report(ctx, s, 7, "allocation failed");
+  return value_general(ctx, f, s, op);
+}
+// The common operations need no frame here.
+RT_HOT U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
+  Slot *out = &f->slots[s->dst];
+  switch (op & ~(U)TYPED_VALUE) {
+  case 18 | 128:
+    if (push_packed(f, s)) return 0;
+    break;
+  case 261: { // A text literal (ADR 0420).
+    if (f->counts) ++f->counts->opcode_count;
+    Header *literal = (Header *)(void *)(s->ids + 1);
+    *out = (Slot){.kind = TEXT, .owner = literal, .word = literal->tag,
+                  .ptr = buffer(literal) + 1, .u.len = buffer(literal)->text_len};
+    return 0;
+  }
+  case 264:
+    if (f->counts) ++f->counts->opcode_count;
+    return build_text(f, s, out) ? 0 : report(ctx, s, 7, "allocation failed");
+  case 32: { // An option or a result of a word.
+    if (s->n != 1) break;
+    const Slot *a = &f->slots[s->ids[0]];
+    if (a->owner || a->kind == TEXT || a->kind == OCTETS || a->kind == ARRAY) break;
+    if (f->counts) ++f->counts->opcode_count;
+    *out = (Slot){.kind = INLINE, .inner = a->kind, .word = s->imm,
+                  .ptr = s->ids + 1, .u.len = (size_t)a->word};
+    return 0;
+  }
+  default: break;
+  }
+  if ((op & ~(BORROW_VALUE | TAKE_VALUE)) == 124 && s->n) return value_prelude(ctx, f, s, op);
   return value_general(ctx, f, s, op);
 }
 static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s, U op) {

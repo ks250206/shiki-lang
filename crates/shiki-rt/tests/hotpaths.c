@@ -1422,6 +1422,80 @@ static void substring_probes(Frame *f) {
   release(f, &root);
 }
 
+// `xs.push(x)`. The short path for a String and for an option of a word must
+// leave the array, its depth and every count as the general path does. A run
+// with counters always takes the general one.
+static void push_one(Context *ctx, Frame *f, Site *s, Slot item, int move) {
+  unsigned char *moves = (unsigned char *)(s->ids + s->n);
+  moves[0] = 1;
+  moves[1] = (unsigned char)move;
+  f->slots[1] = item;
+  assert(!shiki_rt_value(ctx, f, s, 18 | 128 | TYPED_VALUE));
+  assert(!move || !f->slots[1].owner);
+  // The next edge drops an operand that did not move.
+  release(f, &f->slots[0]);
+  release(f, &f->slots[1]);
+  f->slots[0] = take(&f->slots[2]);
+}
+static void packed_pushes(Context *ctx, Frame *f) {
+  enum { N = 90, WORDS = 60 };
+  Counts counts = {0}, *saved = f->counts;
+  Slot arrays[2][2] = {{{0}}}, kept[2], old[2];
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  *s = (Site){.n = 2, .dst = 2, .imm = 1};
+  s->ids[1] = 1;
+  for (int general = 0; general < 2; ++general) {
+    f->counts = general ? &counts : NULL;
+    kept[general] = text(f, "kept by the caller");
+    f->slots[0] = (Slot){.kind = ARRAY};
+    for (int i = 0; i < N; ++i) {
+      char word[16];
+      snprintf(word, sizeof word, "w%d", i);
+      if (i % 5 == 3) push_one(ctx, f, s, retain(f, kept[general]), 0);
+      else if (i % 5 == 4) push_one(ctx, f, s, borrow_slot(kept[general]), 1);
+      else push_one(ctx, f, s, i % 7 ? text(f, word) : (Slot){.kind = TEXT, .ptr = "", .u.len = 0}, 1);
+      // A second owner forbids the update in place.
+      if (i == N / 2) old[general] = retain(f, f->slots[0]);
+    }
+    assert(old[general].u.len == N / 2 + 1 && old[general].owner->strong == 1);
+    arrays[general][0] = take(&f->slots[0]);
+    f->slots[0] = (Slot){.kind = ARRAY};
+    for (int i = 0; i < WORDS; ++i) {
+      Slot some = {.kind = INLINE, .word = 1, .inner = FLOAT64, .ptr = "Some", .u.len = (size_t)i};
+      push_one(ctx, f, s, i % 4 ? some : (Slot){.kind = TAG, .ptr = "None"}, i & 1);
+    }
+    assert(storage(f->slots[0].owner) == OPTIONS);
+    // Another enum may share the name None, but not the layout.
+    push_one(ctx, f, s, (Slot){.kind = INLINE, .word = 2, .inner = INTEGER, .ptr = "Other", .u.len = 7}, 1);
+    assert(storage(f->slots[0].owner) != OPTIONS);
+    arrays[general][1] = take(&f->slots[0]);
+  }
+  assert(kept[0].owner->strong == kept[1].owner->strong);
+  assert(kept[0].owner->strong > N / 5);
+  for (int k = 0; k < 2; ++k) {
+    Slot x = arrays[0][k], y = arrays[1][k];
+    assert(x.u.len == y.u.len && x.u.len == (size_t)(k ? WORDS + 1 : N));
+    assert(x.owner->len == y.owner->len && x.owner->depth == y.owner->depth);
+    for (size_t i = 0; i < x.u.len; ++i) {
+      Slot a = array_item(x, i), b = array_item(y, i);
+      assert(a.kind == b.kind && a.word == b.word && a.inner == b.inner && a.u.len == b.u.len);
+      if (a.kind == TEXT) assert(!memcmp(a.ptr, b.ptr, a.u.len));
+      else assert(!strcmp(a.ptr, b.ptr));
+    }
+  }
+  for (int general = 0; general < 2; ++general) {
+    f->counts = general ? &counts : NULL;
+    release(f, &old[general]);
+    release(f, &arrays[general][0]);
+    release(f, &arrays[general][1]);
+    assert(kept[general].owner->strong == 1);
+    release(f, &kept[general]);
+  }
+  f->counts = saved;
+  free(s);
+}
+
 // ADR 0480. Short keys cut from a long text share blocks. An append to a key
 // and a second table that holds the block must leave the other keys alone, and
 // a removed row must be ready for a new key.
@@ -1709,6 +1783,7 @@ int main(void) {
   bounded_probes(root);
   substring_probes(root);
   packed_keys(&ctx, root);
+  packed_pushes(&ctx, root);
   static_borrows(&ctx, root);
   map_ends(root);
   flat_cycles(root);
