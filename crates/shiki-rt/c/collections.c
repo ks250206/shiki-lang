@@ -936,7 +936,16 @@ static U reuse_edge(Frame *f, const Site *s, size_t payload) {
 // ids = [sources..., destinations..., dead registers...].
 // The value that one edge carries. 0 retains, 1 moves, 2 moves the payload of
 // a dying niche and 3 borrows it. The source of a move is empty afterwards.
-static RT_INLINE Slot edge_value(Frame *f, Slot *src, int move, int payload, size_t i) {
+// Move 4 is an owned sparse projection. Original field indices follow
+// the n move bytes (possibly unaligned). Never steal a niche from this path.
+static RT_INLINE Slot edge_value(Frame *f, Slot *src, const unsigned char *moves,
+                                 size_t n, int payload, size_t i) {
+  int move = moves[i];
+  if (move == 4) {
+    U field;
+    memcpy(&field, moves + n + i * sizeof(U), sizeof field);
+    return retain(f, project(*src, field));
+  }
   if (move == 1) return take(src);
   if (!payload) return retain(f, *src);
   // A last-use niche projection can transfer its owner's reference.
@@ -967,7 +976,7 @@ RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
   const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
   // A single value can be staged locally, even on a self-edge.
   if (n == 1) {
-    Slot v = edge_value(f, &slots[s->ids[0]], moves[0], payload != 0, 0);
+    Slot v = edge_value(f, &slots[s->ids[0]], moves, n, payload != 0, 0);
     for (size_t i = 2; i < s->n; i++)
       if (slots[s->ids[i]].owner) release(f, &slots[s->ids[i]]);
     Slot *dest = &slots[s->ids[1]];
@@ -979,7 +988,7 @@ RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
   for (size_t i = 0; i < n; i++) {
     // Two inputs can name one source, so empty the moved ones afterwards.
     Slot *src = &slots[s->ids[i]];
-    tmp[i] = moves[i] == 1 ? *src : edge_value(f, src, moves[i], i < payload, i);
+    tmp[i] = moves[i] == 1 ? *src : edge_value(f, src, moves, n, i < payload, i);
   }
   for (size_t i = 0; i < n; i++) {
     if (moves[i] == 1)

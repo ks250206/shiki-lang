@@ -1535,3 +1535,181 @@ fn main() effects { Console } {
         assert_eq!(seen.output, "(6, 169, \"bytes\")\n(8, 300, \"ints\")\n");
     }
 }
+
+// #1190. This fixture also runs in native_object's interpreter/JIT/AOT
+// differential suite. Count only the traversal, by varying its trip count.
+#[test]
+fn recursive_cursor_cost_is_independent_of_trip_count() {
+    let src = include_str!("native_cases/enum_cursor.shiki");
+    let short = src.replace("300", "3");
+    for disable in ["none", "heap-calls", "heap-calls,slot-compression"] {
+        let small = run(&raw_with(&short, BOTH, disable));
+        let long = run(&raw_with(src, BOTH, disable));
+        assert_eq!(long.output, "1200\n2500\n");
+        assert_eq!(
+            long.counts.retain_count, small.counts.retain_count,
+            "{disable}"
+        );
+        assert_eq!(
+            long.counts.release_count, small.counts.release_count,
+            "{disable}"
+        );
+    }
+    let owned = run(&raw_with(src, BOTH, "rc-elision,heap-calls"));
+    assert!(owned.counts.retain_count > 300);
+    agree(src);
+}
+
+#[test]
+fn sparse_switch_fields_and_escaping_cursors() {
+    let src = r#"
+enum Ast { Lit(Int), Add(Ast, String, Ast) }
+struct Saved { node: Ast }
+fn first(t: Ast) -> Ast {
+  match t { Ast.Lit(_) => t, Ast.Add(x, _, _) => x }
+}
+fn last(t: Ast) -> Ast {
+  match t { Ast.Lit(_) => t, Ast.Add(_, _, x) => x }
+}
+fn wrap(x: Ast) -> Saved { Saved { node: x } }
+fn escape(root: Ast, n: Int) -> Ast {
+  let mut cur = root
+  let mut i = 0
+  while i < n {
+    cur = match cur { Ast.Lit(_) => root, Ast.Add(_, _, r) => r }
+    if i == 1 { return cur }
+    i += 1
+  }
+  cur
+}
+fn join(root: Ast, n: Int) -> Array[Saved] {
+  let mut a = root
+  let mut b = root
+  let mut saved: Array[Saved] = []
+  for i in 0..<n {
+    let prev = b
+    b = a
+    a = match prev {
+      Ast.Lit(_) => root,
+      Ast.Add(l, _, r) => if i == 2 { Ast.Add(r, "new", l) } else { r },
+    }
+    saved = saved.push(wrap(a))
+    if i == 5 { break }
+  }
+  saved
+}
+fn main() effects { Console } {
+  let sub = Ast.Add(Ast.Lit(7), "inner", Ast.Lit(9))
+  let tree = Ast.Add(Ast.Lit(1), "outer", sub)
+  println(first(tree))
+  println(last(tree))
+  println(escape(tree, 3))
+  println(join(tree, 8))
+  println(tree)
+}
+"#;
+    for seen in agree(src) {
+        assert!(seen.error.is_none());
+    }
+    let reference = run(&raw_with(src, BOTH, "all"));
+    for disable in ["heap-calls", "heap-calls,slot-compression", "reuse"] {
+        assert_eq!(run(&raw_with(src, BOTH, disable)).output, reference.output);
+    }
+}
+
+#[test]
+fn recursive_cursor_trap_runs_cleanup() {
+    let src = include_str!("native_cases/enum_cursor.shiki")
+        .replace(
+            "-> Int {",
+            "-> Int effects { Console } {\n  defer { println(root) }",
+        )
+        .replace("i += 1", "assert i < 8\n    i += 1");
+    for seen in agree(&src) {
+        assert!(seen.error.is_some());
+        assert!(seen.output.contains("Branch"));
+    }
+}
+
+#[test]
+fn sparse_scalar_payloads_survive_spills_and_row_views() {
+    let src = r#"
+enum Row { Empty, Data(Int, Bool, Int) }
+enum Mixed { Empty, Data(String, Array[Int], Int) }
+fn pick(row: Row, first: Bool) -> Int {
+  if first {
+    match row { Row.Empty => 0, Row.Data(x, _, _) => x }
+  } else {
+    match row { Row.Empty => 0, Row.Data(_, _, x) => x }
+  }
+}
+fn count(row: Mixed, n: Int) -> Int {
+  let mut sum = 0
+  for i in 0..<n {
+    match row { Mixed.Empty => {}, Mixed.Data(_, _, x) => { sum += x } }
+  }
+  sum
+}
+fn main() effects { Console } {
+  let rows = [Row.Data(1, false, 9), Row.Empty, Row.Data(3, true, 7)]
+  for row in rows { println([pick(row, true), pick(row, false)]) }
+  println(count(Mixed.Data("held", [10, 20], 8), 100))
+}
+"#;
+    // The compact array and the ordinary Slot array deliberately allocate
+    // differently. Compare their results and balance each run separately.
+    let mut expected = vec![];
+    check(&parse(src).unwrap())
+        .unwrap()
+        .run(&mut expected)
+        .unwrap();
+    for build in [compile, compile_raw] {
+        for config in [OFF, SYNC, OPS, BOTH] {
+            let seen = run(&build(src, config));
+            assert!(seen.error.is_none());
+            assert_eq!(seen.output.as_bytes(), expected);
+        }
+    }
+    for disable in ["none", "heap-calls", "heap-calls,slot-compression"] {
+        let one = run(&raw_with(&src.replace("100", "1"), BOTH, disable));
+        let many = run(&raw_with(src, BOTH, disable));
+        assert_eq!(
+            one.counts.retain_count, many.counts.retain_count,
+            "{disable}"
+        );
+    }
+}
+
+#[test]
+fn recursive_cursor_parallel_copy_and_trap() {
+    let src = r#"
+enum Tree { Tip(Int), Pair(Tree, Tree) }
+fn walk(root: Tree, n: Int) -> Int {
+  let mut x = root
+  let mut y = root
+  let mut total = 0
+  for i in 0..<n {
+    let tmp = x
+    x = y
+    match tmp {
+      Tree.Tip(v) => { total += v; y = root },
+      Tree.Pair(l, r) => { y = if i % 2 == 0 { l } else { r } },
+    }
+    if i == 17 { break }
+  }
+  total
+}
+fn main() effects { Console } {
+  let shared = Tree.Pair(Tree.Tip(2), Tree.Tip(9))
+  println(walk(Tree.Pair(shared, Tree.Tip(5)), 30))
+  println(walk(shared, 20))
+}
+"#;
+    for seen in agree(src) {
+        assert!(seen.error.is_none());
+    }
+    let trap = src.replace("if i == 17 { break }", "assert i < 13");
+    for seen in agree(&trap) {
+        assert!(seen.error.is_some());
+    }
+}

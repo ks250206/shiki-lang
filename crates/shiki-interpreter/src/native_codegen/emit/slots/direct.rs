@@ -723,13 +723,14 @@ impl<M: Module> Slots<'_, '_, M> {
         f: &Function,
         e: &crate::ir::core::Edge,
         selector: Option<ValueId>,
+        unused: &BTreeSet<ValueId>,
     ) {
         let params = &f.blocks[e.target.0].params;
         let payload = params.len() - e.args.len();
         let mut copies: Vec<(ValueId, Lanes)> = vec![];
         for d in params[..payload].iter() {
             // The unread payload of an inspected `NicheOption`.
-            if !self.regs.contains_key(&d.id) {
+            if unused.contains(&d.id) || !self.regs.contains_key(&d.id) {
                 continue;
             }
             // `Some` has one field. A `Unit` payload has no lane.

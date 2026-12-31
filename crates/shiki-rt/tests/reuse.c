@@ -105,6 +105,28 @@ static Frame *node(Counts *c) {
   return f;
 }
 
+// Sparse projection indices follow the move bytes at an unaligned address.
+// Overwrite the selector and swap two other owners on the same edge.
+static void sparse_edge(void) {
+  for (U n = 1; n <= 3; n += 2) {
+    Counts c = {0};
+    Frame *f = node(&c);
+    Header *left = f->slots[0].owner, *right = f->slots[1].owner;
+    U single[] = {2, 2, 2}, swap[] = {2, 0, 1, 2, 1, 0, 2};
+    unsigned char tail[3 + sizeof(U)] = {4, 1, 1};
+    U field = 1;
+    memcpy(tail + n, &field, sizeof field);
+    size_t before = c.retain_count;
+    CHECK(!shiki_rt_edge(f, site(1, n, 2 * n + 1, n == 1 ? single : swap,
+                                 tail, n + sizeof field)));
+    CHECK(c.retain_count == before + 1 && f->slots[2].owner == right);
+    CHECK(f->slots[0].owner == (n == 1 ? left : right));
+    CHECK(f->slots[1].owner == (n == 1 ? right : left));
+    finish(f);
+    balanced(&c);
+  }
+}
+
 static void unique_node(void) {
   Counts c = {0};
   Frame *f = node(&c);
@@ -394,6 +416,7 @@ static void contended(void) {
 }
 
 int main(void) {
+  sparse_edge();
   unique_node();
   shared_node();
   incompatible();

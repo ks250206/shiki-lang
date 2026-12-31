@@ -21,6 +21,7 @@ mod general;
 mod heap;
 mod indirect;
 mod map;
+mod payload;
 mod probes;
 mod project;
 mod scalar;
@@ -291,6 +292,9 @@ struct Slots<'a, 'b, M> {
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
     loans: BTreeSet<ValueId>,
+    /// Borrowed boxed enum headers in framed functions. Never stored in
+    /// owner Slots, so cleanup cannot release a descendant of the pin.
+    cursors: BTreeMap<ValueId, cranelift_frontend::Variable>,
     /// Text literals. Their owner is static, so no copy of one is counted.
     literals: BTreeSet<ValueId>,
     fields: BTreeMap<ValueId, Vec<Value>>,
@@ -1058,6 +1062,14 @@ impl<M: Module> Slots<'_, '_, M> {
         let ok = self.body.b.current_block().unwrap();
         self.body.b.set_cold_block(ok);
     }
+    fn define_edge(&mut self, id: ValueId, value: Value) {
+        if let Some(&var) = self.cursors.get(&id) {
+            self.body.b.def_var(var, value);
+        } else {
+            self.define(id, value);
+        }
+    }
+
     fn transfer(
         &mut self,
         src: &[ValueId],
@@ -2327,8 +2339,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     if let Some(layout) = layout {
         loans.extend(layout.pins.iter().copied());
     }
+    let payloads = payload::Payloads::new(
+        p,
+        f,
+        plan,
+        &regs,
+        plan.rc_elision && !tracking && !extra && !tails && handlers.iter().all(Option::is_none),
+    );
     let facts = Facts {
         f,
+        payloads: &payloads,
         plan,
         early: &early,
         regs: &regs,
@@ -2614,6 +2634,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             scalar::deferred(f)
         },
         regs,
+        cursors: payloads
+            .cursors
+            .iter()
+            .filter(|_| !frameless)
+            .map(|&v| (v, body.b.declare_var(I64)))
+            .collect(),
         loans: loans.clone(),
         literals: f
             .blocks
@@ -2626,6 +2652,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         heap: layout.map(|l| {
             let mut h = l.declare(&mut body.b);
             h.pins.extend(loans);
+            h.pins.extend(&payloads.cursors);
+            // Omitted parameters have no reference on any cleanup path.
+            h.pins.extend(&payloads.unused);
             h
         }),
         fields: BTreeMap::new(),
@@ -2825,7 +2854,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let delivered = flow.enter(bi);
             let shared = s.map.is_compressed();
             for d in &block.params[..delivered] {
-                if s.regs.get(&d.id).is_some_and(|r| r.reloads(shared))
+                if !payloads.scalars.contains(&d.id)
+                    && !payloads.unused.contains(&d.id)
+                    && s.regs.get(&d.id).is_some_and(|r| r.reloads(shared))
                     && let Some(slot) = s.map.get(d.id)
                 {
                     s.occupant.insert(slot, d.id);
@@ -3685,8 +3716,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 default,
             } => {
                 if trees.contains(value) {
-                    // Match payloads are projected by shiki_rt_edge, which
-                    // cannot trap. Prepare the sorted index before branching.
+                    // Tree projections in shiki_rt_edge cannot trap.
+                    // Prepare the sorted index before branching.
                     let site = s.raw_site(t.span, 0, 0, &[*value], &[])?;
                     let status = s.operation(site, 125);
                     s.check(status, failure);
@@ -3804,9 +3835,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             if frameless {
                 if layout.is_some() {
-                    s.heap_edge(f, e, selector, transfer);
+                    s.heap_edge(f, e, selector, transfer, &payloads.unused);
                 } else {
-                    s.direct_edge(f, e, selector);
+                    s.direct_edge(f, e, selector, &payloads.unused);
                     entries.extend(shared.map(|entry| (e.target.0, entry)));
                 }
                 if let Some(c) = next {
@@ -3835,18 +3866,32 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.ins().jump(dest, &[]);
                 continue;
             }
-            let mut edge = Copies::new(f, e, selector, transfer, &s.regs);
-            let copies: Vec<_> = edge
+            let mut edge = Copies::new(f, e, selector, transfer, &s.regs, &payloads);
+            let mut copies: Vec<_> = edge
                 .regs
                 .iter()
-                .map(|&(param, v)| (param, s.edge_value(param, v)))
+                .map(|&(param, v)| {
+                    (
+                        param,
+                        if s.cursors.contains_key(&param) {
+                            s.load(v, scalar::OWNER, I64)
+                        } else {
+                            s.edge_value(param, v)
+                        },
+                    )
+                })
                 .collect();
             // Keep the owners in their original header Slots. Virtual records
             // have no runtime owners, tokens or cleanup until the normal exit.
             if let Some(v) = active {
                 if let Some(&dest) = v.blocks().get(&e.target.0) {
                     if let Some(src) = selector {
-                        for (k, &dst) in edge.dst[..edge.payload].iter().enumerate() {
+                        for (dst, k) in edge
+                            .loads
+                            .iter()
+                            .copied()
+                            .chain(edge.dst.iter().copied().zip(edge.fields.iter().copied()))
+                        {
                             let bits = s.body.b.use_var(s.promoted.rows[&src][1 + k].0);
                             let value = if s.regs[&dst].ty == F64 {
                                 s.body.b.ins().bitcast(F64, MemFlagsData::new(), bits)
@@ -3870,7 +3915,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         }
                     }
                     for (id, value) in copies {
-                        s.define(id, value);
+                        s.define_edge(id, value);
                     }
                     if let Some(c) = next {
                         s.next_in_chunk(c);
@@ -3886,9 +3931,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.settle(&r.displaced[&bi]);
                 }
             }
+            // Stage every register source before the first move, release or
+            // phi definition. Even a dying selector can alias a destination.
+            for &(dst, k) in &edge.loads {
+                let pass = if s.cursors.contains_key(&dst) {
+                    direct::Pass::Boxed(6)
+                } else {
+                    direct::Pass::Scalar(s.regs[&dst].ty)
+                };
+                let value = s.heap_field(selector.unwrap(), k, pass)[0];
+                copies.push((dst, value));
+            }
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
-            dead.retain(|v| !kept.contains(v));
+            dead.retain(|v| {
+                !kept.contains(v) && !s.cursors.contains_key(v) && !payloads.unused.contains(v)
+            });
             // The records of a general copy never had an owner in their Slots.
             if let Some(version::Version::General(r)) = active {
                 dead.retain(|v| !r.rows.contains_key(v));
@@ -3899,7 +3957,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // A dying niche wrapper owns exactly the payload reference.
             // Transfer it only if no other input needs this selector.
             if plan.rc_elision
-                && edge.payload == 1
+                && edge.fields == [0]
                 && transfer.acquire.is_empty()
                 && dead.contains(&edge.src[0])
                 && !edge.src[1..].contains(&edge.src[0])
@@ -3916,7 +3974,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 entries.extend(shared.map(|entry| (e.target.0, entry)));
             }
             if polled.contains(&(bi, e.target.0))
-                && edge.payload == 0
+                && edge.fields.is_empty()
                 && edge.moves == [1]
                 && transfer.acquire.is_empty()
                 && dead.iter().all(|&v| v == edge.src[0])
@@ -3941,17 +3999,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 b.ins().jump(done, &[]);
                 b.switch_to_block(slow);
                 joined = Some(done);
-            } else if edge.payload == 0 && transfer.acquire.is_empty() {
+            } else if edge.fields.is_empty() && transfer.acquire.is_empty() {
                 let immediate = |v: &ValueId| plan.values[v].mode(true) == abi::PassMode::Immediate;
                 let mut all = edge.src.iter().chain(&edge.dst).chain(&dead);
                 if (1..=MAX_COPIED).contains(&edge.src.len()) && all.all(immediate) {
                     joined = Some(s.copy_immediates(&edge.src, &edge.dst));
                 }
             }
+            edge.encode_fields()?;
             s.transfer(
                 &edge.src,
                 &edge.dst,
-                edge.payload,
+                edge.fields.len(),
                 &dead,
                 &edge.moves,
                 &transfer.acquire,
@@ -3961,11 +4020,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.switch_to_block(done);
             }
             s.region = map::edge_region(f, e.target.0);
-            for &id in &edge.dst[..edge.payload] {
+            for &id in &edge.dst[..edge.fields.len()] {
                 s.reload(id);
             }
             for (id, value) in copies {
-                s.define(id, value);
+                s.define_edge(id, value);
             }
             if let Some(c) = next {
                 s.next_in_chunk(c);

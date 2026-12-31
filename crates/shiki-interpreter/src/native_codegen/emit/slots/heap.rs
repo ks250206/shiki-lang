@@ -509,7 +509,12 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn heap_load(&mut self, id: ValueId, off: i32) -> Option<Value> {
-        let (pass, vars) = self.heap.as_ref()?.vars.get(&id)?;
+        let (pass, vars) = if let Some(var) = self.cursors.get(&id) {
+            (&Pass::Boxed(6), std::slice::from_ref(var))
+        } else {
+            let (pass, vars) = self.heap.as_ref()?.vars.get(&id)?;
+            (pass, vars.as_slice())
+        };
         let b = &mut self.body.b;
         let owner = b.use_var(vars[0]);
         Some(match (pass, off) {
@@ -840,6 +845,7 @@ impl<M: Module> Slots<'_, '_, M> {
         e: &Edge,
         selector: Option<ValueId>,
         t: &abi::Transfer,
+        unused: &BTreeSet<ValueId>,
     ) {
         let params = &f.blocks[e.target.0].params;
         let payload = params.len() - e.args.len();
@@ -850,6 +856,9 @@ impl<M: Module> Slots<'_, '_, M> {
             let mut retain = true;
             let mut literal = false;
             let values = if j < payload {
+                if unused.contains(&d.id) {
+                    continue;
+                }
                 let src = selector.unwrap();
                 if let Some(&pair) = self.pairs.get(&src) {
                     vec![self.payload(d.id, pair)]
