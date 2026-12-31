@@ -1,0 +1,522 @@
+// ADR 0479. BigInt of the WASI targets, in place of the section of the same
+// name in exact.shiki. The guest does the linear work itself: a call of the
+// provider copies every operand to its memory and the result back.
+//
+// `compiler_host.rs` repeats a line with `#` for the 16 words of a record,
+// with #n for the next word and #d for the same word from the top.
+
+// 16 words of a magnitude, low first. A field of a record needs no bounds
+// check, and a new record is not filled with zeros first.
+struct Limbs {
+  w#: Int,
+}
+
+// `words` is empty for a value of the Int range, which `value` holds. A
+// larger one has its sign in `value`, 1 or -1, and no zero record at the
+// top. So equal values have equal fields.
+// All field names ascend. Then a key is compared by one `value.cmp`, which the
+// emitter orders like the bytes that Native stores.
+pub struct BigInt {
+  value: Int,
+  words: Array[Limbs],
+}
+
+// Up to this length no sum or product with an Int reaches the size limit.
+const SAFE: Int = 3398
+const LOW: Int = 4294967295
+const MIN: Int = -9223372036854775807 - 1
+
+// The compiler replaces these leaves by one instruction each. The pointers
+// belong to the memory of the provider.
+fn limb_below(a: Int, b: Int) -> Int { if (a ^ MIN) < (b ^ MIN) { 1 } else { 0 } }
+fn limb_high(a: Int) -> Int { (a >> 32) & LOW }
+fn limb_room(records: Int) { () }
+fn limb_alloc(size: Int) -> Int { 0 }
+fn limb_byte(at: Int) -> Int { 0 }
+fn limb_word(at: Int) -> Int { 0 }
+fn limb_set_byte(at: Int, x: Int) { () }
+fn limb_set_word(at: Int, x: Int) { () }
+fn limb_exchange(at: Int, size: Int) -> Int { 0 }
+fn limb_release(reply: Int) { () }
+fn limb_take(reply: Int) -> Bytes { Bytes.from_utf8("") }
+
+fn small(value: Int) -> BigInt { BigInt { value, words: [] } }
+
+// ---- Magnitudes ------------------------------------------------------------
+
+fn low(n: Int) -> Limbs {
+  let v0 = n
+  let v#n = 0
+  Limbs {
+    w#: v#,
+  }
+}
+
+fn magnitude(x: BigInt) -> Array[Limbs] {
+  if !x.words.is_empty() { return x.words }
+  if x.value == 0 { [] } else { [low(if x.value < 0 { 0.wrapping_sub(x.value) } else { x.value })] }
+}
+
+fn negative(x: BigInt) -> Bool { x.value < 0 }
+
+fn word(x: Limbs, i: Int) -> Int {
+  match i {
+    # => x.w#,
+    _ => 0,
+  }
+}
+
+fn word_at(a: Array[Limbs], i: Int) -> Int {
+  if i / 16 < a.len() { word(a[i / 16], i % 16) } else { 0 }
+}
+
+// The number of words up to the last one that is not zero.
+fn used(x: Limbs) -> Int {
+  let mut n = 0
+  if x.w# != 0 { n = #n }
+  n
+}
+
+// Every magnitude below has no zero record at the top, unless noted.
+fn trimmed(a: Array[Limbs]) -> Array[Limbs] {
+  let mut n = a.len()
+  while n > 0 && used(a[n - 1]) == 0 { n -= 1 }
+  if n == a.len() { a } else { a.slice(0, n).unwrap() }
+}
+
+fn words(a: Array[Limbs]) -> Int {
+  let n = a.len()
+  if n == 0 { 0 } else { n * 16 - 16 + used(a[n - 1]) }
+}
+
+fn bit_length(a: Array[Limbs]) -> Int {
+  let n = words(a)
+  if n == 0 { 0 } else { n * 64 - word_at(a, n - 1).leading_zeros() }
+}
+
+// The canonical value of a magnitude, which can have zero records at the top.
+fn signed(minus: Bool, a: Array[Limbs]) -> BigInt {
+  let limbs = trimmed(a)
+  if limbs.is_empty() { return small(0) }
+  if limbs.len() == 1 && used(limbs[0]) == 1 {
+    let first = limbs[0].w0
+    if first >= 0 { return small(if minus { -first } else { first }) }
+    if minus && first == MIN { return small(MIN) }
+  }
+  BigInt { value: if minus { -1 } else { 1 }, words: limbs }
+}
+
+fn compare_magnitudes(a: Array[Limbs], b: Array[Limbs]) -> Int {
+  if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+  let mut i = a.len() * 16
+  while i > 0 {
+    i -= 1
+    let x = word_at(a, i)
+    let y = word_at(b, i)
+    if x != y { return if limb_below(x, y) == 1 { -1 } else { 1 } }
+  }
+  0
+}
+
+// x + y + carry and the next carry, one word after the other.
+fn add_chain(x: Limbs, y: Limbs, carry: Int) -> (Limbs, Int) {
+  let c0 = carry
+  let s# = x.w#.wrapping_add(y.w#); let r# = s#.wrapping_add(c#); let c#n = limb_below(s#, x.w#) | limb_below(r#, s#)
+  let sum = Limbs {
+    w#: r#,
+  }
+  (sum, c16)
+}
+
+// x - y - borrow and the next borrow.
+fn sub_chain(x: Limbs, y: Limbs, borrow: Int) -> (Limbs, Int) {
+  let c0 = borrow
+  let s# = x.w#.wrapping_sub(y.w#); let r# = s#.wrapping_sub(c#); let c#n = limb_below(x.w#, y.w#) | limb_below(s#, c#)
+  let rest = Limbs {
+    w#: r#,
+  }
+  (rest, c16)
+}
+
+// A carry into a word is known from the word below alone, unless it passes
+// through a word of ones. The words are independent until then, and one test
+// finds the rare record that needs the chain.
+fn add_magnitudes(x: Array[Limbs], y: Array[Limbs]) -> Array[Limbs] {
+  let (a, b) = if x.len() < y.len() { (y, x) } else { (x, y) }
+  limb_room(a.len())
+  let mut out = a
+  let mut carry = 0
+  for i in 0..<b.len() {
+    let x = a[i]
+    let y = b[i]
+    let c0 = carry
+    let mut chain = 0
+    let s# = x.w#.wrapping_add(y.w#); let c#n = limb_below(s#, x.w#); let r# = s#.wrapping_add(c#); chain = chain | (s# & (r# ^ -1))
+    if chain < 0 {
+      let (sum, next) = add_chain(x, y, carry)
+      out[i] = sum
+      carry = next
+    } else {
+      out[i] = Limbs {
+        w#: r#,
+      }
+      carry = c16
+    }
+  }
+  let mut i = b.len()
+  while carry != 0 {
+    if i == a.len() { return out.push(low(1)) }
+    let (sum, next) = add_chain(a[i], low(0), carry)
+    out[i] = sum
+    carry = next
+    i += 1
+  }
+  out
+}
+
+// Requires a >= b. The result can have zero records at the top.
+fn sub_magnitudes(a: Array[Limbs], b: Array[Limbs]) -> Array[Limbs] {
+  limb_room(a.len())
+  let mut out = a
+  let mut borrow = 0
+  for i in 0..<b.len() {
+    let x = a[i]
+    let y = b[i]
+    let c0 = borrow
+    let mut chain = 0
+    let s# = x.w#.wrapping_sub(y.w#); let c#n = limb_below(x.w#, y.w#); let r# = s#.wrapping_sub(c#); chain = chain | (r# & (s# ^ -1))
+    if chain < 0 {
+      let (rest, next) = sub_chain(x, y, borrow)
+      out[i] = rest
+      borrow = next
+    } else {
+      out[i] = Limbs {
+        w#: r#,
+      }
+      borrow = c16
+    }
+  }
+  let mut i = b.len()
+  while borrow != 0 {
+    let (rest, next) = sub_chain(a[i], low(0), borrow)
+    out[i] = rest
+    borrow = next
+    i += 1
+  }
+  out
+}
+
+// a * n for 0 < n < 2^32. The high half of each product is the carry.
+fn scale(a: Array[Limbs], n: Int) -> Array[Limbs] {
+  limb_room(a.len())
+  let mut out = a
+  let mut carry = 0
+  for i in 0..<a.len() {
+    let x = a[i]
+    let c0 = carry
+    let mut chain = 0
+    let p# = (x.w# & LOW).wrapping_mul(n); let t# = limb_high(x.w#).wrapping_mul(n).wrapping_add(limb_high(p#)); let s# = (t# << 32) | (p# & LOW); let c#n = limb_high(t#); let r# = s#.wrapping_add(c#); chain = chain | (s# & (r# ^ -1))
+    if chain < 0 {
+      let product = Limbs {
+        w#: s#,
+      }
+      let carries = Limbs {
+        w#: c#,
+      }
+      let (sum, next) = add_chain(product, carries, 0)
+      out[i] = sum
+      carry = c16 + next
+    } else {
+      out[i] = Limbs {
+        w#: r#,
+      }
+      carry = c16
+    }
+  }
+  if carry != 0 { out = out.push(low(carry)) }
+  out
+}
+
+// a * 2^32
+fn shifted(a: Array[Limbs]) -> Array[Limbs] {
+  let mut out = a
+  let mut carry = 0
+  for i in 0..<a.len() {
+    let x = a[i]
+    let c0 = carry
+    let r# = (x.w# << 32) | c#; let c#n = limb_high(x.w#)
+    out[i] = Limbs {
+      w#: r#,
+    }
+    carry = c16
+  }
+  if carry != 0 { out = out.push(low(carry)) }
+  out
+}
+
+fn multiply(a: Array[Limbs], n: Int) -> Array[Limbs] {
+  if limb_high(n) == 0 { return scale(a, n) }
+  let high = shifted(scale(a, limb_high(n)))
+  if n & LOW == 0 { high } else { add_magnitudes(high, scale(a, n & LOW)) }
+}
+
+// The quotient and the remainder of a / d for 0 < d < 2^31.
+fn divide(a: Array[Limbs], d: Int) -> (Array[Limbs], Int) {
+  limb_room(a.len())
+  let mut out = a
+  let mut rest = 0
+  let mut i = a.len()
+  while i > 0 {
+    i -= 1
+    let x = a[i]
+    let t0 = rest
+    let h# = (t# << 32) | limb_high(x.w#d); let q# = h# / d; let l# = (h#.wrapping_sub(q#.wrapping_mul(d)) << 32) | (x.w#d & LOW); let k# = l# / d; let t#n = l#.wrapping_sub(k#.wrapping_mul(d))
+    out[i] = Limbs {
+      w#d: (q# << 32) | k#,
+    }
+    rest = t16
+  }
+  (out, rest)
+}
+
+// `count` bits of a from bit `from`, count < 63.
+fn window(a: Array[Limbs], from: Int, count: Int) -> Int {
+  let at = from / 64
+  let by = from % 64
+  let pair = if by == 0 { word_at(a, at) } else { ((word_at(a, at) >> by) & ((1 << (64 - by)).wrapping_sub(1))) | (word_at(a, at + 1) << (64 - by)) }
+  pair & ((1 << count) - 1)
+}
+
+// A quotient of at most 30 bits, or -1. The leading 32 bits of b into the
+// matching bits of a give the quotient or a little more. The bits left out
+// are below one unit, so a remainder of `q` units leaves no doubt.
+fn short_quotient(a: Array[Limbs], b: Array[Limbs]) -> Int {
+  let bits = bit_length(b)
+  if bits < 32 || bit_length(a) > bits + 29 { return -1 }
+  let top = window(a, bits - 32, 62)
+  let divisor = window(b, bits - 32, 32)
+  let mut q = top / divisor
+  if top % divisor >= q { return q }
+  let mut product = scale(b, q)
+  while compare_magnitudes(product, a) > 0 {
+    q -= 1
+    product = trimmed(sub_magnitudes(product, b))
+  }
+  q
+}
+
+fn sum(a: BigInt, b: BigInt, flip: Bool) -> BigInt {
+  let x = magnitude(a)
+  let y = magnitude(b)
+  let minus = negative(b) != flip
+  if negative(a) == minus || y.is_empty() { return signed(negative(a), add_magnitudes(x, y)) }
+  if compare_magnitudes(x, y) >= 0 { signed(negative(a), sub_magnitudes(x, y)) } else { signed(minus, sub_magnitudes(y, x)) }
+}
+
+fn safe(a: BigInt, b: BigInt) -> Bool { a.words.len() <= SAFE && b.words.len() <= SAFE }
+
+// ---- Provider --------------------------------------------------------------
+
+// The packed form of exact.shiki: decimal text within the Int range, else a
+// sign byte and little-endian words.
+fn write_text(at: Int, text: Bytes) -> Int {
+  let size = text.len()
+  for i in 0..<4 { limb_set_byte(at + i, (size >> (8 * i)) & 255) }
+  for i in 0..<size { limb_set_byte(at + 4 + i, text.at(i)) }
+  at + 4 + size
+}
+
+fn write_number(at: Int, x: BigInt) -> Int {
+  if x.words.is_empty() { return write_text(at, Bytes.from_utf8(x.value.to_string())) }
+  let count = words(x.words)
+  let size = 1 + 8 * count
+  for i in 0..<4 { limb_set_byte(at + i, (size >> (8 * i)) & 255) }
+  limb_set_byte(at + 4, if x.value < 0 { 1 } else { 0 })
+  for i in 0..<count / 16 {
+    let limbs = x.words[i]
+    let to = at + 5 + 128 * i
+    limb_set_word(to + 8 * #, limbs.w#)
+  }
+  for i in count / 16 * 16..<count { limb_set_word(at + 5 + 8 * i, word_at(x.words, i)) }
+  at + 4 + size
+}
+
+fn send(fields: Array[String], numbers: Array[BigInt]) -> Int {
+  let texts = fields.iter().map(fn(field) { Bytes.from_utf8(field) }).collect()
+  let mut size = 0
+  for text in texts { size += 4 + text.len() }
+  for x in numbers { size += 4 + (if x.words.is_empty() { x.value.to_string().byte_len() } else { 1 + 8 * words(x.words) }) }
+  let start = limb_alloc(size)
+  let mut at = start
+  for text in texts { at = write_text(at, text) }
+  for x in numbers { at = write_number(at, x) }
+  limb_exchange(start, size)
+}
+
+fn read_text(reply: Int) -> Result[String, String] {
+  let bytes = limb_take(reply)
+  if bytes.is_empty() || bytes.at(0) != 0 { return Err("") }
+  Ok(octets.packet_text(bytes.slice(1, bytes.len()).unwrap()))
+}
+
+fn read_number(reply: Int) -> Option[BigInt] {
+  let data = limb_word(reply) & LOW
+  let size = limb_high(limb_word(reply))
+  if limb_high(limb_word(reply + 8)) != 0 || size == 0 {
+    limb_release(reply)
+    return None
+  }
+  let first = limb_byte(data)
+  let result = if first > 1 {
+    let mut value = 0
+    for i in (if first == 45 { 1 } else { 0 })..<size { value = value.wrapping_mul(10).wrapping_sub(limb_byte(data + i) - 48) }
+    small(if first == 45 { value } else { -value })
+  } else {
+    let count = (size - 1) / 8
+    let mut limbs: Array[Limbs] = []
+    for i in 0..<(count + 15) / 16 {
+      let from = data + 1 + 128 * i
+      let left = count - 16 * i
+      let r# = if # < left { limb_word(from + 8 * #) } else { 0 }
+      limbs = limbs.push(Limbs {
+        w#: r#,
+      })
+    }
+    BigInt { value: if first == 1 { -1 } else { 1 }, words: limbs }
+  }
+  limb_release(reply)
+  Some(result)
+}
+
+fn refusal(fields: Array[String], numbers: Array[BigInt]) -> String {
+  read_text(send(["exact", "error"].concat(fields), numbers)).unwrap_or("exact." + fields[0] + " failed")
+}
+
+fn provided(op: String, numbers: Array[BigInt]) -> Result[BigInt, String] {
+  match read_number(send(["exact", op, "bigint-le"], numbers)) {
+    Some(x) => Ok(x),
+    None => Err(refusal([op, "bigint-le"], numbers)),
+  }
+}
+
+// ---- BigInt ----------------------------------------------------------------
+
+pub fn bigint(text: String) -> Result[BigInt, String] {
+  match read_number(send(["exact", "parse", "bigint-le", text], [])) {
+    Some(x) => Ok(x),
+    None => Err(refusal(["parse", "bigint-le", text], [])),
+  }
+}
+
+pub fn bigint_from_int(n: Int) -> BigInt { small(n) }
+
+impl BigInt {
+  pub fn format(self: Self) -> String {
+    if self.words.is_empty() { return self.value.to_string() }
+    read_text(send(["exact", "format", "bigint-le"], [self])).unwrap()
+  }
+
+  pub fn to_string(self: Self) -> String {
+    self.format()
+  }
+
+  pub fn compare(self: Self, other: Self) -> Result[Int, String] {
+    if self.words.is_empty() && other.words.is_empty() {
+      return Ok(if self.value < other.value { -1 } else if self.value > other.value { 1 } else { 0 })
+    }
+    if negative(self) != negative(other) { return Ok(if negative(self) { -1 } else { 1 }) }
+    let order = compare_magnitudes(magnitude(self), magnitude(other))
+    Ok(if negative(self) { -order } else { order })
+  }
+
+  pub fn add(self: Self, other: Self) -> Result[Self, String] {
+    if self.words.is_empty() && other.words.is_empty() {
+      if let Some(n) = self.value.checked_add(other.value) { return Ok(small(n)) }
+    }
+    if safe(self, other) { Ok(sum(self, other, false)) } else { provided("add", [self, other]) }
+  }
+
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] {
+    if self.words.is_empty() && other.words.is_empty() {
+      if let Some(n) = self.value.checked_sub(other.value) { return Ok(small(n)) }
+    }
+    if safe(self, other) { Ok(sum(self, other, true)) } else { provided("sub", [self, other]) }
+  }
+
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    if self.words.is_empty() && other.words.is_empty() {
+      if let Some(n) = self.value.checked_mul(other.value) { return Ok(small(n)) }
+    }
+    let (a, n) = if other.words.is_empty() { (self, other.value) } else { (other, self.value) }
+    if !self.words.is_empty() && !other.words.is_empty() || a.words.len() > SAFE { return provided("mul", [self, other]) }
+    if n == 0 { return Ok(small(0)) }
+    Ok(signed(negative(a) != (n < 0), multiply(magnitude(a), if n < 0 { 0.wrapping_sub(n) } else { n })))
+  }
+
+  pub fn div(self: Self, other: Self) -> Result[Self, String] {
+    let d = other.value
+    if other.words.is_empty() {
+      if self.words.is_empty() && d != 0 && d != -1 { return Ok(small(self.value / d)) }
+      if d != 0 && d > -2147483648 && d < 2147483648 {
+        return Ok(signed(negative(self) != (d < 0), divide(magnitude(self), d.abs()).0))
+      }
+    }
+    let q = if d == 0 { -1 } else { short_quotient(magnitude(self), magnitude(other)) }
+    if q < 0 { return provided("div", [self, other]) }
+    Ok(small(if negative(self) != negative(other) { -q } else { q }))
+  }
+
+  pub fn rem(self: Self, other: Self) -> Result[Self, String] {
+    let d = other.value
+    if other.words.is_empty() {
+      if self.words.is_empty() && d != 0 && d != -1 { return Ok(small(self.value % d)) }
+      if d != 0 && d > -2147483648 && d < 2147483648 {
+        let rest = divide(magnitude(self), d.abs()).1
+        return Ok(small(if negative(self) { -rest } else { rest }))
+      }
+    }
+    let a = magnitude(self)
+    let b = magnitude(other)
+    let q = if d == 0 { -1 } else { short_quotient(a, b) }
+    if q < 0 { return provided("rem", [self, other]) }
+    Ok(if q == 0 { self } else { signed(negative(self), sub_magnitudes(a, scale(b, q))) })
+  }
+
+  pub fn to_int(self: Self) -> Option[Int] {
+    if self.words.is_empty() { Some(self.value) } else { None }
+  }
+
+  pub fn to_rational(self: Self) -> Rational {
+    Rational { canonical: self.format() }
+  }
+
+  pub fn to_decimal(self: Self) -> Decimal {
+    Decimal { canonical: self.format() }
+  }
+
+  // The limit of a negative number is one digit lower.
+  fn neg(self: Self) -> Result[Self, String] {
+    if self.words.len() > SAFE { return provided("neg", [self]) }
+    Ok(signed(!negative(self), magnitude(self)))
+  }
+
+  pub fn abs(self: Self) -> Self {
+    if negative(self) { signed(false, magnitude(self)) } else { self }
+  }
+
+  // A negative exponent, or a result over the 1 MiB cap, is an Err
+  // before any multiplication runs. 0.pow(0) is 1.
+  pub fn pow(self: Self, exponent: Int) -> Result[Self, String] {
+    provided("pow", [self, small(exponent)])
+  }
+
+  // Non-negative; gcd(0, 0) is 0.
+  pub fn gcd(self: Self, other: Self) -> Result[Self, String] {
+    provided("gcd", [self, other])
+  }
+
+  // floor(sqrt(self)); Err for a negative value.
+  pub fn isqrt(self: Self) -> Result[Self, String] {
+    provided("isqrt", [self])
+  }
+}

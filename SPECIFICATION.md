@@ -1159,6 +1159,10 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0473](specification/0473-blocked-dense-kernels-and-accuracy.md) | 行列積・分解・多次元 FFT のブロック化、極端な値の統計の精度、非同期メソッドのレシーバー |
 | [ADR 0474](specification/0474-library-sql-policy.md) | ライブラリの SQL の配布（`[statements]`）、ポリシーの `statements_from`、`shiki policy bundle`、`main` から届く範囲の照合 |
 | [ADR 0475](specification/0475-non-finite-arrays-and-float-order.md) | `std.numpy` の NaN・無限大の伝播、浮動小数点の `cmp`、`to_exponential` と `repeat` の上限 |
+| [ADR 0477](specification/0477-wasm-map-tree-and-hash-table.md) | Wasm の `Map` を、16 件からハッシュ表で表す |
+| [ADR 0478](specification/0478-wasm-call-depth-and-heap-growth.md) | Wasm の呼び出しの深さ、小さな関数の展開、ヒープの伸長 |
+| [ADR 0479](specification/0479-wasi-bigint-guest-words.md) | WASI の `BigInt` の語をゲストに置き、和差と 1 語の積商を provider なしで計算する |
+| [ADR 0480](specification/0480-native-packed-map-rows-and-small-prelude-calls.md) | Native の `Map` の行と短いキーの詰め込み、prelude の小さな関数の展開 |
 
 ## 15. 保留事項
 

@@ -22,6 +22,8 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - Native で、`std.numpy` の軸方向の集計と `np.map` が 16〜30 倍速くなります。
 - クロージャを累計 65,536 個作ると止まる制限を、Wasm-GC、WASI、インタープリタの Core VM からなくします。
 - `linalg.det` などの特異判定が、行や列の単位の違いに影響されなくなります。
+- 文字列をキーとする `Map` の更新が、Native で 4 倍、WASI と WasmGC で 4〜15 倍速くなります（[ADR 0477](https://github.com/ks250206/shiki-lang/blob/main/specification/0477-wasm-map-tree-and-hash-table.md)、[ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-native-packed-map-rows-and-small-prelude-calls.md)）。
+- WASI の `std.exact.BigInt` が、和差と 1 語の積商を provider なしで計算します（[ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-wasi-bigint-guest-words.md)）。
 
 ### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 

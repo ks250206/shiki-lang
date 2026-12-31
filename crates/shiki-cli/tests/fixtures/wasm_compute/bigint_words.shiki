@@ -1,0 +1,80 @@
+module main
+
+// ADR 0479. On WASI the words of a BigInt are in the guest. Random operands of
+// every length around a word, and the limits of the size.
+import std.exact
+
+@derive(Eq)
+struct Pair { name: String, n: exact.BigInt }
+
+struct Rng { s: Int }
+fn next(r: Rng) -> Rng { let a = r.s ^ (r.s << 13); let b = a ^ ((a >> 7) & 144115188075855871); Rng { s: b ^ (b << 17) } }
+fn pick(r: Rng, n: Int) -> Int { ((r.s >> 20) & 1073741823) % n }
+
+fn big(text: String) -> exact.BigInt { exact.bigint(text).unwrap() }
+fn two(e: Int) -> exact.BigInt { exact.bigint_from_int(2).pow(e).unwrap() }
+
+// A value whose words are mostly zero, ones or random.
+fn value(r0: Rng) -> (exact.BigInt, Rng) {
+  let mut r = next(r0)
+  let kind = pick(r, 8)
+  r = next(r)
+  let small = match kind {
+    0 => Some(pick(r, 5) - 2),
+    1 => Some(9223372036854775807 - pick(r, 3)),
+    2 => Some(-9223372036854775807 - 1 + pick(r, 3)),
+    3 => Some(r.s >> pick(next(r), 63)),
+    _ => None,
+  }
+  if let Some(n) = small { return (exact.bigint_from_int(n), next(r)) }
+  let mut x = exact.bigint_from_int(0)
+  let words = 1 + pick(r, if kind < 6 { 5 } else { 40 })
+  let base = two(64)
+  for _ in 0..<words {
+    r = next(r)
+    let w = match pick(r, 4) { 0 => 0, 1 => -1, _ => next(r).s }
+    r = next(next(r))
+    let n = exact.bigint_from_int(w)
+    x = x.mul(base).unwrap().add(if w < 0 { n.add(base).unwrap() } else { n }).unwrap()
+  }
+  if pick(r, 3) == 0 { x = exact.bigint_from_int(0).sub(x).unwrap() }
+  if pick(next(r), 4) == 0 { x = x.add(exact.bigint_from_int(pick(r, 3) - 1)).unwrap() }
+  (x, next(r))
+}
+
+fn show(r: Result[exact.BigInt, String]) -> String { match r { Ok(x) => x.to_string(), Err(e) => "error " + e } }
+
+fn main() effects { Console } {
+  let mut r = Rng { s: 88172645463325252 }
+  for _ in 0..<600 {
+    let (a, r1) = value(r)
+    let (b0, r2) = value(r1)
+    r = next(r2)
+    // Often a divisor of nearly the same size, or a small one.
+    let b = match pick(r, 6) {
+      0 => a,
+      1 => a.add(exact.bigint_from_int(1)).unwrap(),
+      2 => a.div(exact.bigint_from_int(1 + pick(next(r), 1000))).unwrap(),
+      3 => exact.bigint_from_int(1 + pick(next(r), 1000000000)),
+      _ => b0,
+    }
+    let sum = show(a.add(b))
+    let rest = show(a.sub(b))
+    let product = show(a.mul(b))
+    let quotient = show(a.div(b))
+    let remainder = show(a.rem(b))
+    let order = a.compare(b).unwrap()
+    let line = [a.to_string(), b.to_string(), sum, rest, product, quotient, remainder, order.to_string(), (a == b).to_string(), (a < b).to_string(), (-a).to_string(), a.abs().to_string(), match a.to_int() { Some(n) => n.to_string(), None => "none" }, Pair { name: "p", n: a }.to_string(), (Pair { name: "p", n: a.add(b).unwrap().sub(b).unwrap() } == Pair { name: "p", n: a }).to_string()].join(" ")
+    println(line)
+  }
+  println(show(big("10").pow(1048575)).byte_len().to_string())
+  let top = big("10").pow(1048575).unwrap()
+  println(show(top.mul(big("10"))))
+  println(show(top.add(top)).byte_len().to_string())
+  println(show(top.mul(big("9")).unwrap().add(top)))
+  println(show(exact.bigint_from_int(0).sub(top)).byte_len().to_string())
+  println(show(big("7").div(big("0"))) + " " + show(big("70000000000000000000000").rem(big("0"))) + " " + show(top.div(big("0"))))
+  println(show(exact.bigint("12x")) + " " + show(exact.bigint("")) + " " + show(exact.bigint("-0")) + " " + show(exact.bigint("+5")) + " " + show(exact.bigint("0009")))
+  println(show(big("-5").isqrt()) + " " + show(big("5").pow(-1)) + " " + show(two(200).gcd(two(77))) + " " + show(two(201).isqrt()))
+  println([big("1"), two(64), big("-18446744073709551617")].to_string())
+}

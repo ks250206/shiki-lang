@@ -294,6 +294,28 @@ function bigintImports(bridge) {
     negativeLimit ??= -(positiveLimit / 10n);
     return x >= positiveLimit || x <= negativeLimit ? error(EXACT_OVER) : x;
   }
+  // V8 normalizes and copies both operands of a division, even for a
+  // quotient of one digit. The leading bits of a long divisor give such a
+  // quotient, and one product checks it (ADR 0479). Null: divide as usual.
+  // `cut` keeps 65 to 192 bits of the last long divisor.
+  let cut = 0n;
+  function short(x, y) {
+    const a = x < 0n ? -x : x, b = y < 0n ? -y : y;
+    if (b >> 1024n === 0n) return null;
+    let top = b >> cut;
+    if (top >> 64n === 0n || top >> 192n !== 0n) {
+      cut = BigInt(4 * b.toString(16).length - 128);
+      top = b >> cut;
+    }
+    const high = a >> cut;
+    if (high >> 48n >= top) return null;
+    // high / (top + 1) <= a / b < (high + 1) / top. The two ends differ
+    // by less than one here, so at most one step is missing.
+    let quotient = high / (top + 1n);
+    let rest = a - quotient * b;
+    if (rest >= b) { quotient += 1n; rest -= b; }
+    return [x < 0n !== y < 0n ? -quotient : quotient, x < 0n ? -rest : rest];
+  }
   return {
     "bigint.parse": () => checked(() => compute().exactInteger(bridge.capture())),
     "bigint.print": x => bridge.printInteger(String(x)),
@@ -306,8 +328,8 @@ function bigintImports(bridge) {
     "bigint.add": (x, y) => bounded(x + y),
     "bigint.sub": (x, y) => bounded(x - y),
     "bigint.mul": (x, y) => bounded(x * y),
-    "bigint.div": (x, y) => y === 0n ? error("division by zero") : bounded(x / y),
-    "bigint.rem": (x, y) => y === 0n ? error("division by zero") : x % y,
+    "bigint.div": (x, y) => y === 0n ? error("division by zero") : bounded(short(x, y)?.[0] ?? x / y),
+    "bigint.rem": (x, y) => y === 0n ? error("division by zero") : short(x, y)?.[1] ?? x % y,
     "bigint.neg": x => bounded(-x),
     "bigint.abs": x => x < 0n ? -x : x,
     "bigint.pow": (x, e) => checked(() => bounded(compute().exactPower(x, e))),

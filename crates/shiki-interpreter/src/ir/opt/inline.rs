@@ -325,27 +325,28 @@ pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<u
 // Other functions of the standard library expand like those of a program.
 fn reserved(p: &Program<Function>, f: &Function) -> bool {
     let name = &f.signature.item.name;
-    // Expand only the prelude's small matches. Keep the caller's WgOr
-    // failure handling (including its diagnostic span) intact.
-    let unwrap = matches!(
-        f.prelude_item(),
-        Some((
-            _,
-            "option_unwrap"
-                | "result_unwrap"
-                | "result_unwrap_err"
-                | "option_unwrap_or"
-                | "result_unwrap_or"
-                | "option_unwrap_or_else"
-                | "result_unwrap_or_else"
-                | "option_unwrap_or_default"
-                | "result_unwrap_or_default"
-        ))
-    );
+    // Expand only the prelude's small accessors and conversions (issue #1140).
+    // The size limits below still apply. Keep the caller's WgOr failure
+    // handling (including its diagnostic span) intact.
+    let small = f.prelude_item().is_some_and(|(_, name)| {
+        ["option_", "result_", "int_", "f64_", "char_"]
+            .iter()
+            .any(|kind| name.starts_with(kind))
+            || matches!(
+                name,
+                "checked"
+                    | "array_slice"
+                    | "array_get"
+                    | "array_first"
+                    | "array_last"
+                    | "array_is_empty"
+                    | "string_is_empty"
+            )
+    });
     f.blocks.is_empty()
         || f.lifted == Some(LiftedKind::FunctionItem)
         || f.signature.params.iter().any(|p| p.local)
-        || (!unwrap
+        || (!small
             && !control(f)
             && (name.starts_with("<prelude>::")
                 || name.starts_with("std::")

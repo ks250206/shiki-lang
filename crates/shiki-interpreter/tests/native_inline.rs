@@ -649,7 +649,8 @@ fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Fu
     p
 }
 
-/// ADR 0471: a name keeps its calls only if the code generator reads it.
+/// ADR 0471: a name keeps its calls only if the code generator reads it. The
+/// prelude keeps them all, except for the small functions of ADR 0480.
 #[test]
 fn standard_library_functions_expand_unless_their_name_selects_a_lowering() {
     let src = "fn checked(x: Int) -> Result[Int, String] {
@@ -666,7 +667,8 @@ fn main() effects { Console } { println(total(4)) }
         ("std.numpy::checked", 0),
         ("std.bench::black_box", 1),
         ("std.ffi::checked", 1),
-        ("<prelude>::checked", 1),
+        ("<prelude>::other", 1),
+        ("<prelude>::checked", 0), // One of the small functions of ADR 0480.
     ] {
         let p = renamed(src, |f| match f {
             "checked" => Some(name.into()),

@@ -613,7 +613,7 @@ static void parse_views(void) {
   assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
   r[0] = (Slot){.kind = TEXT, .ptr = "-0.25more", .u.len = 5};
   assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
-  assert((uint64_t)r[1].u.payload == fmBits(-0.25));
+  assert((uint64_t)r[1].u.len == fmBits(-0.25));
   finish(f);
 }
 
@@ -689,7 +689,7 @@ static void map_failures(void) {
   memcpy(h->fields, "a\0b", 3);
   Slot view = {.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = 3};
   uint64_t hash;
-  assert(hash_key(&c, view, &hash));
+  assert(hash_key(&c, &view, &hash));
   fail_at = requests;
   assert(!upsert_view(&f, tree, 1, hash, view, v, NULL, &out) && unique(h));
   fail_at = SIZE_MAX;
@@ -738,7 +738,7 @@ static void row_key_failures(void) {
   Slot tree = {0}, out = {0}, value = {.kind = INTEGER, .word = 7};
   for (size_t i = 0; i < 2; ++i) {
     Slot key = borrow_slot(logical_field(r[4], i)), probe = {0}, got;
-    assert(get_probed(f, &tree, 0, key, 35, &probe, &got) == 1 && !got.word);
+    assert(get_probed(f, &tree, 0, &key, 35, &probe, &got) == 1 && !got.word);
     size_t live = c.alloc_count - c.free_count, refs = r[1].owner->strong;
     for (size_t n = 0;; ++n) {
       fail_at = requests + n;

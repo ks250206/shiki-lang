@@ -586,9 +586,18 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
                 )
             }))
         }
-        // Keep BigInt intermediates packed on WASI, as on native. The
+        // WASI computes with BigInt words in the guest (ADR 0479). The
         // JavaScript host on wasm-gc still expects the textual builtins.
-        "std.exact" if wasi => provider_source(key),
+        "std.exact" if wasi => {
+            static EXACT: Slot = Slot::new();
+            Some(EXACT.get_or_init(|| {
+                let source = provider_source(key).unwrap();
+                let (head, rest) = source.split_once("// Begin BigInt.").unwrap();
+                let (_, tail) = rest.split_once("// End BigInt.").unwrap();
+                let words = unrolled(include_str!("providers/exact_wasi.shiki"));
+                format!("{head}{words}{tail}")
+            }))
+        }
         "std.image" => {
             static IMAGE: Slot = Slot::new();
             Some(IMAGE.get_or_init(|| patched(key, "", &[RGB_CROP], "")))
@@ -599,6 +608,28 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
         }
         _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
     }
+}
+
+/// Repeat each line with a `#` for the 16 words of a record of BigInt. `#` is
+/// the word, `#n` the next one and `#d` the same one counted from the top. The
+/// fields have hexadecimal names, so a key compares them in their own order.
+fn unrolled(source: &str) -> String {
+    let mut out = String::new();
+    for line in source.split_inclusive('\n') {
+        if !line.contains('#') || line.trim_start().starts_with("//") {
+            out += line;
+            continue;
+        }
+        for i in 0..16 {
+            out += &line
+                .replace("w#d", &format!("w{:x}", 15 - i))
+                .replace("w#", &format!("w{i:x}"))
+                .replace("#n", &(i + 1).to_string())
+                .replace("#d", &(15 - i).to_string())
+                .replace('#', &i.to_string());
+        }
+    }
+    out
 }
 
 /// A bundled module with the wrappers that need the extended prelude.

@@ -428,7 +428,7 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertGreater(job["timeout-minutes"], 0, name)
         self.assertEqual(self.jobs["rust"]["timeout-minutes"], 60)
         self.assertEqual(self.jobs["selfhost"]["timeout-minutes"], 75)
-        self.assertEqual(self.jobs["release"]["timeout-minutes"], 45)
+        self.assertEqual(self.jobs["release"]["timeout-minutes"], 60)
 
     def test_core_job_does_not_duplicate_wasmgc(self):
         core_steps = self.jobs["core"]["steps"]

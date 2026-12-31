@@ -4,8 +4,7 @@
 // #1120: `tree_range` is in basic.shiki, which a program that names a range
 // method always links.
 fn tree_between[K, V](t: WgTree[K, V], lo: K, hi: K, last: Bool) -> Array[(K, V)] {
-  let part: WgMap[K, V] = WgMap { root: tree_range(t, lo, hi, last) }
-  map_items(part)
+  tree_all_items(tree_range(t, lo, hi, last))
 }
 
 // #1121: no search past the last separator that splits, and no copy of the

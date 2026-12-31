@@ -1,0 +1,32 @@
+// ADR 0479. A BigInt inside a key. WASI holds words where Native holds bytes,
+// and both must visit the keys in the same order.
+import std.exact
+
+@derive(Eq, Hash)
+struct K { n: exact.BigInt }
+
+fn lcg(s: Int) -> Int { (s * 1103515245 + 12345) & 2147483647 }
+
+fn main() effects { Console } {
+  let mut all: Array[exact.BigInt] = []
+  let mut s = 7
+  for i in 0..<60 {
+    s = lcg(s)
+    let small = [s, -s, s % 100, -(s % 100), s * s, s / 1000 * 10, Int.MAX, Int.MIN, 0, 1, 10, 100, -1, -10][i % 14]
+    all = all.push(exact.bigint_from_int(small))
+  }
+  for e in [63, 64, 65, 70, 128, 200, 1024, 1100, 2000] {
+    let p = exact.bigint_from_int(2).pow(e).unwrap()
+    for d in [0, 1, -1, 255, 256, 65536] {
+      let x = p.add(exact.bigint_from_int(d)).unwrap()
+      all = all.push(x).push(exact.bigint_from_int(0).sub(x).unwrap())
+    }
+  }
+  let mut map: Map[K, Int] = Map.new()
+  for (i, n) in all.iter().enumerate() { map = map.insert(K { n }, i) }
+  println(map.len())
+  for (k, v) in map.entries() { println(v.to_string() + " " + k.n.to_string().substring(0, 12).unwrap_or(k.n.to_string())) }
+  let mut hits = 0
+  for (i, n) in all.iter().enumerate() { if map.get(K { n }).unwrap_or(-1) >= i { hits += 1 } }
+  println(hits)
+}
