@@ -2146,7 +2146,7 @@ pub fn preamble(p: ir.Program) -> Module {
 @test fn moves_are_parallel() {
   let p = lower.package([("@", "enum E { A(Int, Int) }\nfn f(a: Int, b: Int, c: Int, d: Int) -> Int { a }\nfn main() { }")]).unwrap()
   let e = emitter(p, p.functions[0], false, wasm_opt.raw(), Set.new(), None, Map.new())
-  let empty = Module { code: "", positions: [], exports: [], main: None, async_main: false }
+  let empty = blank()
   let run = fn(payload: String, args: Array[String]) { copy(e, empty, ir.synthetic(), 0, payload, args).code.trim() }
   assert run("", ["r[0]", "r[1]", "r[2]", "r[3]"]) == ""
   assert run("", ["r[1]", "r[0]", "r[2]", "r[3]"]) == "{let $t;$t=r[0];r[0]=r[1];r[1]=$t;}"
