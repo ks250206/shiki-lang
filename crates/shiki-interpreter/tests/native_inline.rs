@@ -649,7 +649,7 @@ fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Fu
     p
 }
 
-/// ADR 0471 and 0472: a name keeps its calls only if the code generator reads it.
+/// ADR 0471 and 0478: a name keeps its calls only if the code generator reads it.
 #[test]
 fn standard_library_functions_expand_unless_their_name_selects_a_lowering() {
     let src = "fn checked(x: Int) -> Result[Int, String] {
