@@ -903,7 +903,12 @@ fn main() {
                 .filter(|v| reachable(&graph, v).contains(*id))
                 .map(|v| graph[v].as_str())
                 .collect::<String>();
-            cycle.matches("call ").count() == 1 && cycle.matches("store").count() == 2
+            // Only v changes. The compact row keeps x in place.
+            cycle.matches("call ").count() == 1
+                && cycle.matches("store").count() == 1
+                && cycle
+                    .lines()
+                    .any(|line| line.contains("store ") && line.ends_with("+8"))
         }),
         "{step}"
     );

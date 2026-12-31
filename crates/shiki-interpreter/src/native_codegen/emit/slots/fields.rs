@@ -222,6 +222,17 @@ pub(super) fn select(
         }
     }
     for (n, f) in p.functions.iter().enumerate() {
+        if direct(n).is_some() {
+            // A flat parameter can arrive in a box. Unpacking it would
+            // lose the storage donated to a still-boxed replacement.
+            for step in plans[n].blocks.iter().flat_map(|b| &b.steps) {
+                if let Some(slot) = step.consume
+                    && graph.shapes.get(&(n, slot)).is_some_and(|s| s.flat())
+                {
+                    graph.require((n, slot), (n, step.result));
+                }
+            }
+        }
         for b in &f.blocks {
             for i in &b.instructions {
                 let dst = (n, i.result.id);

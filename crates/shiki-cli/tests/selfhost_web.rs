@@ -5,6 +5,9 @@
 //! wasm-gc`) and through `compiler/core_js.shiki` / `compiler/wasmgc.shiki`.
 //! Check the JS source maps and compare stdout, stderr, exit status and
 //! trap reports on Node. Compare Wasm bytes where both emitters use the same lowering.
+#[path = "selfhost/wasm.rs"]
+mod selfhost_wasm;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -447,29 +450,80 @@ fn copy_compiler(dir: &Path) {
     }
 }
 
-// Supply the full prelude just as the standalone compiler does. Map[Int, Bool]
-// and Set[Int] share one WgTree specialization, even across different printers.
+// In tree_shared the two record wrappers (Map and Set) must both refer to
+// the same WgTree base type, with one recursive WgNode subtype.
+fn check_shared_tree(bytes: &[u8]) {
+    use wasmparser::{CompositeInnerType, Parser, Payload, ValType::*};
+
+    let mut roots = Vec::new();
+    let mut nodes = Vec::new();
+    for payload in Parser::new(0).parse_all(bytes) {
+        let Payload::TypeSection(section) = payload.unwrap() else {
+            continue;
+        };
+        for group in section {
+            for ty in group.unwrap().into_types() {
+                let CompositeInnerType::Struct(record) = ty.composite_type.inner else {
+                    continue;
+                };
+                let fields: Vec<_> = record
+                    .fields
+                    .iter()
+                    .map(|f| f.element_type.unpack())
+                    .collect();
+                match fields.as_slice() {
+                    // Depth followed by the single root field.
+                    [I32, Ref(root)] => roots.push(root.type_index().unwrap()),
+                    // Depth, tag, height, count, key, value and two children.
+                    [I32, I32, I64, I64, I64, I32, Ref(left), Ref(right)] => {
+                        let base = ty.supertype_idx.unwrap();
+                        assert_eq!(left.type_index(), Some(base));
+                        assert_eq!(right.type_index(), Some(base));
+                        nodes.push(base);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(nodes.len(), 1, "WgNode specializations");
+    assert_eq!(roots, [nodes[0]; 2], "Map and Set roots");
+}
+
+// Supply the full prelude just as the standalone compiler does. Stage 2
+// fuses tree operations that still have wrapper functions in Stage 0.
 #[test]
 fn persistent_tree_wasm_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    copy_compiler(dir);
-    let prelude = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+    let runner = runner(dir);
+    let runner = runner.to_str().unwrap();
+    fs::write(
+        dir.join("prelude.shiki"),
+        include_str!("../../shiki-interpreter/src/ir/prelude.shiki"),
+    )
+    .unwrap();
     for name in ["tree_shared", "tree_keys", "tree_map_values"] {
         let entry =
             Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
-        let source = fs::read_to_string(&entry).unwrap();
-        let driver = format!(
-            r#"module driver
-import wasmgc
-fn main() effects {{ Console }} {{
-  print(wasmgc.describe([("@", {source:?}), ("<prelude>", {prelude:?})]))
-}}"#
-        );
-        let path = dir.join("driver.shiki");
-        fs::write(&path, driver).unwrap();
-        let ours = shiki().arg("run").arg(path).output().unwrap();
-        assert!(ours.status.success(), "{name}: {ours:?}");
+        let compile = || {
+            let out = Command::new(selfhost_wasm::compiler())
+                .current_dir(dir)
+                .args(["emit-wasmgc", "<prelude>=prelude.shiki"])
+                .stdin(fs::File::open(&entry).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name}: {out:?}");
+            let hex = text(&out.stdout);
+            assert!(!hex.starts_with('!'), "{name}: {hex}");
+            decode_wasm(hex.trim_end())
+        };
+        let bytes = compile();
+        assert!(bytes == compile(), "{name}: nondeterministic WasmGC bytes");
+        if name == "tree_shared" {
+            check_shared_tree(&bytes);
+        }
+        fs::write(dir.join("stage2.wasm"), bytes).unwrap();
         let wasm = dir.join("out.wasm");
         let rust = rust_backend()
             .arg("build")
@@ -480,10 +534,21 @@ fn main() effects {{ Console }} {{
             .output()
             .unwrap();
         assert!(rust.status.success(), "{name}: {rust:?}");
-        assert!(
-            decode_wasm(text(&ours.stdout).trim_end()) == fs::read(wasm).unwrap(),
-            "{name}: WasmGC bytes differ"
-        );
+        let reference = run_node(dir, &[runner, "out.wasm"]);
+        let actual = run_node(dir, &[runner, "stage2.wasm"]);
+        assert!(reference.status.success(), "{name}: {reference:?}");
+        assert!(actual.status.success(), "{name}: {actual:?}");
+        assert_eq!(text(&actual.stdout), text(&reference.stdout), "{name}");
+        assert_eq!(text(&actual.stderr), text(&reference.stderr), "{name}");
+        let report = text(&actual.stderr);
+        if name == "tree_map_values" {
+            assert!(
+                report.starts_with("valid true\nTRAP ") && report.contains("SHK-R005"),
+                "{report}"
+            );
+        } else {
+            assert_eq!(report, "valid true\n", "{name}");
+        }
     }
 }
 

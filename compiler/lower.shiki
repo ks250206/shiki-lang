@@ -6473,6 +6473,15 @@ fn prelude_apply(cx: Context, initial: State, at: ir.Span, name: String, args: A
 // here with evaluated SSA operands. Match the resolved declaration, never
 // the user's spelling. Keep source types until the tree job is requested.
 fn direct_prelude(cx: Context, s: State, at: ir.Span, name: String, args: Array[types.Ty], vs: Array[Int], result: types.Ty, ty: Ty) -> Result[Option[(State, Int)], Problem] {
+  // A normal call adopts its arguments and drops unused payloads. Direct
+  // projections bypass those cleanups, even when only the tag is needed.
+  if owners.any(cx.p) && name.starts_with("<prelude>.") {
+    for arg in args {
+      if owners.holds(cx.p, mono.close(cx.p, arg, at)?) {
+        return Ok(None)
+      }
+    }
+  }
   match name {
     "<prelude>.array_is_empty" => {
       let (s, len) = cfg.emit(s, at, Ty.Int, Op.Length(vs[0]))
