@@ -20,7 +20,7 @@ impl Frame {
         let mut staged = Set::new();
         // An element which its container gives up until the write. A loan of
         // it would keep the container's reference to a field that is taken
-        // next, and the update of that field would copy (ADR 0477).
+        // next, and the update of that field would copy (ADR 0486).
         let given: Set = f
             .blocks
             .iter()

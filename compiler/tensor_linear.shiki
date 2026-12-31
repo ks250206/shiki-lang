@@ -110,7 +110,7 @@ fn guard(a: Array[F64], start: Int, end: Int, high: F64) -> F64 {
 
 // Pivoted Householder QR. Keep columns contiguous and store the permutation
 // separately. Never form the normal equations. Pivot on the independent
-// fraction of each column, which does not depend on its unit (ADR 0477).
+// fraction of each column, which does not depend on its unit (ADR 0486).
 fn solve(a: Array[F64], b: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
   let _ = magnitude(a)?
   let _ = magnitude(b)?
@@ -333,7 +333,7 @@ fn lu(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F
   let mut scales: Array[F64] = []
   let mut limits: Array[F64] = []
   // Compare each pivot with the largest entry of its original column. A
-  // column that would underflow at the common scale gets its own (ADR 0477).
+  // column that would underflow at the common scale gets its own (ADR 0486).
   for j in 0..<n {
     let mut peak = 0.0
     for i in 0..<n {

@@ -381,7 +381,7 @@ function solve({dtype, shape: [m, n], data}, rhs, span) {
     y[k] = next;
   };
   const a = columns(data), b = columns(rhs.data);
-  // Pivot on the independent fraction of each column (ADR 0477).
+  // Pivot on the independent fraction of each column (ADR 0486).
   const scales = a.map(col => guard(col, 2 ** -512));
   a.forEach((col, j) => col.forEach((x, i) => { col[i] = x * scales[j]; }));
   const full = a.map(col => norm(col, 0)), order = a.map((_, i) => i), coefficients = [];

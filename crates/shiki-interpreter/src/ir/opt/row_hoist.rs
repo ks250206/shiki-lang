@@ -1,4 +1,4 @@
-//! Taking a row of a nested array out of a loop (ADR 0477, #1157).
+//! Taking a row of a nested array out of a loop (ADR 0486, #1157).
 //!
 //! `for j in js { c[i][j] += x }` reads the row `c[i]`, updates it and writes
 //! it back once for each element. This pass writes what one would by hand:

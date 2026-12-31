@@ -1,5 +1,5 @@
 // Updates of a row inside a loop, `c[i][j] += x`. The native backends move the
-// row out of the loop (ADR 0477), which no alias, exit or index may show.
+// row out of the loop (ADR 0486), which no alias, exit or index may show.
 fn grid(n: Int, m: Int) -> Array[Array[Int]] {
   let mut g: Array[Array[Int]] = []
   for i in 0..<n {

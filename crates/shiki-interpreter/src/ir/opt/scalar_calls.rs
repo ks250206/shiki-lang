@@ -1,5 +1,5 @@
 //! Prelude functions that a native target computes with one operation
-//! (ADR 0477). A method such as `sqrt` is an operation in Core from the
+//! (ADR 0486). A method such as `sqrt` is an operation in Core from the
 //! start. These two are calls, because the other targets have no such
 //! operation, and a call would hide them from the loop optimizations.
 use crate::ir::{

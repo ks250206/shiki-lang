@@ -1,4 +1,4 @@
-//! Reads the scalar fields of a record next to its collection (ADR 0477).
+//! Reads the scalar fields of a record next to its collection (ADR 0486).
 //!
 //! `let mut q = s.items; q = q.push(f(x)); S { cap: s.cap, items: q }` keeps
 //! `s` until its last field read. The native plan can move `items` out of `s`

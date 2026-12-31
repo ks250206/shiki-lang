@@ -2843,7 +2843,7 @@ fn tensor_solve(start: Body, dtype: String, ty: ir.Ty) -> (Body, Int) {
     each(5, start_of(j), end_of(j), put_at(r, i, fmul(at(r, i), value))),
     put_at(full, j, flat([some(r), start_of(j), end_of(j), call(norm)]))])))
   let epsilon = match dtype { "F16" => 0.0009765625, "BF16" => 0.0078125, "F32" => 1.1920928955078125e-07, _ => 2.220446049250313e-16 }
-  // Pivot on the independent fraction of each column (ADR 0477). A zero
+  // Pivot on the independent fraction of each column (ADR 0486). A zero
   // column gives NaN, which is never larger.
   let search = flat([some(r), column(j, k), column(j, m), call(norm), ltee(14), at(full, pivot(j)), [0xa3], ltee(16), share, F64_GT,
     IF, j, lset(9), length, lset(12), value, lset(13), END])

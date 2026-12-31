@@ -1167,7 +1167,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0483](specification/0483-javascript-reachable-runtime-and-opaque-handles.md) | JavaScript 出力に含めるランタイムの範囲、`--minify`、不透明ハンドル `Opaque[T]` |
 | [ADR 0484](specification/0484-package-patches-and-token-fallback.md) | 最上位の `[patch]` による依存の統一、`shiki.lock` の `patched`、拒否された GitHub のトークンを外した再試行 |
 | [ADR 0485](specification/0485-array-operators-and-numpy-functions.md) | `NDArray` と `linalg.Matrix` の演算子と `a[(i, j)]`、`std.numpy` の関数の追加 |
-| [ADR 0477](specification/0477-native-fma-row-updates-and-scale-free-rank.md) | `Tensor` の列の単位に依存しないランク判定、Native の FMA と行の更新、更新時のコピーの削減と注記 |
+| [ADR 0486](specification/0486-native-fma-row-updates-and-scale-free-rank.md) | `Tensor` の列の単位に依存しないランク判定、Native の FMA と行の更新、更新時のコピーの削減と注記 |
 
 ## 15. 保留事項
 

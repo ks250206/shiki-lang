@@ -368,7 +368,7 @@ fn copy_note(note: &Copy<'_>, json: bool) {
 /// The name of the files which only Core has.
 const PRELUDE: &str = "<prelude>";
 
-/// The copies which only the native plan shows (ADR 0477): an element or a
+/// The copies which only the native plan shows (ADR 0486): an element or a
 /// field whose container is used again. Bundled modules are not reported.
 fn pinned_notes(pins: &Pinned<'_>, json: bool) {
     let path = |p: &super::pins::Place| pins.paths.get(p.file).copied();
@@ -444,7 +444,7 @@ fn notes(
         let (path, source) = &sources[note.span.file];
         let line = |s: Span| line_column(&sources[s.file].1, s.start).0;
         // The plan may have taken the shared value out of its container, or
-        // may have moved the later reads of the container up (ADR 0477).
+        // may have moved the later reads of the container up (ADR 0486).
         let number = |file: usize| pins.numbers.get(file).copied();
         let update = number(note.span.file);
         let here = |p: &super::pins::Entry| {

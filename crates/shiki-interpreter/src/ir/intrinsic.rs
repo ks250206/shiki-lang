@@ -303,7 +303,7 @@ intrinsics! {
     DenseExchange = "dense.exchange"(Octets) -> Octets, alloc;
     ExactBinary = "exact.binary"(String,Octets,Octets) -> Octets, alloc;
     AdStopGradient = "ad.stop_gradient"(F64) -> F64;
-    // x * y + z rounded once. Only the native pipeline produces it (ADR 0477).
+    // x * y + z rounded once. Only the native pipeline produces it (ADR 0486).
     F64MulAdd = "f64.mul_add"(F64, F64, F64) -> F64;
 }
 

@@ -438,7 +438,7 @@ pub fn verify_native<'p>(
 }
 
 /// [`verify_native`] for a program that the JIT compiles. It first selects
-/// operations that only native code generation has (ADR 0477).
+/// operations that only native code generation has (ADR 0486).
 pub fn verify_jit<'p>(
     program: &'p mut Program<core::Function>,
     config: &OptConfig,

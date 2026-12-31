@@ -1,4 +1,4 @@
-//! The updates which the native plan leaves with a second owner (ADR 0477).
+//! The updates which the native plan leaves with a second owner (ADR 0486).
 //!
 //! The emitter records them while it builds for `--explain`, and the notes of
 //! ADR 0105 take them after the build is published. The names of files in Core

@@ -712,7 +712,7 @@ fn partition_keeps_the_scan_checks_and_reuses_them_for_the_swap() {
     let fast = fast[0];
     // One check per scan. The three reads and two writes of the swap use an
     // index that a scan has already checked. The target check of the first
-    // assignment is the read before it (ADR 0477).
+    // assignment is the read before it (ADR 0486).
     assert_eq!(fast.matches(" uge ").count(), 2, "{fast}");
     assert_eq!(fast.matches("load.i64").count(), 5, "{fast}");
     let stores = |text: &str| text.lines().filter(|l| l.starts_with("store ")).count();

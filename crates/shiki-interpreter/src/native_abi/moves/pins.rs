@@ -1,5 +1,5 @@
 //! Collection updates that the finished plan leaves with a second owner
-//! (#1123, ADR 0477), for `shiki build --explain`.
+//! (#1123, ADR 0486), for `shiki build --explain`.
 //!
 //! The source analysis (ADR 0105) sees one function at a time and names
 //! variables. The plan also knows elements, captures, inlined calls and

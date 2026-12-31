@@ -559,7 +559,7 @@ fn main() effects { Console } {
     assert_eq!(notes[1]["code"], "SHK-B005");
     assert_eq!(notes[1]["copy"]["reason"], "used-later");
 
-    // ADR 0477. Only the native plan sees an element which is used again, and
+    // ADR 0486. Only the native plan sees an element which is used again, and
     // that a scalar field of the record does not keep the array.
     fs::write(&src, "struct Ring { cap: Int, items: Array[Int] }\nfn slow(r: Ring) -> Int { r.cap * 2 }\nfn add(s: Ring, v: Int) -> Ring {\n  let mut q = s.items\n  q = q.push(v)\n  Ring { cap: slow(s), items: q }\n}\nfn main() effects { Console } {\n  let rs = [add(Ring { cap: 1, items: [1] }, 2)]\n  let mut q = rs[0].items\n  q = q.push(3)\n  println(q.len() + rs[0].items.len())\n}").unwrap();
     let copied = success(build(&explain, "auto", true));
@@ -2393,7 +2393,7 @@ fn unified_cli() {
     }
 }
 
-/// ADR 0477. The native plan names files as the object does, without their
+/// ADR 0486. The native plan names files as the object does, without their
 /// directory, so its notes must not depend on where the build starts. The
 /// updates in the three files of `main` start at the same byte.
 #[test]

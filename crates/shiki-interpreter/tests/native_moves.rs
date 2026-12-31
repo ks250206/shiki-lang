@@ -463,7 +463,7 @@ fn main() effects {{ Console }} {{
     assert_eq!(run("a_failed_update_leaves_the_old_value", &early).1, None);
 }
 
-/// `c[i][j] += x` takes the row out of a loop which keeps `i` (ADR 0477). A
+/// `c[i][j] += x` takes the row out of a loop which keeps `i` (ADR 0486). A
 /// failure must still come at the same iteration, with the same diagnostic.
 #[test]
 fn a_row_moved_out_of_a_loop_fails_where_the_source_does() {

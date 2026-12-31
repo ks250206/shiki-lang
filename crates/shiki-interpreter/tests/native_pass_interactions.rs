@@ -342,7 +342,7 @@ fn main() {
         let step = case.clif.split("\n}").next().unwrap();
         // Four dispatch guards, four generic reads and two width checks per
         // generic write (source and destination). The target check of each
-        // assignment is the read before it (ADR 0477).
+        // assignment is the read before it (ADR 0486).
         assert_eq!(stride_loads(step), 16);
     }
 }

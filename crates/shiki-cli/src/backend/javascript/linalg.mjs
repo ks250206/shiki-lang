@@ -102,7 +102,7 @@ function linalgDeterminant(values, n) {
   return linalgValue(product);
 }
 // Partial row pivoting, P A = L U, with L stored below U. Compare each
-// pivot with the largest entry of its original column (ADR 0477). A column
+// pivot with the largest entry of its original column (ADR 0486). A column
 // that would underflow at the common scale gets its own.
 function linalgLu(values, n, scale, tol) {
   const a = values.slice(), scales = [], limits = [];

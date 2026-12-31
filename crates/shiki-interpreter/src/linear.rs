@@ -157,7 +157,7 @@ pub(super) fn solve(
     let mut cols: Vec<_> = r.chunks_exact_mut(m).collect();
     // The unit of an unknown scales its column. Pivot on the fraction of each
     // column that is independent of those already chosen, so neither the
-    // order nor the rank depends on units (ADR 0477).
+    // order nor the rank depends on units (ADR 0486).
     let mut scales = Vec::with_capacity(n);
     let mut full = Vec::with_capacity(n);
     for col in &mut cols {
@@ -440,7 +440,7 @@ fn determinant(values: &[f64], n: usize) -> f64 {
 // Partial row pivoting gives P A = L U. Keep L below U in the same
 // storage so subsequent swaps also permute the multipliers already found.
 // Compare each pivot with the largest entry of its original column, which
-// has the same unit (ADR 0477). A column that would underflow at the common
+// has the same unit (ADR 0486). A column that would underflow at the common
 // scale gets its own.
 fn eliminate(values: &[f64], n: usize, scale: f64, tol: f64) -> Result<Factors, &'static str> {
     let mut a = values.to_vec();
