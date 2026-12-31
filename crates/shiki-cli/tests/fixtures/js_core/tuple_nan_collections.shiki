@@ -1,0 +1,10 @@
+fn main() effects { Console } {
+  let nan = 0.0 / 0.0
+  println(BinaryHeap.min().push((1.5, 1)).push((nan, 2)).iter().collect())
+  println(BinaryHeap.max().push((1.5, 1)).push((nan, 2)).iter().collect())
+  println(BinaryHeap.min().push((0, (1.5, 1))).push((0, (nan, 2))).iter().collect())
+  println(BinaryHeap.max().push((0, (1.5, 1))).push((0, (nan, 2))).iter().collect())
+  let xs = [(0.5, 3), (nan, 1), (1.5, 2)]
+  println(xs.sorted_desc())
+  println([(nan, 1), (0.5, 3)].is_sorted())
+}

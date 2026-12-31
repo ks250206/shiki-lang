@@ -119,6 +119,10 @@ fn build(dir: &Path, emitter: Emitter, package: bool) {
 // Compare exit, output and diagnostic (including the authored byte span)
 // on all available paths.
 fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>) {
+    parity_on(name, stdout, trap, &[Rust, Stage2, Embedded]);
+}
+
+fn parity_on(name: &str, stdout: &str, trap: Option<(&str, &str)>, emitters: &[Emitter]) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let source = fs::read_to_string(
@@ -158,7 +162,7 @@ fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>) {
     } else {
         assert!(reference.stderr.is_empty(), "{reference:?}");
     }
-    for emitter in [Rust, Stage2, Embedded] {
+    for &emitter in emitters {
         if !available(emitter) {
             continue;
         }
@@ -341,6 +345,31 @@ fn traps_and_cleanup() {
 #[test]
 fn never_in_a_value_branch() {
     parity("never", "2\n", None);
+}
+
+#[test]
+fn tuple_nan_relations_are_partial_and_collection_order_is_total() {
+    parity(
+        "tuple_nan",
+        "(false, false, false, false)\n(false, true)\n\
+         BinaryHeap[(1.5, 1), (NaN, 2)]\nBinaryHeap[(NaN, 2), (1.5, 1)]\n\
+         BinaryHeap[(0, (1.5, 1)), (0, (NaN, 2))]\nBinaryHeap[(0, (NaN, 2)), (0, (1.5, 1))]\n\
+         Some((NaN, 1))\nSome(NaN)\n",
+        None,
+    );
+}
+
+#[test]
+fn tuple_nan_heap_iteration_sort_and_sortedness() {
+    // The Rust frontend lacks heap.iter(), sorted_desc() and is_sorted() on JS.
+    parity_on(
+        "tuple_nan_collections",
+        "[(1.5, 1), (NaN, 2)]\n[(NaN, 2), (1.5, 1)]\n\
+         [(0, (1.5, 1)), (0, (NaN, 2))]\n[(0, (NaN, 2)), (0, (1.5, 1))]\n\
+         [(NaN, 1), (1.5, 2), (0.5, 3)]\nfalse\n",
+        None,
+        &[Stage2, Embedded],
+    );
 }
 
 #[test]

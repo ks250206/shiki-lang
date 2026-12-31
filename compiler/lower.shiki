@@ -1313,10 +1313,18 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
       }
       return emit(cx, state, at, Ty.Bool, Op.Not(eq))
     }
-    if !cx.p.table.host.javascript && cx.p.table.language.operators && ["<", ">", "<=", ">="].contains(op) && unordered(receiver) {
-      return tuple_order(cx, s, at, op, types.parts(receiver), vs)
-    }
     if ["<", ">", "<=", ">="].contains(op) {
+      if cx.p.table.host.javascript {
+        // Tuple fields distinguish signed zeros. Keep an unordered result
+        // in F64 so NaN never reaches the Int order used by collections.
+        if types.constructor(receiver) == types.TUPLE && holds_float(receiver) && structural_order(cx.p, receiver) {
+          let (state, order) = emit(cx, s, at, Ty.F64, Op.Intrinsic("js.tuple_cmp", vs))?
+          let (next, zero) = cfg.emit(state, at, Ty.F64, Op.Literal(Literal.F64(0)))
+          return binary(cx, next, at, t, op, order, zero)
+        }
+      } else if cx.p.table.language.operators && unordered(receiver) {
+        return tuple_order(cx, s, at, op, types.parts(receiver), vs)
+      }
       let (state, order) = value_order(cx, s, at, receiver, vs)?
       let (next, zero) = cfg.emit(state, at, Ty.Int, Op.Literal(Literal.Int(0)))
       return binary(cx, next, at, t, op, order, zero)

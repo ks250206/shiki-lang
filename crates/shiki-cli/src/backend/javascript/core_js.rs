@@ -947,7 +947,9 @@ impl Emitter<'_> {
                 "record({base}.name,{{...{base}.fields,{fields}}},{s})"
             ));
         }
-        if let Some(op) = name.strip_prefix("exact.")
+        if let Some(op) = name
+            .strip_prefix("exact.")
+            .or_else(|| name.strip_prefix("tuple."))
             && let [x, y] = args
         {
             return Ok(format!("binary({},{},{},0,{s})", v(*x), quote(op), v(*y)));

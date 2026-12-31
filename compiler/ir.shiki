@@ -699,7 +699,7 @@ pub fn tensor_kernel(method: String, wasm: Bool) -> Bool {
 
 // Dependent signatures include dimensions, tuple layouts and callback rows.
 pub fn scientific(name: String) -> Option[Int] {
-  if name == "js.decreases" || name == "js.total_cmp" || name == "js.window" {
+  if name == "js.decreases" || name == "js.total_cmp" || name == "js.tuple_cmp" || name == "js.window" {
     return Some(2)
   }
   if ["js.signum", "js.magnitude", "js.fft", "js.ifft", "js.rfft", "tensor.linear_data"].contains(name) {

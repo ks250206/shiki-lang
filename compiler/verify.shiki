@@ -1276,6 +1276,12 @@ fn scientific(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool
     return false
   }
   if !name.starts_with("tensor.") {
+    if name == "js.tuple_cmp" {
+      return match args[0] {
+        ir.Ty.Adt(id, fields) => p.javascript && args[0] == args[1] && tuple_type(p, id, fields) && !opaque(p.adts, args[0], true) && t == ir.Ty.F64,
+        _ => false,
+      }
+    }
     if name == "js.total_cmp" {
       return p.javascript && args == [ir.Ty.F64, ir.Ty.F64] && t == ir.Ty.Int
     }

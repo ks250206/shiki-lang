@@ -5353,6 +5353,13 @@ impl<'a> Builder<'a, '_> {
             if scalar {
                 return Ok(H::Binary(B::Compare(c), Box::new(a), Box::new(b)));
             }
+            // Tuple relations are partial on NaN. Reserve ValueCmp for total order.
+            if self.extensions.javascript
+                && c.ordering()
+                && matches!(&a.ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == ast::TUPLE)
+            {
+                return self.js_import(span, &format!("tuple.{op}"), vec![a, b], &IrTy::Bool);
+            }
             let (i, rhs) = if c.ordering() {
                 (N::ValueCmp, core::Compare::of(op).unwrap())
             } else {

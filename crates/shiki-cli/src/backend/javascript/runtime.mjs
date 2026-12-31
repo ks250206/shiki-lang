@@ -1535,10 +1535,7 @@ function denseBytes(op, [a, b, c], span) {
           if (x[i] !== y[i]) return x[i] < y[i] ? -1n : 1n;
         return BigInt(Math.sign(x.length - y.length));
       }
-      // Ordered tuple operators use a partial order. Preserve an
-      // unordered result through norm() until the comparison with zero.
-      const order = a?.tag === "@tuple" ? partialCompare(a, b) : compare(a, b);
-      return Number.isNaN(order) ? NaN : BigInt(Math.sign(order));
+      return BigInt(Math.sign(compare(a, b)));
     }
     case "value.key": return BigInt(Math.sign(keyCompare(a, b)));
     case "value.text": return display(a);

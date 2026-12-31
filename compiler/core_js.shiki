@@ -954,6 +954,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       "coreSpectrum(" + v(e, xs[0]) + "," + quote(name.strip_prefix("js.").unwrap()) + ",undefined,undefined," + s + ")"
     },
     ir.Op.Intrinsic("Json.encode", xs) if !e.webgpu && type_of(e, xs[0]) == ir.Ty.String => "dataCodec(ctx,\"Text\",\"Json.encode\",[" + list(e, xs) + "]," + s + ")",
+    ir.Op.Intrinsic("js.tuple_cmp", xs) if !e.webgpu => "partialCompare(" + list(e, xs) + ")",
     ir.Op.Intrinsic("js.total_cmp", xs) if !e.webgpu => "method(ctx," + v(e, xs[0]) + ",'total_cmp',[" + v(e, xs[1]) + "],0," + s + ")",
     ir.Op.Intrinsic("js.magnitude", xs) if !e.webgpu => "Number(" + v(e, xs[0]) + ")",
     ir.Op.Intrinsic("js.signum", xs) if !e.webgpu => "method(ctx," + v(e, xs[0]) + ",'signum',[],0," + s + ")",
