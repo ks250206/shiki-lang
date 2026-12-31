@@ -2026,3 +2026,81 @@ fn main() effects { Console } {
         assert_eq!(out.stdout, expected.stdout);
     }
 }
+
+#[test]
+fn compact_row_stores_match_across_jit_and_object() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/support/row_stores.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let run = |target: &str, pipeline: &str| {
+        let mut cmd = Command::new(CLI);
+        cmd.current_dir(dir).args([
+            "run",
+            "式.shiki",
+            "--target",
+            target,
+            "--pipeline",
+            pipeline,
+        ]);
+        cmd
+    };
+    let expected = run("interpreter", "legacy").output().unwrap();
+    assert!(expected.status.success(), "{expected:?}");
+    for core in ["none", "all"] {
+        success(
+            build(dir, "app.exe")
+                .env("SHIKI_OPT_DISABLE", core)
+                .output()
+                .unwrap(),
+        );
+        for mut cmd in [run("jit", "core"), Command::new(dir.join("app.exe"))] {
+            let result = cmd
+                .current_dir(dir)
+                .env("SHIKI_OPT_DISABLE", core)
+                .env("SHIKI_NATIVE_COUNTS", "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{cmd:?} {result:?}");
+            assert_eq!(result.stdout, expected.stdout, "{cmd:?}");
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            let count = |prefix: &str| {
+                stderr
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix(prefix))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            assert_eq!(count("alloc_count="), count("free_count="));
+            assert_eq!(
+                count("alloc_count=") + count("retain_count="),
+                count("release_count=")
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_row_dead_projection_without_dce_matches_jit_and_object() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/support/row_dead_projection.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    success(
+        build(dir, "app.exe")
+            .env("SHIKI_OPT_DISABLE", "dce")
+            .output()
+            .unwrap(),
+    );
+    let mut jit = Command::new(CLI);
+    jit.args(["run", "式.shiki", "--target", "jit", "--pipeline", "core"])
+        .env("SHIKI_OPT_DISABLE", "dce")
+        .env_remove("SHIKI_NATIVE_OPT_DISABLE")
+        .env_remove("SHIKI_NATIVE_OPT_ENABLE");
+    for mut cmd in [jit, Command::new(dir.join("app.exe"))] {
+        let result = cmd.current_dir(dir).output().unwrap();
+        assert!(result.status.success(), "{cmd:?} {result:?}");
+        assert_eq!(result.stdout, b"(4, true, [7])\n", "{cmd:?}");
+    }
+}

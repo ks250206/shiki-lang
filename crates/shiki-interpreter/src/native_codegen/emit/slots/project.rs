@@ -303,7 +303,14 @@ impl<M: Module> Slots<'_, '_, M> {
 
     /// Write all of an unowned destination Slot, as `*out = (Slot){...}` does.
     /// An earlier occupant may have left any bits there (#609).
-    fn fill(&mut self, out: Value, kind: i64, inner: i64, word: Value, rest: [Value; 3]) {
+    pub(super) fn fill(
+        &mut self,
+        out: Value,
+        kind: i64,
+        inner: i64,
+        word: Value,
+        rest: [Value; 3],
+    ) {
         let b = &mut self.body.b;
         let flags = MemFlagsData::new();
         // `kind` is followed by `borrowed`, and `inner` by padding.

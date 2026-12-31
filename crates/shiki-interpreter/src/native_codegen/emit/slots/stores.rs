@@ -1,0 +1,246 @@
+//! Fuse the final projections, Record and consuming Update (#1189).
+//! Each site stands alone, including consecutive edits through indirect
+//! indices. All RHS computations and the original Index keep their order.
+use super::*;
+use scalar::{BORROWED, LEN, OWNER, PTR, Register};
+use version::{Lane, Row};
+
+pub(super) struct Store {
+    source: ValueId,
+    index: ValueId,
+    result: ValueId,
+    row: Row,
+    view: Option<ValueId>,
+    token: Option<ValueId>,
+    writes: Vec<(usize, ValueId)>,
+}
+
+pub(super) fn analyze(
+    p: &Program<Function>,
+    f: &Function,
+    plan: &abi::Frame,
+    regs: &BTreeMap<ValueId, Register>,
+    reads: &project::Reads,
+    early: &[Vec<early::Early>],
+) -> BTreeMap<ValueId, Store> {
+    let mut stores = BTreeMap::new();
+    if !f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+        matches!(i.op, Op::Update { .. })
+            && matches!(&i.result.ty, IrTy::Array(t) if matches!(**t, IrTy::Adt(..)))
+    }) {
+        return stores;
+    }
+    // A projection can dominate several branches, but any projection we
+    // skip must have exactly one use, in this constructor.
+    let mut defs = BTreeMap::new();
+    let mut uses = BTreeMap::new();
+    for b in &f.blocks {
+        for i in &b.instructions {
+            defs.insert(i.result.id, &i.op);
+            for v in ir::seq::operands(&i.op) {
+                *uses.entry(v).or_insert(0usize) += 1;
+            }
+        }
+        for v in ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind) {
+            *uses.entry(v).or_default() += 1;
+        }
+    }
+    for (bi, block) in f.blocks.iter().enumerate() {
+        let steps = &plan.blocks[bi].steps;
+        let instructions = &block.instructions;
+        'site: for (at, pair) in instructions.windows(2).enumerate() {
+            let [record, update] = pair else {
+                unreachable!()
+            };
+            let (
+                Op::Record(fields),
+                Op::Update {
+                    source,
+                    index,
+                    value,
+                },
+            ) = (&record.op, &update.op)
+            else {
+                continue;
+            };
+            let (source, index, value) = (*source, *index, *value);
+            if value != record.result.id
+                || !regs.contains_key(&index)
+                || steps[at + 1].args != [Action::Move(source), Action::Move(value)]
+            {
+                continue;
+            }
+            let Some(row) = Row::layout(p, &record.result.ty, true) else {
+                continue;
+            };
+            let mut writes = vec![];
+            let mut view = None;
+            let mut refs = 0;
+            let mut forwarded = BTreeSet::new();
+            for &(k, v) in fields {
+                let reference = row.refs & (1 << k.0) != 0;
+                if let Some(&&Op::Field(x, field)) = defs.get(&v)
+                    && k == field
+                    && matches!(defs.get(&x), Some(Op::Index(a, j)) if (*a,*j) == (source,index))
+                {
+                    forwarded.insert(v);
+                    if reference {
+                        if !reads.views.contains_key(&x)
+                            || view.replace(x).is_some_and(|prev| prev != x)
+                        {
+                            continue 'site;
+                        }
+                        refs += 1;
+                    }
+                } else if !reference
+                    && regs
+                        .get(&v)
+                        .is_some_and(|r| r.kind == i64::from(row.kinds[k.0]))
+                {
+                    writes.push((k.0, v));
+                } else {
+                    continue 'site;
+                }
+            }
+            // No reference may have been taken or retained before this
+            // suffix. Only dead, unchanged projections may be bypassed.
+            let mut start = at;
+            if let Some(x) = view {
+                while refs > 0 && start > 0 {
+                    start -= 1;
+                    let i = &instructions[start];
+                    if !matches!(i.op, Op::Field(y, _) if x == y)
+                        || uses.get(&i.result.id) != Some(&1)
+                        || !forwarded.contains(&i.result.id)
+                    {
+                        continue 'site;
+                    }
+                    if !regs.contains_key(&i.result.id) {
+                        refs -= 1;
+                    }
+                }
+                if refs != 0 || !steps[at - 1].last_projection {
+                    continue;
+                }
+            }
+            if early[bi][start..=at].iter().any(|e| !e.arrays.is_empty()) {
+                continue;
+            }
+            // The last projection of a scalarized row left its token
+            // empty. The bypassed view never donates storage either. A
+            // different spent owner still needs the constructor's drop.
+            let token = steps[at]
+                .consume
+                .filter(|v| Some(*v) != view && !reads.scalar.contains_key(v));
+            stores.insert(
+                instructions[start].result.id,
+                Store {
+                    source,
+                    index,
+                    result: update.result.id,
+                    row,
+                    view,
+                    token,
+                    writes,
+                },
+            );
+        }
+    }
+    stores
+}
+
+impl<M: Module> Slots<'_, '_, M> {
+    /// Read all the original RHS registers (including NaN normalization)
+    /// before committing even the first word of a swap.
+    pub(super) fn store_fields(&mut self, store: &Store, ptr: Value) {
+        let values: Vec<_> = store
+            .writes
+            .iter()
+            .map(|&(k, v)| (k, self.read(v)))
+            .collect();
+        for (k, value) in values {
+            self.body
+                .b
+                .ins()
+                .store(MemFlagsData::trusted(), value, ptr, (k * 8) as i32);
+        }
+    }
+
+    pub(super) fn direct_store(&mut self, store: &Store) -> Result<Block, Error> {
+        use shiki_rt::layout::{DESC_ALIGN, DESC_DEPTH, H_DESC, LANE_WIDTH};
+        let Store {
+            source,
+            index,
+            result,
+            row,
+            view,
+            token,
+            ..
+        } = *store;
+        let fallback = self.body.b.create_block();
+        let join = self.body.b.create_block();
+        let at = self.read(index);
+        let len = self.load(source, LEN, I64);
+        let owner = self.load(source, OWNER, I64);
+        let data = self.load(source, PTR, I64);
+        let borrowed = self.load(source, BORROWED, I32);
+        let kind = self.load(source, scalar::KIND, I32);
+        let b = &mut self.body.b;
+        let array = b.ins().icmp_imm_s(IntCC::Equal, kind, 4);
+        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, len);
+        let valid = b.ins().band(array, fits);
+        self.require(valid, fallback);
+        self.require(owner, fallback);
+        self.guard_row(owner, row, true, fallback);
+        // ROWS buffers own their payload and embed the descriptor directly
+        // after the Header. Check its depth convention even for equal strides.
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let embedded = b.ins().iadd_imm_s(owner, i64::from(LANE_WIDTH));
+        let buffer = b.ins().icmp(IntCC::Equal, desc, embedded);
+        let depth = b.ins().uload8(I32, flags, desc, DESC_DEPTH);
+        let matches = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, depth, i64::from(!row.dynamic_depth()));
+        let alignment = b.ins().uload8(I32, flags, desc, DESC_ALIGN);
+        let aligned = b.ins().icmp_imm_s(IntCC::Equal, alignment, 8);
+        let ok = b.ins().band(buffer, matches);
+        let ok = b.ins().band(ok, aligned);
+        self.require(ok, fallback);
+        if let Some(x) = view
+            && !self.loans.contains(&x)
+        {
+            // The original Index retained the array for this row view.
+            // Its only remaining uses are projections before the move, so
+            // the array now pins it even if the uniqueness test fails.
+            let h = self.load(x, OWNER, I64);
+            let same = self.body.b.ins().icmp(IntCC::Equal, owner, h);
+            self.require(same, fallback);
+            self.body.helper("shiki_rt_release", &[self.counts, h]);
+            let slot = self.address(x);
+            let one = self.body.number(1);
+            self.body.b.ins().store(flags, one, slot, BORROWED);
+        }
+        let unique = self.unique_buffer(owner, data, borrowed);
+        let writable = self.writable(Lane::Row(row), owner, len, unique);
+        self.require(writable, fallback);
+        if let Some(x) = view {
+            self.forget(x);
+        }
+        if let Some(t) = token {
+            self.transfer(&[], &[], 0, &[t], &[], &[])?;
+        }
+        let b = &mut self.body.b;
+        let off = b.ins().imul_imm_s(at, row.stride(true));
+        let ptr = b.ins().iadd(data, off);
+        self.store_fields(store, ptr);
+        self.forget(source);
+        let dst = self.address(result);
+        let zero = self.body.b.ins().iconst(I64, 0);
+        self.fill(dst, 4, 0, zero, [owner, data, len]);
+        self.body.b.ins().jump(join, &[]);
+        self.body.b.switch_to_block(fallback);
+        Ok(join)
+    }
+}

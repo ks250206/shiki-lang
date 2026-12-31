@@ -24,6 +24,7 @@ mod map;
 mod probes;
 mod project;
 mod scalar;
+mod stores;
 mod version;
 pub use direct::Exclusion;
 pub(in crate::native_codegen) use direct::{DirectCall, direct_calls};
@@ -2762,6 +2763,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         project::Reads::default()
     };
+    let stores = if !frameless && !tracking && s.rc && config.value_ops {
+        stores::analyze(p, f, plan, &s.regs, &row_reads, &early)
+    } else {
+        BTreeMap::new()
+    };
     // Entry tests carried along plain jumps, by target. A target emitted
     // before its predecessor finds none and tests again.
     let chained = straight_line(f);
@@ -2934,8 +2940,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
             }
         }
+        let mut store_join = None;
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            if active.is_none()
+                && let Some(store) = stores.get(&d.id)
+            {
+                debug_assert!(store_join.is_none());
+                store_join = Some(s.direct_store(store)?);
+            }
             // Every operation drops the entry test, unless it proves below
             // that it can neither call nor change the context.
             let entry = s.entry.take();
@@ -2978,11 +2991,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 match version {
                     version::Version::General(_) => {
                         let at = s.checked_index(inst, source, index, false, failure)?;
-                        s.promoted_store(source, at, value);
+                        s.promoted_store(source, at, value, stores.get(&value));
                         continue;
                     }
-                    version::Version::Counted(v) if v.arrays.write.contains(&source) => {
-                        s.promoted_update(source, index, value);
+                    version::Version::Counted(v)
+                        if v.arrays.write.contains(&source)
+                            || v.arrays.row_names.contains_key(&source) =>
+                    {
+                        s.elided.0 += 1;
+                        let at = s.read(index);
+                        s.promoted_store(source, at, value, stores.get(&value));
                         continue;
                     }
                     version::Version::Counted(_) => {}
@@ -3508,6 +3526,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .collect();
             s.forget_literals(&mut moved);
             s.transfer(&[], &[], 0, &moved, &[], &[])?;
+            if matches!(inst.op, Op::Update { .. })
+                && let Some(join) = store_join.take()
+            {
+                // Spills in the fallback do not dominate the join. Keep the
+                // occupant map to mask any overwritten incoming Slot.
+                s.synced.clear();
+                s.body.b.ins().jump(join, &[]);
+                s.body.b.switch_to_block(join);
+            }
             if let Some(join) = update {
                 s.body.b.ins().jump(join, &[]);
                 s.body.b.switch_to_block(join);

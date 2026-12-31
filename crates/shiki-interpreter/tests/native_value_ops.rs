@@ -1370,3 +1370,168 @@ fn main() effects { Console } {
         );
     }
 }
+
+// #1189. Unlike dedicated projection helpers, these stores deliberately
+// remove reference traffic. Compare observable results and check the RC
+// balance in run(), then require the fast path to do less actual work.
+#[test]
+fn compact_row_stores_skip_rebuilds_and_preserve_children() {
+    let src = include_str!("support/row_stores.shiki");
+    let mut output = vec![];
+    check(&parse(src).unwrap())
+        .unwrap()
+        .run(&mut output)
+        .unwrap();
+    for build in [compile, compile_raw] {
+        for config in [OFF, SYNC, OPS, BOTH] {
+            let seen = run(&build(src, config));
+            assert!(seen.error.is_none(), "{:?}", seen.error);
+            assert_eq!(seen.output.as_bytes(), output);
+        }
+    }
+    let [slow, fast] = [SYNC, BOTH].map(|config| run(&compile(src, config)).counts);
+    assert!(fast.copy_bytes < slow.copy_bytes, "{fast:?} vs {slow:?}");
+    assert!(
+        fast.retain_count < slow.retain_count,
+        "{fast:?} vs {slow:?}"
+    );
+}
+
+#[test]
+fn compact_row_store_preserves_first_trap_and_unwind_snapshot() {
+    for (index, rhs) in [
+        ("0", "1 / n"),
+        ("0", "Int.MAX + 1"),
+        ("-1", "n"),
+        ("1", "n"),
+    ] {
+        let seen = agree(&format!(
+            r#"
+struct Pair {{ a: Int, b: Int }}
+fn edit(mut xs: Array[Pair], i: Int, n: Int) effects {{ Console }} {{
+  let snap = xs
+  defer {{ println((xs[0].a, xs[0].b, snap[0].a, snap[0].b)) }}
+  xs[i] = Pair {{ a: 99, b: {rhs} }}
+}}
+fn main() effects {{ Console }} {{ edit([Pair {{ a: 3, b: 7 }}], {index}, 0) }}
+"#
+        ));
+        assert!(seen[0].error.is_some());
+        assert_eq!(seen[0].output, "(3, 7, 3, 7)\n");
+    }
+}
+
+#[test]
+fn compact_row_store_keeps_tracked_float_parents() {
+    let seen = agree(
+        r#"
+struct R { x: F64, ids: Array[Int] }
+fn loss(x: F64) -> F64 {
+  let mut xs = [R { x: x, ids: [2] }]
+  let a = xs[0]
+  xs[0] = R { x: a.x * x, ids: a.ids }
+  xs[0].x
+}
+fn main() effects { Console } { println(match 3.0.grad(loss) { Ok(g) => g, Err(_) => 0.0 }) }
+"#,
+    );
+    assert!(seen[0].error.is_none());
+    assert_eq!(seen[0].output.trim().parse::<f64>().unwrap(), 6.0);
+}
+
+#[test]
+fn compact_row_store_handles_static_text_depth_and_live_projections() {
+    let src = r#"
+struct Item { n: Int, label: String, flag: Bool }
+fn step(mut xs: Array[Item], order: Array[Int]) -> Array[Item] effects { Console } {
+  for i in order {
+    let row = xs[i]
+    if row.flag {
+      xs[i] = Item { n: row.n + 1, label: row.label, flag: false }
+    } else {
+      let label = row.label
+      xs[i] = Item { n: row.n + 2, label: label, flag: true }
+      println(label)
+    }
+  }
+  xs
+}
+fn main() effects { Console } {
+  let xs = [Item { n: 1, label: "row" + 1.to_string(), flag: true }]
+  println(step(xs, [0, 0, 0]))
+}
+"#;
+    let mut expected = vec![];
+    check(&parse(src).unwrap())
+        .unwrap()
+        .run(&mut expected)
+        .unwrap();
+    for build in [compile, compile_raw] {
+        for config in [SYNC, BOTH] {
+            let seen = run(&build(src, config));
+            assert!(seen.error.is_none(), "{:?}", seen.error);
+            assert_eq!(seen.output.as_bytes(), expected);
+        }
+    }
+}
+
+#[test]
+fn compact_row_store_skips_unused_projection_without_dce() {
+    let src = include_str!("support/row_dead_projection.shiki");
+    use shiki_interpreter::ir;
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let opt = ir::opt::OptConfig::from_disable_list("dce").unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = ir::opt::verify_native(&mut core, &opt).unwrap();
+    for config in [SYNC, BOTH, NativeOptConfig::default()] {
+        let seen = run(&jit::compile_verified_with_opt(&verified, config, &opt).unwrap());
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output, "(4, true, [7])\n");
+    }
+}
+
+#[test]
+fn compact_row_store_preserves_byte_backed_array_fields() {
+    use shiki_interpreter::ir::{self, IrTy, Literal, core::Op, intrinsic::Intrinsic};
+    let ast = parse(
+        r#"
+struct R { n: Int, ids: Array[Int], label: String }
+fn edit(mut xs: Array[R], i: Int) -> Array[R] {
+  let a = xs[i]
+  xs[i] = R { n: a.n + 1, ids: a.ids, label: a.label }
+  xs
+}
+fn main() effects { Console } {
+  let text = "aé"
+  let ids = [0]
+  let xs = edit([R { n: 5, ids: ids, label: "bytes" }], 0)
+  let ys = edit([R { n: 7, ids: [300], label: "ints" }], 0)
+  println((xs[0].n, xs[0].ids[2], xs[0].label))
+  println((ys[0].n, ys[0].ids[0], ys[0].label))
+}
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    // As in native_general_loops, replace [0] with std.bytes' immutable
+    // UTF-8 view. Both calls have the same Core type but different lane kinds.
+    let mut ops = core.functions[1].blocks[0].instructions.iter_mut();
+    let text = ops.find(|i| matches!(i.op, Op::Text(_))).unwrap().result.id;
+    let zero = ops
+        .find(|i| matches!(i.op, Op::Literal(Literal::Int(0))))
+        .unwrap();
+    zero.result.ty = IrTy::Octets;
+    zero.op = Op::Intrinsic(Intrinsic::DenseUtf8, vec![text]);
+    let bytes = zero.result.id;
+    let array = ops.find(|i| matches!(i.op, Op::Array(_))).unwrap();
+    array.op = Op::Intrinsic(Intrinsic::DenseArray, vec![bytes]);
+    let opt = ir::opt::OptConfig::default();
+    let verified = ir::opt::verify_native(&mut core, &opt).unwrap();
+    for config in [SYNC, BOTH] {
+        let seen = run(&jit::compile_verified_with_opt(&verified, config, &opt).unwrap());
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output, "(6, 169, \"bytes\")\n(8, 300, \"ints\")\n");
+    }
+}

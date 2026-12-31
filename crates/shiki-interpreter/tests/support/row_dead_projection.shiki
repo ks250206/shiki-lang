@@ -1,0 +1,16 @@
+struct R { n: Int, flag: Bool, ids: Array[Int] }
+fn edit(mut xs: Array[R], order: Array[Int]) -> Array[R] {
+  for i in order {
+    let a = xs[i]
+    let n = i + 4
+    let f = !a.flag
+    let ids = a.ids
+    let unused = a.n
+    xs[i] = R { n: n, flag: f, ids: ids }
+  }
+  xs
+}
+fn main() effects { Console } {
+  let xs = edit([R { n: 3, flag: false, ids: [7] }], [0])
+  println((xs[0].n, xs[0].flag, xs[0].ids))
+}

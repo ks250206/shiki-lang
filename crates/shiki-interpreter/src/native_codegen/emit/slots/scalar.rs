@@ -958,6 +958,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 },
             );
         }
+        for (&name, root) in &l.arrays.row_names {
+            promotion.buffers.insert(name, promotion.buffers[root]);
+        }
         if !l.arrays.invariants.is_empty() {
             for (&id, &(source, arg)) in &l.arrays.invariants {
                 let at = self.argument(arg);
@@ -977,7 +980,13 @@ impl<M: Module> Slots<'_, '_, M> {
 
     /// Header.len counts initialized children. Packed numeric lanes have none
     /// and use the Slot's length exclusively.
-    fn writable(&mut self, lane: version::Lane, owner: Value, len: Value, unique: Value) -> Value {
+    pub(super) fn writable(
+        &mut self,
+        lane: version::Lane,
+        owner: Value,
+        len: Value,
+        unique: Value,
+    ) -> Value {
         if !matches!(lane, version::Lane::Row(_)) {
             return unique;
         }
@@ -1047,7 +1056,7 @@ impl<M: Module> Slots<'_, '_, M> {
         status
     }
 
-    fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
+    pub(super) fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
         let b = &mut self.body.b;
         let flags = MemFlagsData::trusted();
         let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
@@ -1080,19 +1089,23 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().band(ok, unique)
     }
 
-    pub(super) fn promoted_update(&mut self, source: ValueId, index: ValueId, item: ValueId) {
-        self.elided.0 += 1;
-        let at = self.read(index);
-        self.promoted_store(source, at, item);
-    }
-
     /// Write an element of a buffer that the guards of this copy found to be
     /// dense and unshared. The caller has checked `at`.
-    pub(super) fn promoted_store(&mut self, source: ValueId, at: Value, item: ValueId) {
+    pub(super) fn promoted_store(
+        &mut self,
+        source: ValueId,
+        at: Value,
+        item: ValueId,
+        store: Option<&stores::Store>,
+    ) {
         let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         if matches!(lane, version::Lane::Row(_)) {
             let ptr = self.row_address(self.promoted.buffers[&source], at);
-            self.store_row(item, ptr);
+            if let Some(store) = store {
+                self.store_fields(store, ptr);
+            } else {
+                self.store_row(item, ptr);
+            }
             return;
         }
         let value = self.read(item);

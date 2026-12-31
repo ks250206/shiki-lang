@@ -1,0 +1,38 @@
+struct Child { code: Int }
+struct Mixed { x: Int, y: Int, ids: Array[Int], name: String, child: Child }
+struct Pair { x: F64, y: F64 }
+fn edit(mut rows: Array[Mixed], order: Array[Int]) -> Array[Mixed] {
+  for k in 0..<order.len() {
+    let i = order[k]
+    let a = rows[i]
+    rows[i] = Mixed { y: a.x, x: a.y, ids: a.ids, name: a.name, child: a.child }
+    let b = rows[i]
+    rows[i] = Mixed { x: b.x + 1, y: b.y, ids: b.ids, name: b.name, child: b.child }
+  }
+  rows
+}
+fn swap(mut pairs: Array[Pair], order: Array[Int]) -> Array[Pair] {
+  for i in order {
+    let p = pairs[i]
+    pairs[i] = Pair { x: p.y, y: p.x }
+    let q = pairs[i]
+    pairs[i] = Pair { x: q.x, y: q.y + 0.5 }
+  }
+  pairs
+}
+fn main() effects { Console } {
+  let a = Mixed { x: 2, y: 3, ids: [7], name: "one", child: Child { code: 11 } }
+  let b = Mixed { x: 5, y: 8, ids: [9], name: "two", child: Child { code: 12 } }
+  let xs = [a, b]
+  let snap = xs
+  let order = [1, 0, 1, 1, 0]
+  let mut ys = edit(xs, order)
+  println((snap[0].x, snap[1].y, ys[0].x, ys[0].y, ys[1].x, ys[1].y))
+  println((ys[0].ids, ys[1].name, ys[1].child.code))
+  let other = ys[1]
+  let r = ys[0]
+  ys[0] = Mixed { x: r.x, y: r.y, ids: other.ids, name: r.name, child: r.child }
+  println((ys[0].ids, snap[0].ids))
+  let ps = [Pair { x: 1.0, y: 2.0 }, Pair { x: 3.0, y: 4.0 }]
+  println(swap(ps, order))
+}

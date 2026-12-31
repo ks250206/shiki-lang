@@ -1817,3 +1817,42 @@ fn an_endless_row_scan_observes_the_deadline() {
     deadline(src, 20);
     deadline(src, 0);
 }
+
+#[test]
+fn counted_row_stores_follow_the_current_move_result() {
+    let clif = parity(
+        r#"
+struct Pair { x: Int, y: Int }
+fn change(mut rows: Array[Pair]) -> Array[Pair] {
+    for i in 0..<rows.len() {
+        let a = rows[i]
+        rows[i] = Pair { x: a.y, y: a.y }
+        let b = rows[i]
+        rows[i] = Pair { x: b.x, y: b.x + a.x }
+    }
+    rows
+}
+fn main() {
+    let a = [Pair { x: 1, y: 3 }, Pair { x: 4, y: 9 }]
+    let snap = a
+    let b = change(a)
+    assert snap[0].x == 1 && b[0].x == 3 && b[0].y == 4
+    assert b[1].x == 9 && b[1].y == 13
+    let c = change(b)
+    assert c[0].x == 4 && c[1].y == 22
+}
+"#,
+    );
+    let all = cycles(&clif, 0);
+    let fast = promoted_rows(&all);
+    assert_eq!(fast.len(), 1, "{clif}");
+    assert_eq!(
+        fast[0]
+            .lines()
+            .filter(|line| line.starts_with("store"))
+            .count(),
+        2,
+        "{}",
+        fast[0]
+    );
+}
