@@ -1,6 +1,6 @@
 ---
 title: Roadmap & Development Plan
-description: Completed milestones through v0.14.2, the v0.15.0 plan (ADR 0464), and future work across scientific computing, ML, plotting, and standard libraries.
+description: Completed milestones through v0.14.3, the v0.15.0 plan (ADR 0464), and future work across scientific computing, ML, plotting, and standard libraries.
 ---
 
 ## Current Status and the v0.15.0 Plan
@@ -14,23 +14,7 @@ Following ADR 0317's transition to SemVer 0.x, the following milestones are comp
 - **`0.14.0` (Completed — Epic #818)**: Cross-target standard library reliability and practicality. Passed all **57/57** required v0.14 Wasm matrix entries (zero automatic fallbacks, zero regressions; 1,549/1,819 total rows), Linux x86-64 byte-identical Stage 2 / Stage 3 self-hosted bootstrap (**6,678 / 7,000** Core functions, **16/16** conformance cases agreeing across Stages 0–3), and Native/Wasm performance budget gates. See [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) §1 for full release-gate measurements.
 - **`0.14.1`** improved performance and consistency across targets in the standard library, compiler, and runtime.
 - **`0.14.2`** extended scientific computing and data formats on JavaScript and WasmGC, added postfix `.await` and trait effect parameters, and sped up startup, `shiki check`, and SQLite.
-
-### Planned for `0.14.3`
-
-This release is planned to improve the core of scientific computing ([ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md), [ADR 0486](https://github.com/ks250206/shiki-lang/blob/main/specification/0486-native-fma-row-updates-and-scale-free-rank.md)) and small values in loops ([ADR 0482](https://github.com/ks250206/shiki-lang/blob/main/specification/0482-prelude-inlining-carried-records-and-scalar-facts.md)).
-
-- On Native, axis reductions in `std.numpy` and `np.map` become 16 to 30 times faster.
-- Wasm-GC, WASI, and the Core VM of the interpreter no longer stop after a program has made 65,536 closures.
-- `linalg.det` and related functions no longer depend on the units of rows and columns when they test for a singular matrix. `solve`, `inverse` and `lu` of `Tensor` no longer depend on the units of columns (the unknowns).
-- Small prelude methods such as `.abs()`, `.min(y)`, and the `.map(f)` of an `Option` run without a call on Native and Wasm-GC. On Native, loops of these methods become 1.8 to 39 times faster.
-- A loop that updates a small struct or tuple no longer allocates it in each iteration. Such loops become 34 to 38 times faster on Native, 3 to 5 times on JavaScript, and about 1.2 times on Wasm-GC.
-- On Wasm-GC and WASI, updating an array inside a `mut` record parameter and updating `a[i][j]` no longer copy the array on each write, so such loops take linear time. Integer code, small functions and `Map.insert` get shorter code ([ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)).
-- On JavaScript, methods of `Array`, `Map`, `Option` and other known types are called directly.
-- `--target js` supports methods with a `Codec` bound, tells same-named types of different modules apart, and skips generic `pub fn`s with a warning.
-- On Native, `mul_add` and `c[i][j] += x` in a loop become tens of times faster or more, and `exp2` about three times faster.
-- On Native, updating an array taken out of a record copies less often. `--explain` also reports copies caused by a shared array element.
-- Updates of a `Map` with text keys become 4 times faster on Native, and 4 to 15 times faster on WASI and Wasm-GC ([ADR 0477](https://github.com/ks250206/shiki-lang/blob/main/specification/0477-wasm-map-tree-and-hash-table.md), [ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-native-packed-map-rows-and-small-prelude-calls.md)).
-- On WASI, `std.exact.BigInt` adds, subtracts, and multiplies or divides by one word without a call to the provider ([ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-wasi-bigint-guest-words.md)).
+- **`0.14.3`** sped up Native and Wasm loops, reduced JavaScript bundle sizes, and added array operators and dependency overrides.
 
 ### Next Milestone: `0.15.0` ([ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md))
 
