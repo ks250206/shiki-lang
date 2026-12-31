@@ -27,7 +27,13 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-const MODULES: &[&str] = &["ir.shiki", "dump.shiki", "verify.shiki", "ir_corpus.shiki"];
+const MODULES: &[&str] = &[
+    "ir.shiki",
+    "dump.shiki",
+    "compute_std.shiki",
+    "verify.shiki",
+    "ir_corpus.shiki",
+];
 
 fn span(s: Span) -> String {
     if s.is_synthetic() {
@@ -431,7 +437,7 @@ fn repository_driver_and_unit_tests() {
     for module in ["main.shiki", "ir.shiki", "dump.shiki", "verify.shiki"] {
         shiki_with_stdin(&["check", &format!("compiler/{module}")], &root, None);
     }
-    for module in ["ir.shiki", "dump.shiki", "verify.shiki", "ir_corpus.shiki"] {
+    for module in MODULES {
         shiki_with_stdin(&["test", &format!("compiler/{module}")], &root, None);
     }
     for (name, dump, report) in reference() {

@@ -10,11 +10,15 @@ use tempfile::tempdir;
 mod normalization;
 
 fn cli(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap()
+    // The reference interpreter must understand the same source (for
+    // example a Codec-bound method) as the JS build under comparison.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    if std::env::var_os("SHIKI_STAGE2_BIN").is_none()
+        && let Some(bin) = std::env::var_os("SHIKI_TEST_JS_STAGE2")
+    {
+        cmd.env("SHIKI_STAGE2_BIN", bin);
+    }
+    cmd.current_dir(dir).args(args).output().unwrap()
 }
 
 fn success(out: Output) -> String {
@@ -659,7 +663,7 @@ fn emitted(dir: &Path, source: &str, pipeline: &str) -> String {
 #[test]
 #[ignore = "requires Node.js 24"]
 fn core_concat_preserves_snapshots_and_self_aliases() {
-    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+    if !has_stage2() {
         return;
     }
     let dir = tempdir().unwrap();
@@ -705,7 +709,7 @@ fn main() effects { Console } {
 #[test]
 #[ignore = "requires Node.js 24"]
 fn core_concat_copies_shared_prefixes_before_writes() {
-    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+    if !has_stage2() {
         return;
     }
     let dir = tempdir().unwrap();
@@ -761,7 +765,7 @@ for (const owned of [false, true]) {
 #[test]
 #[ignore = "requires Node.js 24"]
 fn core_concat_transfers_loop_carried_byte_buffers() {
-    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+    if !has_stage2() {
         return;
     }
     let dir = tempdir().unwrap();
@@ -811,7 +815,7 @@ function flattenArrays(parts, span, owned) {
 #[test]
 #[ignore = "requires Node.js 24"]
 fn promoted_non_leaf_keeps_checked_integer_semantics() {
-    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+    if !has_stage2() {
         return;
     }
     let dir = tempdir().unwrap();
@@ -861,7 +865,7 @@ fn main() effects {{ Console }} {{
 #[test]
 #[ignore = "requires Node.js 24"]
 fn wide_recursive_frames_keep_the_call_depth_trap() {
-    if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+    if !has_stage2() {
         return;
     }
     let dir = tempdir().unwrap();
@@ -5126,7 +5130,9 @@ pub fn one() -> Int { same(1) }";
 
 /// Whether the CLI has Stage 2, which packages with a Codec-bound method need.
 fn has_stage2() -> bool {
-    cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+    cfg!(shiki_embedded_stage2)
+        || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+        || std::env::var_os("SHIKI_TEST_JS_STAGE2").is_some()
 }
 
 #[test]

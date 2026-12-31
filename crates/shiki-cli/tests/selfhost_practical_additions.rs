@@ -2880,9 +2880,8 @@ for (const name of ["concat", "flatMap", "flat"]) {
 process.on("exit", () => { if (Object.keys(made).length) writeSync(2, JSON.stringify(made)); });
 "#;
     let module = cli.dir.path().join("out.mjs");
-    // `auto` compiles this program through Core. Others take the older
-    // generator, which reads the spread as a chain of `concat` calls.
-    for pipeline in ["auto", "legacy"] {
+    // Both routes must fuse the spread into a single allocation.
+    for pipeline in ["auto", "core"] {
         text(cli.run(&[
             "build",
             "main.shiki",
@@ -2911,7 +2910,7 @@ process.on("exit", () => { if (Object.keys(made).length) writeSync(2, JSON.strin
             made, r#"{"Array2052":1,"Float64Array2049":1,"Array2049":1}"#,
             "{pipeline}"
         );
-        // The older generator copies a chain with the runtime's `method`.
+        // No chain of calls to the runtime concat method.
         assert!(!program.contains(r#""concat", ["#), "{pipeline}");
     }
 }

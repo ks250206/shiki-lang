@@ -1569,23 +1569,23 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
     );
     assert_eq!(String::from_utf8_lossy(&s0_run.stdout), "42\n");
 
-    // 2. Ordinary `shiki build` (and `--pipeline legacy`) must ALSO succeed!
+    // 2. Ordinary JS builds and explicit `--pipeline core` must ALSO succeed!
     for (out_file, args) in [
         (
             "out.js",
             &["build", "--target", "js", ".", "-o", "out.js"][..],
         ),
         (
-            "out_legacy.js",
+            "out_core.js",
             &[
                 "build",
                 "--target",
                 "js",
                 "--pipeline",
-                "legacy",
+                "core",
                 ".",
                 "-o",
-                "out_legacy.js",
+                "out_core.js",
             ][..],
         ),
     ] {

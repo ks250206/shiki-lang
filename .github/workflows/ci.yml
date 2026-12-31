@@ -134,8 +134,12 @@ jobs:
 
   # The release suite without a compiler run: every shard uses the archive of release-build.
   release:
-    needs: [scope, wasi-artifacts, release-build]
-    if: needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true'
+    needs: [scope, wasi-artifacts, release-build, selfhost-bootstrap]
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' &&
+      needs.release-build.result == 'success' && (needs.selfhost-bootstrap.result == 'success' ||
+      (needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'))) &&
+      needs.scope.outputs.rust == 'true' && needs.scope.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -166,6 +170,16 @@ jobs:
         with:
           name: shiki-release-tests
           path: ${{ runner.temp }}/nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.selfhost-bootstrap.result == 'success' && 'shiki-stage2-standalone' || 'shiki-js-stage1' }}
+          path: target/js-compiler
+      - name: Select the compiler for JS requests only
+        run: |
+          compiler="${{ needs.selfhost-bootstrap.result == 'success' && 'stage2' || 'stage1' }}"
+          chmod +x "target/js-compiler/$compiler"
+          echo "SHIKI_TEST_JS_STAGE2=$GITHUB_WORKSPACE/target/js-compiler/$compiler" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/js-compiler${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - run: |
           mkdir -p target/tmp
           python3 -B scripts/shard_tests.py run --name release --shard ${{ matrix.shard }} \
@@ -545,6 +559,8 @@ jobs:
             -E 'binary(/^(selfhost_|portable_simd$|parallel_array$|wasm_compute$|wasm_opt$)/) and not test(stage2_self_build) and not test(stage3_bootstrap)'
         env:
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/stage1
+          SHIKI_TEST_JS_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
           SHIKI_TEST_STAGE2: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
           SHIKI_TEST_COMPILER_HOST_LIB: ${{ github.workspace }}/target/release/libshiki_compiler.so
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -825,8 +841,12 @@ jobs:
   # Designated writer for `linux-dev` rust-cache on main (shard 1/2 only).
   # Runs on Draft PRs as well for fast feedback.
   rust:
-    needs: [scope, wasi-artifacts]
-    if: needs.scope.outputs.rust == 'true'
+    needs: [scope, wasi-artifacts, selfhost-bootstrap]
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.wasi-artifacts.result == 'success' &&
+      (needs.selfhost-bootstrap.result == 'success' ||
+      (needs.selfhost-bootstrap.result == 'skipped' && (needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'))) &&
+      needs.scope.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -869,6 +889,16 @@ jobs:
           path: target/wasm32-wasip1/release
       - name: Build native provider archives for development CLI tests
         run: cargo +stable build --locked --release -p shiki-providers -p shiki-host-providers
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.selfhost-bootstrap.result == 'success' && 'shiki-stage2-standalone' || 'shiki-js-stage1' }}
+          path: target/js-compiler
+      - name: Select the compiler for JS requests only
+        run: |
+          compiler="${{ needs.selfhost-bootstrap.result == 'success' && 'stage2' || 'stage1' }}"
+          chmod +x "target/js-compiler/$compiler"
+          echo "SHIKI_TEST_JS_STAGE2=$GITHUB_WORKSPACE/target/js-compiler/$compiler" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/js-compiler${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Run the tests of this shard
         run: |
           python3 -B scripts/shard_tests.py run --name rust --shard ${{ matrix.shard }} \
@@ -1080,7 +1110,7 @@ jobs:
             -E 'binary(/^portable_standard$/)'
 
   interop:
-    needs: scope
+    needs: [scope, selfhost-bootstrap]
     if: needs.scope.outputs.interop == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1117,7 +1147,15 @@ jobs:
           echo "SHIKI_PYTHON=$RUNNER_TEMP/consumers/bin/python" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-audit typescript@5.9.3
           echo "$RUNNER_TEMP/ts/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-standalone
+          path: target/selfhost-bootstrap/standalone
+      - run: chmod +x target/selfhost-bootstrap/standalone/stage2
       - name: Exercise C#, JavaScript, TypeScript, WIT, components, DLPack and columnar files
+        env:
+          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
         run: cargo test --locked -p shiki-cli --test javascript --test interop --test data_science --test hdf5 --test csharp -- --ignored
       - name: Verify physical size, font embedding and raster resolution
         if: needs.scope.outputs.plots == 'true' || github.event_name != 'pull_request'
@@ -1298,6 +1336,21 @@ jobs:
           name: shiki-wasi-artifacts
           path: dist/wasi/*
           if-no-files-found: error
+
+      # Draft and Rust-only changes skip selfhost-bootstrap. Share a single
+      # seed-built copy of the same Shiki compiler across all test shards.
+      - name: Build only Stage 1 for JS tests without a bootstrap
+        if: needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'
+        run: |
+          ulimit -s 65536
+          cargo +stable run --locked --release -p shiki-cli --example stage1 -- "$RUNNER_TEMP/stage1"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.scope.outputs.draft == 'true' || needs.scope.outputs.selfhost == 'false'
+        with:
+          name: shiki-js-stage1
+          path: ${{ runner.temp }}/stage1
+          if-no-files-found: error
+          retention-days: 1
 
   package-linux:
     needs: [scope, wasi-artifacts, selfhost-bootstrap]

@@ -1478,8 +1478,14 @@ fn main() effects {{ Console }} {{
     case.write("copied.shiki", &with(ONLY_STAGE_2, &mixed));
     for target in &targets {
         let out = case.run(&["run", "--target", target, "main.shiki"]);
-        assert!(!out.status.success(), "{target}: {}", text(&out.stdout));
-        assert_eq!(text(&out.stdout), "", "{target}");
+        // JS now instantiates defaults on every build, just like Native.
+        if *target == "js" {
+            assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+            assert_eq!(text(&out.stdout), "(2, 3)\n", "{target}");
+        } else {
+            assert!(!out.status.success(), "{target}: {}", text(&out.stdout));
+            assert_eq!(text(&out.stdout), "", "{target}");
+        }
         let out = case.run(&["run", "--target", target, "copied.shiki"]);
         assert!(out.status.success(), "{target}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout), "(2, 3)\n", "{target}");

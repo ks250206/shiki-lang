@@ -430,6 +430,35 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertEqual(self.jobs["selfhost"]["timeout-minutes"], 75)
         self.assertEqual(self.jobs["release"]["timeout-minutes"], 60)
 
+    def test_js_compiler_is_shared_without_filtering_mixed_suites(self):
+        for name in ("rust", "release", "interop", "selfhost"):
+            job = self.jobs[name]
+            self.assertIn("selfhost-bootstrap", job["needs"])
+            steps = job["steps"]
+            downloads = [s["with"]["name"] for s in steps
+                         if s.get("uses", "").startswith("actions/download-artifact@")]
+            self.assertTrue(any("shiki-stage2-standalone" in a for a in downloads), name)
+            runs = "\n".join(s.get("run", "") for s in steps)
+            if name in ("rust", "release"):
+                self.assertIn("needs.selfhost-bootstrap.result == 'skipped'", job["if"])
+                self.assertIn("needs.wasi-artifacts.result == 'success'", job["if"])
+                self.assertTrue(any("shiki-js-stage1" in a for a in downloads), name)
+                self.assertIn("SHIKI_TEST_JS_STAGE2=", runs)
+                self.assertIn("LD_LIBRARY_PATH=", runs)
+                self.assertLess(runs.index("chmod +x"), runs.index("scripts/shard_tests.py run"))
+            else:
+                key = "SHIKI_STAGE2_BIN" if name == "interop" else "SHIKI_TEST_JS_STAGE2"
+                env = next(s["env"] for s in steps if key in s.get("env", {}))
+                self.assertEqual(env[key], env["LD_LIBRARY_PATH"] + "/stage2")
+                if name == "selfhost":
+                    self.assertEqual(env[key], env["SHIKI_TEST_STAGE2"])
+        steps = self.jobs["wasi-artifacts"]["steps"]
+        build = next(s for s in steps if "--example stage1" in s.get("run", ""))
+        upload = next(s for s in steps if s.get("with", {}).get("name") == "shiki-js-stage1")
+        self.assertEqual(build["if"], upload["if"])
+        self.assertIn("needs.scope.outputs.draft == 'true'", build["if"])
+        self.assertIn("needs.scope.outputs.selfhost == 'false'", build["if"])
+
     def test_core_job_does_not_duplicate_wasmgc(self):
         core_steps = self.jobs["core"]["steps"]
         for step in core_steps:

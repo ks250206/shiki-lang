@@ -125,7 +125,7 @@ fn packed_numeric_targets() {
             let dir = tempfile::tempdir().unwrap();
             let module = dir.path().join("tensor.mjs");
             let built = Command::new(&seed)
-                .env("SHIKI_FRONTEND", "stage0")
+                .env_remove("SHIKI_FRONTEND")
                 .args([
                     "build",
                     &path,
@@ -147,8 +147,8 @@ fn packed_numeric_targets() {
             assert!(dir.path().join("tensor.mjs.map").is_file());
         }
         if name == "display" {
-            // JIT and WasmGC only expose the Core pipeline.
-            for target in ["interpreter", "native", "js", "wasm"] {
+            // JS, JIT and WasmGC only expose the Core pipeline.
+            for target in ["interpreter", "native", "wasm"] {
                 let out = Command::new(&seed)
                     .env("SHIKI_FRONTEND", "stage0")
                     .args([
@@ -181,7 +181,11 @@ fn packed_numeric_targets() {
                 }
                 let mut command = Command::new(compiler);
                 command.args(["run", &path, "--target", target, "--no-cache"]);
-                if compiler == &seed {
+                if target == "js" {
+                    command
+                        .env_remove("SHIKI_FRONTEND")
+                        .args(["--pipeline", "core"]);
+                } else if compiler == &seed {
                     command.env("SHIKI_FRONTEND", "stage0");
                 }
                 let out = command.output().unwrap();
@@ -387,7 +391,7 @@ fn numeric_programs_can_use_providers() {
 /// Runs a fixture of `v0143` on every target. The Stage 0 front end reaches the
 /// evaluator of `eval/tasks.rs` and the Rust lowering.
 fn fixture_prints(name: &str, expected: &str) {
-    fixture_prints_with(name, expected, &["interpreter", "native", "js"]);
+    fixture_prints_with(name, expected, &["interpreter", "native"]);
 }
 
 /// `stage0` lists the targets to repeat with the Stage 0 front end.

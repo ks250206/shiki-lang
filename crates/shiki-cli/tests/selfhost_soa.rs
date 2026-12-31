@@ -125,27 +125,33 @@ fn direct(dir: &Path, target: &str) -> Output {
 }
 
 fn compare(source: &str, expected: Option<&str>, error: Option<&str>) {
-    compare_routes(source, expected, error.map(|msg| ("SHK-R007", msg)), true);
+    compare_routes(source, expected, error.map(|msg| ("SHK-R007", msg)));
 }
 
-fn compare_routes(
-    source: &str,
-    expected: Option<&str>,
-    error: Option<(&str, &str)>,
-    stage2_js: bool,
-) {
+fn compare_routes(source: &str, expected: Option<&str>, error: Option<(&str, &str)>) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("main.shiki"), source).unwrap();
     let mut reference = expected.map(|s| s.as_bytes().to_vec());
     let mut location = None;
-    for target in ["interpreter", "js", "native", "wasm", "wasip2", "wasm-gc"]
-        .into_iter()
-        .chain(stage2_js.then_some("stage2-js"))
-    {
+    for target in [
+        "interpreter",
+        "js",
+        "native",
+        "wasm",
+        "wasip2",
+        "wasm-gc",
+        "stage2-js",
+    ] {
         let out = if matches!(target, "interpreter" | "js") {
-            cli(dir, true)
-                .args(["run", "main.shiki", "--target", target])
+            // Compare explicit JS Core with the direct auto route below.
+            let mut cmd = cli(dir, target == "interpreter");
+            if target == "js" {
+                cmd.args(["run", "--pipeline", "core"]);
+            } else {
+                cmd.arg("run");
+            }
+            cmd.args(["main.shiki", "--target", target])
                 .output()
                 .unwrap()
         } else {
@@ -360,13 +366,12 @@ fn main() -> Result[Unit, {ty}] effects {{ Console }} {{
 }}
 "#
         );
-        compare_routes(&src, Some("cleanup\n"), Some(("SHK-R011", expected)), true);
+        compare_routes(&src, Some("cleanup\n"), Some(("SHK-R011", expected)));
     }
     compare_routes(
         "struct P { x: Int } fn main() -> Result[Unit, Soa[P]] { Ok(()) }",
         Some(""),
         None,
-        true,
     );
 }
 
@@ -387,7 +392,6 @@ fn main() effects { Console } {
 "#,
         None,
         None,
-        true,
     );
     compare_routes(
         r#"struct P { x: Int }
@@ -397,7 +401,6 @@ fn main() effects { Console } {
 "#,
         Some("Deque[Soa[P { x: 3 }]]\n"),
         None,
-        true,
     );
 }
 
@@ -408,13 +411,12 @@ fn nominal_soa_shadows_the_layout() {
         "struct Soa[T] { x: T } fn main() effects { Console } { let mut a = Soa { x: 3 }; a.x += 1; println(a.x) }",
         "struct Soa { x: Int } fn main() effects { Console } { let mut a = Soa { x: 3 }; a.x += 1; println(a) }",
     ] {
-        compare_routes(src, None, None, true);
+        compare_routes(src, None, None);
     }
 }
 
 #[test]
 fn opaque_handles_do_not_format_their_contents_on_unwrap() {
-    // The Stage 2 JS backend accepts synchronous functions only.
     compare_routes(
         r#"struct P { x: Int }
 async fn main() effects { Async, Console } {
@@ -429,7 +431,6 @@ async fn main() effects { Async, Console } {
 "#,
         None,
         None,
-        false,
     );
 }
 
