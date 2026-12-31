@@ -387,6 +387,11 @@ fn numeric_programs_can_use_providers() {
 /// Runs a fixture of `v0143` on every target. The Stage 0 front end reaches the
 /// evaluator of `eval/tasks.rs` and the Rust lowering.
 fn fixture_prints(name: &str, expected: &str) {
+    fixture_prints_with(name, expected, &["interpreter", "native", "js"]);
+}
+
+/// `stage0` lists the targets to repeat with the Stage 0 front end.
+fn fixture_prints_with(name: &str, expected: &str, stage0: &[&str]) {
     let source = format!(
         "{}/tests/fixtures/v0143/{name}.shiki",
         env!("CARGO_MANIFEST_DIR")
@@ -416,7 +421,7 @@ fn fixture_prints(name: &str, expected: &str) {
         for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
             scope.spawn(move || run(target, false));
         }
-        for target in ["interpreter", "native", "js"] {
+        for &target in stage0 {
             scope.spawn(move || run(target, true));
         }
     });
@@ -441,4 +446,112 @@ fn extreme_values_keep_their_accuracy() {
 #[test]
 fn blocked_dense_kernels_keep_every_bit() {
     fixture_prints("dense", include_str!("fixtures/v0143/dense.txt"));
+}
+
+/// Issue #1161: operators, `a[(i, j)]` and the added functions of std.numpy.
+#[test]
+fn array_operators_and_functions() {
+    fixture_prints("ndarray", include_str!("fixtures/v0143/ndarray.txt"));
+}
+
+/// With a Tensor, Stage 0 interprets the whole Core emitter, which takes
+/// 25 seconds a target.
+#[test]
+fn tensors_convert_to_arrays_of_every_rank() {
+    fixture_prints_with(
+        "tensor_arrays",
+        include_str!("fixtures/v0143/tensor_arrays.txt"),
+        &[],
+    );
+}
+
+#[test]
+fn sparse_matrices_convert_to_dense_and_back() {
+    fixture_prints(
+        "sparse_dense",
+        include_str!("fixtures/v0143/sparse_dense.txt"),
+    );
+}
+
+/// Issue #1161: operators and `a[(i, j)]` stop the program when the shapes do
+/// not fit. The functions and methods return `Err` for the same operands.
+#[test]
+fn array_operators_trap_on_a_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "(a + b).size",
+            "NDArray [2, 3] + [2]: incompatible broadcast dimensions",
+        ),
+        (
+            "(a - b).size",
+            "NDArray [2, 3] - [2]: incompatible broadcast dimensions",
+        ),
+        (
+            "(a * b).size",
+            "NDArray [2, 3] * [2]: incompatible broadcast dimensions",
+        ),
+        (
+            "(a / b).size",
+            "NDArray [2, 3] / [2]: incompatible broadcast dimensions",
+        ),
+        (
+            "(m + w).row_count()",
+            "Matrix [2, 2] + [2, 3]: matrix shape mismatch",
+        ),
+        (
+            "(m - w).row_count()",
+            "Matrix [2, 2] - [2, 3]: matrix shape mismatch",
+        ),
+        (
+            "(m * w).row_count()",
+            "Matrix [2, 2] * [2, 3]: matrix shape mismatch",
+        ),
+        (
+            "(m / w).row_count()",
+            "Matrix [2, 2] / [2, 3]: matrix shape mismatch",
+        ),
+        (
+            "a[(2, 0)]",
+            "index (2, 0) is out of bounds for shape [2, 3]",
+        ),
+        (
+            "a[(0, -1)]",
+            "index (0, -1) is out of bounds for shape [2, 3]",
+        ),
+        (
+            "b[(0, 1)]",
+            "index (0, 1) needs an NDArray of rank 2, found shape [2]",
+        ),
+        (
+            "m[(0, 2)]",
+            "index (0, 2) is out of bounds for shape [2, 2]",
+        ),
+    ];
+    let dir = dir.path();
+    std::thread::scope(|scope| {
+        // Each case is a program of its own. The later targets take a third.
+        for (target, every) in [("interpreter", 1), ("native", 1), ("js", 3), ("wasm-gc", 3)] {
+            scope.spawn(move || {
+                for (i, (code, message)) in cases.iter().enumerate().step_by(every) {
+                    let file = dir.join(format!("{target}{i}.shiki"));
+                    let source = format!(
+                        "import std.numpy as np\nimport std.linalg as la\nfn main() effects {{ Console }} {{\n  let a = np.linspace(0.0, 1.0, 6).unwrap().reshape([2, 3]).unwrap()\n  let b = np.linspace(0.0, 1.0, 2).unwrap()\n  let m = la.identity(2).unwrap()\n  let w = la.zeros(2, 3).unwrap()\n  println((np.add(a, b).is_err(), a.mul(b).is_err(), m.add(w).is_err()))\n  println({code})\n}}\n"
+                    );
+                    std::fs::write(&file, source).unwrap();
+                    let output = shiki_command()
+                        .args(["run", file.to_str().unwrap(), "--target", target])
+                        .output()
+                        .unwrap();
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    assert!(!output.status.success(), "{code} {target}");
+                    assert_eq!(output.stdout, b"(true, true, true)\n", "{code} {target}: {error}");
+                    assert!(
+                        error.contains("SHK-R012") && error.contains(message),
+                        "{code} {target}: {error}"
+                    );
+                }
+            });
+        }
+    });
 }

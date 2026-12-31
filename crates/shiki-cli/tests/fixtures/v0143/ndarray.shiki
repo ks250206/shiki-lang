@@ -1,0 +1,233 @@
+// Issue #1161. Operators, a[(i, j)] and the added functions of std.numpy and
+// std.linalg. Expected values are written out or come from element reads.
+import std.linalg as la
+import std.numpy as np
+import std.stats
+
+// Equal values, where NaN equals NaN.
+fn same(a: np.NDArray, shape: Array[Int], want: Array[F64]) -> Bool {
+  let xs = np.values(a)
+  if a.shape != shape || xs.len() != want.len() {
+    return false
+  }
+  for i in 0..<xs.len() {
+    if xs[i] != want[i] && !(xs[i].is_nan() && want[i].is_nan()) {
+      return false
+    }
+  }
+  true
+}
+fn vec(xs: Array[F64]) -> np.NDArray { np.array(xs, [xs.len()]).unwrap() }
+fn fails(r: Result[np.NDArray, String], message: String) -> Bool { r.map(fn(a: np.NDArray) { a.size }) == Err(message) }
+
+fn operators() -> Result[Unit, String] {
+  let a = np.array([1.0, 2.0, 3.0, 4.0], [2, 2])?
+  let mean = vec([2.0, 3.0])
+  let sd = vec([1.0, 2.0])
+  let y = (a - mean) / sd * 2.0 + 1.0
+  assert same(y, [2, 2], [-1.0, 0.0, 3.0, 2.0])
+  assert np.values(y) == np.values(np.add(np.multiply(np.divide(np.subtract(a, mean)?, sd)?, vec([2.0]))?, vec([1.0]))?)
+  // Transposed, reversed, broadcast, empty and scalar operands.
+  let t = np.transpose(a)?
+  let r = np.slice(a, 1, 1, -1, -1)?
+  let wide = np.broadcast_to(vec([5.0]), [2, 2])?
+  assert same(a + t, [2, 2], [2.0, 5.0, 5.0, 8.0]) && same(t - r, [2, 2], [-1.0, 2.0, -2.0, 1.0])
+  assert same(r * wide, [2, 2], [10.0, 5.0, 20.0, 15.0]) && same(wide / t, [2, 2], [5.0, 5.0 / 3.0, 2.5, 1.25])
+  assert same(-t, [2, 2], [-1.0, -3.0, -2.0, -4.0]) && same(-r + 0.5, [2, 2], [-1.5, -0.5, -3.5, -2.5])
+  assert same(t - 1.0, [2, 2], [0.0, 2.0, 1.0, 3.0]) && same(wide / 2.0, [2, 2], [2.5, 2.5, 2.5, 2.5])
+  assert same(2.0 * t, [2, 2], [2.0, 6.0, 4.0, 8.0]) && same(1.0 + r, [2, 2], [3.0, 2.0, 5.0, 4.0])
+  let none = np.array([], [0, 2])?
+  assert same(none + 1.0, [0, 2], []) && same(-none, [0, 2], []) && same(none * mean, [0, 2], [])
+  assert same(np.array([3.0], [])? * 2.0, [], [6.0])
+  // IEEE 754, as in the functions.
+  let z = vec([1.0, 0.0, -1.0, F64.NAN])
+  assert same(z / 0.0, [4], [F64.INFINITY, F64.NAN, -F64.INFINITY, F64.NAN]) && same(z / vec([0.0]), [4], [F64.INFINITY, F64.NAN, -F64.INFINITY, F64.NAN])
+  assert same(vec([F64.INFINITY, 1.0e308]) - F64.INFINITY, [2], [F64.NAN, -F64.INFINITY]) && same(vec([1.0e308]) * 10.0, [1], [F64.INFINITY])
+  assert same(a, [2, 2], [1.0, 2.0, 3.0, 4.0]) && same(wide, [2, 2], [5.0, 5.0, 5.0, 5.0])
+  // Methods and functions report a mismatch.
+  let three = vec([1.0, 2.0, 3.0])
+  let bad = "incompatible broadcast dimensions"
+  assert same(a.add(mean)?, [2, 2], [3.0, 5.0, 5.0, 7.0]) && same(a.sub(mean)?, [2, 2], [-1.0, -1.0, 1.0, 1.0])
+  assert same(a.mul(mean)?, [2, 2], [2.0, 6.0, 6.0, 12.0]) && same(a.div(sd)?, [2, 2], [1.0, 1.0, 3.0, 2.0])
+  assert fails(a.add(three), bad) && fails(a.sub(three), bad) && fails(a.mul(three), bad) && fails(a.div(three), bad)
+  assert fails(np.add(a, three), bad) && fails(np.divide(a, three), bad)
+  assert a[(1, 0)] == 3.0 && t[(1, 0)] == 2.0 && r[(0, 1)] == 1.0 && wide[(1, 1)] == 5.0 && (a * 2.0)[(0, 1)] == 4.0
+  Ok(())
+}
+
+fn matrices() -> Result[Unit, String] {
+  let m = la.from_rows([[1.0, 2.0], [3.0, 4.0]])?
+  let row = la.from_rows([[1.0, 2.0]])?
+  assert (m + m).to_flat() == [2.0, 4.0, 6.0, 8.0] && (m - m).to_flat() == [0.0, 0.0, 0.0, 0.0]
+  assert (m * m).to_flat() == [1.0, 4.0, 9.0, 16.0] && m.matmul(m)?.to_flat() == [7.0, 10.0, 15.0, 22.0]
+  assert (m / m).to_flat() == [1.0, 1.0, 1.0, 1.0] && (-m).to_flat() == [-1.0, -2.0, -3.0, -4.0]
+  assert (m + 1.0).to_flat() == [2.0, 3.0, 4.0, 5.0] && (m - 1.0).to_flat() == [0.0, 1.0, 2.0, 3.0]
+  assert (m * 2.0).to_flat() == m.scale(2.0)?.to_flat() && (m / 2.0).to_flat() == [0.5, 1.0, 1.5, 2.0]
+  assert (1.0 + 2.0 * m).to_flat() == [3.0, 5.0, 7.0, 9.0] && (m / 0.0).to_flat() == [F64.INFINITY, F64.INFINITY, F64.INFINITY, F64.INFINITY]
+  assert ((m - 2.5) / 0.5 * 2.0 + 1.0).to_flat() == [-5.0, -1.0, 3.0, 7.0]
+  assert m.mul(m)?.to_flat() == [1.0, 4.0, 9.0, 16.0] && m.div(m)?.to_flat() == [1.0, 1.0, 1.0, 1.0]
+  assert m.add(row).is_err() && m.sub(row).is_err() && m.mul(row).is_err() && m.div(row).is_err()
+  assert m[(0, 1)] == 2.0 && m[(1, 0)] == 3.0 && row[(0, 1)] == 2.0 && m.to_flat() == [1.0, 2.0, 3.0, 4.0]
+  Ok(())
+}
+
+// More than 65,536 elements, which LU and Cholesky refused before.
+fn factorizations() -> Result[Unit, String] {
+  assert la.det(la.zeros(257, 257)?)? == 0.0 && la.det(la.identity(257)? * 1.0)? == 1.0
+  let n = 257
+  let mut d = Array.filled(n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..<n { d[i * n + j] = 1.0 / (1.0 + (i - j).abs().to_f64()) + (if i == j { 2.0 } else { 0.0 }) }
+  }
+  let a = la.from_flat(n, n, d)?
+  let b = a.mul_vec(Array.filled(n, 1.0))?
+  let near = fn(x: F64) { (x - 1.0).abs() < 1.0e-12 }
+  assert la.solve(a, b)?.iter().all(near) && la.lu_solve(la.lu(a)?, b)?.iter().all(near)
+  assert la.cholesky_solve(la.cholesky(a)?, b)?.iter().all(near)
+  assert (a.matmul(la.inv(a)?)? - la.identity(n)?).frobenius_norm() < 1.0e-12
+  assert la.qr(a).is_err() && la.eigh(a).is_err()
+  Ok(())
+}
+
+fn spreads() -> Result[Unit, String] {
+  let a = np.array([1.0, 2.0, 3.0, 5.0, 8.0, 13.0], [2, 3])?
+  assert (np.at(np.var(a, None)?, [])? - 152.0 / 9.0).abs() < 1.0e-14
+  assert same(np.var(a, Some(0))?, [3], [4.0, 9.0, 25.0]) && same(np.std(a, Some(0))?, [3], [2.0, 3.0, 5.0])
+  assert same(np.var_with(a, Some(-1), 1)?, [2], [1.0, 49.0 / 3.0]) && same(np.std_with(a, Some(0), 1)?, [3], [8.0.sqrt(), 18.0.sqrt(), 50.0.sqrt()])
+  let cube = np.permute(np.reshape(np.arange(0.0, 24.0, 1.0)?, [2, 3, 4])?, [2, 0, 1])?
+  assert np.var(cube, Some(1))?.shape == [4, 3] && np.values(np.var(cube, Some(1))?).iter().all(fn(x: F64) { x == 36.0 })
+  // Shifted data keeps every digit, and the ends of F64 are reachable.
+  assert same(np.var(vec([1.0e9 + 4.0, 1.0e9 + 7.0, 1.0e9 + 13.0, 1.0e9 + 16.0]), None)?, [], [22.5])
+  let shifted = np.arange(0.0, 1000.0, 1.0)? + 1.0e15
+  assert same(np.var(shifted, None)?, [], [83333.25])
+  for unit in [1.0e200, 1.0e-200, 1.0e308, 1.0e-300, 4.0e-320] {
+    let s = np.at(np.std(vec([unit, -unit]), None)?, [])?
+    assert (s / unit - 1.0).abs() < 1.0e-15
+  }
+  assert same(np.var(vec([1.0e200, -1.0e200]), None)?, [], [F64.INFINITY]) && same(np.std(vec([5.0e200, 5.0e200, 5.0e200]), None)?, [], [0.0])
+  // The sum of squares overflows before the variance does.
+  let near = fn(r: Result[np.NDArray, String], want: F64) { r.map(fn(v: np.NDArray) { (np.values(v)[0] / want - 1.0).abs() < 1.0e-14 }) == Ok(true) }
+  assert near(np.var(vec([1.0e154, -1.0e154]), None), 1.0e308)
+  assert near(np.var_with(vec([1.0e154, -1.0e154, 0.0, 0.0]), None, 1), 6.666666666666667e307)
+  let rows = np.broadcast_to(vec([1.0e153, -1.0e153]), [500, 2])?
+  assert near(np.var(rows, None), 1.0e306) && np.values(np.var(rows, Some(1))?).iter().all(fn(x: F64) { (x / 1.0e306 - 1.0).abs() < 1.0e-14 })
+  assert near(np.var(np.broadcast_to(np.array([1.0e154, -1.0e154], [2, 1])?, [2, 3])?, Some(0)), 1.0e308)
+  assert same(np.var(vec([1.0e200, -1.0e200, 0.0]), None)?, [], [F64.INFINITY]) && same(np.var_with(vec([1.0e154, -1.0e154]), None, 1)?, [], [F64.INFINITY])
+  assert same(np.var(vec([1.7e308, -1.7e308]), None)?, [], [F64.INFINITY]) && same(np.var(vec([1.0e154, F64.NAN, -1.0e154]), None)?, [], [F64.NAN])
+  assert same(np.var(vec([0.1, 0.1, 0.1]), None)?, [], [0.0]) && same(np.std(vec([7.0]), None)?, [], [0.0])
+  let mixed = np.array([1.0, F64.NAN, 1.0, F64.INFINITY, 1.0, 3.0], [3, 2])?
+  assert same(np.var(mixed, Some(1))?, [3], [F64.NAN, F64.NAN, 1.0]) && same(np.std(mixed, None)?, [], [F64.NAN])
+  let xs = np.values(np.log(np.linspace(1.0, 50.0, 200)?)?)
+  assert (np.at(np.var_with(vec(xs), None, 1)?, [])? / stats.variance(xs, 1)? - 1.0).abs() < 1.0e-14
+  assert fails(np.var_with(a, None, -1), "ddof must not be negative") && np.std_with(a, Some(0), 2).is_err()
+  let none = np.array([], [0, 3])?
+  assert np.var(none, None).is_err() && np.std(none, Some(0)).is_err() && same(np.var(none, Some(1))?, [0], [])
+  assert np.var(a, Some(2)).is_err() && np.std(a, Some(-3)).is_err()
+  Ok(())
+}
+
+fn joins() -> Result[Unit, String] {
+  let a = np.array([1.0, 2.0, 3.0, 4.0], [2, 2])?
+  let t = np.transpose(a)?
+  assert same(np.log(vec([0.0, -0.0, -1.0, 1.0, F64.NAN, F64.INFINITY]))?, [6], [-F64.INFINITY, -F64.INFINITY, F64.NAN, 0.0, F64.NAN, F64.INFINITY])
+  assert same(np.log(np.array([], [2, 0])?)?, [2, 0], []) && same(np.log(np.exp(t * 0.0)?)?, [2, 2], [0.0, 0.0, 0.0, 0.0])
+  let mask = np.map(a, fn(x: F64) { if x > 2.0 { 1.0 } else { 0.0 } })?
+  assert same(np.where_else(mask, a, -a)?, [2, 2], [-1.0, -2.0, 3.0, 4.0])
+  assert same(np.where_else(np.array([F64.NAN, -0.0], [2, 1])?, t, vec([F64.INFINITY]))?, [2, 2], [1.0, 3.0, F64.INFINITY, F64.INFINITY])
+  assert same(np.where_else(vec([1.0, 0.0]), vec([1.0]), np.array([7.0, 8.0], [2, 1])?)?, [2, 2], [1.0, 7.0, 1.0, 8.0])
+  assert np.where_else(mask, vec([1.0, 2.0, 3.0]), a).is_err() && same(np.where_else(vec([]), vec([1.0]), vec([]))?, [0], [])
+
+  let col = np.array([7.0, 8.0], [2, 1])?
+  assert same(np.concat([a, t], 0)?, [4, 2], [1.0, 2.0, 3.0, 4.0, 1.0, 3.0, 2.0, 4.0])
+  assert same(np.concat([a, col, t], -1)?, [2, 5], [1.0, 2.0, 7.0, 1.0, 3.0, 3.0, 4.0, 8.0, 2.0, 4.0])
+  assert same(np.concat([a, np.array([], [0, 2])?], 0)?, [2, 2], [1.0, 2.0, 3.0, 4.0]) && same(np.concat([vec([]), vec([])], 0)?, [0], [])
+  assert same(np.concat([vec([F64.NAN]), vec([F64.INFINITY])], 0)?, [2], [F64.NAN, F64.INFINITY])
+  assert np.concat([], 0).is_err() && np.concat([a, col], 0).is_err() && np.concat([a, vec([1.0])], 0).is_err()
+  assert np.concat([a], 2).is_err() && np.concat([a], -3).is_err() && np.concat([np.array([1.0], [])?], 0).is_err()
+  let half = np.broadcast_to(vec([1.0]), [524289])?
+  assert fails(np.concat([half, half], 0), "invalid dimension") && fails(np.stack([half, half], 0), "array exceeds 1048576 elements")
+
+  assert same(np.stack([a, t], 0)?, [2, 2, 2], [1.0, 2.0, 3.0, 4.0, 1.0, 3.0, 2.0, 4.0])
+  assert same(np.stack([a, t], 1)?, [2, 2, 2], [1.0, 2.0, 1.0, 3.0, 3.0, 4.0, 2.0, 4.0])
+  assert same(np.stack([a, t], -1)?, [2, 2, 2], [1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 4.0, 4.0])
+  assert same(np.stack([np.array([3.0], [])?, np.array([4.0], [])?], 0)?, [2], [3.0, 4.0]) && same(np.stack([vec([])], 0)?, [1, 0], [])
+  // The size is checked before any view is copied.
+  let view = np.broadcast_to(vec([1.0]), [1048576])?
+  assert fails(np.stack(Array.filled(20000, view), 0), "array exceeds 1048576 elements") && fails(np.stack(Array.filled(20000, view), -1), "array exceeds 1048576 elements")
+  assert np.stack([np.broadcast_to(vec([2.0]), [524288])?, np.broadcast_to(vec([3.0]), [524288])?], 1)?.shape == [524288, 2]
+  assert np.stack([], 0).is_err() && np.stack([a, col], 0).is_err() && np.stack([a], 3).is_err()
+  assert fails(np.stack([np.array([1.0], Array.filled(16, 1))?], 0), "rank exceeds 16")
+
+  assert same(np.cumsum(t, None)?, [4], [1.0, 4.0, 6.0, 10.0]) && same(np.cumsum(t, Some(0))?, [2, 2], [1.0, 3.0, 3.0, 7.0])
+  assert same(np.cumsum(a, Some(-1))?, [2, 2], [1.0, 3.0, 3.0, 7.0]) && same(np.cumsum(vec([1.0, F64.NAN, 2.0]), None)?, [3], [1.0, F64.NAN, F64.NAN])
+  assert same(np.cumsum(vec([F64.INFINITY, 1.0, -F64.INFINITY, 1.0]), Some(0))?, [4], [F64.INFINITY, F64.INFINITY, F64.NAN, F64.NAN])
+  assert same(np.cumsum(np.array([], [0, 2])?, None)?, [0], []) && same(np.cumsum(np.array([], [0, 2])?, Some(0))?, [0, 2], [])
+  assert np.cumsum(a, Some(2)).is_err()
+  let cube = np.reshape(np.arange(1.0, 13.0, 1.0)?, [2, 3, 2])?
+  assert same(np.select(np.cumsum(cube, Some(1))?, 1, 2)?, [2, 2], [9.0, 12.0, 27.0, 30.0])
+  Ok(())
+}
+
+fn ranges() -> Result[Unit, String] {
+  assert same(np.arange(0.0, 1.0, 0.25)?, [4], [0.0, 0.25, 0.5, 0.75]) && same(np.arange(3.0, 0.0, -1.0)?, [3], [3.0, 2.0, 1.0])
+  assert same(np.arange(1.0, 1.3, 0.1)?, [3], [1.0, 1.1, 1.2]) && same(np.arange(0.0, 2.5, 1.0)?, [3], [0.0, 1.0, 2.0])
+  assert same(np.arange(0.0, 1.0, -1.0)?, [0], []) && same(np.arange(1.0, 0.0, 1.0)?, [0], []) && same(np.arange(2.0, 2.0, 1.0)?, [0], [])
+  assert same(np.arange(0.0, 5.0e-324, 1.0e300)?, [1], [0.0]) && same(np.arange(-1.0e308, 1.0e308, 1.0e308)?, [2], [-1.0e308, 0.0])
+  // Elements whose distance from the start overflows.
+  let close = fn(r: Result[np.NDArray, String], want: Array[F64]) {
+    let xs = r.map(np.values).unwrap_or([])
+    xs.len() == want.len() && xs.iter().zip(want.iter()).all(fn(p: (F64, F64)) { (p.0 - p.1).abs() <= 1.0e293 })
+  }
+  assert close(np.arange(-1.5e308, 1.5e308, 1.0e308), [-1.5e308, -5.0e307, 5.0e307])
+  assert close(np.arange(1.5e308, -1.5e308, -1.0e308), [1.5e308, 5.0e307, -5.0e307])
+  assert close(np.arange(-1.5e308, 1.5e308, 0.6e308), [-1.5e308, -9.0e307, -3.0e307, 3.0e307, 9.0e307])
+  assert close(np.arange(-1.7e308, 1.7e308, 1.2e308), [-1.7e308, -5.0e307, 7.0e307])
+  let long = np.values(np.arange(-1.0e308, 1.0e308, 1.0e307)?)
+  assert long.len() == 20 && long == long.sorted() && (long[19] / 9.0e307 - 1.0).abs() < 1.0e-14
+  assert np.values(np.arange(1.0e308, -1.0e308, -1.0e307)?) == long.iter().map(fn(x: F64) { -x }).collect()
+  // Odd subnormal bounds, and a quotient that rounds down to a whole number.
+  let unit = 5.0e-324
+  assert same(np.arange(2.0 * unit, 5.0 * unit, unit)?, [3], [2.0 * unit, 3.0 * unit, 4.0 * unit])
+  assert same(np.arange(3.0 * unit, 5.0 * unit, unit)?, [2], [3.0 * unit, 4.0 * unit])
+  assert same(np.arange(5.0 * unit, 2.0 * unit, -unit)?, [3], [5.0 * unit, 4.0 * unit, 3.0 * unit])
+  for sign in [1.0, -1.0] {
+    let tenths = np.values(np.arange(0.0, sign * 0.9000000000000001, sign * 0.1)?)
+    assert tenths.len() == 10 && tenths[9] == sign * 0.9
+  }
+  assert np.arange(0.0, 0.9, 0.1)?.size == 9 && np.arange(0.0, 0.3, 0.1)?.size == 3
+  // A step below the spacing of F64 repeats the start and ends.
+  let still = np.values(np.arange(1.0e16, 1.0e16 + 2.0, 0.25)?)
+  assert still.len() == 5 && still.iter().all(fn(x: F64) { x == 1.0e16 })
+  assert np.arange(1.0, 1.0 + F64.EPSILON, 1.0e-30).is_err()
+  // The limit holds on both sides of a rounded quotient.
+  assert np.arange(0.0, 104857.6, 0.1)?.size == 1048576 && np.arange(0.0, 104857.61, 0.1).is_err()
+  assert np.arange(0.0, 1048576.0, 1.0)?.size == 1048576 && fails(np.arange(0.0, 1048577.0, 1.0), "array exceeds 1048576 elements")
+  assert np.arange(0.0, 1.0, 0.0).is_err() && np.arange(0.0, 1.0, 5.0e-324).is_err() && np.arange(-1.7e308, 1.7e308, 1.0).is_err()
+  assert np.arange(F64.NAN, 1.0, 1.0).is_err() && np.arange(0.0, F64.INFINITY, 1.0).is_err() && np.arange(0.0, 1.0, F64.INFINITY).is_err()
+  assert same(np.linspace(0.0, 1.0, 5)?, [5], [0.0, 0.25, 0.5, 0.75, 1.0]) && same(np.linspace(3.0, -1.0, 3)?, [3], [3.0, 1.0, -1.0])
+  assert same(np.linspace(2.0, 3.0, 0)?, [0], []) && same(np.linspace(2.0, 3.0, 1)?, [1], [2.0]) && same(np.linspace(2.0, 3.0, 2)?, [2], [2.0, 3.0])
+  assert same(np.linspace(-1.5e308, 1.5e308, 3)?, [3], [-1.5e308, 0.0, 1.5e308])
+  for num in [3, 7, 10, 49, 1000] {
+    let v = np.values(np.linspace(0.1, 0.7, num)?)
+    assert v[0] == 0.1 && v[num - 1] == 0.7 && v == v.sorted()
+  }
+  assert np.linspace(0.0, 1.0, 1048576)?.size == 1048576 && fails(np.linspace(0.0, 1.0, 1048577), "array exceeds 1048576 elements")
+  assert np.linspace(0.0, 1.0, -1).is_err() && np.linspace(F64.NAN, 1.0, 2).is_err() && np.linspace(0.0, F64.INFINITY, 2).is_err()
+  Ok(())
+}
+
+fn positions() -> Result[Unit, String] {
+  let a = np.array([3.0, 1.0, 2.0, 1.0, 5.0, 5.0], [2, 3])?
+  assert np.argmax_index(a)? == 4 && np.argmin_index(a)? == 1 && np.argmax_index(np.transpose(a)?)? == 3
+  assert np.argmax_indices(a, 0)? == [0, 1, 1] && np.argmax_indices(a, -1)? == [0, 1] && np.argmin_indices(a, 1)? == [1, 0]
+  assert same(np.argmin(a, Some(0))?, [3], [1.0, 0.0, 0.0]) && same(np.argmax(a, None)?, [], [4.0])
+  let gaps = vec([1.0, F64.NAN, -F64.INFINITY, F64.NAN])
+  assert np.argmax_index(gaps)? == 1 && np.argmin_index(gaps)? == 1
+  assert np.argmax_index(vec([])).is_err() && np.argmin_indices(np.array([], [0, 2])?, 0).is_err() && np.argmax_indices(a, 2).is_err()
+  Ok(())
+}
+
+fn main() effects { Console } {
+  println((operators(), matrices(), factorizations()))
+  println((spreads(), joins(), ranges(), positions()))
+}

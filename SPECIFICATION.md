@@ -587,6 +587,7 @@ fn main() effects { Console } {
 - `Bytes` は不変のバイト列で、`ByteBuf` で連結・編集する。`Bytes.from_utf8(text)` で符号化し、`b.to_utf8()` で検証して復号する。従来の `Array[Int]` との変換では各値を 0〜255 に制限する（[ADR 0342](specification/0342-dense-bytes-unified-image-and-rgba.md)）。
 - `Array[F32]` は単精度、通常の `Array[Complex[F64]]` は実部・虚部の順に連続格納できる。添字とスライスの長さは要素単位で数える。`Complex.from_polar(r, theta)`、`z.sqrt()`、`z.exp()`、`z.to_polar()` などを提供する。単位や微分情報を持つ値は情報を保持する。
 - `Matrix`、`NDArray`、`Tensor` は連続した行優先データを `as_slice()` で共有できる。変更時には共有元を保持する。非連続の配列、デバイスからの転送、型変換ではコピーを伴うことがある。`to_tensor(template)` は行数と列数を別々に照合する（[ADR 0343](specification/0343-packed-numeric-storage-and-complex-methods.md)）。
+- `NDArray` と `linalg.Matrix` の `+`・`-`・`*`・`/`・単項 `-` は要素ごとの演算で、形が合わなければ `SHK-R012` で停止する。同名のメソッドは `Err` を返す。2 階の要素は `a[(i, j)]` で読む（[ADR 0480](specification/0480-array-operators-and-numpy-functions.md)）。
 - Vector[T,N]、Matrix[T,M,N]、Tensor[T,Shape]。Shape は型レベル Nat のリスト。動的 shape は existential/dynamic tensor と Result による検査を提供。以下の形状引数の短縮表記は仕様案。
 - DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
@@ -1165,6 +1166,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0478](specification/0478-prelude-inlining-carried-records-and-scalar-facts.md) | prelude の小さな関数の展開、ループが運ぶレコードの分解、定数・値域・静的オフセット |
 | [ADR 0479](specification/0479-javascript-reachable-runtime-and-opaque-handles.md) | JavaScript 出力に含めるランタイムの範囲、`--minify`、不透明ハンドル `Opaque[T]` |
 | [ADR 0480](specification/0480-package-patches-and-token-fallback.md) | 最上位の `[patch]` による依存の統一、`shiki.lock` の `patched`、拒否された GitHub のトークンを外した再試行 |
+| [ADR 0480](specification/0480-array-operators-and-numpy-functions.md) | `NDArray` と `linalg.Matrix` の演算子と `a[(i, j)]`、`std.numpy` の関数の追加 |
 
 ## 15. 保留事項
 
