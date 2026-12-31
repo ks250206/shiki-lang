@@ -4570,7 +4570,7 @@ pub fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
     Ty.TyIter(_) => ["all", "any", "find", "position", "rfind", "rposition", "find_map", "fold", "try_fold", "try_for_each", "reduce", "for_each", "min_by_key", "max_by_key", "min_by", "max_by", "partition", "group_by", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyArray(_) => ["sort_by", "retain", "dedup_by_key", "unique_by_key", "sort_by_key", "binary_search_by_key", "partition", "group_by", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyMap(_, _) => ["update", "update_or", "upsert", "filter", "map_values"].contains(member),
-    Ty.TyOption(_) | Ty.TyResult(_, _) => ["map", "and_then", "filter", "or_else", "unwrap_or_else", "map_err"].contains(member),
+    Ty.TyOption(_) | Ty.TyResult(_, _) => ["map", "and_then", "filter", "or_else", "unwrap_or_else", "map_err", "map_or_else"].contains(member),
     _ => false,
   }
   if !eager {
@@ -4864,6 +4864,24 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Ord"))
     }
     return apply(st, n, types.function([t], Ty.TyInt), args, true)
+  }
+  // None and Err leave the nested container of transpose unconstrained.
+  // Give it the required shape before looking up the built-in signature.
+  if n.text == "transpose" && args.is_empty() && explicit == None {
+    match t {
+      Ty.TyOption(Ty.TyVar(_)) => {
+        let (st, item) = fresh(st)
+        let (st, err) = fresh(st)
+        let st = unify_at(st, t, Ty.TyOption(Ty.TyResult(item, err)), base_span)?
+        return Ok((st, Ty.TyResult(Ty.TyOption(item), err)))
+      },
+      Ty.TyResult(Ty.TyVar(_), err) => {
+        let (st, item) = fresh(st)
+        let st = unify_at(st, t, Ty.TyResult(Ty.TyOption(item), err), base_span)?
+        return Ok((st, Ty.TyOption(Ty.TyResult(item, err))))
+      },
+      _ => (),
+    }
   }
   // A target constrains the item itself, including the error type.
   // An unannotated collect still builds an array of wrapped values.

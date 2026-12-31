@@ -183,6 +183,9 @@ fn main() effects { Console, State } {
   let short = 10 <= bump(5) < bump(20)
   println((short, c.get(), 3 == 3 == 3, 3 == 3 == 4, chain_direct(5), in_range_direct(5)))
 
+  let longer = bump(1) == bump(1) != bump(1) == bump(9)
+  println((longer, c.get(), (3 == 3) == true, (1 + 1) < 3 <= 3 < 4))
+
   let set = Set.from(["a", "b"])
   let m = Map.new().insert("k", 1)
   println((s in [.Pending, .Done(42)], "a" in set, "k" in m, "z" in m, "lo" in "hello", 0.5 in 0.0..=1.0))
@@ -194,7 +197,7 @@ fn main() effects { Console, State } {
     let out = run_all_targets(source);
     assert_eq!(
         out,
-        "(true, false, true)\n大阪\n(false, 1, true, false, true, true)\n(true, true, true, false, true, true)\n3\n"
+        "(true, false, true)\n大阪\n(false, 1, true, false, true, true)\n(false, 4, true, true)\n(true, true, true, false, true, true)\n3\n"
     );
 
     check_fails("fn main() { let _ = 1 in 2 }", "SHK-T001");

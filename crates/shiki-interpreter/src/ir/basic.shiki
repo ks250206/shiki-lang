@@ -688,6 +688,11 @@ pub fn iter_unzip[K, V](it: WgIter[(K, V)]) -> (Array[K], Array[V]) {
 pub fn iter_rfind[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[T] effects { | e } { iter_find(iter_rev(it), f) }
 
 pub fn iter_rposition[T](it: WgIter[T], f: fn(T) -> Bool effects { | e }) -> Option[Int] effects { | e } {
+  // Arrays and ranges know their exact length and support reverse traversal.
+  // Other iterators (notably filter) may only have an upper bound.
+  if it.back == 2 && it.bound >= 0 {
+    return match iter_position(iter_rev(it), f) { Some(i) => Some(it.bound - 1 - i), None => None }
+  }
   let xs = iter_collect(it)
   let mut i = xs.len() - 1
   while i >= 0 {
@@ -1273,7 +1278,7 @@ pub fn option_xor[T](o: Option[T], other: Option[T]) -> Option[T] {
 pub fn option_zip[T, U](o: Option[T], other: Option[U]) -> Option[(T, U)] {
   match o { Some(x) => match other { Some(y) => Some((x, y)), None => None }, None => None }
 }
-pub fn option_map_or_else[T, U](o: Option[T], d: fn() -> U, f: fn(T) -> U) -> U { match o { Some(x) => f(x), None => d() } }
+pub fn option_map_or_else[T, U](o: Option[T], d: fn() -> U effects { | e }, f: fn(T) -> U effects { | e }) -> U effects { | e } { match o { Some(x) => f(x), None => d() } }
 pub fn option_flatten[T](o: Option[Option[T]]) -> Option[T] { match o { Some(x) => x, None => None } }
 pub fn option_transpose[T, E](o: Option[Result[T, E]]) -> Result[Option[T], E] {
   match o { None => Ok(None), Some(r) => match r { Ok(x) => Ok(Some(x)), Err(e) => Err(e) } }
@@ -1281,7 +1286,7 @@ pub fn option_transpose[T, E](o: Option[Result[T, E]]) -> Result[Option[T], E] {
 pub fn result_and[T, U, E](r: Result[T, E], other: Result[U, E]) -> Result[U, E] { match r { Ok(_) => other, Err(e) => Err(e) } }
 pub fn result_or[T, E, U](r: Result[T, E], other: Result[T, U]) -> Result[T, U] { match r { Ok(x) => Ok(x), Err(_) => other } }
 pub fn result_iter[T, E](r: Result[T, E]) -> WgIter[T] { option_iter(result_ok(r)) }
-pub fn result_map_or_else[T, E, U](r: Result[T, E], d: fn(E) -> U, f: fn(T) -> U) -> U { match r { Ok(x) => f(x), Err(e) => d(e) } }
+pub fn result_map_or_else[T, E, U](r: Result[T, E], d: fn(E) -> U effects { | e }, f: fn(T) -> U effects { | e }) -> U effects { | e } { match r { Ok(x) => f(x), Err(e) => d(e) } }
 pub fn result_flatten[T, E](r: Result[Result[T, E], E]) -> Result[T, E] { match r { Ok(x) => x, Err(e) => Err(e) } }
 pub fn result_transpose[T, E](r: Result[Option[T], E]) -> Option[Result[T, E]] {
   match r { Err(e) => Some(Err(e)), Ok(o) => match o { Some(x) => Some(Ok(x)), None => None } }

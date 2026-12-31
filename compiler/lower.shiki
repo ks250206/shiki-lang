@@ -5951,10 +5951,15 @@ fn structural_key(p: hir.Package, t: types.Ty) -> Bool {
 
 // Compare pairs from the left up to the first difference. The result joins
 // at the block `dest`.
-fn compare_pairs(cx: Context, initial: State, at: ir.Span, dest: Int, keys: Bool, pairs: Array[(types.Ty, Int, Int)]) -> Result[State, Problem] {
+fn compare_pairs(cx: Context, initial: State, at: ir.Span, dest: Int, keys: Bool, pairs: Array[(types.Ty, Int, Int)], declared: Array[(String, types.Ty)]) -> Result[State, Problem] {
   let mut s = initial
   for (i, (t, a, b)) in pairs.iter().enumerate() {
-    let (next, d) = if keys { key_order(cx, s, at, t, [a, b])? } else { value_order(cx, s, at, t, [a, b])? }
+    let nested = if declared.is_empty() { None } else { nested_order(cx, s, at, declared[i].1, [a, b])? }
+    let (next, d) = match nested {
+      Some(order) => order,
+      None if keys => key_order(cx, s, at, t, [a, b])?,
+      None => value_order(cx, s, at, t, [a, b])?,
+    }
     if i + 1 == pairs.len() {
       return Ok(cfg.finish(next, at, Exit.Jump(ir.Edge { target: dest, args: [d] })))
     }
@@ -6001,20 +6006,23 @@ fn structural_cmp(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int
 // An Ord body for F[T] may call itself on F[(T, ..., T)]. There is
 // no last monomorphization. JS can reuse the same body, lifting the
 // parameter's comparator by one tuple level at each recursive edge.
-fn nested_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
-  if !cx.p.table.host.javascript {
+fn nested_order(cx: Context, s: State, at: ir.Span, declared: types.Ty, vs: Array[Int]) -> Result[Option[(State, Int)], Problem] {
+  if !cx.p.table.host.javascript || !types.has_param(declared) {
     return Ok(None)
   }
   let f = cx.p.functions[cx.source]
-  if f.name != "<prelude>.derived_order" && f.function.signature.name.text != "cmp" {
-    return Ok(None)
-  }
   if f.params.len() != 2 || f.params[0] != f.params[1] || f.result != types.Ty.TyInt {
     return Ok(None)
   }
-  let root = parameter(cx, 0)
-  let (q, item) = match root {
+  let (q, item) = match parameter(cx, 0) {
     types.Ty.TyNamed(q, args) if args.len() == 1 => (q, args[0]),
+    _ => return Ok(None),
+  }
+  // A handwritten cmp may rename the enum's type parameter. Its receiver
+  // and the expression being compared must use the same open signature.
+  let root = if f.name == "<prelude>.derived_order" { open_type(cx.p, q) } else { f.params[0] }
+  let param = match root {
+    types.Ty.TyNamed(name, args) if name == q && args.len() == 1 => args[0],
     _ => return Ok(None),
   }
   for (_, fields) in members(cx.p, root) {
@@ -6022,12 +6030,12 @@ fn nested_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int])
       if let types.Ty.TyNamed(name, args) = field {
         if name != q || args.len() != 1 { continue }
         if let types.Ty.TyNamed(tuple, parts) = args[0] {
-          if tuple != types.TUPLE || parts.is_empty() || !parts.iter().all(fn(part: types.Ty) { part == item }) { continue }
-          if t == field {
+          if tuple != types.TUPLE || parts.is_empty() || !parts.iter().all(fn(part: types.Ty) { part == param }) { continue }
+          if declared == field {
             return Ok(Some(emit(cx, s, at, Ty.Int, Op.Intrinsic("js.recur_cmp", vs))?))
           }
-          if t == item {
-            return Ok(Some(prelude_apply(cx, s, at, "order_of", [t, t], vs, types.Ty.TyInt)?))
+          if declared == param {
+            return Ok(Some(prelude_apply(cx, s, at, "order_of", [item, item], vs, types.Ty.TyInt)?))
           }
         }
       }
@@ -6038,9 +6046,6 @@ fn nested_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int])
 
 // The order of `Ord`, as an Int below, equal to or above zero.
 fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) -> Out {
-  if let Some(order) = nested_order(cx, s, at, t, vs)? {
-    return Ok(order)
-  }
   if structural_order(cx.p, t) {
     return structural_cmp(cx, s, at, t, vs)
   }
@@ -6048,7 +6053,7 @@ fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) 
     types.Ty.TyNamed(q, args) if q == types.TUPLE => {
       let (s, dest) = order_result(s, at)
       let (s, pairs) = tuple_pairs(cx, s, at, args.iter().enumerate().collect(), vs)?
-      Ok(joined(compare_pairs(cx, s, at, dest, false, pairs)?, dest))
+      Ok(joined(compare_pairs(cx, s, at, dest, false, pairs, [])?, dest))
     },
     types.Ty.TyNamed(q, args) if q == REVERSE => {
       let mut s = s
@@ -6093,7 +6098,7 @@ fn expand_order(cx: Context, s: State, at: ir.Span, keys: Bool, t: types.Ty, vs:
   if let types.Ty.TyNamed(q, args) = t {
     if q == types.TUPLE {
       let (s, pairs) = tuple_pairs(cx, s, at, args.iter().enumerate().collect(), vs)?
-      return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs)?, dest))
+      return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs, [])?, dest))
     }
   }
   let variants = members(cx.p, t)
@@ -6101,9 +6106,15 @@ fn expand_order(cx: Context, s: State, at: ir.Span, keys: Bool, t: types.Ty, vs:
     let fields = variants[0].1.iter().enumerate().collect()
     let fields = if keys { fields.sort_by_key(fn(f: (Int, (String, types.Ty))) { f.1.0 }) } else { fields }
     let (s, pairs) = tuple_pairs(cx, s, at, fields.iter().map(fn(f: (Int, (String, types.Ty))) { (f.0, f.1.1) }).collect(), vs)?
-    return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs)?, dest))
+    return Ok(joined(compare_pairs(cx, s, at, dest, keys, pairs, [])?, dest))
   }
   // Compare the ranks of the two variants, then the payloads of one.
+  // Preserve field positions before substitution: in F[Int], a fixed
+  // Int field must keep its own comparator even at deeper tuple levels.
+  let declared = match t {
+    types.Ty.TyNamed(q, args) if !keys && cx.p.table.host.javascript && args.len() == 1 => members(cx.p, open_type(cx.p, q)),
+    _ => [],
+  }
   let names = variants.iter().map(fn(v: (String, Array[(String, types.Ty)])) { v.0 }).collect()
   let ranked = if keys { names.sorted() } else { names }
   let mut s = s
@@ -6141,7 +6152,7 @@ fn expand_order(cx: Context, s: State, at: ir.Span, keys: Bool, t: types.Ty, vs:
     s = cfg.finish(State { current: left, ..opened }, at, Exit.Switch(vs[1], [ir.SwitchCase { variant: i, edge: cfg.plain(left + 1) }], rest))
     let mut pairs: Array[(types.Ty, Int, Int)] = []
     for j in 0..<fields.len() { pairs = pairs.push((fields[j].1, xs[j], ys[j])) }
-    s = compare_pairs(cx, State { current: left + 1, ..s }, at, dest, keys, pairs)?
+    s = compare_pairs(cx, State { current: left + 1, ..s }, at, dest, keys, pairs, if declared.is_empty() { [] } else { declared[i].1 })?
     cases = cases.push(ir.SwitchCase { variant: i, edge: cfg.plain(left) })
   }
   let rest = if cases.len() == variants.len() { None } else { Some(ir.Edge { target: dest, args: [zero] }) }
@@ -12633,6 +12644,13 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     }
   }
   if let ExprKind.Method(n) = k {
+    if n.text == "cmp" && vs.len() == 2 && cx.p.table.host.javascript && cx.p.functions[cx.source].function.signature.name.text == "cmp" {
+      if let Some(declared) = cx.p.types.get(hir.key(site(cx, c[0]))) {
+        if let Some(order) = nested_order(cx, s, at, declared, vs)? {
+          return Ok(order)
+        }
+      }
+    }
     // A bound or a trait object decides below, before any of these methods.
     if !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) && bound_trait(cx, c[0], n.text) == "" && !dynamic(cx, c[0], n.text, at)? {
       if n.text == "into" && c.len() == 1 && cx.p.table.language.conversions {
@@ -12960,7 +12978,6 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       return emit(cx, s, at, Ty.Unit, Op.Perform(set, [vs[0], value]))
     },
     ExprKind.Method(n) => match n.text {
-      "cmp" if vs.len() == 2 && nested_order(cx, s, at, inferred(cx, c[0])?, vs)?.is_some() => return Ok(nested_order(cx, s, at, inferred(cx, c[0])?, vs)?.unwrap()),
       "to_string" if vs.len() == 1 && displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.is_some() => return Ok(displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.unwrap()),
       // ADR 0400. Direct cmp calls dispatch to the checked template body.
       // Only its field comparison intrinsic needs structural ordering.
