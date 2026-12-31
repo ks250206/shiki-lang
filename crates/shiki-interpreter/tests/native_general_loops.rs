@@ -323,6 +323,43 @@ fn main() {
 }
 
 #[test]
+fn total_word_helpers_allow_general_loop_promotion() {
+    // Like LangArena's buffer_hash, update a lane selected by the input
+    // index and mask runtime words twice. The loop has no counted bound.
+    let mut core = lower(
+        r#"
+fn mix(data: Array[Int], mut hashes: Array[Int]) -> Int {
+    let mut i = 0
+    while data[i] >= 0 {
+        let lane = i % 8
+        let word = u32(hashes[lane] + data[i])
+        hashes[lane] = u32(word + 1)
+        i += 1
+    }
+    hashes[0] + hashes[1]
+}
+fn u32(x: Int) -> Int { x & 0xFFFFFFFF }
+fn main() {
+    assert mix([1, 2, -1], [0xFFFFFFFF, 0]) == 4
+}
+"#,
+    );
+    let verified = ir::opt::verify_aot(&mut core, &Default::default()).unwrap();
+    let mix = &verified.program().functions[0];
+    let checks = mix
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+        .count();
+    assert_eq!(checks, 2, "{}", ir::dump_core(verified.program()));
+    let jit = jit::compile_verified(&verified).unwrap();
+    jit.call(jit.function("main").unwrap(), None).unwrap();
+    let all = cycles(jit.clif(), 0);
+    assert_eq!((all.len(), promoted(&all).len()), (2, 1), "{}", jit.clif());
+}
+
+#[test]
 fn a_scan_past_either_end_traps_at_the_index() {
     for (call, text) in [
         // No element stops these scans. The pivot is no sentinel.

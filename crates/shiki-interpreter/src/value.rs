@@ -1312,7 +1312,11 @@ impl Value {
             }
             (Self::Soa(a, _), Self::Soa(b, _)) => a.same(b),
             (Self::Record(n, a, _), Self::Record(m, b, _)) => {
-                n == m && (a == b || is_tree(n) && tree_entries(a) == tree_entries(b))
+                n == m
+                    && match (tree_root(n, a), tree_root(m, b)) {
+                        (Some(x), Some(y)) => tree_entries(x).eq(tree_entries(y)),
+                        _ => a == b,
+                    }
             }
             (Self::Variant(n, a, _), Self::Variant(m, b, _)) => n == m && a == b,
             _ => false,
@@ -1665,16 +1669,7 @@ impl Value {
                 f.write_str("]")
             }
             // The Core prelude keeps a Map or a Set in a balanced tree.
-            Self::Record(name, fields, _)
-                if matches!(
-                    name.as_ref(),
-                    "<prelude>::WgMap"
-                        | "std::wasmgc_prelude::WgMap"
-                        | "<prelude>::WgSet"
-                        | "std::wasmgc_prelude::WgSet"
-                        | "<prelude>::WgEnumSet"
-                ) =>
-            {
+            Self::Record(name, fields, _) if let Some(root) = tree_root(name, fields) => {
                 let map = name.ends_with("WgMap");
                 f.write_str(if map {
                     "Map{"
@@ -1683,8 +1678,15 @@ impl Value {
                 } else {
                     "Set{"
                 })?;
-                let mut first = true;
-                show_tree(f, &fields["root"], map, &mut first)?;
+                for (i, (key, value)) in tree_entries(root).enumerate() {
+                    if i != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", Nested(key))?;
+                    if map {
+                        write!(f, ": {}", Nested(value))?;
+                    }
+                }
                 f.write_str("}")
             }
             Self::Record(name, fields, _) if name.as_ref() == "<prelude>::WgEnumMap" => {
@@ -1778,48 +1780,47 @@ impl Value {
     }
 }
 
-/// The entries of a prelude tree `WgNode(height, size, key, value, left,
-/// right)` in order. The tree is balanced, so its depth stays small.
-fn show_tree(f: &mut fmt::Formatter<'_>, tree: &Value, map: bool, first: &mut bool) -> fmt::Result {
-    let Value::Variant(_, args, _) = tree else {
-        return Ok(());
-    };
-    let [_, _, key, value, left, right] = &args[..] else {
-        return Ok(());
-    };
-    show_tree(f, left, map, first)?;
-    if !std::mem::take(first) {
-        f.write_str(", ")?;
+/// The bridge and the Rust frontend use different names for the linked prelude.
+/// A user module can shadow the prelude, so also check the record layout.
+fn tree_root<'a>(name: &str, fields: &'a Fields) -> Option<&'a Value> {
+    if fields.len() != 1
+        || !matches!(
+            name,
+            "<prelude>::WgMap"
+                | "std::wasmgc_prelude::WgMap"
+                | "<prelude>::WgSet"
+                | "std::wasmgc_prelude::WgSet"
+                | "<prelude>::WgEnumSet"
+        )
+    {
+        return None;
     }
-    write!(f, "{}", Nested(key))?;
-    if map {
-        write!(f, ": {}", Nested(value))?;
+    let root @ Value::Variant(tag, args, _) = fields.get("root")? else {
+        return None;
+    };
+    match (tag.as_str(), args.len()) {
+        ("WgEmpty" | "<prelude>::WgEmpty" | "std::wasmgc_prelude::WgEmpty", 0)
+        | ("WgNode" | "<prelude>::WgNode" | "std::wasmgc_prelude::WgNode", 6) => Some(root),
+        _ => None,
     }
-    show_tree(f, right, map, first)
 }
 
-/// The collections that the Core prelude keeps in a balanced tree. Its shape
-/// depends on the order of the insertions, so equality compares the entries.
-fn is_tree(name: &str) -> bool {
-    matches!(
-        name,
-        "<prelude>::WgMap" | "<prelude>::WgSet" | "<prelude>::WgEnumSet"
-    )
-}
-
-fn tree_entries(fields: &Fields) -> Vec<(&Value, &Value)> {
-    fn walk<'a>(tree: &'a Value, out: &mut Vec<(&'a Value, &'a Value)>) {
-        if let Value::Variant(_, args, _) = tree
+/// Walk WgNode(height, size, key, value, left, right) in key order. Comparing
+/// these streams ignores AVL shape, short-circuits on the first difference
+/// and uses only O(height) space. Nested keys and values use Value equality.
+fn tree_entries(mut tree: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+    let mut stack = Vec::new();
+    std::iter::from_fn(move || {
+        while let Value::Variant(_, args, _) = tree
             && let [_, _, key, value, left, right] = &args[..]
         {
-            walk(left, out);
-            out.push((key, value));
-            walk(right, out);
+            stack.push((key, value, right));
+            tree = left;
         }
-    }
-    let mut out = vec![];
-    walk(&fields["root"], &mut out);
-    out
+        let (key, value, right) = stack.pop()?;
+        tree = right;
+        Some((key, value))
+    })
 }
 
 fn overflow(span: Span) -> Diagnostic {
@@ -2995,6 +2996,40 @@ mod tests {
 
     fn int(n: i64) -> Value {
         Value::Lit(Literal::Int(n))
+    }
+
+    #[test]
+    fn shadowed_prelude_map_uses_record_equality_and_display() {
+        let record = |fields: Vec<(&str, Value)>| {
+            let fields = fields
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect::<Fields>();
+            Value::Record("std::wasmgc_prelude::WgMap".into(), Arc::new(fields), 2)
+        };
+        let empty = Value::Variant("WgEmpty".into(), no_fields(), 1);
+        let map = record(vec![("root", empty.clone())]);
+        for (a, b) in [
+            (record(vec![("n", int(1))]), record(vec![("n", int(2))])),
+            (
+                record(vec![("root", int(1))]),
+                record(vec![("root", int(2))]),
+            ),
+            (record(vec![("root", Value::none())]), map.clone()),
+            (
+                record(vec![(
+                    "root",
+                    Value::Variant("WgNode".into(), no_fields(), 1),
+                )]),
+                map.clone(),
+            ),
+            (record(vec![("root", empty), ("n", int(1))]), map),
+        ] {
+            assert!(a == a.clone());
+            assert!(a != b);
+            assert!(b != a);
+            assert!(a.to_string().starts_with("WgMap { "));
+        }
     }
 
     fn map_ptr(v: &Value) -> *const ValueMap {

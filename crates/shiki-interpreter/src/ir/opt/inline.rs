@@ -591,29 +591,17 @@ impl Known {
     }
 }
 
-// Charge a guarded scalar leaf by the work left after constant arguments
-// remove its branches. SITE still limits the original body. MODULE pays
-// for the full shape of the copy actually spliced into the caller.
-// In particular, never discount nested calls, probes or recursive callers.
-fn specialize(
+// A multi-block leaf needs a known argument to remove its guards. Only
+// these candidates spend the caller's bounded constant-folding attempts.
+fn fold_guarded(
     body: &Function,
-    call: &Instruction,
+    args: &[ValueId],
     known: &Known,
     attempts: &mut usize,
-) -> Option<(Function, usize)> {
-    let Op::Call {
-        target: Callee::Direct(id),
-        args,
-        ..
-    } = &call.op
-    else {
-        return None;
-    };
+) -> Option<Function> {
     if *attempts == 0
         || !(2..=8).contains(&body.blocks.len())
-        || !body.inline_paths.is_empty()
         || body.signature.result != IrTy::Int
-        || body.signature.params.iter().any(|p| p.ty != IrTy::Int)
         || !args.iter().any(|v| known.integers.contains_key(v))
         || body.blocks.iter().any(|b| {
             b.unwind.is_some()
@@ -644,6 +632,57 @@ fn specialize(
         return None;
     }
     dce::eliminate(&mut copy, true);
+    Some(copy)
+}
+
+// Charge a scalar leaf by the work left after any constant arguments
+// remove its branches. SITE still limits the original body. MODULE pays
+// for the full shape of the copy actually spliced into the caller.
+// In particular, never discount nested calls, probes or recursive callers.
+fn specialize(
+    body: &Function,
+    call: &Instruction,
+    known: &Known,
+    attempts: &mut usize,
+) -> Option<(Function, usize)> {
+    let Op::Call {
+        target: Callee::Direct(id),
+        args,
+        ..
+    } = &call.op
+    else {
+        return None;
+    };
+    if !body.inline_paths.is_empty()
+        || body.signature.params.iter().any(|p| p.ty != IrTy::Int)
+        || body.signature.effects != crate::ir::Effects::default()
+        || call.op.behavior() == Behavior::Effectful
+    {
+        return None;
+    }
+    let mut copy = if let [entry] = body.blocks.as_slice() {
+        // A mask or predicate on runtime words needs no constant argument.
+        // Check the original operations before any folding or elimination.
+        use crate::ir::intrinsic::Intrinsic::*;
+        if entry.unwind.is_some()
+            || !matches!(body.signature.result, IrTy::Int | IrTy::Bool)
+            || entry.instructions.iter().any(|i| {
+                !matches!(i.result.ty, IrTy::Int | IrTy::Bool)
+                    || !matches!(
+                        i.op,
+                        Op::Literal(_)
+                            | Op::Compare(..)
+                            | Op::Not(_)
+                            | Op::Intrinsic(IntBitAnd | IntBitOr | IntBitXor | IntPopcnt, _)
+                    )
+            })
+        {
+            return None;
+        }
+        clone_function(body)
+    } else {
+        fold_guarded(body, args, known, attempts)?
+    };
     let mut work = 1; // checked entry
     for (bi, b) in copy.blocks.iter().enumerate() {
         match &b.terminator.as_ref()?.kind {
@@ -919,15 +958,12 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         } else {
             CALLER
         };
-        let mut attempts = if !recursive[caller]
-            && config.const_fold
-            && config.unreachable_blocks
-            && config.dead_value_elim
-        {
-            64
-        } else {
-            0
-        };
+        let mut attempts =
+            if config.const_fold && config.unreachable_blocks && config.dead_value_elim {
+                64
+            } else {
+                0
+            };
         let mut bi = 0;
         let mut devirtualized = false;
         while bi < f.blocks.len() && budget > 0 {
@@ -954,13 +990,25 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     if depth > DEPTH || body.inline_paths.iter().any(|v| depth + v.len() > DEPTH) {
                         continue;
                     }
-                    let specialized = specialize(body, i, &known, &mut attempts);
+                    let specialized = if recursive[caller] {
+                        None
+                    } else {
+                        specialize(body, i, &known, &mut attempts)
+                    };
+                    // Leave part of the program budget for total leaves in
+                    // later callers. A single remaining call can block a loop.
+                    let word_leaf = specialized.is_some() && body.blocks.len() == 1;
+                    let available = if shared || word_leaf {
+                        *remaining
+                    } else {
+                        remaining.saturating_sub(MODULE / 8)
+                    };
                     let frame = specialized.is_none().then_some(id);
                     let (body, debit, module_debit) = match &specialized {
                         Some((copy, work)) => (copy, *work, cost(copy, config).max(*work)),
                         None => (body, price, price),
                     };
-                    if debit > budget || module_debit > *remaining {
+                    if debit > budget || module_debit > available {
                         continue;
                     }
                     let base = f.blocks.len();
@@ -993,4 +1041,34 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         p.functions[caller] = f;
     }
     changed
+}
+
+#[cfg(test)]
+#[test]
+fn only_total_word_leaves_share_the_callers_path() {
+    let ast = shiki_syntax::parse(
+        "fn valid(x: Int) -> Bool { x < 256 }
+         fn inc(x: Int) -> Int { x + 1 }
+         fn check_word(x: Int) -> Bool { valid(inc(x)) }",
+    )
+    .unwrap();
+    let checked = crate::check(&ast).unwrap();
+    let mut p = crate::ir::lower_checked_to_core(&checked).unwrap();
+    // Total leaves need no folding trials, even with a zero attempt budget.
+    let mut config = OptConfig::all();
+    config.const_fold = false;
+    assert!(expand(&mut p, &config));
+    verify(&p).unwrap();
+    let f = &p.functions[2];
+    let path = |op: fn(&Op) -> bool| {
+        let block = f
+            .blocks
+            .iter()
+            .position(|b| b.instructions.iter().any(|i| op(&i.op)))
+            .unwrap();
+        f.inline_path(block)
+    };
+    assert!(path(|op| matches!(op, Op::Compare(..))).is_empty());
+    assert!(path(|op| matches!(op, Op::NativeCallCheck(FnId(0)))).is_empty());
+    assert_eq!(path(|op| matches!(op, Op::CheckedAdd(..))), &[FnId(1)]);
 }

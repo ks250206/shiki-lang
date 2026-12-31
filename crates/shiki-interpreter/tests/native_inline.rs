@@ -273,6 +273,57 @@ fn main() effects {{ Console }} {{ println(down({})) }}
     }
 }
 
+#[test]
+fn runtime_word_mask_preserves_depth_inside_a_non_leaf() {
+    for (frames, ok) in [(4, true), (3, false)] {
+        let src = format!(
+            r#"
+fn mask(x: Int) -> Int {{ x & 0xFFFFFFFF }}
+fn wrapper(x: Int) -> Int {{ mask(x) }}
+fn down(n: Int) -> Int {{
+  if n == 0 {{ wrapper(n) }} else {{ down(n - 1) }}
+}}
+fn main() effects {{ Console }} {{ println(down({})) }}
+"#,
+            CALL_DEPTH_LIMIT - frames
+        );
+        let run = compare(&src, |p| {
+            let down = named(p, "down");
+            assert_eq!(calls(down), 0);
+            assert!(down.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+                matches!(i.op, Op::NativeCallCheck(_))
+                    && i.result.span.start == src.find("mask(x)").unwrap()
+            }));
+        });
+        if ok {
+            run.result.unwrap();
+            assert_eq!(run.output, b"0\n");
+        } else {
+            let d = run.result.unwrap_err();
+            assert_eq!(d.code, "SHK-R005");
+            let trace = d.backtrace.unwrap();
+            assert_eq!(trace.frames[0].function, "mask");
+            assert_eq!(trace.frames[1].function, "wrapper");
+        }
+    }
+}
+
+#[test]
+fn trapping_word_helper_keeps_its_frame_and_division_span() {
+    let src = r#"
+fn divide(x: Int) -> Int { 100 / x }
+fn wrapper(x: Int) -> Int { divide(x) }
+fn main() effects { Console } { println(wrapper(0)) }
+"#;
+    let run = compare(src, |p| assert_eq!(calls(named(p, "main")), 0));
+    let d = run.result.unwrap_err();
+    assert_eq!(d.code, "SHK-R002");
+    assert_eq!(d.span.start, src.find("100 / x").unwrap());
+    let trace = d.backtrace.unwrap();
+    assert_eq!(trace.frames[0].function, "divide");
+    assert_eq!(trace.frames[1].function, "wrapper");
+}
+
 /// A leaf that `specialize` turns into one `NativeCallCheck` per call.
 const LEAF: &str = r#"
 fn leaf(x: Int, k: Int) -> Int {
@@ -707,10 +758,22 @@ fn the_standard_library_leaves_the_budget_of_the_program_alone() {
         ));
     }
     src.push_str("fn later(mut x: Int) -> Int {\n  x = inc(x)\n  inc(x)\n}\n");
+    src.push_str("fn mask(x: Int) -> Int { x & 255 }\nfn last(x: Int) -> Int { mask(mask(x)) }\n");
     let later = |library: bool| {
         let p = renamed(&src, |f| {
             (library && f.starts_with("mix")).then(|| format!("std.numpy::{f}"))
         });
+        // Even after ordinary expansion stops, both total leaves still fit.
+        let last = named(&p, "last");
+        assert_eq!(calls(last), 0);
+        assert_eq!(
+            last.blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+                .count(),
+            2
+        );
         calls(named(&p, "later"))
     };
     assert_eq!((later(false), later(true)), (2, 0));

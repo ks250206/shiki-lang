@@ -698,19 +698,24 @@ fn maps_and_text_views_match_the_interpreter() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("式.shiki"), include_str!("dense/map_views.shiki")).unwrap();
-    let reference = Command::new(CLI)
-        .current_dir(dir)
-        .args([
-            "run",
-            "式.shiki",
-            "--target",
-            "interpreter",
-            "--pipeline",
-            "legacy",
-        ])
-        .output()
-        .unwrap();
-    assert!(reference.status.success(), "{reference:?}");
+    let interpreter = |pipeline: &str| {
+        let out = Command::new(CLI)
+            .current_dir(dir)
+            .args([
+                "run",
+                "式.shiki",
+                "--target",
+                "interpreter",
+                "--pipeline",
+                pipeline,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pipeline}: {out:?}");
+        out.stdout
+    };
+    let reference = interpreter("legacy");
+    assert_eq!(interpreter("core"), reference);
     for (native, core) in [
         ("none", "none"),
         ("option-repr", "none"),
@@ -734,7 +739,7 @@ fn maps_and_text_views_match_the_interpreter() {
                 .output()
                 .unwrap();
             assert!(actual.status.success(), "{cmd:?} {actual:?}");
-            assert_eq!(actual.stdout, reference.stdout, "{cmd:?}");
+            assert_eq!(actual.stdout, reference, "{cmd:?}");
             let counts = String::from_utf8(actual.stderr).unwrap();
             let pair = counts
                 .split_whitespace()
