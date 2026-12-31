@@ -1410,6 +1410,7 @@ function denseBytes(op, [a, b, c], span) {
 }
 
 function compare(a, b, ctx = hookRoot, span = "0:0:0") {
+  if (a?.name !== undefined && isBigintRecord(a)) return bigintOrder(a, b);
   // Standard Ord (ADR 0104): a source `cmp` orders nominal values.
   if (nominal(a)) return Number(callHook(ctx, a, "@cmp", [b], span));
   if (a?.tag !== undefined && b?.tag !== undefined) {
@@ -1602,6 +1603,21 @@ function builtinHook(ctx, v, op, args, span, shape) {
   }
   fail(span, "SHK-R003", "missing trait method " + op);
 }
+// ADR 0440. Legacy and Core use different qualified names for the same
+// canonical decimal field. Equal-length magnitudes compare digit by digit.
+function isBigintRecord(value) {
+  // A local std.exact module can declare a different record with the same name.
+  return (value?.name === "std.exact::BigInt" || exactKind(value) === "BigInt")
+    && typeof value.fields?.canonical === "string" && Object.keys(value.fields).length === 1
+    && /^-?(?:0|[1-9][0-9]*)$/.test(value.fields.canonical);
+}
+function bigintOrder(a, b) {
+  const x = a.fields.canonical, y = b.fields.canonical;
+  const negative = x.startsWith("-");
+  if (negative !== y.startsWith("-")) return negative ? -1 : 1;
+  const magnitude = intOrder(x.length, y.length) || intOrder(x, y);
+  return negative ? -magnitude : magnitude;
+}
 // The canonical order of Map and Set keys of nominal types (hooks.rs).
 function structural(a, b) {
   if (Array.isArray(a)) {
@@ -1621,6 +1637,7 @@ function structural(a, b) {
     return 0;
   }
   if (a !== null && typeof a === "object" && a.fields !== undefined) {
+    if (isBigintRecord(a) && isBigintRecord(b)) return bigintOrder(a, b);
     const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
     const c = compare(shortName(a.name), shortName(b.name));
     if (c) return c;
@@ -1921,7 +1938,7 @@ const dynValue = Symbol("dyn");
 // Core programs keep collections in the types of ir/prelude.shiki. A tree
 // node holds its height, size, key, value and two subtrees.
 const CORE_COLLECTIONS = new Map(["<prelude>", "std::wasmgc_prelude"].flatMap(m =>
-  ["Map", "Set", "Deque", "EnumSet"].map(kind => [m + "::Wg" + kind, kind])));
+  ["Map", "Set", "Deque", "EnumSet", "KeyHeap"].map(kind => [m + "::Wg" + kind, kind])));
 function* treeNodes(tree) {
   const parents = [];
   while (parents.length || tree.fields.length) {
@@ -1932,6 +1949,14 @@ function* treeNodes(tree) {
   }
 }
 function showCoreCollection(out, kind, { root }, shape) {
+  // JS keeps WgKeyHeap on the AVL path. In-order traversal already has
+  // priority and FIFO order, without another call to the key function.
+  if (kind === "KeyHeap") {
+    const item = shape?.f?.root?.v?.WgNode?.[3];
+    out.push("BinaryHeap[");
+    showItems(out, treeNodes(root), node => showNested(out, node[3], item));
+    return out.push("]");
+  }
   out.push(kind);
   if (kind === "Deque") {
     const items = [];

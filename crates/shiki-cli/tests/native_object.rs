@@ -698,19 +698,24 @@ fn maps_and_text_views_match_the_interpreter() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("式.shiki"), include_str!("dense/map_views.shiki")).unwrap();
-    let reference = Command::new(CLI)
-        .current_dir(dir)
-        .args([
-            "run",
-            "式.shiki",
-            "--target",
-            "interpreter",
-            "--pipeline",
-            "legacy",
-        ])
-        .output()
-        .unwrap();
-    assert!(reference.status.success(), "{reference:?}");
+    let interpreter = |pipeline: &str| {
+        let out = Command::new(CLI)
+            .current_dir(dir)
+            .args([
+                "run",
+                "式.shiki",
+                "--target",
+                "interpreter",
+                "--pipeline",
+                pipeline,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pipeline}: {out:?}");
+        out.stdout
+    };
+    let reference = interpreter("legacy");
+    assert_eq!(interpreter("core"), reference);
     for (native, core) in [
         ("none", "none"),
         ("option-repr", "none"),
@@ -734,7 +739,7 @@ fn maps_and_text_views_match_the_interpreter() {
                 .output()
                 .unwrap();
             assert!(actual.status.success(), "{cmd:?} {actual:?}");
-            assert_eq!(actual.stdout, reference.stdout, "{cmd:?}");
+            assert_eq!(actual.stdout, reference, "{cmd:?}");
             let counts = String::from_utf8(actual.stderr).unwrap();
             let pair = counts
                 .split_whitespace()
@@ -1783,6 +1788,16 @@ fn sequence_kernels_preserve_values_traps_and_ownership() {
     let dir = tmp.path();
     for (source, trap) in [
         (
+            r#"fn main() effects { Console } {
+  let h = BinaryHeap.min_by_key(fn(x: Int) { x }).push(1)
+  println(h)
+  let trapping = BinaryHeap.min_by_key(fn(x: Int) { let _ = 1 / x; x })
+  println(trapping.push(0))
+}
+"#,
+            "SHK-R002",
+        ),
+        (
             r#"import std.fft
 struct Row { key: Int, value: String }
 fn main() effects { Console } {
@@ -1958,5 +1973,231 @@ fn main() effects { Console } {
                 "{stderr}"
             );
         }
+    }
+}
+
+#[test]
+fn tuple_sort_and_char_text_match_interpreter() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        r#"
+fn main() effects { Console } {
+  let mut xs = [-1]
+  for i in 0..<99 { xs = xs.push(i) }
+  let keys = [(Int.MIN, 1), (0, Int.MAX), (0, Int.MIN), (0, -1), (0, 0), (Int.MAX, 1)]
+  let a = xs[1..<98]
+  println(a.sort_by_key(fn(i: Int) effects { Console } {
+    println(i)
+    keys[i % keys.len()]
+  }))
+  println((keys[2] == keys[3], keys[1] != keys[0], a[0], xs[0]))
+  let cs = ['!', 'a', '\u{0}', 'λ', '雪', '😀', '\u{10ffff}', '?']
+  let mut rendered = ""
+  for i in 1..<7 { rendered += cs[i].to_string() }
+  println(rendered)
+  println(cs[1..<7].iter().collect_string())
+  println(cs[3..<3].iter().collect_string())
+}
+"#,
+    )
+    .unwrap();
+    let expected = Command::new(CLI)
+        .current_dir(dir)
+        .args(["run", "式.shiki", "--target", "interpreter"])
+        .env_remove("SHIKI_STAGE2_BIN")
+        .output()
+        .unwrap();
+    assert!(expected.status.success(), "{expected:?}");
+    assert!(expected.stdout.starts_with(b"0\n1\n2\n"));
+    for disable in ["none", "all"] {
+        let mut cmd = build(dir, "tuple-char.exe");
+        if let Some(bin) = &stage {
+            cmd.env("SHIKI_STAGE2_BIN", bin);
+        }
+        success(cmd.env("SHIKI_OPT_DISABLE", disable).output().unwrap());
+        let out = Command::new(dir.join("tuple-char.exe")).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.stdout);
+    }
+}
+
+#[test]
+fn compact_row_stores_match_across_jit_and_object() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/support/row_stores.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let run = |target: &str, pipeline: &str| {
+        let mut cmd = Command::new(CLI);
+        cmd.current_dir(dir).args([
+            "run",
+            "式.shiki",
+            "--target",
+            target,
+            "--pipeline",
+            pipeline,
+        ]);
+        cmd
+    };
+    let expected = run("interpreter", "legacy").output().unwrap();
+    assert!(expected.status.success(), "{expected:?}");
+    for core in ["none", "all"] {
+        success(
+            build(dir, "app.exe")
+                .env("SHIKI_OPT_DISABLE", core)
+                .output()
+                .unwrap(),
+        );
+        for mut cmd in [run("jit", "core"), Command::new(dir.join("app.exe"))] {
+            let result = cmd
+                .current_dir(dir)
+                .env("SHIKI_OPT_DISABLE", core)
+                .env("SHIKI_NATIVE_COUNTS", "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{cmd:?} {result:?}");
+            assert_eq!(result.stdout, expected.stdout, "{cmd:?}");
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            let count = |prefix: &str| {
+                stderr
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix(prefix))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            assert_eq!(count("alloc_count="), count("free_count="));
+            assert_eq!(
+                count("alloc_count=") + count("retain_count="),
+                count("release_count=")
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_row_dead_projection_without_dce_matches_jit_and_object() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/support/row_dead_projection.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    success(
+        build(dir, "app.exe")
+            .env("SHIKI_OPT_DISABLE", "dce")
+            .output()
+            .unwrap(),
+    );
+    let mut jit = Command::new(CLI);
+    jit.args(["run", "式.shiki", "--target", "jit", "--pipeline", "core"])
+        .env("SHIKI_OPT_DISABLE", "dce")
+        .env_remove("SHIKI_NATIVE_OPT_DISABLE")
+        .env_remove("SHIKI_NATIVE_OPT_ENABLE");
+    for mut cmd in [jit, Command::new(dir.join("app.exe"))] {
+        let result = cmd.current_dir(dir).output().unwrap();
+        assert!(result.status.success(), "{cmd:?} {result:?}");
+        assert_eq!(result.stdout, b"(4, true, [7])\n", "{cmd:?}");
+    }
+}
+
+#[test]
+fn direct_fields_preserve_float_bits_and_balance_owners_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/fixtures/native_fields.shiki");
+    let expected = "(true, true, 8.25)\n(3, 1.5, true, '水', [7, 3, 2, 1], [7])\nOk(6)\n";
+    let run = |source: &str, disable: &str, native: &str, error: Option<&str>| {
+        fs::write(dir.join("式.shiki"), source).unwrap();
+        success(
+            build(dir, "fields.exe")
+                .env("SHIKI_OPT_DISABLE", disable)
+                .env("SHIKI_NATIVE_OPT_DISABLE", native)
+                .output()
+                .unwrap(),
+        );
+        let mut cmd = Command::new(dir.join("fields.exe"));
+        if error == Some("SHK-R009") {
+            cmd.env("SHIKI_NATIVE_TIMEOUT_MS", "10");
+        }
+        let out = cmd.env("SHIKI_NATIVE_COUNTS", "full").output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        if let Some(code) = error {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(code), "{stderr}");
+        } else {
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        field_counts(&stderr).0
+    };
+    for disable in ["none", "dce", "inline", "reuse"] {
+        let boxed = run(src, &format!("{disable},heap-calls"), "none", None);
+        assert!(run(src, disable, "none", None) < boxed, "{disable}");
+    }
+    run(src, "all", "all", None);
+    run(src, "dce", "option-repr", None);
+    for (body, code) in [
+        (
+            "if n == 0 { return t }\n let u = dive(t, n - 1)\n Tape { i: u.data[9], data: u.data }",
+            "SHK-R007",
+        ),
+        (
+            "if n == 0 { return t }\n let u = dive(t, n + 1)\n Tape { i: u.i + 1, data: u.data }",
+            "SHK-R005",
+        ),
+        ("if n == 0 { return t }\n loop {}", "SHK-R009"),
+    ] {
+        let source = format!(
+            "struct Tape {{ i: Int, data: Array[Int] }}\nfn dive(t: Tape, n: Int) -> Tape {{ {body} }}\nfn main() effects {{ Console }} {{ println(dive(Tape {{ i: 0, data: [1] }}, 2).i) }}"
+        );
+        assert_eq!(run(&source, "inline", "none", Some(code)), 1);
+    }
+}
+
+fn field_counts(stderr: &str) -> (usize, usize) {
+    let count = |key: &str| {
+        stderr
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let alloc = count("alloc_count=");
+    assert_eq!(alloc, count("free_count="), "{stderr}");
+    assert_eq!(
+        alloc + count("retain_count="),
+        count("release_count="),
+        "{stderr}"
+    );
+    (alloc, count("retain_count="))
+}
+
+#[test]
+fn counted_loops_read_virtual_array_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/fixtures/native_field_loops.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    for disable in ["none", "inline", "dce", "reuse", "slot-compression", "bce"] {
+        success(
+            build(dir, "loops.exe")
+                .env("SHIKI_OPT_DISABLE", disable)
+                .output()
+                .unwrap(),
+        );
+        let out = Command::new(dir.join("loops.exe"))
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{disable}: {stderr}");
+        assert_eq!(out.stdout, b"14\n24\n10.25\n20.5\n4\n", "{disable}");
+        assert_eq!(field_counts(&stderr), (2, 2), "{disable}: {stderr}");
     }
 }

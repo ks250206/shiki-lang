@@ -55,6 +55,35 @@ and the guest immediately consumes it into `Err`. For operators, the existing
 overflow into SHK-R001. The normal JS exception path remains available for
 unexpected implementation failures.
 
+## Structural ordering from v0.15.0
+
+[Issue #1179](https://github.com/ks250206/shiki-lang/issues/1179) changes
+the iteration order of `Map` and `Set`. When structural comparison reaches
+a `std.exact.BigInt`, compare the signed integer values, including inside
+struct fields and positional or named enum payloads. The rule applies
+recursively. Other fields and variant names retain their existing order.
+Equal integers tie, so comparison continues with the next field. Parsing
+`-0` and `+000` gives the same key as constructing zero from an Int.
+Arithmetic results and parsed values of the same integer also give one
+key, with the same hash and equality.
+
+This is a breaking change even for small keys. In v0.14 the sequence
+−1, −10, 10, 2, 9 followed decimal string order. In v0.15 it is
+−10, −1, 2, 9, 10. Beyond the Int range, Native and WASI previously
+compared the packed sign byte and low bytes first, which could put
+10²⁰ before −10²⁰. Every target now visits −10²⁰ first.
+
+* The legacy interpreter, JavaScript and the WasmGC text fallback compare
+  canonical decimals by sign, digit count and digits. Negative values
+  reverse the magnitude comparison.
+* WasmGC with JS operands uses `bigint.compare` for both ordering and
+  equality. The host retains `bigint.compare_text` for older modules.
+* The Core interpreter, Native AOT and JIT compare ASCII and packed `bigint-le`
+  forms in place. [WASI Preview 1 and Preview 2](0479-wasi-bigint-guest-words.md)
+  use the inline Int or the sign and 16-word records. On both backends
+  a packed magnitude exceeds every inline magnitude of the same sign.
+  Equal-length packed magnitudes compare from the most significant end.
+
 ## Representation boundaries
 
 * Arrays, struct fields, captures, `Option` and `Result` keep their typed
@@ -63,10 +92,7 @@ unexpected implementation failures.
   order. The checker rejects direct BigInt keys and tuple keys containing
   BigInt in `Map` and `Set` (SHK-T008, missing Hash) and generic `sorted()`
   on BigInt (SHK-T007, missing Ord). Stage 2 accepts a struct deriving
-  `Eq, Hash` with a BigInt field and an enum with a BigInt payload. For such
-  keys the structural comparator compares the field's canonical text,
-  preserving the order on native and WASI. For example, both collections visit −1, −10, 10, 2, 9 in that order.
-  Only structural ordering needs the host's `bigint.compare_text` operation.
+  `Eq, Hash` with a BigInt field and an enum with a BigInt payload.
 * Display and Debug print unquoted digits, including inside aggregates.
   `format`, `to_string`, encoding the declared field and conversion to
   Rational or Decimal materialize canonical text. Those two types keep
@@ -83,8 +109,7 @@ unexpected implementation failures.
   fallback applies. An encoder in the caller needs no fallback.
 * Component libraries do not select JS leaves. Synchronous WASI also uses
   portable lowering, so selection additionally checks the facade field.
-  WASI Preview 1 and Preview 2 keep the packed Bytes provider. The native,
-  JIT, runtime/slot and provider ABIs are unchanged.
+  The native, JIT, runtime/slot and provider ABIs are unchanged.
 
 ## Verification
 
@@ -94,6 +119,10 @@ display and conversions. [Host tests](../crates/shiki-cli/tests/wasm_compute.rs)
 check the import list, zero-divisor traps, cross-target key order and
 separately compiled JSON, TOML and YAML decoders, including Rational
 components, nested containers and enum payloads. The
+[key-order fixture](../crates/shiki-cli/tests/fixtures/wasm_compute/bigint_order.shiki)
+pins both sides of the signed 64-bit range and ±10²⁰ and ±10³⁰.
+[Multi-word keys](../crates/shiki-cli/tests/fixtures/wasm_compute/bigint_keys.shiki)
+check strict numeric order through 2²⁰⁰⁰. The
 [exact conformance program](../tests/conformance/exact-numbers.shiki)
 also checks the 1 MiB boundary.
 

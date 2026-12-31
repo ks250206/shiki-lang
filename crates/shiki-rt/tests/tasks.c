@@ -555,6 +555,19 @@ static void sharing(void) {
 
 int main(void) {
     assert(host_start(0, NULL));
+    // A task can use the byte kernel only while no poll would interrupt it.
+    Context packing = {.depth = DEPTH - 1};
+    U request = 0;
+    task_cancel = &request;
+    assert(seq_can_pack(&packing));
+    request = 1;
+    assert(!seq_can_pack(&packing) && request == 1);
+    task_cancel = NULL;
+    timeout_ms = 1;
+    assert(!seq_can_pack(&packing));
+    timeout_ms = 0;
+    packing.depth = DEPTH;
+    assert(!seq_can_pack(&packing));
     poll_reuse();
     cancellation();
     sections();

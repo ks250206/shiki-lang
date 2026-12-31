@@ -1,0 +1,5 @@
+fn main() effects { Console } {
+  defer { println("cleanup") }
+  println("before")
+  println(Int.MAX + 1)
+}

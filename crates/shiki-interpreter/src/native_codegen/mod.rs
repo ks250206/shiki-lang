@@ -1229,6 +1229,7 @@ struct Runtime {
     indirect_only: Vec<bool>,
     /// The convention of each frameless function, for both sides (#610).
     direct: Vec<Option<emit::slots::DirectCall>>,
+    fields: Vec<emit::slots::Shapes>,
     /// One result area per activation. Off with `composite-calls`.
     share_results: bool,
     /// For the audit only: why the others need a Slot frame.
@@ -1395,6 +1396,7 @@ fn generate_internal<M: Module>(
             .map(|f| !f.boundaries.is_empty())
             .collect(),
         direct: vec![],
+        fields: vec![],
         exclusions: vec![],
         share_results: policy.composite_calls,
         limits,
@@ -1447,7 +1449,7 @@ fn generate_internal<M: Module>(
     });
     if out.slots {
         emit::slots::imports(m, config.value_ops)?;
-        for call in emit::slots::direct_calls(
+        let (calls, fields) = emit::slots::direct_calls(
             program.program(),
             config.option_repr && policy.heap_calls,
             direct_result_limit(&m.isa().triple().to_string()),
@@ -1458,7 +1460,9 @@ fn generate_internal<M: Module>(
                 emit::slots::LoopMode::SlotBaseline | emit::slots::LoopMode::DotF64x2
             ),
             |n| rt.adapters.contains_key(&n),
-        ) {
+        );
+        rt.fields = fields;
+        for call in calls {
             rt.exclusions.push(call.as_ref().err().cloned());
             rt.direct.push(call.ok());
         }

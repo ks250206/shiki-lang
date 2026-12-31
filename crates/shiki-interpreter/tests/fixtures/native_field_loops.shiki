@@ -1,0 +1,41 @@
+struct Tape { pos: Int, data: Array[Int] }
+struct Samples { data: Array[F64], pos: Int }
+
+fn make(n: Int, a: Array[Int]) -> Tape {
+  if n == 0 {
+    return Tape { pos: n, data: a }
+  }
+  make(n - 1, a.push(n))
+}
+
+fn samples(n: Int, a: Array[F64]) -> Samples {
+  if n == 0 {
+    return Samples { data: a, pos: n }
+  }
+  samples(n - 1, a.push(n.to_f64()))
+}
+
+fn main() effects { Console } {
+  let t = make(3, [5])
+  let mut s = 0
+  for i in 0..<3 { s = s + t.data[i] }
+  println(s + t.data.len())
+  let mut j = 0
+  while j < 3 {
+    s = s + t.data[j]
+    j = j + 1
+  }
+  println(s + t.data.len())
+
+  let f = samples(3, [5.25])
+  let mut x = 0.0
+  for i in 0..<3 { x = x + f.data[i] }
+  println(x)
+  let mut k = 0
+  while k < 3 {
+    x = x + f.data[k]
+    k = k + 1
+  }
+  println(x)
+  println(f.data.len())
+}

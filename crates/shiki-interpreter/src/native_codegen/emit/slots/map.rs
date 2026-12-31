@@ -94,6 +94,7 @@ pub(in crate::native_codegen) struct SlotMap {
 /// Everything the emitted code will do with Slots.
 pub(super) struct Facts<'a> {
     pub f: &'a Function,
+    pub payloads: &'a payload::Payloads,
     pub plan: &'a abi::Frame,
     /// Owners released before their block ends (#580), per block.
     pub early: &'a [Vec<early::Early>],
@@ -115,8 +116,10 @@ pub(super) struct Copies {
     pub src: Vec<ValueId>,
     pub dst: Vec<ValueId>,
     pub moves: Vec<u8>,
-    /// Leading projections of the switch selector.
-    pub payload: usize,
+    /// Original field indices of the leading runtime projections.
+    pub fields: Vec<usize>,
+    /// (parameter, field) projections delivered directly in registers.
+    pub loads: Vec<(ValueId, usize)>,
     /// (parameter, argument) pairs that stay in registers.
     pub regs: Vec<(ValueId, ValueId)>,
 }
@@ -128,21 +131,37 @@ impl Copies {
         selector: Option<ValueId>,
         transfer: &abi::Transfer,
         regs: &BTreeMap<ValueId, scalar::Register>,
+        payloads: &payload::Payloads,
     ) -> Self {
-        // Keep the entire switch projection prefix in field order for
-        // project(v, i). Remaining scalar arguments use SSA parallel copies.
         let params = &f.blocks[e.target.0].params;
         let payload = params.len() - e.args.len();
         let mut out = Self {
-            src: selector.into_iter().cycle().take(payload).collect(),
-            dst: params[..payload].iter().map(|p| p.id).collect(),
-            moves: vec![0; payload],
-            payload,
+            src: vec![],
+            dst: vec![],
+            moves: vec![],
+            fields: vec![],
+            loads: vec![],
             regs: vec![],
         };
-        assert_eq!(out.src.len(), payload, "verified switch payload");
+        for (k, d) in params[..payload].iter().enumerate() {
+            // reuse_edge may take all fields out of a dying selector. Its
+            // token records the original arity, so keep that prefix intact.
+            if transfer.acquire.is_empty() {
+                if payloads.unused.contains(&d.id) {
+                    continue;
+                }
+                if payloads.scalars.contains(&d.id) || payloads.cursors.contains(&d.id) {
+                    out.loads.push((d.id, k));
+                    continue;
+                }
+            }
+            out.src.push(selector.expect("verified switch payload"));
+            out.dst.push(d.id);
+            out.moves.push(0);
+            out.fields.push(k);
+        }
         for (&v, param) in e.args.iter().zip(&params[payload..]) {
-            if regs.contains_key(&param.id) {
+            if regs.contains_key(&param.id) || payloads.cursors.contains(&param.id) {
                 out.regs.push((param.id, v));
             } else {
                 out.src.push(v);
@@ -164,7 +183,7 @@ impl Copies {
         if !map.is_compressed() || !transfer.acquire.is_empty() {
             return kept;
         }
-        for i in (self.payload..self.src.len()).rev() {
+        for i in (self.fields.len()..self.src.len()).rev() {
             if self.moves[i] == 1 && map.slot(self.src[i]) == map.slot(self.dst[i]) {
                 kept.push(self.src.remove(i));
                 self.dst.remove(i);
@@ -174,11 +193,27 @@ impl Copies {
         kept
     }
 
+    /// Finalize the Site after removing in-place moves. Code 4 requests an
+    /// owned projection by original field index. Dense prefixes (including
+    /// every reuse edge) retain their existing encoding.
+    pub fn encode_fields(&mut self) -> Result<(), Error> {
+        let n = self.fields.len();
+        if self.fields.iter().copied().ne(0..n) {
+            self.moves[..n].fill(4);
+            for &k in &self.fields {
+                let field =
+                    u32::try_from(k).map_err(|_| reject(Span::default(), "native slot width"))?;
+                self.moves.extend(field.to_ne_bytes());
+            }
+        }
+        Ok(())
+    }
+
     /// Slots that `shiki_rt_edge` uses at the end of the frame. It stages a
     /// single move in a local variable.
     /// An edge with reuse tokens (`reuse_edge`, #617) always stages.
     fn staging(&self, transfer: &abi::Transfer) -> usize {
-        if self.payload == 0 && self.moves == [1] && transfer.acquire.is_empty() {
+        if self.fields.is_empty() && self.moves == [1] && transfer.acquire.is_empty() {
             0
         } else {
             self.src.len()
@@ -510,7 +545,7 @@ impl Facts<'_> {
         for (block, plan) in self.f.blocks.iter().zip(&self.plan.blocks) {
             let kind = &block.terminator.as_ref().unwrap().kind;
             for ((e, selector), transfer) in edges(kind).into_iter().zip(&plan.exits) {
-                let copies = Copies::new(self.f, e, selector, transfer, self.regs);
+                let copies = Copies::new(self.f, e, selector, transfer, self.regs, self.payloads);
                 most = most.max(copies.staging(transfer));
             }
         }
@@ -551,8 +586,8 @@ impl Facts<'_> {
             }
             for ((e, selector), transfer) in edges(kind).into_iter().zip(&self.plan.blocks[b].exits)
             {
-                let copies = Copies::new(self.f, e, selector, transfer, self.regs);
-                for &v in &copies.dst[..copies.payload] {
+                let copies = Copies::new(self.f, e, selector, transfer, self.regs, self.payloads);
+                for &v in &copies.dst[..copies.fields.len()] {
                     if self.regs.contains_key(&v) {
                         touch(&mut rows[edge_region(self.f, e.target.0)], v, 0);
                     }
@@ -990,7 +1025,7 @@ impl SlotMap {
                 {
                     return Err("reuse token slot");
                 }
-                let copies = Copies::new(x.f, e, selector, transfer, x.regs);
+                let copies = Copies::new(x.f, e, selector, transfer, x.regs, x.payloads);
                 let used = sizes.iter().sum::<usize>() + usize::from(x.scratch.is_some());
                 if !transfer.acquire.is_empty() && self.size - used < copies.src.len() {
                     return Err("edge staging");
@@ -1079,7 +1114,7 @@ impl SlotMap {
         for (block, plan) in x.f.blocks.iter().zip(&x.plan.blocks) {
             let kind = &block.terminator.as_ref().unwrap().kind;
             for ((e, selector), transfer) in edges(kind).into_iter().zip(&plan.exits) {
-                let mut copies = Copies::new(x.f, e, selector, transfer, x.regs);
+                let mut copies = Copies::new(x.f, e, selector, transfer, x.regs, x.payloads);
                 edge_moves += copies.moves.iter().filter(|&&m| m == 1).count();
                 kept_moves += copies.keep_in_place(self, transfer).len();
             }
@@ -1293,6 +1328,7 @@ fn main() effects { Console } {
                     true,
                     |_| false,
                 )
+                .0
                 .into_iter()
                 .map(Result::ok)
                 .collect();
@@ -1306,6 +1342,7 @@ fn main() effects { Console } {
                     let early = early::plan(f, plan);
                     let facts = Facts {
                         f,
+                        payloads: &payload::Payloads::new(p, f, plan, &regs, false),
                         plan,
                         early: &early,
                         regs: &regs,

@@ -1585,10 +1585,18 @@ fn deque_cursor[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, xs: Array[T], fi
   WgIter {
     run: fn(what: Int, s: WgState) -> WgStep[T] {
       let i = match s { WgAt(n) => n, _ => 0 }
-      if what == 1 { return WgView(deque_cursor(d, lo + i, hi, true, [], 0)) }
-      if what == 2 { return WgView(deque_cursor(d, lo, hi, down, xs, i)) }
-      if i >= hi - lo { return WgDone }
-      if i == xs.len() { return iter_moved(iter_pull(deque_refill(d, lo, hi, down, i))) }
+      if what == 1 {
+        return WgView(deque_cursor(d, lo + i, hi, true, [], 0))
+      }
+      if what == 2 {
+        return WgView(deque_cursor(d, lo, hi, down, xs, i))
+      }
+      if i >= hi - lo {
+        return WgDone
+      }
+      if i == xs.len() {
+        return iter_moved(iter_pull(deque_refill(d, lo, hi, down, i)))
+      }
       WgSame(xs[if down { xs.len() - 1 - i } else { i }], WgAt(i + 1))
     },
     state: WgAt(first),
@@ -3003,7 +3011,9 @@ fn byte_indices_from(text: String, first: Int) -> WgIter[(Int, Char)] {
   WgIter {
     run: fn(what: Int, s: WgState) -> WgStep[(Int, Char)] {
       let i = match s { WgAt(n) => n, _ => 0 }
-      if what != 0 { return WgView(byte_indices_from(text, i)) }
+      if what != 0 {
+        return WgView(byte_indices_from(text, i))
+      }
       if i < text.byte_len() { WgSame((i, decode(text, i)), WgAt(next_boundary(text, i))) } else { WgDone }
     },
     state: WgAt(first),
@@ -3204,7 +3214,8 @@ pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
 // is a binary heap that reuses its buffer on the last use. That needs ties
 // that no program can tell apart and an order that runs no user code, so that
 // a sift may compare any two items: ±1 for Int, and ±2 for other items while
-// `heap_direction` allows it.
+// `heap_direction` allows it. For absolute directions >= 3 Native keeps
+// a primitive key and an insertion number beside each item instead.
 pub struct WgKeyHeap[T] {
   root: WgTree[Bool, T],
   order: fn(T, T) -> Int,
@@ -3262,11 +3273,20 @@ fn heap_sink[T](xs: Array[T], order: fn(T, T) -> Int, direction: Int) -> Array[T
 
 fn heap_sorted[T](items: Array[T], order: fn(T, T) -> Int, direction: Int) -> Array[T] { merge_sort(items, order) }
 
+// Keep the append and sift together so snapshots copy the ranks along
+// with the items. Only the Native kernel selects this representation.
+fn heap_push_keyed[T](items: Array[T], x: T, direction: Int, order: fn(T, T) -> Int) -> Array[T] {
+  heap_rise(items.push(x), order, direction)
+}
+
 fn binaryheap_add[T](h: WgKeyHeap[T], x: T) -> WgKeyHeap[T] {
   let enter = h.enter
   let order = h.order
   let mut direction = h.direction
   let mut root = h.root
+  if direction > 2 || direction < -2 {
+    return WgKeyHeap { root: WgEmpty, order, enter, direction, items: heap_push_keyed(h.items, x, direction, order) }
+  }
   if direction != 0 {
     let items = h.items.push(x)
     if direction % 2 == 0 { direction = heap_direction(items, order, direction) }

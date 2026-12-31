@@ -323,6 +323,43 @@ fn main() {
 }
 
 #[test]
+fn total_word_helpers_allow_general_loop_promotion() {
+    // Like LangArena's buffer_hash, update a lane selected by the input
+    // index and mask runtime words twice. The loop has no counted bound.
+    let mut core = lower(
+        r#"
+fn mix(data: Array[Int], mut hashes: Array[Int]) -> Int {
+    let mut i = 0
+    while data[i] >= 0 {
+        let lane = i % 8
+        let word = u32(hashes[lane] + data[i])
+        hashes[lane] = u32(word + 1)
+        i += 1
+    }
+    hashes[0] + hashes[1]
+}
+fn u32(x: Int) -> Int { x & 0xFFFFFFFF }
+fn main() {
+    assert mix([1, 2, -1], [0xFFFFFFFF, 0]) == 4
+}
+"#,
+    );
+    let verified = ir::opt::verify_aot(&mut core, &Default::default()).unwrap();
+    let mix = &verified.program().functions[0];
+    let checks = mix
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+        .count();
+    assert_eq!(checks, 2, "{}", ir::dump_core(verified.program()));
+    let jit = jit::compile_verified(&verified).unwrap();
+    jit.call(jit.function("main").unwrap(), None).unwrap();
+    let all = cycles(jit.clif(), 0);
+    assert_eq!((all.len(), promoted(&all).len()), (2, 1), "{}", jit.clif());
+}
+
+#[test]
 fn a_scan_past_either_end_traps_at_the_index() {
     for (call, text) in [
         // No element stops these scans. The pivot is no sentinel.
@@ -1779,4 +1816,43 @@ fn an_endless_row_scan_observes_the_deadline() {
     assert_eq!(promoted_rows(&cycles(&clif, 0)).len(), 1, "{clif}");
     deadline(src, 20);
     deadline(src, 0);
+}
+
+#[test]
+fn counted_row_stores_follow_the_current_move_result() {
+    let clif = parity(
+        r#"
+struct Pair { x: Int, y: Int }
+fn change(mut rows: Array[Pair]) -> Array[Pair] {
+    for i in 0..<rows.len() {
+        let a = rows[i]
+        rows[i] = Pair { x: a.y, y: a.y }
+        let b = rows[i]
+        rows[i] = Pair { x: b.x, y: b.x + a.x }
+    }
+    rows
+}
+fn main() {
+    let a = [Pair { x: 1, y: 3 }, Pair { x: 4, y: 9 }]
+    let snap = a
+    let b = change(a)
+    assert snap[0].x == 1 && b[0].x == 3 && b[0].y == 4
+    assert b[1].x == 9 && b[1].y == 13
+    let c = change(b)
+    assert c[0].x == 4 && c[1].y == 22
+}
+"#,
+    );
+    let all = cycles(&clif, 0);
+    let fast = promoted_rows(&all);
+    assert_eq!(fast.len(), 1, "{clif}");
+    assert_eq!(
+        fast[0]
+            .lines()
+            .filter(|line| line.starts_with("store"))
+            .count(),
+        2,
+        "{}",
+        fast[0]
+    );
 }

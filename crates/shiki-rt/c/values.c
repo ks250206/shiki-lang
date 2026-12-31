@@ -1,3 +1,33 @@
+// ADR 0440. Within a facade the representation is canonical, so equality
+// and hashing still use the stored fields. Native bigint-le uses ASCII for
+// the entire Int range and a sign byte (0 positive, 1 negative) followed
+// by whole little-endian magnitude words only outside that range.
+static int bigint_order(Slot a, Slot b) {
+  if (a.kind == INTEGER) return (a.word > b.word) - (a.word < b.word);
+  if (a.kind == RECORD) { // Bytes
+    a = project(a, 0);
+    b = project(b, 0);
+  }
+  const unsigned char *x = a.ptr, *y = b.ptr;
+  size_t n = a.u.len, m = b.u.len;
+  int packed_x = n && x[0] <= 1, packed_y = m && y[0] <= 1;
+  int negative_x = n && (x[0] == 1 || x[0] == '-');
+  int negative_y = m && (y[0] == 1 || y[0] == '-');
+  if (negative_x != negative_y) return negative_y - negative_x;
+  int sign = negative_x ? -1 : 1;
+  if (packed_x != packed_y) return sign * (packed_x - packed_y);
+  if (n != m) return sign * (n > m ? 1 : -1);
+  if (packed_x) {
+    while (n > 1) {
+      --n;
+      if (x[n] != y[n]) return sign * (x[n] > y[n] ? 1 : -1);
+    }
+    return 0;
+  }
+  int digits = n ? memcmp(x, y, n) : 0;
+  return sign * ((digits > 0) - (digits < 0));
+}
+
 // These operations see only values of the same verified, closed Core type.
 // Traverse aggregates iteratively, including the optimized Option/Result slots.
 static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *answer) {
@@ -40,7 +70,11 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
       b = project(b, 0);
       continue;
     }
-    if (a.kind == TENSOR || a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
+    if (ordering && a.kind == RECORD && a.u.len == 1 && a.owner &&
+        display_name(a.owner) && !strcmp(display_name(a.owner), "@bigint")) {
+      cmp = bigint_order(project(a, 0), project(b, 0));
+      if (cmp) break;
+    } else if (a.kind == TENSOR || a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
       if (!prepare_collection(counts, a) || !prepare_collection(counts, b)) { free(heap); return 0; }
       if (top == cap) {
         cap = top == 1 ? 8 : 2 * cap;

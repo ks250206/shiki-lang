@@ -1790,6 +1790,30 @@ fn heaps_match_the_interpreter() {
 }
 
 #[test]
+fn keyed_heaps_captured_by_grad_match_the_interpreter() {
+    sequence_fixture("keyed_heap_ad.shiki", &[], true);
+}
+
+#[test]
+fn keyed_heaps_match_the_interpreter_on_native_js_and_wasm_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    build(dir, include_str!("fixtures/sequences/keyed_heap.shiki"));
+    let expected = reference(dir, &[]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(native(dir, &[]), expected);
+    allocations(dir, &[]);
+    for target in ["js", "wasm-gc"] {
+        let out = shiki(dir)
+            .args(["run", "p.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, expected.stdout, "{target}");
+    }
+}
+
+#[test]
 fn iterators_across_functions_match_the_interpreter() {
     sequence_fixture("iterator.shiki", &[], false);
 }
@@ -1803,7 +1827,7 @@ fn iterator_bounds_and_directions_match_the_interpreter() {
 #[test]
 fn a_heap_forgets_the_depth_of_a_popped_item() {
     sequence_fixture("heap_depth.shiki", &["99993", "0"], true);
-    for shape in ["0", "1", "2"] {
+    for shape in ["0", "1", "2", "3"] {
         sequence_fixture("heap_depth.shiki", &["99994", shape], false);
     }
 }
@@ -1814,7 +1838,15 @@ fn a_heap_forgets_the_depth_of_a_popped_item() {
 fn sequences_do_constant_work_per_element() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let names = ["distinct", "keyed", "shuffled", "pairs", "ints", "stages"];
+    let names = [
+        "distinct",
+        "keyed",
+        "shuffled",
+        "pairs",
+        "ints",
+        "stages",
+        "priorities",
+    ];
     let src = r#"
 fn total(it: Iterator[Int]) -> Int { it.fold(0, fn(a: Int, b: Int) { a + b }) }
 fn numbers(n: Int) -> Array[Int] { (0..<n).map(fn(i: Int) { (i * 7919) % 100003 }).collect() }
@@ -1825,6 +1857,16 @@ fn keyed(n: Int) effects { Console } {
 fn shuffled(n: Int) effects { Console } {
   let xs = numbers(n)
   println(xs.is_permutation_of(xs.reverse()))
+}
+fn priorities(n: Int) effects { Console } {
+  let mut h = BinaryHeap.min_by_key(fn(p: (Int, Int)) { p.1 })
+  for x in numbers(n) { h = h.push((x, x % 97)) }
+  let mut acc = 0
+  while let Some((x, rest)) = h.pop() {
+    acc = (acc * 31 + x.0) % 1000003
+    h = rest
+  }
+  println(acc)
 }
 fn pairs(n: Int) effects { Console } {
   let mut h: BinaryHeap[(Int, Int)] = BinaryHeap.min()
@@ -1872,6 +1914,7 @@ fn stages(n: Int) effects { Console } {
         ("keyed", 3, 1),
         ("shuffled", 2, 1),
         ("pairs", 8, 8),
+        ("priorities", 8, 8),
         ("ints", 8, 6),
         ("stages", 5, 4),
     ] {

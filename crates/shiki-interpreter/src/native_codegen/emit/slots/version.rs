@@ -28,7 +28,7 @@ impl Lane {
     }
 }
 
-/// ABI v4 scalar-only records have eight-byte fields. A six-word row
+/// ABI v4 compact records have an eight-byte prefix word per field. A six-word row
 /// skips the reserved Slot width. Detached records have no such padding.
 #[derive(Clone, Copy)]
 pub(super) struct Row {
@@ -39,11 +39,15 @@ pub(super) struct Row {
 
 impl Row {
     pub fn stride(self, embedded: bool) -> i64 {
-        // Array fields store their owner in the prefix, ptr/len in the
+        // View fields store their owner in the prefix, ptr/len in the
         // tail, plus one shared depth word for a dynamic embedded row.
         let bytes = self.count as i64 * 8
             + i64::from(self.refs.count_ones()) * 16
-            + if embedded && self.refs != 0 { 8 } else { 0 };
+            + if embedded && self.dynamic_depth() {
+                8
+            } else {
+                0
+            };
         if embedded && bytes == scalar::STRIDE {
             bytes + 8
         } else {
@@ -51,14 +55,26 @@ impl Row {
         }
     }
 
+    pub(super) fn dynamic_depth(self) -> bool {
+        self.refs != 0 && self.kinds.iter().any(|k| matches!(k, 4 | 5))
+    }
+
     pub(super) fn of(p: &Program<Function>, ty: &IrTy) -> Option<Self> {
+        Self::layout(p, ty, false)
+    }
+
+    pub(super) fn layout(p: &Program<Function>, ty: &IrTy, store: bool) -> Option<Self> {
         let IrTy::Adt(id, args) = ty else { return None };
         let adt = &p.adts[id.0];
         let Shape::Record(fields) = &adt.shape else {
             return None;
         };
         let tuple = adt.item.name == shiki_syntax::TUPLE;
-        if fields.is_empty() || fields.len() > 8 || (!tuple && adt.has_reserved_name()) {
+        if fields.is_empty()
+            || fields.len() > 8
+            || (store && tuple)
+            || (!tuple && adt.has_reserved_name())
+        {
             return None;
         }
         let mut kinds = [0; 8];
@@ -73,6 +89,18 @@ impl Row {
                 f.ty.clone()
             };
             kinds[k] = match ty {
+                IrTy::String if store => {
+                    refs |= 1 << k;
+                    3
+                }
+                IrTy::Adt(id, _)
+                    if store
+                        && !p.adts[id.0].has_reserved_name()
+                        && matches!(p.adts[id.0].shape, Shape::Record(_)) =>
+                {
+                    refs |= 1 << k;
+                    5
+                }
                 IrTy::Array(_) if !tuple => {
                     refs |= 1 << k;
                     4
@@ -117,6 +145,9 @@ pub(super) struct Arrays {
     pub lanes: BTreeMap<ValueId, Lane>,
     /// Header parameters whose physical Slots stay live through the clone.
     pub write: BTreeSet<ValueId>,
+    /// Successive SSA names of a moved scalar-row buffer. Dispatch guards
+    /// only the header owner, never the not-yet-defined Update results.
+    pub row_names: BTreeMap<ValueId, ValueId>,
     /// Index and Update sites covered by the entry length guards.
     pub guarded: BTreeSet<ValueId>,
     pub offsets: Vec<(ValueId, Offset)>,
@@ -441,11 +472,11 @@ fn candidate(
                     index,
                     value,
                 } => {
-                    if current.remove(&source) != Some(source)
-                        || !arrays.write.insert(source)
+                    let root = current.remove(&source)?;
+                    if (source != root && arrays.row_names.get(&source) != Some(&root))
                         || step.args.first() != Some(&Action::Move(source))
                         || !(regs.contains_key(&value) || arrays.rows.contains_key(&value))
-                        || !ranges.guard(source, index, d, &mut arrays)
+                        || !ranges.guard(root, index, d, &mut arrays)
                     {
                         return None;
                     }
@@ -453,19 +484,33 @@ fn candidate(
                         return None;
                     };
                     let lane = lane(p, ty)?;
-                    if matches!(lane, Lane::Row(row) if row.refs != 0) {
-                        return None;
+                    if let Lane::Row(row) = lane {
+                        if row.refs != 0 {
+                            return None;
+                        }
+                        arrays.row_names.insert(d, root);
                     }
-                    arrays.lanes.insert(source, lane);
-                    current.insert(d, source);
+                    arrays.write.insert(root);
+                    arrays.lanes.insert(root, lane);
+                    current.insert(d, root);
                 }
                 &Op::Index(a, k) => {
-                    if (!arrays.projections.contains_key(&a)
-                        && (locals.contains(&a) || step.last_borrows.contains(&a)))
-                        || arrays.write.contains(&a)
-                    {
-                        return None;
-                    }
+                    // A read after a store must use the current Move result.
+                    // Use its root for bounds and never hoist such a read.
+                    let a = if let Some(&root) = arrays.row_names.get(&a) {
+                        if current.get(&a) != Some(&root) || step.last_borrows.contains(&a) {
+                            return None;
+                        }
+                        root
+                    } else {
+                        if (!arrays.projections.contains_key(&a)
+                            && (locals.contains(&a) || step.last_borrows.contains(&a)))
+                            || arrays.write.contains(&a)
+                        {
+                            return None;
+                        }
+                        a
+                    };
                     let lane = lane(p, &i.result.ty)?;
                     let guarded = ranges.guard(a, k, d, &mut arrays);
                     if let Lane::Row(row) = lane {

@@ -1,0 +1,54 @@
+@derive(Eq, Hash)
+struct Key { n: Int, text: String }
+@derive(Eq, Hash)
+enum Part { End, Item(Int) }
+
+struct Collections { map: Map[Int, String], set: Set[Int] }
+
+fn main() effects { Console } {
+  let mut a: Map[Int, String] = Map.new()
+  a = a.insert(1, "x").insert(2, "x")
+  let mut b: Map[Int, String] = Map.new()
+  b = b.insert(2, "x").insert(1, "x")
+  println(a == b)
+  println(a.entries().collect() == b.entries().collect())
+  let mut s: Set[Int] = Set.new()
+  s = s.insert(1).insert(2)
+  let mut t: Set[Int] = Set.new()
+  t = t.insert(2).insert(1)
+  println(s == t)
+  // Keep the prelude operations from #1180 so auto also selects Core.
+  let small = a.filter(fn(k: Int, v: String) { k < 4 })
+  let mut pairs: Map[(Int, String), Map[Int, String]] = Map.new()
+  let mut parts: Set[Part] = Set.new()
+  let text = Bytes.from_utf8("A式").slice(0, 1).unwrap().to_utf8().unwrap()
+
+  let mut floats: Map[Int, F64] = Map.new()
+  floats = floats.insert(1, F64.NAN)
+  assert floats != floats
+  assert floats.insert(1, -0.0) == floats.insert(1, 0.0)
+
+  for n in [2, 4, 8, 64] {
+    a = Map.new()
+    b = Map.new()
+    s = Set.new()
+    t = Set.new()
+    for i in 0..<n {
+      let j = n - 1 - i
+      a = a.insert(i, i.to_string())
+      b = b.insert(j, j.to_string())
+      s = s.insert(i)
+      t = t.insert(j)
+    }
+    assert a == b && s == t
+    assert a != b.insert(0, "changed") && s != t.remove(0).insert(n)
+    let left = Collections { map: a, set: s }
+    let right = Collections { map: b, set: t }
+    assert [Some((left, s))] == [Some((right, t))]
+    assert [left].contains(right)
+    pairs = pairs.insert((n, text), a)
+    assert pairs.contains_value(b)
+    assert pairs == pairs.insert((n, text), b)
+    assert pairs != pairs.insert((n, text), b.remove(0))
+  }
+}

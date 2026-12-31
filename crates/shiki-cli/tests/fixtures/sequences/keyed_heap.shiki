@@ -1,0 +1,53 @@
+// #1188: both constructors must keep ties in insertion order, even after
+// interleaved mutations of shared branches with nested, owned values.
+struct Job { id: Int, priority: Int, payload: Array[String] }
+fn job(i: Int, priority: Int) -> Job {
+  Job { id: i, priority, payload: ["job" + i.to_string(), "雪"] }
+}
+fn check(first: BinaryHeap[Job]) effects { Console } {
+  assert first.is_empty() && first.peek().is_none() && first.pop().is_none()
+  let mut h = first
+  for (i, k) in [0, Int.MIN, Int.MAX, Int.MIN, 0, Int.MAX, 0].iter().enumerate() {
+    h = h.push(job(i, k))
+  }
+  let saved = h.iter()
+  let (top, rest) = h.pop().unwrap()
+  let more = h.push(job(7, top.priority))
+  let other = rest.push(job(8, top.priority)).push(job(9, 0))
+  println((h, [more, other], rest))
+  assert top == h.peek().unwrap() && saved.collect() == h.iter().collect()
+  for branch in [more, rest, other, h] {
+    let mut cur = branch
+    let mut items: Array[Job] = []
+    for item in branch {
+      let (x, next) = cur.pop().unwrap()
+      assert item == x && cur.peek() == Some(x) && cur.len() == next.len() + 1
+      items = items.push(x)
+      cur = next
+    }
+    assert cur.is_empty() && items == branch.iter().collect()
+    println(items)
+  }
+}
+@derive(Eq)
+struct Rev { n: Int }
+impl Ord for Rev { fn cmp(self: Self, other: Self) -> Int { other.n.cmp(self.n) } }
+fn main() effects { Console } {
+  check(BinaryHeap.min_by_key(fn(x: Job) { x.priority }))
+  check(BinaryHeap.max_by_key(fn(x: Job) { x.priority }))
+  // Same closure signature, but this callback must still run.
+  let by_id = BinaryHeap.min_by_key(fn(x: Job) { 100 / x.id })
+  println(by_id.push(job(1, 0)).push(job(2, 0)))
+  let rev = BinaryHeap.min_by_key(fn(x: (Rev, Int)) { x.0 })
+  println(rev.push((Rev { n: 1 }, 0)).push((Rev { n: 3 }, 1)).push((Rev { n: 3 }, 2)))
+  let nan = 0.0 / 0.0
+  let xs = [(nan, 0), (0.0, 1), (-0.0, 2), (-nan, 3), (1.0 / 0.0, 4), (-0.0, 5)]
+  let lo = xs.iter().to_min_heap_by_key(fn(x: (F64, Int)) { x.0 })
+  let hi = xs.iter().to_max_heap_by_key(fn(x: (F64, Int)) { x.0 })
+  println((lo, hi, lo.iter().collect(), hi.iter().collect()))
+  let ys = xs.iter().map(fn(x: (F64, Int)) { (x.0.to_f32(), x.1) }).collect()
+  println(ys.iter().to_max_heap_by_key(fn(x: (F32, Int)) { x.0 }))
+  println([(true, 0), (false, 1), (true, 2)].iter().to_max_heap_by_key(fn(x: (Bool, Int)) { x.0 }))
+  println([('雪', 0), ('a', 1), ('雪', 2)].iter().to_min_heap_by_key(fn(x: (Char, Int)) { x.0 }))
+  println(BinaryHeap.max_by_key(fn(x: Int) { x }).push(Int.MIN).push(Int.MAX).iter().collect())
+}

@@ -1,0 +1,2 @@
+newtype Port = Int where self > 0
+fn main() effects { Console } { println(Port.try_from(12).unwrap().value()) }

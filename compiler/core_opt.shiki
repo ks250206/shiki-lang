@@ -719,6 +719,9 @@ pub fn js_record_builders(p: Program, spec: String) -> Program {
   Program { functions, ..p }
 }
 
+// Both direct lowering of nested and Wasm insertion pass this to trap.text.
+pub const DEPTH_ERROR: String = "SHK-R005 value depth limit exceeded"
+
 // `Map.insert` of the Wasm prelude returns the new map in an enum, because a
 // value that nests too deep is refused. Test the value at the call instead and
 // call the insertion itself, so an insert allocates no wrapper (#1149). The
@@ -763,7 +766,7 @@ fn direct_inserts(p: Program) -> Program {
         let def = fn(k: Int, ty: ir.Ty) { Definition { id: next + k, ty, span: last.result.span } }
         let to = fn(k: Int) { Edge { target: blocks.len() + k, args: [] } }
         let nests = Instruction { result: def(1, ir.Ty.Bool), op: Op.Intrinsic("value.nests", [args[2]]) }
-        let text = Instruction { result: def(2, ir.Ty.String), op: Op.Text("SHK-R005 value depth limit exceeded") }
+        let text = Instruction { result: def(2, ir.Ty.String), op: Op.Text(DEPTH_ERROR) }
         blocks[n] = Block { instructions: before.push(nests), terminator: Some(ir.Terminator { kind: Exit.Branch(next + 1, to(0), to(1)), ..t }), ..b }
         blocks = blocks.push(Block { params: [], instructions: put, terminator: Some(done), ..b })
         blocks = blocks.push(Block { params: [], instructions: [text], terminator: Some(ir.Terminator { kind: Exit.Jump(Edge { args: [next + 2].concat(bad.args), ..bad }), ..t }), ..b })
@@ -835,15 +838,18 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
         for (j, d) in callee.blocks[0].params.iter().enumerate() { ids = ids.insert(d.id, args[j]) }
         next += size(callee)
         if library { library_left -= size(callee) + 1 } else { left -= size(callee) + 1 }
-        // Literal defaults of unwrap_or can precede the producer.
+        // Keep the join empty for thread_results, whether unwrap_or is
+        // still a call or already a switch. Only literals can move across
+        // the producer. A computed default must run after it, even on Some/Ok.
         let mut end = k + 1
         while end < b.instructions.len() {
           if let Op.Literal(_) = b.instructions[end].op { end += 1 } else { break }
         }
-        // Other literals would only keep this block from being empty.
         let mut taken = false
         if end < b.instructions.len() {
           if let Op.Call(_, xs, _) = b.instructions[end].op { taken = xs.first() == Some(i.result.id) }
+        } else if let Exit.Switch(v, _, _) = b.terminator.unwrap().kind {
+          taken = v == i.result.id
         }
         if !taken { end = k + 1 }
         let start = b.instructions[0..<k].concat(b.instructions[k + 1..<end])

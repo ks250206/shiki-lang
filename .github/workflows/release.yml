@@ -191,7 +191,7 @@ jobs:
           set -euo pipefail
           apt-get update -qq
           apt-get install -y --no-install-recommends unzip gcc libc6-dev binutils python3
-          ldd --version | head -n 1
+          ldd --version | sed -n '1p'
           command -v rustc && exit 1 || true
           command -v cargo && exit 1 || true
 
@@ -330,7 +330,7 @@ jobs:
           set -euo pipefail
           apt-get update -qq
           apt-get install -y --no-install-recommends unzip gcc libc6-dev binutils python3
-          ldd --version | head -n 1
+          ldd --version | sed -n '1p'
           command -v rustc && exit 1 || true
           command -v cargo && exit 1 || true
 

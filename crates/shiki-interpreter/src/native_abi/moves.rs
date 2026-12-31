@@ -47,18 +47,42 @@ struct Classes {
     /// Checked Int offsets, keyed by the actual SSA result. Only the base
     /// may have a hole when reading through this index.
     neighbors: HashMap<ValueId, Class>,
+    /// Fused tree_get results and the Map from which their root was read.
+    maps: HashMap<ValueId, ValueId>,
 }
 
 impl Classes {
-    fn new(f: &Function) -> Self {
+    fn new(p: &Program<Function>, f: &Function) -> Self {
         let mut out = Self {
             of: HashMap::new(),
             roots: vec![],
             neighbors: HashMap::new(),
+            maps: HashMap::new(),
         };
+        let maps: BTreeSet<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.params
+                    .iter()
+                    .chain(b.instructions.iter().map(|i| &i.result))
+            })
+            .filter(|d| is_map(p, &d.ty))
+            .map(|d| d.id)
+            .collect();
         let mut nonzero = BTreeSet::new();
         let mut known: HashMap<(Pure, Vec<Class>), Class> = HashMap::new();
         for b in &f.blocks {
+            for pair in b.instructions.windows(2) {
+                if let Op::Field(m, field) = pair[0].op
+                    && field.0 == 0
+                    && maps.contains(&m)
+                    && let Some((root, _)) = map_read(p, &pair[1].op)
+                    && root == pair[0].result.id
+                {
+                    out.maps.insert(pair[1].result.id, m);
+                }
+            }
             for d in &b.params {
                 out.opaque(d.id);
             }
@@ -259,7 +283,9 @@ fn absent(
         .flat_map(|b| &b.instructions)
         .map(|i| (i.result.id, &i.op))
         .collect();
-    let read = |v: &ValueId| map_read(p, ops.get(v)?).map(|(m, k)| (m, classes.of[&k]));
+    let read = |v: &ValueId| {
+        map_read(p, ops.get(v)?).map(|(m, k)| (*classes.maps.get(v).unwrap_or(&m), classes.of[&k]))
+    };
     // `Option` is a built-in enum: `None` is variant 0 and `Some` variant 1.
     let (none, some) = (VariantId(0), VariantId(1));
     f.blocks
@@ -308,7 +334,7 @@ struct Flow<'a> {
 
 impl<'a> Flow<'a> {
     fn new(program: &'a Program<Function>, f: &'a Function) -> Self {
-        let classes = Classes::new(f);
+        let classes = Classes::new(program, f);
         let mut flow = Self {
             program,
             f,
@@ -431,11 +457,19 @@ pub fn plan_moves(program: &Verified<'_>, plan: &mut Plan) {
                     Access::Source(v) => !live.contains_key(&v),
                 };
                 if take {
-                    chosen.push(i);
+                    // A dead root alone does not authorize a take from m.
+                    // Only the same-key consuming write may observe m again.
+                    let map = flow.classes.maps.get(&inst.result.id).copied().filter(|m| {
+                        let (root, k) = map_read(p, &inst.op).unwrap();
+                        !live.contains_key(&root)
+                            && live.get(m) == Some(&Use::Except(flow.classes.of[&k]))
+                    });
+                    chosen.push((i, map));
                 }
             });
-            for i in chosen {
+            for (i, map) in chosen {
                 frame.blocks[b].steps[i].take = true;
+                frame.blocks[b].steps[i].take_map = map;
             }
         }
     }
@@ -486,7 +520,12 @@ fn redefine(holes: &mut Holes, classes: &Classes, v: ValueId) {
 pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'static str> {
     let p = program.program();
     for (f, frame) in p.functions.iter().zip(&plan.functions) {
-        if !frame.blocks.iter().flat_map(|b| &b.steps).any(|s| s.take) {
+        if !frame
+            .blocks
+            .iter()
+            .flat_map(|b| &b.steps)
+            .any(|s| s.take || s.take_map.is_some())
+        {
             continue;
         }
         if !frame.rc_elision || f.blocks.len() != frame.blocks.len() {
@@ -505,7 +544,7 @@ pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'
                 return Err("invalid take");
             }
         }
-        let classes = Classes::new(f);
+        let classes = Classes::new(p, f);
         let absent = absent(p, f, &classes);
         let mut entry: Vec<Option<Holes>> = vec![None; f.blocks.len()];
         entry[0] = Some(Holes::new());
@@ -536,7 +575,14 @@ pub(super) fn verify_moves(program: &Verified<'_>, plan: &Plan) -> Result<(), &'
                     }
                 }
                 redefine(&mut holes, &classes, i.result.id);
-                if s.take {
+                if let Some(m) = s.take_map {
+                    if !s.take || classes.maps.get(&i.result.id) != Some(&m) {
+                        return Err("invalid map take");
+                    }
+                    let (root, k) = map_read(p, &i.op).unwrap();
+                    dig(&mut holes, root, Hole::Whole);
+                    dig(&mut holes, m, Hole::Entry(classes.of[&k]));
+                } else if s.take {
                     match access(p, &i.op).expect("candidate") {
                         Access::Field(v, k) => dig(&mut holes, v, Hole::Fields(1 << k)),
                         Access::Entry(v, k) => dig(&mut holes, v, Hole::Entry(classes.of[&k])),

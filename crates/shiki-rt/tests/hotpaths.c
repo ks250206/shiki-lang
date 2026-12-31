@@ -93,6 +93,65 @@ static void dense_arrays(Context *ctx, Frame *f, U kind) {
 
 static Slot number(int64_t n) { return (Slot){.kind = INTEGER, .word = n}; }
 
+// Force serial exhaustion with gaps, a shared snapshot and a physical order
+// different from FIFO. Each item has a live string reference.
+static void keyed_heaps(Frame *f, int64_t direction) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 4 * sizeof(U));
+  assert(s);
+  s->dst = 3;
+  s->ids[1] = 1;
+  r[0] = (Slot){.kind = ARRAY};
+  Slot snapshot = {0};
+  const int64_t keys[] = {0, INT64_MIN, INT64_MAX, 0, INT64_MIN};
+  for (size_t i = 0; i < 512; ++i) {
+    Header *row = allocate_fixed(f, 3);
+    assert(row);
+    row->len = 3;
+    row->depth = 1;
+    row->fields[0] = number(keys[i % 5]);
+    row->fields[1] = number((int64_t)i);
+    row->fields[2] = text(f, "ref");
+    r[1] = (Slot){.kind = RECORD, .owner = row, .ptr = row->fields, .u.len = 3};
+    if (i == 511) {
+      HeapRanks *ranks = (HeapRanks *)buffer(r[0].owner)->index;
+      for (size_t j = 0; j < i; ++j)
+        ranks->at[j].seq = UINT64_MAX - 2 * (i - ranks->at[j].seq);
+      ranks->next = UINT64_MAX;
+      snapshot = retain(f, r[0]);
+    }
+    assert(heap_rise_keyed(f, s, direction) == 1);
+    release(f, &r[1]);
+    r[0] = take(&r[3]);
+    assert(depth(r[0]) == 2);
+  }
+  assert(((HeapRanks *)buffer(snapshot.owner)->index)->next == UINT64_MAX);
+  assert(((HeapRanks *)buffer(r[0].owner)->index)->next == 512);
+  for (int branch = 0; branch < 2; ++branch) {
+    if (branch) r[0] = take(&snapshot);
+    Slot kept = retain(f, r[0]);
+    assert(heap_sorted_keyed(f, s, kept, direction) == 1);
+    Slot sorted = take(&r[3]);
+    int64_t prev = direction > 0 ? INT64_MIN : INT64_MAX, serial = -1;
+    for (size_t i = 0; i < sorted.u.len; ++i) {
+      Slot top = logical_field(r[0], 0);
+      int64_t key = project(top, 0).word, id = project(top, 1).word;
+      assert(project(logical_field(sorted, i), 1).word == id);
+      assert(key == prev ? serial < id : direction > 0 ? key > prev : key < prev);
+      prev = key;
+      serial = id;
+      assert(heap_sink_keyed(f, s, direction) == 1);
+      r[0] = take(&r[3]);
+      assert(kept.u.len == 512 - (size_t)branch && kept.owner != r[0].owner);
+    }
+    assert(!r[0].u.len && depth(r[0]) == 1);
+    release(f, &r[0]);
+    release(f, &kept);
+    release(f, &sorted);
+  }
+  free(s);
+}
+
 // ADR 0452. Two independent owners and a shared snapshot. A nontrivial
 // parity path distinguishes logical order from tree traversal order.
 static Slot braun(Context *ctx, Frame *f, Site *s, Slot tip, int i, int step, int n) {
@@ -863,6 +922,62 @@ static void dedicated_projections(Context *ctx, Frame *f) {
   assert(shiki_rt_text_eq(&none, &none) == 1);
   free(s);
   memset(r, 0, 4 * sizeof(Slot));
+}
+
+// #1185: a checked view retains its owner, not the beginning of the
+// allocation. An invalid Int never publishes a partially narrowed result.
+static void checked_array(Frame *f) {
+  Context ctx = {.depth = 1, .limit = DEPTH};
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + sizeof(U));
+  assert(s);
+  s->dst = 1;
+  s->n = 1;
+  Slot owner = bytes(f, "x\0\xffy", 4);
+  r[0] = borrow_slot(owner);
+  r[0].kind = BYTE_ARRAY;
+  r[0].ptr = (const char *)owner.ptr + 1;
+  r[0].u.len = 2;
+  size_t copied = f->counts->copy_bytes;
+  assert(!shiki_rt_simd(&ctx, f, s, 0x1132));
+  assert(r[1].kind == NICHE_OK && r[1].inner == RECORD && depth(r[1]) == 2);
+  Slot raw = project(project(r[1], 0), 0);
+  assert(raw.kind == OCTETS && raw.owner == owner.owner && raw.ptr == r[0].ptr);
+  assert(raw.u.len == 2 && !unique(owner.owner) && f->counts->copy_bytes == copied);
+  release(f, &r[1]);
+  assert(unique(owner.owner));
+  ctx.depth = DEPTH;
+  assert(shiki_rt_simd(&ctx, f, s, 0x1132) == SIMD_FALLBACK);
+  ctx.depth = 1;
+  ctx.limit = 0;
+  assert(shiki_rt_simd(&ctx, f, s, 0x1132) == SIMD_FALLBACK);
+  ctx.limit = DEPTH;
+  release(f, &owner);
+
+  r[0] = (Slot){.kind = ARRAY, .u.len = 1}; // Unpacked storage.
+  assert(shiki_rt_simd(&ctx, f, s, 0x1132) == SIMD_FALLBACK);
+  Header *h = allocate(f, 1027, 8);
+  assert(h);
+  h->desc->storage = int_lanes;
+  int64_t *words = (int64_t *)h->fields;
+  words[0] = -1;
+  words[1025] = 255;
+  words[1026] = 256;
+  r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = words + 1, .u.len = 1025};
+  assert(!shiki_rt_simd(&ctx, f, s, 0x1132));
+  raw = project(project(r[1], 0), 0);
+  assert(raw.kind == OCTETS && raw.u.len == 1025 && raw.owner != h);
+  assert(!((const unsigned char *)raw.ptr)[0] && ((const unsigned char *)raw.ptr)[1024] == 255);
+  assert(f->counts->copy_bytes == copied + 1025);
+  release(f, &r[1]);
+  int64_t invalid[] = {-1, 256, INT64_MIN, INT64_MAX};
+  for (size_t i = 0; i < 4; ++i) {
+    words[1025] = invalid[i];
+    assert(shiki_rt_simd(&ctx, f, s, 0x1132) == SIMD_FALLBACK);
+    assert(!r[1].owner && unique(h) && words[1025] == invalid[i]);
+  }
+  release(f, &r[0]);
+  free(s);
 }
 
 static void packed_simd(Context *ctx, Frame *f) {
@@ -1902,7 +2017,35 @@ static void frameless_trap(Context *ctx) {
   assert(shiki_rt_value(ctx, NULL, &trap, 30) && !expected_trap);
 }
 
+// The two positive magnitudes differ in the opposite direction at the
+// low byte. The extra high word dominates every byte of a shorter value.
+static void bigint_keys(void) {
+  static const unsigned char neg[] = {1,1,0,0,0,0,0,0,128};
+  static const unsigned char pos[] = {0,255,0,0,0,0,0,0,128};
+  static const unsigned char next[] = {0,0,1,0,0,0,0,0,128};
+  static const unsigned char wide[] = {0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0};
+  Slot keys[] = {
+    {.kind = OCTETS, .ptr = neg, .u.len = sizeof neg},
+    {.kind = OCTETS, .ptr = "-9223372036854775808", .u.len = 20},
+    {.kind = OCTETS, .ptr = "-10", .u.len = 3},
+    {.kind = OCTETS, .ptr = "-9", .u.len = 2},
+    {.kind = OCTETS, .ptr = "0", .u.len = 1},
+    {.kind = OCTETS, .ptr = "9", .u.len = 1},
+    {.kind = OCTETS, .ptr = "10", .u.len = 2},
+    {.kind = OCTETS, .ptr = "9223372036854775807", .u.len = 19},
+    {.kind = OCTETS, .ptr = pos, .u.len = sizeof pos},
+    {.kind = OCTETS, .ptr = next, .u.len = sizeof next},
+    {.kind = OCTETS, .ptr = wide, .u.len = sizeof wide},
+  };
+  for (size_t i = 0; i < sizeof keys / sizeof *keys; ++i)
+    for (size_t j = 0; j < sizeof keys / sizeof *keys; ++j)
+      assert(bigint_order(keys[i], keys[j]) == (i > j) - (i < j));
+  assert(bigint_order((Slot){.kind = INTEGER, .word = INT64_MIN},
+                      (Slot){.kind = INTEGER, .word = INT64_MAX}) == -1);
+}
+
 int main(void) {
+  bigint_keys();
   hash_views();
   Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
   assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.len == 0xcbf43926);
@@ -1922,6 +2065,13 @@ int main(void) {
   Site params = {.imm = 4};
   frameless_trap(&ctx);
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  // F32 and F64 Slots both carry binary64 words. Distinct NaN signs and
+  // payloads tie above infinity. The two zeroes have different priorities.
+  assert(seq_key(INT64_MIN, 1) < seq_key(0, 1));
+  assert(seq_key(INT64_C(0x7ff0000000000000), 1) < seq_key(INT64_C(0x7ff8000000000001), 1));
+  assert(seq_key(INT64_C(0x7ff8000000000001), 1) == seq_key(-1, 1));
+  keyed_heaps(root, 4);
+  keyed_heaps(root, -4);
   byte_concat(&ctx, root);
   deques(&ctx);
   ad_tapes(&ctx, root);
@@ -1954,6 +2104,7 @@ int main(void) {
 #endif
   text_views(&ctx, root);
   dedicated_projections(&ctx, root);
+  checked_array(root);
   packed_simd(&ctx, root);
   columnar_views(root);
   effects(&ctx, root);

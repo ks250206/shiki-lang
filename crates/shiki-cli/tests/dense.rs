@@ -60,6 +60,22 @@ fn run(dir: &Path, source: &str, target: &str, pipeline: &str, expected: &str) {
 }
 
 #[test]
+fn map_and_set_equality_ignores_insertion_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = include_str!("dense/map_equality.shiki");
+    for pipeline in ["legacy", "core", "auto"] {
+        run(
+            tmp.path(),
+            source,
+            "interpreter",
+            pipeline,
+            "true\ntrue\ntrue\n",
+        );
+    }
+    run(tmp.path(), source, "native", "core", "true\ntrue\ntrue\n");
+}
+
+#[test]
 fn dense_bytes_core_parity() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

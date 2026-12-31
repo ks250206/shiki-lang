@@ -391,6 +391,212 @@ fn programs_match_the_interpreter() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// ADR 0464. Inspect the actual queue output, including the bodies of the
+/// prelude's own calls. The enum's name order differs from its tag order.
+#[test]
+fn collection_wrappers_lower_before_specialization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = r#"@derive(Eq, Hash)
+enum Key { Z, B, A }
+fn map_get(x: Int) -> Int { x + 1 }
+fn mark(n: Int) -> Int effects { Console } { println(n); n }
+fn base(m: Map[Int, Int]) -> Map[Int, Int] effects { Console } { println(0); m }
+fn main() effects { Console } {
+  let empty: Map[Int, Int] = Map.new()
+  let m = base(empty).insert(mark(1), mark(2))
+  println(base(m).get(mark(1)))
+  println(empty.get(1).is_none())
+  println(m.get(1).is_some())
+  println([map_get(9)].is_empty())
+  println(map_get(9))
+  let tree: Map[Key, String] = Map.new()
+  let old = tree.insert(Key.Z, "old").insert(Key.B, "b")
+  let new = old.insert(Key.A, "a").insert(Key.Z, "new")
+  println(old.get(Key.Z))
+  println(new.get(Key.Z))
+  println(new.keys().collect())
+  println(new.values().collect())
+  println((base(empty).is_empty(), base(m).len(), base(m).is_empty()))
+  let xs: Array[Int] = []
+  println((xs.first(), xs.last(), [1, 2].first(), [1, 2].last()))
+  println(base(m).get(mark(1)).unwrap_or(mark(3)))
+  println(base(m).get(mark(2)).unwrap_or(mark(4)))
+  let good: Result[Int, String] = Ok(mark(5))
+  let bad: Result[Int, String] = Err("missing")
+  println((good.is_ok(), good.is_err(), good.unwrap_or(mark(6))))
+  println((bad.is_ok(), bad.is_err(), bad.unwrap_or(mark(7))))
+}
+"#;
+    let file = "collections.shiki";
+    fs::write(dir.join(file), source).unwrap();
+    let expected = printed(interpret(dir, file), file);
+    assert_eq!(printed(native(dir, file), file), expected);
+
+    let core = printed(
+        run(compiler(), dir, &["build", file, "--emit", "core-json"]),
+        file,
+    );
+    let request: serde_json::Value = serde_json::from_str(&core).unwrap();
+    let names: BTreeSet<_> = request["core"]["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["signature"]["item"]["name"].as_str().unwrap())
+        .collect();
+    for wrapper in [
+        "array_is_empty",
+        "array_first",
+        "array_last",
+        "option_unwrap_or",
+        "result_unwrap_or",
+        "result_is_ok",
+        "result_is_err",
+        "map_for_items",
+        "map_value_items",
+        "map_len",
+        "map_is_empty",
+        "option_is_some",
+        "option_is_none",
+        "map_new",
+        "map_get",
+        "map_put",
+        "nested",
+        "height",
+    ] {
+        assert!(
+            !names.contains(format!("<prelude>::{wrapper}").as_str()),
+            "{names:?}"
+        );
+    }
+    for primitive in [
+        "tree_get",
+        "tree_put",
+        "tree_get_named",
+        "tree_put_named",
+        "size",
+        "sorted_keys",
+        "sorted_values",
+        "array_get",
+    ] {
+        assert!(
+            names.contains(format!("<prelude>::{primitive}").as_str()),
+            "{names:?}"
+        );
+    }
+}
+
+/// ADR 0482. Inspect the inlined caller. The out-of-line producers and
+/// map setup legitimately construct objects elsewhere in the same module.
+#[test]
+fn wasm_gc_threads_prelude_projections() {
+    use wasmparser::{Operator, Parser, Payload};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = r#"fn parse(i: Int) -> Result[Int, Int] { if i % 2 == 0 { Ok(i) } else { Err(i) } }
+fn sum(xs: Array[Int], m: Map[Int, Int]) -> Int {
+  let mut total = 0
+  for i in 0..<123457 {
+    total += xs.get(i).unwrap_or(0) + xs.first().unwrap_or(0)
+    total += m.get(i).unwrap_or(0)
+    if parse(i).is_ok() { total += 1 }
+  }
+  total
+}
+fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for k in 0..<32 { m = m.insert(k, k + 1) }
+  println(sum([3, 5], m))
+}
+"#;
+    fs::write(dir.join("sum.shiki"), source).unwrap();
+    printed(
+        run(
+            compiler(),
+            dir,
+            &[
+                "build",
+                "sum.shiki",
+                "--target",
+                "wasm-gc",
+                "-o",
+                "sum.wasm",
+            ],
+        ),
+        "sum.shiki",
+    );
+    let module = fs::read(dir.join("sum.wasm")).unwrap();
+    let mut found = false;
+    for payload in Parser::new(0).parse_all(&module) {
+        if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+            // Identify sum by its unique loop bound, independent of function indices.
+            let mut sum = false;
+            let mut allocations = 0;
+            for op in body.get_operators_reader().unwrap() {
+                match op.unwrap() {
+                    Operator::I64Const { value: 123457 } => sum = true,
+                    Operator::StructNew { .. } | Operator::StructNewDefault { .. } => {
+                        allocations += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if sum {
+                found = true;
+                assert_eq!(allocations, 0, "boxed Option or Result in sum");
+            }
+        }
+    }
+    assert!(found, "missing sum loop");
+}
+
+#[test]
+fn unwrap_defaults_remain_eager_on_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    scalar_parity(
+        tmp.path(),
+        r#"fn mark(i: Int) -> Int effects { Console } { println(i); i }
+fn main() effects { Console } {
+  println([7].get(mark(0)).unwrap_or(mark(1)))
+  let r: Result[Int, String] = Ok(mark(2))
+  println(r.unwrap_or(mark(3)))
+  println(r.unwrap_or(1 / 0))
+}
+"#,
+        Some("SHK-R002"),
+    );
+}
+
+/// The first value too deep to insert still fits in the variable itself.
+/// Exercise both the native map kernel and the portable tree's WgFail path.
+#[test]
+fn map_depth_failure_stays_at_insert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (key, value) in [("Int", "1"), ("Key", "Key.Z")] {
+        let source = format!(
+            r#"@derive(Eq, Hash)
+enum Key {{ Z, A }}
+enum L {{ End, Next(L) }}
+fn main() effects {{ Console }} {{
+  let mut v = L.End
+  for _ in 0..<99999 {{ v = L.Next(v) }}
+  let m: Map[{key}, L] = Map.new()
+  println(m.insert({value}, v).len())
+}}
+"#
+        );
+        let file = "depth.shiki";
+        fs::write(dir.join(file), source).unwrap();
+        let expected = interpret(dir, file);
+        let actual = native(dir, file);
+        assert!(text(&expected.stderr).contains("depth.shiki:8:11: error[SHK-R005]"));
+        assert_eq!(actual.status.code(), Some(1), "{key}");
+        assert_eq!(text(&actual.stderr), text(&expected.stderr), "{key}");
+    }
+}
+
 /// Traps of the new lowerings carry the evaluator's text and place.
 #[test]
 fn traps_match_the_interpreter() {

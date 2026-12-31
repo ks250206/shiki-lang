@@ -1,0 +1,2 @@
+fn count(n: Int) -> Int { if n == 0 { 0 } else { 1 + count(n - 1) } }
+fn main() effects { Console } { println(count(100000)) }

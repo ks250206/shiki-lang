@@ -473,6 +473,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn load(&mut self, id: ValueId, offset: i32, ty: Type) -> Value {
+        debug_assert!(offset != PTR || !self.fields.contains_key(&id));
         if let Some(value) = self.heap_load(id, offset) {
             return value;
         }
@@ -895,15 +896,14 @@ impl<M: Module> Slots<'_, '_, M> {
             promotion.writeback.push((id, data));
         }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
-            let (owner, data, len) = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
-                let lanes = self.heap_field(parent, k, direct::Pass::View(4));
-                (lanes[0], lanes[1], lanes[2])
+            let [owner, data, len] = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
+                self.array_field(parent, k)
             } else {
-                (
+                [
                     self.load(source, OWNER, I64),
                     self.load(source, PTR, I64),
                     self.load(source, LEN, I64),
-                )
+                ]
             };
             // With a nonnegative start, a taken edge implies bound > 0.
             // In particular never inspect the Header of an empty input.
@@ -958,6 +958,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 },
             );
         }
+        for (&name, root) in &l.arrays.row_names {
+            promotion.buffers.insert(name, promotion.buffers[root]);
+        }
         if !l.arrays.invariants.is_empty() {
             for (&id, &(source, arg)) in &l.arrays.invariants {
                 let at = self.argument(arg);
@@ -977,7 +980,13 @@ impl<M: Module> Slots<'_, '_, M> {
 
     /// Header.len counts initialized children. Packed numeric lanes have none
     /// and use the Slot's length exclusively.
-    fn writable(&mut self, lane: version::Lane, owner: Value, len: Value, unique: Value) -> Value {
+    pub(super) fn writable(
+        &mut self,
+        lane: version::Lane,
+        owner: Value,
+        len: Value,
+        unique: Value,
+    ) -> Value {
         if !matches!(lane, version::Lane::Row(_)) {
             return unique;
         }
@@ -1047,7 +1056,7 @@ impl<M: Module> Slots<'_, '_, M> {
         status
     }
 
-    fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
+    pub(super) fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
         let b = &mut self.body.b;
         let flags = MemFlagsData::trusted();
         let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
@@ -1080,19 +1089,23 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().band(ok, unique)
     }
 
-    pub(super) fn promoted_update(&mut self, source: ValueId, index: ValueId, item: ValueId) {
-        self.elided.0 += 1;
-        let at = self.read(index);
-        self.promoted_store(source, at, item);
-    }
-
     /// Write an element of a buffer that the guards of this copy found to be
     /// dense and unshared. The caller has checked `at`.
-    pub(super) fn promoted_store(&mut self, source: ValueId, at: Value, item: ValueId) {
+    pub(super) fn promoted_store(
+        &mut self,
+        source: ValueId,
+        at: Value,
+        item: ValueId,
+        store: Option<&stores::Store>,
+    ) {
         let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         if matches!(lane, version::Lane::Row(_)) {
             let ptr = self.row_address(self.promoted.buffers[&source], at);
-            self.store_row(item, ptr);
+            if let Some(store) = store {
+                self.store_fields(store, ptr);
+            } else {
+                self.store_row(item, ptr);
+            }
             return;
         }
         let value = self.read(item);
@@ -1279,7 +1292,7 @@ impl<M: Module> Slots<'_, '_, M> {
 
     // The array may have widened to Slots. In that case the child itself
     // may be typed or Slot-backed. Resolve both strides once per index.
-    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
+    fn row_data(&mut self, source: ValueId, at: Value) -> (Value, Value) {
         use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
         let owner = self.load(source, OWNER, I64);
         let base = self.load(source, PTR, I64);
@@ -1311,6 +1324,39 @@ impl<M: Module> Slots<'_, '_, M> {
         let step = b.ins().select(packed, eight, full);
         b.ins().jump(join, &[ptr.into(), step.into()]);
         b.switch_to_block(join);
+        (data, stride)
+    }
+
+    pub(super) fn tuple_words(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
+        let (data, stride) = self.row_data(source, at);
+        let b = &mut self.body.b;
+        let words = (0..n)
+            .map(|k| {
+                let off = b.ins().imul_imm_s(stride, k as i64);
+                let addr = b.ins().iadd(data, off);
+                b.ins().load(I64, MemFlagsData::new(), addr, 0)
+            })
+            .collect();
+        self.tuple_cache.insert(id, words);
+    }
+
+    pub(super) fn tuple_equal(&mut self, args: &[ValueId]) -> Value {
+        let b = &mut self.body.b;
+        let mut equal = b.ins().iconst(I8, 1);
+        for (&x, &y) in self.tuple_cache[&args[0]]
+            .iter()
+            .zip(&self.tuple_cache[&args[1]])
+        {
+            let same = b.ins().icmp(IntCC::Equal, x, y);
+            equal = b.ins().band(equal, same);
+        }
+        b.ins().uextend(I64, equal)
+    }
+
+    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
+        let (data, stride) = self.row_data(source, at);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
         for &(dst, k) in fields {
             let off = b.ins().imul_imm_s(stride, k as i64);
             let addr = b.ins().iadd(data, off);

@@ -415,12 +415,6 @@ fn push_def(gen: Gen, def: String) -> Gen {
   Gen { defs: drafts.generate(gen.defs, def, gen.site), ..gen }
 }
 
-fn subst_fields(raw: Array[Ty], generics: Array[String], args: Array[Ty]) -> Array[Ty] {
-  let mut out: Array[Ty] = []
-  for f in raw { out = out.push(types.substitute(f, generics, args)) }
-  out
-}
-
 fn quote_keys(keys: Array[String]) -> Array[String] {
   let mut out: Array[String] = []
   for k in keys { out = out.push(quote_lit(k)) }
@@ -440,15 +434,6 @@ fn sort_key_idx(items: Array[(String, Int)]) -> Array[(String, Int)] {
     out[j] = cur
   }
   out
-}
-
-fn has_flatten_field(fields: Array[ast.Field]) -> Bool {
-  for f in fields {
-    if derive.serde_flag(f.attributes, "flatten") {
-      return true
-    }
-  }
-  false
 }
 
 fn has_complex_enc_field(r: resolve.Record, args: Array[Ty]) -> Bool {
@@ -740,7 +725,7 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
           let v = gen.g.variants.get(q + "." + variant.name.text)?
           let ext = codec.attr_external(variant.attributes, vname, style, "serde")
           let ext_lit = quote_lit(ext)
-          let fields = subst_fields(v.fields, info.generics, args)
+          let fields = codec.subst_variant_fields(v.fields, info.generics, args)
           let mut binders: Array[String] = []
           for fi in 0..<fields.len() { binders = binders.push("__a" + fi.to_string()) }
           let pat = if resolve.named_payload(variant) { ehead + "." + vname + " { .. }" } else if binders.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + binders.join(", ") + ")" }
@@ -855,7 +840,7 @@ fn json_cursor_fn(name: String, dom: String, ty: String, body: String) -> String
 fn cursor_type(gen: Gen, t: Ty) -> Bool {
   match t {
     Ty.TyNamed(q, _) => match gen.g.records.get(q) {
-      Some(r) => has_flatten_field(r.source.fields),
+      Some(r) => codec.fields_have_attrs(r.source.fields, true),
       None => match gen.g.enums.get(q) {
         Some(info) => derive.serde_flag(info.source.attributes, "untagged") || codec.attr_option(info.source.attributes, "tag") != "",
         None => false,
@@ -1375,7 +1360,7 @@ fn jdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     if fields.is_empty() {
       if unit_str {
         lines = lines.push("if " + dom + ".j_peek(__saved) == 34 { if let Ok((__c2, __s)) = " + dom + ".j_quoted_raw(__saved) { if __s == " + quote_lit(ext) + " { return Ok((__c2, " + ehead + "." + vname + ")) } } }")
@@ -1421,7 +1406,7 @@ fn jdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
     first = false
     lines = lines.push(kw + " __vname == " + quote_lit(ext) + " {")
@@ -1472,7 +1457,7 @@ fn jdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
     first = false
     lines = lines.push(kw + " __vname == " + quote_lit(ext) + " {")
@@ -1523,7 +1508,7 @@ fn jdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     if unit_str && fields.is_empty() {
       unit_arms = unit_arms.push("if __k == " + unit_keys.len().to_string() + " { return Ok((__st, " + ehead + "." + vname + ")) }")
       unit_keys = unit_keys.push(ext)
@@ -1784,7 +1769,7 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
         if !can_access_record(gen.g, gen.md, q) || !r.source.invariants.is_empty() {
           return None
         }
-        if has_flatten_field(r.source.fields) {
+        if codec.fields_have_attrs(r.source.fields, true) {
           let (g2, b) = jdec_flat_record(gen, mode, q, args, caller_lenient)?
           return Some((push_cursor_body(g2, name, ty, b), name))
         }
@@ -2156,7 +2141,7 @@ fn vdec_enum_untagged(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     if fields.is_empty() {
       if unit_str {
         lines = lines.push("if let Some(__s) = __v.as_string() { if __s == " + quote_lit(ext) + " { return Ok((__r1, " + ehead + "." + vname + ")) } }")
@@ -2200,7 +2185,7 @@ fn vdec_enum_adjacent(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
     first = false
     lines = lines.push(kw + " __vname == " + quote_lit(ext) + " {")
@@ -2253,7 +2238,7 @@ fn vdec_enum_internal(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let vname = variant_tag(variant)
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
     first = false
     lines = lines.push(kw + " __vname == " + quote_lit(ext) + " {")
@@ -2313,7 +2298,7 @@ fn vdec_enum_external(gen_in: Gen, mode: String, q: String, args: Array[Ty], inf
     let v = gen.g.variants.get(q + "." + variant.name.text)?
     if unit_str && v.fields.is_empty() { continue }
     let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-    let fields = subst_fields(v.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(v.fields, info.generics, args)
     let kw = if first { "if" } else { "else if" }
     first = false
     lines = lines.push(kw + " __vk == " + quote_lit(ext) + " {")
@@ -3147,7 +3132,7 @@ fn schema_enum(st: Schema, q: String, args: Array[Ty]) -> Option[(Schema, String
   let mut options: Array[String] = []
   for variant in info.source.variants {
     let name = variant_tag(variant)
-    let fields = subst_fields(st.gen.g.variants.get(q + "." + variant.name.text)?.fields, info.generics, args)
+    let fields = codec.subst_variant_fields(st.gen.g.variants.get(q + "." + variant.name.text)?.fields, info.generics, args)
     let ext = codec.attr_external(variant.attributes, name, style, "serde")
     let named = "{\"const\":" + json_text(ext) + "}"
     let mut additional = open
@@ -4222,7 +4207,7 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
 }
 
 pub fn generated_call(name: String) -> Bool {
-  HOST_CALLS.contains(name) || name == "Csv.record_at" || format_ops().contains(name)
+  HOST_CALLS.contains(name) || name == "Csv.record_at" || FORMAT_OPS.contains(name)
 }
 fn find_kw_before(src: lexer.Source, offsets: Map[Int, Int], byte_pos: Int, kw: String) -> Option[Int] {
   let klen = kw.len()
@@ -4531,17 +4516,15 @@ fn active_codec_fns(
   (filtered, names)
 }
 
-fn format_ops() -> Array[String] {
-  [
-    "Json.encode", "Json.encode_declared", "Json.encode_pretty",
-    "Json.decode", "Json.decode_lenient", "Json.parse_value",
-    "Toml.encode", "Toml.decode",
-    "Yaml.encode", "Yaml.decode",
-    "Csv.encode", "Csv.encode_sorted", "Csv.encode_with", "Csv.encode_options",
-    "Csv.decode", "Csv.decode_with", "Csv.decode_options", "Csv.decode_record",
-    "Csv.columns", "Csv.records",
-  ]
-}
+const FORMAT_OPS: Array[String] = [
+  "Json.encode", "Json.encode_declared", "Json.encode_pretty",
+  "Json.decode", "Json.decode_lenient", "Json.parse_value",
+  "Toml.encode", "Toml.decode",
+  "Yaml.encode", "Yaml.decode",
+  "Csv.encode", "Csv.encode_sorted", "Csv.encode_with", "Csv.encode_options",
+  "Csv.decode", "Csv.decode_with", "Csv.decode_options", "Csv.decode_record",
+  "Csv.columns", "Csv.records",
+]
 
 fn call_type_arg_end(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], n: ast.Name) -> Int {
   // If the call has written type arguments like `decode[Page[T]](...)`, return
@@ -4561,7 +4544,12 @@ fn call_type_arg_end(md: resolve.Module, src: lexer.Source, offsets: Map[Int, In
 }
 
 fn has_codec_text(text: String) -> Bool {
-  ["Json.", "Toml.", "Yaml.", "Csv."].iter().any(fn(owner: String) { text.contains(owner) }) || HOST_CALLS.iter().any(fn(call: String) { text.contains(call) })
+  for marker in ["Json.", "Toml.", "Yaml.", "Csv."].concat(HOST_CALLS) {
+    if text.contains(marker) {
+      return true
+    }
+  }
+  false
 }
 
 pub fn needs_specialize(sources: Array[(String, String)]) -> Bool {
@@ -4990,7 +4978,7 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: 
     let local = by_file.get(home).unwrap_or([])
     by_file = by_file.insert(home, local.push((path, op, data)))
   }
-  let ops = format_ops()
+  let ops = FORMAT_OPS
   let mut path_to_file: Map[String, Int] = Map.new()
   for md in c.g.modules {
     path_to_file = path_to_file.insert(md.path, md.file)

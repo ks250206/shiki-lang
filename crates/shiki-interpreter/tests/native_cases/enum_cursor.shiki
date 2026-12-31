@@ -1,0 +1,29 @@
+enum Node { Leaf(Int, Int), Branch(Int, Node, Node) }
+
+fn decode(root: Node, n: Int) -> Int {
+  let mut cursor = root
+  let mut sum = 0
+  let mut i = 0
+  while i < n {
+    cursor = match cursor {
+      Node.Leaf(_, _) => cursor,
+      Node.Branch(_, l, r) => if i % 3 == 0 { r } else { l },
+    }
+    match cursor {
+      Node.Leaf(_, x) => {
+        sum += x
+        cursor = root
+      },
+      Node.Branch(_, _, _) => {},
+    }
+    i += 1
+  }
+  sum
+}
+
+fn main() effects { Console } {
+  let child = Node.Branch(2, Node.Leaf(1, 7), Node.Leaf(1, 11))
+  let root = Node.Branch(3, child, Node.Leaf(1, 5))
+  println(decode(root, 300))
+  println(decode(child, 300))
+}

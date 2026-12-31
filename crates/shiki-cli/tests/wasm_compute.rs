@@ -1288,62 +1288,91 @@ fn bigint_operator_traps_and_signed_limit() {
     }
 }
 
-// Stage 2 accepts derived Hash for this wrapper even though BigInt itself
-// cannot be a key. Pin the field order independently of the Stage 0 checker.
+// Pin the order independently of any backend, including the Native
+// hash-table iteration index and both WASI providers.
+fn bigint_core_key_parity(path: &Path, expected: &str) {
+    for target in ["native", "jit", "wasm-gc", "wasm", "wasip2"] {
+        let out = run(path, target);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), expected, "{target}");
+    }
+}
+
+fn bigint_stage2(path: &Path, target: &str, expected: &str) {
+    let mut cmd = command(path, target);
+    cmd.env("SHIKI_STAGE2_BIN", stage2())
+        .args(["--pipeline", "core"]);
+    let out = direct(&mut cmd, target);
+    assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), expected, "{target}");
+}
+
 #[test]
 fn bigint_structural_key_order() {
     if !available() {
         return;
     }
+    let path = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/bigint_order.shiki");
+    let order = concat!(
+        "-1000000000000000000000000000000\n-100000000000000000000\n",
+        "-9223372036854775809\n-9223372036854775808\n",
+        "-10\n-9\n-2\n-1\n0\n1\n2\n9\n10\n",
+        "9223372036854775807\n9223372036854775808\n",
+        "100000000000000000000\n1000000000000000000000000000000\n"
+    );
+    // Map, Set, named and positional payloads all visit the same sequence.
+    let expected = order.repeat(4)
+        + concat!(
+            "(true, true, 17, 17)\n(Some(1), true, true, Some(1))\n",
+            "(true, false)\n0\n100000000000000000000\n",
+            "(0, 2, 0)\n(0, 10, 0)\n(0, 10, 1)\n(1, -10, 0)\n"
+        );
+    for target in ["interpreter", "js"] {
+        let out = command(&path, target)
+            .args(["--pipeline", "legacy"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), expected, "{target}");
+    }
+    bigint_core_key_parity(&path, &expected);
+}
+
+// A const parameter in an expression selects the Stage 2 interpreter.
+// Keep only bigint_from_int so no provider call requires JIT fallback.
+#[test]
+fn bigint_inline_keys_in_core_vm() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("keys.shiki");
+    let path = tmp.path().join("inline.shiki");
     fs::write(
         &path,
         r#"import std.exact
-
 @derive(Eq, Hash)
 struct K { n: exact.BigInt }
-
+fn size[const N: Nat](v: Vector[Int, N]) -> Int { N }
 fn main() effects { Console } {
   let mut map: Map[K, Int] = Map.new()
-  let mut set: Set[K] = Set.new()
-  for n in [10, 9, 2, -1, -10] {
-    let k = K { n: exact.bigint_from_int(n) }
-    map = map.insert(k, n)
-    set = set.insert(k)
+  for n in [10, 9, 2, -1, -10, 0, Int.MIN, Int.MAX] {
+    map = map.insert(K { n: exact.bigint_from_int(n) }, n)
   }
-  for k in map { println(k.n) }
-  for k in set { println(k.n) }
-  let ten = K { n: exact.bigint("+010").unwrap() }
-  println((map.get(ten), set.contains(ten), ten.n > exact.bigint_from_int(2)))
+  for (k, value) in map.entries() { println(value) }
 }
 "#,
     )
     .unwrap();
-    for target in ["wasm-gc", "wasm", "native"] {
-        let out = run(&path, target);
-        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
-        assert_eq!(
-            text(&out.stdout),
-            "-1\n-10\n10\n2\n9\n-1\n-10\n10\n2\n9\n(Some(10), true, true)\n",
-            "{target}"
-        );
-    }
+    bigint_stage2(
+        &path,
+        "interpreter",
+        "-9223372036854775808\n-10\n-1\n0\n2\n9\n10\n9223372036854775807\n",
+    );
 }
 
-// Beyond 64 bits the order follows the packed bytes that Native stores.
+// Adjacent values differing in low bytes, high words and whole WASI records.
 #[test]
-fn wasi_bigint_keys_keep_the_native_order() {
-    if !available() {
-        return;
-    }
-    let path = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/bigint_keys.shiki");
-    let native = run(&path, "native");
-    assert!(native.status.success(), "{}", text(&native.stderr));
-    for target in ["wasm", "wasip2"] {
-        let out = run(&path, target);
-        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
-        assert_eq!(text(&out.stdout), text(&native.stdout), "{target}");
+fn bigint_multiword_key_order() {
+    if available() {
+        let path = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/bigint_keys.shiki");
+        everywhere(&path);
     }
 }
 
@@ -1366,10 +1395,13 @@ enum K { P(exact.BigInt), N { n: exact.BigInt, tag: Int }, Z }
 fn main() effects { Console } {
   let mut map: Map[K, Int] = Map.new()
   let mut set: Set[K] = Set.new()
-  for n in [10, 9, -1] {
-    let p = K.P(exact.bigint_from_int(n))
-    let q = K.N { n: exact.bigint_from_int(n), tag: 1 }
-    map = map.insert(p, n).insert(q, n * 2)
+  let inputs = ["10", "9", "-1", "-10", "-100000000000000000000", "9223372036854775808",
+                "-1000000000000000000000000000000", "1000000000000000000000000000000"]
+  for (i, text) in inputs.iter().enumerate() {
+    let n = exact.bigint(text).unwrap()
+    let p = K.P(n)
+    let q = K.N { n, tag: 1 }
+    map = map.insert(p, i).insert(q, i + 100)
     set = set.insert(p).insert(q).insert(K.Z).insert(p)
   }
   for k in map { println(k) }
@@ -1380,15 +1412,28 @@ fn main() effects { Console } {
 "#,
     )
     .unwrap();
-    for target in ["wasm-gc", "wasm", "native"] {
-        let out = run(&path, target);
-        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
-        assert_eq!(
-            text(&out.stdout),
-            "N { n: -1, tag: 1 }\nN { n: 10, tag: 1 }\nN { n: 9, tag: 1 }\nP(-1)\nP(10)\nP(9)\n(6, 7, true)\n(Some(9), Some(18), None)\n",
-            "{target}"
-        );
+    let numbers = [
+        "-1000000000000000000000000000000",
+        "-100000000000000000000",
+        "-10",
+        "-1",
+        "9",
+        "10",
+        "9223372036854775808",
+        "1000000000000000000000000000000",
+    ];
+    let mut expected = String::new();
+    for n in numbers {
+        expected.push_str(&format!("N {{ n: {n}, tag: 1 }}\n"));
     }
+    for n in numbers {
+        expected.push_str(&format!("P({n})\n"));
+    }
+    expected.push_str("(16, 17, true)\n(Some(1), Some(101), None)\n");
+    // Core JS supports parsing. Arithmetic uses the JS fallback exercised
+    // by bigint_structural_key_order.
+    bigint_stage2(&path, "js", &expected);
+    bigint_core_key_parity(&path, &expected);
     let field = "cannot derive Hash for K";
     for (declared, key, code, message) in [
         ("", "exact.BigInt", "SHK-T008", "std.exact.BigInt"),
@@ -1444,7 +1489,12 @@ fn bigint_codec_keeps_the_declared_text_field() {
         &path,
         r#"import std.exact
 fn read(text: String) -> Result[exact.BigInt, String] { Json.decode(text) }
+@derive(Eq, Hash)
+struct K { n: exact.BigInt }
 fn main() effects { Console } {
+  let mut keys: Set[K] = Set.new()
+  for n in [10, -1, -10, 2] { keys = keys.insert(K { n: exact.bigint_from_int(n) }) }
+  for k in keys { println(k.n) }
   let one = exact.bigint_from_int(1)
   for s in ["10", "+001", "x"] {
     let text = "{\"canonical\":\"" + s + "\"}"
@@ -1460,7 +1510,7 @@ fn main() effects { Console } {
     assert!(gc.status.success(), "{}", text(&gc.stderr));
     assert_eq!(
         text(&gc.stdout),
-        "Ok(11)\nOk(2)\nErr(\"invalid integer\")\n"
+        "-10\n-1\n2\n10\nOk(11)\nOk(2)\nErr(\"invalid integer\")\n"
     );
 }
 

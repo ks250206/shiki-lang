@@ -555,6 +555,35 @@ static void fused_text(Context *ctx, Frame *f) {
   f->counts = saved;
 }
 
+static void char_parts(Context *ctx, Frame *f) {
+  Slot *r = f->slots;
+  Call c = call3();
+  r[0] = (Slot){.kind = CHARACTER, .word = 0};
+  r[1] = (Slot){.kind = CHARACTER, .word = 0x1f600};
+  r[2] = (Slot){.kind = CHARACTER, .word = 0x10ffff};
+  const char expected[] = "\0\xf0\x9f\x98\x80\xf4\x8f\xbf\xbf";
+  assert(!shiki_rt_value(ctx, f, &c.s, 264));
+  assert(r[3].u.len == sizeof expected - 1 && !memcmp(r[3].ptr, expected, r[3].u.len));
+  release(f, &r[3]);
+
+  c.s.n = 1;
+  Slot chars[9];
+  for (size_t i = 0; i < 9; ++i) chars[i] = r[i % 3];
+  r[0] = (Slot){.kind = ARRAY, .ptr = chars, .u.len = 9};
+  fail_malloc = 1;
+  assert(shiki_rt_value(ctx, f, &c.s, 264) && trap_code == 7);
+  fail_malloc = 0;
+  assert(!r[3].owner && r[0].ptr == chars);
+  assert(!shiki_rt_value(ctx, f, &c.s, 264));
+  assert(r[3].u.len == 27 && length(r[3]) == 9);
+  for (size_t i = 0; i < 27; i += 9)
+    assert(!memcmp((const char *)r[3].ptr + i, expected, 9));
+  release(f, &r[3]);
+  r[0].u.len = SIZE_MAX;
+  assert(shiki_rt_value(ctx, f, &c.s, 264) && trap_code == 7);
+  memset(r, 0, 3 * sizeof *r);
+}
+
 int main(void) {
   assert(sizeof(Header) == 40);
   Context ctx = {0};
@@ -562,6 +591,7 @@ int main(void) {
   Frame *f = shiki_rt_frame(&ctx, NULL, NULL, NULL, &params);
   assert(f);
   fused_text(&ctx, f);
+  char_parts(&ctx, f);
   correctness(&ctx, f);
   utf8_validation(&ctx, f);
   linear(&ctx, f);

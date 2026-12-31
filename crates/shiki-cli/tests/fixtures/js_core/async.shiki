@@ -1,0 +1,5 @@
+pub async fn args() -> Result[Array[String], String] effects { Async, Console } { await Cli.args() }
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await args()?)
+  Ok(())
+}

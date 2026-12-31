@@ -1263,57 +1263,164 @@ static double round_half(double x, int format) {
   return x;
 }
 
-/* Whether `a` lies halfway between two decimals of `i` + 1 digits and
-   printf, which rounds a tie to even, took the smaller one. */
-static int decimal_tie(double a, int i) {
-  char exact[80];
-  snprintf(exact, sizeof exact, "%.60e", a);
-  const char *tail = exact + i + 2;
-  if (*tail++ != '5' || (exact[i ? i + 1 : 0] - '0') % 2) return 0;
-  while (*tail == '0') ++tail;
-  return *tail == 'e';
+/* Schubfach for binary64 (Giulietti, "The Schubfach way to render
+   doubles"). The interval is closed for an even binary significand.
+   For equally close shortest decimals Rust Display chooses the larger
+   magnitude, independently of the parity of the decimal significand. */
+typedef struct { uint64_t hi, lo; } DecimalProduct;
+
+static DecimalProduct decimal_mul(uint64_t a, uint64_t b) {
+  DecimalProduct p;
+#if defined(__SIZEOF_INT128__) && !defined(SHIKI_RT_PORTABLE_DECIMAL)
+  __uint128_t v = (__uint128_t)a * b;
+  p.hi = (uint64_t)(v >> 64);
+  p.lo = (uint64_t)v;
+#else
+  uint64_t ah = a >> 32, al = (uint32_t)a;
+  uint64_t bh = b >> 32, bl = (uint32_t)b;
+  uint64_t ll = al * bl, lh = al * bh, hl = ah * bl;
+  uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+  p.hi = ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+  p.lo = (mid << 32) | (uint32_t)ll;
+#endif
+  return p;
 }
 
-/* Find the first precision that round-trips, then expand the exponent.
-   The longest finite binary64 spelling fits in the caller's 384 bytes. */
-static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int format, int debug) {
-  double a;
-  memcpy(&a, &bits, 8);
-  if (cap < 384) return 0;
-  if (isnan(a)) { memcpy(out, "NaN", 3); return 3; }
-  size_t n = 0;
-  if (signbit(a)) out[n++] = '-';
-  if (isinf(a)) { memcpy(out+n, "inf", 3); return n+3; }
-  a = fabs(a);
-  char text[40];
+/* One limb of a multiword multiplication, with the carry from below. */
+static DecimalProduct decimal_limb(uint64_t a, uint64_t b, uint64_t carry) {
+  DecimalProduct p = decimal_mul(a, b);
+  p.lo += carry;
+  p.hi += p.lo < carry;
+  return p;
+}
+
+/* C99 division truncates towards zero. Use floor even for negative logs. */
+static int decimal_floor(int x, int divisor) {
+  return x / divisor - (x % divisor < 0);
+}
+
+static int decimal_log2(int e) {
+  return decimal_floor(e * 1741647, 1 << 19); // floor(log2(10^e))
+}
+
+/* Return floor(10^e * 2^(125 - log2_floor(10^e))) + 1, -292 <= e <= 324.
+   Cache every 26th power, retaining a guard limb so that multiplication
+   by 5^r and truncation reproduce all 617 floors exactly. Table entries
+   are the big-endian limbs of floor(10^b * 2^(191 - log2_floor(10^b)))
+   for b = -312, -286, ..., 312. */
+static DecimalProduct decimal_power(int e, int log2_e) {
+  static const uint64_t powers[][3] = {
+    {UINT64_C(0xbc807527ed3e12bc), UINT64_C(0xc605083704f5ecf2), UINT64_C(0x386520ce8b09eb5f)},
+    {UINT64_C(0xf3a20279ed56d48a), UINT64_C(0x6b43527578c1110f), UINT64_C(0x4a675bba1b3e4595)},
+    {UINT64_C(0x9d71ac8fada6c9b5), UINT64_C(0x6f773fc3603db4a9), UINT64_C(0x463d96ff273dc67d)},
+    {UINT64_C(0xcb7ddcdda26da268), UINT64_C(0xa9942f5dcf7dfd09), UINT64_C(0xa65b51e266e44dbc)},
+    {UINT64_C(0x8380dea93da4bc60), UINT64_C(0x4247cb9e59f71e6d), UINT64_C(0x78b7ab3af34a60c2)},
+    {UINT64_C(0xa9f6d30a038d1dbc), UINT64_C(0x5e9fcf4ccd211f4c), UINT64_C(0x1bba65b9ef753137)},
+    {UINT64_C(0xdbac6c247d62a583), UINT64_C(0xdf45f746b74abf39), UINT64_C(0x2aa7e69f329b8dfe)},
+    {UINT64_C(0x8df5efabc5979c8f), UINT64_C(0xca8d3ffa1ef463c1), UINT64_C(0xd897747ed9d851e7)},
+    {UINT64_C(0xb77ada0617e3bbcb), UINT64_C(0x09ce6ebb40173744), UINT64_C(0x9bf67d8dc7de180c)},
+    {UINT64_C(0xed246723473e3813), UINT64_C(0x290123e9aab23b68), UINT64_C(0xa34e57b6d91267cb)},
+    {UINT64_C(0x993fe2c6d07b7fab), UINT64_C(0xe546a8038efe4029), UINT64_C(0x259743c548f417eb)},
+    {UINT64_C(0xc612062576589dda), UINT64_C(0x95364afe032a819d), UINT64_C(0x3cdc6e306568fc39)},
+    {UINT64_C(0x8000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000)},
+    {UINT64_C(0xa56fa5b99019a5c8), UINT64_C(0x0000000000000000), UINT64_C(0x0000000000000000)},
+    {UINT64_C(0xd5d238a4abe98068), UINT64_C(0x72a4904598d6d880), UINT64_C(0x0000000000000000)},
+    {UINT64_C(0x8a2dbf142dfcc7ab), UINT64_C(0x6e3569326c784337), UINT64_C(0x2a9f4d2505e3a400)},
+    {UINT64_C(0xb2977ee300c50fe7), UINT64_C(0x58edec91ec2cb657), UINT64_C(0x862e6bfb46a972f4)},
+    {UINT64_C(0xe6d3102ad96cec1d), UINT64_C(0xa60dc059157491e5), UINT64_C(0xf372bd3c103dd9a9)},
+    {UINT64_C(0x952ab45cfa97a0b2), UINT64_C(0xdd945a747bf26183), UINT64_C(0x986082ae22e5e130)},
+    {UINT64_C(0xc0cb28a98fcf3c7f), UINT64_C(0x84576a1bb416a7dd), UINT64_C(0xf3277f97a37c4634)},
+    {UINT64_C(0xf92e0c3537826145), UINT64_C(0xa7709a56ccdf8a82), UINT64_C(0x866caba98a7e2dab)},
+    {UINT64_C(0xa1075a24e4421730), UINT64_C(0xb24cf65b8612f81f), UINT64_C(0x9a37d253f9394bb6)},
+    {UINT64_C(0xd01fef10a657842c), UINT64_C(0x2d2b7569b0432d85), UINT64_C(0x05ff7caf730b919d)},
+    {UINT64_C(0x867f59a9d4bed6c0), UINT64_C(0x49ed8eabcccc485d), UINT64_C(0x5d86c07a6c671faf)},
+    {UINT64_C(0xadd57a27d29339f6), UINT64_C(0x79c5db9af1f9b563), UINT64_C(0x511bf4381ab43a40)},
+  };
+  static const uint64_t five[] = {
+    1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625,
+    48828125, 244140625, 1220703125, UINT64_C(6103515625), UINT64_C(30517578125),
+    UINT64_C(152587890625), UINT64_C(762939453125), UINT64_C(3814697265625),
+    UINT64_C(19073486328125), UINT64_C(95367431640625), UINT64_C(476837158203125),
+    UINT64_C(2384185791015625), UINT64_C(11920928955078125),
+    UINT64_C(59604644775390625), UINT64_C(298023223876953125)
+  };
+  int r = (e + 312) % 26;
+  const uint64_t *p = powers[(e + 312) / 26];
+  uint64_t m = five[r];
+  DecimalProduct mid = decimal_limb(p[1], m, decimal_mul(p[2], m).hi);
+  DecimalProduct top = decimal_limb(p[0], m, mid.hi);
+  int shift = log2_e - decimal_log2(e - r) - r + 2; // 2..61
+  DecimalProduct g;
+  g.hi = (top.hi << (64 - shift)) | (top.lo >> shift);
+  g.lo = (top.lo << (64 - shift)) | (mid.lo >> shift);
+  if (++g.lo == 0) ++g.hi;
+  return g;
+}
+
+/* Round the high word to odd. An exact integer can have a nonzero low
+   word from rounding the multiplier up. The middle word supplies the
+   sticky bit without mistaking that error for a nonzero fraction. */
+static uint64_t decimal_odd(DecimalProduct g, uint64_t x) {
+  DecimalProduct v = decimal_limb(g.hi, x, decimal_mul(g.lo, x).hi);
+  return v.hi | (v.lo > 1);
+}
+
+/* For a finite positive magnitude m * 2^q, find the shortest decimal
+   digits * 10^k. Return the digits and store k in *power. */
+static uint64_t decimal_shortest(uint64_t bits, int *power) {
+  int biased = (int)(bits >> 52);
+  uint64_t m = bits & UINT64_C(0xfffffffffffff);
+  int irregular = biased > 1 && m == 0; // predecessor is half as far away
+  if (biased) m |= UINT64_C(1) << 52;
+  int q = (biased ? biased : 1) - 1075;
+  // k = floor(log10(interval width)), width = 2^q or 3/4 * 2^q.
+  int k = decimal_floor(q * 631306 - irregular * 262015, 1 << 21);
+  int log2_e = decimal_log2(-k);
+  // The high word of (x << h) * g scales x by 2^q / 10^k.
+  int h = q + log2_e + 3; // 3..6
+  DecimalProduct g = decimal_power(-k, log2_e);
+  // Work in quarters of 10^k. Move open endpoints inward for odd m.
+  uint64_t left = decimal_odd(g, (4 * m - 2 + irregular) << h) + (m & 1);
+  uint64_t right = decimal_odd(g, (4 * m + 2) << h) - (m & 1);
+  uint64_t center = decimal_odd(g, (4 * m) << h);
+  uint64_t down = center / 4;
+  // Width in [1,10) guarantees an integer and at most one multiple of ten.
+  uint64_t tens = down / 10 * 10;
+  uint64_t digits;
+  if (4 * tens >= left) digits = tens;
+  else if (4 * (tens + 10) <= right) digits = tens + 10;
+  else if (4 * down < left) digits = down + 1;
+  else if (4 * (down + 1) > right) digits = down;
+  else digits = down + (center >= 4 * down + 2);
+  while (digits % 10 == 0) {
+    digits /= 10;
+    ++k;
+  }
+  *power = k;
+  return digits;
+}
+
+static int decimal_digits(uint64_t x, char *text) {
+  int n = 0;
+  do {
+    text[n++] = (char)('0' + x % 10);
+    x /= 10;
+  } while (x);
+  for (int i = 0; i < n / 2; ++i) {
+    char c = text[i];
+    text[i] = text[n - 1 - i];
+    text[n - 1 - i] = c;
+  }
+  return n;
+}
+
+/* The smaller grids use their own round-trip and tie rules. */
+static int decimal_narrow(double a, int format, char *text, int *point) {
   for (int i = 0; i <= 16; ++i) {
-    snprintf(text, sizeof text, "%.*e", i, a);
+    snprintf(text, 40, "%.*e", i, a);
     if (format == REAL_F16 || format == REAL_BF16) {
       // Dtype::shortest tests successive significant digits on the target grid.
       if (round_half(strtod(text, NULL), format) == a) break;
-    } else if (format == REAL_F64) {
-      int fits = strtod(text, NULL) == a;
-      // The gap above a power of two is twice the gap below, so the next
-      // decimal up can read back as `a` when the nearest one does not. Rust
-      // also takes the larger decimal on an exact tie, which needs 17 digits.
-      if (fits ? i < 15 || !decimal_tie(a, i) : (bits & INT64_C(0xfffffffffffff)) != 0) {
-        if (fits) break;
-        continue;
-      }
-      char *exponent = strchr(text, 'e');
-      int64_t units = 0;
-      for (char *c = text; c < exponent; ++c)
-        if (*c != '.') units = 10 * units + (*c - '0');
-      char next[40];
-      int power = atoi(exponent + 1);
-      snprintf(next, sizeof next, "%" PRId64 "e%d", units + 1, power - i);
-      if (strtod(next, NULL) == a) {
-        // A carry into another digit would give a shorter spelling, which
-        // an earlier precision has already tried.
-        snprintf(text, sizeof text, "%" PRId64 "e%d", units + 1, power);
-        break;
-      }
-      if (fits) break;
     } else {
       // Rust Display chooses the larger decimal on an exact tie.
       // Also try the upper neighbour at asymmetric power-of-two boundaries.
@@ -1328,23 +1435,49 @@ static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int for
       int fits = (double)(float)y == a;
       double scaled = power < 0 ? a * pow(10, -power) : a / pow(10, power);
       if ((double)(float)up == a && (!fits || scaled == (double)units + 0.5)) {
-        snprintf(text, sizeof text, "%.*e", i, up);
+        snprintf(text, 40, "%.*e", i, up);
         break;
       }
       if (fits) break;
     }
   }
   char *e = strchr(text, 'e');
-  int point = atoi(e+1)+1;
+  *point = atoi(e+1)+1;
   int digits = 0;
   for (char *c = text; c < e; ++c)
     if (*c != '.') text[digits++] = *c;
+  return digits;
+}
+
+/* The longest finite binary64 spelling fits in the caller's 384 bytes. */
+static size_t decimal_text(int64_t bits, unsigned char *out, size_t cap, int format, int debug) {
+  if (cap < 384) return 0;
+  uint64_t magnitude = (uint64_t)bits & INT64_MAX;
+  if (magnitude > UINT64_C(0x7ff0000000000000)) { memcpy(out, "NaN", 3); return 3; }
+  size_t n = 0;
+  if (bits < 0) out[n++] = '-';
+  if (magnitude == UINT64_C(0x7ff0000000000000)) { memcpy(out+n, "inf", 3); return n+3; }
+  char text[40];
+  int digits, point;
+  if (format == REAL_F64) {
+    int power = 0;
+    uint64_t m = magnitude ? decimal_shortest(magnitude, &power) : 0;
+    digits = decimal_digits(m, text);
+    point = digits + power;
+  } else {
+    double a;
+    memcpy(&a, &magnitude, sizeof a);
+    digits = decimal_narrow(a, format, text, &point);
+  }
   if (((debug == 1 && (point <= -4 || point > 16)) ||
-       (debug == 2 && (point <= -6 || point > 9))) && a) {
+       (debug == 2 && (point <= -6 || point > 9))) && magnitude) {
     out[n++] = text[0];
     if (digits > 1) out[n++] = '.';
     for (int i = 1; i < digits; ++i) out[n++] = text[i];
-    return n + (size_t)snprintf((char *)out+n, cap-n, "e%d", point - 1);
+    out[n++] = 'e';
+    int exponent = point - 1;
+    if (exponent < 0) { out[n++] = '-'; exponent = -exponent; }
+    return n + (size_t)decimal_digits((uint64_t)exponent, (char *)out + n);
   }
   if (point <= 0) out[n++] = '0';
   for (int i = point < 0 ? point : 0; i < digits || i < point; ++i) {

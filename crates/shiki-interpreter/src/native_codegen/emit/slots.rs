@@ -15,15 +15,19 @@ mod chains;
 mod chunks;
 mod direct;
 mod early;
+mod fields;
+pub(in crate::native_codegen) use fields::Shapes;
 mod flow;
 mod frames;
 mod general;
 mod heap;
 mod indirect;
 mod map;
+mod payload;
 mod probes;
 mod project;
 mod scalar;
+mod stores;
 mod version;
 pub use direct::Exclusion;
 pub(in crate::native_codegen) use direct::{DirectCall, direct_calls};
@@ -290,9 +294,14 @@ struct Slots<'a, 'b, M> {
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
     loans: BTreeSet<ValueId>,
+    /// Borrowed boxed enum headers in framed functions. Never stored in
+    /// owner Slots, so cleanup cannot release a descendant of the pin.
+    cursors: BTreeMap<ValueId, cranelift_frontend::Variable>,
     /// Text literals. Their owner is static, so no copy of one is counted.
     literals: BTreeSet<ValueId>,
-    fields: BTreeMap<ValueId, Vec<Value>>,
+    /// Immediate words of indexed tuples used only by equality.
+    tuple_cache: BTreeMap<ValueId, Vec<Value>>,
+    fields: fields::Variables,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
     /// results. `None` gives each call its own, as before #610.
@@ -1057,6 +1066,14 @@ impl<M: Module> Slots<'_, '_, M> {
         let ok = self.body.b.current_block().unwrap();
         self.body.b.set_cold_block(ok);
     }
+    fn define_edge(&mut self, id: ValueId, value: Value) {
+        if let Some(&var) = self.cursors.get(&id) {
+            self.body.b.def_var(var, value);
+        } else {
+            self.define(id, value);
+        }
+    }
+
     fn transfer(
         &mut self,
         src: &[ValueId],
@@ -1540,7 +1557,11 @@ impl<M: Module> Slots<'_, '_, M> {
         // The token word follows the move flags. A field read hands over its
         // source and names the field count. A constructor takes the token of
         // the named physical Slot (#609).
-        let word = if let Some(v) = step.consume {
+        // A frameless call only admits virtual token sources. Their
+        // projections never detached storage, so the token is empty.
+        let word = if self.heap.is_some() {
+            None
+        } else if let Some(v) = step.consume {
             debug_assert!(matches!(op & 127, 5 | 6));
             Some(self.map.slot(v).0)
         } else {
@@ -1736,9 +1757,12 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     {
         data.push(b'@');
     }
-    if matches!(
+    if full == "std.exact::BigInt" {
+        // Numeric structural order also applies inside aggregate keys (ADR 0440).
+        data.extend(b"@bigint");
+    } else if matches!(
         full,
-        "std.exact::BigInt" | "std.exact::Rational" | "std.exact::Decimal" | "std.exact::BigFloat"
+        "std.exact::Rational" | "std.exact::Decimal" | "std.exact::BigFloat"
     ) {
         // The runtime also renders exact numbers inside aggregates.
         data.extend(b"@exact");
@@ -1780,11 +1804,6 @@ const THROUGH_MAP: i64 = 64;
 const MAP_GET_NICHE: i64 = 33 + THROUGH_MAP;
 const MAP_CONTAINS: i64 = 35 + THROUGH_MAP;
 const MAP_GET_OR: i64 = 36 + THROUGH_MAP;
-
-fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
-    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
-        "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
-}
 
 // Stage 2 selects tree_*_named for keys whose canonical order differs
 // from the native table's order (including unsigned keys). Only replace
@@ -1904,22 +1923,30 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
             _ => return None,
         });
     }
-    if is_map(p, root) {
-        let ordinary_get =
-            || prelude_call(p, callee, "map_get").is_some_and(|get| primitive(get, "tree_get"));
+    if abi::is_map(p, root) {
+        // ADR 0464: the wrapper may already be fused. In either form
+        // require the ordinary primitive, never tree_get_named/tree_put_named.
+        let ordinary = |wrapper, tree| {
+            primitive(callee, tree)
+                || prelude_call(p, callee, wrapper).is_some_and(|f| primitive(f, tree))
+        };
         return Some(match (name, args.len()) {
             ("map_get", 2) if primitive(callee, "tree_get") => get()? + THROUGH_MAP,
             ("map_put", 3) if *root == sig.result && primitive(callee, "tree_put") => 5,
-            ("map_contains_key", 2) if sig.result == IrTy::Bool && ordinary_get() => MAP_CONTAINS,
-            ("map_get_or", 3) if args[2].ty == sig.result && ordinary_get() => MAP_GET_OR,
+            ("map_contains_key", 2)
+                if sig.result == IrTy::Bool && ordinary("map_get", "tree_get") =>
+            {
+                MAP_CONTAINS
+            }
+            ("map_get_or", 3) if args[2].ty == sig.result && ordinary("map_get", "tree_get") => {
+                MAP_GET_OR
+            }
             ("map_insert", 3)
                 if matches!(&sig.result, IrTy::Adt(id, args)
                 if matches!(p.adts[id.0].item.name.as_str(), "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr")
                     && matches!(args.as_slice(), [ty] if ty == root)) =>
             {
-                let put = prelude_call(p, callee, "map_put")?;
-                prelude_call(p, put, "tree_put")?;
-                7
+                ordinary("map_put", "tree_put").then_some(7)?
             }
             ("map_remove", 2) if *root == sig.result && primitive(callee, "tree_remove") => 8,
             _ => return None,
@@ -2115,8 +2142,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let mut k = c.prefix();
             let mut owned = vec![];
             for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
-                if pass.owner() && !pin {
-                    owned.push(incoming[k]);
+                if let Some(owner) = pass.owner_lane()
+                    && !pin
+                {
+                    owned.push(incoming[k + owner]);
                 }
                 k += pass.lanes().count();
             }
@@ -2204,7 +2233,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         option_repr
             .then(|| crate::native_codegen::columnar::kernel(p, f))
             .flatten()
-            .or_else(|| crate::native_codegen::sequence::kernel(p, f, option_repr))
+            .or_else(|| sequence::kernel(p, f, option_repr))
+            // A tracked callback can capture a heap built outside AD. Its
+            // portable operations need the AVL tree, so let heap_key_direction
+            // return zero in the ordinary pass too whenever adapters exist.
+            .filter(|&op| op != sequence::HEAP_KEY_DIRECTION || body.rt.adapters.is_empty())
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let callback = kernel.is_some_and(crate::native_codegen::sequence::callback);
@@ -2312,15 +2345,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             Some(5 | 7 | 8 | 9) => k == 1,
             // Boxed / inline / niche get, contains_key and get_or. A
             // default or an inserted value must retain its own reference.
-            Some(70 | 96 | MAP_GET_NICHE | MAP_CONTAINS | MAP_GET_OR) => k < 2,
+            Some(6 | 32 | 33 | 70 | 96 | MAP_GET_NICHE | MAP_CONTAINS | MAP_GET_OR) => k < 2,
             _ => false,
         },
     );
     if let Some(layout) = layout {
         loans.extend(layout.pins.iter().copied());
     }
+    let payloads = payload::Payloads::new(
+        p,
+        f,
+        plan,
+        &regs,
+        plan.rc_elision && !tracking && !extra && !tails && handlers.iter().all(Option::is_none),
+    );
     let facts = Facts {
         f,
+        payloads: &payloads,
         plan,
         early: &early,
         regs: &regs,
@@ -2417,6 +2458,31 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&[one]);
         if let Some(code) = kernel {
             body.b.switch_to_block(entry);
+            if code == sequence::HEAP_KEY_DIRECTION {
+                // Pass the proven projection (or zero for AVL) in the result
+                // scratch word, just as sort_by passes its column below.
+                use shiki_rt::layout::{SLOTS, STRIDE};
+                let flags = MemFlagsData::new();
+                let at = |i: usize| i64::from(SLOTS) + i as i64 * i64::from(STRIDE);
+                let arg = body
+                    .b
+                    .ins()
+                    .iadd_imm_s(local, at(map.slot(params[0]).0 as usize));
+                let id = body.b.ins().load(ptr, flags, arg, 0);
+                let mut key = null;
+                for (i, candidate) in p.functions.iter().enumerate() {
+                    if let Some(column) = crate::native_codegen::sequence::heap_key(
+                        candidate,
+                        &f.signature.params[0].ty,
+                    ) {
+                        let hit = body.b.ins().icmp_imm_s(IntCC::Equal, id, i as i64);
+                        let column = body.b.ins().iconst(ptr, column);
+                        key = body.b.ins().select(hit, column, key);
+                    }
+                }
+                let dst = body.b.ins().iadd_imm_s(local, at(size));
+                body.b.ins().store(flags, key, dst, 0);
+            }
             if callback {
                 use shiki_rt::layout::{SLOTS, STRIDE};
                 let flags = MemFlagsData::new();
@@ -2581,6 +2647,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             scalar::deferred(f)
         },
         regs,
+        cursors: payloads
+            .cursors
+            .iter()
+            .filter(|_| !frameless)
+            .map(|&v| (v, body.b.declare_var(I64)))
+            .collect(),
         loans: loans.clone(),
         literals: f
             .blocks
@@ -2593,9 +2665,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         heap: layout.map(|l| {
             let mut h = l.declare(&mut body.b);
             h.pins.extend(loans);
+            h.pins.extend(&payloads.cursors);
+            // Omitted parameters have no reference on any cleanup path.
+            h.pins.extend(&payloads.unused);
             h
         }),
-        fields: BTreeMap::new(),
+        tuple_cache: BTreeMap::new(),
+        fields: if tracking {
+            BTreeMap::new()
+        } else {
+            fields::declare(&mut body.b, &body.rt.fields[n])
+        },
         returns,
         pairs,
         shared_lanes,
@@ -2730,6 +2810,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         project::Reads::default()
     };
+    let stores = if !frameless && !tracking && s.rc && config.value_ops {
+        stores::analyze(p, f, plan, &s.regs, &row_reads, &early)
+    } else {
+        BTreeMap::new()
+    };
     // Entry tests carried along plain jumps, by target. A target emitted
     // before its predecessor finds none and tests again.
     let chained = straight_line(f);
@@ -2787,7 +2872,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let delivered = flow.enter(bi);
             let shared = s.map.is_compressed();
             for d in &block.params[..delivered] {
-                if s.regs.get(&d.id).is_some_and(|r| r.reloads(shared))
+                if !payloads.scalars.contains(&d.id)
+                    && !payloads.unused.contains(&d.id)
+                    && s.regs.get(&d.id).is_some_and(|r| r.reloads(shared))
                     && let Some(slot) = s.map.get(d.id)
                 {
                     s.occupant.insert(slot, d.id);
@@ -2892,7 +2979,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         let bp = &plan.blocks[bi];
-        s.fields.clear();
+        s.tuple_cache.clear();
         // Each failure edge sees exactly the owners acquired so far. Reset
         // block-local owner lanes on re-entry, including loop iterations.
         if let Some(layout) = layout {
@@ -2902,8 +2989,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
             }
         }
+        let mut store_join = None;
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            if active.is_none()
+                && let Some(store) = stores.get(&d.id)
+            {
+                debug_assert!(store_join.is_none());
+                store_join = Some(s.direct_store(store)?);
+            }
             // Every operation drops the entry test, unless it proves below
             // that it can neither call nor change the context.
             let entry = s.entry.take();
@@ -2946,46 +3040,45 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 match version {
                     version::Version::General(_) => {
                         let at = s.checked_index(inst, source, index, false, failure)?;
-                        s.promoted_store(source, at, value);
+                        s.promoted_store(source, at, value, stores.get(&value));
                         continue;
                     }
-                    version::Version::Counted(v) if v.arrays.write.contains(&source) => {
-                        s.promoted_update(source, index, value);
+                    version::Version::Counted(v)
+                        if v.arrays.write.contains(&source)
+                            || v.arrays.row_names.contains_key(&source) =>
+                    {
+                        s.elided.0 += 1;
+                        let at = s.read(index);
+                        s.promoted_store(source, at, value, stores.get(&value));
                         continue;
                     }
                     version::Version::Counted(_) => {}
                 }
             }
-            if let Op::Field(v, k) = inst.op
-                && let Some(values) = s.fields.get(&v)
-            {
-                s.define(d.id, values[k.0]);
-                continue;
-            }
-            if let Op::Record(fields) = &inst.op
-                && direct
-                    .as_ref()
-                    .is_some_and(|c| matches!(c.result, direct::Pass::Fields(_)))
-                && matches!(block.terminator.as_ref().unwrap().kind,Exit::Return(v) if v == d.id)
-            {
-                let mut lanes = vec![null; fields.len()];
-                for (k, v) in fields {
-                    lanes[k.0] = s.read(*v);
+            let early = early.get(bi).map(|steps| &steps[at]);
+            // Arrays which a later write in this block must find unshared.
+            let unread = early.map_or(&[][..], |e| &e.arrays);
+            if !s.fields.is_empty() && s.field_op(p, inst, step)? {
+                if layout.is_none() {
+                    if s.regs.contains_key(&d.id) && !early::inlined(inst, plan, &s.regs, early) {
+                        s.sync(&[d.id]);
+                    }
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
                 }
-                s.fields.insert(d.id, lanes);
                 continue;
             }
             if s.pair_variant(inst) {
                 continue;
             }
-            let early = early.get(bi).map(|steps| &steps[at]);
-            // Arrays which a later write in this block must find unshared.
-            let unread = early.map_or(&[][..], |e| &e.arrays);
             if let Op::Index(source, index) = inst.op
-                && (row_reads.scalar.contains_key(&d.id) || row_reads.views.contains_key(&d.id))
+                && (row_reads.scalar.contains_key(&d.id)
+                    || row_reads.views.contains_key(&d.id)
+                    || row_reads.tuples.contains_key(&d.id))
             {
                 let offset = s.checked_index(inst, source, index, false, failure)?;
-                if let Some(&n) = row_reads.views.get(&d.id) {
+                if let Some(&n) = row_reads.tuples.get(&d.id) {
+                    s.tuple_words(d.id, source, offset, n);
+                } else if let Some(&n) = row_reads.views.get(&d.id) {
                     s.row_view(d.id, source, offset, n);
                 } else {
                     let fields = &row_reads.scalar[&d.id];
@@ -3001,7 +3094,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 continue;
             }
             if row_reads.loaded.contains(&d.id) {
-                s.synced.remove(&d.id);
+                if let Op::Intrinsic(ir::intrinsic::Intrinsic::ValueEq, args) = &inst.op {
+                    let value = s.tuple_equal(args);
+                    s.define(d.id, value);
+                } else {
+                    s.synced.remove(&d.id);
+                }
                 if layout.is_none() {
                     // Match the memory state planned for a last projection.
                     // No row was retained, so any reuse token stays empty.
@@ -3236,7 +3334,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .skip(usize::from(matches!(target, Callee::Dyn { .. })));
                 // Evidence pins the clause until action 2 restores the scope.
                 // As with dyn dispatch, a framed callee still has to opt in.
-                let moves: Vec<u8> = if scope.is_some() {
+                let mut moves: Vec<u8> = if scope.is_some() {
                     // The caller keeps every perform operand alive across
                     // the call. Escaping parameters still retain on entry.
                     vec![2; args.len()]
@@ -3263,6 +3361,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         .collect()
                 };
                 let kernel = kernels.get(&d.id).map(|&op| {
+                    let mut op = op;
+                    // The loan pins the original Map slot here. Use the existing
+                    // through-Map kernel so sole() checks that owner. Keep the
+                    // projected root as a cleanup-only operand with its original
+                    // transfer, including on failure.
+                    if let Some(m) = step.take_map
+                        && matches!(op, 6 | 33)
+                        && s.loans.contains(&args[0])
+                        && layout.is_none()
+                    {
+                        args.push(args[0]);
+                        moves.push(moves[0]);
+                        args[0] = m;
+                        moves[0] = 0;
+                        op += THROUGH_MAP;
+                    }
                     // Low byte is the kernel. Above it, a one-based
                     // scratch index for a statically paired get/edit.
                     if probes.paired.contains(&d.id) {
@@ -3451,6 +3565,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .collect();
             s.forget_literals(&mut moved);
             s.transfer(&[], &[], 0, &moved, &[], &[])?;
+            if matches!(inst.op, Op::Update { .. })
+                && let Some(join) = store_join.take()
+            {
+                // Spills in the fallback do not dominate the join. Keep the
+                // occupant map to mask any overwritten incoming Slot.
+                s.synced.clear();
+                s.body.b.ins().jump(join, &[]);
+                s.body.b.switch_to_block(join);
+            }
             if let Some(join) = update {
                 s.body.b.ins().jump(join, &[]);
                 s.body.b.switch_to_block(join);
@@ -3481,11 +3604,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if layout.is_some() {
                     let call = direct.as_ref().unwrap();
                     let t = &bp.exits[0];
-                    if call.result.owner()
+                    if let Some(lane) = call.result.owner_lane()
                         && t.args.contains(&Action::Retain(*v))
                         && !s.literals.contains(v)
                     {
-                        let owner = s.lanes(*v, call.result)[0];
+                        let owner = s.lanes(*v, call.result)[lane];
                         s.retain_owner(owner);
                     }
                     s.cleanup(&t.cleanup);
@@ -3601,8 +3724,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 default,
             } => {
                 if trees.contains(value) {
-                    // Match payloads are projected by shiki_rt_edge, which
-                    // cannot trap. Prepare the sorted index before branching.
+                    // Tree projections in shiki_rt_edge cannot trap.
+                    // Prepare the sorted index before branching.
                     let site = s.raw_site(t.span, 0, 0, &[*value], &[])?;
                     let status = s.operation(site, 125);
                     s.check(status, failure);
@@ -3720,9 +3843,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             if frameless {
                 if layout.is_some() {
-                    s.heap_edge(f, e, selector, transfer);
+                    s.heap_edge(f, e, selector, transfer, &payloads.unused);
                 } else {
-                    s.direct_edge(f, e, selector);
+                    s.direct_edge(f, e, selector, &payloads.unused);
                     entries.extend(shared.map(|entry| (e.target.0, entry)));
                 }
                 if let Some(c) = next {
@@ -3751,18 +3874,32 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.ins().jump(dest, &[]);
                 continue;
             }
-            let mut edge = Copies::new(f, e, selector, transfer, &s.regs);
-            let copies: Vec<_> = edge
+            let mut edge = Copies::new(f, e, selector, transfer, &s.regs, &payloads);
+            let mut copies: Vec<_> = edge
                 .regs
                 .iter()
-                .map(|&(param, v)| (param, s.edge_value(param, v)))
+                .map(|&(param, v)| {
+                    (
+                        param,
+                        if s.cursors.contains_key(&param) {
+                            s.load(v, scalar::OWNER, I64)
+                        } else {
+                            s.edge_value(param, v)
+                        },
+                    )
+                })
                 .collect();
             // Keep the owners in their original header Slots. Virtual records
             // have no runtime owners, tokens or cleanup until the normal exit.
             if let Some(v) = active {
                 if let Some(&dest) = v.blocks().get(&e.target.0) {
                     if let Some(src) = selector {
-                        for (k, &dst) in edge.dst[..edge.payload].iter().enumerate() {
+                        for (dst, k) in edge
+                            .loads
+                            .iter()
+                            .copied()
+                            .chain(edge.dst.iter().copied().zip(edge.fields.iter().copied()))
+                        {
                             let bits = s.body.b.use_var(s.promoted.rows[&src][1 + k].0);
                             let value = if s.regs[&dst].ty == F64 {
                                 s.body.b.ins().bitcast(F64, MemFlagsData::new(), bits)
@@ -3786,7 +3923,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         }
                     }
                     for (id, value) in copies {
-                        s.define(id, value);
+                        s.define_edge(id, value);
                     }
                     if let Some(c) = next {
                         s.next_in_chunk(c);
@@ -3802,9 +3939,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.settle(&r.displaced[&bi]);
                 }
             }
+            // Stage every register source before the first move, release or
+            // phi definition. Even a dying selector can alias a destination.
+            for &(dst, k) in &edge.loads {
+                let pass = if s.cursors.contains_key(&dst) {
+                    direct::Pass::Boxed(6)
+                } else {
+                    direct::Pass::Scalar(s.regs[&dst].ty)
+                };
+                let value = s.heap_field(selector.unwrap(), k, pass)[0];
+                copies.push((dst, value));
+            }
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
-            dead.retain(|v| !kept.contains(v));
+            dead.retain(|v| {
+                !kept.contains(v) && !s.cursors.contains_key(v) && !payloads.unused.contains(v)
+            });
             // The records of a general copy never had an owner in their Slots.
             if let Some(version::Version::General(r)) = active {
                 dead.retain(|v| !r.rows.contains_key(v));
@@ -3815,7 +3965,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // A dying niche wrapper owns exactly the payload reference.
             // Transfer it only if no other input needs this selector.
             if plan.rc_elision
-                && edge.payload == 1
+                && edge.fields == [0]
                 && transfer.acquire.is_empty()
                 && dead.contains(&edge.src[0])
                 && !edge.src[1..].contains(&edge.src[0])
@@ -3832,7 +3982,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 entries.extend(shared.map(|entry| (e.target.0, entry)));
             }
             if polled.contains(&(bi, e.target.0))
-                && edge.payload == 0
+                && edge.fields.is_empty()
                 && edge.moves == [1]
                 && transfer.acquire.is_empty()
                 && dead.iter().all(|&v| v == edge.src[0])
@@ -3857,17 +4007,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 b.ins().jump(done, &[]);
                 b.switch_to_block(slow);
                 joined = Some(done);
-            } else if edge.payload == 0 && transfer.acquire.is_empty() {
+            } else if edge.fields.is_empty() && transfer.acquire.is_empty() {
                 let immediate = |v: &ValueId| plan.values[v].mode(true) == abi::PassMode::Immediate;
                 let mut all = edge.src.iter().chain(&edge.dst).chain(&dead);
                 if (1..=MAX_COPIED).contains(&edge.src.len()) && all.all(immediate) {
                     joined = Some(s.copy_immediates(&edge.src, &edge.dst));
                 }
             }
+            edge.encode_fields()?;
             s.transfer(
                 &edge.src,
                 &edge.dst,
-                edge.payload,
+                edge.fields.len(),
                 &dead,
                 &edge.moves,
                 &transfer.acquire,
@@ -3877,11 +4028,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.switch_to_block(done);
             }
             s.region = map::edge_region(f, e.target.0);
-            for &id in &edge.dst[..edge.payload] {
+            for &id in &edge.dst[..edge.fields.len()] {
                 s.reload(id);
             }
             for (id, value) in copies {
-                s.define(id, value);
+                s.define_edge(id, value);
             }
             if let Some(c) = next {
                 s.next_in_chunk(c);

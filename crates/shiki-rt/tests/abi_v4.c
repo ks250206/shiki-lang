@@ -239,7 +239,48 @@ static void selected_options(Frame *f) {
   release(f, &out);
 }
 
+// Compare both sides of the radix threshold to the structural comparator.
+// The sentinels are outside the view, and equal keys must keep their indices.
+static void tuple_order(void) {
+  const int64_t limits[] = {INT64_MIN, INT64_MAX, -1, 0, 1};
+  int64_t rows[133][2] = {{0}};
+  Desc d = {.storage = ROWS, .stride = 16, .arity = 2, .static_depth = 1,
+            .kinds = {INTEGER, INTEGER}, .name = ""};
+  Header h = {.desc = &d, .fields = (Slot *)(void *)rows, .len = 133};
+  Slot xs = {.kind = ARRAY, .owner = &h, .ptr = rows + 1};
+  assert(seq_int_pairs(xs));
+  d.kinds[1] = FLOAT64;
+  assert(!seq_int_pairs(xs));
+  d.kinds[1] = INTEGER;
+  d.name = "Row";
+  assert(!seq_int_pairs(xs));
+  d.name = "";
+  for (size_t pattern = 0; pattern < 4; ++pattern) {
+    for (size_t i = 1; i <= 131; ++i) {
+      rows[i][0] = pattern == 0 ? limits[i % 5] : pattern == 1 ? (int64_t)(i % 3) : 0;
+      rows[i][1] = pattern == 0 ? limits[(i / 5) % 5] : pattern == 1 ? (int64_t)(i % 7)
+                 : pattern == 2 ? (int64_t)(i / 4) : 0;
+    }
+    const size_t sizes[] = {1, 3, 63, 64, 65, 131};
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; ++k) {
+      Counts c = {0};
+      size_t n = xs.u.len = sizes[k];
+      SeqKey *block, *order = seq_order(&c, xs, n, &block);
+      assert(order && c.calloc_count == (n >= 64));
+      if (pattern >= 2 && n < 64) assert(order == block && !c.copy_bytes);
+      for (size_t j = 1; j < n; ++j) {
+        size_t a = order[j - 1].at, b = order[j].at;
+        int64_t cmp;
+        assert(a < n && b < n && value_compare(NULL, array_item(xs, a), array_item(xs, b), 1, &cmp));
+        assert(cmp < 0 || (!cmp && a < b));
+      }
+      free(block);
+    }
+  }
+}
+
 int main(void) {
+  tuple_order();
   Counts counts = {0};
   Context ctx = {0};
   Site params = {.imm = 8};

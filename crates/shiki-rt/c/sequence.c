@@ -10,7 +10,8 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_FFT_AXES, SEQ_FFT_REAL, SEQ_REAL_PARTS,
        SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE,
        SEQ_UNIQUE, SEQ_UNIQUE_KEYED, SEQ_PERMUTATION,
-       SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED };
+       SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED,
+       SEQ_HEAP_KEY_DIRECTION, SEQ_HEAP_PUSH_KEYED, SEQ_CHECKED_ARRAY };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -34,9 +35,7 @@ static uint64_t seq_prefix(Slot v) {
 
 /* Stable LSD radix sort between two fixed buffers. A digit shared by all
    keys needs no pass, so small ranges take few of them. */
-static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
-  size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
-  if (!digits) return NULL;
+static SeqKey *seq_digits(SeqKey *src, SeqKey *tmp, size_t n, size_t digits[8][256]) {
   for (size_t i = 0; i < n; ++i)
     for (unsigned d = 0; d < 8; ++d) ++digits[d][src[i].key >> (8 * d) & 255];
   for (unsigned d = 0; d < 8; ++d) {
@@ -52,8 +51,46 @@ static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
     src = tmp;
     tmp = swap;
   }
+  return src;
+}
+
+static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
+  size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
+  if (!digits) return NULL;
+  src = seq_digits(src, tmp, n, digits);
   free(digits);
   return src;
+}
+
+// Tuples have the empty display name. Exclude named rows, enum schemas,
+// complex lanes and any layout with references or non-integer words.
+static int seq_int_pairs(Slot xs) {
+  const Desc *d = description(xs.owner);
+  return xs.kind == ARRAY && d && d->storage == ROWS && d->name && !*d->name &&
+         d->arity == 2 && !d->refs && d->stride == 16 &&
+         d->kinds[0] == INTEGER && d->kinds[1] == INTEGER;
+}
+
+static SeqKey *seq_pair_order(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size_t n) {
+  size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
+  if (!digits) return NULL;
+  // Stable secondary order becomes the input order for equal primaries.
+  // Read from the view, which can start in the middle of its owner.
+  for (size_t i = 0; i < n; ++i) {
+    int64_t word;
+    memcpy(&word, (const char *)xs.ptr + 16 * i + 8, 8);
+    src[i] = (SeqKey){seq_key(word, 0), i};
+  }
+  SeqKey *order = seq_digits(src, tmp, n, digits);
+  for (size_t i = 0; i < n; ++i) {
+    int64_t word;
+    memcpy(&word, (const char *)xs.ptr + 16 * order[i].at, 8);
+    order[i].key = seq_key(word, 0);
+  }
+  memset(digits, 0, 8 * sizeof *digits);
+  order = seq_digits(order, order == src ? tmp : src, n, digits);
+  free(digits);
+  return order;
 }
 
 /* Stable bottom-up merge sort of `n` keys between the same two buffers.
@@ -61,9 +98,23 @@ static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
    the sorted buffer, or NULL if a comparison ran out of memory. */
 static SeqKey *seq_merge(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size_t n) {
   for (size_t step = 1; step < n; step *= 2) {
+    size_t copied = 0;
     for (size_t start = 0; start < n; start += 2 * step) {
       size_t mid = step < n - start ? start + step : n;
       size_t end = step < n - mid ? mid + step : n;
+      if (mid == end) break;
+      int64_t boundary;
+      if (!value_compare(counts, logical_field(xs, src[mid - 1].at),
+                         logical_field(xs, src[mid].at), 1, &boundary)) return NULL;
+      if (boundary <= 0) continue;
+      // Copy adjacent ordered runs together. A fully ordered pass moves nothing.
+      if (start > copied) rt_copy(counts, tmp + copied, src + copied, (start - copied) * sizeof *src);
+      copied = end;
+      if (step == 1) {
+        tmp[start] = src[mid];
+        tmp[mid] = src[start];
+        continue;
+      }
       size_t l = start, r = mid, j = start;
       while (l < mid && r < end) {
         int64_t cmp;
@@ -74,6 +125,8 @@ static SeqKey *seq_merge(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size
       while (l < mid) tmp[j++] = src[l++];
       while (r < end) tmp[j++] = src[r++];
     }
+    if (!copied) continue;
+    if (copied < n) rt_copy(counts, tmp + copied, src + copied, (n - copied) * sizeof *src);
     SeqKey *swap = src;
     src = tmp;
     tmp = swap;
@@ -87,6 +140,7 @@ static SeqKey *seq_order(Counts *counts, Slot xs, size_t n, SeqKey **block) {
   SeqKey *src = *block = rt_malloc(counts, 2 * n * sizeof(SeqKey)), *tmp;
   if (!src) return NULL;
   tmp = src + n;
+  if (n >= 64 && seq_int_pairs(xs)) return seq_pair_order(counts, xs, src, tmp, n);
   U kind = logical_field(xs, 0).kind;
   int real = kind == FLOAT64, text = kind == TEXT;
   if (!real && !text && kind != INTEGER) {
@@ -332,6 +386,8 @@ typedef struct {
   size_t width;
   int64_t direction;
   int counted;
+  HeapRanks *ranks;
+  HeapRank moving;
   union { Slot slot; unsigned char bytes[SHIKI_LAYOUT_MAX_ROW]; } hole;
 } SeqHeap;
 
@@ -350,6 +406,7 @@ static int heap_open(SeqHeap *h, Frame *f, Slot xs, int64_t direction) {
   h->moved.u.len = 1;
   h->width = lane_width(xs);
   h->direction = direction;
+  h->ranks = keyed_heap(direction) ? (HeapRanks *)buffer(own)->index : NULL;
   return 1;
 }
 
@@ -383,11 +440,14 @@ static int heap_place(SeqHeap *h, size_t i) {
   int after = 0;
   while (i) {
     size_t parent = (i - 1) / 2;
-    after = heap_after(h, h->items, parent, h->moved, 0);
+    after = h->ranks ? rank_after(h->ranks->at[parent], h->moving, h->direction)
+                     : heap_after(h, h->items, parent, h->moved, 0);
     if (after <= 0) break;
+    if (h->ranks) h->ranks->at[i] = h->ranks->at[parent];
     memcpy(heap_at(h, i), heap_at(h, parent), h->width);
     i = parent;
   }
+  if (h->ranks) h->ranks->at[i] = h->moving;
   memcpy(heap_at(h, i), &h->hole, h->width);
   return after < 0 ? -1 : 1;
 }
@@ -396,6 +456,7 @@ static int heap_rise(Frame *f, const Site *s, SeqHeap *h) {
   size_t last = h->items.u.len - 1;
   /* The known depth of a prefix does not survive a move (update_array_depth). */
   if (h->counted) buffer(h->items.owner)->text_len = buffer(h->items.owner)->ascii_prefix = 0;
+  if (h->ranks) h->moving = h->ranks->at[last];
   memcpy(&h->hole, heap_at(h, last), h->width);
   int ok = heap_place(h, last);
   if (ok > 0) f->slots[s->dst] = take(&f->slots[s->ids[0]]);
@@ -412,13 +473,18 @@ static int heap_sink(Frame *f, const Site *s, SeqHeap *h) {
   U popped = h->counted ? child_depth(own, 0) + 1 : 0;
   if (compact(storage(own))) drop_row(f, own, 0);
   else if (h->counted) release(f, &own->fields[0]);
+  if (h->ranks) h->moving = h->ranks->at[n];
   memcpy(&h->hole, heap_at(h, n), h->width);
   if (h->counted) own->len = n;
   if (n) {
     for (size_t child; (child = 2 * i + 1) < n; i = child) {
-      int after = child + 1 < n ? heap_after(h, h->items, child, h->items, child + 1) : 0;
+      int after = 0;
+      if (child + 1 < n)
+        after = h->ranks ? rank_after(h->ranks->at[child], h->ranks->at[child + 1], h->direction)
+                         : heap_after(h, h->items, child, h->items, child + 1);
       if (after < 0) { ok = -1; break; }
       child += (size_t)after;
+      if (h->ranks) h->ranks->at[i] = h->ranks->at[child];
       memcpy(heap_at(h, i), heap_at(h, child), h->width);
     }
     if (ok > 0) ok = heap_place(h, i);
@@ -432,6 +498,10 @@ static int heap_sink(Frame *f, const Site *s, SeqHeap *h) {
     if (fields) {
       own->fields = fields;
       buffer(own)->capacity = cap / 2;
+      if (h->ranks) {
+        void *r = rt_realloc(f->counts, h->ranks, sizeof(HeapRanks) + cap / 2 * sizeof(HeapRank));
+        if (r) buffer(own)->index = r;
+      }
     }
   }
   if (ok > 0) {
@@ -439,6 +509,116 @@ static int heap_sink(Frame *f, const Site *s, SeqHeap *h) {
     f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = own, .ptr = own->fields, .u.len = n};
   }
   return ok;
+}
+
+/* Only keyed heaps use this private array. Its Buffer.index is one allocation
+   with no references (drop_index). The rows/Slots keep the normal descriptor,
+   depth and iterative release. Copy both halves on a shared or borrowed input,
+   including the next serial. A layout change materializes general Slots. */
+static int heap_edit_keyed(Frame *f, Slot *items, const Slot *push) {
+  Slot xs = *items;
+  size_t n = xs.u.len, need = n + (push != NULL);
+  Header *own = xs.owner;
+  HeapRanks *old = n ? (HeapRanks *)buffer(own)->index : NULL;
+  size_t limit = (SIZE_MAX - sizeof(HeapRanks)) / sizeof(HeapRank);
+  if (need > limit || need < n) return 0;
+  int rows = n && storage(own) == ROWS;
+  int convert = rows && push && !element_matches(own->desc, *push);
+  if (n && !convert && !xs.borrowed && unique(own) && (!push || push->owner != own)) {
+    if (need <= buffer(own)->capacity) return 1;
+    size_t cap = need + need / 2, width = lane_width(xs);
+    if (cap > limit || cap > SIZE_MAX / width) return 0;
+    HeapRanks *grown = rt_realloc(f->counts, old, sizeof *old + cap * sizeof(HeapRank));
+    if (!grown) return 0;
+    buffer(own)->index = (Header *)grown;
+    void *data = rt_realloc(f->counts, own->fields, cap * width);
+    if (!data) return 0;
+    if (f->counts) f->counts->payload_bytes += (cap - buffer(own)->capacity) * width;
+    buffer(own)->capacity = cap;
+    items->ptr = own->fields = data;
+    return 1;
+  }
+  Desc d = describe(sizeof(Slot));
+  if (rows && !convert) d = *own->desc;
+  if (!n && push) {
+    Desc candidate;
+    if (element_desc(*push, &candidate) && candidate.storage == ROWS &&
+        candidate.stride <= SHIKI_LAYOUT_MAX_ROW) d = candidate;
+  }
+  Header *copy = new_elements(f, d, need);
+  if (!copy) return 0;
+  HeapRanks *ranks = rt_malloc(f->counts, sizeof *ranks + need * sizeof(HeapRank));
+  if (!ranks) { shiki_rt_release(f->counts, copy); return 0; }
+  buffer(copy)->index = (Header *)ranks;
+  ranks->next = old ? old->next : 0;
+  if (n) {
+    rt_copy(f->counts, ranks->at, old->at, n * sizeof(HeapRank));
+    if (d.storage == ROWS) clone_elements(f, copy, xs, n, 1);
+    else {
+      for (size_t i = 0; i < n; ++i) copy->fields[i] = retain(f, logical_field(xs, i));
+      cow(f->counts, n * sizeof(Slot));
+    }
+    copy->depth = own->depth;
+    copy->len = n;
+  }
+  release(f, items);
+  *items = array_view(copy);
+  return 1;
+}
+
+/* Compress the live serials in insertion order before the next one wraps.
+   The heap order is unchanged, including when a snapshot has a different
+   set of live serials. */
+static int heap_renumber(Counts *counts, HeapRanks *ranks, size_t n) {
+  if (n > SIZE_MAX / 2 / sizeof(SeqKey)) return 0;
+  SeqKey *block = rt_malloc(counts, 2 * n * sizeof(SeqKey));
+  if (!block) return 0;
+  for (size_t i = 0; i < n; ++i) block[i] = (SeqKey){ranks->at[i].seq, i};
+  SeqKey *order = seq_radix(counts, block, block + n, n);
+  if (!order) { free(block); return 0; }
+  for (size_t i = 0; i < n; ++i) ranks->at[order[i].at].seq = i;
+  ranks->next = n;
+  free(block);
+  return 1;
+}
+
+static int heap_rise_keyed(Frame *f, const Site *s, int64_t direction) {
+  Slot *items = &f->slots[s->ids[0]], x = f->slots[s->ids[1]];
+  size_t n = items->u.len;
+  if (!heap_edit_keyed(f, items, &x)) return -1;
+  Header *own = items->owner;
+  HeapRanks *ranks = (HeapRanks *)buffer(own)->index;
+  if (ranks->next == UINT64_MAX && !heap_renumber(f->counts, ranks, n)) return -1;
+  size_t column = (size_t)(direction < 0 ? -direction : direction) - 3;
+  Slot key = column ? project(x, column - 1) : x;
+  ranks->at[n] = (HeapRank){seq_key(key.word, is_real(key)), ranks->next++};
+  if (storage(own) == ROWS) write_element(f, own, n, x);
+  else {
+    own->fields[n] = retain(f, x);
+    if (depth(x) + 1 > own->depth) own->depth = depth(x) + 1;
+  }
+  items->u.len = own->len = n + 1;
+  SeqHeap h;
+  if (!heap_open(&h, f, *items, direction)) return -1;
+  return heap_rise(f, s, &h);
+}
+
+static int heap_sink_keyed(Frame *f, const Site *s, int64_t direction) {
+  Slot *items = &f->slots[s->ids[0]];
+  SeqHeap h;
+  if (!heap_edit_keyed(f, items, NULL) || !heap_open(&h, f, *items, direction)) return -1;
+  return heap_sink(f, s, &h);
+}
+
+static int heap_sorted_keyed(Frame *f, const Site *s, Slot xs, int64_t direction) {
+  size_t n = xs.u.len;
+  if (!n) { f->slots[s->dst] = retain(f, xs); return 1; }
+  size_t *indices = heap_order(f->counts, xs, direction);
+  if (!indices) return -1;
+  SeqKey *order = rt_malloc(f->counts, n * sizeof *order);
+  if (order) for (size_t i = 0; i < n; ++i) order[i].at = indices[i];
+  free(indices);
+  return seq_permute(f, s, xs, order, n, order);
 }
 
 /* The direction for a heap whose last item is new, or 0 if it needs a tree:
@@ -1681,9 +1861,71 @@ done:
 }
 #endif
 
+#ifndef SHIKI_NO_CHECKED_ARRAY
+#ifdef SHIKI_TASKS
+static int seq_can_pack(const Context *ctx);
+#else
+static int seq_can_pack(const Context *ctx) {
+  return ctx->depth < ctx->limit;
+}
+#endif
+
+// The public codecs check their own 16 MiB limit before this conversion.
+// Preserve the loop (including valid's call frame) whenever it can trap
+// or observe cancellation. No partial buffer escapes on a late bad byte.
+static U seq_checked_array(Context *ctx, Frame *f, const Site *s, Slot a) {
+  size_t n = a.u.len;
+  if (s->n != 1 || f->chunk->tape || n > INT32_MAX ||
+      (n && !seq_can_pack(ctx))) return SIMD_FALLBACK;
+  Slot raw;
+  if (a.kind == BYTE_ARRAY) {
+    raw = retain(f, a);
+    raw.kind = OCTETS;
+  } else {
+    if (a.kind != ARRAY || (n && storage(a.owner) != int_lanes)) return SIMD_FALLBACK;
+    Header *h = allocate_lanes(f, n, 1);
+    if (!h) return SIMD_FALLBACK;
+    raw = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = n};
+    const int64_t *src = a.ptr;
+    unsigned char *dst = (unsigned char *)h->fields;
+    for (size_t i = 0; i < n;) {
+      size_t end = n - i > 1024 ? i + 1024 : n;
+      for (; i < end; ++i) {
+        uint64_t x = (uint64_t)src[i];
+        if (x > 255) {
+          release(f, &raw);
+          return SIMD_FALLBACK;
+        }
+        dst[i] = (unsigned char)x;
+      }
+      if (i < n && !seq_can_pack(ctx)) {
+        release(f, &raw);
+        return SIMD_FALLBACK;
+      }
+    }
+    record_copy(f->counts, n);
+  }
+  Header *bytes = allocate_fixed(f, 1);
+  if (!bytes) {
+    release(f, &raw);
+    return SIMD_FALLBACK;
+  }
+  bytes->desc->name = "Bytes\0" "0\0raw";
+  bytes->fields[0] = raw;
+  bytes->len = 1;
+  bytes->depth = depth(raw) + 1;
+  f->slots[s->dst] = (Slot){.kind = NICHE_OK, .inner = RECORD, .owner = bytes,
+                            .ptr = bytes->fields, .u.len = 1};
+  return 0;
+}
+#endif
+
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   if (!s->n) return SIMD_FALLBACK;
   Slot a = f->slots[s->ids[0]];
+#ifndef SHIKI_NO_CHECKED_ARRAY
+  if (op == SEQ_CHECKED_ARRAY) return seq_checked_array(ctx, f, s, a);
+#endif
   size_t n;
   int ok = 0;
 #ifndef SHIKI_NO_CRC32
@@ -1846,11 +2088,21 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     }
 #endif
 #ifndef SHIKI_NO_HEAP
+  } else if (op == SEQ_HEAP_KEY_DIRECTION && s->n == 2) {
+    int64_t key = f->slots[s->dst].word;
+    simd_scalar(f, s, INTEGER, f->slots[s->ids[1]].word < 0 ? -key : key);
+    return 0;
+  } else if (op == SEQ_HEAP_PUSH_KEYED && s->n == 4) {
+    if (depth(f->slots[s->ids[1]]) >= SHIKI_VALUE_DEPTH)
+      return report(ctx, s, 4, "value depth limit exceeded");
+    ok = heap_rise_keyed(f, s, f->slots[s->ids[2]].word);
   } else if (op >= SEQ_HEAP_DIRECTION && op <= SEQ_HEAP_SORTED && s->n == 3 &&
              (a.kind == ARRAY || a.kind == BYTE_ARRAY)) {
     int64_t direction = f->slots[s->ids[2]].word;
     SeqHeap h;
     if (op == SEQ_HEAP_DIRECTION) ok = heap_direction(f, s, a, direction);
+    else if (keyed_heap(direction) && op == SEQ_HEAP_SORTED) ok = heap_sorted_keyed(f, s, a, direction);
+    else if (keyed_heap(direction) && op == SEQ_HEAP_SINK && a.u.len) ok = heap_sink_keyed(f, s, direction);
     else if (op == SEQ_HEAP_SORTED) ok = direction && a.owner ? heap_sorted(f, s, a, direction) : 0;
     else if (a.u.len && heap_open(&h, f, a, direction))
       ok = op == SEQ_HEAP_RISE ? heap_rise(f, s, &h) : heap_sink(f, s, &h);

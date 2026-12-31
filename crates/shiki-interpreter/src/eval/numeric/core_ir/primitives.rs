@@ -291,6 +291,8 @@ pub(super) fn run(
                 .position(|(name, _)| name.name == tag.as_str())
                 .ok_or_else(bad)? as i64)
         }
+        // Value equality handles the prelude's AVL collections at every
+        // nesting level, including calls from patterns and contains_value.
         ValueEq => boolean(a == &args[1]),
         ValueCmp => int(declared_order(shapes, ty, &[], a, &args[1]) as i64),
         ValueKey => int(crate::hooks::structural(a, &args[1]) as i64),
@@ -457,14 +459,19 @@ fn declared_order<'a>(
                     .unwrap_or(Ordering::Equal)
             };
             match (&shapes[id.0], a, b) {
-                (Shape::Record(fields), V::Record(_, xs, _), V::Record(_, ys, _)) => fields
-                    .iter()
-                    .map(|f| {
-                        let key = &f.item.name;
-                        compare(f, xs.get(key).unwrap(), ys.get(key).unwrap())
-                    })
-                    .find(|o| o.is_ne())
-                    .unwrap_or(Ordering::Equal),
+                (Shape::Record(fields), V::Record(name, xs, _), V::Record(_, ys, _)) => {
+                    if let Some(order) = crate::hooks::bigint_order(name, xs, ys) {
+                        return order;
+                    }
+                    fields
+                        .iter()
+                        .map(|f| {
+                            let key = &f.item.name;
+                            compare(f, xs.get(key).unwrap(), ys.get(key).unwrap())
+                        })
+                        .find(|o| o.is_ne())
+                        .unwrap_or(Ordering::Equal)
+                }
                 (Shape::Record(fields), V::Variant(_, xs, _), V::Variant(_, ys, _)) => {
                     payload(fields, xs, ys)
                 }
@@ -483,5 +490,50 @@ fn declared_order<'a>(
             }
         }),
         _ => crate::operations::order(a, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_eq_keeps_scalar_record_and_variant_semantics() {
+        let span = Span::default();
+        let eq = |a, b| {
+            run(
+                N::ValueEq,
+                &[a, b],
+                &IrTy::Bool,
+                &[],
+                None,
+                span,
+                |_, _| unreachable!(),
+            )
+            .unwrap()
+            .truth()
+        };
+        let record =
+            |name, field: &str, v| V::record(name, [(field.into(), v)].into(), span).unwrap();
+        let bigint = |n: &str| {
+            record(
+                "std::exact::BigInt",
+                "canonical",
+                V::Lit(L::String(n.into())),
+            )
+        };
+        let big = "123456789012345678901234567890";
+        assert!(eq(bigint(big), bigint(big)));
+        assert!(!eq(bigint(big), bigint("123456789012345678901234567891")));
+
+        let wrapped = |tag, x| {
+            let field = record("user::WgMap", "root", V::Lit(L::Float(x)));
+            V::variant(tag, vec![field], span).unwrap()
+        };
+        let nan = wrapped("A", f64::NAN);
+        assert!(!eq(nan.clone(), nan));
+        assert!(eq(wrapped("A", -0.0), wrapped("A", 0.0)));
+        assert!(!eq(wrapped("A", 1.0), wrapped("B", 1.0)));
+        assert!(!eq(wrapped("A", 1.0), wrapped("A", 2.0)));
     }
 }

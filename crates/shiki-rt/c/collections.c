@@ -936,7 +936,16 @@ static U reuse_edge(Frame *f, const Site *s, size_t payload) {
 // ids = [sources..., destinations..., dead registers...].
 // The value that one edge carries. 0 retains, 1 moves, 2 moves the payload of
 // a dying niche and 3 borrows it. The source of a move is empty afterwards.
-static RT_INLINE Slot edge_value(Frame *f, Slot *src, int move, int payload, size_t i) {
+// Move 4 is an owned sparse projection. Original field indices follow
+// the n move bytes (possibly unaligned). Never steal a niche from this path.
+static RT_INLINE Slot edge_value(Frame *f, Slot *src, const unsigned char *moves,
+                                 size_t n, int payload, size_t i) {
+  int move = moves[i];
+  if (move == 4) {
+    U field;
+    memcpy(&field, moves + n + i * sizeof(U), sizeof field);
+    return retain(f, project(*src, field));
+  }
   if (move == 1) return take(src);
   if (!payload) return retain(f, *src);
   // A last-use niche projection can transfer its owner's reference.
@@ -967,7 +976,7 @@ RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
   const unsigned char *moves = (const unsigned char *)(s->ids + s->n);
   // A single value can be staged locally, even on a self-edge.
   if (n == 1) {
-    Slot v = edge_value(f, &slots[s->ids[0]], moves[0], payload != 0, 0);
+    Slot v = edge_value(f, &slots[s->ids[0]], moves, n, payload != 0, 0);
     for (size_t i = 2; i < s->n; i++)
       if (slots[s->ids[i]].owner) release(f, &slots[s->ids[i]]);
     Slot *dest = &slots[s->ids[1]];
@@ -979,7 +988,7 @@ RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
   for (size_t i = 0; i < n; i++) {
     // Two inputs can name one source, so empty the moved ones afterwards.
     Slot *src = &slots[s->ids[i]];
-    tmp[i] = moves[i] == 1 ? *src : edge_value(f, src, moves[i], i < payload, i);
+    tmp[i] = moves[i] == 1 ? *src : edge_value(f, src, moves, n, i < payload, i);
   }
   for (size_t i = 0; i < n; i++) {
     if (moves[i] == 1)
@@ -1746,7 +1755,10 @@ static int grow_text(Frame *f, Header *h, size_t left, size_t total) {
 // Write decimal digits backwards using unsigned magnitude even for INT64_MIN.
 static Slot display_part(Slot v, unsigned char *scratch) {
   if (v.kind == TEXT) return v;
-  if (v.kind == INTEGER) {
+  if (v.kind == CHARACTER) {
+    v.ptr = scratch;
+    v.u.len = encode_char((U)v.word, scratch);
+  } else if (v.kind == INTEGER) {
     unsigned char *end = scratch + 20, *p = end;
     uint64_t mag = v.word < 0 ? 0 - (uint64_t)v.word : (uint64_t)v.word;
     do {
@@ -1785,12 +1797,39 @@ static RT_INLINE void copy_short(char *to, const char *from, size_t n) {
 
 // The constants fold the general layout away.
 static Header *allocate_built(Frame *f, size_t n) {
-  return allocate_payload(f, sizeof(Buffer), n, 1, 0);
+  Header *h = allocate_payload(f, sizeof(Buffer), n < 24 ? 24 : n, 1, 0);
+  if (h) {
+    h->desc->storage = short_text;
+    buffer(h)->text_len = n;
+  }
+  return h;
+}
+
+// A single Array[Char] part comes from array.iter().collect_string().
+// Char elements occupy Slots. Size the result exactly, even for ASCII,
+// and borrow only the visible range of a shared array.
+static int collect_chars(Frame *f, Slot xs, Slot *out) {
+  const Slot *chars = xs.ptr;
+  size_t total = 0;
+  if (xs.u.len > SIZE_MAX / 4) return 0;
+  for (size_t i = 0; i < xs.u.len; ++i) {
+    assert(chars[i].kind == CHARACTER);
+    total += char_width((U)chars[i].word);
+  }
+  Header *h = allocate_built(f, total);
+  if (!h) return 0;
+  unsigned char *dst = (unsigned char *)h->fields;
+  for (size_t i = 0; i < xs.u.len; ++i)
+    dst += encode_char((U)chars[i].word, dst);
+  record_copy(f->counts, total);
+  *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
+  return 1;
 }
 
 static int build_text(Frame *f, const Site *s, Slot *out) {
   Slot *r = f->slots;
   Slot first = r[s->ids[0]];
+  if (first.kind == ARRAY) return collect_chars(f, first, out);
   Header *h = first.owner;
   int append = first.kind == TEXT && s->imm && !first.borrowed && h &&
                unique(h) && first.ptr == h->fields && first.u.len == buffer(h)->text_len;
@@ -1816,17 +1855,15 @@ static int build_text(Frame *f, const Site *s, Slot *out) {
     buffer(h)->text_len = total;
     (void)take(&r[s->ids[0]]);
   } else {
-    h = allocate_built(f, total < 24 ? 24 : total);
+    h = allocate_built(f, total);
     if (!h) return 0;
-    h->desc->storage = short_text;
-    buffer(h)->text_len = total;
     if (f->counts && first.kind == TEXT && first.owner && !unique(first.owner))
       cow(f->counts, first.u.len);
   }
   for (size_t i = append ? 1 : 0; i < s->n; ++i) {
     Slot v = r[s->ids[i]];
     if (v.kind != TEXT) {
-      // The common single-number case formats only once.
+      // The common single-scalar case formats only once.
       if (i == cached) v = part;
       else {
         v = display_part(v, scratch);

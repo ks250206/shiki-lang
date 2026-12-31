@@ -1224,3 +1224,644 @@ fn a_dispatch_is_one_jump_and_a_literal_needs_no_call() {
     };
     assert_eq!(operations("\"text\".byte_len()"), operations("4"));
 }
+
+// These methods live in the linked prelude. Exercise both its original
+// calls and the expansions left by the native inliner.
+fn prelude_runs(src: &str) -> [Seen; 2] {
+    use shiki_interpreter::ir::{self, prelude};
+    let ast = shiki_syntax::load_package_with(
+        src,
+        &[prelude::MODULE.into()],
+        |_, name| (0, name.into()),
+        |_, _, _| Ok(prelude::stage0().into()),
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    checked.run(&mut expected).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let raw = ir::verify(&core).unwrap();
+    let a = jit::compile_verified_with_opt(&raw, BOTH, &ir::opt::OptConfig::none()).unwrap();
+    let b = jit::compile_with_config(&checked, BOTH).unwrap();
+    [a, b].map(|jit| {
+        let seen = run(&jit);
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output.as_bytes(), expected);
+        seen
+    })
+}
+
+#[test]
+fn tuple_key_stability_and_signed_order() {
+    let seen = prelude_runs(
+        r#"
+fn main() effects { Console } {
+  let keys = [(Int.MIN, Int.MAX), (0, -1), (0, 0), (Int.MAX, Int.MIN), (0, -1), (-1, 1)]
+  let mut xs = [-1]
+  for i in 0..<97 { xs = xs.push(i) }
+  let shared = xs[1..<98]
+  let sorted = shared.sort_by_key(fn(i: Int) { keys[i % keys.len()] })
+  println(sorted)
+  println(shared[96])
+  println(keys[1] == keys[4])
+  println(keys[1] != keys[2])
+  println(keys[0] == keys[3])
+  println(["abcdefghz", "abcdefghb", "abcdefghb", "abcdefghx", "abcdefghy"].sorted())
+}
+"#,
+    );
+    for result in seen {
+        assert!(result.output.starts_with("[0, 6, 12, 18, "));
+        assert!(result.output.contains("\n96\ntrue\ntrue\nfalse\n"));
+    }
+}
+
+#[test]
+fn tuple_word_equality_keeps_float_and_reference_semantics() {
+    agree(
+        r#"
+fn main() effects { Console } {
+  let xs = [(true, 'λ', 1), (true, 'λ', 1), (false, 'λ', 1)]
+  println(xs[0] == xs[1])
+  println(xs[1] != xs[2])
+  let floats = [(1, 0.0), (1, -0.0)]
+  println(floats[0] == floats[1])
+  let refs = [(1, "a"), (1, "ab")]
+  println(refs[0] != refs[1])
+  println(xs[0] == xs[3])
+}
+"#,
+    );
+}
+
+#[test]
+fn char_text_and_bulk_collection_preserve_views_and_aliases() {
+    let seen = prelude_runs(
+        r#"
+fn main() effects { Console } {
+  let mut xs = ['!', 'A', '\u{0}', 'é', 'λ', '雪', '😀', '\u{10ffff}', '?']
+  let shared = xs[1..<8]
+  xs[1] = 'B'
+  let text = shared.iter().collect_string()
+  let mut out = ""
+  for i in 0..<shared.len() { out += shared[i].to_string() }
+  let saved = out
+  out += xs[1].to_string()
+  println(text)
+  println(saved)
+  println(out + ":" + text.byte_len().to_string() + xs[0].to_string())
+  println(xs[2..<2].iter().collect_string())
+  println(shared.iter().map(fn(c: Char) { if c == 'A' { 'Z' } else { c } }).collect_string())
+}
+"#,
+    );
+    let text = "A\0éλ雪😀\u{10ffff}";
+    for result in seen {
+        assert_eq!(
+            result.output,
+            format!("{text}\n{text}\n{text}B:17!\n\nZ{}\n", &text[1..])
+        );
+    }
+}
+
+#[test]
+fn char_text_does_not_allocate_per_element() {
+    for result in prelude_runs(
+        r#"
+fn main() effects { Console } {
+  let xs = ['a', 'β', '漢', '😀', 'a', 'β', '漢', '😀']
+  println(xs.iter().collect_string())
+  let mut s = ""
+  for i in 0..<64 { s += xs[i % 8].to_string() }
+  println(s.byte_len())
+}
+"#,
+    ) {
+        assert_eq!(result.output, "aβ漢😀aβ漢😀\n160\n");
+        assert!(
+            result.counts.alloc_count <= 4,
+            "{}",
+            result.counts.alloc_count
+        );
+    }
+}
+
+#[test]
+fn tuple_equality_avoids_detached_rows_in_a_loop() {
+    let src = r#"
+fn compare(xs: Array[(Int, Int)], n: Int) -> Int {
+  let mut count = 0
+  for i in 0..<n {
+    if xs[i % 3] == xs[(i + 1) % 3] { count += 1 }
+  }
+  count
+}
+fn main() effects { Console } {
+  println(compare([(0, 1), (0, 1), (0, 2)], 300))
+}
+"#;
+    for seen in agree(src) {
+        assert_eq!(seen.output, "100\n");
+        assert!(seen.counts.alloc_count < 10, "{}", seen.counts.alloc_count);
+        assert!(
+            seen.counts.opcode_count < 30,
+            "{}",
+            seen.counts.opcode_count
+        );
+    }
+}
+
+// #1189. Unlike dedicated projection helpers, these stores deliberately
+// remove reference traffic. Compare observable results and check the RC
+// balance in run(), then require the fast path to do less actual work.
+#[test]
+fn compact_row_stores_skip_rebuilds_and_preserve_children() {
+    let src = include_str!("support/row_stores.shiki");
+    let mut output = vec![];
+    check(&parse(src).unwrap())
+        .unwrap()
+        .run(&mut output)
+        .unwrap();
+    for build in [compile, compile_raw] {
+        for config in [OFF, SYNC, OPS, BOTH] {
+            let seen = run(&build(src, config));
+            assert!(seen.error.is_none(), "{:?}", seen.error);
+            assert_eq!(seen.output.as_bytes(), output);
+        }
+    }
+    let [slow, fast] = [SYNC, BOTH].map(|config| run(&compile(src, config)).counts);
+    assert!(fast.copy_bytes < slow.copy_bytes, "{fast:?} vs {slow:?}");
+    assert!(
+        fast.retain_count < slow.retain_count,
+        "{fast:?} vs {slow:?}"
+    );
+}
+
+#[test]
+fn compact_row_store_preserves_first_trap_and_unwind_snapshot() {
+    for (index, rhs) in [
+        ("0", "1 / n"),
+        ("0", "Int.MAX + 1"),
+        ("-1", "n"),
+        ("1", "n"),
+    ] {
+        let seen = agree(&format!(
+            r#"
+struct Pair {{ a: Int, b: Int }}
+fn edit(mut xs: Array[Pair], i: Int, n: Int) effects {{ Console }} {{
+  let snap = xs
+  defer {{ println((xs[0].a, xs[0].b, snap[0].a, snap[0].b)) }}
+  xs[i] = Pair {{ a: 99, b: {rhs} }}
+}}
+fn main() effects {{ Console }} {{ edit([Pair {{ a: 3, b: 7 }}], {index}, 0) }}
+"#
+        ));
+        assert!(seen[0].error.is_some());
+        assert_eq!(seen[0].output, "(3, 7, 3, 7)\n");
+    }
+}
+
+#[test]
+fn compact_row_store_keeps_tracked_float_parents() {
+    let seen = agree(
+        r#"
+struct R { x: F64, ids: Array[Int] }
+fn loss(x: F64) -> F64 {
+  let mut xs = [R { x: x, ids: [2] }]
+  let a = xs[0]
+  xs[0] = R { x: a.x * x, ids: a.ids }
+  xs[0].x
+}
+fn main() effects { Console } { println(match 3.0.grad(loss) { Ok(g) => g, Err(_) => 0.0 }) }
+"#,
+    );
+    assert!(seen[0].error.is_none());
+    assert_eq!(seen[0].output.trim().parse::<f64>().unwrap(), 6.0);
+}
+
+#[test]
+fn compact_row_store_handles_static_text_depth_and_live_projections() {
+    let src = r#"
+struct Item { n: Int, label: String, flag: Bool }
+fn step(mut xs: Array[Item], order: Array[Int]) -> Array[Item] effects { Console } {
+  for i in order {
+    let row = xs[i]
+    if row.flag {
+      xs[i] = Item { n: row.n + 1, label: row.label, flag: false }
+    } else {
+      let label = row.label
+      xs[i] = Item { n: row.n + 2, label: label, flag: true }
+      println(label)
+    }
+  }
+  xs
+}
+fn main() effects { Console } {
+  let xs = [Item { n: 1, label: "row" + 1.to_string(), flag: true }]
+  println(step(xs, [0, 0, 0]))
+}
+"#;
+    let mut expected = vec![];
+    check(&parse(src).unwrap())
+        .unwrap()
+        .run(&mut expected)
+        .unwrap();
+    for build in [compile, compile_raw] {
+        for config in [SYNC, BOTH] {
+            let seen = run(&build(src, config));
+            assert!(seen.error.is_none(), "{:?}", seen.error);
+            assert_eq!(seen.output.as_bytes(), expected);
+        }
+    }
+}
+
+#[test]
+fn compact_row_store_skips_unused_projection_without_dce() {
+    let src = include_str!("support/row_dead_projection.shiki");
+    use shiki_interpreter::ir;
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let opt = ir::opt::OptConfig::from_disable_list("dce").unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = ir::opt::verify_native(&mut core, &opt).unwrap();
+    for config in [SYNC, BOTH, NativeOptConfig::default()] {
+        let seen = run(&jit::compile_verified_with_opt(&verified, config, &opt).unwrap());
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output, "(4, true, [7])\n");
+    }
+}
+
+#[test]
+fn compact_row_store_preserves_byte_backed_array_fields() {
+    use shiki_interpreter::ir::{self, IrTy, Literal, core::Op, intrinsic::Intrinsic};
+    let ast = parse(
+        r#"
+struct R { n: Int, ids: Array[Int], label: String }
+fn edit(mut xs: Array[R], i: Int) -> Array[R] {
+  let a = xs[i]
+  xs[i] = R { n: a.n + 1, ids: a.ids, label: a.label }
+  xs
+}
+fn main() effects { Console } {
+  let text = "aé"
+  let ids = [0]
+  let xs = edit([R { n: 5, ids: ids, label: "bytes" }], 0)
+  let ys = edit([R { n: 7, ids: [300], label: "ints" }], 0)
+  println((xs[0].n, xs[0].ids[2], xs[0].label))
+  println((ys[0].n, ys[0].ids[0], ys[0].label))
+}
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    // As in native_general_loops, replace [0] with std.bytes' immutable
+    // UTF-8 view. Both calls have the same Core type but different lane kinds.
+    let mut ops = core.functions[1].blocks[0].instructions.iter_mut();
+    let text = ops.find(|i| matches!(i.op, Op::Text(_))).unwrap().result.id;
+    let zero = ops
+        .find(|i| matches!(i.op, Op::Literal(Literal::Int(0))))
+        .unwrap();
+    zero.result.ty = IrTy::Octets;
+    zero.op = Op::Intrinsic(Intrinsic::DenseUtf8, vec![text]);
+    let bytes = zero.result.id;
+    let array = ops.find(|i| matches!(i.op, Op::Array(_))).unwrap();
+    array.op = Op::Intrinsic(Intrinsic::DenseArray, vec![bytes]);
+    let opt = ir::opt::OptConfig::default();
+    let verified = ir::opt::verify_native(&mut core, &opt).unwrap();
+    for config in [SYNC, BOTH] {
+        let seen = run(&jit::compile_verified_with_opt(&verified, config, &opt).unwrap());
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output, "(6, 169, \"bytes\")\n(8, 300, \"ints\")\n");
+    }
+}
+
+// #1190. This fixture also runs in native_object's interpreter/JIT/AOT
+// differential suite. Count only the traversal, by varying its trip count.
+#[test]
+fn recursive_cursor_cost_is_independent_of_trip_count() {
+    let src = include_str!("native_cases/enum_cursor.shiki");
+    let short = src.replace("300", "3");
+    for disable in ["none", "heap-calls", "heap-calls,slot-compression"] {
+        let small = run(&raw_with(&short, BOTH, disable));
+        let long = run(&raw_with(src, BOTH, disable));
+        assert_eq!(long.output, "1200\n2500\n");
+        assert_eq!(
+            long.counts.retain_count, small.counts.retain_count,
+            "{disable}"
+        );
+        assert_eq!(
+            long.counts.release_count, small.counts.release_count,
+            "{disable}"
+        );
+    }
+    let owned = run(&raw_with(src, BOTH, "rc-elision,heap-calls"));
+    assert!(owned.counts.retain_count > 300);
+    agree(src);
+}
+
+#[test]
+fn sparse_switch_fields_and_escaping_cursors() {
+    let src = r#"
+enum Ast { Lit(Int), Add(Ast, String, Ast) }
+struct Saved { node: Ast }
+fn first(t: Ast) -> Ast {
+  match t { Ast.Lit(_) => t, Ast.Add(x, _, _) => x }
+}
+fn last(t: Ast) -> Ast {
+  match t { Ast.Lit(_) => t, Ast.Add(_, _, x) => x }
+}
+fn wrap(x: Ast) -> Saved { Saved { node: x } }
+fn escape(root: Ast, n: Int) -> Ast {
+  let mut cur = root
+  let mut i = 0
+  while i < n {
+    cur = match cur { Ast.Lit(_) => root, Ast.Add(_, _, r) => r }
+    if i == 1 { return cur }
+    i += 1
+  }
+  cur
+}
+fn join(root: Ast, n: Int) -> Array[Saved] {
+  let mut a = root
+  let mut b = root
+  let mut saved: Array[Saved] = []
+  for i in 0..<n {
+    let prev = b
+    b = a
+    a = match prev {
+      Ast.Lit(_) => root,
+      Ast.Add(l, _, r) => if i == 2 { Ast.Add(r, "new", l) } else { r },
+    }
+    saved = saved.push(wrap(a))
+    if i == 5 { break }
+  }
+  saved
+}
+fn main() effects { Console } {
+  let sub = Ast.Add(Ast.Lit(7), "inner", Ast.Lit(9))
+  let tree = Ast.Add(Ast.Lit(1), "outer", sub)
+  println(first(tree))
+  println(last(tree))
+  println(escape(tree, 3))
+  println(join(tree, 8))
+  println(tree)
+}
+"#;
+    for seen in agree(src) {
+        assert!(seen.error.is_none());
+    }
+    let reference = run(&raw_with(src, BOTH, "all"));
+    for disable in ["heap-calls", "heap-calls,slot-compression", "reuse"] {
+        assert_eq!(run(&raw_with(src, BOTH, disable)).output, reference.output);
+    }
+}
+
+#[test]
+fn recursive_cursor_trap_runs_cleanup() {
+    let src = include_str!("native_cases/enum_cursor.shiki")
+        .replace(
+            "-> Int {",
+            "-> Int effects { Console } {\n  defer { println(root) }",
+        )
+        .replace("i += 1", "assert i < 8\n    i += 1");
+    for seen in agree(&src) {
+        assert!(seen.error.is_some());
+        assert!(seen.output.contains("Branch"));
+    }
+}
+
+#[test]
+fn sparse_scalar_payloads_survive_spills_and_row_views() {
+    let src = r#"
+enum Row { Empty, Data(Int, Bool, Int) }
+enum Mixed { Empty, Data(String, Array[Int], Int) }
+fn pick(row: Row, first: Bool) -> Int {
+  if first {
+    match row { Row.Empty => 0, Row.Data(x, _, _) => x }
+  } else {
+    match row { Row.Empty => 0, Row.Data(_, _, x) => x }
+  }
+}
+fn count(row: Mixed, n: Int) -> Int {
+  let mut sum = 0
+  for i in 0..<n {
+    match row { Mixed.Empty => {}, Mixed.Data(_, _, x) => { sum += x } }
+  }
+  sum
+}
+fn main() effects { Console } {
+  let rows = [Row.Data(1, false, 9), Row.Empty, Row.Data(3, true, 7)]
+  for row in rows { println([pick(row, true), pick(row, false)]) }
+  println(count(Mixed.Data("held", [10, 20], 8), 100))
+}
+"#;
+    // The compact array and the ordinary Slot array deliberately allocate
+    // differently. Compare their results and balance each run separately.
+    let mut expected = vec![];
+    check(&parse(src).unwrap())
+        .unwrap()
+        .run(&mut expected)
+        .unwrap();
+    for build in [compile, compile_raw] {
+        for config in [OFF, SYNC, OPS, BOTH] {
+            let seen = run(&build(src, config));
+            assert!(seen.error.is_none());
+            assert_eq!(seen.output.as_bytes(), expected);
+        }
+    }
+    for disable in ["none", "heap-calls", "heap-calls,slot-compression"] {
+        let one = run(&raw_with(&src.replace("100", "1"), BOTH, disable));
+        let many = run(&raw_with(src, BOTH, disable));
+        assert_eq!(
+            one.counts.retain_count, many.counts.retain_count,
+            "{disable}"
+        );
+    }
+}
+
+#[test]
+fn recursive_cursor_parallel_copy_and_trap() {
+    let src = r#"
+enum Tree { Tip(Int), Pair(Tree, Tree) }
+fn walk(root: Tree, n: Int) -> Int {
+  let mut x = root
+  let mut y = root
+  let mut total = 0
+  for i in 0..<n {
+    let tmp = x
+    x = y
+    match tmp {
+      Tree.Tip(v) => { total += v; y = root },
+      Tree.Pair(l, r) => { y = if i % 2 == 0 { l } else { r } },
+    }
+    if i == 17 { break }
+  }
+  total
+}
+fn main() effects { Console } {
+  let shared = Tree.Pair(Tree.Tip(2), Tree.Tip(9))
+  println(walk(Tree.Pair(shared, Tree.Tip(5)), 30))
+  println(walk(shared, 20))
+}
+"#;
+    for seen in agree(src) {
+        assert!(seen.error.is_none());
+    }
+    let trap = src.replace("if i == 17 { break }", "assert i < 13");
+    for seen in agree(&trap) {
+        assert!(seen.error.is_some());
+    }
+}
+
+#[test]
+fn typed_direct_fields_match_the_evaluator_and_reduce_allocations() {
+    let src = include_str!("fixtures/native_fields.shiki");
+    agree(src);
+    let boxed = run(&raw_with(src, BOTH, "heap-calls"));
+    for disable in ["none", "dce", "inline", "reuse", "slot-compression"] {
+        let jit = raw_with(src, BOTH, disable);
+        let seen = run(&jit);
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output, boxed.output);
+        assert!(
+            seen.counts.alloc_count < boxed.counts.alloc_count,
+            "{disable}"
+        );
+    }
+}
+
+#[test]
+fn owned_direct_fields_unwind_before_and_after_a_projection() {
+    for k in [-1, 0, 1] {
+        let src = format!(
+            r#"
+struct Tape {{ pos: Int, data: Array[Int] }}
+fn recurse(t: Tape, n: Int, k: Int) -> Tape {{
+  if n == 0 {{ return t }}
+  let x = recurse(Tape {{ pos: t.pos + 1, data: t.data.push(n) }}, n - 1, k)
+  let pos = x.pos + 1 / k
+  let a = x.data
+  Tape {{ data: a, pos: pos + a[k] }}
+}}
+fn main() effects {{ Console }} {{
+  let t = recurse(Tape {{ pos: 0, data: [9] }}, 3, {k})
+  println((t.pos, t.data))
+}}
+"#
+        );
+        let [seen, ..] = agree(&src);
+        assert_eq!(seen.error.is_some(), k <= 0);
+        for disable in ["dce", "inline", "reuse"] {
+            let raw = run(&raw_with(&src, BOTH, disable));
+            assert_eq!(raw.output, seen.output);
+            assert_eq!(
+                raw.error.as_ref().map(|d| (d.code, d.span, &d.backtrace)),
+                seen.error.as_ref().map(|d| (d.code, d.span, &d.backtrace))
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_fields_and_boxed_arguments_survive_sibling_moves() {
+    agree(
+        r#"
+struct P { x: F64, y: F64 }
+struct Label { name: String, value: Int }
+fn sum(p: P) -> F64 { p.x + p.y }
+fn make(n: Int, s: String) -> Label { Label { value: n, name: s } }
+fn combine(a: Label, b: Label) -> Label {
+  Label { name: a.name + b.name, value: a.value + b.value }
+}
+fn main() effects { Console } {
+  let p = P { x: 0.25, y: 0.5 }
+  println((sum(p), p))
+  let l = make(2, "a" + "b")
+  let r = combine(l, l)
+  println((r.name, r.value))
+}
+"#,
+    );
+}
+
+#[test]
+fn field_abi_does_not_cross_a_shared_vtable_entry() {
+    agree(
+        r#"
+struct Pair { x: F64, y: F64 }
+trait Flip { fn flip(self: Self) -> Pair }
+impl Flip for Pair {
+  fn flip(self: Self) -> Pair { Pair { x: self.y, y: self.x } }
+}
+fn main() effects { Console } {
+  let p = Pair { x: 1.0, y: 2.0 }
+  let d: dyn Flip = Pair { x: 3.0, y: 4.0 }
+  println((p.flip().x, d.flip().y))
+}
+"#,
+    );
+}
+
+#[test]
+fn counted_loops_read_virtual_array_fields() {
+    let src = include_str!("fixtures/native_field_loops.shiki");
+    // Disabling BCE forces all twelve projections through the framed path.
+    for disable in ["none", "inline", "dce", "reuse", "slot-compression", "bce"] {
+        let jit = raw_with(src, BOTH, disable);
+        assert_eq!(
+            jit.elided_checks().0,
+            if disable == "bce" { 0 } else { 4 },
+            "{disable}"
+        );
+        let seen = run(&jit);
+        assert!(seen.error.is_none(), "{disable}: {:?}", seen.error);
+        assert_eq!(seen.output, "14\n24\n10.25\n20.5\n4\n", "{disable}");
+        // Only the two arrays are allocated. Borrowed reads add no retains.
+        assert_eq!(seen.counts.alloc_count, 2, "{disable}");
+        assert_eq!(seen.counts.retain_count, 2, "{disable}");
+    }
+
+    // A failed length guard replays the loop with a borrowed view in a Slot.
+    let short = src.replacen("0..<3", "0..<5", 1);
+    let seen = run(&compile_raw(&short, BOTH));
+    assert_eq!(seen.error.unwrap().code, "SHK-R007");
+    assert!(seen.output.is_empty());
+}
+
+#[test]
+fn compact_row_store_after_virtual_parent_projection() {
+    // The last projection can donate a two-field reuse token to the
+    // following row constructor. A flattened return has no box to donate.
+    let src = r#"
+struct Batch { rows: Array[Pair], offset: Int }
+struct Pair { x: Int, y: Int }
+fn make(n: Int, rows: Array[Pair]) -> Batch {
+  if n == 0 { return Batch { rows: rows, offset: 7 } }
+  make(n - 1, rows)
+}
+fn main() effects { Console } {
+  let batch = make(2, [Pair { x: 2, y: 3 }])
+  let mut rows = batch.rows
+  let x = batch.offset
+  rows[0] = Pair { x: x, y: 9 }
+  println((rows[0].x, rows[0].y))
+}
+"#;
+    for disable in ["none", "heap-calls", "reuse", "slot-compression"] {
+        let seen = run(&raw_with(src, BOTH, disable));
+        let boxed = disable == "heap-calls";
+        assert_eq!(
+            seen.counts.reuse_candidate_count,
+            if boxed { 1 } else { 0 },
+            "{disable}"
+        );
+        assert_eq!(
+            seen.counts.reuse_abandoned_count,
+            if boxed { 1 } else { 0 },
+            "{disable}"
+        );
+        assert!(seen.error.is_none(), "{disable}: {:?}", seen.error);
+        assert_eq!(seen.output, "(7, 9)\n");
+    }
+}

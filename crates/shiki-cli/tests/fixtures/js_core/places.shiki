@@ -1,0 +1,9 @@
+struct Row { xs: Array[Int] }
+fn make(step: Int) -> fn(Int) -> Int { fn(x: Int) { x + step } }
+fn main() effects { Console } {
+  let add = make(7)
+  let mut xs = [1, 2]
+  let saved = xs
+  xs[1] = add(xs[0])
+  println((saved, Row { xs }, Some(["a", "b"])))
+}

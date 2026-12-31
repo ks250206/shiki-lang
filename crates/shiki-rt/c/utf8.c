@@ -42,6 +42,17 @@ static void text_raise(size_t *p, size_t value) {
 #endif
 }
 
+// The input is a verified Char (a Unicode scalar, including U+0000).
+static size_t char_width(U c) {
+  return c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4;
+}
+static size_t encode_char(U c, unsigned char *out) {
+  size_t n = char_width(c);
+  for (size_t i = n; --i; c >>= 6) out[i] = (unsigned char)(128 | (c & 63));
+  out[0] = (unsigned char)((n == 1 ? 0 : n == 2 ? 192 : n == 3 ? 224 : 240) | c);
+  return n;
+}
+
 #define TEXT_ONES UINT64_C(0x0101010101010101)
 static uint64_t text_word(const unsigned char *p) {
   uint64_t w;

@@ -70,6 +70,9 @@ pub struct Step {
     /// Move the child out of a uniquely owned source. No later step, exit or
     /// handler reads the hole that this leaves (see [`super::plan_moves`]).
     pub take: bool,
+    /// A fused tree_get may take through this still-live Map when the
+    /// projected root is a local loan. Both paths must be safe to empty.
+    pub(crate) take_map: Option<ValueId>,
     pub(super) operands: Vec<ValueId>,
     pub args: Vec<Action>,
     pub failure: Vec<Action>,
@@ -475,6 +478,7 @@ fn block(
         last_borrows.dedup();
         steps.push(Step {
             take: false,
+            take_map: None,
             acquire: None,
             consume: None,
             call_reasons: vec![],

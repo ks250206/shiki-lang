@@ -1,0 +1,60 @@
+// ADR 0440, #1179. Exercise signed numeric order on both sides of the Int range.
+import std.exact
+
+@derive(Eq, Hash)
+struct K { n: exact.BigInt }
+
+// The frozen checker allows BigInt in a struct, including enum payloads.
+@derive(Eq, Hash)
+enum Wrapped { P(K), N { key: K } }
+
+@derive(Eq, Hash)
+struct Mix { a: Int, n: exact.BigInt, z: Int }
+
+fn key(text: String) -> K { K { n: exact.bigint(text).unwrap() } }
+
+fn main() effects { Console } {
+  let mut map: Map[K, Int] = Map.new()
+  let mut set: Set[K] = Set.new()
+  let mut variants: Set[Wrapped] = Set.new()
+  for text in ["10", "9", "-1", "-10", "1", "-2", "2", "-9", "-000",
+    "100000000000000000000", "-100000000000000000000",
+    "9223372036854775808", "-9223372036854775809",
+    "9223372036854775807", "-9223372036854775808",
+    "-1000000000000000000000000000000", "1000000000000000000000000000000"] {
+      let k = key(text)
+      map = map.insert(k, 1)
+      set = set.insert(k)
+      variants = variants.insert(Wrapped.P(k)).insert(Wrapped.N { key: k })
+    }
+  for k in map { println(k.n) }
+  for k in set { println(k.n) }
+
+  for v in variants {
+    match v {
+      Wrapped.P(k) => println(k.n),
+      Wrapped.N { key: k } => println(k.n),
+    }
+  }
+
+  let zero = K { n: exact.bigint_from_int(0) }
+  let ten = K { n: exact.bigint_from_int(9).add(exact.bigint_from_int(1)).unwrap() }
+  let factor = exact.bigint("10000000000").unwrap()
+  let huge = K { n: factor.mul(factor).unwrap() }
+  let boundary = K { n: exact.bigint_from_int(Int.MAX).add(exact.bigint_from_int(1)).unwrap() }
+  let other = map.remove(zero).insert(zero, 1).insert(ten, 1).insert(huge, 1).insert(boundary, 1)
+  let more = set.remove(huge).insert(huge).insert(key("+010")).insert(zero).insert(boundary)
+  println((map == other, set == more, other.len(), more.len()))
+  println((map.get(huge), set.contains(boundary), more.contains(ten), map.get(zero)))
+  let nested: Map[K, Set[K]] = Map.new().insert(huge, set).insert(zero, more)
+  let reversed: Map[K, Set[K]] = Map.new().insert(key("+00"), set).insert(key("+0100000000000000000000"), more)
+  println((nested == reversed, nested == reversed.insert(zero, set.remove(ten))))
+  for k in nested { println(k.n) }
+
+  // Names before and after the BigInt field must still break ties.
+  let mut mixed: Set[Mix] = Set.new()
+  for (a, n, z) in [(1, -10, 0), (0, 10, 1), (0, 10, 0), (0, 2, 0)] {
+    mixed = mixed.insert(Mix { a, n: exact.bigint_from_int(n), z })
+  }
+  for k in mixed { println((k.a, k.n, k.z)) }
+}

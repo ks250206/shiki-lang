@@ -1,9 +1,17 @@
-//! ADR 0282. Whole-array forms of the prelude's sorts and traversals. Each
-//! has a portable Core body with the same result, which also runs whenever
-//! the runtime does not cover a layout.
+//! ADR 0282. Whole-array forms of the prelude's sorts and traversals.
+//! Unsupported layouts use the portable Core bodies. Keyed flat heaps
+//! must select the representation and its kernels together (see below).
 use super::{IrTy, abi, ir};
 use ir::Program;
 use ir::core::Function;
+
+mod checked_array;
+
+/// Only this kernel can select |direction| >= 3. Such heaps require the
+/// Native push, sink and sorted kernels: the portable bodies cannot see the
+/// FIFO serials in Buffer.index. As with unkeyed flat heaps (ADR 0476),
+/// updating a retained snapshot copies O(n) items, here with their ranks.
+pub(super) const HEAP_KEY_DIRECTION: u32 = 0x1130;
 
 /// Trim the C runtime for a single AOT object. Use the same signature
 /// checks as code generation, allowing either option layout. A shared
@@ -29,7 +37,8 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("DENSE", 0x111c..=0x1121),
         ("FFT_AXES", 0x1122..=0x1124),
         ("DISTINCT", 0x1129..=0x112b),
-        ("HEAP", 0x112c..=0x112f),
+        ("HEAP", 0x112c..=0x1131),
+        ("CHECKED_ARRAY", 0x1132..=0x1132),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -47,6 +56,9 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
 /// The private operation of `shiki_rt_simd`, mirrored in `sequence.c`.
 pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> Option<u32> {
     let s = &f.signature;
+    if option_repr && s.item.name == "std.octets::checked_array" && checked_array::matches(p, f) {
+        return Some(0x1132);
+    }
     if option_repr && let Some(op) = fft_kernel(p, f) {
         return Some(0x1100 + op);
     }
@@ -138,6 +150,19 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
             if params[0] == params[1] && s.result == IrTy::Bool =>
         {
             43
+        }
+        ("heap_key_direction", [IrTy::Function(args, key, effects), IrTy::Int])
+            if args.len() == 1
+                && *effects == Default::default()
+                && s.result == IrTy::Int
+                && primitive_key(key) =>
+        {
+            return Some(HEAP_KEY_DIRECTION);
+        }
+        ("heap_push_keyed", [IrTy::Array(t), x, IrTy::Int, IrTy::Function(..)])
+            if **t == **x && *params[0] == s.result =>
+        {
+            49
         }
         ("heap_direction", [IrTy::Array(t), IrTy::Function(..), IrTy::Int])
             if s.result == IrTy::Int && structural_heap(p, f, t) =>
@@ -249,6 +274,52 @@ fn dense_kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
         ("std.fft::real_parts", [IrTy::Array(e)]) if matches!(&**e, IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex") => {
             Some(36)
         }
+        _ => None,
+    }
+}
+
+fn primitive_key(t: &IrTy) -> bool {
+    matches!(
+        t,
+        IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::F64 | IrTy::F32
+    )
+}
+
+/// The actual closure id selects this descriptor at run time. A single
+/// specialization can receive both a projection and an arbitrary callback.
+/// The whole body must be the identity (3) or one projection (4 + field).
+/// Even an unused checked operation could trap before returning the key.
+pub(super) fn heap_key(f: &Function, ty: &IrTy) -> Option<i64> {
+    use ir::core::{Exit, LiftedKind, Op};
+    let IrTy::Function(args, key, effects) = ty else {
+        return None;
+    };
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [_, item] = b.params.as_slice() else {
+        return None;
+    };
+    if f.lifted != Some(LiftedKind::Lambda)
+        || b.unwind.is_some()
+        || !f.inline_path(0).is_empty()
+        || !primitive_key(key)
+        || args.as_slice() != std::slice::from_ref(&item.ty)
+        || f.signature.result != **key
+        || *effects != Default::default()
+        || f.signature.effects != Default::default()
+    {
+        return None;
+    }
+    let Exit::Return(out) = b.terminator.as_ref()?.kind else {
+        return None;
+    };
+    match b.instructions.as_slice() {
+        [] if out == item.id => Some(3),
+        [i] if out == i.result.id => match i.op {
+            Op::Field(x, field) if x == item.id => i64::try_from(field.0).ok()?.checked_add(4),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -503,6 +574,36 @@ pub(super) fn sort_key(f: &Function) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_key_requires_a_total_primitive_projection() {
+        let descriptor = |ty: &str, result: &str, body: &str| {
+            let src = format!(
+                "struct Row {{ name: String, k: Int }}
+                 fn key() -> fn({ty}) -> {result} {{ fn(x: {ty}) {{ {body} }} }}
+                 fn main() {{ let _ = key() }}"
+            );
+            let ast = shiki_syntax::parse(&src).unwrap();
+            let checked = crate::check(&ast).unwrap();
+            let p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            let key = p
+                .functions
+                .iter()
+                .find(|f| f.signature.item.name == "key")
+                .unwrap();
+            let lambda = p.functions.iter().find(|f| f.lifted.is_some()).unwrap();
+            heap_key(lambda, &key.signature.result)
+        };
+        for ty in ["Int", "Bool", "Char", "F64", "F32"] {
+            assert_eq!(descriptor(ty, ty, "x"), Some(3));
+        }
+        assert_eq!(descriptor("Row", "Int", "x.k"), Some(5));
+        assert_eq!(descriptor("Row", "String", "x.name"), None);
+        assert_eq!(descriptor("Row", "Row", "x"), None);
+        for body in ["1 / x.k", "let _ = x.k + 1; x.k", "assert x.k > 0; x.k"] {
+            assert_eq!(descriptor("Row", "Int", body), None);
+        }
+    }
 
     #[test]
     fn sort_key_proves_all_three_orders_and_rejects_other_work() {

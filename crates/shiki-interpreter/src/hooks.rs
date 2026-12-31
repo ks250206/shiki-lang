@@ -174,6 +174,58 @@ fn tensor_words(data: &crate::science::Data) -> impl Iterator<Item = u64> + '_ {
         .map(|&x| if x == 0. { 0 } else { x.to_bits() })
 }
 
+// ADR 0440. The evaluator keeps decimal text. Stage 2 Core can also use
+// the Native facade, whose Bytes hold ASCII Ints or signed bigint-le.
+pub(crate) fn bigint_order(
+    name: &str,
+    xs: &crate::value::Fields,
+    ys: &crate::value::Fields,
+) -> Option<Ordering> {
+    if !matches!(name, "std::exact::BigInt" | "std.exact::BigInt") {
+        return None;
+    }
+    fn payload(fields: &crate::value::Fields) -> Option<&[u8]> {
+        if fields.len() != 1 {
+            return None;
+        }
+        if let Some(Value::Lit(Literal::String(text))) = fields.get("canonical") {
+            let bytes = text.as_bytes();
+            let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+            return (matches!(digits, b"0" | [b'1'..=b'9', ..])
+                && digits.iter().all(u8::is_ascii_digit))
+            .then_some(bytes);
+        }
+        let Value::Record(_, bytes, _) = fields.get("encoded")? else {
+            return None;
+        };
+        let Value::Array(crate::array::Buffer::Bytes(raw), _) = bytes.get("raw")? else {
+            return None;
+        };
+        Some(raw.bytes())
+    }
+    let (x, y) = (payload(xs)?, payload(ys)?);
+    let negative = |bytes: &[u8]| matches!(bytes.first(), Some(1 | b'-'));
+    let packed = |bytes: &[u8]| matches!(bytes.first(), Some(0 | 1));
+    if negative(x) != negative(y) {
+        return Some(negative(y).cmp(&negative(x)));
+    }
+    let magnitude = packed(x)
+        .cmp(&packed(y))
+        .then_with(|| x.len().cmp(&y.len()))
+        .then_with(|| {
+            if packed(x) {
+                x.iter().rev().cmp(y.iter().rev())
+            } else {
+                x.cmp(y)
+            }
+        });
+    Some(if negative(x) {
+        magnitude.reverse()
+    } else {
+        magnitude
+    })
+}
+
 fn structural_order(a: &Value, b: &Value) -> Ordering {
     fn all(
         xs: impl ExactSizeIterator<Item = Value>,
@@ -187,9 +239,16 @@ fn structural_order(a: &Value, b: &Value) -> Ordering {
     }
     match (a, b) {
         (Value::Record(n, xs, _), Value::Record(m, ys, _)) => {
+            if n == m
+                && let Some(order) = bigint_order(n, xs, ys)
+            {
+                return order;
+            }
             short(n).cmp(short(m)).then_with(|| {
-                xs.iter()
-                    .zip(ys.iter())
+                // The seed's @bigint: storage prefix must not move a field
+                // ahead of earlier names in a multi-field key.
+                xs.written()
+                    .zip(ys.written())
                     .map(|((k, x), (l, y))| k.cmp(l).then_with(|| structural(x, y)))
                     .find(|o| o.is_ne())
                     .unwrap_or_else(|| xs.len().cmp(&ys.len()))
