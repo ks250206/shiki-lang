@@ -70,6 +70,8 @@ miyabi = { path = "../miyabi" }
 
 ## Workspace Batch Execution (`[workspace]`)
 
+<span id="ワークスペース一括実行workspace"></span>
+
 Declare a `[workspace]` section with `members = [...]` in the root `shiki.toml` to run commands across multiple packages. Both virtual workspace roots (`[workspace]` only) and hybrid roots (`[package]` + `[workspace]`) are supported.
 
 ```toml title="shiki.toml"

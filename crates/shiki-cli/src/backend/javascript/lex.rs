@@ -166,7 +166,8 @@ impl<'a> Lexer<'a> {
             return Some((Kind::Space, blank));
         }
         if text.starts_with("//") {
-            return Some((Kind::Comment, text.find('\n').unwrap_or(text.len())));
+            let end = text.find(['\r', '\n']).unwrap_or(text.len());
+            return Some((Kind::Comment, end));
         }
         if let Some(comment) = text.strip_prefix("/*") {
             let end = comment.find("*/").map_or(text.len(), |i| i + 4);

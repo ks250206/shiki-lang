@@ -327,6 +327,9 @@ export function catalog() {
   )
   const guideExamples = extractGuideExamples()
   const allModuleTypes = new Map()
+  // The overview lists all modules on one page. A type can have a method of the
+  // same name from several impls, such as `Add` and `Add[F64]`.
+  const usedLegacyIds = new Set()
 
   const groups = Object.entries(raw).map(([name, mod]) => {
     const slug = name.slice(4)
@@ -362,7 +365,7 @@ export function catalog() {
 
     const entries = mod.entries.map(item => {
       const fullName = `${name}.${item.name}`
-      const legacyId = legacyKey(fullName)
+      const legacyId = makeUniqueAnchor(usedLegacyIds, legacyKey(fullName))
       const effects = item.effects || []
       for (const ef of effects) effectSet.add(ef)
 

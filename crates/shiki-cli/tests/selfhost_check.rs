@@ -8,6 +8,8 @@
 //! only the first diagnostic (`! code span message`). Spans are
 //! `file:start:end` with the loader's file numbering (the entry is file 0,
 //! each imported module the next number when it is first reached).
+#[path = "../src/hints/message.rs"]
+mod hints;
 #[path = "selfhost/literal.rs"]
 mod literal;
 #[path = "selfhost/program.rs"]
@@ -40,16 +42,23 @@ type Package = Vec<(String, String)>;
 /// The Rust reference in the line format of `check.describe`.
 fn reference(package: &Package) -> String {
     let (entry, modules) = package.split_first().unwrap();
-    let program = shiki_syntax::load(&entry.1, |path, _| {
-        modules
+    let mut files = std::collections::HashMap::from([(0, entry.1.as_str())]);
+    let program = shiki_syntax::load(&entry.1, |path, id| {
+        let (_, source) = modules
             .iter()
             .find(|(p, _)| p == path)
-            .map(|(_, s)| s.clone())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))?;
+        files.insert(id, source);
+        Ok(source.clone())
     });
+    // The CLI completes the messages of the frozen front end (#1177).
+    let diagnostic = |mut d: shiki_syntax::Diagnostic| {
+        hints::enrich(files.get(&d.span.file).copied().unwrap_or(""), &mut d);
+        diagnostic(&d)
+    };
     let mut program = match program {
         Ok(p) => p,
-        Err(d) => return diagnostic(&d),
+        Err(d) => return diagnostic(d),
     };
     // The frozen table lacks the operations of ADRs 0381 and 0382, so the
     // host adds their signatures before it checks a program.
@@ -71,12 +80,12 @@ fn reference(package: &Package) -> String {
         // ADR 0406 expands the valid field types named by this diagnostic.
         // Keep the seed's code, location and actual field type in the comparison.
         Err(d) if d.code == "SHK-T011" => {
-            return diagnostic(&d).replace(
+            return diagnostic(d).replace(
                 "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found ",
                 "@serde(unit = ...) requires Quantity[F64, D], Quantity[F32, D], Option[Quantity[T, D]], or Array[Quantity[T, D]], found ",
             );
         }
-        Err(d) => return diagnostic(&d),
+        Err(d) => return diagnostic(d),
     };
     // ADR 0400 gives generated methods synthetic spans. The seed reuses
     // the derive argument for the method, its end for a generic witness,

@@ -59,8 +59,13 @@ const TABLES: [&str; 6] = [
 /// A comment before a statement that only handles values which some of the
 /// words after it make. The statement is left out if no word applies:
 /// `emptyQueue`, a name that is reached; `"quantity"`, a string; `~exact::`,
-/// text of the program. The comment itself is always left out.
+/// text of the program or of `SHAPES`. The comment itself is always left out.
 const GUARD: &str = "// @with ";
+
+/// The table of named data shapes (ADR 0204). It stands in the library, before
+/// the runtime files that read it, but the emitter writes it for each program.
+/// The shapes of recursive types and of generic conversions are only here.
+const SHAPES: &str = "codecNamedShape";
 
 /// Lines of the runtime that are kept or left out together.
 #[derive(Default)]
@@ -263,7 +268,7 @@ fn pieces(runtime: &str) -> Vec<Piece<'_>> {
             }
         } else if conversion
             && guarded.is_none()
-            && (line == "  }\n" || line.starts_with("    default:"))
+            && (line.trim_end_matches(['\r', '\n']) == "  }" || line.starts_with("    default:"))
         {
             found.push(Piece {
                 owner,
@@ -322,9 +327,11 @@ pub(super) fn runtime(runtime: &str, program: &str) -> String {
             })
         })
     };
-    let made = |word: &str, seen: &HashSet<&str>, quoted: &HashSet<&str>| {
+    let shapes = declarations.get(SHAPES).map_or(&[][..], Vec::as_slice);
+    let made = |word: &str, kept: &[bool], seen: &HashSet<&str>, quoted: &HashSet<&str>| {
         if let Some(text) = word.strip_prefix('~') {
-            program.contains(text)
+            let shaped = |&i: &usize| kept[i] && pieces[i].text.contains(text);
+            program.contains(text) || shapes.iter().any(shaped)
         } else if let Some(text) = word.strip_prefix('"') {
             quoted.contains(text.trim_end_matches('"'))
         } else {
@@ -355,7 +362,8 @@ pub(super) fn runtime(runtime: &str, program: &str) -> String {
             let wanted = |&&i: &&usize| {
                 let Piece { labels, guard, .. } = &pieces[i];
                 (labels.is_empty() || labels.iter().any(|label| quoted.contains(label)))
-                    && (guard.is_empty() || guard.iter().any(|word| made(word, &seen, &quoted)))
+                    && (guard.is_empty()
+                        || guard.iter().any(|word| made(word, &kept, &seen, &quoted)))
             };
             if kept[owner] || added.contains(&owner) {
                 added.extend(parts.iter().filter(wanted).copied());
@@ -560,6 +568,98 @@ function show(x) {
         let queue = runtime(all, "show(queue())");
         assert!(queue.contains("else if") && queue.contains("slow(x)") && !queue.contains("f32;"));
         assert!(!runtime(all, "show(queue(), 'F32')").contains("@with"));
+    }
+
+    /// `codec.mjs` after a table with `shapes`, as the emitter writes them.
+    fn codecs(shapes: &str) -> String {
+        let table = format!(
+            "function codecNamedShape(name) {{\n  switch (name) {{\n    case \"T\": return {shapes};\n  }}\n}}\n"
+        );
+        format!("{}{table}{}", *RUNTIME, include_str!("codec.mjs"))
+    }
+
+    /// The shapes of a generic conversion are in the table, not in the program.
+    #[test]
+    fn named_shapes_keep_the_code_that_reads_them() {
+        let program = "dataCodec($ctx, codecNamed(w), \"Json.encode\", [x], 0);\n\
+            dataCodec($ctx, codecNamed(w), \"Json.decode\", [x], 0);\n";
+        // Each shape has a case in the writer and one in the reader of JSON.
+        let kinds = [
+            ("{k:\"quantity\"}", "case \"quantity\":"),
+            ("{k:\"custom\"}", "case \"custom\":"),
+            ("{k:\"map\"}", "case \"map\":"),
+            ("{k:\"tuple\"}", "case \"tuple\":"),
+            ("{k:\"enumSet\"}", "case \"enumSet\":"),
+            ("{k:\"enumMap\"}", "case \"enumMap\":"),
+            ("{k:\"record\"}", "case \"record\":"),
+            ("{k:\"variants\"}", "case \"variants\":"),
+        ];
+        let empty = codecs("{}");
+        for (shape, _) in kinds {
+            let named = runtime(&codecs(shape), program);
+            // The same code as for a shape in the program.
+            let direct = runtime(&empty, &format!("{program}f({shape});\n"));
+            for (other, arm) in kinds {
+                let count = if other == shape { 2 } else { 0 };
+                assert_eq!(named.matches(arm).count(), count, "{shape}: {arm}");
+                assert_eq!(direct.matches(arm).count(), count, "{shape}: {arm}");
+            }
+            assert!(!named.contains(GUARD));
+        }
+        let all = kinds.map(|(shape, _)| shape).join(", ");
+        let named = runtime(&codecs(&format!("[{all}]")), program);
+        for (_, arm) in kinds {
+            assert_eq!(named.matches(arm).count(), 2, "{arm}");
+        }
+        // Only a field of a record has a default from a trait.
+        for (default, kept) in [("{lit:1}", false), ("{trait:\"D\"}", true)] {
+            let record = format!("{{k:\"record\",jsonDefault:[[\"a\",{default}]]}}");
+            let named = runtime(&codecs(&record), program);
+            assert_eq!(named.contains("if (fallback.trait !== "), kept, "{default}");
+        }
+        // A table that nothing reads counts for nothing.
+        let table = "function codecNamedShape(name) { return {k:\"map\"}; }\n";
+        let guarded =
+            "function f(x) {\n  // @with ~{k:\"map\"\n  if (x) return 1;\n  return 2;\n}\n";
+        let library = format!("{table}{guarded}");
+        let short = "function f(x) {\n  return 2;\n}\n";
+        assert_eq!(runtime(&library, "f(1)"), short);
+        let long = "function f(x) {\n  if (x) return 1;\n  return 2;\n}\n";
+        assert_eq!(
+            runtime(&library, "f(codecNamedShape(1))"),
+            format!("{table}{long}")
+        );
+    }
+
+    /// A checkout on Windows can end the lines of the runtime with `\r\n`.
+    #[test]
+    fn a_carriage_return_changes_nothing() {
+        let library = MODULES.concat() + &codecs("{k:\"record\",f:{k:\"map\"}}");
+        let library = library.replace("\r\n", "\n");
+        let windows = library.replace('\n', "\r\n");
+        let mut sizes = vec![];
+        for program in [
+            "",
+            "iadd(1n, 2n);",
+            "fromJS([\"map\"], toJS([\"array\"], method(x, \"push\", [])));",
+            "show(binary(a, '+', b)); integerMethod(x, \"abs\");",
+            "dataCodec($ctx, codecNamed(w), \"Json.decode\", [x], 0);",
+            "calendarOp(\"x\"); regexOp(\"x\"); digestOp(\"x\"); sparseOp(\"x\"); scienceOp(\"x\");",
+        ] {
+            let found = runtime(&windows, program);
+            assert!(!found.replace("\r\n", "").contains(['\r', '\n']));
+            let found = found.replace('\r', "");
+            assert!(found == runtime(&library, program), "{program}");
+            // Every bracket is closed, so no end of a `switch` is missing.
+            let mut depth = 0;
+            for token in code(&found) {
+                depth += nesting(token);
+                assert!(depth >= 0, "{program}");
+            }
+            assert_eq!(depth, 0, "{program}");
+            sizes.push(found.len());
+        }
+        assert!(sizes.iter().skip(1).all(|n| *n > sizes[0]), "{sizes:?}");
     }
 
     #[test]

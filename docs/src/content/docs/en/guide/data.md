@@ -115,7 +115,8 @@ impl Command {
 
 fn main() effects { Console } {
   let c = get("/items").with_key("a").with_done(fn(n: Int) { n + 1 })
-  println((c.url, c.key, c.on_done(3)))
+  let done = c.on_done
+  println((c.url, c.key, done(3)))
 }
 ```
 

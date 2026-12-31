@@ -68,7 +68,7 @@ fn comment_block(text: &str) -> usize {
         }
         end += line.len();
     }
-    text[..end].trim_end_matches('\n').len()
+    text[..end].trim_end_matches(['\r', '\n']).len()
 }
 
 /// What the text so far ends with, if its last character does not tell.
@@ -281,6 +281,27 @@ mod tests {
             compact("export function run() {\n  return 42; // Copyright 2026\n}"),
             "export function run(){return 42;// Copyright 2026\n}"
         );
+    }
+
+    /// A checkout on Windows can end the lines of the runtime with `\r\n`.
+    #[test]
+    fn a_carriage_return_changes_nothing() {
+        let runtime = js_runtime().replace("\r\n", "\n");
+        for text in [
+            runtime.as_str(),
+            "a; // b\n// Copyright (c) B\n// More.\nc\n(d)\n//# sourceMappingURL=e\n",
+            "return // Copyright\nx",
+            "/* a\n b */ f(`c\n  d`,\n\n  e);\n",
+        ] {
+            let windows = text.replace('\n', "\r\n");
+            for minify in [compact, lines] {
+                assert_eq!(minify(&windows).replace('\r', ""), minify(text));
+            }
+            // Outside of literals and between the lines of a notice, none stays.
+            assert!(!compact(&windows).contains("\r\n\r\n"));
+        }
+        assert_eq!(compact("a; // b\r\nc\r\nd\r\n"), "a;c\nd\n");
+        assert_eq!(compact("a // Copyright\r\nb"), "a// Copyright\nb");
     }
 
     #[test]
