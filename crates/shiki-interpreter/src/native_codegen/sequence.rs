@@ -5,6 +5,8 @@ use super::{IrTy, abi, ir};
 use ir::Program;
 use ir::core::Function;
 
+mod checked_array;
+
 /// Trim the C runtime for a single AOT object. Use the same signature
 /// checks as code generation, allowing either option layout. A shared
 /// runtime (including the JIT) still builds every kernel by default.
@@ -30,6 +32,7 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("FFT_AXES", 0x1122..=0x1124),
         ("DISTINCT", 0x1129..=0x112b),
         ("HEAP", 0x112c..=0x112f),
+        ("CHECKED_ARRAY", 0x1130..=0x1130),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -47,6 +50,9 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
 /// The private operation of `shiki_rt_simd`, mirrored in `sequence.c`.
 pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> Option<u32> {
     let s = &f.signature;
+    if option_repr && s.item.name == "std.octets::checked_array" && checked_array::matches(p, f) {
+        return Some(0x1130);
+    }
     if option_repr && let Some(op) = fft_kernel(p, f) {
         return Some(0x1100 + op);
     }

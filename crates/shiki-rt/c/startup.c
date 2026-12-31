@@ -261,6 +261,15 @@ static void emit_failure(void) {
     free(pending.message);
 }
 
+#if defined(SHIKI_TASKS) && !defined(SHIKI_NO_CHECKED_ARRAY)
+// Task-enabled binaries never publish a fast entry limit. Leave pending
+// requests for the portable loop to consume at its original call site.
+static int seq_can_pack(const Context *ctx) {
+    return ctx->depth < DEPTH && !ctx->cancel && !timeout_ms &&
+           (!task_cancel || !requested(task_cancel));
+}
+#endif
+
 static U poll_call(Context *, U);
 
 U shiki_rt_enter(Context *ctx, U id) {

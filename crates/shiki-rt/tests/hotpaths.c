@@ -865,6 +865,62 @@ static void dedicated_projections(Context *ctx, Frame *f) {
   memset(r, 0, 4 * sizeof(Slot));
 }
 
+// #1185: a checked view retains its owner, not the beginning of the
+// allocation. An invalid Int never publishes a partially narrowed result.
+static void checked_array(Frame *f) {
+  Context ctx = {.depth = 1, .limit = DEPTH};
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + sizeof(U));
+  assert(s);
+  s->dst = 1;
+  s->n = 1;
+  Slot owner = bytes(f, "x\0\xffy", 4);
+  r[0] = borrow_slot(owner);
+  r[0].kind = BYTE_ARRAY;
+  r[0].ptr = (const char *)owner.ptr + 1;
+  r[0].u.len = 2;
+  size_t copied = f->counts->copy_bytes;
+  assert(!shiki_rt_simd(&ctx, f, s, 0x1130));
+  assert(r[1].kind == NICHE_OK && r[1].inner == RECORD && depth(r[1]) == 2);
+  Slot raw = project(project(r[1], 0), 0);
+  assert(raw.kind == OCTETS && raw.owner == owner.owner && raw.ptr == r[0].ptr);
+  assert(raw.u.len == 2 && !unique(owner.owner) && f->counts->copy_bytes == copied);
+  release(f, &r[1]);
+  assert(unique(owner.owner));
+  ctx.depth = DEPTH;
+  assert(shiki_rt_simd(&ctx, f, s, 0x1130) == SIMD_FALLBACK);
+  ctx.depth = 1;
+  ctx.limit = 0;
+  assert(shiki_rt_simd(&ctx, f, s, 0x1130) == SIMD_FALLBACK);
+  ctx.limit = DEPTH;
+  release(f, &owner);
+
+  r[0] = (Slot){.kind = ARRAY, .u.len = 1}; // Unpacked storage.
+  assert(shiki_rt_simd(&ctx, f, s, 0x1130) == SIMD_FALLBACK);
+  Header *h = allocate(f, 1027, 8);
+  assert(h);
+  h->desc->storage = int_lanes;
+  int64_t *words = (int64_t *)h->fields;
+  words[0] = -1;
+  words[1025] = 255;
+  words[1026] = 256;
+  r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = words + 1, .u.len = 1025};
+  assert(!shiki_rt_simd(&ctx, f, s, 0x1130));
+  raw = project(project(r[1], 0), 0);
+  assert(raw.kind == OCTETS && raw.u.len == 1025 && raw.owner != h);
+  assert(!((const unsigned char *)raw.ptr)[0] && ((const unsigned char *)raw.ptr)[1024] == 255);
+  assert(f->counts->copy_bytes == copied + 1025);
+  release(f, &r[1]);
+  int64_t invalid[] = {-1, 256, INT64_MIN, INT64_MAX};
+  for (size_t i = 0; i < 4; ++i) {
+    words[1025] = invalid[i];
+    assert(shiki_rt_simd(&ctx, f, s, 0x1130) == SIMD_FALLBACK);
+    assert(!r[1].owner && unique(h) && words[1025] == invalid[i]);
+  }
+  release(f, &r[0]);
+  free(s);
+}
+
 static void packed_simd(Context *ctx, Frame *f) {
   Slot *r = f->slots;
   Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
@@ -1954,6 +2010,7 @@ int main(void) {
 #endif
   text_views(&ctx, root);
   dedicated_projections(&ctx, root);
+  checked_array(root);
   packed_simd(&ctx, root);
   columnar_views(root);
   effects(&ctx, root);

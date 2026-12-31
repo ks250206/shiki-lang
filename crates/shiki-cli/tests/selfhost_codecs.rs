@@ -1840,6 +1840,102 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn checked_array_base64_views_and_limits() {
+    use shiki_interpreter::{ir, native_codegen};
+    if !cfg!(shiki_providers) && !has_providers_archive() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = resolve_stage2(dir);
+    verify_source_parity(
+        dir,
+        stage.as_deref(),
+        "packing",
+        r#"
+import std.bytes
+
+fn show(xs: Array[Int]) effects { Console } {
+  println((Bytes.from_array(xs), bytes.base64(xs), bytes.base64url(xs)))
+}
+
+fn main() effects { Console } {
+  show([])
+  let whole = [Int.MIN, 0, 255, 251, 254, Int.MAX]
+  let ints = whole.slice(1, 5).unwrap()
+  show(ints)
+  let owner = Bytes.from_array([42, 0, 255, 251, 254, 17]).unwrap()
+  let view = owner.to_array().slice(1, 5).unwrap()
+  show(view)
+  show(view.slice(1, 1).unwrap())
+  let shared = Bytes.from_array(view).unwrap()
+  let changed = view.set(1, 9)
+  assert shared.to_array() == ints && changed == [0, 9, 251, 254]
+  assert owner.to_array() == [42, 0, 255, 251, 254, 17]
+  assert whole == [Int.MIN, 0, 255, 251, 254, Int.MAX]
+  for bad in [-1, 256, Int.MIN, Int.MAX] { show([0, 255, bad]) }
+  // The limit belongs to the codecs. It precedes even a bad first byte.
+  let packed = Bytes.filled(16777217, 42).unwrap().to_array()
+  assert Bytes.from_array(packed).unwrap().len() == 16777217
+  assert bytes.base64(packed) == Err("byte limit exceeded")
+  assert bytes.base64url(packed) == Err("byte limit exceeded")
+  let too_long = Array.filled(16777216, -1).push(0)
+  assert bytes.base64(too_long) == Err("byte limit exceeded")
+  assert bytes.base64url(too_long) == Err("byte limit exceeded")
+}
+"#,
+    );
+
+    // Exercise selection on the real provider's Core. A matching name and
+    // signature alone must never authorize skipping the validation loop.
+    let mut cmd = Command::new(RUST);
+    cmd.current_dir(dir)
+        .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_FRONTEND");
+    if let Some(stage) = stage {
+        cmd.env("SHIKI_STAGE2_BIN", stage);
+    }
+    let out = success(
+        cmd.args([
+            "build",
+            "packing.shiki",
+            "--target",
+            "native",
+            "--emit",
+            "core-json",
+        ])
+        .output()
+        .unwrap(),
+    );
+    let mut request: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut core: ir::Program<ir::core::Function> =
+        serde_json::from_value(request["core"].take()).unwrap();
+    let selected = |p: &ir::Program<ir::core::Function>| {
+        ir::verify(p).unwrap();
+        !native_codegen::sequence_defines(p).contains("SHIKI_NO_CHECKED_ARRAY")
+    };
+    assert!(selected(&core));
+    ir::opt::verify_aot(&mut core, &ir::opt::OptConfig::default()).unwrap();
+    assert!(selected(&core));
+    let valid = core
+        .functions
+        .iter()
+        .position(|f| f.signature.item.name == "std.octets::valid")
+        .unwrap();
+    let checked = core
+        .functions
+        .iter()
+        .position(|f| f.signature.item.name == "std.octets::checked_array")
+        .unwrap();
+    use ir::{Literal::Int, core::Op};
+    core.functions[valid].blocks[1].instructions[0].op = Op::Literal(Int(254));
+    assert!(!selected(&core));
+    core.functions[valid].blocks[1].instructions[0].op = Op::Literal(Int(255));
+    core.functions[checked].blocks[5].instructions[0].op = Op::Text("different error".into());
+    assert!(!selected(&core));
+}
+
+#[test]
 fn float_bytes_round_once_and_preserve_signed_zero() {
     let dir = tempfile::tempdir().unwrap();
     let stage = resolve_stage2(dir.path());

@@ -10,7 +10,8 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_FFT_AXES, SEQ_FFT_REAL, SEQ_REAL_PARTS,
        SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE,
        SEQ_UNIQUE, SEQ_UNIQUE_KEYED, SEQ_PERMUTATION,
-       SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED };
+       SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED,
+       SEQ_CHECKED_ARRAY };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -1681,9 +1682,71 @@ done:
 }
 #endif
 
+#ifndef SHIKI_NO_CHECKED_ARRAY
+#ifdef SHIKI_TASKS
+static int seq_can_pack(const Context *ctx);
+#else
+static int seq_can_pack(const Context *ctx) {
+  return ctx->depth < ctx->limit;
+}
+#endif
+
+// The public codecs check their own 16 MiB limit before this conversion.
+// Preserve the loop (including valid's call frame) whenever it can trap
+// or observe cancellation. No partial buffer escapes on a late bad byte.
+static U seq_checked_array(Context *ctx, Frame *f, const Site *s, Slot a) {
+  size_t n = a.u.len;
+  if (s->n != 1 || f->chunk->tape || n > INT32_MAX ||
+      (n && !seq_can_pack(ctx))) return SIMD_FALLBACK;
+  Slot raw;
+  if (a.kind == BYTE_ARRAY) {
+    raw = retain(f, a);
+    raw.kind = OCTETS;
+  } else {
+    if (a.kind != ARRAY || (n && storage(a.owner) != int_lanes)) return SIMD_FALLBACK;
+    Header *h = allocate_lanes(f, n, 1);
+    if (!h) return SIMD_FALLBACK;
+    raw = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = n};
+    const int64_t *src = a.ptr;
+    unsigned char *dst = (unsigned char *)h->fields;
+    for (size_t i = 0; i < n;) {
+      size_t end = n - i > 1024 ? i + 1024 : n;
+      for (; i < end; ++i) {
+        uint64_t x = (uint64_t)src[i];
+        if (x > 255) {
+          release(f, &raw);
+          return SIMD_FALLBACK;
+        }
+        dst[i] = (unsigned char)x;
+      }
+      if (i < n && !seq_can_pack(ctx)) {
+        release(f, &raw);
+        return SIMD_FALLBACK;
+      }
+    }
+    record_copy(f->counts, n);
+  }
+  Header *bytes = allocate_fixed(f, 1);
+  if (!bytes) {
+    release(f, &raw);
+    return SIMD_FALLBACK;
+  }
+  bytes->desc->name = "Bytes\0" "0\0raw";
+  bytes->fields[0] = raw;
+  bytes->len = 1;
+  bytes->depth = depth(raw) + 1;
+  f->slots[s->dst] = (Slot){.kind = NICHE_OK, .inner = RECORD, .owner = bytes,
+                            .ptr = bytes->fields, .u.len = 1};
+  return 0;
+}
+#endif
+
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   if (!s->n) return SIMD_FALLBACK;
   Slot a = f->slots[s->ids[0]];
+#ifndef SHIKI_NO_CHECKED_ARRAY
+  if (op == SEQ_CHECKED_ARRAY) return seq_checked_array(ctx, f, s, a);
+#endif
   size_t n;
   int ok = 0;
 #ifndef SHIKI_NO_CRC32
