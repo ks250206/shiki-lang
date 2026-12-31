@@ -104,7 +104,7 @@ static U user_c_result(Context *ctx, Frame *f, const Site *s, Slot payload,
     payload.word = error != NULL;
   } else {
     payload = (Slot){.kind = INLINE, .inner = payload.kind, .ptr = "Ok",
-                     .u.payload = payload.word};
+                     .u.len = (size_t)payload.word};
   }
   f->slots[s->dst] = payload;
   return 0;
