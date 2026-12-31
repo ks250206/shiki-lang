@@ -1828,3 +1828,40 @@ fn counted_loops_read_virtual_array_fields() {
     assert_eq!(seen.error.unwrap().code, "SHK-R007");
     assert!(seen.output.is_empty());
 }
+
+#[test]
+fn compact_row_store_after_virtual_parent_projection() {
+    // The last projection can donate a two-field reuse token to the
+    // following row constructor. A flattened return has no box to donate.
+    let src = r#"
+struct Batch { rows: Array[Pair], offset: Int }
+struct Pair { x: Int, y: Int }
+fn make(n: Int, rows: Array[Pair]) -> Batch {
+  if n == 0 { return Batch { rows: rows, offset: 7 } }
+  make(n - 1, rows)
+}
+fn main() effects { Console } {
+  let batch = make(2, [Pair { x: 2, y: 3 }])
+  let mut rows = batch.rows
+  let x = batch.offset
+  rows[0] = Pair { x: x, y: 9 }
+  println((rows[0].x, rows[0].y))
+}
+"#;
+    for disable in ["none", "heap-calls", "reuse", "slot-compression"] {
+        let seen = run(&raw_with(src, BOTH, disable));
+        let boxed = disable == "heap-calls";
+        assert_eq!(
+            seen.counts.reuse_candidate_count,
+            if boxed { 1 } else { 0 },
+            "{disable}"
+        );
+        assert_eq!(
+            seen.counts.reuse_abandoned_count,
+            if boxed { 1 } else { 0 },
+            "{disable}"
+        );
+        assert!(seen.error.is_none(), "{disable}: {:?}", seen.error);
+        assert_eq!(seen.output, "(7, 9)\n");
+    }
+}

@@ -228,7 +228,9 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Some(x) = view {
             self.forget(x);
         }
-        if let Some(t) = token {
+        // A virtual parent never donates record storage. Its last projection
+        // already handled the view owner, if any, in field_op.
+        if let Some(t) = token.filter(|v| !self.fields.contains_key(v)) {
             self.transfer(&[], &[], 0, &[t], &[], &[])?;
         }
         let b = &mut self.body.b;

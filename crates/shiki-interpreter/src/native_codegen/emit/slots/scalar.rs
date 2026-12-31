@@ -1337,13 +1337,16 @@ impl<M: Module> Slots<'_, '_, M> {
                 b.ins().load(I64, MemFlagsData::new(), addr, 0)
             })
             .collect();
-        self.fields.insert(id, words);
+        self.tuple_cache.insert(id, words);
     }
 
     pub(super) fn tuple_equal(&mut self, args: &[ValueId]) -> Value {
         let b = &mut self.body.b;
         let mut equal = b.ins().iconst(I8, 1);
-        for (&x, &y) in self.fields[&args[0]].iter().zip(&self.fields[&args[1]]) {
+        for (&x, &y) in self.tuple_cache[&args[0]]
+            .iter()
+            .zip(&self.tuple_cache[&args[1]])
+        {
             let same = b.ins().icmp(IntCC::Equal, x, y);
             equal = b.ins().band(equal, same);
         }

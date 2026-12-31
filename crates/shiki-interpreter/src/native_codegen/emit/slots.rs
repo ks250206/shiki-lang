@@ -299,6 +299,8 @@ struct Slots<'a, 'b, M> {
     cursors: BTreeMap<ValueId, cranelift_frontend::Variable>,
     /// Text literals. Their owner is static, so no copy of one is counted.
     literals: BTreeSet<ValueId>,
+    /// Immediate words of indexed tuples used only by equality.
+    tuple_cache: BTreeMap<ValueId, Vec<Value>>,
     fields: fields::Variables,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
@@ -2668,6 +2670,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             h.pins.extend(&payloads.unused);
             h
         }),
+        tuple_cache: BTreeMap::new(),
         fields: if tracking {
             BTreeMap::new()
         } else {
@@ -2976,6 +2979,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         let bp = &plan.blocks[bi];
+        s.tuple_cache.clear();
         // Each failure edge sees exactly the owners acquired so far. Reset
         // block-local owner lanes on re-entry, including loop iterations.
         if let Some(layout) = layout {
