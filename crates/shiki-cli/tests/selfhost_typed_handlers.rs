@@ -306,6 +306,20 @@ fn main() effects { Console } {
             expected,
             "{name} native"
         );
+        // The Core JS backend has no provider for the pattern packets.
+        if name == "http router" {
+            continue;
+        }
+        let js = command(dir.path(), false)
+            .args(["run", "--target", "js", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(
+            js.status.success(),
+            "{name} js: {}",
+            String::from_utf8_lossy(&js.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&js.stdout), expected, "{name} js");
     }
 }
 
@@ -778,7 +792,7 @@ fn stored_suspension_and_backend_limits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("main.shiki");
     fs::write(&path, BODY).unwrap();
-    for (target, output) in [("wasm", "a.wasm"), ("js", "a.js"), ("wasm-gc", "gc.wasm")] {
+    for (target, output) in [("wasm", "a.wasm"), ("wasm-gc", "gc.wasm")] {
         let out = command(dir.path(), false)
             .args(["build", "--target", target, "main.shiki", "-o", output])
             .output()
@@ -1181,8 +1195,7 @@ fn show(fault: Fault) -> String {
   match fault { Bad(s) => "bad " + s, Pair(n, s) => n.to_string() + s, Other => "other" }
 }
 fn apply(f: fn(Int, String) -> Fault) -> Fault { f(3, "x") }
-fn local() -> String {
-  let Bad = fn(s: String) -> Fault { Pair(0, s) }
+fn local(Bad: fn(String) -> Fault) -> String {
   let made: Result[Int, Fault] = Err("local").map_err(Bad)
   match made { Err(f) => show(f), Ok(_) => "ok" }
 }
@@ -1198,7 +1211,7 @@ fn main() effects { Console } {
   let failed: Result[Int, Failure] = Err("file").map_err(Missing)
   println(match failed { Err(f) => errors.text(f), Ok(_) => "ok" })
   println([1, 2].iter().map(Some).collect())
-  println(local())
+  println(local(fn(s: String) -> Fault { Pair(0, s) }))
 }
 "#,
     )

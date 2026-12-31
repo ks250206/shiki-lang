@@ -552,6 +552,12 @@ fn linear_systems_match() {
         ),
         ("1.0e-300, 2.0e-300, 3.0e-300, -1.0e-300", "1.0e300, 2.0"),
         ("1.0e200, 1.0, 1.0, 1.0e-200", "1.0, 1.0"),
+        // A column has the unit of its unknown.
+        ("1.0e10, 0.0, 0.0, 1.0e-10", "1.0e10, 1.0e-10"),
+        ("1.0e308, 0.0, 0.0, 1.0e-308", "1.0e308, 1.0e-308"),
+        ("1.0e308, 0.0, 0.0, 1.0e-310", "1.0e308, 1.0e-310"),
+        ("1.0e200, 2.0e-200, 2.0e200, 4.0e-200", "5.0, 6.0"),
+        ("1.0, 0.0, 2.0, 0.0", "5.0, 6.0"),
     ] {
         for op in ["solve", "least_squares"] {
             case(
@@ -563,7 +569,7 @@ fn linear_systems_match() {
     }
     body += "}\n";
     let (out, _) = parity(&format!("{BITS}{body}"), 0);
-    assert_eq!(out.lines().count(), 80);
+    assert_eq!(out.lines().count(), 90);
     assert!(out.contains("rank-deficient linear system"));
     assert!(out.contains("non-finite linear system or solution"));
 }

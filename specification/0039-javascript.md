@@ -6,8 +6,10 @@ The native CLI lowers the linked, checked Shiki program to an ES module. The [lo
 
 - `shiki run FILE --target js` invokes a temporary module with Node and translates traps back to Shiki diagnostics with the original file ID and UTF-8 byte offsets. It requires a zero-argument `main`. The CLI runner writes synchronously to stdout so a failed write retains the calling span. If `fn main() -> Result[Unit, String]` or `async fn main() -> Result[Unit, String]` returns `Err`, command execution fails with `SHK-R011`. Calling the imported function still yields the tagged result.
 - `shiki build FILE --target js -o FILE.js` emits ESM and a v3 `FILE.js.map`. A `.mjs` suffix is also accepted. The entry file's `pub fn` declarations and `main` are named exports. Linked module members are internal. Importing the module has no application side effects. Direct execution uses `import.meta.main` (Node 24.2+).
-- `shiki build FILE --target js --bindings typescript -o DIR` writes `index.js`, `index.js.map`, `index.d.ts` and `package.json`. This library supports a program without `main`. Writes require an empty, new or previously generated directory. The manifest uses a private, local version `0.0.0`, the `esm-v1` marker and an ESM-only exports map. Publishing is separate. TypeScript 5.6+ supports quoted export aliases, including JS keywords.
+- `shiki build FILE --target js --bindings typescript -o DIR` writes `index.js`, `index.js.map`, `index.d.ts` and `package.json`. This library supports a program without `main`. Writes require an empty, new or previously generated directory. The manifest uses a private, local version `0.0.0`, the `esm-v1` marker and an ESM-only exports map. `index.js` holds only the runtime declarations that the exported program can reach, and only the conversion arms of its boundary types (issue #1139). Publishing is separate. TypeScript 5.6+ supports quoted export aliases, including JS keywords.
 - The source map records a UTF-16 source column for each lowered line and includes all original source texts. Treat the map as source code when distributing a package. The build's `--format=json` digest identifies the ES module alone.
+
+[ADR 0483](0483-javascript-reachable-runtime-and-opaque-handles.md) applies to every output, `-o FILE.js` included. A module holds only the runtime declarations that its program reaches. `--minify` leaves out comments and unneeded whitespace. `std.js.Opaque[T]` crosses the boundary as a handle instead of a converted value.
 
 ## Semantics
 
@@ -59,6 +61,10 @@ The [file_limit](0015-file-access.md) default is 4 MiB. File byte arrays are als
 
 ## Scope and checks
 
-Supported internals include scalar operations, records, variants, pattern matching, closures, arrays, maps, sets, ranges and selected iterator and text methods. Effects include `Console`, `Async`, `Clock` for sleep, and the listed file and network operations. Unsupported features fail at build time with `SHK-B001`, including complex numbers, automatic differentiation, unlisted host tasks, generic exports, nonportable public types and an exported `then` (which would interfere with dynamic import). Module and package I/O or runner failures use `SHK-B002`.
+Supported internals include scalar operations, records, variants, pattern matching, closures, arrays, maps, sets, ranges and selected iterator and text methods. Effects include `Console`, `Async`, `Clock` for sleep, and the listed file and network operations. Unsupported features fail at build time with `SHK-B001`, including complex numbers, automatic differentiation, unlisted host tasks, nonportable public types and an exported `then` (which would interfere with dynamic import). Module and package I/O or runner failures use `SHK-B002`.
+
+JavaScript cannot choose the type or effect arguments of a generic `pub fn`, so the module leaves it out and the build warns with `SHK-B009`. Calls inside the module still reach it. If no concrete `pub fn` and no `main` remain, the build fails with `SHK-B001`, because the module would be empty.
+
+A TypeScript type keeps its short Shiki name unless another bound type, or its generated `Input` type, has the same name. Then each of them outside the entry module takes its module path: `x.Model` becomes `x_Model` and `a.b.Model` becomes `a_b_Model`. If a name still collides, the separator is `$` (`a$b$Model`), which no Shiki name contains.
 
 [Integration tests](../crates/shiki-cli/tests/javascript.rs) compare interpreter output and diagnostics, decode linked Unicode source maps with Node, exercise callbacks and promised arguments and run a strict TypeScript consumer after offline installation from an npm tarball. With Node 24.2+, npm and `tsc` on PATH, run `cargo test --locked --test javascript -- --include-ignored`.

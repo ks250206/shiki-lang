@@ -90,6 +90,7 @@ function debugFloat(x) {
 function prepared(shape) {
   if (typeof shape === "string" || shape.ready) return shape;
   shape.ready = true;
+  // @with ~{k:"record" ~{k:"variants"
   if (shape.k === "record") {
     shape.shapes = new Map(shape.fields);
     shape.names = shape.fields.map(([name]) => name);
@@ -151,6 +152,7 @@ function fallbackValue(vm, fallback) {
   if (fallback.empty) return array([], vm.span);
   if (fallback.none) return variant("None", [], vm.span);
   if (fallback.some) return variant("Some", [fallbackValue(vm, fallback.some)], vm.span);
+  // @with ~{trait:
   if (fallback.trait !== undefined) return staticCall(vm.ctx, vm.span, fallback.trait, "@default");
   return share(fallback.fn(vm.ctx));
 }
@@ -248,6 +250,7 @@ function writeJson(vm, shape, value, w, declared) {
     case "Bool": case "Int": case "Float": return scalarJson(value, w);
   }
   switch (shape.k) {
+    // @with ~{k:"quantity"
     case "quantity": {
       const si = value.value;
       if (!Number.isFinite(si)) dataError("expected finite quantity value");
@@ -266,6 +269,7 @@ function writeJson(vm, shape, value, w, declared) {
       }
       return w.push("}");
     }
+    // @with ~{k:"custom"
     case "custom": {
       const out = shape.encode(vm.ctx, share(value));
       return writeJson(vm, shape.t, customResult(out, shape.encodeResult, "custom serialize failed"), w, declared);
@@ -280,6 +284,7 @@ function writeJson(vm, shape, value, w, declared) {
         writeJson(vm, shape.t, item, w, declared);
       });
       return w.push("]");
+    // @with ~{k:"map"
     case "map":
       w.push("{");
       [...value.keys()].sort(codeOrder).forEach((key, i) => {
@@ -289,7 +294,9 @@ function writeJson(vm, shape, value, w, declared) {
         writeJson(vm, shape.t, value.get(key), w, declared);
       });
       return w.push("}");
+    // @with ~{k:"tuple"
     case "tuple": return writeFields(vm, shape.ts, value.fields, w, declared);
+    // @with ~{k:"enumSet"
     case "enumSet": {
       w.push("[");
       let first = true;
@@ -301,6 +308,7 @@ function writeJson(vm, shape, value, w, declared) {
       });
       return w.push("]");
     }
+    // @with ~{k:"enumMap"
     case "enumMap":
       w.push("{");
       shape.keys.forEach((key, i) => {
@@ -310,6 +318,7 @@ function writeJson(vm, shape, value, w, declared) {
         writeJson(vm, shape.t, value.values[i], w, declared);
       });
       return w.push("}");
+    // @with ~{k:"record"
     case "record": {
       const values = value.fields;
       if (shape.simple) {
@@ -333,6 +342,7 @@ function writeJson(vm, shape, value, w, declared) {
       recordEntries(vm, shape, values, declared, new Set(), entries, total);
       return writeEntries(entries, w, declared);
     }
+    // @with ~{k:"variants"
     case "variants": {
       const tag = value.tag, values = value.fields, key = shape.tagKeys.get(tag), fields = shape.tagShapes.get(tag);
       const tagging = shape.tagging;
@@ -549,6 +559,7 @@ class JsonReader {
       }
     }
   }
+  // @with ~{k:"record" ~{k:"variants"
   scanObject() {
     this.expect("{");
     this.space();
@@ -582,6 +593,7 @@ class JsonReader {
     if (sub.at < sub.end) dataError("trailing data");
     return value;
   }
+  // @with ~{k:"tuple" ~{k:"variants"
   fields(vm, shapes) {
     this.expect("[");
     const values = [];
@@ -604,6 +616,7 @@ class JsonReader {
       throw e;
     }
   }
+  // @with ~{k:"record"
   missing(vm, shape, values) {
     for (const [field, fieldShape] of shape.fields) {
       if (field in values) continue;
@@ -616,6 +629,7 @@ class JsonReader {
       values[field] = value;
     }
   }
+  // @with ~{k:"record"
   recordEntries(vm, shape, entries, lenient) {
     const values = Object.create(null), buckets = new Map(), owners = new Map();
     let flatMap, catchall;
@@ -680,7 +694,9 @@ class JsonReader {
       }
     }
     switch (shape.k) {
+      // @with ~{k:"quantity"
       case "quantity": return this.quantity(shape);
+      // @with ~{k:"custom"
       case "custom": {
         const wire = this.json(vm, shape.t);
         return customResult(shape.decode(vm.ctx, wire), shape.decodeResult, "custom deserialize failed");
@@ -703,6 +719,7 @@ class JsonReader {
         }
         return array(values, vm.span);
       }
+      // @with ~{k:"map"
       case "map": {
         this.expect("{");
         this.space();
@@ -721,7 +738,9 @@ class JsonReader {
         }
         return codecMap(entries, vm.span);
       }
+      // @with ~{k:"tuple"
       case "tuple": return variant("@tuple", this.fields(vm, shape.ts), vm.span);
+      // @with ~{k:"record"
       case "record": {
         if (shape.flatten.length) return this.recordEntries(vm, shape, this.scanObject(), this.lenient);
         this.expect("{");
@@ -750,6 +769,7 @@ class JsonReader {
         this.missing(vm, shape, values);
         return codecRecord(shape, values, vm.span);
       }
+      // @with ~{k:"enumSet"
       case "enumSet": {
         this.expect("[");
         this.space();
@@ -768,6 +788,7 @@ class JsonReader {
         }
         return enumSet(shape.name, shape.variants, bits, vm.span);
       }
+      // @with ~{k:"enumMap"
       case "enumMap": {
         this.expect("{");
         this.space();
@@ -794,9 +815,11 @@ class JsonReader {
         slots.forEach((slot, i) => { if (slot === undefined) dataError("missing variant " + shape.keys[i]); });
         return enumMap(shape.name, shape.variants, slots, vm.span);
       }
+      // @with ~{k:"variants"
       case "variants": return this.variants(vm, shape);
     }
   }
+  // @with ~{k:"quantity"
   quantity(shape) {
     const finite = token => {
       const n = Number(token);
@@ -833,6 +856,7 @@ class JsonReader {
     if (c === '"') return quantityText(shape, this.quoted(), ".");
     return dataError('expected quantity object {"value", "unit"} or string');
   }
+  // @with ~{k:"variants"
   variants(vm, shape) {
     const tagging = shape.tagging, unit = (tag, fields) => fields.length ? undefined : variant(tag, [], vm.span);
     if (tagging === "external") {
@@ -980,9 +1004,8 @@ function dataCodec(ctx, shape, op, args, span) {
   try {
     let value;
     switch (op) {
-      case "Json.encode":
-      case "Json.encode_declared":
-      case "Json.encode_pretty": {
+      // @with ~"Json.encode
+      case "Json.encode": case "Json.encode_declared": case "Json.encode_pretty": {
         const w = new JsonWriter();
         writeJson(vm, shape, args[0], w, op === "Json.encode_declared");
         value = w.text;
@@ -991,14 +1014,17 @@ function dataCodec(ctx, shape, op, args, span) {
         }
         break;
       }
-      case "Json.decode":
-      case "Json.decode_lenient": {
+      // @with ~"Json.decode
+      case "Json.decode": case "Json.decode_lenient": {
         const text = codecInput(args[0]);
         value = new JsonReader(text, 0, text.length, CODEC_MAX_VALUES, false, op === "Json.decode_lenient").document(vm, shape);
         break;
       }
-      default: value = op[0] === "C" ? csvCodec(vm, shape, op, args) : formatCodec(vm, shape, op, args);
     }
+    // @with ~"Csv.
+    if (op[0] === "C") value = csvCodec(vm, shape, op, args);
+    // @with ~"Toml. ~"Yaml.
+    if (op[0] === "T" || op[0] === "Y") value = formatCodec(vm, shape, op, args);
     return variant("Ok", [value], span);
   } catch (e) {
     if (e instanceof CodecData) return variant("Err", [e.message], span);

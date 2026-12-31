@@ -4,7 +4,7 @@ mod plan;
 mod reuse;
 mod simulate;
 mod verify;
-pub use moves::plan_moves;
+pub use moves::{Pin, pins, plan_moves};
 pub use plan::*;
 pub use reuse::{Token, plan_reuse};
 pub use simulate::*;
@@ -268,22 +268,49 @@ pub fn is_builtin_result_adt(adt: &Adt) -> bool {
         && variants[1].1[0].ty == IrTy::Param(TypeParamId(1))
 }
 
-fn inline_scalar(ty: &IrTy) -> Option<Option<Scalar>> {
-    match ty {
-        IrTy::Unit => Some(None),
-        IrTy::Bool => Some(Some(Scalar::U8)),
-        IrTy::Int => Some(Some(Scalar::I64)),
-        _ => None,
-    }
+/// Whether `program` is the output of `native_codegen::ad`, which appends its
+/// adapters to the functions of the source. Its tracked bodies keep the tape
+/// index of an F64 beside the word, where an inline payload has no room.
+fn differentiated(program: &Verified<'_>) -> bool {
+    let last = program.program().functions.last();
+    last.is_some_and(|f| {
+        let name = &f.signature.item.name;
+        name.starts_with("@ad.") || name.starts_with("@tensor.map.")
+    })
 }
 
+/// The payload lane of a scalar which an immediate `Option` or `Result` can
+/// hold. The tag of an all-unit enum is no such scalar: its Slot also needs the
+/// variant name, for which the inline Slot of ABI v4 has no field.
+fn inline_scalar(program: &Verified<'_>, ty: &IrTy) -> Option<Option<Scalar>> {
+    Some(match ty {
+        IrTy::Unit => None,
+        IrTy::Bool => Some(Scalar::U8),
+        IrTy::Int => Some(Scalar::I64),
+        IrTy::Char => Some(Scalar::U32),
+        IrTy::F64 if !differentiated(program) => Some(Scalar::F64),
+        IrTy::F32 if !differentiated(program) => Some(Scalar::F32),
+        _ => return None,
+    })
+}
+
+/// The lane that holds either payload. Different types share an integer lane
+/// of the greater width.
 fn wider_scalar(a: Option<Scalar>, b: Option<Scalar>) -> Option<Scalar> {
-    match (a, b) {
-        (Some(Scalar::I64), _) | (_, Some(Scalar::I64)) => Some(Scalar::I64),
-        (Some(Scalar::U8), _) | (_, Some(Scalar::U8)) => Some(Scalar::U8),
-        (None, None) => None,
-        _ => unreachable!(),
+    if a == b {
+        return a;
     }
+    let bytes = |s| match s {
+        None => 0,
+        Some(Scalar::U8) => 1,
+        Some(Scalar::U32 | Scalar::F32) => 4,
+        Some(_) => 8,
+    };
+    Some(match bytes(a).max(bytes(b)) {
+        1 => Scalar::U8,
+        4 => Scalar::U32,
+        _ => Scalar::I64,
+    })
 }
 
 pub fn is_non_null_heap_payload(program: &Verified<'_>, ty: &IrTy) -> bool {
@@ -335,10 +362,11 @@ pub enum Repr {
     /// Single-level Option whose non-Unit payload kind doubles as a tag.
     /// The owner can be null even for Some, e.g. a static String.
     NicheOption,
-    /// Unboxed immediate `Option[T]` for scalar `T` (`Unit`, `Bool`, `Int`).
+    /// Unboxed immediate `Option[T]` for scalar `T` (`Unit`, `Bool`, `Int`,
+    /// `Char`, `F64`, `F32`).
     InlineOption(Option<Scalar>),
     /// Unboxed immediate `Result[T, E]` when both `T` and `E` are immediate
-    /// scalars (`Unit`, `Bool`, `Int`).
+    /// scalars, as for `InlineOption`.
     InlineResult(Option<Scalar>),
     /// Inline-slot `Result[T, E]` mixing immediate scalars and/or non-null
     /// 1-pointer heap objects (e.g. `Result[Int, String]`): 0 outer `Result`
@@ -380,7 +408,7 @@ impl Repr {
             IrTy::Adt(id, args) => {
                 let adt = program.program().adts.get(id.0)?;
                 if option_repr && is_builtin_option_adt(adt) && args.len() == 1 {
-                    if let Some(s) = inline_scalar(&args[0]) {
+                    if let Some(s) = inline_scalar(program, &args[0]) {
                         return Some(Self::InlineOption(s));
                     }
                     if is_non_null_heap_payload(program, &args[0]) {
@@ -388,7 +416,10 @@ impl Repr {
                     }
                 }
                 if option_repr && is_builtin_result_adt(adt) && args.len() == 2 {
-                    match (inline_scalar(&args[0]), inline_scalar(&args[1])) {
+                    match (
+                        inline_scalar(program, &args[0]),
+                        inline_scalar(program, &args[1]),
+                    ) {
                         (Some(a), Some(b)) => {
                             return Some(Self::InlineResult(wider_scalar(a, b)));
                         }

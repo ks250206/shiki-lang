@@ -41,6 +41,9 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 
 - **`AnalysisResponse.docs`（`schemaVersion: 1` の後方互換追加フィールド）**:
   - `compiler/query.shiki` の `extract_docs_json` が、ファイル 0 の公開項目（`struct` / `affine struct` / `newtype` / `enum` / レコード列挙子 `variant` / `trait`（ジェネリックトレイト含む） / `type` 別名 / `pub effect`）、`///` ドキュメントコメント（`\r` / `\r\n` / `\n` および列 0 コメント対応）、非公開フィールドを `/* private fields */` で隠蔽した正確なシグネチャ、可視性、構造体 `invariants`、関数の `requires` / `ensures` / `decreases` 契約・効果行・推論型、および `pub import` の推移的再公開（`pub effect` を含む、`from` / `declaredIn`）を抽出する。定理については Stage 2 自体は `kernel_checked` を主張せず（`unchecked` / `assumed`）、`doc_stage2` がホスト証明カーネル（`shiki_interpreter::kernel::verify`）を実行して `SHK-K001` 検証および正確な `kernel_checked` / `assumed`・使用公理リストを確定する。
+- **CLI の JSON（`schemaVersion: 2`、v0.14.3、#1177）**:
+  - 版 1 は、モジュールが 2 つ以上あるときだけ `name` にモジュール名を付けた（`el` が `lib.el` になる）。モジュールを足すと既存の行が変わるので、版 2 は `functions`・`types`・`constants`・`reexports` の全行に `name`（モジュールの中での名前）、`module`、`qualifiedName`（`module.name`）を常に書く。
+  - 複数モジュールでの `name` の意味が変わるため版を上げる（ADR 0421 と同じ基準）。版 1 の複数モジュールの `name` は `qualifiedName` と同じ値である。`--workspace` の `members` とトップレベルの集計も同じ行を使う。`theorems` の行と Markdown の見出し、`compiler/query.shiki` の `analysis`（版 1）は変えない。
 - **CLI ルーティングと fail-closed**:
   - `frontend::primary() == "stage2"` のとき、単体ファイル・パッケージ・標準ライブラリ（`std.*`、プロバイダパッチ適用しつつ内部ヘルパをドキュメントに漏洩させない）・`--workspace` / `-p` のすべての `shiki doc` 経路を Stage 2 `doc_stage2` にルーティングし、`shiki_interpreter::check` を呼び出さない。また組み込み `Bytes` / `ByteBuf`（`std.octets`）および `BroadcastRecv`（`std.sync_events`）の隠しプレリュードを `gather_analysis_modules` で自動供給する。
   - Stage 0 のみビルドでは Phase 17 構文パッケージの `shiki doc` を `SHK-B002` で fail-closed とし、Edition 2026 パッケージの既存出力とテストを完全維持する。

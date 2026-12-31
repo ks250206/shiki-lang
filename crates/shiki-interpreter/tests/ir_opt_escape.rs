@@ -564,7 +564,6 @@ fn whole_values_and_unproven_depth_stay_materialized() {
         "fn f(x: Int) -> fn(Int) -> Int { let p = (x, x); fn(n: Int) { p.0 + n } }",
         "fn f(x: Int, q: (Int, Int)) -> Int { let p = if x > 0 { (x, 1) } else { q }; p.0 }",
         "struct P { a: Int } fn f(x: Int, q: P) -> Int { let p = if x > 0 { P { a: x } } else { q }; p.a }",
-        "struct P { a: Int } fn f(x: Int) -> P { let mut p = P { a: 0 }; for _ in 0..<x { p = P { a: p.a + 1 } }; p }",
         "enum L { Nil, Cons(L) } fn f(l: L) -> Int { let p = (42, l); p.0 }",
     ] {
         let before = aggregate_counts(src, OptConfig::none());
@@ -640,7 +639,6 @@ fn immutable_components_cross_calls_loops_and_swaps() {
         assert_eq!(aggregate_counts(src, only), (0, 0, 0), "{src}");
     }
     for src in [
-        "fn f(n: Int) -> (Int, Int) { let mut w = (n, 1); let mut i = 0; while i < n { w = (w.0 + i, i); i += 1 }; w }",
         "fn f(n: Int) -> Bool { let p = (n, n); let q = if n > 0 { p } else { (0, n) }; p == q }",
         "fn f(n: Int) -> Int effects { Console } { let p = (n, 1); if n > 0 { println(p) }; p.0 }",
     ] {
@@ -648,4 +646,348 @@ fn immutable_components_cross_calls_loops_and_swaps() {
         assert!(before.0 > 0);
         assert_eq!(aggregate_counts(src, only), before, "{src}");
     }
+    // Issue #1141: only the exit of the loop builds the whole value.
+    for src in [
+        "struct P { a: Int } fn f(x: Int) -> P { let mut p = P { a: 0 }; for _ in 0..<x { p = P { a: p.a + 1 } }; p }",
+        "fn f(n: Int) -> (Int, Int) { let mut w = (n, 1); let mut i = 0; while i < n { w = (w.0 + i, i); i += 1 }; w }",
+    ] {
+        assert_eq!(aggregate_counts(src, OptConfig::none()), (2, 1, 0));
+        assert_eq!(aggregate_counts(src, only), (1, 0, 0), "{src}");
+    }
+}
+
+/// Issue #1141: a scalar record carried by a loop is built once, where it
+/// leaves the loop. The evaluator, the VM and the JIT agree on every path.
+#[test]
+fn carried_records_are_built_after_the_loop() {
+    const TYPES: &str = "struct S { n: Int, sum: Int, hot: Bool }
+fn zero() -> S { S { n: 0, sum: 0, hot: false } }
+fn grow(s: S, x: Int) -> S { S { n: s.n + 1, sum: s.sum + x, hot: x > 2 } }
+fn code(s: S) -> Int { s.n * 1000 + s.sum + (if s.hot { 500 } else { 0 }) }
+";
+    // (functions, answer, allocations with the pass)
+    for (body, answer, most) in [
+        // Zero, one and many iterations.
+        (
+            "fn run(n: Int) -> S { let mut s = zero(); for i in 0..<n { s = grow(s, i) }; s }
+fn answer() -> Int { code(run(0)) + code(run(1)) * 7 + code(run(5)) * 11 }",
+            Some(7000 + 11 * 5510),
+            3,
+        ),
+        // Tuples, and a loop inside a loop.
+        (
+            "fn run(n: Int) -> (Int, Int) {
+  let mut t = (0, 1)
+  for i in 0..<n {
+    for j in 0..<i { t = (t.0 + j, t.1 + 1) }
+    t = (t.1, t.0)
+  }
+  t
+}
+fn answer() -> Int { let (a, b) = run(4); a * 100 + b }",
+            Some(506),
+            1,
+        ),
+        // Several exits, one of them out of the inner loop.
+        (
+            "fn run(n: Int, stop: Int) -> Result[S, Int] {
+  let mut s = zero()
+  let mut i = 0
+  while true {
+    if i == n { break }
+    if s.sum > stop { return Ok(s) }
+    if i == 9 { return Err(s.n) }
+    s = grow(s, i)
+    i += 1
+  }
+  if s.hot { Ok(grow(s, 1)) } else { Ok(s) }
+}
+fn read(r: Result[S, Int]) -> Int { match r { Ok(s) => code(s), Err(e) => -e } }
+fn answer() -> Int {
+  read(run(0, 5)) + read(run(4, 99)) * 3 + read(run(8, 5)) * 5 + read(run(20, 99)) * 7
+}",
+            Some(5007 * 3 + 4506 * 5 - 63),
+            12,
+        ),
+        // The record of one iteration escapes into an array.
+        (
+            "fn run(n: Int) -> Array[S] {
+  let mut s = zero()
+  let mut all: Array[S] = []
+  for i in 0..<n { let old = s; s = grow(s, i); all = all.push(old) }
+  all.push(s)
+}
+fn answer() -> Int { let a = run(3); code(a[0]) + code(a[1]) * 7 + code(a[3]) * 11 }",
+            Some(7000 + 3003 * 11),
+            usize::MAX,
+        ),
+        // An overflow in the loop is still the trap.
+        (
+            "fn run(n: Int) -> S {
+  let mut s = S { n: 0, sum: Int.MAX - 3, hot: false }
+  for i in 0..<n { s = grow(s, i) }
+  s
+}
+fn answer() -> Int { code(run(2)) - code(run(9)) }",
+            None,
+            1,
+        ),
+    ] {
+        let src = format!("{TYPES}{body}\nfn main() effects {{ Console }} {{ println(answer()) }}");
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut expected = Vec::new();
+        let wanted = checked.run(&mut expected);
+        match answer {
+            Some(n) => assert_eq!(expected, format!("{n}\n").as_bytes(), "{src}"),
+            None => assert_eq!(wanted.as_ref().unwrap_err().code, "SHK-R001"),
+        }
+        for enabled in [false, true] {
+            let p = lower(&src, enabled);
+            let verified = verify(&p).unwrap();
+            let vm = ir::compile(&verified).unwrap();
+            let id = vm.function("answer").unwrap();
+            let seen = vm.call(id, &[]);
+            let same = |seen: Result<Literal, shiki_syntax::Diagnostic>| match (&wanted, seen) {
+                (Ok(_), Ok(n)) => assert_eq!(n, Literal::Int(answer.unwrap()), "{src}"),
+                (Err(d), Err(e)) => assert_eq!(
+                    (d.code, d.span, &d.message),
+                    (e.code, e.span, &e.message),
+                    "{src}"
+                ),
+                (a, b) => panic!("{a:?} {b:?}\n{src}"),
+            };
+            same(seen);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                use shiki_interpreter::native_codegen::jit;
+                let jit = jit::compile_verified(&verified).unwrap();
+                let mut counts = jit::Counts::default();
+                same(jit.call_counted(jit.function("answer").unwrap(), None, &mut counts));
+                assert_eq!(counts.alloc_count, counts.free_count, "{src}");
+                assert!(
+                    !enabled || counts.alloc_count <= most,
+                    "{} allocations\n{src}",
+                    counts.alloc_count
+                );
+            }
+        }
+    }
+}
+
+/// Core in which `Slot` is a `Cell`. The seed frontend has no cells, so calls
+/// of `get` and `set` become the operations that Stage 2 lowers them to.
+#[cfg(not(target_family = "wasm"))]
+fn with_cells(src: &str) -> Program<core::Function> {
+    let ast = parse(src).unwrap();
+    let mut p = lower_checked_to_core(&check(&ast).unwrap()).unwrap();
+    p.adts
+        .iter_mut()
+        .find(|a| a.item.name == "Slot")
+        .unwrap()
+        .item
+        .name = "$Cell".into();
+    let first = p.operations.len();
+    let names = ["get", "set"];
+    for name in names {
+        p.operations.push(Operation {
+            item: named(&format!("$cell.{name}"), Span::default()),
+            signature: None,
+        });
+    }
+    let kinds: Vec<_> = p
+        .functions
+        .iter()
+        .map(|f| names.iter().position(|n| f.signature.item.name == *n))
+        .collect();
+    for b in p.functions.iter_mut().flat_map(|f| &mut f.blocks) {
+        for i in &mut b.instructions {
+            if let Op::Call {
+                target: Callee::Direct(g),
+                args,
+                ..
+            } = &i.op
+                && let Some(kind) = kinds[g.0]
+            {
+                i.op = Op::Perform(EffectOpId(first + kind), args.clone());
+            }
+        }
+    }
+    let ops = [EffectOpId(first), EffectOpId(first + 1)];
+    for f in &mut p.functions {
+        f.signature.effects.operations.extend(ops);
+        for i in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            if let Op::Call { effects, .. } = &mut i.op {
+                effects.operations.extend(ops);
+            }
+        }
+    }
+    // Native rejects a direct read of a cell, so drop the stand-ins.
+    for (f, kind) in p.functions.iter_mut().zip(&kinds) {
+        for i in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            if kind.is_some() && matches!(i.op, Op::Field(..)) {
+                i.op = Op::Literal(Literal::Int(0));
+            }
+        }
+    }
+    p
+}
+
+/// #1141. A write to a cell reaches every holder, so no loop may carry a cell
+/// by its value, alone or in a record.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn carried_cells_keep_their_identity() {
+    use shiki_interpreter::native_codegen::jit;
+    const TYPES: &str = "struct Slot[T] { value: T }
+struct Holder { c: Slot[Int], k: Int }
+fn get(c: Slot[Int]) -> Int effects { Console } { c.value }
+fn set(c: Slot[Int], n: Int) effects { Console } {}
+";
+    for (body, answer) in [
+        // Written after the loop, in one arm only.
+        (
+            "fn run(n: Int, flag: Bool) -> Int effects { Console } {
+  let mut c = Slot { value: 10 }
+  for i in 0..<n { c = Slot { value: 10 + i } }
+  if flag { set(c, 99) }
+  get(c)
+}
+fn answer() -> Int effects { Console } { run(5, true) * 10000 + run(0, true) * 100 + run(5, false) }",
+            99 * 10000 + 99 * 100 + 14,
+        ),
+        // Written before the loop, and after it through another name.
+        (
+            "fn run(n: Int) -> Int effects { Console } {
+  let mut c = Slot { value: 1 }
+  let first = c
+  set(c, 7)
+  for i in 0..<n { if i == 90 { c = Slot { value: i } } }
+  set(c, get(c) + 1)
+  get(first) * 100 + get(c)
+}
+fn answer() -> Int effects { Console } { run(3) * 1000 + run(95) }",
+            808 * 1000 + 791,
+        ),
+        // Written between two loops.
+        (
+            "fn run(n: Int) -> Int effects { Console } {
+  let mut c = Slot { value: 1 }
+  for i in 0..<n { c = Slot { value: i } }
+  set(c, 50)
+  let kept = c
+  for i in 0..<n { if i > 2 { c = Slot { value: i } } }
+  set(kept, get(kept) + 1)
+  get(kept) * 100 + get(c)
+}
+fn answer() -> Int effects { Console } { run(2) * 10000 + run(5) }",
+            5151 * 10000 + 5104,
+        ),
+        // The same in a record, with a new cell in each pass or with one cell.
+        (
+            "fn run(n: Int, flag: Bool) -> Int effects { Console } {
+  let mut h = Holder { c: Slot { value: 10 }, k: 0 }
+  for i in 0..<n { h = Holder { c: Slot { value: 10 + i }, k: h.k + 1 } }
+  if flag { set(h.c, 77) }
+  get(h.c) + h.k
+}
+fn one(n: Int, flag: Bool) -> Int effects { Console } {
+  let c = Slot { value: 10 }
+  let mut h = Holder { c, k: 0 }
+  for i in 0..<n { h = Holder { c: h.c, k: h.k + 1 } }
+  if flag { set(h.c, 77) }
+  get(c) + h.k
+}
+fn answer() -> Int effects { Console } {
+  ((run(2, true) * 100 + run(2, false)) * 100 + one(2, true)) * 100 + one(2, false)
+}",
+            79137912,
+        ),
+        (
+            "fn run(n: Int) -> Int effects { Console } {
+  let mut h = Holder { c: Slot { value: 10 }, k: 0 }
+  set(h.c, 30)
+  for i in 0..<n { if i > 50 { h = Holder { c: Slot { value: i }, k: h.k + 1 } } }
+  get(h.c) + h.k
+}
+fn answer() -> Int effects { Console } { run(3) * 100 + run(60) }",
+            3068,
+        ),
+        // The record escapes after the write.
+        (
+            "fn run(n: Int, flag: Bool) -> Holder effects { Console } {
+  let mut h = Holder { c: Slot { value: 10 }, k: 0 }
+  let first = h
+  for i in 0..<n { h = Holder { c: Slot { value: 10 + i }, k: h.k + 1 } }
+  if flag { set(h.c, 77) }
+  set(first.c, get(h.c) + 1)
+  h
+}
+fn answer() -> Int effects { Console } {
+  let a = run(2, true)
+  let b = run(0, true)
+  set(a.c, get(a.c) + 1)
+  (get(a.c) * 10 + a.k) * 100 + get(b.c)
+}",
+            78278,
+        ),
+    ] {
+        let src = format!("{TYPES}{body}\nfn main() effects {{ Console }} {{ println(answer()) }}");
+        let core = with_cells(&src);
+        for enabled in [false, true] {
+            let config = OptConfig::all().set(OptPass::EscapeAnalysis, enabled);
+            let p = optimize_program(&core, &config).unwrap().0;
+            let jit = jit::compile_verified(&verify(&p).unwrap()).unwrap();
+            let mut counts = jit::Counts::default();
+            let id = jit.function("answer").unwrap();
+            let seen = jit.call_counted(id, None, &mut counts).unwrap();
+            assert_eq!(seen, Literal::Int(answer), "{enabled}\n{src}");
+            assert_eq!(counts.alloc_count, counts.free_count, "{src}");
+        }
+    }
+}
+
+/// #1141. Neither a value with an owner nor one that a later loop follows is
+/// split, but the same record without them is.
+#[test]
+fn pinned_records_stay_whole() {
+    let built = |name: &str, affine: bool, body: &str| {
+        let src = format!(
+            "struct S {{ n: Int, sum: Int }}
+fn total(xs: Array[S]) -> Int {{ let mut t = 0; for s in xs {{ t += s.sum }}; t }}
+fn run(n: Int) -> S {{
+  let mut s = S {{ n: 0, sum: 0 }}
+{body}
+  s
+}}
+fn main() effects {{ Console }} {{ println(run(3).sum) }}"
+        );
+        let mut p = lower_with(&src, OptConfig::none());
+        let id = p.adts.iter().position(|a| a.item.name == "S").unwrap();
+        p.adts[id].item.name = name.into();
+        p.adts[id].affine = affine;
+        let only = OptConfig::none().enable(OptPass::EscapeAnalysis);
+        let p = optimize_program(&p, &only).unwrap().0;
+        let run = p.functions.iter().find(|f| f.signature.item.name == "run");
+        let blocks = &run.unwrap().blocks;
+        blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i.op, Op::Record(_)))
+            .count()
+    };
+    let step = "  for i in 0..<n { s = S { n: s.n + 1, sum: s.sum + i } }";
+    assert_eq!(built("S", false, step), 1);
+    for (name, affine) in [
+        ("S", true),
+        ("$Cell", false),
+        ("@Handle", false),
+        ("@host::ByteBuffer", false),
+    ] {
+        assert_eq!(built(name, affine, step), 2, "{name} {affine}");
+    }
+    // A whole use between two loops, or in front of one, keeps the record.
+    let between =
+        format!("{step}\n  let k = total([s])\n{step}\n  if k > 9 {{ s = S {{ n: 0, sum: k }} }}");
+    assert_eq!(built("S", false, &between), 4);
 }

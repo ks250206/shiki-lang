@@ -150,7 +150,8 @@ For `https://github.com/...` (or `$GH_HOST` when set):
    - `GIT_CONFIG_KEY_0=http.https://<host>/.extraHeader`
    - `GIT_CONFIG_VALUE_0=AUTHORIZATION: basic <base64("x-access-token:" + token)>`
 2. If neither environment variable is set, `shiki` attempts a non-interactive fallback to `gh auth token --hostname <host>` when the `gh` CLI is available. If unavailable, `shiki` proceeds unauthenticated (allowing public repositories without any credentials).
-3. Non-GitHub hosts continue to work with the user's configured Git credential helpers and SSH keys without prompting on a TTY.
+3. If GitHub refuses the token, `shiki` tries the same command once more without it. A second refusal names the source of the token ([ADR 0484](0484-package-patches-and-token-fallback.md)).
+4. Non-GitHub hosts continue to work with the user's configured Git credential helpers and SSH keys without prompting on a TTY.
 
 Strict secret isolation guarantees:
 
@@ -169,7 +170,7 @@ Git dependencies resolve recursively using the same rules as root dependencies:
 - **Multi-version coexistence vs. conflict detection**:
   - Each package's `[package].version` determines its SemVer compatibility track: `(major, 0, 0)` for `major >= 1`, `(0, minor, 0)` for `0.minor.x` (`minor >= 1`), and `(0, 0, patch)` for `0.0.patch`.
   - Different compatibility tracks of the same `(git, subdir)` repository (for example, `v1.2.0` and `v2.0.0`) **coexist cleanly** as distinct isolated nodes in the dependency graph (consistent with ADR 0012).
-  - Two distinct commits of the same `(git, subdir)` repository within the **same** SemVer compatibility track (for example, `v1.0.0` and `v1.2.0`, or two different commits both at `0.1.0`) are rejected with a clear `conflicting versions` error, preventing silent nominal-type splits across diamonds.
+  - Two distinct commits of the same `(git, subdir)` repository within the **same** SemVer compatibility track (for example, `v1.0.0` and `v1.2.0`, or two different commits both at `0.1.0`) are rejected with a clear `conflicting versions` error, preventing silent nominal-type splits across diamonds. The top-level `[patch]` can settle such a conflict by naming one source for the whole graph ([ADR 0484](0484-package-patches-and-token-fallback.md)).
 
 #### Repository identity ([#1163](https://github.com/ks250206/shiki-lang/issues/1163))
 

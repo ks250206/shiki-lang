@@ -36,6 +36,85 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 `np.at(y, [1, 0])?` は 12、`np.values(y)` は行優先の `[13, 26, 12, 25, 11, 24]` です。`np.reshape(y, [6])?` で 1 次元にできます。`NDArray` のメソッド形式（`y.at([1, 0])?`、`y.reshape([6])?`、`y.transpose()?`、`y.slice_range(np.SliceRange { axis: 0, start: 2, stop: -1, step: -1 })?`、`y.to_values()`）を推奨します。要素数の変更や範囲外の添字は `Err` になります。`std.numpy` は実行時に形状を検査する CPU 用の F64 配列です。最大 16 軸、1,048,576 要素です。固定形状と微分を使う場合は [Tensor と勾配](../tensor-grad/) も参照してください。
 
+### 演算子で式を書く
+
+`NDArray` と `std.linalg` の `Matrix` は、`+`、`-`、`*`、`/` と単項の `-` で要素ごとに計算できます。右側には数値も書けます。
+
+```shiki
+import std.linalg as la
+import std.numpy as np
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let a = np.array([1.0, 2.0, 3.0, 6.0], [2, 2])?
+  let y = (a - np.mean(a, Some(0))?) / np.std(a, Some(0))? * 2.0 + 1.0
+  println(np.values(y))
+  println(y[(1, 0)])
+  let m = la.from_rows([[1.0, 2.0], [3.0, 4.0]])?
+  println((m * m).to_rows())
+  println(m.matmul(m)?.to_rows())
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[-1, -1, 3, 3]
+3
+[[1, 4], [9, 16]]
+[[7, 10], [15, 22]]
+```
+
+- `NDArray` どうしの演算はブロードキャストします。`Matrix` どうしは同じ形に限ります。
+- **形が合わないと、演算子は実行時エラー `SHK-R012` でプログラムを止めます。** `Err` で受け取るには、`np.add`、`np.subtract`、`np.multiply`、`np.divide` か、メソッドの `a.add(b)`、`a.sub(b)`、`a.mul(b)`、`a.div(b)` を使います。`Matrix` にも同じ名前のメソッドがあります。
+- `*` は要素ごとの積です。行列積には `matmul` を使います。
+- 数値を左に置けるのは `2.0 * a` と `1.0 + a` だけです。`1.0 - a` は `-a + 1.0` と書きます。
+- 2 次元の要素は `a[(i, j)]` で読みます。タプルの括弧が必要で、`a[i, j]` はコンパイルエラーになります。範囲外の添字と 2 次元でない `NDArray` は実行時エラーです。`a.at([i, j])` は `Err`、`m.get(i, j)` は `None` を返します。
+- `Tensor` の要素は添字で読めません。`np.NDArray.from_tensor(t)?[(i, j)]` のように変換します。
+
+### 配列を作る、つなぐ、選ぶ
+
+```shiki
+import std.numpy as np
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = np.linspace(0.0, 1.0, 5)?
+  println(np.values(x))
+  println(np.values(np.arange(0.0, 1.0, 0.25)?))
+  let positive = np.map(x - 0.5, fn(v: F64) { if v > 0.0 { 1.0 } else { 0.0 } })?
+  println(np.values(np.where_else(positive, x, -x)?))
+  println(np.stack([x, np.cumsum(x, None)?], 0)?.shape)
+  println(np.concat([x, x], 0)?.shape)
+  println(np.argmax_index(x)?)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[0, 0.25, 0.5, 0.75, 1]
+[0, 0.25, 0.5, 0.75]
+[-0, -0.25, -0.5, 0.75, 1]
+[2, 5]
+[10]
+4
+```
+
+| 関数 | 働き |
+| --- | --- |
+| `linspace(start, stop, num)` | 両端を含む `num` 個の等間隔の値。0 個なら空、1 個なら `start` |
+| `arange(start, stop, step)` | `start` から `step` ずつ進む値。`stop` は含まない。`step` の向きが逆なら空、0 なら `Err` |
+| `where_else(condition, x, y)` | `condition` が 0 でない位置は `x`、0 の位置は `y`。`where` は予約語なので、この名前です |
+| `concat(arrays, axis)` | 既存の軸に沿ってつなぐ。ほかの軸の長さは同じでなければならない |
+| `stack(arrays, axis)` | 同じ形の配列を、新しい軸に沿って重ねる |
+| `cumsum(a, axis)` | 累積和。`None` なら行優先に並べた 1 次元 |
+| `log(a)` | 自然対数。0 は負の無限大、負の数は NaN |
+| `var(a, axis)`、`std(a, axis)` | 分散と標準偏差。要素数で割る（NumPy の既定と同じ） |
+| `var_with(a, axis, ddof)`、`std_with(a, axis, ddof)` | 要素数 − `ddof` で割る。標本分散は `ddof` を 1 にする |
+
+`concat`、`stack`、`cumsum` などの軸は、−1 で最後の軸を表せます。
+
+`Tensor` とは、2 階なら `from_tensor` と `to_tensor`、1 階と 3 階なら `from_tensor1`、`to_tensor1`、`from_tensor3`、`to_tensor3` で変換します。`Matrix` とは `Matrix.from_ndarray(a)?` と `m.to_ndarray()?` で変換します。疎行列の `CSR` は、行優先の配列を介して `sparse.from_dense(rows, cols, m.to_flat())?` と `la.from_flat(rows, cols, s.to_dense()?)?` で変換します。
+
+`std.linalg` の `lu`、`solve`、`det`、`inv`、`cholesky` は 1,048,576 要素（1,024 × 1,024）まで扱えます。`qr`、固有値、`svd` の上限は 65,536 要素です。
+
 ### 画像スタックから平面を選んで FFT をかける
 
 `a.select(axis, index)?`（別名 `index_axis`）は 0 始まりの座標を一つ固定し、対応する軸を除きます。負の値と範囲外の値は `Err` です。`[T, C, Z, Y, X]` の配列なら `a.select(0, t)?.select(0, c)?` で `[Z, Y, X]` が得られます。どちらも形状・ストライド・開始位置だけを更新し、画素の領域を共有します。
@@ -67,7 +146,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```
 
 - `matmul` はベクトル同士ならスカラー、行列とベクトルならベクトル、行列同士なら行列を返します。長さが合わない場合は `Err` です。ネイティブではキャッシュに合わせて分割して計算しますが、足す順序は変えないため、結果はどのターゲットでも同じです（[ADR 0473](https://github.com/ks250206/shiki-lang/blob/main/specification/0473-blocked-dense-kernels-and-accuracy.md)）。
-- `sum`、`mean`、`max`、`min`、`argmax` の第 2 引数は、全体なら `None`、最後の軸なら `Some(-1)` です。指定した軸は結果の形状から取り除きます。`argmax` は同じ最大値のうち最初の位置を 0 始まりの F64 で返します。全体なら行優先で数えます。
+- `sum`、`mean`、`max`、`min`、`argmax` の第 2 引数は、全体なら `None`、最後の軸なら `Some(-1)` です。指定した軸は結果の形状から取り除きます。`argmax` と `argmin` は、同じ値のうち最初の位置を 0 始まりの F64 で返します。全体なら行優先で数えます。位置を `Int` で受け取るには、全体なら `argmax_index(a)`、軸ごとなら `argmax_indices(a, axis)` を使います（`argmin` も同様）。
 - 長さ 0 の列の合計は 0、それ以外の集計は `Err` です。集計結果自体が 0 件なら空配列です。
 - `divide` はブロードキャストに対応します。`map` には純粋関数を渡します。`exp`、`sqrt`、`abs` も要素ごとに適用します。
 
@@ -76,7 +155,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 `std.numpy` の演算は、NaN と無限大を NumPy と同じように結果へ伝えます。値を理由に `Err` を返すことはなく、`Err` は形状、軸、要素数の誤りだけを表します。
 
 - 0 以外の値を 0 で割ると符号に応じた無限大、`0 / 0` と負の数の平方根は NaN です。`exp`、`sum`、`matmul` などが F64 の範囲を超えると無限大になります。
-- `sum`、`mean`、`max`、`min` は、集計する範囲に NaN が 1 つでもあれば NaN です。`argmax` は最初の NaN の位置を返します。
+- `sum`、`mean`、`max`、`min`、`var`、`std` は、集計する範囲に NaN が 1 つでもあれば NaN です。`var` と `std` は無限大があっても NaN です。`argmax` と `argmin` は最初の NaN の位置を返します。
 - 計算の途中や最後に `np.all_finite(a)`（または `a.all_finite()`）で確かめます。すべての要素が有限なら `true` で、空の配列も `true` です。
 - 例外は連立方程式と最小二乗を解く `solve` と `least_squares` です。入力か解に NaN か無限大があれば `Err` を返します。
 

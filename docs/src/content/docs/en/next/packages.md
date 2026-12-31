@@ -36,6 +36,30 @@ shiki sbom --offline
 
 Git URLs that differ only in a trailing `.git` or `/`, or in the case of the host, name the same repository. At one commit they are one package, so its types are interchangeable. If an older `shiki.lock` lists such a package twice, `shiki lock` merges the entries.
 
+For a private GitHub repository, set `GITHUB_TOKEN` or `GH_TOKEN`, or sign in with `gh`. If GitHub refuses the token, Shiki tries once more without it, so an expired token does not block public repositories. If that fails too, the error names where the token came from.
+
+### Settle Version Conflicts with `[patch]`
+
+When an application and a library ask for different commits of one Git package, `shiki lock` stops with `conflicting versions` and lists which package asks for which commit. A `[patch]` section in the `shiki.toml` of the application chooses one source for the whole dependency graph ([ADR 0484](https://github.com/ks250206/shiki-lang/blob/main/specification/0484-package-patches-and-token-fallback.md)):
+
+```toml title="shiki.toml"
+[patch]
+miyabi = { git = "https://github.com/ks250206/miyabi.git", rev = "b9395723ea9080012eb9f8e4540300d9a6005951" }
+```
+
+To try local changes, name your working copy. The libraries that use the package stay as they are.
+
+```toml title="shiki.toml"
+[patch]
+miyabi = { path = "../miyabi" }
+```
+
+- The key is the `package.name` of the package to replace, not the alias from `[dependencies]`. The value takes the same fields as a Git or path dependency.
+- Every direct and indirect dependency on a package of that name uses the replacement. `shiki lock` warns when its version is not compatible with the one that was asked for.
+- Only the top-level package decides: Shiki ignores `[patch]` in the `shiki.toml` of a dependency. A `[patch]` in a workspace root applies to all of its members, and a member can override an entry with its own.
+- `shiki.lock` records the replaced versions and commits under `patched`. Run `shiki lock` after you change `[patch]`.
+- A new lock also fetches the replaced commits, because Shiki reads the package name from them.
+
 ## Manifest Validation, Minimum Shiki Version, `[lint]`, and `[capabilities]`
 
 - **Unknown section & key validation**: Unknown top-level sections (such as `[dev-dependencies]`) and unknown keys in `[package]`, `[workspace]`, `[build]`, `[capabilities]`, `[permissions]`, and `[lint]` emit structured warnings to stderr naming the manifest path and exact section/key (suppressed in `--format json` mode so JSON stderr remains valid). Unknown or conflicting fields inside `[dependencies]` entries are rejected with `SHK-I004` per [ADR 0098](https://github.com/ks250206/shiki-lang/blob/main/specification/0098-git-dependencies.md).
@@ -45,6 +69,8 @@ Git URLs that differ only in a trailing `.git` or `/`, or in the case of the hos
 - **`[statements]` ships the SQL of a library**: The keys `sqlite` and `postgres` name JSON files inside the package, each an object of SQL by statement name. The content is part of the package SHA-256, so `shiki.lock` pins it. The section grants nothing by itself: an application approves the statements by naming the library in `statements_from` of its policy ([ADR 0474](https://github.com/ks250206/shiki-lang/blob/main/specification/0474-library-sql-policy.md)). Paths that leave the package, symbolic links and duplicate names are rejected with `SHK-I004`.
 
 ## Workspace Batch Execution (`[workspace]`)
+
+<span id="ワークスペース一括実行workspace"></span>
 
 Declare a `[workspace]` section with `members = [...]` in the root `shiki.toml` to run commands across multiple packages. Both virtual workspace roots (`[workspace]` only) and hybrid roots (`[package]` + `[workspace]`) are supported.
 

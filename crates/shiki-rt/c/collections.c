@@ -728,6 +728,9 @@ static const Slot *effect_clause(const Evidence *h, U operation) {
 // Action 2 always runs before the caller takes its success or unwind edge.
 // Action 3 installs a group: `e` is a GroupEvidence, `s->imm` is its first
 // operation, and `s->ids` has the body and then one clause for each operation.
+// Action 4 stores an Int and calls nothing: 1 if the innermost visible
+// evidence has a clause for `s->imm`, 2 if it has one for the operation after
+// it, and 0 if there is no such evidence. It has no `e`.
 U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) {
   Evidence **head = &f->chunk->effects;
   Slot *callee = &f->slots[s->dst];
@@ -742,6 +745,13 @@ U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) 
     return 0;
   }
   assert(!callee->owner);
+  if (action == 4) {
+    int64_t route = 0;
+    for (const Evidence *h = *head; h && !route; h = h->next)
+      route = effect_clause(h, (U)s->imm) ? 1 : effect_clause(h, (U)s->imm + 1) ? 2 : 0;
+    *callee = (Slot){.kind = INTEGER, .word = route};
+    return 0;
+  }
   if (action == 0) {
     *e = (Evidence){*head, NULL, &f->slots[s->ids[1]], (U)s->imm, 0};
     *head = e;
@@ -1540,7 +1550,9 @@ static void pin_row(Frame *f, const Desc *d, const void *p) {
 }
 // A row returned by Index may outlive, or be written back into, its source.
 // Copy the payload only, excluding stride padding and cached dynamic depth.
-static int detach_row(Frame *f, Slot *out, Slot row) {
+// `vacant` moves the references out and leaves NULL owners, which dropping
+// the row skips, for the update that writes the row back (#1123).
+static int detach_row(Frame *f, Slot *out, Slot row, int vacant) {
   const Desc *d = row.owner->desc;
   if (enum_rows(d)) {
     const char *entry = enum_case(d->name, (size_t)row.word);
@@ -1563,7 +1575,11 @@ static int detach_row(Frame *f, Slot *out, Slot row) {
   if (!h) return 0;
   h->len = d->arity;
   rt_copy(f->counts, h->fields, row.ptr, stride);
-  pin_row(f, d, row.ptr);
+  if (vacant) {
+    Header *none = NULL;
+    for (size_t j = 0; j < d->arity; ++j)
+      if (d->refs & (1u << j)) memcpy((char *)row.ptr + 8 * j, &none, sizeof none);
+  } else pin_row(f, d, row.ptr);
   *out = (Slot){.kind = row.kind, .ptr = h->fields, .owner = h, .u.len = h->len};
   return 1;
 }
@@ -2340,12 +2356,14 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
       const Desc *d = array->owner->desc;
       const char *p = (const char *)array->ptr + at * d->stride;
       Slot child = unpack_item(d, array->owner, p);
+      // Nobody else can see a hole, and the update writes to this buffer.
+      int whole = sole(array) && array->ptr == array->owner->fields &&
+                  array->u.len == array->owner->len;
       if (loan) {
         *out = borrow_slot(child);
       } else if (d->storage == ROWS) {
-        if (!detach_row(f, out, child)) goto oom;
-      } else if (taken && d->storage == STRINGS && child.owner && sole(array) &&
-          array->ptr == array->owner->fields && array->u.len == array->owner->len) {
+        if (!detach_row(f, out, child, taken && whole)) goto oom;
+      } else if (taken && d->storage == STRINGS && child.owner && whole) {
         // The consuming update fills this hole. A trap drops an empty view.
         ((View *)array->ptr)[at] = (View){0};
         *out = child;
@@ -2904,7 +2922,7 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
     // WgTree caches only the maximum payload depth. WgMap adds
     // the collection level once, and prelude results are transparent.
     // WgBraun includes its item and both children without adding depth.
-    // WgDeque and WgKeyHeap add one level above the tree.
+    // WgDeque and WgKeyHeap (or the array of its items) add one level.
     int tree = !shape && op == VARIANT && !strcmp(data, "@tree");
     U d = 0;
     for (size_t i = tree ? 3 : 0; i < n && !(shape && shape->static_depth); i++) {
@@ -2915,8 +2933,12 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
     // ADR 0148. A cell is an opaque shared handle: count it as one level,
     // never its payload, which can change after construction.
     int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
-    if (!shape && op == RECORD && !strcmp(data, "@WgKeyHeap"))
+    if (!shape && op == RECORD && !strcmp(data, "@WgKeyHeap")) {
+      // Its items are in one of the two. The array counts its own level.
+      U flat = depth(r[s->ids[4]]);
       d = depth(r[s->ids[0]]) + 1;
+      if (flat > d) d = flat;
+    }
     else if (!shape && op == RECORD && !strcmp(data, "@WgEnumMap"))
       d = depth(r[s->ids[1]]);
     else if (shape) ++d;
@@ -3490,7 +3512,9 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
   case 48:
   case 49:
   case 50: {
-    Sink sink = {.counts = f->counts, .ctx = ctx};
+    /* `console.text` of a capture (imm 1, route 2) needs no more than shows
+       that the text is over the 64 KiB of `Console.collect`. */
+    Sink sink = {.counts = f->counts, .ctx = ctx, .limit = op == 48 && s->imm && b.word == 2 ? 65536 : 0};
     /* A case conversion makes at most 16 MiB, as in the interpreter. */
     const size_t limit = (size_t)16 << 20;
     size_t size = 0;

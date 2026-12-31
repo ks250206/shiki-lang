@@ -12,6 +12,7 @@ pub const KNOWN_SECTIONS: &[&str] = &[
     "package",
     "workspace",
     "dependencies",
+    "patch",
     "build",
     "lint",
     "capabilities",

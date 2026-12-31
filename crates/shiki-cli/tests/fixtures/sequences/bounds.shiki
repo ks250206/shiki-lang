@@ -1,0 +1,30 @@
+// What `zip` pulls and `rev` buffers depends on the bound and the direction of
+// its input, also after `next` (#1119).
+fn text(name: String, cs: Iterator[Char]) effects { Console } {
+  let (a, rest) = cs.next()
+  println((name, a))
+  println([1, 2, 3].iter().map(fn(x: Int) { dbg!(x) }).zip(rest).collect())
+  println(rest.map(fn(c: Char) { dbg!(c) }).rev().first())
+  println(rest.zip([1, 2, 3].iter().map(fn(x: Int) { dbg!(x) })).collect())
+  println((rest.collect(), rest.count(), rest.rev().collect()))
+}
+fn direct(name: String, cs: Iterator[Char]) effects { Console } {
+  println((name, [1, 2, 3, 4].iter().map(fn(x: Int) { dbg!(x) }).zip(cs).collect()))
+  println((cs.rev().next().0, cs.rev().next().1.collect(), cs.skip(1).rev().first()))
+  println([1, 2, 3, 4].iter().map(fn(x: Int) { dbg!(x) }).zip(cs.skip(1)).collect())
+}
+fn left() -> Iterator[Int] { [1, 2].iter().map(fn(x: Int) { panic("left") }) }
+fn main() effects { Console } {
+  text("string", "aé日".chars())
+  text("one", "a".chars())
+  direct("string", "aé日".chars())
+  println("views")
+  text("view", "aé日".as_view().chars())
+  println("direct view")
+  direct("view", "aé日".as_view().chars())
+  println("intersperse")
+  // The first bound is Int.MAX, so nothing is left. The other is past it.
+  let n = 4611686018427387904
+  println(left().zip((0..<n).intersperse(0).skip(Int.MAX)).collect())
+  println(left().zip((0..<(n + 1)).intersperse(0).skip(n + 1)).collect())
+}

@@ -419,12 +419,64 @@ fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Res
 
 Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. `Ω` works as the letter U+03A9 and as the ohm sign U+2126. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
 
+## Array operators, indexing and helpers
+
+`NDArray` of `std.numpy` and `Matrix` of `std.linalg` support `+`, `-`, `*`, `/` and unary `-`, element by element. The right side may be a number.
+
+```shiki
+import std.linalg as la
+import std.numpy as np
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let a = np.array([1.0, 2.0, 3.0, 6.0], [2, 2])?
+  let y = (a - np.mean(a, Some(0))?) / np.std(a, Some(0))? * 2.0 + 1.0
+  println(np.values(y))
+  println(y[(1, 0)])
+  let m = la.from_rows([[1.0, 2.0], [3.0, 4.0]])?
+  println((m * m).to_rows())
+  println(m.matmul(m)?.to_rows())
+  Ok(())
+}
+```
+
+```text title="Output"
+[-1, -1, 3, 3]
+3
+[[1, 4], [9, 16]]
+[[7, 10], [15, 22]]
+```
+
+- Two `NDArray` values broadcast. Two `Matrix` values must have the same shape.
+- **An operator stops the program with `SHK-R012` when the shapes do not fit.** To get a `Result`, call `np.add`, `np.subtract`, `np.multiply` or `np.divide`, or the methods `a.add(b)`, `a.sub(b)`, `a.mul(b)` and `a.div(b)`. `Matrix` has methods with the same names.
+- `*` multiplies elements. Use `matmul` for the matrix product.
+- A number may stand on the left only in `2.0 * a` and `1.0 + a`. Write `1.0 - a` as `-a + 1.0`.
+- Read an element of a two-dimensional array with `a[(i, j)]`. The parentheses are required, and `a[i, j]` is a compile error. An index out of bounds, or an `NDArray` of another rank, stops the program. `a.at([i, j])` returns `Err` and `m.get(i, j)` returns `None` instead.
+- A `Tensor` cannot be indexed. Convert it first, as in `np.NDArray.from_tensor(t)?[(i, j)]`.
+
+| Function | Result |
+| --- | --- |
+| `linspace(start, stop, num)` | `num` evenly spaced values with both ends. Zero gives an empty array, one gives `start` |
+| `arange(start, stop, step)` | Values from `start` in steps of `step`, never including `stop`. Empty if `step` points the other way, `Err` if it is zero |
+| `where_else(condition, x, y)` | `x` where `condition` is not zero, `y` elsewhere. `where` is a keyword, hence the name |
+| `concat(arrays, axis)` | Joins along an existing axis. The other dimensions must agree |
+| `stack(arrays, axis)` | Joins arrays of one shape along a new axis |
+| `cumsum(a, axis)` | Running sums. `None` gives one dimension in row-major order |
+| `log(a)` | Natural logarithm: negative infinity for zero, NaN for a negative element |
+| `var(a, axis)`, `std(a, axis)` | Variance and standard deviation, divided by the number of elements as NumPy does by default |
+| `var_with(a, axis, ddof)`, `std_with(a, axis, ddof)` | Divided by that number minus `ddof`. Use 1 for the sample variance |
+| `argmax(a, axis)`, `argmin(a, axis)` | Positions as an `NDArray` of `F64` |
+| `argmax_index(a)`, `argmax_indices(a, axis)` | Positions as `Int` and `Array[Int]`. `argmin` has the same forms |
+
+Convert a `Tensor` with `from_tensor` and `to_tensor` for rank 2, and with `from_tensor1`, `to_tensor1`, `from_tensor3` and `to_tensor3` for ranks 1 and 3. `Matrix.from_ndarray(a)?` and `m.to_ndarray()?` convert between the two array types. For a sparse `CSR`, use `sparse.from_dense(rows, cols, m.to_flat())?` and `la.from_flat(rows, cols, s.to_dense()?)?`.
+
+`lu`, `solve`, `det`, `inv` and `cholesky` of `std.linalg` accept up to 1,048,576 elements (1,024 × 1,024). `qr`, the eigenvalue functions and `svd` accept up to 65,536.
+
 ## NaN and infinities in `std.numpy`
 
 Operations of `std.numpy` propagate NaN and infinities, as NumPy does. They never return `Err` because of a value. `Err` reports a wrong shape, axis or size.
 
 - Dividing a nonzero element by zero gives an infinity. `0 / 0` and the square root of a negative element give NaN. A result of `exp`, `sum` or `matmul` beyond the range of `F64` is an infinity.
-- `sum`, `mean`, `max` and `min` give NaN if the run has a NaN. `argmax` gives the position of the first NaN.
+- `sum`, `mean`, `max`, `min`, `var` and `std` give NaN if the run has a NaN. `var` and `std` also give NaN for an infinity. `argmax` and `argmin` give the position of the first NaN.
 - Check a result with `np.all_finite(a)` or `a.all_finite()`. It is `true` if every element is finite, also for an empty array.
 - `solve` and `least_squares` are the exception. They return `Err` for a NaN or an infinity in the input or in the solution.
 

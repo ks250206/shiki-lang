@@ -12,7 +12,8 @@ const TEXT_LIMIT: usize = if cfg!(target_family = "wasm") {
 } else {
     16 << 20
 };
-/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221):
+/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221), and
+/// the largest capacity `Array.with_capacity` takes:
 /// 2^24 elements, the bytes of the largest byte array of the standard
 /// library (`standard::BYTE_LIMIT`).
 pub(crate) const ARRAY_LENGTH: usize = 1 << 24;
@@ -606,10 +607,12 @@ fn render_field(value: &V, spec: &FormatSpec) -> Option<(bool, String)> {
                 V::Lit(L::Narrow(_, x)) => *x,
                 _ => value.float()?,
             };
-            if !x.is_finite() {
-                return None;
-            }
-            split(general(x, spec.precision, upper, spec.alternate))
+            // Infinity and NaN have no digits: every form shows them alike.
+            split(if x.is_finite() {
+                general(x, spec.precision, upper, spec.alternate)
+            } else {
+                x.to_string()
+            })
         }
         _ => render_plain(value, spec, body, split)?,
     };
@@ -645,9 +648,6 @@ fn render_plain(
                 _ => value.float()?,
             };
             let n = spec.precision.unwrap_or(6);
-            if !x.is_finite() {
-                return None;
-            }
             let _ = match spec.kind {
                 FormatKind::Exponent(false) => write!(body, "{x:.n$e}"),
                 FormatKind::Exponent(true) => write!(body, "{x:.n$E}"),
@@ -1056,6 +1056,12 @@ pub fn static_builtin<M: crate::operations::Operations>(
                 items.push(vm.apply(&args[1], vec![V::Lit(L::Int(i as i64))], span)?);
             }
             Ok(V::array(items, span)?)
+        })(),
+        // The capacity is a hint, but its bounds are checked on every target.
+        "Array.with_capacity" => (|| {
+            let n = length(args[0].integer())?;
+            vm.check_comptime_len(n, span)?;
+            Ok(V::Array(Vec::with_capacity(n.min(1 << 20)).into(), 1))
         })(),
         "Int.parse_radix" => (|| {
             let V::Lit(L::String(s)) = &args[0] else {

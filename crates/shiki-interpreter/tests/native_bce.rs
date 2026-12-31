@@ -115,19 +115,17 @@ fn parity(src: &str) -> (Option<Diagnostic>, Modes) {
 
 /// The hot CLIF difference is exactly the omitted checks, and each removes
 /// one cold block. These fixtures emit exactly two copies per index site,
-/// one dense and one generic. Both lose `icmp uge` and `brif`, but only the
-/// k/2 generic copies compute the length Slot address (iconst, iadd) and
-/// load it. The dense copies already have the length in SSA. An increment
-/// trades `sadd_overflow` and `brif` for `iadd`. Counts are emitted sites.
+/// one dense and one generic. Both lose `icmp uge` and `brif`. These leaves
+/// have the length in a register from the start (#1142), so no copy loads it.
+/// An increment trades `sadd_overflow` and `brif` for `iadd`. Counts are
+/// emitted sites. Constants are left out: they are no work of a check.
 fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
     let [(on, elided), (off, none)] = shapes;
     assert_eq!(*none, (0, 0), "bce disables every elision");
     assert_eq!(*elided, (index, increments));
     let (k, m) = (index as i64, increments as i64);
     let mut expected: BTreeMap<String, i64> = [
-        ("iconst", k / 2),
-        ("iadd", k / 2 - m),
-        ("load", k / 2),
+        ("iadd", -m),
         ("icmp uge", k),
         ("brif", k + m),
         ("sadd_overflow", m),
@@ -136,7 +134,9 @@ fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
     .map(|(op, n)| (op.to_owned(), n))
     .collect();
     expected.retain(|_, n| *n != 0);
-    assert_eq!(delta(on, off), (expected, k + m));
+    let (mut ops, cold) = delta(on, off);
+    ops.remove("iconst");
+    assert_eq!((ops, cold), (expected, k + m));
 }
 
 const SUM: &str = "fn sum(a: Array[Int]) -> Int {\n  let mut s = 0\n  for i in 0..<a.len() { s = s + a[i] }\n  s\n}\n";
@@ -425,14 +425,16 @@ fn main() { assert mark(0, 4, 2) }
     assert!(error.is_none());
     assert_eq!(disabled, (0, 0));
     // The assignment lowers to an Index and an Update at the same index. In
-    // the ordinary loop the Update follows that Index (Issue #894).
-    assert_eq!(checks, (3, 1));
+    // the ordinary loop the Update follows that Index (Issue #894). The
+    // array keeps its five elements, so bits[4] needs no check (#1148).
+    assert_eq!(checks, (4, 1));
     assert_eq!(on.ops["istore8"], off.ops["istore8"] + 1);
     // An increment depending on the current counter cannot be hoisted. The
     // original loop (#894) and its general copy (#900) both keep the check of
     // the Index, and the Update at the same index does not repeat it.
+    // As above, bits[4] is in bounds.
     let varying = src.replace("i += step", "i += i + step");
-    assert_eq!(jit_of(&varying, "none").elided_checks(), (2, 0));
+    assert_eq!(jit_of(&varying, "none").elided_checks(), (3, 0));
 
     // A zero stride at a valid index never exits. The ordinary loop must
     // remain interruptible, even though it keeps writing the same byte.
@@ -544,7 +546,13 @@ fn inclusive_loop_checks_the_lower_bound_on_reentry() {
         let p = inclusive_reentry(q);
         for disable in MODES {
             let jit = native(&p, disable);
-            let expected = if disable == "none" { (1, 1) } else { (0, 0) };
+            // The guard bounds i on both of its arms, so neither the step
+            // nor the restart overflows. The loop leaves with i > 4, so
+            // i - 4 is an index of the five elements (#1148).
+            let expected = match disable {
+                "none" => (1 + usize::from(q == -4), 3),
+                _ => (0, 0),
+            };
             assert_eq!(jit.elided_checks(), expected, "q={q}, {disable}");
             let result = jit.call(jit.function("main").unwrap(), None);
             if q >= -6 {
@@ -801,9 +809,10 @@ fn carried_proof_rejects_rebinding_and_accepts_a_shorter_bound() {
     let rebound = src.replace("a[i] = a[i] + 2", "a[i] = a[i] + 2; a = [0]");
     let (err, [(_, (on, _)), _]) = parity(&rebound);
     assert_eq!(err.unwrap().code, "SHK-R007");
-    // The failing first read is checked. The Index and the Update of the
-    // assignment repeat it on an array of the same length (Issue #894).
-    assert_eq!(on, 2);
+    // The failing first read is checked. The target check of the assignment is
+    // the first read itself (#1148, ADR 0486), and its Update repeats the index
+    // on an array of the same length (#894).
+    assert_eq!(on, 1);
 }
 
 #[test]

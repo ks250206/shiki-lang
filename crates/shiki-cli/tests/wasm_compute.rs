@@ -175,7 +175,7 @@ macro_rules! shared {
 }
 shared! {
     sparse_direct zstd formats pde_operators safetensors_files ranges_and_text library_snapshots
-    map_versions bigint_words
+    map_versions bigint_words column_scale row_updates
 }
 
 /// Numbers beyond 32 bits, for which the WASI provider has a message of its own,
@@ -636,10 +636,6 @@ fn failures() {
         ("1u32 << 40u32", "integer overflow"),
         ("2 ** -1", "negative integer exponent"),
         ("2 ** 63", "integer overflow"),
-        (
-            r#"format("{:.2}", F64.NAN)"#,
-            "invalid format, argument count or output length",
-        ),
         ("F64.INFINITY.to_fixed(2).unwrap()", "called unwrap on None"),
         ("[Int.MAX, 1].iter().sum()", "integer overflow"),
         ("[Int.MAX, 2].iter().product()", "integer overflow"),

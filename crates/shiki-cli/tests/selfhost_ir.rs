@@ -15,6 +15,8 @@
 
 #[path = "selfhost_ir/corpus.rs"]
 mod corpus;
+#[path = "../../shiki-interpreter/tests/ir_console/mod.rs"]
+mod ir_console;
 
 use shiki_interpreter::ir::{self, Declaration, Violation, ViolationKind, dump_ty};
 use shiki_syntax::Span;
@@ -59,6 +61,7 @@ fn kind(k: &ViolationKind) -> String {
         UnknownFunction(f) => format!("UnknownFunction(f{})", f.0),
         UnknownAdt(a) => format!("UnknownAdt(a{})", a.0),
         UnknownTrait(t) => format!("UnknownTrait(tr{})", t.0),
+        InvalidRoute(e) => format!("InvalidRoute(e{})", e.0),
         HostOperationHandled(e) => format!("HostOperationHandled(e{})", e.0),
         UnknownGroup(g) => format!("UnknownGroup(g{})", g.0),
         InvalidGroup(g) => format!("InvalidGroup(g{})", g.0),
@@ -275,6 +278,7 @@ fn corpus_covers_every_rejection() {
         "UnknownAdt(",
         "UnknownTrait(",
         "HostOperationHandled(",
+        "InvalidRoute(",
         "UnknownGroup(",
         "InvalidGroup(",
         "PartialHandler(",

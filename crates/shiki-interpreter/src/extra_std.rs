@@ -23,6 +23,7 @@ pub const EXTRA_STANDARD_MODULES: &[(&str, &str)] = &[
     ),
     ("std.fft", include_str!("../../shiki-syntax/std/fft.shiki")),
     ("std.ffi", include_str!("../../shiki-syntax/std/ffi.shiki")),
+    ("std.js", include_str!("../../shiki-syntax/std/js.shiki")),
     (
         "std.integrate",
         include_str!("../../shiki-syntax/std/integrate.shiki"),

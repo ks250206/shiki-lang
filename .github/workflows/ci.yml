@@ -623,7 +623,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/2", "2/2"]
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -685,13 +685,13 @@ jobs:
             --partition hash:${{ matrix.shard }}
       # Uses the CLI with embedded Stage 2 extracted from the test archive above. Timing runs in wasm-perf.yml.
       - name: Check Wasm routes, sizes and output against their budgets
-        if: matrix.shard == '1/2'
+        if: matrix.shard == '1/4'
         run: |
           test -x target/release/shiki
           python3 -B scripts/bench_wasm.py --check --json target/wasm-check.json
           SHIKI_BENCH_WASM_CLI=target/release/shiki python3 -B scripts/test_bench_wasm.py Live
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always() && matrix.shard == '1/2'
+        if: always() && matrix.shard == '1/4'
         with:
           name: shiki-wasm-check
           path: target/wasm-check.json
@@ -1571,7 +1571,10 @@ jobs:
 
   # Required macOS/Windows platform verification (Native, JIT, WasmGC, object link,
   # SIMD, parallel_array, and GPU feature compile check). Reuses `shiki-wasi-artifacts`
-  # instead of rebuilding wasm32-wasip1. Designated writers for `mac-dev` / `win-dev`.
+  # instead of rebuilding wasm32-wasip1. Windows runs in two shards: a step without a
+  # condition is the setup of both, and every other step runs in one of them. Shard 2/2
+  # writes `win-dev` because its commands build every dependency of shard 1/2, and the
+  # reverse is not true (ADR 0461). `all` writes `mac-dev`.
   # Non-blocking/optional checks (perf measurements in wasm-perf.yml, historical
   # baseline comparison, real GPU hardware tests, and Pages deployment) are separate.
   platform-native:
@@ -1583,8 +1586,13 @@ jobs:
         include:
           - os: macos-15
             cache-key: mac-dev
+            shard: all
           - os: windows-2025
             cache-key: win-dev
+            shard: "1/2"
+          - os: windows-2025
+            cache-key: win-dev
+            shard: "2/2"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -1598,7 +1606,7 @@ jobs:
         with:
           shared-key: ${{ matrix.cache-key }}
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard != '1/2' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
@@ -1606,30 +1614,67 @@ jobs:
         with:
           python-version: '3.13'
       - name: Verify Node.js refuses file grants on unsupported platforms
+        if: matrix.shard != '2/2'
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked -p shiki-cli --test javascript filesystem_rejects_unsupported_platform -- --ignored --exact | tee fs-refusal.log
           grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' fs-refusal.log
       - name: Verify official installers on macOS and Windows
+        if: matrix.shard != '2/2'
         run: python -B scripts/test_installers.py
       - name: Validate WasmGC types and execute scalar and composite modules in Node
+        if: matrix.shard != '2/2'
         run: cargo test --locked -p shiki-interpreter -p shiki-cli --test wasmgc
-      - run: cargo check --locked --features gpu
-      - run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit --test native_tail_jump --test native_inline --test native_array_loops --test native_pass_interactions --test native_slots --test native_direct_calls --test native_value_ops --test native_slot_reuse --test native_reuse --test native_reuse_slots
+      - if: matrix.shard != '1/2'
+        run: cargo check --locked --features gpu
+      - if: matrix.shard != '1/2'
+        run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit --test native_tail_jump --test native_inline --test native_array_loops --test native_pass_interactions --test native_slots --test native_direct_calls --test native_value_ops --test native_slot_reuse --test native_reuse --test native_reuse_slots
       # shiki run/test --target jit and C99 object dev link on each host ABI (ADR 0274, ADR 0275).
-      - run: cargo test --locked -p shiki-cli --test jit --test native_object --test native_value_ops --test selfhost_link
+      - if: matrix.shard != '2/2'
+        run: cargo test --locked -p shiki-cli --test jit --test native_object --test native_value_ops --test selfhost_link
       - uses: ./.github/actions/install-wasmtime
+        if: matrix.shard != '1/2'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.shard != '1/2'
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
-      - run: cargo test --locked -p shiki-cli --test portable_simd --test parallel_array
+      - if: matrix.shard != '1/2'
+        run: cargo test --locked -p shiki-cli --test portable_simd --test parallel_array
 
-  # The bootstrap job's shiki-stage1 runs on Linux. Build one Windows compiler
-  # for both test binaries and link the same archives as candidate-windows.
+  # The bootstrap job's shiki-stage1 runs on Linux. Build one Windows compiler for the
+  # tests of windows-host-net. It reads the provider archives when it links a program, so
+  # this job does not wait for candidate-prepare-windows. Most of the time is one rustc run
+  # with fixed flags on the generated compiler, which a release build would not shorten (ADR 0461).
+  windows-stage1:
+    needs: scope
+    if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-dev
+          cache-bin: false
+          save-if: false
+      - run: cargo run --locked -p shiki-cli --features stage1-builder --bin stage1 -- "${{ github.workspace }}/target/windows-stage1.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-windows-stage1
+          path: target/windows-stage1.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  # Native hosts and networking on Windows. The programs link the same archives as candidate-windows.
   windows-host-net:
-    needs: [scope, candidate-prepare-windows, wasi-artifacts]
+    needs: [scope, windows-stage1, candidate-prepare-windows, wasi-artifacts]
     if: needs.scope.outputs.platform_native == 'true' && needs.scope.outputs.draft != 'true'
     runs-on: windows-2025
     timeout-minutes: 60
@@ -1654,6 +1699,10 @@ jobs:
         with:
           name: shiki-wasi-artifacts
           path: target/wasm32-wasip1/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-windows-stage1
+          path: target
       - run: |
           $output = cargo test --locked -p shiki-rt --test abi_boundaries windows_directory_handles -- --nocapture
           $output
@@ -1661,9 +1710,6 @@ jobs:
           if ($output -cnotcontains 'symlink conversion passed') { throw 'Missing Windows symlink probe' }
         env:
           SHIKI_REQUIRE_SYMLINKS: "1"
-      - run: cargo run --locked -p shiki-cli --features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"
-        env:
-          SHIKI_PROVIDERS_DIR: ${{ github.workspace }}/target
       - run: cargo test --locked -p shiki-cli --test windows_native_hosts --test selfhost_net -- --test-threads=4
 
   transports:
@@ -1951,6 +1997,7 @@ jobs:
       - candidate-windows
       - candidate-macos
       - platform-native
+      - windows-stage1
       - windows-host-net
       - interop
       - wac

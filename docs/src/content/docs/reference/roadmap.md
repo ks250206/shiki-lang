@@ -17,11 +17,18 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 
 ### リリース予定: `0.14.3`
 
-科学計算の核の改善が入る予定です（[ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)）。
+科学計算の核（[ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)、[ADR 0486](https://github.com/ks250206/shiki-lang/blob/main/specification/0486-native-fma-row-updates-and-scale-free-rank.md)）と、ループの中の小さな値（[ADR 0482](https://github.com/ks250206/shiki-lang/blob/main/specification/0482-prelude-inlining-carried-records-and-scalar-facts.md)）の改善が入る予定です。
 
 - Native で、`std.numpy` の軸方向の集計と `np.map` が 16〜30 倍速くなります。
 - クロージャを累計 65,536 個作ると止まる制限を、Wasm-GC、WASI、インタープリタの Core VM からなくします。
-- `linalg.det` などの特異判定が、行や列の単位の違いに影響されなくなります。
+- `linalg.det` などの特異判定が、行や列の単位の違いに影響されなくなります。`Tensor` の `solve`・`inverse`・`lu` も、列（未知数）の単位の違いに影響されなくなります。
+- `.abs()`、`.min(y)`、`Option` の `.map(f)` のような prelude の小さなメソッドを、Native と Wasm-GC では呼び出しなしで実行します。Native では、これらを使うループが 1.8〜39 倍速くなります。
+- ループで小さな構造体やタプルを更新しても、反復ごとに割り当てなくなります。このようなループは、Native で 34〜38 倍、JavaScript で 3〜5 倍、Wasm-GC で約 1.2 倍速くなります。
+- Wasm-GC と WASI で、`mut` 引数のレコードが持つ配列の更新と `a[i][j]` の更新が、書き込みのたびに配列をコピーしなくなり、ループが線形時間で終わります。整数演算、小さな関数、`Map.insert` のコードも短くなります（[ADR 0372](https://github.com/ks250206/shiki-lang/blob/main/specification/0372-wasm-gc-and-size-optimizations.md)）。
+- JavaScript で、`Array`、`Map`、`Option` など型の決まった値のメソッドを直接呼び出します。
+- `--target js` で、`Codec` 制約を持つメソッドを使え、別のモジュールの同名の型を区別し、ジェネリックな `pub fn` を警告付きで除きます。
+- Native で、`mul_add` と、ループの中の `c[i][j] += x` が数十倍以上速くなり、`exp2` も約 3 倍速くなります。
+- Native で、レコードから取り出した配列を更新するときのコピーが減ります。`--explain` は、配列の要素の共有によるコピーも報告します。
 - 文字列をキーとする `Map` の更新が、Native で 4 倍、WASI と WasmGC で 4〜15 倍速くなります（[ADR 0477](https://github.com/ks250206/shiki-lang/blob/main/specification/0477-wasm-map-tree-and-hash-table.md)、[ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-native-packed-map-rows-and-small-prelude-calls.md)）。
 - WASI の `std.exact.BigInt` が、和差と 1 語の積商を provider なしで計算します（[ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-wasi-bigint-guest-words.md)）。
 

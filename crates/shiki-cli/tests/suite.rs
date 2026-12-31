@@ -3,6 +3,8 @@
 
 #[path = "assist.rs"]
 mod assist;
+#[path = "bindings_dx_batch.rs"]
+mod bindings_dx_batch;
 #[path = "cache.rs"]
 mod cache;
 #[path = "cli.rs"]
@@ -19,6 +21,8 @@ mod compatibility;
 mod dense;
 #[path = "development.rs"]
 mod development;
+#[path = "dx_hints.rs"]
+mod dx_hints;
 #[path = "eis.rs"]
 mod eis;
 #[path = "eventstore.rs"]
@@ -27,6 +31,8 @@ mod eventstore;
 mod files;
 #[path = "git_dependencies.rs"]
 mod git_dependencies;
+#[path = "git_patches.rs"]
+mod git_patches;
 #[path = "images.rs"]
 mod images;
 #[path = "kernel.rs"]

@@ -1,0 +1,10 @@
+struct Grid { data: Array[F64], w: Int }
+fn fill(mut g: Grid, n: Int) -> F64 {
+  for i in 0..<n { g.data[i] += 1.0 }
+  g.data[0]
+}
+fn main() effects { Console } {
+  let g = Grid { data: [1.0, 2.0], w: 1 }
+  println((fill(g, 2), g))
+  println(fill(g, 3))
+}

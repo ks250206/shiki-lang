@@ -1406,20 +1406,43 @@ impl<'a> Body<'a> {
                     default,
                 } => {
                     let ty = s.locals[value].1;
-                    for c in cases {
-                        let variant = table.variant(ty, c.variant.0).unwrap();
+                    // One block per case around a `br_table`. The arm of the
+                    // first case is the innermost (#1144).
+                    let count = cases.len() as u32;
+                    let jumps = count >= 3;
+                    if jumps {
+                        let top = cases.iter().map(|c| c.variant.0 + 1).max().unwrap();
+                        let mut labels = vec![count; top];
+                        for (j, c) in cases.iter().enumerate() {
+                            labels[c.variant.0] = j as u32;
+                        }
+                        for _ in 0..=count {
+                            s.put([Block(Empty)]);
+                        }
                         s.put([
                             s.get(*value),
                             read(s.idx(*value), 0),
-                            I32Const(c.variant.0 as i32),
-                            I32Eq,
-                            If(Empty),
+                            BrTable(labels.into(), count),
+                            End,
                         ]);
+                    }
+                    for (j, c) in cases.iter().enumerate() {
+                        let variant = table.variant(ty, c.variant.0).unwrap();
+                        if !jumps {
+                            s.put([
+                                s.get(*value),
+                                read(s.idx(*value), 0),
+                                I32Const(c.variant.0 as i32),
+                                I32Eq,
+                                If(Empty),
+                            ]);
+                        }
                         let n = f.blocks[c.edge.target.0].params.len() - c.edge.args.len();
                         for j in 0..n {
                             s.put([s.get(*value), cast(variant), read(variant, j + 2)]);
                         }
-                        s.edge(&c.edge, loop_depth + 1);
+                        let nested = if jumps { count - j as u32 } else { 1 };
+                        s.edge(&c.edge, loop_depth + nested);
                         s.put([End]);
                     }
                     if let Some(e) = default {
@@ -1584,12 +1607,14 @@ impl<'a> Body<'a> {
             }
             Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) => {
                 // Signed overflow iff the result crossed x in the wrong direction.
+                // Compute the result once, in its own local.
                 let add = matches!(op, Op::CheckedAdd(..));
-                let calc = || if add { I64Add } else { I64Sub };
+                let dst = self.locals[&d.id].0;
                 self.put([
                     self.get(x),
                     self.get(y),
-                    calc(),
+                    if add { I64Add } else { I64Sub },
+                    LocalTee(dst),
                     self.get(x),
                     if add { I64LtS } else { I64GtS },
                     self.get(y),
@@ -1598,7 +1623,7 @@ impl<'a> Body<'a> {
                     I32Ne,
                 ]);
                 self.guard(span);
-                self.put([self.get(x), self.get(y), calc()]);
+                self.put([LocalGet(dst)]);
             }
             Op::CheckedMul(x, y) => {
                 // Avoid a trapping division in the inverse check, even when the
@@ -1874,37 +1899,46 @@ impl<'a> Body<'a> {
         t: u32,
         nest: Nest,
     ) {
+        // Without a field that nests, the depth is a constant below the limit.
         let max = self.pc + 7;
-        self.put([I32Const(0), LocalSet(max)]);
+        let mut deep = false;
         for (i, x) in xs.clone().enumerate() {
             let ty = self.locals[&x].1;
             if self.has_depth(ty)
                 && (nest == Nest::Fields || matches!(nest, Nest::Tree(first) if i >= first))
             {
                 let depth = self.depth_fn(ty);
-                self.put([
-                    self.get(x),
-                    Call(depth),
-                    LocalTee(self.pc + 6),
-                    LocalGet(max),
-                    I32GtU,
-                    If(Empty),
-                    LocalGet(self.pc + 6),
-                    LocalSet(max),
-                    End,
-                ]);
+                self.put([self.get(x), Call(depth)]);
+                if deep {
+                    self.put([
+                        LocalTee(self.pc + 6),
+                        LocalGet(max),
+                        I32GtU,
+                        If(Empty),
+                        LocalGet(self.pc + 6),
+                        LocalSet(max),
+                        End,
+                    ]);
+                } else {
+                    self.put([LocalSet(max)]);
+                }
+                deep = true;
             }
         }
-        match nest {
-            Nest::Fields => self.put([LocalGet(max), I32Const(1), I32Add, LocalSet(max)]),
-            Nest::Tree(_) => {}
-            Nest::One => self.put([I32Const(1), LocalSet(max)]),
-        }
-        if !self.in_prelude() {
+        let levels = i32::from(!matches!(nest, Nest::Tree(_)));
+        if deep {
             self.put([LocalGet(max)]);
-            self.check_depth(span);
+            if levels > 0 {
+                self.put([I32Const(levels), I32Add]);
+            }
+            if !self.in_prelude() {
+                self.put([LocalTee(max)]);
+                self.check_depth(span);
+                self.put([LocalGet(max)]);
+            }
+        } else {
+            self.put([I32Const(levels)]);
         }
-        self.put([LocalGet(max)]);
         for x in xs {
             self.put([self.get(x)])
         }

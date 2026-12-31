@@ -144,6 +144,12 @@ linear! {
     grid_in_a_record: &format!("{FILL}\nstruct G {{ g: Array[Array[Int]], k: Int }}"),
         "let mut g = G { g: [fill(n, 0), fill(n, 0)], k: 0 }\nfor i in 0..<n {\n let mut rows = g.g\n rows[i % 2][i] += 1\n g = G { g: rows, k: g.k }\n}\ntotal(g.g[0]) + total(g.g[1])";
     text_in_an_array: "", "let mut g = [\"\", \"\"]\nfor i in 0..<n { g[i % 2] += \"x\" }\ng[0].byte_len() + g[1].byte_len()";
+    row_of_records: "struct Node { edges: Array[Int], tag: Int }",
+        "let mut rs = [Node { edges: [], tag: 1 }, Node { edges: [], tag: 0 }]\nfor i in 0..<n {\n let k = i % 2\n let mut q = rs[k].edges\n q = q.push(i)\n rs[k] = Node { edges: q, tag: rs[k].tag }\n}\nrs[0].edges.len() + rs[1].edges.len() + rs[1].tag";
+    scalar_after_a_captured_record: "struct Ring { cap: Int, items: Array[Int] }\nfn add(s: Ring, v: Int) -> Ring {\n let f = fn(x: Int) { x + s.cap }\n let mut q = s.items\n q = q.push(f(v))\n Ring { cap: s.cap, items: q }\n}",
+        "let mut s = Ring { cap: 4, items: [] }\nfor i in 0..<n { s = add(s, i) }\ns.items.len() + s.cap - 4";
+    scalar_on_each_branch: "struct Ring { cap: Int, on: Bool, items: Array[Int] }\nfn each(f: fn(Int) -> Int, n: Int) -> Int { if n == 0 { f(n) } else { each(f, n - 1) } }\nfn add(s: Ring, v: Int) -> Ring {\n let mut q = s.items\n let k = each(fn(x: Int) { x + s.cap }, 2)\n q = if v % 2 == 0 { q.push(k) } else { q.push(v) }\n if s.on { Ring { cap: s.cap + 1, on: false, items: q } } else { Ring { cap: s.cap - 1, on: true, items: q } }\n}",
+        "let mut s = Ring { cap: 4, on: true, items: [] }\nfor i in 0..<n { s = add(s, i) }\ns.items.len() + s.cap - 4";
     one_field_record: "struct One { xs: Array[Int] }", "let mut one = One { xs: [] }\nfor i in 0..<n { one = One { xs: one.xs.push(i) } }\none.xs.len()";
 }
 
@@ -289,6 +295,108 @@ fn main() {
     assert step(s, false).xs == [0, 1]
     assert row(row([[0]], false), true) == [[0, 1]]
 }"#;
+    a_kept_row_of_records_does_not_change: r#"
+struct Node { edges: Array[Int], tag: Int }
+fn main() {
+    let mut rs = [Node { edges: [1], tag: 1 }, Node { edges: [2], tag: 2 }]
+    let whole = rs
+    let row = rs[0]
+    let edges = rs[1].edges
+    for k in 0..<2 {
+        let mut q = rs[k].edges
+        q = q.push(9)
+        rs[k] = Node { edges: q, tag: rs[k].tag + 1 }
+    }
+    let after = rs
+    let mut q = rs[0].edges
+    q = q.push(rs[0].edges.len())
+    rs[0] = Node { edges: q, tag: rs[1].tag }
+    assert whole == [Node { edges: [1], tag: 1 }, Node { edges: [2], tag: 2 }]
+    assert row == Node { edges: [1], tag: 1 } && edges == [2]
+    assert after == [Node { edges: [1, 9], tag: 2 }, Node { edges: [2, 9], tag: 3 }]
+    assert rs[0] == Node { edges: [1, 9, 2], tag: 3 } && rs[1] == after[1]
+}"#;
+    scalars_read_early_keep_their_record: r#"
+struct Ring { cap: Int, items: Array[Int] }
+fn apply(f: fn() -> Int, n: Int) -> Int { if n == 0 { f() } else { apply(f, n - 1) } }
+fn add(s: Ring, v: Int) -> (Ring, Int, Ring) {
+    let seen = fn() { s.items.len() * 10 + s.cap }
+    let mut q = s.items
+    let first = s.cap
+    for i in 0..<3 { q = q.push(v + i) }
+    let later = apply(seen, 2)
+    (Ring { cap: s.cap + first, items: q }, later, s)
+}
+fn main() {
+    let r = Ring { cap: 4, items: [1, 2] }
+    let (next, seen, old) = add(r, 7)
+    assert next == Ring { cap: 8, items: [1, 2, 7, 8, 9] }
+    assert seen == 24 && old == Ring { cap: 4, items: [1, 2] } && r == old
+}"#;
+    rows_moved_out_of_a_loop_keep_every_alias: include_str!("../../shiki-cli/tests/fixtures/wasm_compute/row_updates.shiki");
+    a_row_goes_back_on_the_arm_of_a_match: r#"
+enum Found { At(Int, Array[Int]), No }
+fn find(n: Int, i: Int, xs: Array[Option[Int]]) -> (Array[Array[Int]], Int) {
+    let mut c = [[0, 1, 2], [10, 11, 12], [20, 21, 22]]
+    let mut found = -1
+    for j in 0..<n {
+        c[i][j] += 1
+        match xs[j] {
+            Some(v) => { found = v; break }
+            None => {}
+        }
+    }
+    (c, found)
+}
+fn two(n: Int, i: Int, xs: Array[Found]) -> (Array[Array[Int]], Int, Array[Int]) {
+    let mut c = [[0, 1, 2], [10, 11, 12], [20, 21, 22]]
+    let old = c
+    let mut at = -1
+    let mut row = old[0]
+    for j in 0..<n {
+        c[i][j] += 1
+        match xs[j] {
+            Found.At(k, r) => { at = k + c[i][j]; row = r; break }
+            Found.No => {}
+        }
+    }
+    assert old == [[0, 1, 2], [10, 11, 12], [20, 21, 22]]
+    (c, at, row)
+}
+fn main() {
+    assert find(3, 1, [None, Some(7), None]) == ([[0, 1, 2], [11, 12, 12], [20, 21, 22]], 7)
+    assert find(3, 2, [None, None, None]) == ([[0, 1, 2], [10, 11, 12], [21, 22, 23]], -1)
+    assert find(0, 9, []) == ([[0, 1, 2], [10, 11, 12], [20, 21, 22]], -1)
+    let end = [5, 6]
+    assert two(3, 0, [Found.No, Found.At(3, end), Found.No]) == ([[1, 2, 2], [10, 11, 12], [20, 21, 22]], 5, end)
+    assert two(2, 0, [Found.No, Found.No]) == ([[1, 2, 2], [10, 11, 12], [20, 21, 22]], -1, [0, 1, 2])
+}"#;
+    an_array_stored_whole_keeps_its_rows: r#"
+fn keep(n: Int, i: Int) -> (Array[Array[Int]], Array[Array[Array[Int]]]) {
+    let mut c = [[0, 1], [10, 11]]
+    let mut cube = [c, c]
+    for j in 0..<n {
+        c[i][j] += 1
+        cube[i] = c
+    }
+    (c, cube)
+}
+fn trail(n: Int, i: Int) -> Array[Array[Array[Int]]] {
+    let mut c = [[0, 1], [10, 11]]
+    let mut cube = [c, c]
+    for j in 0..<n {
+        cube[j] = c
+        c[i][j] += 1
+    }
+    cube
+}
+fn main() {
+    let old = [[0, 1], [10, 11]]
+    let new = [[0, 1], [11, 12]]
+    assert keep(2, 1) == (new, [old, new])
+    assert keep(0, 5) == (old, [old, old])
+    assert trail(2, 1) == [old, [[0, 1], [11, 11]]]
+}"#;
     the_deepest_child_moves_and_returns: r#"
 enum Tree { Leaf, Node(Array[Tree]) }
 fn deep(n: Int) -> Tree {
@@ -325,6 +433,9 @@ fn fallible(xs: Array[Int], ok: Bool) -> Result[Array[Int], String] { if ok { Ok
         // Without a handler nothing is visible after the failure.
         "let mut s = St { xs: [1, 2], k: 3 }\n s = St { xs: bad(s.xs, 7), k: s.k }\n println(s.k)",
         "let mut g = [[1], [2]]\n g[0] = bad(g[0], 5)\n println(g)",
+        // A row of records whose collection has moved into the failing call.
+        "let mut rs = [St { xs: [1, 2], k: 3 }, St { xs: [4], k: 5 }]\n defer { println(rs) }\n rs[1] = St { xs: bad(rs[1].xs, 5), k: rs[1].k }",
+        "let mut rs = [St { xs: [1, 2], k: 3 }, St { xs: [4], k: 5 }]\n rs[0] = St { xs: bad(rs[0].xs, 5), k: rs[0].k }\n println(rs)",
     ];
     for body in cases {
         let src = format!("{head}fn main() effects {{ Console }} {{\n {body}\n}}");
@@ -350,6 +461,32 @@ fn main() effects {{ Console }} {{
 }}"#
     );
     assert_eq!(run("a_failed_update_leaves_the_old_value", &early).1, None);
+}
+
+/// `c[i][j] += x` takes the row out of a loop which keeps `i` (ADR 0486). A
+/// failure must still come at the same iteration, with the same diagnostic.
+#[test]
+fn a_row_moved_out_of_a_loop_fails_where_the_source_does() {
+    child();
+    for body in [
+        "for j in 0..<n { println(j); c[n][j] += 1 }",
+        "for j in 0..<n { println(j); c[n - 4][j] += 1 }",
+        "for j in 0..<n + 2 { println(j); c[1][j] += 1 }",
+        "for j in 0..<n { println(j); if j == 2 { c[n + 4][j] = 1 } }",
+        "for j in 0..<n { println(c[1][j]); c[1][j] += 9223372036854775790 }",
+        "let z = n - 3\n for j in 0..<n { println(j); c[n][j] = 10 / z }",
+        "let mut s = 0\n for j in 0..<n { println(s); s += c[n][j] }",
+        "c[1] = [7]\n for i in 0..<n { for j in 0..<n { println(i + j); c[i][j] += 1 } }",
+    ] {
+        let src = format!(
+            "fn go(n: Int) effects {{ Console }} {{\n let mut c = [[0, 1, 2], [10, 11, 22], [20, 21, 22]]\n {body}\n println(c)\n}}\nfn main() effects {{ Console }} {{ go(3) }}"
+        );
+        let (_, error) = run(
+            "a_row_moved_out_of_a_loop_fails_where_the_source_does",
+            &src,
+        );
+        assert!(error.is_some(), "{src}");
+    }
 }
 
 /// The plan verifier follows every hole on its own.

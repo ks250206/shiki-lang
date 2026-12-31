@@ -50,6 +50,7 @@
     "std.interp": "tests/science-core/boundaries.shiki",
     "std.io": "tests/native-std/host.shiki",
     "std.ip": "tests/native-std/ip.shiki",
+    "std.js": "tests/wasm-matrix/std/js.shiki",
     "std.jwt": "crates/shiki-cli/tests/fixtures/jwt.shiki",
     "std.learn": "tests/science-core/learning.shiki",
     "std.linalg": "tests/native-std/control.shiki",

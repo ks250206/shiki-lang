@@ -853,7 +853,7 @@ fn json_results_are_on_stdout() {
         }
         let out = run(&["doc", "t.shiki"]);
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(json(&out.stdout)["schemaVersion"], 1);
+        assert_eq!(json(&out.stdout)["schemaVersion"], 2);
         // Without Stage 2, `show` cannot answer, but it reads the flag.
         assert_eq!(json(&run(&["show", "Int"]).stdout)["query"], "Int");
         assert!(json(&run(&["guide", "list"]).stdout)["topics"].is_array());

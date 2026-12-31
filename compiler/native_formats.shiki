@@ -516,7 +516,12 @@ fn payload_body(g: resolve.Globals, md: resolve.Module, q: String, r: resolve.Re
   }
   let mut fields: Array[String] = []
   for f in r.fields { fields = fields.push(f.name + ": __field_" + f.name) }
-  Some("match __v { " + record_head(g, md, q)? + " { " + fields.join(", ") + " } => {\n" + body + "\n}, _ => Err(\"unexpected enum payload\") }")
+  // The payload of an only variant leaves nothing for a wildcard to match.
+  let rest = match g.enums.get(q.split("@")[0]) {
+    Some(e) if e.tags.len() == 1 => "",
+    _ => ", _ => Err(\"unexpected enum payload\")",
+  }
+  Some("match __v { " + record_head(g, md, q)? + " { " + fields.join(", ") + " } => {\n" + body + "\n}" + rest + " }")
 }
 
 fn decoded_variant(v: ast.Variant, head: String, arg: String) -> String {

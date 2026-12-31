@@ -34,6 +34,18 @@ pub(super) fn registers(
     b: &mut FunctionBuilder<'_>,
     plan: &abi::Frame,
 ) -> BTreeMap<ValueId, Register> {
+    allocate(plan, |ty| b.declare_var(ty))
+}
+
+/// The registers that the function will have, before it has a body.
+pub(super) fn phantoms(plan: &abi::Frame) -> BTreeMap<ValueId, Register> {
+    allocate(plan, |_| Variable::from_u32(0))
+}
+
+fn allocate(
+    plan: &abi::Frame,
+    mut declare: impl FnMut(Type) -> Variable,
+) -> BTreeMap<ValueId, Register> {
     plan.values
         .iter()
         .filter_map(|(&id, repr)| {
@@ -50,7 +62,7 @@ pub(super) fn registers(
             Some((
                 id,
                 Register {
-                    var: b.declare_var(ty),
+                    var: declare(ty),
                     ty,
                     kind,
                 },
@@ -234,6 +246,7 @@ pub(super) fn inline_intrinsic(op: Intrinsic) -> bool {
             | F64Sub
             | F64Mul
             | F64Div
+            | F64MulAdd
     )
 }
 
@@ -633,6 +646,33 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().uextend(I64, bit)
     }
 
+    /// One rounding, as in `fmath::fma`. Cranelift calls `fma` of the C
+    /// library where the target has no such instruction.
+    fn fused(&mut self, x: Value, y: Value, z: Value) -> Value {
+        let b = &mut self.body.b;
+        let value = b.ins().fma(x, y, z);
+        let nan = b.ins().fcmp(FloatCC::Unordered, value, value);
+        let cold = b.create_block();
+        b.set_cold_block(cold);
+        let done = b.create_block();
+        let result = b.append_block_param(done, F64);
+        b.ins().brif(nan, cold, &[], done, &[value.into()]);
+        b.switch_to_block(cold);
+        // With finite factors only the addend can be a NaN, and it passes
+        // through with its payload. Every other NaN is arithmetic.
+        let infinity = b.ins().f64const(Ieee64::with_bits(f64::INFINITY.to_bits()));
+        let finite = [x, y].map(|v| {
+            let magnitude = b.ins().fabs(v);
+            b.ins().fcmp(FloatCC::LessThan, magnitude, infinity)
+        });
+        let finite = b.ins().band(finite[0], finite[1]);
+        let canonical = b.ins().f64const(Ieee64::with_bits(f64::NAN.to_bits()));
+        let payload = b.ins().select(finite, z, canonical);
+        b.ins().jump(done, &[payload.into()]);
+        b.switch_to_block(done);
+        result
+    }
+
     fn intrinsic(&mut self, op: Intrinsic, args: &[ValueId]) -> Option<Value> {
         use Intrinsic::*;
         if !inline_intrinsic(op) {
@@ -641,6 +681,11 @@ impl<M: Module> Slots<'_, '_, M> {
         let (&first, rest) = args.split_first()?;
         if !self.regs.contains_key(&first) {
             return None;
+        }
+        if op == F64MulAdd {
+            let &[x, y, z] = args else { return None };
+            let (x, y, z) = (self.raw(x), self.raw(y), self.read(z));
+            return Some(self.fused(x, y, z));
         }
         // Classification ignores the sign and payload of arithmetic NaNs.
         let x = if arithmetic(op) || matches!(op, F64IsFinite | F64IsInfinite) {
@@ -829,13 +874,15 @@ impl<M: Module> Slots<'_, '_, M> {
             let fits = b.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
             let valid = b.ins().band(positive, fits);
             self.require(valid, fallback);
-            if let Some(chunk) = &l.chunk {
-                self.open_chunk(chunk, budget);
-            }
             self.body.b.ins().iadd_imm_s(bound, 1)
         } else {
             bound
         };
+        if let Some(chunk) = &l.chunk {
+            self.open_chunk(chunk, budget);
+        }
+        // The copy of an iteration without the test of its header.
+        let start = l.chunk.as_ref().map_or(l.blocks[&l.first], |c| c.again);
         promotion.rows = self.declare_rows(&l.arrays.rows);
         for &id in l.arrays.carried.keys() {
             let data = self.load(id, PTR, I64);
@@ -897,7 +944,7 @@ impl<M: Module> Slots<'_, '_, M> {
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
             let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
             if last && l.axpy.is_none() {
-                b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
+                b.ins().brif(hit, start, &[], fallback, &[]);
             } else {
                 self.require(hit, fallback);
             }
@@ -918,7 +965,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.load_row(&promotion.rows[&id], row);
                 promotion.invariants.insert(id);
             }
-            self.body.b.ins().jump(l.blocks[&l.first], &[]);
+            self.body.b.ins().jump(start, &[]);
         } else if let Some(a) = &l.axpy {
             // AXPY consumes a prefix before the cloned header test.
             promotion.pairs = Some(self.axpy_guard(a, &promotion));
@@ -1505,6 +1552,11 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.guard(bad, Overflow, d.span, failure)?;
                 v
             }
+            Op::CheckedNeg(x) if self.proofs.no_overflow.contains(&d.id) => {
+                let x = self.read(x);
+                self.elided.1 += 1;
+                self.body.b.ins().ineg(x)
+            }
             Op::CheckedNeg(x) => {
                 let x = self.read(x);
                 let bad = self.body.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
@@ -1516,6 +1568,14 @@ impl<M: Module> Slots<'_, '_, M> {
                 let x = self.read(x);
                 if let Some(&n) = self.integers.get(&y).filter(|&&n| n != 0 && n != -1) {
                     constant_division(&mut self.body.b, x, n, rem)
+                } else if self.proofs.no_overflow.contains(&d.id) {
+                    let y = self.read(y);
+                    self.elided.1 += 1;
+                    if rem {
+                        self.body.b.ins().srem(x, y)
+                    } else {
+                        self.body.b.ins().sdiv(x, y)
+                    }
                 } else {
                     let y = self.read(y);
                     let zero = self.body.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
@@ -1583,7 +1643,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 let fields = self.load(x, PTR, I64);
                 let field = if k.0 == 0 {
                     fields
-                } else if self.complex.contains(&x) {
+                } else if self.complex.contains(&x) || self.packed.contains(&x) {
                     self.body.b.ins().iadd_imm_s(fields, 8 * k.0 as i64)
                 } else if matches!(i.op, Op::Capture(..)) {
                     self.body.b.ins().iadd_imm_s(fields, STRIDE * k.0 as i64)

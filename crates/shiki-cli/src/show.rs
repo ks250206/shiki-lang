@@ -336,6 +336,20 @@ fn public_type(name: &str) -> &str {
 }
 
 fn lookup(query: &str, include_impls: bool) -> Result<Value> {
+    match find(query, include_impls) {
+        // The byte types are prelude names that std.bytes declares. A package
+        // that does not import the module still has to find them.
+        Err(e) if e.code == "unresolved" && byte_type(query.split('.').next().unwrap()) => {
+            find(&format!("std.bytes.{query}"), include_impls).map(|mut found| {
+                found["query"] = json!(query);
+                found
+            })
+        }
+        found => found,
+    }
+}
+
+fn find(query: &str, include_impls: bool) -> Result<Value> {
     let scope = snapshot(query.strip_prefix('<').unwrap_or(query))?;
     let wanted = query.rsplit('.').next().unwrap();
     let index = stage2_query::query_lookup(&scope.request, wanted).map_err(|e| {
@@ -432,6 +446,13 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         matches.retain(|(_, item, _)| item.impl_trait.is_none());
     } else {
         hidden |= hidden_trait;
+    }
+    // A declaration shadows a built-in type or function of the same name.
+    let builtin = |name: &str, item: &LookupItem| {
+        item.span.is_none() || name.strip_prefix("std.bytes.").is_some_and(byte_type)
+    };
+    if query == wanted && matches.iter().any(|(name, item, _)| !builtin(name, item)) {
+        matches.retain(|(name, item, _)| !builtin(name, item));
     }
     if matches.is_empty() {
         return Err(if hidden {

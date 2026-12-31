@@ -1,0 +1,101 @@
+@derive(Eq)
+struct Pt { x: F64, y: Int }
+impl Ord for Pt { fn cmp(self: Self, other: Self) -> Int { self.x.total_cmp(other.x) } }
+@derive(Eq, Ord)
+struct Qt { x: String, y: Int }
+@derive(Eq)
+struct Rev { v: Int }
+impl Ord for Rev { fn cmp(self: Self, other: Self) -> Int { other.v.cmp(self.v) } }
+@derive(Eq)
+struct Lone { id: Int }
+impl Ord for Lone { fn cmp(self: Self, other: Self) -> Int { panic("compared") } }
+@derive(Eq, Ord)
+enum Sh { Dot, Sq(Int), Named(String, Int), Two { a: Int, b: String } }
+struct Box { h: BinaryHeap[(Int, String)], n: Int }
+
+fn drain[T](h: BinaryHeap[T]) -> Array[T] {
+  let mut cur = h
+  let mut out: Array[T] = []
+  while let Some((x, rest)) = cur.pop() {
+    out = out.push(x)
+    cur = rest
+  }
+  out
+}
+fn sweep[T](name: String, lo: BinaryHeap[T], hi: BinaryHeap[T], xs: Array[T]) effects { Console } {
+  let mut a = lo
+  let mut b = hi
+  let mut kept: Array[BinaryHeap[T]] = []
+  for (i, x) in xs.iter().enumerate() {
+    a = a.push(x)
+    b = b.push(x)
+    if i % 3 == 0 { kept = kept.push(a) }
+    if i % 4 == 3 {
+      let (top, rest) = a.pop().unwrap()
+      println((name, top, rest.len(), a.peek()))
+      a = rest
+    }
+  }
+  println((a, b))
+  println(a.iter().collect())
+  println(drain(a))
+  println(drain(b))
+  for k in kept { println(k) }
+  println((lo, lo.peek(), lo.is_empty()))
+}
+fn main() effects { Console } {
+  let nan = 0.0 / 0.0
+  sweep("int", BinaryHeap.min(), BinaryHeap.max(), [5, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, Int.MIN, Int.MAX])
+  sweep("pair", BinaryHeap.min(), BinaryHeap.max(), [(5, 1), (1, 2), (5, 0), (1, 2), (0, -3), (9, 9), (1, 1)])
+  sweep("f64", BinaryHeap.min(), BinaryHeap.max(), [1.5, -0.0, 0.0, 2.5, -1.0, 0.0, -0.0])
+  sweep("nan", BinaryHeap.min(), BinaryHeap.max(), [1.5, -0.0, nan, 2.5, nan, 0.0, -0.0])
+  sweep("fpair", BinaryHeap.min(), BinaryHeap.max(), [(1.5, 1), (-0.0, 2), (0.0, 2), (nan, 1), (2.5, 0), (nan, 0)])
+  sweep("text", BinaryHeap.min(), BinaryHeap.max(), ["b", "", "abc", "ab", "日本", "b", "abcdefghijklmnopqrstuvwxyz0123456789", "z"])
+  sweep("tpair", BinaryHeap.min(), BinaryHeap.max(), [("b", 1), ("a", 2), ("b", 0), ("long text that is not inline at all", 3), ("a", 1)])
+  sweep("bool", BinaryHeap.min(), BinaryHeap.max(), [true, false, true, false, false])
+  sweep("char", BinaryHeap.min(), BinaryHeap.max(), ['x', 'a', '日', 'b', 'a'])
+  sweep("opt", BinaryHeap.min(), BinaryHeap.max(), [Some(3), None, Some(-1), None, Some(7)])
+  sweep("optt", BinaryHeap.min(), BinaryHeap.max(), [Some("x"), None, Some(""), None, Some("abc")])
+  sweep("arr", BinaryHeap.min(), BinaryHeap.max(), [[1, 2], [], [1], [1, 2, 3], [0, 9]])
+  sweep("path", BinaryHeap.min(), BinaryHeap.max(), [(3, [1, 2]), (1, []), (3, [1]), (1, [5, 6]), (0, [7])])
+  sweep("nest", BinaryHeap.min(), BinaryHeap.max(), [(3, [(1, 2)]), (1, []), (3, [(1, 0), (2, 2)]), (0, [])])
+  sweep("pt", BinaryHeap.min(), BinaryHeap.max(), [Pt { x: 1.0, y: 2 }, Pt { x: 0.0, y: 5 }, Pt { x: -0.0, y: 7 }, Pt { x: 1.0, y: 1 }])
+  sweep("qt", BinaryHeap.min(), BinaryHeap.max(), [Qt { x: "b", y: 2 }, Qt { x: "a", y: 5 }, Qt { x: "b", y: 1 }, Qt { x: "", y: 1 }])
+  sweep("enum", BinaryHeap.min(), BinaryHeap.max(), [Sh.Sq(3), Sh.Dot, Sh.Named("b", 1), Sh.Two { a: 1, b: "q" }, Sh.Sq(1), Sh.Named("a", 2), Sh.Dot])
+  sweep("rev", BinaryHeap.min(), BinaryHeap.max(), [Rev { v: 1 }, Rev { v: 3 }, Rev { v: 2 }, Rev { v: 3 }])
+  sweep("revpair", BinaryHeap.min(), BinaryHeap.max(), [(Rev { v: 1 }, 1), (Rev { v: 3 }, 2), (Rev { v: 1 }, 0), (Rev { v: 3 }, 2)])
+  sweep("bykey", BinaryHeap.min_by_key(fn(p: (Int, Int)) { p.0 % 3 }), BinaryHeap.max_by_key(fn(p: (Int, Int)) { p.0 % 3 }), [(5, 1), (1, 2), (5, 0), (1, 2), (0, -3), (9, 9), (1, 1)])
+  sweep("triple", BinaryHeap.min(), BinaryHeap.max(), [((1, 2), "a", 0.5), ((0, 2), "b", 0.5), ((1, 2), "a", 0.25), ((1, 1), "z", 0.0)])
+  let one: BinaryHeap[Lone] = BinaryHeap.min().push(Lone { id: 4 })
+  println((one, one.peek(), one.pop()))
+  println(Box { h: BinaryHeap.min().push((2, "b")).push((1, "a")), n: 3 })
+  println([BinaryHeap.max().push((2, "b")).push((3, "a")), BinaryHeap.max()])
+  println(Some(BinaryHeap.min().push((2.5, 1)).push((0.5, 2))))
+  println([3, 1, 2].iter().map(fn(x: Int) { (x, x * x) }).to_min_heap().pop())
+  println([3, 1, 2].iter().map(fn(x: Int) { (x.to_f64(), x) }).to_max_heap().iter().take(2).collect())
+  for (d, i) in [(2.0, 1), (1.0, 2), (3.0, 0)].iter().to_min_heap() { println((d, i)) }
+  // Random work with shared snapshots.
+  let mut h: BinaryHeap[(Int, Int)] = BinaryHeap.min()
+  let mut old = h
+  let mut s = 7
+  let mut acc = 0
+  for i in 0..<4000 {
+    s = (s * 1103515245 + 12345) % 2147483648
+    let r = s / 65536
+    if r % 5 < 3 { h = h.push((r % 97, i)) } else {
+      match h.pop() {
+        Some((x, rest)) => {
+          acc = (acc * 31 + x.0 * 7 + x.1) % 1000000007
+          h = rest
+        },
+        None => { acc += 1 },
+      }
+    }
+    if i % 500 == 250 { old = h }
+    if i % 500 == 400 { acc = (acc + old.len() * 13 + old.pop().unwrap().0.1) % 1000000007 }
+  }
+  println((acc, h.len(), old.len()))
+  let left = drain(h)
+  let sorted = drain(old)
+  println((left.iter().take(20).collect(), sorted.iter().take(20).collect()))
+}

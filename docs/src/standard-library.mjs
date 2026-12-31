@@ -53,7 +53,7 @@ const MODULE_CATEGORY = {
   // system
   cli: 'system', cron: 'system', db: 'system', diag: 'system', env: 'system', eventstore: 'system',
   fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
-  bench: 'system', ffi: 'system', retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
+  bench: 'system', ffi: 'system', js: 'system', retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
   // crypto
   crypto: 'crypto', hash: 'crypto', ident: 'crypto', jwt: 'crypto', nanoid: 'crypto',
   otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
@@ -104,10 +104,11 @@ const descriptions = {
   special: ['numerics', 'ベッセル関数、Faddeeva 関数と Voigt 分布、逆誤差関数、フェルミ・ディラック積分、Boys 関数、直交多項式を計算します。'],
   fft: ['fft', '多次元 FFT、離散コサイン・サイン変換、ヒルベルト変換、クラマース・クローニッヒ変換、チャープ Z 変換と周波数軸の生成。NDArray のビューを 2 次元・3 次元 FFT にそのまま渡せます。'],
   ffi: ['async', 'extern "C" の宣言で使う C の int と出力配列。長さを決めて out で渡すと、C が書いた配列が呼び出し結果に入ります。success は状態コード 0 の出力を取り出します。'],
+  js: ['javascript', 'JavaScript が中身を見ずに保持する値 Opaque[T]。公開関数の引数と戻り値に使うと、大きな値も変換せず一定時間で受け渡せます。'],
   integrate: ['numerics', 'ガウス求積、Clenshaw–Curtis 求積、長方形上の二重積分と Lebedev 球面求積。標本値による積分は座標 x、値 y の順に渡します。'],
   autodiff: ['autodiff', '双対数による前進モード自動微分。ヤコビ行列とベクトルの積、勾配、グラフ彩色による疎なヤコビ行列を計算します。'],
   numeric: ['numerics', 'スプライン補間、シンプソン積分と無限区間にも使える適応型 Gauss–Kronrod 積分（quad）、適応刻みの常微分方程式と硬い問題向けの Rosenbrock 法、多変数の最小化、範囲・共分散・相関行列付きの非線形最小二乗（curve_fit / curve_fit_bounded）と CSR 形式の疎行列積。'],
-  numpy: ['data-science', '多次元配列、転置、スライス、コピーなしの軸の選択、ブロードキャスト、行列積、単項演算と軸別集計。NaN と無限大は結果へ伝わり、all_finite で検査します。単一チャンネルの画像と相互に変換できます。添字は 0 から始まります。'],
+  numpy: ['data-science', '多次元配列、転置、スライス、コピーなしの軸の選択、ブロードキャスト、行列積、単項演算、軸別集計、連結、等間隔の配列。`+ - * /` は要素ごとに計算し、形が合わなければ停止します。NaN と無限大は結果へ伝わり、all_finite で検査します。単一チャンネルの画像と相互に変換できます。添字は 0 から始まります。'],
   stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],
   sparse: ['pde', 'CSR・COO、帯行列、RCM・最小次数による並び替えと疎直接 Cholesky・LU 分解、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
   pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法、行列を組み立てないステンシル、風上差分の移流と非線形問題の陽的な時間発展。'],
@@ -143,7 +144,7 @@ const descriptions = {
   geometry: ['science', '2D/3D ベクトル、クォータニオン回転、境界ボックス、凸包、多角形判定と 3D 空間格子。'],
   audio: ['audio', 'WAV（PCM 8/16/24/32 ビット、IEEE 32 ビット浮動小数点、WAVE_FORMAT_EXTENSIBLE）の読み書きと、不変条件つきの音声サンプル列 Audio。std.dsp と組み合わせます。'],
   dsp: ['timeseries', 'Butterworth IIR・ゼロ位相フィルタ、畳み込み、窓関数、Welch PSD、STFT とリサンプリング。'],
-  linalg: ['linear', '密行列の LU・Cholesky・QR・対称・エルミート固有値（eigh/eigvalsh/eigh_complex/eigvalsh_complex は昇順、jacobi_eigen は降順）・一般非対称固有値（eig/eigvals）・SVD・擬似逆行列（pinv）・数値ランク・条件数、前進・後退代入と分解済み Cholesky 因子による求解、行列式、逆行列と最小二乗法。'],
+  linalg: ['linear', '密行列の LU・Cholesky・QR・対称・エルミート固有値（eigh/eigvalsh/eigh_complex/eigvalsh_complex は昇順、jacobi_eigen は降順）・一般非対称固有値（eig/eigvals）・SVD・擬似逆行列（pinv）・数値ランク・条件数、前進・後退代入と分解済み Cholesky 因子による求解、行列式、逆行列と最小二乗法。`Matrix` の `+ - * /` は要素ごとの演算で、行列積は `matmul` です。'],
   gp: ['gaussian-process', 'RBF・Matern カーネルのガウス過程回帰、対数周辺尤度によるハイパーパラメーター調整、EI・PI・UCB 獲得関数とラテン超方格から始める範囲付きベイズ最適化。'],
   spectroscopy: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは zairyo パッケージの zairyo.spectroscopy を使ってください。ピーク形状（Gaussian/Lorentzian/擬 Voigt/GL 積/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
   xps: ['xps', '非推奨。Edition 2026 では維持します。新規コードでは zairyo パッケージの zairyo.xps を使ってください。XPS スペクトルの VAMAS・CSV 読み込み、Shirley・Tougaard 背景、ダブレットの当てはめ、相対感度係数による定量と図。'],
@@ -326,6 +327,9 @@ export function catalog() {
   )
   const guideExamples = extractGuideExamples()
   const allModuleTypes = new Map()
+  // The overview lists all modules on one page. A type can have a method of the
+  // same name from several impls, such as `Add` and `Add[F64]`.
+  const usedLegacyIds = new Set()
 
   const groups = Object.entries(raw).map(([name, mod]) => {
     const slug = name.slice(4)
@@ -361,7 +365,7 @@ export function catalog() {
 
     const entries = mod.entries.map(item => {
       const fullName = `${name}.${item.name}`
-      const legacyId = legacyKey(fullName)
+      const legacyId = makeUniqueAnchor(usedLegacyIds, legacyKey(fullName))
       const effects = item.effects || []
       for (const ef of effects) effectSet.add(ef)
 

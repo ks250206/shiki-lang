@@ -19,6 +19,7 @@ mod fmt;
 mod frontend;
 mod guide;
 mod help;
+mod hints;
 mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
@@ -31,6 +32,7 @@ mod lsp;
 mod notebook;
 mod numeric_methods;
 mod parallel;
+mod parse_hints;
 mod pipeline;
 #[cfg(target_family = "wasm")]
 mod playground;
@@ -542,6 +544,8 @@ struct RunInput {
     profile_loops: bool,
     #[cfg(not(target_family = "wasm"))]
     release: bool,
+    #[cfg(not(target_family = "wasm"))]
+    minify: bool,
     #[cfg(not(target_family = "wasm"))]
     args: Vec<String>,
     #[cfg(not(target_family = "wasm"))]
@@ -1102,6 +1106,8 @@ fn command() -> ExitCode {
             }
             #[cfg(not(target_family = "wasm"))]
             "--release" if !input.release => input.release = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--minify" if !input.minify => input.minify = true,
             "--explain" if !explain => explain = true,
             #[cfg(not(target_family = "wasm"))]
             "--webgpu" if !webgpu => webgpu = true,
@@ -1250,6 +1256,7 @@ fn command() -> ExitCode {
         let extra_flags = extra_flags
             || input.stdin
             || input.release
+            || input.minify
             || tests.watch
             || opts.locked
             || opts.offline
@@ -1334,6 +1341,14 @@ fn command() -> ExitCode {
             || bindings.is_some())
     {
         return usage_error("--release requires shiki build --target native");
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if input.minify
+        && (positional.first().is_none_or(|c| c != "build")
+            || target.as_deref() != Some("js")
+            || webgpu)
+    {
+        return usage_error("--minify requires shiki build --target js without --webgpu");
     }
     // --explain reports how native code is generated, so it needs that build.
     // A WASM module is generated the same way (ADR 0155).
@@ -2626,6 +2641,25 @@ fn report_with_sources(sources: &[(String, String)], d: Diagnostic, json: bool) 
     }
 }
 
+/// Report a problem that does not stop the build.
+#[cfg(not(target_family = "wasm"))]
+fn warn_with_sources(sources: &[(String, String)], d: Diagnostic, json: bool) {
+    let (path, source) = sources
+        .get(d.span.file)
+        .map_or(("<unknown>", ""), |(path, source)| (path, source));
+    let lines = Lines::new(source);
+    if json {
+        let mut value = located_json_in(path, &lines, &d);
+        value["severity"] = json!("warning");
+        if !json_capture::push_diagnostic(value.clone()) {
+            eprintln!("{value}");
+        }
+    } else {
+        let text = located_text_in(path, &lines, &d);
+        eprint!("{}", text.replacen(": error[", ": warning[", 1));
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn guard_watch_project(cmd: &str, project: &Project, json: bool) -> Option<ExitCode> {
     let entry_path = project.entry.display().to_string();
@@ -2830,6 +2864,7 @@ fn report_inner(
     if d.code == "SHK-R006" && broken_pipe(&d.message) {
         return ExitCode::SUCCESS;
     }
+    hints::enrich(source, &mut d);
     if let Some(hint) = permission_hint(&d.message) {
         d.message = format!("{}; {hint}", d.message);
     }
@@ -2993,6 +3028,9 @@ fn collect_diagnostics(
                 errors.sort_by_key(|e| e.span);
             }
             errors
+                .into_iter()
+                .map(|d| parse_hints::explain(d, &sources[file].1))
+                .collect()
         }
     }
 }
@@ -3020,7 +3058,12 @@ fn load_entry(
     source: String,
     additional: Option<&mut LoadReport>,
 ) -> Fallible<shiki_syntax::Program> {
-    let result = load_source(project, sources, source, prelude, additional);
+    let result = load_source(project, sources, source, prelude, additional).map_err(|d| {
+        match sources.get(d.span.file) {
+            Some((_, text)) => parse_hints::explain(d, text),
+            None => d,
+        }
+    });
     #[cfg(not(target_family = "wasm"))]
     if project.loose {
         return result.map_err(|mut d| {
@@ -3453,10 +3496,11 @@ fn gather_analysis_modules(
             }
             scan_idx += 1;
         }
-        let Some((id, name, module)) =
+        let Some((from, id, name, module)) =
             std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
                 if name == "std.sync_events" || name == "std.octets" {
                     return (!modules.contains_key(&(0, name.clone()))).then_some((
+                        from,
                         0,
                         name.clone(),
                         name,
@@ -3469,7 +3513,7 @@ fn gather_analysis_modules(
                 {
                     return None;
                 }
-                (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
+                (!modules.contains_key(&(id, module.clone()))).then_some((from, id, name, module))
             })
         else {
             break;
@@ -3507,7 +3551,10 @@ fn gather_analysis_modules(
             };
             (display, content)
         };
-        let Ok(content) = content else { continue };
+        let Ok(content) = content else {
+            pending.extend(hints::enclosing(&name).map(|m| (from, m)));
+            continue;
+        };
         let key = if name.starts_with("std.") {
             name
         } else {
@@ -3739,6 +3786,8 @@ fn load_snapshot(
     if prelude {
         extra.push(prelude::MODULE.into());
     }
+    // The package of each file, by its id.
+    let mut owners = vec![0];
     let result = shiki_syntax::load_package_with(
         &sync.prepare(&source),
         &extra,
@@ -3749,6 +3798,7 @@ fn load_snapshot(
             project.resolve(from, name)
         },
         |package, module, id| {
+            owners.resize(id + 1, package);
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
                 let mut text = prelude::stage0().to_owned();
@@ -3813,6 +3863,11 @@ fn load_snapshot(
             Ok(sync.prepare(&content))
         },
     );
+    let result = result.map_err(|mut d| {
+        let package = owners.get(d.span.file).copied().unwrap_or(0);
+        hints::import_item(project, package, &mut d, &read);
+        d
+    });
     sources[0].1 = source;
     bindings.retain_mut(|d| {
         if let Some(id) = ids[d.span.file] {
@@ -4413,7 +4468,7 @@ fn execute(
     let (specialized, core_sources) = if let Some(package) = &mut numeric {
         let config = shiki_interpreter::ir::opt::OptConfig::from_env()
             .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
-        let verified = shiki_interpreter::ir::opt::verify_native(&mut package.core, &config)
+        let verified = shiki_interpreter::ir::opt::verify_jit(&mut package.core, &config)
             .map_err(|errors| shiki_interpreter::ir::internal(&errors))?;
         (Some(verified), package.sources.as_slice())
     } else {
@@ -4665,6 +4720,8 @@ fn execute(
                 mode,
                 json,
                 name.as_deref(),
+                &|d| warn_with_sources(sources, located(d), json),
+                input.minify,
             )
             .map(ExitCode::from)
             .map_err(|d| standard_caller(&program, sources, located(d)));

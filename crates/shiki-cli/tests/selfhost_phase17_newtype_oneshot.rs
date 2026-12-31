@@ -1087,7 +1087,7 @@ fn js_exports_ignore_synthetic_ownership_constructors() {
     }
     fs::write(
         dir.join("main.shiki"),
-        "pub fn identity[T](x: T) -> T { x }\nfn main() {}",
+        "pub fn identity[T](x: T) -> T { x }",
     )
     .unwrap();
     let out = run_stage2(

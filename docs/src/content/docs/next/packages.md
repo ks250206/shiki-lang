@@ -105,6 +105,7 @@ import geo_lib
 - **`[lint]` によるルール別重大度設定**: `[lint]` にルールコード（`SHK-W001`〜`SHK-W010`）またはルール名（`unused_parameter`、`formatting`、`unused_variable`、`unused_mut`、`unused_import`、`dead_function`、`unreachable_code`、`invalid_allow`、`unreachable_arm`、`lost_groups`）をキーとして `"allow"`（抑制）・`"warn"`（警告出力のみで終了コード 0）・`"deny"`（エラー出力で終了コード 1）を指定できます。`shiki lint --deny-warnings` は、残った警告が `"warn"` でも終了コード 1 にします。
 - **`[capabilities]` / `[permissions]` は自己申告メタデータ専用**: マニフェスト内の `[capabilities]` や `[permissions]` は `shiki add` での確認用に表示される**自己申告のメタデータのみ**であり、**実行時権限を一切付与しません**。ファイル・ネットワーク・データベース・プロセスなどの実行時権限は、必ず `--policy`（[エフェクト・権限リファレンス](../../reference/effects/)）で明示的に許可してください。
 - **`[statements]` でライブラリの SQL を配布**: `sqlite`・`postgres` をキーに、パッケージ内の JSON ファイル（文の名前から SQL へのオブジェクト）を指定します。内容はパッケージの SHA-256 に含まれ、`shiki.lock` が固定します。宣言だけでは権限を与えません。利用するアプリがポリシーの `statements_from` に名前を書いたときだけ許可されます（[データベースのガイド](../../guide/database/)）。パッケージの外を指すパス、シンボリックリンク、重複した名前は `SHK-I004` で拒否します。
+- **`[patch]` で依存の取得元を 1 つに揃える**: 最上位の `shiki.toml` に `miyabi = { path = "../miyabi" }` や `miyabi = { git = "...", rev = "..." }` と書くと、間接的な依存も含めて、その名前のパッケージをすべて置き換えます。依存先に書かれた `[patch]` は無視します（[版の衝突の解決](../../guide/distribution/#依存の版の衝突を-patch-で解決する)）。
 
 ## ワークスペース一括実行（`[workspace]`）
 

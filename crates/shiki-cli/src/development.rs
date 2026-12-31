@@ -348,7 +348,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                     "doc" => doc_stage2(
                         project,
                         &original,
-                        several.then(|| module_name(project)),
+                        &DocModule::new(project, several),
                         &mut docs,
                         &mut sources,
                         &mut views,
@@ -377,9 +377,9 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                     lint_json_dir.then_some(&mut lint_reports),
                 ),
                 "doc" => {
-                    let module = several.then(|| module_name(project));
-                    docs.add(src, &program, &checked, module);
-                    docs.reexports(&sources, &program, several.then(|| module_name(project)));
+                    let module = DocModule::new(project, several);
+                    docs.add(src, &program, &checked, &module);
+                    docs.reexports(&sources, &program, &module);
                     Ok(true)
                 }
                 "fuzz" => fuzz(src, &opts),
@@ -535,7 +535,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
                         "doc" => doc_stage2(
                             project,
                             &original,
-                            several.then(|| module_name(project)),
+                            &DocModule::new(project, several),
                             &mut member_docs,
                             &mut sources,
                             &mut views,
@@ -564,13 +564,9 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
                         opts.json.then_some(&mut member_lint_reports),
                     ),
                     "doc" => {
-                        let module = several.then(|| module_name(project));
-                        member_docs.add(src, &program, &checked, module);
-                        member_docs.reexports(
-                            &sources,
-                            &program,
-                            several.then(|| module_name(project)),
-                        );
+                        let module = DocModule::new(project, several);
+                        member_docs.add(src, &program, &checked, &module);
+                        member_docs.reexports(&sources, &program, &module);
                         Ok(true)
                     }
                     _ => unreachable!(),
@@ -665,7 +661,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
             println!(
                 "{}",
                 json!({
-                    "schemaVersion": 1,
+                    "schemaVersion": DOC_SCHEMA,
                     "workspace": true,
                     "status": if failed_members.is_empty() { "ok" } else { "failed" },
                     "members": member_json,
@@ -835,11 +831,19 @@ fn open_tests_file(
 
 /// The module path of a project's entry relative to its source directory.
 fn module_name(project: &Project) -> String {
-    let src = &project.packages[0].src;
-    let relative = project.entry.strip_prefix(src).unwrap_or(&project.entry);
-    relative
-        .with_extension("")
-        .components()
+    // The entry of `shiki doc geo/src/a.shiki` is relative, the directory of
+    // its package is not.
+    let src = Some(project.packages[0].src.as_path());
+    let src = src.filter(|p| !p.as_os_str().is_empty());
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let (entry, src) = (real(&project.entry), real(src.unwrap_or(Path::new("."))));
+    let relative = entry.strip_prefix(&src).unwrap_or(&project.entry);
+    // `std.web` is a module, not a file with an extension.
+    let path = match relative.extension() {
+        Some(ext) if ext == "shiki" => relative.with_extension(""),
+        _ => relative.to_owned(),
+    };
+    path.components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(".")
@@ -940,6 +944,9 @@ fn explain(code: &str) -> Option<&'static str> {
         }
         "SHK-B008" => {
             "The note tells whether the compiler removed the runtime check of a refined type. A retained check runs as written. Test the condition before the constructor call to let the compiler prove it."
+        }
+        "SHK-B009" => {
+            "JavaScript cannot choose the type arguments of a generic pub fn, so --target js leaves it out of the exports. Add a concrete pub fn that calls it to export that instance."
         }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
@@ -3495,7 +3502,7 @@ fn lint_stage2(
 fn doc_stage2(
     project: &Project,
     original: &str,
-    module: Option<String>,
+    module: &DocModule,
     docs: &mut Docs,
     sources: &mut Vec<(String, String)>,
     views: &mut PackageViews,
@@ -3971,6 +3978,44 @@ fn doc_comment_with(src: &str, ranges: &[(usize, usize)], span: Span) -> String 
     comments.join("\n")
 }
 
+/// The module that `doc` reads. The JSON names it for every item, so that a
+/// second module in the package changes no row (#1177). The Markdown names it
+/// only in a package of several modules.
+struct DocModule {
+    name: String,
+    several: bool,
+}
+
+impl DocModule {
+    fn new(project: &Project, several: bool) -> Self {
+        Self {
+            name: module_name(project),
+            several,
+        }
+    }
+
+    /// The name of `item` in a Markdown heading.
+    fn title(&self, item: &str) -> String {
+        if self.several {
+            format!("{}.{item}", self.name)
+        } else {
+            item.to_owned()
+        }
+    }
+
+    /// The JSON row of `item`, which declares the other fields in `row`.
+    fn row(&self, item: &str, mut row: serde_json::Value) -> serde_json::Value {
+        row["name"] = json!(item);
+        row["module"] = json!(self.name);
+        row["qualifiedName"] = json!(format!("{}.{item}", self.name));
+        row
+    }
+}
+
+/// The version of the JSON of `doc`. Version 2 has the module of an item in
+/// fields of its own, never in `name` (ADR 0407).
+const DOC_SCHEMA: u32 = 2;
+
 /// The public API of every documented module, printed once at the end.
 #[derive(Default)]
 struct Docs {
@@ -3985,16 +4030,12 @@ struct Docs {
 }
 
 impl Docs {
-    fn add(&mut self, src: &str, p: &Program, checked: &Checked<'_>, module: Option<String>) {
-        if let Some(module) = &module {
-            self.markdown.push(format!("# Module `{module}`\n"));
+    fn add(&mut self, src: &str, p: &Program, checked: &Checked<'_>, module: &DocModule) {
+        if module.several {
+            self.markdown.push(format!("# Module `{}`\n", module.name));
         }
         let tokens = shiki_syntax::lex(src).unwrap_or_default();
         let ranges = line_ranges(src);
-        let qualify = |name: &str| match &module {
-            Some(m) => format!("{m}.{name}"),
-            None => name.to_owned(),
-        };
         let local = |n: &shiki_syntax::Name| n.span.file == 0 && !n.span.is_synthetic();
         let public_type = |name: &str| {
             p.structs
@@ -4033,11 +4074,13 @@ impl Docs {
                 } else {
                     String::new()
                 };
-                let text = qualify(&format!("{owner}.{tag}"));
-                self.markdown.push(section(&text, &comments, signature));
-                self.types
-                    .push(json!({"name":text,"kind":"variant","signature":signature,
-                    "documentation":comments}));
+                let text = format!("{owner}.{tag}");
+                self.markdown
+                    .push(section(&module.title(&text), &comments, signature));
+                self.types.push(module.row(
+                    &text,
+                    json!({"kind":"variant","signature":signature,"documentation":comments}),
+                ));
                 continue;
             }
             let text = &src[name.span.start..name.span.end];
@@ -4055,21 +4098,22 @@ impl Docs {
             let signature = signature.as_str();
             let comments = doc_comment_with(src, &ranges, name.span);
             self.markdown
-                .push(section(&qualify(text), &comments, signature));
-            self.types.push(
-                json!({"name":qualify(text),"kind":kind,"signature":signature,
-                "documentation":comments}),
-            );
+                .push(section(&module.title(text), &comments, signature));
+            self.types.push(module.row(
+                text,
+                json!({"kind":kind,"signature":signature,"documentation":comments}),
+            ));
         }
         for c in p.consts.iter().filter(|c| local(&c.name) && c.name.public) {
             let text = &src[c.name.span.start..c.name.span.end];
             let signature = declaration_with(src, &tokens, c.name.span);
             let comments = doc_comment_with(src, &ranges, c.name.span);
             self.markdown
-                .push(section(&qualify(text), &comments, signature));
-            self.constants
-                .push(json!({"name":qualify(text),"signature":signature,
-                "documentation":comments}));
+                .push(section(&module.title(text), &comments, signature));
+            self.constants.push(module.row(
+                text,
+                json!({"signature":signature,"documentation":comments}),
+            ));
         }
         for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
             // An associated function without self is hoisted to a function
@@ -4097,23 +4141,23 @@ impl Docs {
                 continue;
             }
             let name = &src[f.name.span.start..f.name.span.end];
-            let name = qualify(&match (owner, associated) {
+            let name = match (owner, associated) {
                 (Some(target), _) => format!("{}.{name}", &src[target.start..target.end]),
                 (None, Some(owner)) => format!("{owner}.{name}"),
                 (None, None) => name.to_owned(),
-            });
+            };
+            let title = module.title(&name);
             let comments = doc_comment_with(src, &ranges, f.name.span);
             if f.name.text.starts_with("@const#") || f.name.text.contains("@@const#") {
                 let header = src[f.name.span.start..f.body.span.start].trim_end();
                 let header = header.strip_suffix('=').unwrap_or(header).trim_end();
                 let signature =
                     format!("{}const {header}", if f.name.public { "pub " } else { "" });
-                self.markdown.push(section(&name, &comments, &signature));
-                self.constants.push(json!({
-                    "name": name,
-                    "signature": signature,
-                    "documentation": comments,
-                }));
+                self.markdown.push(section(&title, &comments, &signature));
+                self.constants.push(module.row(
+                    &name,
+                    json!({"signature": signature, "documentation": comments}),
+                ));
                 continue;
             }
             let body = &src[f.name.span.start..f.body.span.start];
@@ -4135,11 +4179,11 @@ impl Docs {
             let ty = checked.type_at(f.name.span).map(ToString::to_string);
             self.markdown.push(format!(
                 "{}Status  `typed`\n",
-                section(&name, &comments, &signature)
+                section(&title, &comments, &signature)
             ));
-            self.functions.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects.labels, "effectRow": f.effects.tail,"documentation":comments,
+            self.functions.push(module.row(&name, json!({"signature":signature,"type":ty,"effects":f.effects.labels, "effectRow": f.effects.tail,"documentation":comments,
                  "requires":f.requires.iter().map(expr).collect::<Vec<_>>(),"ensures":f.ensures.iter().map(expr).collect::<Vec<_>>(),
-                 "decreases":f.decreases.as_ref().map(expr),"status":"typed"}));
+                 "decreases":f.decreases.as_ref().map(expr),"status":"typed"})));
         }
         if let serde_json::Value::Array(proofs) = crate::logic::report(&checked.proofs) {
             self.theorems.extend(proofs);
@@ -4160,7 +4204,7 @@ impl Docs {
     /// `pub import geo.{Shape}` of the documented module: a section named
     /// as importers write it, with the original declaration and its
     /// comments, and the module that declares it.
-    fn reexports(&mut self, sources: &[(String, String)], p: &Program, module: Option<String>) {
+    fn reexports(&mut self, sources: &[(String, String)], p: &Program, module: &DocModule) {
         for r in p.reexports.iter().filter(|r| r.name.span.file == 0) {
             let Some((_, src)) = sources.get(r.file) else {
                 continue;
@@ -4202,10 +4246,7 @@ impl Docs {
             let Some((span, signature)) = function.or_else(other) else {
                 continue;
             };
-            let name = match &module {
-                Some(m) => format!("{m}.{}", r.name.text),
-                None => r.name.text.clone(),
-            };
+            let name = &r.name.text;
             let comments = doc_comment(src, span);
             let note = if r.module == r.path {
                 format!("Re-exported from `{}`.", r.path)
@@ -4217,69 +4258,69 @@ impl Docs {
             } else {
                 format!("{note}\n\n{comments}")
             };
-            self.markdown.push(section(&name, &text, &signature));
-            self.reexports
-                .push(json!({"name":name,"from":r.path,"declaredIn":r.module,
-                "signature":signature,"documentation":comments}));
+            self.markdown
+                .push(section(&module.title(name), &text, &signature));
+            self.reexports.push(module.row(
+                name,
+                json!({"from":r.path,"declaredIn":r.module,
+                    "signature":signature,"documentation":comments}),
+            ));
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn add_stage2(&mut self, data: crate::stage2_query::AnalysisDocs, module: Option<String>) {
-        if let Some(module) = &module {
-            self.markdown.push(format!("# Module `{module}`\n"));
+    fn add_stage2(&mut self, data: crate::stage2_query::AnalysisDocs, module: &DocModule) {
+        if module.several {
+            self.markdown.push(format!("# Module `{}`\n", module.name));
         }
-        let qualify = |name: &str| match &module {
-            Some(m) => format!("{m}.{name}"),
-            None => name.to_owned(),
-        };
         for t in data.types {
-            let name = qualify(&t.name);
-            let mut md = section(&name, &t.documentation, &t.signature);
+            let mut md = section(&module.title(&t.name), &t.documentation, &t.signature);
             for inv in &t.invariants {
                 md.push_str(&format!("Invariant  `{inv}`\n"));
             }
             self.markdown.push(md);
-            let mut obj = json!({
-                "name": name,
-                "kind": t.kind,
-                "signature": t.signature,
-                "documentation": t.documentation,
-            });
+            let mut obj = module.row(
+                &t.name,
+                json!({
+                    "kind": t.kind,
+                    "signature": t.signature,
+                    "documentation": t.documentation,
+                }),
+            );
             if !t.invariants.is_empty() {
                 obj["invariants"] = json!(t.invariants);
             }
             self.types.push(obj);
         }
         for c in data.constants {
-            let name = qualify(&c.name);
+            let title = module.title(&c.name);
             self.markdown
-                .push(section(&name, &c.documentation, &c.signature));
-            self.constants.push(json!({
-                "name": name,
-                "signature": c.signature,
-                "documentation": c.documentation,
-            }));
+                .push(section(&title, &c.documentation, &c.signature));
+            self.constants.push(module.row(
+                &c.name,
+                json!({"signature": c.signature, "documentation": c.documentation}),
+            ));
         }
         for f in data.functions {
-            let name = qualify(&f.name);
             self.markdown.push(format!(
                 "{}Status  `{}`\n",
-                section(&name, &f.documentation, &f.signature),
+                section(&module.title(&f.name), &f.documentation, &f.signature),
                 f.status
             ));
-            self.functions.push(json!({
-                "name": name,
-                "signature": f.signature,
-                "type": f.ty,
-                "effects": f.effects,
-                "effectRow": f.effect_row,
-                "documentation": f.documentation,
-                "requires": f.requires,
-                "ensures": f.ensures,
-                "decreases": f.decreases,
-                "status": f.status,
-            }));
+            self.functions.push(module.row(
+                &f.name,
+                json!({
+                    "signature": f.signature,
+                    "type": f.ty,
+                    "effects": f.effects,
+                    "effectRow": f.effect_row,
+                    "documentation": f.documentation,
+                    "requires": f.requires,
+                    "ensures": f.ensures,
+                    "decreases": f.decreases,
+                    "status": f.status,
+                }),
+            ));
         }
         for th in data.theorems {
             self.markdown
@@ -4292,7 +4333,6 @@ impl Docs {
             }));
         }
         for r in data.reexports {
-            let name = qualify(&r.name);
             let note = if r.declared_in == r.from {
                 format!("Re-exported from `{}`.", r.from)
             } else {
@@ -4306,14 +4346,17 @@ impl Docs {
             } else {
                 format!("{note}\n\n{}", r.documentation)
             };
-            self.markdown.push(section(&name, &text, &r.signature));
-            self.reexports.push(json!({
-                "name": name,
-                "from": r.from,
-                "declaredIn": r.declared_in,
-                "signature": r.signature,
-                "documentation": r.documentation,
-            }));
+            self.markdown
+                .push(section(&module.title(&r.name), &text, &r.signature));
+            self.reexports.push(module.row(
+                &r.name,
+                json!({
+                    "from": r.from,
+                    "declaredIn": r.declared_in,
+                    "signature": r.signature,
+                    "documentation": r.documentation,
+                }),
+            ));
         }
     }
 
@@ -4321,7 +4364,7 @@ impl Docs {
         if as_json {
             println!(
                 "{}",
-                json!({"schemaVersion":1,"functions":self.functions,"types":self.types,
+                json!({"schemaVersion":DOC_SCHEMA,"functions":self.functions,"types":self.types,
                     "constants":self.constants,"theorems":self.theorems,
                     "reexports":self.reexports})
             );

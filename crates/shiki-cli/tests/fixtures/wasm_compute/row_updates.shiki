@@ -1,0 +1,187 @@
+// Updates of a row inside a loop, `c[i][j] += x`. The native backends move the
+// row out of the loop (ADR 0486), which no alias, exit or index may show.
+fn grid(n: Int, m: Int) -> Array[Array[Int]] {
+  let mut g: Array[Array[Int]] = []
+  for i in 0..<n {
+    let mut r: Array[Int] = []
+    for j in 0..<m { r = r.push(i * 10 + j) }
+    g = g.push(r)
+  }
+  g
+}
+fn shared(n: Int, i: Int) -> (Array[Array[Int]], Array[Int], Array[Array[Int]]) {
+  let mut c = grid(n, n)
+  let row = c[i]
+  let old = c
+  for j in 0..<n { c[i][j] += 100 }
+  (c, row, old)
+}
+fn same(n: Int) -> Array[Array[Int]] {
+  let r = [1, 2, 3]
+  let mut c = [r, r, r]
+  for i in 0..<n {
+    for j in 0..<3 { c[i][j] += c[i][(j + 1) % 3] }
+  }
+  c
+}
+fn stop(n: Int, i: Int, k: Int) -> (Array[Array[Int]], Int) {
+  let mut c = grid(n, n)
+  let mut seen = 0
+  for j in 0..<n {
+    if j == k { break }
+    if j % 2 == 0 { c[i][j] += 1;
+      continue
+    }
+    c[i][j] = c[i][j] * 2 + c.len()
+    seen += c[i][j]
+  }
+  (c, seen)
+}
+fn early(n: Int, i: Int, k: Int) -> Array[Array[Int]] {
+  let mut c = grid(n, n)
+  for j in 0..<n {
+    if j == k {
+      return c
+    }
+    c[i][j] -= 7
+  }
+  c.push([9])
+}
+fn other(n: Int) -> Array[Array[Int]] {
+  let mut c = grid(n, n)
+  for i in 1..<n {
+    for j in 0..<n { c[i][j] += c[i - 1][j] }
+  }
+  c
+}
+fn swap(n: Int) -> (Array[Array[Int]], Array[Array[Int]]) {
+  let mut a = grid(n, n)
+  let mut b = grid(n, n)
+  for j in 0..<n { a[0][j] += 1;
+    b[1][j] -= 1;
+    let t = a;
+    a = b;
+    b = t
+  }
+  (a, b)
+}
+fn two(n: Int) -> (Array[Array[Int]], Array[Array[Int]]) {
+  let mut a = grid(n, n)
+  let mut b = grid(n, n)
+  for i in 0..<n {
+    for j in 0..<n { a[i][j] += b[i][j];
+      b[n - 1 - i][j] += a[i][j]
+    }
+  }
+  (a, b)
+}
+fn cube(n: Int) -> Array[Array[Array[Int]]] {
+  let mut c: Array[Array[Array[Int]]] = []
+  for i in 0..<n { c = c.push(grid(n, n)) }
+  let keep = c
+  for i in 0..<n {
+    for j in 0..<n {
+      for k in 0..<n { c[i][j][k] += i * j - k }
+    }
+  }
+  if keep[0][0][0] == c[0][0][0] { c } else { keep }
+}
+fn mul(n: Int) -> Array[Array[Int]] {
+  let a = grid(n, n)
+  let b = grid(n, n)
+  let mut c = grid(n, n)
+  for i in 0..<n {
+    for k in 0..<n {
+      for j in 0..<n { c[i][j] += a[i][k] * b[k][j] }
+    }
+  }
+  c
+}
+fn replace(n: Int) -> Array[Array[Int]] {
+  let mut c = grid(n, n)
+  for j in 0..<n { c[1] = [j, j + 1];
+    c[1][0] += 5;
+    if j == 2 { c[1] = [7] }
+  }
+  c
+}
+fn none(i: Int, m: Int) -> Array[Array[Int]] {
+  let mut c = grid(2, 2)
+  for j in 0..<m { c[i][j] += 1 }
+  c
+}
+fn sums(n: Int, i: Int) -> Int {
+  let c = grid(n, n)
+  let mut s = 0
+  let mut j = 0
+  while j < n { s += c[i][j];
+    j += 1
+  }
+  s
+}
+fn fixed(n: Int) -> Array[Array[Int]] effects { Console } {
+  let mut c = grid(2, n)
+  for j in 0..<n { c[1][j] += 1;
+    println(c[1][j])
+  }
+  for j in 0..<n {
+    let r = c[0];
+    c[0][j] += 1;
+    println(r[j])
+  }
+  c
+}
+fn texts(n: Int) -> Array[Array[String]] {
+  let mut c = [["a", "b"], ["c", "d"]]
+  let k = c[1]
+  for j in 0..<n { c[1][j % 2] = c[1][j % 2] + "x" }
+  if k[0] == "c" { c } else { [k] }
+}
+// The row goes back on the arm that also carries a payload.
+fn find(n: Int, i: Int, xs: Array[Option[Int]]) -> (Array[Array[Int]], Int) {
+  let mut c = grid(3, 3)
+  let mut found = -1
+  for j in 0..<n {
+    c[i][j] += 1
+    match xs[j] {
+      Some(v) => {
+        found = v
+        break
+      },
+      None => {},
+    }
+  }
+  (c, found)
+}
+fn keep(n: Int, i: Int) -> (Array[Array[Int]], Array[Array[Array[Int]]]) {
+  let mut c = grid(3, 3)
+  let mut cube = [c, c, c]
+  for j in 0..<n {
+    c[i][j] += 1
+    cube[i] = c
+  }
+  (c, cube)
+}
+fn main() effects { Console } {
+  println(shared(4, 2));
+  println(same(3));
+  println(stop(5, 1, 3));
+  println(stop(5, 4, 9));
+  println(early(4, 0, 2));
+  println(early(4, 3, 9))
+  println(other(4));
+  println(swap(4));
+  println(two(4));
+  println(cube(3));
+  println(mul(4));
+  println(replace(4));
+  println(none(9, 0));
+  println(none(-1, 0));
+  println(none(1, 2))
+  println(sums(4, 3));
+  println(fixed(3));
+  println(texts(5))
+  println(find(3, 1, [None, Some(7), None]))
+  println(find(3, 2, [None, None, None]))
+  println(keep(3, 1))
+}

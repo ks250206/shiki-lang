@@ -322,6 +322,11 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             } else {
                 cmd.env_remove("SHIKI_STAGE2_OFFLINE");
             }
+            if shiki_compiler::compiler_host::js_minify() {
+                cmd.env("SHIKI_STAGE2_JS_MINIFY", "1");
+            } else {
+                cmd.env_remove("SHIKI_STAGE2_JS_MINIFY");
+            }
             if let Some(reg) = graph_registry {
                 cmd.env("SHIKI_STAGE2_REGISTRY", reg);
             } else {
@@ -792,6 +797,12 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     }
     let flags = args.split(|s| s == "--").next()?;
     let webgpu = flags.iter().any(|s| s == "--webgpu");
+    // The host rejects these together. Neither GPU route below knows the flag.
+    if (webgpu || flags.windows(2).any(|a| a == ["--target", "gpu"]))
+        && flags.iter().any(|s| s == "--minify")
+    {
+        return None;
+    }
     if primary() != "stage2" {
         let json = flags.windows(2).any(|a| a == ["--format", "json"])
             || flags.iter().any(|a| a == "--format=json");
@@ -1120,11 +1131,13 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
     }
     shiki_compiler::compiler_host::set_stage2_graph_options(graph_offline, graph_registry);
+    shiki_compiler::compiler_host::set_js_minify(flags.iter().any(|s| s == "--minify"));
     shiki_compiler::compiler_host::set_stage2_stale_wasm(
         stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),
     );
     let result = invoke(request);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
+    shiki_compiler::compiler_host::set_js_minify(false);
     shiki_compiler::compiler_host::set_stage2_graph_options(false, None);
     if preflight {
         let failed = result.filter(|code| *code != ExitCode::SUCCESS);
@@ -1172,6 +1185,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     let mut policy = false;
     let mut timeout = false;
     let mut native_options = false;
+    let mut minify = false;
     let mut test_host_flags: Vec<String> = Vec::new();
     let mut host_reasons: Vec<String> = Vec::new();
     if host {
@@ -1213,6 +1227,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             // pipeline still need the host's usage error.
             "--pipeline" if routed => (),
             "--pipeline" | "--release" | "--explain" => native_options = true,
+            "--minify" if cmd == "build" => minify = true,
             "--offline" if cmd == "check" => (),
             "--registry" if cmd == "check" => (),
             "--list" | "--failed" | "--no-capture" | "-u" | "--update-snapshots" | "--junit"
@@ -1244,6 +1259,9 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     // The host reports every misuse of these options.
     if wit + world > 0 && !(cmd == "build" && target == Some("component") && wit == 1 && world <= 1)
     {
+        return None;
+    }
+    if minify && target != Some("js") {
         return None;
     }
     if cmd == "bench"
@@ -1415,7 +1433,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             direct.push(first.clone());
         }
         while let Some(arg) = iter.next() {
-            if cmd == "check" && arg == "--offline" {
+            // The host shortens the module that Stage 2 generates.
+            if cmd == "check" && arg == "--offline" || minify && arg == "--minify" {
                 continue;
             }
             if cmd == "check" && arg == "--registry" {

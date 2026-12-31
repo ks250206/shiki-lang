@@ -82,7 +82,7 @@ fn rank_detection_is_relative_and_uses_the_declared_precision() {
         assert_eq!(run(&src).unwrap(), "true\n");
     }
     let out = run(r#"
-        let a = [1.0, 0.0, 0.0, 1.0e-8]
+        let a = [1.0, 1.0, 1.0, 1.00000012]
         println(Tensor[F32,2,2](a).solve(Tensor[F32,2]([1.0, 1.0])).is_err())
         println(Tensor[F64,2,2](a).solve(Tensor[F64,2]([1.0, 1.0])).is_ok())
         let large = Tensor[F64,1,1]([1.7e308])
@@ -90,6 +90,32 @@ fn rank_detection_is_relative_and_uses_the_declared_precision() {
     "#)
     .unwrap();
     assert_eq!(out, "true\n".repeat(3));
+}
+
+#[test]
+fn rank_detection_ignores_the_unit_of_a_column() {
+    let out = run(r#"
+        let ones = Tensor[F64, 2]([1.0, 1.0])
+        for (big, small) in [(1.0e10, 1.0e-10), (1.0e200, 1.0e-200), (1.0e308, 1.0e-308), (1.0e308, 1.0e-310), (1.0, 5.0e-324)] {
+            let a = Tensor[F64, 2, 2]([big, 0.0, 0.0, small])
+            println(a.solve(Tensor[F64, 2]([big, small])) == Ok(ones))
+            println(a.lu().is_ok())
+            // Dependent columns stay dependent in any unit.
+            let same = Tensor[F64, 2, 2]([big, small, big, small])
+            println(same.solve(ones).is_err() && same.lu().is_err() && same.inverse().is_err())
+            println(Tensor[F64, 2, 2]([big, 0.0, small, 0.0]).solve(ones).is_err())
+        }
+        println(Tensor[F32,2,2]([1.0, 0.0, 0.0, 1.0e-30]).solve(Tensor[F32,2]([1.0, 1.0e-30])) == Ok(Tensor[F32,2]([1.0, 1.0])))
+        // The large columns must not hide that two of them are dependent.
+        let c = Tensor[F64, 3, 3]([1.0e20, 1.0e20, 0.0, 0.0, 1.0e10, 1.0, 1.0e20, 1.0e20, 0.0])
+        println(c.solve(Tensor[F64, 3]([1.0, 2.0, 3.0])).is_err())
+        // Each right-hand side has its own scale.
+        let r = Tensor[F64, 2, 2]([1.0, 0.0, 0.0, 1.0])
+        let wide = Tensor[F64, 2, 2]([1.0e308, 1.0e-310, -1.0e308, 3.0e-310])
+        println(r.solve(wide) == Ok(wide))
+    "#)
+    .unwrap();
+    assert_eq!(out, "true\n".repeat(23));
 }
 
 #[test]

@@ -91,6 +91,9 @@ const HELPER_FRAME: Int = 256
 // The engine allocates a frame before the function can check it. Above this
 // size a small guard function checks the budget first.
 const LARGE_FRAME: Int = 16384
+
+// A function of at most this many instructions can be a leaf without a frame.
+const LEAF_SIZE: Int = 128
 const MIN: Int = -9223372036854775808
 const PRELUDE: String = "std::wasmgc_prelude"
 const DATA_JOIN: String = "std.data::string_join_index"
@@ -600,6 +603,9 @@ pub struct Extra {
   pub iters: Option[wasm_iters.Host],
   // The functions that make tracked copies, by `ad.lifter_key`.
   pub lifters: Map[String, Int],
+  // The functions that take no frame, and those whose calls push no site.
+  pub framed: Set[Int],
+  pub silent: Set[Int],
 }
 
 pub fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
@@ -645,9 +651,24 @@ struct Notes {
   types: Array[ir.Ty],
   // Bounds checks that report the overflow of the index at this span.
   late: Map[Int, ir.Span],
+  // Blocks that select among literals, their comparisons, and the literals
+  // that `text.concat` writes itself. None of the last two is emitted.
+  chains: Array[wasm_opt.Chain],
+  tests: Set[Int],
+  texts: Map[Int, String],
+  // Results that the exit of their block takes from the operand stack, and
+  // block parameters without a use.
+  stacked: Set[Int],
+  idle: Set[Int],
+  // `wasm_opt.Growth.rows`, and the local with the row flags of a web.
+  rows: Set[Int],
+  flags: Map[Int, Int],
+  // The index and the item of the last checked update of a row.
+  column: Int,
+  item: Int,
 }
 
-fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new(), entries: Map.new(), first: 0, types: [], late: Map.new() } }
+fn no_notes() -> Notes { Notes { transfer: false, literals: Map.new(), constants: Map.new(), proven: Set.new(), webs: Map.new(), owned: Set.new(), entries: Map.new(), first: 0, types: [], late: Map.new(), chains: [], tests: Set.new(), texts: Map.new(), stacked: Set.new(), idle: Set.new(), rows: Set.new(), flags: Map.new(), column: 0, item: 0 } }
 
 // Append instructions. SSA dominance guarantees initialization despite the
 // dispatch loop, so every read of a reference local is non-null.
@@ -682,12 +703,20 @@ fn get(b: Body, x: Int) -> Body {
   if let Some(l) = b.notes.literals.get(x) {
     return put(b, [literal(l)])
   }
+  if b.notes.stacked.contains(x) {
+    return b
+  }
   if let Some(w) = b.notes.webs.get(x) {
     // The value leaves its web: give it an array of its exact length. The
     // buffer is shared from now on.
-    return put(exact_buffer(b, x, w), [i32c(0), lset(w + 2)])
+    return disown(put(exact_buffer(b, x, w), [i32c(0), lset(w + 2)]), w)
   }
   lget(b, slot(b, x))
+}
+
+// The same for `struct.get` and casts, which test for null on their own.
+fn object_of(b: Body, x: Int) -> Body {
+  if b.x.tune.scalars { put(b, [raw_get(slot(b, x))]) } else { get(b, x) }
 }
 
 fn literal(l: ir.Literal) -> Array[Int] {
@@ -991,8 +1020,19 @@ fn moves(start: Body, e: ir.Edge) -> Body {
   let mut b = start
   let params = b.f.blocks[e.target].params
   let payload = params.len() - e.args.len()
-  // A web stays in its buffer.
-  let stays = fn(k: Int) -> Bool { k >= payload && b.notes.webs.contains_key(params[k].id) && b.notes.webs.get(params[k].id) == b.notes.webs.get(e.args[k - payload]) }
+  // A web stays in its buffer, and a value in its local. Nothing reads an idle
+  // parameter, and `payload` has left it out.
+  let stays = fn(k: Int) -> Bool {
+    if b.notes.idle.contains(params[k].id) {
+      return true
+    }
+    if k < payload {
+      return false
+    }
+    let from = b.notes.webs.get(e.args[k - payload])
+    let to = b.notes.webs.get(params[k].id)
+    from == to && (to.is_some() || b.x.tune.scalars && !b.notes.literals.contains_key(e.args[k - payload]) && slot(b, e.args[k - payload]) == slot(b, params[k].id))
+  }
   // Keep every source on the operand stack until the last read.
   for (k, x) in e.args.iter().enumerate() {
     if !stays(k + payload) { b = get(b, x) }
@@ -1028,9 +1068,40 @@ fn in_prelude(b: Body) -> Bool {
   }
 }
 
-// The runtime of derivatives neither recurses without the bound of its tape
-// nor traps, so its calls push no frame.
-fn quiet(p: ir.Program, f: ir.Function) -> Bool { f.signature.item.name.starts_with(ad.MODULE + "::ad_") }
+// Small functions without calls, other than those in `silent`, that are never
+// deep in the stack: neither limit of a frame can fail in them (#1145). The
+// second set cannot trap either, so a call of one needs no site. `silent` is
+// the runtime of derivatives, which recurses only within its tape.
+fn leaves(p: ir.Program, silent: Set[Int]) -> (Set[Int], Set[Int]) {
+  let mut framed: Set[Int] = Set.new()
+  let mut total = silent
+  let deep = core_opt.referenced(p)
+  for (id, f) in p.functions.iter().enumerate() {
+    if deep.contains(id) || silent.contains(id) || f.blocks.is_empty() || lifted(f) || f.signature.row != ir.pure() || fixed_signature(f.signature.item.name) { continue }
+    let mut left = LEAF_SIZE
+    let mut traps = false
+    for b in f.blocks {
+      left -= b.instructions.len() + 1
+      if b.unwind.is_some() || tail_loop(b) || left < 0 {
+        left = -1
+        break
+      }
+      match b.terminator.unwrap().kind { ir.Exit.Trap(_, _) => { traps = true }, _ => {}, }
+      for i in b.instructions {
+        match i.op {
+          ir.Op.Literal(_) | ir.Op.Not(_) | ir.Op.Field(_, _) | ir.Op.IsVariant(_, _) | ir.Op.ByteLength(_) => {},
+          ir.Op.Compare(_, _, _) | ir.Op.Length(_) => {},
+          ir.Op.Intrinsic(name, _) if core_opt.depth_leaf(i.result.ty) && i.result.ty != ir.Ty.String && (name.starts_with("int.") || name.starts_with("f64.")) => { if ir.behavior(i.op) != ir.Behavior.Total { traps = true } },
+          ir.Op.CheckedAdd(_, _) | ir.Op.CheckedSub(_, _) | ir.Op.CheckedMul(_, _) | ir.Op.CheckedDiv(_, _) | ir.Op.CheckedRem(_, _) | ir.Op.CheckedNeg(_) => { traps = true },
+          ir.Op.Index(_, _) | ir.Op.Update(_, _, _) | ir.Op.Push(_, _) | ir.Op.Array(_) | ir.Op.Record(_) | ir.Op.Variant(_, _) => { traps = true },
+          _ => { left = -1 },
+        }
+      }
+    }
+    if left >= 0 { if traps { framed = framed.insert(id) } else { total = total.insert(id) } }
+  }
+  (framed, total)
+}
 
 fn check_depth(b: Body, span: ir.Span) -> Body {
   put(trap(put(b, [i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF]), span, "SHK-R005", "value depth limit exceeded"), [END])
@@ -1092,21 +1163,34 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
   (Body { x: Extra { depths: x2.depths.insert(key(t), id), ..x2 }, ..b }, id)
 }
 
-// The code that turns the value on the stack into its depth. A record or an
-// enum has it in a field, which needs no call.
-fn depth_code(b: Body, t: ir.Ty) -> (Body, Array[Int]) {
+// Read the depth of a record or an enum, which has it in a field.
+fn depth_field(b: Body, t: ir.Ty) -> Option[Array[Int]] {
   if let ir.Ty.Adt(id, _) = t {
     let i = index_of(b.t, t)
     if b.x.tune != wasm_opt.raw() && i != ENUM_TAG && !is_cell(b.p, t) {
-      let k = match b.p.adts[id].shape {
-        ir.Shape.Enum(_) => 1,
-        ir.Shape.Record(_) => 0,
-      }
-      return (b, read(i, k))
+      return Some(read(i, match b.p.adts[id].shape { ir.Shape.Enum(_) => 1, ir.Shape.Record(_) => 0 }))
     }
+  }
+  None
+}
+
+// The code that turns the value on the stack into its depth.
+fn depth_code(b: Body, t: ir.Ty) -> (Body, Array[Int]) {
+  if let Some(field) = depth_field(b, t) {
+    return (b, field)
   }
   let (next, id) = depth_fn(b, t)
   (next, call(id))
+}
+
+// Push the depth of `x`.
+fn depth_of(start: Body, x: Int) -> Body {
+  let ty = local_ty(start, x)
+  if let Some(field) = depth_field(start, ty) {
+    return put(object_of(start, x), [field])
+  }
+  let (b, helper) = depth_fn(start, ty)
+  put(get(b, x), [call(helper)])
 }
 
 // How a record counts its depth: one above its deepest field (-1), the
@@ -1154,12 +1238,13 @@ fn nest(b: Body, ty: ir.Ty) -> Int {
 
 fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int, free: Bool) -> Body {
   let counts = fn(i: Int, ty: ir.Ty) { has_depth(start.p, ty) && (mode == -1 || mode == -5 || mode == -6 && i == 0 || mode == -4 || mode == -3 && i >= 3) || mode == i }
+  let max = start.pc + 7
   let mut b = start
   // The deepest field of a type whose values all have the same depth. Only
-  // the other fields are visited.
+  // the other fields are visited. Without one, the depth is a constant below
+  // every limit.
   let mut known = 0
-  let mut fixed = start.x.tune != wasm_opt.raw()
-  let mut visits: Set[Int] = Set.new()
+  let mut visits: Array[Int] = []
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
     if !counts(i, ty) { continue }
@@ -1169,41 +1254,21 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int, free
       known = known.max(depth)
       if depth >= 0 { continue }
     }
-    fixed = false
-    visits = visits.insert(i)
+    visits = visits.push(x)
   }
-  if fixed {
-    let depth = if mode == -5 { known + 2 } else if mode == -1 || mode == -6 { known + 1 } else if mode == -2 { 1 } else { known }
-    b = put(b, [i32c(depth)])
-    for x in xs { b = get(b, x) }
-    return put(b, [struct_new(t)])
-  }
-  let max = b.pc + 7
-  b = put(b, [i32c(known), lset(max)])
-  for (i, x) in xs.iter().enumerate() {
-    let ty = local_ty(b, x)
-    if visits.contains(i) {
-      let (b2, depth) = depth_code(b, ty)
-      b = put(get(b2, x), [depth, ltee(b2.pc + 6)])
-      b = lget(b, max)
-      b = put(b, [I32_GT_U, IF])
-      b = lget(b, b.pc + 6)
-      b = put(b, [lset(max), END])
+  let levels = if mode == -5 { 2 } else if mode == -1 || mode == -6 || mode == -2 { 1 } else { 0 }
+  if visits.is_empty() { b = put(b, [i32c(known + levels)]) } else {
+    let mut deep = known > 0
+    if deep { b = put(b, [i32c(known), lset(max)]) }
+    for x in visits {
+      b = depth_of(b, x)
+      b = put(b, [if deep { flat([ltee(b.pc + 6), raw_get(max), I32_GT_U, IF, raw_get(b.pc + 6), lset(max), END]) } else { lset(max) }])
+      deep = true
     }
+    b = put(b, [raw_get(max), if levels == 0 { [] } else { i32c(levels).concat(I32_ADD) }])
+    if !free && !in_prelude(b) { b = put(check_depth(put(b, [ltee(max)]), span), [raw_get(max)]) }
   }
-  if mode == -1 || mode == -5 || mode == -6 {
-    b = lget(b, max)
-    b = put(b, [i32c(if mode == -5 { 2 } else { 1 }), I32_ADD, lset(max)])
-  } else if mode == -2 {
-    b = put(b, [i32c(1), lset(max)])
-  }
-  if !free && !in_prelude(b) {
-    b = check_depth(lget(b, max), span)
-  }
-  b = lget(b, max)
-  for x in xs {
-    b = get(b, x)
-  }
+  for x in xs { b = get(b, x) }
   put(b, [struct_new(t)])
 }
 
@@ -1953,6 +2018,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     match o {
       ir.Op.CheckedAdd(x, y) => return Ok(put(get(get(b, x), y), [I64_ADD])),
       ir.Op.CheckedSub(x, y) => return Ok(put(get(get(b, x), y), [I64_SUB])),
+      ir.Op.CheckedMul(x, y) => return Ok(put(get(get(b, x), y), [I64_MUL])),
       _ => {},
     }
   }
@@ -1978,10 +2044,10 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(get(put(b, [i64c(0)]), x), [I64_SUB])
     },
     ir.Op.CheckedAdd(x, y) => {
-      b = checked_add_sub(b, x, y, true, span)
+      b = lget(checked_add_sub(b, x, y, true, span, slot(b, d.id)), slot(b, d.id))
     },
     ir.Op.CheckedSub(x, y) => {
-      b = checked_add_sub(b, x, y, false, span)
+      b = lget(checked_add_sub(b, x, y, false, span, slot(b, d.id)), slot(b, d.id))
     },
     ir.Op.CheckedMul(x, y) if b.x.tune.scalars => {
       b = checked_mul(b, x, y, span)
@@ -2044,11 +2110,11 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         let capture = put(next, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
         b = put(get(capture, x), [read(b.t.bigint, 1), imported(b.x, "bigint.print"), call(take)])
       } else {
-        b = put(get(b, x), [read(idx(b, x), k + 1)])
+        b = put(object_of(b, x), [read(idx(b, x), k + 1)])
       }
     },
     ir.Op.IsVariant(x, k) => {
-      b = put(get(b, x), [read_tag(idx(b, x)), i32c(k), I32_EQ])
+      b = put(tagged(b, x), [read_tag(idx(b, x)), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
       for x in xs {
@@ -2057,7 +2123,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(b, [struct_new(index_of(b.t, ty))])
     },
     ir.Op.Capture(x, k) => {
-      b = put(get(b, x), [read(idx(b, x), k)])
+      b = put(object_of(b, x), [read(idx(b, x), k)])
     },
     ir.Op.Closure(id, env) => {
       let sig = b.t.closures.get(key(ty)).unwrap_or(-1)
@@ -2136,7 +2202,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           b = get(b, args[1])
           return Ok(put(get(b, args[0]), [I32_WRAP, gc(0x06), uleb(array)]))
         }
-        if b.p.functions[id].signature.item.name.starts_with(COMPUTE) || quiet(b.p, b.p.functions[id]) {
+        if b.p.functions[id].signature.item.name.starts_with(COMPUTE) || b.x.silent.contains(id) {
           for a in args { b = get(b, a) }
           return Ok(put(b, [call(b.x.fn_base + id)]))
         }
@@ -2309,6 +2375,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       // ADR 0370. `ad.set` gets only buffers that the runtime allocated.
       match name {
         "ad.stop_gradient" => return Ok(get(b, xs[0])),
+        "text.concat" => return Ok(concat_text(b, xs, d)),
         // `rotations` runs only with the pass that keeps literals here.
         "int.rotl" => if let Some(ir.Literal.Int(k)) = b.notes.literals.get(xs[1]) {
           return Ok(put(get(b, xs[0]), [I32_WRAP, i32c(k), I32_ROTL, I64_EXTEND_U]))
@@ -2909,6 +2976,12 @@ fn tensor_solve(start: Body, dtype: String, ty: ir.Ty) -> (Body, Int) {
       fsub(fmul(raw_get(5).concat(F64_NEG), first), fmul(fadd(fp(1.0), raw_get(5)), raw_get(8))), lset(9),
       each(6, i32c(1), raw_get(4), put_at(raw_get(2), iadd(raw_get(3), raw_get(6)), fadd(fsub(y, fmul(v, first)), fmul(v, next)))),
       put_at(raw_get(2), raw_get(3), next), END]))
+  // guard(xs, from, to, high): an exact factor away from the exponent limits.
+  let entry = at(raw_get(0), raw_get(4)).concat(F64_ABS)
+  let peak = raw_get(5)
+  let (b2, guard) = tensor_helper(b2, "tensor.guard", [lanes, Val.I32, Val.I32, Val.F64], [Val.F64], [(1, Val.I32), (1, Val.F64)],
+    flat([each(4, raw_get(1), raw_get(2), when(flat([entry, peak, F64_GT]), entry.concat(lset(5)))),
+      double((1023 + 512) << 52), raw_get(3), fp(1.0), peak, double((1023 + 768) << 52), F64_GT, SELECT, peak, double((1023 - 768) << 52), F64_LT, SELECT, END]))
   let (b3, transpose) = tensor_kernel(b2, "transpose", dtype, [1, 1], [])
   // The kernel pushes constant axes. Here they are locals.
   let turn = transpose.slice(4, transpose.len()).unwrap()
@@ -2924,57 +2997,64 @@ fn tensor_solve(start: Body, dtype: String, ty: ir.Ty) -> (Body, Int) {
   let t = raw_get(8)
   let best = raw_get(9)
   let x0 = raw_get(10)
-  let max = raw_get(11)
+  let overflow = raw_get(11)
   let size = raw_get(12)
-  let largest = raw_get(13)
+  let share = raw_get(13)
   let length = raw_get(14)
   let sign = raw_get(15)
-  let c = raw_get(16)
-  let value = raw_get(17)
+  let value = raw_get(16)
+  let shift = raw_get(17)
   let r = raw_get(18)
   let rhs = raw_get(19)
-  let order = raw_get(20)
-  let out = raw_get(21)
+  let z = raw_get(20)
+  let order = raw_get(21)
+  let out = raw_get(22)
+  let scales = raw_get(23)
+  let full = raw_get(24)
+  let cs = raw_get(25)
   let some = fn(xs: Array[Int]) { xs.concat(AS_NON_NULL) }
   let len = fn(xs: Array[Int]) { xs.concat(ARRAY_LEN) }
   // `order` holds source columns as F64. Pivoting moves no lanes.
   let pivot = fn(at: Array[Int]) { flat([order, at, array_get(arr), [0xab]]) }
   let column = fn(at: Array[Int], row: Array[Int]) { iadd(imul(pivot(at), m), row) }
+  let start_of = fn(col: Array[Int]) { imul(col, m) }
+  let end_of = fn(col: Array[Int]) { imul(iadd(col, i32c(1)), m) }
   let mut code: Array[Int] = []
   for source in [raw_get(0), raw_get(1)] {
     code = code.concat(each(5, i32c(0), len(source), when(flat([at(source, i), finite, I32_EQZ]), nonfinite)))
   }
-  code = code.concat(flat([raw_get(0), m, n, turn, lset(18), raw_get(1), m, width, turn, lset(19),
-    each(5, i32c(0), len(raw_get(0)), flat([at(raw_get(0), i), F64_ABS, ltee(17), max, F64_GT, IF, value, lset(11), END])),
-    when(flat([max, fp(0.0), F64_EQ]), deficient)]))
-  // Move extreme systems away from the exponent limits (2^-768, 2^768).
-  let mut rescale = flat([double((1023 + 256) << 52), double((1023 - 256) << 52), max, fp(1.0), F64_LT, SELECT, lset(15)])
-  for target in [r, rhs] {
-    rescale = rescale.concat(each(5, i32c(0), len(target), flat([target, i, fmul(at(target, i), sign), ltee(17), array_set(arr), when(flat([value, finite, I32_EQZ]), nonfinite)])))
-  }
-  code = code.concat(when(flat([max, double((1023 - 768) << 52), F64_LT, max, double((1023 + 768) << 52), F64_GT, I32_OR]), rescale))
-  code = code.concat(flat([n, array_new_default(arr), lset(20), each(5, i32c(0), n, put_at(order, i, flat([i, F64_OF_I32]))), imul(n, width), array_new_default(arr), lset(21)]))
+  code = code.concat(flat([raw_get(0), m, n, turn, lset(18), raw_get(1), m, width, turn, lset(19), m, array_new_default(arr), lset(20), imul(n, width), array_new_default(arr), lset(22)]))
+  for local in [21, 23, 24, 25] { code = code.concat(flat([n, array_new_default(arr), lset(local)])) }
+  code = code.concat(each(6, i32c(0), n, flat([put_at(order, j, flat([j, F64_OF_I32])),
+    some(r), start_of(j), end_of(j), double((1023 - 512) << 52), call(guard), lset(16), put_at(scales, j, value),
+    each(5, start_of(j), end_of(j), put_at(r, i, fmul(at(r, i), value))),
+    put_at(full, j, flat([some(r), start_of(j), end_of(j), call(norm)]))])))
   let epsilon = match dtype { "F16" => 0.0009765625, "BF16" => 0.0078125, "F32" => 1.1920928955078125e-07, _ => 2.220446049250313e-16 }
-  let search = flat([some(r), column(j, k), column(j, m), call(norm), ltee(14), finite, I32_EQZ, IF, nonfinite, END,
-    when(flat([length, size, F64_GT]), flat([j, lset(9), length, lset(12)]))])
-  let factor = flat([k, lset(9), fp(0.0), lset(12), each(6, k, n, search),
-    when(flat([k, I32_EQZ]), flat([size, lset(13)])),
-    when(flat([size, fp(0.0), F64_EQ, fdiv(size, largest), fmul(fp(epsilon), flat([m, F64_OF_I32])), F64_LE, I32_OR]), deficient),
-    at(order, k), lset(17), put_at(order, k, at(order, best)), put_at(order, best, value),
-    column(k, k), lset(10), fp(1.0), at(r, x0), F64_COPYSIGN, lset(15), fdiv(at(r, x0).concat(F64_ABS), size), lset(16),
+  // Pivot on the independent fraction of each column (ADR 0486). A zero
+  // column gives NaN, which is never larger.
+  let search = flat([some(r), column(j, k), column(j, m), call(norm), ltee(14), at(full, pivot(j)), [0xa3], ltee(16), share, F64_GT,
+    IF, j, lset(9), length, lset(12), value, lset(13), END])
+  let factor = flat([k, lset(9), fp(0.0), lset(12), fp(0.0), lset(13), each(6, k, n, search),
+    when(flat([share, fmul(fp(epsilon), flat([m, F64_OF_I32])), F64_LE]), deficient),
+    at(order, k), lset(16), put_at(order, k, at(order, best)), put_at(order, best, value),
+    column(k, k), lset(10), fp(1.0), at(r, x0), F64_COPYSIGN, lset(15), put_at(cs, k, fdiv(at(r, x0).concat(F64_ABS), size)),
     put_at(r, x0, fmul(sign.concat(F64_NEG), size)),
-    each(8, iadd(x0, i32c(1)), column(k, m), put_at(r, t, fdiv(fmul(fdiv(at(r, t), size), sign), fadd(fp(1.0), c)))),
-    each(6, iadd(k, i32c(1)), n, flat([some(r), x0, some(r), column(j, k), m, k, I32_SUB, c, call(reflect)])),
-    each(6, i32c(0), width, flat([some(r), x0, some(rhs), iadd(imul(j, m), k), m, k, I32_SUB, c, call(reflect)]))])
+    each(8, iadd(x0, i32c(1)), column(k, m), put_at(r, t, fdiv(fmul(fdiv(at(r, t), size), sign), fadd(fp(1.0), at(cs, k))))),
+    each(6, iadd(k, i32c(1)), n, flat([some(r), x0, some(r), column(j, k), m, k, I32_SUB, at(cs, k), call(reflect)]))])
   code = code.concat(each(7, i32c(0), n, factor))
-  // Solve R z = (Q^T b)[0..n) and undo the column permutation.
-  let back = flat([n, lset(5), BLOCK, LOOP, i, I32_EQZ, br_if(1), i, i32c(1), I32_SUB, lset(5), at(rhs, iadd(imul(j, m), i)), lset(17),
-    each(8, iadd(i, i32c(1)), n, flat([fsub(value, fmul(at(r, column(t, i)), at(out, iadd(imul(pivot(t), width), j)))), lset(17)])),
-    fdiv(value, at(r, column(i, i))), lset(17), when(flat([value, round, finite, I32_EQZ]), nonfinite),
-    put_at(out, iadd(imul(pivot(i), width), j), value), br(0), END, END])
-  code = code.concat(flat([each(6, i32c(0), width, back), each(5, i32c(0), len(out), put_at(out, i, at(out, i).concat(round))),
-    i32c(0), i32c(1), some(out), struct_new(variant_index(start.t, ty, 0)), END]))
-  tensor_helper(b6, name, [lanes, lanes, Val.I32, Val.I32, Val.I32], [value_of(start.t, ty)], [(6, Val.I32), (7, Val.F64), (4, nullable(lanes))], code)
+  // Solve R z = (Q^T b)[0..n), then undo the scales and the permutation.
+  let back = flat([n, lset(5), BLOCK, LOOP, i, I32_EQZ, br_if(1), i, i32c(1), I32_SUB, lset(5), at(z, i), lset(16),
+    each(8, iadd(i, i32c(1)), n, flat([fsub(value, fmul(at(r, column(t, i)), at(z, t))), lset(16)])),
+    fdiv(value, at(r, column(i, i))), lset(16), put_at(z, i, value),
+    fmul(value, fdiv(at(scales, pivot(i)), shift)), round, lset(16), put_at(out, iadd(imul(pivot(i), width), j), value),
+    when(flat([value, finite, I32_EQZ]), flat([i32c(1), lset(11)])), br(0), END, END])
+  // Scale down only after an overflow. It can erase a tiny entry.
+  let one = flat([some(rhs), start_of(j), end_of(j), fp(1.0), call(guard), lset(17), LOOP, i32c(0), lset(11),
+    each(5, i32c(0), m, put_at(z, i, fmul(at(rhs, iadd(start_of(j), i)), shift))),
+    each(7, i32c(0), n, flat([some(r), column(k, k), some(z), k, m, k, I32_SUB, at(cs, k), call(reflect)])),
+    back, when(overflow, flat([when(flat([shift, fp(1.0), F64_EQ]), flat([double((1023 - 128) << 52), lset(17), br(2)])), nonfinite])), END])
+  code = code.concat(flat([each(6, i32c(0), width, one), i32c(0), i32c(1), some(out), struct_new(variant_index(start.t, ty, 0)), END]))
+  tensor_helper(b6, name, [lanes, lanes, Val.I32, Val.I32, Val.I32], [value_of(start.t, ty)], [(7, Val.I32), (6, Val.F64), (8, nullable(lanes))], code)
 }
 
 fn tensor_op(start: Body, name: String, xs: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
@@ -3320,25 +3400,22 @@ fn unsigned_decimal(x: Extra, t: Int) -> Array[Int] {
     n, i64c(10), [0x80], lset(0), count, br_if(0), END, text, AS_NON_NULL, END])
 }
 
-fn checked_add_sub(start: Body, x: Int, y: Int, add: Bool, span: ir.Span) -> Body {
+// Compute the result once, in the local `dst`. A trap leaves it unused.
+fn checked_add_sub(start: Body, x: Int, y: Int, add: Bool, span: ir.Span, dst: Int) -> Body {
   // Signed overflow iff the result crossed x in the wrong direction.
   let calc = if add { I64_ADD } else { I64_SUB }
   if start.notes.constants.contains_key(x) && add && !start.notes.constants.contains_key(y) {
-    return checked_add_sub(start, y, x, add, span)
+    return checked_add_sub(start, y, x, add, span, dst)
   }
-  if let Some(c) = start.notes.constants.get(y) {
-    let sum = put(get(get(start, x), y), [calc])
-    if c == 0 {
-      return sum
-    }
-    let b = guard(put(get(sum, x), [if add == (c > 0) { I64_LT_S } else { I64_GT_S }]), span)
-    return put(get(get(b, x), y), [calc])
+  let sum = put(get(get(start, x), y), [calc])
+  match start.notes.constants.get(y) {
+    Some(0) => put(sum, [lset(dst)]),
+    Some(c) => guard(put(get(put(sum, [ltee(dst)]), x), [if add == (c > 0) { I64_LT_S } else { I64_GT_S }]), span),
+    None => {
+      let b = put(get(put(sum, [ltee(dst)]), x), [if add { I64_LT_S } else { I64_GT_S }])
+      guard(put(get(b, y), [i64c(0), I64_LT_S, I32_NE]), span)
+    },
   }
-  let mut b = put(get(get(start, x), y), [calc])
-  b = put(get(b, x), [if add { I64_LT_S } else { I64_GT_S }])
-  b = put(get(b, y), [i64c(0), I64_LT_S, I32_NE])
-  b = guard(b, span)
-  put(get(get(b, x), y), [calc])
 }
 
 // A constant factor needs one comparison. Otherwise two factors of at most 32
@@ -3413,11 +3490,11 @@ fn is_text(b: Body, x: Int) -> Bool {
 }
 
 fn data_of(b: Body, x: Int) -> Body {
+  // The caller can copy the rows.
   if let Some(w) = b.notes.webs.get(x) {
-    return lget(b, w)
+    return lget(disown(b, w), w)
   }
-  let got = get(b, x)
-  if is_view(b, x) { put(got, [read(idx(b, x), 0)]) } else { got }
+  if is_view(b, x) { put(object_of(b, x), [read(idx(b, x), 0)]) } else { get(b, x) }
 }
 
 // The same for an access that tests for null on its own. The raw output
@@ -3433,15 +3510,18 @@ fn array_of(b: Body, x: Int) -> Body {
 }
 
 fn start_of(b: Body, x: Int) -> Body {
-  if is_view(b, x) { put(get(b, x), [read(idx(b, x), 1)]) } else { put(b, [i32c(0)]) }
+  if is_view(b, x) { put(object_of(b, x), [read(idx(b, x), 1)]) } else { put(b, [i32c(0)]) }
 }
 
 fn len_of(b: Body, x: Int) -> Body {
   if let Some(w) = b.notes.webs.get(x) {
     return put(b, [raw_get(w + 1)])
   }
+  if is_view(b, x) {
+    return put(object_of(b, x), [read(idx(b, x), 2)])
+  }
   let got = get(b, x)
-  if is_view(b, x) { put(got, [read(idx(b, x), 2)]) } else if pairs(b.p, local_ty(b, x)) {
+  if pairs(b.p, local_ty(b, x)) {
     put(got, [ARRAY_LEN, i32c(1), [0x76]])
   } else { put(got, [if is_text(b, x) { text_len(b.x) } else { ARRAY_LEN }]) }
 }
@@ -3697,6 +3777,55 @@ fn flatten(start: Body, parts: Array[Int], d: ir.Definition) -> Body {
   for part in parts { b = put(get(lget(b, dst), part), [call(append)]) }
   lget(put(b, [DROP]), dst)
 }
+
+// Add the lengths of the parts, allocate once and write each part (#1147).
+// A 64-bit sum cannot wrap. The engine refuses any length above the last
+// page, as it refuses the result of a single `+`.
+fn concat_text(start: Body, parts: Array[Int], d: ir.Definition) -> Body {
+  let dst = slot(start, d.id)
+  let t = index_of(start.t, d.ty)
+  let mut b = start
+  let mut create = b.x.named.get("text.new").unwrap_or(-1)
+  if create < 0 {
+    let (x, sig) = add_type(b.x, func_type([Val.I64], [value_of(b.t, d.ty)]))
+    let code = flat([raw_get(0), i64c(0xffff0000), I64_GT_U, IF_I32, i32c(-65536), ELSE, raw_get(0), I32_WRAP, END, new_text(x, t), END])
+    let (next, index) = add_helper(x, sig, [], code)
+    create = index
+    b = Body { x: Extra { named: next.named.insert("text.new", index), ..next }, ..b }
+  }
+  let mut fixed = 0
+  let mut dynamic: Array[Int] = []
+  for x in parts {
+    match b.notes.texts.get(x) { Some(s) => { fixed += s.byte_len() }, None => { dynamic = dynamic.push(x) } }
+  }
+  b = put(b, [i64c(fixed)])
+  for x in dynamic { b = put(len_of(b, x), [I64_EXTEND_U, I64_ADD]) }
+  // Each part starts at the lengths of the dynamic parts so far, plus `fixed`.
+  let at = b.pc + 2
+  b = put(b, [call(create), lset(dst), i32c(0), lset(at)])
+  fixed = 0
+  for x in parts {
+    let target = if fixed == 0 { raw_get(at) } else { flat([raw_get(at), i32c(fixed), I32_ADD]) }
+    if let Some(s) = b.notes.texts.get(x) {
+      let raw = bytes(s)
+      if raw.len() > INLINE_TEXT {
+        let segment = b.x.data.len()
+        b = lget(Body { x: Extra { data: b.x.data.push(raw), ..b.x }, ..b }, dst)
+        b = put(b, [target, i32c(0), i32c(raw.len()), gc(0x12), uleb(t), uleb(segment)])
+      } else {
+        for (k, byte) in raw.iter().enumerate() { b = put(lget(b, dst), [raw_get(at), i32c(fixed + k), I32_ADD, i32c(byte), array_set(t)]) }
+      }
+      fixed += raw.len()
+      continue
+    }
+    b = len_of(start_of(data_of(put(lget(b, dst), [target]), x), x), x)
+    b = put(len_of(put(b, [copy_elements(b, t), raw_get(at)]), x), [I32_ADD, lset(at)])
+  }
+  lget(b, dst)
+}
+
+// Longer literals are copied from a data segment.
+const INLINE_TEXT: Int = 8
 
 fn bulk_arrays(p: ir.Program, source: ir.Function) -> ir.Function {
   // Only the emitter sees array Concat. The verified Core instruction is
@@ -4163,13 +4292,75 @@ fn exact_buffer(b: Body, x: Int, w: Int) -> Body {
 
 // The array on the stack starts the web `w`.
 fn adopt(start: Body, w: Int, ty: ir.Ty) -> Body {
-  let b = put(capacity(put(start, [lset(w)]), w, ty), [lset(w + 1), i32c(0), lset(w + 2)])
+  let b = disown(put(capacity(put(start, [lset(w)]), w, ty), [lset(w + 1), i32c(0), lset(w + 2)]), w)
   if deep_items(b, ty) { put(b, [i32c(-1), lset(w + 3)]) } else { b }
 }
 
 fn enlarge(b: Body, w: Int, ty: ir.Ty, need: Array[Int]) -> Body {
   let (next, grow) = buffer_helper(b, ty, true)
   put(lget(put(next, [IF]), w), [raw_get(w + 1), need, raw_get(w + 2), call(grow), lset(w), i32c(1), lset(w + 2), END])
+}
+
+// The rows of an array in a web (#1154). A row belongs to the web only while
+// its flag is set: this web has copied it into its own buffer, and nothing has
+// read the row or the array since in a way that keeps a reference.
+fn flags_type(b: Body) -> (Body, Int) {
+  if let Some(t) = b.x.named.get("row.flags") {
+    return (b, t)
+  }
+  let (x, t) = add_type(b.x, array_type(Val.I32))
+  (Body { x: Extra { named: x.named.insert("row.flags", t), ..x }, ..b }, t)
+}
+
+// Every row can be shared from now on.
+fn disown(b: Body, w: Int) -> Body {
+  match b.notes.flags.get(w) {
+    Some(k) => put(b, [ref_null(b.x.named.get("row.flags").unwrap()), lset(k)]),
+    None => b,
+  }
+}
+
+// The row at the index `i` can be shared from now on.
+fn share_row(b: Body, w: Int, i: Int) -> Body {
+  let k = match b.notes.flags.get(w) { Some(k) => k, None => return b }
+  let at = get(Body { out: [], ..b }, i).out.concat(I32_WRAP)
+  put(b, [BLOCK, raw_get(k), IS_NULL, br_if(0), at, raw_get(k), ARRAY_LEN, I32_GE_U, br_if(0), raw_get(k), at, i32c(0), array_set(b.x.named.get("row.flags").unwrap()), END])
+}
+
+// `(rows, index, flags) -> flags`: copy the row at the index and own it.
+fn own_row(start: Body, outer: ir.Ty, row: ir.Ty) -> (Body, Int) {
+  let name = "row.own " + key(row)
+  if let Some(id) = start.x.named.get(name) {
+    return (start, id)
+  }
+  let (b, grow) = buffer_helper(start, row, true)
+  let flags = b.x.named.get("row.flags").unwrap()
+  let held = Val.Ref(true, flags)
+  let t = index_of(b.t, outer)
+  let fresh = flat([raw_get(0), ARRAY_LEN, array_new_default(flags), lset(3),
+    raw_get(2), IS_NULL, I32_EQZ, IF, raw_get(3), i32c(0), raw_get(2), i32c(0), raw_get(2), ARRAY_LEN, array_copy(flags), END, raw_get(3), lset(2)])
+  let code = flat([BLOCK, BLOCK, raw_get(2), IS_NULL, br_if(0), raw_get(1), raw_get(2), ARRAY_LEN, I32_LT_U, br_if(1), END, fresh, END,
+    raw_get(0), raw_get(1), raw_get(0), raw_get(1), read_element(b, t), ltee(4), AS_NON_NULL, raw_get(4), ARRAY_LEN, ltee(5), raw_get(5), i32c(0), call(grow), array_set(t),
+    raw_get(2), raw_get(1), i32c(1), array_set(flags), raw_get(2), END])
+  let (x, sig) = add_type(b.x, func_type([value_of(b.t, outer), Val.I32, held], [held]))
+  let (next, id) = add_helper(x, sig, [(1, held), (1, nullable(value_of(b.t, row))), (1, Val.I32)], code)
+  (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
+}
+
+// `a[i][j] = v`, where the previous instruction has checked `j`.
+fn write_row(start: Body, a: Int, i: Int, row: Int, d: ir.Definition, w: Int) -> Body {
+  let at = start.pc + 6
+  let k = start.notes.flags.get(w).unwrap()
+  let ty = local_ty(start, row)
+  let outer = index_of(start.t, d.ty)
+  let mut b = if start.notes.proven.contains(d.id) { start } else { bounds(start, a, i, None, start.notes.late.get(d.id), d.span) }
+  if !b.notes.owned.contains(d.id) { b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, d.ty, raw_get(w + 1)) }
+  let (next, own) = own_row(put(get(b, i), [I32_WRAP, lset(at)]), d.ty, ty)
+  let flags = next.x.named.get("row.flags").unwrap()
+  b = put(next, [BLOCK, BLOCK, raw_get(k), IS_NULL, br_if(0), raw_get(at), raw_get(k), ARRAY_LEN, I32_GE_U, br_if(0), raw_get(k), raw_get(at), array_get(flags), br_if(1), END])
+  b = put(lget(b, w), [raw_get(at), raw_get(k), call(own), lset(k), END, raw_get(w), raw_get(at), read_element(b, outer)])
+  if byte_view(b.t, index_of(b.t, ty)) { b = put(b, [cast(index_of(b.t, ty))]) }
+  write_item(put(get(b, b.notes.column), [I32_WRAP]), ty, b.notes.item)
 }
 
 // Take the ownership of the webs which the loop at `header` always updates,
@@ -4224,6 +4415,7 @@ fn grow_op(start: Body, o: ir.Op, d: ir.Definition, w: Int) -> Body {
       item = v
       if !b.notes.owned.contains(d.id) { b = enlarge(put(b, [raw_get(w + 2), I32_EQZ]), w, ty, raw_get(w + 1)) }
       b = write_item(put(get(writable(b, w, ty), i), [I32_WRAP]), ty, v)
+      b = share_row(b, w, i)
     },
     ir.Op.Concat(_, y) => {
       b = put(len_of(put(b, [raw_get(w + 1)]), y), [I32_ADD, ltee(need)])
@@ -5249,10 +5441,20 @@ fn tail_loop(b: ir.Block) -> Bool {
 }
 
 fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
-  if b.notes.literals.contains_key(i.result.id) {
+  let id = i.result.id
+  if b.notes.literals.contains_key(id) || b.notes.tests.contains(id) || b.notes.texts.contains_key(id) {
     return Ok(b)
   }
-  if let Some(w) = b.notes.webs.get(i.result.id) {
+  if let ir.Op.Update(x, k, v) = i.op && b.notes.rows.contains(id) {
+    match b.notes.webs.get(id) {
+      Some(w) => return Ok(write_row(b, x, k, v, i.result, w)),
+      None => {
+        let next = if b.notes.proven.contains(id) { b } else { bounds(b, x, k, None, b.notes.late.get(id), i.result.span) }
+        return Ok(Body { notes: Notes { column: k, item: v, ..next.notes }, ..next })
+      },
+    }
+  }
+  if let Some(w) = b.notes.webs.get(id) {
     let ty = i.result.ty
     match i.op {
       ir.Op.Intrinsic("array.flatten", xs) => {
@@ -5277,17 +5479,46 @@ fn instruction(b: Body, i: ir.Instruction) -> Result[Body, Unsupported] {
         let mut next = put(get(get(b, args[1]), args[0]), [I64_SUB, i64c(16777216), I64_GT_U, IF_I32, i32c(0), ELSE])
         next = put(get(get(next, args[1]), args[0]), [I64_SUB, I32_WRAP, END])
         next = put(lane_count(next, ty), [array_new_default(index_of(b.t, ty)), lset(w), i32c(0), lset(w + 1), i32c(1), lset(w + 2), i32c(1), lset(w + 3)])
-        return Ok(next)
+        return Ok(disown(next, w))
       },
       ir.Op.Call(_, _, _) => {
         let next = put(capacity(put(op(b, i.op, i.result)?, [lset(w)]), w, ty), [lset(w + 1), i32c(-1), lset(w + 3)])
-        return Ok(next)
+        return Ok(disown(next, w))
       },
       _ => return Ok(grow_op(b, i.op, i.result, w)),
     }
   }
-  let done = op(b, i.op, i.result)?
-  Ok(put(done, [lset(slot(done, i.result.id))]))
+  if b.notes.stacked.contains(id) {
+    return op(b, i.op, i.result)
+  }
+  let to = slot(b, id)
+  match i.op {
+    ir.Op.CheckedAdd(x, y) if b.x.tune.scalars && !in_compute(b) && !b.notes.proven.contains(id) => return Ok(checked_add_sub(b, x, y, true, i.result.span, to)),
+    ir.Op.CheckedSub(x, y) if b.x.tune.scalars && !in_compute(b) && !b.notes.proven.contains(id) => return Ok(checked_add_sub(b, x, y, false, i.result.span, to)),
+    _ => {},
+  }
+  let done = put(op(b, i.op, i.result)?, [lset(to)])
+  match i.op {
+    ir.Op.Index(a, k) if b.notes.rows.contains(id) => Ok(share_row(done, b.notes.webs.get(a).unwrap(), k)),
+    _ => Ok(done),
+  }
+}
+
+// A result that only the exit right after it reads can stay on the operand
+// stack. A reference stays in its local, which knows whether it is null. The
+// second set has the parameters that nothing reads.
+fn stacked(f: ir.Function) -> (Set[Int], Set[Int]) {
+  let mut found: Set[Int] = Set.new()
+  let mut idle: Set[Int] = Set.new()
+  let uses = core_opt.uses(f)
+  for b in f.blocks {
+    for p in b.params { if !uses.contains_key(p.id) { idle = idle.insert(p.id) } }
+    if b.unwind.is_some() || b.instructions.is_empty() { continue }
+    let last = b.instructions[b.instructions.len() - 1].result
+    let read = match b.terminator.unwrap().kind { ir.Exit.Branch(v, _, _) => v, ir.Exit.Return(v) => v, _ => -1, }
+    if read == last.id && uses.get(read) == Some(1) && (last.ty == ir.Ty.Bool || last.ty == ir.Ty.Int || last.ty == ir.Ty.F64) { found = found.insert(read) }
+  }
+  (found, idle)
 }
 
 // An exit without a successor. `table` is the global of a table function.
@@ -5418,6 +5649,13 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
           work = work.push(Step { kind: ARM, to: e, ..s })
         },
         ir.Exit.Jump(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
+        ir.Exit.Branch(_, _, _) if wasm_opt.chain_at(b.notes.chains, s.node) >= 0 => {
+          let c = b.notes.chains[wasm_opt.chain_at(b.notes.chains, s.node)]
+          if s.item == 0 { b = literal_table(b, c) }
+          work = if s.item == c.arms.len() { work.push(Step { kind: ARM, to: c.other, ..s }) } else {
+            work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + c.arms.len() - s.item, next: -1, to: c.arms[s.item], ..s })
+          }
+        },
         ir.Exit.Branch(cond, yes, no) => {
           // An arm that only jumps needs no `if`.
           let jump = fn(e: ir.Edge) -> Int { if moves(Body { out: [], ..b }, e).out.is_empty() { label(g, l, s.node, e.target, s.depth) } else { -1 } }
@@ -5449,9 +5687,11 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
         ir.Exit.Switch(v, cases, default) => {
           if s.item < cases.len() {
             let case = cases[s.item]
-            b = payload(b, v, case)
+            let table = cases.len() > 2
+            if table && s.item == 0 { b = enum_table(b, v, cases) }
+            b = payload(b, v, case, table)
             // The next case follows this one, so nothing falls off its end.
-            work = work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + 1, next: -1, to: case.edge, ..s })
+            work = work.push(Step { item: s.item + 1, ..s }).push(end).push(Step { kind: ARM, depth: s.depth + if table { cases.len() - s.item } else { 1 }, next: -1, to: case.edge, ..s })
           } else {
             match default {
               Some(e) => { work = work.push(Step { kind: ARM, to: e, ..s }) },
@@ -5466,15 +5706,55 @@ fn structured(start: Body, g: wasm_opt.Flow, table: Int, frame: Int, looping: Bo
   Ok((b, chunks))
 }
 
-// Open an `if` for one variant and read the fields that its block takes.
-fn payload(start: Body, v: Int, case: ir.SwitchCase) -> Body {
-  let ty = local_ty(start, v)
-  let variant = variant_index(start.t, ty, case.variant)
-  let mut b = put(get(start, v), [read_tag(idx(start, v)), i32c(case.variant), I32_EQ, IF])
-  let fields = b.f.blocks[case.edge.target].params.len() - case.edge.args.len()
-  for j in 0..<fields { b = put(get(b, v), [cast(variant), read(variant, j + 2)]) }
+// The object with the tag of an enum. `struct.get` tests it for null.
+fn tagged(b: Body, v: Int) -> Body { if idx(b, v) == ENUM_TAG { get(b, v) } else { object_of(b, v) } }
+
+// Read the fields that the block of one variant takes. Unless a jump table
+// has selected the variant, open an `if` for it first.
+fn payload(start: Body, v: Int, case: ir.SwitchCase, table: Bool) -> Body {
+  let mut b = if table { start } else { put(tagged(start, v), [read_tag(idx(start, v)), i32c(case.variant), I32_EQ, IF]) }
+  let variant = variant_index(b.t, local_ty(b, v), case.variant)
+  let params = b.f.blocks[case.edge.target].params
+  for j in 0..<params.len() - case.edge.args.len() { if !b.notes.idle.contains(params[j].id) { b = put(object_of(b, v), [cast(variant), read(variant, j + 2)]) } }
   b
 }
+
+// Open one block per key around a `br_table` (#1144). The arm of the first
+// key follows it directly, and each arm ends before the next one. Any other
+// `index` leaves the outermost block, which the default follows.
+fn jump_table(b: Body, keys: Array[Int], index: Array[Int]) -> Body {
+  let n = keys.len()
+  let mut labels: Array[Int] = []
+  for key in keys {
+    while labels.len() <= key { labels = labels.push(n) }
+  }
+  for (j, key) in keys.iter().enumerate() { labels[key] = j }
+  let mut out = BLOCK
+  for _ in keys { out = out.concat(BLOCK) }
+  out = out.concat(index).concat([0x0e]).concat(uleb(labels.len()))
+  for label in labels { out = out.concat(uleb(label)) }
+  put(b, [out, uleb(n), END])
+}
+
+fn enum_table(b: Body, v: Int, cases: Array[ir.SwitchCase]) -> Body {
+  jump_table(b, cases.iter().map(fn(c: ir.SwitchCase) { c.variant }).collect(), tagged(Body { out: [], ..b }, v).out.concat(read_tag(idx(b, v))))
+}
+
+fn literal_table(b: Body, c: wasm_opt.Chain) -> Body {
+  let mut low = c.keys[0]
+  let mut high = low
+  for key in c.keys {
+    low = low.min(key)
+    high = high.max(key)
+  }
+  let x = get(Body { out: [], ..b }, c.value).out
+  let index = if local_ty(b, c.value) == ir.Ty.Int {
+    let offset = if low == 0 { x } else { flat([x, i64c(low), I64_SUB]) }
+    flat([offset, i64c(high - low + 1), I64_GE_U, br_if(c.keys.len()), offset, I32_WRAP])
+  } else { flat([x, i32c(low), I32_SUB]) }
+  jump_table(b, c.keys.iter().map(fn(key: Int) { key - low }).collect(), index)
+}
+
 // `sink` is the global that keeps the argument of `black_box` or the result
 // of a table of the compute runtime, or -1.
 fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> Result[(Extra, Array[Int]), Unsupported] {
@@ -5486,7 +5766,8 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   if name == "<prelude>::char_offset" && x.trailer > 0 {
     return Ok((x, char_offset(t, x)))
   }
-  let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
+  let f = if x.tune.scalars { wasm_opt.fuse_text(source, x.tune.growth) } else { source }
+  let f = if x.tune == wasm_opt.raw() { f } else { bulk_arrays(p, f) }
   let f = if x.tune.scalars { rotations(f) } else { f }
   let transfer = x.transfer.contains_key(me)
   let fields = x.fields.contains(me)
@@ -5511,14 +5792,14 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   let flow = if f.declaration.is_none() && (tune.structured || tune.growth || tune.facts || tune.scalars) { Some(wasm_opt.flow(f)) } else { None }
   if let Some(g) = flow {
     // Only nested loops have a place before the first pass.
-    let shaped = tune.structured && (unwinds || lifted(f) || in_compute(b) || quiet(p, f) || !f.blocks.iter().any(fn(block: ir.Block) { self_tail(f, me, block).is_some() }))
+    let shaped = tune.structured && (unwinds || lifted(f) || in_compute(b) || x.framed.contains(me) || x.silent.contains(me) || !f.blocks.iter().any(fn(block: ir.Block) { self_tail(f, me, block).is_some() }))
     let sizes = wasm_opt.sized(f, g, x.filled)
     let facts = if tune.facts || tune.scalars { wasm_opt.facts(f, g, sizes) } else { wasm_opt.Facts { constants: Map.new(), proven: Set.new(), late: Map.new() } }
     // These functions already write in place.
     let name = f.signature.item.name
     let fixed = in_compute(b) || name.starts_with("<prelude>::std_write") || name.starts_with("<prelude>::complex_")
-    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes, fields, shaped) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new() } }
-    frame_locals += 4 * grown.types.len()
+    let grown = if tune.growth && !fixed { wasm_opt.growth_with_calls(f, g, x.transfer, x.reserve, sizes, fields, shaped) } else { wasm_opt.Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new(), rows: Set.new(), flagged: Set.new() } }
+    frame_locals += 4 * grown.types.len() + grown.flagged.len()
     let first = all.len()
     let mut webs: Map[Int, Int] = Map.new()
     for (id, web) in grown.webs.entries() { webs = webs.insert(id, first + 4 * web) }
@@ -5526,6 +5807,18 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     for ty in grown.types {
       all = all.concat([nullable(value_of(t, ty)), Val.I32, Val.I32, Val.I32])
       refs = refs.concat([true, false, false, false])
+    }
+    let (stacked, idle) = if tune.scalars { stacked(f) } else { (Set.new(), Set.new()) }
+    let mut flags: Map[Int, Int] = Map.new()
+    for web in grown.flagged {
+      let (next, held) = flags_type(b)
+      b = next
+      flags = flags.insert(first + 4 * web, all.len())
+      all = all.push(Val.Ref(true, held))
+    }
+    // The type of a parameter excludes null.
+    if tune.scalars {
+      for k in 0..<f.signature.params.len() { refs[k] = false }
     }
     let mut owned = grown.owned
     for v in wasm_opt.field_moves(p, f, g, x.fields) { owned = owned.insert(v) }
@@ -5539,6 +5832,14 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
       first,
       types: grown.types,
       late: if tune.facts { facts.late } else { Map.new() },
+      texts: if tune.scalars { wasm_opt.part_texts(f) } else { Map.new() },
+      stacked: if tune.structured && g.reducible && shaped { stacked } else { Set.new() },
+      idle,
+      rows: grown.rows,
+      flags,
+      column: 0,
+      item: 0,
+      ..b.notes
     }, ..b
     }
   }
@@ -5549,7 +5850,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   }
   let table = sink >= 0 && in_compute(b)
   if table { b = put(b, [gget(sink), [0xd1, 0x45], IF, gget(sink), AS_NON_NULL, RETURN, END]) } else if sink >= 0 { b = put(b, [raw_get(0), gset(sink)]) }
-  let internal = in_compute(b) || quiet(p, f)
+  let internal = in_compute(b) || x.framed.contains(me) || x.silent.contains(me)
   // Check depth at the real callee, including indirect dispatch. The frame
   // must also fit the rest of the engine stack, which would otherwise end
   // the guest without a diagnostic or a cleanup.
@@ -5588,7 +5889,11 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // The WasmGC module records the site of each `tail_jump` for the backtrace.
   // A WASI guest reports no callers, so a local can count the iterations.
   let looping = !internal && (has_self_tail || !b.x.wasi && f.blocks.iter().any(tail_loop))
-  if let Some(g) = flow && tune.structured && g.reducible && !has_self_tail {
+  if let Some(plain) = flow && tune.structured && plain.reducible && !has_self_tail {
+    let (g, chains) = if tune.scalars { wasm_opt.chains(f, plain, true) } else { (plain, []) }
+    let mut tests: Set[Int] = Set.new()
+    for c in chains { tests = tests.insert(c.test) }
+    b = Body { notes: Notes { chains, tests, ..b.notes }, ..b }
     let (done, chunks) = structured(b, g, if table { sink } else { -1 }, paid, looping, internal)?
     let mut code: Array[Int] = []
     for chunk in chunks.push(done.out) {
@@ -5662,7 +5967,11 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
         b = put(b, [END])
       },
       ir.Exit.Switch(v, cases, default) => {
-        for case in cases { b = put(edge(payload(b, v, case), case.edge, depth + 1), [END]) }
+        let table = cases.len() > 2
+        if table { b = enum_table(b, v, cases) }
+        for (j, case) in cases.iter().enumerate() {
+          b = put(edge(payload(b, v, case, table), case.edge, depth + if table { cases.len() - j } else { 1 }), [END])
+        }
         match default {
           Some(e) => {
             b = edge(b, e, depth)
@@ -6094,7 +6403,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
     if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], site_ids: Map.new(), data: [], globals: [], depths: Map.new(), levels: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let (framed, silent) = if tune.structured && !library { leaves(p, derivatives.runtime) } else { (Set.new(), derivatives.runtime) }
+  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], site_ids: Map.new(), data: [], globals: [], depths: Map.new(), levels: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters, framed, silent }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))

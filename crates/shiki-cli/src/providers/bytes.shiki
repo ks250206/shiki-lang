@@ -370,6 +370,71 @@ pub fn i64_from_le(data: Array[Int]) -> Result[Int, String] {
   Ok(acc)
 }
 
+// Two's complement 16-bit integers.
+pub fn i16_to_be(value: Int) -> Result[Array[Int], String] {
+  if value < -32768 || value > 32767 {
+    return Err("i16 out of range")
+  }
+  Ok([(value >> 8) & 255, value & 255])
+}
+
+pub fn i16_to_le(value: Int) -> Result[Array[Int], String] {
+  if value < -32768 || value > 32767 {
+    return Err("i16 out of range")
+  }
+  Ok([value & 255, (value >> 8) & 255])
+}
+
+pub fn i16_from_be(data: Array[Int]) -> Result[Int, String] {
+  if data.len() != 2 {
+    return Err("expected 2 bytes for i16")
+  }
+  let u = u16_from_be(data)?
+  Ok(if u >= 32768 { u - 65536 } else { u })
+}
+
+pub fn i16_from_le(data: Array[Int]) -> Result[Int, String] {
+  if data.len() != 2 {
+    return Err("expected 2 bytes for i16")
+  }
+  let u = u16_from_le(data)?
+  Ok(if u >= 32768 { u - 65536 } else { u })
+}
+
+// Int is signed, so a u64 above 9223372036854775807 is an error in both
+// directions. Use the i64 functions for the raw bits of any 8 bytes.
+pub fn u64_to_be(value: Int) -> Result[Array[Int], String] {
+  if value < 0 {
+    return Err("u64 out of range")
+  }
+  Ok(i64_to_be(value))
+}
+
+pub fn u64_to_le(value: Int) -> Result[Array[Int], String] {
+  if value < 0 {
+    return Err("u64 out of range")
+  }
+  Ok(i64_to_le(value))
+}
+
+fn u64_value(bits: Int) -> Result[Int, String] {
+  if bits < 0 { Err("u64 does not fit in Int") } else { Ok(bits) }
+}
+
+pub fn u64_from_be(data: Array[Int]) -> Result[Int, String] {
+  if data.len() != 8 {
+    return Err("expected 8 bytes for u64")
+  }
+  u64_value(i64_from_be(data)?)
+}
+
+pub fn u64_from_le(data: Array[Int]) -> Result[Int, String] {
+  if data.len() != 8 {
+    return Err("expected 8 bytes for u64")
+  }
+  u64_value(i64_from_le(data)?)
+}
+
 // Float conversions are shared with the Stage 0 WasmGC prelude (float_bytes.shiki).
 
 // Byte arrays move between the Array[Int] of std.bytes, std.fs and HTTP

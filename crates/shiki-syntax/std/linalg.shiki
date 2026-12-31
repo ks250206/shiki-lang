@@ -210,6 +210,28 @@ impl Matrix {
     Matrix.try_from(self.rows, self.cols, out)
   }
 
+  /// Element by element, like `*`. See `matmul` for the matrix product.
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] {
+    if self.rows != other.rows || self.cols != other.cols {
+      return Err("matrix shape mismatch")
+    }
+    let bd = other.data
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = out[i] * bd[i] }
+    Matrix.try_from(self.rows, self.cols, out)
+  }
+
+  /// Element by element, like `/`. Division by zero follows IEEE 754.
+  pub fn div(self: Self, other: Self) -> Result[Self, String] {
+    if self.rows != other.rows || self.cols != other.cols {
+      return Err("matrix shape mismatch")
+    }
+    let bd = other.data
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = out[i] / bd[i] }
+    Matrix.try_from(self.rows, self.cols, out)
+  }
+
   pub fn scale(self: Self, factor: F64) -> Result[Self, String] {
     let ad = self.data
     let mut out: Array[F64] = []
@@ -265,6 +287,111 @@ impl Matrix {
     }
     let scale = squares_scale(sum)
     sum_of_squares(self.data, scale).sqrt() / scale
+  }
+}
+
+// Operators (#1161). They work element by element, as on Tensor and NDArray, and
+// stop the program when the shapes differ. The methods return Err instead.
+fn computed(result: Result[Matrix, String], a: Matrix, op: String, b: Matrix) -> Matrix {
+  match result {
+    Ok(c) => c,
+    Err(e) => panic("Matrix " + [a.rows, a.cols].to_string() + op + [b.rows, b.cols].to_string() + ": " + e),
+  }
+}
+
+// A matrix with the shape of `a`.
+fn shaped(a: Matrix, data: Array[F64]) -> Matrix {
+  match Matrix.try_from(a.rows, a.cols, data) {
+    Ok(c) => c,
+    Err(_) => unreachable(),
+  }
+}
+
+impl Add for Matrix {
+  type Output = Matrix
+  fn add(self: Self, other: Matrix) -> Matrix { computed(self.add(other), self, " + ", other) }
+}
+
+impl Sub for Matrix {
+  type Output = Matrix
+  fn sub(self: Self, other: Matrix) -> Matrix { computed(self.sub(other), self, " - ", other) }
+}
+
+impl Mul for Matrix {
+  type Output = Matrix
+  fn mul(self: Self, other: Matrix) -> Matrix { computed(self.mul(other), self, " * ", other) }
+}
+
+impl Div for Matrix {
+  type Output = Matrix
+  fn div(self: Self, other: Matrix) -> Matrix { computed(self.div(other), self, " / ", other) }
+}
+
+impl Add[F64] for Matrix {
+  type Output = Matrix
+  fn add(self: Self, k: F64) -> Matrix {
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = out[i] + k }
+    shaped(self, out)
+  }
+}
+
+impl Sub[F64] for Matrix {
+  type Output = Matrix
+  fn sub(self: Self, k: F64) -> Matrix {
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = out[i] - k }
+    shaped(self, out)
+  }
+}
+
+impl Mul[F64] for Matrix {
+  type Output = Matrix
+  fn mul(self: Self, k: F64) -> Matrix {
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = out[i] * k }
+    shaped(self, out)
+  }
+}
+
+impl Div[F64] for Matrix {
+  type Output = Matrix
+  fn div(self: Self, k: F64) -> Matrix {
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = out[i] / k }
+    shaped(self, out)
+  }
+}
+
+// As with Tensor, a number may stand on the left of `+` and `*` only.
+impl Add[Matrix] for F64 {
+  type Output = Matrix
+  fn add(self: F64, a: Matrix) -> Matrix { a + self }
+}
+
+impl Mul[Matrix] for F64 {
+  type Output = Matrix
+  fn mul(self: F64, a: Matrix) -> Matrix { a * self }
+}
+
+impl Neg for Matrix {
+  type Output = Matrix
+  fn neg(self: Self) -> Matrix {
+    let mut out = self.data
+    for i in 0..<out.len() { out[i] = -out[i] }
+    shaped(self, out)
+  }
+}
+
+// `a[(i, j)]`. Use `get` for an index that may be out of bounds.
+impl Index[(Int, Int)] for Matrix {
+  type Output = F64
+  fn index(self: Self, at: (Int, Int)) -> F64 {
+    let (i, j) = at
+    if i < 0 || i >= self.rows || j < 0 || j >= self.cols {
+      panic("index " + at.to_string() + " is out of bounds for shape " + [self.rows, self.cols].to_string())
+    }
+    self.data[i * self.cols + j]
   }
 }
 
@@ -338,9 +465,6 @@ pub fn lu(a: Matrix) -> Result[LuFactor, String] {
 
 // The checked result of `eliminate`.
 fn lu_packed(a: Matrix) -> Result[Array[F64], String] {
-  if a.data.len() > 65536 {
-    return Err("dense factorization exceeds 65536 elements")
-  }
   if a.rows != a.cols {
     return Err("LU requires a square matrix")
   }
@@ -550,9 +674,6 @@ fn substitute_rows(lu: Array[F64], b: Array[F64], n: Int) -> Array[F64] {
 
 // Cholesky factorization A = L * L^T for symmetric positive-definite matrices.
 pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
-  if a.data.len() > 65536 {
-    return Err("dense factorization exceeds 65536 elements")
-  }
   if a.rows != a.cols {
     return Err("Cholesky requires a square matrix")
   }

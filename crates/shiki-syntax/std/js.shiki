@@ -1,0 +1,40 @@
+module std.js
+
+// ADR 0483. Types that say how an exported function meets JavaScript.
+
+/// A value that JavaScript holds without seeing inside it. An exported
+/// function that takes or returns one passes a handle in constant time,
+/// where a plain `T` is converted field by field.
+///
+/// JavaScript gets the same handle for the same `Opaque`, so
+/// `same(model) === model` holds. It cannot read, change or make one, and a
+/// handle for another type is a `TypeError`. On every other target this is an
+/// ordinary struct with one field.
+///
+/// ```shiki
+/// import std.js.{Opaque}
+///
+/// let kept = Opaque.new([1, 2, 3])
+/// kept.value().len()
+/// ```
+pub struct Opaque[T] {
+  inner: T,
+}
+
+/// `value` behind a new handle: `Opaque.new(value)` for a program that
+/// imports only the module.
+pub fn opaque[T](value: T) -> Opaque[T] {
+  Opaque { inner: value }
+}
+
+impl[T] Opaque[T] {
+  /// `value` behind a new handle.
+  pub fn new(value: T) -> Opaque[T] {
+    Opaque { inner: value }
+  }
+
+  /// The value inside. Changing a copy of it leaves the handle as it was.
+  pub fn value(self: Self) -> T {
+    self.inner
+  }
+}

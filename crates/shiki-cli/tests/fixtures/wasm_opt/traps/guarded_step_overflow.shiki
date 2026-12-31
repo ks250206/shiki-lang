@@ -1,0 +1,16 @@
+// #1148: `i <= n` allows a step past the largest Int, and a product of two
+// masked values does not.
+fn f(n: Int, step: Int) -> Int {
+  let mut i = n - 7
+  let mut s = 0
+  while i <= n {
+    s = (s + (i & 4294967295) * (step & 1073741823)) & 4294967295
+    i += 5
+  }
+  s
+}
+
+fn main() effects { Console } {
+  println(f(100, 3))
+  println(f(Int.MAX, 3))
+}

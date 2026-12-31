@@ -220,24 +220,59 @@ function calMillis(value) {
 // ---- time zones ----------------------------------------------------------
 const CAL_UTC = { info: () => ({ off: 0, abbr: "UTC" }), resolve: () => ({ kind: "unique", off: 0 }) };
 const calZoneCache = new Map();
-let calTzBlob = null;
+let calDatabaseCache = null;
 function calZone(name) {
   const ascii = /^[\x00-\x7f]*$/u.test(name), lower = ascii ? name.toLowerCase() : null;
   if (lower === "utc" || lower === "etc/unknown") return CAL_UTC;
   let zone = lower === null ? undefined : calZoneCache.get(lower);
   if (zone) return zone;
-  let lo = 0, hi = lower === null ? 0 : TZ_DATA_NAMES.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1, key = TZ_DATA_NAMES[mid].toLowerCase();
-    if (key === lower) {
-      if (calTzBlob === null) calTzBlob = Uint8Array.from(atob(TZ_DATA_BLOB), c => c.charCodeAt(0));
-      zone = calTzif(calTzBlob.subarray(TZ_DATA_SPANS[2 * mid], TZ_DATA_SPANS[2 * mid + 1]));
-      calZoneCache.set(lower, zone);
-      return zone;
-    }
-    if (key < lower) lo = mid + 1; else hi = mid;
+  calDatabaseCache ??= calDatabase();
+  const rules = calDatabaseCache.get(lower);
+  if (rules === undefined) calFail(`failed to find time zone \`${name}\` in time zone database`);
+  zone = calTransitions(rules);
+  calZoneCache.set(lower, zone);
+  return zone;
+}
+// The packed database (tzdata.rs): what TZif files say, by zone name in
+// lower case.
+function calDatabase() {
+  const packed = Uint8Array.from(atob(TZ_DATA_BLOB), c => c.charCodeAt(0));
+  const b = compInflateRaw(packed, 0, COMP_BYTE_LIMIT).data, decoder = new TextDecoder();
+  let p = 0;
+  const number = () => {
+    let n = 0, place = 1;
+    for (; b[p] > 127; place *= 128) n += (b[p++] & 127) * place;
+    return n + b[p++] * place;
+  };
+  const signed = n => n % 2 ? -(n + 1) / 2 : n / 2;
+  const text = () => {
+    const start = p;
+    p = b.indexOf(10, p) + 1;
+    return decoder.decode(b.subarray(start, p - 1));
+  };
+  const zones = Array.from({ length: number() }, () => ({ times: number(), types: number() }));
+  for (const zone of zones)
+    zone.types = Array.from({ length: zone.types }, () => ({ off: signed(number()), dst: b[p++] === 1, at: b[p++] }));
+  for (const zone of zones) zone.from = b.subarray(p, p += zone.times);
+  for (const zone of zones) {
+    const names = text();
+    for (const t of zone.types) t.abbr = names.slice(t.at, names.indexOf("\0", t.at));
+    zone.footer = text();
   }
-  calFail(`failed to find time zone \`${name}\` in time zone database`);
+  for (const zone of zones) {
+    let last = 0;
+    zone.times = Array.from({ length: zone.times }, () => {
+      const n = number(), delta = signed(Math.floor(n / 2));
+      return last += n % 2 ? delta : delta * 900;
+    });
+  }
+  const found = new Map();
+  let name = "";
+  for (let n = number(); n > 0; n--) {
+    name = name.slice(0, number()) + text();
+    found.set(name.toLowerCase(), zones[number()]);
+  }
+  return found;
 }
 // The last index whose value is at most `x` (sorted values, x >= values[0]).
 function calFloorIndex(values, x) {
@@ -248,33 +283,11 @@ function calFloorIndex(values, x) {
   }
   return lo;
 }
-// jiff's TZif reader: transition 0 stands for the earliest instant, and
-// the footer's POSIX rule takes over after the last transition.
-function calTzif(b) {
-  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  const counts = at => [0, 1, 2, 3, 4, 5].map(k => view.getUint32(at + 20 + 4 * k));
-  let at = 0, [isut, isstd, leap, time, type, chars] = counts(0), size = 4;
-  if (b[4] !== 0) {
-    at = 44 + time * 5 + type * 6 + chars + leap * 8 + isstd + isut;
-    [isut, isstd, leap, time, type, chars] = counts(at);
-    size = 8;
-  }
-  let p = at + 44;
-  const stamps = [-Infinity];
-  for (let k = 0; k < time; k++, p += size)
-    stamps.push((size === 8 ? Number(view.getBigInt64(p)) : view.getInt32(p)) * 1000);
-  const index = [0];
-  for (let k = 0; k < time; k++) index.push(b[p++]);
-  const types = [];
-  for (let k = 0; k < type; k++, p += 6) types.push({ off: view.getInt32(p), dst: b[p + 4] === 1, at: b[p + 5] });
-  const names = new TextDecoder().decode(b.subarray(p, p + chars));
-  for (const t of types) t.abbr = names.slice(t.at, names.indexOf("\0", t.at));
-  p += chars + leap * (size + 4) + isstd + isut;
-  let posix = null;
-  if (size === 8) {
-    const end = b.indexOf(10, p + 1);
-    if (end > p + 1) posix = calPosix(new TextDecoder().decode(b.subarray(p + 1, end)));
-  }
+// jiff's reading of a TZif file: transition 0 stands for the earliest
+// instant, and the footer's POSIX rule takes over after the last transition.
+function calTransitions({ times, from, types, footer }) {
+  const stamps = [-Infinity, ...times.map(t => t * 1000)], index = [0, ...from];
+  const posix = footer ? calPosix(footer) : null;
   const starts = [-Infinity], ends = [-Infinity], kinds = ["unique"];
   for (let k = 1; k < stamps.length; k++) {
     const before = types[index[k - 1]].off, after = types[index[k]].off;
@@ -436,6 +449,8 @@ function calOffsetText(off, colon, second) {
 }
 
 // ---- strftime / strptime -------------------------------------------------
+// The numbers that "-" prints without padding, as in "%-m".
+const CAL_PADDED = "YymdeHIMSj";
 function calPattern(pattern, parse) {
   if (calEncoder.encode(pattern).length > 256) calFail("time pattern longer than 256 bytes");
   let rest = pattern;
@@ -445,9 +460,12 @@ function calPattern(pattern, parse) {
     if (n === undefined && rest.length > 0) {
       const c = String.fromCodePoint(rest.codePointAt(0));
       if ("YymdeHIMSpPjaAbBFTRzfs".includes(c) || (c === "Z" && !parse)) n = c.length;
+      else if (c === "-" && !parse && rest.length > 1 && CAL_PADDED.includes(rest[1])) n = 2;
     }
     if (n === undefined) {
-      const shown = Array.from(rest).slice(0, 3).join("");
+      const shown = Array.from(rest).slice(0, rest.startsWith("-") ? 2 : 3).join("");
+      if (shown.length === 2 && shown[0] === "-" && CAL_PADDED.includes(shown[1]))
+        calFail(`%${shown} (without padding) can only be formatted, not parsed; %${shown[1]} also reads numbers without padding`);
       calFail(shown.startsWith("Z") ? "%Z (zone abbreviation) can only be formatted, not parsed; use %z or %:z"
         : `unsupported time pattern directive '%${shown}'`);
     }
@@ -469,6 +487,10 @@ function calStrftime(z, pattern) {
       continue;
     }
     const hour12 = z.hh % 12 === 0 ? 12 : z.hh % 12;
+    if (c === "-") {
+      out += String({ Y: z.y, y: z.y % 100, m: z.m, d: z.d, e: z.d, H: z.hh, I: hour12, M: z.mm, S: z.ss, j: z.doy }[pattern[++i]]);
+      continue;
+    }
     out += c === "%" ? "%" : c === "A" ? CAL_WEEKDAYS[z.weekday] : c === "a" ? CAL_WEEKDAYS[z.weekday].slice(0, 3)
       : c === "B" ? CAL_MONTHS[z.m - 1] : c === "b" ? CAL_MONTHS[z.m - 1].slice(0, 3)
       : c === "d" ? calPad(z.d, 2) : c === "e" ? String(z.d).padStart(2, " ")
@@ -821,4 +843,5 @@ function calendarOp(name, args, span) {
 
 export { calendarOp };
 import { array, variant } from "../wasmgc/values.mjs";
-import { TZ_DATA_BLOB, TZ_DATA_NAMES, TZ_DATA_SPANS } from "../wasmgc/tzdata.mjs";
+import { TZ_DATA_BLOB } from "../wasmgc/tzdata.mjs";
+import { COMP_BYTE_LIMIT, compInflateRaw } from "./compress.mjs";

@@ -7,8 +7,48 @@ use shiki_syntax::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+/// The frozen parser reads the static builtins added after it as a method of
+/// a variable `Array`. Name them like the older ones (ADR 0115), unless the
+/// function binds that name.
+fn static_calls(program: &mut Program) {
+    for f in crate::simd::all_functions_mut(program) {
+        let mut found = false;
+        let mut bound = f.params.iter().any(|(n, _)| n.text == "Array");
+        crate::simd::walk(&mut f.body, &mut |e| match &e.kind {
+            E::Method(base, n, _) => {
+                found |= n.text == "with_capacity"
+                    && matches!(&base.kind, E::Var(v) if v.text == "Array");
+            }
+            E::Block(stmts, _) => {
+                bound |= stmts.iter().any(|s| match s {
+                    S::Let { name, .. } => name.text == "Array",
+                    S::Bind(p, ..) => p.bindings().iter().any(|n| n.text == "Array"),
+                    _ => false,
+                });
+            }
+            _ => {}
+        });
+        if !found || bound {
+            continue;
+        }
+        crate::simd::walk(&mut f.body, &mut |e| {
+            if let E::Method(base, n, args) = &mut e.kind
+                && n.text == "with_capacity"
+                && let E::Var(v) = &base.kind
+                && v.text == "Array"
+            {
+                let mut name = v.clone();
+                name.text = "Array.with_capacity".into();
+                name.span.end = n.span.end;
+                e.kind = E::Call(name.into(), std::mem::take(args));
+            }
+        });
+    }
+}
+
 pub fn prepare_host(mut program: Program) -> Program {
     crate::c_import::prepare(&mut program);
+    static_calls(&mut program);
     let mut pass = Lower {
         signatures: HashMap::new(),
         helpers: vec![],

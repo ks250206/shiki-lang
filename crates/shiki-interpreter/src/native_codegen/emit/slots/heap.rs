@@ -22,6 +22,9 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
                 IrTy::Unit => 0,
                 IrTy::Int => 1,
                 IrTy::Bool => 2,
+                IrTy::Char => 35,
+                IrTy::F64 => 79,
+                IrTy::F32 => 122,
                 _ => unreachable!(),
             };
             Pass::Result([kind(&args[0]), kind(&args[1])])
@@ -29,10 +32,10 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
         (IrTy::Adt(id, _), Repr::BoxedAdt) => {
             let adt = &p.adts[id.0];
             // A packed complex number, a table cursor, a Cell, a provider
-            // handle and inline Option[F64] cannot be rebuilt from Header.
+            // handle and the Option[F64] of an AD module cannot be rebuilt
+            // from Header.
             let name = &adt.item.name;
-            if (name.starts_with('@') && name != shiki_syntax::TUPLE)
-                || name.starts_with(['$', '<'])
+            if (adt.has_reserved_name() && name != shiki_syntax::TUPLE)
                 || name.starts_with("std::")
                 || name.starts_with("std.")
                 || abi::is_builtin_option_adt(adt)
@@ -66,6 +69,7 @@ pub(super) fn convention(
     f: &Function,
     plan: &abi::Frame,
     adapter: bool,
+    loops: bool,
 ) -> Option<DirectCall> {
     if adapter
         || !plan.rc_elision
@@ -93,7 +97,9 @@ pub(super) fn convention(
     // Keep the existing versioned/SIMD array loop ABI. Its clones share
     // owner slots, including the CoW redispatch and cold polling edges.
     // This includes read-only loops over scalar records. Otherwise the
-    // frameless convention would preempt invariant field promotion.
+    // frameless convention would preempt invariant field promotion. Loops that
+    // only read scalars have their copies here too, and a small function then
+    // spends more on its frame than on its elements (Issue #1142).
     let specialized_buffer = f.blocks.iter().any(|b| {
         b.params
             .iter()
@@ -112,6 +118,7 @@ pub(super) fn convention(
                 Exit::TailJump(_)
             )
         })
+        && !(loops && version::reads_only(p, f, plan))
     {
         return None;
     }
@@ -441,7 +448,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
-        if h.pins.contains(&id) || self.fields.contains_key(&id) {
+        if h.pins.contains(&id) || self.fields.contains_key(&id) || self.literals.contains(&id) {
             return;
         }
         let owner = self.body.b.use_var(h.vars[&id].1[0]);
@@ -687,6 +694,11 @@ impl<M: Module> Slots<'_, '_, M> {
         use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, H_DESC, ROWS, STORAGE, TYPED};
         let ptr = self.load(source, PTR, I64);
         let flags = MemFlagsData::new();
+        if let Pass::Scalar(ty) = pass
+            && self.packed.contains(&source)
+        {
+            return vec![self.body.b.ins().load(ty, flags, ptr, 8 * k as i32)];
+        }
         if k >= 8
             || !matches!(
                 pass,
@@ -805,7 +817,9 @@ impl<M: Module> Slots<'_, '_, M> {
         // A consuming helper either took the operand (null) or left the
         // old reference to us, e.g. on the CoW copy path.
         for a in &step.args {
-            if let Action::Move(v) = *a {
+            if let Action::Move(v) = *a
+                && !self.literals.contains(&v)
+            {
                 let pos = args.iter().rposition(|&x| x == v).unwrap();
                 let src = self.temp(pos + 1);
                 let owner = self.body.b.ins().load(I64, MemFlagsData::new(), src, OWNER);
@@ -834,19 +848,17 @@ impl<M: Module> Slots<'_, '_, M> {
         for (j, d) in params.iter().enumerate() {
             let pass = self.heap.as_ref().unwrap().values[&d.id];
             let mut retain = true;
+            let mut literal = false;
             let values = if j < payload {
                 let src = selector.unwrap();
-                if let Some(pair) = self.pairs.get(&src) {
-                    let b = &mut self.body.b;
-                    vec![match pair.payload {
-                        Some(v) => b.use_var(v),
-                        None => b.ins().iconst(I64, 0),
-                    }]
+                if let Some(&pair) = self.pairs.get(&src) {
+                    vec![self.payload(d.id, pair)]
                 } else {
                     self.heap_field(src, j, pass)
                 }
             } else {
                 let src = e.args[j - payload];
+                literal = self.literals.contains(&src);
                 if pass.owner() {
                     retain = actions.next() != Some(&Action::Move(src))
                         || self.heap.as_ref().unwrap().pins.contains(&src);
@@ -857,7 +869,11 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.lanes(src, pass)
                 }
             };
-            if pass.owner() && retain && !self.heap.as_ref().unwrap().pins.contains(&d.id) {
+            if pass.owner()
+                && retain
+                && !literal
+                && !self.heap.as_ref().unwrap().pins.contains(&d.id)
+            {
                 self.retain_owner(values[0]);
             }
             copies.push((d.id, pass, values));

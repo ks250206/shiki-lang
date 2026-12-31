@@ -226,8 +226,58 @@ fn arithmetic(defs: Ops, op: String, x: Int, y: Int) -> Option[Literal] {
   Some(Literal.Int(comptime.int_op(op, a, b)?))
 }
 
+// The finite number with these bits. Bootstrap Core has no Int.to_u64
+// conversion for F64.from_bits. The significand fits exactly in 53 bits.
+// Scaling by powers of two stays exact down to the final subnormal.
+pub fn float(bits: Int) -> Option[F64] {
+  let n = if bits < 0 { bits - Int.MIN } else { bits }
+  let base = 4503599627370496
+  let exp = n / base
+  let frac = n % base
+  if exp == 2047 {
+    return None
+  }
+  let mut x = (if exp == 0 { frac } else { frac + base }).to_f64()
+  let mut k = if exp == 0 { -1074 } else { exp - 1075 }
+  let mut scale = if k < 0 { 0.5 } else { 2.0 }
+  while k != 0 {
+    if k % 2 != 0 { x *= scale }
+    k = k / 2
+    scale *= scale
+  }
+  Some(if bits < 0 { -x } else { x })
+}
+
+fn real(defs: Ops, v: Int) -> Option[F64] {
+  match defs.get(v) { Some(Op.Literal(Literal.F64(n))) => float(n), _ => None, }
+}
+
+// The bits of a NaN and the errors of a derivative belong to the runtime, so
+// a result that is not finite stays an operation.
+fn finite(x: F64) -> Option[Literal] {
+  if x.is_finite() { Some(Literal.F64(ir.unsigned(x.to_bits().to_string()).unwrap())) } else { None }
+}
+
+// The operand that `op` returns whatever its value is, or None. This never
+// holds for F64: -0.0 + 0.0 is 0.0.
+fn identity(defs: Ops, op: Op) -> Option[Int] {
+  let (x, y, unit, swaps) = match op {
+    Op.CheckedAdd(x, y) => (x, y, 0, true),
+    Op.CheckedSub(x, y) => (x, y, 0, false),
+    Op.CheckedMul(x, y) => (x, y, 1, true),
+    Op.CheckedDiv(x, y) => (x, y, 1, false),
+    Op.Intrinsic("int.bit_or" | "int.bit_xor", xs) => (xs[0], xs[1], 0, true),
+    Op.Intrinsic("int.bit_and", xs) => (xs[0], xs[1], -1, true),
+    Op.Intrinsic("int.shl" | "int.shr", xs) => (xs[0], xs[1], 0, false),
+    Op.Not(v) => return match defs.get(v) { Some(Op.Not(w)) => Some(w), _ => None, },
+    _ => return None,
+  }
+  if integer(defs, y) == Some(unit) { Some(x) } else if swaps && integer(defs, x) == Some(unit) { Some(y) } else { None }
+}
+
 fn fold(defs: Ops, op: Op) -> Option[Literal] {
   match op {
+    Op.CheckedMul(a, b) if integer(defs, a) == Some(0) || integer(defs, b) == Some(0) => Some(Literal.Int(0)),
     Op.CheckedAdd(a, b) => arithmetic(defs, "+", a, b),
     Op.CheckedSub(a, b) => arithmetic(defs, "-", a, b),
     Op.CheckedMul(a, b) => arithmetic(defs, "*", a, b),
@@ -235,9 +285,17 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
     Op.CheckedRem(a, b) => arithmetic(defs, "%", a, b),
     Op.CheckedNeg(a) => Some(Literal.Int(comptime.int_op("-", 0, integer(defs, a)?)?)),
     Op.Compare(c, x, y) => {
-      let a = integer(defs, x)?
-      let b = integer(defs, y)?
-      Some(Literal.Bool(match c { "eq" => a == b, "ne" => a != b, "lt" => a < b, "le" => a <= b, "gt" => a > b, _ => a >= b, }))
+      // No order holds for a NaN.
+      let (lt, eq, gt) = match (defs.get(x)?, defs.get(y)?) {
+        (Op.Literal(Literal.Int(a)), Op.Literal(Literal.Int(b))) => (a < b, a == b, a > b),
+        (Op.Literal(Literal.Char(a)), Op.Literal(Literal.Char(b))) => (a < b, a == b, a > b),
+        _ => {
+          let a = real(defs, x)?
+          let b = real(defs, y)?
+          (a < b, a == b, a > b)
+        },
+      }
+      Some(Literal.Bool(match c { "eq" => eq, "ne" => !eq, "lt" => lt, "le" => lt || eq, "gt" => gt, _ => gt || eq, }))
     },
     Op.Not(v) => match defs.get(v) { Some(Op.Literal(Literal.Bool(b))) => Some(Literal.Bool(!b)), _ => None, },
     Op.Length(v) => match defs.get(v) {
@@ -251,6 +309,20 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
         Some(Op.Text(s)) => Some(Literal.Int(s.byte_len())),
         _ => None,
       },
+      _ => None,
+    },
+    Op.Intrinsic(name, xs) => match name {
+      "int.bit_and" if integer(defs, xs[0]) == Some(0) || integer(defs, xs[1]) == Some(0) => Some(Literal.Int(0)),
+      "int.bit_and" => arithmetic(defs, "&", xs[0], xs[1]),
+      "int.bit_or" => arithmetic(defs, "|", xs[0], xs[1]),
+      "int.bit_xor" => arithmetic(defs, "^", xs[0], xs[1]),
+      "int.shl" => arithmetic(defs, "<<", xs[0], xs[1]),
+      "int.shr" => arithmetic(defs, ">>", xs[0], xs[1]),
+      "f64.add" => finite(real(defs, xs[0])? + real(defs, xs[1])?),
+      "f64.sub" => finite(real(defs, xs[0])? - real(defs, xs[1])?),
+      "f64.mul" => finite(real(defs, xs[0])? * real(defs, xs[1])?),
+      "f64.div" => finite(real(defs, xs[0])? / real(defs, xs[1])?),
+      "f64.neg" => finite(-real(defs, xs[0])?),
       _ => None,
     },
     Op.ByteLength(v) => match defs.get(v) { Some(Op.Text(s)) => Some(Literal.Int(s.byte_len())), _ => None, },
@@ -275,20 +347,34 @@ fn const_fold(f: Function) -> Function {
   let mut defs = definitions(f)
   let mut blocks: Array[Block] = []
   let mut decided = false
-  for b in f.blocks {
+  // Dead code can define a value by itself, and compact would follow it.
+  let live = verify.reach(f.blocks, [0], true)
+  let mut aliases: Ids = Map.new()
+  for (n, b) in f.blocks.iter().enumerate() {
     let mut instructions: Array[Instruction] = []
     for i in b.instructions {
-      let op = match fold(defs, i.op) {
-        Some(lit) => {
-          defs = defs.insert(i.result.id, Op.Literal(lit))
-          Op.Literal(lit)
-        },
-        None => i.op,
+      let mut op = i.op
+      if let Some(lit) = fold(defs, op) { op = Op.Literal(lit) } else if let Some(v) = identity(defs, op) && live[n] {
+        aliases = aliases.insert(i.result.id, v)
+        continue
       }
+      if let Op.Concat(x, y) = op {
+        if let Some(Op.Text(a)) = defs.get(x) {
+          if let Some(Op.Text(c)) = defs.get(y) { if a.byte_len() + c.byte_len() <= 256 { op = Op.Text(a + c) } }
+        }
+      }
+      if op != i.op { defs = defs.insert(i.result.id, op) }
       instructions = instructions.push(Instruction { op, ..i })
     }
     let t = b.terminator.unwrap()
     let mut kind = t.kind
+    if let Exit.Switch(v, _, _) = kind {
+      if let Some(Op.Variant(tag, xs)) = defs.get(v) {
+        let known: Parts = Map.new()
+        kind = scalar_exit(kind, known.insert(v, (tag, xs)))
+        decided = true
+      }
+    }
     if let Exit.Branch(v, a, no) = kind {
       if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) {
         kind = Exit.Jump(if yes { a } else { no })
@@ -297,8 +383,67 @@ fn const_fold(f: Function) -> Function {
     }
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }
-  let folded = Function { blocks, ..f }
+  let mut folded = Function { blocks, ..f }
+  if !aliases.is_empty() { folded = compact(folded, aliases, Map.new()) }
   if decided || stranded(folded) { unreachable_blocks(folded) } else { folded }
+}
+
+// Merge repeated checked arithmetic, lengths and reads of numbers (#1148).
+// The first has completed wherever the second runs, so the second check could
+// never fire. Follow single ordinary predecessors only: a handler can run
+// before any instruction of its block.
+fn merged(f: Function) -> Function {
+  let live = verify.reach(f.blocks, [0], true)
+  let count = size(f)
+  let mut from = Array.filled(f.blocks.len(), -1)
+  from[0] = -2
+  for (n, b) in f.blocks.iter().enumerate() {
+    for e in edges(b.terminator.unwrap().kind) { from[e.target] = if from[e.target] == -1 { n } else { -2 } }
+    if let Some(h) = b.unwind { from[h] = -2 }
+  }
+  let mut aliases: Ids = Map.new()
+  let mut names: Ids = Map.new()
+  let mut numbers: Ids = Map.new()
+  // The block and the value of the last operation with each key.
+  let mut seen: Map[Int, (Int, Int)] = Map.new()
+  let mut blocks: Array[Block] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      let id = i.result.id
+      let (kind, x, y) = match i.op {
+        Op.CheckedAdd(x, y) => (0, x, y),
+        Op.CheckedSub(x, y) => (1, x, y),
+        Op.CheckedMul(x, y) => (2, x, y),
+        Op.CheckedDiv(x, y) => (3, x, y),
+        Op.CheckedRem(x, y) => (4, x, y),
+        Op.CheckedNeg(x) => (5, x, x),
+        Op.Length(x) => (6, x, x),
+        Op.ByteLength(x) => (7, x, x),
+        Op.Index(x, y) if i.result.ty == ir.Ty.Int || i.result.ty == ir.Ty.F64 => (8, x, y),
+        Op.Literal(Literal.Int(k)) => {
+          if let Some(v) = numbers.get(k) { names = names.insert(id, v) } else { numbers = numbers.insert(k, id) }
+          (-1, id, id)
+        },
+        _ => (-1, id, id),
+      }
+      if kind >= 0 && live[n] {
+        let key = (value(names, value(aliases, x)) * count + value(names, value(aliases, y))) * 16 + kind
+        if let Some((at, v)) = seen.get(key) {
+          let mut m = n
+          while m != at && from[m] >= 0 { m = from[m] }
+          if m == at {
+            aliases = aliases.insert(id, v)
+            continue
+          }
+        }
+        seen = seen.insert(key, (n, id))
+      }
+      instructions = instructions.push(i)
+    }
+    blocks = blocks.push(Block { instructions, ..b })
+  }
+  if aliases.is_empty() { f } else { compact(Function { blocks, ..f }, aliases, Map.new()) }
 }
 
 // Whether no path reaches a `resume`: a cleanup such as
@@ -318,7 +463,7 @@ fn resumes(b: Block) -> Bool { b.terminator.unwrap().kind == Exit.Resume }
 // keep every call, so inlining cannot bypass a depth check there. Peel the
 // others from the roots: four levels of callers, or on Wasm as many as a
 // program can have without coming near the depth limit.
-fn referenced(p: Program) -> Set[Int] {
+pub fn referenced(p: Program) -> Set[Int] {
   let mut calls = Array.filled(p.functions.len(), 0)
   let mut callees: Array[Array[Int]] = []
   for f in p.functions {
@@ -397,19 +542,6 @@ fn work(b: Block) -> Int {
   n
 }
 
-// `const_fold` keeps bit operations, which guard no trap of their own.
-// Here they can decide a branch.
-fn evaluate(defs: Ops, op: Op) -> Option[Literal] {
-  match op {
-    Op.Intrinsic("int.bit_and", xs) => arithmetic(defs, "&", xs[0], xs[1]),
-    Op.Intrinsic("int.bit_or", xs) => arithmetic(defs, "|", xs[0], xs[1]),
-    Op.Intrinsic("int.bit_xor", xs) => arithmetic(defs, "^", xs[0], xs[1]),
-    Op.Intrinsic("int.shl", xs) => arithmetic(defs, "<<", xs[0], xs[1]),
-    Op.Intrinsic("int.shr", xs) => arithmetic(defs, ">>", xs[0], xs[1]),
-    _ => fold(defs, op),
-  }
-}
-
 // #901. The one block that a guarded scalar function runs for the literals
 // among `args`, as `specialize` in ir/opt/inline.rs does for Native. Every
 // branch on the way must be decided and what remains must be total, so only
@@ -449,7 +581,7 @@ fn specialized(f: Function, args: Array[Int], known: Ops) -> Option[Function] {
     }
     for i in b.instructions {
       let mut op = operands(ids, i.op)
-      if let Some(l) = evaluate(defs, op) { op = Op.Literal(l) }
+      if let Some(l) = fold(defs, op) { op = Op.Literal(l) }
       if !deletable(op) || i.result.ty != ir.Ty.Int && i.result.ty != ir.Ty.Bool {
         return None
       }
@@ -587,10 +719,72 @@ pub fn js_record_builders(p: Program, spec: String) -> Program {
   Program { functions, ..p }
 }
 
+// `Map.insert` of the Wasm prelude returns the new map in an enum, because a
+// value that nests too deep is refused. Test the value at the call instead and
+// call the insertion itself, so an insert allocates no wrapper (#1149). The
+// balanced tree reads the height and the size of its subtrees at every level,
+// so expand those reads. This never adds a frame.
+fn direct_inserts(p: Program) -> Program {
+  let mut functions = p.functions
+  let mut reads: Set[Int] = Set.new()
+  for (id, f) in p.functions.iter().enumerate() {
+    if ["<prelude>::height", "<prelude>::size"].contains(f.signature.item.name) { reads = reads.insert(id) }
+  }
+  for (id, f) in p.functions.iter().enumerate() {
+    if !reads.is_empty() && f.signature.item.name.starts_with("<prelude>::") {
+      functions[id] = inline_small(p, f, 96, Set.new(), reads)
+      continue
+    }
+    let mut blocks = f.blocks
+    let mut counts: Ids = Map.new()
+    let mut next = size(f)
+    for (n, b) in f.blocks.iter().enumerate() {
+      let at = b.instructions.len() - 1
+      if at < 0 { continue }
+      let last = b.instructions[at]
+      let (g, args) = match last.op { Op.Call(Callee.Direct(g), args, _) if p.functions[g].signature.item.name == "<prelude>::map_insert" => (g, args), _ => continue }
+      let t = b.terminator.unwrap()
+      let (ok, bad) = match t.kind { Exit.Switch(v, [good, other], None) if v == last.result.id && good.variant == 0 => (good.edge, other.edge), _ => continue }
+      let mut put: Array[Instruction] = []
+      for c in p.functions[g].blocks {
+        for i in c.instructions {
+          if let Op.Call(Callee.Direct(h), _, row) = i.op {
+            if p.functions[h].signature.item.name == "<prelude>::map_put" { put = [Instruction { result: Definition { id: next, ty: i.result.ty, span: last.result.span }, op: Op.Call(Callee.Direct(h), args, row) }] }
+          }
+        }
+      }
+      if counts.is_empty() { counts = uses(f) }
+      if put.is_empty() || counts.get(last.result.id) != Some(1) { continue }
+      let done = ir.Terminator { kind: Exit.Jump(Edge { args: [next].concat(ok.args), ..ok }), ..t }
+      let before = b.instructions[0..<at]
+      if depth_leaf(p.functions[g].signature.params[2].ty) {
+        blocks[n] = Block { instructions: before.concat(put), terminator: Some(done), ..b }
+      } else {
+        let def = fn(k: Int, ty: ir.Ty) { Definition { id: next + k, ty, span: last.result.span } }
+        let to = fn(k: Int) { Edge { target: blocks.len() + k, args: [] } }
+        let nests = Instruction { result: def(1, ir.Ty.Bool), op: Op.Intrinsic("value.nests", [args[2]]) }
+        let text = Instruction { result: def(2, ir.Ty.String), op: Op.Text("SHK-R005 value depth limit exceeded") }
+        blocks[n] = Block { instructions: before.push(nests), terminator: Some(ir.Terminator { kind: Exit.Branch(next + 1, to(0), to(1)), ..t }), ..b }
+        blocks = blocks.push(Block { params: [], instructions: put, terminator: Some(done), ..b })
+        blocks = blocks.push(Block { params: [], instructions: [text], terminator: Some(ir.Terminator { kind: Exit.Jump(Edge { args: [next + 2].concat(bad.args), ..bad }), ..t }), ..b })
+      }
+      next += 3
+    }
+    if next > size(f) { functions[id] = unreachable_blocks(compact(Function { blocks, ..f }, Map.new(), Map.new())) }
+  }
+  Program { functions, ..p }
+}
+
 // A small direct Result producer and its consumer can be separated by
 // several return joins. Clone only pure, unwind-free bodies. The existing
 // root analysis excludes recursive call paths and the module budget caps
 // total growth. Keep the original definitions and trap positions.
+//
+// The prelude's own scalar and tag matches (#1140) cost less than a call. The
+// emitters know no function of this list by name. JavaScript engines expand
+// the tests of a character better by themselves.
+const SMALL: Array[String] = ["int_abs", "int_min", "int_max", "int_signum", "f64_clamp", "f64_is_infinite", "code_in", "char_is_ascii_alphabetic", "char_is_ascii_alphanumeric", "char_is_ascii_hexdigit", "char_is_ascii_punctuation", "char_is_ascii_whitespace", "option_is_some", "option_is_none", "option_unwrap", "option_unwrap_or", "option_ok_or", "option_map", "option_map_or", "option_and_then", "option_filter", "option_or", "option_or_else", "option_unwrap_or_else", "result_is_ok", "result_is_err", "result_ok", "result_err", "result_unwrap_or_else", "result_map_or"]
+
 fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Set[Int]) -> Function {
   let mut blocks = f.blocks
   let mut next = size(f)
@@ -609,11 +803,12 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
         if !builders.is_empty() {
           if !builders.contains(g) { continue }
         } else if !library {
+          let small = name.starts_with("<prelude>::") && SMALL.contains(name.split("::")[1]) && (p.wasm || !name.contains("::char_"))
           let producer = match i.result.ty {
-            ir.Ty.Adt(a, _) => p.adts[a].item.name == "Result",
+            ir.Ty.Adt(a, _) => p.wasm && p.adts[a].item.name == "Result",
             _ => false,
           }
-          if !producer && name != "<prelude>::result_unwrap_or" && name != "<prelude>::result_unwrap" { continue }
+          if !small && !producer && (!p.wasm || name != "<prelude>::result_unwrap_or" && name != "<prelude>::result_unwrap") { continue }
           // Wasm field_moves follows direct factories, updates and unwraps
           // to prove these buffers have no surviving aliases. Inlining a
           // link in that chain forces a full array copy on each update.
@@ -794,7 +989,7 @@ fn promote(f: Function) -> Function {
 
 // Native AOT runs the corresponding pass in verify_aot_counted after
 // decoding Core. This path serves the self-hosted JS and Wasm backends.
-fn depth_leaf(t: ir.Ty) -> Bool {
+pub fn depth_leaf(t: ir.Ty) -> Bool {
   t == ir.Ty.Int || t == ir.Ty.Bool || t == ir.Ty.Unit || t == ir.Ty.Char || t == ir.Ty.F64 || t == ir.Ty.F32 || t == ir.Ty.String || t == ir.Ty.StrView || t == ir.Ty.Octets
 }
 
@@ -802,6 +997,11 @@ fn matches_adt(t: ir.Ty) -> Bool { match t { ir.Ty.Adt(_, _) => true, _ => false
 
 fn shallow(t: ir.Ty) -> Bool {
   match t { ir.Ty.Array(x) => depth_leaf(x), ir.Ty.Slice(x) => depth_leaf(x), _ => depth_leaf(t), }
+}
+
+// Whether no value of the type nests as deep as the value limit.
+fn bounded(t: ir.Ty) -> Bool {
+  match t { ir.Ty.Array(x) | ir.Ty.Slice(x) => bounded(x), _ => depth_leaf(t), }
 }
 
 // Tag -1 denotes a record (including tuples). Keep the defining
@@ -997,20 +1197,22 @@ fn scalar_exit(t: Exit, split: Parts) -> Exit {
 }
 
 // Host handles carry a runtime owner outside the visible record fields.
-// Even a local reconstruction would lose that owner.
+// Even a local reconstruction would lose that owner. A cell is one object
+// that every holder can change.
 fn host_record(adts: Array[ir.Adt], ty: ir.Ty) -> Bool {
   if let ir.Ty.Adt(id, _) = ty {
     let name = adts[id].item.name
-    return name == "@Handle" || name.starts_with("@host::")
+    return name == "@Handle" || name == "$Cell" || name.starts_with("@host::")
   }
   false
 }
 
 // A loop can carry a record through several joins (header, continue and
 // exit). Split the whole connected set at once. Rebuild an escaping value
-// only in a terminal block. The projected arrays are still
-// ordinary SSA values, with all their uses visible to CoW analysis.
-fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
+// only in a terminal block, which no loop can follow: a value that the loop
+// built on every pass is then built once (#1141). The projected arrays are
+// still ordinary SSA values, with all their uses visible to CoW analysis.
+fn loop_records(f: Function, adts: Array[ir.Adt], entered: Bool) -> Function {
   let mut carried: Set[Int] = Set.new()
   let mut ts: Map[Int, ir.Ty] = Map.new()
   let mut records: Parts = Map.new()
@@ -1032,6 +1234,21 @@ fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
   if carried.is_empty() || records.is_empty() {
     return f
   }
+  let mut terminal = Array.filled(f.blocks.len(), false)
+  let mut more = true
+  while more {
+    more = false
+    for k in 1..=f.blocks.len() {
+      let n = f.blocks.len() - k
+      if terminal[n] { continue }
+      let mut last = true
+      for e in edges(f.blocks[n].terminator.unwrap().kind) { if !terminal[e.target] { last = false } }
+      if last {
+        terminal[n] = true
+        more = true
+      }
+    }
+  }
   let mut split: Parts = Map.new()
   let mut next = ts.len()
   let mut blocks = f.blocks
@@ -1045,19 +1262,19 @@ fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
     // A conditional reconstruction (including ..s) must consist solely
     // of local constructors and ordinary edges, never switch payloads.
     for (n, b) in f.blocks.iter().enumerate() {
-      let terminal = match b.terminator.unwrap().kind { Exit.Return(_) => true, _ => false }
-      if n == 0 {
+      if n == 0 && !entered {
         for p in b.params { if p.ty == ty { ok = false } }
       }
       for i in b.instructions {
         if i.result.ty == ty {
           if let Some((_, xs)) = records.get(i.result.id) { template = xs } else { ok = false }
         }
-        if terminal { continue }
+        if terminal[n] { continue }
         if let Op.Field(_, _) = i.op { continue }
         for v in verify.operands(i.op) { if ts.get(v) == Some(ty) { ok = false } }
       }
       let t = b.terminator.unwrap().kind
+      for e in edges(t) { if e.target == 0 { ok = false } }
       match t {
         Exit.Jump(_) | Exit.Branch(_, _, _) => {},
         Exit.Switch(_, _, _) | Exit.TailJump(_) => {
@@ -1068,30 +1285,39 @@ fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
         _ => {},
       }
     }
-    let mut array = false
+    // Without an array the fields must stay cheaper than the allocation.
+    let mut array = template.len() <= 8
     for v in template {
       let field = ts.get(v).unwrap()
-      if !shallow(field) { ok = false }
+      if !if entered { bounded(field) } else { shallow(field) } { ok = false }
       if let ir.Ty.Array(_) = field { array = true }
     }
     if !ok || !array { continue }
     for v in records { if ts.get(v) == Some(ty) { split = split.insert(v, records.get(v).unwrap()) } }
     for (n, b) in blocks.iter().enumerate() {
       let mut params: Array[Definition] = []
+      let mut reads: Array[Instruction] = []
       for p in b.params {
         if p.ty != ty {
           params = params.push(p)
           continue
         }
+        // The function still takes the whole record.
+        let whole = next
+        if n == 0 {
+          params = params.push(Definition { id: whole, ..p })
+          next += 1
+        }
         let mut ids: Array[Int] = []
-        for v in template {
-          params = params.push(Definition { id: next, ty: ts.get(v).unwrap(), span: p.span })
+        for (k, v) in template.iter().enumerate() {
+          let part = Definition { id: next, ty: ts.get(v).unwrap(), span: p.span }
+          if n == 0 { reads = reads.push(Instruction { result: part, op: Op.Field(whole, k) }) } else { params = params.push(part) }
           ids = ids.push(next)
           next += 1
         }
         split = split.insert(p.id, (-1, ids))
       }
-      blocks[n] = Block { params, ..b }
+      blocks[n] = Block { params, instructions: reads.concat(b.instructions), ..b }
     }
   }
   if split.is_empty() {
@@ -1099,7 +1325,8 @@ fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
   }
   for (n, b) in blocks.iter().enumerate() {
     let t = b.terminator.unwrap()
-    let returned = match t.kind { Exit.Return(v) => v, _ => continue, }
+    if !terminal[n] { continue }
+    let returned = match t.kind { Exit.Return(v) => v, _ => -1, }
     let mut ids: Ids = Map.new()
     let mut instructions: Array[Instruction] = []
     // Reconstruct on first whole-value use, after the fields are defined.
@@ -1122,8 +1349,8 @@ fn loop_records(f: Function, adts: Array[ir.Adt]) -> Function {
         instructions = instructions.push(Instruction { op: operands(ids, i.op), ..i })
       }
     }
-    let terminator = Some(ir.Terminator { kind: Exit.Return(value(ids, returned)), ..t })
-    blocks[n] = Block { instructions, terminator, ..b }
+    let kind = if returned < 0 { t.kind } else { Exit.Return(value(ids, returned)) }
+    blocks[n] = Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b }
   }
   replace_parts(f, blocks, split, adts, false)
 }
@@ -1524,7 +1751,7 @@ fn escape(p: Program, exports: Set[String], inline: Bool, room: Int) -> Program 
   let mut functions = p.functions
   let mut promoted: Set[Int] = Set.new()
   for id in 0..<functions.len() {
-    let f = scalarize(loop_records(functions[id], p.adts), p.adts, true)
+    let f = scalarize(loop_records(functions[id], p.adts, true), p.adts, true)
     functions[id] = f
     let defs = definitions(f)
     let counts = uses(f)
@@ -1733,7 +1960,7 @@ pub fn native_loops(input: Program, spec: String) -> Result[Program, resolve.Pro
   if !skip.contains("tail-rec") { p = tail_rec(p, referenced(p), Set.new()) }
   if !skip.contains("escape-analysis") {
     let mut functions: Array[Function] = []
-    for f in p.functions { functions = functions.push(loop_records(f, p.adts)) }
+    for f in p.functions { functions = functions.push(loop_records(f, p.adts, false)) }
     p = Program { functions, ..p }
   }
   certify(p)?
@@ -1963,6 +2190,7 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
   certify(input)?
   let mut p = input
   let mut room = if p.wasm { MODULE } else { -1 }
+  if p.wasm && !skip.contains("inline") { p = direct_inserts(p) }
   for pass in PASSES {
     if skip.contains(pass) { continue }
     if pass == "tail-rec" {
@@ -1975,14 +2203,14 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
       for (id, f) in p.functions.iter().enumerate() {
         let next = if f.blocks.is_empty() { f } else { match pass {
           "inline" if plain(f) && !used.contains(id) => {
-            let expanded = if p.wasm && !skip.contains("escape-analysis") { inline_small(p, f, room, used, Set.new()) } else { f }
+            let expanded = if skip.contains("escape-analysis") { f } else { inline_small(p, f, if p.wasm { room } else { MODULE }, used, Set.new()) }
             let grown = inline_leaves(p, expanded, Set.new(), room - (size(expanded) - size(f)))
             if p.wasm { room += size(f) - size(grown) }
             grown
           },
           "iterator-fusion" => fusion(p, f),
           "bounds-check-elim" => bounds(f),
-          "const-fold" => const_fold(f),
+          "const-fold" => merged(const_fold(f)),
           "unreachable-blocks" => unreachable_blocks(f),
           "dead-value-elim" => dce(f),
           _ => f,
@@ -2019,6 +2247,20 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
   assert fold(defs, Op.CheckedAdd(0, 1)).is_none()
   assert fold(defs, Op.CheckedDiv(1, 2)).is_none()
   assert fold(defs, Op.CheckedAdd(1, 1)) == Some(Literal.Int(2))
+  // Identities keep the operand, and never hold for F64 (#1148).
+  assert identity(defs, Op.CheckedAdd(9, 2)) == Some(9) && identity(defs, Op.CheckedAdd(2, 9)) == Some(9)
+  assert identity(defs, Op.CheckedSub(2, 9)).is_none() && identity(defs, Op.CheckedDiv(1, 9)).is_none()
+  assert fold(defs, Op.CheckedMul(9, 2)) == Some(Literal.Int(0)) && fold(defs, Op.CheckedDiv(2, 9)).is_none()
+  let bits = [0, Int.MIN, 1, 4607182418800017408, 9218868437227405311, 9218868437227405312, 9221120237041090560]
+  for (k, n) in bits.iter().enumerate() { defs = defs.insert(20 + k, Op.Literal(Literal.F64(n))) }
+  assert fold(defs, Op.Intrinsic("f64.add", [20, 21])) == Some(Literal.F64(0))
+  assert fold(defs, Op.Intrinsic("f64.mul", [21, 23])) == Some(Literal.F64(Int.MIN))
+  assert fold(defs, Op.Intrinsic("f64.add", [22, 22])) == Some(Literal.F64(2))
+  assert fold(defs, Op.Intrinsic("f64.neg", [24])) == Some(Literal.F64(-4503599627370497))
+  assert fold(defs, Op.Compare("eq", 20, 21)) == Some(Literal.Bool(true))
+  for op in [Op.Intrinsic("f64.mul", [9, 20]), Op.Intrinsic("f64.div", [23, 20]), Op.Intrinsic("f64.add", [24, 24]), Op.Intrinsic("f64.add", [25, 23]), Op.Compare("ne", 26, 26)] {
+    assert fold(defs, op).is_none() && identity(defs, op).is_none()
+  }
   assert !deletable(Op.Perform(0, []))
   assert !deletable(Op.Call(Callee.Direct(1), [0], ir.pure()))
   assert !deletable(Op.Intrinsic("trap.text", [0]))

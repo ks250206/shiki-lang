@@ -66,6 +66,10 @@ pub struct Host {
   pub services: Bool,
   // Streams, which every async function may await.
   pub streams: Bool,
+  // `Console.capture` and `Console.handle` as handlers of the operations
+  // `shapes.CONSOLE_ROUTES`, on a target that dispatches user effects and has
+  // no console handlers of its own.
+  pub routes: Bool,
 }
 
 pub struct Features { pub language: Language, pub native: Native, pub host: Host }
@@ -78,14 +82,14 @@ fn language(on: Bool) -> Language {
 }
 
 // Native user programs. The compiler itself (`compiler-bootstrap`) uses `none`.
-// The Native backend has no console handlers yet and refuses such a program.
+// The Native backend has no console handlers and routes the output instead.
 // Native releases a dropped frame by reference count and cannot run its
 // cleanup there, so it rejects `defer` across `yield`.
 pub fn native() -> Features {
   Features {
     language: Language { closing: false, console_handlers: false, ..language(true) },
     native: Native { c_calls: true, slot_assertions: true, numbers: true },
-    host: Host { services: true, streams: true },
+    host: Host { services: true, streams: true, routes: true },
   }
 }
 
@@ -94,7 +98,7 @@ pub fn portable(language: Language) -> Features {
   Features {
     language,
     native: Native { c_calls: false, slot_assertions: false, numbers: false },
-    host: Host { services: false, streams: false },
+    host: Host { services: false, streams: false, routes: false },
   }
 }
 
@@ -111,7 +115,15 @@ pub fn wasm() -> Features {
 
 // JS uses Core frames for suspending calls and the ESM scheduler for tasks.
 pub fn js() -> Features {
-  portable(Language { coroutines: true, tasks: true, cells: true, effect_rows: true, members: true, collections: true, records: true, narrow_integers: true, ..language(false) })
+  let own = portable(Language { coroutines: true, tasks: true, cells: true, effect_rows: true, members: true, collections: true, records: true, narrow_integers: true, ..language(false) })
+  Features { host: Host { routes: true, ..own.host }, ..own }
+}
+
+// JS for a package that only Stage 2 compiles (ADR 0410). Generated Shiki code
+// replaces its codecs, because the host runtime cannot take the package over.
+pub fn js_codecs() -> Features {
+  let chosen = js()
+  Features { language: Language { codecs: true, ..chosen.language }, ..chosen }
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`

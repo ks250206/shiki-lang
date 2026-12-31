@@ -95,6 +95,7 @@ impl Row {
 }
 
 pub(super) struct Loop {
+    pub header: usize,
     pub axpy: Option<simd::Axpy>,
     pub counter: ValueId,
     pub dynamic_start: bool,
@@ -105,7 +106,7 @@ pub(super) struct Loop {
     pub latch: usize,
     pub generic: Option<Block>,
     pub blocks: BTreeMap<usize, Block>,
-    /// Only for an inclusive loop, see [`chunks`].
+    /// Without one, the latch counts down to the next poll, see [`chunks`].
     pub chunk: Option<chunks::Chunk>,
 }
 
@@ -126,6 +127,54 @@ pub(super) struct Arrays {
     /// Borrowed array fields of an invariant record pinned outside the clone.
     pub projections: BTreeMap<ValueId, (ValueId, usize)>,
     pub indirect: BTreeSet<ValueId>,
+}
+
+impl Arrays {
+    /// A copy which only reads scalars out of its buffers owns nothing, so it
+    /// needs no Slot either.
+    fn scalar_reads(&self) -> bool {
+        self.write.is_empty()
+            && self.carried.is_empty()
+            && self.rows.is_empty()
+            && self.projections.is_empty()
+    }
+}
+
+/// Whether every loop of a small function is a counted loop over scalar arrays
+/// that it only reads, and which `analyze` versions without a Slot frame.
+pub(super) fn reads_only(p: &Program<Function>, f: &Function, plan: &abi::Frame) -> bool {
+    const SMALL: usize = 48;
+    let instructions = || f.blocks.iter().flat_map(|b| &b.instructions);
+    if instructions().count() > SMALL
+        || instructions().any(|i| {
+            matches!(i.op, Op::Call { .. } | Op::Perform(..))
+                || matches!(i.result.ty, IrTy::Array(_) | IrTy::Slice(_))
+        })
+    {
+        return false;
+    }
+    let regs = scalar::phantoms(plan);
+    let literals = instructions()
+        .filter_map(|i| match i.op {
+            Op::Literal(ir::Literal::Int(n)) => Some((i.result.id, n)),
+            _ => None,
+        })
+        .collect();
+    let proofs = Proofs {
+        enabled: true,
+        ..Default::default()
+    };
+    let preds = bounds::predecessors(f);
+    let loops = bounds::loop_headers(f, &preds, true);
+    control_flow(f).0.iter().all(|&(_, header)| {
+        simd::dot(f, header).is_none()
+            && loops.iter().any(|l| {
+                l.header == header
+                    && !l.byte_bound
+                    && candidate(p, f, l, &preds, &regs, plan, &proofs, &literals)
+                        .is_some_and(|(_, arrays)| arrays.scalar_reads())
+            })
+    })
 }
 
 // Bound both clone size and total work per function (ADR 0445).
@@ -160,6 +209,7 @@ pub(super) fn analyze(
     regs: &BTreeMap<ValueId, scalar::Register>,
     dots: &BTreeMap<usize, simd::Dot>,
     vectorize: bool,
+    frameless: bool,
     plan: &abi::Frame,
     proofs: &Proofs,
 ) -> BTreeMap<usize, Loop> {
@@ -181,6 +231,9 @@ pub(super) fn analyze(
         else {
             continue;
         };
+        if frameless && !arrays.scalar_reads() {
+            continue;
+        }
         let cost = cost(
             f,
             chain.iter().copied(),
@@ -192,8 +245,13 @@ pub(super) fn analyze(
             continue;
         }
         *budget -= cost;
+        let accesses = chain
+            .iter()
+            .flat_map(|&b| &f.blocks[b].instructions)
+            .filter(|i| matches!(i.op, Op::Index(..) | Op::Update { .. }))
+            .count();
         let axpy = if vectorize
-            && arrays.guarded.len() == 4
+            && arrays.guarded.len() == accesses
             && arrays.lanes.values().all(|lane| matches!(lane, Lane::F64))
         {
             simd::axpy(f, &chain)
@@ -201,12 +259,25 @@ pub(super) fn analyze(
             None
         };
         let latch = *chain.last().unwrap();
-        let chunk = arrays
-            .inclusive_stride
-            .and_then(|step| chunks::Chunk::new(f, b, [l.header, latch], l.counter, l.bound, step));
+        // An AXPY loop enters its copy through the header.
+        let chunk = if axpy.is_some() {
+            None
+        } else {
+            let inclusive = arrays.inclusive_stride;
+            let range = chunks::Range {
+                counter: l.counter,
+                bound: l.bound,
+                inclusive: inclusive.is_some(),
+                step: inclusive.unwrap_or(Argument::Literal(1)),
+                entered: true,
+            };
+            let blocks = chain.iter().copied().collect();
+            chunks::Chunk::new(f, b, l.header, &[latch], blocks, range)
+        };
         found.insert(
             l.header,
             Loop {
+                header: l.header,
                 axpy,
                 counter: l.counter,
                 dynamic_start: l.dynamic_start,

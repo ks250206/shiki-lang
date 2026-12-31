@@ -158,6 +158,7 @@ fn intrinsic(name: String) -> String {
     "enum.ordinal" => "EnumOrdinal",
     "value.cmp" => "ValueCmp",
     "value.text" => "ValueText",
+    "console.text" => "ConsoleText",
     "value.nests" => "ValueNests",
     "trap.text" => "TrapText",
     "array.flatten" => "ArrayFlatten",

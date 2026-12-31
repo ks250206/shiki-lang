@@ -139,7 +139,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       logical = base + ".shiki"
       path = logical
     } else if key != "@" {
-      logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
+      logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else {
+        // `import x.Model` may name an item of `x` (`resolve.missing_import`).
+        if let Some((outer, _)) = key.rsplit_once(".") { pending = pending.push((outer, owner)) }
+        continue
+      }
       path = dir + logical
     }
     let local = base.replace("/", ".")
@@ -170,9 +174,13 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     }
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
-    let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    // JS runs the linear algebra of `std.science` in its own runtime.
+    let facade = if providers != "" { providers } else if implicit_modules && ["std.linalg", "std.numpy", "std.pde", "std.sparse"].contains(key) { "\0wasm:" } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
-    if bundled && source == "" { continue }
+    if bundled && source == "" {
+      if let Some((outer, _)) = key.rsplit_once(".") { if outer != "std" { pending = pending.push((outer, owner)) } }
+      continue
+    }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
       let cand = if local == "lib" { pkg_name } else { pkg_name + "." + local }
       if seen.get(cand).unwrap_or(dir) != dir { "pkg" + owner_id.to_string() + "_" + pkg_name + "." + local } else { cand }
@@ -775,15 +783,18 @@ pub async fn full_prelude() -> Result[String, String] effects { Async, FileSyste
   Ok(shared + basic)
 }
 
-// The enum collections that a command names. JS leaves EnumSet to the host
-// for ordinal ordering and display. A component build does not come here: it
+// The enum collections that a command names, and the console handlers where
+// the program routes its output. `Console . capture` is one path too, so look
+// for its words, and leave the decision to `shapes.redirects`. JS leaves EnumSet to the host unless the
+// program needs Stage 2. A component build does not come here: it
 // adds ENUM_SET_PRELUDE in a retry (`needs_enum_sets`), because a set crosses
 // its boundary as WIT flags. EnumMap has no boundary representation.
-fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> String {
+pub fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool, routes: Bool) -> String {
   let mut text = ""
   for (_, source) in sources {
     if sets && source.contains("EnumSet") && !text.contains("WgEnumSet") { text += "\n" + lower.ENUM_SET_PRELUDE }
     if source.contains("EnumMap") && !text.contains("WgEnumMap") { text += "\n" + compute_collections.ENUM_MAP }
+    if routes && source.contains("Console") && (source.contains("capture") || source.contains("handle")) && !text.contains("console_buffer") { text += "\n" + lower.CONSOLE_PRELUDE }
   }
   text
 }
@@ -791,7 +802,7 @@ fn enum_collection_prelude(sources: Array[(String, String)], sets: Bool) -> Stri
 // WebGPU uses native lowering but keeps the destination's text limit,
 // both for numeric programs and when a missing helper triggers a retry.
 fn command_prelude(shared: String, basic: String, sources: Array[(String, String)], backend: String) -> (String, String) {
-  let shared = if backend == "native" || backend == "jit" || backend == "js" { shared + enum_collection_prelude(sources, backend != "js") } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
+  let shared = if ["native", "jit", "interpreter", "js"].contains(backend) { shared + enum_collection_prelude(sources, backend != "js", true) } else if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
   if backend == "native" || backend == "jit" || backend == "interpreter" {
     let wide = compute_prelude.native_wide(sources)
     // The generated methods use private helpers from basic.shiki that the
@@ -955,7 +966,7 @@ fn without(text: String, own: String) -> String {
 // The `<prelude>` of a Wasm program (#643): the shared and the basic text,
 // then the functions of these targets, which replace those of the same name.
 pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)], wasi: Bool, whole: Bool) -> (String, String) {
-  let enums = enum_collection_prelude(sources, true)
+  let enums = enum_collection_prelude(sources, true, false)
   let mut own = compute_prelude.source(sources, wasi) + enums + if enums.contains("WgEnumMap") { compute_collections.ENUM_MAP_TEXT } else { "" }
   if sources.iter().any(fn(f: (String, String)) { f.1.contains("Eis.impedance") }) { own += "\n" + lower.EIS_PRELUDE }
   if sources.iter().any(fn(f: (String, String)) { f.1.contains("Cnn.initialize") || f.1.contains("Cnn.validate") }) { own += "\n" + lower.CNN_PRELUDE }
@@ -1087,7 +1098,7 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     let found = match lower.codec_requests(cur_checked, action, tests) {
       Err(d) if (needs_prelude(d) || d.code == "SHK-B001") && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => {
         let (shared, basic) = await prelude_parts()?
-        linked(command_prelude(shared, basic, cur_sources, "native"), cur_sources, fn(sources: Array[(String, String)]) {
+        linked(command_prelude(shared, basic, cur_sources, if action == "js" { "js" } else { "native" }), cur_sources, fn(sources: Array[(String, String)]) {
           lower.codec_requests(check.check_package(sources)?, action, tests)
         })
       },
@@ -1110,7 +1121,8 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     if direct && !changed && next_sources != cur_sources {
       for i in 0..<sources.len() {
         let key = sources[i].0
-        if key == "std.serde" || key == "std.csv" {
+        // The JS form of std.wire lacks the document host of these providers.
+        if key == "std.serde" || key == "std.csv" || key == "std.wire" && action == "js" {
           let provider = await Fs.read_text(shelf + key)?
           sources[i] = (key, if key == "std.serde" { native_formats.open_readers(provider) } else { provider })
         }
@@ -1179,7 +1191,7 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
 // The shelf is also the cache namespace for bundled standard modules.
 fn provider_shelf(backend: String, wasi: Bool, gc: Bool) -> String {
   match backend {
-    "native" | "jit" => "\0native:",
+    "native" | "jit" | "interpreter" => "\0native:",
     "wasip2" => "\0wasip2:",
     _ if wasi => "\0wasi:",
     _ if gc => "\0wasm:",
@@ -2023,12 +2035,21 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // The way from the text of `pkg.sources`, which later passes check again.
   let mut before = cli_origins
   let mut codec_entries: Map[String, String] = Map.new()
-  let direct_codecs = !bootstrap && (backend == "native" || backend == "jit" || backend == "interpreter")
+  // No host backend takes a package that requires Stage 2 (ADR 0389), so
+  // Stage 2 generates its codecs for JS as well (ADR 0410).
+  let final_js = backend == "js" && pkg.stage2_reason != "" && checked.is_some()
+  let written = match checked { Some(c) if backend == "js" => Some(c.g), _ => None }
+  let authored_origins = rewritten
+  let mut left: Array[resolve.Problem] = []
+  if let Some(g) = written {
+    for d in core_js.skipped(g) { left = left.push(origins.problem(authored_origins, d)) }
+  }
+  let direct_codecs = !bootstrap && (backend == "native" || backend == "jit" || backend == "interpreter" || final_js)
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
   let js_maps = backend == "js" && bound.iter().any(fn(src: (String, String)) { src.1.contains("EnumMap") })
   if (chosen.language.codecs || js_maps) && checked.is_some() && native_formats.needs_specialize(bound) {
-    let shelf = if backend == "interpreter" { "\0native:" } else if js_maps { "\0wasm:" } else { shelf }
-    let generated = match await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, action, []) {
+    let shelf = if backend == "interpreter" { "\0native:" } else if js_maps || final_js { "\0wasm:" } else { shelf }
+    let generated = match await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, if final_js { "js" } else { action }, []) {
       Ok(g) => g,
       Err(e) => {
         if js_maps && (await handoff("generate", native_problem("unsupported Core JavaScript codec specialization"), original_pkg)) {
@@ -2077,6 +2098,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !webgpu && (backend == "js" || backend == "wasm-gc" || wasi) {
     let mut data = ""
     let mut map = ""
+    let mut skipped: Array[resolve.Problem] = []
     if cached != "" {
       let pair = cached.split_once("\0").unwrap()
       data = pair.0
@@ -2087,13 +2109,27 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let file = if out == "" { "program.mjs" } else { out.replace("\\", "/").split("/").last().unwrap() }
       let lines = (await Fs.read_text("\0js-lines")?).to_int().unwrap()
-      let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled) {
+      let last = if final_js { Some(core_js.Final { written: written.unwrap(), left, entries: codec_entries, origins: rewritten }) } else { None }
+      let (code, mapping) = match core_js.generate_checked(checked.unwrap(), initial.files, file, lines, trace_files, disabled, last) {
         Ok(pair) => pair,
-        Err(d) if hir.needs_prelude(d) => {
+        // As for native code, only the prelude can still help a final package.
+        Err(d) if hir.needs_prelude(d) || final_js && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
           let (shared, basic) = await prelude_parts()?
-          let prelude = (shared + enum_collection_prelude(pkg.sources, false), basic)
+          let prelude = (shared + enum_collection_prelude(pkg.sources, pkg.stage2_reason != "", true), basic)
+          let base = before
+          let parsed = pkg.parsed
           let files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
-          match linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { core_js.generate_checked(check.prepare_with(sources, pkg.parsed)?.0, files, file, lines, trace_files, disabled) }) {
+          match retried(d, linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) {
+            let (c, adapted) = match check.prepare_with(sources, parsed) {
+              Ok(pair) => pair,
+              Err(e) => return Err(if last.is_some() { origins.problem(base, e) } else { e }),
+            }
+            let whole = match last {
+              Some(x) => Some(core_js.Final { origins: origins.then(base, origins.from_adapted(adapted.origins)), ..x }),
+              None => None,
+            }
+            core_js.generate_checked(if last.is_some() { origins.checked(base, c) } else { c }, files, file, lines, trace_files, disabled, whole)
+          })) {
             Ok(value) => value,
             Err(e) => {
               if await handoff("generate", e, original_pkg) {
@@ -2112,6 +2148,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       data = code
       map = mapping
+      if action == "build" { skipped = left }
     } else {
       let written = wasmgc.Written { files: initial.files, trace_files, origins: rewritten }
       let generated = wasmgc.generate_checked(checked.unwrap(), wasi, written, disabled, backend == "wasm", fault)
@@ -2143,11 +2180,16 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = wasm_code.hex(bytes)
       if typed.is_some() && backend == "wasip2" { map = "cli-exit-0.2.12" }
     }
-    if key != "" && cached == "" && !data.contains("\0") {
+    // A cached module could not repeat its warnings.
+    if key != "" && cached == "" && left.is_empty() && !data.contains("\0") {
       let marker = if wasi && !translated.is_empty() { "host\0" } else { "" }
       await incremental.write(key, marker + data + "\0" + map)
     }
-    return await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if backend == "wasm-gc" && action == "run" { core_json.source_list(pkg.files) } else if timeout > 0 { timeout.to_string() } else { "" }].concat(argv))
+    let published = await service("\0artifact", [backend, out, data, map, policy, json.to_string(), if backend == "wasm-gc" && action == "run" { core_json.source_list(pkg.files) } else if timeout > 0 { timeout.to_string() } else { "" }].concat(argv))
+    if published.is_ok() {
+      for d in skipped { await Cli.stderr(sourcemap.warning(d, pkg.files, entry, json) + "\n")? }
+    }
+    return published
   }
   if prefix == "" { prefix = sourcemap.parent(out) + ".shiki" }
   let mut request = cached

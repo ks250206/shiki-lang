@@ -8,6 +8,8 @@
 //! only the first diagnostic (`! code span message`). Spans are
 //! `file:start:end` with the loader's file numbering (the entry is file 0,
 //! each imported module the next number when it is first reached).
+#[path = "../src/hints/message.rs"]
+mod hints;
 #[path = "selfhost/literal.rs"]
 mod literal;
 #[path = "selfhost/program.rs"]
@@ -40,16 +42,23 @@ type Package = Vec<(String, String)>;
 /// The Rust reference in the line format of `check.describe`.
 fn reference(package: &Package) -> String {
     let (entry, modules) = package.split_first().unwrap();
-    let program = shiki_syntax::load(&entry.1, |path, _| {
-        modules
+    let mut files = std::collections::HashMap::from([(0, entry.1.as_str())]);
+    let program = shiki_syntax::load(&entry.1, |path, id| {
+        let (_, source) = modules
             .iter()
             .find(|(p, _)| p == path)
-            .map(|(_, s)| s.clone())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))?;
+        files.insert(id, source);
+        Ok(source.clone())
     });
+    // The CLI completes the messages of the frozen front end (#1177).
+    let diagnostic = |mut d: shiki_syntax::Diagnostic| {
+        hints::enrich(files.get(&d.span.file).copied().unwrap_or(""), &mut d);
+        diagnostic(&d)
+    };
     let mut program = match program {
         Ok(p) => p,
-        Err(d) => return diagnostic(&d),
+        Err(d) => return diagnostic(d),
     };
     // The frozen table lacks the operations of ADRs 0381 and 0382, so the
     // host adds their signatures before it checks a program.
@@ -71,12 +80,12 @@ fn reference(package: &Package) -> String {
         // ADR 0406 expands the valid field types named by this diagnostic.
         // Keep the seed's code, location and actual field type in the comparison.
         Err(d) if d.code == "SHK-T011" => {
-            return diagnostic(&d).replace(
+            return diagnostic(d).replace(
                 "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found ",
                 "@serde(unit = ...) requires Quantity[F64, D], Quantity[F32, D], Option[Quantity[T, D]], or Array[Quantity[T, D]], found ",
             );
         }
-        Err(d) => return diagnostic(&d),
+        Err(d) => return diagnostic(d),
     };
     // ADR 0400 gives generated methods synthetic spans. The seed reuses
     // the derive argument for the method, its end for a generic witness,
@@ -948,6 +957,1105 @@ fn main() {
   let f = Foo { a: 1, b: 2 }
   let Foo { a, a: c, .. } = f
 }
+"#,
+    ]);
+}
+
+/// `SHK-M002`: an arm, a let-else block or an alternative that no value reaches.
+#[test]
+fn unreachable_arms() {
+    assert_same(&[
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { _ => 1, E.A => 2 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { E.A => 1, E.B(_) => 2, E.C { .. } => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { E.A => 1, E.A => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { E.B(1) => 1, E.B(_) => 2, E.B(2) => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { E.C { n: 1 } => 1, E.C { n: 1 } => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { .A => 1, .A => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Bool) -> Int { match x { true => 1, false => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Bool) -> Int { match x { true => 1, true => 2, false => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { _ => 1, 0 => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { n => n, _ => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 0 => 1, 0 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1..=9 => 1, 1..=9 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: U8) -> Int { match x { 0 => 1, 0 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: U8) -> Int { match x { 0u8 => 1, 0u8 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Char) -> Int { match x { 'a' => 1, 'a' => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Char) -> Int { match x { 'a'..='z' => 1, 'a'..='z' => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: String) -> Int { match x { "a" => 1, "" => 2, "" => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"fn f(x: String) -> Int { match x { "ab" .. rest => 1, "ab" .. more => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: String) -> Int { match x { "ab" .. rest => 1, "ab" .. "c" => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(_) => 1, None => 2, Some(0) => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(0) => 1, None => 2, Some(0) => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"fn f(x: Result[Int, String]) -> Int { match x { Ok(_) => 1, Err(_) => 2, Err("a") => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Unit) -> Int { match x { () => 1, () => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Unit) -> Int { match x { () => 1, _ => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: (Bool, Bool)) -> Int { match x { (true, _) => 1, (_, true) => 2, (false, false) => 3, (true, true) => 4 } }
+fn main() {}
+"#,
+        r#"fn f(x: (Bool, Int)) -> Int { match x { (true, _) => 1, (false, n) => n, _ => 4 } }
+fn main() {}
+"#,
+        r#"struct P { x: Int, y: Bool }
+fn f(x: P) -> Int { match x { P { x: 1, .. } => 1, P { x: 1, y: true } => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"struct P { x: Int, y: Bool }
+fn f(x: P) -> Int { match x { P { .. } => 1, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Array[Int]) -> Int { match x { [x, ..rest] => x, [_, ..] => 1, _ => 0 } }
+fn main() {}
+"#,
+        r#"fn f(x: Array[Int]) -> Int { match x { [] => 0, [_] => 1, [_, .., _] => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Array[Bool]) -> Int { match x { [true, ..] => 1, [.., true] => 2, [true, false] => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { n @ 1 => n, 1 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1 | 2 => 1, 2 | 1 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1 | 2 => 1, 2 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1 | 2 | 1 => 0, _ => 1 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1 => 0, 1 | 2 => 1, _ => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1..=9 | 5 => 0, _ => 1 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(1 | 1) => 0, _ => 1 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(1) => 0, Some(1 | 2) => 2, _ => 1 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(1) => 0, None | Some(1 | 2) => 1, _ => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(1 | 2) | Some(2 | 3) => 0, _ => 1 } }
+fn main() {}
+"#,
+        r#"fn f(x: (Int, Bool)) -> Int { match x { (1 | 2, true) => 0, (3 | 1, true | false) => 1, (2, true | false) => 2, (2 | 4, false) => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"fn f(x: Array[Int]) -> Int { match x { [1 | 2, ..] => 0, [.., 1 | 2] => 1, [3 | 1] => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Array[Int]) -> Int { match x { [1 | 1, ..] => 0, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: String) -> Int { match x { "a" .. ("b" | "b") => 0, _ => 1 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: Option[Option[E]]) -> Int { match x { Some(Some(E.A | E.B(1 | 2))) => 0, Some(Some(E.B(2) | E.A)) => 1, _ => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1 if x > 0 => 0, 1 => 1, 1 if x > 2 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { _ => 0, _ if x > 2 => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1 | 1 if x > 0 => 0, _ => 1 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { E.A => 1, E.A => 2 } }
+fn main() {}
+"#,
+        r#"fn f(n: Int) -> Int {
+  let v = n else { return 0 }
+  v
+}
+fn main() {}
+"#,
+        r#"fn f(n: Int) -> Int {
+  let mut v = n else { return 0 }
+  v
+}
+fn main() {}
+"#,
+        r#"fn f(p: (Int, Int)) -> Int {
+  let _ = p else { return 0 }
+  1
+}
+fn main() {}
+"#,
+        r#"fn f(p: (Int, Int)) -> Int {
+  let (a, b) = p else { return 0 }
+  a + b
+}
+fn main() {}
+"#,
+        r#"fn f(b: U8) -> Int {
+  let 0..=255 = b else { return 0 }
+  1
+}
+fn main() {}
+"#,
+        r#"const A: Int = 3
+fn f(x: Int) -> Int { match x { A => 1, 3 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { let g = fn(y: Int) { match y { _ => 1, 0 => 2 } }
+  g(x) }
+fn main() {}
+"#,
+    ]);
+}
+
+/// A guard keeps later arms reachable, an integer interval is only a lint
+/// (ADR 0138), and the arm that `if let` adds may be dead.
+#[test]
+fn reachable_arms() {
+    assert_same(&[
+        r#"fn f(x: Int) -> Int { match x { _ if x > 0 => 1, 0 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Bool) -> Int { match x { true if 1 > 0 => 1, true => 2, false => 3 } }
+fn main() {}
+"#,
+        r#"enum E { A, B(Int), C { n: Int } }
+fn f(x: E) -> Int { match x { E.A if true => 1, E.B(n) if n > 0 => n, E.A => 2, E.B(_) => 3, .C { n } => n } }
+fn main() {}
+"#,
+        r#"fn f(x: U8) -> Int { match x { 0..=255 => 1, _ => 2 } }
+fn main() {}
+"#,
+        r#"fn f(x: U8) -> Int { match x { 0..=99 => 1, 100..=255 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1..=5 => 1, 3 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: U8) -> Int { match x { 0 => 1, 0u8 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Int) -> Int { match x { 1..=9 => 1, 2 | 3 => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: Char) -> Int { match x { 'a'..='z' => 1, 'b' => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: String) -> Int { match x { "ab" .. rest => 1, "abc" => 2, "a" .. rest => 3, _ => 4 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(1 | 2) | None => 0, Some(_) => 1 } }
+fn main() {}
+"#,
+        r#"fn f(x: Option[Int]) -> Int { match x { Some(1 | 2) | _ => 0 } }
+fn main() {}
+"#,
+        r#"fn f(x: Array[Int]) -> Int { match x { [1 | 2, ..] => 0, [.., 1 | 2] => 1, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(x: (Bool, Bool)) -> Int { match x { (true, _) => 1, (_, true) => 2, _ => 3 } }
+fn main() {}
+"#,
+        r#"fn f(o: Option[Int]) -> Int {
+  if let v = o { v.unwrap_or(0) } else { 1 }
+}
+fn main() {}
+"#,
+        r#"fn f(o: Option[Int]) -> Int {
+  let Some(v) = o else { return 0 }
+  v
+}
+fn main() {}
+"#,
+        r#"fn f() -> Int { let mut n = 0
+  while let (a, _) = (n, 1) { n = a + 1
+ if n > 3 { break } }
+  n }
+fn main() {}
+"#,
+    ]);
+}
+
+/// `SHK-N002`: a `let` cannot take the name of a variant of its module, unless
+/// several enums declare it (ADR 0124).
+#[test]
+fn let_names_a_variant() {
+    assert_same(&[
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let N = 42
+  println(N)
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let mut N = 42
+  N = 1
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let N: Int = 42
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let Pair = 1
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  if true { let N = 1
+ println(N) }
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let f = fn() { let N = 1
+ N }
+  println(f())
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let N = missing
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let Red = 1
+  println(Red)
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let Other = 1
+  println(Other)
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let n = 1
+  println(n)
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let (a, b) = (1, 2)
+  println(a + b)
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  for i in 0..<2 { let On = i
+ println(On) }
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let Op = 1
+  println(Op)
+}
+"#,
+        r#"enum Op { Nop, N, Pair(Int) }
+enum L { Red, On }
+enum M { Red, Off }
+fn main() effects { Console } {
+  let None = 5
+}
+"#,
+        r#"fn f(N: Int) -> Int { N }
+enum E { N }
+fn main() {}
+"#,
+        r#"fn N() -> Int { 1 }
+fn main() {
+  let N = 1
+}
+"#,
+    ]);
+}
+
+/// `SHK-T007`: an impl of a standard trait has the members of ADR 0104.
+#[test]
+fn standard_impls_disagree() {
+    assert_same(&[
+        // Associated types must be copyable, before any other rule of the impl.
+        r#"affine struct Tok { v: Int }
+struct P { x: Int }
+impl Add for P { type Output = Tok
+ fn add(self: Self, rhs: Self) -> Tok { Tok { v: self.x + rhs.x } } }
+fn main() {}
+"#,
+        r#"affine struct Tok { v: Int }
+struct P { x: Int }
+impl Iterator for P { type Item = Option[Tok]
+ fn next(self: Self) -> Option[(Option[Tok], P)] { None } }
+fn main() {}
+"#,
+        r#"affine struct Tok { v: Int }
+struct P { x: Int }
+impl Add for P { type Output = (Int, Tok)
+ fn wrong(self: Self, rhs: Self) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"affine struct Tok[T] { v: T }
+struct P { x: Int }
+impl TryFrom[Int] for P { type Error = Tok[Int]
+ fn try_from(n: Int) -> Result[P, Tok[Int]] { Ok(P { x: n }) } }
+fn main() {}
+"#,
+        r#"affine enum Tok { A(Int), B }
+struct P { x: Int }
+impl Add for P { type Output = Int
+ type Output = Tok
+ fn add(self: Self, rhs: Self) -> Int { 1 } }
+fn main() {}
+"#,
+        // Hash requires Eq, before any rule about the fields.
+        r#"@derive(Hash)
+struct P { x: Int }
+fn main() {}
+"#,
+        r#"@derive(Hash)
+enum E { A(Int), B }
+fn main() {}
+"#,
+        r#"@derive(Hash)
+struct P { x: F64 }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn totally_wrong(self: Self) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string(self: Self) -> Int { 42 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string(self: Self, n: Int) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string() -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string(self: Self) -> String effects { Console } { println(1)
+ "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string[U](self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string(self: Self) -> String { "" }
+fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { type Output = Int
+ fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display[Int] for Foo { fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Int { fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Missing { fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Eq for Foo { fn eq(self: Self, other: Self) -> Bool { true } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Eq for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Eq for Int {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Hash for Foo { fn hash(self: Self) -> Int { 0 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl[T] Hash for Box[T] {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for K {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for Foo { fn cmp(self: Self, other: Self) -> Int { 0 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for K { fn cmp(self: Self, other: Self) -> Bool { true } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for K { fn cmp(self: Self, other: Int) -> Int { 0 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for K { fn min(self: Self, other: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for K { fn cmp(self: Self, other: Self) -> Int { 0 }
+ fn clamp(self: Self, lo: Self) -> Self { lo } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Default for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Default for Foo { fn default() -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Default for Foo { fn default(self: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Default for Foo { fn default(n: Int) -> Self { Foo { x: n } } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From for Foo { fn from(n: Int) -> Self { Foo { x: n } } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Int] for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Int] for Foo { fn from(n: Bool) -> Self { Foo { x: 1 } } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Int] for Foo { fn from(n: Int) -> Int { n } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Int, Int] for Foo { fn from(n: Int) -> Self { Foo { x: n } } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Int] for String { fn from(n: Int) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Loc] for String { fn from(n: Loc) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl TryFrom[Int] for Foo { fn try_from(n: Int) -> Result[Self, String] { Err("") } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl TryFrom[Int] for Foo { type Error = Int
+ fn try_from(n: Int) -> Result[Self, String] { Err("") } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl TryFrom[Int] for Foo { type Error = String }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl TryFrom[Int] for Foo { type Error = String
+ type Error = Int
+ fn try_from(n: Int) -> Result[Self, String] { Err("") } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Parse for Foo { type Error = String
+ fn parse(n: Int) -> Result[Self, String] { Err("") } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Parse for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Iterator for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Iterator for Foo { type Item = Int }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Iterator for Foo { type Item = Int
+ fn next(self: Self) -> Option[Int] { None } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl IntoIterator for Foo { type Item = Int
+ fn into_iter(self: Self) -> Array[Int] { [] } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Add for Foo { fn add(self: Self, other: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Add for Foo { type Output = Foo }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Add for Foo { type Output = Int
+ fn add(self: Self, other: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Add for Foo { type Output = Foo
+ fn plus(self: Self, other: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Sub[Int] for Foo { type Output = Foo
+ fn sub(self: Self, other: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Mul for Int { type Output = Int
+ fn mul(self: Self, other: Int) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Mul[Loc] for F64 { type Output = F64
+ fn mul(self: F64, other: Loc) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Neg for Foo { type Output = Foo
+ fn neg(self: Self, n: Int) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Index for Foo { type Output = Int
+ fn index(self: Self, n: Int) -> Int { n } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Index[Int] for Foo { type Output = Int
+ fn index(self: Self, n: Bool) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Neg for Int { type Output = Int
+ fn neg(self: Self) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Index[Loc] for Int { type Output = Int
+ fn index(self: Self, n: Loc) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl[T] Display for Box[T] { fn to_string(self: Self) -> Bool { true } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl[T] Default for Box[T] {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl[T] Display for Array[T] { fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl[T] Iterator for Box[T] { type Item = T
+ fn next(self: Self) -> Option[T] { None } }
+fn main() {}
+"#,
+    ]);
+}
+
+/// Impls that agree with their standard trait, and a source trait of its name.
+#[test]
+fn standard_impls_agree() {
+    assert_same(&[
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo { fn to_string(self: Self) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Display for Foo {}
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Ord for K { fn cmp(self: Self, other: Self) -> Int { self.x - other.x }
+ fn max(self: Self, other: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Default for Foo { fn default() -> Self { Foo { x: 1 } } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Int] for Foo { fn from(n: Int) -> Self { Foo { x: n } } }
+impl From[Bool] for Foo { fn from(n: Bool) -> Foo { Foo { x: 0 } } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl From[Loc] for String { fn from(n: Loc) -> String { "" } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl TryFrom[Int] for Foo { type Error = String
+ fn try_from(n: Int) -> Result[Self, Self.Error] { Err("") } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Parse for Foo { type Error = Int
+ fn parse(s: String) -> Result[Foo, Int] { Err(1) } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Iterator for Foo { type Item = Int
+ fn next(self: Self) -> Option[(Int, Self)] { None } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl IntoIterator for Foo { type Item = Int
+ fn into_iter(self: Self) -> Iterator[Int] { [1].iter() } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl[T] Iterator for Box[T] { type Item = T
+ fn next(self: Self) -> Option[(T, Self)] { None } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Add for Foo { type Output = Int
+ fn add(self: Foo, other: Foo) -> Int { 1 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Mul[Loc] for F64 { type Output = F64
+ fn mul(self: F64, other: Loc) -> F64 { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Neg for Foo { type Output = Foo
+ fn neg(self: Self) -> Self { self } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+impl Index[(Int, Int)] for Foo { type Output = Int
+ fn index(self: Self, at: (Int, Int)) -> Int { at.0 } }
+fn main() {}
+"#,
+        r#"struct Foo { x: Int }
+struct Loc { v: Int }
+struct Box[T] { v: T }
+@derive(Eq)
+struct K { x: Int }
+trait Display { fn show(self: Self) -> Int }
+impl Display for Foo { fn show(self: Self) -> Int { 1 } }
+fn main() {}
 "#,
     ]);
 }

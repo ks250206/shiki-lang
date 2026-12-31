@@ -384,19 +384,6 @@ fn walk_closure(w: Walk, arena: Array[Expr], id: Int, names: Array[Name], items:
   (w, derived(join(captured, kept)))
 }
 
-fn is_affine_ty(g: Globals, t: Ty) -> Bool {
-  match t {
-    Ty.TyNamed(name, args) => if name == types.TUPLE {
-      args.iter().any(fn(a: Ty) { is_affine_ty(g, a) })
-    } else {
-      g.records.get(name).is_some_and(fn(r: resolve.Record) { r.source.affine }) || g.enums.get(name).is_some_and(fn(e: resolve.EnumInfo) { e.source.affine })
-    },
-    Ty.TyOption(a) => is_affine_ty(g, a),
-    Ty.TyResult(a, b) => is_affine_ty(g, a) || is_affine_ty(g, b),
-    _ => false,
-  }
-}
-
 fn unwrap_named_arg(arena: Array[Expr], id: Int) -> (Option[String], Int) {
   let e = arena[id]
   if let Syntax.Expr(ExprKind.Call(key)) = e.kind {
@@ -424,7 +411,7 @@ fn check_arguments(w: Walk, arena: Array[Expr], callee: Callee, first: Int, args
     }
     if dyn_call && callee.local.contains(p) {
       if let Some(t) = ty_at(w.cx, w.file, arena[arg_id].span) {
-        if is_affine_ty(w.cx.g, t) {
+        if resolve.is_affine(w.cx.g, t) {
           w = push_error(w, arena[arg_id].span, "cannot borrow affine value through dynamic dispatch '" + callee.shown + "': local affine borrows require a direct synchronous call")
           continue
         }

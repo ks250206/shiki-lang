@@ -71,7 +71,7 @@ pub use host::{
     Policy, Statements, approve_statement, https_key,
     wit::{wit_bindings, wit_bindings_from},
 };
-pub use standard::plot::render_plot_json;
+pub use standard::{compress::deflate, plot::render_plot_json};
 #[cfg(target_family = "wasm")]
 #[derive(Default)]
 pub struct Policy;
@@ -113,6 +113,7 @@ mod linear;
 #[cfg(not(target_family = "wasm"))]
 mod locals;
 mod science;
+mod seed_hints;
 mod tensor;
 mod value;
 mod views;

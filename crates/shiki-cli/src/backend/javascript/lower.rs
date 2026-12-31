@@ -20,11 +20,12 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
 /// A function of the program's own source that is lowered whether or not
 /// emitted code names it: `main`, an export, or a generated function
 /// (`T@try_from`, `T@from_bytes`, ...), which has no JavaScript name. Every
-/// other function is lowered only once reached (ADR 0211). Ghost fns are
-/// never executed (ADR 0074).
+/// other function is lowered only once reached (ADR 0211), also a public
+/// generic function, which is not an export (#1176). Ghost fns are never
+/// executed (ADR 0074).
 fn root(f: &Function) -> bool {
     let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-    !f.ghost && (name == "main" || f.name.public || name.contains('@'))
+    !f.ghost && (name == "main" || name.contains('@') || f.name.public && !bindings::generic(f))
 }
 
 fn generate_mode(
@@ -320,6 +321,7 @@ fn generate_mode(
     }
     // Append the dependency-free CPU implementation only for callers of
     // the local model primitives, after all source-mapped statements.
+    let generated = std::mem::take(&mut lower.module.code);
     if lower.inference {
         lower.module.code.push_str(include_str!("inference.mjs"));
     }
@@ -439,8 +441,12 @@ fn generate_mode(
             lower.module.code.push_str(file);
         }
     }
-    // Zone-aware std.time primitives carry the bundled IANA data.
+    // Zone-aware std.time primitives carry the bundled IANA data, which is
+    // compressed.
     if lower.runtime.contains("tzdata") {
+        if added.insert(compress) {
+            lower.module.code.push_str(compress);
+        }
         lower.module.code.push_str(&super::tzdata::module());
     }
     // Exact records reach the runtime's operators, so std.exact brings its
@@ -460,6 +466,7 @@ fn generate_mode(
     if lower.runtime.contains("cryptoOp") {
         lower.module.code.push_str(include_str!("crypto.mjs"));
     }
+    lower.module.library = std::mem::replace(&mut lower.module.code, generated);
     // Last: it replaces runtime functions, codec.mjs's included.
     if lower.autodiff {
         lower.module.code.push_str(include_str!("autodiff.mjs"));
@@ -1767,6 +1774,13 @@ impl Lower<'_> {
             let operands: Vec<&Expr> = std::iter::once(base).chain(args).collect();
             let values = self.int_operands(&operands)?.join(", ");
             return Ok(self.plain(e.span, format!("{f}({values}, {})", site(e.span))));
+        }
+        if let ExprKind::Method(base, name, args) = &e.kind
+            && name.text == "len"
+            && self.checked.rewrite(e).is_none()
+            && let Some(length) = self.length(base, "len", args)?
+        {
+            return Ok(self.plain(e.span, length));
         }
         match &e.kind {
             ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() < (1 << 53) => {
@@ -3131,6 +3145,165 @@ impl Lower<'_> {
         )))
     }
 
+    /// `len()` of an array, map or set as a JavaScript number, without the
+    /// dispatch by name of the runtime's `method` (#1149).
+    fn length(&mut self, base: &Expr, op: &str, args: &[Expr]) -> Fallible<Option<String>> {
+        if self.autodiff || !args.is_empty() || self.checked.rewrite(base).is_some() {
+            return Ok(None);
+        }
+        let field = match self.checked.type_at(base.span) {
+            Some(Ty::Array(_)) => "length",
+            Some(Ty::Map(..) | Ty::Set(_)) => "size",
+            _ => return Ok(None),
+        };
+        let zero = match op {
+            "len" => "",
+            "is_empty" => " === 0",
+            _ => return Ok(None),
+        };
+        Ok(Some(format!("{}.{field}{zero}", self.unshared(base, &[])?)))
+    }
+
+    /// The key of a `Map` or `Set` as the runtime stores it. Scalars and text
+    /// stand for themselves, and `keyOf` interns the other values.
+    fn key(&mut self, e: &Expr) -> Fallible<String> {
+        let value = self.expr(e)?;
+        Ok(if primitive(self.checked.type_at(e.span)) {
+            value
+        } else {
+            self.temp(e.span, format!("keyOf({value})"))
+        })
+    }
+
+    /// `base.get(key)` on a `Map` or an `Array`: whether the item exists, and
+    /// the expression that reads it. Nothing may run between the two.
+    fn lookup(&mut self, base: &Expr, key: &Expr) -> Fallible<Option<(String, String)>> {
+        if self.checked.rewrite(base).is_some() {
+            return Ok(None);
+        }
+        let later = std::slice::from_ref(key);
+        match self.checked.type_at(base.span) {
+            Some(Ty::Map(..)) => {
+                let v = self.unshared(base, later)?;
+                let k = self.key(key)?;
+                Ok(Some((format!("{v}.has({k})"), format!("{v}.get({k})"))))
+            }
+            Some(Ty::Array(_)) => {
+                let v = self.unshared(base, later)?;
+                let i = self.int(key)?;
+                let found = format!("{i} >= 0 && {i} < {v}.length");
+                Ok(Some((found, format!("{v}[{i}]"))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The lookup of an `Option` that its only reader takes apart at once: a
+    /// name for whether the item exists, and one for the item. A deeper item
+    /// needs the value, whose depth the runtime checks.
+    fn found(&mut self, option: &Expr) -> Fallible<Option<(String, String)>> {
+        let ExprKind::Method(base, name, args) = &option.kind else {
+            return Ok(None);
+        };
+        let shallow = match self.checked.type_at(option.span) {
+            Some(Ty::Option(item)) => primitive(Some(item)),
+            _ => false,
+        };
+        if !shallow || name.text != "get" || self.checked.rewrite(option).is_some() {
+            return Ok(None);
+        }
+        let [key] = args.as_slice() else {
+            return Ok(None);
+        };
+        let Some((found, item)) = self.lookup(base, key)? else {
+            return Ok(None);
+        };
+        let found = self.plain(option.span, found);
+        let item = self.plain(option.span, format!("{found} ? {item} : undefined"));
+        Ok(Some((found, item)))
+    }
+
+    /// A basic method of a builtin type that is known here (#1149). `expr`
+    /// has given the receiver and every argument a name, so they run in order
+    /// and before the result, whether it reads them or not. The runtime of
+    /// derivatives replaces `method`, so its programs keep the call.
+    fn known_method(
+        &mut self,
+        base: &Expr,
+        op: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Fallible<Option<String>> {
+        if self.autodiff || self.checked.rewrite(base).is_some() {
+            return Ok(None);
+        }
+        if let Some(length) = self.length(base, op, args)? {
+            return Ok(Some(if op == "len" {
+                format!("BigInt({length})")
+            } else {
+                length
+            }));
+        }
+        let ty = self.checked.type_at(base.span);
+        let good = match ty {
+            Some(Ty::Option(_)) => "Some",
+            Some(Ty::Result(..)) => "Ok",
+            _ => "",
+        };
+        let pos = site(span);
+        let code = match (ty, op, args) {
+            (Some(Ty::Map(..) | Ty::Array(_)), "get", [key]) => {
+                let Some((found, item)) = self.lookup(base, key)? else {
+                    return Ok(None);
+                };
+                format!(
+                    "{found} ? variant(\"Some\", [{item}], {pos}) : variant(\"None\", [], {pos})"
+                )
+            }
+            (Some(Ty::Map(..)), "contains_key", [key]) | (Some(Ty::Set(_)), "contains", [key]) => {
+                let v = self.unshared(base, args)?;
+                format!("{v}.has({})", self.key(key)?)
+            }
+            (Some(Ty::Option(_) | Ty::Result(..)), "unwrap_or", [other]) => {
+                let (found, item) = match self.found(base)? {
+                    Some(found) => found,
+                    None => {
+                        let v = self.expr(base)?;
+                        (format!("{v}.tag === \"{good}\""), format!("{v}.fields[0]"))
+                    }
+                };
+                format!("{found} ? {item} : {}", self.expr(other)?)
+            }
+            (Some(Ty::Option(_) | Ty::Result(..)), "unwrap", []) => {
+                let (found, item, v) = match self.found(base)? {
+                    Some((found, item)) => {
+                        let none = format!("variant(\"None\", [], {})", site(base.span));
+                        (found, item, none)
+                    }
+                    None => {
+                        let v = self.expr(base)?;
+                        let found = format!("{v}.tag === \"{good}\"");
+                        (found, format!("{v}.fields[0]"), v)
+                    }
+                };
+                let bits = width(ty);
+                format!("{found} ? {item} : method($ctx, {v}, \"unwrap\", [], {bits}, {pos})")
+            }
+            (Some(Ty::Option(_)), "is_some" | "is_none", [])
+            | (Some(Ty::Result(..)), "is_ok" | "is_err", []) => {
+                let v = self.expr(base)?;
+                let test = if matches!(op, "is_some" | "is_ok") {
+                    "==="
+                } else {
+                    "!=="
+                };
+                format!("{v}.tag {test} \"{good}\"")
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(code))
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
         if name.text == "concat"
             && let [last] = args
@@ -3205,6 +3378,9 @@ impl Lower<'_> {
             let parts: Vec<&Expr> = std::iter::once(base).chain(args).collect();
             self.hand_args(id, &parts);
         }
+        if let Some(code) = self.known_method(base, &name.text, args, span)? {
+            return Ok(code);
+        }
         // These builtin queries return no reference to their receiver.
         let query = query(self.checked.type_at(base.span), &name.text);
         let v = if query {
@@ -3241,6 +3417,14 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             ));
+        }
+        if op == "len"
+            && matches!(
+                ty,
+                Some(Ty::Array(_) | Ty::String | Ty::Map(..) | Ty::Set(_))
+            )
+        {
+            return Ok(format!("lengthOf({v})"));
         }
         if let Some(Ty::Named(owner, _)) = ty
             && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
@@ -3510,6 +3694,26 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             ));
+        }
+        // What `method` calls for an F64, without the rest of the runtime.
+        if matches!(ty, Some(Ty::F64))
+            && !self.autodiff
+            && let Some(function) = match op {
+                "sqrt" => Some("Math.sqrt"),
+                "floor" => Some("Math.floor"),
+                "ceil" => Some("Math.ceil"),
+                "trunc" => Some("Math.trunc"),
+                "abs" => Some("Math.abs"),
+                "sin" => Some("fmSin"),
+                "cos" => Some("fmCos"),
+                "tan" => Some("fmTan"),
+                "tanh" => Some("fmTanh"),
+                "exp" => Some("fmExp"),
+                "ln" => Some("fmLog"),
+                _ => None,
+            }
+        {
+            return Ok(format!("{function}({v})"));
         }
         let bits = width(ty);
         match op {
@@ -4273,6 +4477,7 @@ impl Lower<'_> {
                         // Static builtins of ADR 0115.
                         "Array.filled" => format!("arrayFilled({a}, {pos})"),
                         "Array.from_fn" => format!("arrayFromFn($ctx, {a}, {pos})"),
+                        "Array.with_capacity" => format!("arrayWithCapacity({a}, {pos})"),
                         "Int.parse_radix" => format!("parseRadix({a}, {pos})"),
                         "F64.from_bits" => format!("floatFromBits({a})"),
                         "panic" => format!("fail({pos}, \"SHK-R012\", {a})"),
@@ -4583,6 +4788,23 @@ impl Lower<'_> {
                     "!=" => format!("({left} !== {right})"),
                     op => format!("({left} {op} {right})"),
                 }
+            }
+            // `binary` and `method` reach most of the runtime, which a package
+            // leaves out if it can (#1139).
+            Binary(op, l, r)
+                if op == "+"
+                    && [l, r].iter().all(|x| {
+                        self.checked.rewrite(x).is_none()
+                            && matches!(self.checked.type_at(x.span), Some(Ty::String))
+                    }) =>
+            {
+                format!("({} + {})", self.expr(l)?, self.expr(r)?)
+            }
+            Binary(op, l, r) if matches!(op.as_str(), "==" | "!=") && !self.autodiff => {
+                let left = self.expr(l)?;
+                let right = self.expr(r)?;
+                let not = if op == "!=" { "!" } else { "" };
+                format!("{not}same({left}, {right}, {pos})")
             }
             Binary(op, l, r) => {
                 let left = self.expr(l)?;

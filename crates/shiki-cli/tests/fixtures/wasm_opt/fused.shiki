@@ -1,0 +1,30 @@
+// #1147: one pass over the parts of a string, also while another one grows.
+
+fn describe(name: String, n: Int, c: Char, x: F64, on: Bool) -> String { f"<{name}|日本|{n}{c}|{x} is {on}, and a longer tail>" }
+
+fn accumulate(n: Int) -> String {
+  let mut s = ""
+  let mut t = "é"
+  for i in 0..<n {
+    s = f"{s}{i},"
+    s = s + "a" + t + "b"
+    t = f"[{t}]"
+  }
+  s + t + s.byte_len().to_string()
+}
+
+fn twice(a: String) -> String {
+  let b = a + "-" + a
+  let c = b + b + ""
+  f"{c}{b}{a}{""}{c}"
+}
+
+fn noisy(s: String) -> String effects { Console } { println(s + "!"); s }
+
+fn main() effects { Console } {
+  println(describe("ß", -12, '𝄞', 1.5, true))
+  println(describe("", 9223372036854775807, 'x', 0.1, false))
+  println(accumulate(5))
+  println(twice("ab"))
+  println("a" + noisy("b") + "c" + noisy("d") + "e")
+}

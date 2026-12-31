@@ -3,7 +3,10 @@ use std::{fs, io, path::Path};
 
 #[path = "../../shiki-interpreter/src/frame.rs"]
 mod frame;
+#[path = "backend/javascript/output.rs"]
+pub mod js_output;
 pub mod native;
+pub(crate) mod pins;
 pub mod route;
 mod test_process;
 pub(crate) mod test_runner;
@@ -127,6 +130,7 @@ thread_local! {
     static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     static STAGE2_GRAPH_OPTIONS: std::cell::RefCell<(bool, Option<std::path::PathBuf>)> = const { std::cell::RefCell::new((false, None)) };
     static GRAPH_PACKAGES: std::cell::RefCell<Vec<import_error::Package>> = const { std::cell::RefCell::new(Vec::new()) };
+    static JS_MINIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STAGE2_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -202,6 +206,15 @@ pub fn stage2_graph_options() -> (bool, Option<std::path::PathBuf>) {
     STAGE2_GRAPH_OPTIONS.with_borrow(Clone::clone)
 }
 
+/// `--minify` of a build that Stage 2 generates. The host writes its module.
+pub fn set_js_minify(minify: bool) {
+    JS_MINIFY.set(minify);
+}
+
+pub fn js_minify() -> bool {
+    JS_MINIFY.get() || std::env::var("SHIKI_STAGE2_JS_MINIFY").as_deref() == Ok("1")
+}
+
 pub fn set_stage2_stale_wasm(dest: Option<std::path::PathBuf>) {
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = dest);
 }
@@ -228,6 +241,15 @@ pub fn finish_stage2() -> bool {
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
     STAGE2_NO_HANDOFF.set(false);
     HOST_REQUIRED.replace(false)
+}
+
+/// Whether the current command is a build with `--explain`.
+fn explains() -> bool {
+    let args = STAGE2_ARGS
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| std::env::args().skip(1).collect());
+    let mut own = args.iter().take_while(|s| *s != "--");
+    own.any(|s| s == "--explain")
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -2463,7 +2485,7 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
     }
     fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
-    let verified = match crate::ir::opt::verify_native(&mut input.core, &config) {
+    let verified = match crate::ir::opt::verify_jit(&mut input.core, &config) {
         Ok(verified) => verified,
         Err(errors) => {
             return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
@@ -2676,15 +2698,29 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             if json {
                 command.env("SHIKI_DIAGNOSTIC_FORMAT", "json");
             }
-            let mut runtime = js_runtime();
-            runtime.push_str(data);
+            let mut program = (*data).to_owned();
             // Hoist a lazy factory after the mapped program. Only static
             // TOML and YAML codecs need the document packet handler.
             if data.contains("denseBytes(\"dense.formats\"") {
-                runtime.push_str("\nfunction $formats() {\n");
-                runtime.push_str(&formats_module());
-                runtime.push_str("\nreturn formatPacket;\n}\n");
+                program.push_str("\nfunction $formats() {\n");
+                program.push_str(&formats_module());
+                program.push_str("\nreturn formatPacket;\n}\n");
             }
+            // Likewise for the linear algebra of std.science, with the
+            // packet handler and the kernels of wasm-gc.
+            if data.contains("denseBytes(\"dense.exchange\"") && data.contains("\"Linear.") {
+                let sparse = data.contains("\"Linear.sparse_")
+                    || data.contains("\"Linear.mean_zero_direct\"");
+                program.push_str("\nfunction $science() {\n");
+                program.push_str(&inline_esm_helper(&compute::linear(sparse)));
+                program.push_str(
+                    "\nreturn packet => {\nconst reply = computePacket(\"science\", packet);\nreturn reply.bytes.subarray(0, reply.at);\n};\n}\n",
+                );
+            }
+            let module = js_output::assemble(&js_output::RUNTIME, &program, js_minify());
+            // Stage 2 counted the lines of the whole runtime (`\0js-lines`).
+            let map = js_output::remap(map, module.runtime_lines())?;
+            let runtime = module.runtime + &module.program;
             let map_path = output.with_added_extension("map");
             check_output(&map_path)?;
             publish(&output, runtime.as_bytes())?;
@@ -3138,8 +3174,9 @@ pub fn formats_module() -> String {
         .replace("  //@modules\n", &modules)
 }
 
-/// Shared prefix for Stage 0 and Stage 2. Both source maps count these
-/// lines before the first generated statement (ADR 0298).
+/// The runtime of Stage 0 and Stage 2, of which a module has the part that it
+/// uses (`js_output`). The source map of Stage 2 counts all of its lines
+/// before the first generated statement (ADR 0298).
 pub fn js_runtime() -> String {
     let mut s = concat!(
         include_str!("backend/javascript/runtime.mjs"),

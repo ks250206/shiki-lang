@@ -439,10 +439,12 @@ Arrays, structs and Maps are values, so an update never changes another variable
 On the native Core pipeline, an update of a value that nothing else holds does not copy its
 elements, even inside a struct with other fields, a tuple, an `Option`, another
 array or a `Map`: `s = St { xs: s.xs.push(i), ..s }`, `grid[r][c] = v`,
-`m[k] .= push(x)`, `a = a.swap(i, j)`, `a = a.take(n)`. It copies when another
+`m[k] .= push(x)`, `g.nodes[u].edges .= push(e)`, `a = a.swap(i, j)`, `a = a.take(n)`. It copies when another
 variable still holds the value, or when a `defer` or an effect handler can read the
 value from before the update. `shiki build --explain` lists copies as `SHK-B005`
-and removed type checks as [`SHK-B008`](../data/#checks-the-compiler-removes).
+and removed type checks as [`SHK-B008`](../data/#checks-the-compiler-removes). A note
+names the expression that still holds the value and the line that uses it again, also
+for an array element such as `rs[0].items` ([ADR 0486](https://github.com/ks250206/shiki-lang/blob/main/specification/0486-native-fma-row-updates-and-scale-free-rank.md)).
 JavaScript Core can still copy the array on each `push`. Update a `Cell` with
 `c.update(fn(xs) { xs.push(x) })`: `c.set(c.get().push(x))` copies. See
 [ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md).

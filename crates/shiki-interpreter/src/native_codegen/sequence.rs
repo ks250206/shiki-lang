@@ -28,6 +28,8 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("CRC32", 0x111b..=0x111b),
         ("DENSE", 0x111c..=0x1121),
         ("FFT_AXES", 0x1122..=0x1124),
+        ("DISTINCT", 0x1129..=0x112b),
+        ("HEAP", 0x112c..=0x112f),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -130,6 +132,26 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
         ("array_sorted", [IrTy::Array(_)]) if *params[0] == s.result => 1,
         ("sort_keyed", [IrTy::Array(_), IrTy::Array(_)]) if *params[0] == s.result => 2,
         ("array_reverse", [IrTy::Array(_)]) if *params[0] == s.result => 3,
+        ("array_unique", [IrTy::Array(_)]) if *params[0] == s.result => 41,
+        ("unique_keyed", [IrTy::Array(_), IrTy::Array(_)]) if *params[0] == s.result => 42,
+        ("array_is_permutation_of", [IrTy::Array(_), IrTy::Array(_)])
+            if params[0] == params[1] && s.result == IrTy::Bool =>
+        {
+            43
+        }
+        ("heap_direction", [IrTy::Array(t), IrTy::Function(..), IrTy::Int])
+            if s.result == IrTy::Int && structural_heap(p, f, t) =>
+        {
+            44
+        }
+        (
+            "heap_rise" | "heap_sink" | "heap_sorted",
+            [IrTy::Array(_), IrTy::Function(..), IrTy::Int],
+        ) if *params[0] == s.result => match name {
+            "heap_rise" => 45,
+            "heap_sink" => 46,
+            _ => 47,
+        },
         ("window_items", [IrTy::Int, IrTy::Int]) if ints => 4,
         ("sorted_keys", [t]) if tree(t, 0) => 5,
         ("sorted_values", [t]) if tree(t, 1) => 6,
@@ -229,6 +251,49 @@ fn dense_kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Whether the order of `item`, which the constructors of an unkeyed heap give
+/// to `heap_direction`, is the structural one of `value_compare`. Any other
+/// order can run user code.
+fn structural_heap(p: &Program<Function>, f: &Function, item: &IrTy) -> bool {
+    use ir::core::{Callee, Exit, Op};
+    use ir::intrinsic::Intrinsic;
+    let structural = |f: &Function| {
+        let [b] = f.blocks.as_slice() else {
+            return false;
+        };
+        let ([_, a, c], [i], Some(end)) = (
+            b.params.as_slice(),
+            b.instructions.as_slice(),
+            b.terminator.as_ref(),
+        ) else {
+            return false;
+        };
+        a.ty == *item
+            && c.ty == *item
+            && matches!(&i.op, Op::Intrinsic(Intrinsic::ValueCmp, xs)
+                if xs[..] == [a.id, c.id] || xs[..] == [c.id, a.id])
+            && matches!(end.kind, Exit::Return(x) if x == i.result.id)
+    };
+    p.functions.iter().any(|caller| {
+        let code = || caller.blocks.iter().flat_map(|b| &b.instructions);
+        code().any(|i| {
+            let Op::Call {
+                target: Callee::Direct(id),
+                args,
+                ..
+            } = &i.op
+            else {
+                return false;
+            };
+            std::ptr::eq(&p.functions[id.0], f)
+                && code().any(|i| {
+                    i.result.id == args[1]
+                        && matches!(i.op, Op::Closure(id, _) if structural(&p.functions[id.0]))
+                })
+        })
+    })
 }
 
 // Only the ordinary owner-backed Result layout can wrap the packed buffer.

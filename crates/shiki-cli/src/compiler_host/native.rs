@@ -77,6 +77,9 @@ pub(super) fn read_handoff(marker: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `runs`: the host can read a refused program, so `shiki run` executes it.
+/// A package that requires Stage 2 gets no such promise (#1113).
+#[allow(clippy::too_many_arguments)]
 pub fn report(
     frontend: &str,
     requested: &str,
@@ -85,6 +88,7 @@ pub fn report(
     rejection: Option<&Rejection>,
     explain: bool,
     json: bool,
+    runs: bool,
 ) {
     let mut event = json!({
         "schemaVersion":1, "command":"build", "target":"native",
@@ -127,7 +131,7 @@ pub fn report(
     if let Some(d) = rejection {
         message.push_str(&format!(": {}", d.message));
     }
-    if refused && requested == "auto" {
+    if refused && requested == "auto" && runs {
         message.push_str("; `shiki run` can still run this program");
     }
     if json {
@@ -248,10 +252,13 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
             Some(&rejection),
             explain,
             json,
+            *files == ["host"],
         );
         return Ok(status(false));
     }
-    report("stage2", requested, "core", None, None, explain, json);
+    report(
+        "stage2", requested, "core", None, None, explain, json, false,
+    );
     if explain {
         copy_notes(files, json);
     }
@@ -286,24 +293,132 @@ fn copy_notes(files: &[&str], json: bool) {
         return;
     };
     let mut sources = vec![(entry[1].to_owned(), entry[2].to_owned())];
+    // The host can load the modules in another order than the driver.
+    let mut numbers = vec![0];
     let program = shiki_syntax::load_package(
         entry[2],
         |_, path| (0, path.to_owned()),
         |_, path, id| {
-            let file = modules
+            let (number, file) = modules
                 .iter()
-                .find(|f| f[0] == path)
+                .enumerate()
+                .find(|(_, f)| f[0] == path)
                 .filter(|_| id == sources.len())
                 .ok_or_else(|| io::Error::other("missing module in snapshot"))?;
+            numbers.push(number + 1);
             sources.push((file[1].to_owned(), file[2].to_owned()));
             Ok(file[2].to_owned())
         },
     );
+    let pins = Pinned {
+        paths: files.iter().skip(1).step_by(3).copied().collect(),
+        entries: super::pins::take(),
+        numbers,
+    };
     if let Ok(mut program) = program {
         shiki_interpreter::c_import::prepare(&mut program);
         if let Ok(checked) = shiki_interpreter::check(&program) {
-            explain_copies(&checked, &sources, json);
+            return notes(&checked, &sources, pins, json);
         }
+    }
+    pinned_notes(&pins, json);
+}
+
+/// What the native plan recorded, by the numbers of files in the snapshot.
+#[derive(Default)]
+struct Pinned<'a> {
+    entries: Vec<super::pins::Entry>,
+    /// The original paths. Core also has files of the compiler after them.
+    paths: Vec<&'a str>,
+    /// For each file of the host checker, its number in the snapshot.
+    numbers: Vec<usize>,
+}
+
+/// A copy note of either analysis: the update, its text, the machine-readable
+/// reason and the position the reason points at.
+struct Copy<'a> {
+    path: &'a str,
+    span: (usize, usize),
+    at: (usize, usize),
+    message: String,
+    variable: &'a str,
+    update: &'a str,
+    reason: &'a str,
+    related: (&'a str, usize, usize, usize),
+}
+
+fn copy_note(note: &Copy<'_>, json: bool) {
+    let code = "SHK-B005";
+    let message = &note.message;
+    if json {
+        let (file, start, end, line) = note.related;
+        let val = json!({"schemaVersion":1,"code":code,"severity":"note","message":message,
+            "span":{"file":note.path,"startByte":note.span.0,"endByte":note.span.1},"suggestedFixes":[],
+            "copy":{"variable":note.variable,"update":note.update,"reason":note.reason,
+                "related":{"file":file,"startByte":start,"endByte":end,"line":line}}});
+        if !crate::json_capture::push_diagnostic(val.clone()) {
+            eprintln!("{val}");
+        }
+    } else {
+        let (line, column) = note.at;
+        eprintln!("{}:{line}:{column}: note[{code}]: {message}", note.path);
+    }
+}
+
+/// The name of the files which only Core has.
+const PRELUDE: &str = "<prelude>";
+
+/// The copies which only the native plan shows (ADR 0486): an element or a
+/// field whose container is used again. Bundled modules are not reported.
+fn pinned_notes(pins: &Pinned<'_>, json: bool) {
+    let path = |p: &super::pins::Place| pins.paths.get(p.file).copied();
+    let mut seen: Vec<&super::pins::Place> = vec![];
+    for pin in &pins.entries {
+        let update = &pin.update;
+        let own = |path: &&str| update.file == 0 || Path::new(path).is_file();
+        let (Some(file), Some(next)) = (path(update).filter(own), &pin.next) else {
+            continue;
+        };
+        // Generic instances and inlined calls repeat one update.
+        if seen.contains(&update) {
+            continue;
+        }
+        seen.push(update);
+        let place = |p: &super::pins::Place| {
+            if p.file == update.file {
+                format!("line {}", p.line)
+            } else {
+                format!("{}:{}", path(p).unwrap_or(PRELUDE), p.line)
+            }
+        };
+        let message = format!(
+            "{} copies '{}' instead of updating it in place: '{}' ({}) still belongs to '{}', \
+             which is used again at {}",
+            pin.label,
+            pin.variable,
+            pin.source,
+            place(&pin.read),
+            pin.container,
+            place(next)
+        );
+        copy_note(
+            &Copy {
+                path: file,
+                span: (update.start, update.end),
+                at: (update.line, update.column),
+                message,
+                variable: &pin.variable,
+                update: &pin.label,
+                reason: "shared",
+                related: (
+                    path(next).unwrap_or(PRELUDE),
+                    next.start,
+                    next.end,
+                    next.line,
+                ),
+            },
+            json,
+        );
     }
 }
 
@@ -315,11 +430,39 @@ pub fn explain_copies(
     sources: &[(String, String)],
     json: bool,
 ) {
-    let code = "SHK-B005";
+    notes(checked, sources, Pinned::default(), json);
+}
+
+fn notes(
+    checked: &shiki_interpreter::Checked<'_>,
+    sources: &[(String, String)],
+    mut pins: Pinned<'_>,
+    json: bool,
+) {
     let own = |file: usize| file == 0 || Path::new(&sources[file].0).is_file();
     for note in checked.copy_report(&own) {
         let (path, source) = &sources[note.span.file];
         let line = |s: Span| line_column(&sources[s.file].1, s.start).0;
+        // The plan may have taken the shared value out of its container, or
+        // may have moved the later reads of the container up (ADR 0486).
+        let number = |file: usize| pins.numbers.get(file).copied();
+        let update = number(note.span.file);
+        let here = |p: &super::pins::Entry| {
+            Some(p.update.file) == update && p.update.start == note.span.start
+        };
+        if let shiki_interpreter::CopyReason::Shared { at, .. } = &note.reason {
+            let mut same = pins.entries.iter().filter(|p| here(p)).peekable();
+            if same.peek().is_some()
+                && same.all(|p| {
+                    p.next.is_none()
+                        && Some(p.read.file) == number(at.file)
+                        && p.read.line == line(*at)
+                })
+            {
+                continue;
+            }
+        }
+        pins.entries.retain(|p| !here(p));
         // A position in another file than the update's names that file.
         let place = |s: Span| {
             if s.file == note.span.file {
@@ -334,18 +477,25 @@ pub fn explain_copies(
             note.variable,
             note.reason.describe_at(&note.variable, &place)
         );
-        if json {
-            let related = note.reason.related();
-            let val = json!({"schemaVersion":1,"code":code,"severity":"note","message":message,
-                "span":{"file":path,"startByte":note.span.start,"endByte":note.span.end},"suggestedFixes":[],
-                "copy":{"variable":note.variable,"update":note.update,"reason":note.reason.kind(),
-                    "related":{"file":&sources[related.file].0,"startByte":related.start,"endByte":related.end,"line":line(related)}}});
-            if !crate::json_capture::push_diagnostic(val.clone()) {
-                eprintln!("{val}");
-            }
-        } else {
-            let (line, column) = line_column(source, note.span.start);
-            eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
-        }
+        let related = note.reason.related();
+        copy_note(
+            &Copy {
+                path,
+                span: (note.span.start, note.span.end),
+                at: line_column(source, note.span.start),
+                message,
+                variable: &note.variable,
+                update: &note.update,
+                reason: note.reason.kind(),
+                related: (
+                    &sources[related.file].0,
+                    related.start,
+                    related.end,
+                    line(related),
+                ),
+            },
+            json,
+        );
     }
+    pinned_notes(&pins, json);
 }

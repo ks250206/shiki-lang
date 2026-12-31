@@ -923,7 +923,8 @@ fn package_snapshot(
     // and std.wire. Core file IDs must follow the reachable imports of these
     // sources, including the implicit std.octets import.
     // std.plot.export and std.signal also pull in hash and time. Use their
-    // portable facades before checking the whole numeric package.
+    // portable facades before checking the whole numeric package. Core has no
+    // `Linear` primitive: these modules reach it through std.science as well.
     let inputs: HashMap<_, _> = keys
         .iter()
         .zip(sources)
@@ -948,6 +949,10 @@ fn package_snapshot(
                 | "std.wire"
                 | "std.octets"
                 | "std.nn"
+                | "std.numpy"
+                | "std.linalg"
+                | "std.sparse"
+                | "std.pde"
                 | "std.science"
                 | "std.hash"
                 | "std.text"

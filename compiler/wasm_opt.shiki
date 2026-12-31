@@ -248,6 +248,7 @@ fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
           // Core shifts right by 0..63.
           Op.Intrinsic("int.shr", xs) => high.get(xs[0]).unwrap_or(-1),
           Op.CheckedAdd(x, y) => total(high, x, y),
+          Op.CheckedMul(x, y) => product(high, x, y),
           // Neither `|` nor `^` exceeds the sum.
           Op.Intrinsic("int.bit_or", xs) => total(high, xs[0], xs[1]),
           Op.Intrinsic("int.bit_xor", xs) => total(high, xs[0], xs[1]),
@@ -278,6 +279,11 @@ fn limits(f: Function, flow: Flow) -> Map[Int, Int] {
 
 fn total(high: Map[Int, Int], x: Int, y: Int) -> Int {
   match high.get(x) { Some(a) => match high.get(y) { Some(b) => a + b, None => -1 }, None => -1 }
+}
+
+// The largest product, or -1 if it can reach 2^63 or a limit is unknown.
+fn product(high: Map[Int, Int], x: Int, y: Int) -> Int {
+  match high.get(x) { Some(a) => match high.get(y) { Some(b) => if a > 0 && b > Int.MAX / a { -1 } else { a * b }, None => -1 }, None => -1 }
 }
 
 pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
@@ -462,7 +468,18 @@ pub fn facts(f: Function, flow: Flow, sizes: Map[Int, Int]) -> Facts {
           }
           found
         },
+        // i < n or i <= n, where neither n nor the step reaches 2^62. The
+        // engine limits every array to fewer elements.
+        Op.CheckedAdd(x, y) if some(y) && constants.get(y).unwrap_or(0) < 1 << 62 => {
+          let mut found = false
+          for g in holds(below.get(resolve(copies, x)).unwrap_or([])) {
+            let near = match ops.get(g.high) { Some(Op.Length(_)) => true, Some(Op.Literal(Literal.Int(n))) => n < 1 << 62, _ => high.contains_key(g.high), }
+            if g.kind != 2 && near { found = true }
+          }
+          found
+        },
         Op.CheckedAdd(_, _) => false,
+        Op.CheckedMul(x, y) => product(high, x, y) >= 0,
         Op.CheckedSub(x, y) => one(y) && !holds(above.get(resolve(copies, x)).unwrap_or([])).is_empty(),
         Op.Index(a, k) | Op.Update(a, k, _) => {
           let index = resolve(copies, k)
@@ -516,6 +533,11 @@ pub struct Growth {
   pub owned: Set[Int],
   // Loops that take the ownership before the first pass, by their header.
   pub entries: Map[Int, Entry],
+  // `a[i][j] = v` of an array in a web: the update of the row, the update of
+  // `a` right after it, and the reads of a row that can outlive the next one.
+  pub rows: Set[Int],
+  // The webs that record which of their rows nothing else can reach.
+  pub flagged: Set[Int],
 }
 
 // A loop that updates `webs` on every pass, if its first test lets it run.
@@ -577,6 +599,44 @@ pub fn read_values(f: Function) -> Set[Int] {
     }
   }
   used
+}
+
+// The updates of a row that only the next instruction reads, to put the row
+// back where it came from. The emitter writes such a row in place once its web
+// owns it. The items of the row are flat, so no depth can change.
+fn row_updates(f: Function, uses: Map[Int, Int], copies: Map[Int, Int]) -> Set[Int] {
+  let mut rows: Set[Int] = Set.new()
+  for b in f.blocks {
+    let mut from: Map[Int, (Int, Int)] = Map.new()
+    for (at, i) in b.instructions.iter().enumerate() {
+      if let Op.Index(a, k) = i.op { from = from.insert(i.result.id, (resolve(copies, a), k)) }
+      if at == 0 { continue }
+      let inner = b.instructions[at - 1]
+      if let Op.Update(a, k, r) = i.op && let Op.Update(row, _, _) = inner.op {
+        if inner.result.id != r || uses.get(r) != Some(1) || from.get(row) != Some((resolve(copies, a), k)) { continue }
+        if let ir.Ty.Array(item) = inner.result.ty { if core_opt.depth_leaf(item) { rows = rows.insert(r) } }
+      }
+    }
+  }
+  rows
+}
+
+// Whether every use of the row that `b.instructions[at]` reads comes before the
+// next write to a row of the same web, which can be the same row.
+fn lent(b: ir.Block, at: Int, uses: Int, rows: Set[Int], webs: Map[Int, Int]) -> Bool {
+  let row = b.instructions[at].result.id
+  let web = webs.get(verify.operands(b.instructions[at].op)[0])
+  let mut seen = 0
+  for i in b.instructions[at + 1..<b.instructions.len()] {
+    if seen == uses { break }
+    match i.op {
+      Op.Index(x, _) | Op.Length(x) if x == row => { seen += 1 },
+      Op.Update(x, _, _) if x == row && rows.contains(i.result.id) => { seen += 1 },
+      Op.Update(_, _, _) if webs.get(i.result.id) == web => { break },
+      _ => {},
+    }
+  }
+  seen == uses
 }
 
 struct Live { live_in: Array[Array[Bool]], live_out: Array[Array[Bool]], last: Array[Map[Int, Int]] }
@@ -814,7 +874,7 @@ pub fn field_moves(p: ir.Program, f: Function, g: Flow, fields: Set[Int]) -> Set
 }
 
 pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int], sizes: Map[Int, Int], fields: Bool, early: Bool) -> Growth {
-  let none = Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new() }
+  let none = Growth { webs: Map.new(), types: [], owned: Set.new(), entries: Map.new(), rows: Set.new(), flagged: Set.new() }
   let mut tys: Map[Int, ir.Ty] = Map.new()
   let mut grows = false
   for b in f.blocks {
@@ -842,6 +902,8 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
     }
   }
   let copies = settle(incoming, params, Map.new())
+  let uses = core_opt.uses(f)
+  let inner = row_updates(f, uses, copies)
   let mut values: Array[Value] = []
   let mut index: Map[Int, Int] = Map.new()
   let mut sources: Array[Int] = []
@@ -862,6 +924,7 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
         Op.Field(0, _) if fields && i.result.ty == ir.Ty.Array(ir.Ty.Int) => Some(-1),
         Op.Call(Callee.Direct(g), xs, _) if transfer.contains_key(g) => Some(xs[transfer.get(g).unwrap()]),
         Op.Call(Callee.Direct(g), _, _) if reserve.contains(g) => Some(-1),
+        _ if inner.contains(i.result.id) => None,
         _ => growing(i.op),
       }
       if let Some(x) = source {
@@ -980,7 +1043,28 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reser
     for w in e.webs { if owned.1.contains(h * types.len() + w) { shared = shared.push(w) } }
     if !shared.is_empty() { needed = needed.insert(h, Entry { webs: shared, ..e }) }
   }
-  Growth { webs, types, owned: owned.0, entries: needed }
+  let mut rows: Set[Int] = Set.new()
+  let mut flagged: Set[Int] = Set.new()
+  for b in if inner.is_empty() { [] } else { f.blocks } {
+    for i in b.instructions {
+      if let Op.Update(a, _, r) = i.op && inner.contains(r) {
+        if let Some(w) = webs.get(i.result.id) {
+          if webs.get(a) == Some(w) {
+            rows = rows.insert(r).insert(i.result.id)
+            flagged = flagged.insert(w)
+          }
+        }
+      }
+    }
+  }
+  for b in if flagged.is_empty() { [] } else { f.blocks } {
+    for (at, i) in b.instructions.iter().enumerate() {
+      if let Op.Index(a, _) = i.op {
+        if webs.contains_key(a) && flagged.contains(webs.get(a).unwrap()) && !lent(b, at, uses.get(i.result.id).unwrap_or(0), rows, webs) { rows = rows.insert(i.result.id) }
+      }
+    }
+  }
+  Growth { webs, types, owned: owned.0, entries: needed, rows, flagged }
 }
 
 // The first test of a loop decides whether the body runs. If the body then
@@ -1186,6 +1270,194 @@ pub fn literals(f: Function) -> Map[Int, Literal] {
         let small = match l { Literal.Int(n) => n >= -8192 && n < 8192, Literal.F64(_) => false, _ => true }
         if small || uses.get(i.result.id).unwrap_or(0) < 2 { out = out.insert(i.result.id, l) }
       }
+    }
+  }
+  out
+}
+
+// ---- literal matches ----------------------------------------------------------
+
+// A `match` on an Int or a Char lowers to one test per block (#1144). The
+// block of the first test can select among all of them at once.
+pub struct Chain {
+  pub head: Int,
+  pub value: Int,
+  // The first comparison. Only the branch of its block reads it.
+  pub test: Int,
+  pub keys: Array[Int],
+  pub arms: Array[ir.Edge],
+  pub other: ir.Edge,
+  // Literals of the other test blocks that an arm reads too.
+  pub kept: Array[Instruction],
+}
+
+fn literal_test(b: ir.Block, defs: Map[Int, Op], uses: Map[Int, Int]) -> Option[Chain] {
+  if let Exit.Branch(test, yes, no) = b.terminator.unwrap().kind {
+    if uses.get(test) == Some(1) && b.instructions.iter().any(fn(i: Instruction) { i.result.id == test }) {
+      if let Some(Op.Compare("eq", value, y)) = defs.get(test) {
+        let key = match defs.get(y) {
+          Some(Op.Literal(Literal.Int(n))) if n >= -2147483648 && n <= 2147483647 => n,
+          Some(Op.Literal(Literal.Char(c))) => c,
+          _ => return None,
+        }
+        return Some(Chain { head: -1, value, test, keys: [key], arms: [yes], other: no, kept: [] })
+      }
+    }
+  }
+  None
+}
+
+// The chain that starts in block `n`, or -1.
+pub fn chain_at(chains: Array[Chain], n: Int) -> Int {
+  for k in 0..<chains.len() { if chains[k].head == n {
+    return k
+  }
+  }
+  -1
+}
+
+// The chains of `f`. The flow opens the merge blocks of the
+// skipped tests there. A `table` has at most eight entries per key. Short
+// chains stay: their branches cost less than one indirect jump.
+pub fn chains(f: Function, flow: Flow, table: Bool) -> (Flow, Array[Chain]) {
+  let mut out: Array[Chain] = []
+  let mut tests = 0
+  for b in f.blocks {
+    for i in b.instructions { if let Op.Compare("eq", _, _) = i.op { tests += 1 } }
+  }
+  let least = if table { 16 } else { 4 }
+  if tests < least {
+    return (flow, out)
+  }
+  let defs = core_opt.definitions(f)
+  let uses = core_opt.uses(f)
+  let small = literals(f)
+  let mut order = Array.filled(f.blocks.len(), -1)
+  for (n, k) in flow.number.iter().enumerate() { if k >= 0 { order[k] = n } }
+  let mut inner = flow.inner
+  let mut taken: Set[Int] = Set.new()
+  for head in order {
+    if head < 0 || taken.contains(head) { continue }
+    let mut chain = match literal_test(f.blocks[head], defs, uses) { Some(c) => c, None => continue }
+    let mut low = chain.keys[0]
+    let mut high = low
+    let mut skipped: Array[Int] = []
+    let mut merges = inner[head]
+    loop {
+      let n = chain.other.target
+      let b = f.blocks[n]
+      if !chain.other.args.is_empty() || flow.preds[n].len() != 1 || b.unwind != f.blocks[head].unwind { break }
+      let next = match literal_test(b, defs, uses) { Some(c) if c.value == chain.value => c, _ => break }
+      let mut kept = chain.kept
+      let mut pure = true
+      for i in b.instructions {
+        let id = i.result.id
+        if id == next.test { continue }
+        let here = if defs.get(next.test) == Some(Op.Compare("eq", chain.value, id)) { 1 } else { 0 }
+        match i.op {
+          Op.Literal(_) if uses.get(id).unwrap_or(0) == here => {},
+          Op.Literal(_) if small.contains_key(id) => { kept = kept.push(i) },
+          _ => { pure = false },
+        }
+      }
+      if !pure { break }
+      // The first of two equal literals wins.
+      let key = next.keys[0]
+      let fresh = !chain.keys.contains(key)
+      chain = Chain { keys: if fresh { chain.keys.push(key) } else { chain.keys }, arms: if fresh { chain.arms.push(next.arms[0]) } else { chain.arms }, other: next.other, kept, ..chain }
+      low = low.min(key)
+      high = high.max(key)
+      skipped = skipped.push(n)
+      merges = merges.concat(inner[n])
+    }
+    if chain.keys.len() < least || table && high - low >= 8 * chain.keys.len() { continue }
+    for n in skipped {
+      taken = taken.insert(n)
+      inner[n] = []
+    }
+    inner[head] = merges.sort_by_key(fn(n: Int) { -flow.number[n] })
+    out = out.push(Chain { head, ..chain })
+  }
+  (Flow { inner, ..flow }, out)
+}
+
+// ---- strings -------------------------------------------------------------------
+
+// Build the result of nested `+` in one pass over all the parts (#1147). Only
+// the emitters see `text.concat`. With `grows`, a string from another block
+// can be an accumulator, whose buffer takes the parts in place.
+pub fn fuse_text(f: Function, grows: Bool) -> Function {
+  let mut count = 0
+  let mut start: Set[Int] = Set.new()
+  let mut texts: Set[Int] = Set.new()
+  for (n, b) in f.blocks.iter().enumerate() {
+    if n == 0 || !grows {
+      for d in b.params { start = start.insert(d.id) }
+    }
+    for i in b.instructions {
+      match i.op {
+        Op.Concat(_, _) => { count += 1 },
+        Op.Text(_) => { texts = texts.insert(i.result.id) },
+        _ => {},
+      }
+      match i.op { Op.Concat(_, _) if grows => {}, _ => { start = start.insert(i.result.id) }, }
+    }
+  }
+  if count == 0 {
+    return f
+  }
+  let uses = core_opt.uses(f)
+  let mut blocks: Array[ir.Block] = []
+  for b in f.blocks {
+    // The parts of each string that is still private to this block.
+    let mut open: Map[Int, Array[Int]] = Map.new()
+    let mut inside: Set[Int] = Set.new()
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      let mut op = i.op
+      match i.op {
+        Op.Concat(x, y) => {
+          if open.contains_key(x) || start.contains(x) {
+            let mut parts: Array[Int] = []
+            for v in [x, y] {
+              if uses.get(v) == Some(1) && open.contains_key(v) {
+                parts = parts.concat(open.get(v).unwrap())
+                inside = inside.insert(v)
+              } else { parts = parts.push(v) }
+            }
+            if parts.len() > 2 || parts.iter().any(fn(v: Int) { texts.contains(v) }) { op = Op.Intrinsic("text.concat", parts) }
+            open = open.insert(i.result.id, parts)
+          }
+        },
+        // The parts are pure, so a string can wait for them.
+        Op.Text(_) | Op.Literal(_) | Op.Field(_, _) | Op.ByteLength(_) | Op.Intrinsic("value.text", _) => {},
+        _ => { open = Map.new() },
+      }
+      instructions = instructions.push(Instruction { op, ..i })
+    }
+    blocks = blocks.push(ir.Block { instructions: instructions.iter().filter(fn(i: Instruction) { !inside.contains(i.result.id) }).collect(), ..b })
+  }
+  Function { blocks, ..f }
+}
+
+// Literals that only `text.concat` reads. It writes their bytes itself.
+pub fn part_texts(f: Function) -> Map[Int, String] {
+  let mut parts: Map[Int, Int] = Map.new()
+  for b in f.blocks {
+    for i in b.instructions {
+      if let Op.Intrinsic("text.concat", xs) = i.op {
+        for x in xs { parts = parts.insert(x, parts.get(x).unwrap_or(0) + 1) }
+      }
+    }
+  }
+  let mut out: Map[Int, String] = Map.new()
+  if parts.is_empty() {
+    return out
+  }
+  let uses = core_opt.uses(f)
+  for b in f.blocks {
+    for i in b.instructions {
+      if let Op.Text(s) = i.op { if parts.contains_key(i.result.id) && parts.get(i.result.id) == uses.get(i.result.id) { out = out.insert(i.result.id, s) } }
     }
   }
   out

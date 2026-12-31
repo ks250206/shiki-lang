@@ -90,7 +90,7 @@ fn columns(values: &[f64], rows: usize) -> Vec<f64> {
 
 // Normalize before squaring. A column of 1e-200 values still has nonzero norm.
 fn norm(x: &[f64]) -> f64 {
-    let scale = x.iter().fold(0.0_f64, |max, t| max.max(t.abs()));
+    let scale = peak(x);
     if scale == 0. {
         return 0.;
     }
@@ -123,6 +123,25 @@ fn epsilon(dtype: Dtype) -> f64 {
     }
 }
 
+fn peak(x: &[f64]) -> f64 {
+    x.iter().fold(0.0_f64, |max, t| max.max(t.abs()))
+}
+
+// An exact factor that moves a column away from the exponent limits. In
+// particular, rounding a subnormal norm to a single bit can make two
+// identical columns appear independent. `high` is the factor for a column
+// near the overflow threshold.
+fn guard(x: &[f64], high: f64) -> f64 {
+    let peak = peak(x);
+    if peak < 2.0_f64.powi(-768) {
+        2.0_f64.powi(512)
+    } else if peak > 2.0_f64.powi(768) {
+        high
+    } else {
+        1.
+    }
+}
+
 pub(super) fn solve(
     dtype: Dtype,
     m: usize,
@@ -133,49 +152,37 @@ pub(super) fn solve(
     if a.iter().chain(b).any(|x| !x.is_finite()) {
         return Err(NONFINITE);
     }
-    let eps = epsilon(dtype);
+    let tol = epsilon(dtype) * m as f64;
     let mut r = columns(a, m);
-    let mut rhs = columns(b, m);
-    // Move extreme systems away from the exponent limits before forming
-    // reflectors. In particular, rounding a subnormal norm to a single bit
-    // can make two identical columns appear independent.
-    let max = a.iter().fold(0.0_f64, |max, x| max.max(x.abs()));
-    if max == 0. {
-        return Err("rank-deficient linear system");
-    }
-    let headroom = 2.0_f64.powi(256);
-    let limit = 2.0_f64.powi(768);
-    if max < 1. / limit || max > limit {
-        let scale = if max < 1. { headroom } else { 1. / headroom };
-        for value in r.iter_mut().chain(&mut rhs) {
-            *value *= scale;
-            if !value.is_finite() {
-                return Err(NONFINITE);
-            }
-        }
-    }
     let mut cols: Vec<_> = r.chunks_exact_mut(m).collect();
+    // The unit of an unknown scales its column. Pivot on the fraction of each
+    // column that is independent of those already chosen, so neither the
+    // order nor the rank depends on units (ADR 0486).
+    let mut scales = Vec::with_capacity(n);
+    let mut full = Vec::with_capacity(n);
+    for col in &mut cols {
+        let scale = guard(col, 2.0_f64.powi(-512));
+        for value in col.iter_mut() {
+            *value *= scale;
+        }
+        scales.push(scale);
+        full.push(norm(col));
+    }
     let mut order: Vec<_> = (0..n).collect();
-    let mut largest = 0.;
+    let mut coefficients = Vec::with_capacity(n);
     for k in 0..n {
         // Recompute trailing norms instead of downdating squared norms,
         // which loses precision precisely for nearly dependent columns.
-        let mut best = k;
-        let mut size = 0.;
+        let (mut best, mut size, mut share) = (k, 0., 0.);
         for (j, col) in cols.iter().enumerate().skip(k) {
             let length = norm(&col[k..]);
-            if !length.is_finite() {
-                return Err(NONFINITE);
-            }
-            if length > size {
-                best = j;
-                size = length;
+            // A zero column gives NaN, which is never larger.
+            let part = length / full[order[j]];
+            if part > share {
+                (best, size, share) = (j, length, part);
             }
         }
-        if k == 0 {
-            largest = size;
-        }
-        if size == 0. || size / largest <= eps * m as f64 {
+        if share <= tol {
             return Err("rank-deficient linear system");
         }
         cols.swap(k, best);
@@ -192,25 +199,38 @@ pub(super) fn solve(
         for col in rest {
             reflect(&x[1..], c, &mut col[k..]);
         }
-        for col in rhs.chunks_exact_mut(m) {
-            reflect(&x[1..], c, &mut col[k..]);
-        }
+        coefficients.push(c);
     }
 
-    // Solve R z = (Qᵀ b)[0..n] and undo the column permutation.
+    // Solve R z = (Qᵀ b)[0..n], then undo the scales and the permutation.
     let width = b.len() / m;
     let mut out = vec![0.; n * width];
-    for (j, col) in rhs.chunks_exact(m).enumerate() {
-        for i in (0..n).rev() {
-            let mut y = col[i];
-            for t in i + 1..n {
-                y -= cols[t][i] * out[order[t] * width + j];
+    for (j, source) in columns(b, m).chunks_exact(m).enumerate() {
+        // Scaling down can erase a tiny entry which alone determines an
+        // unknown. Do it only after an overflow.
+        let mut shift = guard(source, 1.);
+        loop {
+            let mut y: Vec<_> = source.iter().map(|v| v * shift).collect();
+            for (k, &c) in coefficients.iter().enumerate() {
+                reflect(&cols[k][k + 1..], c, &mut y[k..]);
             }
-            let value = y / cols[i][i];
-            if !crate::science::round(dtype, value).is_finite() {
+            let mut finite = true;
+            for i in (0..n).rev() {
+                for t in i + 1..n {
+                    y[i] -= cols[t][i] * y[t];
+                }
+                y[i] /= cols[i][i];
+                let value = y[i] * (scales[order[i]] / shift);
+                finite &= crate::science::round(dtype, value).is_finite();
+                out[order[i] * width + j] = value;
+            }
+            if finite {
+                break;
+            }
+            if shift != 1. {
                 return Err(NONFINITE);
             }
-            out[order[i] * width + j] = value;
+            shift = 2.0_f64.powi(-128);
         }
     }
     Ok(out)
@@ -256,12 +276,12 @@ pub(super) fn factor(
     }
     // The homogeneous factorizations run on entries of magnitude <= 1,
     // retaining a single common scale to restore on the appropriate factor.
-    let max = values.iter().fold(0_f64, |x, y| x.max(y.abs()));
+    let max = peak(values);
     let scale = if max == 0. { 1. } else { max };
     let mut a: Vec<_> = values.iter().map(|v| v / scale).collect();
     let tol = epsilon(dt) * n as f64;
     let result = match op {
-        "lu" => eliminate(a, n, scale, tol)?,
+        "lu" => eliminate(values, n, scale, tol)?,
         "cholesky" | "eigh" => {
             for i in 0..n {
                 for j in 0..i {
@@ -419,7 +439,23 @@ fn determinant(values: &[f64], n: usize) -> f64 {
 
 // Partial row pivoting gives P A = L U. Keep L below U in the same
 // storage so subsequent swaps also permute the multipliers already found.
-fn eliminate(mut a: Vec<f64>, n: usize, scale: f64, tol: f64) -> Result<Factors, &'static str> {
+// Compare each pivot with the largest entry of its original column, which
+// has the same unit (ADR 0486). A column that would underflow at the common
+// scale gets its own.
+fn eliminate(values: &[f64], n: usize, scale: f64, tol: f64) -> Result<Factors, &'static str> {
+    let mut a = values.to_vec();
+    let mut scales = vec![scale; n];
+    let mut limits = vec![tol; n];
+    for j in 0..n {
+        let max = (0..n).fold(0.0_f64, |max, i| max.max(values[i * n + j].abs()));
+        if max != 0. && max / scale < 2.0_f64.powi(-512) {
+            scales[j] = max;
+        }
+        limits[j] = tol * (max / scales[j]);
+        for i in 0..n {
+            a[i * n + j] /= scales[j];
+        }
+    }
     let mut order: Vec<_> = (0..n).collect();
     for k in 0..n {
         let mut pivot = k;
@@ -432,7 +468,7 @@ fn eliminate(mut a: Vec<f64>, n: usize, scale: f64, tol: f64) -> Result<Factors,
         if !size.is_finite() {
             return Err(NONFINITE);
         }
-        if size <= tol {
+        if size <= limits[k] {
             return Err("rank-deficient matrix");
         }
         if pivot != k {
@@ -457,7 +493,7 @@ fn eliminate(mut a: Vec<f64>, n: usize, scale: f64, tol: f64) -> Result<Factors,
                 l[i * n + j] = a[i * n + j];
                 a[i * n + j] = 0.;
             } else {
-                a[i * n + j] *= scale;
+                a[i * n + j] *= scales[j];
             }
         }
     }

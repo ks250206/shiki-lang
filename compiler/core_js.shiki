@@ -20,6 +20,7 @@ import shapes as core_shapes
 import infer
 import lower
 import mono
+import origins
 import check
 import refine
 import resolve
@@ -40,6 +41,10 @@ const HANDLERS: String = "function $handle(ctx, op, span, body, handler) {\n  if
 // Effect groups (ADR 0398): one frame holds the clauses of the operations
 // `first..first + clauses.length`, and a running clause hides all of them.
 const GROUPS: String = "function $handleGroup(ctx, first, span, body, ...clauses) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op: first, active: true, clauses, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $performGroup(ctx, first, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === first && cur.active) {\n      const index = op - first;\n      if (!(index >= 0 && index < cur.clauses.length)) break;\n      const clause = cur.clauses[index];\n      if (ctx.depth >= CALL_LIMIT && !clause.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return clause(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}"
+
+// Which of the operations `op` and `op + 1` the innermost active handler has:
+// 1, 2, or 0 without one (`shapes.CONSOLE_ROUTES`). `$shown` is `console.text`.
+const ROUTE: String = "function $route(ctx, op) {\n  for (let cur = (ctx.task ?? ctx).$handlers ?? null; cur !== null; cur = cur.next)\n    if (cur.active && (cur.op === op || cur.op === op + 1)) return BigInt(cur.op - op + 1);\n  return 0n;\n}\nfunction $shown(value, shape, route) {\n  if (route !== 2n) return display(value, shape);\n  let text = \"\";\n  const out = { push(...parts) {\n    text += parts.join(\"\");\n    if (text.length > 65536) throw out;\n  } };\n  try { showValue(out, value, shape); } catch (e) { if (e !== out) throw e; }\n  return text;\n}"
 
 fn has_user_effects(p: ir.Program) -> Bool {
   p.functions.iter().any(fn(f: ir.Function) {
@@ -68,6 +73,34 @@ pub struct Module {
   pub exports: Array[String],
   pub main: Option[String],
   async_main: Bool,
+  views: Option[Views],
+  // The path and the type of each record and enum that has a view.
+  bound: Array[(String, types.Ty)],
+}
+
+// What a package that only Stage 2 compiles (ADR 0389) adds. No other backend
+// can take it over, so this one binds its records and enums and generates its
+// codecs.
+pub struct Final {
+  // The declarations before the codecs, which can make more of them public.
+  pub written: resolve.Globals,
+  // `skipped` of these declarations, at the places in the written files.
+  pub left: Array[resolve.Problem],
+  pub entries: Map[String, String],
+  // The way from the text with the generated codecs to the written files.
+  pub origins: origins.Origins,
+}
+
+// The declarations that the views of records and enums need.
+struct Views {
+  g: resolve.Globals,
+  written: resolve.Globals,
+  ids: Map[String, Int],
+  adts: Array[ir.Adt],
+}
+
+fn blank() -> Module {
+  Module { code: "", positions: [], exports: [], main: None, async_main: false, views: None, bound: [] }
 }
 
 fn line(m: Module, span: ir.Span, text: String) -> Module {
@@ -183,7 +216,7 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
           ir.Op.Intrinsic(name, _) if FLOAT_ARITHMETIC.contains(name) || ["f64.round", "f64.sqrt", "f64.is_nan", "f64.neg"].contains(name) => false,
           ir.Op.Intrinsic(name, _) if scalars && (float_helper(name) != "" || ["f64.is_infinite", "int.to_f64", "char.is_whitespace", "str.upper", "str.lower", "f64.parse", "f64.parses"].contains(name)) => false,
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
-          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
+          ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "enum.ordinal", "value.text", "console.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
           ir.Op.Intrinsic("char.is_xid_continue", _) => false,
           ir.Op.Intrinsic(_, _) => true,
@@ -198,12 +231,14 @@ pub fn check_portable_subset(p: ir.Program, scalars: Bool) -> Result[Unit, Unsup
   Ok(())
 }
 
-// The packet handler of the runtime has only the `unicode` provider. Refuse a
-// call to any other, so `--pipeline auto` takes the backend that has them all.
+// The runtime has only the `unicode` provider and the linear algebra of
+// `science`. Refuse a call to any other, so `--pipeline auto` takes the
+// backend that has them all.
 // The domain is still an argument of `std.wire` before the optimizer inlines.
 fn foreign_provider(p: ir.Program) -> Option[Unsupported] {
   for f in p.functions {
-    if display_name(f.signature.item.name).starts_with("std.wire.") { continue }
+    let from = display_name(f.signature.item.name)
+    if from.starts_with("std.wire.") || from.starts_with("std.science.") { continue }
     for b in f.blocks {
       for i in b.instructions {
         let (callee, domain) = match i.op {
@@ -211,6 +246,9 @@ fn foreign_provider(p: ir.Program) -> Option[Unsupported] {
           _ => continue,
         }
         let name = display_name(p.functions[callee].signature.item.name)
+        if name.starts_with("std.science.") && !name.starts_with("std.science.linear_") {
+          return Some(unsupported(i.result.span, "provider call"))
+        }
         if !["std.wire.call", "std.wire.call_bytes", "std.wire.text"].contains(name) { continue }
         let mut shown = ""
         for x in f.blocks {
@@ -243,6 +281,9 @@ struct Emitter {
   raw: Bool,
   cooperative: Set[Int],
   cell_moves: Set[Int],
+  chains: Array[wasm_opt.Chain],
+  // Literals that are written into the one string that reads them.
+  texts: Map[Int, String],
 }
 
 pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
@@ -405,14 +446,16 @@ fn column_ops(p: ir.Program, f: ir.Function, ts: Map[Int, ir.Ty]) -> Set[Int] {
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool], transfers: Map[Int, Int]) -> Emitter {
   let ts = value_types(f)
   let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
-  let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let plain = Emitter { slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), chains: [], texts: if !webgpu && tuning.scalars { wasm_opt.part_texts(f) } else { Map.new() }, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
   let g = wasm_opt.flow(f)
   let loops = g.header.contains(true)
   // Bound both emitter recursion and the nesting seen by the JS parser.
-  let structured = if tuning.structured && g.reducible && f.blocks.len() <= 128 { Some(g) } else { None }
+  let nested = tuning.structured && g.reducible && f.blocks.len() <= 128
+  let (h, chains) = if nested && tuning.scalars { wasm_opt.chains(f, g, false) } else { (g, []) }
+  let structured = if nested { Some(h) } else { None }
   let mut webs: Map[Int, Int] = Map.new()
   if tuning.growth && loops {
     let growth = wasm_opt.growth_with_calls(f, g, transfers, Set.new(), Map.new(), false, false)
@@ -441,7 +484,7 @@ fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning,
       }
     }
   }
-  Emitter { structured, webs, used, wide, scalars, ..plain }
+  Emitter { structured, chains, webs, used, wide, scalars, ..plain }
 }
 
 fn adt(e: Emitter, t: ir.Ty) -> ir.Adt {
@@ -469,29 +512,67 @@ fn type_of(e: Emitter, id: Int) -> ir.Ty {
   e.types.get(id).unwrap_or(ir.Ty.Unit)
 }
 
-// Evaluate the entire right-hand side before assigning the first parameter.
-fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, args: String) -> Module {
+// Assign the parameters of a block at once (#1143). A target that another
+// move still reads waits for it. Only a cycle has to save one register. The
+// first parameters take the fields of the enum in the register `payload`, or
+// the arguments of the function in `args`.
+fn copy(e: Emitter, m: Module, s: ir.Span, n: Int, payload: String, args: Array[String]) -> Module {
   let params = e.f.blocks[n].params
-  if params.is_empty() {
+  let skip = params.len() - args.len()
+  let part = if payload == "args" { "[" } else { ".fields[" }
+  let mut to: Array[String] = []
+  let mut from: Array[String] = []
+  // The text around the source.
+  let mut open: Array[String] = []
+  let mut close: Array[String] = []
+  for (k, d) in params.iter().enumerate() {
+    let target = reg(e, d.id)
+    let source = if k < skip { payload } else { args[k - skip] }
+    if k >= skip && source == target { continue }
+    // As in an ordinary field read, a small Int becomes a Number.
+    let number = k < skip && e.scalars && d.ty == ir.Ty.Int
+    to = to.push(target)
+    from = from.push(source)
+    open = open.push(if number { "norm(" } else { "" })
+    close = close.push(if k >= skip { "" } else { part + ir.index_text(k) + if number { "])" } else { "]" } })
+  }
+  let mut code = ""
+  let mut saved = false
+  // An assigned target is "".
+  for _ in 0..<to.len() {
+    let mut at = -1
+    let mut held = -1
+    for k in 0..<to.len() {
+      if at >= 0 || to[k] == "" { continue }
+      if held < 0 { held = k }
+      at = k
+      for j in 0..<to.len() { if j != k && to[j] != "" && from[j] == to[k] { at = -1 } }
+    }
+    if at < 0 {
+      at = held
+      code += "$t=" + to[at] + ";"
+      saved = true
+      for j in 0..<to.len() { if from[j] == to[at] { from[j] = "$t" } }
+    }
+    code += to[at] + "=" + open[at] + from[at] + close[at] + ";"
+    to[at] = ""
+  }
+  if code == "" {
     return m
   }
-  let mut lhs: Array[String] = []
-  for d in params {
-    lhs = lhs.push(reg(e, d.id))
-  }
-  line(m, s, "[" + lhs.join(",") + "]=[" + args + "];")
+  line(m, s, if saved { "{let $t;" + code + "}" } else { code })
 }
 
 // Crossing a web boundary shares the buffer on both sides. Invalidate
 // after the parallel move, including duplicate arguments and switch payloads.
 // Nothing reads the buffer of an unused parameter, so it shares nothing:
 // `a[i] = if c { x } else { y }` passes the old `a` to such a parameter.
-fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, prefix: String) -> Result[Module, Unsupported] {
+fn edge(e: Emitter, m: Module, s: ir.Span, from: Int, to: ir.Edge, payload: String) -> Result[Module, Unsupported] {
   let params = e.f.blocks[to.target].params
   let skip = params.len() - to.args.len()
   let mut args: Array[String] = []
   for x in to.args { args = args.push(reg(e, x)) }
-  let mut copied = copy(e, m, s, to.target, prefix + args.join(","))
+  let mut copied = copy(e, m, s, to.target, payload, args)
   for (k, d) in params.iter().enumerate() {
     let src = if k < skip { None } else { e.webs.get(to.args[k - skip]) }
     let dst = e.webs.get(d.id)
@@ -654,27 +735,12 @@ fn operation(p: ir.Program, id: Int) -> String {
   ir.index_text(id - first + 3)
 }
 
-// Bootstrap Core has no Int.to_u64 conversion for F64.from_bits. The
-// significand fits exactly in 53 bits. Scaling by powers of two stays
-// exact down to the final subnormal. Display supplies round-trip digits.
+// Display supplies round-trip digits.
 fn float_literal(bits: Int) -> String {
-  let sign = if bits < 0 { "-" } else { "" }
-  let n = if bits < 0 { bits - Int.MIN } else { bits }
-  let base = 4503599627370496
-  let exp = n / base
-  let frac = n % base
-  if exp == 2047 {
-    return if frac == 0 { sign + "Infinity" } else { "NaN" }
+  match core_opt.float(bits) {
+    Some(x) => x.to_string(),
+    None => if bits == 9218868437227405312 { "Infinity" } else if bits == -4503599627370496 { "-Infinity" } else { "NaN" },
   }
-  let mut x = (if exp == 0 { frac } else { frac + base }).to_f64()
-  let mut k = if exp == 0 { -1074 } else { exp - 1075 }
-  let mut scale = if k < 0 { 0.5 } else { 2.0 }
-  while k != 0 {
-    if k % 2 != 0 { x *= scale }
-    k = k / 2
-    scale *= scale
-  }
-  sign + x.to_string()
 }
 
 // Keep the shared fdlibm routines (ADR 0135) and the runtime's signed
@@ -754,6 +820,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       "typeof " + x + "==='number'&&(" + x + "|0)===" + x + "&&typeof " + y + "==='number'&&" + check + "?(" + x + op + y + "):(" + v(e, a) + op + v(e, b) + ")"
     },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
+    ir.Op.Intrinsic("console.text", xs) => "$shown(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + "," + v(e, xs[1]) + ")",
+    ir.Op.Intrinsic("text.concat", xs) => xs.iter().map(fn(x: Int) { match e.texts.get(x) { Some(text) => quote(text), None => reg(e, x) } }).collect().join("+"),
+    ir.Op.Intrinsic("value.text", xs) if e.scalars && type_of(e, xs[0]) == ir.Ty.Int => "String(" + reg(e, xs[0]) + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("char.is_xid_start", xs) => "xid(" + v(e, xs[0]) + ".codePointAt(0),1)",
@@ -864,6 +933,9 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if op.item.name == "$dbg" {
         let shape = if args.len() > 1 { "," + debug_shape(type_of(e, args[1])) } else { "" }
         return Ok("debugTrace(" + list(e, args) + shape + ")")
+      }
+      if ir.routed(e.p, id) {
+        return Ok("$route(ctx," + operation(e.p, id - 2) + ")")
       }
       if op.signature.is_some() {
         let rest = if args.is_empty() { "" } else { "," + list(e, args) }
@@ -1021,7 +1093,11 @@ fn tree(e: Emitter, start: Module, n: Int, g: wasm_opt.Flow) -> Result[Module, U
 fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
   let b = e.f.blocks[n]
   let mut m = start
+  // A back edge of a cooperative frame counts from its own block.
+  let chain = if e.cooperative.is_empty() { wasm_opt.chain_at(e.chains, n) } else { -1 }
+  let test = if chain < 0 { -1 } else { e.chains[chain].test }
   for i in b.instructions {
+    if i.result.id == test || e.texts.contains_key(i.result.id) { continue }
     let span = i.result.span
     match i.op {
       ir.Op.Call(target, _, _) => {
@@ -1068,6 +1144,17 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
     ir.Exit.Jump(to) => {
       m = edge(e, m, ts, n, to, "")?
     },
+    ir.Exit.Branch(_, _, _) if chain >= 0 => {
+      let c = e.chains[chain]
+      for i in c.kept { m = line(m, i.result.span, reg(e, i.result.id) + "=" + expr(e, i)? + ";") }
+      let x = reg(e, c.value)
+      m = line(m, ts, "switch (" + (if type_of(e, c.value) == ir.Ty.Int { "Number(" + x + ")" } else { x + ".codePointAt(0)" }) + ") {")
+      for (k, arm) in c.arms.iter().enumerate() {
+        m = edge(e, line(m, ts, "case " + c.keys[k].to_string() + ": {"), ts, n, arm, "")?
+        m = line(m, ts, "}")
+      }
+      m = edge(e, line(m, ts, "}"), ts, n, c.other, "")?
+    },
     ir.Exit.Branch(condition, yes, no) => {
       m = line(m, ts, "if (" + v(e, condition) + ") {")
       m = edge(e, m, ts, n, yes, "")?
@@ -1075,11 +1162,16 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
       m = edge(e, m, ts, n, no, "")?
     },
     ir.Exit.Switch(value, cases, default) => {
+      // Every arm leaves the frame, a labelled block or the dispatch loop.
+      let table = cases.len() >= 3
+      if table { m = line(m, ts, "switch (" + reg(e, value) + ".tag) {") }
       for c in cases {
-        m = line(m, ts, "if (" + v(e, value) + ".tag===" + tag(e, type_of(e, value), c.variant) + ") {")
-        m = edge(e, m, ts, n, c.edge, "..." + v(e, value) + ".fields,")?
+        let name = tag(e, type_of(e, value), c.variant)
+        m = line(m, ts, if table { "case " + name + ": {" } else { "if (" + reg(e, value) + ".tag===" + name + ") {" })
+        m = edge(e, m, ts, n, c.edge, reg(e, value))?
         m = line(m, ts, "}")
       }
+      if table { m = line(m, ts, "}") }
       match default {
         Some(d) => {
           m = edge(e, m, ts, n, d, "")?
@@ -1142,7 +1234,7 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
     let arg = if e.scalars { v(e, e.f.blocks[0].params[0].id) } else { "args[0]" }
     m = line(m, s, "benchSink.set(benchSink, " + arg + ");")
   }
-  if !e.scalars { m = copy(e, m, s, 0, "...args") }
+  if !e.scalars { m = copy(e, m, s, 0, "args", []) }
   if e.scalars {
     for d in e.f.blocks[0].params {
       if d.ty == ir.Ty.Int { m = line(m, s, reg(e, d.id) + "=norm(" + reg(e, d.id) + ");") }
@@ -1209,44 +1301,203 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
 // ---- exports (`bindings.rs`) -------------------------------------------------
 
 // The validator descriptor of a public binding: the JSON shape only, as the
-// generated module needs no TypeScript view.
-fn shape(t: types.Ty) -> Option[String] {
-  match t {
-    types.Ty.TyUnit => Some("\"Unit\""),
-    types.Ty.TyString => Some("\"String\""),
-    types.Ty.TyChar => Some("\"Char\""),
-    types.Ty.TyBool => Some("\"Bool\""),
-    types.Ty.TyF64 => Some("\"F64\""),
-    types.Ty.TyInt => Some("-64"),
-    types.Ty.TyIter(x) => shape(x).map(fn(s: String) { "[\"iterator\"," + s + "]" }),
-    types.Ty.TyArray(x) => shape(x).map(fn(s: String) { "[\"array\"," + s + "]" }),
-    types.Ty.TyOption(x) => shape(x).map(fn(s: String) { "[\"option\"," + s + "]" }),
-    types.Ty.TyResult(a, b) => match (shape(a), shape(b)) {
-      (Some(x), Some(y)) => Some("[\"result\"," + x + "," + y + "]"),
-      _ => None,
+// generated module needs no TypeScript view. Only a package that Stage 2 alone
+// compiles binds more than the built-in types here. `bindings.rs` does so for
+// every other one. A Map or a Set is a record of the Shiki prelude here, which
+// the runtime cannot build, so neither has a view.
+fn shape(start: Module, t: types.Ty, span: ir.Span) -> Result[(Module, String), Unsupported] {
+  let known = match t {
+    types.Ty.TyUnit => "\"Unit\"",
+    types.Ty.TyString => "\"String\"",
+    types.Ty.TyChar => "\"Char\"",
+    types.Ty.TyBool => "\"Bool\"",
+    types.Ty.TyF64 => "\"F64\"",
+    types.Ty.TyInt => "-64",
+    types.Ty.TyNarrow("F32") if start.views.is_some() => "\"F32\"",
+    // The runtime takes the bits of a width, negative for a signed one.
+    types.Ty.TyFixed(w) if start.views.is_some() => match layout.limits(w) {
+      Some((low, _, bits)) => (if low < 0 { -bits } else { bits }).to_string(),
+      None => "",
     },
-    types.Ty.TyNamed(n, parts) => {
-      if n != types.TUPLE {
-        return None
-      }
-      let mut out: Array[String] = []
-      for p in parts {
-        out = out.push(shape(p)?)
-      }
-      Some("[\"tuple\",[" + out.join(",") + "]]")
-    },
-    types.Ty.TyFn(parts, result, row) => {
-      if !row.labels.is_empty() || row.tail.is_some() {
-        return None
-      }
-      let mut out: Array[String] = []
-      for p in parts {
-        out = out.push(shape(p)?)
-      }
-      Some("[\"function\",[" + out.join(",") + "]," + shape(result)? + "]")
-    },
-    _ => None,
+    _ => "",
   }
+  if known != "" {
+    return Ok((start, known))
+  }
+  match t {
+    types.Ty.TyIter(x) => wrapped(start, "iterator", [x], span),
+    types.Ty.TyArray(x) => wrapped(start, "array", [x], span),
+    types.Ty.TyOption(x) => wrapped(start, "option", [x], span),
+    types.Ty.TyResult(a, b) => wrapped(start, "result", [a, b], span),
+    types.Ty.TyNamed(types.TUPLE, parts) => {
+      let (m, items) = shapes(start, parts, span)?
+      Ok((m, "[\"tuple\",[" + items + "]]"))
+    },
+    types.Ty.TyNamed(q, args) => named(start, t, q, args, span),
+    types.Ty.TyFn(parts, result, row) if row.labels.is_empty() && row.tail.is_none() => {
+      let (m, items) = shapes(start, parts, span)?
+      let (m, end) = shape(m, result, span)?
+      Ok((m, "[\"function\",[" + items + "]," + end + "]"))
+    },
+    _ => Err(unsupported(span, "public binding for " + types.show(t))),
+  }
+}
+
+fn shapes(start: Module, parts: Array[types.Ty], span: ir.Span) -> Result[(Module, String), Unsupported] {
+  let mut m = start
+  let mut out: Array[String] = []
+  for t in parts {
+    let (next, text) = shape(m, t, span)?
+    m = next
+    out = out.push(text)
+  }
+  Ok((m, out.join(",")))
+}
+
+fn wrapped(start: Module, kind: String, parts: Array[types.Ty], span: ir.Span) -> Result[(Module, String), Unsupported] {
+  let (m, items) = shapes(start, parts, span)?
+  Ok((m, "[\"" + kind + "\"," + items + "]"))
+}
+
+// A record or an enum, whose schema the runtime finds by its path. Types of
+// the same name from two modules have different paths (#1175).
+fn named(start: Module, t: types.Ty, q: String, args: Array[types.Ty], span: ir.Span) -> Result[(Module, String), Unsupported] {
+  let missing = unsupported(span, "public binding for " + types.show(t))
+  let views = start.views.ok_or(missing)?
+  let a = views.adts.get(views.ids.get(q).ok_or(missing)?).ok_or(missing)?
+  let path = a.item.name
+  let reference = "[\"named\"," + quote(path) + "]"
+  for (name, other) in start.bound {
+    if name != path { continue }
+    if other == t {
+      return Ok((start, reference))
+    }
+    return Err(unsupported(span, "ambiguous binding name " + layout_name(path) + ": " + types.show(other) + " and " + types.show(t) + " are instances of one type"))
+  }
+  // Register the type before its parts, as a recursive one refers to itself.
+  let mut m = Module { bound: start.bound.push((path, t)), ..start }
+  let mut schema: Array[String] = []
+  if let Some(r) = views.g.records.get(q) {
+    if r.source.affine || r.generics.len() != args.len() {
+      return Err(missing)
+    }
+    let written = record(views.written, q).unwrap_or(r)
+    for f in written.fields {
+      if f.visibility != ast.Visibility.Public && f.name != "@inner" {
+        return Err(unsupported(span, "boundary record " + layout_name(path) + " has private fields"))
+      }
+    }
+    let fields = match a.shape { ir.Shape.Record(fs) => fs, _ => return Err(missing) }
+    for (i, f) in r.fields.iter().enumerate() {
+      let (next, text) = shape(m, types.substitute(f.ty, r.generics, args), span)?
+      m = next
+      schema = schema.push("[" + quote(if f.name == "@inner" { "value" } else { f.name }) + "," + quote(fields[i].item.name) + "," + text + "]")
+    }
+    m = line(m, span, "bindingTypes.set(" + quote(path) + ", { fields: [" + schema.join(",") + "] });")
+    return Ok((m, reference))
+  }
+  let e = views.g.enums.get(q).ok_or(missing)?
+  if e.source.affine || e.generics.len() != args.len() {
+    return Err(missing)
+  }
+  if e.tags.is_empty() {
+    return Err(unsupported(span, "empty boundary enum"))
+  }
+  let cases = match a.shape { ir.Shape.Enum(vs) => vs, _ => return Err(missing) }
+  for (i, name) in e.tags.iter().enumerate() {
+    let mut payload: Array[types.Ty] = []
+    for x in views.g.variants.get(q + "." + name).unwrap().fields { payload = payload.push(types.substitute(x, e.generics, args)) }
+    let mut names = ""
+    if cases[i].named_fields {
+      // Core holds the fields of the private record in the variant itself
+      // (ADR 0120), so the record has no binding of its own.
+      let (part, given) = match payload[0] { types.Ty.TyNamed(x, y) => (views.g.records.get(x).ok_or(missing)?, y), _ => return Err(missing) }
+      payload = []
+      for (k, f) in part.fields.iter().enumerate() {
+        payload = payload.push(types.substitute(f.ty, part.generics, given))
+        names = names + (if k == 0 { "" } else { "," }) + quote(cases[i].fields[k].item.name)
+      }
+      names = ",[" + names + "]"
+    }
+    let (next, items) = shapes(m, payload, span)?
+    m = next
+    schema = schema.push("[" + quote(name.split("@").last().unwrap()) + "," + quote(cases[i].item.name) + ",[" + items + "]" + names + "]")
+  }
+  Ok((line(m, span, "bindingTypes.set(" + quote(path) + ", { cases: [" + schema.join(",") + "] });"), reference))
+}
+
+fn authored(last: Option[Final], at: ir.Span) -> ir.Span {
+  match last { Some(x) => origins.span(x.origins, at), None => at }
+}
+
+fn written_problem(last: Option[Final], d: resolve.Problem) -> resolve.Problem {
+  match last { Some(x) => origins.problem(x.origins, d), None => d }
+}
+
+fn layout_name(path: String) -> String { path.split("::").last().unwrap() }
+
+// The name of a declaration of the entry module, with or without imports.
+fn plain_name(name: String) -> String { name.strip_prefix("@::").unwrap_or(name) }
+
+// The record `q`. A codec adds imports to a single file, which gives the
+// declarations of the entry module their prefix.
+fn record(g: resolve.Globals, q: String) -> Option[resolve.Record] {
+  match g.records.get(q) { Some(r) => Some(r), None => g.records.get(plain_name(q)) }
+}
+
+fn generic(f: resolve.FnSig) -> Bool { !f.generics.is_empty() || f.row.tail.is_some() }
+
+// Whether `f` belongs to the public functions of the entry module.
+fn public(f: resolve.FnSig) -> Bool { f.decl.file == 0 && f.visibility == ast.Visibility.Public && !hir.is_ghost(f.function) && !f.name.contains("@@") && !plain_name(f.name).contains("@") }
+
+const GENERIC: String = "generic export (use a concrete pub fn wrapper)"
+
+// The public functions that the module leaves out, because JavaScript cannot
+// choose an instance of them (#1176).
+pub fn skipped(g: resolve.Globals) -> Array[resolve.Problem] {
+  let mut found: Array[resolve.Problem] = []
+  for (_, f) in g.functions.iter() {
+    if !public(f) || !generic(f) || plain_name(f.name) == "main" { continue }
+    // Insert in source order.
+    let mut i = found.len()
+    found = found.push(resolve.problem("SHK-B009", f.decl, "skipped generic export '" + plain_name(f.name) + "': JavaScript cannot choose its type arguments (use a concrete pub fn wrapper)"))
+    while i > 0 && found[i].at.start < found[i - 1].at.start {
+      let later = found[i - 1]
+      found[i - 1] = found[i]
+      found[i] = later
+      i -= 1
+    }
+  }
+  found
+}
+
+// The constructors that check the records that the public signatures reach.
+// JavaScript input must pass them (ADR 0166).
+fn constructors(pkg: hir.Package, roots: Array[types.Ty]) -> Array[(String, Int)] {
+  let mut out: Array[(String, Int)] = []
+  let mut seen: Set[String] = Set.new()
+  let mut work = roots
+  let mut i = 0
+  while i < work.len() {
+    let t = work[i]
+    i += 1
+    work = work.concat(types.parts(t))
+    let q = match t { types.Ty.TyNamed(q, _) if !seen.contains(q) => q, _ => continue }
+    seen = seen.insert(q)
+    if let Some(r) = pkg.g.records.get(q) {
+      for f in r.fields { work = work.push(f.ty) }
+      if let Some(k) = pkg.by_name.get(q + "@try_from") {
+        let f = pkg.functions[k]
+        if !r.source.invariants.is_empty() || hir.span(f.decl.file, f.function.signature.name.span) == hir.span(pkg.g.modules[r.home].file, r.source.name.span) {
+          out = out.push((q, k))
+        }
+      }
+    }
+    if let Some(e) = pkg.g.enums.get(q) {
+      for tag in e.tags { work = work.concat(pkg.g.variants.get(q + "." + tag).unwrap().fields) }
+    }
+  }
+  out
 }
 
 fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Span, result_ty: ir.Ty) -> Result[Module, Unsupported] {
@@ -1254,19 +1505,11 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
     return Err(unsupported(span, "the ESM export 'then' would be a thenable"))
   }
   if !f.generics.is_empty() {
-    return Err(unsupported(span, "generic export (use a concrete pub fn wrapper)"))
+    return Err(unsupported(span, GENERIC))
   }
-  let mut m = start
-  let mut shapes: Array[String] = []
-  for t in f.params {
-    match shape(t) {
-      Some(s) => {
-        shapes = shapes.push(s)
-      },
-      None => return Err(unsupported(span, "public binding")),
-    }
-  }
-  let result = shape(f.result)
+  let (first, inputs) = shapes(start, f.params, span)?
+  let mut m = first
+  let result = shape(m, f.result, span)
   if name == "main" {
     // Execution runs main itself, so any `Err` or `None` it returns fails
     // the process with the value as `println` renders it (ADR 0114).
@@ -1279,16 +1522,14 @@ fn export(start: Module, f: resolve.FnSig, id: String, name: String, span: ir.Sp
     let call = if f.asynchronous { "await " + id + "(root($host))" } else { id + "(root())" }
     m = Module { main: Some("const status = " + call + ";" + failure), async_main: f.asynchronous, ..m }
     // A result without a JavaScript view keeps main out of the exports.
-    if result.is_none() {
+    if result.is_err() {
       return Ok(m)
     }
   }
-  let r = match result {
-    Some(r) => r,
-    None => return Err(unsupported(span, "public binding")),
-  }
+  let (viewed, r) = result?
+  m = Module { main: m.main, async_main: m.async_main, ..viewed }
   let api = "$api" + m.exports.len().to_string()
-  let signature = "[[" + shapes.join(",") + "]," + r + "]"
+  let signature = "[[" + inputs + "]," + r + "]"
   // Keep the optional last argument in sync with bindings.rs::has_host.
   let host = f.asynchronous && f.row.labels.iter().any(fn(label: String) {
     ["FileSystem", "Network", "Random", "Environment", "Clock"].contains(label) || (label == "Console" && name == "main")
@@ -1336,7 +1577,7 @@ fn check_assertions(p: ir.Program) -> Result[Unit, Unsupported] {
 }
 
 // The generated code of a checked package, its Core program and the module.
-pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
+pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning, last: Option[Final]) -> Result[Module, Unsupported] {
   let numeric = p.functions.iter().any(fn(f: ir.Function) {
     f.blocks.iter().any(fn(b: ir.Block) {
       b.instructions.iter().any(fn(i: ir.Instruction) {
@@ -1357,6 +1598,12 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
     check_portable_subset(p, tuning.scalars)?
   }
   let mut m = functions(p, false, tuning)?
+  let mut written: Set[String] = Set.new()
+  let mut signatures: Array[types.Ty] = []
+  if let Some(x) = last {
+    m = Module { views: Some(Views { g: pkg.g, written: x.written, ids: pkg.table.ids, adts: p.adts }), ..m }
+    for (_, f) in x.written.functions.iter() { if public(f) { written = written.insert(plain_name(f.name)) } }
+  }
   for k in 0..<pkg.roots {
     let f = pkg.functions[k]
     let full = f.name
@@ -1368,12 +1615,13 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
     if hir.is_ghost(f.function) || (f.decl.file != 0 && name != "main") || !(name == "main" || public && !name.contains("@")) {
       continue
     }
+    if name != "main" && (generic(f) || last.is_some() && !written.contains(name)) { continue }
     // A newtype and its generated constructor share the declaration span.
     // An affine constructor is not an authored public JS function.
     if let Some(r) = pkg.g.records.get(full) {
       if r.source.affine && r.source.name.span == f.function.signature.name.span { continue }
     }
-    let span = ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end }
+    let span = authored(last, ir.Span { file: f.decl.file, start: f.decl.start, end: f.decl.end })
     let mut found = -1
     for (i, g) in p.functions.iter().enumerate() {
       let plain = match g.kind {
@@ -1392,6 +1640,26 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning) -> Result[
     let framed = f.asynchronous && match result { ir.Ty.Adt(k, _) => p.adts[k].item.name.ends_with("$frame"), _ => false }
     let entry = if framed { "coreExport(" + id + "," + site(span) + ")" } else { id }
     m = export(m, f, entry, name, span, result)?
+    if last.is_some() { signatures = signatures.concat(f.params).push(f.result) }
+  }
+  for (q, k) in constructors(pkg, signatures) {
+    // Lowering drops the types that the program no longer refers to.
+    let id = pkg.table.ids.get(q).unwrap()
+    if id >= p.adts.len() { continue }
+    let path = p.adts[id].item.name
+    let mut bound = false
+    for (name, _) in m.bound { if name == path { bound = true } }
+    if !bound { continue }
+    let ctor = pkg.functions[k]
+    let span = authored(last, hir.span(ctor.decl.file, ctor.function.signature.name.span))
+    let mut found = -1
+    for (i, g) in p.functions.iter().enumerate() {
+      if found < 0 && g.signature.item.name == path + "@try_from" && g.declaration.is_none() && g.instance.is_none() { found = i }
+    }
+    if found < 0 {
+      return Err(unsupported(span, "boundary constructor"))
+    }
+    m = line(m, span, "bindingTypes.get(" + quote(path) + ").ctor = $f" + found.to_string() + ";")
   }
   Ok(m)
 }
@@ -1410,34 +1678,49 @@ pub fn generate(sources: Array[(String, String)], files: Array[(String, String)]
 }
 
 pub fn configured(sources: Array[(String, String)], files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
-  generate_checked(check.check_package(sources)?, files, file, runtime_lines, trace_files, disabled)
+  generate_checked(check.check_package(sources)?, files, file, runtime_lines, trace_files, disabled, None)
 }
 
-pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String) -> Result[(String, String), resolve.Problem] {
-  let pkg = hir.selected(checked, features.js())?
+pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], file: String, runtime_lines: Int, trace_files: Array[(String, String)], disabled: String, last: Option[Final]) -> Result[(String, String), resolve.Problem] {
+  let pkg = match last {
+    Some(x) => match hir.selected(checked, features.js_codecs()) {
+      Ok(p) => lower.with_entries(p, x.entries),
+      Err(d) => return Err(written_problem(last, d)),
+    },
+    None => hir.selected(checked, features.js())?,
+  }
   // Start discovery at the ESM entry points. Lowering follows calls,
   // closures, async frames and trait selections on demand.
-  let mut jobs = mono.empty()
+  let mut jobs = lower.export_jobs(pkg)
   // A public JS entry may receive a larger argument than any local caller.
   let mut exports: Set[String] = Set.new()
+  let mut signatures: Array[types.Ty] = []
   for k in 0..<pkg.roots {
     let f = pkg.functions[k]
     if f.decl.file != 0 || hir.is_ghost(f.function) { continue }
-    if f.visibility == ast.Visibility.Public || f.name == "main" || f.name == "@::main" {
-      if f.generics.is_empty() && f.row.tail.is_none() {
-        jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: k, args: [] })
-      }
-    }
-    if f.visibility == ast.Visibility.Public {
-      exports = exports.insert(f.name).insert("@::" + f.name)
+    let visible = f.visibility == ast.Visibility.Public
+    if visible { exports = exports.insert(f.name).insert("@::" + f.name) }
+    // `emit` exports `main` even if it is private.
+    if (visible || plain_name(f.name) == "main") && !generic(f) { signatures = signatures.concat(f.params).push(f.result) }
+  }
+  if last.is_some() {
+    for (_, k) in constructors(pkg, signatures) {
+      let f = pkg.functions[k]
+      if generic(f) { continue }
+      exports = exports.insert(f.name)
+      jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: k, args: [] })
     }
   }
-  let package = hir.Package { trace_files, ..pkg }
+  let package = hir.Package { trace_files: match last { Some(x) => origins.listing(x.origins, trace_files), None => trace_files }, ..pkg }
   // ADR 0298 compares the unoptimized program in declaration order.
-  let lowered = if disabled == "all" { lower.core(package)? } else { lower.instances(package, jobs)? }
-  if let Some(d) = measured(pkg, lowered) {
-    return Err(d)
+  let lowered = match if disabled == "all" { lower.core(package) } else { lower.instances(package, jobs) } {
+    Ok(p) => p,
+    Err(d) => return Err(written_problem(last, d)),
   }
+  if let Some(d) = measured(pkg, lowered) {
+    return Err(written_problem(last, d))
+  }
+  let lowered = match last { Some(x) => origins.program(x.origins, lowered), None => lowered }
   let core = refine.apply(lowered, disabled)?.program
   if let Some(u) = foreign_provider(core) {
     return Err(reject(u))
@@ -1446,11 +1729,15 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
     exports.contains(name) || name.starts_with("<prelude>::") || core_opt.barrier(name)
   })?
   let p = core_opt.optimize_with_exports(core_opt.js_record_builders(private, disabled), disabled, exports)?
-  let m = match emit(pkg, p, wasm_opt.tuning(disabled)) {
+  let m = match emit(pkg, p, wasm_opt.tuning(disabled), last) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),
   }
   if m.exports.is_empty() && m.main.is_none() {
+    // A library of generic functions only would be an empty module.
+    if let Some(d) = (match last { Some(x) => x.left, None => skipped(checked.g) }).get(0) {
+      return Err(resolve.problem("SHK-B001", d.at, "unsupported on the js target: " + GENERIC))
+    }
     return Err(reject(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "expected main or at least one pub fn")))
   }
   let mut table: Array[sourcemap.Source] = []
@@ -1532,6 +1819,79 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   assert d.at.file == 0 && d.at.start < src.len() && d.at.end <= src.len()
 }
 
+@test fn skips_generic_exports_beside_concrete_ones() {
+  let mixed = [("@", "pub fn same[T](x: T) -> T { x }\npub fn one() -> Int { same(1) }\n")]
+  let (code, _) = generate(mixed, mixed, "main.mjs", 0, "").unwrap()
+  assert code.contains("as \"one\" }") && !code.contains("as \"same\" }")
+  let left = skipped(check.check_package(mixed).unwrap().g)
+  assert left.len() == 1 && left[0].code == "SHK-B009" && left[0].message.contains("'same'") && left[0].at.start == 7
+  let only = [("@", "pub fn same[T](x: T) -> T { x }\n")]
+  let d = generate(only, only, "main.mjs", 0, "").unwrap_err()
+  assert d.code == "SHK-B001" && d.message.ends_with(GENERIC) && d.at.start == 7
+}
+
+fn bound_code(sources: Array[(String, String)]) -> Result[String, String] {
+  let c = check.check_package(sources).unwrap()
+  let last = Final { written: c.g, left: skipped(c.g), entries: Map.new(), origins: origins.none() }
+  generate_checked(c, sources, "main.mjs", 0, sources, "", Some(last)).map(fn(out: (String, String)) { out.0 }).map_err(fn(d: resolve.Problem) { d.message })
+}
+
+@test fn a_final_package_binds_guarded_records_of_two_modules() {
+  let x = ("x", "pub struct Model { pub a: U8 }\npub newtype Port = Int where self > 0\npub struct Range { pub lo: Int, pub hi: I16, invariant lo <= 9 }\n")
+  let y = ("y", "pub struct Model { pub b: String }\npub struct Tree { pub kids: Array[Tree] }\n")
+  let code = bound_code([("@\0@:x=x,@:y=y", "import x\nimport y\npub fn f(a: x.Model, b: y.Model, p: x.Port) -> Int { p.value() }\npub fn g(r: Array[x.Range]) -> Int { r.len() }\npub fn h(t: y.Tree) -> Int { t.kids.len() }\n"), x, y]).unwrap()
+  for schema in [
+    "\"x::Model\", { fields: [[\"a\",\"a\",8]] }", "\"y::Model\", { fields: [[\"b\",\"b\",\"String\"]] }",
+    "\"x::Port\", { fields: [[\"value\",\"@inner\",-64]] }", "\"x::Range\", { fields: [[\"lo\",\"lo\",-64],[\"hi\",\"hi\",-16]] }",
+    "\"y::Tree\", { fields: [[\"kids\",\"kids\",[\"array\",[\"named\",\"y::Tree\"]]]] }"
+  ] {
+    assert code.split("bindingTypes.set(" + schema + ");").len() == 2
+  }
+  for path in ["x::Port", "x::Range"] {
+    assert code.contains("bindingTypes.get(\"" + path + "\").ctor = $f")
+  }
+  assert code.split(".ctor = ").len() == 3
+}
+
+@test fn a_final_package_binds_the_fields_of_record_variants() {
+  let msg = "pub enum Msg[T] { Move { x: Int, y: T }, One { only: Array[Msg[T]] }, Pair(Int, T), Stop }\n"
+  let schema = "cases: [[\"Move\",\"Move\",[-64,8],[\"x\",\"y\"]],[\"One\",\"One\",[[\"array\",[\"named\",\"Msg\"]]],[\"only\"]],[\"Pair\",\"Pair\",[-64,8]],[\"Stop\",\"Stop\",[]]]"
+  for tail in ["pub fn f(m: Msg[U8]) -> Msg[U8] { m }", "async fn wait() -> Int effects { Async } { 1 }\npub async fn f(m: Msg[U8]) -> Int effects { Async } { await wait() }"] {
+    let code = bound_code([("@", msg + tail)]).unwrap()
+    assert code.contains(schema)
+    assert !code.contains("bindingTypes.set(\"Msg@")
+  }
+}
+
+@test fn a_private_main_checks_what_it_returns() {
+  let other = ("other", "pub newtype Port = Int where self > 0\n")
+  let code = bound_code([("@\0@:other=other", "import other\nfn main() -> Option[other.Port] { None }"), other]).unwrap()
+  assert code.contains("bindingTypes.get(\"other::Port\").ctor = $f")
+}
+
+@test fn skipped_exports_keep_the_source_order() {
+  let c = check.check_package([("@", "pub fn c[T](x: T) -> T { x }\npub fn b() -> Int { 1 }\npub fn a[T](x: T) -> T { x }\npub fn d[T](x: T) -> T { x }\nfn e[T](x: T) -> T { x }")]).unwrap()
+  let mut names = ""
+  for d in skipped(c.g) { names = names + d.message.split("'")[1] }
+  assert names == "cad"
+}
+
+@test fn a_final_package_refuses_what_js_cannot_hold() {
+  let of = fn(src: String) { bound_code([("@", src)]).unwrap_err() }
+  assert of("pub struct P { a: Int }\npub fn f(p: P) -> Int { p.a }").ends_with("boundary record P has private fields")
+  assert of("pub struct P[T] { pub a: T }\npub fn f(p: P[Int], q: P[Bool]) -> Int { p.a }").ends_with("P[Int] and P[Bool] are instances of one type")
+  assert of("pub fn same[T](x: T) -> T { x }").ends_with(GENERIC)
+}
+
+@test fn only_a_final_package_binds_records() {
+  let src = "pub struct P { pub a: Int }\npub enum E { A, B(P) }\npub fn f(p: P) -> E { E.B(p) }\n"
+  let sources = [("@", src)]
+  assert generate(sources, sources, "main.mjs", 0, "").unwrap_err().message.ends_with("public binding for P")
+  let code = bound_code(sources).unwrap()
+  assert code.contains("bindingTypes.set(\"P\", { fields: [[\"a\",\"a\",-64]] });")
+  assert code.contains("[\"B\",") && code.contains("[[\"named\",\"P\"]]]")
+}
+
 @test fn optimizes_before_emission() {
   let src = "fn id(x: Int) -> Int { x }\nfn main() effects { Console } { println(id([2, 3][0]) + 40) }"
   let sources = [("@", src)]
@@ -1550,6 +1910,11 @@ pub fn describe(sources: Array[(String, String)], files: Array[(String, String)]
   for (domain, wanted) in [("\"unicode\"", ""), ("\"pattern\"", "provider pattern"), ("fields()", "provider call")] {
     let src = "import std.wire\nfn fields() -> String { \"unicode\" }\nfn main() effects { Console } { println(wire.call(" + domain + ", \"op\", [])) }"
     let sources = [("@", src), wire]
+    assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
+  }
+  let science = ("std.science", "pub fn linear_solve(x: Int) -> Int { x }\npub fn raster_rgb(x: Int) -> Int { x }\n")
+  for (name, wanted) in [("linear_solve", ""), ("raster_rgb", "provider call")] {
+    let sources = [("@", "import std.science\nfn main() effects { Console } { println(science." + name + "(1)) }"), science]
     assert foreign_provider(lower.package(sources).unwrap()).map(fn(u: Unsupported) { u.feature }).unwrap_or("") == wanted
   }
   let down = "fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n) } }\n"
@@ -1671,7 +2036,8 @@ fn cell_moves(p: ir.Program) -> Map[Int, Set[Int]] {
   moves
 }
 
-fn functions(p: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
+fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
+  let p = if webgpu || !tuning.scalars { source } else { ir.Program { functions: source.functions.iter().map(fn(f: ir.Function) { wasm_opt.fuse_text(f, false) }).collect(), ..source } }
   let mut m = preamble(p)
   let moves = if webgpu || !tuning.growth { Map.new() } else { cell_moves(p) }
   let mirrors = if webgpu { Set.new() } else { cooperative(p) }
@@ -1726,7 +2092,7 @@ pub struct WebFrame {
 
 pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Problem] {
   let e = emitter(p, f, true, wasm_opt.raw(), Set.new(), None, Map.new())
-  let empty = Module { code: "", positions: [], exports: [], main: None, async_main: false }
+  let empty = blank()
   let mut expressions: Array[Array[String]] = []
   let mut exits: Array[Array[String]] = []
   for b in f.blocks {
@@ -1736,8 +2102,8 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
     }
     expressions = expressions.push(ops)
     let t = b.terminator.unwrap()
-    let transfer = fn(to: ir.Edge, prefix: String) {
-      copy(e, empty, t.span, to.target, prefix + list(e, to.args)).code
+    let transfer = fn(to: ir.Edge, payload: String) {
+      copy(e, empty, t.span, to.target, payload, to.args.iter().map(fn(x: Int) { reg(e, x) }).collect()).code
     }
     let mut end: Array[String] = []
     match t.kind {
@@ -1746,7 +2112,7 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
       ir.Exit.Branch(x, yes, no) => { end = ["return " + v(e, x), transfer(yes, ""), transfer(no, "")] },
       ir.Exit.Switch(x, cases, other) => {
         for c in cases {
-          end = end.push("return " + v(e, x) + ".tag===" + tag(e, type_of(e, x), c.variant)).push(transfer(c.edge, "..." + v(e, x) + ".fields,"))
+          end = end.push("return " + v(e, x) + ".tag===" + tag(e, type_of(e, x), c.variant)).push(transfer(c.edge, reg(e, x)))
         }
         if let Some(to) = other { end = end.push(transfer(to, "")) }
       },
@@ -1755,18 +2121,19 @@ pub fn web_frame(p: ir.Program, f: ir.Function) -> Result[WebFrame, resolve.Prob
     }
     exits = exits.push(end)
   }
-  Ok(WebFrame { init: copy(e, empty, f.signature.item.span, 0, "...args").code, expressions, exits })
+  Ok(WebFrame { init: copy(e, empty, f.signature.item.span, 0, "args", []).code, expressions, exits })
 }
 
 pub fn preamble(p: ir.Program) -> Module {
-  let mut m = Module { code: "", positions: [], exports: [], main: None, async_main: false }
+  let mut m = blank()
   // A single helper shared by all frames. Preserve the original stack even
   // when a cleanup subsequently calls another function.
   for text in TRACE.split("\n") {
     m = line(m, ir.synthetic(), text)
   }
   if has_user_effects(p) {
-    for text in (if p.groups.is_empty() { HANDLERS } else { HANDLERS + "\n" + GROUPS }).split("\n") {
+    let shared = if p.groups.is_empty() { HANDLERS } else { HANDLERS + "\n" + GROUPS }
+    for text in (if p.operations.iter().any(fn(o: ir.Operation) { o.item.name == "Console.route" }) { shared + "\n" + ROUTE } else { shared }).split("\n") {
       m = line(m, ir.synthetic(), text)
     }
   }
@@ -1774,6 +2141,30 @@ pub fn preamble(p: ir.Program) -> Module {
     m = line(m, a.item.span, debug_adt(id, a))
   }
   m
+}
+
+@test fn moves_are_parallel() {
+  let p = lower.package([("@", "enum E { A(Int, Int) }\nfn f(a: Int, b: Int, c: Int, d: Int) -> Int { a }\nfn main() { }")]).unwrap()
+  let e = emitter(p, p.functions[0], false, wasm_opt.raw(), Set.new(), None, Map.new())
+  let empty = blank()
+  let run = fn(payload: String, args: Array[String]) { copy(e, empty, ir.synthetic(), 0, payload, args).code.trim() }
+  assert run("", ["r[0]", "r[1]", "r[2]", "r[3]"]) == ""
+  assert run("", ["r[1]", "r[0]", "r[2]", "r[3]"]) == "{let $t;$t=r[0];r[0]=r[1];r[1]=$t;}"
+  assert run("r[1]", ["r[0]", "r[1]"]) == "r[2]=r[0];r[0]=r[1].fields[0];r[3]=r[1];r[1]=r[1].fields[1];"
+  assert run("r[0]", ["r[0]", "r[3]"]) == "r[1]=r[0].fields[1];r[2]=r[0];r[0]=r[0].fields[0];"
+  // Every choice of four sources among the four targets.
+  for k in 0..<256 {
+    let from = [k % 4, k / 4 % 4, k / 16 % 4, k / 64]
+    let mut now: Map[String, Int] = Map.new()
+    for r in 0..<4 { now = now.insert("r[" + r.to_string() + "]", r) }
+    let code = run("", from.iter().map(fn(r: Int) { "r[" + r.to_string() + "]" }).collect()).replace("{let $t;", "").replace("}", "")
+    for step in code.split(";") {
+      if let Some((to, x)) = step.split_once("=") { now = now.insert(to.to_string(), now.get(x.to_string()).unwrap()) }
+    }
+    for r in 0..<4 {
+      assert now.get("r[" + r.to_string() + "]") == Some(from[r])
+    }
+  }
 }
 
 @test fn web_helpers_are_only_used_in_the_worker() {

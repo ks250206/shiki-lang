@@ -4,14 +4,17 @@
 #![cfg(not(target_family = "wasm"))]
 #[path = "selfhost/emitter.rs"]
 mod emitter;
+#[path = "../../shiki-interpreter/tests/ir_console/mod.rs"]
+mod ir_console;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::OnceLock,
 };
 
@@ -995,6 +998,57 @@ fn verifier_failures_are_loud() {
     }
     // The same program is fine without the fault.
     assert_eq!(printed(native(dir, "fault.shiki"), "fault"), "1\n");
+}
+
+/// The verifier of a compiled stage gives the verdicts of `ir::verify` on the
+/// handlers of `Console.capture` and `Console.handle`, valid and not.
+#[test]
+fn console_handlers_get_the_verdict_of_the_host() {
+    use shiki_interpreter::ir::{self, ViolationKind::*};
+    for (name, program, expected) in ir_console::cases() {
+        let host = match ir::verify(&program) {
+            Ok(_) => vec![],
+            Err(found) => found.into_iter().map(|v| v.kind).collect(),
+        };
+        assert_eq!(host, expected, "{name}");
+        let mut lines: Vec<_> = expected
+            .iter()
+            .map(|kind| match kind {
+                UndeclaredEffect(e) => format!("UndeclaredEffect(e{})", e.0),
+                HostOperationHandled(e) => format!("HostOperationHandled(e{})", e.0),
+                InvalidRoute(e) => format!("InvalidRoute(e{})", e.0),
+                InvalidGroup(g) => format!("InvalidGroup(g{})", g.0),
+                other => panic!("no spelling for {other:?}"),
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push("ok".into());
+        }
+        let core = ir::dump_core(&program);
+        let mut stage = Command::new(compiler())
+            .arg("core")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        stage
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(core.as_bytes())
+            .unwrap();
+        let out = printed(stage.wait_with_output().unwrap(), name);
+        let report = out
+            .strip_prefix(&core)
+            .and_then(|rest| rest.strip_prefix("--\n"))
+            .unwrap_or_else(|| panic!("{name}: {out}"));
+        let found: Vec<_> = report
+            .lines()
+            .map(|line| line.rsplit(' ').next().unwrap())
+            .collect();
+        assert_eq!(found, lines, "{name}");
+    }
 }
 
 /// The routes to Wasm, some of which run the compiler again on a snapshot of

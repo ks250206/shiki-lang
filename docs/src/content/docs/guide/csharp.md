@@ -30,7 +30,7 @@ dotnet run --project out/csharp/Calibration.csproj -c Release
 sample 測定🧪: 1, 2.25
 ```
 
-`Calibration.cs` には静的クラス `ShikiCalibration` ができます。公開関数は Shiki と同じ名前で呼び出せます。内部の `correct` は公開されません。
+`Calibration.cs` には静的クラス `ShikiCalibration` ができます。クラス名は出力ファイル名を PascalCase にしたもので、`api_bind.cs` なら `ShikiApiBind` です。公開関数は Shiki と同じ名前で呼び出せます。内部の `correct` は公開されません。
 
 ```csharp
 double[] samples = [1.25, 2.5];

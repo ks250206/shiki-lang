@@ -12,12 +12,15 @@ pub mod dce;
 mod dispatch;
 mod enum_mask;
 mod escape;
+mod field_hoist;
 pub mod fusion;
 mod inline;
 pub mod metrics;
 #[cfg(not(target_family = "wasm"))]
 pub mod range;
+mod row_hoist;
 mod rows;
+mod scalar_calls;
 mod sroa;
 mod tco;
 
@@ -434,6 +437,22 @@ pub fn verify_native<'p>(
     verify_native_counted(program, config).map(|(verified, _)| verified)
 }
 
+/// [`verify_native`] for a program that the JIT compiles. It first selects
+/// operations that only native code generation has (ADR 0486).
+pub fn verify_jit<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<Verified<'p>, Vec<Violation>> {
+    verify(program)?;
+    scalar_calls::run(program);
+    verify_native(program, config)?;
+    if config.rc_elision {
+        row_hoist::run(program);
+        cse::run(program);
+    }
+    verify(program)
+}
+
 /// The native backend still checks general range facts. Report only
 /// index instructions actually removed by the bounds pass.
 pub fn verify_native_counted<'p>(
@@ -449,6 +468,7 @@ pub fn verify_native_counted<'p>(
     if config.rc_elision {
         verify(program)?;
         cse::run(program);
+        field_hoist::run(program);
     }
     verify(program).map(|verified| (verified, folded))
 }
@@ -510,6 +530,10 @@ pub(crate) fn verify_with_inline_frames<'p>(
     config: &OptConfig,
 ) -> Result<(Verified<'p>, usize), Vec<Violation>> {
     let mut remaining = *config;
+    verify(program)?;
+    if scalar_calls::run(program) {
+        verify(program)?;
+    }
     // Enum masks and rows also index verified definitions when inlining is off.
     if config.is_enabled(OptPass::Inline) || config.escape_analysis {
         verify(program)?;
@@ -571,6 +595,11 @@ pub(crate) fn verify_with_inline_frames<'p>(
     for f in &mut program.functions {
         sroa::native::run(f, &program.adts);
     }
+    // Only the ownership passes of the native plan make a row exclusive.
+    if config.rc_elision && row_hoist::run(program) {
+        verify(program)?;
+        cse::run(program);
+    }
     verify(program).map(|verified| (verified, folded))
 }
 
@@ -596,18 +625,9 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::UnreachableBlocks => dce::eliminate_unreachable_blocks(program),
         OptPass::EscapeAnalysis => {
             let mut changed = escape::localize(program);
-            let unwraps: Vec<_> = program
-                .functions
-                .iter()
-                .map(|f| {
-                    matches!(
-                        f.prelude_item(),
-                        Some((_, "result_unwrap" | "result_unwrap_or"))
-                    )
-                })
-                .collect();
+            let matches: Vec<_> = program.functions.iter().map(inline::combinator).collect();
             for f in &mut program.functions {
-                changed |= sroa::run(f, &unwraps, &program.adts);
+                changed |= sroa::run(f, &matches, &program.adts);
             }
             changed
         }

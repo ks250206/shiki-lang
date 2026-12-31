@@ -14,6 +14,7 @@ typedef struct {
   unsigned char *buffer;
   size_t used, capacity;
   int failed;
+  size_t limit; // `show` stops once `used` is over it, unless it is 0.
 } Sink;
 #ifdef SHIKI_JIT
 extern int shiki_jit_write(Context *, const void *, size_t);
@@ -143,26 +144,41 @@ static void print_text(Sink *file, Slot v, int nested) {
 static int is_heap(Slot v) {
   return v.kind == RECORD && v.u.len == 5 && display_name(v.owner) && !strcmp(display_name(v.owner), "@WgKeyHeap");
 }
-// Native integer heaps expose the sorted sequence only on demand.
-// Copy the lanes before sorting so every live snapshot stays unchanged.
-static int heap_int_order(const void *a, const void *b) {
-  int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
-  return (x > y) - (x < y);
-}
-static int show_int_heap(Sink *file, Slot items, int64_t direction) {
+// A heap whose `direction` is not 0 keeps its items in a binary heap, not in
+// the tree at field 0 (prelude.shiki). Its order there is no part of the value.
+static int flat_heap(Slot v) { return is_heap(v) && project(v, 3).word; }
+static int value_compare(Counts *, Slot, Slot, int, int64_t *);
+static Slot logical_field(Slot v, size_t i);
+// The order in which the items of a flat heap leave it, for display. Never
+// sort the heap itself, which snapshots can share. NULL if out of memory.
+static size_t *heap_order(Counts *counts, Slot items, int64_t direction) {
   size_t n = items.u.len;
-  int64_t *xs = n ? rt_calloc(file->counts, n, sizeof *xs) : NULL;
-  if (n && !xs) return 0;
-  for (size_t i = 0; i < n; ++i) xs[i] = array_item(items, i).word;
-  if (n > 1) qsort(xs, n, sizeof *xs, heap_int_order);
-  put_string("BinaryHeap[", file);
-  for (size_t i = 0; i < n; ++i) {
-    if (i) put_string(", ", file);
-    put_int(file, xs[direction > 0 ? i : n - 1 - i]);
+  if (n > SIZE_MAX / 2 / sizeof(size_t) - 1) return NULL;
+  size_t *order = rt_malloc(counts, (2 * n + 1) * sizeof *order);
+  if (!order) return NULL;
+  size_t *src = order, *tmp = order + n;
+  for (size_t i = 0; i < n; ++i) src[i] = i;
+  for (size_t step = 1; step < n; step *= 2) {
+    for (size_t start = 0; start < n; start += 2 * step) {
+      size_t mid = step < n - start ? start + step : n, end = step < n - mid ? mid + step : n;
+      for (size_t l = start, r = mid, j = start; j < end; ++j) {
+        int64_t cmp = r == end ? -1 : l == mid ? 1 : 0;
+        if (!cmp) {
+          if (!value_compare(counts, logical_field(items, src[l]), logical_field(items, src[r]), 1, &cmp)) {
+            free(order);
+            return NULL;
+          }
+          if (direction < 0) cmp = -cmp;
+        }
+        tmp[j] = cmp <= 0 ? src[l++] : src[r++];
+      }
+    }
+    size_t *swap = src;
+    src = tmp;
+    tmp = swap;
   }
-  put_byte(']', file);
-  free(xs);
-  return 1;
+  if (src != order) memcpy(order, src, n * sizeof *order);
+  return order;
 }
 static int tree_width(Slot v) {
   if (is_heap(v)) return 1;
@@ -195,6 +211,7 @@ static size_t tree_size(Slot t) {
   return t.word ? (size_t)t.owner->fields[1].word : 0;
 }
 static size_t logical_len(Slot v) {
+  if (flat_heap(v)) return project(v, 4).u.len;
   if (is_deque(v)) {
     Slot t = project(v, 0);
 #ifndef SHIKI_NO_DEQUE
@@ -211,6 +228,7 @@ static Slot logical_field(Slot v, size_t i) {
   if (pair_storage(v) && v.kind == VARIANT) return pair_part(v, i);
   int width = tree_width(v);
   if (is_deque(v)) return deque_at(project(v, 0), i);
+  if (flat_heap(v)) return logical_field(project(v, 4), i);
   if (!width && (v.kind == RECORD || v.kind == VARIANT)) return project(v, i);
   if (!width) return array_item(v, i);
   Slot t = v.owner->fields[0];
@@ -300,7 +318,7 @@ static int show(Sink *file, Slot root) {
   typedef struct {
     Slot v;
     size_t i;
-    const char *name;
+    const char *name; // the next field name, or the order of a flat heap
   } Cursor;
   size_t cap = (size_t)depth(root) + 2;
   Cursor *stack = rt_calloc(file->counts, cap, sizeof(Cursor));
@@ -309,12 +327,13 @@ static int show(Sink *file, Slot root) {
   size_t top = 0;
   stack[0].v = root;
   for (;;) {
+    if (file->limit && file->used > file->limit) break;
     // Logical collection depth excludes keys. Leave room for a child
     // before taking any pointer into the possibly relocated stack.
     if (top + 1 >= cap) {
       Cursor *next = cap <= SIZE_MAX / sizeof(Cursor) / 2
                          ? rt_realloc(file->counts, stack, 2 * cap * sizeof(Cursor)) : NULL;
-      if (!next) { free(stack); return 0; }
+      if (!next) goto failed;
       stack = next;
       cap *= 2;
     }
@@ -331,7 +350,7 @@ static int show(Sink *file, Slot root) {
     }
     if (v.kind == RECORD && v.u.len && display_name(v.owner) &&
         !strcmp(display_name(v.owner), "@exact")) {
-      if (!show_exact(file, project(v, 0))) { free(stack); return 0; }
+      if (!show_exact(file, project(v, 0))) goto failed;
       if (!top) break;
       --top;
       continue;
@@ -384,24 +403,24 @@ static int show(Sink *file, Slot root) {
       --top;
       continue;
     }
-    if (is_heap(v) && project(v, 3).word) {
-      if (!show_int_heap(file, project(v, 4), project(v, 3).word)) { free(stack); return 0; }
-      if (!top) break;
-      --top;
-      continue;
+    if (!c->i && flat_heap(v)) {
+      c->name = (void *)heap_order(file->counts, project(v, 4), project(v, 3).word);
+      if (!c->name) goto failed;
     }
     int deque = is_deque(v);
     int width = deque ? 1 : tree_width(v);
     if (width) {
-      if (!c->i && !prepare_collection(file->counts, v)) { free(stack); return 0; }
+      if (!c->i && !prepare_collection(file->counts, v)) goto failed;
       if (!c->i) put_string(deque ? "Deque[" : is_heap(v) ? "BinaryHeap[" : width == 2 ? "Map{" :
           !strcmp(display_name(v.owner), "@WgEnumSet") ? "EnumSet{" : "Set{", file);
       if (c->i < logical_len(v)) {
         if (c->i) put_string(c->i % width ? ": " : ", ", file);
-        Cursor child = {logical_field(v, c->i++), 0, NULL};
-        stack[++top] = child;
+        size_t at = flat_heap(v) ? ((const size_t *)(const void *)c->name)[c->i] : c->i;
+        ++c->i;
+        stack[++top] = (Cursor){logical_field(v, at), 0, NULL};
         continue;
       }
+      if (flat_heap(v)) free((void *)c->name);
       put_byte(deque || is_heap(v) ? ']' : '}', file);
       if (!top) break;
       --top;
@@ -581,4 +600,8 @@ static int show(Sink *file, Slot root) {
   }
   free(stack);
   return 1;
+failed:
+  for (size_t i = 0; i <= top; ++i) if (flat_heap(stack[i].v)) free((void *)stack[i].name);
+  free(stack);
+  return 0;
 }

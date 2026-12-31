@@ -8,12 +8,15 @@ use crate::ir::{
 };
 use crate::native_codegen::jit::Counts;
 use abi::Action;
+use cranelift_frontend::Switch;
 use cranelift_module::FuncOrDataId;
 
+mod chains;
 mod chunks;
 mod direct;
 mod early;
 mod flow;
+mod frames;
 mod general;
 mod heap;
 mod indirect;
@@ -114,8 +117,8 @@ pub(in crate::native_codegen) struct Proofs {
     pub enabled: bool,
     /// Access results whose offset is below the length of the same sequence.
     pub in_bounds: BTreeSet<ValueId>,
-    /// Checked additions, subtractions and multiplications that cannot
-    /// overflow: loop increments, and results of the interval analysis.
+    /// Checked arithmetic that cannot trap: loop increments, and results of
+    /// the interval analysis. A division here has a nonzero divisor.
     pub no_overflow: BTreeSet<ValueId>,
 }
 
@@ -131,6 +134,9 @@ struct SharedEntry {
     /// Such a test never covers the check of another callee.
     ffi: bool,
 }
+
+/// Most values which an edge copies in place, see [`Slots::copy_immediates`].
+const MAX_COPIED: usize = 4;
 
 /// Whether the inline code of `op` leaves the logical depth and the limit
 /// alone. Its only runtime calls are cold traps, which do not come back.
@@ -190,6 +196,75 @@ fn cyclic(f: &Function, polled: &BTreeSet<(usize, usize)>) -> BTreeSet<usize> {
     out
 }
 
+/// Whether a block neither calls nor observes the context, unless it traps. A
+/// trap reports through [`Slots::operation`], which a pure block reaches in no
+/// other way.
+fn pure(
+    f: &Function,
+    plan: &abi::Frame,
+    bi: usize,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    direct: Option<&direct::DirectCall>,
+    routed: bool,
+    trees: &BTreeSet<ValueId>,
+) -> bool {
+    let block = &f.blocks[bi];
+    let exit = &block.terminator.as_ref().unwrap().kind;
+    let fields = direct.is_some_and(|c| matches!(c.result, direct::Pass::Fields(_)));
+    let mut steps = block.instructions.iter().zip(&plan.blocks[bi].steps);
+    steps.all(|(i, step)| {
+        let d = i.result.id;
+        step.acquire.is_none()
+            && match &i.op {
+                Op::NativeCallCheck(_) => true,
+                // In a pair of registers, or written to its Slot in place.
+                Op::Variant(_, args)
+                    if matches!(
+                        plan.values[&d],
+                        Repr::InlineOption(_) | Repr::InlineResult(_)
+                    ) =>
+                {
+                    direct.map_or(routed, |c| c.composite)
+                        && args.iter().all(|v| regs.contains_key(v))
+                }
+                // The fields return in registers.
+                Op::Record(_) => fields && matches!(exit, Exit::Return(v) if *v == d),
+                _ => scalar::inlined(i, plan, regs),
+            }
+    }) && match exit {
+        Exit::Jump(_) | Exit::Branch { .. } | Exit::Return(_) | Exit::Trap { .. } => true,
+        // The index of a sorted tree is made by the runtime.
+        Exit::Switch { value, .. } => !trees.contains(value),
+        Exit::TailJump(_) | Exit::Resume | Exit::Unreachable => false,
+    }
+}
+
+/// The row of the frame table for the inlined call that block `bi` makes.
+fn call_row(
+    callers: &mut BTreeMap<usize, usize>,
+    out: &mut Generated,
+    f: &Function,
+    root: usize,
+    bi: usize,
+) -> usize {
+    *callers.entry(bi).or_insert_with(|| {
+        let logical = f.inline_path(bi).last().map_or(root, |id| id.0);
+        out.frames.push(Frame {
+            function: ir::FnId(logical),
+            name: out.frames[logical].name.clone(),
+            span: f.blocks[bi].terminator.as_ref().unwrap().span,
+        });
+        out.frames.len() - 1
+    })
+}
+
+/// A further emission of a block, and the loop copy to which it belongs.
+type Emission<'a> = (
+    usize,
+    Block,
+    Option<(version::Version<'a>, version::Promotion)>,
+);
+
 struct Slots<'a, 'b, M> {
     body: Body<'a, 'b, M>,
     stage_row: bool,
@@ -215,6 +290,8 @@ struct Slots<'a, 'b, M> {
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
     loans: BTreeSet<ValueId>,
+    /// Text literals. Their owner is static, so no copy of one is counted.
+    literals: BTreeSet<ValueId>,
     fields: BTreeMap<ValueId, Vec<Value>>,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
@@ -235,6 +312,8 @@ struct Slots<'a, 'b, M> {
     flow: Option<flow::Flow>,
     elided_syncs: usize,
     complex: BTreeSet<ValueId>,
+    /// Values of the types in [`super::packed_records`].
+    packed: BTreeSet<ValueId>,
     proofs: Proofs,
     promoted: version::Promotion,
     /// Emitted (bounds, overflow) checks actually omitted.
@@ -243,6 +322,11 @@ struct Slots<'a, 'b, M> {
     entry: Option<SharedEntry>,
     /// The entry tests of the whole activation, see [`Slots::entry_tests`].
     tests: BTreeMap<usize, Value>,
+    /// Whether the virtual frames of this activation stay virtual, see
+    /// [`frames`]. `None` if it has none.
+    room: Option<Value>,
+    /// The virtual frames around the current block.
+    frames: frames::Virtual,
 }
 impl Runtime {
     fn indirect(&self, n: usize, ordinary: FuncId) -> Option<FuncId> {
@@ -478,7 +562,7 @@ impl<M: Module> Body<'_, '_, M> {
         bytes.push(0);
         self.data(bytes)
     }
-    fn number(&mut self, n: usize) -> Value {
+    pub(super) fn number(&mut self, n: usize) -> Value {
         self.b.ins().iconst(I32, n as u32 as i64)
     }
 }
@@ -524,6 +608,44 @@ impl<M: Module> Slots<'_, '_, M> {
     ) -> Result<Value, Error> {
         let ids: Vec<_> = ids.iter().map(|&v| self.map.slot(v).0).collect();
         self.body.site(span, dst, imm, &ids, extra)
+    }
+    /// ADR 0420, #1147. The header and the bytes of a text literal are in the
+    /// read-only pool, so its three words are constants.
+    fn text_literal(&mut self, id: ValueId, text: &str) -> Result<(), Error> {
+        let mut data = literal_header(true, 0, text.as_bytes(), true);
+        data.push(0);
+        let offset = match self.body.rt.shapes.get(&data) {
+            Some(&offset) => offset,
+            None => {
+                let offset = self.body.intern(&data)?;
+                self.body.rt.shapes.insert(data, offset);
+                offset
+            }
+        };
+        let owner = self.body.constant(offset);
+        let b = &mut self.body.b;
+        let ptr = b
+            .ins()
+            .iadd_imm_s(owner, i64::from(shiki_rt::layout::BUFFER_SIZE));
+        let len = b.ins().iconst(I64, text.len() as i64);
+        let pass = direct::Pass::View(3);
+        if self.heap.is_some() {
+            self.bind(id, pass, &[owner, ptr, len]);
+            return Ok(());
+        }
+        let at = self.address(id);
+        self.materialize(at, pass, &[owner, ptr, len])
+    }
+    /// Empty the Slots of dying literals here. The runtime would only find
+    /// that their owner is static. `dead` must name the actual occupants.
+    fn forget_literals(&mut self, dead: &mut Vec<ValueId>) {
+        dead.retain(|v| {
+            let literal = self.literals.contains(v);
+            if literal {
+                self.forget(*v);
+            }
+            !literal
+        });
     }
     fn slot_number(&mut self, v: ValueId) -> Value {
         let slot = self.map.slot(v);
@@ -895,6 +1017,24 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.b.switch_to_block(normal_header);
         Ok(())
     }
+    /// Choose between the copies of a loop on its first taken edge, and queue
+    /// them for emission.
+    fn version<'l>(
+        &mut self,
+        l: &'l version::Loop,
+        budget: cranelift_frontend::Variable,
+        clones: &mut Vec<Emission<'l>>,
+    ) {
+        let promotion = self.dispatch(l, budget);
+        if let Some(generic) = l.generic {
+            clones.push((l.header, generic, None));
+        }
+        clones.extend(l.blocks.iter().map(|(&i, &dest)| {
+            let version = (version::Version::Counted(l), promotion.clone());
+            (i, dest, Some(version))
+        }));
+    }
+
     /// Leaving a clone (including propagation past several cleanup scopes)
     /// must pop the runtime caller list, even when no physical Frame exists.
     fn leave_inline(&mut self, root: usize, path: &[ir::FnId], keep: usize) {
@@ -954,7 +1094,46 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.helper("shiki_rt_edge", &[self.frame, site]);
         Ok(())
     }
+    /// `shiki_rt_edge` for values without an owner, such as an `Option[Char]`
+    /// from two branches: read all sources before the first write. The runtime
+    /// still takes the edge if a target holds an earlier owner. Emit that call
+    /// next, and then a jump to the returned block.
+    fn copy_immediates(&mut self, src: &[ValueId], dst: &[ValueId]) -> Block {
+        use scalar::{BORROWED, INNER, KIND, LEN, OWNER, PTR};
+        // The fields as they were stored, so that the loads need not wait.
+        const FIELDS: [(Type, i32); 5] =
+            [(I64, 0), (I32, KIND), (I32, INNER), (I64, PTR), (I64, LEN)];
+        let flags = MemFlagsData::trusted();
+        let targets: Vec<_> = dst.iter().map(|&v| self.address(v)).collect();
+        let sources: Vec<_> = src.iter().map(|&v| self.address(v)).collect();
+        let b = &mut self.body.b;
+        let owners: Vec<_> = targets
+            .iter()
+            .map(|&at| b.ins().load(I64, flags, at, OWNER))
+            .collect();
+        let owner = owners.into_iter().reduce(|a, c| b.ins().bor(a, c)).unwrap();
+        let [fast, slow, done] = [(); 3].map(|()| b.create_block());
+        b.set_cold_block(slow);
+        b.ins().brif(owner, slow, &[], fast, &[]);
+        b.switch_to_block(fast);
+        let values: Vec<_> = sources
+            .iter()
+            .map(|&at| FIELDS.map(|(ty, offset)| b.ins().load(ty, flags, at, offset)))
+            .collect();
+        let none = b.ins().iconst(I32, 0);
+        for (&at, values) in targets.iter().zip(values) {
+            for ((_, offset), value) in FIELDS.into_iter().zip(values) {
+                b.ins().store(flags, value, at, offset);
+            }
+            b.ins().store(flags, none, at, BORROWED);
+        }
+        b.ins().jump(done, &[]);
+        b.switch_to_block(slow);
+        done
+    }
     fn operation(&mut self, site: Value, op: usize) -> Value {
+        // Only a trap can be the first runtime operation in a virtual frame.
+        self.materialize_frames();
         // Static traps also serve frameless functions. There is no
         // Frame from which the runtime can load the counter pointer.
         if op == 30 {
@@ -1072,6 +1251,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 ir::intrinsic::Intrinsic::ValueText | ir::intrinsic::Intrinsic::F64Text,
                 _,
             ) => 48,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ConsoleText, _) => {
+                imm = 1;
+                48
+            }
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64Fixed, _) => 123,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ExpFixed, _) => {
                 imm = 1;
@@ -1144,8 +1327,8 @@ impl<M: Module> Slots<'_, '_, M> {
                     data.clear();
                     33
                 } else if repr.is_unboxed_option_or_result()
-                    // A float option fits in the private Slot payload. Keep
-                    // the normal ownership plan, including for boxed parents.
+                    // An AD module plans its float options as boxed. They still
+                    // fit in the private Slot payload where nothing is tracked.
                     || (self.option_repr && abi::is_builtin_option_adt(&p.adts[id.0])
                         && matches!(&i.result.ty, IrTy::Adt(_, args) if args.as_slice() == [IrTy::F64]))
                 {
@@ -1192,6 +1375,19 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.get" => 256,
             Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.set" => 257,
             Op::Perform(k, _) if p.operations[k.0].item.name == "$cell.take" => 258,
+            Op::Perform(k, _) if let Some(first) = ir::routed(p, *k) => {
+                let dst = self.map.slot(i.result.id);
+                let site = self.site(i.result.span, dst, first.0 as i64, &args, &[])?;
+                let none = self.body.b.ins().iconst(I64, 0);
+                let action = self.body.number(4);
+                return Ok(self
+                    .body
+                    .helper(
+                        "shiki_rt_effect",
+                        &[self.body.ctx, self.frame, site, none, action],
+                    )
+                    .unwrap());
+            }
             Op::Perform(k, _) => {
                 let name = &p.operations[k.0].item.name;
                 if self.body.m.get_name("shiki_rt_perform").is_some()
@@ -1867,8 +2063,49 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     };
     let one = body.number(1);
     let none = body.number(u32::MAX as usize);
+    let trees: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter_map(|d| is_tree(p, &d.ty).then_some(d.id))
+        .collect();
+    let tails = f
+        .blocks
+        .iter()
+        .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)));
+    let frames = if body.rt.limits && !wrapper && !tails && !tracking {
+        frames::plan(f, frameless, |bi| {
+            let routed = config.value_ops && !frameless;
+            pure(f, plan, bi, &regs, direct.as_ref(), routed, &trees)
+        })
+    } else {
+        None
+    };
+    let own = frames.as_ref().is_some_and(|v| v.own);
+    let mut room = None;
+    if let Some(v) = frames.as_ref().filter(|v| v.own) {
+        // Without room, the entry below takes place as for any function.
+        let valid = body.room(v.levels, false);
+        let b = &mut body.b;
+        let slow = b.create_block();
+        b.set_cold_block(slow);
+        let begin = b.create_block();
+        let outcome = b.append_block_param(begin, I8);
+        let yes = b.ins().iconst(I8, 1);
+        b.ins().brif(valid, begin, &[yes.into()], slow, &[]);
+        b.switch_to_block(slow);
+        room = Some((begin, outcome));
+    }
     if !wrapper {
-        let entered = body.enter_frame(frame);
+        let entered = if own {
+            body.cold_enter(n)?
+        } else {
+            body.enter_frame(frame)
+        };
         let bad = body.b.create_block();
         let ok = body.b.create_block();
         body.b.ins().brif(entered, bad, &[], ok, &[]);
@@ -1892,14 +2129,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&failed);
         body.b.switch_to_block(ok);
     }
+    let room = room.map(|(begin, outcome)| {
+        let no = body.b.ins().iconst(I8, 0);
+        body.b.ins().jump(begin, &[no.into()]);
+        body.b.switch_to_block(begin);
+        outcome
+    });
     // ADR 0281 contract 1 (#587). Each `tail_jump` enters one more logical
     // frame in this physical frame. Remember the depth of the first entry
     // so the common exit can leave every repeated frame, after a return or
     // a trap alike, before leaving its own.
-    let tails = f
-        .blocks
-        .iter()
-        .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)));
     if tails && wrapper {
         return Err(reject(f.signature.item.span, "native tail jump"));
     }
@@ -1996,6 +2235,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .filter_map(|d| {
             matches!(&d.ty, IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex")
                 .then_some(d.id)
+        })
+        .collect();
+    let packed: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter_map(|d| {
+            matches!(&d.ty, IrTy::Adt(id, _) if body.rt.packed.contains(id)).then_some(d.id)
         })
         .collect();
     let routes = if config.value_ops && !frameless {
@@ -2256,16 +2507,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         (local, spec)
     };
-    let trees: BTreeSet<_> = f
-        .blocks
-        .iter()
-        .flat_map(|b| {
-            b.params
-                .iter()
-                .chain(b.instructions.iter().map(|i| &i.result))
-        })
-        .filter_map(|d| is_tree(p, &d.ty).then_some(d.id))
-        .collect();
     let pairs = if direct.as_ref().is_some_and(|d| d.composite) {
         direct::pairs(&mut body.b, plan)
     } else {
@@ -2341,6 +2582,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         },
         regs,
         loans: loans.clone(),
+        literals: f
+            .blocks
+            .iter()
+            .zip(&plan.blocks)
+            .flat_map(|(b, x)| b.instructions.iter().zip(&x.steps))
+            .filter(|(i, step)| matches!(i.op, Op::Text(_)) && step.consume.is_none())
+            .map(|(i, _)| i.result.id)
+            .collect(),
         heap: layout.map(|l| {
             let mut h = l.declare(&mut body.b);
             h.pins.extend(loans);
@@ -2358,6 +2607,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         region: map::frame_region(f),
         elided_syncs: 0,
         complex,
+        packed,
         body,
         frame: local,
         pinned_args: BTreeMap::new(),
@@ -2371,6 +2621,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         elided: (0, 0),
         entry: None,
         tests: BTreeMap::new(),
+        room,
+        frames: Default::default(),
     };
     s.body.b.switch_to_block(ready);
     if frameless {
@@ -2385,9 +2637,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.reload(id);
         }
     }
-    if entry_depth.is_none() {
+    if let Some(v) = &frames {
+        // This test also covers every `NativeCallCheck` of the activation.
+        if !v.own {
+            s.test_room(v.levels);
+        }
+    } else if entry_depth.is_none() {
         s.entry_tests(f, &polled);
     }
+    // The success of a virtual activation has no frame to leave.
+    let quick = own.then(|| s.body.b.create_block());
+    // The caller rows of inlined calls, by the block that makes the call.
+    let mut callers = BTreeMap::<usize, usize>::new();
     // One budget per activation, shared across nested loops and versions.
     let budget = s.body.b.declare_var(I32);
     let interval = s.body.b.ins().iconst(I32, chunks::POLL_INTERVAL);
@@ -2405,7 +2666,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     }
     // Counted and general loops share one budget for their copies.
     let mut copying = version::FUNCTION_BUDGET;
-    let loops = if !frameless
+    let loops = if (!frameless || layout.is_some())
         && !tracking
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
     {
@@ -2418,6 +2679,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &s.regs,
             &dots,
             matches!(loop_mode, LoopMode::DotF64x2),
+            frameless,
             plan,
             &s.proofs,
         )
@@ -2452,6 +2714,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .flat_map(|l| l.blocks.keys().copied())
         .chain(regions.values().flat_map(|r| r.blocks.keys().copied()))
         .collect();
+    // Counted loops which stay as they are only move their polls and tests.
+    let counted = chunks::plain(f, &mut s.body.b, &polled, &s.integers, |b| {
+        versioned.contains(&b) || dots.contains_key(&b) || simd_candidates.contains_key(&b)
+    });
+    let counted_blocks: BTreeMap<_, _> = counted
+        .values()
+        .flat_map(|c| c.blocks.iter().map(move |&b| (b, c)))
+        .collect();
     // All copies share the same poll budget. A generic write retries
     // dispatch at the original header after CoW. Read-only fallbacks
     // stay generic because their layout cannot change.
@@ -2464,6 +2734,36 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // before its predecessor finds none and tests again.
     let chained = straight_line(f);
     let mut entries = BTreeMap::new();
+    // The skipped tests of a chain stay in place without a predecessor. Their
+    // edges to the arms start in blocks that the first test can also enter.
+    let chains = chains::analyze(f, |from, to| {
+        let t = &plan.blocks[from].exits[1];
+        !versioned.contains(&from)
+            && !versioned.contains(&to)
+            // An edge out of a counted loop closes its chunk, so it stays.
+            && counted_blocks.get(&from).map(|c| c.header)
+                == counted_blocks.get(&to).map(|c| c.header)
+            && !polled.contains(&(from, to))
+            && t.args.iter().all(|a| matches!(a, Action::Move(_)))
+            && t.cleanup.is_empty()
+            && t.acquire.is_empty()
+            && t.abandon.is_empty()
+            && f.inline_path(from) == f.inline_path(to)
+            // The head can define only registers. F64 has none under AD.
+            && f.blocks[to].instructions.iter().all(|i| {
+                !matches!(i.op, Op::Literal(_)) || s.regs.contains_key(&i.result.id)
+            })
+            && (frameless || s.map.dead(plan, f, from, ir::BlockId(to), false).is_empty())
+    });
+    let mut arms = BTreeMap::new();
+    for (&head, chain) in &chains {
+        for &(_, b) in &chain.cases {
+            arms.insert((b, true), s.body.b.create_block());
+        }
+        if chain.last != head {
+            arms.insert((chain.last, false), s.body.b.create_block());
+        }
+    }
     let mut clones = Vec::new();
     for r in regions.values() {
         let promotion = s.promote(r, blocks[r.header]);
@@ -2503,6 +2803,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         } else {
             s.body.number(logical)
         };
+        let real = frames.as_ref().map_or(path.len(), |v| v.real[bi]);
+        s.frames = frames.as_ref().map_or_else(Default::default, |v| {
+            let calls = (real..path.len()).map(|k| {
+                let site = v.sites[bi][k];
+                (call_row(&mut callers, out, f, n, site), path[k].0)
+            });
+            frames::Virtual {
+                own: own.then_some(n),
+                calls: calls.collect(),
+            }
+        });
         let active = version.map(
             |(v, promotion): (version::Version<'_>, version::Promotion)| {
                 s.promoted = promotion;
@@ -2733,7 +3044,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let effect = match inst.op {
                 Op::Handle(id, ..) => Some((id, 0)),
                 Op::HandleGroup(g, ..) => Some((p.groups[g.0].first, 3)),
-                Op::Perform(id, _) if p.operations[id.0].handleable() => Some((id, 1)),
+                Op::Perform(id, _)
+                    if p.operations[id.0].handleable() && ir::routed(p, id).is_none() =>
+                {
+                    Some((id, 1))
+                }
                 _ => None,
             };
             if effect.is_some() || matches!(inst.op, Op::Call { .. } | Op::NativeCallCheck(_)) {
@@ -2743,7 +3058,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let checked = if let Op::NativeCallCheck(id) = inst.op {
                     // The same name decides in `bridges_c` of startup.c.
                     let ffi = out.frames[id.0].name.starts_with("std.ffi.");
-                    if let Some(&valid) = s.tests.get(&path.len()) {
+                    if let Some(valid) = s.room.or_else(|| s.tests.get(&path.len()).copied()) {
                         out.shared_call_checks += 1;
                         let b = &mut s.body.b;
                         let runtime = b.create_block();
@@ -2825,6 +3140,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     }
                     continue;
                 }
+            }
+            if let Op::Text(text) = &inst.op
+                && s.literals.contains(&d.id)
+            {
+                s.text_literal(d.id, text)?;
+                if layout.is_none() {
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
+                }
+                continue;
             }
             if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
                 s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
@@ -3114,7 +3438,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
-            let moved: Vec<_> = step
+            let mut moved: Vec<_> = step
                 .args
                 .iter()
                 .filter_map(|a| {
@@ -3125,6 +3449,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     }
                 })
                 .collect();
+            s.forget_literals(&mut moved);
             s.transfer(&[], &[], 0, &moved, &[], &[])?;
             if let Some(join) = update {
                 s.body.b.ins().jump(join, &[]);
@@ -3141,9 +3466,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             flow.leave(&s.synced);
         }
         let mut edges = vec![];
-        let chunk = active
-            .and_then(version::Version::counted)
-            .and_then(|l| l.chunk.as_ref());
+        let chunk = match active {
+            Some(version) => version.counted().and_then(|l| l.chunk.as_ref()),
+            None => counted_blocks.get(&bi).copied(),
+        };
         match &t.kind {
             Exit::Return(v) if frameless => {
                 if let Some(direct) = &direct {
@@ -3155,17 +3481,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if layout.is_some() {
                     let call = direct.as_ref().unwrap();
                     let t = &bp.exits[0];
-                    if call.result.owner() && t.args.contains(&Action::Retain(*v)) {
+                    if call.result.owner()
+                        && t.args.contains(&Action::Retain(*v))
+                        && !s.literals.contains(v)
+                    {
                         let owner = s.lanes(*v, call.result)[0];
                         s.retain_owner(owner);
                     }
                     s.cleanup(&t.cleanup);
                 }
                 let zero = s.body.number(0);
-                s.body
-                    .b
-                    .ins()
-                    .jump(exit, &[zero.into(), none.into(), none.into()]);
+                let done = [zero.into(), none.into(), none.into()];
+                if let Some(quick) = quick {
+                    let room = s.room.unwrap();
+                    s.body.b.ins().brif(room, quick, &[], exit, &done);
+                } else {
+                    s.body.b.ins().jump(exit, &done);
+                }
             }
             Exit::Return(v) => {
                 s.sync(&[*v]);
@@ -3236,11 +3568,28 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 then_,
                 else_,
             } => {
-                let a = s.body.b.create_block();
-                let b = s.body.b.create_block();
+                let head = chunk.filter(|c| c.header == bi);
+                let mut arm = |yes| {
+                    let known = arms.get(&(bi, yes)).copied();
+                    known.unwrap_or_else(|| s.body.b.create_block())
+                };
+                let a = head.map_or_else(|| arm(true), |c| c.again);
+                let b = arm(false);
                 edges.extend([(a, then_, None), (b, else_, None)]);
-                if let Some(c) = chunk.filter(|c| c.header == bi) {
-                    s.chunk_test(c, *condition, [a, b], failure)?;
+                if let Some(c) = head {
+                    s.chunk_header(c, *condition, budget, b, failure)?;
+                } else if let Some(chain) = chains.get(&bi) {
+                    for &(block, k) in &chain.literals {
+                        let inst = &f.blocks[block].instructions[k];
+                        let value = s.inline(inst, plan, failure)?.expect("inline literal");
+                        s.define(inst.result.id, value);
+                    }
+                    let value = s.read(chain.value);
+                    let mut switch = Switch::new();
+                    for &(key, block) in &chain.cases {
+                        switch.set_entry(u128::from(key), arms[&(block, true)]);
+                    }
+                    switch.emit(&mut s.body.b, value, arms[&(chain.last, false)]);
                 } else {
                     let cond = s.read(*condition);
                     s.body.b.ins().brif(cond, a, &[], b, &[]);
@@ -3263,10 +3612,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 } else {
                     s.tag(*value, plan.values[value])
                 };
+                let table = cases.len() >= 3;
+                let mut switch = Switch::new();
                 for case in cases {
                     let yes = s.body.b.create_block();
-                    let no = s.body.b.create_block();
                     edges.push((yes, &case.edge, Some(*value)));
+                    if table {
+                        switch.set_entry(case.variant.0 as u128, yes);
+                        continue;
+                    }
+                    let no = s.body.b.create_block();
                     let test = s
                         .body
                         .b
@@ -3275,12 +3630,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.body.b.ins().brif(test, yes, &[], no, &[]);
                     s.body.b.switch_to_block(no);
                 }
+                let mut other = failure;
                 if let Some(e) = default {
-                    let dest = s.body.b.create_block();
-                    edges.push((dest, e, None));
-                    s.body.b.ins().jump(dest, &[]);
+                    other = s.body.b.create_block();
+                    edges.push((other, e, None));
+                }
+                let b = &mut s.body.b;
+                if table {
+                    // Every tag is a variant number. One word needs one test.
+                    let tag = match b.func.dfg.value_type(tag) {
+                        I64 => b.ins().ireduce(I32, tag),
+                        _ => tag,
+                    };
+                    switch.emit(b, tag, other);
                 } else {
-                    s.body.b.ins().jump(failure, &[]);
+                    b.ins().jump(other, &[]);
                 }
             }
         }
@@ -3294,12 +3658,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         });
         for ((start, e, selector), transfer) in edges.into_iter().zip(&bp.exits) {
             s.body.b.switch_to_block(start);
-            // Inside such a copy the counter of the loop counts the polls.
-            let inner = active.is_some_and(|v| v.blocks().contains_key(&e.target.0));
-            let chunked = chunk.is_some() && inner;
-            if let Some(c) = chunk.filter(|_| !inner) {
+            // Inside such a loop its counter counts the polls.
+            let chunked = chunk.is_some_and(|c| c.blocks.contains(&e.target.0));
+            if let Some(c) = chunk.filter(|_| !chunked) {
                 s.close_chunk(c, budget);
             }
+            let next = chunk.filter(|c| c.header == e.target.0);
             if matches!(t.kind, Exit::TailJump(_)) {
                 // As a direct call at the original call span: record the
                 // call-site row, then poll, check the logical depth limit
@@ -3325,6 +3689,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let due = s.body.b.ins().icmp_imm_s(IntCC::Equal, remaining, 0);
                 let resume = s.cold(due);
                 s.poll(failure)?;
+                let interval = s.body.b.ins().iconst(I32, chunks::POLL_INTERVAL);
                 s.body.b.def_var(budget, interval);
                 s.body.b.ins().jump(resume, &[]);
                 s.body.b.switch_to_block(resume);
@@ -3333,21 +3698,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             if target_path.len() > path.len() {
                 // Check only on a taken call, after argument evaluation and
                 // before transferring ownership. Failed entry has no pop.
-                let caller = s.body.number(out.frames.len());
-                out.frames.push(Frame {
-                    function: ir::FnId(logical),
-                    name: out.frames[logical].name.clone(),
-                    span: t.span,
-                });
-                s.body
-                    .b
-                    .ins()
-                    .store(MemFlagsData::new(), caller, ctx, offset);
-                let callee = s.body.number(target_path[path.len()].0);
-                let code = s.body.enter_frame(callee);
-                s.check(code, failure);
+                let row = call_row(&mut callers, out, f, n, bi);
+                let callee = target_path[path.len()].0;
+                if frames
+                    .as_ref()
+                    .is_some_and(|v| v.real[e.target.0] <= path.len())
+                {
+                    s.enter_virtual(row, callee, failure)?;
+                } else {
+                    let caller = s.body.number(row);
+                    s.body
+                        .b
+                        .ins()
+                        .store(MemFlagsData::new(), caller, ctx, offset);
+                    let callee = s.body.number(callee);
+                    let code = s.body.enter_frame(callee);
+                    s.check(code, failure);
+                }
             } else {
-                s.leave_inline(n, path, target_path.len());
+                s.leave_virtual(n, path, target_path.len(), real)?;
             }
             if frameless {
                 if layout.is_some() {
@@ -3356,7 +3725,30 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.direct_edge(f, e, selector);
                     entries.extend(shared.map(|entry| (e.target.0, entry)));
                 }
-                s.body.b.ins().jump(blocks[e.target.0], &[]);
+                if let Some(c) = next {
+                    s.next_in_chunk(c);
+                    continue;
+                }
+                let target = e.target.0;
+                let inside = active.and_then(|v| v.blocks().get(&target));
+                let dest = if let Some(&dest) = inside {
+                    dest
+                } else if let Some(l) = loops
+                    .get(&target)
+                    .filter(|l| active.is_none() && l.latch == bi)
+                {
+                    l.generic.unwrap_or(blocks[target])
+                } else {
+                    if active.is_none()
+                        && let Some(l) = loops
+                            .get(&bi)
+                            .filter(|l| emitted == blocks[bi] && target == l.first)
+                    {
+                        s.version(l, budget, &mut clones);
+                    }
+                    blocks[target]
+                };
+                s.body.b.ins().jump(dest, &[]);
                 continue;
             }
             let mut edge = Copies::new(f, e, selector, transfer, &s.regs);
@@ -3396,7 +3788,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     for (id, value) in copies {
                         s.define(id, value);
                     }
-                    s.body.b.ins().jump(dest, &[]);
+                    if let Some(c) = next {
+                        s.next_in_chunk(c);
+                    } else {
+                        s.body.b.ins().jump(dest, &[]);
+                    }
                     continue;
                 }
                 for (id, ptr) in s.promoted.writeback.clone() {
@@ -3412,6 +3808,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // The records of a general copy never had an owner in their Slots.
             if let Some(version::Version::General(r)) = active {
                 dead.retain(|v| !r.rows.contains_key(v));
+            }
+            if edge.src.is_empty() && transfer.acquire.is_empty() {
+                s.forget_literals(&mut dead);
             }
             // A dying niche wrapper owns exactly the payload reference.
             // Transfer it only if no other input needs this selector.
@@ -3458,6 +3857,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 b.ins().jump(done, &[]);
                 b.switch_to_block(slow);
                 joined = Some(done);
+            } else if edge.payload == 0 && transfer.acquire.is_empty() {
+                let immediate = |v: &ValueId| plan.values[v].mode(true) == abi::PassMode::Immediate;
+                let mut all = edge.src.iter().chain(&edge.dst).chain(&dead);
+                if (1..=MAX_COPIED).contains(&edge.src.len()) && all.all(immediate) {
+                    joined = Some(s.copy_immediates(&edge.src, &edge.dst));
+                }
             }
             s.transfer(
                 &edge.src,
@@ -3478,6 +3883,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             for (id, value) in copies {
                 s.define(id, value);
             }
+            if let Some(c) = next {
+                s.next_in_chunk(c);
+                continue;
+            }
             let target = e.target.0;
             // Inside a copy, `continue` above has taken every inner edge. The
             // latch of an original loop that writes also asks again: a shared
@@ -3496,14 +3905,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .get(&bi)
                     .filter(|l| emitted == blocks[bi] && target == l.first)
                 {
-                    let promotion = s.dispatch(l, budget);
-                    if let Some(generic) = l.generic {
-                        clones.push((bi, generic, None));
-                    }
-                    clones.extend(l.blocks.iter().map(|(&i, &dest)| {
-                        let version = (version::Version::Counted(l), promotion.clone());
-                        (i, dest, Some(version))
-                    }));
+                    s.version(l, budget, &mut clones);
                 }
                 blocks[target]
             };
@@ -3538,6 +3940,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.transfer(&[], &[], 0, &dead, &[], &[])?;
             s.body.b.ins().jump(blocks[h.0], &[]);
         } else {
+            // Constants of this block, or they would stay live in every loop.
+            let one = s.body.number(1);
+            let none = s.body.number(u32::MAX as usize);
             s.body
                 .b
                 .ins()
@@ -3548,6 +3953,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     out.elided_overflow_checks += s.elided.1;
     out.elided_syncs += s.elided_syncs;
     let mut body = s.body;
+    if let Some(quick) = quick {
+        body.b.switch_to_block(quick);
+        let mut values = vec![body.number(0)];
+        values.extend(s.returns.iter().map(|&var| body.b.use_var(var)));
+        body.b.ins().return_(&values);
+        body.b.set_cold_block(exit);
+    }
     body.b.switch_to_block(exit);
     if let Some(depth) = entry_depth {
         // Leave the frames entered by tail edges, innermost first. The JIT

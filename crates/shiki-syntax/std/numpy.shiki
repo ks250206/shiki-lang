@@ -68,14 +68,18 @@ fn gray_dtype(format: image.PixelFormat) -> Result[String, String] {
 pub fn from_image(im: image.Image) -> Result[NDArray, String] {
   let dtype = gray_dtype(im.format)?
   let shape = [im.height, im.width]
-  if count(shape)? == 0 { return Err("empty image") }
+  if count(shape)? == 0 {
+    return Err("empty image")
+  }
   array(SciFormat.unpack(im.data.to_array(), dtype)?, shape)
 }
 
 // Integer formats require integral, in-range samples. F32 rounds to binary32.
 pub fn to_image(a: NDArray, format: image.PixelFormat) -> Result[image.Image, String] {
   let dtype = gray_dtype(format)?
-  if a.shape.len() != 2 || a.size == 0 { return Err("expected a nonempty [Y, X] array") }
+  if a.shape.len() != 2 || a.size == 0 {
+    return Err("expected a nonempty [Y, X] array")
+  }
   let data = bytes.from_array(SciFormat.pack(values(a), dtype)?)?
   image.from_bytes(a.shape[1], a.shape[0], format, data)
 }
@@ -240,8 +244,12 @@ pub fn permute(a: NDArray, axes: Array[Int]) -> Result[NDArray, String] {
 
 // Fix one coordinate. Only the two rank-sized metadata arrays are rebuilt.
 pub fn select(a: NDArray, axis: Int, index: Int) -> Result[NDArray, String] {
-  if axis < 0 || axis >= a.shape.len() { return Err("axis out of bounds") }
-  if index < 0 || index >= a.shape[axis] { return Err("index out of bounds") }
+  if axis < 0 || axis >= a.shape.len() {
+    return Err("axis out of bounds")
+  }
+  if index < 0 || index >= a.shape[axis] {
+    return Err("index out of bounds")
+  }
   let mut shape: Array[Int] = []
   let mut strides: Array[Int] = []
   for i in 0..<a.shape.len() {
@@ -511,6 +519,13 @@ pub fn exp(a: NDArray) -> Result[NDArray, String] {
   array(output, a.shape)
 }
 
+// The natural logarithm: -Infinity for zero, NaN for a negative element.
+pub fn log(a: NDArray) -> Result[NDArray, String] {
+  let mut output = values(a)
+  for i in 0..<a.size { output[i] = output[i].ln() }
+  array(output, a.shape)
+}
+
 // NaN for a negative element.
 pub fn sqrt(a: NDArray) -> Result[NDArray, String] {
   let mut output = values(a)
@@ -575,11 +590,25 @@ pub fn matmul(a: NDArray, b: NDArray) -> Result[NDArray, String] {
   array(output, shape)
 }
 
-enum Reduction { Sum, Mean, Largest, Smallest, Argmax }
+enum Reduction { Sum, Mean, Largest, Smallest, Argmax, Argmin }
 
-// The largest and smallest element of a run with a NaN is NaN, and argmax is
-// the position of the first NaN.
-fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, String] {
+// One run per element of a reduction over `shape`. Element k of run j is at
+// (j / stride) * width * stride + j % stride + k * stride in logical order.
+struct Runs {
+  shape: Array[Int],
+  width: Int,
+  stride: Int,
+}
+
+// A negative axis counts from the end.
+fn axis_index(axis: Int, rank: Int) -> Result[Int, String] {
+  if axis < -rank || axis >= rank {
+    return Err("axis out of bounds")
+  }
+  Ok(if axis < 0 { axis + rank } else { axis })
+}
+
+fn runs(a: NDArray, axis: Option[Int]) -> Result[Runs, String] {
   let mut shape: Array[Int] = []
   let mut width = a.size
   let mut stride = 1
@@ -596,6 +625,16 @@ fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, Strin
       if j > d && a.size > 0 { stride *= a.shape[j] }
     }
   }
+  Ok(Runs { shape: shape, width: width, stride: stride })
+}
+
+// The largest and smallest element of a run with a NaN is NaN, and argmax and
+// argmin are the position of the first NaN.
+fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, String] {
+  let layout = runs(a, axis)?
+  let shape = layout.shape
+  let width = layout.width
+  let stride = layout.stride
   let n = count(shape)?
   if width == 0 && n > 0 && op != Sum {
     return Err("empty reduction")
@@ -614,12 +653,12 @@ fn reduce(a: NDArray, axis: Option[Int], op: Reduction) -> Result[NDArray, Strin
         let m = (k + 1).to_f64()
         if (x < 0.0) != (value < 0.0) { value = value * (1.0 - 1.0 / m) + x / m }
         else { value += (x - value) / m }
-      } else if k == 0 || !value.is_nan() && (x.is_nan() || (if op == Smallest { x < value } else { x > value })) {
+      } else if k == 0 || !value.is_nan() && (x.is_nan() || (if op == Smallest || op == Argmin { x < value } else { x > value })) {
         value = x
         best = k
       }
     }
-    output = output.push(if op == Argmax { best.to_f64() } else { value })
+    output = output.push(if op == Argmax || op == Argmin { best.to_f64() } else { value })
   }
   array(output, shape)
 }
@@ -639,6 +678,275 @@ pub fn mean(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a
 pub fn max(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Largest) }
 pub fn min(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Smallest) }
 pub fn argmax(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Argmax) }
+pub fn argmin(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { reduce(a, axis, Argmin) }
+
+// Positions are whole numbers of at most MAX_ELEMENTS, so F64 holds them.
+fn positions(a: NDArray) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for x in a.storage { out = out.push(x.to_int().unwrap_or(0)) }
+  out
+}
+
+// `argmax` and `argmin` as Int. The first pair takes the whole array in
+// row-major order. The second gives one position per run along `axis`, in
+// row-major order of the remaining axes.
+pub fn argmax_index(a: NDArray) -> Result[Int, String] { Ok(positions(argmax(a, None)?)[0]) }
+pub fn argmin_index(a: NDArray) -> Result[Int, String] { Ok(positions(argmin(a, None)?)[0]) }
+pub fn argmax_indices(a: NDArray, axis: Int) -> Result[Array[Int], String] { Ok(positions(argmax(a, Some(axis))?)) }
+pub fn argmin_indices(a: NDArray, axis: Int) -> Result[Array[Int], String] { Ok(positions(argmin(a, Some(axis))?)) }
+
+// Sum of squared differences from the mean of one run, times scale squared.
+// `m` is the rounded mean. `rest` removes the effect of its error, so data
+// far from zero keeps its digits.
+fn squared_deviations(data: Array[F64], start: Int, stride: Int, width: Int, m: F64, scale: F64) -> F64 {
+  let center = m * scale
+  let mut squares = 0.0
+  let mut rest = 0.0
+  let mut p = start
+  for _ in 0..<width {
+    let d = data[p] * scale - center
+    squares += d * d
+    rest += d
+    p += stride
+  }
+  if !squares.is_finite() {
+    return squares
+  }
+  (squares - rest * (rest / width.to_f64())).max(0.0)
+}
+
+// 2^600 and 2^-600. Multiplying by them is exact for the values they are for.
+const RAISE: F64 = 4.149515568880993e180
+const LOWER: F64 = 2.409919865102884e-181
+
+fn deviation_root(data: Array[F64], start: Int, stride: Int, width: Int, m: F64, freedom: F64) -> F64 {
+  let plain = squared_deviations(data, start, stride, width, m, 1.0)
+  if plain.is_finite() && plain > 1.0e-280 {
+    return (plain / freedom).sqrt()
+  }
+  // The squares left the range of F64, or every element is equal.
+  let mut scale = LOWER
+  if plain.is_finite() {
+    let mut largest = 0.0
+    for k in 0..<width { largest = largest.max(data[start + k * stride].abs()) }
+    if largest > 1.0e-100 {
+      return (plain / freedom).sqrt()
+    }
+    scale = RAISE
+  }
+  (squared_deviations(data, start, stride, width, m, scale) / freedom).sqrt() / scale
+}
+
+fn deviation_mean(data: Array[F64], start: Int, stride: Int, width: Int, m: F64, freedom: F64) -> F64 {
+  let plain = squared_deviations(data, start, stride, width, m, 1.0)
+  if plain.is_finite() {
+    return plain / freedom
+  }
+  // The sum overflowed. The quotient may still be in range.
+  squared_deviations(data, start, stride, width, m, LOWER) / freedom / LOWER / LOWER
+}
+
+fn spread(a: NDArray, axis: Option[Int], ddof: Int, root: Bool) -> Result[NDArray, String] {
+  if ddof < 0 {
+    return Err("ddof must not be negative")
+  }
+  let layout = runs(a, axis)?
+  let width = layout.width
+  let stride = layout.stride
+  let means = reduce(a, axis, Mean)?.storage
+  if means.len() > 0 && ddof >= width {
+    return Err("ddof must be less than the number of elements")
+  }
+  let data = values(a)
+  let freedom = (width - ddof).to_f64()
+  let mut out = means
+  for j in 0..<means.len() {
+    let m = means[j]
+    let start = (j / stride) * width * stride + j % stride
+    out[j] = if !m.is_finite() { m - m }
+    else if root { deviation_root(data, start, stride, width, m, freedom) }
+    else { deviation_mean(data, start, stride, width, m, freedom) }
+  }
+  array(out, layout.shape)
+}
+
+// Population variance and standard deviation, which divide by the number of
+// elements as NumPy does by default. `var_with` and `std_with` divide by that
+// number minus `ddof`: 1 gives the sample statistics. A run with a NaN or an
+// infinity gives NaN.
+pub fn var(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { spread(a, axis, 0, false) }
+pub fn std(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] { spread(a, axis, 0, true) }
+pub fn var_with(a: NDArray, axis: Option[Int], ddof: Int) -> Result[NDArray, String] { spread(a, axis, ddof, false) }
+pub fn std_with(a: NDArray, axis: Option[Int], ddof: Int) -> Result[NDArray, String] { spread(a, axis, ddof, true) }
+
+// Running sums. `None` gives a vector over the elements in row-major order,
+// and an axis keeps the shape.
+pub fn cumsum(a: NDArray, axis: Option[Int]) -> Result[NDArray, String] {
+  let layout = runs(a, axis)?
+  let stride = layout.stride
+  let block = layout.width * stride
+  let mut out = values(a)
+  let mut start = 0
+  while start < a.size {
+    for i in (start + stride)..<(start + block) { out[i] = out[i - stride] + out[i] }
+    start += block
+  }
+  array(out, if axis.is_some() { a.shape } else { [a.size] })
+}
+
+// `x` where `condition` is not zero, and `y` elsewhere, after broadcasting all
+// three. NaN is not zero. `where` is a keyword of Shiki.
+pub fn where_else(condition: NDArray, x: NDArray, y: NDArray) -> Result[NDArray, String] {
+  let shape = broadcast_shape(broadcast_shape(condition.shape, x.shape)?, y.shape)?
+  let mask = values(broadcast_to(condition, shape)?)
+  let kept = values(broadcast_to(x, shape)?)
+  let mut out = values(broadcast_to(y, shape)?)
+  for i in 0..<mask.len() {
+    if mask[i] != 0.0 { out[i] = kept[i] }
+  }
+  array(out, shape)
+}
+
+// Joins arrays along an existing axis. Every other axis must agree.
+pub fn concat(arrays: Array[NDArray], axis: Int) -> Result[NDArray, String] {
+  if arrays.is_empty() {
+    return Err("expected at least one array")
+  }
+  let mut shape = arrays[0].shape
+  let rank = shape.len()
+  let d = axis_index(axis, rank)?
+  shape[d] = 0
+  for a in arrays {
+    let mut rest = a.shape
+    if rest.len() != rank {
+      return Err("concat needs arrays of one rank")
+    }
+    rest[d] = shape[d]
+    if rest != shape {
+      return Err("concat needs equal dimensions outside the axis")
+    }
+    shape[d] += a.shape[d]
+  }
+  let n = count(shape)?
+  if n == 0 {
+    return array([], shape)
+  }
+  let mut inner = 1
+  for j in (d + 1)..<rank { inner *= shape[j] }
+  let row = shape[d] * inner
+  let mut out = zeros(n)
+  let mut base = 0
+  for a in arrays {
+    let data = values(a)
+    let width = a.shape[d] * inner
+    let mut from = 0
+    let mut to = base
+    while from < data.len() {
+      for t in 0..<width { out[to + t] = data[from + t] }
+      from += width
+      to += row
+    }
+    base += width
+  }
+  array(out, shape)
+}
+
+// Joins arrays of one shape along a new axis, placed at `axis` of the result.
+pub fn stack(arrays: Array[NDArray], axis: Int) -> Result[NDArray, String] {
+  if arrays.is_empty() {
+    return Err("expected at least one array")
+  }
+  let shape = arrays[0].shape
+  let d = axis_index(axis, shape.len() + 1)?
+  for a in arrays {
+    if a.shape != shape {
+      return Err("stack needs arrays of one shape")
+    }
+  }
+  let mut wide = shape.slice(0, d).unwrap_or([]).push(arrays.len()).concat(shape.slice(d, shape.len()).unwrap_or([]))
+  // `reshape` copies a view, so the size of the result is checked first.
+  count(wide)?
+  wide[d] = 1
+  let mut layers: Array[NDArray] = []
+  for a in arrays { layers = layers.push(reshape(a, wide)?) }
+  concat(layers, d)
+}
+
+// Element i of `arange`. The distance from `start` can overflow although the
+// element itself is finite.
+fn arange_point(start: F64, step: F64, i: Int) -> F64 {
+  let k = i.to_f64()
+  let distance = k * step
+  if distance.is_finite() { start + distance } else { (start / 2.0 + k * (step / 2.0)) * 2.0 }
+}
+
+// start, start + step, ... up to but never including `stop`. Empty when `step`
+// points away from `stop`. Element i is start + i * step, so errors do not add
+// up. Prefer `linspace` when the number of points matters.
+pub fn arange(start: F64, stop: F64, step: F64) -> Result[NDArray, String] {
+  if !start.is_finite() || !stop.is_finite() || !step.is_finite() {
+    return Err("arange needs finite arguments")
+  }
+  if step == 0.0 {
+    return Err("arange step must not be zero")
+  }
+  let up = step > 0.0
+  if if up { start >= stop } else { start <= stop } {
+    return array([], [0])
+  }
+  // Halving loses the last bit of a subnormal number, so only a span that
+  // overflows is halved.
+  let span = stop - start
+  let steps = if span.is_finite() { span / step } else { (stop / 2.0 - start / 2.0) / step * 2.0 }
+  // The quotient is rounded. It can be one too large or too small.
+  if !(steps <= MAX_ELEMENTS.to_f64() + 1.0) {
+    return Err("array exceeds 1048576 elements")
+  }
+  let mut n = steps.ceil().to_int().unwrap_or(1).max(1)
+  let mut last = arange_point(start, step, n - 1)
+  while n > 1 && (if up { last >= stop } else { last <= stop }) {
+    n -= 1
+    last = arange_point(start, step, n - 1)
+  }
+  // Stop also when a step below the spacing of F64 no longer moves.
+  let mut next = arange_point(start, step, n)
+  while n <= MAX_ELEMENTS && next != last && (if up { next < stop } else { next > stop }) {
+    n += 1
+    last = next
+    next = arange_point(start, step, n)
+  }
+  if n > MAX_ELEMENTS {
+    return Err("array exceeds 1048576 elements")
+  }
+  let mut out = zeros(n)
+  for i in 0..<n { out[i] = arange_point(start, step, i) }
+  array(out, [n])
+}
+
+// `num` evenly spaced points from `start` to `stop`, both included exactly.
+pub fn linspace(start: F64, stop: F64, num: Int) -> Result[NDArray, String] {
+  if !start.is_finite() || !stop.is_finite() {
+    return Err("linspace needs finite endpoints")
+  }
+  if num < 0 {
+    return Err("linspace count must not be negative")
+  }
+  if num > MAX_ELEMENTS {
+    return Err("array exceeds 1048576 elements")
+  }
+  let mut out = zeros(num)
+  let last = num - 1
+  // Endpoints of opposite sign are weighted, since their distance can overflow.
+  let apart = (start < 0.0) != (stop < 0.0)
+  for i in 0..<num {
+    let t = if last == 0 { 0.0 } else { i.to_f64() / last.to_f64() }
+    out[i] = if i == 0 { start }
+    else if i == last { stop }
+    else if apart { start * (1.0 - t) + stop * t }
+    else { start + (stop - start) * t }
+  }
+  array(out, [num])
+}
 
 // The solvers, unlike the functions above, reject a NaN or an infinity.
 // Keep the right-hand side rank. A sliced or transposed operand is read
@@ -696,6 +1004,36 @@ impl NDArray {
     Ok(like.with_data(values(self)))
   }
 
+  // The forms for rank 1 and rank 3.
+  pub fn from_tensor1[const N: Nat](t: Tensor[F64, N]) -> Result[Self, String] {
+    array(t.data(), t.shape())
+  }
+
+  pub fn to_tensor1[const N: Nat](self: Self, like: Tensor[F64, N]) -> Result[Tensor[F64, N], String] {
+    if like.shape() != self.shape {
+      return Err("tensor shape mismatch")
+    }
+    Ok(like.with_data(values(self)))
+  }
+
+  pub fn from_tensor3[const L: Nat, const R: Nat, const C: Nat](t: Tensor[F64, L, R, C]) -> Result[Self, String] {
+    array(t.data(), t.shape())
+  }
+
+  pub fn to_tensor3[const L: Nat, const R: Nat, const C: Nat](self: Self, like: Tensor[F64, L, R, C]) -> Result[Tensor[F64, L, R, C], String] {
+    if like.shape() != self.shape {
+      return Err("tensor shape mismatch")
+    }
+    Ok(like.with_data(values(self)))
+  }
+
+  // Element by element with broadcasting, as `add`, `subtract`, `multiply` and
+  // `divide`. The operators do the same but stop the program on `Err`.
+  pub fn add(self: Self, other: Self) -> Result[Self, String] { add(self, other) }
+  pub fn sub(self: Self, other: Self) -> Result[Self, String] { subtract(self, other) }
+  pub fn mul(self: Self, other: Self) -> Result[Self, String] { multiply(self, other) }
+  pub fn div(self: Self, other: Self) -> Result[Self, String] { divide(self, other) }
+
   pub fn ndim(self: Self) -> Int { self.shape.len() }
   pub fn select(self: Self, axis: Int, index: Int) -> Result[Self, String] { select(self, axis, index) }
   pub fn index_axis(self: Self, axis: Int, index: Int) -> Result[Self, String] { select(self, axis, index) }
@@ -710,4 +1048,110 @@ impl NDArray {
   pub fn broadcast_to(self: Self, shape: Array[Int]) -> Result[Self, String] { broadcast_to(self, shape) }
   pub fn map(self: Self, f: fn(F64) -> F64) -> Result[Self, String] { map(self, f) }
   pub fn all_finite(self: Self) -> Bool { all_finite(self) }
+}
+
+// Operators (#1161). They work element by element with broadcasting and stop
+// the program when the shapes do not fit. `*` is not the matrix product.
+fn computed(result: Result[NDArray, String], a: NDArray, op: String, b: NDArray) -> NDArray {
+  match result {
+    Ok(c) => c,
+    Err(e) => panic("NDArray " + a.shape.to_string() + op + b.shape.to_string() + ": " + e),
+  }
+}
+
+// Elements in logical order for the shape of `a`.
+fn shaped(a: NDArray, data: Array[F64]) -> NDArray {
+  NDArray { storage: data, shape: a.shape, strides: layout(a.shape, a.size), offset: 0, size: a.size }
+}
+
+impl Add for NDArray {
+  type Output = NDArray
+  fn add(self: Self, other: NDArray) -> NDArray { computed(add(self, other), self, " + ", other) }
+}
+
+impl Sub for NDArray {
+  type Output = NDArray
+  fn sub(self: Self, other: NDArray) -> NDArray { computed(subtract(self, other), self, " - ", other) }
+}
+
+impl Mul for NDArray {
+  type Output = NDArray
+  fn mul(self: Self, other: NDArray) -> NDArray { computed(multiply(self, other), self, " * ", other) }
+}
+
+impl Div for NDArray {
+  type Output = NDArray
+  fn div(self: Self, other: NDArray) -> NDArray { computed(divide(self, other), self, " / ", other) }
+}
+
+impl Add[F64] for NDArray {
+  type Output = NDArray
+  fn add(self: Self, k: F64) -> NDArray {
+    let mut out = values(self)
+    for i in 0..<self.size { out[i] = out[i] + k }
+    shaped(self, out)
+  }
+}
+
+impl Sub[F64] for NDArray {
+  type Output = NDArray
+  fn sub(self: Self, k: F64) -> NDArray {
+    let mut out = values(self)
+    for i in 0..<self.size { out[i] = out[i] - k }
+    shaped(self, out)
+  }
+}
+
+impl Mul[F64] for NDArray {
+  type Output = NDArray
+  fn mul(self: Self, k: F64) -> NDArray {
+    let mut out = values(self)
+    for i in 0..<self.size { out[i] = out[i] * k }
+    shaped(self, out)
+  }
+}
+
+impl Div[F64] for NDArray {
+  type Output = NDArray
+  fn div(self: Self, k: F64) -> NDArray {
+    let mut out = values(self)
+    for i in 0..<self.size { out[i] = out[i] / k }
+    shaped(self, out)
+  }
+}
+
+// As with Tensor, a number may stand on the left of `+` and `*` only.
+impl Add[NDArray] for F64 {
+  type Output = NDArray
+  fn add(self: F64, a: NDArray) -> NDArray { a + self }
+}
+
+impl Mul[NDArray] for F64 {
+  type Output = NDArray
+  fn mul(self: F64, a: NDArray) -> NDArray { a * self }
+}
+
+impl Neg for NDArray {
+  type Output = NDArray
+  fn neg(self: Self) -> NDArray {
+    let mut out = values(self)
+    for i in 0..<self.size { out[i] = -out[i] }
+    shaped(self, out)
+  }
+}
+
+// `a[(i, j)]` of an array of rank 2. Use `at` for other ranks and for an
+// index that may be out of bounds.
+impl Index[(Int, Int)] for NDArray {
+  type Output = F64
+  fn index(self: Self, at: (Int, Int)) -> F64 {
+    let (i, j) = at
+    if self.shape.len() != 2 {
+      panic("index " + at.to_string() + " needs an NDArray of rank 2, found shape " + self.shape.to_string())
+    }
+    if i < 0 || i >= self.shape[0] || j < 0 || j >= self.shape[1] {
+      panic("index " + at.to_string() + " is out of bounds for shape " + self.shape.to_string())
+    }
+    self.storage[self.offset + i * self.strides[0] + j * self.strides[1]]
+  }
 }

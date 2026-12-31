@@ -1,0 +1,11 @@
+fn change(n: Int) -> Array[Array[Int]] effects { Console } {
+  let mut a = [[1, 2], [3]]
+  defer { println("done") }
+  for j in 0..<n {
+    for i in 0..<2 { a[i][j] = i - j }
+  }
+  a
+}
+fn main() effects { Console } { println(change(1));
+  println(change(2))
+}

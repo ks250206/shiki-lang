@@ -39,6 +39,69 @@ Pass `{"files":{"root":"input","allow":["read"]}}` in a JSON file with `--policy
 - `create` permits new files and directories through `Fs.write_text`, `Fs.write_bytes` and `Fs.create_dir`.
 - `modify` permits `Fs.replace_text` and `Fs.replace_bytes`. Replacing a missing file also requires `create` on the same `files` grant.
 
+### Smaller modules
+
+A module contains only the parts of the runtime that its program uses. A function that returns an integer takes less than 20 KB, and typed `Json` decoding about 60 KB. Add `--minify` to leave out comments and unneeded whitespace as well:
+
+```sh
+shiki build src/app.shiki --target js --minify -o dist/app.mjs
+```
+
+Names and strings stay the same, and so do source maps and the Shiki positions in errors. `--minify` works with `--bindings typescript`, but not with `--webgpu`.
+
+### Passing a state without converting it
+
+A public struct is checked and copied field by field on every call. Wrap a value that JavaScript does not need to read in `Opaque[T]` from `std.js`. It crosses the boundary in constant time, whatever its size.
+
+```shiki title="counter.shiki"
+import std.js.{Opaque}
+
+pub struct Row { pub id: Int, pub title: String }
+struct Model { rows: Array[Row], query: String }
+
+pub fn start(count: Int) -> Opaque[Model] {
+  let rows = (0..<count).map(fn(i) { Row { id: i, title: "row " + i.to_string() } }).collect()
+  Opaque.new(Model { rows: rows, query: "" })
+}
+
+pub fn update(model: Opaque[Model], query: String) -> Opaque[Model] {
+  Opaque.new(Model { rows: model.value().rows, query: query })
+}
+
+pub fn visible(model: Opaque[Model]) -> Array[Row] {
+  let state = model.value()
+  state.rows.iter().filter(fn(row) { row.title.contains(state.query) }).collect()
+}
+
+pub fn size(model: Opaque[Model]) -> Int {
+  model.value().rows.len()
+}
+```
+
+```js title="use.mjs"
+import { size, start, update, visible } from "./app/index.js";
+
+const first = start(10_000);
+const next = update(first, "99");
+console.log(size(next), visible(first).length, visible(next).length);
+console.log(Object.keys(first), first === next);
+try { size({ rows: [] }); } catch (e) { console.log(e.message); }
+```
+
+After `shiki build counter.shiki --target js --bindings typescript -o app`, `node use.mjs` prints:
+
+```text
+10000n 10000 280
+[] false
+expected an opaque Shiki Model, got an object that this module did not make
+```
+
+JavaScript receives an empty object. To show part of the state, export a function that returns that part, as `visible` does. `Model` itself can stay private. `update` returns a new value and leaves the contents of `first` as they were.
+
+A function that returns the same `Opaque` returns the same object, so `===` tells whether the state changed. `Opaque.new` always makes a new object, even for equal contents. Passing `null`, a plain object, an `Opaque` of another type or one from another module throws a `TypeError`. TypeScript sees `Opaque<"Model">` and reports such mistakes at compile time.
+
+Programs that export functions with `Opaque` need the default `--pipeline auto`. `core` rejects them with `SHK-B001`. On other targets, `Opaque` is a struct with one field. See [ADR 0483](https://github.com/ks250206/shiki-lang/blob/main/specification/0483-javascript-reachable-runtime-and-opaque-handles.md).
+
 ## Browser Wasm & Wasm Component Model (WIT)
 
 The distributed CLI builds these libraries offline without rustc, Cargo or a Rust Wasm target. Export pure, synchronous, non-generic `pub fn` declarations from the entry module. Shiki emits the Core Wasm and Canonical ABI conversions directly. The library has no WASI imports.
@@ -68,5 +131,9 @@ See the [Target & Environment Support Matrix](../../reference/targets/) for per-
 For a public struct `User`, TypeScript emits `UserInput` for arguments and a readonly `User` interface for results. An integer field accepts safe integers or bigints and returns a bigint. Nested records also run their Shiki invariants. Enum cases use a `tag`, with a `value` for data. For example, `Pair(Int, Int)` returns `{ tag: "Pair", value: [1n, 2n] }`. A named payload uses an object in `value`.
 
 Pass JavaScript `Map` and `Set` instances. The binding copies them, checks their elements and applies Shiki structural key equality. Returned copies have TypeScript types `ReadonlyMap` and `ReadonlySet`. Native bindings and WIT use sequences of pairs for maps and sequences of elements for sets.
+
+Types of the same name from different modules take their module path in TypeScript: `x.Model` becomes `x_Model` and `a.b.Model` becomes `a_b_Model`. Other types keep their short names.
+
+JavaScript cannot choose the type arguments of a generic `pub fn`. The module leaves it out and the build prints the warning `SHK-B009`. Add a concrete `pub fn` that calls it to export it. If nothing concrete remains, the build fails with `SHK-B001`.
 
 A tuple such as `(U8, I128)` becomes `tuple[int, int]` in Python, `(u8, i128)` in Rust and `(byte, Int128)` in C#. Python rejects out-of-range integers before calling the library. WIT uses `tuple<u64, u64>` for both 128-bit types, low word first, with two’s complement for signed values. Shiki rounds `F16` and `BF16` on entry from Python floats, Rust and WIT `f32`, or C# `float`. See the [full mapping in ADR 0330](https://github.com/ks250206/shiki-lang/blob/main/specification/0330-cross-target-ffi-boundary-type-unification.md).

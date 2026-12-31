@@ -1,0 +1,14 @@
+// #1141: the sum of a record that a loop carries overflows on the third pass.
+struct Sum { n: Int, total: Int }
+
+fn run(n: Int) -> Sum {
+  let mut s = Sum { n: 0, total: Int.MAX - 3 }
+  for i in 0..<n { s = Sum { n: s.n + 1, total: s.total + i * 2 } }
+  s
+}
+
+fn main() effects { Console } {
+  defer { println("left") }
+  println(run(2))
+  println(run(9))
+}

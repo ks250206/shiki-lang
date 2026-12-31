@@ -25,7 +25,7 @@ fn annotation(owner: &str, method: &str) -> Option<Annotation> {
         | ("Deque", "new" | "from")
         | ("Cell", "new")
         | ("EnumSet", "empty" | "all" | "single" | "from_array")
-        | ("Array", "filled" | "from_fn")
+        | ("Array", "filled" | "from_fn" | "with_capacity")
         | ("Soa", "new" | "with_capacity" | "from_array" | "from_columns")
         | ("BinaryHeap", "new" | "min" | "max" | "min_by_key" | "max_by_key") => Constructor(1),
         _ => return None,

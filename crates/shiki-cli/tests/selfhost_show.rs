@@ -622,3 +622,117 @@ impl Label for X { fn label(self: Self) -> Int { 1 } }
     assert!(!result.to_string().contains('#'));
     assert!(c.text(&["dep.X", "--impls"], 0).contains("labels.Label"));
 }
+
+/// #1137. Types that inference handles without an entry in the signature
+/// table, and members of them.
+#[test]
+fn builtin_types_without_table_entries() {
+    let Some(c) = Case::new() else { return };
+    for (name, signature) in [
+        ("Complex", "type Complex[T]"),
+        ("Soa", "type Soa[T]"),
+        ("Tensor", "type Tensor[T, Shape]"),
+        ("Channel", "type Channel[T]"),
+        ("AsyncStream", "type AsyncStream[T]"),
+    ] {
+        let found = c.json(&[name], 0);
+        let s = &found["symbol"];
+        assert_eq!(s["qualifiedName"], format!("prelude.{name}"));
+        assert_eq!(s["kind"], "type");
+        assert_eq!(s["signature"], signature);
+        assert_eq!(s["package"], "prelude");
+        assert!(c.text(&[name], 0).contains(signature));
+        assert_eq!(c.json(&[&format!("prelude.{name}")], 0)["symbol"], *s);
+    }
+    for (name, kind, signature) in [
+        ("Complex.real", "method", "Complex[F64].real: fn() -> F64"),
+        (
+            "Complex.conj",
+            "method",
+            "Complex[F64].conj: fn() -> Complex[F64]",
+        ),
+        (
+            "Complex.exp",
+            "method",
+            "Complex[F64].exp: fn() -> Complex[F64]",
+        ),
+        ("Complex.i", "function", "Complex.i: fn() -> Complex[F64]"),
+        ("Soa.push", "method", "Soa[T].push: fn(T) -> Soa[T]"),
+        (
+            "Soa.from_array",
+            "function",
+            "Soa.from_array: fn(Array[T]) -> Soa[T]",
+        ),
+        (
+            "Tensor.transpose",
+            "method",
+            "Tensor[T, M, N].transpose: fn() -> Tensor[T, N, M]",
+        ),
+        (
+            "Tensor.solve",
+            "method",
+            "Tensor[T, N, N].solve: fn(Tensor[T, N, K]) -> Result[Tensor[T, N, K], String]",
+        ),
+        (
+            "Channel.recv",
+            "function",
+            "Channel.recv: fn(Channel[T]) -> Result[Option[T], String] effects { Async }",
+        ),
+        (
+            "AsyncStream.next",
+            "method",
+            "AsyncStream[T].next: fn() -> Option[T] effects { Async }",
+        ),
+    ] {
+        let found = c.json(&[name], 0);
+        let s = &found["symbol"];
+        assert_eq!(s["qualifiedName"], format!("prelude.{name}"));
+        assert_eq!(s["kind"], kind, "{name}");
+        assert_eq!(s["signature"], signature);
+    }
+    let recv = c.json(&["Channel.recv"], 0);
+    assert_eq!(recv["symbol"]["effects"], json!(["Async"]));
+    assert_eq!(recv["symbol"]["typeParameters"], json!(["T"]));
+    let matmul = c.json(&["Tensor.matmul"], 0);
+    assert_eq!(
+        matmul["symbol"]["typeParameters"],
+        json!(["T", "M", "N", "K"])
+    );
+    // std.bytes declares the byte types, imported or not.
+    let buf = c.json(&["ByteBuf"], 0);
+    assert_eq!(buf["query"], "ByteBuf");
+    assert_eq!(buf["symbol"]["qualifiedName"], "std.bytes.ByteBuf");
+    assert_eq!(
+        c.json(&["ByteBuf.push"], 0)["symbol"]["location"]["path"],
+        "std.bytes"
+    );
+    for name in ["Complex.no_such_name", "ByteBuf.no_such_name"] {
+        let missing = c.json(&[name], 1);
+        assert_eq!(missing["error"]["code"], "unresolved");
+        assert_eq!(missing["query"], name);
+    }
+}
+
+#[test]
+fn declarations_shadow_builtin_names() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    fs::write(
+        c.dir.path().join("src/main.shiki"),
+        r#"pub struct Channel { pub id: Int }
+pub struct ByteBuf { pub id: Int }
+pub fn real(x: Int) -> Int { x }
+fn main() {}
+"#,
+    )
+    .unwrap();
+    for name in ["Channel", "ByteBuf", "real"] {
+        let found = c.json(&[name], 0);
+        assert_eq!(found["symbol"]["qualifiedName"], format!("main.{name}"));
+    }
+    assert_eq!(
+        c.json(&["prelude.Channel"], 0)["symbol"]["package"],
+        "prelude"
+    );
+    assert_eq!(c.json(&["Complex.real"], 0)["symbol"]["returnType"], "F64");
+}

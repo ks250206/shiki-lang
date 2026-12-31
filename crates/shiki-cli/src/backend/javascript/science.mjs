@@ -358,56 +358,67 @@ function scientificMethod(v, op, [a], span) {
 // operations as the interpreter. Work on copies of the two inputs.
 function solve({dtype, shape: [m, n], data}, rhs, span) {
   const nonfinite = () => variant("Err", ["non-finite linear system or solution"], span);
-  const deficient = () => variant("Err", ["rank-deficient linear system"], span);
   if (!data.every(Number.isFinite) || !rhs.data.every(Number.isFinite)) return nonfinite();
-  const max = data.reduce((x, y) => Math.max(x, Math.abs(y)), 0);
-  if (max === 0) return deficient();
-  const scale = max < 2 ** -768 ? 2 ** 256 : max > 2 ** 768 ? 2 ** -256 : 1;
   const columns = xs => Array.from({length: xs.length / m}, (_, j) =>
-    Array.from({length: m}, (_, i) => xs[i * (xs.length / m) + j] * scale));
+    Array.from({length: m}, (_, i) => xs[i * (xs.length / m) + j]));
+  // An exact factor that moves a column away from the exponent limits.
+  const guard = (col, high) => {
+    const peak = col.reduce((x, y) => Math.max(x, Math.abs(y)), 0);
+    return peak < 2 ** -768 ? 2 ** 512 : peak > 2 ** 768 ? high : 1;
+  };
+  const norm = (col, k) => {
+    let peak = 0, sum = 0;
+    for (let i = k; i < m; i++) peak = Math.max(peak, Math.abs(col[i]));
+    if (peak === 0) return 0;
+    for (let i = k; i < m; i++) sum += (col[i] / peak) ** 2;
+    return peak * Math.sqrt(sum);
+  };
+  const reflect = (x, k, c, y) => {
+    let dot = -0;
+    for (let i = k + 1; i < m; i++) dot += x[i] * y[i];
+    const next = -c * y[k] - (1 + c) * dot;
+    for (let i = k + 1; i < m; i++) y[i] = (y[i] - x[i] * y[k]) + x[i] * next;
+    y[k] = next;
+  };
   const a = columns(data), b = columns(rhs.data);
-  if (!b.every(col => col.every(Number.isFinite))) return nonfinite();
-  const order = a.map((_, i) => i);
-  const epsilon = {F16: 2 ** -10, BF16: 2 ** -7, F32: 2 ** -23, F64: Number.EPSILON}[dtype];
-  let largest;
+  // Pivot on the independent fraction of each column (ADR 0486).
+  const scales = a.map(col => guard(col, 2 ** -512));
+  a.forEach((col, j) => col.forEach((x, i) => { col[i] = x * scales[j]; }));
+  const full = a.map(col => norm(col, 0)), order = a.map((_, i) => i), coefficients = [];
+  const tol = {F16: 2 ** -10, BF16: 2 ** -7, F32: 2 ** -23, F64: Number.EPSILON}[dtype] * m;
   for (let k = 0; k < n; k++) {
-    let best = k, size = 0;
+    let best = k, size = 0, share = 0;
     for (let j = k; j < n; j++) {
-      const col = a[j];
-      let peak = 0, sum = 0;
-      for (let i = k; i < m; i++) peak = Math.max(peak, Math.abs(col[i]));
-      if (peak === 0) continue;
-      for (let i = k; i < m; i++) sum += (col[i] / peak) ** 2;
-      const length = peak * Math.sqrt(sum);
-      if (!Number.isFinite(length)) return nonfinite();
-      if (length > size) { size = length; best = j; }
+      // A zero column gives NaN, which is never larger.
+      const length = norm(a[j], k), part = length / full[order[j]];
+      if (part > share) { best = j; size = length; share = part; }
     }
-    if (k === 0) largest = size;
-    if (!size || size / largest <= epsilon * m) return deficient();
+    if (share <= tol) return variant("Err", ["rank-deficient linear system"], span);
     [a[k], a[best]] = [a[best], a[k]];
     [order[k], order[best]] = [order[best], order[k]];
     const x = a[k], sign = x[k] < 0 || Object.is(x[k], -0) ? -1 : 1;
     const c = Math.abs(x[k]) / size;
     x[k] = -sign * size;
     for (let i = k + 1; i < m; i++) x[i] = (x[i] / size) * sign / (1 + c);
-    const reflect = y => {
-      let dot = -0;
-      for (let i = k + 1; i < m; i++) dot += x[i] * y[i];
-      const next = -c * y[k] - (1 + c) * dot;
-      for (let i = k + 1; i < m; i++) y[i] = (y[i] - x[i] * y[k]) + x[i] * next;
-      y[k] = next;
-    };
-    for (let j = k + 1; j < n; j++) reflect(a[j]);
-    b.forEach(reflect);
+    for (let j = k + 1; j < n; j++) reflect(x, k, c, a[j]);
+    coefficients.push(c);
   }
   const out = Array(n * b.length);
   for (let j = 0; j < b.length; j++) {
-    for (let i = n - 1; i >= 0; i--) {
-      let y = b[j][i];
-      for (let t = i + 1; t < n; t++) y -= a[t][i] * out[order[t] * b.length + j];
-      const value = y / a[i][i];
-      if (!Number.isFinite(rounded(dtype, value))) return nonfinite();
-      out[order[i] * b.length + j] = value;
+    // Scale down only after an overflow. It can erase a tiny entry.
+    for (let shift = guard(b[j], 1); ; shift = 2 ** -128) {
+      const y = b[j].map(v => v * shift);
+      coefficients.forEach((c, k) => reflect(a[k], k, c, y));
+      let finite = true;
+      for (let i = n - 1; i >= 0; i--) {
+        for (let t = i + 1; t < n; t++) y[i] -= a[t][i] * y[t];
+        y[i] /= a[i][i];
+        const value = y[i] * (scales[order[i]] / shift);
+        finite = finite && Number.isFinite(rounded(dtype, value));
+        out[order[i] * b.length + j] = value;
+      }
+      if (finite) break;
+      if (shift !== 1) return nonfinite();
     }
   }
   return variant("Ok", [tensor(dtype, [n, ...rhs.shape.slice(1)], out)], span);

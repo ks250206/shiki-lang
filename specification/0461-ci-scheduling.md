@@ -91,6 +91,37 @@ interprets the emitter for a few programs and compares the modules or the
 diagnostics, so the other cases hold for it too. Without a prebuilt Stage 2
 every case is interpreted as before.
 
+**Run Windows in parallel** (v0.14.3, 2026-12-31). A pull request took 46 to
+50 minutes, and Windows ran the longest jobs. Every check still runs once.
+
+- `platform-native` has two Windows shards. Each step runs in exactly one,
+  and macOS runs all. Shard 2/2 writes the `win-dev` cache. The unit graphs
+  of Cargo show that its commands build every dependency of shard 1/2, while
+  shard 1/2 misses those of the GPU check, of the tests of
+  `shiki-interpreter` alone and of the Stage 1 builder. With 1/2 as the
+  writer, two jobs would compile them again in every run.
+- `windows-stage1` builds the Windows Stage 1 while
+  `candidate-prepare-windows` builds the archives. `windows-host-net` waited
+  for the archives first and then built the compiler. The compiler no longer
+  embeds them. It reads the same files from `target/release` when it links a
+  program, as the Linux Stage 1 does. `candidate-windows` tests the
+  embedded ones.
+- The builder stays in the development profile. In that profile on Linux,
+  `rustc` took 341 of 350 seconds, on 24 MB of generated source and with
+  flags that no profile changes. Checking and lowering took 6 seconds. A
+  release build would save only those and compile 25 more dependencies.
+
+On Linux, `selfhost-wasi` has four hash shards instead of two.
+`numerical_standard_modules` ran for up to 13.5 minutes, so no number of
+shards could make `backends` shorter. It is now one test for each of its four
+modules. The recorded times include two more runs. With them the slowest
+`selfhost` shard would have needed about 15 minutes of tests instead of 21.
+
+The shortest possible run is now a chain on Linux: `selfhost-bootstrap`,
+`package-linux`, then `backends`. From the times of those two runs we expect
+about 38 and 41 minutes for it. The bootstrap alone took 12 minutes in one and
+19 in the other. No run has measured the new schedule yet.
+
 ## Not chosen
 
 - Keeping `results.jsonl` between runs. Its key contains the digest of the

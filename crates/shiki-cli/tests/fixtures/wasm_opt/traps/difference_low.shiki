@@ -1,0 +1,9 @@
+fn less(x: Int, y: Int) -> Int {
+  let mut t = 0 - x
+  for i in 0..<3 { t = (t - y) - i * 0 }
+  t - 1
+}
+fn main() effects { Console } {
+  println(less(9223372036854775804, 1))
+  println(less(9223372036854775804, 2))
+}

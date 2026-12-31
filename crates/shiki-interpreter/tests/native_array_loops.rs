@@ -167,7 +167,9 @@ fn reachable<'a>(blocks: &'a Blocks<'_>, start: &str) -> BTreeSet<&'a str> {
 }
 
 /// The latches of all copies ask for a cancellation (ADR 0352). These loops
-/// share a countdown. The cold poll can be bypassed, the decrement cannot.
+/// share a budget. A generic copy counts it down, and there the cold poll can
+/// be bypassed, but the decrement cannot. A specialized copy compares its
+/// counter with the end of a chunk, and the poll is on the way to the next one.
 #[test]
 fn every_copy_polls_on_its_back_edge() {
     let clif = parity(&format!(
@@ -213,6 +215,21 @@ fn main() {
         {
             code.clear();
         }
+        // The ends of the chunks: at the entry of each copy, and after a poll.
+        let chunks = text.matches("smin").count();
+        assert!(chunks > 0 && chunks % 2 == 0, "{text}");
+        for code in quiet.values_mut().filter(|c| c.contains("smin")) {
+            code.clear();
+        }
+        let ends: Vec<_> = quiet
+            .iter()
+            .filter(|(id, code)| code.contains(" slt ") && reachable(&quiet, id).contains(**id))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ends.len(), chunks / 2, "{text}");
+        for id in ends {
+            quiet.get_mut(id).unwrap().clear();
+        }
         assert!(cyclic(&quiet).is_empty(), "{text}");
     }
 }
@@ -227,9 +244,9 @@ fn check_dispatch(clif: &str, load: &str) {
         .find(|(_, code)| stride_loads(code) == 1 && code.contains("icmp eq"))
         .unwrap()
         .0;
-    for off in ["+24", "+32"] {
-        assert!(blocks[dispatch].contains(off));
-    }
+    // A leaf has the buffer and the length in registers from the start.
+    let [data, len] = ["+24", "+32"].map(|off| blocks[dispatch].contains(off));
+    assert_eq!(data, len);
     assert!(!reachable(dispatch).contains(dispatch));
     let guard = *blocks
         .iter()
@@ -396,7 +413,12 @@ fn main() {
     let mut funcs = clif.split("\n}");
     assert_eq!(stride_loads(funcs.next().unwrap()), 1);
     let pair = funcs.next().unwrap();
-    assert_eq!(stride_loads(pair), 4);
+    // A cold trap also reads the stride of the array that it reports.
+    let hot = blocks(pair)
+        .values()
+        .map(|b| stride_loads(b))
+        .sum::<usize>();
+    assert_eq!(hot, 4, "{pair}");
     // The second input is checked once in dispatch and in the generic copy.
     assert_eq!(pair.matches(" uge ").count(), 2);
 }

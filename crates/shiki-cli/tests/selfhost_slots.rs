@@ -708,6 +708,10 @@ fn other(mut a: Array[F64], b: Array[F64], d: Int, s: Int, n: Int, k: F64) -> Ar
   for j in 0..<n { a[d + j] = a[d + j] - b[s + j] * k }
   a
 }
+fn plus(mut a: Array[F64], b: Array[F64], d: Int, s: Int, n: Int, k: F64) -> Array[F64] {
+  for j in 0..<n { a[d + j] += k * b[s + j] }
+  a
+}
 fn main() effects { Console } {
   let a = (0..<2100).map(fn(i: Int) { (i * 7 % 31).to_f64() / 8.0 - 1.5 }).collect()
   // Infinities whose sums and differences are not a number.
@@ -729,6 +733,7 @@ fn main() effects { Console } {
         ("last element shared", "ax(a, 30, 0, 0, n, 0.3)", true),
         ("disjoint", "ax(a, 0, 1050, 0, n / 2, 0.3)", true),
         ("two arrays", "other(a, a, 5, 0, n, 0.3)", true),
+        ("assignment operator", "plus(a, a, 5, 0, n, 0.3)", true),
         ("late start", "ax(a, 0, 1, 2, n, 0.3)", true),
         ("negative base", "ax(a, 0 - 2, 1, 2, n, 0.3)", false),
         ("not a number", "ax(z, 0, 1, 0, n, 0.3)", true),

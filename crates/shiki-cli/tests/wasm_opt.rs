@@ -212,6 +212,54 @@ fn control() {
 
 /// #931. Each join adds a block parameter live only through the next
 /// diamond. The saved value crosses all of them, including the loop edge.
+/// #1143, #1144, #1147: parallel moves, jump tables and fused strings. The
+/// JavaScript and native code of Stage 2 take the same programs.
+#[test]
+fn jumps_and_fused_strings() {
+    for name in ["jumps", "fused"] {
+        fixture(name);
+        let source = fixtures().join(format!("{name}.shiki"));
+        let expected = command(&source, "run", "interpreter", "").output().unwrap();
+        assert!(expected.status.success(), "{expected:?}");
+        for (target, disabled) in [("js", ""), ("js", "all"), ("native", ""), ("native", "all")] {
+            let out = command(&source, "run", target, disabled).output().unwrap();
+            let case = format!("{name} on {target} without [{disabled}]");
+            assert_eq!(text(&out.stderr), text(&expected.stderr), "{case}");
+            assert_eq!(text(&out.stdout), text(&expected.stdout), "{case}");
+        }
+    }
+}
+
+/// The JavaScript of moves and matches makes no array and tests a tag once.
+#[test]
+fn moves_and_matches_make_no_arrays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let emitted = |name: &str, disabled: &str| {
+        let out = tmp.path().join("out.mjs");
+        let source = fixtures().join(format!("{name}.shiki"));
+        let mut build = command(&source, "build", "js", disabled);
+        let built = build.arg("-o").arg(&out).output().unwrap();
+        assert!(built.status.success(), "{built:?}");
+        // Skip the shared runtime.
+        let code = fs::read_to_string(&out).unwrap();
+        code[code.find("function $f0(").unwrap()..].to_owned()
+    };
+    for disabled in ["", "all"] {
+        let code = emitted("jumps", disabled);
+        assert!(!code.contains("]=["), "an array of moves [{disabled}]");
+        assert!(!code.contains(".fields,"), "a spread payload [{disabled}]");
+        assert!(code.contains(".tag) {"), "no switch over tags [{disabled}]");
+        let literals = ["switch (Number(", ".codePointAt(0)) {"];
+        for literal in literals {
+            assert_eq!(code.contains(literal), disabled.is_empty(), "{literal}");
+        }
+        let fused = emitted("fused", disabled)
+            .lines()
+            .any(|l| l.contains("=\"<\"+") && l.ends_with("+\", and a longer tail>\";"));
+        assert_eq!(fused, disabled.is_empty(), "[{disabled}]");
+    }
+}
+
 #[test]
 fn many_short_live_ranges_share_wasm_locals() {
     if !available() {
@@ -300,7 +348,41 @@ fn traps() {
         );
         count += 1;
     }
-    assert_eq!(count, 70);
+    assert_eq!(count, 83);
+}
+
+/// #1140, #1141 and #1148 change the shared optimizer, so Native and Core JS
+/// have to agree as well, also where the program stops.
+#[test]
+fn scalars() {
+    fixture("scalars");
+    fixture("cells");
+    if !available() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for name in [
+            "scalars",
+            "cells",
+            "traps/carried_record_overflow",
+            "traps/repeated_division_order",
+            "traps/guarded_step_overflow",
+        ] {
+            s.spawn(move || {
+                let source = fixtures().join(format!("{name}.shiki"));
+                let expected = command(&source, "run", "interpreter", "").output().unwrap();
+                for (target, disabled) in
+                    [("native", ""), ("native", "all"), ("js", ""), ("js", "all")]
+                {
+                    let out = command(&source, "run", target, disabled).output().unwrap();
+                    let case = format!("{name} on {target} without [{disabled}]");
+                    assert_eq!(text(&out.stderr), text(&expected.stderr), "{case}");
+                    assert_eq!(text(&out.stdout), text(&expected.stdout), "{case}");
+                    assert_eq!(out.status.code(), expected.status.code(), "{case}");
+                }
+            });
+        }
+    });
 }
 
 /// Generated programs that end without an error: arrays that alias, grow,
@@ -480,6 +562,45 @@ fn appending_is_linear() {
             "(1000000, 500000000000, 400000)\n",
             "{target}"
         );
+    }
+}
+
+/// Rows and record fields that alias other values keep their old contents
+/// while the owner writes in place (#1154).
+#[test]
+fn rows_and_record_parameters() {
+    fixture("rows");
+}
+
+/// Checked sums at both limits and functions without a frame (#1145).
+#[test]
+fn leaves_and_checked_sums() {
+    fixture("leaves");
+}
+
+/// `a[i][j] += x` and `g.data[i] += x` of a `mut` parameter write in place. A
+/// copy for each write would move hundreds of gigabytes.
+#[test]
+fn nested_and_parameter_updates_are_linear() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("grid.shiki");
+    fs::write(
+        &path,
+        "struct Grid { data: Array[F64], w: Int }\n\
+         fn fill(mut g: Grid, n: Int) -> F64 {\n  \
+         for k in 0..<20 { for i in 0..<n { g.data[i] += 1.0 } }\n  g.data[n - 1]\n}\n\
+         fn rows(n: Int) -> F64 {\n  let mut a = Array.filled(2, Array.filled(n, 0.0))\n  \
+         for k in 0..<20 { for j in 0..<n { a[k % 2][j] += 1.0 } }\n  a[0][n - 1] + a[1][0]\n}\n\
+         fn main() effects { Console } {\n  \
+         let g = Grid { data: Array.filled(160000, 0.5), w: 1 }\n  \
+         println((fill(g, 160000), g.data[159999], rows(160000)))\n}\n",
+    )
+    .unwrap();
+    for target in TARGETS {
+        assert_eq!(soon(&path, target), "(20.5, 0.5, 20)\n", "{target}");
     }
 }
 
@@ -691,8 +812,101 @@ fn sums(module: &[u8], marker: i64) -> (usize, usize) {
     found
 }
 
-/// #904. A checked sum is computed for the comparison and again for the
-/// result. One of two words is computed once and compared with nothing.
+/// #1145. A record of scalars has the constant depth 1. A small function that
+/// calls nothing takes no frame, and its arguments are never null.
+#[test]
+fn scalar_records_and_leaves_have_no_limit_checks() {
+    use wasmparser::{Operator, Parser, Payload};
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("leaf.shiki");
+    fs::write(
+        &source,
+        "struct Pair { a: Int, b: Int }\n\
+         fn mix(p: Pair, n: Int) -> Pair {\n  let mut q = p\n  \
+         for i in 0..<n { q = if q.a > i { Pair { a: q.b, b: q.a ^ 1515850052 } } else { p } }\n  q\n}\n\
+         fn main() effects { Console } {\n  let p = Pair { a: 1, b: 2 }\n  \
+         for n in 0..<3 { println(mix(p, n)) }\n  println(mix(Pair { a: 5, b: 6 }, 2))\n}\n",
+    )
+    .unwrap();
+    for target in TARGETS {
+        let artifact = tmp.path().join("leaf.wasm");
+        let out = direct(
+            command(&source, "build", target, "")
+                .arg("-o")
+                .arg(&artifact),
+            target,
+        );
+        assert!(out.status.success(), "{out:?}");
+        let mut seen = 0;
+        for payload in Parser::new(0).parse_all(&fs::read(&artifact).unwrap()) {
+            let Payload::CodeSectionEntry(body) = payload.unwrap() else {
+                continue;
+            };
+            let ops = body.get_operators_reader().unwrap().into_iter();
+            let ops: Vec<_> = ops.map(Result::unwrap).collect();
+            if !ops.contains(&Operator::I64Const { value: 1515850052 }) {
+                continue;
+            }
+            seen += 1;
+            for op in &ops {
+                assert!(
+                    !matches!(
+                        op,
+                        Operator::GlobalGet { .. }
+                            | Operator::GlobalSet { .. }
+                            | Operator::I32GtU
+                            | Operator::Call { .. }
+                            | Operator::Throw { .. }
+                    ),
+                    "{target}: {op:?} in {ops:?}"
+                );
+            }
+        }
+        assert_eq!(seen, 1, "{target}");
+    }
+    parity(&source, &["", "all"]);
+}
+
+/// #1149. `Map.insert` refuses a value that nests too deep at the call, and
+/// keeps the old map, with and without a wrapper around the result.
+#[test]
+fn map_inserts_keep_the_depth_limit() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("deep.shiki");
+    for (depth, code) in [(99999, 0), (100000, 1)] {
+        fs::write(
+            &source,
+            format!(
+                "enum List {{ Nil, Cons(Int, List) }}\n\
+                 fn deep(n: Int) -> List {{\n  let mut l = List.Nil\n  \
+                 for i in 0..<n - 1 {{ l = List.Cons(i, l) }}\n  l\n}}\n\
+                 fn put(m: Map[Int, List], l: List) -> Map[Int, List] effects {{ Console }} {{\n  \
+                 defer {{ println(m.len()) }}\n  m.insert(2, l)\n}}\n\
+                 fn main() effects {{ Console }} {{\n  \
+                 let m = put(Map.from([(1, List.Nil)]), deep({depth}))\n  println(m.len())\n}}\n"
+            ),
+        )
+        .unwrap();
+        let expected = command(&source, "run", "interpreter", "").output().unwrap();
+        assert_eq!(expected.status.code(), Some(code), "{expected:?}");
+        for disabled in ["", "inline", "all"] {
+            let case = format!("{depth} without [{disabled}]");
+            let out = direct(&mut command(&source, "run", "wasm-gc", disabled), &case);
+            assert_eq!(text(&out.stdout), text(&expected.stdout), "{case}");
+            assert_eq!(text(&out.stderr), text(&expected.stderr), "{case}");
+            assert_eq!(out.status.code(), expected.status.code(), "{case}");
+        }
+    }
+}
+
+/// #904, #1145. A checked sum is computed once and compared. One of two words
+/// is compared with nothing.
 #[test]
 fn sums_of_words_are_not_checked() {
     if !available() {
@@ -759,7 +973,9 @@ fn sums_of_words_are_not_checked() {
                         if proven && disabled.is_empty() {
                             assert_eq!(found, (1, 0), "{case}");
                         } else {
-                            assert!(found.0 >= 2 && found.1 >= 1, "{case}: {found:?}");
+                            // Each `+` or `-` of the source is one operation.
+                            let added = sum.matches(" + ").count() + sum.matches(" - ").count();
+                            assert!(found.0 == added && found.1 >= 1, "{case}: {found:?}");
                         }
                     });
                 }
@@ -781,7 +997,7 @@ fn sums_of_rotations_are_not_checked() {
     let tmp = tempfile::tempdir().unwrap();
     let module = tmp.path().join("chacha20.wasm");
     for target in TARGETS {
-        for (disabled, expected) in [("", (67, 4)), ("range-facts", (131, 100))] {
+        for (disabled, expected) in [("", (65, 4)), ("range-facts", (65, 100))] {
             let source = fixtures().join("chacha20.shiki");
             let mut build = command(&source, "build", target, disabled);
             let out = direct(build.arg("-o").arg(&module), target);
@@ -1035,13 +1251,16 @@ fn checks(module: &[u8]) -> [usize; 3] {
         });
         if marked {
             let bounds = ops.iter().filter(|op| matches!(op, Operator::I64GeU));
-            let flags = ops.windows(3).filter(|w| {
+            // Not the condition `!x`, which has no buffer to copy.
+            let flags = ops.windows(5).filter(|w| {
                 matches!(
                     w,
                     [
                         Operator::LocalGet { .. },
                         Operator::I32Eqz,
-                        Operator::If { .. }
+                        Operator::If { .. },
+                        Operator::LocalGet { .. },
+                        Operator::RefAsNonNull
                     ]
                 )
             });
@@ -1073,7 +1292,7 @@ fn dominated_checks_leave_the_module() {
     let source = tmp.path().join("app.shiki");
     let path = tmp.path().join("app.wasm");
     for (name, on, off, borrowed) in [
-        ("matmul", [6, 0, 0], [10, 0, 0], [6, 0, 2]),
+        ("matmul", [6, 0, 0], [9, 0, 0], [6, 0, 2]),
         ("sieve", [3, 0, 0], [8, 0, 0], [5, 1, 0]),
     ] {
         let program =

@@ -9,7 +9,7 @@ Ok(true)
 Ok("2024/07/15 02:31:59.041 +0900 JST Mon Monday Jul July 197 15 02AM am 2024-07-15 02:31:59 02:31 24 %")
 Ok("1720978319 041 .041 .041 -04:00")
 Err("unsupported time pattern directive '%Q'")
-Err("unsupported time pattern directive '%-d'")
+Ok("14")
 unique 2024-07-15T20:24:59.000Z
 unique 2024-07-15T07:24:00.000Z
 gap

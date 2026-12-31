@@ -687,6 +687,31 @@ fn main() -> Unit effects { Console } {
     assert_methods_parity("traits", source, stdout);
 }
 
+/// Every target agrees on a program that suspends in `Task.sleep`.
+fn assert_suspending_parity(name: &str, source: &str, stdout: &str) {
+    let Some(stage) = stage2_bin() else { return };
+    let stage = stage.as_deref();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let run = |target: &[&str]| succeeds(dir, stage, &[&["run", "main.shiki"], target].concat());
+    assert_eq!(run(&[]), stdout, "{name}");
+    assert_eq!(
+        run(&["--target", "interpreter"]),
+        stdout,
+        "{name}: interpreter"
+    );
+    for target in ["native", "wasm", "wasm-gc"] {
+        assert_eq!(
+            run(&["--target", target, "--pipeline", "core"]),
+            stdout,
+            "{name}: {target}"
+        );
+    }
+    // Core JavaScript has no `Task.sleep` yet, so this uses the other backend.
+    assert_eq!(run(&["--target", "js"]), stdout, "{name}: js");
+}
+
 #[test]
 fn async_methods_take_the_effects_of_a_callback() {
     let source = r#"struct W { n: Int }
@@ -730,22 +755,81 @@ async fn main() -> Unit effects { Async, Clock, Console } {
 "#;
     let stdout = "talk\n(10, 15, 105)\nsync\n(6, 105)\ntalk\ntalk\ntalk\n(30, 15, 10)\n\
         talk\n(24, 16)\ns\ns!\nmap\n8u\nfalse\n108\ntalk\n(18, 12)\n";
-    let Some(stage) = stage2_bin() else { return };
-    let stage = stage.as_deref();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    fs::write(dir.join("main.shiki"), source).unwrap();
-    let run = |target: &[&str]| succeeds(dir, stage, &[&["run", "main.shiki"], target].concat());
-    assert_eq!(run(&["--target", "interpreter"]), stdout);
-    for target in ["native", "wasm", "wasm-gc"] {
-        assert_eq!(
-            run(&["--target", target, "--pipeline", "core"]),
-            stdout,
-            "{target}"
-        );
-    }
-    // Core JavaScript has no `Task.sleep` yet, so this uses the other backend.
-    assert_eq!(run(&["--target", "js"]), stdout, "js");
+    assert_suspending_parity("async callbacks", source, stdout);
+}
+
+/// Issue #1126: an `async` method with its own type parameters had no Core
+/// instance, so only `shiki run` and JavaScript accepted it.
+#[test]
+fn async_methods_take_their_own_type_arguments() {
+    let types = r#"trait Named { fn name(self: Self) -> String }
+struct Cat { id: Int }
+impl Named for Cat { fn name(self: Self) -> String { "cat" + self.id.to_string() } }
+impl Named for String { fn name(self: Self) -> String { "<" + self + ">" } }
+struct B { n: String }
+struct Box[A] { item: A }
+"#;
+    let calls = r#"  let b = B { n: "x" }
+  println((await b.twice(1), await b.twice("s"), await b.twice([true])))
+  println((await b.greet(Cat { id: 7 }), await b.greet("dog")))
+  println((await Box { item: 1 }.pair("one"), await Box { item: "two" }.pair(2)))
+  println((await Box { item: [1, 2] }.pair(b.n), await Box { item: 1 }.pair(3)))
+  println(await Box { item: Cat { id: 8 } }.both("both"))
+}
+"#;
+    let stdout = r#"([1, 1], ["s", "s"], [[true], [true]])
+("x cat7", "x <dog>")
+((1, "one"), ("two", 2))
+(([1, 2], "x"), (1, 3))
+("cat8", "both", "cat8")
+"#;
+    let ready = format!(
+        r#"{types}impl B {{
+  async fn twice[T](self: Self, value: T) -> Array[T] effects {{ Async }} {{ [value, value] }}
+  async fn greet[T: Named](self: Self, value: T) -> String effects {{ Async }} {{ self.n + " " + value.name() }}
+}}
+impl[A] Box[A] {{
+  async fn pair[B](self: Self, other: B) -> (A, B) effects {{ Async }} {{ (self.item, other) }}
+}}
+impl[A: Named] Box[A] {{
+  async fn both[B](self: Self, other: B) -> (String, B, String) effects {{ Async }} {{
+    let (first, second) = await self.pair(other)
+    (first.name(), second, self.item.name())
+  }}
+}}
+async fn main() -> Unit effects {{ Async, Console }} {{
+{calls}"#
+    );
+    assert_methods_parity("ready", &ready, stdout);
+    // The receiver and the argument live in the frame across the suspension.
+    let suspending = format!(
+        r#"{types}impl B {{
+  async fn twice[T](self: Self, value: T) -> Array[T] effects {{ Async, Clock }} {{
+    let first = [value]
+    await Task.sleep(1)
+    first.push(value)
+  }}
+  async fn greet[T: Named](self: Self, value: T) -> String effects {{ Async, Clock }} {{
+    await Task.sleep(1)
+    self.n + " " + value.name()
+  }}
+}}
+impl[A] Box[A] {{
+  async fn pair[B](self: Self, other: B) -> (A, B) effects {{ Async, Clock }} {{
+    await Task.sleep(1)
+    (self.item, other)
+  }}
+}}
+impl[A: Named] Box[A] {{
+  async fn both[B](self: Self, other: B) -> (String, B, String) effects {{ Async, Clock }} {{
+    let (first, second) = await self.pair(other)
+    (first.name(), second, self.item.name())
+  }}
+}}
+async fn main() -> Unit effects {{ Async, Clock, Console }} {{
+{calls}"#
+    );
+    assert_suspending_parity("suspending", &suspending, stdout);
 }
 
 /// #1105 and #1110 together: effect parameters of traits, and methods that
@@ -1605,6 +1689,10 @@ fn stage0_only_builds_name_the_missing_stage2() {
         ),
         (
             "effect Log { fn say(s: String) }\nfn main() {}\n",
+            "effect block with one operation",
+        ),
+        (
+            "effect Log { fn say(s: String)\nfn flush() }\nfn main() {}\n",
             "effect with several operations",
         ),
         (

@@ -46,6 +46,16 @@ The manifest `builtins.txt` stays one table. A single-domain WASI provider
 so it leaves their rows out at compile time. Otherwise the new rows would grow
 every program that embeds, for example, the `exact` provider.
 
+### Core JS of Stage 2 (v0.14.3, #1152)
+
+Stage 2 compiles `std.numpy`, `std.linalg`, `std.sparse` and `std.pde` for `js`
+with the provider form of wasm-gc, so `Linear.*` becomes a packet of
+`std.science`. The runtime answers it with the packet handler and the kernels
+of wasm-gc. Only a program with such a call carries them, and only one with a
+direct sparse solver carries `sparse.mjs`. Any other function
+of `std.science` stays `SHK-B001` there, and `--pipeline auto` still hands the
+program to the older backend unless it needs Stage 2.
+
 ### Limits
 
 The HDF5 reader has the limits of `standard/hdf5.rs`: 16 MiB of input, 8 MiB of

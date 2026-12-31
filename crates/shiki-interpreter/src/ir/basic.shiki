@@ -388,45 +388,82 @@ pub fn fixed_to_string_radix(n: Int, radix: Int, lo: Int, hi: Int, bits: Int) ->
 // ---- Iterator --------------------------------------------------------------
 
 pub fn iter_next[T](it: WgIter[T]) -> (Option[T], WgIter[T]) {
-  match iter_pull(it) { Some((x, rest)) => (Some(x), rest), None => (None, it) }
+  match iter_pull(it) {
+    Some((x, rest)) => {
+      // The evaluator's rest is `it` without one item: its bound is one less
+      // even after a filter, and only an array or a range stays reversible.
+      let left = iter_known(rest)
+      let bound = if it.bound > 0 { it.bound - 1 } else if it.back == 2 { left.bound } else { -1 }
+      (Some(x), iter_with_bound(left, bound, if it.back == 2 { left.back } else { 0 }))
+    },
+    None => (None, it),
+  }
 }
 
 pub fn iter_sum_int(it: WgIter[Int], lo: Int, hi: Int) -> WgOr[Int] {
   let mut acc = 0
-  let mut cur = it
-  loop {
-    match iter_pull(cur) {
-      Some((x, rest)) => {
-        match fitted(int_checked_add(acc, x), lo, hi) { Some(n) => { acc = n }, None => {
-          return overflowed()
+  let mut run = it.run
+  let mut at = it.state
+  while true {
+    match run(0, at) {
+      WgSame(x, s) => {
+        match fitted(int_checked_add(acc, x), lo, hi) {
+          Some(n) => { acc = n },
+          None => {
+            return overflowed()
+          },
         }
-        }
-        cur = rest
+        at = s
       },
-      None => {
+      WgNew(x, rest) => {
+        match fitted(int_checked_add(acc, x), lo, hi) {
+          Some(n) => { acc = n },
+          None => {
+            return overflowed()
+          },
+        }
+        run = rest.run
+        at = rest.state
+      },
+      _ => {
         return WgOk(acc)
       },
     }
   }
+  WgOk(acc)
 }
 
 pub fn iter_product_int(it: WgIter[Int], lo: Int, hi: Int) -> WgOr[Int] {
   let mut acc = 1
-  let mut cur = it
-  loop {
-    match iter_pull(cur) {
-      Some((x, rest)) => {
-        match fitted(int_checked_mul(acc, x), lo, hi) { Some(n) => { acc = n }, None => {
-          return overflowed()
+  let mut run = it.run
+  let mut at = it.state
+  while true {
+    match run(0, at) {
+      WgSame(x, s) => {
+        match fitted(int_checked_mul(acc, x), lo, hi) {
+          Some(n) => { acc = n },
+          None => {
+            return overflowed()
+          },
         }
-        }
-        cur = rest
+        at = s
       },
-      None => {
+      WgNew(x, rest) => {
+        match fitted(int_checked_mul(acc, x), lo, hi) {
+          Some(n) => { acc = n },
+          None => {
+            return overflowed()
+          },
+        }
+        run = rest.run
+        at = rest.state
+      },
+      _ => {
         return WgOk(acc)
       },
     }
   }
+  WgOk(acc)
 }
 
 pub fn iter_sum_f64(it: WgIter[F64]) -> F64 { iter_fold(it, 0.0, fn(a: F64, b: F64) { a + b }) }
@@ -462,57 +499,125 @@ fn first_by[T](it: WgIter[T], f: fn(T, T) -> Int effects { | e }, top: Bool) -> 
   }
 }
 
-pub fn iter_scan[T, U](it: WgIter[T], state: U, f: fn(U, T) -> U) -> WgIter[U] {
-  iter_stage(it, fn() {
-    match iter_pull(it) {
+// The next closure holds the last result, so it makes one for each item: a
+// position has no place for a value of the program.
+pub fn iter_scan[T, U](it: WgIter[T], init: U, f: fn(U, T) -> U) -> WgIter[U] {
+  iter_stage(it, it.state, fn(what: Int, s: WgState) -> WgStep[U] {
+    if what != 0 {
+      return WgView(iter_scan(iter_view(it, 2, s), init, f))
+    }
+    match iter_pull(iter_at(it, s)) {
       Some((x, rest)) => {
-        let next = f(state, x)
-        Some((next, iter_scan(rest, next, f)))
+        let next = f(init, x)
+        WgNew(next, iter_scan(rest, next, f))
       },
-      None => None,
+      None => WgDone,
     }
   })
 }
 
 pub fn iter_map_while[T, U](it: WgIter[T], f: fn(T) -> Option[U]) -> WgIter[U] {
-  iter_stage(it, fn() {
-    match iter_pull(it) {
-      Some((x, rest)) => match f(x) { Some(y) => Some((y, iter_map_while(rest, f))), None => None },
-      None => None,
+  let run = it.run
+  iter_stage(it, it.state, fn(what: Int, s: WgState) -> WgStep[U] {
+    match run(what, s) {
+      WgSame(x, t) => match f(x) { Some(y) => WgSame(y, t), None => WgDone },
+      WgNew(x, rest) => match f(x) { Some(y) => WgNew(y, iter_map_while(rest, f)), None => WgDone },
+      WgView(v) => WgView(iter_map_while(v, f)),
+      WgDone => WgDone,
     }
   })
 }
 
-fn step_from[T](it: WgIter[T], skip: Int, step: Int) -> WgIter[T] {
+// The item after `drop` items, then every `step`-th one.
+fn step_from[T](it: WgIter[T], drop: Int, step: Int, bound: Int) -> WgIter[T] {
+  let run = it.run
   WgIter {
-    next: fn() {
-      match skip_next(it, skip) { Some((x, rest)) => Some((x, step_from(rest, step - 1, step))), None => None }
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      match s {
+        WgWith(count, first) => {
+          if what != 0 {
+            return WgView(step_from(iter_at(it, first), count, step, -1))
+          }
+          let mut left = count
+          let mut at = first
+          loop {
+            match run(0, at) {
+              WgSame(x, t) => {
+                if left == 0 {
+                  return WgSame(x, WgWith(step - 1, t))
+                }
+                left -= 1
+                at = t
+              },
+              WgNew(x, rest) => {
+                if left == 0 {
+                  return WgNew(x, step_from(rest, step - 1, step, -1))
+                }
+                return iter_moved(iter_pull(step_from(rest, left - 1, step, -1)))
+              },
+              _ => {
+                return WgDone
+              },
+            }
+          }
+        },
+        _ => WgDone,
+      }
     },
-    bound: if it.bound < 0 { -1 } else {
-      let left = int_max(it.bound - skip, 0)
-      left / step + (if left % step == 0 { 0 } else { 1 })
-    },
-    back: None,
+    state: WgWith(drop, it.state),
+    bound,
+    back: 0,
   }
 }
 
 pub fn iter_step_by[T](it: WgIter[T], n: Int) -> WgOr[WgIter[T]] {
-  if n <= 0 { count_error("step_by") } else { WgOk(step_from(it, 0, n)) }
+  if n <= 0 { count_error("step_by") } else { WgOk(step_from(it, 0, n, if it.bound > 0 { (it.bound - 1) / n + 1 } else { it.bound })) }
 }
 
-fn cycle_next[T](it: WgIter[T], cur: WgIter[T]) -> Option[(T, WgIter[T])] {
-  match iter_pull(cur) {
-    Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(it, rest) }))),
-    // An empty pass ends the cycle.
-    None => match iter_pull(it) {
-      Some((x, rest)) => Some((x, iter_rest(fn() { cycle_next(it, rest) }))),
-      None => None,
+// The rest `it` of a pass over `all`, then further passes. `same` when `it`
+// is `all` at another position: a new pass then needs no closure.
+fn cycle_rest[T](it: WgIter[T], all: WgIter[T], same: Bool) -> WgIter[T] {
+  let run = it.run
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] {
+      if what != 0 {
+        return WgView(cycle_rest(iter_at(it, s), all, same))
+      }
+      let step = run(0, s)
+      match step {
+        WgSame(_, _) => step,
+        WgNew(x, rest) => WgNew(x, cycle_rest(rest, all, false)),
+        _ => cycle_step(all, same),
+      }
     },
+    state: it.state,
+    bound: -1,
+    back: 0,
   }
 }
 
-pub fn iter_cycle[T](it: WgIter[T]) -> WgIter[T] { iter_rest(fn() { cycle_next(it, it) }) }
+// The first item of a pass. An empty pass ends the cycle.
+fn cycle_step[T](all: WgIter[T], same: Bool) -> WgStep[T] {
+  let run = all.run
+  let step = run(0, all.state)
+  match step {
+    WgSame(x, t) => if same { step } else { WgNew(x, cycle_rest(iter_at(all, t), all, true)) },
+    WgNew(x, rest) => WgNew(x, cycle_rest(rest, all, false)),
+    _ => WgDone,
+  }
+}
 
+pub fn iter_cycle[T](it: WgIter[T]) -> WgIter[T] {
+  WgIter {
+    run: fn(what: Int, s: WgState) -> WgStep[T] { if what == 0 { cycle_step(it, false) } else { WgView(iter_cycle(it)) } },
+    state: WgAt(0),
+    bound: -1,
+    back: 0,
+  }
+}
+
+// `it` with a separator before each item. The separator comes after the item
+// was pulled, so a closure holds the item.
 fn separated[T](it: WgIter[T], sep: T) -> Option[(T, WgIter[T])] {
   match iter_pull(it) {
     Some((x, rest)) => Some((sep, iter_rest(fn() { Some((x, iter_rest(fn() { separated(rest, sep) }))) }))),
@@ -521,13 +626,11 @@ fn separated[T](it: WgIter[T], sep: T) -> Option[(T, WgIter[T])] {
 }
 
 pub fn iter_intersperse[T](it: WgIter[T], sep: T) -> WgIter[T] {
-  WgIter {
-    next: fn() {
-      match iter_pull(it) { Some((x, rest)) => Some((x, iter_rest(fn() { separated(rest, sep) }))), None => None }
-    },
-    bound: if it.bound <= 0 { it.bound } else { 2 * it.bound - 1 },
-    back: None,
-  }
+  // A bound past `Int.MAX` is none: too low a bound would end a `zip` early.
+  let bound = if it.bound <= 0 { it.bound } else if it.bound <= 4611686018427387904 { it.bound + (it.bound - 1) } else { -1 }
+  iter_with_bound(iter_rest(fn() {
+    match iter_pull(it) { Some((x, rest)) => Some((x, iter_rest(fn() { separated(rest, sep) }))), None => None }
+  }), bound, 0)
 }
 
 pub fn iter_flatten_array[T](it: WgIter[Array[T]]) -> WgIter[T] { iter_flat_map(it, fn(xs: Array[T]) { array_iter(xs) }) }
@@ -836,12 +939,20 @@ pub fn array_dedup_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> 
 // keys. Use value equality and evaluate the key function once per item.
 pub fn array_unique_by_key[T, G](xs: Array[T], f: fn(T) -> G effects { | e }) -> Array[T] effects { | e } {
   let mut keys: Array[G] = []
+  for x in xs { keys = keys.push(f(x)) }
+  unique_keyed(xs, keys)
+}
+
+// Native hashes the keys of this, of `array_unique` and of
+// `array_is_permutation_of` (`shiki-rt/c/sequence.c`). These bodies define the
+// results and run on the other targets.
+fn unique_keyed[T, G](xs: Array[T], keys: Array[G]) -> Array[T] {
+  let mut seen: Array[G] = []
   let mut out: Array[T] = []
-  for x in xs {
-    let key = f(x)
-    if !array_contains(keys, key) {
-      keys = keys.push(key)
-      out = out.push(x)
+  for i in 0..<xs.len() {
+    if !array_contains(seen, keys[i]) {
+      seen = seen.push(keys[i])
+      out = out.push(xs[i])
     }
   }
   out
@@ -1100,8 +1211,14 @@ pub fn set_range_inclusive[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] { array_it
 // ---- Deque and BinaryHeap --------------------------------------------------
 
 pub fn binaryheap_new[T]() -> WgKeyHeap[T] { binaryheap_max() }
-pub fn binaryheap_min[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(a, b) }, enter: fn(_: T) { () }, root: WgEmpty, direction: 0, items: [] } }
-pub fn binaryheap_max[T]() -> WgKeyHeap[T] { WgKeyHeap { order: fn(a: T, b: T) { order_of(b, a) }, enter: fn(_: T) { () }, root: WgEmpty, direction: 0, items: [] } }
+pub fn binaryheap_min[T]() -> WgKeyHeap[T] {
+  let order = fn(a: T, b: T) { order_of(a, b) }
+  WgKeyHeap { order, enter: fn(_: T) { () }, root: WgEmpty, direction: heap_direction([], order, 2), items: [] }
+}
+pub fn binaryheap_max[T]() -> WgKeyHeap[T] {
+  let order = fn(a: T, b: T) { order_of(b, a) }
+  WgKeyHeap { order, enter: fn(_: T) { () }, root: WgEmpty, direction: heap_direction([], order, -2), items: [] }
+}
 pub fn binaryheap_min_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
   WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: 0, items: [] }
 }
@@ -1517,11 +1634,10 @@ pub fn format_f64(x: F64, spec: String, w: Int, p: Int) -> WgOr[String] {
         }
         return format_padded(intrinsic_f64_text(x), s, 0)
       }
-      if !x.is_finite() {
-        return format_error()
-      }
       let digits = if s.precision < 0 { 6 } else { s.precision }
       match s.kind {
+        // Infinity and NaN take a width and a sign but no digits.
+        "f" | "e" | "E" | "g" | "G" if !x.is_finite() => format_padded(intrinsic_f64_text(x), s, 0),
         "f" => format_padded(intrinsic_f64_fixed(x, digits), s, 0),
         "e" => format_padded(intrinsic_f64_exp_fixed(x, digits), s, 0),
         "E" => format_padded(intrinsic_str_upper(intrinsic_f64_exp_fixed(x, digits)), s, 0),
@@ -1634,7 +1750,8 @@ pub fn f64_mul_add(x: F64, y: F64, z: F64) -> F64 {
   let rest = main - product + cross + xl * yl
   let (hi, lo) = exact_sum(product, zs)
   if hi == 0.0 {
-    return product + zs + scaled(rest, scale)
+    // A rest that underflows keeps its sign. Adding it to +0.0 loses it.
+    return if rest == 0.0 { hi } else { scaled(rest, scale) }
   }
   let (sum, error) = exact_sum(lo, rest)
   let odd = if error != 0.0 && intrinsic_f64_bits(sum) & 1 == 0 { nudged(sum, error) } else { sum }
@@ -1876,7 +1993,8 @@ pub fn strview_chars(local v: StrView) -> WgIter[Char] {
     xs = xs.push(view_decode(v, at))
     at += width(view_byte(v, at))
   }
-  WgIter { bound: -1, ..array_iter(xs) }
+  // Unlike a `String`, a view knows its length in characters.
+  iter_with_bound(array_iter(xs), xs.len(), 1)
 }
 
 // Returned slices can outlive a local parameter. The runtime takes a

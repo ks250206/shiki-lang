@@ -359,6 +359,12 @@ fn compile_verified_internal(
     for (name, address) in IMPORTS.iter().zip(callbacks) {
         builder.symbol(*name, address);
     }
+    // Cranelift calls it on a CPU without the instruction. A static
+    // executable has no dynamic symbol table to find the C function in.
+    extern "C" fn fma(x: f64, y: f64, z: f64) -> f64 {
+        crate::fmath::fma(x, y, z)
+    }
+    builder.symbol("fma", fma as *const u8);
     unsafe extern "C" {
         #[link_name = "shiki_jit_rt_version"]
         fn shiki_rt_version() -> u32;
@@ -439,7 +445,15 @@ fn compile_verified_internal(
     let generated = policy
         .map_or_else(super::ambient, Ok)
         .and_then(|policy| {
-            generate_internal(&mut module, verified, config, policy, false, loop_mode)
+            generate_internal(
+                &mut module,
+                verified,
+                config,
+                policy,
+                false,
+                loop_mode,
+                false,
+            )
         })
         .map_err(|e| match e {
             Error::Unsupported(u) => Rejection::Unsupported(u),

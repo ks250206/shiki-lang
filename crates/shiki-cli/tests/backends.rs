@@ -768,6 +768,14 @@ fn full_runtime_place_traps_agree_with_the_interpreter() {
     }
 }
 
+const NON_FINITE_FORMATS: &str = r#"fn show(t: String, x: F64) -> String { format(t, x) }
+fn main() effects { Console } {
+  for x in [1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 2.5] {
+    println(format("[{:.2}] [{:>8.2}] [{:08.2}] [{:+.1}] [{:e}] [{:.2E}] [{:g}] [{:,.2}]", x, x, x, x, x, x, x, x))
+    println(show("{:<9.3f}|", x))
+  }
+}"#;
+
 const SHADOWED_PRINT: &str = r#"fn main() effects { Console } {
   let println = fn(x: Int) { }
   println(42)
@@ -1497,7 +1505,7 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
         (UNREACHABLE_RUNTIME_ONLY, ""),
         (
             r#"fn main() effects { Console } { println(format("{:.2f} {}", 0.0 / 0.0, { println("later"); 1 })) }"#,
-            "SHK-R007",
+            "",
         ),
         (
             r#"fn main() { let mut s = "é"; for i in 0..<19 { s = s + s }
@@ -1510,10 +1518,7 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
                 let _ = format("{}", s) }"#,
             "SHK-R007",
         ),
-        (
-            "fn main() effects { Console } { println(format(\"{:.2f}\", 0.0 / 0.0)) }",
-            "SHK-R007",
-        ),
+        (NON_FINITE_FORMATS, ""),
         (
             "fn main() { let _ = (0..<3).map(fn(i: Int) { 2 / (i - 1) }).collect() }",
             "SHK-R002",

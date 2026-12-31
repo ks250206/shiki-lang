@@ -44,8 +44,9 @@ static RT_INLINE int equal_text(const unsigned char *p, const unsigned char *q, 
 // Bound recursion and work even for deep or heavily shared keys. A hash
 // collision always falls back to full iterative value_compare. With
 // `nested`, stop at a Map, Set or heap and report it there: its fields have
-// no order before hash_structural_key prepares one.
-static uint64_t key_hash(Slot v, size_t *budget, int *nested) {
+// no order before hash_structural_key prepares one. `zeros` gives -0.0 the
+// hash of 0.0: they are equal by `==`, but different Map keys.
+static uint64_t slot_hash(Slot v, size_t *budget, int *nested, int zeros) {
   if (!*budget) return 0;
   --*budget;
   if (v.kind == TEXT || v.kind == OCTETS) return text_hash(v.ptr, v.u.len);
@@ -53,12 +54,13 @@ static uint64_t key_hash(Slot v, size_t *budget, int *nested) {
     double x;
     memcpy(&x, &v.word, sizeof x);
     if (isnan(x)) return UINT64_C(0x7ff8000000000000);
+    if (zeros && x == 0) v.word = 0;
   }
   if (v.kind == NICHE_OPT)
-    return v.inner ? mix_word(1 + key_hash(project(v, 0), budget, nested)) : 0;
+    return v.inner ? mix_word(1 + slot_hash(project(v, 0), budget, nested, zeros)) : 0;
   uint64_t h = v.kind == TENSOR ? 0 : (uint64_t)v.word;
   if (is_niche(v.kind))
-    h ^= mix_word(key_hash(project(v, 0), budget, nested));
+    h ^= mix_word(slot_hash(project(v, 0), budget, nested, zeros));
   // A Some captured outside AD can be INLINE while the same key on
   // the tape is boxed. Hash the same tag, arity and projected child,
   // including when the traversal budget ends before that child.
@@ -76,11 +78,17 @@ static uint64_t key_hash(Slot v, size_t *budget, int *nested) {
     h ^= mix_word(n);
     // The order of a nested collection was prepared when the key was
     // checked, independently of insertion order and physical storage.
-    for (size_t i = 0; i < n && *budget; ++i)
-      h = mix_word(h ^ key_hash(plain ? project(v, i) : logical_field(v, i), budget, nested));
+    for (size_t i = 0; i < n && *budget; ++i) {
+      Slot child = plain ? project(v, i) : logical_field(v, i);
+      h = mix_word(h ^ slot_hash(child, budget, nested, zeros));
+    }
   }
   return mix_word(h);
 }
+static uint64_t key_hash(Slot v, size_t *budget, int *nested) {
+  return slot_hash(v, budget, nested, 0);
+}
+
 static int hash_structural_key(Counts *counts, Slot key, uint64_t *hash) {
   enum { HASH_BUDGET = 64 };
   size_t budget = HASH_BUDGET;
@@ -1221,7 +1229,7 @@ static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Sl
   return 0;
 }
 
-static int detach_row(Frame *f, Slot *out, Slot row); // collections.c
+static int detach_row(Frame *f, Slot *out, Slot row, int vacant); // collections.c
 
 // A hit keeps the original stored key. On a miss, detach before editing
 // either table representation so allocation failure leaves the source intact.
@@ -1240,7 +1248,7 @@ static int upsert_view(Frame *f, Slot root, int consume, uint64_t hash,
   if (probe->inner) return edit_hashed(f, root, consume, hash, view, value, 0, probe, out);
   Slot owned;
   if (view.kind == RECORD || view.kind == VARIANT) {
-    if (!detach_row(f, &owned, view)) return 0;
+    if (!detach_row(f, &owned, view, 0)) return 0;
   } else if (view.owner) {
     if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
   } else if (!copy_text_part(f, view, &owned)) return 0;

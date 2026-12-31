@@ -50,6 +50,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
+| `shiki build app.shiki --target js --minify -o app.mjs` | コメントと不要な空白を除いた ES Module を生成。`--bindings typescript` とも併用可 |
 | `shiki build lib.shiki --target js --bindings typescript -o pkg` | [ES Modules と型宣言を含む npm パッケージを生成](../../guide/javascript/) |
 | `shiki run file.shiki --target js` | 生成した JavaScript を Node.js で実行 |
 | `shiki build lib.shiki --target component` | [WIT と Wasm コンポーネントを生成](../../guide/interop/) |
@@ -123,7 +124,7 @@ shiki show MyTrait --impls --json
 
 通常は宣言、位置、ドキュメントをテキストで表示します。`--impls` を付けると、解析したモジュール群にある型またはトレイトの実装宣言を一覧できます。非公開の項目にはアクセスできません。`pub(pkg)` は現在のパッケージ内で参照できます。複数の候補がある場合は診断に示された修飾名で再検索してください。
 
-短い名前がパッケージ内の非公開の宣言にも一致すると、検索は失敗し、参照できる候補だけを表示します。標準ライブラリの非公開の補助関数は短い名前での検索から除きます。型別名の `--impls` は解決先の型を検索します。バイト型とその実装は `std.bytes` に表示します。
+短い名前がパッケージ内の非公開の宣言にも一致すると、検索は失敗し、参照できる候補だけを表示します。標準ライブラリの非公開の補助関数は短い名前での検索から除きます。型別名の `--impls` は解決先の型を検索します。バイト型とその実装は、`std.bytes` を読み込んでいないパッケージからでも `std.bytes` に表示します。`Complex`、`Soa`、`Tensor`、`Channel`、`AsyncStream` などの組み込み型と、`Complex.real` のようなメンバーは `prelude` に表示します。1 語の名前で検索すると、ソース内の宣言を同名の組み込みより優先します。
 
 `Cat.name` が型固有のメソッドとトレイトのメソッドの両方に一致する場合、`main.Cat.name` は型固有のメソッドを選びます。トレイトのメソッドは `shiki show '<main.Cat as Named>.name'` のように名前全体を引用符で囲んで指定します。`qualifiedName` と `error.candidates` では、`<main.Box[Int] as Tag>.tag` や `<main.X as From[Int]>.from` のように対象型とトレイトの両方の型引数を保持します。
 
@@ -166,6 +167,20 @@ API 文書には `shiki doc`、診断の説明には `shiki explain SHK-T001` �
 Cargo がビルド時に該当箇所を組み込みます。
 `cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
 で両言語の表示内容を照合し、例を実行できます。
+
+### `shiki doc --format json` の項目
+
+トップレベルは `schemaVersion`（`2`）と、`functions`・`types`・`constants`・`reexports`・`theorems` の配列です。`theorems` 以外の各要素には、次の 3 つの項目が必ずあります。
+
+| 項目 | 例 | 意味 |
+| --- | --- | --- |
+| `name` | `"el"`、`"Point.area"` | モジュールの中での名前。メソッドと列挙子は型の名前が付きます |
+| `module` | `"lib"`、`"shapes.core"` | 宣言（`reexports` では再公開）しているモジュール |
+| `qualifiedName` | `"lib.el"` | `module` と `name` を `.` でつないだ名前 |
+
+3 つの値は、パッケージのモジュールの数や、ファイル・ディレクトリ・`--workspace` のどれを指定したかで変わりません。パッケージの外にあるファイルでは、`module` はファイル名から `.shiki` を除いたものです。`std.web` のような標準モジュールでは、その名前です。
+
+v0.14.2 までの `schemaVersion` 1 には `module` と `qualifiedName` がなく、モジュールが 2 つ以上あると `name` が `lib.el` になりました。その形が必要なときは `qualifiedName` を読んでください。Markdown の見出しは変わりません。
 
 ## 関数の計測と Stage 1 の開発ツール
 
@@ -559,6 +574,8 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 `SHK-B007` は警告で、ネイティブまたは WASI Preview 1（`--target wasm`、`--target` 省略時を含む）のビルドに非推奨の `--pipeline legacy`（または `SHIKI_PIPELINE=legacy`）を指定したことを示します。ビルドは成功しますが、生成物は直接出力ではなくインタプリタとソース本文を同梱したものです。移行の手順は [ビルド](../../guide/build/#インタプリタを同梱する方式は非推奨) を参照してください。
 
 `SHK-B008` も `--explain` の注記で、`newtype` の条件や `invariant` の実行時検査を省いたか残したかと、その理由を示します。エラーではありません。[実行時の検査が省かれる場所を確かめる](../../guide/checked-records/#実行時の検査が省かれる場所を確かめる) を参照してください。
+
+`SHK-B009` は警告で、`--target js` の公開関数からジェネリックな `pub fn` を除いたことを示します。ビルドは成功します。JavaScript から使うには、具体的な型で呼び出す `pub fn` を用意してください。公開できる関数がほかになければ、警告ではなく `SHK-B001` のエラーになります。
 
 ## JSON と終了コード
 

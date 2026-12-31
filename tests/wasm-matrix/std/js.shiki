@@ -1,0 +1,18 @@
+import std.js
+import std.js.{Opaque}
+
+struct Model {
+  rows: Array[Int],
+}
+
+fn grown(model: Opaque[Model], row: Int) -> Opaque[Model] {
+  Opaque.new(Model { rows: model.value().rows.push(row) })
+}
+
+fn main() effects { Console } {
+  let first = js.opaque(Model { rows: [1, 2] })
+  let second = grown(first, 3)
+  println(first.value().rows)
+  println(second.value().rows)
+  println(first == js.opaque(Model { rows: [1, 2] }))
+}

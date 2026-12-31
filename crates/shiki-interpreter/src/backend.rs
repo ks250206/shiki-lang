@@ -733,9 +733,8 @@ struct Modules {
 /// The program-independent part of a full-runtime program: the runtime
 /// modules, then the small runtime of `compiled.rs.in` (ADR 0220).
 fn runtime_source(modules: &Modules) -> String {
-    let mut out = String::from(
-        "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
-    );
+    let mut out =
+        String::from("#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\n");
     out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
     out.push_str(include_str!("backend/xid.rs.in"));
     out.push_str("pub fn is_xid_start(c:char)->bool{xid(c,1)}\npub fn is_xid_continue(c:char)->bool{xid(c,2)}\n");
@@ -884,7 +883,9 @@ fn runtime_source(modules: &Modules) -> String {
     if modules.environment {
         out.push_str(include_str!("environment.rs.in"));
     }
-    out
+    // This crate has the items that the modules import from `shiki_syntax`.
+    // An alias for itself would only confuse the readers of a library.
+    out.replace("shiki_syntax::", "crate::")
 }
 
 /// The standard modules of the runtime library: those that need no Cargo
@@ -900,8 +901,8 @@ const LIBRARY: [&str; 8] = [
     "serde",
 ];
 
-/// The start of a program's own part, which names the runtime library as
-/// `shiki_syntax` like the runtime names itself (ADR 0220).
+/// The start of a program's own part, which names the runtime library
+/// `shiki_syntax`, as its source modules do before they are joined (ADR 0220).
 const LINKED_HEADER: &str = "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate shiki_runtime as shiki_syntax;\nuse shiki_syntax::*;\n";
 
 /// The program's entry points, which the runtime library calls back.
@@ -6429,9 +6430,18 @@ impl Lower<'_> {
                     "Char.from_int" => {
                         format!("basics::char_from_int(({args})[0].integer(),{s:?})?")
                     }
-                    "Array.filled" | "Array.from_fn" | "Int.parse_radix" | "F64.from_bits"
-                    | "Map.from" | "Set.from" | "SortedMap.from" | "SortedSet.from" | "panic"
-                    | "todo" | "unreachable"
+                    "Array.filled"
+                    | "Array.from_fn"
+                    | "Array.with_capacity"
+                    | "Int.parse_radix"
+                    | "F64.from_bits"
+                    | "Map.from"
+                    | "Set.from"
+                    | "SortedMap.from"
+                    | "SortedSet.from"
+                    | "panic"
+                    | "todo"
+                    | "unreachable"
                         if !self.reference(id) =>
                     {
                         let slice = match a.as_slice() {

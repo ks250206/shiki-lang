@@ -62,6 +62,28 @@ fn lex_code(source: &str) -> Vec<TokenView<'_>> {
     out
 }
 
+/// The number of operations in the effect block that opens at `open`. An
+/// operation has a name, unlike the function type in `-> fn() -> Int`.
+fn block_operations(tokens: &[TokenView<'_>], open: usize) -> usize {
+    let (mut operations, mut depth) = (0, 0usize);
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        match t.text {
+            "{" | "(" | "[" => depth += 1,
+            "}" | ")" | "]" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            "fn" if depth == 1 && tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Ident) => {
+                operations += 1;
+            }
+            _ => {}
+        }
+    }
+    operations
+}
+
 /// The comma-separated parts between the brackets that open at `open`, and the
 /// index of the bracket that closes them.
 fn bracketed<'t>(tokens: &'t [TokenView<'t>], open: usize) -> (Vec<Vec<&'t TokenView<'t>>>, usize) {
@@ -472,7 +494,11 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
                 return Some("generic effect declaration");
             }
             if tokens[i + 1].kind == Kind::Ident && next == "{" {
-                return Some("effect with several operations");
+                return Some(if block_operations(tokens, i + 2) == 1 {
+                    "effect block with one operation"
+                } else {
+                    "effect with several operations"
+                });
             }
         }
         if w == "effects"
@@ -3066,7 +3092,19 @@ fn main() {
             Some("generic effect declaration")
         );
         assert_eq!(
-            lexical_requires_stage2("effect Store { fn get() -> Int }"),
+            lexical_requires_stage2("effect Store { fn get(f: fn() -> Int) -> Int }"),
+            Some("effect block with one operation")
+        );
+        assert_eq!(
+            lexical_requires_stage2("effect Log { fn make() -> fn() -> Int }"),
+            Some("effect block with one operation")
+        );
+        assert_eq!(
+            lexical_requires_stage2("effect Log { fn make() -> fn() -> Int\nfn put(n: Int) }"),
+            Some("effect with several operations")
+        );
+        assert_eq!(
+            lexical_requires_stage2("effect Store { fn get() -> Int\nfn put(n: Int) }"),
             Some("effect with several operations")
         );
         assert_eq!(

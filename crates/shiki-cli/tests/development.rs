@@ -102,7 +102,7 @@ fn doc_covers_public_types_constants_and_every_package_module() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .map(|f| f["qualifiedName"].as_str().unwrap().to_owned())
             .collect()
     };
     assert_eq!(
@@ -224,6 +224,14 @@ fn doc_keeps_pub_items_of_modules_with_imports() {
     )
     .unwrap();
     let res = value(cli(d, &["doc", "geo", "--format", "json"], 0));
+    let names = |res: &Value, key: &str| -> Vec<String> {
+        res[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["qualifiedName"].as_str().unwrap().to_owned())
+            .collect()
+    };
     assert_eq!(
         names(&res, "functions"),
         [
@@ -236,6 +244,85 @@ fn doc_keeps_pub_items_of_modules_with_imports() {
     );
     assert_eq!(names(&res, "types"), ["shapes.core.Rect"], "{res}");
     assert_eq!(res["types"][0]["documentation"], "A rectangle.");
+}
+
+/// A second module changes no row of the JSON (#1177).
+#[test]
+fn doc_json_rows_do_not_depend_on_the_number_of_modules() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let source = "/// An element.\npub fn el() -> Int { 1 }\npub struct Point { pub x: Int }\nimpl Point { pub fn area(self: Self) -> Int { self.x } }\npub enum Shape { Rect { w: Int }, Dot }\npub const LIMIT: Int = 3\n";
+    cli(d, &["new", "geo", "--lib"], 0);
+    fs::write(d.join("geo/src/lib.shiki"), source).unwrap();
+    let doc = |target: &str| value(cli(d, &["doc", target, "--format", "json"], 0));
+    let single = doc("geo");
+    assert_eq!(single["schemaVersion"], 2);
+    let rows = |res: &Value, key: &str, field: &str| -> Vec<String> {
+        let list = res[key].as_array().unwrap();
+        list.iter()
+            .map(|row| row[field].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(rows(&single, "functions", "name"), ["el", "Point.area"]);
+    assert_eq!(rows(&single, "functions", "module"), ["lib", "lib"]);
+    assert_eq!(
+        rows(&single, "functions", "qualifiedName"),
+        ["lib.el", "lib.Point.area"]
+    );
+    assert_eq!(
+        rows(&single, "types", "qualifiedName"),
+        ["lib.Point", "lib.Shape", "lib.Shape.Rect"]
+    );
+    assert_eq!(rows(&single, "constants", "qualifiedName"), ["lib.LIMIT"]);
+
+    fs::create_dir_all(d.join("geo/src/shapes")).unwrap();
+    fs::write(
+        d.join("geo/src/shapes/core.shiki"),
+        "pub import lib.{Point}\npub fn el() -> Int { 2 }\n",
+    )
+    .unwrap();
+    let several = doc("geo");
+    for key in ["functions", "types", "constants"] {
+        let of_lib: Vec<_> = several[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["module"] == "lib")
+            .cloned()
+            .collect();
+        assert_eq!(Value::from(of_lib), single[key], "{key}");
+    }
+    assert_eq!(
+        rows(&several, "functions", "qualifiedName"),
+        ["lib.el", "lib.Point.area", "shapes.core.el"]
+    );
+    assert_eq!(rows(&several, "functions", "name")[2], "el");
+    let reexport = &several["reexports"][0];
+    assert_eq!(reexport["name"], "Point");
+    assert_eq!(reexport["module"], "shapes.core");
+    assert_eq!(reexport["qualifiedName"], "shapes.core.Point");
+    assert_eq!(reexport["declaredIn"], "lib");
+
+    // One file of the package gives the rows that the package has for it.
+    let file = doc("geo/src/shapes/core.shiki");
+    assert_eq!(file["functions"][0], several["functions"][2]);
+    assert_eq!(file["reexports"], several["reexports"]);
+    // Outside a package, and for a standard module.
+    fs::write(d.join("alone.shiki"), "pub fn el() -> Int { 1 }\n").unwrap();
+    assert_eq!(
+        doc("alone.shiki")["functions"][0]["qualifiedName"],
+        "alone.el"
+    );
+    let web = doc("std.web");
+    assert!(
+        rows(&web, "functions", "module")
+            .iter()
+            .all(|m| m == "std.web")
+    );
+    // The headings of the Markdown still follow the number of modules.
+    let markdown = |target: &str| String::from_utf8(cli(d, &["doc", target], 0).stdout).unwrap();
+    assert!(markdown("geo").contains("## `lib.el`"));
+    assert!(markdown("alone.shiki").contains("## `el`"));
 }
 
 #[test]
@@ -433,6 +520,11 @@ fn explain_known_diagnostics_and_update_project_lock() {
             .unwrap()
             .contains("self-hosted checker")
     );
+    let help = value(cli(d, &["explain", "SHK-B009", "--format=json"], 0));
+    assert_eq!(help["code"], "SHK-B009");
+    assert!(help["advice"].as_str().unwrap().contains("concrete pub fn"));
+    let text = cli(d, &["explain", "SHK-B009"], 0);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("concrete pub fn"));
     let hint = value(cli(d, &["explain", "SHK-X00", "--format=json"], 1));
     assert!(hint["error"].as_str().unwrap().contains("SHK-X000"));
     cli(d, &["new", "demo"], 0);

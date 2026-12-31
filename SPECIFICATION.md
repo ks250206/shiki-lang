@@ -587,6 +587,7 @@ fn main() effects { Console } {
 - `Bytes` は不変のバイト列で、`ByteBuf` で連結・編集する。`Bytes.from_utf8(text)` で符号化し、`b.to_utf8()` で検証して復号する。従来の `Array[Int]` との変換では各値を 0〜255 に制限する（[ADR 0342](specification/0342-dense-bytes-unified-image-and-rgba.md)）。
 - `Array[F32]` は単精度、通常の `Array[Complex[F64]]` は実部・虚部の順に連続格納できる。添字とスライスの長さは要素単位で数える。`Complex.from_polar(r, theta)`、`z.sqrt()`、`z.exp()`、`z.to_polar()` などを提供する。単位や微分情報を持つ値は情報を保持する。
 - `Matrix`、`NDArray`、`Tensor` は連続した行優先データを `as_slice()` で共有できる。変更時には共有元を保持する。非連続の配列、デバイスからの転送、型変換ではコピーを伴うことがある。`to_tensor(template)` は行数と列数を別々に照合する（[ADR 0343](specification/0343-packed-numeric-storage-and-complex-methods.md)）。
+- `NDArray` と `linalg.Matrix` の `+`・`-`・`*`・`/`・単項 `-` は要素ごとの演算で、形が合わなければ `SHK-R012` で停止する。同名のメソッドは `Err` を返す。2 階の要素は `a[(i, j)]` で読む（[ADR 0485](specification/0485-array-operators-and-numpy-functions.md)）。
 - Vector[T,N]、Matrix[T,M,N]、Tensor[T,Shape]。Shape は型レベル Nat のリスト。動的 shape は existential/dynamic tensor と Result による検査を提供。以下の形状引数の短縮表記は仕様案。
 - DType: 整数、F16/BF16/F32/F64、complex、必要に応じ量子化型。Device: CPU、GPU backend、device id。CPU は contiguous row-major を既定、stride/transpose/view を明示。broadcast は静的計算可能なら型で、そうでなければ実行時検査。reshape は要素数一致を要求。
 - v1.9 開発版では 1 次元の FFT・逆 FFT と [単位付きの信号解析例](examples/fft/signal.shiki) を実装した。正規化、長さ、丸めの規則は [ADR 0022](specification/0022-fourier.md) に従う。
@@ -685,6 +686,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.special, std.fft | 特殊関数・Voigt 分布・直交多項式、実数・複素数の多次元 FFT、周波数軸と Hilbert 変換 |
 | std.integrate, std.autodiff | 標本列の積分（座標 x、値 y の順）、Gauss 求積、球面積分、双対数の前進モード、ヤコビ行列と疎な微分 |
 | std.ffi | `extern "C"` 宣言用の C の `int`（`CInt`）と、呼び出し側が長さを決める出力配列 `Out[T]`、状態コードの判定（[ADR 0375](specification/0375-extern-c-output-arrays-and-handles.md)） |
+| std.js | JavaScript が中身を見ずに保持する値 `Opaque[T]`。`--target js` の公開関数は変換せずに受け渡し、他の実行先では 1 フィールドの構造体として扱う（[ADR 0483](specification/0483-javascript-reachable-runtime-and-opaque-handles.md)） |
 | std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す。`measure_text` は出力と同じ配置計算で文字列の幅・ascent・descent を返し、`encode_with` は Sans・Serif・Mono と代替書体を 4 スタイルで埋め込む（[ADR 0387](specification/0387-plot-export-fonts-and-primitives.md)）。系列・点数の上限、欠損値と範囲外の点、ラベルの数式は [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) に従う |
 | std.crystal, std.xps, std.eis, std.battery, std.spectroscopy | 0.9.0 で非推奨。Edition 2026 では維持し、各分野の解析は [zairyo](https://github.com/ks250206/zairyo) に移行する（[ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md)） |
 | std.image, std.color | 共通の `Image` が Gray8・Gray16・Rgb8・Rgba8・F32 の画素形式、バイト列と DPI を保持する。`Rgba` は各成分が 0〜1 の sRGB と非乗算アルファを表す |
@@ -883,7 +885,7 @@ Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を
 
 v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。
 
-v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。さらに [ADR 0098](specification/0098-git-dependencies.md) により、中央レジストリなしで Git / GitHub リポジトリを直接依存として指定できる（`shiki add <alias> --git <url> [--tag|--rev|--branch|--version] [--subdir]`）。コミットハッシュとパッケージ内容の SHA-256 の両方を `shiki.lock` に記録し、`--locked` でリタグ改ざんを検出、`--offline` でキャッシュのみから解決し、`shiki add` 時に要求される効果と権限の要約を表示する。末尾の `.git` や `/`、ホスト名の大文字小文字だけが違う URL は同じリポジトリとして扱う。以下は将来の拡張を含む設計案である。
+v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。さらに [ADR 0098](specification/0098-git-dependencies.md) により、中央レジストリなしで Git / GitHub リポジトリを直接依存として指定できる（`shiki add <alias> --git <url> [--tag|--rev|--branch|--version] [--subdir]`）。コミットハッシュとパッケージ内容の SHA-256 の両方を `shiki.lock` に記録し、`--locked` でリタグ改ざんを検出、`--offline` でキャッシュのみから解決し、`shiki add` 時に要求される効果と権限の要約を表示する。末尾の `.git` や `/`、ホスト名の大文字小文字だけが違う URL は同じリポジトリとして扱う。最上位の `shiki.toml` の `[patch]` は、依存全体で使う取得元をパッケージ名ごとに 1 つに決め、`shiki.lock` に元の版を残す。拒否された GitHub のトークンは、1 回だけ外して試す（[ADR 0484](specification/0484-package-patches-and-token-fallback.md)）。以下は将来の拡張を含む設計案である。
 
 Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
 
@@ -1159,10 +1161,17 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0473](specification/0473-blocked-dense-kernels-and-accuracy.md) | 行列積・分解・多次元 FFT のブロック化、極端な値の統計の精度、非同期メソッドのレシーバー |
 | [ADR 0474](specification/0474-library-sql-policy.md) | ライブラリの SQL の配布（`[statements]`）、ポリシーの `statements_from`、`shiki policy bundle`、`main` から届く範囲の照合 |
 | [ADR 0475](specification/0475-non-finite-arrays-and-float-order.md) | `std.numpy` の NaN・無限大の伝播、浮動小数点の `cmp`、`to_exponential` と `repeat` の上限 |
+| [ADR 0476](specification/0476-native-distinct-heaps-and-iterator-positions.md) | Native の `unique`・`BinaryHeap`・融合しない `Iterator` の高速化（ハッシュ表、二分ヒープ、位置で進む段） |
 | [ADR 0477](specification/0477-wasm-map-tree-and-hash-table.md) | Wasm の `Map` を、16 件からハッシュ表で表す |
 | [ADR 0478](specification/0478-wasm-call-depth-and-heap-growth.md) | Wasm の呼び出しの深さ、小さな関数の展開、ヒープの伸長 |
 | [ADR 0479](specification/0479-wasi-bigint-guest-words.md) | WASI の `BigInt` の語をゲストに置き、和差と 1 語の積商を provider なしで計算する |
 | [ADR 0480](specification/0480-native-packed-map-rows-and-small-prelude-calls.md) | Native の `Map` の行と短いキーの詰め込み、prelude の小さな関数の展開 |
+| [ADR 0481](specification/0481-parallel-moves-jump-tables-and-fused-text.md) | Core JS の並列代入、`match` のジャンプテーブル、文字列の一括連結 |
+| [ADR 0482](specification/0482-prelude-inlining-carried-records-and-scalar-facts.md) | prelude の小さな関数の展開、ループが運ぶレコードの分解、定数・値域・静的オフセット |
+| [ADR 0483](specification/0483-javascript-reachable-runtime-and-opaque-handles.md) | JavaScript 出力に含めるランタイムの範囲、`--minify`、不透明ハンドル `Opaque[T]` |
+| [ADR 0484](specification/0484-package-patches-and-token-fallback.md) | 最上位の `[patch]` による依存の統一、`shiki.lock` の `patched`、拒否された GitHub のトークンを外した再試行 |
+| [ADR 0485](specification/0485-array-operators-and-numpy-functions.md) | `NDArray` と `linalg.Matrix` の演算子と `a[(i, j)]`、`std.numpy` の関数の追加 |
+| [ADR 0486](specification/0486-native-fma-row-updates-and-scale-free-rank.md) | `Tensor` の列の単位に依存しないランク判定、Native の FMA と行の更新、更新時のコピーの削減と注記 |
 
 ## 15. 保留事項
 

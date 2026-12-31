@@ -2792,13 +2792,77 @@ fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: Span
   }
   let arity = resolve.builtin_arity(wanted)
   let trait_name = ["Eq", "Hash", "Ord", "Default", "Display", "Clone", "Codec"].contains(wanted)
-  if arity >= 0 || trait_name || ["Slice", "Cell", "StrView", "I8", "I16", "I32", "I128", "U8", "U16", "U32", "U64", "U128", "F16", "BF16", "F32"].contains(wanted) {
-    let params = if arity == 1 || wanted == "Slice" || wanted == "Cell" { ["T"] } else if wanted == "Result" { ["T", "E"] } else if arity == 2 { ["K", "V"] } else { [] }
+  if arity >= 0 || trait_name || ["Slice", "Cell", "StrView", "I8", "I16", "I32", "I128", "U8", "U16", "U32", "U64", "U128", "F16", "BF16", "F32", "Complex", "Soa", "Tensor", "Channel", "AsyncStream"].contains(wanted) {
+    let params = if arity == 1 || ["Slice", "Cell", "Complex", "Soa", "Channel", "AsyncStream"].contains(wanted) { ["T"] } else if wanted == "Tensor" { ["T", "Shape"] } else if wanted == "Result" { ["T", "E"] } else if arity == 2 { ["K", "V"] } else { [] }
     let kind = if trait_name { "trait" } else { "type" }
     let sig = kind + " " + wanted + (if params.is_empty() { "" } else { "[" + params.join(", ") + "]" })
     items = items.push("{\"module\":\"prelude\",\"name\":" + quote(wanted) + ",\"kind\":" + quote(kind) + ",\"visibility\":\"public\"" + show_text(sig, "") + ",\"typeParameters\":" + list(params.iter().map(quote).collect()) + "}")
   }
-  for (name, ty) in g.statics.iter() {
+  let mut statics = g.statics
+  let mut methods: Array[resolve.Builtin] = []
+  // The table lists tensor methods at sample shapes.
+  for b in g.builtins.get(wanted).unwrap_or([]) {
+    if !types.show(b.receiver).starts_with("Tensor[") { methods = methods.push(b) }
+  }
+  // Inference types these members without an entry in the signature table.
+  // A receiver without type arguments owns static functions.
+  let untabled = [
+    "Complex[F64] | real imag abs arg | fn() -> F64",
+    "Complex[F64] | conj | fn() -> Complex[F64]",
+    "Complex[F64] | is_finite | fn() -> Bool",
+    "Soa | new | fn() -> Soa[T]",
+    "Soa | with_capacity | fn(Int) -> Soa[T]",
+    "Soa | from_array | fn(Array[T]) -> Soa[T]",
+    "Soa[T] | len | fn() -> Int",
+    "Soa[T] | is_empty | fn() -> Bool",
+    "Soa[T] | get | fn(Int) -> Option[T]",
+    "Soa[T] | push | fn(T) -> Soa[T]",
+    "Soa[T] | pop | fn() -> Option[(T, Soa[T])]",
+    "Soa[T] | iter | fn() -> Iterator[T]",
+    "Soa[T] | to_array | fn() -> Array[T]",
+    "Tensor[T, M, N] | data | fn() -> Array[F64]",
+    "Tensor[T, M, N] | as_slice | fn() -> Slice[F64]",
+    "Tensor[T, M, N] | shape | fn() -> Array[Int]",
+    "Tensor[T, M, N] | with_data | fn(Array[F64]) -> Tensor[T, M, N]",
+    "Tensor[T, M, N] | sum mean max | fn() -> F64",
+    "Tensor[T, M, N] | log exp sqrt softmax relu tanh stop_gradient | fn() -> Tensor[T, M, N]",
+    "Tensor[T, M, N] | map | fn(fn(F64) -> F64) -> Tensor[T, M, N]",
+    "Tensor[T, M, N] | add_bias | fn(Tensor[T, N]) -> Tensor[T, M, N]",
+    "Tensor[T, M, N] | grad | fn(fn(Tensor[T, M, N]) -> F64) -> Result[Tensor[T, M, N], String]",
+    "Tensor[T, M, N] | value_and_grad | fn(fn(Tensor[T, M, N]) -> F64) -> Result[(F64, Tensor[T, M, N]), String]",
+    "Tensor[T, M, N] | hvp | fn(fn(Tensor[T, M, N]) -> F64, Tensor[T, M, N]) -> Result[Tensor[T, M, N], String]",
+    "Tensor[T, M, N] | transpose | fn() -> Tensor[T, N, M]",
+    "Tensor[T, M, N] | row_sum row_mean row_max | fn() -> Tensor[T, M]",
+    "Tensor[T, M, N] | to_csv | fn() -> String",
+    "Tensor[T, M, N] | matmul | fn(Tensor[T, N, K]) -> Tensor[T, M, K]",
+    "Tensor[T, M, N] | least_squares | fn(Tensor[T, M, K]) -> Result[Tensor[T, N, K], String]",
+    "Tensor[T, N, N] | solve | fn(Tensor[T, N, K]) -> Result[Tensor[T, N, K], String]",
+    "Tensor[T, N, N] | inverse cholesky | fn() -> Result[Tensor[T, N, N], String]",
+    "Tensor[T, N, N] | determinant | fn() -> Result[F64, String]",
+    "Tensor[T, N, N] | lu | fn() -> Result[(Tensor[T, N, N], Tensor[T, N, N], Tensor[T, N, N]), String]",
+    "Tensor[T, N, N] | eigh | fn() -> Result[(Tensor[T, N], Tensor[T, N, N]), String]",
+    "Tensor[T, M, N] | svd | fn() -> Result[(Tensor[T, M, K], Tensor[T, K], Tensor[T, K, N]), String]",
+    "Channel | new | fn(Int) -> Result[Channel[T], String] effects { Async }",
+    "Channel | send | fn(Channel[T], T) -> Result[Unit, String] effects { Async }",
+    "Channel | recv try_recv | fn(Channel[T]) -> Result[Option[T], String] effects { Async }",
+    "Channel | try_send | fn(Channel[T], T) -> Result[Bool, String] effects { Async }",
+    "Channel | close | fn(Channel[T]) -> Result[Unit, String] effects { Async }",
+    "Channel | len | fn(Channel[T]) -> Result[Int, String] effects { Async }",
+    "Channel | is_closed | fn(Channel[T]) -> Result[Bool, String] effects { Async }",
+    "Channel | select | fn(Array[Channel[T]]) -> Result[(Int, Option[T]), String] effects { Async }",
+    "Channel | select_from | fn(Array[Channel[T]], Int) -> Result[(Int, Option[T]), String] effects { Async }",
+    "AsyncStream[T] | next | fn() -> Option[T] effects { Async }",
+    "AsyncStream[T] | close | fn() -> Unit effects { Async }",
+  ]
+  for row in untabled {
+    let cells = row.split(" | ")
+    if !cells[1].split(" ").contains(wanted) { continue }
+    let signature = types.parse(cells[2])
+    if cells[0].contains("[") {
+      methods = methods.push(resolve.Builtin { receiver: types.parse(cells[0]), signature })
+    } else { statics = statics.insert(cells[0] + "." + wanted, signature) }
+  }
+  for (name, ty) in statics.iter() {
     if !name.ends_with("." + wanted) { continue }
     if let types.Ty.TyFn(ps, result, row) = ty {
       let mut params: Array[String] = []
@@ -2807,15 +2871,24 @@ fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: Span
       items = items.push("{\"module\":\"prelude\",\"name\":" + quote(name) + ",\"kind\":\"function\",\"visibility\":\"public\"" + show_text(name + ": " + types.show(ty), "") + ",\"typeParameters\":" + list(infer.params_of(ty).iter().map(quote).collect()) + ",\"parameters\":" + list(params) + ",\"returnType\":" + quote(types.show(result)) + ",\"effects\":" + list(row.labels.iter().map(quote).collect()) + ",\"effectRow\":" + tail + "}")
     }
   }
-  for b in g.builtins.get(wanted).unwrap_or([]) {
+  for b in methods {
     if let types.Ty.TyFn(ps, result, row) = b.signature {
       let receiver = types.show(b.receiver)
       let mut params = [show_parameter("self", receiver)]
       for ty in ps { params = params.push(show_parameter("", types.show(ty))) }
-      let generics = infer.params_of(types.function([b.receiver], b.signature))
+      let mut generics = infer.params_of(types.function([b.receiver], b.signature))
       let sig = receiver + "." + wanted + ": " + types.show(b.signature)
+      let mut owner = types.constructor(b.receiver)
+      if owner.starts_with("Tensor[") || owner.starts_with("AsyncStream[") {
+        // `types.parse` keeps the arguments of these types as text.
+        owner = owner.split("[")[0]
+        generics = []
+        for n in ["T", "M", "N", "K"] {
+          if sig.contains(n + ",") || sig.contains(n + "]") { generics = generics.push(n) }
+        }
+      }
       let tail = match row.tail { Some(t) => quote(t), None => "null" }
-      items = items.push("{\"module\":\"prelude\",\"name\":" + quote(types.constructor(b.receiver) + "." + wanted) + ",\"kind\":\"method\",\"visibility\":\"public\",\"receiver\":" + quote(receiver) + show_text(sig, "") + ",\"typeParameters\":" + list(generics.iter().map(quote).collect()) + ",\"parameters\":" + list(params) + ",\"returnType\":" + quote(types.show(result)) + ",\"effects\":" + list(row.labels.iter().map(quote).collect()) + ",\"effectRow\":" + tail + "}")
+      items = items.push("{\"module\":\"prelude\",\"name\":" + quote(owner + "." + wanted) + ",\"kind\":\"method\",\"visibility\":\"public\",\"receiver\":" + quote(receiver) + show_text(sig, "") + ",\"typeParameters\":" + list(generics.iter().map(quote).collect()) + ",\"parameters\":" + list(params) + ",\"returnType\":" + quote(types.show(result)) + ",\"effects\":" + list(row.labels.iter().map(quote).collect()) + ",\"effectRow\":" + tail + "}")
     }
   }
   "{\"items\":" + list(items) + ",\"impls\":" + list(impls) + ",\"reexports\":" + list(exports) + "}"

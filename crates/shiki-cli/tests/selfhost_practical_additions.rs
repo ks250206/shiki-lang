@@ -1491,6 +1491,31 @@ fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
+/// `format` writes a non-finite value as `println` does and only pads it
+/// (#1130). backends.rs covers a template held in a variable.
+#[test]
+fn format_writes_non_finite_values() {
+    let cli = Cli::new();
+    cli.agree(
+        "",
+        r#"  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  println(format("[{:.2}] [{:.2}] [{:.2}] [{:.2}]", inf, -inf, nan, 1.5))
+  println(format("[{:>8.2}] [{:<8.2}] [{:^8.2}] [{:*>8.2}] [{:8.2}]", inf, -inf, nan, inf, nan))
+  println(format("[{:08.2}] [{:08.2}] [{:+.2}] [{:+.2}]", inf, -inf, inf, -inf))
+  println(format("[{:e}] [{:.2e}] [{:E}] [{:g}] [{:.3G}] [{:.2f}]", inf, -inf, nan, inf, -inf, nan))
+  println(format("[{:,.2}] [{:>6.0}]", -inf, nan))
+  println((inf.format(".2"), nan.format("8.2"), inf.to_fixed(2)))"#,
+        "[inf] [-inf] [NaN] [1.50]
+[     inf] [-inf    ] [  NaN   ] [*****inf] [     NaN]
+[00000inf] [-0000inf] [+inf] [-inf]
+[inf] [-inf] [NaN] [inf] [-inf] [NaN]
+[-inf] [   NaN]
+(None, None, None)
+",
+    );
+}
+
 /// The rendering of interpolated fields never changes the public `.format()`.
 #[test]
 fn public_format_keeps_its_grammar() {

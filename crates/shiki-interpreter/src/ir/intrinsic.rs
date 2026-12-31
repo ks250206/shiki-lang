@@ -170,6 +170,10 @@ intrinsics! {
     ValueCmp = "value.cmp"(Any, Any) -> Int, alloc;
     ValueKey = "value.key"(Any, Any) -> Int, alloc;
     ValueText = "value.text"(Any) -> String, alloc;
+    // `value.text` of a printed value, given the answer of `Console.route`.
+    // For 2, a capture, it may stop anywhere past 64 KiB: the capture
+    // refuses the text, and a value can share parts and be much larger.
+    ConsoleText = "console.text"(Any, Int) -> String, alloc;
     // Whether a container holding the operand, one level deeper, stays
     // within `VALUE_DEPTH_LIMIT` (`SHK-R005`), for any type: a function
     // or trait object counts no depth.
@@ -299,6 +303,8 @@ intrinsics! {
     DenseExchange = "dense.exchange"(Octets) -> Octets, alloc;
     ExactBinary = "exact.binary"(String,Octets,Octets) -> Octets, alloc;
     AdStopGradient = "ad.stop_gradient"(F64) -> F64;
+    // x * y + z rounded once. Only the native pipeline produces it (ADR 0486).
+    F64MulAdd = "f64.mul_add"(F64, F64, F64) -> F64;
 }
 
 impl Intrinsic {

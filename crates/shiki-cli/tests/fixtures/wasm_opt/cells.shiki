@@ -1,0 +1,181 @@
+// #1141: a loop never carries a cell by its value. Writes after, before and
+// between loops reach every holder, also when the cell is in a record.
+fn direct_run(n: Int, flag: Bool) -> Int effects { State } {
+  let mut c = Cell.new(0)
+  for i in 0..<n { c = Cell.new(c.get() + i) }
+  if flag { c.set(99) }
+  c.get()
+}
+fn direct_pre(n: Int) -> Int effects { State } {
+  let mut c = Cell.new(1)
+  let first = c
+  c.set(7)
+  for i in 0..<n { if i == 90 { c = Cell.new(i) } }
+  c.set(c.get() + 1)
+  first.get() * 100 + c.get()
+}
+fn direct_all() effects { Console, State } {
+  println(direct_run(5, true))
+  println(direct_run(0, true))
+  println(direct_run(5, false))
+  println(direct_pre(3))
+  println(direct_pre(0))
+  println(direct_pre(95))
+}
+struct Holder { c: Cell[Int], k: Int }
+fn holder_show(h: Holder) -> Int effects { State } { h.c.set(h.c.get() + 1);
+  h.c.get() + h.k
+}
+fn holder_run(n: Int, flag: Bool) -> Int effects { State } {
+  let mut h = Holder { c: Cell.new(1), k: 0 }
+  for i in 0..<n { h = Holder { c: h.c, k: h.k + 1 } }
+  if flag { h.c.set(77) }
+  h.c.get() + h.k
+}
+fn holder_fresh(n: Int, flag: Bool) -> Int effects { State } {
+  let mut h = Holder { c: Cell.new(1), k: 0 }
+  for i in 0..<n { h = Holder { c: Cell.new(h.c.get() + i), k: h.k + 1 } }
+  if flag { h.c.set(77) }
+  h.c.get() + h.k
+}
+fn holder_escape(n: Int, flag: Bool) -> Holder effects { Console, State } {
+  let c = Cell.new(5)
+  let mut h = Holder { c, k: 0 }
+  c.set(6)
+  for i in 0..<n { h = Holder { c: h.c, k: h.k + i } }
+  if flag { h.c.set(40);
+    println(holder_show(h))
+  }
+  println(holder_show(h))
+  println(c.get())
+  h
+}
+fn holder_all() effects { Console, State } {
+  println(holder_run(2, true))
+  println(holder_run(0, true))
+  println(holder_run(2, false))
+  println(holder_fresh(3, true))
+  println(holder_fresh(3, false))
+  let h = holder_escape(4, true)
+  h.c.set(h.c.get() * 2)
+  println(holder_show(h))
+  println(holder_show(holder_escape(0, false)))
+}
+fn holder2_grow(n: Int) -> Holder effects { State } {
+  let mut h = Holder { c: Cell.new(10), k: 0 }
+  for i in 0..<n { h = Holder { c: Cell.new(10 + i), k: h.k + 1 } }
+  h
+}
+fn holder2_set(n: Int, flag: Bool) -> Int effects { State } {
+  let mut h = Holder { c: Cell.new(10), k: 0 }
+  for i in 0..<n { h = Holder { c: Cell.new(10 + i), k: h.k + 1 } }
+  if flag { h.c.set(77) }
+  h.c.get() + h.k
+}
+fn holder2_before(n: Int) -> Int effects { State } {
+  let mut h = Holder { c: Cell.new(10), k: 0 }
+  h.c.set(30)
+  for i in 0..<n { if i > 50 { h = Holder { c: Cell.new(i), k: h.k + 1 } } }
+  h.c.get() + h.k
+}
+fn holder2_kept(n: Int, flag: Bool) -> Holder effects { State } {
+  let mut h = Holder { c: Cell.new(10), k: 0 }
+  let first = h
+  for i in 0..<n { h = Holder { c: Cell.new(10 + i), k: h.k + 1 } }
+  if flag { h.c.set(77) }
+  first.c.set(h.c.get() + 1)
+  h
+}
+fn holder2_twice(n: Int) -> Int effects { State } {
+  let mut c = Cell.new(1)
+  for i in 0..<n { c = Cell.new(i) }
+  c.set(50)
+  let kept = c
+  for i in 0..<n { if i > 2 { c = Cell.new(i) } }
+  kept.set(kept.get() + 1)
+  kept.get() * 100 + c.get()
+}
+fn holder2_all() effects { Console, State } {
+  println(holder2_set(2, true));
+  println(holder2_set(0, true));
+  println(holder2_set(2, false))
+  println(holder2_before(3));
+  println(holder2_before(0));
+  println(holder2_before(60))
+  let a = holder2_kept(2, true);
+  let b = holder2_kept(0, true);
+  let g = holder2_grow(3)
+  a.c.set(a.c.get() + 1);
+  g.c.set(g.c.get() * 2)
+  println(a.c.get());
+  println(b.c.get());
+  println(g.c.get() + g.k)
+  println(holder2_twice(2));
+  println(holder2_twice(5))
+}
+struct Pair { a: Int, b: Int }
+fn other_text(flag: Bool) -> String effects { State } {
+  let c = Cell.new("a")
+  let x = c.get()
+  if flag { c.set(x + "b") }
+  let y = c.get()
+  c.set(y + "c")
+  x + "/" + y + "/" + c.get()
+}
+fn other_number(flag: Bool) -> Int effects { State } {
+  let c = Cell.new(5)
+  let x = c.get()
+  if flag { c.set(6) }
+  let y = c.get()
+  c.set(8)
+  x * 100 + y * 10 + c.get()
+}
+fn other_pairs(n: Int, flag: Bool) -> Int effects { State } {
+  let mut c = Cell.new(Pair { a: 1, b: 2 })
+  for i in 0..<n { c = Cell.new(Pair { a: c.get().a + i, b: c.get().b }) }
+  let old = c.get()
+  if flag { c.set(Pair { a: 50, b: 60 }) }
+  old.a * 10000 + c.get().a * 100 + c.get().b
+}
+fn other_two(n: Int) -> Int effects { State } {
+  let mut t = (Cell.new(1), Cell.new(2))
+  for i in 0..<n { t = (t.1, t.0) }
+  t.0.set(9)
+  t.0.get() * 10 + t.1.get()
+}
+fn other_opt(n: Int, flag: Bool) -> Int effects { State } {
+  let mut o = Some(Cell.new(3))
+  for i in 0..<n { o = match o { Some(c) => Some(Cell.new(c.get() + i)), None => None } }
+  if flag { match o { Some(c) => c.set(20), None => {} } }
+  match o { Some(c) => c.get(), None => -1 }
+}
+fn other_all() effects { Console, State } {
+  println(other_text(true));
+  println(other_text(false))
+  println(other_number(true));
+  println(other_number(false))
+  println(other_pairs(3, true));
+  println(other_pairs(3, false))
+  println(other_two(3));
+  println(other_two(4))
+  println(other_opt(3, true));
+  println(other_opt(3, false))
+}
+affine struct Token { id: Int, uses: Int }
+fn affine_spend(t: Token) -> Int { t.id * 100 + t.uses }
+fn affine_run(n: Int, flag: Bool) -> Int {
+  let mut t = Token { id: 1, uses: 0 }
+  for i in 0..<n { t = Token { id: t.id, uses: t.uses + 1 } }
+  if flag { affine_spend(t) } else { affine_spend(t) + 1 }
+}
+fn affine_all() effects { Console } {
+  println(affine_run(3, true));
+  println(affine_run(0, false))
+}
+fn main() effects { Console, State } {
+  direct_all()
+  holder_all()
+  holder2_all()
+  other_all()
+  affine_all()
+}

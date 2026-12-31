@@ -14,6 +14,15 @@ pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args), span)
 }
 
+/// Raw DEFLATE data for `input`, as small as possible (ADR 0483).
+pub fn deflate(input: &[u8]) -> Vec<u8> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(input)
+        .and_then(|()| encoder.finish())
+        .expect("write to memory")
+}
+
 fn bounded_read(mut reader: impl Read, hint: usize, limit: usize) -> Data<Vec<u8>> {
     let mut out = Vec::with_capacity(hint.min(limit));
     reader

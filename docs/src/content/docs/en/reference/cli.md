@@ -14,6 +14,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki build app.shiki --target wasip2` | Emit a WASI 0.2 command or HTTP handler |
 | `shiki run app.shiki --target wasip2 --timeout-ms 5000` | Run a command with Wasmtime 51+ and a five-second timeout (`--timeout-ms N` with `N >= 1` on `shiki run` is only supported with `--target wasip2`) |
 | `shiki build model.shiki --target gpu` | Link a standalone executable with the packaged GPU provider |
+| `shiki build app.shiki --target js --minify -o app.mjs` | Generate an ES module without comments and unneeded whitespace. Also works with `--bindings typescript` |
 | `shiki build model.shiki --target js --webgpu` | Generate a WebGPU program for JS or use `--target wasm-gc --webgpu` for WasmGC |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
 | `shiki wasm-gc-bundle app.wasm -o bundle` | Package the emitted command in a new directory with `main.wasm`, portable `host.mjs`, `fetch.mjs` and `manifest.json`. Review required permissions and JSPI support before deployment. See the [browser and Worker template](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc). |
@@ -78,7 +79,7 @@ The distributed CLI checks the sources through Stage 2 without running `main` or
 
 The default text includes the declaration, its location and documentation. `--impls` lists checked implementation declarations for a type or trait in the analyzed graph. A private item is inaccessible. A `pub(pkg)` item is visible within the current package. When several declarations match, retry with a qualified name from the diagnostic.
 
-If a short name also matches an inaccessible package declaration, lookup fails and lists only visible candidates. Private standard-library helpers are excluded from short-name searches. For a type alias, `--impls` follows the resolved target. Byte types and their implementations appear under `std.bytes`.
+If a short name also matches an inaccessible package declaration, lookup fails and lists only visible candidates. Private standard-library helpers are excluded from short-name searches. For a type alias, `--impls` follows the resolved target. Byte types and their implementations appear under `std.bytes`, also when the package does not import it. Built-in types such as `Complex`, `Soa`, `Tensor`, `Channel` and `AsyncStream`, and members such as `Complex.real`, appear under `prelude`. A declaration in your sources takes precedence over a built-in one when you search by a single name.
 
 When `Cat.name` matches both an inherent method and a trait method, `main.Cat.name` selects the inherent method. Use `shiki show '<main.Cat as Named>.name'` for the trait method. The names in `qualifiedName` and `error.candidates` preserve type arguments on both the target and the trait, as in `<main.Box[Int] as Tag>.tag` and `<main.X as From[Int]>.from`. Quote the whole name so the shell passes it as one argument.
 
@@ -124,6 +125,27 @@ comment, the following paragraph and the first Shiki code block together.
 Cargo embeds these excerpts at build time. Run
 `cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
 to check the text and execute the examples in both languages.
+
+### Fields of `shiki doc --format json`
+
+The top level has `schemaVersion` (`2`) and the arrays `functions`, `types`,
+`constants`, `reexports` and `theorems`. Every element except a theorem has
+these three fields:
+
+| Field | Example | Meaning |
+| --- | --- | --- |
+| `name` | `"el"`, `"Point.area"` | Name inside the module. Methods and variants have the name of their type |
+| `module` | `"lib"`, `"shapes.core"` | Module that declares the item, or re-exports it in `reexports` |
+| `qualifiedName` | `"lib.el"` | `module` and `name` joined with `.` |
+
+They do not depend on how many modules the package has, or on whether you
+pass a file, a directory or `--workspace`. For a file outside a package,
+`module` is the file name without `.shiki`. For a standard module such as
+`std.web` it is that name.
+
+`schemaVersion` 1 (up to v0.14.2) had neither `module` nor `qualifiedName`, and
+`name` became `lib.el` when a package had two or more modules. Read
+`qualifiedName` where you need that form. Markdown headings are unchanged.
 
 ## Function benchmarks and Stage 1 tools
 
@@ -507,6 +529,7 @@ Run `shiki explain CODE` (or `shiki explain CODE --format json`) for targeted fi
 | `SHK-B006` | Internal compiler error: the Core verifier rejected generated code. The message names the function, value and rule. Never handed to another pipeline, also under `--pipeline auto` |
 | `SHK-B007` | Warning: a native or WASI Preview 1 (`--target wasm`, including omitted `--target`) build with the deprecated `--pipeline legacy` (or `SHIKI_PIPELINE=legacy`), which bundles the interpreter and source. See [Build](../../guide/build/#bundling-the-interpreter-is-deprecated) |
 | `SHK-B008` | `--explain` note: whether the runtime check of a `newtype` or `invariant` was removed, and why. See [Checks the compiler removes](../../guide/data/#checks-the-compiler-removes) |
+| `SHK-B009` | Warning: `--target js` left a generic `pub fn` out of the exports, because JavaScript cannot choose its type arguments. Add a concrete `pub fn` wrapper to export it. Without any concrete export or `main`, the build fails with `SHK-B001` instead |
 | `SHK-W001`–`SHK-W013` | `shiki lint` warnings: unused parameter (`SHK-W001`), formatting diff (`SHK-W002`), unused local (`SHK-W003`), unnecessary `let mut` (`SHK-W004`), unused import (`SHK-W005`), unused private function (`SHK-W006`), unreachable code (`SHK-W007`), invalid `// shiki-allow` (`SHK-W008`), shadowed integer match arm (`SHK-W009`), adjacent-only `group_by_key` hint (`SHK-W010`), Stage 2 discarded `Result` (`SHK-W011` / `unused_result`), a `Task.sleep` whose result is discarded, by `let _ =` or as a statement (`SHK-W012` / `discarded_sleep`; see [wait limits](../../guide/concurrency/#wait-limits-and-deadlocks)), and a nested prefix `await` that postfix `.await` writes without parentheses (`SHK-W013` / `nested_await`) |
 | `SHK-D001` / `SHK-D002` | `shiki debug` reached the default limit of 10,000 steps (`SHK-D001`) or `--break LINE` lies outside the entry file (`SHK-D002`) |
 | `SHK-X000` | Expression, statement or assignment target that the self-hosted (Stage 2) checker does not support, or an unexpected syntax node inside it. Rewrite the code at the reported position; if it is valid Shiki, report the whole message with the program |

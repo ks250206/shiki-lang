@@ -244,6 +244,95 @@ pub(crate) fn intrinsic(p: &ir::Program<ir::core::Function>, f: &ir::core::Funct
         )
 }
 
+/// Records of the program that always use packed `TYPED` or `ROWS` storage
+/// (#1148), so field `k` is at `8 * k` without a look at the descriptor.
+///
+/// The runtime also builds records, and it gives every field a whole Slot: an
+/// active derivative tape does so for all of them, and host operations and
+/// kernels for their results. So this needs the whole closed program without
+/// differentiation. A record type qualifies if the program declares it with
+/// one to eight fields of plain scalars, which have one representation each,
+/// and if no such result can contain it. A kernel that also takes the type as
+/// an argument only moves the records of the program.
+fn packed_records(p: &ir::Program<ir::core::Function>) -> std::collections::BTreeSet<ir::AdtId> {
+    use std::collections::BTreeSet;
+    fn reach(p: &ir::Program<ir::core::Function>, t: &IrTy, seen: &mut BTreeSet<ir::AdtId>) {
+        match t {
+            IrTy::Array(t) | IrTy::Slice(t) => reach(p, t, seen),
+            IrTy::Function(ts, result, _) => {
+                ts.iter().chain([&**result]).for_each(|t| reach(p, t, seen));
+            }
+            IrTy::Adt(id, ts) => {
+                ts.iter().for_each(|t| reach(p, t, seen));
+                if seen.insert(*id) {
+                    match &p.adts[id.0].shape {
+                        ir::Shape::Record(fs) => fs.iter().for_each(|f| reach(p, &f.ty, seen)),
+                        ir::Shape::Enum(vs) => vs
+                            .iter()
+                            .flat_map(|v| &v.1)
+                            .for_each(|f| reach(p, &f.ty, seen)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut packed: BTreeSet<_> = p
+        .adts
+        .iter()
+        .enumerate()
+        .filter(|(_, adt)| {
+            let name = adt.item.name.as_str();
+            !adt.has_reserved_name()
+                && name != shiki_syntax::TUPLE
+                && !name.starts_with("std.")
+                && !name.starts_with("std::")
+                && adt.params.is_empty()
+                && !adt.affine
+                && matches!(&adt.shape, ir::Shape::Record(fs) if (1..=8).contains(&fs.len())
+                    && fs.iter().all(|f| matches!(f.ty,
+                        IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::F64 | IrTy::F32)))
+        })
+        .map(|(n, _)| ir::AdtId(n))
+        .collect();
+    for i in p
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+    {
+        if packed.is_empty() {
+            break;
+        }
+        let mut given = BTreeSet::new();
+        match &i.op {
+            Op::Perform(..) | Op::Intrinsic(..) => {}
+            Op::Call {
+                target: Callee::Direct(g),
+                ..
+            } => {
+                let g = &p.functions[g.0];
+                let name = &g.signature.item.name;
+                if !g.blocks.is_empty()
+                    && !name.starts_with('<')
+                    && !name.starts_with("std::")
+                    && !(name.starts_with("std.") && intrinsic(p, g))
+                {
+                    continue;
+                }
+                for param in &g.signature.params {
+                    reach(p, &param.ty, &mut given);
+                }
+            }
+            _ => continue,
+        }
+        let mut made = BTreeSet::new();
+        reach(p, &i.result.ty, &mut made);
+        packed.retain(|id| !made.contains(id) || given.contains(id));
+    }
+    packed
+}
+
 /// Validate the full shape before using this operation to generate a C
 /// prototype. The IR verifier already checks each Perform against it.
 pub fn c_import<'a>(
@@ -1145,9 +1234,14 @@ struct Runtime {
     /// For the audit only: why the others need a Slot frame.
     exclusions: Vec<Option<Exclusion>>,
     instrument: bool,
+    /// A root of this module may publish a depth limit (`shiki_rt_enter`). The
+    /// JIT never does, and there every entry is also an observation point.
+    limits: bool,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
     shapes: BTreeMap<Vec<u8>, i64>,
+    /// See [`packed_records`].
+    packed: std::collections::BTreeSet<ir::AdtId>,
     slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
     /// Offset of the variant names of `Option` in `slot_pool`.
     option_names: Option<i64>,
@@ -1198,6 +1292,7 @@ pub fn generate_with_config<M: Module>(
         } else {
             emit::slots::LoopMode::SlotBaseline
         },
+        false,
     )
 }
 
@@ -1208,6 +1303,7 @@ fn generate_internal<M: Module>(
     policy: Policy,
     bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
+    limits: bool,
 ) -> Result<Generated, Error> {
     let parallel = parallel_execution(
         m.get_name("shiki_rt_parallel").is_some(),
@@ -1271,6 +1367,11 @@ fn generate_internal<M: Module>(
     } else {
         PointerWidth::Bits32
     };
+    let packed = if scope.adapters.is_empty() {
+        packed_records(program.program())
+    } else {
+        Default::default()
+    };
     let mut rt = Runtime {
         worker_flag: if parallel {
             Some(m.declare_data("shiki_rt_workers_started", Linkage::Import, true, false)?)
@@ -1296,8 +1397,10 @@ fn generate_internal<M: Module>(
         direct: vec![],
         exclusions: vec![],
         share_results: policy.composite_calls,
+        limits,
         instrument: !bootstrap && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1"),
         shapes: BTreeMap::new(),
+        packed,
         slot_pool: None,
         option_names: None,
         function_table: None,
@@ -1350,6 +1453,10 @@ fn generate_internal<M: Module>(
             direct_result_limit(&m.isa().triple().to_string()),
             &plan.functions,
             policy.composite_calls,
+            matches!(
+                loop_mode,
+                emit::slots::LoopMode::SlotBaseline | emit::slots::LoopMode::DotF64x2
+            ),
             |n| rt.adapters.contains_key(&n),
         ) {
             rt.exclusions.push(call.as_ref().err().cloned());
@@ -1845,7 +1952,8 @@ fn emit_verified_object(
             m.declare_function(name, Linkage::Import, &sig)?;
         }
     }
-    let generated = generate_internal(&mut m, verified, config, policy, bootstrap, loop_mode)?;
+    let generated =
+        generate_internal(&mut m, verified, config, policy, bootstrap, loop_mode, true)?;
     if let Some(text) = clif {
         text.push_str(&generated.clif);
     }

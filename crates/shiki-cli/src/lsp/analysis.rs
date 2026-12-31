@@ -158,7 +158,10 @@ impl Server {
                         }
                         _ => match bundled(&module) {
                             Some(text) => (text, true),
-                            None => continue,
+                            None => {
+                                pending.extend(crate::hints::enclosing(&name).map(|m| (from, m)));
+                                continue;
+                            }
                         },
                     }
                 };

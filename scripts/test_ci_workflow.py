@@ -813,10 +813,15 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
     def test_windows_host_net_uses_windows_stage1_and_candidate_archives(self):
         job = self.jobs["windows-host-net"]
         self.assertEqual(job["runs-on"], "windows-2025")
-        self.assertEqual(set(job["needs"]), {"scope", "candidate-prepare-windows", "wasi-artifacts"})
-        self.assertEqual(job["if"], self.jobs["platform-native"]["if"])
-        self.assertIn("windows-host-net", self.jobs["ci-required"]["needs"])
-        self.assertEqual(ci_gate.REQUIRED_JOBS["windows-host-net"], "platform_native")
+        self.assertEqual(
+            set(job["needs"]), {"scope", "windows-stage1", "candidate-prepare-windows", "wasi-artifacts"})
+        builder = self.jobs["windows-stage1"]
+        self.assertEqual(builder["runs-on"], "windows-2025")
+        self.assertEqual(builder["needs"], "scope")
+        for name in ("windows-stage1", "windows-host-net"):
+            self.assertEqual(self.jobs[name]["if"], self.jobs["platform-native"]["if"])
+            self.assertIn(name, self.jobs["ci-required"]["needs"])
+            self.assertEqual(ci_gate.REQUIRED_JOBS[name], "platform_native")
         self.assertTrue(job["env"]["SHIKI_TEST_STAGE1"].endswith("/windows-stage1.exe"))
         downloads = {
             step["with"]["name"]: step["with"]["path"]
@@ -825,17 +830,29 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         }
         self.assertEqual(downloads["shiki-prepared-x86_64-pc-windows-msvc"], "target/release")
         self.assertEqual(downloads["shiki-wasi-artifacts"], "target/wasm32-wasip1/release")
-        builders = [s for s in job["steps"] if "--bin stage1" in s.get("run", "")]
-        self.assertEqual(len(builders), 1)
-        self.assertEqual(builders[0]["env"]["SHIKI_PROVIDERS_DIR"], "${{ github.workspace }}/target")
+        self.assertEqual(downloads["shiki-windows-stage1"], "target")
+        # Both jobs name the same file, built once from this commit.
+        stage1 = job["env"]["SHIKI_TEST_STAGE1"]
+        builds = [(name, s) for name in ("windows-stage1", "windows-host-net") for s in self.jobs[name]["steps"]
+                  if "--bin stage1" in s.get("run", "")]
+        self.assertEqual([name for name, _ in builds], ["windows-stage1"])
+        self.assertIn(f'--features stage1-builder --bin stage1 -- "{stage1}"', builds[0][1]["run"])
+        upload = next(s["with"] for s in builder["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["name"], "shiki-windows-stage1")
+        self.assertEqual("${{ github.workspace }}/" + upload["path"], stage1)
+        self.assertEqual(upload["if-no-files-found"], "error")
+        # A build with SHIKI_PROVIDERS_DIR would embed archives that this job does not have. Without it the
+        # compiler reads target/release, where windows-host-net puts those of candidate-windows.
+        self.assertNotIn("SHIKI_PROVIDERS_DIR", str(builder))
         probes = [s for s in job["steps"] if "windows_directory_handles" in s.get("run", "")]
         self.assertEqual(len(probes), 1)
         self.assertIn("-p shiki-rt --test abi_boundaries", probes[0]["run"])
         self.assertIn("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", probes[0]["run"])
         self.assertIn("if ($output -cnotcontains 'symlink conversion passed') { throw", probes[0]["run"])
         self.assertEqual(probes[0]["env"]["SHIKI_REQUIRE_SYMLINKS"], "1")
-        self.assertLess(job["steps"].index(probes[0]), job["steps"].index(builders[0]))
-        self.assertIn('--features stage1-builder --bin stage1 -- "$env:SHIKI_TEST_STAGE1"', builders[0]["run"])
+        suites = [s for s in job["steps"] if "--test windows_native_hosts" in s.get("run", "")]
+        self.assertEqual(len(suites), 1)
+        self.assertLess(job["steps"].index(probes[0]), job["steps"].index(suites[0]))
         runs = "\n".join(step.get("run", "") for step in job["steps"])
         for suite in ("windows_native_hosts", "selfhost_net"):
             self.assertIn(f"--test {suite}", runs)
@@ -848,11 +865,66 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertEqual(len(matches), 1)
         step = matches[0]
         self.assertEqual(step["shell"], "bash")
-        self.assertNotIn("if", step)
+        self.assertEqual(self._platform_native_entries(step), ["macos-15 all", "windows-2025 1/2"])
         self.assertNotIn("continue-on-error", step)
         self.assertIn("set -o pipefail", step["run"])
         self.assertIn(command + " | tee fs-refusal.log", step["run"])
         self.assertIn("grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' fs-refusal.log", step["run"])
+
+    def _platform_native_entries(self, step):
+        """The matrix entries that run a step. Only one form of condition is known, so no other can hide a step."""
+        entries = self.jobs["platform-native"]["strategy"]["matrix"]["include"]
+        condition = step.get("if")
+        excluded = None
+        if condition is not None:
+            match = re.fullmatch(r"matrix\.shard != '([12]/2)'", condition)
+            self.assertIsNotNone(match, f"unknown condition: {condition}")
+            excluded = match[1]
+        return [f"{e['os']} {e['shard']}" for e in entries if e["shard"] != excluded]
+
+    def test_platform_native_shards_run_every_check_once_per_system(self):
+        """ADR 0461. macOS runs all steps, and each check runs in exactly one Windows shard."""
+        job = self.jobs["platform-native"]
+        self.assertEqual(
+            [(e["os"], e["cache-key"], e["shard"]) for e in job["strategy"]["matrix"]["include"]],
+            [("macos-15", "mac-dev", "all"), ("windows-2025", "win-dev", "1/2"), ("windows-2025", "win-dev", "2/2")],
+        )
+        self.assertEqual(set(job["strategy"]["matrix"]), {"include"})
+        where = {}
+        for step in job["steps"]:
+            entries = self._platform_native_entries(step)
+            self.assertIn("macos-15 all", entries)
+            self.assertNotIn("continue-on-error", step)
+            if "run" in step:
+                self.assertEqual(len(entries), 2, step["run"])
+                self.assertNotIn(step["run"], where)
+                where[step["run"]] = entries[1]
+        runs = "\n".join(where)
+        self.assertEqual(len(where), 7)
+        # Every target of each command, so that none is lost when a step moves.
+        for package, suites in (
+            ("shiki-cli", "javascript"),
+            ("shiki-interpreter -p shiki-cli", "wasmgc"),
+            ("shiki-interpreter", "native_clif native_jit native_tail_jump native_inline native_array_loops "
+                                  "native_pass_interactions native_slots native_direct_calls native_value_ops "
+                                  "native_slot_reuse native_reuse native_reuse_slots"),
+            ("shiki-cli", "jit native_object native_value_ops selfhost_link"),
+            ("shiki-cli", "portable_simd parallel_array"),
+        ):
+            targets = " ".join(f"--test {name}" for name in suites.split())
+            self.assertRegex(runs, rf"cargo test --locked -p {package} {targets}(\s|$)")
+        self.assertIn("cargo check --locked --features gpu", where)
+        self.assertIn("python -B scripts/test_installers.py", where)
+        # The writer of `win-dev` runs the commands whose dependencies no other job of that key builds.
+        for command, shard in where.items():
+            if "--features gpu" in command or "-p shiki-interpreter --test native_clif" in command:
+                self.assertEqual(shard, "windows-2025 2/2", command)
+        # These suites need Wasmtime and the reactors, so they share a shard with both.
+        needs = [s for s in job["steps"] if s.get("uses", "") == "./.github/actions/install-wasmtime"
+                 or s.get("uses", "").startswith("actions/download-artifact@")
+                 or "--test portable_simd" in s.get("run", "")]
+        self.assertEqual(len(needs), 3)
+        self.assertEqual(len({s["if"] for s in needs}), 1)
 
     def test_wasi_artifacts_exports_full_and_domain_reactors(self):
         import candidate
@@ -944,19 +1016,25 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
                 shared_key = with_cfg.get("shared-key")
                 self.assertTrue(shared_key, f"{job_name} rust-cache missing shared-key")
 
+                save_if = with_cfg.get("save-if")
+                readers = set()
                 if shared_key == "${{ matrix.cache-key }}":
-                    entries = [
-                        item["cache-key"]
-                        for item in job["strategy"]["matrix"]["include"]
-                    ]
+                    include = job["strategy"]["matrix"]["include"]
+                    entries = [item["cache-key"] for item in include]
+                    self.assertEqual(
+                        save_if, "${{ github.ref == 'refs/heads/main' && matrix.shard != '1/2' }}", job_name)
+                    # Shard 2/2 alone builds every dependency of `win-dev` (ADR 0461).
+                    readers = {i for i, item in enumerate(include) if item["shard"] == "1/2"}
+                    self.assertEqual(len(readers), 1)
                 else:
                     entries = [shared_key]
 
-                save_if = with_cfg.get("save-if")
                 self.assertIsNotNone(save_if, f"{job_name} rust-cache must set explicit save-if")
 
-                for key in entries:
+                for i, key in enumerate(entries):
                     keys_seen.add(key)
+                    if i in readers:
+                        continue
                     if save_if is False or str(save_if).lower() == "false":
                         continue
                     self.assertIn("refs/heads/main", str(save_if), f"{job_name} writer must gate on main")
@@ -1128,6 +1206,13 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
 
         wasi_runs = "\n".join(s.get("run", "") for s in self.jobs["selfhost-wasi"]["steps"])
         self.assertIn("scripts/bench_wasm.py --check", wasi_runs)
+        shards = self.jobs["selfhost-wasi"]["strategy"]["matrix"]["shard"]
+        self.assertEqual(shards, [f"{i}/{len(shards)}" for i in range(1, len(shards) + 1)])
+        # A hash partition is complete only when both runs use the shards of the matrix. One shard checks the
+        # budgets, so a condition that names no shard would drop the check without a failure.
+        self.assertEqual(wasi_runs.count("--partition hash:${{ matrix.shard }}"), 2)
+        pinned = [s["if"] for s in self.jobs["selfhost-wasi"]["steps"] if "if" in s]
+        self.assertEqual(pinned, [f"matrix.shard == '{shards[0]}'", f"always() && matrix.shard == '{shards[0]}'"])
         # The shipped CLI embeds Stage 2, so its default JavaScript route needs the Node.js tests too.
         embedded_js = [
             s["run"] for s in self.jobs["selfhost-wasi"]["steps"] if "binary(javascript)" in s.get("run", "")

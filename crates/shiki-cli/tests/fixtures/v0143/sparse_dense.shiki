@@ -1,0 +1,15 @@
+// Issue #1161. Dense and sparse matrices convert both ways.
+import std.linalg as la
+import std.sparse
+
+fn check() -> Result[Unit, String] {
+  let s = sparse.from_dense(2, 3, [0.0, 1.0, -3.0, 2.0, 0.0, 0.0])?
+  assert (s.offsets, s.columns) == ([0, 2, 3], [1, 2, 0]) && s.values[2] == 2.0 && s.to_dense()?[3] == 2.0
+  let back = la.from_flat(s.row_count(), s.col_count(), s.to_dense()?)?
+  assert back[(0, 1)] == 1.0 && back[(0, 2)] == -3.0 && back[(1, 2)] == 0.0
+  assert sparse.from_dense(1, 1, [F64.NAN]).is_err() && sparse.from_dense(2, 2, [1.0]).is_err() && sparse.from_dense(0, 0, []).is_err()
+  assert sparse.csr(2000, 2000, Array.filled(2001, 0), [], [])?.to_dense().is_err()
+  Ok(())
+}
+
+fn main() effects { Console } { println(check()) }

@@ -558,6 +558,24 @@ fn main() effects { Console } {
     assert_eq!(notes[0]["code"], "SHK-B004");
     assert_eq!(notes[1]["code"], "SHK-B005");
     assert_eq!(notes[1]["copy"]["reason"], "used-later");
+
+    // ADR 0486. Only the native plan sees an element which is used again, and
+    // that a scalar field of the record does not keep the array.
+    fs::write(&src, "struct Ring { cap: Int, items: Array[Int] }\nfn slow(r: Ring) -> Int { r.cap * 2 }\nfn add(s: Ring, v: Int) -> Ring {\n  let mut q = s.items\n  q = q.push(v)\n  Ring { cap: slow(s), items: q }\n}\nfn main() effects { Console } {\n  let rs = [add(Ring { cap: 1, items: [1] }, 2)]\n  let mut q = rs[0].items\n  q = q.push(3)\n  println(q.len() + rs[0].items.len())\n}").unwrap();
+    let copied = success(build(&explain, "auto", true));
+    event("auto", "core");
+    let notes: Vec<Value> = String::from_utf8(copied.stderr)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .filter(|n: &Value| n["code"] == "SHK-B005")
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["copy"]["reason"], "shared");
+    assert_eq!(notes[0]["copy"]["variable"], "q");
+    assert_eq!(notes[0]["copy"]["related"]["line"], 12);
+    let message = notes[0]["message"].as_str().unwrap();
+    assert!(message.contains("'rs' (line 10)"), "{message}");
 }
 
 fn check_native_routes_host_and_langarena(parent: &Path, stage: Option<&Path>) {
@@ -2373,6 +2391,118 @@ fn unified_cli() {
             same(&["prove", "main.shiki", "--format", "json"], code);
         }
     }
+}
+
+/// ADR 0486. The native plan names files as the object does, without their
+/// directory, so its notes must not depend on where the build starts. The
+/// updates in the three files of `main` start at the same byte.
+#[test]
+fn copy_notes_do_not_depend_on_the_directory() {
+    // `add` runs in place: the plan takes `items` out of `s`. `twice` copies.
+    let ring = "struct Ring { cap: Int, items: Array[Int] }\nfn slow(r: Ring) -> Int { r.cap * 2 }\npub fn add(s: Ring, v: Int) -> Int {\n  let mut q = s.items\n  q = q.push(v)\n  let r = Ring { cap: slow(s), items: q }\n  r.items.len()\n}\npub fn twice(rs: Array[Ring], v: Int) -> Int {\n  let mut q = rs[0].items\n  q = q.push(v)\n  q.len() + rs[0].items.len()\n}\npub fn all() -> Int { add(Ring { cap: 1, items: [1] }, 2) + twice([Ring { cap: 1, items: [1] }], 3) }\n";
+    let snap = "struct Node { tag: Int, items: Array[Int] }\nfn main() effects { Console } {\n  let mut rs = [Node { tag: 1, items: [1] }]\n  let snap = rs\n  rs[0].items .= push(42)\n  println(rs[0].items.len())\n  println(snap[0].items.len())\n  println(grow(rs, 0))\n}\nfn grow(xs: Array[Node], i: Int) -> Int { let mut rs = xs; let snap = rs\n  rs[i].items .= push(42)\n  rs[i].items.len() + snap[i].items.len()\n}\n";
+    with_native_routes_stage(|parent, stage| {
+        let dir = parent.join("explain");
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("pin3.shiki"),
+            format!("{ring}fn main() effects {{ Console }} {{ println(all()) }}\n"),
+        )
+        .unwrap();
+        fs::write(src.join("snap.shiki"), snap).unwrap();
+        fs::write(
+            src.join("z.shiki"),
+            format!("import a\n// 45678\n{ring}pub fn both() -> Int {{ all() + a.all() }}\n"),
+        )
+        .unwrap();
+        fs::write(src.join("a.shiki"), format!("// 45678\n// 45678\n{ring}")).unwrap();
+        fs::write(src.join("main.shiki"), format!("import z\nimport a\n{ring}fn main() effects {{ Console }} {{ println(all() + z.both() + a.all()) }}\n")).unwrap();
+        for (name, wanted) in [
+            ("pin3", vec![("pin3.shiki", 11, "rs", 12)]),
+            (
+                "main",
+                vec![
+                    ("a.shiki", 13, "rs", 14),
+                    ("main.shiki", 13, "rs", 14),
+                    ("z.shiki", 13, "rs", 14),
+                ],
+            ),
+            // The build of the new element on line 5 is not the reason.
+            (
+                "snap",
+                vec![
+                    ("snap.shiki", 5, "rs[0]", 7),
+                    ("snap.shiki", 11, "rs[i]", 12),
+                ],
+            ),
+        ] {
+            let absolute = src.join(format!("{name}.shiki"));
+            for (from, input) in [
+                (&src, format!("{name}.shiki")),
+                (&dir, format!("src/{name}.shiki")),
+                (&parent.to_path_buf(), format!("explain/src/{name}.shiki")),
+                (&dir, absolute.to_str().unwrap().to_owned()),
+            ] {
+                let mut c = Command::new(RUST);
+                c.current_dir(from)
+                    .env_remove("SHIKI_STAGE2_BIN")
+                    .env_remove("SHIKI_FRONTEND")
+                    .env_remove("SHIKI_PIPELINE")
+                    .env("SHIKI_CACHE_DIR", dir.join("cache"))
+                    .args([
+                        "build",
+                        &input,
+                        "--target=native",
+                        "--explain",
+                        "--format=json",
+                        "-o",
+                    ])
+                    .arg(dir.join("app.exe"));
+                if let Some(stage) = stage {
+                    c.env("SHIKI_STAGE2_BIN", stage);
+                }
+                let out = success(c.output().unwrap());
+                let prefix = input.strip_suffix(&format!("{name}.shiki")).unwrap();
+                let mut found: Vec<_> = String::from_utf8(out.stderr)
+                    .unwrap()
+                    .lines()
+                    .map(|s| serde_json::from_str::<Value>(s).unwrap())
+                    .filter(|n| n["code"] == "SHK-B005")
+                    .map(|n| {
+                        let file = n["span"]["file"].as_str().unwrap();
+                        assert_eq!(n["copy"]["related"]["file"], file, "{n}");
+                        let base = file
+                            .strip_prefix(prefix)
+                            .unwrap_or_else(|| panic!("{input}: {n}"));
+                        let text = fs::read_to_string(src.join(base)).unwrap();
+                        let start = n["span"]["startByte"].as_u64().unwrap() as usize;
+                        let line = text[..start].matches('\n').count() + 1;
+                        let next = n["copy"]["related"]["line"].as_u64().unwrap();
+                        (
+                            base.to_owned(),
+                            line,
+                            n["message"].as_str().unwrap().to_owned(),
+                            next,
+                        )
+                    })
+                    .collect();
+                found.sort();
+                assert_eq!(found.len(), wanted.len(), "{input}: {found:?}");
+                for ((file, line, message, next), want) in found.iter().zip(&wanted) {
+                    assert_eq!(
+                        (file.as_str(), *line, *next),
+                        (want.0, want.1, want.3),
+                        "{input}: {message}"
+                    );
+                    assert!(
+                        message.contains(&format!("'{}'", want.2)),
+                        "{input}: {message}"
+                    );
+                }
+            }
+        }
+    });
 }
 
 #[cfg(unix)]

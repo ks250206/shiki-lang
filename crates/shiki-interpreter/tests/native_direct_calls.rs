@@ -326,19 +326,20 @@ fn main() effects { Console } {
         ("text", "root:parameter/String"),
         ("nested", "root:result/BoxedAdt"),
         ("pair", "root:result/NicheOption"),
-        ("real", "root:result/BoxedAdt"),
     ] {
         assert_eq!(why(name).as_deref(), Some(want), "{name}");
     }
-    // Of all instances of `echo`, only the one of Option[Int] is direct.
+    assert!(new.of("real").composite, "an F64 needs no owner");
+    // Of all instances of `echo`, those of Option[Int] and Option[F64] are
+    // direct.
     let echo: Vec<_> = new
         .frames
         .iter()
         .filter(|f| f.function.starts_with("echo") && f.composite)
         .collect();
-    assert_eq!(echo.len(), 1, "{echo:?}");
+    assert_eq!(echo.len(), 2, "{echo:?}");
     assert!(new.of("is_text").composite, "only asks for the variant");
-    assert_eq!(new.saved(&old), 3 + 3);
+    assert_eq!(new.saved(&old), 3 + 3 + 2 * 3);
     assert!(new.counts.alloc_count > 0 && new.counts.retain_count > 0);
 }
 
@@ -354,9 +355,9 @@ fn check(o: Option[String], p: Option[Array[Int]], n: Int) -> Option[Int] {{
   let a = match o {{ Some(_) => 100 / n, None => 1 }}
   match p {{ Some(_) => Some(a), None => None }}
 }}
-fn make(n: Int) -> Option[String] {{ if n % 2 == 0 {{ Some("m" + "n") }} else {{ None }} }}
+fn make(n: Int) -> Option[String] {{ if n % 2 == 0 {{ Some("m" + n.to_string()) }} else {{ None }} }}
 fn work(n: Int, shared: Array[Int]) effects {{ Console }} {{
-  let kept = "kept" + ""
+  let kept = "kept" + n.to_string()
   defer {{ println(kept) }}
   let o = make(n)
   println(some(o))

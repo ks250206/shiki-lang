@@ -1,0 +1,150 @@
+// #1140, #1141 and #1148. Records that a loop carries as scalars, small
+// functions of the prelude, constants and repeated checked arithmetic.
+struct Stats { n: Int, sum: Int, hot: Bool, mean: F64 }
+
+struct Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int }
+
+fn zero() -> Stats { Stats { n: 0, sum: 0, hot: false, mean: 0.0 } }
+
+fn add(s: Stats, x: Int) -> Stats { Stats { n: s.n + 1, sum: s.sum + x, hot: x > 5, mean: s.mean + x.to_f64() / 2.0 } }
+
+fn total(xs: Array[Int]) -> Stats {
+  let mut s = zero()
+  for x in xs { s = add(s, x) }
+  s
+}
+
+// Leaves with `break`, two returns and `?`.
+fn until(xs: Array[Int], stop: Int) -> Result[Stats, String] {
+  let mut s = zero()
+  let mut i = 0
+  while true {
+    if i == xs.len() { break }
+    if xs[i] == stop {
+      return Ok(s)
+    }
+    let x = positive(xs[i])?
+    s = Stats { sum: s.sum + x, n: s.n + 1, ..s }
+    i += 1
+  }
+  if s.hot {
+    return Err("hot")
+  }
+  Ok(Stats { hot: true, ..s })
+}
+
+fn positive(n: Int) -> Result[Int, String] { if n < 0 { Err("negative " + n.to_string()) } else { Ok(n) } }
+
+// The inner loop carries the value that the outer one swaps.
+fn nested(n: Int) -> (Int, Int) {
+  let mut t = (0, 1)
+  for i in 0..<n {
+    for j in 0..<i { t = (t.0 + j, t.1 + 1) }
+    t = (t.1, t.0)
+  }
+  t
+}
+
+// Every old value stays as it was.
+fn history(n: Int) -> Array[Stats] {
+  let mut s = zero()
+  let mut all: Array[Stats] = []
+  for i in 0..<n {
+    let old = s
+    s = add(s, i * 3)
+    all = all.push(old)
+  }
+  all.push(s)
+}
+
+// Two loops, and an exit between them that reads the whole record.
+fn twice(n: Int) -> (Stats, Bool) {
+  let mut s = zero()
+  for i in 0..<n { s = add(s, i) }
+  if n == 2 {
+    return (s, true)
+  }
+  for i in 0..<n { s = add(s, -i) }
+  (s, s == zero())
+}
+
+fn wide(n: Int) -> Wide {
+  let mut w = Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 }
+  for k in 0..<n { w = Wide { a: w.b, b: w.c, c: w.d, d: w.e, e: w.f, f: w.g, g: w.h, h: w.i, i: w.a + k } }
+  w
+}
+
+fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }
+
+fn prelude(n: Int) -> Int {
+  let mut s = 0
+  for i in 0 - n..<n {
+    s += i.abs().min(7).max(2)
+    s += half(i).map(fn(x: Int) { x + n }).unwrap_or(-1)
+    s += half(i).and_then(half).or_else(fn() { Some(i) }).unwrap_or(0)
+    if half(i).is_some() && half(i + 2).is_none() { s += 1000 }
+    s += positive(i).map(fn(x: Int) { x * 2 }).unwrap_or(3)
+    if positive(i).is_ok() { s += 1 }
+    if positive(i).is_err() { s += 2 }
+  }
+  s
+}
+
+fn letters(text: String) -> Int {
+  let mut n = 0
+  for c in text.chars() {
+    if c.is_ascii_digit() { n += 1 }
+    if c.is_ascii_alphabetic() { n += 100 }
+    if c < 'n' { n += 10_000 }
+  }
+  n
+}
+
+fn floats(x: F64) -> Array[F64] {
+  [0.1 + 0.2, 1.0 / 3.0 - 0.5, -0.0 * 2.0, x * 0.0, x + 0.0, 1.0e308 * 10.0, 5.0e-324 / 2.0, x.clamp(-1.0, 1.0), 2.0 * x * 2.0]
+}
+
+fn repeated(a: Int, b: Int, n: Int) -> Int {
+  let mut s = 0
+  for i in 0..<n {
+    let x = (a * i + b) * (a * i + b)
+    let y = if i % 2 == 0 { a * i + b } else { (a * i) / (b * b + 1) }
+    s += x - y + (0 + i * 1 - 0) + (i & 0) + (i | 0) + (1 << 3)
+  }
+  s
+}
+
+fn steps(xs: Array[Int], stride: Int) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < xs.len() {
+    s = s * 3 + xs[i] + xs[(i + 2) % xs.len()]
+    i += 3
+  }
+  let mut j = xs.len() - 1
+  while j >= 0 {
+    s += (xs[j] & 255) * (xs[j] & 1023)
+    j -= stride
+  }
+  s
+}
+
+fn main() effects { Console } {
+  println(total([]))
+  println(total([4, 9, 1]))
+  println(until([], 3))
+  println(until([1, 2, 3, 4], 3))
+  println(until([1, 2, -5, 4], 3))
+  println(until([1, 2], 3))
+  println(nested(0))
+  println(nested(5))
+  println(history(3))
+  for n in 0..<4 { println(twice(n)) }
+  println(wide(11))
+  println(prelude(9))
+  println(letters("Ab9 z0~é"))
+  for x in [0.5, -0.0, -7.25] { println(floats(x)) }
+  println(repeated(3, -4, 6))
+  println(steps([5, 300, -2, 8, 1025, 6, 70], 2))
+  println("a" + ("b" + "é") + "c")
+}

@@ -26,6 +26,27 @@ pub fn coo(rows: Int, cols: Int, row_indices: Array[Int], columns: Array[Int], v
   Ok(CSR { rows: rows, cols: cols, offsets: p, columns: j, values: x })
 }
 
+// The nonzero elements of a row-major matrix, which must be finite.
+pub fn from_dense(rows: Int, cols: Int, data: Array[F64]) -> Result[CSR, String] {
+  if rows <= 0 || cols <= 0 || rows > data.len() / cols || rows * cols != data.len() {
+    return Err("shape does not match data")
+  }
+  let mut offsets = [0]
+  let mut columns: Array[Int] = []
+  let mut kept: Array[F64] = []
+  for i in 0..<rows {
+    for j in 0..<cols {
+      let x = data[i * cols + j]
+      if x != 0.0 {
+        columns = columns.push(j)
+        kept = kept.push(x)
+      }
+    }
+    offsets = offsets.push(kept.len())
+  }
+  csr(rows, cols, offsets, columns, kept)
+}
+
 pub fn parts(a: CSR) -> (Int, Int, Array[Int], Array[Int], Array[F64]) {
   (a.rows, a.cols, a.offsets, a.columns, a.values)
 }
@@ -97,6 +118,18 @@ impl CSR {
   pub fn col_count(self: Self) -> Int { self.cols }
   pub fn nnz(self: Self) -> Int { self.values.len() }
   pub fn mul_vec(self: Self, x: Array[F64]) -> Result[Array[F64], String] { mul(self, x) }
+
+  // Every element in row-major order, for `linalg.from_flat` or `numpy.array`.
+  pub fn to_dense(self: Self) -> Result[Array[F64], String] {
+    if self.rows <= 0 || self.cols <= 0 || self.rows > 1048576 / self.cols {
+      return Err("dense matrix exceeds 1048576 elements")
+    }
+    let mut out = Array.filled(self.rows * self.cols, 0.0)
+    for i in 0..<self.rows {
+      for k in self.offsets[i]..<self.offsets[i + 1] { out[i * self.cols + self.columns[k]] = self.values[k] }
+    }
+    Ok(out)
+  }
 }
 
 impl Solution {

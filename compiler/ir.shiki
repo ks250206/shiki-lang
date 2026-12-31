@@ -349,6 +349,20 @@ pub struct Operation {
 // signature. A C import has one, but always calls the C function.
 pub fn handleable(op: Operation) -> Bool { op.signature.is_some() && !op.item.name.starts_with("$") }
 
+// Whether operation `id` is the query `Console.route`, which tells apart the
+// handlers of the two operations before it (`shapes.CONSOLE_ROUTES`). It is
+// no operation for a handler itself.
+pub fn routed(p: Program, id: Int) -> Bool {
+  let ops = p.operations
+  if id < 2 || ops[id].item.name != "Console.route" || ops[id - 2].item.name != "Console.write" || ops[id - 1].item.name != "Console.collect" {
+    return false
+  }
+  handleable(ops[id - 2]) && handleable(ops[id - 1]) && match ops[id].signature {
+    Some((params, Ty.Int)) => params.is_empty(),
+    _ => false,
+  }
+}
+
 // The operations `first..first + count` of one closed instance of an effect
 // group (ADR 0398). The number of a group is its index in the program.
 pub struct Group {
@@ -558,6 +572,9 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("enum.ordinal", ["Any"], "Int", false),
     ("value.cmp", ["Any", "Any"], "Int", true),
     ("value.text", ["Any"], "String", true),
+    // The text of a printed value for the answer 1 or 2 of `Console.route`.
+    // For 2, a capture, it may stop past 64 KiB, which the capture refuses.
+    ("console.text", ["Any", "Int"], "String", true),
     ("value.nests", ["Any"], "Bool", false),
     ("trap.text", ["String"], "Unit", false),
     // One or more `Array[T]` joined in order, allocated once. The operands

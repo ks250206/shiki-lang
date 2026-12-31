@@ -452,177 +452,200 @@ fn parse_manifest(
             if !valid_alias(alias) {
                 return Err(error(file, format!("invalid import alias '{alias}'")));
             }
-            const GIT_KEYS: &[&str] = &["git", "subdir", "tag", "rev", "branch", "version"];
-            const REGISTRY_KEYS: &[&str] = &["version", "package"];
-            let dep = if let Some(req) = item.as_str() {
-                if !valid_name(alias) {
-                    return Err(invalid("invalid version dependency"));
-                }
-                Dependency::Registry(
-                    alias.to_owned(),
-                    VersionReq::parse(req).map_err(|e| error(file, e))?,
-                )
-            } else if let Some(t) = item.as_table_like() {
-                if t.contains_key("git") {
-                    for (k, v) in t.iter() {
-                        if matches!(k, "path" | "package") {
-                            return Err(error(
-                                file,
-                                format!("dependency '{alias}': cannot combine 'git' with '{k}'"),
-                            ));
-                        }
-                        if !GIT_KEYS.contains(&k) {
-                            let sk = git::sanitize_terminal(k);
-                            let hint =
-                                shiki_syntax::suggest::did_you_mean(k, GIT_KEYS.iter().copied());
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': unknown field '{sk}' in git dependency{hint}"
-                                ),
-                            ));
-                        }
-                        if v.as_str().is_none() {
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': field '{}' in git dependency must be a string",
-                                    git::sanitize_terminal(k)
-                                ),
-                            ));
-                        }
-                    }
-                    let get = |name: &str| t.get(name).and_then(Item::as_str);
-                    let git_raw = get("git").unwrap();
-                    let url = git::normalize_url(git_raw, file)?;
-                    let subdir = match get("subdir") {
-                        Some(s) => Some(git::normalize_subdir(s, file)?),
-                        None => None,
-                    };
-                    let tag = get("tag");
-                    let rev = get("rev");
-                    let branch = get("branch");
-                    let version = get("version");
-                    let selector_count = usize::from(tag.is_some())
-                        + usize::from(rev.is_some())
-                        + usize::from(branch.is_some())
-                        + usize::from(version.is_some());
-                    if selector_count > 1 {
-                        return Err(error(
-                            file,
-                            format!(
-                                "dependency '{alias}': specify at most one of tag, rev, branch, or version"
-                            ),
-                        ));
-                    }
-                    let selector = if let Some(tag) = tag {
-                        git::validate_ref_name(tag, "tag", file)?;
-                        git::GitSelector::Tag(tag.to_owned())
-                    } else if let Some(rev) = rev {
-                        git::GitSelector::Rev(git::validate_rev(rev, file)?)
-                    } else if let Some(branch) = branch {
-                        git::validate_ref_name(branch, "branch", file)?;
-                        git::GitSelector::Branch(branch.to_owned())
-                    } else if let Some(req) = version {
-                        git::GitSelector::Version(
-                            VersionReq::parse(req).map_err(|e| error(file, e))?,
-                        )
-                    } else {
-                        git::GitSelector::DefaultHead
-                    };
-                    Dependency::Git(git::GitSpec {
-                        url,
-                        selector,
-                        subdir,
-                    })
-                } else if t.contains_key("path") {
-                    for (k, v) in t.iter() {
-                        if matches!(
-                            k,
-                            "version" | "package" | "tag" | "rev" | "branch" | "subdir"
-                        ) {
-                            return Err(error(
-                                file,
-                                format!("dependency '{alias}': cannot combine 'path' with '{k}'"),
-                            ));
-                        }
-                        if k != "path" {
-                            let sk = git::sanitize_terminal(k);
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': unknown field '{sk}' in path dependency"
-                                ),
-                            ));
-                        }
-                        if v.as_str().is_none_or(str::is_empty) {
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': field 'path' must be a non-empty string"
-                                ),
-                            ));
-                        }
-                    }
-                    Dependency::Path(PathBuf::from(t.get("path").and_then(Item::as_str).unwrap()))
-                } else if t.contains_key("version") {
-                    for (k, v) in t.iter() {
-                        if matches!(k, "tag" | "rev" | "branch" | "subdir") {
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': cannot use '{k}' without 'git' in dependency"
-                                ),
-                            ));
-                        }
-                        if !REGISTRY_KEYS.contains(&k) {
-                            let sk = git::sanitize_terminal(k);
-                            let hint = shiki_syntax::suggest::did_you_mean(
-                                k,
-                                REGISTRY_KEYS.iter().copied(),
-                            );
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': unknown field '{sk}' in version dependency{hint}"
-                                ),
-                            ));
-                        }
-                        if v.as_str().is_none() {
-                            return Err(error(
-                                file,
-                                format!(
-                                    "dependency '{alias}': field '{}' in version dependency must be a string",
-                                    git::sanitize_terminal(k)
-                                ),
-                            ));
-                        }
-                    }
-                    let req = t.get("version").and_then(Item::as_str).unwrap();
-                    let name = t.get("package").and_then(Item::as_str).unwrap_or(alias);
-                    if !valid_name(name) {
-                        return Err(invalid("invalid version dependency"));
-                    }
-                    Dependency::Registry(
-                        name.to_owned(),
-                        VersionReq::parse(req).map_err(|e| error(file, e))?,
-                    )
-                } else {
-                    return Err(error(
-                        file,
-                        format!("dependency '{alias}' needs a path, version, or git"),
-                    ));
-                }
-            } else {
-                return Err(error(
-                    file,
-                    format!("dependency '{alias}' needs a path, version, or git"),
-                ));
-            };
+            let what = format!("dependency '{alias}'");
+            let dep = parse_dependency(&what, alias, item, file)?;
             deps.insert(alias.to_owned(), dep);
         }
     }
     Ok((deps, lint, warnings))
+}
+
+/// Parse one entry of `[dependencies]` or `[patch]`. `what` names it in errors.
+fn parse_dependency(what: &str, alias: &str, item: &Item, file: &Path) -> Result<Dependency> {
+    const GIT_KEYS: &[&str] = &["git", "subdir", "tag", "rev", "branch", "version"];
+    const REGISTRY_KEYS: &[&str] = &["version", "package"];
+    let dep = if let Some(req) = item.as_str() {
+        if !valid_name(alias) {
+            return Err(error(file, "invalid version dependency"));
+        }
+        Dependency::Registry(
+            alias.to_owned(),
+            VersionReq::parse(req).map_err(|e| error(file, e))?,
+        )
+    } else if let Some(t) = item.as_table_like() {
+        if t.contains_key("git") {
+            for (k, v) in t.iter() {
+                if matches!(k, "path" | "package") {
+                    return Err(error(
+                        file,
+                        format!("{what}: cannot combine 'git' with '{k}'"),
+                    ));
+                }
+                if !GIT_KEYS.contains(&k) {
+                    let sk = git::sanitize_terminal(k);
+                    let hint = shiki_syntax::suggest::did_you_mean(k, GIT_KEYS.iter().copied());
+                    return Err(error(
+                        file,
+                        format!("{what}: unknown field '{sk}' in git dependency{hint}"),
+                    ));
+                }
+                if v.as_str().is_none() {
+                    return Err(error(
+                        file,
+                        format!(
+                            "{what}: field '{}' in git dependency must be a string",
+                            git::sanitize_terminal(k)
+                        ),
+                    ));
+                }
+            }
+            let get = |name: &str| t.get(name).and_then(Item::as_str);
+            let git_raw = get("git").unwrap();
+            let url = git::normalize_url(git_raw, file)?;
+            let subdir = match get("subdir") {
+                Some(s) => Some(git::normalize_subdir(s, file)?),
+                None => None,
+            };
+            let tag = get("tag");
+            let rev = get("rev");
+            let branch = get("branch");
+            let version = get("version");
+            let selector_count = usize::from(tag.is_some())
+                + usize::from(rev.is_some())
+                + usize::from(branch.is_some())
+                + usize::from(version.is_some());
+            if selector_count > 1 {
+                return Err(error(
+                    file,
+                    format!("{what}: specify at most one of tag, rev, branch, or version"),
+                ));
+            }
+            let selector = if let Some(tag) = tag {
+                git::validate_ref_name(tag, "tag", file)?;
+                git::GitSelector::Tag(tag.to_owned())
+            } else if let Some(rev) = rev {
+                git::GitSelector::Rev(git::validate_rev(rev, file)?)
+            } else if let Some(branch) = branch {
+                git::validate_ref_name(branch, "branch", file)?;
+                git::GitSelector::Branch(branch.to_owned())
+            } else if let Some(req) = version {
+                git::GitSelector::Version(VersionReq::parse(req).map_err(|e| error(file, e))?)
+            } else {
+                git::GitSelector::DefaultHead
+            };
+            Dependency::Git(git::GitSpec {
+                url,
+                selector,
+                subdir,
+            })
+        } else if t.contains_key("path") {
+            for (k, v) in t.iter() {
+                if matches!(
+                    k,
+                    "version" | "package" | "tag" | "rev" | "branch" | "subdir"
+                ) {
+                    return Err(error(
+                        file,
+                        format!("{what}: cannot combine 'path' with '{k}'"),
+                    ));
+                }
+                if k != "path" {
+                    let sk = git::sanitize_terminal(k);
+                    return Err(error(
+                        file,
+                        format!("{what}: unknown field '{sk}' in path dependency"),
+                    ));
+                }
+                if v.as_str().is_none_or(str::is_empty) {
+                    return Err(error(
+                        file,
+                        format!("{what}: field 'path' must be a non-empty string"),
+                    ));
+                }
+            }
+            Dependency::Path(PathBuf::from(t.get("path").and_then(Item::as_str).unwrap()))
+        } else if t.contains_key("version") {
+            for (k, v) in t.iter() {
+                if matches!(k, "tag" | "rev" | "branch" | "subdir") {
+                    return Err(error(
+                        file,
+                        format!("{what}: cannot use '{k}' without 'git' in dependency"),
+                    ));
+                }
+                if !REGISTRY_KEYS.contains(&k) {
+                    let sk = git::sanitize_terminal(k);
+                    let hint =
+                        shiki_syntax::suggest::did_you_mean(k, REGISTRY_KEYS.iter().copied());
+                    return Err(error(
+                        file,
+                        format!("{what}: unknown field '{sk}' in version dependency{hint}"),
+                    ));
+                }
+                if v.as_str().is_none() {
+                    return Err(error(
+                        file,
+                        format!(
+                            "{what}: field '{}' in version dependency must be a string",
+                            git::sanitize_terminal(k)
+                        ),
+                    ));
+                }
+            }
+            let req = t.get("version").and_then(Item::as_str).unwrap();
+            let name = t.get("package").and_then(Item::as_str).unwrap_or(alias);
+            if !valid_name(name) {
+                return Err(error(file, "invalid version dependency"));
+            }
+            Dependency::Registry(
+                name.to_owned(),
+                VersionReq::parse(req).map_err(|e| error(file, e))?,
+            )
+        } else {
+            return Err(error(file, format!("{what} needs a path, version, or git")));
+        }
+    } else {
+        return Err(error(file, format!("{what} needs a path, version, or git")));
+    };
+    Ok(dep)
+}
+
+/// The `[patch]` table of a top-level manifest (ADR 0484): the source to use
+/// for every package of a name. Only the top level calls this, so whatever a
+/// dependency writes there is ignored, also when it is malformed.
+fn parse_patches(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Dependency>> {
+    let mut patches = BTreeMap::new();
+    let Some(item) = doc.get("patch") else {
+        return Ok(patches);
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| error(file, "expected [patch] table"))?;
+    for (name, item) in table.iter() {
+        let what = format!("[patch] '{}'", git::sanitize_terminal(name));
+        if !valid_name(name) {
+            return Err(error(
+                file,
+                format!("{what} is not a package name (expected the package.name to replace)"),
+            ));
+        }
+        let entry = item.as_table_like();
+        if !entry.is_some_and(|t| t.contains_key("git") || t.contains_key("path")) {
+            return Err(error(
+                file,
+                format!(
+                    "{what} needs a git or path source, such as {{ git = \"https://...\", rev = \"...\" }} or {{ path = \"../{name}\" }}"
+                ),
+            ));
+        }
+        let dep = parse_dependency(&what, name, item, file).map_err(|mut e| {
+            if !e.message.starts_with(&what) {
+                e.message = format!("{what}: {}", e.message);
+            }
+            e
+        })?;
+        patches.insert(name.to_owned(), dep);
+    }
+    Ok(patches)
 }
 
 pub fn root(dir: Option<&Path>) -> Result<PathBuf> {
@@ -746,12 +769,19 @@ pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<Vec<Mani
 
     let short_rev = &outcome.commit[..12.min(outcome.commit.len())];
     let short_sha = &outcome.sha256[..12.min(outcome.sha256.len())];
-    let mut details = format!("git {} @ {short_rev}", git::sanitize_terminal(&outcome.url));
+    let mut details = if outcome.url.is_empty() {
+        "path".to_owned()
+    } else {
+        format!("git {} @ {short_rev}", git::sanitize_terminal(&outcome.url))
+    };
     if let Some(tag) = &outcome.tag {
         details.push_str(&format!(" (tag {})", git::sanitize_terminal(tag)));
     }
     if let Some(sub) = &outcome.subdir {
         details.push_str(&format!(", subdir {}", git::sanitize_terminal(sub)));
+    }
+    if outcome.patched {
+        details.push_str(", from [patch]");
     }
     println!(
         "Added {alias} ({} {}, {details}, sha256 {short_sha})",

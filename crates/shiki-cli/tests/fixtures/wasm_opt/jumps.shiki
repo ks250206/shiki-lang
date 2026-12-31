@@ -1,0 +1,181 @@
+// #1143, #1144: parallel moves and jump tables.
+
+enum Shape { Dot, Line(Int), Box(Int, Int), Named(String, Int), Other(Array[Int]) }
+
+fn area(s: Shape) -> Int {
+  match s { Shape.Dot => 0, Shape.Line(n) => n, Shape.Box(w, h) => w * h, Shape.Named(t, n) => t.byte_len() + n, Shape.Other(xs) => xs.len() }
+}
+
+fn some_arms(s: Shape) -> Int {
+  match s { Shape.Box(w, _) => w, Shape.Other(xs) => xs[0], Shape.Dot => -1, _ => 7 }
+}
+
+fn guarded(s: Shape, k: Int) -> Int {
+  match s { Shape.Line(n) if n > k => n - k, Shape.Line(n) => k - n, Shape.Box(w, h) if w == h => w, Shape.Named(_, n) => n, _ => k }
+}
+
+fn small(n: Int) -> String {
+  match n { -2 => "minus two", -1 => "minus one", 0 => "zero", 1 => "one", 2 => "two", 3 => "three", _ => "many" }
+}
+
+// Arms that read the literal of a test, equal arms, and a gap.
+fn shared(n: Int) -> Int {
+  match n { 10 => 10, 11 => 11, 12 | 13 => 20, 15 => n + 15, 16 if n > 20 => 1, 16 => 2, 17 => 17, _ => n }
+}
+
+fn large(n: Int) -> Int {
+  match n { 2147483646 => 1, 2147483647 => 2, 2147483648 => 3, 9223372036854775807 => 4, -9223372036854775808 => 5, 0 => 6, 1 => 7, 2 => 8, 3 => 9, _ => 0 }
+}
+
+fn letter(c: Char) -> Int {
+  match c { 'a' => 1, 'b' => 2, 'c' => 3, 'e' => 5, 'é' => 6, '日' => 7, '𝄞' => 8, '\n' => 9, _ => 0 }
+}
+
+fn digit(c: Char) -> Int {
+  match c { '0' => 0, '1' => 1, '2' => 2, '3' => 3, '4' => 4, '5' => 5, '6' => 6, '7' => 7, '8' => 8, '9' => 9, _ => -1 }
+}
+
+// Enough literals for a jump table on every target.
+fn table(n: Int) -> Int {
+  match n {
+    -7 => -7, -6 => 1, -5 => 2, -4 => 3, -3 => 4, -2 => 5, -1 => 6, 0 => 0, 1 => 1, 2 => n * 3, 3 => 10, 4 => 11, 5 => 13, 7 => 14, 8 | 9 => 15, 10 => 10, 40 => 16, 6 if n > 100 => 17,
+    _ => n * 1000,
+  }
+}
+
+fn far(n: Int) -> Int {
+  match n { 9000 => 9000, 9001 => 9001, 9002 => 2, 9003 => 3, 9004 => 9004, 9005 => 5, 9006 => 6, 9007 => 7, 9008 => 8, 9009 => 9, 9010 => 10, 9011 => 11, 9012 => 12, 9013 => 13, 9014 => 14, 9015 => 9000 + n, 9016 => 9001, _ => 0 }
+}
+
+fn greek(c: Char) -> String {
+  match c { 'α' => "a", 'β' => "b", 'γ' => "g", 'δ' => "d", 'ε' => "e", 'ζ' => "z", 'η' => "h", 'θ' => "q", 'ι' => "i", 'κ' => "k", 'λ' => "l", 'μ' => "m", 'ν' => "n", 'ξ' => "x", 'ο' => "o", 'π' => "p", 'ρ' => "r", _ => c.to_string() }
+}
+
+// Each pass leaves the table for the header, the end or the next statement.
+fn run(code: Array[Int]) -> Int {
+  let mut acc = 0
+  for op in code {
+    match op { 0 => continue, 1 => { acc += 1 }, 2 => { acc += 2 }, 3 => { acc *= 3 }, 4 => { acc -= 4 }, 5 => { acc += 5 }, 6 => break, 7 => { acc += 7 }, 8 => { acc += 8 }, 9 => return acc, 10 => {}, 11 => { acc += 11 }, 12 => { acc += 12 }, 13 => { acc += 13 }, 14 => { acc += 14 }, 15 => { acc += 15 }, 16 => { acc += 16 }, _ => { acc = -acc } }
+    acc += 100
+  }
+  acc + 1
+}
+
+fn machine(code: Array[Int]) -> Int {
+  let mut pc = 0
+  let mut acc = 1
+  let mut steps = 0
+  while pc < code.len() && steps < 40 {
+    steps += 1
+    match code[pc] {
+      0 => { acc += 1 },
+      1 => { acc *= 2 },
+      2 => { if acc > 50 { break } },
+      3 => { acc -= 3;
+        pc += 1;
+        continue
+      },
+      4 => { pc = -1 },
+      _ => return -acc,
+    }
+    pc += 1
+  }
+  acc * 100 + steps
+}
+
+fn moves(n: Int) -> String {
+  let mut a = 1
+  let mut b = 2
+  let mut c = 3
+  let mut d = 4
+  for i in 0..<n {
+    let t = a
+    a = b
+    b = t
+    if i % 2 == 0 {
+      let t = a
+      a = b
+      b = c
+      c = t
+    } else {
+      d = c
+      c = b
+      b = a
+    }
+    if i % 3 == 0 {
+      let (t, u) = (a, c)
+      a = b
+      b = t
+      c = d
+      d = u
+    }
+  }
+  a.to_string() + " " + b.to_string() + " " + c.to_string() + " " + d.to_string()
+}
+
+// Two cycles and a chain on one back edge.
+fn permute(n: Int) -> Array[Int] {
+  let mut a = 1
+  let mut b = 2
+  let mut c = 3
+  let mut d = 4
+  let mut e = 5
+  let mut f = 6
+  let mut i = 0
+  while i < n {
+    let t = a
+    a = b
+    b = t
+    let u = c
+    c = d
+    d = e
+    e = u
+    f = a
+    i += 1
+  }
+  [a, b, c, d, e, f]
+}
+
+// The value that a block matches is also a parameter of the next one.
+enum List { Nil, Cons(Int, List), Skip(List) }
+
+fn total(start: List) -> Int {
+  let mut at = start
+  let mut last = 0
+  let mut sum = 0
+  loop {
+    match at {
+      List.Nil => break,
+      List.Cons(n, rest) => { sum += n * last;
+        last = n;
+        at = rest
+      },
+      List.Skip(rest) => { at = rest;
+        last = sum
+      },
+    }
+  }
+  sum * 10 + last
+}
+
+fn main() effects { Console } {
+  for s in [Shape.Dot, Shape.Line(4), Shape.Line(-9007199254740993), Shape.Box(3, 5), Shape.Box(6, 6), Shape.Named("né", 2), Shape.Other([8, 9])] {
+    println((area(s), some_arms(s), guarded(s, 2)))
+  }
+  for n in -4..<20 { println((n, small(n), shared(n))) }
+  for n in [2147483645, 2147483646, 2147483647, 2147483648, 4294967296, 4294967297, 9223372036854775807, -9223372036854775807 - 1, 0, 1, 3, 4] { println((large(n), small(n))) }
+  for c in "abcdeé日𝄞\n0123456789/:".chars() { println((letter(c), digit(c))) }
+  for n in -9..<12 { println(table(n)) }
+  for n in [40, 41, 4294967296, 4294967303, 9223372036854775807, -9223372036854775807 - 1] { println(table(n % 10000000000)) }
+  for n in 8999..<9018 { println(far(n)) }
+  println("αβγδεζηθικλμνξοπρςa𝄞".chars().map(greek).collect().join(""))
+  println(run([1, 0, 2, 3, 17, 16, 6, 1]))
+  println(run([5, 4, -1, 9, 1]))
+  println(run([15, 14, 10, 13]))
+  println(machine([0, 1, 3, 1, 2, 4]))
+  println(machine([0, 9]))
+  println(machine([]))
+  for n in 0..<8 { println(moves(n)) }
+  for n in 0..<7 { println(permute(n)) }
+  println(total(List.Cons(3, List.Skip(List.Cons(5, List.Cons(7, List.Nil))))))
+}
